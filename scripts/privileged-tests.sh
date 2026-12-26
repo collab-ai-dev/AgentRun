@@ -8,7 +8,9 @@
 #
 # Each of these tests skips itself, printing "skipped:" and why, where its
 # kernel feature, device or tool is missing. On a host qualified to run them none may skip: a
-# skip fails the run unless --allow-skips is given. The last lines list every suite's result.
+# skip fails the run. With --allow-skips, those that scripts/runner-skips.tsv lists by their suite and
+# their text pass, and any other still fails: a runner that lost a kernel module would else run less
+# each month and stay green. The last lines list every suite's result.
 #
 # Environment: CARGO_TARGET_DIR and the usual cargo variables are passed through, and so is every
 # AGENTRUN_ variable of the tests: AGENTRUN_FIRECRACKER_BINARY, _KERNEL, _ROOTFS and _MMIO,
@@ -65,13 +67,23 @@ suites=(
     "agentrun-vmm-cloud-hypervisor|--test binary|"
     "agentrun-vmm-cloud-hypervisor|--test resize_proof|real::"
     "agentrun-egress|--test interception|"
+    "agentrun-dp-ingress|--test vanished|"
     "agentrun-image-builder|--lib|kernel"
     "agentrun-image-builder|--lib|an_image_of_a_recipe_passes_fsck_and_mounts"
     "agentrun-image-tools|--lib|the_kernel_and_fsck_read_a_templates_images"
     "agentrun-image-tools|--lib|the_build_makes_the_writable_disk"
     "agentrun-linux-agent|--lib|in_a_mount_namespace"
     "agentrun-capability|--lib|probe"
+    "agentrun-daemon|--test children|"
 )
+
+# unlisted_skips <suite> <list> < <log>: the skips of the log that no line of the list names.
+unlisted_skips() {
+    awk -F '\t' -v suite="$1" '
+        FNR == NR { if ($0 !~ /^#/ && NF >= 2 && $1 == suite) known[$2] = 1; next }
+        /skipped:/ { for (text in known) if (index($0, text)) next; print }
+    ' "$2" -
+}
 
 results=()
 failures=0
@@ -86,6 +98,7 @@ for suite in "${suites[@]}"; do
         $filter --nocapture --test-threads=1 2>&1 | tee "$log" || status=$?
     passed="$(sed -n 's/^test result: ok\. \([0-9]*\) passed.*/\1/p' "$log" | awk '{s += $1} END {print s + 0}')"
     skips="$(grep -c 'skipped:' "$log" || true)"
+    unlisted="$(unlisted_skips "$suite" scripts/runner-skips.tsv < "$log")"
     rm -f "$log"
     if [ "$status" -ne 0 ]; then
         results+=("FAIL $suite")
@@ -95,6 +108,9 @@ for suite in "${suites[@]}"; do
         failures=$((failures + 1))
     elif [ "$skips" -gt 0 ] && [ "$allow_skips" -eq 0 ]; then
         results+=("FAIL $suite: $skips skipped ($passed passed)")
+        failures=$((failures + 1))
+    elif [ -n "$unlisted" ]; then
+        results+=("FAIL $suite: a skip that scripts/runner-skips.tsv does not list: $(printf '%s' "$unlisted" | head -1)")
         failures=$((failures + 1))
     else
         results+=("ok   $suite: $passed passed, $skips skipped")

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How a tenant system call reaches a handler of the sentry, which calls never reach one, the argument copies and the answers written at the thread's return, the rules that every handler keeps, and the answer of every x86_64 call number: served by the sentry, by the guest kernel on the sentry's descriptor, by both, or refused |
 | Owner area | sentry |
 | Depends on | [sentry/switcher.md](switcher.md), [sentry/platform.md](platform.md), [sentry/architecture.md](architecture.md) |

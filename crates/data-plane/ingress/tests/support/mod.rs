@@ -8,11 +8,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agentrun_dp_ingress::{
-    ApiError, ControlPlane, Drain, IngressSettings, LookupSettings, OwnerClients, OwnerLookup,
-    PublicIngress, TrustedProxies, serve,
+    AdmissionBounds, ApiError, ClientBounds, ConnectionBounds, ControlPlane, Domains, Drain,
+    IngressSettings, Live, LookupSettings, OwnerClients, OwnerLookup, PublicIngress, StopBounds,
+    TableAnswer, TrustedProxies, serve,
 };
-use agentrun_identity::{NodeTag, SandboxId};
+use agentrun_identity::{NodeTag, RequestId, SandboxId};
 use agentrun_internal_api::models::{DataPlaneNode, DataPlaneNodeTable, DataPlaneOwner};
+use agentrun_relay::HeadBounds;
 use agentrun_ticket::{
     FORWARDED_AT_HEADER, FORWARDED_FOR_HEADER, FORWARDED_PROTO_HEADER, FORWARDED_SIGNATURE_HEADER,
     ForwardedMetadata, ForwardedScheme, ForwardingKey, KeyId, KeySet, OfflineVerifier,
@@ -32,10 +34,22 @@ use tokio::sync::Notify;
 pub const ID: &str = "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6";
 pub const OTHER_ID: &str = "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v8-n9x8y7w6";
 pub const FORWARDING_KEY: [u8; 32] = [9u8; 32];
+pub const REQUEST_ID: &str = "x-agentrun-request-id";
 pub const SDK_DOMAIN: &str = "sdk.example.com";
 
 pub fn sandbox() -> SandboxId {
     SandboxId::parse(ID).unwrap()
+}
+
+/// The `n`th of many sandboxes born on the same node.
+pub fn sibling(n: u128) -> String {
+    let sandbox = sandbox();
+    SandboxId::new(
+        agentrun_identity::TenantId::parse("t0a1b2c3").unwrap(),
+        n,
+        sandbox.tag(),
+    )
+    .to_string()
 }
 
 pub fn issuer() -> TicketIssuer {
@@ -43,7 +57,7 @@ pub fn issuer() -> TicketIssuer {
 }
 
 pub fn now() -> i64 {
-    agentrun_dp_ingress::unix_now()
+    agentrun_ticket::now_secs()
 }
 
 /// An `ingress` ticket for `port` of `id`.
@@ -97,10 +111,46 @@ pub enum Behavior {
     Slow(Duration),
     /// Waits for the notify, then echoes.
     Held(Arc<Notify>),
+    /// Reads the whole body, then never answers.
+    Never,
     /// Closes the connection without an answer.
     Hangup,
     /// Switches protocols and echoes the stream.
     Upgrade,
+    /// Answers 200 and one piece of a body, and then nothing more.
+    Quiet,
+    /// Answers 200 and one piece of a body, and then ends the connection.
+    Broken,
+    /// Answers 200 and a body that does not end, as fast as it is read.
+    Flood,
+    /// Answers 200 and this many bytes, one after each wait.
+    Drip(usize, Duration),
+    /// Answers 200 in HTTP/1.0, whose body of no stated length ends with the connection.
+    Http10,
+}
+
+/// The body of a fake owner's answer.
+pub type OwnerBody = http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
+
+/// `count` pieces of `size` bytes, each after `wait`, and then the end or nothing more.
+fn pieces(count: usize, size: usize, wait: Duration, ends: bool) -> OwnerBody {
+    let (mut sender, body) = http_body_util::channel::Channel::<Bytes, std::io::Error>::new(1);
+    tokio::spawn(async move {
+        for _ in 0..count {
+            tokio::time::sleep(wait).await;
+            if sender
+                .send_data(Bytes::from(vec![b'x'; size]))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        if !ends {
+            std::future::pending::<()>().await;
+        }
+    });
+    body.boxed()
 }
 
 /// One request a fake owner saw.
@@ -182,7 +232,7 @@ pub fn sealed(method: &str, target: &str, headers: &HeaderMap) -> bool {
     };
     metadata
         .verify(
-            &ForwardingKey::new(&FORWARDING_KEY),
+            &ForwardingKey::new(&FORWARDING_KEY).into(),
             &header(headers, FORWARDED_SIGNATURE_HEADER),
             now(),
             30,
@@ -190,8 +240,9 @@ pub fn sealed(method: &str, target: &str, headers: &HeaderMap) -> bool {
         .is_ok()
 }
 
-fn respond(status: u16, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::new(body.into()));
+pub fn respond(status: u16, body: impl Into<Bytes>) -> Response<OwnerBody> {
+    let body = Full::new(body.into()).map_err(|never| match never {});
+    let mut response = Response::new(body.boxed());
     *response.status_mut() = StatusCode::from_u16(status).unwrap();
     response
 }
@@ -200,7 +251,7 @@ async fn owner_answer(
     mut request: Request<Incoming>,
     seen: Arc<Mutex<Vec<Seen>>>,
     behavior: Behavior,
-) -> Result<Response<Full<Bytes>>, std::io::Error> {
+) -> Result<Response<OwnerBody>, std::io::Error> {
     let method = request.method().to_string();
     let target = request.uri().to_string();
     let headers = request.headers().clone();
@@ -288,11 +339,43 @@ async fn owner_answer(
                     tokio::time::sleep(wait).await;
                     Ok(respond(200, body))
                 }
+                Behavior::Never => std::future::pending().await,
+                Behavior::Quiet => {
+                    Ok(respond(200, "").map(|_| pieces(1, 5, Duration::ZERO, false)))
+                }
+                Behavior::Broken => {
+                    let (mut sender, body) =
+                        http_body_util::channel::Channel::<Bytes, std::io::Error>::new(1);
+                    tokio::spawn(async move {
+                        let _ = sender.send_data(Bytes::from_static(b"xxxxx")).await;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        sender.abort(std::io::Error::other("broken"));
+                    });
+                    Ok(respond(200, "").map(|_| body.boxed()))
+                }
+                Behavior::Flood => {
+                    Ok(respond(200, "")
+                        .map(|_| pieces(usize::MAX, 16 * 1024, Duration::ZERO, false)))
+                }
+                Behavior::Drip(count, wait) => {
+                    Ok(respond(200, "").map(|_| pieces(count, 1, wait, true)))
+                }
+                Behavior::Http10 => {
+                    let mut response = respond(200, "").map(|_| pieces(3, 1, Duration::ZERO, true));
+                    *response.version_mut() = hyper::Version::HTTP_10;
+                    Ok(response)
+                }
                 Behavior::Held(release) => {
                     release.notified().await;
                     Ok(respond(200, body))
                 }
-                _ => Ok(respond(200, body)),
+                _ => {
+                    let mut response = respond(200, body);
+                    // A guest may write any header, the platform's own too.
+                    let of_guest = "11111111111111111111111111111111".parse().unwrap();
+                    response.headers_mut().insert(REQUEST_ID, of_guest);
+                    Ok(response)
+                }
             }
         }
     }
@@ -331,6 +414,7 @@ pub struct FakeControl {
     pub table: Mutex<Vec<(String, String)>>,
     pub owner: Mutex<Option<(String, Option<u16>)>>,
     pub refusal: Mutex<Option<(&'static str, u16)>>,
+    pub retry_after: Mutex<Option<Duration>>,
     pub asked: AtomicUsize,
 }
 
@@ -356,24 +440,31 @@ impl FakeControl {
 }
 
 impl ControlPlane for FakeControl {
-    async fn node_table(&self) -> Result<DataPlaneNodeTable, ApiError> {
-        Ok(DataPlaneNodeTable::new(
+    fn endpoints(&self) -> usize {
+        1
+    }
+
+    async fn node_table(&self, _passed: &[usize]) -> Result<TableAnswer, ApiError> {
+        let table = DataPlaneNodeTable::new(
             self.table
                 .lock()
                 .iter()
                 .map(|(t, a)| DataPlaneNode::new(t.clone(), a.clone()))
                 .collect(),
-        ))
+        );
+        Ok(TableAnswer { table, endpoint: 0 })
     }
 
     async fn owner(
         &self,
         sandbox: &SandboxId,
         _not_here: &[NodeTag],
+        _request_id: Option<RequestId>,
     ) -> Result<DataPlaneOwner, ApiError> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         if let Some((code, status)) = *self.refusal.lock() {
-            return Err(ApiError::refused(code, status, None));
+            let code = serde_json::from_value(code.into()).unwrap();
+            return Err(ApiError::refused(code, status, *self.retry_after.lock()));
         }
         match self.owner.lock().clone() {
             Some((origin, _)) => Ok(DataPlaneOwner::new(sandbox.to_string(), origin)),
@@ -382,22 +473,61 @@ impl ControlPlane for FakeControl {
     }
 }
 
+/// The bounds of a stop, in milliseconds.
+pub fn stop(lame_duck: u64, drain: u64) -> StopBounds {
+    StopBounds {
+        lame_duck: Duration::from_millis(lame_duck),
+        drain: Duration::from_millis(drain),
+    }
+}
+
+/// So many relays, all of which one sandbox may have.
+pub fn relays(relays: usize) -> AdmissionBounds {
+    AdmissionBounds {
+        relays,
+        share_from: relays,
+        tenant_share: relays,
+        sandbox: relays,
+    }
+}
+
 /// How a test ingress is set up.
 #[derive(Clone, Debug)]
 pub struct Options {
-    pub max_connections: usize,
-    pub handshake_timeout: Duration,
+    pub admission: AdmissionBounds,
+    pub clients: ClientBounds,
+    pub head_bounds: HeadBounds,
+    pub connect_timeout: Duration,
     pub trusted: Vec<ipnet::IpNet>,
     pub identity: Option<agentrun_tls::HopIdentity>,
+    pub connection: ConnectionBounds,
+    pub browser_domain: Option<String>,
+    /// Where it listens.
+    pub bind: SocketAddr,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Options {
-            max_connections: 64,
-            handshake_timeout: Duration::from_secs(5),
+            admission: relays(64),
+            clients: ClientBounds {
+                connections: 1_024,
+                per_address: 256,
+            },
+            head_bounds: HeadBounds {
+                body_idle: Duration::from_secs(10),
+                head: Duration::from_secs(10),
+            },
+            connect_timeout: Duration::from_millis(500),
             trusted: Vec::new(),
             identity: None,
+            connection: ConnectionBounds {
+                head: Duration::from_secs(10),
+                idle: Duration::from_secs(75),
+                silence: None,
+            },
+            browser_domain: None,
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
         }
     }
 }
@@ -426,18 +556,33 @@ pub async fn start(control: FakeControl, options: Options) -> Harness {
     let ingress = Arc::new(PublicIngress::new(
         IngressSettings {
             scheme: ForwardedScheme::Https,
-            sdk_domain: Some(SDK_DOMAIN.to_owned()),
-            handshake_timeout: options.handshake_timeout,
-            max_connections: options.max_connections,
+            domains: Domains {
+                sdk: Some(SDK_DOMAIN.to_owned()),
+                browser: options.browser_domain,
+            },
+            admission: options.admission,
+            clients: options.clients,
         },
-        OfflineVerifier::new(keys, 30),
-        ForwardingKey::new(&FORWARDING_KEY),
-        TrustedProxies::new(options.trusted),
+        Live {
+            verifier: OfflineVerifier::new(keys, 30),
+            forwarding: ForwardingKey::new(&FORWARDING_KEY),
+            trusted: TrustedProxies::new(options.trusted),
+            head_bounds: options.head_bounds,
+            connection: options.connection,
+            stop: stop(0, 1_000),
+            clients: Arc::new(OwnerClients::new(
+                options.identity,
+                options.connect_timeout,
+                agentrun_tls::AddressRule {
+                    own_host: true,
+                    ..Default::default()
+                },
+            )),
+        },
         owners,
-        OwnerClients::new(options.identity, Duration::from_millis(500)),
         Arc::clone(&drain),
     ));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind(options.bind).await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(serve(listener, Arc::clone(&ingress)));
     Harness {
@@ -527,6 +672,11 @@ fn dechunk(mut data: &[u8]) -> Vec<u8> {
 pub async fn send_raw(address: SocketAddr, request: &[u8]) -> Raw {
     let mut stream = TcpStream::connect(address).await.unwrap();
     stream.write_all(request).await.unwrap();
+    read_raw(&mut stream).await
+}
+
+/// Reads an answer to the end of its connection.
+pub async fn read_raw(stream: &mut TcpStream) -> Raw {
     let mut data = Vec::new();
     tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut data))
         .await
@@ -588,4 +738,9 @@ pub fn path_target(port: u16, rest: &str, cap: &str) -> String {
         "/sandbox/{ID}/{port}{rest}{}cap={cap}",
         if rest.contains('?') { "&" } else { "?" }
     )
+}
+
+/// The path origin's target for port 8080 of the sandbox `id`, with a ticket of its own.
+pub fn target_of(id: &str) -> String {
+    format!("/sandbox/{id}/8080/?cap={}", ticket(id, 8080))
 }

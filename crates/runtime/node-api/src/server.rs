@@ -9,6 +9,7 @@ use agentrun_fact_wire::node::v1::node_facts_server::NodeFactsServer;
 use agentrun_identity::{OperationId, SandboxId, SemanticDigest};
 use agentrun_metrics::Registry;
 use agentrun_node::{Engine, LaneKind, Phase};
+use agentrun_placement_actor::{ActorSettings, PlacementActor};
 use agentrun_placement_wire::placement::v1::node_placement_server::NodePlacementServer;
 use agentrun_telemetry::{InboundId, REQUEST_ID_HEADER, request_id_from_header, with_request_id};
 use agentrun_ticket::TicketIssuer;
@@ -42,7 +43,7 @@ pub(crate) struct Shared<D: Driver + 'static> {
     pub(crate) roster: Arc<RosterFeed>,
     pub(crate) publisher: StatePublisher,
     pub(crate) placement: PlacementState,
-    pub(crate) actor: Arc<agentrun_node::PlacementActor<Engine<D>>>,
+    pub(crate) actor: Arc<PlacementActor<Engine<D>>>,
     pub(crate) streams: Arc<AtomicUsize>,
     pub(crate) inventory_revision: u64,
     /// The inventory's moves within the process, as the remote process starts or stops serving.
@@ -95,7 +96,8 @@ impl<D: Driver + 'static> Shared<D> {
         }
     }
 
-    /// The node's inventory, stating what the remote process serves now.
+    /// The node's inventory, stating what the remote process serves and what the node's network
+    /// reaches now.
     pub(crate) async fn inventory(&self) -> Result<facts::NodeInventory> {
         // A node that states nothing the remote process serves never asks it.
         let serves = if crate::facts::inventory::states_remote(&self.settings) {
@@ -104,12 +106,17 @@ impl<D: Driver + 'static> Shared<D> {
         } else {
             true
         };
+        let reach = self.settings.network_reach.as_ref();
+        let standing = crate::facts::inventory::Standing {
+            serves,
+            reached: reach.map(|reach| reach.reached()).unwrap_or_default(),
+        };
         crate::facts::inventory(
             &self.engine,
             &self.settings,
             &self.catalog,
-            self.inventory_moves.at(self.inventory_revision, serves),
-            serves,
+            self.inventory_moves.at(self.inventory_revision, &standing),
+            &standing,
         )
     }
 }
@@ -213,9 +220,9 @@ impl<D: Driver + 'static> NodeApi<D> {
         let catalog = Arc::new(CatalogIndex::standard(1)?);
         let roster = RosterFeed::attach(engine.store());
         let placement = PlacementState::new(settings.placement);
-        let actor = Arc::new(agentrun_node::PlacementActor::new(
+        let actor = Arc::new(PlacementActor::new(
             engine.clone(),
-            agentrun_node::ActorSettings {
+            ActorSettings {
                 offers_per_turn: settings.placement.workers.clamp(1, 16),
                 ..settings.placement.queue
             },
@@ -273,7 +280,7 @@ impl<D: Driver + 'static> NodeApi<D> {
     }
 
     /// The engine's placement actor, which the placement channel drives.
-    pub fn placement_actor(&self) -> &Arc<agentrun_node::PlacementActor<Engine<D>>> {
+    pub fn placement_actor(&self) -> &Arc<PlacementActor<Engine<D>>> {
         &self.shared.actor
     }
 

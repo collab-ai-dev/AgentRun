@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The state machines of a local pause, a node's own pause (expiry and idle), a local resume, a traffic resume, touch and idle pause; the pause plan; what a pause's answer promises |
 | Owner area | lifecycle |
 | Depends on | [lifecycle/README.md](README.md), [node/memory/capture.md](../node/memory/capture.md), [node/disks/chains.md](../node/disks/chains.md), [lifecycle/archive.md](archive.md) |
@@ -16,22 +16,26 @@ the resume runs. The TTL stops while the sandbox is paused and starts again at t
 
 ## The pause plan
 
-The API server turns a pause request into a plan from the request's `retention` and the tenant's
-archive policy:
+The API server turns a pause request into a plan from the request's `retention` and
+`archive_after_secs` and the tenant's archive policy. One row holds for each request:
 
-| `retention` | Tenant archive target | Plan |
-|---|---|---|
-| `archived` | `object_storage` | Archived pause ([archive.md](archive.md#archived-pause)) |
-| `archived` | `none` | `409 lifecycle_conflict` |
-| `node_local` | any | Local pause, no archive |
-| absent | `none` | Local pause, no archive |
-| absent | `object_storage`, delay 0 | Archived pause |
-| absent | `object_storage`, delay N > 0 | Local pause; the node archives it N seconds after the seal |
+| `retention` | `archive_after_secs` | Tenant archive target | Tenant delay | Plan |
+|---|---|---|---|---|
+| `archived` | absent | `object_storage` | any | Archived pause ([archive.md](archive.md#archived-pause)) |
+| `archived` | absent | `none` | any | `409 lifecycle_conflict` |
+| `node_local` | absent | any | any | Local pause, no archive |
+| absent | absent | `none` | any | Local pause, no archive |
+| absent | absent | `object_storage` | 0 | Archived pause |
+| absent | absent | `object_storage` | N > 0 | Local pause; the node archives it N seconds after the seal |
+| absent | N | `object_storage` | any | Local pause; the node archives it N seconds after the seal |
+| absent | N | `none` | any | `409 lifecycle_conflict` |
+| `archived` | N | any | any | `400 unsupported_combination` |
+| `node_local` | N | any | any | `400 unsupported_combination` |
 
-A request may name `archive_after_secs` in place of the tenant's delay. It needs an
-`object_storage` target and no `retention`; otherwise `409` or `unsupported_combination`. A
-sandbox whose node reports that none of its guest profiles admits an archive takes a local pause
-with no delay; an explicit archive request for it is refused `unsupported_combination`.
+An archived pause of a sandbox that is paused already archives its checkpoint. Where the node owes
+the sandbox an archive of its own (it waits for its delay, or publishes), the pause takes that one
+over: it starts now, and its commit ends the pause's operation. Once the node's own commit may have
+been sent, the pause is refused `owner_unavailable` until that attempt is settled.
 
 Every pause carries the tenant's archive target as it reads at the pause. A pause, a fork and a
 publication may name `hook_timeout_ms` (100 to 600000) and `drop_page_cache` (default `false`).
@@ -76,11 +80,16 @@ Hypervisor): it is built as `.<name>.tmp` and renamed into place, and holds the 
 | Not promised at the answer | What holds instead |
 |---|---|
 | The memory is encoded as a portable chain | The encode of a checkpoint whose memory is a Diff runs after the answer; a layered checkpoint has no encode until it is published. A resume, a restore from the artifact and a publication wait for a pending encode. A failed encode keeps the sandbox paused with its reason; a kill ends it. |
-| The VMM has exited | The launch is released when it has. The CPU and memory the paused row gives up stay charged to the VMM until then. A resume waits up to `resume_release_wait_ms` (5000) for the release, and the two releases end that wait differently: a **launch** still held after it lets the resume go on, planned against the capacity that is free (the VMM holds its capacity until it exits; a counter records each such timeout); a **network** release that failed or still runs after it refuses the resume as `network_unavailable`, retryable, while a worker retries the release with a doubling wait. A kill and an archive wait for the network release the same way. |
+| The VMM has exited | The launch is released when it has. The CPU and memory the paused row gives up stay charged to the VMM until then. A resume waits up to 5 s (`resume_release_wait`) for the release, and the two releases end that wait differently: a **launch** still held after it lets the resume go on, planned against the capacity that is free (the VMM holds its capacity until it exits; a counter records each such timeout); a **network** release that failed or still runs after it refuses the resume as `network_unavailable`, retryable, while a worker retries the release with a doubling wait. A kill and an archive wait for the network release the same way. |
 | The files are on stable storage | Nothing on a node syncs. A host reset loses a paused sandbox that no archive published. |
 | Another node can restore it | Only after a publication, which an archive starts |
 
 ## A node's own pause
+
+The run carries the tenant's archive delay from its create, its restore or its move, and the node
+archives the sandbox that long after a pause of its own: a second after it where the tenant archives
+at once, so that traffic which wakes the sandbox at that moment meets no commit. A tenant with no
+archive target sends no delay, and the sandbox stays paused on its node.
 
 A node pauses a sandbox itself in two cases:
 
@@ -101,7 +110,7 @@ row's archive target, and its archive delay where the guest profile admits an ar
 `filesystem_only` takes a disk-only pause that runs no hook, and a kill follows where it fails.
 An idle sandbox whose hook aborts waits a whole idle timeout again.
 
-3. An own pause waits at most `own_pause_hook_wait_ms` (30,000) for the hook: the sweep makes each own pause in turn, so a hook holds every other expiry and the disk guard behind it.
+3. An own pause waits at most 30 s (`own_pause_hook_wait`) for the hook: the sweep makes each own pause in turn, so a hook holds every other expiry and the disk guard behind it.
 
 4. Idle time starts at the latest of the row's last change, its last data-plane session close and
 the control process's start. An open data-plane session excludes the sandbox from idle pause.
@@ -124,8 +133,8 @@ idempotency key and replays from the operation record.
 | Step | Action | On failure |
 |---|---|---|
 | 1 | Take the lock; answer a replayed operation (also a replay whose run the node holds under an attempt of this request; see [archive.md](archive.md#replay-of-an-archived-resume)) | — |
-| 2 | For `paused` or `archiving`: settle the archive first, **on the node**, in at most two passes. A handoff's archive refuses a resume unless it is the handoff's own rollback; a `due` archive is cleared by the resume's own step; a `publishing` one is cleared and reported overtaken (`archives:fail`, `resumed`, sent in the background), its publication stopped once the resume is past its own refusals; a `committing` or `abandoning` one is settled first: the node asks the control store's `archives:abandon` itself, in the mutations lane. `committed` commits locally and the resume answers `409 explicit_resume_required` (the API server takes the archived path); `abandoned` by an operation unarchives and the resume goes on; `abandoned` by the node re-arms a fresh attempt, which the resume ends with its own step. A node with no archive authority, a transport error, or two passes without an answer answer `archive_settling` (`503 owner_unavailable`, retryable). A resume that then fails re-arms: a `publishing` archive starts a fresh attempt | — |
-| 3 | Refuse a state other than `paused`, and a checkpoint whose files are gone | `409` |
+| 2 | For `paused` or `archiving`: settle the archive first, **on the node**, in at most two passes. A handoff's archive refuses a resume unless it is the handoff's own rollback; a `due` archive is cleared by the resume's own step; a `publishing` one is cleared and reported overtaken (`archives:fail`, `resumed`, owed from that write on and sent in the background), its publication stopped once the resume is past its own refusals; a `committing` or `abandoning` one is settled first: the node asks the control store's `archives:abandon` itself, in the mutations lane. `committed` commits locally and the resume answers `409 explicit_resume_required` (the API server takes the archived path); `abandoned` by an operation unarchives, tells the operation `resumed`, and the resume goes on; `abandoned` by the node re-arms a fresh attempt, which the resume ends with its own step. A node with no archive authority, a transport error, or two passes without an answer answer `archive_settling` (`503 owner_unavailable`, retryable). A resume that then fails re-arms: a `publishing` archive starts a fresh attempt | — |
+| 3 | Answer a sandbox that runs already as it is: another's resume was faster, or this one's answer was lost after it joined another's. A resume that asks to restart the application, or that names another run, is refused. Refuse any other state than `paused`, and a checkpoint whose files are gone | `409` |
 | 4 | Settle the checkpoint's pending memory encode, if it has one: run it, or wait for the run in progress ([artifacts/encode.md](../artifacts/encode.md#who-runs-the-encode)); a layered checkpoint has none. Then plan the restore before anything is written | `artifact_unavailable`, retryable, while the encode fails; `capacity_unavailable`, not applied |
 | 5 | Stop the archive's publication | — |
 | 6 | Reserve host memory and admit the launch; **commit `resuming`** with the growth of the charge and the operation, in the shard; then end the paused row's archive, and any pending encode the settle of step 4 left, in the node database | A refusal before the commit writes the operation as `not_applied` |

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How control-plane processes learn about nodes: facts by lifetime, who dials whom, stream limits, state reports and liveness, the roster and the directory, peer discovery served by API servers, incarnation fencing, retirement, liveness evidence and quota reconciliation |
 | Owner area | control-plane |
 | Depends on | [contracts/fact-plane.md](../contracts/fact-plane.md), [control-plane/store.md](store.md), [node/admission-and-capacity.md](../node/admission-and-capacity.md) |
@@ -21,14 +21,21 @@ token, read from its keyring at each dial.
 
 | Consumer | Process | Service | Per node | Uses | Reads sections |
 |---|---|---|---|---|---|
-| API server | Every replica | `NodeFacts.Subscribe` | 1 per replica | Node view, artifact planner, owner directory, obsolete-run checks | totals, host, counts, holdings, images, warm, disk, network, range provider, mounts |
-| Scheduler | Every replica | The placement channel | 1 per replica | Candidates, fairness usage and capacity, warm stock for takes, the planner's starts under way and free disk | totals, tenants, host, counts, holdings, images, warm, disk, range provider, mounts |
+| API server | Every replica | `NodeFacts.Subscribe` | 1 per replica | Owner directory, the nodes a list asks, peer discovery, obsolete-run checks, mounts | host, mounts, range provider |
+| Scheduler | Every replica | The placement channel | 1 per replica | Candidates, fairness usage and capacity, warm stock for takes, the planner's starts under way and free disk | totals, tenants, host, counts, holdings, images, warm, disk, mounts |
 | Reap master | The admin worker's tenure holder only | `NodeFacts.Subscribe` | 1 | Contact evidence, deadline mirror, quota roster, warm controller | host, warm |
 
 A node admits at most `2 × (M + 2 × ceil(M / 4)) + 4` streams of both kinds, where `M` is `node.consumer_replicas` (3): two per replica that can be up at once
-in a rolling update at a 25 % surge, counting the replicas it replaces. The API server and reap master redial 2 s after a stream ends; the scheduler at its next
-supervisor tick. Every fact stream opens at cursor 0 and starts with a full roster reset. The API server also rejects an inventory whose node tag is not the tag
-bound in the store.
+in a rolling update at a 25 % surge, counting the replicas it replaces. The reap master redials 2 s after a stream ends. The scheduler redials
+after 1 s, and doubles the pause up to 15 s while the node takes no channel, 25 % to either side; another address or incarnation is dialled at once. The API server redials after 2 s, and doubles the pause up to 15 s while the node takes no stream, 25 % to either side. Both
+dial at most 64 nodes at a time, and a replica that starts above 256 nodes spreads its first dials over one second. Every fact stream opens at cursor 0 and starts with a full roster reset.
+
+**One loop reads every fact stream** (`agentrun-fact-wire`). It ends the stream and dials again:
+
+- on an inventory whose node tag is not the tag that the registry binds to the node;
+- on a roster that comes before the first state report, one that does not follow the last, or one whose digest does not match;
+- when a state gap is not repaired by a full report within three beats;
+- in the API server, when the node sends nothing for three beats. The reap master keeps such a stream, because its silence is evidence of a lost host.
 
 ## State reports
 
@@ -64,26 +71,33 @@ decode) changes the set; placement reads the holdings through one atomic pointer
 
 ## The roster and the directory
 
-The API server's view keeps each stream's roster set (16 shards, each shared until written) as the node's roster, and installs each delta into its **owner
-directory**, so a replica keeps one roster entry per sandbox. The set counts each tenant's entries and publishes two tenant sets: tenants with any entry, and tenants with
-an entry that is not idle warm stock; a list that is not consistent asks the nodes whose second set holds the tenant (or whose roster this replica has not received yet),
-and a consistent list asks every node. **The roster keeps what the node said; the directory publishes only what the node may say**: an entry at tenancy zero that bears
-another node's tag is in the roster and is never published or removed. Directory hints go to Redis through the bounded directory writer
-([control-plane/anchors.md](anchors.md)).
+Each replica keeps every node's roster as a set of 16 shards, each shared until written, and installs each delta into its **owner directory**. The set counts each
+tenant's entries: all of them, and those that are not idle warm stock. **The roster keeps what the node said; the directory publishes only what the node may say**
+([who writes the directory](anchors.md#writers)).
+
+A lost stream leaves the last roster in place. The reset that opens the next stream is compared with it, so a sandbox that ended meanwhile is removed then. An
+incarnation that leaves the node table takes its roster and all its directory rows with it. Readiness waits for no stream: until a roster is read, its node may hold
+any tenant.
 
 ## Peer discovery
 
 API servers serve the discovery that lets remote processes find holders ([artifacts/remote-reads.md](../artifacts/remote-reads.md#peer-discovery)):
 
-1. A node's facts carry its provider inventory; each replica keeps a bounded, replica-local index of the inventories it sees (at most 2,048 providers).
+1. A node's facts carry its provider inventory. Each replica keeps an index of them all, from a digest to the nodes that state it, fed by its own fact streams. A new
+statement of a node writes only the digests that changed. The end of a stream withdraws what the node stated, and so does a statement sampled more than 5 s ahead of the
+replica's clock. The index has no limit on the number of nodes, takes no lock of placement, and holds at most 1,024 digests of each kind for a node.
 
-2. A node posts its interests to `POST /internal/v1/artifacts/ranges:discover` with its node identity, every 2 s and when they change (at most 64 a request). The
-replica checks that the caller's peer key is the one its own facts reported.
+2. A node posts its interests to `POST /internal/v1/artifacts/ranges:discover` with its node identity, every 2 s give or take a tenth (at most 64 a request). While the
+cell does not answer, the pause doubles up to 30 s. The replica checks that the caller's peer key is the one its incarnation registered.
 
-3. The replica answers hints per interest (at most 8, rotated across equal providers; excluding the caller, a draining node, a node with no read permits or buffer, and
-a node whose artifact binding for the digest differs) and one page of members (128 nodes, up to 256 keys; a member requires a current observation).
+3. The replica answers hints per interest: at most 8, rotated across equal providers. It leaves out the caller, a draining node, a node with no read permits or buffer, a
+statement past its validity, and a node whose artifact binding for the digest differs.
 
-4. A draining node stops being hinted at once and stays a member until it holds no live sandbox and keeps no checkpoint.
+4. The answer also carries the cell's members, 128 a page: the admitted incarnations that registered a peer endpoint. The members have a generation, a digest of the list,
+so every replica that holds the same members names them alike. A node sends the generation it holds, and while it is the cell's, the answer lists nobody and only renews
+the 120 s for which the members hold.
+
+5. A draining node stops being hinted at once and stays a member until it holds no live sandbox and keeps no checkpoint.
 
 **No read waits for discovery**: when it fails, origins and unexpired hints stay usable, and members expire within 125 s.
 
@@ -94,6 +108,7 @@ Every fact belongs to one exact `(node_id, instance_uid)`; the incarnation is a 
 | Place | Check |
 |---|---|
 | Registration | Registering an incarnation withdraws every other admitted incarnation of the node ID in the same transaction; a withdrawn incarnation cannot register again |
+| A registration the store lost (a restore, a failover without the last commits) | The node's next read of its peers or of a policy catalog, or a refused commit, is answered `409 node_registration_required`, and it registers again. The API server reads the registry once before it says so, as its table may only be behind; a withdrawn incarnation is never told so |
 | Opening inventory | A stream whose inventory names another node or incarnation is dropped |
 | Each report | A report whose identity differs from the inventory is refused |
 | Scheduler | A fact from an incarnation the membership does not name is dropped; an inventory older than the one held is refused |
@@ -105,6 +120,9 @@ An operator retires an incarnation with `DELETE /internal/v1/registry/nodes/{nod
 as a tombstone, so a late registration by that process is a conflict, and the notices owed to it are deleted. **Silence never retires a node.** Until retirement, a
 silent admitted node holds nothing and is a candidate for nothing.
 
+A retirement cannot be taken back, and one that names the wrong host ends its moved sandboxes. So it answers what it does to the sandboxes that the store holds there: how many end (`ends`), are restored from a
+replica (`restores`), or go back to their archive (`pending`). Where any ends, it is refused `409` with these numbers until the call says `?confirm=true`.
+
 Retirement is the operator's statement that the host's runs are gone, so it settles every anchor at the incarnation
 ([D-20](../decisions/register.md#deviations-from-sandbox-lab)):
 
@@ -112,16 +130,20 @@ Retirement is the operator's statement that the host's runs are gone, so it sett
 |---|---|
 | `Active` with a replica | The replica round restores it elsewhere ([workers.md](workers.md#replica-restores)) |
 | `Archived` | Unchanged; a resume places it on an admitted node |
-| `Active` with no replica and nothing pending | The admin worker's retirement round writes its tombstone, `end_reason: host_lost`, expecting the anchor it read (pages of 256, under its tenure); a read then answers `410 gone` |
-| `Active` with a pending restore at another node | Left to the settler: the pending assignment is that node's |
+| `Active` with a replica that nobody can read any more: its record is released, or every node that kept the only copy is retired | As one with no replica |
+| `Active` with no replica and nothing pending | The [retirement round](workers.md#retired-hosts) writes its tombstone, reason `host_lost`; a read then answers `410 gone` and says that the machine was lost |
+| `Active` with a restore there that was not confirmed | The [settler](workers.md#pending-resume-settler) takes it back: the sandbox is `Archived` again |
 | None (a sandbox its node never anchored) | Nothing to write: once the node leaves the view, resolution answers `404` |
+
+An incarnation that a later one of its node replaced lost its guests too, but no round ends them: the node itself says so of each once it is up again.
 
 Retire an incarnation only when its host is gone or powered off: a retired node that comes back is refused, and its runs are obsolete.
 
 ## Liveness evidence
 
 The reap master records each frame from a node as contact evidence in memory and writes it to the store every 30 s. To probe a node it sends an `ack` on the stream it
-holds and waits 5 s for the next frame. A stream whose identity was never verified gives no death evidence ([lifecycle/protection-and-host-loss.md](../lifecycle/protection-and-host-loss.md)).
+holds and waits 5 s for the next frame. A stream whose identity was never verified gives no death evidence. To a node with no such stream it opens a connection of its own instead, and asks the API servers
+when they heard the node ([control-plane/workers.md](workers.md#lost-node-reap)).
 
 ## Quota reconciliation
 
@@ -135,7 +157,9 @@ Only the reap tenure holder reconciles approximate quota. Each round:
 
 4. Count unique sandboxes per tenant from the anchor table: every sandbox in the live rosters, plus archived anchors, less deleted anchors.
 
-5. Write each approximate tenant's count to Redis under the tenure fence.
+5. Write the count of **every** tenant with an approximate quota to Redis under the tenure fence, zeros included. A tenant whose
+sandboxes all ended between two rounds appears in no roster, and its counter is what refuses its next create. The tenants come from
+the policy snapshot: without one, nothing is written. A round trip carries 256 counters, and one that fails is sent once more.
 
 A node admitted and not live holds nothing, so its tenants' quota is released at the next round. An anchor whose tenant differs from the tenant its sandbox ID encodes
 fails the whole round.

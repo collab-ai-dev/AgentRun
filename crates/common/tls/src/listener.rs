@@ -5,25 +5,20 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use rustls::ServerConfig;
 use snafu::{ResultExt, ensure};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
+use crate::accept::accept_loop;
 use crate::error::{BindSnafu, Error, InvalidModeSnafu, NoIdentitySnafu, NotLoopbackSnafu};
 use crate::identity::{HopIdentity, PeerCertificates};
 use crate::role::{HopPeer, Transport};
-
-/// The first byte of a TLS handshake record: how a permissive listener tells TLS from cleartext.
-const TLS_HANDSHAKE_RECORD: u8 = 0x16;
 
 /// The transport a listener serves.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -105,9 +100,16 @@ pub struct ListenerSettings {
     pub mode: ListenerMode,
     /// Whether peers must present certificates.
     pub peer_certificates: PeerCertificates,
-    /// Handshakes running at once; the listener accepts no more while they run.
+    /// Connections whose handshake has not begun; the listener accepts no more while they wait.
+    pub waiting: usize,
+    /// Connections of one address whose handshake has not ended; 0 for no bound, where the peers are
+    /// proxies that each stand for many.
+    pub waiting_per_address: usize,
+    /// The longest a peer's first message, or a permissive listener's first byte, may take.
+    pub hello_timeout: Duration,
+    /// Handshakes running at once.
     pub handshakes: usize,
-    /// The longest a handshake, or a permissive listener's first byte, may take.
+    /// The longest a handshake may take after the first message, and before it the wait for a place.
     pub handshake_timeout: Duration,
     /// Handshaken connections waiting to be taken.
     pub queue: usize,
@@ -121,8 +123,11 @@ impl ListenerSettings {
         Self {
             mode,
             peer_certificates,
+            waiting: 4_096,
+            waiting_per_address: 64,
+            hello_timeout: Duration::from_secs(5),
             handshakes: 256,
-            handshake_timeout: Duration::from_secs(10),
+            handshake_timeout: Duration::from_secs(3),
             queue: 1_024,
             accept_backoff: Duration::from_millis(50),
         }
@@ -226,10 +231,10 @@ impl AsyncWrite for HopStream {
     }
 }
 
-/// A listener of one transport. Each TLS handshake (and a permissive listener's wait for the
-/// first byte) runs in a task of its own, bounded in number and in time; handshaken connections
-/// wait in a bounded queue for [`HopListener::accept`]. Every accepted connection sets
-/// `TCP_NODELAY`; a failure to set it is logged and the connection kept.
+/// A listener of one transport. Each TLS handshake (and the wait for the peer's first message)
+/// runs in a task of its own, bounded in number and in time; handshaken connections wait in a
+/// bounded queue for [`HopListener::accept`]. Every accepted connection sets `TCP_NODELAY`; a
+/// failure to set it is logged and the connection kept.
 ///
 /// Dropping the listener stops accepting.
 pub struct HopListener {
@@ -314,6 +319,12 @@ impl HopListener {
         self.mode
     }
 
+    /// Accepts no more. [`accept`](Self::accept) still answers the connections in hand, each
+    /// once its handshake ended, and then `None`.
+    pub fn close(&mut self) {
+        self.accept_loop.abort();
+    }
+
     /// The next accepted connection; `None` once the listener stopped.
     pub async fn accept(&mut self) -> Option<HopConnection> {
         self.connections.recv().await
@@ -373,97 +384,6 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, HopL
     fn connect_info(stream: axum::serve::IncomingStream<'_, HopListener>) -> Self {
         stream.remote_addr().clone()
     }
-}
-
-async fn accept_loop(
-    listener: TcpListener,
-    settings: ListenerSettings,
-    identity: Option<HopIdentity>,
-    sender: mpsc::Sender<HopConnection>,
-) {
-    let handshakes = Arc::new(Semaphore::new(settings.handshakes.max(1)));
-    loop {
-        let (stream, address) = match listener.accept().await {
-            Ok(accepted) => accepted,
-            Err(error) => {
-                tracing::warn!(error = %error, "accept failed; backing off");
-                tokio::time::sleep(settings.accept_backoff).await;
-                continue;
-            }
-        };
-        if let Err(error) = stream.set_nodelay(true) {
-            tracing::warn!(peer = %address, error = %error, "cannot set TCP_NODELAY; keeping the connection");
-        }
-        let Some(identity) = identity.as_ref().filter(|_| settings.mode.serves_tls()) else {
-            let connection = HopConnection {
-                stream: HopStream::Cleartext(stream),
-                peer: HopPeer::cleartext(address),
-            };
-            if sender.send(connection).await.is_err() {
-                return;
-            }
-            continue;
-        };
-        let Ok(permit) = Arc::clone(&handshakes).acquire_owned().await else {
-            return;
-        };
-        let config = identity.server_config(settings.peer_certificates);
-        let sender = sender.clone();
-        let mode = settings.mode;
-        let timeout = settings.handshake_timeout;
-        tokio::spawn(async move {
-            match tokio::time::timeout(timeout, handshake(stream, address, mode, config)).await {
-                Ok(Ok(connection)) => {
-                    // The permit is held until the connection is queued, so handshakes and the
-                    // queue together bound what the listener holds.
-                    let _ = sender.send(connection).await;
-                }
-                Ok(Err(error)) => {
-                    tracing::debug!(peer = %address, error = %error, "handshake failed");
-                }
-                Err(_) => {
-                    tracing::debug!(peer = %address, "handshake timed out");
-                }
-            }
-            drop(permit);
-        });
-    }
-}
-
-async fn handshake(
-    stream: TcpStream,
-    address: SocketAddr,
-    mode: ListenerMode,
-    config: Arc<ServerConfig>,
-) -> io::Result<HopConnection> {
-    if mode == ListenerMode::Permissive {
-        let mut first = [0u8; 1];
-        let read = stream.peek(&mut first).await?;
-        if read == 0 {
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
-        }
-        if first[0] != TLS_HANDSHAKE_RECORD {
-            return Ok(HopConnection {
-                stream: HopStream::Cleartext(stream),
-                peer: HopPeer::cleartext(address),
-            });
-        }
-    }
-    let tls = TlsAcceptor::from(config).accept(stream).await?;
-    let (_, session) = tls.get_ref();
-    let peer = HopPeer {
-        address,
-        transport: Transport::Tls,
-        certificate: session
-            .peer_certificates()
-            .and_then(|chain| chain.first())
-            .map(|leaf| leaf.clone().into_owned()),
-        alpn: session.alpn_protocol().map(<[u8]>::to_vec),
-    };
-    Ok(HopConnection {
-        stream: HopStream::Tls(Box::new(tls)),
-        peer,
-    })
 }
 
 #[cfg(test)]

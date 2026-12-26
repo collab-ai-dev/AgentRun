@@ -3,7 +3,7 @@
 //! | Delta | Outcome |
 //! |---|---|
 //! | A reset with `to_seq` at or below the cursor of an initialized view | Ignored |
-//! | A reset whose staged digest matches | The set is replaced; every entry held before is reported removed |
+//! | A reset whose staged digest matches | The set is replaced; the entries the node holds no more are reported |
 //! | Incremental before any reset; `from_seq` above the cursor; `to_seq` not above `from_seq` | Gap: resync |
 //! | `from_seq` below the cursor | Ignored as a duplicate |
 //! | Staged digest differs from the declared one | Digest mismatch: resync; the view is unchanged |
@@ -11,11 +11,17 @@
 //!
 //! The view changes only after the staged digest matches, and a reset never moves an
 //! initialized view backward.
+//!
+//! The entries are 16 sorted arrays, each behind a reference count, chosen by the low bits of the
+//! key, which are random. A [`RosterSnapshot`] shares them: the reader goes on applying while
+//! others walk an older one, and a change copies only the arrays it touches. Which tenants the
+//! node holds is kept beside them, so nobody walks a roster to learn it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::node::v1 as facts;
-use agentrun_identity::{NodeTag, TenantId};
+use agentrun_identity::{NodeTag, SandboxId, TenantId};
 use snafu::ResultExt;
 
 use crate::dictionary::TenantDictionary;
@@ -39,22 +45,45 @@ impl RosterEntry {
     }
 }
 
-/// What a delta did.
+/// The state number of idle warm stock: held for a tenant, and no sandbox of it yet.
+pub const STOCK_STATE: u8 = 14;
+
+impl RosterEntry {
+    /// The key in the set: the number of the sandbox ID.
+    fn key(&self) -> u128 {
+        self.canonical.sandbox_key
+    }
+
+    /// The sandbox.
+    pub fn sandbox(&self) -> SandboxId {
+        let c = &self.canonical;
+        SandboxId::new(c.tenant, c.sandbox_key, c.birth_tag)
+    }
+
+    /// Whether it is idle warm stock.
+    pub fn is_stock(&self) -> bool {
+        self.canonical.state == STOCK_STATE
+    }
+}
+
+/// What a delta did. An entry that left is given whole: nobody can name its sandbox by the key
+/// alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RosterOutcome {
-    /// The delta applied: the keys it upserted and removed.
+    /// The delta applied.
     Applied {
-        /// Keys upserted.
-        upserted: Vec<u128>,
-        /// Keys removed.
-        removed: Vec<u128>,
+        /// The entries it upserted, as they are now.
+        upserted: Vec<RosterEntry>,
+        /// The entries it removed.
+        removed: Vec<RosterEntry>,
     },
-    /// A reset replaced the set: every key held before is reported removed.
+    /// A reset replaced the set. A view that is new held nothing: whoever kept a snapshot of an
+    /// earlier stream compares with that.
     Reset {
-        /// Keys held before.
-        removed: Vec<u128>,
-        /// Keys held now.
-        upserted: Vec<u128>,
+        /// The entries held before that the node holds no more.
+        removed: Vec<RosterEntry>,
+        /// The entries held now.
+        upserted: Vec<RosterEntry>,
     },
     /// The delta changes nothing (a duplicate, or a reset that would move the view back).
     Ignored(&'static str),
@@ -64,18 +93,114 @@ pub enum RosterOutcome {
     DigestMismatch,
 }
 
+/// The shards of a set.
+const SHARDS: usize = 16;
+
+fn shard_of(key: u128) -> usize {
+    (key & (SHARDS as u128 - 1)) as usize
+}
+
+/// A node's sandboxes at one instant: what the reader holds shares what did not change since.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RosterSnapshot {
+    shards: [Arc<Vec<RosterEntry>>; SHARDS],
+    len: usize,
+    /// The tenants with an entry.
+    tenants: Arc<BTreeSet<TenantId>>,
+    /// The tenants with an entry that is not idle stock.
+    beyond_stock: Arc<BTreeSet<TenantId>>,
+}
+
+impl RosterSnapshot {
+    /// The entry of `sandbox`. An entry of another tenant or tag with its number is not it.
+    pub fn get(&self, sandbox: &SandboxId) -> Option<&RosterEntry> {
+        self.of_key(sandbox.id())
+            .filter(|entry| entry.sandbox() == *sandbox)
+    }
+
+    fn of_key(&self, key: u128) -> Option<&RosterEntry> {
+        let shard = &self.shards[shard_of(key)];
+        let at = shard.binary_search_by_key(&key, RosterEntry::key).ok()?;
+        Some(&shard[at])
+    }
+
+    /// The entries, in no order.
+    pub fn iter(&self) -> impl Iterator<Item = &RosterEntry> {
+        self.shards.iter().flat_map(|shard| shard.iter())
+    }
+
+    /// How many sandboxes there are.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether there is none.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Whether there is an entry of `tenant`, idle stock included.
+    pub fn holds(&self, tenant: &TenantId) -> bool {
+        self.tenants.contains(tenant)
+    }
+
+    /// Whether there is a sandbox of `tenant` that is not idle stock.
+    pub fn holds_beyond_stock(&self, tenant: &TenantId) -> bool {
+        self.beyond_stock.contains(tenant)
+    }
+
+    fn insert(&mut self, entry: RosterEntry) -> Option<RosterEntry> {
+        let shard = Arc::make_mut(&mut self.shards[shard_of(entry.key())]);
+        match shard.binary_search_by_key(&entry.key(), RosterEntry::key) {
+            Ok(at) => Some(std::mem::replace(&mut shard[at], entry)),
+            Err(at) => {
+                if shard.len() == shard.capacity() {
+                    // An array is copied at its exact size at the first change after a
+                    // snapshot: room for twice as many would mostly stay empty.
+                    shard.reserve_exact((shard.len() / 8).max(4));
+                }
+                shard.insert(at, entry);
+                self.len += 1;
+                None
+            }
+        }
+    }
+
+    fn remove(&mut self, key: u128) -> Option<RosterEntry> {
+        let shard = &mut self.shards[shard_of(key)];
+        let at = shard.binary_search_by_key(&key, RosterEntry::key).ok()?;
+        self.len -= 1;
+        Some(Arc::make_mut(shard).remove(at))
+    }
+}
+
+/// How many entries a tenant has, and how many of them are idle stock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Held {
+    all: usize,
+    stock: usize,
+}
+
 /// A node's roster.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RosterView {
     node_tag: NodeTag,
     initialized: bool,
     cursor: u64,
-    entries: BTreeMap<u128, RosterEntry>,
+    entries: RosterSnapshot,
+    held: BTreeMap<TenantId, Held>,
     digest: SetDigest,
 }
 
 /// The largest lifecycle state number; 12 is reserved.
 const MAX_STATE: i32 = 14;
+
+/// Whether a roster entry in the lifecycle state `state` shows that the start which made its run
+/// finished: running, snapshotting, pausing, paused, forking, rolling back or archiving. A start
+/// that fails passes through the other states too.
+pub const fn shows_finished_restore(state: u8) -> bool {
+    matches!(state, 3 | 4 | 5 | 6 | 8 | 9 | 11)
+}
 
 fn entry(
     wire: &facts::RosterEntry,
@@ -125,6 +250,15 @@ fn entry(
     })
 }
 
+/// The entries of `before` whose sandboxes `now` does not hold.
+pub fn gone(before: &RosterSnapshot, now: &RosterSnapshot) -> Vec<RosterEntry> {
+    before
+        .iter()
+        .filter(|entry| now.get(&entry.sandbox()).is_none())
+        .copied()
+        .collect()
+}
+
 fn declared(delta: &facts::RosterDelta) -> Result<SetDigest> {
     let Ok(sum) = <[u8; 16]>::try_from(delta.digest.as_slice()) else {
         return malformed("roster delta", "a digest that is not 16 bytes");
@@ -142,8 +276,47 @@ impl RosterView {
             node_tag,
             initialized: false,
             cursor: 0,
-            entries: BTreeMap::new(),
+            entries: RosterSnapshot::default(),
+            held: BTreeMap::new(),
             digest: SetDigest::default(),
+        }
+    }
+
+    /// The set as it is now: later changes leave it as it is.
+    pub fn snapshot(&self) -> RosterSnapshot {
+        self.entries.clone()
+    }
+
+    /// Counts an entry that came. A tenant's first of a kind enters the shared set of its kind.
+    fn count(&mut self, entry: &RosterEntry) {
+        let tenant = entry.canonical.tenant;
+        let held = self.held.entry(tenant).or_default();
+        held.all += 1;
+        held.stock += usize::from(entry.is_stock());
+        if held.all == 1 {
+            Arc::make_mut(&mut self.entries.tenants).insert(tenant);
+        }
+        if !entry.is_stock() && held.all - held.stock == 1 {
+            Arc::make_mut(&mut self.entries.beyond_stock).insert(tenant);
+        }
+    }
+
+    /// Takes the count of an entry that left. What replaced it is counted before: a tenant whose
+    /// only sandbox changes never leaves the shared sets.
+    fn discount(&mut self, entry: &RosterEntry) {
+        let tenant = entry.canonical.tenant;
+        let Some(held) = self.held.get_mut(&tenant) else {
+            return;
+        };
+        held.all -= 1;
+        held.stock -= usize::from(entry.is_stock());
+        let left = *held;
+        if !entry.is_stock() && left.all == left.stock {
+            Arc::make_mut(&mut self.entries.beyond_stock).remove(&tenant);
+        }
+        if left.all == 0 {
+            self.held.remove(&tenant);
+            Arc::make_mut(&mut self.entries.tenants).remove(&tenant);
         }
     }
 
@@ -162,9 +335,9 @@ impl RosterView {
         self.digest
     }
 
-    /// The entries, by sandbox key.
+    /// The entries, in no order.
     pub fn entries(&self) -> impl Iterator<Item = &RosterEntry> {
-        self.entries.values()
+        self.entries.iter()
     }
 
     /// How many sandboxes the roster holds.
@@ -175,15 +348,6 @@ impl RosterView {
     /// Whether the roster holds nothing.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
-    }
-
-    /// Entries per tenant.
-    pub fn tenant_counts(&self) -> BTreeMap<TenantId, u64> {
-        let mut counts = BTreeMap::new();
-        for entry in self.entries.values() {
-            *counts.entry(entry.canonical.tenant).or_insert(0) += 1;
-        }
-        counts
     }
 
     /// Applies a delta with the stream's tenant dictionary.
@@ -199,28 +363,27 @@ impl RosterView {
             }
             tenants.clear();
             self.bind(delta, tenants)?;
-            let mut staged = BTreeMap::new();
-            let mut digest = SetDigest::default();
+            let mut staged = RosterView::new(self.node_tag);
+            let mut upserted = Vec::with_capacity(delta.upserts.len());
             for upsert in &delta.upserts {
                 let entry = entry(upsert, self.node_tag, tenants)?;
-                let key = entry.canonical.sandbox_key;
-                if let Some(old) = staged.insert(key, entry) {
-                    digest.remove(old.hash);
+                if staged.entries.insert(entry).is_some() {
+                    return malformed("roster delta", "a key named twice");
                 }
-                digest.insert(entry.hash);
+                staged.count(&entry);
+                staged.digest.insert(entry.hash);
+                upserted.push(entry);
             }
             if !delta.removed.is_empty() {
                 return malformed("roster delta", "a reset that removes keys");
             }
-            if digest != declared {
+            if staged.digest != declared {
                 return Ok(RosterOutcome::DigestMismatch);
             }
-            let removed = self.entries.keys().copied().collect();
-            let upserted = staged.keys().copied().collect();
-            self.entries = staged;
-            self.digest = digest;
-            self.cursor = delta.to_seq;
-            self.initialized = true;
+            let removed = gone(&self.entries, &staged.entries);
+            staged.cursor = delta.to_seq;
+            staged.initialized = true;
+            *self = staged;
             return Ok(RosterOutcome::Reset { removed, upserted });
         }
         if !self.initialized {
@@ -248,9 +411,9 @@ impl RosterView {
             if !touched.insert(key) {
                 return malformed("roster delta", "a key named twice");
             }
-            if let Some(old) = self.entries.get(&key) {
+            if let Some(old) = self.entries.of_key(key) {
                 digest.remove(old.hash);
-                removed.push(key);
+                removed.push(*old);
             }
         }
         let mut upserts = Vec::with_capacity(delta.upserts.len());
@@ -260,7 +423,7 @@ impl RosterView {
             if !touched.insert(key) {
                 return malformed("roster delta", "a key named twice");
             }
-            match self.entries.get(&key) {
+            match self.entries.of_key(key) {
                 Some(old) => digest.replace(old.hash, entry.hash),
                 None => digest.insert(entry.hash),
             }
@@ -269,19 +432,28 @@ impl RosterView {
         if digest != declared {
             return Ok(RosterOutcome::DigestMismatch);
         }
-        for key in &removed {
-            self.entries.remove(key);
+        // What came is counted before what left: no tenant leaves the shared sets for a moment.
+        let mut replaced = Vec::new();
+        for entry in &upserts {
+            self.count(entry);
+            if let Some(old) = self.entries.insert(*entry) {
+                self.discount(&old);
+                if old.sandbox() != entry.sandbox() {
+                    replaced.push(old);
+                }
+            }
         }
-        let upserted = upserts
-            .iter()
-            .map(|entry| entry.canonical.sandbox_key)
-            .collect();
-        for entry in upserts {
-            self.entries.insert(entry.canonical.sandbox_key, entry);
+        for entry in &removed {
+            self.entries.remove(entry.key());
+            self.discount(entry);
         }
+        removed.append(&mut replaced);
         self.digest = digest;
         self.cursor = delta.to_seq;
-        Ok(RosterOutcome::Applied { upserted, removed })
+        Ok(RosterOutcome::Applied {
+            upserted: upserts,
+            removed,
+        })
     }
 
     fn bind(&self, delta: &facts::RosterDelta, tenants: &mut TenantDictionary) -> Result<()> {

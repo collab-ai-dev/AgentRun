@@ -513,6 +513,19 @@ impl<S: ByteSource> ErofsImage<S> {
     /// Reads `buf.len()` bytes of the inode's data at `offset`; data on another device
     /// refuses the read.
     pub fn read_data(&self, inode: &Inode, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.read_mapped::<S>(&[], inode, &self.data(inode)?, offset, buf)
+    }
+
+    /// Reads `buf.len()` bytes at `offset` of the inode whose data is where `data` says; what is on
+    /// the `i`th device of the table comes from `devices[i - 1]`.
+    pub fn read_mapped<D: ByteSource>(
+        &self,
+        devices: &[D],
+        inode: &Inode,
+        data: &InodeData,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<()> {
         if offset
             .checked_add(buf.len() as u64)
             .is_none_or(|end| end > inode.size)
@@ -520,15 +533,15 @@ impl<S: ByteSource> ErofsImage<S> {
             return bad_erofs(format!("a read past node {}'s data", inode.nid));
         }
         let block = self.block_size();
-        match self.data(inode)? {
+        match data {
             InodeData::Plain { blkaddr } => {
                 if buf.is_empty() {
                     return Ok(());
                 }
-                let Some(blkaddr) = blkaddr else {
+                let Some(blkaddr) = *blkaddr else {
                     return bad_erofs("data with no block");
                 };
-                self.read(u64::from(blkaddr) * block + offset, buf)
+                self.read(past(u64::from(blkaddr) * block, offset), buf)
             }
             InodeData::Inline {
                 blkaddr,
@@ -539,10 +552,10 @@ impl<S: ByteSource> ErofsImage<S> {
                 let mut done = 0usize;
                 if offset < full {
                     let n = (full - offset).min(buf.len() as u64) as usize;
-                    let Some(blkaddr) = blkaddr else {
+                    let Some(blkaddr) = *blkaddr else {
                         return bad_erofs("data with no block");
                     };
-                    self.read(u64::from(blkaddr) * block + offset, &mut buf[..n])?;
+                    self.read(past(u64::from(blkaddr) * block, offset), &mut buf[..n])?;
                     done = n;
                 }
                 if done < buf.len() {
@@ -555,9 +568,10 @@ impl<S: ByteSource> ErofsImage<S> {
                 let mut pos = offset;
                 let mut done = 0usize;
                 while done < buf.len() {
-                    let Some(chunk) = chunks
-                        .iter()
-                        .find(|c| c.logical <= pos && pos < c.logical + c.length)
+                    // In order, with nothing between two of them.
+                    let next = chunks.partition_point(|chunk| chunk.logical <= pos);
+                    let Some(chunk) =
+                        (chunks[..next].last()).filter(|chunk| pos < chunk.logical + chunk.length)
                     else {
                         return bad_erofs("a read past the chunks");
                     };
@@ -569,8 +583,15 @@ impl<S: ByteSource> ErofsImage<S> {
                             u64::from(address) * block + (pos - chunk.logical),
                             &mut buf[done..done + n],
                         )?,
-                        (device, Some(_)) => {
-                            return bad_erofs(format!("data held by device {device}"));
+                        (device, Some(address)) => {
+                            let Some(source) = devices.get(usize::from(device) - 1) else {
+                                return bad_erofs(format!("data held by device {device}"));
+                            };
+                            read_source(
+                                source,
+                                u64::from(address) * block + (pos - chunk.logical),
+                                &mut buf[done..done + n],
+                            )?;
                         }
                     }
                     done += n;
@@ -606,11 +627,47 @@ impl<S: ByteSource> ErofsImage<S> {
         Ok(out)
     }
 
+    /// The entry `name` of directory `inode`, found by halves: a directory's blocks, and the
+    /// entries of each, are in the order of their names.
+    pub fn find(&self, inode: &Inode, name: &[u8]) -> Result<Option<DirEntry>> {
+        if !inode.is_dir() {
+            return bad_erofs(format!("node {} is not a directory", inode.nid));
+        }
+        if inode.size > MAX_DIR_BYTES {
+            return bad_erofs(format!(
+                "node {}'s data past {MAX_DIR_BYTES} bytes",
+                inode.nid
+            ));
+        }
+        let block = self.block_size();
+        let (mut low, mut high) = (0, inode.size.div_ceil(block));
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let start = middle * block;
+            let mut chunk = vec![0u8; block.min(inode.size - start) as usize];
+            self.read_data(inode, start, &mut chunk)?;
+            let mut entries = Vec::new();
+            parse_dir_block(&chunk, block as usize, &mut entries)?;
+            match entries.binary_search_by(|entry| entry.name.as_slice().cmp(name)) {
+                Ok(at) => return Ok(Some(entries.swap_remove(at))),
+                Err(0) => high = middle,
+                Err(at) if at == entries.len() => low = middle + 1,
+                Err(_) => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
     /// The image's metadata as extents: the superblock's block, every inode with its
     /// attributes, chunk indexes and tail, and every directory's and link's blocks. Sorted and
     /// merged.
     pub fn metadata_extents(&self) -> Result<Vec<(u64, u64)>> {
         let block = self.block_size();
+        // An inode says how long its body is, and its file may be damaged.
+        let within = |offset: u64, length: u64| match offset.checked_add(length) {
+            Some(end) if end <= self.source.len() => Ok((offset, length)),
+            _ => bad_erofs("metadata past the end of the image"),
+        };
         let mut extents = vec![(0, block)];
         let mut seen = HashSet::new();
         let mut pending = vec![self.root()?];
@@ -639,21 +696,20 @@ impl<S: ByteSource> ErofsImage<S> {
                         && let Some(address) = blkaddr
                     {
                         let full = inode.size - tail;
-                        extents.push((u64::from(address) * block, full));
+                        extents.push(within(u64::from(address) * block, full)?);
                     }
                 }
                 InodeData::Plain { blkaddr } => {
                     if (inode.is_dir() || inode.is_symlink())
                         && let Some(address) = blkaddr
                     {
-                        extents.push((
-                            u64::from(address) * block,
-                            inode.size.next_multiple_of(block),
-                        ));
+                        let blocks = inode.size.div_ceil(block);
+                        let length = blocks.saturating_mul(block);
+                        extents.push(within(u64::from(address) * block, length)?);
                     }
                 }
             }
-            extents.push((inode.offset, end - inode.offset));
+            extents.push(within(inode.offset, end - inode.offset)?);
             if inode.is_dir() {
                 for entry in self.read_dir(&inode)? {
                     if entry.name == b"." || entry.name == b".." {
@@ -678,6 +734,12 @@ impl<S: ByteSource> ErofsImage<S> {
         }
         Ok(merged)
     }
+}
+
+/// The byte `offset` past `start`: a file's length is what its inode says, so the sum may pass a
+/// `u64`, and what saturates is past every source.
+fn past(start: u64, offset: u64) -> u64 {
+    start.saturating_add(offset)
 }
 
 fn read_source<S: ByteSource>(source: &S, offset: u64, buf: &mut [u8]) -> Result<()> {

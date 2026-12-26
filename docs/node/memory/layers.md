@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The files of a layered guest, remote and filled parts, the run table format, how a restore maps its memory in pieces, the base-file lock, memory chain folds, flat memory images and their catalog, filled parts, the memory device as a source, the pager, settled forms and a local resume |
 | Owner area | memory |
 | Depends on | [node/memory/README.md](README.md), [node/disks/format.md](../disks/format.md), [node/disks/chains.md](../disks/chains.md), [node/ublk-devices.md](../ublk-devices.md), [vmm/firecracker.md](../../vmm/firecracker.md#memory-layers) |
@@ -540,7 +540,7 @@ recorded. No mapping is registered ([vmm/host-qualification.md](../../vmm/host-q
 
 A **settled form** is a form of what a node holds whole that a start opens with no device and no other
 process: a disk laid out as its image and a delta, a flat memory image, a filled part. The settling
-loop makes them in the background, on `hydration.settle_workers` (2) threads, woken by events (a fill
+loop makes them in the background, on one thread (`engine-flat`), the memory images before the disks, woken by events (a fill
 that ended, a template pulled, a startup build that ended, a start that found its images not yet
 decoded), with the maintenance interval as a fallback. A restore converts nothing it can be served:
 it takes the served form now, and the settled form serves the next start.

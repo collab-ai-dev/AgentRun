@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoreTemplateRecord {
-    #[serde(rename = "runtime")]
-    pub runtime: std::collections::HashMap<String, serde_json::Value>,
+    #[serde(rename = "runtime", skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<models::TemplateRuntime>,
     #[serde(rename = "artifact_id")]
     pub artifact_id: String,
     #[serde(rename = "owner")]
@@ -57,7 +57,6 @@ pub struct StoreTemplateRecord {
 
 impl StoreTemplateRecord {
     pub fn new(
-        runtime: std::collections::HashMap<String, serde_json::Value>,
         artifact_id: String,
         owner: String,
         name: String,
@@ -76,7 +75,7 @@ impl StoreTemplateRecord {
         startup_artifacts: Vec<models::InternalArtifactRecord>,
     ) -> StoreTemplateRecord {
         StoreTemplateRecord {
-            runtime,
+            runtime: None,
             artifact_id,
             owner,
             name,

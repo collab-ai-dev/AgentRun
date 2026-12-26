@@ -72,6 +72,13 @@ pub enum EngineError {
         location: Location,
     },
 
+    #[snafu(display("the run of sandbox {sandbox} ended here"))]
+    Ended {
+        sandbox: SandboxId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("sandbox {sandbox} runs another run than the request names"))]
     StaleRun {
         sandbox: SandboxId,
@@ -301,6 +308,14 @@ pub enum EngineError {
         location: Location,
     },
 
+    #[snafu(display("{who} does not read, so what it holds is not known: {reason}"))]
+    HolderUnreadable {
+        who: String,
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("the remote process refused {what}: {reason}"))]
     RemoteRefused {
         what: String,
@@ -390,6 +405,7 @@ impl EngineError {
             | EngineError::Io { .. }
             | EngineError::Subsystem { .. }
             | EngineError::Record { .. }
+            | EngineError::HolderUnreadable { .. }
             | EngineError::Chain { .. }
             | EngineError::Launch { .. } => Disposition::Indeterminate,
             _ => Disposition::NotApplied,
@@ -466,6 +482,9 @@ impl ErrorExt for EngineError {
             EngineError::NotFound { .. } => {
                 return StatusCode::Public(PublicCode::NotFound.answer());
             }
+            EngineError::Ended { .. } => {
+                return StatusCode::Public(PublicCode::Gone.answer());
+            }
             EngineError::Conflict { .. } => I::Conflict,
             EngineError::NotHeld { .. } => I::NotHeld,
             EngineError::StaleRun { .. } => I::StaleRun,
@@ -495,7 +514,9 @@ impl ErrorExt for EngineError {
             EngineError::Driver { source, .. } => return source.status_code(),
             EngineError::Store { source, .. } => return source.status_code(),
             EngineError::Launch { source, .. } => return source.status_code(),
-            EngineError::Io { .. } | EngineError::Record { .. } => I::StoreFailed,
+            EngineError::Io { .. }
+            | EngineError::Record { .. }
+            | EngineError::HolderUnreadable { .. } => I::StoreFailed,
             EngineError::Subsystem { error, .. } => return error.status_code(),
             EngineError::Chain { source, .. } => return source.status_code(),
             EngineError::NoWarm { stock_held, .. } => {
@@ -517,7 +538,9 @@ impl ErrorExt for EngineError {
                     I::ArtifactUnavailable
                 }
             }
-            EngineError::Archived { .. } => I::Conflict,
+            EngineError::Archived { .. } => {
+                return StatusCode::Public(PublicCode::ExplicitResumeRequired.answer());
+            }
             EngineError::ArchiveSettling { .. } => I::ArchiveSettling,
             EngineError::Halted { .. } => {
                 return StatusCode::Public(PublicCode::OwnerUnavailable.answer());
@@ -539,6 +562,28 @@ impl ErrorExt for EngineError {
                 .status_code()
                 .public_answer(agentrun_error::OperationKind::Other)
                 .is_some_and(|answer| answer.retryable),
+        }
+    }
+
+    fn public_detail(&self) -> Option<String> {
+        match self {
+            // What the sandbox's own guest did or said, or what holds its mounts.
+            EngineError::NotCapturable { reason, .. } => Some(reason.clone()),
+            EngineError::HookAborted { reason, .. } => {
+                Some(format!("the guest's hook refused the capture: {reason}"))
+            }
+            EngineError::StartFailed { reason, .. } => {
+                Some(format!("the application did not start: {reason}"))
+            }
+            EngineError::EnvdNotReady { reason, .. } => {
+                Some(format!("the SDK daemon did not come up: {reason}"))
+            }
+            EngineError::Conflict { state, command, .. } => Some(format!(
+                "the sandbox is {} and refuses {command}",
+                state.short_name()
+            )),
+            EngineError::Subsystem { error, .. } => error.public_detail(),
+            _ => None,
         }
     }
 

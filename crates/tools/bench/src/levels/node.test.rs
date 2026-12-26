@@ -46,3 +46,13 @@ fn every_create_names_the_native_network_unless_turned_off() {
             .is_none_or(Value::is_null)
     );
 }
+
+#[test]
+fn a_refusal_is_an_answer_that_says_the_create_is_not_served() {
+    for refused in [400, 403, 404, 409, 422, 429, 503] {
+        assert!(refuses(Some(refused)), "{refused}");
+    }
+    for broken in [Some(500), Some(502), Some(504), None] {
+        assert!(!refuses(broken), "{broken:?}");
+    }
+}

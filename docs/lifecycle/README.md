@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The node states of a sandbox, the run, the rules every transition keeps, the transition template, and the map of the state machines |
 | Owner area | lifecycle |
 | Depends on | [contracts/identity.md](../contracts/identity.md), [node/control-process.md](../node/control-process.md), [node/store.md](../node/store.md), [control-plane/anchors.md](../control-plane/anchors.md) |
@@ -56,7 +56,7 @@ A paused row has no deadline: the TTL bounds running time only ([delete-expiry.m
 |---|---|---|
 | `creating`, `restoring` | kill (cancels the attempt), cancel-create, get | `409 lifecycle_conflict` |
 | `warm` | take, warm-kill, kill, probe; a frozen build's pause | `409` |
-| `running` | pause, snapshot, fork, rollback, kill, touch, patch, resize, environment update, application restart, publication, protection round | `409` while a configuration or application delivery is unfinished |
+| `running` | resume (answers the record; `409` where it asks to restart the application), pause, snapshot, fork, rollback, kill, touch, patch, resize, environment update, application restart, publication, protection round | `409` while a configuration or application delivery is unfinished |
 | `snapshotting`, `forking`, `pausing`, `resuming`, `rolling_back` | kill | `409` |
 | `paused` | local resume, kill, patch, pause (answers the record; an archived pause starts the archive), handoff | `409` |
 | `archiving` | local resume (settles the commit first), kill | `409` |

@@ -423,6 +423,24 @@ async fn an_abandoned_flight_answers_waiting_futures_with_nothing() {
     );
 }
 
+#[tokio::test]
+async fn work_that_outlives_its_callers_is_followed_by_the_first_of_them_too() {
+    let group: FlightGroup<u8, u32> = FlightGroup::new();
+    let (first, leader) = group.attend(1);
+    let leader = leader.expect("nobody asks yet");
+    let (second, other) = group.attend(1);
+    assert!(other.is_none(), "one flight per key");
+    assert!(matches!(group.join(1), Flight::Follower(_)));
+    assert!(matches!(group.join(2), Flight::Leader(_)));
+    // The first caller leaves: the work goes on, and who joined it hears the answer.
+    drop(first);
+    let work = tokio::spawn(async move { leader.complete(9) });
+    assert_eq!(second.await, Some(9));
+    assert_eq!(work.await.unwrap(), 9);
+    // The next caller asks again.
+    assert!(group.attend(1).1.is_some());
+}
+
 #[test]
 fn debug_names_the_state() {
     let group: FlightGroup<u8, u8> = FlightGroup::new();

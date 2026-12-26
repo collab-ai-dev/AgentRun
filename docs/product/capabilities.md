@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The capabilities of the AgentRun final target, the release that first carries each, and every capability excluded from the final target with its reason |
 | Owner area | product |
 | Depends on | [product/releases.md](releases.md), [inventories/capabilities.md](../inventories/capabilities.md) |

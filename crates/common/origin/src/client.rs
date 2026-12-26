@@ -30,9 +30,10 @@ use snafu::ResultExt;
 use tokio::time::Instant;
 
 use crate::error::{
-    BodySnafu, OriginError, RequestSnafu, Result, StalledSnafu, StatusSnafu, TimeoutSnafu,
-    TlsRootsSnafu, TransportSnafu, config, refused,
+    AddressDeniedSnafu, BodySnafu, OriginError, RequestSnafu, Result, StalledSnafu, StatusSnafu,
+    TimeoutSnafu, TlsRootsSnafu, TransportSnafu, config, refused,
 };
+use crate::filter::{AddressFilter, Resolver, denied_host};
 use crate::latency::FirstByteTimes;
 use crate::xml;
 
@@ -181,11 +182,13 @@ impl StallTokens {
     }
 }
 
-type Connector = HttpsConnector<HttpConnector>;
+type Connector = HttpsConnector<HttpConnector<Resolver>>;
 
 struct ClientInner {
     http: Client<Connector, Full<Bytes>>,
     settings: ClientSettings,
+    /// The addresses it may dial; any without one.
+    filter: Option<AddressFilter>,
     stall_tokens: StallTokens,
     first_byte: FirstByteTimes,
 }
@@ -210,15 +213,20 @@ impl fmt::Debug for OriginClient {
 impl OriginClient {
     /// A client that trusts the host's native roots.
     pub fn new(settings: ClientSettings) -> Result<Self> {
-        let builder = HttpsConnectorBuilder::new()
-            .with_provider_and_native_roots(rustls::crypto::ring::default_provider())
-            .context(TlsRootsSnafu)?;
-        Self::build(settings, builder)
+        Self::over(settings, None, Resolver::new(None))
+    }
+
+    /// The same, dialling only the addresses `filter` admits: for a URL that somebody else
+    /// wrote.
+    pub fn within(settings: ClientSettings, filter: AddressFilter) -> Result<Self> {
+        let resolver = Resolver::new(Some(filter.clone()));
+        Self::over(settings, Some(filter), resolver)
     }
 
     /// A client with its own TLS configuration (a private gateway's CA; tests).
     pub fn with_tls_config(settings: ClientSettings, tls: rustls::ClientConfig) -> Result<Self> {
-        Self::build(settings, HttpsConnectorBuilder::new().with_tls_config(tls))
+        let builder = HttpsConnectorBuilder::new().with_tls_config(tls);
+        Self::build(settings, builder, None, Resolver::new(None))
     }
 
     /// A client of plain-HTTP origins: TLS with no trusted root, so an `https` origin is refused
@@ -239,9 +247,23 @@ impl OriginClient {
         Self::with_tls_config(settings, tls)
     }
 
+    /// A client with the host's native roots that asks `resolver` for the addresses of a name.
+    pub(crate) fn over(
+        settings: ClientSettings,
+        filter: Option<AddressFilter>,
+        resolver: Resolver,
+    ) -> Result<Self> {
+        let builder = HttpsConnectorBuilder::new()
+            .with_provider_and_native_roots(rustls::crypto::ring::default_provider())
+            .context(TlsRootsSnafu)?;
+        Self::build(settings, builder, filter, resolver)
+    }
+
     fn build(
         settings: ClientSettings,
         builder: HttpsConnectorBuilder<hyper_rustls::builderstates::WantsSchemes>,
+        filter: Option<AddressFilter>,
+        resolver: Resolver,
     ) -> Result<Self> {
         if settings.body_stall_percent > 100 {
             return config(format!(
@@ -252,7 +274,7 @@ impl OriginClient {
         if settings.max_redirects > 20 {
             return config("more than 20 redirects");
         }
-        let mut http = HttpConnector::new();
+        let mut http = HttpConnector::new_with_resolver(resolver);
         http.enforce_http(false);
         http.set_happy_eyeballs_timeout(Some(settings.happy_eyeballs));
         http.set_recv_buffer_size(Some(settings.recv_buffer_bytes));
@@ -267,6 +289,7 @@ impl OriginClient {
             inner: Arc::new(ClientInner {
                 http: client,
                 settings,
+                filter,
                 stall_tokens: StallTokens {
                     hundredths: AtomicU32::new(STALL_TOKENS_MAX),
                 },
@@ -316,6 +339,9 @@ impl OriginClient {
         let mut redirects = 0;
         loop {
             let same_origin = OriginOf::of(&uri)? == origin;
+            if let Some(filter) = &self.inner.filter {
+                filter.check(&uri)?;
+            }
             let mut builder = Request::builder().method(method.clone()).uri(uri.clone());
             if let Some(map) = builder.headers_mut() {
                 for (name, value) in &headers {
@@ -351,7 +377,13 @@ impl OriginClient {
             let head_wait = bounded(timeout, deadline);
             let response =
                 match tokio::time::timeout(head_wait, self.inner.http.request(wire)).await {
-                    Ok(result) => result.context(TransportSnafu)?,
+                    Ok(Ok(response)) => response,
+                    Ok(Err(error)) => {
+                        return match denied_host(&error) {
+                            Some(host) => AddressDeniedSnafu { host }.fail(),
+                            None => Err(error).context(TransportSnafu),
+                        };
+                    }
                     Err(_) => {
                         return TimeoutSnafu {
                             what: "the response head",

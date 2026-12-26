@@ -13,6 +13,8 @@
 //!   owed file's cache file, each key to delete, each marker to store. It is rewritten whenever
 //!   that changes, so a daemon that restarts adopts it: the files owed are served from the cache
 //!   and uploaded, the deletes and markers sent.
+//! - A file is never longer than the store takes ([`MAX_FILE_BYTES`]): a sparse one past that
+//!   would hold up the write-back of every other file and never be stored.
 //! - The store keeps no mode or owner: a file is `0666` and a directory `0777`, owned by root,
 //!   until a `SETATTR` changes them for the server's life. No symlink, hard link or device is
 //!   made (`NFS3ERR_NOTSUPP`).
@@ -28,7 +30,7 @@ use parking_lot::Mutex;
 
 use crate::error::{FileSnafu, Result};
 use crate::manifest::{Journal, read_json, remove_tree, write_json};
-use crate::store::{Store, StoredObject};
+use crate::store::{MAX_FILE_BYTES, Store, StoredObject};
 use snafu::ResultExt;
 
 /// The root's node ID.
@@ -871,6 +873,9 @@ impl Volume {
         if node.kind == Kind::Dir {
             return Err(Status::IsDir);
         }
+        if node.size.max(end) > MAX_FILE_BYTES {
+            return Err(Status::FBig);
+        }
         let blob = node.blob.ok_or(Status::Io)?;
         let file = fs::OpenOptions::new()
             .write(true)
@@ -903,6 +908,9 @@ impl Volume {
             let kind = self.attributes(id)?.kind;
             if kind == Kind::Dir {
                 return Err(Status::IsDir);
+            }
+            if size > MAX_FILE_BYTES {
+                return Err(Status::FBig);
             }
             if size > 0 {
                 self.ensure_cached(id).await?;

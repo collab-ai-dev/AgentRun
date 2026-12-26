@@ -1,7 +1,10 @@
 // The checks that fail generation, run over each canonical 3.1 document before anything is generated.
 
 import {
+  CALLERS,
+  ROLES,
   SCHEMA_PREFIX,
+  SECRET_MARK,
   operations,
   resolvePointer,
   schemaRefName,
@@ -22,12 +25,14 @@ export function checkDocument(doc, target) {
   checkRouteVersion(doc, target, at);
   checkReferences(doc, at);
   checkPathParameters(doc, at);
+  checkCallers(doc, at);
   checkBodies(doc, at);
   checkReachability(doc, at);
   checkDiscriminators(doc, at);
   checkPatterns(doc, at);
   checkUuids(doc, target, at);
   checkCanonical(doc, at);
+  checkSecrets(doc, at);
   return problems;
 }
 
@@ -91,6 +96,33 @@ function checkPathParameters(doc, at) {
       if (!named.includes(p.name)) at(`${where}: the path parameter ${p.name} is not in the path`);
       if (p.required !== true) at(`${where}: the path parameter ${p.name} is not required`);
     }
+  }
+}
+
+// An operation says who may call it, each a role that a token of its credential schemes stands for; one that takes the
+// document's credentials takes its callers too. The tests of each server hold its routes to that.
+function checkCallers(doc, at) {
+  const names = (value) => (Array.isArray(value) && value.length && value.every((v) => typeof v === 'string') && new Set(value).size === value.length ? value : undefined);
+  const roles = new Map();
+  for (const [name, scheme] of Object.entries(doc.components?.securitySchemes ?? {})) {
+    const held = names(scheme[ROLES]);
+    if (!held) at(`the credential scheme ${name} names no roles (${ROLES})`);
+    roles.set(name, held ?? []);
+  }
+  for (const { path, method, op } of operations(doc)) {
+    const where = `${method.toUpperCase()} ${path}`;
+    const from = op.security ? op : doc;
+    const schemes = [...new Set((from.security ?? []).flatMap((s) => Object.keys(s)))];
+    if (!schemes.length) at(`${where}: no credential scheme`);
+    for (const s of schemes) if (!roles.has(s)) at(`${where}: the credential scheme ${s} is not declared`);
+    const callers = names(from[CALLERS]);
+    if (!callers) {
+      at(`${where}: names no callers (${CALLERS})`);
+      continue;
+    }
+    const held = schemes.map((s) => [s, roles.get(s) ?? []]);
+    for (const c of callers) if (!held.some(([, r]) => r.includes(c))) at(`${where}: no token of its credential schemes stands for the caller ${c}`);
+    for (const [s, r] of held) if (r.length && !r.some((role) => callers.includes(role))) at(`${where}: no caller holds a token of ${s}`);
   }
 }
 
@@ -214,6 +246,22 @@ function checkUuids(doc, target, at) {
     if (node.pattern !== UUID_PATTERN) at(`${path}: a uuid states the pattern ${UUID_PATTERN}`);
   });
   if (spelled && !target.uuidType) at('the document spells a uuid, and its target names no uuidType');
+}
+
+const SOUNDS_SECRET = /secret|token|passw|passphrase|private_?key|credential|(^|_)ticket$|(^|_)envs?$|^envVars$/i;
+
+// A member that sounds like a secret says whether it is one: what is marked `true` is left out of what its
+// model prints of itself.
+function checkSecrets(doc, at) {
+  for (const [name, root] of Object.entries(doc.components?.schemas ?? {})) {
+    walkSchema(root, (s, path) => {
+      for (const [member, schema] of Object.entries(s.properties ?? {})) {
+        const mark = schema?.[SECRET_MARK];
+        if (mark !== undefined && typeof mark !== 'boolean') at(`${path}: ${SECRET_MARK} of ${member} is true or false`);
+        if (mark === undefined && SOUNDS_SECRET.test(member)) at(`${path}: ${member} sounds like a secret; state ${SECRET_MARK}: true or false`);
+      }
+    }, `#/components/schemas/${name}`);
+  }
 }
 
 const isNull = (s) => s && typeof s === 'object' && s.type === 'null' && Object.keys(s).length === 1;

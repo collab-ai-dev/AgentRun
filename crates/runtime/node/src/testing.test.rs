@@ -5,7 +5,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
@@ -194,6 +194,12 @@ impl FakeHost {
         self.state.lock().tap_queues = queues;
     }
 
+    /// Runs `during` while no question to the host is answered.
+    pub fn unanswered<R>(&self, during: impl FnOnce() -> R) -> R {
+        let _held = self.state.lock();
+        during()
+    }
+
     /// Every VMM uses `usec` more CPU time.
     pub fn burn_cpu(&self, usec: u64) {
         let mut state = self.state.lock();
@@ -272,6 +278,15 @@ impl FakeHost {
 
     /// The VMM dies on its own; `oom` marks an OOM kill in its leaf.
     pub fn crash(&self, backend: BackendId, oom: bool) {
+        self.end(backend, oom, ExitStatus::KILLED);
+    }
+
+    /// The guest ends itself, as one whose kernel panics does: its VMM exits in order.
+    pub fn end_guest(&self, backend: BackendId) {
+        self.end(backend, false, ExitStatus::Exited(0));
+    }
+
+    fn end(&self, backend: BackendId, oom: bool, status: ExitStatus) {
         let exit = {
             let mut state = self.state.lock();
             let Some(proc) = state.procs.get_mut(&backend) else {
@@ -283,7 +298,7 @@ impl FakeHost {
             proc.state = ProcState::Exited;
             Arc::clone(&proc.exit)
         };
-        exit.fire(ExitStatus::KILLED);
+        exit.fire(status);
     }
 
     /// Makes a VMM's guest silent or answering.
@@ -806,13 +821,17 @@ impl Driver for FakeDriver {
             .collect())
     }
 
-    fn vm_usage(&self, vm: &FakeVm) -> Option<agentrun_vmm_driver::VmUsage> {
-        let state = self.host.state.lock();
-        let spec = state.procs.get(&vm.backend_id)?.description.spec();
-        Some(agentrun_vmm_driver::VmUsage {
-            cpu_usec: 1_000 + state.cpu_usec,
-            memory_bytes: spec.size.mem_mib() << 20,
-        })
+    fn vm_usage(&self, vm: &FakeVm) -> Option<agentrun_vmm_driver::UsageRead> {
+        let (host, backend_id) = (self.host.clone(), vm.backend_id);
+        Some(agentrun_vmm_driver::UsageRead::new(move || {
+            let state = host.state.lock();
+            let spec = state.procs.get(&backend_id)?.description.spec();
+            Some(agentrun_vmm_driver::VmUsage {
+                cpu_usec: 1_000 + state.cpu_usec,
+                memory_bytes: spec.size.mem_mib() << 20,
+                ..agentrun_vmm_driver::VmUsage::default()
+            })
+        }))
     }
 
     fn vm_description(&self, vm: &FakeVm) -> Option<VmDescription> {
@@ -884,6 +903,11 @@ impl Driver for FakeDriver {
         let Some(saved) = FakeDriver::read_checkpoint(request.checkpoint) else {
             return Err(DriverError::unsupported("restore", "no checkpoint"));
         };
+        // An image that is not there maps nothing, as for the real drivers.
+        if let agentrun_vmm_driver::MemorySource::LocalImage { path, .. } = &request.memory {
+            std::fs::metadata(path)
+                .map_err(|error| DriverError::io("restore", Disposition::NotApplied, error))?;
+        }
         // A diff is never mapped as an image or a base, as the real drivers refuse it.
         if let agentrun_vmm_driver::MemorySource::LocalImage { path, .. }
         | agentrun_vmm_driver::MemorySource::Layers { base: path, .. } = &request.memory
@@ -1572,6 +1596,8 @@ pub struct Script {
     pub restarts: Vec<(SandboxId, String, BTreeMap<String, String>)>,
     /// Guests whose application does not restart.
     pub fail_restart: Vec<SandboxId>,
+    /// How long an application restart takes, whatever its deadline.
+    pub restart_takes: Duration,
     /// Each guest's environment: its epoch, revision and map.
     pub environments: BTreeMap<SandboxId, (String, u64, BTreeMap<String, String>)>,
     /// Every environment delivery that changed a map: the sandbox, its key and its mode.
@@ -1639,6 +1665,10 @@ pub struct Script {
     pub envd_inits: Vec<(SandboxId, String)>,
     /// Guests whose SDK daemon refuses its initialization (401).
     pub envd_refuses: Vec<SandboxId>,
+    /// What each SDK daemon answers a reading, its status and its body; one of none is silent.
+    pub envd_readings: std::collections::HashMap<SandboxId, (u16, String)>,
+    /// Every reading asked of an SDK daemon: the sandbox, the port and the credential.
+    pub envd_asked: Vec<(SandboxId, u16, String)>,
     /// Every watch of an SDK daemon: the sandbox and its execution.
     pub envd_watches: Vec<(SandboxId, u64)>,
 }
@@ -2045,6 +2075,9 @@ impl GuestAgent for FakeGuest {
                 reason: "the application did not become ready".to_owned(),
             });
         }
+        let takes = script.restart_takes;
+        drop(script);
+        std::thread::sleep(takes);
         Ok(())
     }
 
@@ -2426,6 +2459,27 @@ impl GuestAgent for FakeGuest {
         })
     }
 
+    fn envd_metrics(
+        &self,
+        target: &GuestTarget,
+        port: u16,
+        credential: &str,
+        _bound: Duration,
+    ) -> Result<crate::subsystems::HttpAnswer, GuestError> {
+        let mut script = self.script.lock();
+        script
+            .envd_asked
+            .push((target.sandbox_id, port, credential.to_owned()));
+        let (status, excerpt) = script
+            .envd_readings
+            .get(&target.sandbox_id)
+            .cloned()
+            .ok_or_else(|| GuestError::Unanswered {
+                reason: "the daemon is silent".into(),
+            })?;
+        Ok(crate::subsystems::HttpAnswer { status, excerpt })
+    }
+
     fn watch_envd(
         &self,
         target: &GuestTarget,
@@ -2456,6 +2510,8 @@ pub struct FakeNetwork {
     pub held: Mutex<std::collections::BTreeSet<SandboxId>>,
     /// Whether the plane carries live policy updates.
     pub transfers: std::sync::atomic::AtomicBool,
+    /// Whether the node has no gateway for its guests.
+    pub no_gateway: std::sync::atomic::AtomicBool,
     /// Every live update step run, in order.
     pub steps: Mutex<Vec<crate::subsystems::PolicyStep>>,
     /// Steps that fail; a commit listed in `lost` applies and answers a failure.
@@ -2567,7 +2623,8 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
     }
 
     fn gateway(&self) -> Option<std::net::IpAddr> {
-        Some(std::net::IpAddr::from([169, 254, 0, 1]))
+        let is_there = !self.no_gateway.load(Ordering::SeqCst);
+        is_there.then(|| std::net::IpAddr::from([169, 254, 0, 1]))
     }
 
     fn take_pooled(&self, sandbox: SandboxId, generation: u64, token: u64) -> bool {
@@ -3614,6 +3671,8 @@ pub struct FakeRemote {
     pub fetches: AtomicU64,
     /// How long each fetch takes.
     pub delay: Mutex<Duration>,
+    /// The fetches their callers gave up.
+    pub given_up: AtomicU64,
     /// The documents a peer serves, by digest.
     pub peer_documents: Mutex<BTreeMap<String, Vec<u8>>>,
     /// Every peer fetch of objects asked.
@@ -3683,23 +3742,43 @@ impl crate::subsystems::RemoteStore for FakeRemote {
         &self,
         files: &[crate::subsystems::RemoteFile],
         into: &Path,
+        deadline_unix_ms: u64,
+        reader: Option<TenantId>,
+    ) -> Result<u64, BoxError> {
+        let never = crate::subsystems::CancelFlag::new();
+        self.fetch_unless(files, into, deadline_unix_ms, reader, &never)
+    }
+
+    fn fetch_unless(
+        &self,
+        files: &[crate::subsystems::RemoteFile],
+        into: &Path,
         _deadline_unix_ms: u64,
         _reader: Option<TenantId>,
+        cancel: &crate::subsystems::CancelFlag,
     ) -> Result<u64, BoxError> {
+        let refused = |reason: String| {
+            BoxError::new(crate::EngineError::RemoteRefused {
+                what: "a fetch".to_owned(),
+                reason,
+                retryable: false,
+                location: snafu::location!(),
+            })
+        };
         self.fetches.fetch_add(1, Ordering::SeqCst);
-        let delay = *self.delay.lock();
-        if !delay.is_zero() {
-            std::thread::sleep(delay);
+        // The delay ends with the caller's interest, as a real fetch does.
+        let until = Instant::now() + *self.delay.lock();
+        while Instant::now() < until {
+            if cancel.is_cancelled() {
+                self.given_up.fetch_add(1, Ordering::SeqCst);
+                return Err(refused("its caller gave it up".to_owned()));
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
         let mut bytes = 0;
         for file in files {
             let Some(source) = self.objects.lock().get(&file.digest).cloned() else {
-                return Err(BoxError::new(crate::EngineError::RemoteRefused {
-                    what: "a fetch".to_owned(),
-                    reason: format!("the origin holds no {}", file.digest),
-                    retryable: false,
-                    location: snafu::location!(),
-                }));
+                return Err(refused(format!("the origin holds no {}", file.digest)));
             };
             // A link where it can: the origin's files are whole and never change.
             let to = into.join(&file.name);
@@ -4428,6 +4507,7 @@ impl FakeNode {
             after_restore: record.after_restore,
             agent_wire: record.agent_wire,
             cpu_template: record.cpu_template,
+            memory_base: record.memory_base,
             carried: Vec::new(),
             manifest_file: None,
             served: None,
@@ -4914,11 +4994,13 @@ pub struct FakeArchives {
     pub commits: Mutex<Vec<crate::subsystems::ArchiveAttempt>>,
     /// Every abandon asked.
     pub abandons: Mutex<Vec<crate::subsystems::ArchiveAttempt>>,
-    /// Every failure told: the sandbox and the reason.
+    /// Every failure of an archive that arrived: the sandbox and the reason.
     pub failures: Mutex<Vec<(SandboxId, String)>>,
+    /// What becomes of the next failures told; every other one is taken.
+    pub failure_answers: Mutex<VecDeque<Heard>>,
     /// The node reaches no control store: a standalone node.
     pub unavailable: std::sync::atomic::AtomicBool,
-    /// Every handoff failure told.
+    /// Every handoff failure that arrived.
     pub handoff_failures: Mutex<Vec<(SandboxId, crate::HandoffFailure)>>,
     /// Every replica round committed.
     pub rounds: Mutex<Vec<crate::subsystems::ReplicaRound>>,
@@ -4926,6 +5008,17 @@ pub struct FakeArchives {
     pub replica_answers: Mutex<Vec<Option<crate::subsystems::ReplicaAnswer>>>,
     /// Every release sent.
     pub releases: Mutex<Vec<(SandboxId, u64)>>,
+    /// Every ended run told of.
+    pub ends: Mutex<Vec<crate::subsystems::EndedRun>>,
+    /// The next answers to those; `None` is no answer, and `true` follows the last one.
+    pub end_answers: Mutex<Vec<Option<bool>>>,
+    /// Whether the store still names the kept copy asked about; `None` is no answer.
+    pub copies_needed: Mutex<Option<bool>>,
+    /// Called with each commit and each handoff's commit before it answers, on the thread that
+    /// sent it.
+    pub on_commit: Mutex<Option<OnCommit>>,
+    /// Called with each replica commit's sandbox before it answers, on the thread that sent it.
+    pub on_replica_commit: Mutex<Option<OnReplicaCommit>>,
     /// Each commit takes this long by this clock before it answers, as a call that runs to its
     /// timeout does.
     pub slow: Mutex<Option<(ManualClock, i64)>>,
@@ -4937,7 +5030,55 @@ pub struct FakeArchives {
     pub round_refusals: std::sync::atomic::AtomicU32,
 }
 
+/// What becomes of a failure told to a [`FakeArchives`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Heard {
+    /// The cell cannot take it now.
+    Refused,
+    /// It arrived, and the answer did not.
+    AnswerLost,
+    /// The cell has an answer, and is not done with it.
+    NotYet,
+}
+
+fn unanswered(what: &str) -> BoxError {
+    BoxError::new(crate::EngineError::RemoteRefused {
+        what: what.to_owned(),
+        reason: "the control store did not answer".to_owned(),
+        retryable: true,
+        location: snafu::location!(),
+    })
+}
+
+/// What a [`FakeArchives`] calls with each commit.
+#[derive(Clone)]
+pub struct OnCommit(pub Arc<dyn Fn(&crate::subsystems::ArchiveAttempt) + Send + Sync>);
+
+impl std::fmt::Debug for OnCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnCommit")
+    }
+}
+
+/// What a [`FakeArchives`] calls with each replica commit.
+#[derive(Clone)]
+pub struct OnReplicaCommit(pub Arc<dyn Fn(SandboxId) + Send + Sync>);
+
+impl std::fmt::Debug for OnReplicaCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnReplicaCommit")
+    }
+}
+
 impl FakeArchives {
+    fn call_on_commit(&self, attempt: &crate::subsystems::ArchiveAttempt) {
+        // Called with the lock let go: a call may wait while others arrive.
+        let call = self.on_commit.lock().clone();
+        if let Some(call) = call {
+            (call.0)(attempt);
+        }
+    }
+
     fn answer(&self) -> Result<crate::subsystems::ArchiveAnswer, BoxError> {
         let mut answers = self.answers.lock();
         if answers.is_empty() {
@@ -4964,6 +5105,7 @@ impl crate::subsystems::ArchiveAuthority for FakeArchives {
         attempt: &crate::subsystems::ArchiveAttempt,
     ) -> Result<crate::subsystems::ArchiveAnswer, BoxError> {
         self.commits.lock().push(attempt.clone());
+        self.call_on_commit(attempt);
         if let Some((clock, ms)) = self.slow.lock().as_ref() {
             clock.advance(*ms);
         }
@@ -4978,15 +5120,23 @@ impl crate::subsystems::ArchiveAuthority for FakeArchives {
         self.answer()
     }
 
-    fn fail(
-        &self,
-        attempt: &crate::subsystems::ArchiveAttempt,
-        reason: &str,
-    ) -> Result<(), BoxError> {
-        self.failures
-            .lock()
-            .push((attempt.sandbox, reason.to_owned()));
-        Ok(())
+    fn fail(&self, failed: &crate::subsystems::FailedCommit) -> Result<bool, BoxError> {
+        let answer = match self.failure_answers.lock().pop_front() {
+            Some(Heard::Refused) => return Err(unanswered("a failed commit")),
+            Some(Heard::AnswerLost) => Err(unanswered("a failed commit")),
+            Some(Heard::NotYet) => return Ok(false),
+            None => Ok(true),
+        };
+        let sandbox = failed.sandbox;
+        match failed.outcome {
+            None => self.failures.lock().push((sandbox, failed.reason.clone())),
+            Some(outcome) => {
+                let reason = failed.reason.clone().leak();
+                let failure = crate::HandoffFailure { reason, outcome };
+                self.handoff_failures.lock().push((sandbox, failure));
+            }
+        }
+        answer
     }
 
     fn handoff(
@@ -4994,6 +5144,7 @@ impl crate::subsystems::ArchiveAuthority for FakeArchives {
         attempt: &crate::subsystems::ArchiveAttempt,
     ) -> Result<crate::subsystems::ArchiveAnswer, BoxError> {
         self.commits.lock().push(attempt.clone());
+        self.call_on_commit(attempt);
         self.answer()
     }
 
@@ -5025,15 +5176,31 @@ impl crate::subsystems::ArchiveAuthority for FakeArchives {
         })
     }
 
-    fn fail_handoff(
-        &self,
-        attempt: &crate::subsystems::ArchiveAttempt,
-        failure: crate::HandoffFailure,
-    ) -> Result<(), BoxError> {
-        self.handoff_failures
-            .lock()
-            .push((attempt.sandbox, failure));
-        Ok(())
+    fn copy_needed(&self, _: SandboxId, _: ArtifactId) -> Result<bool, BoxError> {
+        self.copies_needed.lock().ok_or_else(|| {
+            BoxError::new(crate::EngineError::RemoteRefused {
+                what: "a kept copy".to_owned(),
+                reason: "the control plane did not answer".to_owned(),
+                retryable: true,
+                location: snafu::location!(),
+            })
+        })
+    }
+
+    fn run_ended(&self, run: &crate::subsystems::EndedRun) -> Result<bool, BoxError> {
+        self.ends.lock().push(run.clone());
+        let mut answers = self.end_answers.lock();
+        if answers.is_empty() {
+            return Ok(true);
+        }
+        answers.remove(0).ok_or_else(|| {
+            BoxError::new(crate::EngineError::RemoteRefused {
+                what: "an ended run".to_owned(),
+                reason: "the control plane did not answer".to_owned(),
+                retryable: true,
+                location: snafu::location!(),
+            })
+        })
     }
 
     fn replica_commit(
@@ -5041,6 +5208,10 @@ impl crate::subsystems::ArchiveAuthority for FakeArchives {
         round: &crate::subsystems::ReplicaRound,
     ) -> Result<crate::subsystems::ReplicaAnswer, BoxError> {
         self.rounds.lock().push(round.clone());
+        let call = self.on_replica_commit.lock().clone();
+        if let Some(call) = call {
+            (call.0)(round.sandbox);
+        }
         let mut answers = self.replica_answers.lock();
         if answers.is_empty() {
             return Ok(crate::subsystems::ReplicaAnswer::Committed);

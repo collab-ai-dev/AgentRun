@@ -3,9 +3,10 @@
 use std::any::Any;
 use std::time::Duration;
 
+use agentrun_desktop_protocol::{Helper, HelperExit};
 use agentrun_error::{
-    BodyCode, Condition, DataPlaneCode, ErrorBody, ErrorExt, HttpStatus, PublicAnswer, PublicCode,
-    StatusCode, stack_trace_debug,
+    BodyCode, DataPlaneCode, ErrorBody, ErrorExt, HttpStatus, PublicAnswer, PublicCode, StatusCode,
+    stack_trace_debug,
 };
 use agentrun_guest_wire::{AgentError, AgentErrorCode};
 use snafu::{Location, Snafu};
@@ -174,6 +175,24 @@ pub enum Error {
         location: Location,
     },
 
+    /// A desktop helper refused a request, or never ran (`exit` is `None`).
+    #[snafu(display("{} refused: {message}", helper.name()))]
+    Helper {
+        helper: Helper,
+        exit: Option<HelperExit>,
+        message: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// A desktop request or a helper's answer breaks the desktop protocol.
+    #[snafu(display("a desktop request or its answer is invalid"))]
+    Desktop {
+        source: agentrun_desktop_protocol::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     /// Reading or writing a data-plane stream or a local file failed.
     #[snafu(display("I/O failed: {what}"))]
     Io {
@@ -259,6 +278,8 @@ pub(crate) fn data_plane_public(code: DataPlaneCode) -> PublicCode {
         DataPlaneCode::OwnerUnavailable | DataPlaneCode::RouteClosed => {
             PublicCode::OwnerUnavailable
         }
+        DataPlaneCode::Restoring => PublicCode::Restoring,
+        DataPlaneCode::OutcomeUnknown => PublicCode::OperationOutcomeAmbiguous,
     }
 }
 
@@ -281,7 +302,7 @@ fn agent_public(error: &AgentError) -> PublicAnswer {
 
 /// A failure of the path to the server: retryable, as a dependency's passing fault is.
 fn passing_fault() -> StatusCode {
-    StatusCode::Public(PublicCode::Internal.answer_when(Condition::RetryableDependency))
+    StatusCode::Public(PublicAnswer::DEPENDENCY_AWAY)
 }
 
 impl ErrorExt for Error {
@@ -322,6 +343,12 @@ impl ErrorExt for Error {
             }
             Error::Agent { refusal, .. } => StatusCode::Public(agent_public(refusal)),
             Error::Wire { source, .. } => source.status_code(),
+            Error::Desktop { source, .. } => source.status_code(),
+            Error::Helper { exit, .. } => match exit {
+                Some(exit) if exit.is_retryable() => passing_fault(),
+                Some(_) => StatusCode::Public(PublicCode::LifecycleConflict.answer()),
+                None => StatusCode::Public(PublicCode::UnsupportedCombination.answer()),
+            },
         }
     }
 

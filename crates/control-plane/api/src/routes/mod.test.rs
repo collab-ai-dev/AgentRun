@@ -58,6 +58,21 @@ async fn an_internal_route_answers_the_internal_body() {
     assert_eq!(body["code"], "internal", "a code the internal set lacks");
 }
 
+/// A peer decides by the code: one that comes out as `internal` sends its operator to look for a
+/// fault of this server.
+#[test]
+fn every_public_code_but_the_rate_limit_has_its_internal_one() {
+    for code in PublicCode::ALL.iter().copied() {
+        let lost = internal_code(code) == InternalErrorCode::Internal;
+        let expected = matches!(code, PublicCode::Internal | PublicCode::RateLimited);
+        assert_eq!(lost, expected, "{code:?}");
+    }
+    assert_eq!(
+        internal_code(PublicCode::SandboxNotReady),
+        InternalErrorCode::WarmNotReady
+    );
+}
+
 #[test]
 fn a_verb_splits_from_its_segment() {
     assert_eq!(split_verb("ar1-x:pause"), Some(("ar1-x", "pause")));

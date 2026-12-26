@@ -21,12 +21,12 @@ pub struct NodeRecord {
     /// Declared by the admitted node and validated against the cell placement freshness policy.
     #[serde(rename = "beat_interval_secs")]
     pub beat_interval_secs: u64,
-    #[serde(rename = "last_contact_at")]
-    pub last_contact_at: i64,
+    /// When the row last changed. A contact does not change it (see NodeContactState).
     #[serde(rename = "updated_at")]
     pub updated_at: i64,
     #[serde(rename = "catalog")]
     pub catalog: models::NodeResourceCatalog,
+    /// What the node states that it can do, by name: `backend.<vmm>`, `virt.<kind>`, `guest.<system>` and `guest.<system>.<architecture>` for the guests that it boots, `capture.disk` where it takes the disk of a guest that runs on apart from its memory, and each of NodeNetworkRequirement that its network reaches. A sender that needs one asks no node that does not state it.
     #[serde(rename = "capabilities")]
     pub capabilities: Vec<String>,
     #[serde(rename = "allocatable")]
@@ -54,7 +54,6 @@ impl NodeRecord {
         fact_address: Option<String>,
         admitted: bool,
         beat_interval_secs: u64,
-        last_contact_at: i64,
         updated_at: i64,
         catalog: models::NodeResourceCatalog,
         capabilities: Vec<String>,
@@ -73,7 +72,6 @@ impl NodeRecord {
             fact_address,
             admitted,
             beat_interval_secs,
-            last_contact_at,
             updated_at,
             catalog,
             capabilities,

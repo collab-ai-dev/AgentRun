@@ -69,9 +69,13 @@ _acc_env_profile() {
     key="${BASH_REMATCH[2]}"
     value="${BASH_REMATCH[3]}"
     [[ -n "${!key+set}" ]] && continue
-    # A value written with `printf %q` reads back through eval of its quoting only.
+    # A value written with `printf %q` reads back through eval of its quoting only, or, where it
+    # is one bare word such as \[2001:db8::1\]:443, without its backslashes.
     if [[ "${value}" =~ ^[\'\"$] ]]; then
       eval "value=${value}"
+    elif [[ "${value}" == *\\* ]]; then
+      # shellcheck disable=SC2162  # taking the backslashes is the point
+      IFS= read value <<< "${value}"
     fi
     printf -v "${key}" '%s' "${value}"
     export "${key?}"
@@ -345,13 +349,7 @@ TOML
   net_uid="$(acc_toml_get "${node_config}" network.native net_uid 0)"
 } >&2
 
-if (( ${ACC_FAILURES:-0} > 0 )); then
-  if unported="$(acc_unported_list)"; then
-    acc_note "RESULT not yet ported: ${unported}" >&2
-  fi
-  acc_note "RESULT  ${ACC_FAILURES} step(s) failed; no exports" >&2
-  exit 1
-fi
+acc_result "the node file" >&2 || exit 1
 
 _acc_env_export() { printf 'export %s=%q\n' "$1" "$2"; }
 _acc_env_export AGENTRUN_CONFIG "${node_config}"

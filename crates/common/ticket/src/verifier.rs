@@ -50,6 +50,15 @@ pub const CACHEABLE_TOKEN_MAX_LEN: usize = 1024;
 /// characters, plus what the decoder asks for up to the next multiple of three of each part.
 const SCRATCH_LEN: usize = TOKEN_MAX_LEN / 4 * 3 + 16;
 
+/// A ticket that passed, and how.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Passed {
+    /// The claims.
+    pub ticket: Ticket,
+    /// Whether the table had them: no signature was checked.
+    pub remembered: bool,
+}
+
 /// Verifies tickets offline against one key set, with that key set's table of tickets that
 /// passed.
 ///
@@ -103,9 +112,15 @@ impl OfflineVerifier {
 
     /// Steps 1 to 6 at `now` (Unix seconds): the ticket's claims, or the refusal.
     pub fn verify(&self, token: impl AsRef<[u8]>, now: i64) -> Result<Ticket, TicketError> {
-        let token = token.as_ref();
+        Ok(self.pass(token.as_ref(), now)?.ticket)
+    }
+
+    fn pass(&self, token: &[u8], now: i64) -> Result<Passed, TicketError> {
         let Some(digest) = cache_digest(token) else {
-            return self.verify_uncached(token, now);
+            return Ok(Passed {
+                ticket: self.verify_uncached(token, now)?,
+                remembered: false,
+            });
         };
         if let Some(ticket) = self
             .cache
@@ -113,7 +128,10 @@ impl OfflineVerifier {
             .and_then(|remembered| remembered.ticket(&self.keys))
         {
             self.check_expiry(&ticket, now)?;
-            return Ok(ticket);
+            return Ok(Passed {
+                ticket,
+                remembered: true,
+            });
         }
         let (ticket, key) = self.check(token)?;
         self.check_expiry(&ticket, now)?;
@@ -123,7 +141,10 @@ impl OfflineVerifier {
             now,
             self.clock_skew_secs,
         );
-        Ok(ticket)
+        Ok(Passed {
+            ticket,
+            remembered: false,
+        })
     }
 
     /// Steps 1 to 7: the ticket's claims if it covers `access` to `sandbox_id` at `now`.
@@ -133,10 +154,10 @@ impl OfflineVerifier {
         now: i64,
         sandbox_id: &SandboxId,
         access: Access,
-    ) -> Result<Ticket, TicketError> {
-        let ticket = self.verify(token, now)?;
-        ticket.authorize(sandbox_id, access)?;
-        Ok(ticket)
+    ) -> Result<Passed, TicketError> {
+        let passed = self.pass(token.as_ref(), now)?;
+        passed.ticket.authorize(sandbox_id, access)?;
+        Ok(passed)
     }
 
     /// Steps 1 to 6 without the table: neither reads nor fills it.

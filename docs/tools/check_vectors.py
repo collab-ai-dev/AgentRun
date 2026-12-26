@@ -592,6 +592,34 @@ def error_codes():
             rows.append({"code": cells[0].strip("`"), "http": cells[1], "retryable": cells[2]})
     return rows
 
+# ---------------------------------------------------------------- pause plan
+
+def pause_plans():
+    """The rows of lifecycle/pause-resume.md, The pause plan."""
+    path = os.path.join(DOCS, "lifecycle", "pause-resume.md")
+    rows, inside = [], False
+    for line in open(path, encoding="utf-8"):
+        if line.startswith("## The pause plan"):
+            inside = True
+            continue
+        if inside and line.startswith("## "):
+            break
+        if not inside or not line.startswith("| ") or line.startswith("| `retention` |"):
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        words = cells.pop()
+        if words.startswith("Local pause; the node archives it N seconds"):
+            plan = "local_then_archive"
+        elif words == "Local pause, no archive":
+            plan = "local"
+        elif words.startswith("Archived pause"):
+            plan = "archived"
+        else:
+            plan = words.strip("`").split(" ")[1]
+        names = ("retention", "archive_after_secs", "target", "tenant_delay")
+        rows.append(dict(zip(names, (c.strip("`") for c in cells), strict=True), plan=plan))
+    return rows
+
 # ---------------------------------------------------------------- driver
 
 
@@ -722,6 +750,11 @@ def make_ticket(seed: bytes, claims: dict) -> str:
     return "atk1." + b64u(payload) + "." + b64u(ed25519_sign(seed, payload))
 
 
+def with_claims(token: str, claims: dict) -> str:
+    """The token with other claims and the old signature."""
+    return "atk1." + b64u(canon(claims)) + "." + token.rsplit(".", 1)[1]
+
+
 def verify_ticket(token: str, keys: dict, now: int, skew: int):
     """Steps 1 to 6 of contracts/tickets.md, Verification. Answers the claims or a refusal code."""
     bad = {"refused": "invalid_capability"}
@@ -748,9 +781,9 @@ def verify_ticket(token: str, keys: dict, now: int, skew: int):
         return bad
     if "refused" in parsed or parsed.get("tenant") != claims.get("tenant"):
         return bad
-    if claims.get("profile") not in ("connect", "ingress"):
+    if claims.get("profile") not in ("connect", "ingress", "port"):
         return bad
-    if (claims["profile"] == "ingress") != ("port" in claims):
+    if (claims["profile"] != "connect") != ("port" in claims):
         return bad
     if "port" in claims and not (isinstance(claims["port"], int) and 1 <= claims["port"] <= 65535):
         return bad
@@ -774,6 +807,7 @@ def ticket_vectors():
     now = 1767225600
     base = {"ver": 1, "kid": "k1", "profile": "connect", "tenant": T, "sandbox_id": sid, "iat": now - 10, "exp": now + 290}
     ing = dict(base, profile="ingress", port=8080, exp=now + 3600)
+    raw = dict(base, profile="port", port=3389, exp=now + 28800)
     ctx = {"keys": keys, "now": now, "skew_secs": 30}
 
     def case(name, token, expect):
@@ -784,6 +818,7 @@ def ticket_vectors():
     valid = [
         case("connect", good, {"claims": base}),
         case("ingress", make_ticket(seed, ing), {"claims": ing}),
+        case("port", make_ticket(seed, raw), {"claims": raw}),
         case("expired inside the skew", make_ticket(seed, dict(base, exp=now - 20)), {"claims": dict(base, exp=now - 20)}),
     ]
     invalid = [
@@ -791,6 +826,9 @@ def ticket_vectors():
         case("unknown kid", make_ticket(seed, dict(base, kid="k9")), {"refused": "invalid_capability"}),
         case("tenant not the sandbox's", make_ticket(seed, dict(base, tenant="t9z9z9z9")), {"refused": "invalid_capability"}),
         case("port on a connect ticket", make_ticket(seed, dict(base, port=80)), {"refused": "invalid_capability"}),
+        case("no port on a port ticket", make_ticket(seed, {k: v for k, v in raw.items() if k != "port"}), {"refused": "invalid_capability"}),
+        case("another port under the signature", with_claims(make_ticket(seed, raw), dict(raw, port=22)), {"refused": "invalid_capability"}),
+        case("unknown profile", make_ticket(seed, dict(base, profile="admin")), {"refused": "invalid_capability"}),
         case("unknown claim", make_ticket(seed, dict(base, node="n1")), {"refused": "invalid_capability"}),
         case("kid outside its characters", make_ticket(seed, dict(base, kid="k 1")), {"refused": "invalid_capability"}),
         case("flipped signature byte", flipped, {"refused": "invalid_capability"}),
@@ -1032,11 +1070,171 @@ def node_control_vectors():
         {"name": "a tenant of 9 characters", "type": "NodeWarmListRequest", "body": {"tenant_id": T + "x", "key": "python-3.12"}},
         {"name": "no names", "type": "OriginCopiesRequest", "body": {"names": []}},
     ]
-    return {"node-control/bodies.valid.json": valid, "node-control/bodies.invalid.json": invalid}
+    return {"node-control/bodies.valid.json": valid, "node-control/bodies.invalid.json": invalid, WHOLE_BODIES: whole_bodies()}
+
+
+WHOLE_BODIES = "node-control/whole-bodies.valid.json"
+
+# One text of each pattern the schema page uses, for a number of up to six digits.
+PATTERN_TEXTS = {
+    r"^sha256:[0-9a-f]{64}$": lambda n: f"sha256:{n:064x}",
+    r"^[0-9a-f]{64}$": lambda n: f"{n:064x}",
+    r"^[0-9a-f]{32}$": lambda n: f"0190f1e2d3c47a5b8c6d{n:012x}",
+    r"^[0-9a-f]{16}$": lambda n: f"{n:016x}",
+    r"^[a-z0-9]{8}$": lambda n: T,
+    r"^ar1-[a-z0-9]{8}-[a-z0-9]{25}-[a-z0-9]{8}$": lambda n: sandbox_id(T, int(OP, 16).to_bytes(16, "big"), TAG),
+    r"^art1-(pub-)?[a-z0-9]{8}-[0-9a-f]{12}[78][0-9a-f]{3}[89ab][0-9a-f]{15}$": lambda n: f"art1-{T}-{OP[:20]}{n:012x}",
+    r"^(blobs/(sha256:[0-9a-f]{64}|uuid7:[0-9a-z]{8}-[0-9a-f]{12}7[0-9a-f]{19})|roots/sha256:[0-9a-f]{64})$": lambda n: f"blobs/sha256:{n:064x}",
+    r"^(sha256:[0-9a-f]{64}|uuid7:[0-9a-z]{8}-[0-9a-f]{12}7[0-9a-f]{19})$": lambda n: f"uuid7:{T}-{OP[:20]}{n:012x}",
+    r"^(0|[1-9][0-9]{0,19})$": lambda n: str((1 << 53) + n),
+    r"^[1-9][0-9]{0,19}$": lambda n: str((1 << 53) + n),
+    r"^[1-9][0-9]{0,18}$": lambda n: str((1 << 53) + n),
+    r"^(0|[1-9][0-9]{0,4})[.](0|[1-9][0-9]{0,4})$": lambda n: f"1.{n % 65536}",
+    r"^(0|[1-9][0-9]{0,4})[.](0|[1-9][0-9]{0,4})[.](0|[1-9][0-9]{0,4})$": lambda n: f"1.{n % 65536}.0",
+    r"^/": lambda n: f"/srv/{n}",
+    r"^(objects|roots)/": lambda n: f"roots/sha256:{n:064x}.{OP[:20]}{n:012x}",
+    r"^[0-9a-f-]+$": lambda n: f"0190f1e2-d3c4-7a5b-8c6d-{n:012x}",
+}
+
+
+def number_of(path):
+    """The number a value is made from: of its own place alone, so an added field moves no other value."""
+    return crc32c("/".join(map(str, path)).encode()) % 1000000
+
+
+class WholeBodies:
+    """Bodies with every field of a type, those that may be missing among them. A value is made from its own place, so a
+    field that is read in place of another shows. A type that a body has shown whole keeps its required fields after it, and a
+    choice between forms takes its forms in turn until each was shown."""
+
+    def __init__(self, root):
+        self.root, self.path = root, []
+        self.shown, self.turns = set(), {}
+        self.inside = {of: self.choices(of) for of in root["$defs"]}
+
+    def choices(self, of):
+        """The choices of a type and of the types in it: where each stands, and how many forms it has."""
+        found, seen, todo = {}, {of}, [(self.root["$defs"][of], of)]
+        while todo:
+            schema, at = todo.pop()
+            if "$ref" in schema:
+                named = schema["$ref"].rsplit("/", 1)[-1]
+                if named not in seen:
+                    seen.add(named)
+                    todo.append((self.root["$defs"][named], named))
+            forms = [x for x in schema.get("oneOf", ()) if x.get("type") != "null"]
+            if len(forms) > 1:
+                found[at] = len(forms)
+            todo += [(form, at) for form in forms]
+            todo += [(x, f"{at}.{k}") for k, x in schema.get("properties", {}).items()]
+            todo += [(schema[k], at) for k in ("items", "additionalProperties") if isinstance(schema.get(k), dict)]
+        return found
+
+    def unfinished(self, of):
+        return any(self.turns.get(at, 0) < count for at, count in self.inside[of].items())
+
+    def inner(self, step, schema, name, at):
+        self.path.append(step)
+        found = self.value(schema, name, at)
+        self.path.pop()
+        return found
+
+    def text(self, schema, name):
+        n = number_of(self.path)
+        low, high = schema.get("minLength", 0), schema.get("maxLength", 1 << 62)
+        if "pattern" in schema and schema["pattern"] in PATTERN_TEXTS:
+            return PATTERN_TEXTS[schema["pattern"]](n)
+        if schema.get("format") == "uuid":
+            return PATTERN_TEXTS["^[0-9a-f]{32}$"](n)
+        if schema.get("format") == "uri":
+            return f"https://node-{n}.cell.example:7443"
+        value = f"{name.replace('_', '-')[:max(1, min(high, 26) - 7)].rstrip('-')}-{n}"[:high]
+        return value.ljust(low, "x")
+
+    def number(self, schema):
+        n = number_of(self.path)
+        if schema.get("type") == "number":
+            return n % 100 + 0.5
+        low = schema.get("minimum", 0)
+        usual = (1 << 40) + n if schema.get("format") == "int64" else 1000 + n
+        high = schema.get("maximum", usual)
+        return usual if usual <= high else low + n % (high - low + 1)
+
+    def value(self, schema, name, at):
+        if "$ref" in schema:
+            of = schema["$ref"].rsplit("/", 1)[-1]
+            schema = self.root["$defs"][of]
+            if of in self.shown and not self.unfinished(of) and "properties" in schema:
+                required = schema.get("required", [])
+                schema = dict(schema, properties={k: v for k, v in schema["properties"].items() if k in required})
+            self.shown.add(of)
+            return self.value(schema, name or of, of)
+        if "const" in schema:
+            return schema["const"]
+        if "enum" in schema:
+            named = [x for x in schema["enum"] if x is not None]
+            return named[number_of(self.path) % len(named)]
+        if "oneOf" in schema:
+            forms = [x for x in schema["oneOf"] if x.get("type") != "null"]
+            turn = self.turns.get(at, 0)
+            if len(forms) > 1:
+                self.turns[at] = turn + 1
+            return self.value(forms[turn % len(forms)], name, at)
+        kinds = schema.get("type", "object")
+        kind = next(k for k in (kinds if isinstance(kinds, list) else [kinds]) if k != "null")
+        if kind == "boolean":
+            return True
+        if kind in ("integer", "number"):
+            return self.number(dict(schema, type=kind))
+        if kind == "string":
+            return self.text(schema, name)
+        if kind == "array":
+            count = max(1, schema.get("minItems", 0))
+            items = [self.inner(i, schema["items"], name, at) for i in range(count)]
+            if schema.get("uniqueItems"):
+                items = [x for i, x in enumerate(items) if x not in items[:i]]
+            return items
+        body = {k: self.inner(k, v, k, f"{at}.{k}") for k, v in schema.get("properties", {}).items()}
+        extra = schema.get("additionalProperties")
+        if isinstance(extra, dict):
+            body["KEY"] = self.inner("KEY", extra, name, at)
+        elif extra is True:
+            body["any"] = {"thing": [1, None, "text"]}
+        return body
+
+    def bodies(self, of):
+        """As many bodies as show each form of each choice inside `of`."""
+        found = []
+        while not found or self.unfinished(of):
+            assert len(found) < 64, f"{of}: some form is not reached"
+            self.path = [of, len(found) + 1]
+            found.append(self.value({"$ref": of}, "", of))
+        return found
+
+
+def whole_bodies():
+    """Every type that is no part of another one: the requests, the answers and the records of the store."""
+    root = load_schema("internal-api.schema.json")
+    named = set()
+
+    def names(value, of):
+        for k, v in value.items() if isinstance(value, dict) else enumerate(value):
+            if k == "$ref" and v.rsplit("/", 1)[-1] != of:
+                named.add(v.rsplit("/", 1)[-1])
+            elif isinstance(v, (dict, list)):
+                names(v, of)
+
+    for of, schema in root["$defs"].items():
+        names(schema, of)
+    out, whole = [], WholeBodies(root)
+    for of in sorted(set(root["$defs"]) - named):
+        for i, body in enumerate(whole.bodies(of)):
+            out.append({"name": f"{of} {i + 1}", "type": of, "body": body})
+    return out
 
 
 def check_node_control(files):
-    for item in files["node-control/bodies.valid.json"]:
+    for item in files["node-control/bodies.valid.json"] + files[WHOLE_BODIES]:
         check_against("internal-api.schema.json", item["type"], item["body"])
     for item in files["node-control/bodies.invalid.json"]:
         try:
@@ -1080,7 +1278,7 @@ def parse_protos():
                     fields[fname] = {"num": int(num), "type": typ, "repeated": label == "repeated ", "optional": label == "optional "}
             for blk in re.findall(r"oneof \w+ \{(.*?)\}", body, re.S):
                 for f in re.findall(r"\s(\w+)\s*=", blk):
-                    fields[f]["optional"] = True
+                    fields[f]["optional"] = fields[f]["arm"] = True
             messages[f"{pkg}.{m.group(1)}"] = fields
             pending.append((pkg, fields))
     known = set(messages) | set(enums)
@@ -1238,6 +1436,63 @@ def pb_decode_map_entry(f, raw, msgs, enums):
     return {e.get("key", ""): e.get("value", "")}
 
 
+# The messages that one end of a channel or a call sends the other.
+WHOLE_MESSAGES = {
+    "fact-plane": ["agentrun.node.v1." + m for m in ("FactRequest", "NodeFact")],
+    "placement": ["agentrun.placement.v1." + m for m in (
+        "SchedulerFrame", "NodeFrame", "TryCreateRequest", "CreateWithOfferRequest", "TakeWarmRequest", "QueryOperationRequest",
+        "QueryOperationReply", "CancelCreateRequest", "CancelCreateReply", "CreateReply")],
+}
+
+
+def whole_messages(name, msgs, enums):
+    """Messages with every field of a type; a type with a choice has one for each of its arms, and inside a message the
+    arms take turns. A value is made from its own place, so a field that is read in place of another shows."""
+    turns = {}
+
+    def scalar(field, typ, path):
+        i = number_of(path)
+        if typ in msgs:
+            return message(typ, path)
+        if typ in enums:
+            values = [k for k, v in enums[typ].items() if v]
+            return values[i % len(values)]
+        if typ == "string":
+            known = {"node_id": "node-a", "tenant_id": T, "sandbox_id": sandbox_id(T, int(OP, 16).to_bytes(16, "big"), TAG), "node_tag": TAG}
+            if field in known:
+                return known[field]
+            return f"0190f1e2d3c47a5b8c6d{i:012x}" if field.endswith(("_id", "_uid")) else f"{field.replace('_', '-')}-{i}"
+        if typ == "bytes":
+            return f"{i:032x}"
+        if typ == "bool":
+            return True
+        return (1 << 40) + i if typ.endswith("64") else 1000 + i
+
+    def message(typ, path, arm=None):
+        out, arms = {}, [f for f, d in msgs[typ].items() if d.get("arm")]
+        if arms and arm is None:
+            turns[typ] = turns.get(typ, -1) + 1
+            arm = arms[turns[typ] % len(arms)]
+        for f, d in msgs[typ].items():
+            if d.get("arm") and f != arm:
+                continue
+            at = path + [f]
+            if d["type"] == "map":
+                out[f] = {scalar(f, d["key"], at + ["key"]): scalar(f, d["value"], at + ["value"])}
+            elif d["repeated"]:
+                inner = [x for x in msgs.get(d["type"], {}).values() if x.get("arm")]
+                out[f] = [scalar(f, d["type"], at + [i]) for i in range(max(2, len(inner)))]
+            else:
+                out[f] = scalar(f, d["type"], at)
+        return out
+
+    short = re.sub(r"(?<!^)(?=[A-Z])", " ", name.rsplit(".", 1)[-1]).lower()
+    arms = [f for f, d in msgs[name].items() if d.get("arm")]
+    # Every arm of a choice further down is seen too.
+    for arm in arms or [None]:
+        yield f"a whole {short}" + (f": {arm}" if arm else ""), message(name, [name, arm], arm)
+
+
 def proto_vectors():
     msgs, enums = parse_protos()
     v1 = {"major": 1, "minor": 0}
@@ -1271,6 +1526,10 @@ def proto_vectors():
         for m, n, v in items:
             b = pb_encode(m, v, msgs, enums)
             valid.append({"name": n, "message": m, "value": pb_decode(m, b, msgs, enums), "bytes_hex": b.hex()})
+        for m in WHOLE_MESSAGES.get(contract, ()):
+            for n, v in whole_messages(m, msgs, enums):
+                b = pb_encode(m, v, msgs, enums)
+                valid.append({"name": n, "message": m, "value": pb_decode(m, b, msgs, enums), "bytes_hex": b.hex()})
         first = bytes.fromhex(valid[0]["bytes_hex"])
         invalid = [
             {"name": "a truncated length-delimited field", "message": items[0][0], "bytes_hex": first[:-1].hex(), "expect": "refused"},
@@ -2035,6 +2294,7 @@ def produce():
     files.update(image_reads_vectors())
     files.update(root_vectors())
     files["errors/codes.valid.json"] = error_codes()
+    files["lifecycle/pause-plan.valid.json"] = pause_plans()
     binary = {
         "disk/delta-header.valid.bin": delta_header(1 << 20, 1, 1, "base.delta", level=1),
         "disk/delta-header.invalid-crc.bin": delta_header(1 << 20, 1, 1, "base.delta", crc_ok=False),
@@ -2070,6 +2330,13 @@ def produce():
     return files
 
 
+def as_text(name, data):
+    if name == WHOLE_BODIES:
+        # One body a line: a change of a contract is the lines of the bodies it changes.
+        return "[\n" + ",\n".join(json.dumps(item, ensure_ascii=False) for item in data) + "\n]\n"
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
 def write(files):
     for name, data in files.items():
         path = os.path.join(VEC, name)
@@ -2077,7 +2344,7 @@ def write(files):
         if isinstance(data, (bytes, bytearray)):
             open(path, "wb").write(data)
         else:
-            open(path, "w", encoding="utf-8").write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+            open(path, "w", encoding="utf-8").write(as_text(name, data))
 
 
 def load(name):
@@ -2152,6 +2419,9 @@ def check():
             errors += 1
     if files["errors/codes.valid.json"] != error_codes():
         print("FAIL errors/codes.valid.json differs from contracts/errors.md")
+        errors += 1
+    if files["lifecycle/pause-plan.valid.json"] != pause_plans():
+        print("FAIL lifecycle/pause-plan.valid.json differs from lifecycle/pause-resume.md")
         errors += 1
     binary_checks = {
         "disk/delta-header": decode_delta_header,

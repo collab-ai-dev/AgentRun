@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How a restarted control process enumerates and adopts surviving VMMs, devices, network state and holds; the owner lease; the recovery phases and what reopens admission; the restart of the remote and network processes |
 | Owner area | node |
 | Depends on | [node/control-process.md](control-process.md), [node/store.md](store.md), [lifecycle/failure-matrix.md](../lifecycle/failure-matrix.md), [vmm/README.md](../vmm/README.md#discovery-and-adoption) |

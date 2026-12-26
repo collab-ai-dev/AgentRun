@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The public routes on templates, their versions, startup checkpoints, distribution, and warm profiles: request fields, answers and errors |
 | Owner area | contracts |
 | Depends on | [contracts/api/README.md](README.md), [control-plane/templates.md](../../control-plane/templates.md), [artifacts/template-images.md](../../artifacts/template-images.md) |
@@ -11,15 +11,27 @@
 
 | Route | Body or query | Answer |
 |---|---|---|
-| `PUT /v1/templates/{owner}/{name}` | `backend`, `manifest_digest`, `manifest`, `lower_manifests?`, `origin`, `root` (the root's key with its copy), `copies` (the copy of every object the manifests name; at most 4,096 inline, a longer list indexed first), `virtual_size?` (the root disk's bytes), `start?`, `mount_slots?`, `published?`, `grants?`, `tools_release?` | `201` with the next version, or `200` with the version that already holds the same content (content-idempotent; no key needed) |
-| `GET /v1/templates/{owner}/{name}` | `version?` | `200` with one version the caller may read, else the latest: its start, slots, tools release and image digest, startup checkpoints and coverage |
+| `PUT /v1/templates/{owner}/{name}` | `backend`, `manifest_digest`, `manifest`, `chain` (the disk chain document the manifest names, byte for byte), `lower_manifests?`, `origin`, `root` (the copy of `chain`), `copies` (the copy of every object the manifests name and of no other, at most 4,096), `start?`, `mount_slots?`, `published?`, `grants?`, `tools_release?` | `201` with the next version, or `200` with the version that already holds the same content (content-idempotent; no key needed) |
+| `GET /v1/templates/{owner}/{name}` | `version?` | `200` with one version the caller may read, else the latest: its start, slots, tools release and image digest, startup checkpoints and coverage (below) |
 | `GET /v1/templates/{owner}/{name}/versions` | `cursor`, `limit` | The versions the caller may read, oldest first |
 | `GET /v1/templates` | `cursor`, `limit` | The caller's own names, each at its latest version |
 | `DELETE /v1/templates/{owner}/{name}` | `version` (required), idempotency key | `200` with the deleted version; the latest version and the version a startup restore resolves to are `409`; `N` is never reused |
-| `POST /v1/templates/{owner}/{name}/startup` | `version?`, `vcpus?`, `mem_mib?`, `class?`, `memory_compression?`, `hydrate?` (boolean, default `true`); idempotency key | `202` with a `template_prepare` operation |
+| `POST /v1/templates/{owner}/{name}/startup` | `version?`, `vcpus?`, `mem_mib?`, `class?` (the service class of the build's sandbox), `node_class?` (`{restore_format: {family, revision, virt?}, cpu_template}`: the class of node that builds), `memory_compression?`, `hydrate?` (boolean, default `true`); idempotency key | `202` with a `template_prepare` operation; a repeat of the key answers that operation whatever room the cell has; `409` where no node that takes work is of the class or can boot the version; `503` where those that can have no room |
 | `PUT /v1/templates/{owner}/{name}/distribution` | `level` (`head`, `hot`, `disk`, `full`), `flat_disk?`, `flat_memory?`; idempotency key | `200`; `400` for a settled form at a level that does not take it; `503` when the cell's 1,024 entries are full |
 | `GET .../distribution` | — | The level asked and the nodes that hold each level and settled form |
 | `DELETE .../distribution` | idempotency key | `200`: nodes are no longer asked to hold the name ahead of starts (a withdrawal the name keeps for later versions) |
+
+The images of a registration are checked together before the store is asked, and a refusal (`400`) names the digest it is about: the manifest
+is an image manifest and has the digest named; `chain` is the document it names; the root is an overlay's upper or a whole disk; and
+`lower_manifests` holds the manifest of each image the document names and no other. The version's `virtual_size` and `runtime` are read
+from the document and stated by every read of the version. A document that names no runtime is of a Linux guest that takes the tools
+release's only architecture, refused with `409` where the release has more.
+
+Every read of a version states of each startup checkpoint its node `class`, whether it is `ready`, and `nodes`: how many nodes that take
+the caller's creates now restore it. `coverage` lists the node classes of the cell, `{class, nodes, covered}`, with `covered: true` where some
+ready checkpoint of the version restores on a node of the class: a class with `false` is what a startup build is asked for, by naming it as
+`node_class`. `nodes` and `coverage` are counted at the read by the rule that places a create, and are absent while the replica hears no node.
+`published` is true for a version registered as published.
 
 A startup checkpoint is cut once the readiness probe passes and the node's settle ends. The node waits for no service the
 probe does not cover, and a restore runs no probe: a template whose services go on starting after its probe passes is captured
@@ -52,4 +64,4 @@ A mount slot: `name`, `provider`, `access`, `guest_path?`, `volume?`, `required?
 | `DELETE /v1/warm-profiles/{profile_id}` | idempotency key | `200` with the final profile; its stock is retired by the controller |
 
 A tenant holds at most 8 profiles, one per source text; the sum of counts is at most the tenant's quota limit (`429 quota_exceeded` past
-it); a bare template name is refused.
+it); a bare template name is refused. A `PUT` of the settings that are there changes nothing; one that changes a setting forgets `last_failure`.

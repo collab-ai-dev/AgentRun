@@ -253,9 +253,9 @@ pub(crate) fn export_table_of(
     Some(table)
 }
 
-/// The toolkit mounts, export path and exports a capture of `entry` keeps in its checkpoint;
-/// none where the run had neither a toolkit mount nor an export path.
-pub(crate) fn captured_toolkits(entry: &agentrun_node_store::SandboxEntry) -> Option<ToolkitStart> {
+/// The toolkit mounts, export path and exports of a row: what a capture of it keeps in its
+/// checkpoint. None where the run had neither a toolkit mount nor an export path.
+pub fn row_toolkits(entry: &agentrun_node_store::SandboxEntry) -> Option<ToolkitStart> {
     let exports = exports_of(entry);
     let start = ToolkitStart {
         mounts: toolkits_of(entry),

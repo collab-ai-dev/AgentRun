@@ -50,7 +50,9 @@ max_concurrent_restores = 1024
 stop_drain_secs = 10
 # A Landlock ruleset for the network and remote processes and the egress workers. The default is
 # `off`; `auto` here confines them where the kernel has Landlock and runs them unconfined where it
-# does not, and `on` refuses a start without it.
+# does not, and `on` refuses a start without it. The network process reads the whole directory of
+# each of its own files (this file, its keys, its TLS files): the network unit's drop-in hides the
+# other processes' secrets there, and a file added beside them belongs in its list.
 landlock = "auto"
 # The whole of one exchange with an API server, its bounded body included (1 to 60).
 control_request_timeout_secs = 5
@@ -70,8 +72,7 @@ background = 8
 # the creates admitted here that wait for one of `node.placement_workers` (at least that many): one
 # past it is refused as busy and placed on another node. A burst of N restores on one node
 # therefore needs `worker_queue_capacity` of at least N less the placement workers: 256 beside the
-# 240 workers of a 240-CPU host hold 496 of a burst of 1,000. `mailbox_capacity` is the commands
-# the placement actor holds unread; a sender waits while it is full. `event_capacity` is the
+# 240 workers of a 240-CPU host hold 496 of a burst of 1,000. `event_capacity` is the
 # offers and ticket ends kept for the slowest channel; a channel further behind is ended and
 # reopened. `tickets` is the wait tickets the node holds, and `tickets_per_scheduler`,
 # `tickets_per_tenant`, `live_offers` and `scheduling_classes` are each in 1 to `tickets`. One
@@ -79,7 +80,6 @@ background = 8
 # node of one replica or one tenant.
 [node.placement]
 worker_queue_capacity = 256
-mailbox_capacity = 256
 event_capacity = 1024
 tickets = 256
 tickets_per_scheduler = 128
@@ -386,8 +386,12 @@ response_piece_mib = 2
 device_ring_threads = 64
 device_io_threads = 64
 device_read_threads = 64
-# Each node of a host takes a metrics port of its own.
+# Each node of a host takes a metrics port of its own. A listener that other hosts reach needs the
+# scraper's token, a secret file with one a line that this process can read, or the word that it is
+# open; so does the network process's below.
 metrics_listen = "127.0.0.1:2677"
+# metrics_token_file = "/etc/agentrun/remote-metrics.token"
+# metrics_open = false
 memory_read_ahead_kib = 128
 
 [remote_block]
@@ -501,6 +505,8 @@ deny_always_file = "/etc/agentrun/deny-always.list"
 internal_allow_file = "/etc/agentrun/internal-allow.list"
 serving_threads = 16
 metrics_listen = "127.0.0.1:2676"
+# metrics_token_file = "/etc/agentrun/net-metrics.token"
+# metrics_open = false
 
 # Native networking: off by default, and required with Firecracker. Its accounts, mark range and
 # claim directory have no default and are required with it.
@@ -549,10 +555,17 @@ advertise = "node-a-01.example.net:8443"
 transport = "tls"
 max_node_connections = 65536
 max_sandbox_connections = 1024
+# The public ingress must wait longer than this node: its `response_header_timeout_ms` is above
+# four times `handshake_timeout_ms` plus 60 s for a wake plus `response_header_timeout_ms`, and its
+# `request_idle_timeout_ms` is above `stream_idle_timeout_secs`.
 handshake_timeout_ms = 5000
 response_header_timeout_ms = 30000
 stream_idle_timeout_secs = 610
+# The most that a caller of a port stream may ask for instead: the desktop gateway asks for a day,
+# because it knows by its own pings whether its browser is there.
+port_stream_idle_max_secs = 86400
 agent_silence_secs = 45
+# One key a line, or two while the cell changes it, the newer first.
 forwarded_metadata_key_file = "/etc/agentrun/ingress-forwarding.key"
 forwarded_metadata_max_age_secs = 30
 
@@ -659,9 +672,9 @@ hold_margin_secs = 180
 # Protection rounds: the owner node snapshots a protected sandbox each period it was busy and
 # publishes the checkpoint, so a host loss resumes it from there. At most `rounds_at_once` rounds
 # run at once; a guest that used less than `busy_cpu_permille` thousandths of one CPU over a period
-# costs no round; a due round waits at most `start_deferral_secs` while starts run. Like
-# migration's, these settings have no defaults: a node that runs the rounds names all three. These
-# values are design goals, not measured.
+# costs no round; a due round waits at most `start_deferral_secs` while starts run. A node
+# names all three or none, and with none its rounds run by these values, which are design goals, not
+# measured.
 [replica]
 rounds_at_once = 2
 busy_cpu_permille = 10

@@ -1,9 +1,9 @@
 e7534ec28fb4bd6428fbcef74d1c6bd18f9b2e9b7e3f5f95bd2e7ec50bb2b67e  ../../../../../specs/proto/common.proto
-884f98a85f7f9ea571f3be128b65913bdf5f52c75ce4ff7a73fd55b1fb5f7de1  ../../../../../specs/proto/facts.proto
-30c24767e1912fcc0147f3ee00ef6b6c2cc80407376805229466732a04cdad79  ../../../../../specs/proto/placement.proto
+8e631caa8fdbda92c9e6b47b2234bf56f423532d6cd70e35f6851c6b9af58782  ../../../../../specs/proto/facts.proto
+f592ef6e36c95faf1a3ccee2cc27924e6269f6d21ca7d786db5550b807070fb8  ../../../../../specs/proto/placement.proto
 46dabf9595a58af87200348af6aa094a32c73a23ed00dfd96e6e0bca8dad6df5  ../../../../tools/codegen/src/generate.rs
 f9473e4fa62480c9824dcc94ca759e2197c21a9c2b382951ba08ff8f7127b8c3  ../../../../tools/codegen/src/manifest.rs
 ca98b6fed11671e08b5293de772c364656f2931acb11bd757b514a70a662c99e  ../../../../tools/codegen/templates/build.rs
 ca98b6fed11671e08b5293de772c364656f2931acb11bd757b514a70a662c99e  ../../build.rs
-7e668061d082a0557af0a1e639f1c6aa2aa5a865b30c19420870e159b7cb48e5  agentrun.placement.v1.rs
-6aea0e97c083518d53901035977306643d6316d4476c4885d307e96c598f6a17  file_descriptor_set.bin
+c86e1197c98355331ac75be888488a4239491f2da47ab4610d1284c6f1742b12  agentrun.placement.v1.rs
+298abe7c1304aa34a5499b6c3951ea716e4274b911c50c1e19cb2742077003b4  file_descriptor_set.bin

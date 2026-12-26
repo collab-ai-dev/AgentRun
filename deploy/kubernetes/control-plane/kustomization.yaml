@@ -1,4 +1,4 @@
-# The control plane: the store (two replicas over PostgreSQL), the API servers, the admin worker
+# The control plane: the store (two replicas over PostgreSQL) and its nightly copy, the API servers, the admin worker
 # (two replicas; one holds the cell tenure) and the collector (dry_run as shipped).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
@@ -8,6 +8,19 @@ labels:
       app.kubernetes.io/component: control-plane
 resources:
   - store.yaml
+  - store-maintenance.yaml
   - api-server.yaml
   - admin.yaml
   - collector.yaml
+# Which build runs: a tag may name another one tomorrow. No registry has the digest of zeros, so a
+# pod waits with ErrImagePull until it is replaced by that of the image you pushed:
+#   kustomize edit set image agentrun/agentrun-store=<registry>/agentrun-store@sha256:<digest>
+images:
+  - name: agentrun/agentrun-store
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  - name: agentrun/agentrun-api-server
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  - name: agentrun/agentrun-admin
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  - name: agentrun/agentrun-collector
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000

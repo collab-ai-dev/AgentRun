@@ -20,6 +20,9 @@ fn every_close_has_its_own_code_and_a_short_reason() {
 fn only_a_transport_failure_invites_a_reconnect() {
     assert!(GatewayClose::BrowserSilent.reconnectable());
     assert!(GatewayClose::GatewayStopping.reconnectable());
+    assert!(GatewayClose::TransportEnded.reconnectable());
+    // Two pages that take the desktop from each other would never end.
+    assert!(!GatewayClose::Replaced.reconnectable());
     assert!(!GatewayClose::GuestClosed.reconnectable());
     assert!(!GatewayClose::Refused.reconnectable());
     assert!(!GatewayClose::UnsupportedMessage.reconnectable());

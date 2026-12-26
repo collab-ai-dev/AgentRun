@@ -88,6 +88,11 @@ fn a_send_order_and_a_publish_request_decode() {
         uploads: BTreeMap::from([("objects/x".to_owned(), "up-1".to_owned())]),
         peers_only: false,
         granted: Vec::new(),
+        repair: Some(CopyRepair {
+            location: "origin://o1/roots/sha256:00.c".to_owned(),
+            copies: Vec::new(),
+            stale: vec![ObjectName::Content(ObjectDigest::of_bytes(b"taken"))],
+        }),
     });
     let request = v1::Publish {
         fence: 7,

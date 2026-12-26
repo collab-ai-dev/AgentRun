@@ -5,6 +5,7 @@ use std::fmt;
 use std::time::Duration;
 
 use agentrun_api::models::{Operation, OperationState, Snapshot, SnapshotList};
+use bytes::Bytes;
 use http::Method;
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
@@ -13,7 +14,9 @@ use tokio::time::Instant;
 
 use crate::client::Client;
 use crate::endpoint::segment;
-use crate::error::{DecodeSnafu, ProtocolSnafu, ReadBodySnafu, Result, TimeoutSnafu};
+use crate::error::{
+    DecodeSnafu, InvalidArgumentSnafu, ProtocolSnafu, ReadBodySnafu, Result, TimeoutSnafu,
+};
 use crate::page::{Page, PageQuery, Pager};
 use crate::sse::{SseEvent, SseParser};
 
@@ -28,17 +31,11 @@ pub fn is_terminal(state: OperationState) -> bool {
     )
 }
 
-/// One event of an operation's stream.
-#[derive(Clone, Debug, PartialEq)]
-pub enum OperationEvent {
-    /// The operation's latest snapshot; its revision is the event's ID.
-    Snapshot(Box<Operation>),
-    /// More than one revision passed between two polls: the stream ends, and the client
-    /// refetches the snapshot.
-    RevisionGap,
-}
-
-/// An operation's server-sent event stream. An end state does not end it; a revision gap does.
+/// An operation's server-sent event stream: its newest snapshot whenever it moved.
+///
+/// It ends after an end state, and also when the server stops, after half an hour, and when the
+/// credential is no longer admitted. A caller that has seen no end state opens it again from
+/// [`OperationEvents::last_event_id`].
 pub struct OperationEvents {
     body: Incoming,
     parser: SseParser,
@@ -62,12 +59,12 @@ impl OperationEvents {
         self.last_event_id
     }
 
-    /// The next event, or `None` once the stream ended.
-    pub async fn next(&mut self) -> Option<Result<OperationEvent>> {
+    /// The next snapshot, or `None` once the stream ended.
+    pub async fn next(&mut self) -> Option<Result<Operation>> {
         loop {
             if let Some(event) = self.queue.pop_front() {
                 match self.decode(event) {
-                    Ok(Some(event)) => return Some(Ok(event)),
+                    Ok(Some(operation)) => return Some(Ok(operation)),
                     Ok(None) => continue,
                     Err(error) => {
                         self.ended = true;
@@ -116,21 +113,14 @@ impl OperationEvents {
         }
     }
 
-    fn decode(&mut self, event: SseEvent) -> Result<Option<OperationEvent>> {
+    fn decode(&mut self, event: SseEvent) -> Result<Option<Operation>> {
         if let Some(id) = event.id.as_deref().and_then(|id| id.parse::<u64>().ok()) {
             self.last_event_id = Some(id);
         }
         match event.event.as_str() {
-            "operation" => {
-                let operation: Operation =
-                    serde_json::from_str(&event.data).context(DecodeSnafu { what: "Operation" })?;
-                Ok(Some(OperationEvent::Snapshot(Box::new(operation))))
-            }
-            "revision_gap" => {
-                self.ended = true;
-                self.queue.clear();
-                Ok(Some(OperationEvent::RevisionGap))
-            }
+            "operation" => serde_json::from_str(&event.data)
+                .context(DecodeSnafu { what: "Operation" })
+                .map(Some),
             // An event type this client does not know is skipped.
             _ => Ok(None),
         }
@@ -143,6 +133,21 @@ fn operation_path(id: &str) -> Result<String> {
 }
 
 impl Client {
+    /// `GET` of the metrics that the endpoint's process serves at `path`, in the Prometheus text
+    /// format as they came. The caller's token is one that the process lets read them.
+    pub async fn metrics(&self, path: &str) -> Result<Bytes> {
+        if !path.starts_with('/') || path.contains(['?', '#']) {
+            return InvalidArgumentSnafu {
+                what: "path",
+                reason: format!("{path:?} is not a path from / without a query"),
+            }
+            .fail();
+        }
+        let mut call = self.call(Method::GET, path.to_string(), &[200]);
+        call.accept = "text/plain";
+        Ok(self.send(call).await?.body)
+    }
+
     /// `GET /v1/operations/{id}`: the operation's snapshot.
     pub async fn get_operation(&self, id: &str) -> Result<Operation> {
         self.send(self.call(Method::GET, operation_path(id)?, &[200]))
@@ -151,7 +156,7 @@ impl Client {
     }
 
     /// `GET /v1/operations/{id}/events`: the operation's event stream, from `last_event_id`
-    /// (a revision) where given.
+    /// (a revision) where given. From the revision of an end state the stream is empty.
     pub async fn operation_events(
         &self,
         id: &str,
@@ -160,7 +165,7 @@ impl Client {
         let mut call = self.call(
             Method::GET,
             format!("{}/events", operation_path(id)?),
-            &[200],
+            &[200, 204],
         );
         call.accept = "text/event-stream";
         call.last_event_id = last_event_id;

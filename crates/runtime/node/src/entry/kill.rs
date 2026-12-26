@@ -12,13 +12,15 @@ use agentrun_identity::{OperationId, SandboxId};
 use agentrun_node_store::{NodeState, OperationDraft, SandboxEntry, WriterUse};
 use agentrun_vmm_driver::Driver;
 use agentrun_vmm_driver::discovery::AdoptionExpectation;
+use snafu::ResultExt;
 
 use crate::engine::{
     Access, Core, Engine, ErrorRecord, LiveVm, OperationRequest, UnrecordedKill, applied, begin,
     failed, replay,
 };
+use crate::entry::ended::state_end;
 use crate::entry::{Mutation, SandboxView, check_run, ended_draft};
-use crate::error::{EngineError, NotFoundSnafu, NotHeldSnafu, Result};
+use crate::error::{EndedSnafu, EngineError, NotFoundSnafu, NotHeldSnafu, Result, StoreSnafu};
 use crate::kp;
 use crate::metrics::{OperationLabel, PhaseLabel, Timeline};
 
@@ -32,9 +34,31 @@ pub enum KillOutcome {
     Unrecorded(SandboxId),
 }
 
+/// Why a run is killed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KillCause {
+    /// Its sandbox ends.
+    Asked,
+    /// Its sandbox runs elsewhere by now: the row must not say that the sandbox is over.
+    Superseded,
+}
+
+/// The end reason of a run whose sandbox runs elsewhere.
+pub(crate) const SUPERSEDED: &str = "superseded";
+
 impl<D: Driver + 'static> Engine<D> {
     /// Kills a sandbox.
     pub fn kill(&self, sandbox: SandboxId, mutation: Mutation) -> Result<KillOutcome> {
+        self.kill_as(sandbox, mutation, KillCause::Asked)
+    }
+
+    /// Kills the run of a sandbox that the node holds.
+    pub(crate) fn kill_as(
+        &self,
+        sandbox: SandboxId,
+        mutation: Mutation,
+        cause: KillCause,
+    ) -> Result<KillOutcome> {
         let core = &self.core;
         core.check_alive()?;
         let mut timeline = crate::metrics::timeline(OperationLabel::VmmKill);
@@ -53,12 +77,26 @@ impl<D: Driver + 'static> Engine<D> {
                 .ok_or_else(|| NotFoundSnafu { sandbox }.build())?;
             return Ok(KillOutcome::Ended(self.view(row)));
         }
+        // A restore that still fetches has no row: it is refused for good, and an ended row
+        // beside it is the record of an earlier run, which is no answer to this kill.
+        if self.end_accepted_restore(sandbox, None, "its sandbox was killed")? {
+            return NotHeldSnafu { sandbox }.fail();
+        }
         let entry = core
             .row_any(&sandbox)?
             .ok_or_else(|| NotFoundSnafu { sandbox }.build())?;
         if entry.state == NodeState::Ended {
-            return if cancelled {
+            let own = core
+                .store
+                .shard_for(&sandbox)
+                .read(|view| view.restore_attempt(&sandbox))
+                .context(StoreSnafu)?
+                .is_none_or(|attempt| attempt.tenancy == entry.record.tenancy);
+            return if cancelled && own {
                 Ok(KillOutcome::Ended(self.view(entry)))
+            } else if own && entry.record.ended_here == Some(true) {
+                // Its row says what the store may still hold of it.
+                EndedSnafu { sandbox }.fail()
             } else {
                 NotHeldSnafu { sandbox }.fail()
             };
@@ -100,7 +138,7 @@ impl<D: Driver + 'static> Engine<D> {
             &killing,
             &mutation.operation_id,
             Some(&operation),
-            None,
+            (cause == KillCause::Superseded).then_some(SUPERSEDED),
             unfiled,
             Some(&mut timeline),
         ) {
@@ -108,6 +146,10 @@ impl<D: Driver + 'static> Engine<D> {
                 // A pause's encode ends with the paused state: a later encode writes nothing.
                 if prior == NodeState::Paused {
                     crate::entry::encode::end_pause_encode(core, sandbox);
+                }
+                // Its archive ends with it, whenever it was due.
+                if matches!(prior, NodeState::Paused | NodeState::Archiving) {
+                    core.archive_tasks.wake.notify(sandbox);
                 }
                 Ok(KillOutcome::Ended(self.view(ended)))
             }
@@ -247,7 +289,12 @@ pub(crate) fn end_run_timed<D: Driver + 'static>(
     }
     lap(PhaseLabel::NetworkRelease);
     let now = core.now_ms();
-    let draft = ended_draft(entry, reason, true, now)?;
+    let mut draft = ended_draft(entry, reason, reason != Some(SUPERSEDED), now)?;
+    state_end(
+        core,
+        &mut draft,
+        operation.map(|operation| operation.operation_id),
+    );
     let records: Vec<OperationDraft> = operation
         .map(|operation| applied(operation, None, now))
         .into_iter()

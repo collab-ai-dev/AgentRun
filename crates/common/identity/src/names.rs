@@ -37,6 +37,10 @@ fn check_base36_8(kind: &'static str, text: &str) -> Result<[u8; 8]> {
     Ok(out)
 }
 
+/// The words a draw reads at most. A uniform source gives a value out of range with probability
+/// 0.36, so 64 in a row do not happen in the life of a cell.
+pub const DRAWS_MAX: usize = 64;
+
 macro_rules! base36_8 {
     ($(#[$meta:meta])* $name:ident, $kind:literal) => {
         $(#[$meta])*
@@ -80,6 +84,21 @@ macro_rules! base36_8 {
                     value /= 36;
                 }
                 Some($name(out))
+            }
+
+            /// A uniform draw from `[0, 36^8)`: the low 42 bits of a random word, and of the next
+            /// word while they are not below `36^8`. A remainder would favour small values. `None`
+            /// when the source gave [`DRAWS_MAX`] words out of range, as only a broken one does.
+            pub fn draw<E>(
+                mut word: impl FnMut() -> std::result::Result<u64, E>,
+            ) -> std::result::Result<Option<Self>, E> {
+                for _ in 0..DRAWS_MAX {
+                    let value = word()? & ((1 << 42) - 1);
+                    if let Some(drawn) = Self::from_value(value) {
+                        return Ok(Some(drawn));
+                    }
+                }
+                Ok(None)
             }
         }
 

@@ -82,11 +82,23 @@ fn a_second_authorization_is_refused() {
 
 #[test]
 fn headers_over_64_kib_are_refused() {
-    let big = "x".repeat(MAX_HEADER_BYTES);
+    let big = "x".repeat(HEAD_BYTES);
     let mut p = parts(Method::GET, &[("host", "a")]);
     p.headers
         .insert("x-big", HeaderValue::from_str(&big).unwrap());
     assert_eq!(refused(&p), "the request's headers are larger than 64 KiB");
+}
+
+#[test]
+fn more_headers_than_the_next_hops_take_are_refused_here() {
+    let mut p = parts(Method::GET, &[("host", "a")]);
+    for n in 1..HEAD_HEADERS {
+        p.headers.append("x-many", HeaderValue::from(n));
+    }
+    assert!(check(&p).is_ok());
+    p.headers
+        .append("x-many", HeaderValue::from_static("one more"));
+    assert_eq!(refused(&p), "the request has more than 256 headers");
 }
 
 #[test]
@@ -112,7 +124,7 @@ fn an_upgrade_is_a_complete_websocket_handshake() {
             ("sec-websocket-key", KEY),
             ("sec-websocket-version", "13"),
         ],
-        // Another protocol.
+        // Another protocol, with a WebSocket's key.
         vec![
             ("host", "a"),
             ("connection", "upgrade"),
@@ -156,8 +168,6 @@ fn an_upgrade_is_a_complete_websocket_handshake() {
             ("upgrade", "websocket"),
             ("sec-websocket-key", KEY),
         ],
-        // Connection: upgrade with no Upgrade.
-        vec![("host", "a"), ("connection", "upgrade")],
     ];
     for headers in incomplete {
         assert_eq!(
@@ -169,16 +179,21 @@ fn an_upgrade_is_a_complete_websocket_handshake() {
 }
 
 #[test]
-fn connection_tokens_are_read_from_every_header() {
-    let p = parts(
-        Method::GET,
-        &[
-            ("connection", "Keep-Alive , X-Foo"),
-            ("connection", "upgrade"),
-        ],
-    );
-    assert_eq!(
-        connection_tokens(&p.headers),
-        vec!["keep-alive", "x-foo", "upgrade"]
-    );
+fn an_upgrade_to_another_protocol_is_a_plain_request() {
+    for protocol in ["h2c", "TLS/1.3, h2c", "IRC/6.9"] {
+        for method in [Method::GET, Method::POST] {
+            let asks = [
+                ("host", "a"),
+                ("connection", "Upgrade, HTTP2-Settings"),
+                ("upgrade", protocol),
+                ("http2-settings", "AAMAAABkAAQAAP__"),
+            ];
+            let shape = check(&parts(method, &asks)).unwrap();
+            assert_eq!(shape.upgrade, None, "{protocol}");
+        }
+    }
+    // Some proxies send this with every request.
+    let no_protocol = [("host", "a"), ("connection", "upgrade")];
+    let shape = check(&parts(Method::GET, &no_protocol)).unwrap();
+    assert_eq!(shape.upgrade, None);
 }

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Chain directories, the seal of a writer, the cut of a running or paused disk and its bounded drain, holds and pins, chain indexes, folds, the rebase of a running chain, the depth limit, recovery of an interrupted writer, seal, cut or fold, and release |
 | Owner area | storage |
 | Depends on | [node/disks/format.md](format.md), [node/disks/operations.md](operations.md), [node/disks/roots.md](roots.md), [lifecycle/pause-resume.md](../../lifecycle/pause-resume.md) |

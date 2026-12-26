@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Inventory. Proposed target design; no implementation exists. |
+| Status | Inventory. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Every row of sandbox-lab's safety invariants at the source checkpoint, with the AgentRun rule that keeps it, its enforcement, the test that fails when it breaks, and its anchor |
 | Owner area | architecture |
 
@@ -74,4 +74,4 @@ sandbox-lab rows: 59. Rows below: 59.
 | A-1 | Artifact state moves forward; the one step back is `purging` to `deleting` when a collector gives up a condemnation and no origin holds a purge; nothing moves an artifact back to `ready`. | check | Collection model | [architecture/invariants.md](../architecture/invariants.md#artifacts) |
 | A-2 | Only a collector holding its origin's fenced tenure deletes an origin object, only after every admitted node acknowledged the condemnation, and each delete names one physical copy. | check | Acceptance: V19 | [architecture/invariants.md](../architecture/invariants.md#artifacts) |
 | A-3 | An artifact's owner and publication are in its ID and never change; a denial looks like an absence. | check | Read authorization test | [architecture/invariants.md](../architecture/invariants.md#artifacts) |
-| W-1 | Idle warm stock belongs to its node; nobody holds its ID; a take is a create's own attempt under the create's operation. | construction | Warm model | [architecture/invariants.md](../architecture/invariants.md#warm-stock) |
+| W-1 | Idle warm stock belongs to its node; nobody holds its ID; a take is a create's own attempt under the create's operation; after a take nobody answered the create goes on under an operation of its own. | construction | Warm model | [architecture/invariants.md](../architecture/invariants.md#warm-stock) |

@@ -1,28 +1,32 @@
-//! The control process's toolkit builder: the source fetched into memory (at most
-//! [`MAX_SOURCE_BYTES`]) from a host the build's allow list names, through a resolution that
+//! The control process's toolkit builder: the source written to the build's directory as it
+//! arrives (at most [`MAX_SOURCE_BYTES`], none of it held in memory) from a host the build's allow list names, through a resolution that
 //! answers no denied address and with no redirect followed, an S3 request signed with SigV4
-//! where the source carries a key; the fetched bytes made one tar stream by the source's format;
-//! `agentrund toolkit-build` run over it as a confined child with no key; the image checked
-//! against its bound and its digest, kept under the artifact root's `toolkits/` and stored in the
-//! durable origin as a new physical copy through the remote process.
+//! where the source carries a key; `agentrund toolkit-build` run over the bytes as they were
+//! fetched, as a confined child with no key; the image checked against its bound and its digest,
+//! kept under the artifact root's `toolkits/` and stored in the durable origin as a new physical
+//! copy through the remote process.
 //!
-//! A `zip` source is read through its central directory into the tar stream. A source of the
+//! This process opens no archive: the child does. A source of the
 //! `directory` format is an S3 prefix (`s3://<bucket>/<prefix>` at its endpoint): it is listed
 //! page by page with ListObjectsV2, each request signed with SigV4 where the source carries a key,
 //! its sizes checked against the bounds before any object is read, and each object written into
 //! the tar stream as a file of mode 0644 at its key below the prefix.
 
-use std::io::{Read, Write};
-use std::net::{IpAddr, ToSocketAddrs};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use agentrun_domain::{SourceUrl, fetch_host};
 use agentrun_internal_api::models as internal;
+use agentrun_network_policy::{Cidr, DenySet, Destination, Nat64Prefix};
 use agentrun_node::subsystems::RemoteChannel;
 use agentrun_node_api::toolkits::{BuiltToolkit, ToolkitBuilder};
+use agentrun_origin::AddressFilter;
 use sha2::Digest as _;
+
+use crate::command::{Confinement, SourceForm};
 
 /// The most bytes a source is fetched to.
 pub const MAX_SOURCE_BYTES: u64 = 64 << 20;
@@ -33,21 +37,27 @@ pub const MAX_SOURCE_ENTRIES: usize = 65_536;
 /// The bound of one source request's head and of each frame of its body.
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The most bytes of one page of a listing: a page names at most 1,000 keys of 1,024 bytes.
+const MAX_LISTING_BYTES: u64 = 8 << 20;
+
 /// Fetches a build's source.
 pub trait SourceFetch: Send + Sync {
-    /// The source's bytes, at most [`MAX_SOURCE_BYTES`], before `deadline`.
+    /// Writes the source's bytes, at most [`MAX_SOURCE_BYTES`], to `into` as they arrive, before
+    /// `deadline`.
     fn fetch(
         &self,
         source: &internal::NodeToolkitSource,
         deadline: Instant,
-    ) -> Result<Vec<u8>, String>;
+        into: &mut dyn Write,
+    ) -> Result<(), String>;
 
-    /// The tar stream of a `directory` source: its prefix listed and each object an entry.
+    /// Writes the tar stream of a `directory` source: its prefix listed and each object an entry.
     fn fetch_directory(
         &self,
         _source: &internal::NodeToolkitSource,
         _deadline: Instant,
-    ) -> Result<Vec<u8>, String> {
+        _into: &mut dyn Write,
+    ) -> Result<(), String> {
         Err("this build lists no directory source".to_owned())
     }
 }
@@ -111,98 +121,47 @@ pub fn check_listing(
     Ok(())
 }
 
-/// The tar stream of a listed prefix: each object read by `read` (its key and listed size) and
-/// written as a file of mode 0644 at its name. The listed sizes and the count are checked
-/// against `max_bytes` and `max_entries` before any object is read; an object that is not its
+/// Writes the tar stream of a listed prefix to `into`: each object opened by `open` (by its key)
+/// and copied as a file of mode 0644 at its name. The listed sizes and the count are checked
+/// against `max_bytes` and `max_entries` before any object is opened; an object that is not its
 /// listed size is refused.
-pub fn directory_tar(
+pub fn directory_tar<R: Read>(
     objects: &[(String, String, u64)],
     max_bytes: u64,
     max_entries: usize,
-    mut read: impl FnMut(&str, u64) -> Result<Vec<u8>, String>,
-) -> Result<Vec<u8>, String> {
+    into: &mut dyn Write,
+    mut open: impl FnMut(&str) -> Result<R, String>,
+) -> Result<(), String> {
     check_listing(objects, max_bytes, max_entries)?;
-    let mut builder = tar::Builder::new(Vec::new());
+    let mut builder = tar::Builder::new(into);
     for (key, name, size) in objects {
-        let bytes = read(key, *size)?;
-        if bytes.len() as u64 != *size {
-            return Err(format!(
-                "{key} is {} bytes, not the {size} its listing names",
-                bytes.len()
-            ));
-        }
+        // One byte past its size tells an object that is longer.
+        let mut bytes = Counted(open(key)?.take(size + 1), 0);
         let mut header = tar::Header::new_gnu();
         header.set_size(*size);
         header.set_mode(0o644);
         header.set_entry_type(tar::EntryType::Regular);
         header.set_cksum();
         builder
-            .append_data(&mut header, name, bytes.as_slice())
+            .append_data(&mut header, name, &mut bytes)
             .map_err(|error| format!("the source's entry {name}: {error}"))?;
+        if bytes.1 != *size {
+            return Err(format!("{key} is not the {size} bytes its listing names"));
+        }
     }
     builder
-        .into_inner()
+        .finish()
         .map_err(|error| format!("the source's stream: {error}"))
 }
 
-/// The source's URL as a build reads it: its scheme, host, port and path.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SourceUrl {
-    /// `http`, `https` or `s3`.
-    pub scheme: String,
-    /// The host (for `s3`, the bucket).
-    pub host: String,
-    /// The port named, if any.
-    pub port: Option<u16>,
-    /// The path, `/` first.
-    pub path: String,
-}
+/// A reader, and how much was read of it.
+struct Counted<R>(R, u64);
 
-impl SourceUrl {
-    /// Parses `url`; a query or a fragment is dropped (no record keeps either).
-    pub fn parse(url: &str) -> Result<SourceUrl, String> {
-        let (scheme, rest) = url
-            .split_once("://")
-            .ok_or_else(|| "the source is no absolute URL".to_owned())?;
-        let scheme = scheme.to_ascii_lowercase();
-        if !matches!(scheme.as_str(), "http" | "https" | "s3") {
-            return Err(format!("a source of scheme {scheme} is not fetched"));
-        }
-        let rest = rest.split(['?', '#']).next().unwrap_or_default();
-        let (authority, path) = match rest.find('/') {
-            Some(at) => (&rest[..at], &rest[at..]),
-            None => (rest, "/"),
-        };
-        if authority.contains('@') {
-            return Err("a source URL names no user".to_owned());
-        }
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((host, port)) if !host.ends_with(']') || authority.starts_with('[') => {
-                let port = port
-                    .parse::<u16>()
-                    .map_err(|_| format!("{port:?} is no port"))?;
-                (host, Some(port))
-            }
-            _ => (authority, None),
-        };
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        if host.is_empty() {
-            return Err("the source names no host".to_owned());
-        }
-        Ok(SourceUrl {
-            scheme,
-            host: host.to_ascii_lowercase(),
-            port,
-            path: path.to_owned(),
-        })
-    }
-
-    /// The last segment of the path: the name a single file takes in the image.
-    pub fn file_name(&self) -> Option<&str> {
-        self.path
-            .rsplit('/')
-            .next()
-            .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.0.read(buffer)?;
+        self.1 += read as u64;
+        Ok(read)
     }
 }
 
@@ -211,78 +170,74 @@ pub fn host_allowed(host: &str, allowed: &[String]) -> bool {
     allowed.iter().any(|entry| entry.eq_ignore_ascii_case(host))
 }
 
-/// Whether a build may reach `address`: never loopback, link-local (the instance metadata
-/// address included), unspecified, multicast or broadcast, in either family.
-pub fn address_allowed(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(v4) => {
-            !(v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_broadcast())
-        }
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return address_allowed(IpAddr::V4(mapped));
-            }
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80)
-        }
-    }
+/// The addresses a build reads its source from: those a guest of this node could be allowed, so
+/// never the node itself, the instance's metadata, or a private range the operator did not open.
+pub fn reachable(deny: Arc<DenySet>) -> AddressFilter {
+    let nat64: Vec<Nat64Prefix> = Cidr::parse(Nat64Prefix::WELL_KNOWN)
+        .and_then(Nat64Prefix::new)
+        .into_iter()
+        .collect();
+    AddressFilter::new(move |address| !deny.denies(&Destination::of(address, &nat64)))
 }
 
-/// The source's bytes as one tar stream, by its format: a tar as it is, a gzipped tar or a zip
-/// archive unpacked, a file (or an archive not extracted) as the one entry `name`, mode 0644.
-pub fn tar_of(
-    bytes: Vec<u8>,
-    format: internal::NodeToolkitFormat,
-    extract: bool,
-    name: &str,
-) -> Result<Vec<u8>, String> {
+/// What the fetched bytes of `request` are, for the child that reads them. A source kept as it is
+/// has the name `name`; a `directory` source was made a tar stream as it was fetched.
+pub fn source_form(request: &internal::NodeToolkitBuildRequest, name: &str) -> SourceForm {
     use internal::NodeToolkitFormat as F;
-    let one_file = |bytes: Vec<u8>| -> Result<Vec<u8>, String> {
-        let mut builder = tar::Builder::new(Vec::new());
-        let mut header = tar::Header::new_gnu();
-        header.set_size(bytes.len() as u64);
-        header.set_mode(0o644);
-        header.set_entry_type(tar::EntryType::Regular);
-        header.set_cksum();
-        builder
-            .append_data(&mut header, name, bytes.as_slice())
-            .map_err(|error| format!("the source's entry: {error}"))?;
-        builder
-            .into_inner()
-            .map_err(|error| format!("the source's stream: {error}"))
-    };
-    match (format, extract) {
-        (F::File, _) | (F::Tar | F::TarGz | F::Zip, false) => one_file(bytes),
-        (F::Tar, true) => Ok(bytes),
-        (F::TarGz, true) => {
-            let mut out = Vec::new();
-            flate2::read::GzDecoder::new(bytes.as_slice())
-                .take(MAX_SOURCE_BYTES.saturating_mul(4))
-                .read_to_end(&mut out)
-                .map_err(|error| format!("the source does not gunzip: {error}"))?;
-            Ok(out)
-        }
-        (F::Zip, true) => {
-            crate::toolkit_zip::tar_of_zip(&bytes, MAX_SOURCE_BYTES.saturating_mul(4))
-        }
-        // The listing made the stream already.
-        (F::Directory, _) => Ok(bytes),
+    match (request.format, request.extract) {
+        (F::Tar, true) | (F::Directory, _) => SourceForm::Tar,
+        (F::TarGz, true) => SourceForm::TarGz,
+        (F::Zip, true) => SourceForm::Zip,
+        (F::File, _) | (F::Tar | F::TarGz | F::Zip, false) => SourceForm::File(name.to_owned()),
     }
 }
 
-/// The confined child's command: `agentrund toolkit-build` and its confinement.
+/// The command of a confined child: `agentrund` and how the child confines itself.
 #[derive(Clone, Debug)]
 pub struct ChildCommand {
     /// The `agentrund` binary.
     pub program: PathBuf,
-    /// The confinement words (`--netns`, `--user`, `--heap-mib`).
-    pub confinement: Vec<String>,
+    /// What the child gives up before it reads its input.
+    pub confinement: Confinement,
+}
+
+impl ChildCommand {
+    /// Gives `path` to the account the child runs as, so that the child can make files in it.
+    fn give(&self, path: &Path) -> Result<(), String> {
+        let Some(held) = &self.confinement.held else {
+            return Ok(());
+        };
+        std::os::unix::fs::chown(path, Some(held.user.0), Some(held.user.1))
+            .map_err(|error| format!("give {} to the build's account: {error}", path.display()))
+    }
+
+    /// Takes back the file at `path` that the child made: a regular file under that one name.
+    /// Whatever else stands there is not opened.
+    fn take(&self, path: &Path) -> Result<std::fs::File, String> {
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nofollow())
+            .open(path)
+            .map_err(|error| format!("open {}: {error}", path.display()))?;
+        let found = file
+            .metadata()
+            .map_err(|error| format!("read {}: {error}", path.display()))?;
+        if !found.is_file() || found.nlink() != 1 {
+            return Err(format!("{} is not a file of its own", path.display()));
+        }
+        if self.confinement.held.is_some() {
+            std::os::unix::fs::fchown(&file, Some(0), Some(0))
+                .map_err(|error| format!("take {} back: {error}", path.display()))?;
+        }
+        Ok(file)
+    }
+}
+
+/// The open flags that follow no link and wait for no writer of a pipe.
+fn nofollow() -> i32 {
+    use rustix::fs::OFlags;
+    (OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed()
 }
 
 /// What the child prints.
@@ -292,6 +247,19 @@ struct ChildReport {
     size_bytes: u64,
 }
 
+/// The durable origin the images are stored in.
+#[derive(Clone, Debug)]
+pub struct ImageStore {
+    /// The origin's configured ID.
+    pub origin_id: String,
+    /// The remote process, which writes to it.
+    pub remote: RemoteChannel,
+}
+
+/// The image and the spill directory of a build, in its work directory.
+const IMAGE: &str = "image.erofs";
+const SPILL: &str = "tree";
+
 /// Builds with the daemon's own parts.
 pub struct DaemonToolkitBuilder {
     /// The fetch of the source.
@@ -300,8 +268,8 @@ pub struct DaemonToolkitBuilder {
     pub child: ChildCommand,
     /// Where the images are kept: the artifact root's `toolkits/`.
     pub toolkits: PathBuf,
-    /// The remote process, which stores the image in the durable origin.
-    pub remote: Option<RemoteChannel>,
+    /// Where an image is stored for the other nodes; none where this node has no origin.
+    pub store: Option<ImageStore>,
 }
 
 impl std::fmt::Debug for DaemonToolkitBuilder {
@@ -313,16 +281,14 @@ impl std::fmt::Debug for DaemonToolkitBuilder {
     }
 }
 
-fn sha256_file(path: &Path) -> Result<(String, u64), String> {
-    let mut file =
-        std::fs::File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
+fn sha256_of(mut file: std::fs::File) -> Result<(String, u64), String> {
     let mut hasher = sha2::Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
     let mut size = 0u64;
     loop {
         let read = file
             .read(&mut buffer)
-            .map_err(|error| format!("read {}: {error}", path.display()))?;
+            .map_err(|error| format!("read the image: {error}"))?;
         if read == 0 {
             break;
         }
@@ -333,28 +299,28 @@ fn sha256_file(path: &Path) -> Result<(String, u64), String> {
 }
 
 impl DaemonToolkitBuilder {
+    /// Runs the child in `work`, over the source in `source`. It is given names in that directory
+    /// alone: its account reaches no path of the node.
     fn run_child(
         &self,
         request: &internal::NodeToolkitBuildRequest,
-        stream: &Path,
-        out: &Path,
+        source: std::fs::File,
+        form: &SourceForm,
         work: &Path,
     ) -> Result<ChildReport, String> {
-        let stdin = std::fs::File::open(stream).map_err(|error| error.to_string())?;
         let output = Command::new(&self.child.program)
+            .current_dir(work)
             .arg("toolkit-build")
             .arg("--operation")
             .arg(request.operation_id.to_string())
-            .arg("--out")
-            .arg(out)
-            .arg("--work")
-            .arg(work)
+            .args(["--out", IMAGE, "--work", SPILL])
+            .args(form.words())
             .arg("--owner")
             .arg(format!("{}:{}", request.owner.uid, request.owner.gid))
             .arg("--max-image-bytes")
             .arg(request.max_image_bytes.to_string())
-            .args(&self.child.confinement)
-            .stdin(Stdio::from(stdin))
+            .args(self.child.confinement.words())
+            .stdin(Stdio::from(source))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
@@ -379,44 +345,40 @@ impl ToolkitBuilder for DaemonToolkitBuilder {
         request: &internal::NodeToolkitBuildRequest,
         deadline: Instant,
     ) -> Result<BuiltToolkit, String> {
-        let url = SourceUrl::parse(&request.source.url)?;
-        if !host_allowed(&url.host, &request.allowed_hosts) {
-            return Err(format!("the source's host {} is not allowed", url.host));
+        let server = server_of(&request.source)?;
+        if !host_allowed(&server.host, &request.allowed_hosts) {
+            return Err(format!("the source's host {} is not allowed", server.host));
         }
-        if let Some(endpoint) = &request.source.endpoint {
-            let endpoint = SourceUrl::parse(endpoint)?;
-            if !host_allowed(&endpoint.host, &request.allowed_hosts) {
-                return Err(format!(
-                    "the source's endpoint {} is not allowed",
-                    endpoint.host
-                ));
-            }
-        }
-        let bytes = if request.format == internal::NodeToolkitFormat::Directory {
-            self.fetch.fetch_directory(&request.source, deadline)?
-        } else {
-            self.fetch.fetch(&request.source, deadline)?
-        };
+        let url = SourceUrl::parse(&request.source.url).map_err(|error| error.to_string())?;
         let name = url.file_name().unwrap_or("toolkit");
-        let stream = tar_of(bytes, request.format, request.extract, name)?;
+        let form = source_form(request, name);
         let work = self
             .toolkits
             .join(".builds")
             .join(request.operation_id.to_string());
         std::fs::create_dir_all(&work).map_err(|error| error.to_string())?;
         let cleanup = WorkDir(work.clone());
-        let input = work.join("source.tar");
-        std::fs::File::create(&input)
-            .and_then(|mut file| file.write_all(&stream))
-            .map_err(|error| format!("stage the source: {error}"))?;
-        drop(stream);
-        let image = work.join("image.erofs");
+        let input = work.join("source");
+        let mut staged =
+            std::fs::File::create(&input).map_err(|error| format!("stage the source: {error}"))?;
+        if request.format == internal::NodeToolkitFormat::Directory {
+            self.fetch
+                .fetch_directory(&request.source, deadline, &mut staged)?;
+        } else {
+            self.fetch.fetch(&request.source, deadline, &mut staged)?;
+        }
+        drop(staged);
+        let source = std::fs::File::open(&input)
+            .map_err(|error| format!("open the staged source: {error}"))?;
         // The child makes its spill files in the directory it is given, and makes no directory.
-        let spill = work.join("tree");
+        let spill = work.join(SPILL);
         std::fs::create_dir_all(&spill)
             .map_err(|error| format!("make the build's spill directory: {error}"))?;
-        let report = self.run_child(request, &input, &image, &spill)?;
-        let (digest, size) = sha256_file(&image)?;
+        self.child.give(&spill)?;
+        self.child.give(&work)?;
+        let report = self.run_child(request, source, &form, &work)?;
+        let image = work.join(IMAGE);
+        let (digest, size) = sha256_of(self.child.take(&image)?)?;
         if digest != report.digest || size != report.size_bytes {
             return Err("the image is not what the build's child reported".to_owned());
         }
@@ -433,18 +395,20 @@ impl ToolkitBuilder for DaemonToolkitBuilder {
             .map_err(|error| format!("the image's name: {error}"))?;
         let copy = agentrun_origin::PhysicalCopy::mint(name);
         let key = copy.key();
-        let remote = self
-            .remote
+        let store = self
+            .store
             .as_ref()
-            .ok_or_else(|| "this node runs no remote process: no image is stored".to_owned())?;
+            .ok_or_else(|| "this node has no durable origin: no image is stored".to_owned())?;
         let bound = deadline.saturating_duration_since(Instant::now());
-        remote
+        store
+            .remote
             .store_file(&key, &kept, size, &digest, bound)
             .map_err(|error| format!("store the image: {error}"))?;
         drop(cleanup);
         Ok(BuiltToolkit {
             digest,
             size_bytes: size,
+            origin_id: store.origin_id.clone(),
             origin: key,
         })
     }
@@ -459,39 +423,48 @@ impl Drop for WorkDir {
     }
 }
 
-/// The fetch over HTTP(S) of the origin client: each address the host resolves to is checked
-/// first, no redirect is followed, and a source with a key is signed with SigV4 (an `s3://`
+/// The fetch over HTTPS of the origin client: only an address the node's guests could reach is
+/// dialled, no redirect is followed, and a source with a key is signed with SigV4 (an `s3://`
 /// source read path-style at its endpoint).
-#[derive(Debug, Default)]
-pub struct HttpSourceFetch;
+#[derive(Debug)]
+pub struct HttpSourceFetch {
+    reachable: AddressFilter,
+}
 
-/// Checks that `host` resolves only to addresses a build reaches.
-fn check_reachable(url: &SourceUrl) -> Result<(), String> {
-    let port = url
-        .port
-        .unwrap_or(if url.scheme == "http" { 80 } else { 443 });
-    let addresses: Vec<_> = (url.host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|error| format!("{} does not resolve: {error}", url.host))?
-        .collect();
-    if addresses.is_empty()
-        || addresses
-            .iter()
-            .any(|address| !address_allowed(address.ip()))
-    {
-        return Err(format!(
-            "{} resolves to an address no build reaches",
-            url.host
-        ));
+impl HttpSourceFetch {
+    /// A fetch that dials no address of `deny`.
+    pub fn new(deny: Arc<DenySet>) -> Self {
+        HttpSourceFetch {
+            reachable: reachable(deny),
+        }
     }
-    Ok(())
+
+    fn client(&self) -> Result<(tokio::runtime::Runtime, agentrun_origin::OriginClient), String> {
+        let settings = agentrun_origin::ClientSettings {
+            max_response_bytes: MAX_SOURCE_BYTES,
+            max_redirects: 0,
+            ..agentrun_origin::ClientSettings::default()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())?;
+        let client = runtime
+            .block_on(async {
+                agentrun_origin::OriginClient::within(settings, self.reachable.clone())
+            })
+            .map_err(|error| error.to_string())?;
+        Ok((runtime, client))
+    }
+}
+
+/// The server a source is read from.
+fn server_of(source: &internal::NodeToolkitSource) -> Result<SourceUrl, String> {
+    fetch_host(&source.url, source.endpoint.as_deref()).map_err(|error| error.to_string())
 }
 
 /// The signer of a source that carries a key.
-fn signer_of(
-    source: &internal::NodeToolkitSource,
-    https: bool,
-) -> Option<agentrun_origin::SigV4Authorizer> {
+fn signer_of(source: &internal::NodeToolkitSource) -> Option<agentrun_origin::SigV4Authorizer> {
     source.access_key_id.as_ref().map(|key| {
         agentrun_origin::SigV4Authorizer::new(
             Arc::new(agentrun_origin::Credentials::new(
@@ -501,19 +474,37 @@ fn signer_of(
                 None,
             )),
             source.region.as_deref().unwrap_or("us-east-1"),
-            https,
+            true,
         )
     })
 }
 
-/// One signed `GET` of `target`, at most `max` bytes of answer, before `deadline`.
-async fn get(
-    client: &agentrun_origin::OriginClient,
+/// The answer of a source's server, read as its frames arrive.
+struct SourceBody<'a> {
+    runtime: &'a tokio::runtime::Runtime,
+    body: agentrun_origin::ResponseBody,
+    frame: bytes::Bytes,
+}
+
+impl Read for SourceBody<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.frame.is_empty() {
+            let next = self.runtime.block_on(self.body.next_frame());
+            self.frame = next.map_err(io::Error::other)?.unwrap_or_default();
+        }
+        let read = buffer.len().min(self.frame.len());
+        buffer[..read].copy_from_slice(&self.frame.split_to(read));
+        Ok(read)
+    }
+}
+
+/// One signed `GET` of `target`, whose whole answer comes before `deadline`.
+fn get<'a>(
+    (runtime, client): &'a (tokio::runtime::Runtime, agentrun_origin::OriginClient),
     signer: Option<&agentrun_origin::SigV4Authorizer>,
     target: &str,
     deadline: Instant,
-    max: u64,
-) -> Result<Vec<u8>, String> {
+) -> Result<SourceBody<'a>, String> {
     let uri: http::Uri = target
         .parse()
         .map_err(|error| format!("the source's URI: {error}"))?;
@@ -525,39 +516,18 @@ async fn get(
     );
     request.deadline = Some(tokio::time::Instant::from_std(deadline));
     let auth = signer.map(|signer| signer as &dyn agentrun_origin::Authorize);
-    let mut response = client
-        .send(request, auth)
-        .await
+    let response = runtime
+        .block_on(client.send(request, auth))
         .map_err(|error| error.to_string())?;
     let status = response.status.as_u16();
     if !(200..300).contains(&status) {
         return Err(format!("the source answered {status}"));
     }
-    let bytes = response
-        .body
-        .collect()
-        .await
-        .map_err(|error| error.to_string())?;
-    if bytes.len() as u64 > max {
-        return Err(format!("the source is past {max} bytes"));
-    }
-    Ok(bytes.to_vec())
-}
-
-fn client() -> Result<(tokio::runtime::Runtime, agentrun_origin::OriginClient), String> {
-    let settings = agentrun_origin::ClientSettings {
-        max_response_bytes: MAX_SOURCE_BYTES,
-        max_redirects: 0,
-        ..agentrun_origin::ClientSettings::default()
-    };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    let client = runtime
-        .block_on(async { agentrun_origin::OriginClient::new(settings) })
-        .map_err(|error| error.to_string())?;
-    Ok((runtime, client))
+    Ok(SourceBody {
+        runtime,
+        body: response.body,
+        frame: bytes::Bytes::new(),
+    })
 }
 
 impl SourceFetch for HttpSourceFetch {
@@ -565,113 +535,96 @@ impl SourceFetch for HttpSourceFetch {
         &self,
         source: &internal::NodeToolkitSource,
         deadline: Instant,
-    ) -> Result<Vec<u8>, String> {
-        let url = SourceUrl::parse(&source.url)?;
-        let target = match url.scheme.as_str() {
-            "s3" => {
-                let endpoint = source
-                    .endpoint
-                    .as_deref()
-                    .ok_or_else(|| "an s3 source names its endpoint".to_owned())?;
-                format!(
-                    "{}/{}{}",
-                    endpoint.trim_end_matches('/'),
-                    url.host,
-                    url.path
-                )
-            }
-            _ => source
-                .url
-                .split(['?', '#'])
-                .next()
-                .unwrap_or_default()
-                .to_owned(),
+        into: &mut dyn Write,
+    ) -> Result<(), String> {
+        server_of(source)?;
+        let url = SourceUrl::parse(&source.url).map_err(|error| error.to_string())?;
+        let target = match &source.endpoint {
+            Some(endpoint) => format!(
+                "{}/{}{}",
+                endpoint.trim_end_matches('/'),
+                url.host,
+                url.path
+            ),
+            // With its query: the key of a presigned URL is in it.
+            None => source.url.split('#').next().unwrap_or_default().to_owned(),
         };
-        let reached = SourceUrl::parse(&target)?;
-        check_reachable(&reached)?;
-        let signer = signer_of(source, reached.scheme == "https");
-        let (runtime, client) = client()?;
-        runtime.block_on(get(
-            &client,
-            signer.as_ref(),
-            &target,
-            deadline,
-            MAX_SOURCE_BYTES,
-        ))
+        let signer = signer_of(source);
+        let client = self.client()?;
+        let body = get(&client, signer.as_ref(), &target, deadline)?;
+        let copied = io::copy(&mut body.take(MAX_SOURCE_BYTES + 1), into)
+            .map_err(|error| format!("read the source: {error}"))?;
+        if copied > MAX_SOURCE_BYTES {
+            return Err(format!("the source is past {MAX_SOURCE_BYTES} bytes"));
+        }
+        Ok(())
     }
 
     fn fetch_directory(
         &self,
         source: &internal::NodeToolkitSource,
         deadline: Instant,
-    ) -> Result<Vec<u8>, String> {
-        let url = SourceUrl::parse(&source.url)?;
-        if url.scheme != "s3" {
-            return Err("a directory source is an s3:// prefix".to_owned());
-        }
-        let endpoint = source
-            .endpoint
-            .as_deref()
-            .ok_or_else(|| "an s3 source names its endpoint".to_owned())?
-            .trim_end_matches('/')
-            .to_owned();
-        let reached = SourceUrl::parse(&endpoint)?;
-        check_reachable(&reached)?;
-        let signer = signer_of(source, reached.scheme == "https");
+        into: &mut dyn Write,
+    ) -> Result<(), String> {
+        server_of(source)?;
+        let url = SourceUrl::parse(&source.url).map_err(|error| error.to_string())?;
+        let Some(endpoint) = &source.endpoint else {
+            return Err("a directory source is a prefix of a bucket".to_owned());
+        };
+        let endpoint = endpoint.trim_end_matches('/').to_owned();
+        let signer = signer_of(source);
         let prefix = url.path.trim_start_matches('/').to_owned();
         let bucket = agentrun_origin::sigv4::uri_encode(&url.host, true);
-        let (runtime, client) = client()?;
-        runtime.block_on(async {
-            let mut objects = Vec::new();
-            let mut token: Option<String> = None;
-            loop {
-                let mut query = format!(
-                    "list-type=2&prefix={}",
-                    agentrun_origin::sigv4::uri_encode(&prefix, true)
-                );
-                if let Some(token) = &token {
-                    query.push_str("&continuation-token=");
-                    query.push_str(&agentrun_origin::sigv4::uri_encode(token, true));
-                }
-                let target = format!("{endpoint}/{bucket}?{query}");
-                let answer = get(
-                    &client,
-                    signer.as_ref(),
-                    &target,
-                    deadline,
-                    MAX_SOURCE_BYTES,
-                )
-                .await?;
-                let text =
-                    String::from_utf8(answer).map_err(|_| "a listing is not UTF-8".to_owned())?;
-                let page = listing_page(&text, &prefix)?;
-                objects.extend(page.objects);
-                if objects.len() > MAX_SOURCE_ENTRIES {
-                    return Err(format!(
-                        "the source lists more than {MAX_SOURCE_ENTRIES} entries"
-                    ));
-                }
-                match page.next {
-                    Some(next) => token = Some(next),
-                    None => break,
-                }
+        let client = self.client()?;
+        let mut objects = Vec::new();
+        let mut token: Option<String> = None;
+        loop {
+            let mut query = format!(
+                "list-type=2&prefix={}",
+                agentrun_origin::sigv4::uri_encode(&prefix, true)
+            );
+            if let Some(token) = &token {
+                query.push_str("&continuation-token=");
+                query.push_str(&agentrun_origin::sigv4::uri_encode(token, true));
             }
-            check_listing(&objects, MAX_SOURCE_BYTES, MAX_SOURCE_ENTRIES)?;
-            let mut reads = Vec::with_capacity(objects.len());
-            for (key, _, size) in &objects {
-                let target = format!(
-                    "{endpoint}/{bucket}/{}",
-                    agentrun_origin::sigv4::uri_encode(key, false)
-                );
-                reads.push(get(&client, signer.as_ref(), &target, deadline, *size).await);
+            let target = format!("{endpoint}/{bucket}?{query}");
+            let page = get(&client, signer.as_ref(), &target, deadline)?;
+            let mut text = String::new();
+            page.take(MAX_LISTING_BYTES + 1)
+                .read_to_string(&mut text)
+                .map_err(|error| format!("read a listing: {error}"))?;
+            if text.len() as u64 > MAX_LISTING_BYTES {
+                return Err(format!("a listing is past {MAX_LISTING_BYTES} bytes"));
             }
-            let mut reads = reads.into_iter();
-            directory_tar(&objects, MAX_SOURCE_BYTES, MAX_SOURCE_ENTRIES, |_, _| {
-                reads
-                    .next()
-                    .unwrap_or_else(|| Err("an object went unread".to_owned()))
-            })
-        })
+            let page = listing_page(&text, &prefix)?;
+            objects.extend(page.objects);
+            if objects.len() > MAX_SOURCE_ENTRIES {
+                return Err(format!(
+                    "the source lists more than {MAX_SOURCE_ENTRIES} entries"
+                ));
+            }
+            match page.next {
+                Some(next) => token = Some(next),
+                None => break,
+            }
+        }
+        let mut into = io::BufWriter::new(into);
+        let open = |key: &str| {
+            let target = format!(
+                "{endpoint}/{bucket}/{}",
+                agentrun_origin::sigv4::uri_encode(key, false)
+            );
+            get(&client, signer.as_ref(), &target, deadline)
+        };
+        directory_tar(
+            &objects,
+            MAX_SOURCE_BYTES,
+            MAX_SOURCE_ENTRIES,
+            &mut into,
+            open,
+        )?;
+        into.flush()
+            .map_err(|error| format!("stage the source: {error}"))
     }
 }
 

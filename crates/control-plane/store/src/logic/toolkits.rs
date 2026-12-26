@@ -1,19 +1,18 @@
 //! Toolkits (a tenant's EROFS images, staged as artifacts with their build operation), the hosts a
 //! toolkit build may fetch from, the images pushed to every node, and tools releases.
 
+use agentrun_error::bounded;
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
-    PushedToolkit, PushedToolkits, StoreToolkit, StoreToolkitCatalog, StoreToolkitState,
-    ToolkitFailRequest, ToolkitHosts, ToolkitPushRequest, ToolkitReadyRequest, ToolsRelease,
-    ToolsReleaseStage, ToolsReleaseState, ToolsReleases,
+    ObjectCopyRef, PushedToolkit, PushedToolkits, StoreToolkit, StoreToolkitCatalog,
+    StoreToolkitState, ToolkitHosts, ToolkitPushRequest, ToolkitReadyRequest, ToolsImage,
+    ToolsRelease, ToolsReleaseStage, ToolsReleaseState, ToolsReleases,
 };
 
-use super::{artifacts, from_json, to_json};
+use super::{Pushed, artifacts, copies, from_json, operations, to_json};
 use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
-use crate::error::{Refusal, Result, refuse};
+use crate::error::{Refusal, Result, refuse, tell};
 use crate::schema::Table;
-
-/// Toolkit images the cell pushes to every node at most.
-pub const PUSHED_MAX: usize = 64;
 
 /// The copy the key `origin` names of the image `digest`, where the key is that of a physical
 /// copy of it (`objects/<digest>.<copy>`, the copy 32 hex digits).
@@ -24,6 +23,15 @@ fn copy_of(origin: Option<&str>, digest: Option<&str>) -> Option<String> {
         .strip_prefix('.')?;
     (copy.len() == 32 && copy.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
         .then(|| copy.to_owned())
+}
+
+/// A copy its build or its upload stored, as a transition binds it.
+fn stored(digest: &str, copy: String) -> ObjectCopyRef {
+    ObjectCopyRef {
+        name: digest.to_owned(),
+        copy,
+        new: Some(true),
+    }
 }
 
 fn toolkit_of(a: &artifacts::Artifact) -> Result<StoreToolkit> {
@@ -46,20 +54,57 @@ fn toolkit_of(a: &artifacts::Artifact) -> Result<StoreToolkit> {
     })
 }
 
-fn all_toolkits(tx: &mut dyn Tx) -> Result<Vec<artifacts::Artifact>> {
-    let rows = tx.select(
+/// The states of an artifact whose toolkit is not deleted: a delete releases the artifact.
+pub fn listed_states() -> Vec<Value> {
+    ["staging", "sealed", "ready"].map(Value::text).to_vec()
+}
+
+/// Every toolkit that is not deleted.
+fn listed(tx: &mut dyn Tx) -> Result<Vec<artifacts::Artifact>> {
+    tx.select(
         &Select::from(Table::Artifacts)
             .when(Cond::Eq("kind", Value::text("toolkit")))
+            .when(Cond::In("state", listed_states()))
             .asc("artifact_id"),
-    )?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let id = row.text("artifact_id")?.to_owned();
-        if let Some(a) = artifacts::load(tx, &id, Lock::None, false)? {
-            out.push(a);
-        }
+    )?
+    .iter()
+    .map(artifacts::of_row)
+    .collect()
+}
+
+/// The feed of the toolkits and the hosts, among the feeds a revision counts.
+const FEED: &str = "toolkits";
+
+/// Counts a write of what the toolkit list answers, which holds the feed's row to its end: writes
+/// of toolkits commit one by one, in the order of their revisions.
+pub fn changed(tx: &mut dyn Tx) -> Result<i64> {
+    let key = [Value::text(FEED)];
+    if let Some(revision) = tx.add(Table::FeedRevisions, &key, "revision", 1)? {
+        return Ok(revision);
     }
-    Ok(out)
+    tx.insert_new(&Row::new(
+        Table::FeedRevisions,
+        vec![key[0].clone(), Value::Int(0)],
+    )?)?;
+    match tx.add(Table::FeedRevisions, &key, "revision", 1)? {
+        Some(revision) => Ok(revision),
+        None => crate::error::invariant("feed revision", "the row is not there"),
+    }
+}
+
+/// How often the toolkits or the hosts have changed. A list of at least this revision carries
+/// every write this transaction sees.
+pub fn revision(tx: &mut dyn Tx) -> Result<i64> {
+    match tx.get(Table::FeedRevisions, &[Value::text(FEED)], Lock::None)? {
+        Some(row) => row.int("revision"),
+        None => Ok(0),
+    }
+}
+
+/// The place of the list, which its entity tag names.
+pub fn mark(tx: &mut dyn Tx) -> Result<FeedMark> {
+    let revision = u64::try_from(revision(tx)?).unwrap_or(0);
+    Ok(FeedMark::new(tx.horizon()?.epoch, revision))
 }
 
 fn hosts(tx: &mut dyn Tx) -> Result<Vec<String>> {
@@ -71,14 +116,11 @@ fn hosts(tx: &mut dyn Tx) -> Result<Vec<String>> {
 
 /// Every toolkit that is not deleted, and the hosts a build may fetch from.
 pub fn catalog(tx: &mut dyn Tx) -> Result<StoreToolkitCatalog> {
-    let mut toolkits = Vec::new();
-    for a in all_toolkits(tx)? {
-        let t = toolkit_of(&a)?;
-        if t.state != StoreToolkitState::Deleted {
-            toolkits.push(t);
-        }
-    }
+    let FeedMark { epoch, revision } = mark(tx)?;
+    let toolkits = listed(tx)?.iter().map(toolkit_of).collect::<Result<_>>()?;
     Ok(StoreToolkitCatalog {
+        epoch,
+        revision,
         toolkits,
         hosts: hosts(tx)?,
     })
@@ -86,6 +128,7 @@ pub fn catalog(tx: &mut dyn Tx) -> Result<StoreToolkitCatalog> {
 
 /// Replaces the hosts a toolkit build may fetch from.
 pub fn put_hosts(tx: &mut dyn Tx, request: &ToolkitHosts) -> Result<ToolkitHosts> {
+    changed(tx)?;
     tx.delete_where(Table::ToolkitHosts, &[])?;
     let mut hosts = request.hosts.clone();
     hosts.sort();
@@ -100,7 +143,7 @@ pub fn put_hosts(tx: &mut dyn Tx, request: &ToolkitHosts) -> Result<ToolkitHosts
 /// that did not build an image reads the origin at that copy.
 pub fn pushed(tx: &mut dyn Tx) -> Result<PushedToolkits> {
     let mut out: Vec<PushedToolkit> = Vec::new();
-    for a in all_toolkits(tx)? {
+    for a in listed(tx)? {
         let t = toolkit_of(&a)?;
         if t.state == StoreToolkitState::Ready
             && t.pushed
@@ -127,8 +170,11 @@ fn load(tx: &mut dyn Tx, id: &str) -> Result<artifacts::Artifact> {
     }
 }
 
-/// Settles a toolkit's build with its image.
+/// Settles a toolkit's build with its image and completes its operation: neither is ever there
+/// without the other. A repeat of the same answers as the first did.
 pub fn ready(tx: &mut dyn Tx, id: &str, request: &ToolkitReadyRequest) -> Result<StoreToolkit> {
+    // The operation before its artifact, as every end of an operation locks them.
+    let build = operations::lock(tx, &request.operation_id)?;
     let mut a = load(tx, id)?;
     if a.record.operation_id != Some(request.operation_id) {
         return refuse(
@@ -147,12 +193,21 @@ pub fn ready(tx: &mut dyn Tx, id: &str, request: &ToolkitReadyRequest) -> Result
         }
         Some(StoreToolkitState::Building) => {}
         _ => {
-            return refuse(
+            return tell(
                 Refusal::LifecycleConflict,
                 "the toolkit's build has settled",
             );
         }
     }
+    let Some(copy) = copy_of(Some(&request.origin), Some(&request.digest)) else {
+        return refuse(
+            Refusal::InvalidRequest,
+            format!(
+                "{:?} is not the key of a copy of {}",
+                request.origin, request.digest
+            ),
+        );
+    };
     if let Some(body) = a.record.toolkit.as_mut() {
         body.digest = Some(request.digest.clone());
         body.size_bytes = Some(request.size_bytes);
@@ -162,40 +217,49 @@ pub fn ready(tx: &mut dyn Tx, id: &str, request: &ToolkitReadyRequest) -> Result
     let stamp = tx.stamp()?;
     a.toolkit_state = Some(StoreToolkitState::Ready);
     a.state = "ready".to_owned();
-    a.record.durable_locations = vec![request.origin.clone()];
+    a.record.durable_locations = vec![format!("origin://{}/{}", request.origin_id, request.origin)];
     a.record.object_digests = vec![request.digest.clone()];
     a.record.ready_revision = u64::try_from(stamp).ok();
     artifacts::save(tx, &mut a, true)?;
-    artifacts::index_reach(tx, id, &request.digest)?;
+    copies::bind(
+        tx,
+        &request.origin_id,
+        &[stored(&request.digest, copy)],
+        None,
+        id,
+    )?;
+    artifacts::index_reach(tx, id, [request.digest.clone()])?;
+    operations::complete_build(tx, build, request)?;
     toolkit_of(&a)
 }
 
-/// Settles a toolkit's build as failed; the toolkit leaves its tenant's count.
-pub fn fail(tx: &mut dyn Tx, id: &str, request: &ToolkitFailRequest) -> Result<StoreToolkit> {
-    let mut a = load(tx, id)?;
-    if a.record.operation_id != Some(request.operation_id) {
-        return refuse(
-            Refusal::LifecycleConflict,
-            "the build names another operation",
-        );
-    }
-    match a.toolkit_state {
-        Some(StoreToolkitState::Failed) => return toolkit_of(&a),
-        Some(StoreToolkitState::Building) => {}
-        _ => {
-            return refuse(
-                Refusal::LifecycleConflict,
-                "the toolkit's build has settled",
-            );
-        }
-    }
+/// The failed builds a tenant keeps, the newest: what went wrong can be read for a while, and the
+/// list every replica reads does not grow with every failure.
+pub const FAILED_KEPT: usize = 5;
+
+/// What is kept of a failed build's error.
+pub const ERROR_MAX_BYTES: usize = 1_024;
+
+/// Marks a toolkit whose build failed: it leaves its tenant's count, and so does the oldest failed
+/// one past [`FAILED_KEPT`]. The end of its operation asks for it, in one transaction.
+pub fn settle_failed(tx: &mut dyn Tx, a: &mut artifacts::Artifact, error: &str) -> Result<()> {
     if let Some(body) = a.record.toolkit.as_mut() {
-        body.error = Some(request.error.clone());
+        body.error = Some(bounded(error, ERROR_MAX_BYTES).to_owned());
         body.pushed = false;
     }
     a.toolkit_state = Some(StoreToolkitState::Failed);
-    artifacts::save(tx, &mut a, false)?;
-    toolkit_of(&a)
+    artifacts::save(tx, a, false)?;
+    let mut failed: Vec<_> = listed(tx)?
+        .into_iter()
+        .filter(|t| t.toolkit_state == Some(StoreToolkitState::Failed))
+        .filter(|t| t.record.tenant_id == a.record.tenant_id)
+        .map(|t| (t.record.created_at, t.record.artifact_id))
+        .collect();
+    failed.sort_unstable();
+    for (_, id) in failed.iter().rev().skip(FAILED_KEPT) {
+        delete(tx, id, &a.record.tenant_id)?;
+    }
+    Ok(())
 }
 
 /// Deletes a tenant's ready or failed toolkit.
@@ -207,23 +271,27 @@ pub fn delete(tx: &mut dyn Tx, id: &str, tenant: &str) -> Result<StoreToolkit> {
     match a.toolkit_state {
         Some(StoreToolkitState::Deleted) => return toolkit_of(&a),
         Some(StoreToolkitState::Ready | StoreToolkitState::Failed) => {}
-        _ => return refuse(Refusal::LifecycleConflict, "the toolkit is still building"),
+        _ => return tell(Refusal::LifecycleConflict, "the toolkit is still building"),
     }
-    let now = tx.now_ms()?;
     if let Some(body) = a.record.toolkit.as_mut() {
         body.pushed = false;
     }
     a.toolkit_state = Some(StoreToolkitState::Deleted);
     if matches!(a.state.as_str(), "staging" | "sealed" | "ready") {
-        a.state = "deleting".to_owned();
-        a.record.deleted_at = Some(now);
+        artifacts::release(tx, &mut a)?;
+    } else {
+        artifacts::save(tx, &mut a, false)?;
     }
-    artifacts::save(tx, &mut a, false)?;
     toolkit_of(&a)
 }
 
-/// Sets whether every node holds a toolkit's image, within the cell's budget.
-pub fn distribute(tx: &mut dyn Tx, id: &str, request: &ToolkitPushRequest) -> Result<StoreToolkit> {
+/// Sets whether every node holds a toolkit's image, within the budgets of its tenant and the cell.
+pub fn distribute(
+    tx: &mut dyn Tx,
+    id: &str,
+    request: &ToolkitPushRequest,
+    limits: Pushed,
+) -> Result<StoreToolkit> {
     let mut a = load(tx, id)?;
     if a.record.tenant_id != request.tenant_id {
         return refuse(Refusal::NotFound, format!("no toolkit {id}"));
@@ -232,7 +300,7 @@ pub fn distribute(tx: &mut dyn Tx, id: &str, request: &ToolkitPushRequest) -> Re
         a.toolkit_state,
         Some(StoreToolkitState::Deleted | StoreToolkitState::Failed)
     ) {
-        return refuse(
+        return tell(
             Refusal::LifecycleConflict,
             "the toolkit is failed or deleted",
         );
@@ -242,20 +310,35 @@ pub fn distribute(tx: &mut dyn Tx, id: &str, request: &ToolkitPushRequest) -> Re
         return toolkit_of(&a);
     }
     if request.pushed {
-        let pushed_now = all_toolkits(tx)?
-            .iter()
-            .filter(|t| {
-                t.record.toolkit.as_ref().is_some_and(|b| b.pushed)
-                    && !matches!(
-                        t.toolkit_state,
-                        Some(StoreToolkitState::Deleted | StoreToolkitState::Failed)
-                    )
-            })
-            .count();
-        if pushed_now >= PUSHED_MAX {
-            return refuse(
+        // Behind the row every write of a toolkit takes, so no two pushes count the same number.
+        changed(tx)?;
+        let size = |t: &artifacts::Artifact| {
+            let body = t.record.toolkit.as_ref();
+            body.and_then(|b| b.size_bytes).unwrap_or(0)
+        };
+        let (mut of_tenant, mut total, mut bytes) = (0, 0, size(&a));
+        for t in listed(tx)? {
+            if t.record.toolkit.as_ref().is_some_and(|b| b.pushed)
+                && t.toolkit_state != Some(StoreToolkitState::Failed)
+            {
+                total += 1;
+                of_tenant += u32::from(t.record.tenant_id == a.record.tenant_id);
+                bytes = bytes.saturating_add(size(&t));
+            }
+        }
+        if of_tenant >= limits.per_tenant {
+            return tell(
                 Refusal::QuotaExceeded,
-                format!("the cell pushes at most {PUSHED_MAX} toolkits"),
+                format!(
+                    "the cell pushes at most {} toolkits of a tenant",
+                    limits.per_tenant
+                ),
+            );
+        }
+        if total >= limits.total || bytes > limits.total_bytes {
+            return tell(
+                Refusal::QuotaExceeded,
+                "the cell pushes as many toolkits as it may",
             );
         }
     }
@@ -312,17 +395,60 @@ pub fn releases(tx: &mut dyn Tx) -> Result<ToolsReleases> {
     })
 }
 
-fn text_of<T: serde::Serialize>(value: &T) -> String {
+/// The text a value of an enumeration has in the contract.
+pub(super) fn text_of<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_value(value)
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_default()
 }
 
+/// Refuses an image that no guest of its system can use: a start would pin it, and find out only
+/// when its guest does not come up.
+fn check_image(image: &ToolsImage) -> Result<()> {
+    use agentrun_internal_api::models::tools_image::{Flavor, Format, System};
+    let linux = image.system == System::Linux;
+    let what = if linux != (image.flavor != Flavor::Agent) {
+        "an agent disk is for a guest that is not Linux, and a drive for one that is"
+    } else if linux != (image.format == Format::ToolsErofs) {
+        "a drive is a tools-erofs image, and an agent disk an agent-disk-fat32 one"
+    } else if (image.flavor == Flavor::Envd) != image.envd_version.is_some() {
+        "an image names the version of its SDK daemon where it holds one, and only there"
+    } else if !linux && image.sentry_revision.is_some() {
+        "an agent disk has no sentry"
+    } else {
+        return Ok(());
+    };
+    refuse(Refusal::InvalidRequest, what)
+}
+
 /// Stages a release. Staging is idempotent only when both images and kernels are equal; it
 /// refuses two kernels of one backend and architecture, and a kernel whose switcher revision is not
 /// the sentry revision of each sentry drive of its architecture.
 pub fn stage(tx: &mut dyn Tx, name: &str, request: &ToolsReleaseStage) -> Result<ToolsRelease> {
+    // In one order, whichever the caller listed them in: the same set is the same release.
+    let mut request = request.clone();
+    request.images.sort_by_key(|i| {
+        (
+            text_of(&i.system),
+            text_of(&i.architecture),
+            text_of(&i.flavor),
+        )
+    });
+    if let Some(kernels) = &mut request.kernels {
+        kernels.sort_by_key(|k| (text_of(&k.backend), text_of(&k.architecture)));
+    }
+    let request = &request;
+    for (i, image) in request.images.iter().enumerate() {
+        check_image(image)?;
+        let key = |o: &ToolsImage| (o.system, o.architecture, o.flavor);
+        if request.images[..i].iter().any(|o| key(o) == key(image)) {
+            return refuse(
+                Refusal::InvalidRequest,
+                "two images of one system, architecture and flavor",
+            );
+        }
+    }
     let kernels = request.kernels.clone().unwrap_or_default();
     for (i, k) in kernels.iter().enumerate() {
         if kernels[..i].iter().any(|o| {
@@ -339,9 +465,13 @@ pub fn stage(tx: &mut dyn Tx, name: &str, request: &ToolsReleaseStage) -> Result
                 && text_of(&image.architecture) == text_of(&k.architecture)
                 && k.switcher_revision != Some(sentry)
             {
+                let switcher = (k.switcher_revision)
+                    .map_or_else(|| "none".to_owned(), |revision| revision.to_string());
                 return refuse(
                     Refusal::InvalidRequest,
-                    "a kernel's switcher revision is not its architecture's sentry revision",
+                    format!(
+                        "a kernel's switcher revision ({switcher}) is not its architecture's sentry revision ({sentry})"
+                    ),
                 );
             }
         }
@@ -357,6 +487,23 @@ pub fn stage(tx: &mut dyn Tx, name: &str, request: &ToolsReleaseStage) -> Result
             format!("tools release {name} is staged with other images or kernels"),
         );
     }
+    // The release reaches its images and kernels by their digests; the copies it names are bound
+    // like any record's.
+    let images = request.images.iter().map(|i| (&i.digest, &i.copy));
+    let named: std::collections::BTreeMap<&String, ObjectCopyRef> = images
+        .chain(kernels.iter().map(|k| (&k.digest, &k.copy)))
+        .filter_map(|(digest, copy)| Some((digest, stored(digest, copy.clone()?))))
+        .collect();
+    if !named.is_empty() {
+        let Some(origin) = &request.origin_id else {
+            return refuse(
+                Refusal::InvalidRequest,
+                "a release that names a copy names the origin that holds it",
+            );
+        };
+        let copies: Vec<_> = named.into_values().collect();
+        copies::bind(tx, origin, &copies, None, &format!("tools:{name}"))?;
+    }
     let release = ToolsRelease {
         name: name.to_owned(),
         state: ToolsReleaseState::Staged,
@@ -365,33 +512,36 @@ pub fn stage(tx: &mut dyn Tx, name: &str, request: &ToolsReleaseStage) -> Result
         created_at: tx.now_ms()?,
         activated: None,
     };
+    super::conforms("tools release", &release)?;
     tx.insert(&release_row(&release, None)?)?;
     Ok(release)
 }
 
-/// Makes a release the latest active one.
+/// Makes a release the latest active one, also one that was active before: a rollback.
 pub fn activate(tx: &mut dyn Tx, name: &str) -> Result<ToolsRelease> {
     let Some((mut release, _)) = load_release(tx, name)? else {
         return refuse(Refusal::NotFound, format!("no tools release {name}"));
     };
-    match release.state {
-        ToolsReleaseState::Retired => {
-            return refuse(
-                Refusal::LifecycleConflict,
-                "a retired release stays retired",
-            );
-        }
-        ToolsReleaseState::Active => {
-            let now = tx.now_ms()?;
-            tx.update(&release_row(&release, Some(now))?)?;
-            return Ok(release);
-        }
-        ToolsReleaseState::Staged => {}
+    if release.state == ToolsReleaseState::Retired {
+        return refuse(
+            Refusal::LifecycleConflict,
+            "a retired release stays retired",
+        );
     }
-    let now = tx.now_ms()?;
+    // Above every other's, whatever the clock says: which release is the latest is a decision. Of
+    // two at once the second waits for the first here.
+    let active = Cond::Eq("state", Value::text("active"));
+    tx.select(
+        &Select::from(Table::ToolsReleases)
+            .when(active)
+            .asc("release")
+            .lock(Lock::Update),
+    )?;
+    let latest = tx.max(Table::ToolsReleases, "active_since", &[])?;
+    let since = tx.now_ms()?.max(latest.map_or(1, |latest| latest + 1));
     release.state = ToolsReleaseState::Active;
-    release.activated = u64::try_from(now).ok().filter(|t| *t > 0);
-    tx.update(&release_row(&release, Some(now))?)?;
+    release.activated = u64::try_from(since).ok();
+    tx.update(&release_row(&release, Some(since))?)?;
     Ok(release)
 }
 

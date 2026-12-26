@@ -451,7 +451,10 @@ pub struct Rejection {
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RejectionSubject {
-    #[prost(oneof = "rejection_subject::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10")]
+    #[prost(
+        oneof = "rejection_subject::Kind",
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11"
+    )]
     pub kind: ::core::option::Option<rejection_subject::Kind>,
 }
 /// Nested message and enum types in `RejectionSubject`.
@@ -478,6 +481,9 @@ pub mod rejection_subject {
         RootRealization(::prost::alloc::string::String),
         #[prost(string, tag = "10")]
         MountProvider(::prost::alloc::string::String),
+        /// The tenant whose network policies the node could not read.
+        #[prost(string, tag = "11")]
+        NetworkPolicy(::prost::alloc::string::String),
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]

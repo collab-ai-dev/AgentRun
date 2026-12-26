@@ -140,6 +140,7 @@ fn a_join_merges_the_writers_runs_over_a_cheap_gap_and_not_over_a_dear_one() {
     let base = blocks(0, 16);
     let plan = plan_of(&writer, &[], &base, 16, 1024, super::JOIN_PAGES);
     assert_eq!(plan.copy, vec![1..4]);
+    assert_eq!((plan.merged_from, plan.joined_pages()), (3, 3));
     assert!(plan.zero.is_empty());
     assert_eq!(plan.runs, 2);
     let table = derive(&[applied(&writer, &plan)], &[0], SIZE);
@@ -150,6 +151,7 @@ fn a_join_merges_the_writers_runs_over_a_cheap_gap_and_not_over_a_dear_one() {
         held,
         super::RunPlan {
             runs: 3,
+            merged_from: 3,
             ..Default::default()
         }
     );
@@ -180,6 +182,7 @@ fn the_cap_merges_the_cheapest_first_and_copies_lower_layers_into_the_writer() {
     // over page 1, ...) take the count to the cap.
     let plan = plan_of(&writer, lowers, &base, 16, 3, 0);
     assert_eq!(plan.runs, 3);
+    assert_eq!(plan.merged_from, 5);
     let after = derive(&[applied(&writer, &plan), lower.clone()], &[0, 0], SIZE);
     assert_eq!(after.runs.len(), 3);
     let copied: u64 = plan.copy.iter().map(|range| range.end - range.start).sum();

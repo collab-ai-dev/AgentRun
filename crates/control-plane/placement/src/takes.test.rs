@@ -361,7 +361,12 @@ fn stock_is_counted_as_reported_on_the_nodes_that_serve_it() {
     let count = |now| cell.board.count(&k1(), UnixMs(now));
     let (ready, creating) = (2, 4);
     assert_eq!(count(1), StockCount { ready, creating });
-    assert_eq!(cell.board.nodes(&k1(), UnixMs(1)), [node(0), node(2)]);
+    // Stock of a node that drains serves nobody, and is found all the same: somebody has to end it.
+    assert_eq!(
+        cell.board.nodes(&k1(), UnixMs(1)),
+        [node(0), node(1), node(2)]
+    );
+    assert_eq!(cell.board.nodes(&k1(), UnixMs(SILENT_MS)), []);
     assert_eq!(count(SILENT_MS), StockCount::default());
     assert_eq!(
         cell.board.count(&key_of(0, "k9"), UnixMs(1)),

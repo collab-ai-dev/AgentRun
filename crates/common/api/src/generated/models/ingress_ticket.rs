@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct IngressTicket {
     #[serde(rename = "ticket")]
     pub ticket: String,
@@ -10,6 +10,16 @@ pub struct IngressTicket {
     pub expires_at_ms: u64,
     #[serde(rename = "url")]
     pub url: String,
+}
+
+impl std::fmt::Debug for IngressTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IngressTicket")
+            .field("ticket", &"(secret)")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("url", &self.url)
+            .finish()
+    }
 }
 
 impl IngressTicket {

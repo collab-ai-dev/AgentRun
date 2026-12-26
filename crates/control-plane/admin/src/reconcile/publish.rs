@@ -8,26 +8,36 @@
 //! | none, `building` | Reads the publication's disposition; with none, asks the node to publish (one publication an operation); once applied, seals the checkpoint and moves on |
 //! | `sealed`, `publishing` | Drives the checkpoint's publication; once published and ready, reads the publication's outcome again and registers the version with its startup checkpoint, then completes |
 //!
-//! The registration answers the version that already holds the same content, so a pass that
-//! registered and lost its answer registers the same version again. A node that restarts forgets
+//! A registration that is repeated answers the version that the first one made, so a pass that
+//! registered and lost its answer goes on with that version. What the node published is checked
+//! before it is registered: a version never changes, and one that no node can read would be the
+//! newest of its name until somebody publishes again. A node that restarts forgets
 //! a publication in flight: its disposition is gone, and the pass asks again, which starts from a
 //! fresh cut. The worker does not retry a failed publication: the operation fails with the code
 //! and retryability of the error that ended it.
 
+use std::collections::{BTreeSet, HashMap};
+
+use agentrun_artifact_format::{CHAIN_BLOB, Manifest};
 use agentrun_internal_api::models::{
-    ArtifactProgress, ArtifactProgressState, Disposition, InternalErrorCode, InternalOperationView,
-    NodeClass, NodeOperationDisposition, NodeOperationPhase, NodeTemplatePublished, OperationPhase,
-    OperationStatus, StartupSnapshotOf, StoreTemplateRegistration, TemplatePublishPlan,
-    TemplateStartup, TemplateStartupProducer,
+    ArtifactProgress, ArtifactProgressState, Disposition, InternalError, InternalErrorCode,
+    InternalOperationView, NodeClass, NodeOperationDisposition, NodeOperationPhase,
+    NodeTemplatePublished, OperationPhase, OperationStatus, StartupSnapshotOf,
+    StoreTemplateRegistration, TemplatePublishPlan, TemplateStartup, TemplateStartupProducer,
 };
+
+use agentrun_cp_rules::operation::version_result;
 
 use crate::context::{Context, Ports};
 use crate::error::{MalformedSnafu, Result};
 use crate::nodes::NodeApi;
-use crate::reconcile::publication::{self, Published, seal_request};
-use crate::reconcile::{Lease, call, fail_with, internal_error, milestone};
+use crate::reconcile::publication::{self, Published};
+use crate::reconcile::{
+    Lease, Outcome, call, fail_with, internal_error, milestone, told, untold_error,
+};
 use crate::registry::Registry;
 use crate::store::StoreApi;
+use serde_json::Value;
 
 /// What a publication's disposition says.
 #[derive(Clone, Debug, PartialEq)]
@@ -70,6 +80,54 @@ pub fn judge(d: &NodeOperationDisposition) -> Publication {
     }
 }
 
+/// Checks that what a node published is one version: every manifest parses, the root's is the one
+/// that the node names and lies over a layer, there is a copy of exactly the objects that the
+/// manifests name, and the version is found by the root's own document.
+fn check_published(published: &NodeTemplatePublished) -> std::result::Result<(), String> {
+    let manifest = |fields: &HashMap<String, Value>, which: &str| {
+        let value = Value::Object(fields.clone().into_iter().collect());
+        Manifest::from_json(&value).map_err(|error| format!("{which} is no manifest: {error}"))
+    };
+    let root = manifest(&published.manifest, "the root's")?;
+    let digest = root.digest().to_string();
+    if digest != published.manifest_digest {
+        let stated = &published.manifest_digest;
+        return Err(format!("the root's manifest is {digest}, not {stated}"));
+    }
+    if published.lower_manifests.is_empty() {
+        // Its writable disk alone boots nothing.
+        return Err("the root lies over no layer".to_owned());
+    }
+    let mut named: BTreeSet<String> = BTreeSet::new();
+    let mut names = |of: &Manifest| named.extend(of.blobs.iter().map(|b| b.digest.to_string()));
+    names(root.document());
+    for (lower, n) in published.lower_manifests.iter().zip(1..) {
+        names(manifest(lower, &format!("layer {n}'s"))?.document());
+    }
+    let copied: BTreeSet<&str> = published.copies.iter().map(|c| c.name.as_str()).collect();
+    if let Some(missing) = named.iter().find(|name| !copied.contains(name.as_str())) {
+        return Err(format!("no copy of {missing} is named"));
+    }
+    if let Some(stray) = copied.iter().find(|name| !named.contains(**name)) {
+        return Err(format!(
+            "a copy of {stray} is named, which no manifest names"
+        ));
+    }
+    let is_chain = |name: &str| {
+        let mut blobs = root.document().blobs.iter();
+        blobs.any(|blob| blob.name == CHAIN_BLOB && blob.digest.to_string() == name)
+    };
+    let chain = published.copies.iter().find(|copy| is_chain(&copy.name));
+    let key = chain.map(|copy| format!("/objects/{}.{}", copy.name, copy.copy));
+    if key.is_none_or(|key| !published.durable_location.ends_with(&key)) {
+        let found_at = &published.durable_location;
+        return Err(format!(
+            "{found_at} is no copy of the root's disk chain document"
+        ));
+    }
+    Ok(())
+}
+
 /// The registration of the published version with its startup checkpoint: the plan's name,
 /// audience and start, the node's images and copies, and the checkpoint's class.
 pub fn registration(
@@ -94,7 +152,7 @@ pub fn registration(
         origin: plan.request.origin.clone(),
         durable_location: published.durable_location.clone(),
         object_digests,
-        copies: Some(published.copies.clone()),
+        copies: published.copies.clone(),
         lower_manifests: Some(published.lower_manifests.clone()),
         virtual_size: published.virtual_size,
         grants: (!plan.grants.is_empty()).then(|| plan.grants.clone()),
@@ -112,7 +170,10 @@ pub fn registration(
                 StartupSnapshotOf::Version => TemplateStartupProducer::Start,
             },
         }),
-        mount_slots: None,
+        // What the source version's creates bind, the new version's do.
+        mount_slots: plan.request.source.mount_slots.clone(),
+        verified: None,
+        source_artifact_id: Some(plan.request.source.artifact_id.clone()),
         tools_release: plan
             .request
             .startup
@@ -137,7 +198,7 @@ pub async fn pass<P: Ports>(
     registry: &Registry,
     lease: &Lease,
     view: InternalOperationView,
-) -> Result<()> {
+) -> Result<Outcome> {
     let plan = view.coordinator_plan.as_ref();
     let (Some(publish), Some(source)) = (
         plan.and_then(|p| p.template_publish.clone()),
@@ -163,7 +224,7 @@ pub async fn pass<P: Ports>(
             "the publication's node is no longer admitted",
             true,
         );
-        return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
+        return end(ctx, lease, &view, error).await;
     };
     // The node knows the publication by the operation its request names, the operation's own.
     let operation = view.operation_id;
@@ -178,10 +239,17 @@ pub async fn pass<P: Ports>(
             Ok(d) => d,
             Err(e) if e.is(InternalErrorCode::NotFound) => {
                 lease.check()?;
-                ctx.nodes
-                    .publish_template(&target, &publish.request.sandbox_id, &publish.request)
-                    .await
-                    .map_err(call("publish a template"))?;
+                let (request, sandbox) = (&publish.request, &publish.request.sandbox_id);
+                match ctx.nodes.publish_template(&target, sandbox, request).await {
+                    Ok(_) => {}
+                    // The node publishes no template, or not this one: asked again it answers the
+                    // same, and the caller is to hear it.
+                    Err(e) if e.is_final() => {
+                        let error = told(&e, "the node refused the publication");
+                        return end(ctx, lease, &view, error).await;
+                    }
+                    Err(e) => return Err(call("publish a template")(e)),
+                }
                 if view.phase != OperationPhase::Checkpointing {
                     milestone(&ctx.store, lease, &view, |u| {
                         u.status = OperationStatus::Running;
@@ -190,24 +258,22 @@ pub async fn pass<P: Ports>(
                     })
                     .await?;
                 }
-                return Ok(());
+                return Ok(Outcome::Waiting);
             }
-            Err(_) => return Ok(()),
+            Err(_) => return Ok(Outcome::Unanswered),
         };
         match judge(&disposition) {
-            Publication::Running => return Ok(()),
+            Publication::Running => return Ok(Outcome::Waiting),
             Publication::Failed(error) => {
-                return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
+                return end(ctx, lease, &view, error).await;
             }
             Publication::Applied(published) => {
                 let Some(sealed) = published.startup.as_ref() else {
-                    return Ok(());
+                    return Ok(Outcome::Waiting);
                 };
                 lease.check()?;
-                if let Some(error) =
-                    publication::seal(ctx, &checkpoint, &seal_request(sealed)).await?
-                {
-                    return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
+                if let Some(error) = publication::seal(ctx, &checkpoint, sealed).await? {
+                    return end(ctx, lease, &view, error).await;
                 }
                 view = milestone(&ctx.store, lease, &view, |u| {
                     u.status = OperationStatus::Running;
@@ -227,10 +293,10 @@ pub async fn pass<P: Ports>(
                 })
                 .await?;
             }
-            Ok(())
+            Ok(Outcome::Waiting)
         }
         Published::Failed(reason) => {
-            let error = internal_error(InternalErrorCode::PublicationFailed, reason.clone(), false);
+            let error = untold_error(InternalErrorCode::PublicationFailed, reason.clone(), false);
             milestone(&ctx.store, lease, &view, |u| {
                 u.status = OperationStatus::Failed;
                 u.phase = OperationPhase::Finalizing;
@@ -243,16 +309,16 @@ pub async fn pass<P: Ports>(
                 u.error = Some(error);
             })
             .await
-            .map(|_| ())
+            .map(|_| Outcome::Done)
         }
         Published::Ready(record, _) => {
             // The version's images, as the node's journal keeps the publication's outcome.
             let published = match ctx.nodes.disposition(&target, operation).await {
                 Ok(d) => match judge(&d) {
                     Publication::Applied(published) => published,
-                    Publication::Running => return Ok(()),
+                    Publication::Running => return Ok(Outcome::Waiting),
                     Publication::Failed(error) => {
-                        return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
+                        return end(ctx, lease, &view, error).await;
                     }
                 },
                 Err(e) if e.is(InternalErrorCode::NotFound) => {
@@ -261,10 +327,19 @@ pub async fn pass<P: Ports>(
                         "the node no longer holds the publication's outcome",
                         true,
                     );
-                    return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
+                    return end(ctx, lease, &view, error).await;
                 }
-                Err(_) => return Ok(()),
+                Err(_) => return Ok(Outcome::Unanswered),
             };
+            if let Err(reason) = check_published(&published) {
+                // The node keeps this outcome, so another look finds the same.
+                let error = untold_error(
+                    InternalErrorCode::PublicationFailed,
+                    format!("the node published no whole version: {reason}"),
+                    false,
+                );
+                return end(ctx, lease, &view, error).await;
+            }
             let class = record.restore_format.clone().and_then(|restore_format| {
                 Some(NodeClass {
                     restore_format,
@@ -279,23 +354,28 @@ pub async fn pass<P: Ports>(
                     "the startup checkpoint names no node class",
                     false,
                 );
-                return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
+                return end(ctx, lease, &view, error).await;
             };
             lease.check()?;
             let version = match ctx.store.register_template(&registration).await {
                 Ok(version) => version,
                 Err(e) if e.is_final() => {
-                    let error = e.body().cloned().unwrap_or_else(|| {
-                        internal_error(
-                            InternalErrorCode::Internal,
-                            "the version's registration was refused",
-                            false,
-                        )
-                    });
-                    return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
+                    let error = told(&e, "the version's registration was refused");
+                    return end(ctx, lease, &view, error).await;
                 }
                 Err(e) => return Err(call("register a template")(e)),
             };
+            if version.artifact_id != publish.artifact_id {
+                let error = untold_error(
+                    InternalErrorCode::LifecycleConflict,
+                    format!(
+                        "the registration answered version {} of the artifact {}, not one of {}",
+                        version.version, version.artifact_id, publish.artifact_id
+                    ),
+                    false,
+                );
+                return end(ctx, lease, &view, error).await;
+            }
             tracing::info!(
                 operation_id = %view.operation_id,
                 template = %format!("{}/{}@{}", version.owner, version.name, version.version),
@@ -304,6 +384,7 @@ pub async fn pass<P: Ports>(
             milestone(&ctx.store, lease, &view, |u| {
                 u.status = OperationStatus::Completed;
                 u.phase = OperationPhase::Finalizing;
+                u.result = Some(version_result(&version, &checkpoint));
                 u.artifact_progress = Some(ArtifactProgress {
                     state: ArtifactProgressState::Ready,
                     manifest_digest: record.manifest_digest.clone(),
@@ -312,9 +393,20 @@ pub async fn pass<P: Ports>(
                 });
             })
             .await
-            .map(|_| ())
+            .map(|_| Outcome::Done)
         }
     }
+}
+
+/// Ends the operation as failed.
+async fn end<P: Ports>(
+    ctx: &Context<P>,
+    lease: &Lease,
+    view: &InternalOperationView,
+    error: InternalError,
+) -> Result<Outcome> {
+    let ended = fail_with(&ctx.store, lease, view, error).await;
+    ended.map(|_| Outcome::Done)
 }
 
 #[cfg(test)]

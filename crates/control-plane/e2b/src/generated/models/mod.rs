@@ -11,6 +11,8 @@
 
 pub mod connect_sandbox;
 pub use self::connect_sandbox::ConnectSandbox;
+pub mod connect_sandbox_v2;
+pub use self::connect_sandbox_v2::ConnectSandboxV2;
 pub mod error;
 pub use self::error::Error;
 pub mod listed_sandbox;

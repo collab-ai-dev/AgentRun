@@ -4,6 +4,7 @@
 
 use agentrun_node_store::NodeState;
 
+use crate::metrics::{PHASES, PhaseLabel};
 use crate::subsystems::TemplateHooks;
 use crate::testing::{FakeNode, live_mount, live_mounts, mounted, mutation, sandbox};
 
@@ -19,6 +20,7 @@ fn pause_request() -> crate::PauseRequest {
 
 #[test]
 fn a_pause_has_the_guest_unmount_its_live_mounts_before_the_servers_stop() {
+    let acquired = PHASES.phase_count(PhaseLabel::LiveMountAcquire);
     let dir = tempfile::tempdir().unwrap();
     let adapter = live_mounts(dir.path(), 4);
     let node = FakeNode::with_mounts(TemplateHooks::default(), adapter.clone() as _);
@@ -29,6 +31,7 @@ fn a_pause_has_the_guest_unmount_its_live_mounts_before_the_servers_stop() {
             mounted(vec![live_mount("data", "/data", "vol-a")]),
         )
         .unwrap();
+    assert!(PHASES.phase_count(PhaseLabel::LiveMountAcquire) > acquired);
     let paused = node.engine().pause(id, pause_request()).unwrap();
     assert_eq!(paused.state(), NodeState::Paused);
     let script = node.guest.script.lock();
@@ -141,6 +144,14 @@ fn a_snapshot_parks_each_scratch_disk_and_the_guest_mounts_it_again_after() {
         node.guest.script.lock().blocks,
         vec![(id, "cache".to_owned())]
     );
+    // It goes with the sandbox's checkpoint: no restore declares it again.
+    let row = node.engine().get(id).unwrap();
+    assert_eq!(crate::row_live_mounts(row.entry()), None);
+    let timed = || {
+        [PhaseLabel::ScratchUnmount, PhaseLabel::ScratchMount]
+            .map(|phase| PHASES.phase_count(phase))
+    };
+    let before = timed();
     node.engine()
         .snapshot(
             id,
@@ -153,6 +164,8 @@ fn a_snapshot_parks_each_scratch_disk_and_the_guest_mounts_it_again_after() {
     let script = node.guest.script.lock();
     assert_eq!(script.unmounted_blocks, vec![(id, "cache".to_owned())]);
     assert_eq!(script.mounted_again, vec![(id, 0, 1)]);
+    let after = timed();
+    assert!(after[0] > before[0] && after[1] > before[1], "{after:?}");
 }
 
 #[test]

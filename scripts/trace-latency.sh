@@ -282,7 +282,7 @@ done
 trace_require || exit 2
 
 stopping=0
-trap 'stopping=1' INT TERM
+trap 'stopping=1' INT TERM HUP
 trace_start "${out}" "${tag}" "${cgroup}" "${remote_pid}" || exit 1
 started=${SECONDS}
 while (( ! stopping )); do

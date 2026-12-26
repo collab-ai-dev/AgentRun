@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The state machine of a resize of a running sandbox's vCPUs and memory; the boot shape and the size; what a resize does to the cgroup, the VMM and the guest; disk resize |
 | Owner area | lifecycle |
 | Depends on | [lifecycle/README.md](README.md), [vmm/jail.md](../vmm/jail.md#per-vcpu-cgroups), [vmm/firecracker.md](../vmm/firecracker.md#vcpu-threads-in-a-prepared-cgroup), [contracts/api/sandboxes.md](../contracts/api/sandboxes.md#resize-and-touch) |
@@ -31,7 +31,18 @@ The charge is the size, not the boot shape: a resizable sandbox is charged what 
 
 A resize request names a target vCPU count, a target memory, or both. A grow and a shrink in one
 request are refused: they are sent as two. A grow is held to the tenant's `sandbox_vcpus_max` and
-`sandbox_mem_mib_max`; a shrink never is. Quota is not changed: it counts sandboxes.
+`sandbox_mem_mib_max`; a shrink never is. A create whose `vcpus_resize.max_vcpus` or
+`mem_resize.max_mib` is above that ceiling is refused, since no resize could reach it. Quota is not
+changed: it counts sandboxes.
+
+The disk and egress rates follow the vCPUs, each of the four parts by itself. A rate at the class's
+ceiling for the old count is the class's: it becomes the ceiling for the new count. A lower rate is
+the sandbox's own: it stays, and it is lowered where the new ceiling is below it. A resume that names
+`vcpus` does the same. A change of memory alone moves no rate. A caller that asked for exactly the
+ceiling is therefore treated as one that asked for nothing.
+
+The API server gives the node 30 s and waits 15 s longer, so the caller hears what size a slow
+guest reached.
 
 Under the VM's own lock, the driver does these steps in order:
 
@@ -76,8 +87,9 @@ current one.
 | A size the boot shape does not hold: another vCPU count or memory of a fixed boot, a memory change of a boot that declared no `mem_resize`, vCPUs or memory above the declared maximum, memory below the boot memory, memory between two 128 MiB steps | `400 unsupported_combination` | No sandbox of this boot shape runs at it, now or later |
 | A grow of one dimension and a shrink of the other | `400 invalid_request` | Sent as two requests |
 
-A resume that names a size answers `409` where a resize answers `400` for a size outside the boot shape
-([below](#a-resume-that-names-a-size)): the paused sandbox is what the size conflicts with, and its checkpoint keeps the shape.
+A resume that names a size answers `409` where a resize answers `400` for a dimension the boot does not change or a value above
+its maximum ([below](#a-resume-that-names-a-size)): the paused sandbox is what the size conflicts with, and its checkpoint keeps
+the shape. A memory between two steps is `400` in both.
 
 ### The node's order, by direction
 
@@ -112,13 +124,13 @@ A resume may name `vcpus` and `mem_mib`.
 
 **The API server** refuses, before anything else, a size above the tenant's `sandbox_vcpus_max` or `sandbox_mem_mib_max`
 (`400 invalid_request`): a boot has no later resize to hold the ceilings. Its node request carries the size and, where `vcpus`
-is named, the limits re-derived for the class from the owner's record (none where the owner does not answer). Once the local
+is named, the limits that the owner's record gives [at that count](#what-a-resize-does). Once the local
 resume answers ready it reads the owner's record; where the record already has the target (always after a cold boot), nothing
 more happens, otherwise it resizes through the ordinary path under the operation `v8(resume operation ‖ "resume-resize")`, so a
 retried resume resizes once. An archived resume applies the size only to an archived start (a resume that joins a pending
-restore runs at that restore's size and is resized after): a cold boot takes the size as the restore's resources and re-derives
-its limits; a memory restore checks the bounds below, places with room for the larger of each dimension, and is resized after
-the restore.
+restore runs at that restore's size and is resized after): a cold boot takes the size as the restore's resources and the limits
+at its vCPUs; a memory restore checks the bounds below and that the size is on a 128 MiB step, places with room for the larger
+of each dimension, and is resized after the restore.
 
 **The node**, after the network is resolved and before it plans, checks the size; a refusal writes nothing and records no
 operation. Each dimension is the named value or the current one, and a size equal to the current one does nothing. A vCPU
@@ -132,7 +144,8 @@ refusal after the operation is prepared writes the row back `paused` at the new 
 row keeps that size.
 
 - **A memory restore**: a memory shrink without `grow_and_shrink` is `409` (pause with kind `filesystem_only`); a mixed grow and
-shrink is `400`; the row is unchanged and the guest is restored at its paused size, and the API server resizes it after.
+shrink is `400`, and so is a size the boot cannot run at (a memory below its boot memory, or between two steps of 128 MiB), which
+the resize after the restore would refuse; the row is unchanged and the guest is restored at its paused size, and the API server resizes it after.
 
 **Recovery.** A `resuming` resume with no VM adopted restores again at the row's size (for a cold boot, the target written at the
 first commit); the stored request is read only for its kind. A memory restore whose VM is adopted is finalized. **A cold boot

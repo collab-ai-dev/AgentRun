@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use agentrun_cp_placement::board::FaultBoard;
+use agentrun_cp_placement::board::{FaultBoard, Trial};
 use agentrun_cp_placement::claims::InFlightClaims;
 use agentrun_cp_placement::engine::{
     Context, DispatchResult, Effect, NodeEvent, PlaceRequest, PlacementEngine, Reason,
@@ -185,6 +185,19 @@ impl Replica {
         &self.board
     }
 
+    /// A node answered the ticket that was its trial: the creates that wait for the trial's end go
+    /// on. Answers whether the trial was out.
+    pub fn end_trial(&mut self, trial: &Trial, now: UnixMs) -> bool {
+        let ended = self.board.end_trial(trial, now);
+        self.arrival |= ended;
+        ended
+    }
+
+    /// The claims of the creates in flight.
+    pub fn claims(&self) -> &InFlightClaims {
+        &self.claims
+    }
+
     /// The placement settings.
     pub fn settings(&self) -> &PlacementSettings {
         &self.settings
@@ -276,7 +289,7 @@ impl Replica {
         let channel = Channel {
             epoch,
             pulse,
-            reader: FactReader::new(node.clone(), self.settings.node_silent_beats),
+            reader: FactReader::new(node.clone()),
             waiting: None,
         };
         self.channels.insert(node, channel);
@@ -339,7 +352,7 @@ impl Replica {
             return FactOutcome::Read;
         };
         channel.pulse.beat(now);
-        match channel.reader.read(payload, now) {
+        match channel.reader.read(payload) {
             Ok(Read::Update(update)) => {
                 channel.waiting = Some(match channel.waiting.take() {
                     Some(older) => older.then(update),

@@ -16,6 +16,8 @@ pub enum ArchiveCommitOutcome {
     Expired,
     #[serde(rename = "refused")]
     Refused,
+    #[serde(rename = "stale_copies")]
+    StaleCopies,
 }
 
 impl std::fmt::Display for ArchiveCommitOutcome {
@@ -27,6 +29,7 @@ impl std::fmt::Display for ArchiveCommitOutcome {
             Self::Abandoned => write!(f, "abandoned"),
             Self::Expired => write!(f, "expired"),
             Self::Refused => write!(f, "refused"),
+            Self::StaleCopies => write!(f, "stale_copies"),
         }
     }
 }

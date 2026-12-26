@@ -6,6 +6,7 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
 
+use agentrun_bench::head::{Figures, Metrics};
 use agentrun_cp_placement::board::FaultBoard;
 use agentrun_cp_placement::claims::InFlightClaims;
 use agentrun_cp_placement::nodes::NodeList;
@@ -31,7 +32,7 @@ use crate::cli::PartsArgs;
 use crate::draw::{mix, uuid};
 use crate::ended::{self, Remembered};
 use crate::error::{PartSnafu, Result};
-use crate::report::Quantiles;
+use crate::report::{Quantiles, times};
 
 pub(crate) const NOW: UnixMs = UnixMs(1_800_000_000_000);
 
@@ -121,7 +122,7 @@ impl Source {
         let incarnation = InstanceId::from_uuid(uuid(0x0190_f5a8_0000, index as u64));
         Ok(Source {
             key: NodeKey::new(id.clone(), incarnation),
-            reader: FactReader::new(NodeKey::new(id, incarnation), 3),
+            reader: FactReader::new(NodeKey::new(id, incarnation)),
             pulse: None,
             ledger: CapacityLedger::new(NODE),
             feed: StateFeed::new(1).map_err(failed("building a catalog"))?,
@@ -189,7 +190,7 @@ impl Source {
     fn feed(&mut self, view: &mut NodeView, payload: &FactPayload) -> Result<()> {
         let read = self
             .reader
-            .read(payload, NOW)
+            .read(payload)
             .map_err(failed("reading a report"))?;
         if let (Read::Update(update), Some(pulse)) = (read, &self.pulse)
             && view.put(&self.key, pulse, update, NOW)
@@ -214,6 +215,10 @@ impl Source {
             catalog: Some(self.feed.catalog().clone()),
             allocatable: Some(wire_resource_vector(&sells)),
             beat_interval_secs: 5,
+            cpu: Some(facts::NodeCpu {
+                current_template: "t2".to_owned(),
+                qualified_templates: Vec::new(),
+            }),
             ..facts::NodeInventory::default()
         }))
     }
@@ -487,7 +492,7 @@ fn size(nodes: usize, args: &PartsArgs) -> Result<Sized> {
     for (round, (at, payload)) in reports.iter().enumerate() {
         let source = &mut sources[*at];
         let began = Instant::now();
-        let read = source.reader.read(payload, NOW);
+        let read = source.reader.read(payload);
         let took = nanos(began);
         let (Read::Update(update), Some(pulse)) =
             (read.map_err(failed("reading a report"))?, &source.pulse)
@@ -541,6 +546,42 @@ fn size(nodes: usize, args: &PartsArgs) -> Result<Sized> {
 pub(crate) struct PartsReport {
     pub(crate) sizes: Vec<Sized>,
     pub(crate) remembered: Vec<Remembered>,
+}
+
+impl Figures for PartsReport {
+    fn figures(&self, metrics: &mut Metrics) {
+        for of in &self.sizes {
+            let name = |part: &str| format!("{} nodes/{part}", of.nodes);
+            let whole = Some(of.rank_whole_ns_a_node);
+            metrics.lower(name("rank whole, a node"), whole, "ns");
+            for (part, took) in [
+                ("choice", &of.choice_us),
+                ("choice with claims", &of.choice_with_claims_us),
+                ("choice with faults", &of.choice_with_faults_us),
+                ("choice, full", &of.choice_full_us),
+                ("choice, tickets", &of.choice_tickets_us),
+                ("census", &of.census_us),
+                ("census, full", &of.census_full_us),
+                ("plan", &of.plan_us),
+                ("plan 100 children", &of.plan_children_us),
+                ("read a report", &of.read_us),
+                ("take a report", &of.put_us),
+                ("list", &of.list_us),
+            ] {
+                times(metrics, &name(part), took, "us");
+            }
+        }
+        for of in &self.remembered {
+            let name = |part: &str| format!("{} nodes/{part}", of.nodes);
+            times(metrics, &name("round"), &of.fresh_us, "us");
+            times(
+                metrics,
+                &name("round beside ended"),
+                &of.remembering_us,
+                "us",
+            );
+        }
+    }
 }
 
 impl PartsReport {

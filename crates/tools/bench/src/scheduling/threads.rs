@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use agentrun_bench::head::{Figures, Metrics};
 use agentrun_cp_placement::board::FaultBoard;
 use agentrun_cp_placement::claims::InFlightClaims;
 use agentrun_cp_placement::sample::{Lookup, Probe, sample};
@@ -26,7 +27,7 @@ use crate::cli::ThreadsArgs;
 use crate::draw::mix;
 use crate::error::{Result, refuse};
 use crate::parts::{Creates, NOW, Source, cell, failed, operation};
-use crate::report::Quantiles;
+use crate::report::{Quantiles, times};
 
 /// The creates of one thread that are on their way at once.
 const ON_THEIR_WAY: usize = 64;
@@ -280,9 +281,7 @@ fn reports(args: &ThreadsArgs, raced: &mut Vec<Raced>) -> Result<()> {
                         for (at, report) in share {
                             let began = Instant::now();
                             let mut channel = channels[at].lock();
-                            if let Ok(Read::Update(update)) =
-                                channel.source.reader.read(&report, NOW)
-                            {
+                            if let Ok(Read::Update(update)) = channel.source.reader.read(&report) {
                                 let older = channel.waiting.take();
                                 if older.is_none() {
                                     let _ = inbox.send(at);
@@ -338,6 +337,17 @@ fn reports(args: &ThreadsArgs, raced: &mut Vec<Raced>) -> Result<()> {
 pub(crate) struct ThreadsReport {
     pub(crate) nodes: u32,
     pub(crate) raced: Vec<Raced>,
+}
+
+impl Figures for ThreadsReport {
+    fn figures(&self, metrics: &mut Metrics) {
+        for of in &self.raced {
+            let name = format!("{}/{}", of.part, of.threads);
+            metrics.higher(format!("{name}/rate"), Some(of.per_second), "1/s");
+            times(metrics, &name, &of.us, "us");
+            metrics.higher(format!("{name}/beside"), of.beside_per_second, "1/s");
+        }
+    }
 }
 
 impl ThreadsReport {

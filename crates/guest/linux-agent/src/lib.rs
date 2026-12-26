@@ -62,7 +62,8 @@ pub fn boot_arguments() -> Result<agentrun_guest_wire::BootArguments, error::Err
 /// Runs the network init from the kernel command line.
 pub fn net_init() -> Result<(), error::Error> {
     let boot = boot_arguments()?;
-    net::run(&net::plan(boot.network.as_ref()))
+    let resolver = net::ResolverFile::of(&boot);
+    net::run(&net::plan(boot.network.as_ref()), resolver)
 }
 
 /// Runs the agent until the guest ends.

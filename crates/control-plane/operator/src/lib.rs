@@ -4,18 +4,23 @@
 //!
 //! - [`crd`]: the `Sandbox` and `SandboxBatch` resources and their status.
 //! - [`api`]: the public API behind a trait.
-//! - [`reconcile`]: what one reconcile does: identity, immutability, pause, the finalizer.
-//! - [`kubernetes`]: status and finalizer writes, and the controllers.
+//! - [`connect`], [`secrets`]: how it is reached and whom to trust, with files that may change.
+//! - [`reconcile`]: what one reconcile does: identity, creates, ends, pause, the finalizers.
+//! - [`kubernetes`]: status, finalizer and event writes, and the controllers.
 //! - [`manifests`]: the resource definitions as YAML.
+//! - [`metrics`]: the metric families.
 
 #![forbid(unsafe_code)]
 
 pub mod api;
 pub mod config;
+pub mod connect;
 pub mod crd;
 mod error;
 pub mod kubernetes;
 pub mod manifests;
+pub mod metrics;
 pub mod reconcile;
+pub mod secrets;
 
 pub use error::{OperatorError, Result};

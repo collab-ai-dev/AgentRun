@@ -168,6 +168,16 @@ pub fn held_artifacts(anchor: Option<&SandboxAnchor>) -> Vec<String> {
     }
 }
 
+/// The digest of the inline network policy a resume of the anchor binds, if it names one.
+pub fn inline_policy(anchor: &SandboxAnchor) -> Option<&str> {
+    let spec = match anchor {
+        SandboxAnchor::ActiveAnchor(a) => &a.restore_spec,
+        SandboxAnchor::ArchivedAnchor(a) => &a.restore_spec,
+        SandboxAnchor::DeletedAnchor(_) => return None,
+    };
+    spec.effective_network.policy.inline_digest.as_deref()
+}
+
 /// The owner a resulting anchor names, if it is active.
 pub fn owner_of(anchor: Option<&SandboxAnchor>) -> Option<&NodeInstanceKey> {
     match anchor {
@@ -246,6 +256,7 @@ fn archive(
             restore_spec: c.restore_spec.clone(),
             expires_at: c.expires_at,
             updated_at: ctx.now,
+            resume_wanted: None,
         },
     ))))
 }
@@ -277,7 +288,8 @@ fn resume(current: Option<&SandboxAnchor>, c: &Resume, ctx: &Context) -> Result<
     let pending_from = |artifact_id: &str,
                         manifest_digest: &str,
                         source: &NodeInstanceKey,
-                        resume_mode: ResumeMode| PendingRestore {
+                        resume_mode: ResumeMode,
+                        resume_wanted: Option<bool>| PendingRestore {
         artifact_id: artifact_id.to_owned(),
         manifest_digest: manifest_digest.to_owned(),
         source: source.clone(),
@@ -285,6 +297,7 @@ fn resume(current: Option<&SandboxAnchor>, c: &Resume, ctx: &Context) -> Result<
         operation_id: c.operation_id,
         lease_until: c.lease_until,
         assigned_at: ctx.now,
+        resume_wanted,
     };
     let next = match (current, &c.replica_of) {
         (Some(SandboxAnchor::ArchivedAnchor(a)), None) => {
@@ -305,6 +318,7 @@ fn resume(current: Option<&SandboxAnchor>, c: &Resume, ctx: &Context) -> Result<
                     &a.manifest_digest,
                     &a.source,
                     a.resume_mode,
+                    a.resume_wanted,
                 )),
                 replica: None,
                 expires_at: a.expires_at,
@@ -335,6 +349,8 @@ fn resume(current: Option<&SandboxAnchor>, c: &Resume, ctx: &Context) -> Result<
                     &replica.manifest_digest,
                     old_owner,
                     replica.resume_mode,
+                    // It ran: nobody has to ask for it again should this target not take it.
+                    Some(true),
                 )),
                 replica: None,
                 expires_at: a.expires_at,
@@ -379,6 +395,7 @@ fn revert(current: Option<&SandboxAnchor>, c: &Settle, ctx: &Context) -> Result<
                     restore_spec: a.restore_spec.clone(),
                     expires_at: a.expires_at,
                     updated_at: ctx.now,
+                    resume_wanted: p.resume_wanted,
                 },
             ))))
         }
@@ -421,8 +438,10 @@ fn expectation_holds(current: Option<&SandboxAnchor>, expect: &AnchorExpectation
             AnchorExpectation::ArchivedAnchorExpectation(e),
             Some(SandboxAnchor::ArchivedAnchor(a)),
         ) => a.artifact_id == e.artifact_id && a.tenancy == e.tenancy,
+        // Whether the resume that gave the tenancy was confirmed meanwhile is not known to who
+        // ends the sandbox, and changes nothing: the confirm of a deleted one answers so.
         (AnchorExpectation::ActiveAnchorExpectation(e), Some(SandboxAnchor::ActiveAnchor(a))) => {
-            a.owner == e.owner && a.tenancy == e.tenancy && a.pending.is_none()
+            a.owner == e.owner && a.tenancy == e.tenancy
         }
         (AnchorExpectation::PendingAnchorExpectation(e), Some(SandboxAnchor::ActiveAnchor(a))) => {
             a.owner == e.owner
@@ -446,6 +465,18 @@ fn delete(current: Option<&SandboxAnchor>, c: &Delete, ctx: &Context) -> Result<
         return Err(Refused::Superseded);
     }
     let tenancy = current.map_or(0, tenancy_of);
+    // What the writer does not know the anchor does: the tombstone answers a repeat of the kill.
+    let (source, restore_spec, expires_at) = match current {
+        Some(SandboxAnchor::ActiveAnchor(a)) => (
+            Some(a.pending.as_ref().map_or(&a.owner, |p| &p.source)),
+            Some(&a.restore_spec),
+            Some(a.expires_at),
+        ),
+        Some(SandboxAnchor::ArchivedAnchor(a)) => {
+            (Some(&a.source), Some(&a.restore_spec), Some(a.expires_at))
+        }
+        Some(SandboxAnchor::DeletedAnchor(_)) | None => (None, None, None),
+    };
     Ok(Decision::Write(Some(SandboxAnchor::DeletedAnchor(
         DeletedAnchor {
             state: models::deleted_anchor::State::Deleted,
@@ -454,9 +485,12 @@ fn delete(current: Option<&SandboxAnchor>, c: &Delete, ctx: &Context) -> Result<
             tenancy: tenancy_text(tenancy),
             reason: c.reason,
             operation_id: c.operation_id,
-            source: c.source.clone(),
-            restore_spec: c.restore_spec.clone(),
-            expires_at: c.expires_at,
+            source: c.source.clone().or_else(|| source.cloned()),
+            restore_spec: c.restore_spec.clone().or_else(|| restore_spec.cloned()),
+            expires_at: match (&c.restore_spec, expires_at) {
+                (None, Some(held)) => held,
+                _ => c.expires_at,
+            },
             updated_at: ctx.now,
         },
     ))))

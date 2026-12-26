@@ -29,7 +29,7 @@ use crate::error::{IoSnafu, Result};
 use crate::memory::{GenerationOver, encode_over};
 use crate::record::{RoundOrder, StopOrder};
 use crate::stop::Stop;
-use crate::store::PublicationStore;
+use crate::store::{PublicationStore, RECLAIM_WAIT};
 
 /// A round, encoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,12 +118,20 @@ pub fn encode_stop(
         },
         stop,
     )?;
-    Ok(encoded.identity())
+    let chain = encoded.identity();
+    tracing::info!(
+        artifact = %order.artifact_id,
+        %chain,
+        generations = encoded.document.generations.len(),
+        "a stop is encoded over its rounds"
+    );
+    Ok(chain)
 }
 
 /// The root's chain at a round's cut, whose newest sealed delta is `sealed`: each delta encoded
-/// once over the base file the chain stands on. A chain over any other base, or one met while a
-/// reclaim holds the store, is not encoded: the target fetches its disk at the stop.
+/// once over the base file the chain stands on. A chain over any other base, or one met by a
+/// reclaim of the store that does not end within [`RECLAIM_WAIT`], is not encoded: the target
+/// fetches its disk at the stop.
 fn encode_root(
     store: &PublicationStore,
     order: &RoundOrder,
@@ -144,9 +152,9 @@ fn encode_root(
         }
     };
     let deltas: Vec<PathBuf> = chain.sealed().iter().map(|s| dir.join(&s.name)).collect();
-    // A round meeting a reclaim of the store is not encoded either: the next round or the stop
-    // encodes the chain, else the target fetches its disk at the stop.
-    let Some(_activity) = store.encoding()? else {
+    // The guest runs while a round is encoded, so a round waits for a reclaim of the store; where
+    // that does not end, the next round or the stop encodes the chain.
+    let Some(_activity) = store.encoding_within(RECLAIM_WAIT, stop)? else {
         tracing::debug!(artifact = %order.artifact_id, "a round's root chain waits for a reclaim of the store; it is not encoded");
         return Ok(None);
     };

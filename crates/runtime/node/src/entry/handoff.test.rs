@@ -1,18 +1,20 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::time::Duration;
 
+use agentrun_domain::ProviderName;
 use agentrun_error::Disposition;
-use agentrun_identity::{SandboxId, Uuid};
-use agentrun_launch::SandboxDemand;
-use agentrun_node_store::NodeState;
+use agentrun_identity::{ArtifactId, SandboxId, Uuid};
+use agentrun_launch::{RefusalCode, SandboxDemand};
+use agentrun_node_store::{NodeState, WriterUse};
 
 use crate::engine::HandoffRecord;
 use crate::kp::{Crash, Point, hook};
-use crate::subsystems::ArchiveAnswer;
-use crate::testing::{FakeNode, mutation};
-use crate::{FenceReason, HandoffOutcome, KillOutcome};
+use crate::subsystems::{ArchiveAnswer, TemplateHooks};
+use crate::testing::{FakeNode, LIVE_PROVIDER, live_mounts, mutation, sandbox};
+use crate::{EngineError, FenceReason, HandoffOutcome, InboundNeeds, KillOutcome, ToolkitImageRef};
 
 fn record(running: bool) -> HandoffRecord {
     HandoffRecord {
@@ -35,6 +37,12 @@ fn settle(node: &FakeNode) {
         }
         engine.run_chores();
     }
+}
+
+/// What the migrations were told, once what is due was sent.
+fn told(node: &FakeNode) -> Vec<(SandboxId, crate::HandoffFailure)> {
+    node.engine().report_failures();
+    node.archives.handoff_failures.lock().clone()
 }
 
 fn state(node: &FakeNode, id: SandboxId) -> NodeState {
@@ -124,7 +132,7 @@ fn a_refused_commit_is_never_a_rollback_alone() {
         "with the network it had"
     );
     assert!(engine.handoff_of(&id).unwrap().is_none());
-    let told = node.archives.handoff_failures.lock().clone();
+    let told = told(&node);
     assert_eq!(told.len(), 1);
     assert_eq!(told[0].1.outcome, HandoffOutcome::RunningOnSource);
     assert_eq!(node.archives.abandons.lock().len(), 2);
@@ -250,6 +258,65 @@ fn a_commit_unanswered_past_the_stop_timeout_is_abandoned_with_the_guest_stopped
     assert_eq!(state(&node, id), NodeState::Running);
 }
 
+/// Runs the archives `turns` times, a second apart; how many commits the store has seen.
+fn turns(node: &FakeNode, turns: usize) -> usize {
+    let engine = node.engine();
+    for _ in 0..turns {
+        engine.run_archives();
+        for status in engine.owed_publications().unwrap() {
+            engine.turn_publication(status.artifact_id).unwrap();
+        }
+        node.clock.advance(1_100);
+    }
+    node.archives.commits.lock().len()
+}
+
+/// What a caller may ask of a sandbox that leaves: none of it is a second way back or on.
+#[test]
+fn only_the_store_s_word_moves_a_sandbox_whose_commit_is_in_doubt() {
+    for (word, ends) in [
+        (ArchiveAnswer::Committed, NodeState::Ended),
+        (ArchiveAnswer::Refused, NodeState::Running),
+    ] {
+        let node = FakeNode::new();
+        let id = node.create();
+        let engine = node.engine();
+        let plan = record(true);
+        engine.handoff_pause(id, mutation(), plan.clone()).unwrap();
+        // The store is asked, and does not answer.
+        node.archives.answers.lock().extend([None, None, None]);
+        let asked = (0..8).find(|_| turns(&node, 1) > 0);
+        assert!(asked.is_some(), "the commit was sent");
+        let doubt = state(&node, id);
+        assert!(!matches!(doubt, NodeState::Running | NodeState::Ended));
+        assert!(engine.resume(id, mutation()).is_err(), "a way back");
+        let mut other = plan.clone();
+        other.migration = agentrun_identity::Uuid::now_v7();
+        let second = engine.handoff_pause(id, mutation(), other).unwrap_err();
+        assert!(matches!(second, EngineError::Conflict { .. }), "{second}");
+        // The same migration asks again after a lost answer, and learns where it stands.
+        let again = engine.handoff_pause(id, mutation(), plan.clone()).unwrap();
+        assert_eq!((again.state(), state(&node, id)), (doubt, doubt));
+        assert!(engine.holds_vm(&id), "the guest stays stopped, and whole");
+        assert!(engine.handoff_of(&id).unwrap().is_some());
+
+        *node.archives.answers.lock() = vec![Some(word), Some(ArchiveAnswer::Abandoned)];
+        let decided = turns(&node, 4);
+        assert_eq!(state(&node, id), ends);
+        // It was decided: the attempt is sent no more, and its plan moves nothing.
+        assert_eq!(turns(&node, 4), decided);
+        assert_eq!(state(&node, id), ends);
+        assert!(engine.handoff_of(&id).unwrap().is_none());
+        if ends == NodeState::Ended {
+            assert!(engine.resume(id, mutation()).is_err(), "it runs elsewhere");
+            assert!(engine.handoff_pause(id, mutation(), plan).is_err());
+            assert!(node.host.live_of(id).is_empty());
+        } else {
+            assert_eq!(node.host.live_of(id).len(), 1);
+        }
+    }
+}
+
 #[test]
 fn a_paused_handoff_that_does_not_commit_stays_paused() {
     let node = FakeNode::new();
@@ -278,7 +345,7 @@ fn a_paused_handoff_that_does_not_commit_stays_paused() {
         .extend([Some(ArchiveAnswer::Superseded)]);
     settle(&node);
     assert_eq!(state(&node, id), NodeState::Paused);
-    let told = node.archives.handoff_failures.lock().clone();
+    let told = told(&node);
     assert_eq!(told.len(), 1);
     assert_eq!(told[0].1.outcome, HandoffOutcome::PausedOnSource);
     assert_eq!(told[0].1.reason, "aborted");
@@ -333,7 +400,7 @@ fn a_restart_ends_the_held_vm_and_a_rollback_restores_the_checkpoint() {
         "restored from its checkpoint"
     );
     assert_eq!(node.host.live_of(id).len(), 1);
-    let told = node.archives.handoff_failures.lock().clone();
+    let told = told(&node);
     assert_eq!(told[0].1.outcome, HandoffOutcome::RunningOnSource);
 }
 
@@ -341,23 +408,17 @@ fn a_restart_ends_the_held_vm_and_a_rollback_restores_the_checkpoint() {
 fn inbound_holds_charge_the_ledger_until_released_or_their_ceiling() {
     let node = FakeNode::new();
     let engine = node.engine();
-    let demand = SandboxDemand {
-        vcpus: 1,
-        memory_mib: 256,
-        disk_mib: 1_024,
-        scratch_mib: 0,
-        native_network: false,
-    };
+    let demand = needs(sandbox(), Vec::new());
     let migration = Uuid::from_bytes(u128::to_be_bytes(7));
     let before = engine.ledger_view();
     assert!(
         !engine
-            .hold_inbound(migration, demand, Duration::from_secs(60))
+            .hold_inbound(migration, &demand, Duration::from_secs(60))
             .unwrap()
     );
     assert!(
         engine
-            .hold_inbound(migration, demand, Duration::from_secs(60))
+            .hold_inbound(migration, &demand, Duration::from_secs(60))
             .unwrap()
     );
     assert_ne!(engine.ledger_view(), before, "the hold charges the ledger");
@@ -366,7 +427,7 @@ fn inbound_holds_charge_the_ledger_until_released_or_their_ceiling() {
     assert_eq!(engine.ledger_view(), before);
     // A hold past its ceiling ends at the sweep.
     engine
-        .hold_inbound(migration, demand, Duration::from_millis(1))
+        .hold_inbound(migration, &demand, Duration::from_millis(1))
         .unwrap();
     std::thread::sleep(Duration::from_millis(5));
     engine.sweep();
@@ -376,9 +437,82 @@ fn inbound_holds_charge_the_ledger_until_released_or_their_ceiling() {
     engine.fence().close(FenceReason::Drain);
     assert!(
         engine
-            .hold_inbound(migration, demand, Duration::from_secs(60))
+            .hold_inbound(migration, &demand, Duration::from_secs(60))
             .is_err()
     );
+}
+
+fn needs(sandbox: SandboxId, mounts: Vec<ProviderName>) -> InboundNeeds {
+    InboundNeeds {
+        sandbox,
+        size: SandboxDemand {
+            vcpus: 1,
+            memory_mib: 256,
+            disk_mib: 1_024,
+            scratch_mib: 0,
+            native_network: false,
+        },
+        mounts,
+        toolkits: Vec::new(),
+    }
+}
+
+/// Else the guest is stopped for nothing: its restore would be refused here.
+#[test]
+fn a_node_that_cannot_serve_a_guest_s_mounts_does_not_hold_it_room() {
+    let minute = Duration::from_secs(60);
+    let migration = |n| Uuid::from_bytes(u128::to_be_bytes(n));
+    let provider = |name: &str| ProviderName::parse(name).unwrap();
+    let none = FakeNode::new();
+    let before = none.engine().ledger_view();
+    let mounted = needs(sandbox(), vec![provider(LIVE_PROVIDER)]);
+    let refused = none.engine().hold_inbound(migration(1), &mounted, minute);
+    let refused = refused.unwrap_err();
+    assert_eq!(
+        refused.refusal().unwrap().code(),
+        RefusalCode::NodeInfeasible
+    );
+    // A toolkit's mount needs the gateway of a native network.
+    none.network
+        .no_gateway
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let toolkits = InboundNeeds {
+        toolkits: vec![ToolkitImageRef {
+            digest: format!("sha256:{}", "a".repeat(64)),
+            size_bytes: 1,
+            copy: None,
+        }],
+        ..needs(sandbox(), Vec::new())
+    };
+    let refused = none.engine().hold_inbound(migration(1), &toolkits, minute);
+    assert!(refused.is_err());
+    assert_eq!(none.engine().ledger_view(), before);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mounts = live_mounts(dir.path(), 1);
+    let node = FakeNode::with_mounts(TemplateHooks::default(), mounts.clone() as _);
+    let engine = node.engine();
+    let room = mounts.plane().room();
+    assert!(!engine.hold_inbound(migration(1), &mounted, minute).unwrap());
+    assert_eq!(room.held(&provider(LIVE_PROVIDER)), 1);
+    let other = needs(sandbox(), vec![provider(LIVE_PROVIDER)]);
+    let refused = engine.hold_inbound(migration(2), &other, minute);
+    let refused = refused.unwrap_err();
+    assert_eq!(
+        refused.refusal().unwrap().code(),
+        RefusalCode::CapacityUnavailable
+    );
+    assert_eq!(engine.inbound_holds(), 1);
+    // The place goes back with the room, whoever ends the hold.
+    assert!(engine.release_inbound(migration(1)));
+    assert!(
+        !engine
+            .hold_inbound(migration(2), &other, Duration::from_millis(1))
+            .unwrap()
+    );
+    std::thread::sleep(Duration::from_millis(5));
+    engine.sweep();
+    assert_eq!(room.held(&provider(LIVE_PROVIDER)), 0);
 }
 
 // ---------------------------------------------------------------- a crash at every point
@@ -387,7 +521,7 @@ fn inbound_holds_charge_the_ledger_until_released_or_their_ceiling() {
 fn handoff_points(answers: &[Option<ArchiveAnswer>]) -> Vec<Point> {
     let node = FakeNode::new();
     let id = node.create();
-    node.archives.answers.lock().extend(answers.iter().copied());
+    node.archives.answers.lock().extend(answers.iter().cloned());
     let mut points = Vec::new();
     let seen = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
     let sink = std::sync::Arc::clone(&seen);
@@ -419,7 +553,7 @@ fn crash_handoff(answers: &[Option<ArchiveAnswer>], committed_ends: bool) {
         let label = format!("crashed at point {index} ({point:?})");
         let mut node = FakeNode::new();
         let id = node.create();
-        node.archives.answers.lock().extend(answers.iter().copied());
+        node.archives.answers.lock().extend(answers.iter().cloned());
         let mut seen = 0;
         hook::arm(move |_, _| {
             seen += 1;
@@ -449,7 +583,7 @@ fn crash_handoff(answers: &[Option<ArchiveAnswer>], committed_ends: bool) {
         node.archives
             .answers
             .lock()
-            .extend(answers.iter().copied().filter(Option::is_some));
+            .extend(answers.iter().filter(|answer| answer.is_some()).cloned());
         for _ in 0..4 {
             settle(&node);
             node.clock.advance(1_100);
@@ -485,6 +619,18 @@ fn crash_handoff(answers: &[Option<ArchiveAnswer>], committed_ends: bool) {
 #[test]
 fn a_crash_at_every_point_of_a_committed_handoff() {
     crash_handoff(&[Some(ArchiveAnswer::Committed)], true);
+}
+
+/// The store finds a copy a condemnation took at the first commit.
+#[test]
+fn a_crash_at_every_point_of_a_handoff_whose_copies_are_stored_again() {
+    crash_handoff(
+        &[
+            Some(ArchiveAnswer::StaleCopies(Vec::new())),
+            Some(ArchiveAnswer::Committed),
+        ],
+        true,
+    );
 }
 
 #[test]
@@ -572,6 +718,85 @@ fn converged_rounds_stand_and_the_held_capture_is_the_rest_of_them() {
     assert_eq!(state(&node, id), NodeState::Ended);
 }
 
+/// The first stop's encode still stands in its row, which only a pass of the reconcile takes away:
+/// the second stop must not meet it as a refusal, which would end the run.
+#[test]
+fn a_guest_moves_again_before_the_record_of_its_last_stop_is_gone() {
+    let node = rounds_node(&[50_000, 20, 50_000, 20]);
+    let id = node.create();
+    let engine = node.engine();
+    let pause = || engine.handoff_pause(id, mutation(), rounds_record(8, "abort"));
+    let first = pause().unwrap().checkpoint().unwrap();
+    node.archives
+        .answers
+        .lock()
+        .extend([Some(ArchiveAnswer::Refused), Some(ArchiveAnswer::Abandoned)]);
+    for _ in 0..8 {
+        engine.run_archives();
+        for status in engine.owed_publications().unwrap() {
+            engine.turn_publication(status.artifact_id).unwrap();
+        }
+        node.clock.advance(1_100);
+        if state(&node, id) == NodeState::Running {
+            break;
+        }
+    }
+    assert_eq!(state(&node, id), NodeState::Running, "the move was undone");
+    let owed = |artifact| engine.pending_parent(artifact).unwrap().is_some();
+    assert!(owed(first), "the row of the first stop is still there");
+    let second = pause().unwrap();
+    assert_eq!(second.state(), NodeState::Paused);
+    assert!(owed(second.checkpoint().unwrap()));
+    assert!(!owed(first), "a sandbox has one pause at a time");
+}
+
+/// The reconcile runs beside every step. It falls on any point of a stop, and the encode that the
+/// stop owes is there all the same: without it only the last pages of the guest would be sent.
+#[test]
+fn a_reconcile_at_any_point_of_a_stop_leaves_the_encode_it_owes() {
+    let node = rounds_node(&[50_000, 20]);
+    let id = node.create();
+    let core = std::sync::Arc::clone(&node.engine().core);
+    hook::arm(move |_, _| {
+        core.store.reconcile().unwrap();
+        false
+    });
+    let paused = node
+        .engine()
+        .handoff_pause(id, mutation(), rounds_record(8, "abort"));
+    hook::disarm();
+    let artifact = paused.unwrap().checkpoint().unwrap();
+    node.engine().store().reconcile().unwrap();
+    assert!(node.engine().pending_parent(artifact).unwrap().is_some());
+    settle(&node);
+    assert_eq!(state(&node, id), NodeState::Ended, "the sandbox moved");
+}
+
+/// A target can restore nothing from the last pages alone, so they are not sent: the guest, whose
+/// VM is still held, runs on here.
+#[test]
+fn a_stop_whose_encode_is_lost_is_not_sent_and_the_guest_runs_on() {
+    let node = rounds_node(&[50_000, 20]);
+    let id = node.create();
+    let engine = node.engine();
+    let paused = engine.handoff_pause(id, mutation(), rounds_record(8, "abort"));
+    let artifact = paused.unwrap().checkpoint().unwrap();
+    engine
+        .store()
+        .node()
+        .write(WriterUse::StepRecords, |txn| {
+            txn.delete_memory_encode(&artifact)
+        })
+        .unwrap();
+    settle(&node);
+    assert_eq!(state(&node, id), NodeState::Running);
+    let told = told(&node);
+    assert_eq!(told.len(), 1, "the migration hears of it");
+    assert_eq!(told[0].1.reason, "source_failed");
+    assert_eq!(told[0].1.outcome, HandoffOutcome::RunningOnSource);
+    assert!(node.archives.commits.lock().is_empty());
+}
+
 #[test]
 fn rounds_that_do_not_converge_abort_the_move_and_the_guest_runs_on() {
     let node = rounds_node(&[50_000, 50_000]);
@@ -590,7 +815,7 @@ fn rounds_that_do_not_converge_abort_the_move_and_the_guest_runs_on() {
         0,
         "the guest never stopped"
     );
-    let told = node.archives.handoff_failures.lock().clone();
+    let told = told(&node);
     assert_eq!(told.len(), 1);
     assert_eq!(told[0].1.reason, "not_converging");
     assert_eq!(told[0].1.outcome, HandoffOutcome::RunningOnSource);
@@ -682,7 +907,7 @@ fn rounds_that_cannot_go_back_refuse_the_capture() {
         .unwrap_err();
     assert_eq!(state(&node, id), NodeState::Running);
     assert_eq!(calls(&node, "checkpoint_held"), 0);
-    let told = node.archives.handoff_failures.lock().clone();
+    let told = told(&node);
     assert_eq!(told[0].1.outcome, HandoffOutcome::RunningOnSource);
 }
 
@@ -716,7 +941,7 @@ fn a_crash_in_a_round_ends_the_delivery_and_recovery_runs_the_guest_on() {
     assert_eq!(state(&node, id), NodeState::Running);
     assert_eq!(node.host.live_of(id).len(), 1);
     assert_eq!(calls(&node, "checkpoint_held"), 0);
-    let told = node.archives.handoff_failures.lock().clone();
+    let told = told(&node);
     assert_eq!(told.len(), 1);
     assert_eq!(told[0].1.outcome, HandoffOutcome::RunningOnSource);
 }
@@ -990,7 +1215,7 @@ fn assert_holds_the_layers(
     let below = served.generations.len();
     assert_eq!(generations.len(), below + 1, "the layers are a generation");
     assert_eq!(generations[..below], served.generations[..]);
-    assert!(agentrun_publication::memory::holds_whole(&store, chain, 2).unwrap());
+    assert!(agentrun_publication::memory::holds_whole(&store, chain).unwrap());
 }
 
 #[test]
@@ -1113,7 +1338,7 @@ fn a_guest_over_a_closure_the_node_cannot_send_refuses_the_move_before_the_stop(
     );
     assert_eq!(calls(&node, "take_round"), 0);
     assert!(!node.engine().holds_vm(&id), "no stop holds a VM");
-    let told = node.archives.handoff_failures.lock().clone();
+    let told = told(&node);
     assert_eq!(told.len(), 1);
     assert_eq!(told[0].1.reason, "source_failed");
     assert_eq!(told[0].1.outcome, HandoffOutcome::RunningOnSource);
@@ -1140,7 +1365,7 @@ fn a_handoff_whose_publication_cannot_start_rolls_back_at_once() {
     serve_unheld(&node, row.record.snapshot.as_ref().unwrap().artifact_id);
     engine.handoff_pause(id, mutation(), record(false)).unwrap();
     settle(&node);
-    let told = node.archives.handoff_failures.lock().clone();
+    let told = told(&node);
     assert_eq!(told.len(), 1, "the migration hears of it");
     assert_eq!(told[0].1.reason, "source_failed");
     assert_eq!(told[0].1.outcome, HandoffOutcome::PausedOnSource);
@@ -1150,4 +1375,58 @@ fn a_handoff_whose_publication_cannot_start_rolls_back_at_once() {
     );
     assert_eq!(state(&node, id), NodeState::Paused);
     assert!(node.archives.commits.lock().is_empty());
+}
+
+/// A node that handed its sandbox over: the sandbox and the files of its checkpoint.
+fn handed_over(node: &FakeNode) -> (SandboxId, ArtifactId, PathBuf) {
+    let id = node.create();
+    node.engine()
+        .handoff_pause(id, mutation(), record(true))
+        .unwrap();
+    let artifact = node.engine().get(id).unwrap().checkpoint().unwrap();
+    settle(node);
+    assert_eq!(state(node, id), NodeState::Ended);
+    let kept = crate::entry::create::load_checkpoint(&node.engine().core, &artifact).unwrap();
+    (id, artifact, PathBuf::from(kept.directory))
+}
+
+#[test]
+fn a_checkpoint_handed_over_outlives_its_age_and_a_full_disk() {
+    let node = FakeNode::new();
+    let (_, _, files) = handed_over(&node);
+    let size = 1 << 40;
+    node.disk.set(size, size / 100);
+    for needed in [None, Some(true)] {
+        *node.archives.copies_needed.lock() = needed;
+        node.clock.advance(7_200_000);
+        let report = node.engine().sweep();
+        assert_eq!(report.kept_copies_removed, 0);
+        assert_eq!(report.unneeded_copies_removed, 0);
+        assert_eq!(report.relief.kept_evicted, 0);
+        assert!(files.is_dir(), "the next target reads it from here");
+    }
+}
+
+#[test]
+fn a_checkpoint_handed_over_goes_once_the_control_plane_names_it_no_more() {
+    let node = FakeNode::new();
+    let (_, _, files) = handed_over(&node);
+    *node.archives.copies_needed.lock() = Some(false);
+    node.clock.advance(299_000);
+    node.engine().sweep();
+    assert!(
+        files.is_dir(),
+        "it is not asked about while its move goes on"
+    );
+    node.clock.advance(1_001);
+    assert_eq!(node.engine().sweep().unneeded_copies_removed, 1);
+    assert!(!files.exists());
+
+    let (_, artifact, files) = handed_over(&node);
+    *node.archives.copies_needed.lock() = None;
+    // The notice of the store, which it owes as the sandbox runs elsewhere, comes at any time.
+    let released = node.engine().release_artifact(artifact.tenant(), artifact);
+    assert!(released.unwrap());
+    node.engine().sweep();
+    assert!(!files.exists());
 }

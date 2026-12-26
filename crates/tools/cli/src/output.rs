@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 
+use agentrun_sdk::CertificateDescriptor;
 use agentrun_sdk::data_plane::{ExecOutput, FileStat, TransferResult};
 use agentrun_sdk::models::{
     ConnectTicket, NetworkBindingStatus, NetworkPolicyVersion, Operation, Sandbox, Snapshot,
@@ -27,7 +28,7 @@ pub enum Output {
     Sandboxes {
         sandboxes: Vec<Sandbox>,
         next_cursor: Option<String>,
-        unreached_nodes: Vec<String>,
+        unreached_nodes: u32,
         anchors_unread: bool,
     },
     TemplateVersion {
@@ -77,8 +78,25 @@ pub enum Output {
         path: String,
         result: TransferResult,
     },
+    /// A desktop, and the file that holds its login.
+    Desktop {
+        descriptor: Box<CertificateDescriptor>,
+        grant_file: String,
+    },
+    /// The file that holds a browser's link to a desktop, and the link's end in Unix seconds.
+    DesktopLink {
+        link_file: String,
+        expires_at: i64,
+    },
     /// A command's whole output (JSON); text streams it as it runs instead.
     Exec(ExecOutput),
+    /// A process's metrics, as it served them.
+    Metrics(String),
+    /// The file that holds a process's metrics.
+    MetricsFile {
+        file: String,
+        bytes: usize,
+    },
 }
 
 /// A model's wire text: an enum's value, a scalar, or compact JSON.
@@ -282,12 +300,26 @@ impl Output {
             } => {
                 json!({"digest": digest, "canonical_bytes": canonical_bytes, "document": document})
             }
+            Output::Metrics(exposition) => json!({"metrics": exposition}),
+            Output::MetricsFile { file, bytes } => json!({"file": file, "bytes": bytes}),
             Output::Binding(binding) => value(binding.as_ref()),
             Output::Ticket(ticket) => value(ticket),
             Output::Stat(stat) => value(stat),
             Output::Transfer { path, result } => {
                 json!({"path": path, "bytes": result.bytes, "sha256": result.sha256})
             }
+            Output::Desktop {
+                descriptor,
+                grant_file,
+            } => {
+                let mut shown = value(descriptor.as_ref());
+                shown["grant_file"] = json!(grant_file);
+                shown
+            }
+            Output::DesktopLink {
+                link_file,
+                expires_at,
+            } => json!({"link_file": link_file, "expires_at": expires_at}),
             Output::Exec(output) => json!({
                 "execution_id": output.execution_id,
                 "exit_code": output.exit_code,
@@ -337,12 +369,8 @@ impl Output {
                     &rows,
                 );
                 next(&mut out, next_cursor);
-                if !unreached_nodes.is_empty() {
-                    let _ = writeln!(
-                        out,
-                        "partial: nodes not reached: {}",
-                        unreached_nodes.join(", ")
-                    );
+                if *unreached_nodes > 0 {
+                    let _ = writeln!(out, "partial: nodes not reached: {unreached_nodes}");
                 }
                 if *anchors_unread {
                     let _ = writeln!(out, "partial: archived sandboxes could not be read");
@@ -469,6 +497,9 @@ impl Output {
                         ),
                     ),
                 ];
+                if let Some(version) = operation.result.as_ref().and_then(template_made) {
+                    rows.push(("template", version));
+                }
                 if let Some(result) = &operation.result {
                     rows.push(("result", result.to_string()));
                 }
@@ -564,6 +595,10 @@ impl Output {
                 ("digest", digest.clone()),
                 ("canonical_bytes", canonical_bytes.to_string()),
             ]),
+            Output::Metrics(exposition) => exposition.clone(),
+            Output::MetricsFile { file, bytes } => {
+                pairs(&[("file", file.clone()), ("bytes", bytes.to_string())])
+            }
             Output::Binding(binding) => pairs(&[
                 ("phase", wire(&binding.phase)),
                 ("desired_revision", binding.desired_revision.to_string()),
@@ -580,6 +615,23 @@ impl Output {
                 ("sandbox_id", ticket.sandbox_id.clone()),
                 ("ticket", ticket.ticket.clone()),
                 ("expires_at_ms", ticket.expires_at_ms.to_string()),
+            ]),
+            Output::Desktop {
+                descriptor,
+                grant_file,
+            } => pairs(&[
+                ("state", wire(&descriptor.state)),
+                ("username", descriptor.username.clone()),
+                ("port", descriptor.port.to_string()),
+                ("certificate_sha256", crate::desktop::digest_of(descriptor)),
+                ("grant_file", grant_file.clone()),
+            ]),
+            Output::DesktopLink {
+                link_file,
+                expires_at,
+            } => pairs(&[
+                ("link_file", link_file.clone()),
+                ("expires_at", expires_at.to_string()),
             ]),
             Output::Stat(stat) => pairs(&[
                 ("path", stat.path.clone()),
@@ -612,6 +664,14 @@ impl Output {
 /// A model as JSON.
 fn value<T: Serialize + ?Sized>(model: &T) -> Value {
     serde_json::to_value(model).unwrap_or(Value::Null)
+}
+
+/// The version that a finished build made, as a create names it.
+fn template_made(result: &serde_json::Value) -> Option<String> {
+    let made = result.get("template")?;
+    let (owner, name) = (made.get("owner")?.as_str()?, made.get("name")?.as_str()?);
+    let version = made.get("version")?.as_u64()?;
+    Some(format!("{owner}/{name}@{version}"))
 }
 
 #[cfg(test)]

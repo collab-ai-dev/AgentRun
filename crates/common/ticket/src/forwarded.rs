@@ -31,7 +31,7 @@ use sha2::Sha256;
 use snafu::{Location, OptionExt, Snafu, ensure};
 use subtle::ConstantTimeEq;
 
-use crate::error::{InvalidForwardingKeySnafu, KeyError};
+use crate::error::{ForwardingKeysSnafu, InvalidForwardingKeySnafu, KeyError};
 use crate::text::{B64U_32_LEN, Decimal, decode_32, encode_32, parse_decimal};
 
 /// The header of the client address.
@@ -134,6 +134,62 @@ impl ForwardingKey {
 impl fmt::Debug for ForwardingKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ForwardingKey(..)")
+    }
+}
+
+/// Which key of an owner's file sealed a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SealedBy {
+    /// The first key, or the only one.
+    First,
+    /// The second key: a proxy has not changed to the first one yet.
+    Second,
+}
+
+/// The keys an owner opens forwarded metadata with, the newer one first. Both are valid while a
+/// cell changes its key: the owners take the new one first, then each proxy, and the old one goes
+/// when nothing is sealed with it any more.
+#[derive(Clone, Debug)]
+pub struct ForwardingKeys {
+    first: ForwardingKey,
+    second: Option<ForwardingKey>,
+}
+
+impl ForwardingKeys {
+    /// The keys of a key file's text: one or two lines, each 32 bytes as unpadded base64url. Blank
+    /// lines are ignored; the same key twice is refused, for one of them is a mistake.
+    pub fn from_key_text(text: &str) -> Result<Self, KeyError> {
+        let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+        let first = lines.next().context(ForwardingKeysSnafu {
+            found: "the file is empty",
+        })?;
+        let second = lines.next();
+        ensure!(
+            lines.next().is_none(),
+            ForwardingKeysSnafu {
+                found: "the file has more than two lines"
+            }
+        );
+        ensure!(
+            second != Some(first),
+            ForwardingKeysSnafu {
+                found: "both lines are the same key"
+            }
+        );
+        Ok(ForwardingKeys {
+            first: ForwardingKey::from_key_text(first)?,
+            second: second.map(ForwardingKey::from_key_text).transpose()?,
+        })
+    }
+}
+
+/// The one key of a cell that is not changing it.
+impl From<ForwardingKey> for ForwardingKeys {
+    fn from(key: ForwardingKey) -> Self {
+        ForwardingKeys {
+            first: key,
+            second: None,
+        }
     }
 }
 
@@ -253,15 +309,15 @@ impl ForwardedMetadata<'_> {
         ForwardedSignature(encode_32(&self.mac(key)))
     }
 
-    /// Whether `signature` (the header's text) seals these fields under `key`, with the time
-    /// within `max_age_secs` of `now` in either direction.
+    /// Whether `signature` (the header's text) seals these fields under one of `keys`, with the time
+    /// within `max_age_secs` of `now` in either direction, and under which.
     pub fn verify(
         &self,
-        key: &ForwardingKey,
+        keys: &ForwardingKeys,
         signature: &str,
         now: i64,
         max_age_secs: u32,
-    ) -> Result<(), ForwardedError> {
+    ) -> Result<SealedBy, ForwardedError> {
         ensure!(
             now.abs_diff(self.at) <= u64::from(max_age_secs),
             OutOfTimeSnafu {
@@ -272,8 +328,12 @@ impl ForwardedMetadata<'_> {
         );
         let presented =
             decode_32(signature.as_bytes()).context(MalformedSnafu { field: "signature" })?;
-        ensure!(bool::from(self.mac(key).ct_eq(&presented)), BadMacSnafu);
-        Ok(())
+        let sealed = |key: &ForwardingKey| bool::from(self.mac(key).ct_eq(&presented));
+        if sealed(&keys.first) {
+            return Ok(SealedBy::First);
+        }
+        ensure!(keys.second.as_ref().is_some_and(sealed), BadMacSnafu);
+        Ok(SealedBy::Second)
     }
 }
 

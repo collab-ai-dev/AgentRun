@@ -114,7 +114,7 @@ pub struct InvalidVersion;
 
 impl fmt::Display for InvalidVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a wire version is `major.minor`, one to five digits each")
+        f.write_str("a wire version is `major.minor`, one to five digits each and no leading zero")
     }
 }
 
@@ -123,7 +123,11 @@ impl FromStr for GuestWireVersion {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let part = |text: &str| -> Result<u32, InvalidVersion> {
-            if (1..=5).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit()) {
+            let one_spelling = text == "0" || !text.starts_with('0');
+            if (1..=5).contains(&text.len())
+                && text.bytes().all(|b| b.is_ascii_digit())
+                && one_spelling
+            {
                 text.parse().map_err(|_| InvalidVersion)
             } else {
                 Err(InvalidVersion)

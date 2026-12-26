@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The state machines of a create by boot, a create by restore, a warm stock build, a take, a cancel of a create, and dedup across a restart, on the API server and on the node |
 | Owner area | lifecycle |
 | Depends on | [lifecycle/README.md](README.md), [contracts/identity.md](../contracts/identity.md), [control-plane/scheduling.md](../control-plane/scheduling.md), [node/admission-and-capacity.md](../node/admission-and-capacity.md), [node/warm-stock.md](../node/warm-stock.md) |
@@ -18,11 +18,13 @@ an error, never a boot.
 ## Cluster side (managed cell)
 
 1. The API server authenticates the tenant, checks the per-tenant rate limit, and validates the
-request ([contracts/api/sandboxes.md](../contracts/api/sandboxes.md#create)).
+request ([contracts/api/sandboxes.md](../contracts/api/sandboxes.md#create)). Every rule that needs no lookup comes first,
+so a request that is wrong whatever the store holds costs no read.
 
 2. It resolves the start from its template catalog in memory: the template version, the startup
 checkpoint of each node class, the warm key ([control-plane/templates.md](../control-plane/templates.md#the-template-catalog)).
-A catalog miss reads the control store once and fills the catalog. A create from a tenant's snapshot resolves the snapshot to an
+So a create of a registered template needs neither the control store nor Redis, and goes on while both are away. A name or a version the
+catalog does not hold is read from the control store once and kept under the generation it was read at. A create from a tenant's snapshot resolves the snapshot to an
 authorized descriptor here: the API server reads the snapshot's record from the control store and keeps the read 5 s for that
 snapshot and tenant (state, durable locations, ready revision, grants). It keeps the manifest, which never changes after the seal,
 with no expiry in a bounded cache (two generations of 2,048). A release or a revoked grant reaches a create at most 5 s late; a node
@@ -31,8 +33,17 @@ refuses to read a condemned copy, so no kept answer outlives the copies it names
 3. It acquires approximate quota: an O(1) counter in the derived state, bounded by
 `quota_limit + quota_margin` ([control-plane/scheduling.md](../control-plane/scheduling.md#approximate-quota)).
 A derived-state failure follows the tenant's degradation policy; it never waits for a complete view.
+A tenant whose queue is full or that is at its running limit, by the placement step's last count, is refused before the charge: such a
+create calls the derived state for nothing, and its charge would count against the creates beside it.
 
-4. It computes the node budget: `timeout` less the time spent less the return margin. The return
+4. It sets the ceiling of the caller's wait: `placement.create_wait_timeout_secs` and what the start is known to need.
+A boot needs its template's readiness timeout. A restore needs a synchronous `after_restore` hook's timeout and 10 s, and with
+`restart_application` the application's stop timeout, its readiness timeout and 20 s; 1,860 s at most. The wait for a node keeps
+the bound of `placement.create_wait_timeout_secs`: a create still queued then ends `capacity_unavailable`, and one a node has goes on.
+No dependency (the tenancy, the template, a snapshot, a policy, a toolkit) may take more than half of the time left; past it the
+create answers a retryable refusal that names the dependency, while there is still time to answer.
+
+   It computes the node budget: `timeout` less the time spent less the return margin. The return
 margin is `placement.create_return_margin_ms` (1000) when `timeout` is at least
 `placement.create_return_margin_from_ms` (3000), and 0 below. With no budget left it answers
 `503 capacity_unavailable`.
@@ -56,6 +67,7 @@ record and a connect ticket ([contracts/tickets.md](../contracts/tickets.md)).
 | A refusal before admission (typed, `not_applied`) | Places the operation again; spends no retry |
 | A host fault that the node unwound | Retries on another node, spending one of `create_retries` (1) |
 | A guest that did not become ready while the attempt had budget left | Never retries; the create fails (`guest_fault`) |
+| A VMM that exited before the guest's agent answered | Ends the attempt at once, whatever budget is left. An exit with 0 is a guest that ended itself (its kernel panicked or powered off): `guest_not_ready`, never retried. Another code or a signal is a host fault (`vmm_failed`): retries on another node |
 | An attempt whose budget ran out, at any stage, the readiness wait included | A host fault (`budget_exhausted`, answered `capacity_unavailable`, 503, retryable): a budget is the caller's choice, and a guest given longer may well have answered |
 | No answer, and the node is judged lost ([control-plane/scheduling.md](../control-plane/scheduling.md#attempts-and-retries)) | Passes the attempt over once the node is lost (silent for `node_silent_beats` beats and a `QueryOperation` unanswered), sends `CancelCreate`, and retries on another node. `clock_skew_allowance_ms` (1000) bounds only an unknown attempt on a node that is not judged lost |
 | A node already tried | Never tried again for this operation |
@@ -72,14 +84,55 @@ attempt it dispatched in its error (`sandbox_ids`), and a delete of each is safe
 unknown makes the error `create_outcome_ambiguous`, which is not retryable: the caller deletes the
 listed IDs or waits for them.
 
+### The fence between a node's answer and the caller
+
+A node's answer becomes a signed ticket, a directory entry, or a kill that carries the control
+plane's authority. A node can be compromised, can be an old incarnation, or can answer another
+question, so each of the three depends on what the API server asked, not on what it was told.
+
+| The sandbox | Test of its ID |
+|---|---|
+| Started by the attempt, or built as stock | Equal to the ID that the operation and the node's incarnation derive, with the node's bound tag |
+| Handed over from warm stock (a take, or an offer of stock) | Its tenant part is the caller's, its tag part the answering node's; for an offer it is the sandbox the offer named |
+
+Then the record is read: this ID, this tenant, this node and incarnation, `running`, tenancy 0, a
+sequence above 0, an execution ID, and no stock key (one that still names its key was not taken).
+Last, the credential is looked at once more, so a revocation that came while the create ran holds.
+
+| Verdict | When | What the API server does |
+|---|---|---|
+| Good | Every test passes | Builds the whole answer, signs the ticket, publishes the entry, and only then accepts the sandbox |
+| Unfit | The ID passes, a later test does not | Kills the sandbox at that node. The error names it; a revoked credential is `403 forbidden` |
+| Foreign | The ID does not pass | Nothing at all: no ticket, no entry, no kill. It counts as a fault of the node, whose attempt stays unknown |
+
+A placed sandbox that is unfit or foreign ends the create `create_outcome_ambiguous`. A take ends
+there: no other node is asked under its operation, and the create goes on under one of its own.
+
 ### Charge
 
-The quota charge of the create stays while any attempt is unknown. The API server releases it
+The quota charge of the create stays while any attempt is unknown. The API server gives it back
 once every attempt is answered, or once the attempt's budget plus `clock_skew_allowance_ms` has
-passed. A ready attempt that no caller receives (an answer lost, a caller gone) is killed at its
-node by the API server's stray reaper. A ready answer lost after the API server answered cannot be
-detected: the sandbox lives until its TTL. A replica that dies takes its stray reaper with it: an attempt it dispatched
-that becomes ready lives until its TTL, unless its caller deletes the IDs it was given. This is the same stated limit.
+passed. It does so in the background for a create whose caller left or whose end was in doubt, for
+at most 4,096 creates at once; past that, the charge waits for the reconcile
+([control-plane/workers.md](../control-plane/workers.md)), as it does where a replica dies.
+
+### Strays
+
+A ready attempt that no caller receives (an answer lost, a caller gone) is killed at its node by
+the API server's stray reaper: a placed sandbox carries that duty with it until the caller's
+complete answer is built. A placement engine that stops answers each waiting create from the
+attempts that left for it: ambiguous, with their IDs, or retryable where none left.
+
+The reaper asks the node until the node itself says that the run ended or that it holds none, ten
+times over most of a minute, 1,024 strays at once and 4,096 more in line. A refusal is no kill, and
+neither is an answer that is not the node's. A repeat after silence is the same operation, since
+the kill may have landed; one after a refusal is a new operation, since a node keeps a kill whose
+VM would not stop as failed and answers its repeats from that record.
+
+A ready answer lost after the API server answered cannot be detected: the sandbox lives until its
+TTL. A replica that dies takes its stray reaper with it: an attempt it dispatched that becomes
+ready lives until its TTL, unless its caller deletes the IDs it was given. This is the same stated
+limit.
 
 ### Cancel and lateness
 
@@ -214,18 +267,19 @@ is armed.
 
 ## Take
 
-A take is the first step of a create when the scheduler finds idle stock of the warm key. It runs
-on the stock's node:
+A take is the first step of a create when the scheduler finds idle stock of the warm key. A node
+that states no room at a provider whose volumes the create names is not asked. A take runs on the
+stock's node:
 
 | Step | Action | On failure |
 |---|---|---|
 | 1 | Compare the target instance | Refused `owner_unavailable`, retryable |
 | 2 | Mark the take's operation running in the warm index. A second delivery in flight gets a retryable refusal. A committed take answers the sandbox it took. | — |
-| 3 | Validate tenant, key, shape, policy, source policy, effective network, DNS servers and live mounts with each provider's room | `no_warm`, costs nothing |
+| 3 | Validate tenant, key, shape, policy, effective network, DNS servers and live mounts with each provider's room | `no_warm`, costs nothing |
 | 4 | Move one sandbox from idle to taken by compare-and-swap in the warm index; pick again if it ended, at most 3 picks | `no_warm` |
 | 5 | Under the sandbox lock: acquire the live mounts' servers; keep the stock's open admission where the take's network digest equals the stock's and it forwards no live mount and serves no toolkit, otherwise close it, bind the request's policy and open a new admission; hold toolkit images; have the guest mount; bind labels, lifecycle and a TTL counted from the take | Room or toolkit failure: give the stock back (unpick). Any other failure: destroy the taken sandbox |
 | 6 | Run the owed `after_restore` hook, on **every** take of stock that owes it, running or frozen, with or without a restart (key `<op>:after_restore`, reason `restored`; after the mounts, the admission, the memory guard and the restart intent; 60 s for a take of running stock without a restart, else the lesser of 60 s and the budget left); clear the flag before the commit. Where the take asks for an application restart: record the configuration intent in the row, deliver the environment, restart the application with its readiness check | An aborting hook or a failed restart: destroy the taken sandbox; the caller goes on with a create |
-| 7 | **Commit `running` and the take's operation in one write**. The commit changes the stock's `creating` route to `running`, which wakes a request that followed the take's answer | — |
+| 7 | Check the take's budget once more: a take ready after it is destroyed and answers `budget_exhausted`. **Commit `running` and the take's operation in one write**. The commit changes the stock's `creating` route to `running`, which wakes a request that followed the take's answer | — |
 
 A take of running stock needs no VM admission and works at any host pressure. A take of frozen
 stock restores the stock's checkpoint under the restore gate and in a place of the starts lane, within the caller's budget; its resume

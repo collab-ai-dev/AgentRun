@@ -285,3 +285,24 @@ fn an_update_that_names_a_reader_group_delivers_it_and_the_row_keeps_it() {
     assert_eq!(updated.reader_gid, Some(1_001));
     assert_eq!(engine.environment(id).unwrap().reader_gid, Some(1_001));
 }
+
+#[test]
+fn the_longest_restart_is_what_the_guest_and_the_control_plane_may_ask() {
+    let longest = u64::try_from(super::MAX_RESTART.as_millis()).unwrap();
+    let id = "0190f1e2d3c47a5b8c6d00000001b13f";
+    let taken = |ms: u64| {
+        let mut body = serde_json::json!({
+            "expected_epoch": id, "expected_revision": 1, "expected_generation": 1
+        });
+        let mut guest = body.clone();
+        guest["wait_ms"] = ms.into();
+        body["operation_id"] = id.into();
+        body["timeout_ms"] = ms.into();
+        let schema = "RestartApplicationRequest";
+        let guest = agentrun_guest_wire::operations::validate::validate(schema, &guest);
+        let control = agentrun_internal_api::validate::validate(schema, &body);
+        [guest.unwrap().is_ok(), control.unwrap().is_ok()]
+    };
+    assert_eq!(taken(longest), [true, true]);
+    assert_eq!(taken(longest + 1), [false, false]);
+}

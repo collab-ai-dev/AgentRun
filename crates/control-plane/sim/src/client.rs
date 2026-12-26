@@ -10,11 +10,11 @@ use agentrun_cp_admin::CallError;
 use agentrun_cp_admin::CallResult;
 use agentrun_cp_derived::Acquire;
 use agentrun_cp_placement::engine::{
-    CreateKind, Outcome, PlaceRequest, Reason, StockTake, Unplaceable,
+    Born, CreateKind, Outcome, PlaceRequest, Reason, StockTake, Unplaceable,
 };
 use agentrun_cp_placement::takes::{Reservation, TakeAnswer};
 use agentrun_domain::{Budget, ReturnMargin, Size, TtlSecs};
-use agentrun_error::{Condition, PublicAnswer, PublicCode};
+use agentrun_error::{PublicAnswer, PublicCode};
 use agentrun_identity::{OperationId, SandboxId, TenantId, Uuid};
 use agentrun_internal_api::models::{InternalErrorCode, WarmCreated};
 use agentrun_scheduling::{
@@ -203,9 +203,14 @@ impl Simulation {
         if self.phase != Phase::Load {
             return;
         }
-        let now = self.clock.now();
         self.next_arrival();
         let t = self.draw_tenant();
+        self.arrival_of(t);
+    }
+
+    /// A create of tenant `t` arrives at one of the API servers.
+    pub(crate) fn arrival_of(&mut self, t: usize) {
+        let now = self.clock.now();
         let Some(r) = self.pick_replica() else {
             self.stats.unserved += 1;
             return;
@@ -222,10 +227,8 @@ impl Simulation {
             Ok(budget) => UnixMs(budget.not_after(now.0).unix_ms()),
             Err(_) => now.plus(timeout),
         };
-        let dwell = self
-            .q
-            .rng()
-            .between(1_000, self.config.dwell_max_ms.max(1_000));
+        let least = self.config.dwell_min_ms;
+        let dwell = (self.q.rng()).between(least, self.config.dwell_max_ms.max(least));
         self.stats.arrivals += 1;
         self.answer_due(operation, self.config.create_timeout_ms);
         self.creates.insert(
@@ -468,6 +471,7 @@ impl Simulation {
             tenant: tenant.id,
             arrival: record.arrival,
             not_after: record.not_after,
+            queue_until: UnixMs(u64::MAX),
             request: record.request.clone(),
             meanings: Vec::new(),
             constraints: PlacementConstraints::default(),
@@ -483,7 +487,7 @@ impl Simulation {
                 self.wake(r);
             }
             Err(reason) => {
-                self.release(t, charge);
+                self.release(t, charge, operation);
                 let answer = Unplaceable::before_any_attempt(reason).public_answer();
                 self.answer(
                     operation,
@@ -507,6 +511,8 @@ impl Simulation {
             tenant.id.as_str(),
             tenant.quota.limit,
             tenant.quota.margin,
+            1,
+            0,
         ));
         drop(_guard);
         match acquired {
@@ -518,12 +524,12 @@ impl Simulation {
                 self.stats.quota_full += 1;
                 Err(PublicCode::QuotaExceeded.answer())
             }
-            Some(Err(_)) | None => {
+            Some(Ok(Acquire::Uncounted) | Err(_)) | None => {
                 self.stats.quota_unanswered += 1;
                 match tenant.quota.unavailable() {
                     QuotaDecision::Admit => Ok(Charge::Nothing),
                     QuotaDecision::Unavailable | QuotaDecision::Exceeded => {
-                        Err(PublicCode::Internal.answer_when(Condition::RetryableDependency))
+                        Err(PublicAnswer::DEPENDENCY_AWAY)
                     }
                     QuotaDecision::LocalRateLimit => {
                         let now = self.clock.now();
@@ -545,17 +551,42 @@ impl Simulation {
         }
     }
 
-    /// Gives a charge back.
-    fn release(&mut self, t: usize, charge: Charge) {
-        if charge != Charge::Held {
-            return;
+    /// Gives the charge of `operation` back: it was not placed, or stock took its place.
+    fn release(&mut self, t: usize, charge: Charge, operation: OperationId) {
+        if charge == Charge::Held {
+            self.give_back(t, operation, None);
         }
+    }
+
+    /// A kill ended a sandbox of its tenant: the replica that asked for it gives the charge of the
+    /// run back, however the run was admitted.
+    pub(crate) fn kill_returned(&mut self, sandbox: SandboxId) {
+        let Some(life) = self.lives.get(&sandbox) else {
+            return;
+        };
+        let by_kill = matches!(life.ended, Some((_, crate::node::EndReason::Killed)));
+        let (tenant, operation) = (life.tenant, life.operation);
+        let t = self
+            .tenants
+            .iter()
+            .position(|t| t.id == tenant && t.quota.mode == agentrun_scheduling::QuotaMode::Approx);
+        if let (true, Some(t)) = (by_kill, t) {
+            self.give_back(t, operation, Some(sandbox));
+        }
+    }
+
+    /// Lowers the tenant's counter by the one charge that `operation` took, for `sandbox` where it
+    /// had one.
+    fn give_back(&mut self, t: usize, operation: OperationId, sandbox: Option<SandboxId>) {
         let tenant = self.tenants[t].id;
         let _guard = self.runtime.enter();
-        let released = poll_once(self.quota.release(tenant.as_str()));
+        let released = poll_once(self.quota.give_back(tenant.as_str(), 1));
         if !matches!(released, Some(Ok(_))) {
             self.stats.quota_release_failed += 1;
+            return;
         }
+        self.stats.quota_returned += 1;
+        self.returned_past_the_count(tenant, operation, sandbox);
     }
 
     /// Records an attempt of `operation` at `node`.
@@ -589,14 +620,17 @@ impl Simulation {
         };
         let (tenant, t, charge) = (record.tenant, record.tenant_index, record.charge);
         if record.timed_out {
-            // The caller was answered at its timeout; a stray the engine finds is killed by it.
+            // The caller was answered at its timeout: what was placed since is nobody's.
+            if let Ok(placed) = outcome {
+                self.stray(&placed.node, operation, placed.sandbox);
+            }
             return;
         }
         match outcome {
-            Ok(placed) if placed.from_stock => {
+            Ok(placed) if placed.born == Born::Stock => {
                 // The build of the stock holds its quota.
                 self.stats.taken_by_offer += 1;
-                self.release(t, charge);
+                self.release(t, charge, operation);
                 self.answer(
                     operation,
                     ClientOutcome::Taken {
@@ -625,8 +659,8 @@ impl Simulation {
                 );
             }
             Err(why) => {
-                let mut sandboxes = self.attempt_ids(tenant, operation, &why.attempts);
-                sandboxes.extend(&why.taken);
+                let mut sandboxes = why.sandboxes.clone();
+                sandboxes.extend(self.attempt_ids(tenant, operation, &why.unnamed));
                 for node in &why.attempts {
                     let known = self
                         .creates
@@ -642,7 +676,7 @@ impl Simulation {
                     }
                 }
                 if why.leaves_no_sandbox() {
-                    self.release(t, charge);
+                    self.release(t, charge, operation);
                 }
                 let outcome = if ambiguous(&why.reason) {
                     ClientOutcome::Ambiguous { sandboxes }
@@ -677,10 +711,13 @@ impl Simulation {
         record.outcome = Some(outcome.clone());
         record.answered_at = Some(now);
         let dwell = record.dwell_ms;
-        let latency = now.since(record.arrival);
+        let arrival = record.arrival;
+        let latency = now.since(arrival);
         let stock = record.stock.take();
         let waiters = std::mem::take(&mut record.waiters);
-        self.stats.answered(&outcome, latency);
+        let since_start = now.since(self.start);
+        self.stats.answered(&outcome, latency, since_start);
+        self.stats.trouble.answered(&outcome, arrival, now);
         self.q.trace().fold(operation.as_bytes());
         self.q.trace().fold(outcome.name().as_bytes());
         match &outcome {
@@ -766,6 +803,9 @@ impl Simulation {
         };
         self.stats.deletes += 1;
         self.kill_sandbox(sandbox);
+        if self.killing.contains(&sandbox) {
+            self.returning.insert(sandbox);
+        }
     }
 
     /// A replica died: its callers' requests end with it.

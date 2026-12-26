@@ -3,16 +3,19 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use agentrun_identity::{ArtifactId, SandboxId, TenantId, Uuid};
+use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_node::PolicyReadSource;
-use agentrun_node::subsystems::{ArchiveAnswer, ArchiveAttempt, ArchiveAuthority};
+use agentrun_node::subsystems::{ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, FailedCommit};
 use agentrun_vmm_simulated::SimBackend;
 use axum::Json;
 use axum::routing::post;
 use parking_lot::Mutex;
 
-use crate::cell::{MEMBERS_EVERY, MEMBERS_REWRITE, members_due};
+use crate::cell::{
+    MEMBERS_BACKOFF, MEMBERS_EVERY, MEMBERS_REWRITE, MembersRead, RangeMembers, members_due,
+    members_pause,
+};
 
 use super::{AttemptNames, CellArchives, CellClient};
 
@@ -127,8 +130,61 @@ fn an_abandon_reaches_the_cell_with_the_node_s_token_and_names_its_attempt() {
     );
     // A commit before the node's interfaces exist is no answer; nor is a refusal of the cell.
     assert!(archives.commit(&attempt()).is_err());
-    // The node's own archive has no operation to tell why it failed.
-    assert!(archives.fail(&attempt(), "lost").is_ok());
+}
+
+#[test]
+fn the_word_of_a_failed_commit_is_owed_until_the_cell_is_done_with_it() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let refusal = |code: &str| {
+        serde_json::json!({"code": code, "message": "no", "retryable": false, "request_id": Uuid::now_v7()}).to_string()
+    };
+    // What the cell answers, and whether the word is still owed after it: none where the node has
+    // no answer.
+    let cases = [
+        (204, String::new(), Some(true)),
+        (404, refusal("not_found"), Some(true)),
+        (409, refusal("lifecycle_conflict"), Some(true)),
+        (400, refusal("invalid_request"), Some(true)),
+        (403, refusal("forbidden"), Some(false)),
+        (429, refusal("capacity_unavailable"), Some(false)),
+        (409, refusal("node_registration_required"), None),
+        (503, "busy".to_owned(), None),
+        (500, String::new(), None),
+    ];
+    for (status, body, done) in cases {
+        let answer = (http::StatusCode::from_u16(status).unwrap(), body);
+        let address = runtime.block_on(async {
+            let router = axum::Router::new().route(
+                "/internal/v1/archives:fail",
+                post(move || async move { answer }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, router).await });
+            address
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let cell = format!("http://{address}");
+        let bound = Duration::from_secs(5);
+        let client = CellClient::new(&cell, "node-token".into(), None, bound).unwrap();
+        let archives: CellArchives<SimBackend> = CellArchives::new(
+            client,
+            AttemptNames::under(dir.path()),
+            Arc::new(OnceLock::new()),
+            runtime.handle().clone(),
+        );
+        let heard = archives.fail(&FailedCommit {
+            operation: OperationId::from_uuid(Uuid::now_v7()),
+            sandbox: attempt().sandbox,
+            reason: "publication_failed".to_owned(),
+            outcome: None,
+        });
+        assert_eq!(heard.ok(), done, "{status}");
+    }
 }
 
 #[test]
@@ -175,6 +231,7 @@ fn only_the_typed_answer_asks_for_a_registration_again() {
     let body = serde_json::to_vec(&internal::InternalError {
         code: internal::InternalErrorCode::NodeRegistrationRequired,
         message: "register".into(),
+        public_detail: None,
         retryable: true,
         request_id: Uuid::now_v7(),
     })
@@ -259,6 +316,7 @@ fn policy_cell(
                                 reset: request.cursor.is_none(),
                                 changes: vec![metadata],
                                 required: Vec::new(),
+                                missing: Vec::new(),
                             };
                             let value = if first {
                                 serde_json::to_value(catalog).unwrap()
@@ -402,6 +460,7 @@ fn a_failed_hint_waits_again_and_a_registration_required_answer_is_heard() {
                     Json(internal::InternalError {
                         code: internal::InternalErrorCode::NodeRegistrationRequired,
                         message: "register first".into(),
+                        public_detail: None,
                         retryable: true,
                         request_id: Uuid::now_v7(),
                     }),
@@ -554,6 +613,98 @@ fn the_members_are_read_every_two_seconds_and_written_when_they_change() {
     assert!(members_due(Some((one.as_slice(), expiry)), &one, now + 600));
 }
 
+fn members_page(
+    generation: &str,
+    names: &[&str],
+    expire_at: u64,
+) -> internal::RangeDiscoveryResponse {
+    internal::RangeDiscoveryResponse {
+        members: names
+            .iter()
+            .map(|name| internal::RangePeerMember {
+                identity: internal::ArtifactProviderIdentity {
+                    node_instance_key: format!("{name}/1"),
+                    endpoint_id: format!("endpoint-{name}"),
+                },
+                expires_at_unix_seconds: expire_at,
+            })
+            .collect(),
+        members_generation: generation.to_owned(),
+        members_expire_at_unix_seconds: expire_at,
+        next_member_cursor: None,
+        interests: Vec::new(),
+    }
+}
+
+fn read_of(held: &RangeMembers, pages: &[internal::RangeDiscoveryResponse]) -> MembersRead {
+    let mut read = MembersRead::default();
+    for page in pages {
+        read.page(held.generation(), page);
+    }
+    read
+}
+
+#[test]
+fn members_that_did_not_change_are_renewed_without_being_listed_again() {
+    let mut held = RangeMembers::default();
+    let read = read_of(
+        &held,
+        &[
+            members_page("g1", &["b"], 1_120),
+            members_page("g1", &["a"], 1_121),
+        ],
+    );
+    let record = held.take(read, 1_000).unwrap();
+    assert_eq!(record["members"][0]["node_instance"], "a/1");
+    assert_eq!(record["members"][1]["endpoint"], "endpoint-b");
+    // The page that expires first decides.
+    assert_eq!(record["members"][1]["expires_at"], 1_120);
+    assert_eq!(held.generation(), Some("g1"));
+
+    // The same generation lists nobody, and nothing is written until the record comes near its end.
+    let read = read_of(&held, &[members_page("g1", &[], 1_122)]);
+    assert!(held.take(read, 1_002).is_none());
+    let read = read_of(&held, &[members_page("g1", &[], 1_185)]);
+    let renewed = held.take(read, 1_065).unwrap();
+    assert_eq!(renewed["members"].as_array().unwrap().len(), 2);
+    assert_eq!(renewed["members"][0]["expires_at"], 1_185);
+
+    // A record that was not written is written by the next read.
+    held.not_written();
+    let read = read_of(&held, &[members_page("g1", &[], 1_190)]);
+    assert!(held.take(read, 1_070).is_some());
+
+    // A cell with no member left lists nobody either, under another name.
+    let read = read_of(&held, &[members_page("g2", &[], 1_200)]);
+    let emptied = held.take(read, 1_080).unwrap();
+    assert_eq!(emptied["members"], serde_json::json!([]));
+}
+
+#[test]
+fn pages_of_two_generations_are_used_and_the_next_read_is_whole() {
+    let mut held = RangeMembers::default();
+    let read = read_of(
+        &held,
+        &[
+            members_page("g1", &["a"], 1_120),
+            members_page("g2", &["b"], 1_120),
+        ],
+    );
+    assert!(held.take(read, 1_000).is_some());
+    assert_eq!(held.generation(), None);
+}
+
+#[test]
+fn a_cell_that_does_not_answer_is_asked_less_often() {
+    let within = |pause: std::time::Duration, around: std::time::Duration| {
+        pause >= around.mul_f64(0.9) && pause <= around.mul_f64(1.1)
+    };
+    assert!(within(members_pause(0), MEMBERS_EVERY));
+    assert!(within(members_pause(2), MEMBERS_EVERY * 4));
+    assert!(within(members_pause(9), MEMBERS_BACKOFF));
+    assert!(within(members_pause(u32::MAX), MEMBERS_BACKOFF));
+}
+
 #[test]
 fn a_handoff_round_reaches_the_cell_and_answers_the_target_s_fetch() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -623,6 +774,38 @@ fn a_handoff_round_reaches_the_cell_and_answers_the_target_s_fetch() {
     assert_eq!(seen[0]["round"], 1);
     assert_eq!(seen[0]["deadline_at"], 5_000);
     assert_eq!(seen[0]["sandbox_id"], attempt().sandbox.to_string());
+}
+
+#[test]
+fn a_handoff_s_commit_may_outlast_the_client_s_own_bound() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // The target imports the closure within the call.
+        let importing = post(|| async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Json(serde_json::json!({}))
+        });
+        let router = axum::Router::new().route("/commit", importing);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let bound = Duration::from_millis(50);
+        let client =
+            CellClient::new(&format!("http://{address}"), "t".into(), None, bound).unwrap();
+        let body = serde_json::json!({});
+        assert!(client.post("/commit", &body).await.is_err());
+        let within = Duration::from_secs(30);
+        let (status, _) = client.post_within("/commit", &body, within).await.unwrap();
+        assert!(status.is_success());
+    });
+    // The time left of an attempt, and none once its deadline passed.
+    assert_eq!(super::until(1_000), Duration::ZERO);
+    let left = super::until(super::now_ms() + 20_000);
+    assert!(left > Duration::from_secs(15) && left <= Duration::from_secs(20));
 }
 
 #[test]

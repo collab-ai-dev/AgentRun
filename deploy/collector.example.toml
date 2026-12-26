@@ -2,20 +2,23 @@
 # admitted node has acknowledged the condemnation; every section stated. One per origin is enough;
 # run two for availability, and the collection tenure lets only one act at a time.
 #
-# Tokens come from the environment: SANDBOX_STORE_TOKEN, the collector's own token for
-# agentrun-store, and SANDBOX_NODE_CONTROL_TOKEN for the nodes' control API, each node's own as
-# `node_id=token` entries separated by whitespace. `agentrun-collector --check --config <file>`
-# checks a copy and reads no secret.
+# `agentrun-collector --check --config <file>` checks a copy and reads no secret; `--check=full`
+# reads every file it names too.
 
 # The cell's store.
 store_url = "https://store.cell-a.example.net:2671"
+# The collector's own token for the store, and each node's control token, a `node_id=token` line for
+# each. Secret files: mode 0400, of the collector's account. They are read again when one changes.
+store_token_file = "/etc/agentrun-collector/store.token"
+node_control_token_file = "/etc/agentrun-collector/nodes.tokens"
 
 [collector]
 # How far collection acts, and the kill switch:
 #   dry_run  records what it would condemn in agentrun-store and tells no node;
 #   observe  runs the whole protocol and deletes nothing, its decided condemnation held by the
 #            nodes until the next round gives it up;
-#   enforce  deletes.
+#   enforce  deletes; refused at start until rounds in observe under real load have ended with no
+#            read of a condemned object on any node.
 # Stay in dry_run until the ledger has been read, and in observe until its condemnations have been
 # checked: no node counts what touches a condemned object.
 mode = "dry_run"
@@ -28,18 +31,32 @@ min_object_age_secs = 86400
 # 1 to 50000.
 max_candidates = 10000
 # Below lease_ttl_secs.
-call_timeout_secs = 10
+call_timeout_secs = 20
 # Each 1 to 1024.
 delete_concurrency = 16
 node_concurrency = 16
 
+# Where the nodes may be: each states its address itself, and its control token goes there. By
+# default TLS is needed where `store_url` is `https`, and loopback, link-local and multicast
+# addresses are refused; `allowed_cidrs` names the networks of the nodes in their place. A node
+# outside acknowledges no condemnation, so nothing is deleted while the cell admits it.
+[node_addresses]
+require_tls = true
+# allowed_cidrs = ["10.0.0.0/8"]
+# Whether a node's certificate must carry the URI name `agentrun-node:<node_id>`.
+require_name = false
+
 [metrics]
 listen = "127.0.0.1:2673"
+# A listener that other hosts reach needs the scraper's token, a secret file with one a line, or the
+# word that it is open.
+# token_file = "/etc/agentrun-collector/metrics-scraper.token"
+# open = false
 
 [tls]
-certificate = "/etc/agentrun-cp/tls/collector.crt"
-key = "/etc/agentrun-cp/tls/collector.key"
-ca = "/etc/agentrun-cp/tls/ca.crt"
+certificate = "/etc/agentrun-collector/tls.crt"
+key = "/etc/agentrun-collector/tls.key"
+ca = "/etc/agentrun-collector/ca.crt"
 
 # The cell's durable origin, as the nodes name it.
 [origin]

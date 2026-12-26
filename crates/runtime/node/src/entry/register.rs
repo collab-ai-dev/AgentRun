@@ -396,7 +396,14 @@ pub fn sentry_of(start: Option<&serde_json::Value>) -> Result<Option<SentryArgum
         }
         return Ok(None);
     }
-    let options = options.unwrap_or_default();
+    sentry_arguments(&options.unwrap_or_default()).map(Some)
+}
+
+/// The sentry arguments of a guest whose start asks for the sentry with `options`. A branch
+/// barrier without mitigations is invalid.
+pub fn sentry_arguments(
+    options: &agentrun_internal_api::models::TemplateSentryOptions,
+) -> Result<SentryArguments> {
     let arguments = SentryArguments {
         cpu_mitigations: options.cpu_mitigations.unwrap_or(false),
         indirect_branch_barrier: options.indirect_branch_barrier.unwrap_or(false),
@@ -411,7 +418,7 @@ pub fn sentry_of(start: Option<&serde_json::Value>) -> Result<Option<SentryArgum
             "an indirect branch barrier needs cpu_mitigations: the kernel gives none without them",
         ));
     }
-    Ok(Some(arguments))
+    Ok(arguments)
 }
 
 /// The boot line of a sentry guest: the node's base line less every argument the sentry owns,
@@ -853,43 +860,21 @@ pub fn check_template_name(name: &str) -> Result<()> {
     }
 }
 
-/// Checks a start's argv where it names one: not empty, and no argument empty.
+/// Checks a start that names a command as every other template's start is checked: `env` may be
+/// left out here. One without a command is a guest whose application the platform does not start.
 fn check_start(start: Option<&serde_json::Value>) -> Result<()> {
-    let Some(start) = start else {
+    let Some(start) = start.filter(|start| start.get("argv").is_some()) else {
         return Ok(());
     };
-    let Some(argv) = start.get("argv") else {
-        return Ok(());
-    };
-    let arguments = argv
-        .as_array()
-        .ok_or_else(|| invalid("a start's argv is a list of strings"))?;
-    if arguments.is_empty() {
-        return Err(invalid("a start's argv is not empty"));
+    let mut whole = start.clone();
+    if let Some(fields) = whole.as_object_mut() {
+        fields
+            .entry("env")
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
     }
-    if arguments
-        .iter()
-        .any(|argument| argument.as_str().is_none_or(str::is_empty))
-    {
-        return Err(invalid("a start's argv holds no empty argument"));
-    }
-    let readiness = start.get("readiness").unwrap_or(&serde_json::Value::Null);
-    let period = readiness
-        .get("period_ms")
-        .and_then(serde_json::Value::as_u64);
-    let timeout = readiness
-        .get("timeout_secs")
-        .and_then(serde_json::Value::as_u64);
-    if !period.is_some_and(|ms| (100..=60_000).contains(&ms))
-        || !timeout.is_some_and(|secs| (1..=1_800).contains(&secs))
-    {
-        return Err(invalid(
-            "a start's readiness: a period of 100 to 60,000 ms and a timeout of 1 to 1,800 s",
-        ));
-    }
-    application_of(start)?;
-    hooks_of(start)?;
-    Ok(())
+    let whole =
+        serde_json::from_value(whole).map_err(|e| invalid(format!("a template's start: {e}")))?;
+    agentrun_domain::check_template_start(&whole).map_err(|e| invalid(e.to_string()))
 }
 
 /// Reads at most `bound` bytes of `path`; a longer file is refused.
@@ -1175,34 +1160,57 @@ pub fn configured_registrations(
 }
 
 impl<D: Driver + 'static> Engine<D> {
+    /// Takes note of the templates the node file names, before the node serves: until
+    /// [`Engine::register_configured`] has ended with one, who asks for it is told to retry.
+    pub fn expect_configured(&self, settings: &agentrun_node_config::TemplateSettings) {
+        self.core
+            .registering
+            .lock()
+            .extend(settings.artifacts.keys().cloned());
+    }
+
     /// Registers every template the node file's `[template.artifacts]` names, once its inventory
     /// ended: a template that does not register (its root gone, its name held by other content)
     /// is skipped with a warning, and the node serves on. Answers how many the node holds.
     pub fn register_configured(&self, settings: &agentrun_node_config::TemplateSettings) -> usize {
         let mut held = 0;
-        for registration in configured_registrations(settings) {
-            let registration = match registration {
-                Ok(registration) => registration,
-                Err(reason) => {
-                    tracing::warn!(%reason, "a configured template is skipped");
-                    continue;
-                }
-            };
-            match self.register_template(&registration) {
-                Ok(RegisterOutcome::Registered(_) | RegisterOutcome::Held(_)) => held += 1,
-                Ok(RegisterOutcome::Conflict { held }) => tracing::warn!(
-                    template = %registration.name,
-                    held = %held.root,
-                    "a configured template's name holds other content: it is skipped"
-                ),
-                Err(error) => tracing::warn!(
-                    template = %registration.name,
-                    %error,
-                    "a configured template does not register: it is skipped"
-                ),
-            }
+        for (name, registration) in settings
+            .artifacts
+            .keys()
+            .zip(configured_registrations(settings))
+        {
+            held += usize::from(self.register_one_configured(registration));
+            self.core.registering.lock().remove(name);
         }
         held
+    }
+
+    /// Whether the node holds the template of `registration` now.
+    fn register_one_configured(
+        &self,
+        registration: std::result::Result<TemplateRegistration, String>,
+    ) -> bool {
+        let registration = match registration {
+            Ok(registration) => registration,
+            Err(reason) => {
+                tracing::warn!(%reason, "a configured template is skipped");
+                return false;
+            }
+        };
+        match self.register_template(&registration) {
+            Ok(RegisterOutcome::Registered(_) | RegisterOutcome::Held(_)) => return true,
+            Ok(RegisterOutcome::Conflict { held }) => tracing::warn!(
+                template = %registration.name,
+                held = %held.root,
+                "a configured template's name holds other content: it is skipped"
+            ),
+            Err(error) => tracing::warn!(
+                template = %registration.name,
+                %error,
+                "a configured template does not register: it is skipped"
+            ),
+        }
+        false
     }
 
     /// The mount slots a node-configured template's registration kept: none for another

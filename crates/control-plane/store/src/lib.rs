@@ -12,12 +12,16 @@ pub mod anchor;
 pub mod backend;
 pub mod call;
 pub mod config;
+mod connections;
 pub mod error;
 pub mod http;
 pub mod logic;
 pub mod maintenance;
 pub mod metrics;
+pub mod policy;
 pub mod schema;
+pub mod serve;
+pub mod watch;
 
 pub use call::{CallBounds, Store};
 pub use error::{Refusal, StoreError};

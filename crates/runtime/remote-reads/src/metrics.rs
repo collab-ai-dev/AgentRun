@@ -203,6 +203,8 @@ pub struct EngineMetrics {
     pub(crate) fetch_response_buffer_bytes: Gauge<BufferEnded, { BufferEnded::CARDINALITY }>,
     /// Requests of peers that only a seed names as holders (no hint does).
     peer_seeded_reads_total: Counter,
+    /// Bytes fetched from peers and kept: the part of `fetched_bytes_total` that no origin sent.
+    peer_fetched_bytes_total: Counter,
 }
 
 impl std::fmt::Debug for EngineMetrics {
@@ -318,6 +320,16 @@ impl EngineMetrics {
     /// Counts a request of a peer only a seed names.
     pub(crate) fn seeded_read(&self) {
         self.peer_seeded_reads_total.inc();
+    }
+
+    /// Counts `bytes` that a peer sent and a flight kept.
+    pub(crate) fn peer_fetched(&self, bytes: u64) {
+        self.peer_fetched_bytes_total.add(bytes);
+    }
+
+    /// The bytes peers sent and flights kept, since the process started.
+    pub fn peer_fetched_bytes(&self) -> u64 {
+        self.peer_fetched_bytes_total.value()
     }
 
     /// Requests of peers only a seed names, since the process started.

@@ -84,7 +84,7 @@ pub use scheduler::{
 };
 pub use settling::{SETTLE_WAIT_LIMIT, Settling, SettlingHold};
 pub use source::{
-    BoxFuture, FetchRequest, ObjectStorageAuth, ObjectStorageSource, OriginSource, Priority,
-    ProviderKey, RemoteSource, SourceBody, SourceFailure, SourceFault, SourceKind,
+    BoxFuture, FetchRequest, MissingReport, ObjectStorageAuth, ObjectStorageSource, OriginSource,
+    Priority, ProviderKey, RemoteSource, SourceBody, SourceFailure, SourceFault, SourceKind,
 };
 pub use stream::{Streams, Widening, WindowRules};

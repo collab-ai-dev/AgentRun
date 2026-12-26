@@ -3,7 +3,7 @@
 use crate::models;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeTakeRequest {
     #[serde(
@@ -33,8 +33,6 @@ pub struct NodeTakeRequest {
     pub network: models::NodeNetworkInput,
     #[serde(rename = "labels")]
     pub labels: std::collections::HashMap<String, String>,
-    #[serde(rename = "source_policy", skip_serializing_if = "Option::is_none")]
-    pub source_policy: Option<models::SourcePolicy>,
     #[serde(
         rename = "replica_period_secs",
         skip_serializing_if = "Option::is_none"
@@ -52,6 +50,32 @@ pub struct NodeTakeRequest {
     pub toolkit_mounts: Option<Vec<models::NodeToolkitMount>>,
     #[serde(rename = "export_path", skip_serializing_if = "Option::is_none")]
     pub export_path: Option<String>,
+}
+
+impl std::fmt::Debug for NodeTakeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeTakeRequest")
+            .field("restart_application", &self.restart_application)
+            .field("env", &self.env.as_ref().map(|_| "(secret)"))
+            .field("budget_ms", &self.budget_ms)
+            .field("request_id", &self.request_id)
+            .field("expected_instance", &self.expected_instance)
+            .field("operation_id", &self.operation_id)
+            .field("tenant_id", &self.tenant_id)
+            .field("key", &self.key)
+            .field("resources", &self.resources)
+            .field("effective_lifecycle", &self.effective_lifecycle)
+            .field("network", &self.network)
+            .field("labels", &self.labels)
+            .field("replica_period_secs", &self.replica_period_secs)
+            .field("diagnostics", &self.diagnostics)
+            .field("memory_guard", &self.memory_guard)
+            .field("mounts", &self.mounts)
+            .field("live_fs", &self.live_fs)
+            .field("toolkit_mounts", &self.toolkit_mounts)
+            .field("export_path", &self.export_path)
+            .finish()
+    }
 }
 
 impl NodeTakeRequest {
@@ -78,7 +102,6 @@ impl NodeTakeRequest {
             effective_lifecycle,
             network,
             labels,
-            source_policy: None,
             replica_period_secs: None,
             diagnostics: None,
             memory_guard: None,

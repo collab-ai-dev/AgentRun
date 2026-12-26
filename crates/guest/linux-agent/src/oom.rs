@@ -3,6 +3,7 @@
 //! usage. Its memory guard's own kills join the same record.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 pub use agentrun_guest_wire::operations::{OomKill, OomScope};
 use parking_lot::Mutex;
@@ -52,27 +53,45 @@ pub fn parse_kill(record: &str, at_unix_ms: u64) -> Option<OomKill> {
     })
 }
 
-/// The guest's OOM kills: a count and the latest kept.
+/// The guest's OOM kills: a count and the latest kept, each with when it was recorded.
 #[derive(Debug, Default)]
 pub struct OomRecord {
-    inner: Mutex<(u64, VecDeque<OomKill>)>,
+    inner: Mutex<(u64, VecDeque<(OomKill, Instant)>)>,
 }
 
 impl OomRecord {
-    /// Records a kill.
-    pub fn record(&self, kill: OomKill) {
+    /// Records a kill; answers whether it is one of its own. The kernel and the guard may end the
+    /// same process at the same moment: that is one kill, the one recorded first.
+    pub fn record(&self, kill: OomKill) -> bool {
         let mut inner = self.inner.lock();
+        let recorded = |(kept, at): &(OomKill, Instant)| {
+            kept.pid == kill.pid && at.elapsed() < crate::guard::EXIT_WAIT
+        };
+        if inner.1.iter().any(recorded) {
+            return false;
+        }
         inner.0 += 1;
-        inner.1.push_back(kill);
+        inner.1.push_back((kill, Instant::now()));
         while inner.1.len() > KEPT {
             inner.1.pop_front();
         }
+        true
+    }
+
+    /// The process killed last, by the kernel or the guard, where that is less than `within` ago.
+    pub fn killed_within(&self, within: Duration) -> Option<u32> {
+        let inner = self.inner.lock();
+        let (kill, at) = inner.1.back()?;
+        (at.elapsed() < within)
+            .then(|| u32::try_from(kill.pid).ok())
+            .flatten()
     }
 
     /// The count and the latest kills, oldest first.
     pub fn snapshot(&self) -> (u64, Vec<OomKill>) {
         let inner = self.inner.lock();
-        (inner.0, inner.1.iter().cloned().collect())
+        let kept = inner.1.iter().map(|(kill, _)| kill.clone());
+        (inner.0, kept.collect())
     }
 }
 

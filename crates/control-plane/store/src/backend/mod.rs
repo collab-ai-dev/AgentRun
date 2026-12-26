@@ -1,14 +1,17 @@
 //! The one transaction interface both backends implement: typed rows of the declared tables, row
 //! locks, the clock, the stamp and the horizon. Every table, fence, validation and transition is
-//! written once over [`Tx`]; SQL lives only in [`sqlite`] and [`postgres`].
+//! written once over [`Tx`]; the text of every statement is rendered in one place, [`sql`], and run
+//! by [`sqlite`] and [`postgres`].
 
 use std::sync::Arc;
+use std::time::Instant;
 
-use crate::error::{InvariantSnafu, Result};
-use crate::schema::{Table, TableDef};
+use crate::error::{InvariantSnafu, Result, TimedOutSnafu};
+use crate::schema::{ColumnType, Table};
 
 pub mod postgres;
 mod postgres_tls;
+mod sql;
 pub mod sqlite;
 
 /// One value of a column.
@@ -106,7 +109,7 @@ impl Row {
             .collect()
     }
 
-    fn at(&self, column: &str) -> Result<&Value> {
+    pub(crate) fn at(&self, column: &str) -> Result<&Value> {
         let def = self.table.def();
         def.position(column)
             .and_then(|i| self.values.get(i))
@@ -132,6 +135,22 @@ impl Row {
         match self.at(column)? {
             Value::Int(v) => Ok(Some(*v)),
             Value::Null => Ok(None),
+            other => self.mistyped(column, other),
+        }
+    }
+
+    /// An integer column that counts: a damaged one is not read as none, which lets go of what
+    /// is still held.
+    pub fn count(&self, column: &str) -> Result<u64> {
+        let value = self.int(column)?;
+        u64::try_from(value).or_else(|_| self.mistyped(column, &Value::Int(value)))
+    }
+
+    /// An integer column that is 0 or 1.
+    pub fn flag(&self, column: &str) -> Result<bool> {
+        match self.at(column)? {
+            Value::Int(0) => Ok(false),
+            Value::Int(1) => Ok(true),
             other => self.mistyped(column, other),
         }
     }
@@ -191,6 +210,14 @@ pub enum Lock {
     UpdateSkipLocked,
 }
 
+/// The values of one column of the rows a filter matches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Of {
+    pub table: Table,
+    pub column: &'static str,
+    pub filter: Vec<Cond>,
+}
+
 /// A comparison of one column.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cond {
@@ -200,26 +227,14 @@ pub enum Cond {
     Le(&'static str, Value),
     Gt(&'static str, Value),
     Ge(&'static str, Value),
+    /// One of a list, bound as one value: the statement is the same for every length.
     In(&'static str, Vec<Value>),
+    /// One of another table's values.
+    Within(&'static str, Of),
     IsNull(&'static str),
     NotNull(&'static str),
-}
-
-impl Cond {
-    /// The column the condition reads.
-    pub fn column(&self) -> &'static str {
-        match self {
-            Cond::Eq(c, _)
-            | Cond::Ne(c, _)
-            | Cond::Lt(c, _)
-            | Cond::Le(c, _)
-            | Cond::Gt(c, _)
-            | Cond::Ge(c, _)
-            | Cond::In(c, _)
-            | Cond::IsNull(c)
-            | Cond::NotNull(c) => c,
-        }
-    }
+    /// The rows after this one in the order of these columns: where the last page of a list ended.
+    After(&'static [&'static str], Vec<Value>),
 }
 
 /// The order of one column.
@@ -291,11 +306,35 @@ pub enum Access {
     Write,
 }
 
+/// What a database is opened for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    /// A store serves it: an empty database is given the layout.
+    Serve,
+    /// It is read beside the store that serves it. Nothing is made where nothing is.
+    Read,
+    /// An operator changes what no call changes.
+    Repair,
+}
+
+/// How far a feed may be read, and in which history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Horizon {
+    /// The history the stamps are of. A database loaded from a copy, and one that went on after a
+    /// failover, have another: a stamp of the old history says nothing in the new one.
+    pub epoch: String,
+    /// The highest stamp at or below which every transaction has ended.
+    pub stamp: i64,
+}
+
 /// One transaction of a store call. Every method runs inside it; nothing it does is seen outside
 /// before the commit.
 pub trait Tx {
     /// What the transaction may do.
     fn access(&self) -> Access;
+
+    /// The statements this transaction has sent: each is a round trip to a networked database.
+    fn statements(&self) -> u64;
 
     /// The store's clock in Unix milliseconds, read once per transaction: the first call reads it
     /// (after the caller's locks are held), and later calls answer the same time.
@@ -304,14 +343,48 @@ pub trait Tx {
     /// The stamp of this (write) transaction.
     fn stamp(&mut self) -> Result<i64>;
 
-    /// The highest stamp at or below which every transaction has ended.
-    fn horizon(&mut self) -> Result<i64>;
+    /// The horizon of this transaction's snapshot.
+    fn horizon(&mut self) -> Result<Horizon>;
+
+    /// Starts a new history: draws an epoch, and lifts the next stamps above every stored one, so
+    /// a feed answers each row that is there and none of them again. It waits for every write in
+    /// flight to end.
+    fn new_epoch(&mut self) -> Result<String>;
+
+    /// Hands every row of a table to `visit`, in the order of its key and a few at a time,
+    /// whatever its size.
+    fn each(&mut self, table: Table, visit: &mut dyn FnMut(&Row) -> Result<()>) -> Result<()>;
+
+    /// Writes the rows of a copy as they are, the columns the database numbers included. One whose
+    /// key the layout made at its declaration replaces it.
+    fn load(&mut self, table: Table, rows: &[Row]) -> Result<()>;
 
     /// One row by its key.
     fn get(&mut self, table: Table, key: &[Value], lock: Lock) -> Result<Option<Row>>;
 
     /// The rows a select names.
     fn select(&mut self, select: &Select) -> Result<Vec<Row>>;
+
+    /// One column of the rows a select names, a value for each row.
+    fn pluck(&mut self, select: &Select, column: &'static str) -> Result<Vec<Value>>;
+
+    /// The different values of one column among the matching rows.
+    fn distinct(
+        &mut self,
+        table: Table,
+        column: &'static str,
+        filter: &[Cond],
+    ) -> Result<Vec<Value>>;
+
+    /// Those of `values` that some row holds in `column`, but no row that one of `but` matches as
+    /// well. Each value is looked up by itself: one that many rows hold costs what one row costs.
+    fn held_without(
+        &mut self,
+        table: Table,
+        column: &'static str,
+        values: &[Value],
+        but: &[Vec<Cond>],
+    ) -> Result<Vec<Value>>;
 
     /// How many rows match.
     fn count(&mut self, table: Table, filter: &[Cond]) -> Result<i64>;
@@ -330,8 +403,34 @@ pub trait Tx {
     /// Inserts a row; a key inserted first by another transaction is `contended`.
     fn insert(&mut self, row: &Row) -> Result<()>;
 
+    /// Inserts a row unless one of its key or of a unique index is there; whether it was
+    /// inserted. A column the database numbers is left to it, whatever the row holds.
+    fn insert_new(&mut self, row: &Row) -> Result<bool>;
+
+    /// [`Tx::insert_new`] of many rows of one table; how many were inserted. The rows are inserted
+    /// in the order given: writers that meet on their keys sort them, and never wait in a circle.
+    fn insert_all(&mut self, table: Table, rows: &[Row]) -> Result<u64>;
+
     /// Replaces the row with the same key; whether one was there.
     fn update(&mut self, row: &Row) -> Result<bool>;
+
+    /// Sets columns of the matching rows; how many rows.
+    fn update_where(
+        &mut self,
+        table: Table,
+        filter: &[Cond],
+        sets: &[(&'static str, Value)],
+    ) -> Result<u64>;
+
+    /// Sets `column` of the row whose `key` column is each value to the number beside it, where the
+    /// row holds a lower one; how many rows moved.
+    fn raise(
+        &mut self,
+        table: Table,
+        key: &'static str,
+        column: &'static str,
+        to: &[(Value, i64)],
+    ) -> Result<u64>;
 
     /// Deletes the row with this key; whether one was there.
     fn delete(&mut self, table: Table, key: &[Value]) -> Result<bool>;
@@ -347,6 +446,27 @@ pub trait Tx {
         column: &'static str,
         delta: i64,
     ) -> Result<Option<i64>>;
+}
+
+/// The start of a statement, on one line, for an error. The text holds placeholders and no value.
+fn start_of(sql: &str) -> String {
+    const SHOWN: usize = 96;
+    let line = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(SHOWN) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line,
+    }
+}
+
+/// Refuses a statement once `deadline` passed.
+fn in_time(deadline: Option<Instant>, sql: &str) -> Result<()> {
+    if deadline.is_none_or(|by| Instant::now() < by) {
+        return Ok(());
+    }
+    TimedOutSnafu {
+        reason: format!("the call's deadline passed before {}", start_of(sql)),
+    }
+    .fail()
 }
 
 /// A source of the store's time, for the backend that has no clock of its own.
@@ -414,9 +534,20 @@ impl Database {
         access: Access,
         body: &mut dyn FnMut(&mut dyn Tx) -> Result<()>,
     ) -> Result<()> {
+        self.transaction_by(access, None, body)
+    }
+
+    /// [`Database::transaction`] that sends no statement after `deadline`: its body then meets
+    /// `timed_out`, and the transaction rolls back.
+    pub fn transaction_by(
+        &self,
+        access: Access,
+        deadline: Option<Instant>,
+        body: &mut dyn FnMut(&mut dyn Tx) -> Result<()>,
+    ) -> Result<()> {
         match self {
-            Database::Sqlite(db) => db.transaction(access, body),
-            Database::Postgres(db) => db.transaction(access, body),
+            Database::Sqlite(db) => db.transaction_by(access, deadline, body),
+            Database::Postgres(db) => db.transaction_by(access, deadline, body),
         }
     }
 
@@ -439,6 +570,23 @@ impl Database {
         }
     }
 
+    /// Refuses a database whose rows hold stamps that its own counter has not come to.
+    pub fn check_stamps(&self) -> Result<()> {
+        match self {
+            Database::Sqlite(db) => db.check_stamps(),
+            Database::Postgres(db) => db.check_stamps(),
+        }
+    }
+
+    /// The write transactions open longest on the server, for an operator to end: who has each and
+    /// since when. SQLite has one writer and names none.
+    pub fn oldest_transactions(&self) -> Result<Vec<String>> {
+        match self {
+            Database::Sqlite(_) => Ok(Vec::new()),
+            Database::Postgres(db) => db.oldest_transactions(),
+        }
+    }
+
     /// The backend's name.
     pub fn backend(&self) -> &'static str {
         match self {
@@ -451,7 +599,15 @@ impl Database {
 /// A shared database.
 pub type SharedDatabase = Arc<Database>;
 
-/// The SQL type of a declared column, shared by both renderers' tests.
-pub(crate) fn column_def<'a>(def: &'a TableDef, name: &str) -> Option<&'a crate::schema::Column> {
-    def.columns.iter().find(|c| c.name == name)
+/// The type of a declared column.
+fn column_type(table: Table, name: &str) -> ColumnType {
+    let columns = table.def().columns;
+    columns
+        .iter()
+        .find(|c| c.name == name)
+        .map_or(ColumnType::Text, |c| c.ty)
 }
+
+#[cfg(test)]
+#[path = "mod.test.rs"]
+mod tests;

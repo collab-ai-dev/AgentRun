@@ -1,5 +1,22 @@
 # The operator reconciles its namespace's resources through the public API with one tenant's
-# bearer token, mounted as a file from the Secret `agentrun-operator`.
+# bearer token. One replica, and no second one beside it in a rollout: running sandboxes do not
+# need it, and it is back in seconds.
+#
+# Before it starts, fill the Secret `agentrun-operator` with:
+#
+#   tenant.token   the tenant's bearer token
+#   metrics-scraper.token   the token that a scraper of the metrics shows
+#   ca.crt         the authority of the API server's certificate, the only one trusted
+#
+# A changed Secret needs a rollout: put its digest into the pod template's annotation
+# `agentrun.io/configuration`.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: agentrun-operator
+type: Opaque
+data: {}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -18,23 +35,77 @@ spec:
     spec:
       serviceAccountName: agentrun-operator
       automountServiceAccountToken: true
+      # Longer than a whole stop: the reconciles on their way have 20 s, and a create that is cut
+      # off is found again by its label.
+      terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
+        fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        # A mounted Secret is links that the pod's group may read, which no AgentRun process takes
+        # for a secret file. This copy, in memory, is files of the process's own account.
+        - name: secrets
+          image: agentrun/agentrun-operator
+          args:
+            - --install-secrets=/run/secrets-in
+            - --into=/run/agentrun-operator/secrets
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: secrets-in
+              mountPath: /run/secrets-in
+              readOnly: true
+            - name: secrets
+              mountPath: /run/agentrun-operator/secrets
       containers:
         - name: operator
-          image: agentrun/agentrun-operator:latest
+          image: agentrun/agentrun-operator
           args:
             - --api-url=https://agentrun-api-server:8443
-            - --token-file=/etc/agentrun-operator/token
+            - --api-ca-file=/run/agentrun-operator/secrets/ca.crt
+            - --token-file=/run/agentrun-operator/secrets/tenant.token
+            - --metrics-listen=0.0.0.0:2675
+            - --metrics-token-file=/run/agentrun-operator/secrets/metrics-scraper.token
           env:
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - name: metrics
+              containerPort: 2675
+          # Ready once it has read the resources, while its reconciles end.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: metrics
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
           resources:
             requests:
               cpu: 100m
@@ -47,11 +118,34 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
-            - name: token
-              mountPath: /etc/agentrun-operator
+            - name: secrets
+              mountPath: /run/agentrun-operator/secrets
               readOnly: true
       volumes:
-        - name: token
+        - name: secrets-in
           secret:
             secretName: agentrun-operator
-            defaultMode: 0400
+            defaultMode: 0440
+        - name: secrets
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Mi
+---
+# The metrics for the scraper alone, which shows its token too. The kubelet's probes come from
+# the pod's own node, which no policy keeps out.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agentrun-operator
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: agentrun-operator
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - port: metrics

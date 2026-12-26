@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Every contract of AgentRun and its home, the encodings they share, the versioning rule of each kind, the change rules, and the golden vectors |
 | Owner area | contracts |
 | Depends on | [contracts/identity.md](identity.md), [contracts/errors.md](errors.md), [vectors/README.md](../vectors/README.md) |

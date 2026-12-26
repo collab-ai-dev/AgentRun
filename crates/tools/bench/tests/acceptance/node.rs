@@ -40,6 +40,9 @@ pub const OTHER_TOKEN: &str = "globex-tenant-token-0123456789";
 pub const ADMIN_TOKEN: &str = "operator-admin-token-0123456789";
 /// The cell's bearer on the node control API.
 pub const CONTROL_TOKEN: &str = "cell-control-token-0123456789";
+/// A node's directory of the files its network process reads again: the node file, the ticket key
+/// and the forwarding key, apart from the node's secrets, which its ruleset keeps from it.
+const OWN_FILES: &str = "etc";
 /// The forwarded metadata key: 32 bytes as unpadded base64url.
 pub const FORWARDING_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
@@ -443,8 +446,40 @@ impl Host {
 
 /// A node's control process: in this process over the simulated backend, else the daemon's.
 enum Control {
-    Sim(Box<ControlProcess<SimBackend>>),
+    Sim(InProcess),
     Real(Proc),
+}
+
+/// A control process within this one, on a runtime of its own. The runtime ends with it: every
+/// connection it held closes then, as the kernel closes a dead process's. A connection left open
+/// would stay up and say nothing, and a scheduler holds on to the silent channel of a node.
+struct InProcess {
+    process: Box<ControlProcess<SimBackend>>,
+    runtime: Runtime,
+}
+
+impl InProcess {
+    fn start(name: &str, configuration: NodeConfiguration) -> Result<InProcess, String> {
+        let runtime = Runtime::new(&format!("control-{name}"), 2)?;
+        let process = runtime
+            .block_on(async move {
+                ControlProcess::<SimBackend>::start(configuration, Arc::new(Manager::none())).await
+            })
+            .map_err(|e| format!("the control process did not start: {e}"))?;
+        Ok(InProcess {
+            process: Box::new(process),
+            runtime,
+        })
+    }
+
+    /// Stops the process, for at most ten seconds, and closes what connections it has left.
+    fn stop(self) {
+        let InProcess { process, runtime } = self;
+        // On a task: what holds a thread at a breakpoint stays held, and nothing waits for it.
+        let stopping = runtime.spawn(process.stop());
+        let _ = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(10), stopping).await });
+    }
 }
 
 /// A node's network or remote process: a thread of this process, or the daemon's.
@@ -501,7 +536,7 @@ fn node_file(
     remote_metrics: u16,
 ) -> Result<String, String> {
     let ticket_key = managed.map_or_else(
-        || format!("{}/system/ticket.pub", root.display()),
+        || format!("{}/{OWN_FILES}/ticket.pub", root.display()),
         |managed| managed.ticket_key.display().to_string(),
     );
     let kid = if managed.is_some() { "k1" } else { "dev" };
@@ -509,6 +544,8 @@ fn node_file(
         || format!("{}/origin", root.display()),
         |managed| managed.origin.display().to_string(),
     );
+    // The default port is one that the shell drills on this host give a node of theirs.
+    let network_metrics = free_port()?;
     let root_path = root;
     let root = root.display();
     let advertise = managed
@@ -546,6 +583,12 @@ fn node_file(
     } else {
         "[vmm]\nbackend = \"simulated\"\n".to_owned()
     };
+    // A real node's processes hold themselves to their rulesets, or do not start.
+    let landlock = if crate::real::is_real() {
+        "landlock = \"on\"\n"
+    } else {
+        ""
+    };
     let _ = root_path;
     Ok(format!(
         r#"[node]
@@ -553,7 +596,7 @@ node_id = "{name}"
 system_dir = "{root}/system"
 run_dir = "{root}/run"
 stop_drain_secs = 1
-{managed}
+{landlock}{managed}
 [api]
 listen = "127.0.0.1:{api}"
 {advertise}
@@ -567,9 +610,12 @@ control_token_file = "{root}/control.token"
 [remote]
 metrics_listen = "127.0.0.1:{remote_metrics}"
 
+[network]
+metrics_listen = "127.0.0.1:{network_metrics}"
+
 [network.ingress]
 listen = "127.0.0.1:{data}"
-forwarded_metadata_key_file = "{root}/forwarding.key"
+forwarded_metadata_key_file = "{root}/{OWN_FILES}/forwarding.key"
 
 [artifact_storage.origin]
 kind = "filesystem"
@@ -598,7 +644,8 @@ network = { memory_mib = 256, cpu_millicores = 0 }
 
 /// The node file `base` with the lines `extra` merged over it: a table of `extra` is merged into
 /// `base`'s table of the same name, key by key and recursively; any other value, arrays
-/// included, replaces `base`'s.
+/// included, replaces `base`'s, and so does a table that names another `kind` than `base`'s (an
+/// S3 origin takes no key of a directory's).
 pub fn merge_node_file(base: &str, extra: &str) -> Result<String, String> {
     let mut merged: toml::Table = base
         .parse()
@@ -621,15 +668,39 @@ pub fn sim_room() -> String {
     if crate::real::is_real() {
         String::new()
     } else {
-        "\n[capacity.cpu]\novercommit = 32\nreserved = 0\n[capacity.disk]\novercommit = 16\n"
-            .to_owned()
+        format!(
+            "\n[capacity.cpu]\novercommit = {SIM_CPU_FACTOR}\nreserved = 0\n[capacity.disk]\novercommit = 16\n"
+        )
+    }
+}
+
+/// How many vCPUs a node with [`sim_room`] sells for each CPU of the host: the most there may be.
+const SIM_CPU_FACTOR: usize = 32;
+
+/// The vCPUs that a node with [`sim_room`] sells on this host. A scenario that fills one node asks
+/// it: a host of three or four CPUs sells about a hundred.
+pub fn sim_vcpus() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) * SIM_CPU_FACTOR
+}
+
+/// The lines with which one node of any backend has the disk of a cell's nine default sandboxes
+/// on a small volume: the most the disk factor may be. Guests that write little fill none of it.
+pub fn disk_room() -> String {
+    if crate::real::is_real() {
+        "\n[capacity.disk]\novercommit = 16\n".to_owned()
+    } else {
+        sim_room()
     }
 }
 
 fn merge_table(base: &mut toml::Table, extra: toml::Table) {
     for (key, value) in extra {
         match (base.get_mut(&key), value) {
-            (Some(toml::Value::Table(held)), toml::Value::Table(table)) => {
+            (Some(toml::Value::Table(held)), toml::Value::Table(table))
+                if table
+                    .get("kind")
+                    .is_none_or(|kind| held.get("kind") == Some(kind)) =>
+            {
                 merge_table(held, table);
             }
             (_, value) => {
@@ -745,7 +816,9 @@ impl Node {
         let data = free_port()?;
         let remote_metrics = free_port()?;
         let text = node_file(&setup, managed.as_ref(), &root, api, data, remote_metrics)?;
-        std::fs::write(root.join("node.toml"), &text).map_err(|e| e.to_string())?;
+        let own = root.join(OWN_FILES);
+        std::fs::create_dir_all(&own).map_err(|e| e.to_string())?;
+        std::fs::write(own.join("node.toml"), &text).map_err(|e| e.to_string())?;
         let configuration = NodeConfiguration::parse(&text).map_err(|e| e.to_string())?;
         configuration
             .validate()
@@ -766,7 +839,7 @@ impl Node {
                 )?;
             }
         }
-        secret(&root.join("forwarding.key"), FORWARDING_KEY)?;
+        secret(&own.join("forwarding.key"), FORWARDING_KEY)?;
         std::fs::create_dir_all(root.join("system")).map_err(|e| e.to_string())?;
         if setup.cell.is_none() {
             control::mint_dev_ticket_key(&configuration).map_err(|e| e.to_string())?;
@@ -964,6 +1037,55 @@ impl Node {
         )
     }
 
+    /// Has the network process of a real node read its keys again: these ticket keys, by their IDs
+    /// and public halves, each in a file beside the first one's, and the keys of the forwarded
+    /// metadata, the newest first. Waits until it says that it took them.
+    pub fn take_keys(&self, tickets: &[(&str, &str)], forwarding: &[&str]) -> Outcome {
+        let Some(Side::Real(process)) = &self.net else {
+            return Err("the node runs no network process of its own".to_owned());
+        };
+        let first = &self.configuration.auth.ticket_keys;
+        let directory = first
+            .first()
+            .and_then(|key| key.public_key_file.parent())
+            .ok_or("the node names no ticket key")?;
+        let mut keys = toml::value::Array::new();
+        for (kid, public) in tickets {
+            let file = directory.join(format!("{kid}.pub"));
+            std::fs::write(&file, public).map_err(|e| format!("{}: {e}", file.display()))?;
+            keys.push(toml::Value::Table(toml::Table::from_iter([
+                ("kid".to_owned(), toml::Value::from(*kid)),
+                (
+                    "public_key_file".to_owned(),
+                    toml::Value::from(file.display().to_string()),
+                ),
+            ])));
+        }
+        let path = self.node_file();
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+        let mut node: toml::Table = toml::from_str(&text).map_err(|e| e.to_string())?;
+        node.get_mut("auth")
+            .and_then(toml::Value::as_table_mut)
+            .ok_or("the node file has no [auth]")?
+            .insert("ticket_keys".to_owned(), toml::Value::Array(keys));
+        let text = toml::to_string(&node).map_err(|e| e.to_string())?;
+        std::fs::write(&path, text).map_err(|e| format!("{path}: {e}"))?;
+        let own = self.root.join(OWN_FILES);
+        secret(&own.join("forwarding.key"), &forwarding.join("\n"))?;
+
+        let taken = || {
+            self.log_lines("net", "the ticket and forwarded metadata keys are reloaded")
+                .len()
+        };
+        let before = taken();
+        process.signal(rustix::process::Signal::HUP)?;
+        until(
+            "the network process takes its keys",
+            Duration::from_secs(20),
+            || taken() > before,
+        )
+    }
+
     /// Stops the network process.
     pub fn stop_net(&mut self) {
         if let Some(side) = self.net.take() {
@@ -999,18 +1121,14 @@ impl Node {
             return served.map_err(|e| format!("the control process did not serve: {e}"));
         }
         let configuration = self.configuration.clone();
-        let mut process = self
-            .runtime
-            .block_on(async move {
-                ControlProcess::<SimBackend>::start(configuration, Arc::new(Manager::none())).await
-            })
-            .map_err(|e| format!("the control process did not start: {e}"))?;
-        self.runtime
+        let mut control = InProcess::start(&self.setup.name, configuration)?;
+        let InProcess { process, runtime } = &mut control;
+        runtime
             .block_on(async {
                 tokio::time::timeout(Duration::from_secs(60), process.recovered()).await
             })
             .map_err(|_| "the control process's recovery did not end within 60 s".to_owned())?;
-        self.control = Some(Control::Sim(Box::new(process)));
+        self.control = Some(Control::Sim(control));
         Ok(())
     }
 
@@ -1034,18 +1152,13 @@ impl Node {
             };
         }
         let configuration = self.configuration.clone();
-        let process = self
-            .runtime
-            .block_on(async move {
-                ControlProcess::<SimBackend>::start(configuration, Arc::new(Manager::none())).await
-            })
-            .map_err(|e| format!("the control process did not start: {e}"))?;
+        let InProcess { process, runtime } = InProcess::start(&self.setup.name, configuration)?;
         let held = point.wait_held(Duration::from_secs(30));
         process.engine().halt();
         let api = process.control_addr();
         // The stop closes the listeners, then waits for the start, which a held breakpoint
         // never lets end: the listeners' close is what is waited for.
-        let stopping = self.runtime.spawn(process.stop());
+        let stopping = runtime.spawn(process.stop());
         until(
             "the dead control process's listener closes",
             Duration::from_secs(10),
@@ -1082,13 +1195,17 @@ impl Node {
 
     /// The node file's path.
     fn node_file(&self) -> String {
-        self.root.join("node.toml").display().to_string()
+        self.root
+            .join(OWN_FILES)
+            .join("node.toml")
+            .display()
+            .to_string()
     }
 
     /// The running control process, in this process.
     pub fn control(&self) -> Result<&ControlProcess<SimBackend>, String> {
         match &self.control {
-            Some(Control::Sim(process)) => Ok(process),
+            Some(Control::Sim(control)) => Ok(&control.process),
             Some(Control::Real(_)) => Err(format!(
                 "{SIM_ONLY}the scenario reaches into the control process's engine in process"
             )),
@@ -1106,13 +1223,9 @@ impl Node {
                     host.control.store(0, std::sync::atomic::Ordering::SeqCst);
                 }
             }
-            Some(Control::Sim(process)) => {
-                process.engine().halt();
-                // The listeners stop accepting; what holds a thread at a breakpoint stays held.
-                let stopping = self.runtime.spawn(process.stop());
-                let _ = self.runtime.block_on(async {
-                    tokio::time::timeout(Duration::from_secs(10), stopping).await
-                });
+            Some(Control::Sim(control)) => {
+                control.process.engine().halt();
+                control.stop();
             }
             None => {}
         }
@@ -1129,11 +1242,7 @@ impl Node {
     /// to restate, which a graceful stop records first.
     pub fn restart_gracefully(&mut self) -> Outcome {
         match self.control.take() {
-            Some(Control::Sim(process)) => {
-                let _ = self.runtime.block_on(async {
-                    tokio::time::timeout(Duration::from_secs(10), process.stop()).await
-                });
-            }
+            Some(Control::Sim(control)) => control.stop(),
             Some(Control::Real(process)) => process.stop(Duration::from_secs(15)),
             None => {}
         }
@@ -1150,11 +1259,7 @@ impl Node {
     /// Stops the control process, leaving the network and remote processes up.
     fn stop_control(&mut self) {
         match self.control.take() {
-            Some(Control::Sim(process)) => {
-                let _ = self.runtime.block_on(async {
-                    tokio::time::timeout(Duration::from_secs(10), process.stop()).await
-                });
-            }
+            Some(Control::Sim(control)) => control.stop(),
             Some(Control::Real(process)) => process.stop(Duration::from_secs(15)),
             None => {}
         }
@@ -1290,6 +1395,13 @@ impl Node {
 
     pub fn live_vmms(&self) -> usize {
         self.host.live().len()
+    }
+
+    /// Lets the stand-in guests of ended VMs go: a run of many lives would keep each of them.
+    pub fn forget_ended_guests(&self) {
+        if let Host::Sim(host) = &self.host {
+            self.workload.forget_ended(|| host.live());
+        }
     }
 }
 

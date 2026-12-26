@@ -14,6 +14,7 @@
 
 mod build;
 mod catalog;
+mod checkpoints;
 mod disk;
 pub mod entry;
 mod parts;
@@ -23,6 +24,7 @@ use std::path::PathBuf;
 
 pub use build::{BuildEnd, Builds, CORRUPT_RETRY_AFTER, RETRY_AFTER, Wanted};
 pub use catalog::{Evicted, FlatCatalog, FlatLease, ImageView, Installed, Offer, ReconcileReport};
+pub(crate) use checkpoints::CheckpointChains;
 pub(crate) use disk::eviction_need;
 pub use disk::{
     DiskGuardReport, DiskMeter, DiskReading, DiskRoom, DiskWatermarks, Unmeasured, guard, percent,

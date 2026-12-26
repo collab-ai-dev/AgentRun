@@ -135,12 +135,15 @@ fn the_rooms_held_bytes_and_the_seeded_reads_encode() {
     METRICS.seeded_read();
     METRICS.seeded_read();
     assert_eq!(METRICS.seeded_reads(), 2);
+    METRICS.peer_fetched(4096);
+    assert_eq!(METRICS.peer_fetched_bytes(), 4096);
     let text = TextEncoder::encode_to_string(&REGISTRY);
     for sample in [
         "agentrun_remote_scheduler_window_held_bytes 262144",
         "agentrun_remote_scheduler_write_behind_held_bytes{class=\"guest\"} 4096",
         "agentrun_remote_scheduler_write_behind_held_bytes{class=\"background\"} 0",
         "agentrun_remote_peer_seeded_reads_total 2",
+        "agentrun_remote_peer_fetched_bytes_total 4096",
     ] {
         assert!(text.contains(sample), "{sample}: {text}");
     }

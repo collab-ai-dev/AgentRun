@@ -26,6 +26,7 @@ use crate::error::{Result, SchedulingSnafu, malformed};
 use crate::held::{Held, Row};
 use crate::inventory::Catalog;
 use crate::limits;
+use crate::provider::RangeProvider;
 
 /// The totals section: revisions, committed and offered room, tickets and offers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -89,6 +90,8 @@ pub struct Holdings {
     pub revision: u64,
     /// The templates held, by reference.
     pub templates: SharedMap<Arc<str>, Holding>,
+    /// The node holds more than it may state: one it does not name may be held.
+    pub cut: bool,
     digest: u64,
 }
 
@@ -122,8 +125,7 @@ pub struct NodeState {
     warm: SharedMap<StockKey, WarmStock>,
     warm_digest: u64,
     disk: Option<Disk>,
-    network: Option<facts::NetworkState>,
-    range_provider: Option<Arc<facts::RangeProviderSection>>,
+    range_provider: Option<Arc<RangeProvider>>,
     mounts: Option<Arc<[u32]>>,
 }
 
@@ -136,6 +138,13 @@ pub enum Gap {
     Digest(&'static str),
     /// It removes an entry the consumer does not hold, or names one twice.
     Entry(&'static str),
+}
+
+impl std::fmt::Display for Gap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Gap::Base(why) | Gap::Digest(why) | Gap::Entry(why)) = self;
+        f.write_str(why)
+    }
 }
 
 /// What applying a report did.
@@ -327,14 +336,9 @@ impl NodeState {
         self.disk.as_ref()
     }
 
-    /// The network section.
-    pub fn network(&self) -> Option<&facts::NetworkState> {
-        self.network.as_ref()
-    }
-
-    /// The range provider section.
-    pub fn range_provider(&self) -> Option<&facts::RangeProviderSection> {
-        self.range_provider.as_deref()
+    /// What it serves to its peers, while it states it.
+    pub fn range_provider(&self) -> Option<&Arc<RangeProvider>> {
+        self.range_provider.as_ref()
     }
 
     /// Live mounts held per provider, in the inventory's order.
@@ -506,7 +510,6 @@ impl NodeState {
             self.holdings = None;
             self.images = None;
             self.disk = None;
-            self.network = None;
             self.range_provider = None;
             self.mounts = None;
             changes.sections = true;
@@ -549,6 +552,7 @@ impl NodeState {
             }
             section.revision = revision;
             section.digest = digest;
+            section.cut = report.holdings.as_ref().is_some_and(|stated| stated.cut);
             changes.sections = true;
         }
         if let Some((staged, digest)) = warm {
@@ -592,12 +596,9 @@ impl NodeState {
             });
             changes.sections = true;
         }
-        if let Some(section) = &report.network {
-            self.network = Some(*section);
-            changes.sections = true;
-        }
         if let Some(section) = &report.range_provider {
-            self.range_provider = Some(Arc::new(section.clone()));
+            let stated = section.inventory.as_ref().map(RangeProvider::decode);
+            self.range_provider = stated.transpose()?.map(Arc::new);
             changes.sections = true;
         }
         if let Some(section) = &report.mounts {

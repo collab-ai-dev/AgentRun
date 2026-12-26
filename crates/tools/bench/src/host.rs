@@ -54,6 +54,15 @@ impl Host {
     }
 }
 
+/// The resident memory of this process, in KiB; `None` where `ps` does not say.
+pub fn resident_kib() -> Option<f64> {
+    let pid = std::process::id().to_string();
+    command_output("ps", &["-o", "rss=", "-p", &pid])?
+        .trim()
+        .parse()
+        .ok()
+}
+
 /// The major and minor version of a kernel release: `6.8` of `6.8.0-45-generic`.
 fn major_minor(release: &str) -> String {
     release

@@ -40,6 +40,7 @@ fn request(deadline: u64) -> PeerImport {
             // Nothing listens here: the import fails at the peer, after it binds.
             addresses: vec!["127.0.0.1:9".parse().unwrap()],
         },
+        sole_source: false,
         limits: ImportLimits {
             objects: 10,
             bytes: 1 << 20,
@@ -141,59 +142,58 @@ async fn imports_of_one_closure_take_turns_and_wait_no_longer_than_their_deadlin
     assert_eq!(imports.turns(), 1);
 }
 
-#[tokio::test]
-async fn a_read_answered_busy_is_asked_again_until_its_deadline() {
+#[tokio::test(start_paused = true)]
+async fn a_busy_source_is_waited_out_until_the_deadline_and_a_refusal_is_not() {
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
 
-    // Busy twice (the provider's view of the members trails the cell), then served.
+    use tokio::time::Instant;
+
     let asked = AtomicU32::new(0);
-    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    let answer = super::while_busy(until, || async {
-        if asked.fetch_add(1, Ordering::SeqCst) < 2 {
-            Err(PeerFailure::Busy)
-        } else {
-            Ok(7u32)
+    // Busy `times` times, then `last`.
+    let ask = |times: u32, last: fn() -> std::result::Result<u32, PeerFailure>| {
+        let asked = &asked;
+        asked.store(0, Ordering::SeqCst);
+        move || async move {
+            if asked.fetch_add(1, Ordering::SeqCst) < times {
+                Err(PeerFailure::Busy)
+            } else {
+                last()
+            }
         }
-    })
-    .await;
-    assert!(matches!(answer, Ok(7)));
-    assert_eq!(asked.load(Ordering::SeqCst), 3);
+    };
+    let served = || Ok(7);
 
-    // Busy until the deadline: asked at 0, 100 and 300 ms (the pause doubles); the next ask
-    // would start past the deadline, so the busy answer is the read's.
-    let asked = AtomicU32::new(0);
-    let started = tokio::time::Instant::now();
-    let until = started + std::time::Duration::from_millis(500);
-    let answer: std::result::Result<u32, PeerFailure> = super::while_busy(until, || async {
-        asked.fetch_add(1, Ordering::SeqCst);
-        Err(PeerFailure::Busy)
-    })
-    .await;
+    // The provider's view of the members trails the cell: 50, 100, 200 and 400 ms of pauses.
+    let started = Instant::now();
+    let until = started + Duration::from_secs(20);
+    let answer = super::while_busy(until, "a document", ask(4, served)).await;
+    assert!(matches!(answer, Ok(7)));
+    assert_eq!(asked.load(Ordering::SeqCst), 5);
+    assert_eq!(started.elapsed(), Duration::from_millis(750));
+
+    // Busy past the deadline: the pauses go no higher than 500 ms, and no ask starts after it.
+    let started = Instant::now();
+    let until = started + Duration::from_secs(2);
+    let answer = super::while_busy(until, "a document", ask(u32::MAX, served)).await;
     assert!(matches!(answer, Err(PeerFailure::Busy)));
-    assert!(started.elapsed() < std::time::Duration::from_millis(500));
-    assert_eq!(asked.load(Ordering::SeqCst), 3);
+    assert_eq!(asked.load(Ordering::SeqCst), 7);
+    assert_eq!(started.elapsed(), Duration::from_millis(1_750));
 
     // An instant already past asks once.
-    let asked = AtomicU32::new(0);
-    let answer: std::result::Result<u32, PeerFailure> =
-        super::while_busy(tokio::time::Instant::now(), || async {
-            asked.fetch_add(1, Ordering::SeqCst);
-            Err(PeerFailure::Busy)
-        })
-        .await;
+    let answer = super::while_busy(Instant::now(), "a document", ask(u32::MAX, served)).await;
     assert!(matches!(answer, Err(PeerFailure::Busy)));
     assert_eq!(asked.load(Ordering::SeqCst), 1);
 
-    // Any other answer is not asked again.
-    let asked = AtomicU32::new(0);
-    let answer: std::result::Result<u32, PeerFailure> = super::while_busy(until, || async {
-        asked.fetch_add(1, Ordering::SeqCst);
+    // Any other answer is the read's.
+    let refused = || {
         Err(PeerFailure::Refused {
             reason: "no".into(),
             retryable: false,
         })
-    })
-    .await;
+    };
+    let until = Instant::now() + Duration::from_secs(20);
+    let answer = super::while_busy(until, "a document", ask(1, refused)).await;
     assert!(matches!(answer, Err(PeerFailure::Refused { .. })));
-    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
 }

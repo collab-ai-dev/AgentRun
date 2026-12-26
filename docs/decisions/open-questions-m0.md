@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Register. Proposed target design; no implementation exists. |
+| Status | Register. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The gaps and conflicts the M0 implementation met in this design, with the reading it took |
 | Owner area | decisions |
 | Depends on | [decisions/open-questions.md](open-questions.md), [decisions/register.md](register.md) |
@@ -36,10 +36,9 @@ refuse unknown fields, and every other operation is refused. The idempotency key
 
 ### The network policy's canonical header
 
-[contracts/schemas/internal-api.schema.json](../contracts/schemas/internal-api.schema.json) spells the canonical bytes' header
+[contracts/schemas/internal-api.schema.json](../contracts/schemas/internal-api.schema.json) spelled the canonical bytes' header
 `sandbox-network-policy`; [contracts/api/network-policies.md](../contracts/api/network-policies.md#canonical-bytes) and the vectors
-spell `agentrun-network-policy`. **Meanwhile**: `agentrun-network-policy` and `specs/openapi/internal.yaml` follow the page and the
-vectors; the schema is a defect to fix in the same change as its page.
+spell `agentrun-network-policy`. **Settled**: the schema now spells it as the page, the vectors and `specs/openapi/internal.yaml` do.
 
 ### The LSMT vector's zeroed run
 
@@ -61,15 +60,6 @@ The pages of [contracts/api/](../contracts/api/README.md) name, without a field 
 template version records, template distribution, the operation resource, an object copy and the two restore sources.
 **Meanwhile**: `specs/openapi/public.yaml` shapes each from the fields the pages mention and the internal schema's matching
 types; a page that adds the table decides them.
-
-### Workers that read the node registry
-
-The collector delivers condemnations to every admitted node incarnation and refuses a decision when the admitted set moved
-([artifacts/collection.md](../artifacts/collection.md)), but the role table of [control-plane/store.md](../control-plane/store.md#access-roles)
-grants the collector only an origin's tenure, copies and condemnations; the admin worker likewise reaps lost nodes and reconciles quota
-([control-plane/workers.md](../control-plane/workers.md)) with no read of the node registry or the tenants' policies in its row.
-**Meanwhile**: the store admits the collector and the admin worker to the read-only admitted-node snapshot, and the admin worker to
-the tenants' policy snapshot.
 
 ### A held resume on a backend with no unseal
 
@@ -101,10 +91,8 @@ read each such row by the sense of its page and the standard it names; the origi
 
 ### One node-control token or one for each node
 
-[control-plane/workers.md](../control-plane/workers.md) gives the admin worker one node-control token (`SANDBOX_NODE_CONTROL_TOKEN`),
-while the API server presents each node's own control token from its admission. **Meanwhile**: the admin worker reads
-`SANDBOX_NODE_CONTROL_TOKEN` as whitespace-separated `node_id=token` entries and presents each node its own token, and so does the
-collector; a node with no token is not called.
+The admin worker and the collector called every node with one node-control token, while the API server presents each node's own from its admission. **Taken**: both read a secret file of
+`node_id=token` lines ([control-plane/workers.md](../control-plane/workers.md#settings)) and present each node its own token; a node with no line is not called.
 
 ### Values the design leaves open
 
@@ -118,11 +106,11 @@ collector; a node with no token is not called.
 
 ### Identity spellings the schemas state otherwise
 
-[contracts/schemas/internal-api.schema.json](../contracts/schemas/internal-api.schema.json) spells some identities otherwise than
+[contracts/schemas/internal-api.schema.json](../contracts/schemas/internal-api.schema.json) spelled some identities otherwise than
 [contracts/identity.md](../contracts/identity.md#identity-table): a node ID as 1 to 64 of `[A-Za-z0-9_]`, a tenant name that may end
-with a hyphen, an artifact ID whose UUID must be version 7 or 8, and a UUID as `format: uuid`, which JSON Schema spells with hyphens.
-**Meanwhile**: `specs/openapi/` follows the identity page for the first three, and an assigned name in an origin object name is
-version 7 as its parser requires. Code generation maps a `format: uuid` field to the identity crate's UUID (the public models to text
+with a hyphen, and a UUID as `format: uuid`, which JSON Schema spells with hyphens. **Settled**: the schema states the patterns of
+`specs/openapi/internal.yaml`, which follow the identity page, and for an artifact ID also the version of its UUID, 7 or 8. An assigned
+name in an origin object name is version 7, as its parser requires. Code generation maps a `format: uuid` field to the identity crate's UUID (the public models to text
 under the identity page's pattern), so every UUID on the wire is the simple form.
 
 ### The guest kernel in the repository
@@ -521,11 +509,12 @@ agent's bytes. **Meanwhile**: unchanged; a disk build copies the attestation to 
 
 ### The kernel patches' file names
 
-[inventories/patches.md](../inventories/patches.md#linux) names `linux/0001-mm-answer-android-ashmem-ioctls-on-memfd-files.patch`
+[inventories/patches.md](../inventories/patches.md#linux) names `linux/0002-mm-answer-android-ashmem-ioctls-on-memfd-files.patch`
 and `linux/aspace-switcher/0001-add-the-address-space-switcher.patch`, while the upstream series rule takes one flat list numbered
 from 0001, contiguous, and applies every patch in order. **Meanwhile**: `upstream/patches/linux/` holds
-`0001-mm-answer-android-ashmem-ioctls-on-memfd-files.patch` (recipe `android`) and `0002-add-the-address-space-switcher.patch`
-(recipe `switcher`). The two touch no common file, so each applies alone and both apply together to the pinned commit.
+`0001-ovl-an-ACL-of-a-file-on-a-read-only-lower-can-be-cha.patch` (every recipe on the pinned source),
+`0002-mm-answer-android-ashmem-ioctls-on-memfd-files.patch` (recipe `android`) and `0003-add-the-address-space-switcher.patch` (recipe
+`switcher`). No two touch a common file, so each applies alone and all apply together to the pinned commit.
 
 ### The switcher's hook lines
 

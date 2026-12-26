@@ -1138,6 +1138,37 @@ fn a_node_that_serves_no_memory_decodes_a_chained_memory_into_its_file() {
     assert!(left.is_empty(), "{left:?}");
 }
 
+#[test]
+fn a_node_that_serves_no_memory_restores_layers_from_the_base_their_chain_decodes_into() {
+    let node = FakeNode::local();
+    let (mut remote, disk, _) = published_served(&node);
+    let manifest = stored_memory_chain(&node, remote.artifact_id, 256);
+    remote.served.as_mut().unwrap().memory = Some(ServedChain {
+        document: agentrun_identity::ObjectDigest::of_bytes(manifest.as_bytes()),
+        manifest,
+    });
+    // A checkpoint taken as layers over a base publishes a chain that stands for the base's
+    // file, not for the file a capture of an image writes.
+    assert_eq!(remote.holes.len(), 1);
+    crate::subsystems::MEMORY_BASE.clone_into(&mut remote.holes[0].0);
+    let id = sandbox();
+    let created = node
+        .engine()
+        .create_from_published(
+            remote_request(&node, id, &remote),
+            remote.clone(),
+            vec![disk],
+        )
+        .unwrap();
+    assert_eq!(created.sandbox.state(), NodeState::Running);
+    let record =
+        crate::entry::create::load_checkpoint(&node.engine().core, &remote.artifact_id).unwrap();
+    let closure = PathBuf::from(&record.directory);
+    let base = closure.join(crate::subsystems::MEMORY_BASE);
+    assert_eq!(std::fs::metadata(&base).unwrap().len(), 256 * 4096);
+    assert!(!closure.join(crate::testing::MEMORY_FILE).exists());
+}
+
 /// Marks the checkpoint `remote` publishes as a running handoff's held capture taken after
 /// rounds: its record names the diff the rounds' chain completes.
 fn published_diff(node: &FakeNode, remote: &mut RemoteCheckpoint) {

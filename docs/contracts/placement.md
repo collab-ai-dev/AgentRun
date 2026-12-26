@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The gRPC service between a scheduler replica and a node: the placement channel and its frames, the unary calls, wait tickets, ready offers, create requests and replies, failure classes, node error codes, rejections and their phases, constraints, and versions |
 | Owner area | contracts |
 | Depends on | [contracts/fact-plane.md](fact-plane.md), [node/admission-and-capacity.md](../node/admission-and-capacity.md#the-placement-actor), [control-plane/scheduling.md](../control-plane/scheduling.md) |
@@ -21,8 +21,9 @@
 | `CancelCreate(CancelCreateRequest) → CancelCreateReply` | End the attempt of one operation for one tenant: `ended` or `ready` (too late) |
 
 Every request carries `version` (`ContractVersion`, field 1); another **major** fails `failed_precondition`. Types and field numbers: [schemas/placement.proto](schemas/placement.proto).
-`workload` and `take` are the canonical JSON ([identity.md](identity.md#canonical-request-digest)) of the node control API's start and take bodies, 1 byte to
-64 KiB, carried byte for byte; `record` is the node's sandbox record as JSON, 1 byte to 64 KiB ([node-control.md](node-control.md#bodies)).
+`workload` and `take` are the canonical JSON ([identity.md](identity.md#canonical-request-digest)) of the node control API's start and take bodies,
+carried byte for byte: a workload is 1 byte to 320 KiB, which an environment, labels, a template's start and a policy each at its own bound fit
+into together. `record` is the node's sandbox record as JSON, 1 byte to 128 KiB ([node-control.md](node-control.md#bodies)).
 
 ## The channel
 
@@ -74,7 +75,7 @@ workers and left 745 and 45 admitted creates settled to nobody; at the bound abo
 | `CreateWithOfferRequest` | The same identity fields, the offer's ID and fence, and the workload |
 | `TakeWarmRequest` | `operation_id`, `node_id`, `instance_uid`, `take` (the encoded take), `sandbox_id` (an offered sandbox, or empty), `budget_ms` (what the caller has left; 0: the budget the take names) |
 | `CreateReply` | `operation_id` and one outcome: `creating` or `ready` (`CreateAccepted`: the node's operation ID, the sandbox ID and the encoded record), `rejected` (`Rejection`), `indeterminate`, `failed` (`CreateFailed`: class and node error code), `no_warm` |
-| `Rejection` | `code`, `phase`, `detail` (for logs, and for the caller's message when the rejection fails the create), optional `subject` with the holdings revision, `retry_after_ms` for busy, `ticket_id` for a refused ticket |
+| `Rejection` | `code`, `phase`, `detail` (for logs, and for the caller's message when the rejection fails the create), optional `subject` with the holdings revision, `retry_after_ms` above 0 for busy and for no other code, `ticket_id` for a refused ticket. Busy and `node_fault` name only what a start works through: a template, an artifact, an origin, a memory backend, a mount provider, the tenant's network policies |
 | `PlacementConstraints` | Pin, CPU templates, a template (a filter only against a node that has published its holdings and lacks it), origins, restore formats, remote memory backends, root realizations, a memory image, agent wire major, required capabilities, `virt`, mount demands per provider, a registered template (rank only: a node that lacks it pulls it) and a memory base (rank only) |
 | `ResourceMeaning` | A resource name and its descriptor digest. A ticket or a create carries one for each resource it asks for and for no other; a node that sells no such resource, or reads one otherwise, refuses it `catalog_incompatible` and names the resource in the detail |
 
@@ -108,7 +109,9 @@ A create that a node restart ended is `host_fault` when no VM of it was recorded
 ([lifecycle/create.md](../lifecycle/create.md#dedup-across-a-restart)). The scheduler retries the first and fails the second.
 
 `RejectionCode` with its legal phases (`direct_create`, `ticket_admission`, `create_with_offer`) is the table of
-[node/admission-and-capacity.md](../node/admission-and-capacity.md#typed-refusals); a code illegal in its phase is replaced by `invalid_request`, whose detail names the code it replaced. `TicketTerminated`
+[node/admission-and-capacity.md](../node/admission-and-capacity.md#typed-refusals); a code illegal in its phase is replaced by `invalid_request`, whose detail names the code it replaced. A refusal that contradicts its code is still a refusal: busy
+with no wait is read with one of 100 ms, a wait beside another code and a subject that busy or a fault may not name are left out, and
+`agentrun_placement_wire_repaired_total{what}` counts each. `TicketTerminated`
 reasons: `cancelled`, `ticket_expired`, `generation_superseded`, `node_draining`.
 
 ## Rules

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Root shapes and the drives a guest gets, overlay images and their transports, scratch disks, the image pool and decoded disks, laid-out disks, served bases, filesystem probes, data directories on several disks and how a node places on them, accounting by filesystem, the disk guard, and the pause reservation |
 | Owner area | storage |
 | Depends on | [node/disks/README.md](README.md), [node/disks/chains.md](chains.md), [node/ublk-devices.md](../ublk-devices.md), [node/admission-and-capacity.md](../admission-and-capacity.md) |

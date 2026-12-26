@@ -10,8 +10,8 @@
 //!    builds and uploads the version's images ([`agentrun_node::Engine::publish_template`]).
 //! 3. Where the order asks for a startup checkpoint of the version, a build sandbox of the
 //!    template's owner boots the version (the node pulls it from the origin as any registered
-//!    start does, holding it and decoding its new images), and is captured as the checkpoint the
-//!    order names, then ended. No freeze: the build sandbox ends at its capture. Where the order
+//!    start does, holding it and decoding its new images), launches the version's application and
+//!    waits for it to be ready, and is captured as the checkpoint the order names, then ended. No freeze: the build sandbox ends at its capture. Where the order
 //!    asks for a checkpoint of its source (`snapshot_of: source`), the sandbox itself is captured
 //!    instead, its memory and its disks in one pause, and runs on; no build sandbox boots.
 //! 4. The outcome is journaled as the source sandbox's `template_publish` operation.
@@ -26,8 +26,8 @@ use agentrun_domain::{SandboxClass, SandboxLimits};
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, SemanticDigest, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_node::{
-    CreateRequest, Engine, LifecyclePolicy, Mutation, PublishTools, SnapshotRequest, StartOptions,
-    StartSource, TemplateOrder,
+    CreateRequest, Engine, Mutation, PublishTools, SnapshotRequest, StartOptions, StartSource,
+    TemplateOrder,
 };
 use agentrun_vmm_driver::Driver;
 use parking_lot::Mutex;
@@ -45,7 +45,7 @@ pub const KEPT: Duration = Duration::from_secs(3_600);
 /// The longest a publication runs, its startup build included.
 pub const PUBLICATION_BUDGET: Duration = Duration::from_secs(3_600);
 
-/// The budget of the build sandbox's start.
+/// What the boot of a build sandbox may take before its application is asked whether it is ready.
 const BUILD_BUDGET: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Debug)]
@@ -323,11 +323,7 @@ fn publish<D: Driver + 'static>(
     reference.durable_location = Some(published.durable_location.clone());
     reference.copies = Some(published.copies.clone());
     reference.lower_manifests = Some(published.lower_manifests.clone());
-    reference.startups = Vec::new();
-    if let Some(tools) = &startup.tools {
-        reference.tools = Some(tools.image.clone());
-        reference.kernel = tools.kernel.clone();
-    }
+    own_parts(&mut reference, startup);
     let identity = engine.identity();
     let build = SandboxId::create_attempt(
         sandbox.tenant(),
@@ -335,12 +331,16 @@ fn publish<D: Driver + 'static>(
         identity.instance(),
         identity.node_tag(),
     );
+    let budget = build_budget(
+        startup.start.as_ref(),
+        deadline.saturating_duration_since(Instant::now()),
+    );
     let create = CreateRequest {
         sandbox_id: build,
         placement_operation_id: None,
         target_instance: None,
         not_after_ms: None,
-        budget: BUILD_BUDGET.min(deadline.saturating_duration_since(Instant::now())),
+        budget,
         digest: SemanticDigest::of_bytes(
             format!("publish-build:{}", mutation.operation_id).as_bytes(),
         ),
@@ -352,7 +352,7 @@ fn publish<D: Driver + 'static>(
         mem_resize: None,
         class: SandboxClass::LatencySensitive,
         limits: SandboxLimits::UNLIMITED,
-        lifecycle: LifecyclePolicy::default(),
+        lifecycle: agentrun_node::build_lifecycle(budget),
         labels: std::collections::BTreeMap::new(),
         metadata: std::collections::BTreeMap::new(),
         disk_mib: None,
@@ -362,10 +362,11 @@ fn publish<D: Driver + 'static>(
         Some(resolver),
         WorkloadStart {
             create,
-            options: StartOptions::default(),
+            options: build_options(startup.start.as_ref())?,
             registered: Some(Registered::Template(Box::new(reference))),
             warm: None,
             closure: None,
+            unbound: None,
         },
     )?;
     let captured = engine.snapshot_named(
@@ -390,6 +391,39 @@ fn publish<D: Driver + 'static>(
     let descriptor = crate::cell::sealed_descriptor(engine, owner, &checkpoint)?;
     published.startup = Some(staged_under(descriptor, &mutation));
     Ok(published)
+}
+
+/// Puts into `reference`, a copy of the source's, what the new version does not take from its
+/// source: its start's shape of the VM, its tools, and no startup checkpoint yet.
+fn own_parts(
+    reference: &mut internal::RegisteredTemplateRef,
+    startup: &internal::NodePublishStartup,
+) {
+    reference.startups = Vec::new();
+    reference.start_vm = agentrun_internal_api::start_vm::start_vm(startup.start.as_ref());
+    if let Some(tools) = &startup.tools {
+        reference.tools = Some(tools.image.clone());
+        reference.kernel = tools.kernel.clone();
+    }
+}
+
+/// What the build of a version with `start` may take, of the `left` of its publication: the boot,
+/// and the time its application declares to become ready.
+fn build_budget(start: Option<&internal::TemplateStart>, left: Duration) -> Duration {
+    let readiness = start.map_or(0, |start| u64::from(start.readiness.timeout_secs));
+    BUILD_BUDGET
+        .saturating_add(Duration::from_secs(readiness))
+        .min(left)
+}
+
+/// The build's options: the version's own `start`, whose application the checkpoint holds running,
+/// and the role a restart's inventory ends.
+fn build_options(start: Option<&internal::TemplateStart>) -> Result<StartOptions> {
+    Ok(StartOptions {
+        start: crate::start::start_of(start)?,
+        role: Some(agentrun_node_store::SandboxRole::Build),
+        ..StartOptions::default()
+    })
 }
 
 /// The startup checkpoint's descriptor as the cell seals it: the store staged the artifact under

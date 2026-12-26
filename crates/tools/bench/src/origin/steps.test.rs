@@ -29,6 +29,7 @@ fn checkpoint(n: u32) -> Checkpoint {
         "rootfs_chain": null,
         "failure": null,
         "object_digests": [],
+        "object_count": 0,
     }))
     .unwrap();
     Checkpoint {

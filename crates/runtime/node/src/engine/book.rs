@@ -300,6 +300,34 @@ impl EngineBook {
         Ok(admission)
     }
 
+    /// The ledger as it reads where the offer of `offer` is not counted.
+    pub(crate) fn view_beside(&self, offer: &OperationId) -> LedgerView {
+        let mut view = self.view();
+        if let Some((room, _)) = self.ledger.offer(offer) {
+            view.offered = view.offered.saturating_sub(&room);
+        }
+        view
+    }
+
+    /// Step 3 of a start whose room the offer of `offer` holds: the offer's room and nobody
+    /// else's is free for it. A start that is refused leaves the offer as it was.
+    pub(crate) fn admit_held(
+        &mut self,
+        offer: &OperationId,
+        sandbox: SandboxId,
+        charge: Charge,
+        conditions: AdmitConditions,
+    ) -> Result<AdmissionId, Refusal> {
+        let room = self.release_offer(offer);
+        let admitted = self.admit_start(sandbox, charge, conditions);
+        if admitted.is_err()
+            && let Some(room) = room
+        {
+            self.reserve_offer(*offer, room, conditions)?;
+        }
+        admitted
+    }
+
     /// A step of a charged row to `target`: admitted for what it adds, and expected to settle
     /// at the row's next commit.
     pub fn admit_step(

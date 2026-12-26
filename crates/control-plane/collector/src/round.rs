@@ -3,46 +3,78 @@
 //! 1. **Tenure.** Claim or renew `collector:<origin>`; a round runs only while the answer names
 //!    this collector, and renews the lease every third of it until the round ends.
 //! 2. **Condemn.** Finish the origin's unfinished condemnation of this mode, giving up any of
-//!    another mode (and an observed one already held for a round), or record a new one: list the
-//!    origin's copies, keep the objects with a copy older than the minimum age at the listing,
-//!    drop what a record reaches, and record at most `max_candidates` under the tenure's fence.
+//!    another mode (and an observed one already held for a round), or record a new one: walk the
+//!    origin's copies in the order of their keys, from where the last round's walk ended, keep the
+//!    objects with a copy older than the minimum age at the walk's start, drop what a record
+//!    reaches, and record at most `max_candidates` under the tenure's fence, each with exactly
+//!    those copies. A walk that comes to the end starts again at the first key, so what stays
+//!    claimed never keeps anything else out.
 //! 3. **Deliver.** Ask every admitted incarnation to hold the condemnation, `node_concurrency` at
 //!    once; an answer from another incarnation than the one asked counts as none, and a node that
-//!    does not answer delays this origin's collection to a later round, nothing else.
+//!    does not answer delays this origin's collection to a later round, nothing else. An answer is
+//!    final for its incarnation, so a later round asks only those that have not answered.
 //! 4. **Decide.** Ask the store to decide with the answers of exactly the admitted incarnations:
 //!    the doomed objects are the candidates no node may still read.
-//! 5. **Delete** (`enforce`): delete the doomed objects' copies the listing took, by the fenced
-//!    delete, then mark the condemnation purged.
+//! 5. **Delete** (`enforce`): ask the incarnations admitted since the decision to hold it too, then
+//!    delete the copies the condemnation took of its doomed objects, by the fenced delete, and mark
+//!    the condemnation purged. A delete the origin refused is a later round's: its copy is listed
+//!    again.
 //! 6. **Tell.** Tell every admitted node the latest purged condemnation, so it forgets its record.
+//!
+//! Once a day a round also walks the whole origin beside the copies the store holds `present`: one
+//! that is not there was lost, and the store stops answering it, so the next publication uploads
+//! its object again. A walk that fails says nothing.
 //!
 //! No elapsed time authorizes a delete: only a decision does, and the minimum age is a backstop.
 //! A `dry_run` round records its ledger and finishes it at once, telling no node and deleting
 //! nothing; an `observe` round runs the protocol, deletes nothing, and keeps its decided
 //! condemnation held by the nodes until the next round gives it up.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use agentrun_internal_api::models::{
     Condemnation, CondemnationDecisionRequest, CondemnationMode, CondemnationPurgeRequest,
-    CondemnationRecordRequest, CondemnationState, NodeCondemnation, NodeInstanceKey,
-    ObjectReachQuery, ReapLeaseClaim,
+    CondemnationRecordRequest, CondemnationState, CondemnedObject, NodeCondemnation,
+    NodeInstanceKey, ObjectReachQuery, OriginMissingCopies, ReapLeaseClaim,
 };
 use agentrun_origin::{CopyDeletion, DeleteCandidate, FencedDelete, Origin, Stop, Tenancy};
+use parking_lot::Mutex;
 use snafu::{IntoError, ResultExt};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::config::CollectionSettings;
-use crate::copies::OriginListing;
-use crate::error::{CallError, CollectorError, OriginSnafu, StoreSnafu, TenureLostSnafu};
+use crate::copies::{Walk, condemned_copies};
+use crate::error::{CallError, CollectorError, EmptyOriginSnafu, StoreSnafu, TenureLostSnafu};
 use crate::metrics::{METRICS, RoundLabel, mode_value};
 use crate::nodes::NodeFleet;
 use crate::store::{AdmittedNode, ControlStore, REACH_BATCH, tenure_name};
-use crate::tenure::{
-    Claimed, Clock, HeldTenure, StoreTenure, TenureKeeper, from_unix_ms, judge, unix_ms,
-};
+use crate::tenure::{Claimed, Clock, HeldTenure, StoreTenure, TenureKeeper, judge, unix_ms};
+
+/// How often a listing is compared with the store's copies.
+const COMPARE_EVERY: Duration = Duration::from_secs(24 * 3600);
+/// How long before the listing a copy must have been committed to be missed in it: more than the
+/// clocks of the store and of this process may differ by.
+const COMPARE_MARGIN: Duration = Duration::from_secs(3600);
+/// The most copies one report names.
+const MISSING_BATCH: usize = 256;
+/// About the most copies one comparison holds before it tells them; the next round's goes on, since
+/// a lost copy is not asked for again.
+const MISSING_AT_ONCE: usize = 100_000;
+/// The most lost copies and artifacts a comparison names in the log.
+const NAMED: usize = 100;
+
+/// What a comparison of the store's copies with the origin's found.
+#[derive(Clone, Copy, Debug)]
+struct Compared {
+    /// The copies that were present until it.
+    lost: u64,
+    /// Whether it read every copy the store holds.
+    whole: bool,
+}
 
 /// How a round ended.
 #[derive(Clone, Debug, PartialEq)]
@@ -64,7 +96,7 @@ pub enum RoundOutcome {
     Observing,
     /// The doomed copies are gone and the condemnation is purged.
     Purged { deleted: usize },
-    /// Some doomed copies are not gone; they stay condemned for a later round.
+    /// Some doomed copies are not gone; a later round takes them again.
     DeleteIncomplete { left: usize },
     /// The tenure passed to another holder or a higher fence during the round.
     TenureLost { holder: String, fence: u64 },
@@ -95,6 +127,8 @@ pub struct RoundReport {
     pub fence: Option<u64>,
     /// The condemnation it worked on.
     pub condemnation: Option<u64>,
+    /// When that was recorded, in Unix milliseconds on the store's clock.
+    pub recorded_at: Option<i64>,
     /// The condemnations it gave up without deleting.
     pub gave_up: Vec<u64>,
     /// The objects its condemnation took.
@@ -103,6 +137,8 @@ pub struct RoundReport {
     pub doomed: usize,
     /// The copies it deleted or found gone.
     pub deleted: usize,
+    /// The copies the store held present and the origin did not hold, where it compared them.
+    pub lost: Option<u64>,
     /// The purged condemnation it told the nodes to forget.
     pub told: Option<u64>,
     /// The nodes that did not take the telling.
@@ -115,14 +151,28 @@ impl RoundReport {
             outcome: RoundOutcome::Idle,
             fence: None,
             condemnation: None,
+            recorded_at: None,
             gave_up: Vec::new(),
             candidates: 0,
             doomed: 0,
             deleted: 0,
+            lost: None,
             told: None,
             tell_failures: 0,
         }
     }
+}
+
+/// The claims each incarnation answered to one condemnation.
+#[derive(Debug, Default)]
+struct Answers {
+    condemnation: u64,
+    claims: BTreeMap<(String, String), BTreeSet<String>>,
+}
+
+/// The key an incarnation's answer is kept by.
+fn answered_by(node: &NodeInstanceKey) -> (String, String) {
+    (node.node_id.clone(), node.instance_uid.to_string())
 }
 
 /// The collector of one origin: the only deleter from it.
@@ -134,6 +184,12 @@ pub struct Collector<S, N> {
     nodes: Arc<N>,
     clock: Arc<dyn Clock>,
     held: AtomicBool,
+    answers: Mutex<Answers>,
+    /// The key after which the next walk goes on; none at the first. A restart of the process
+    /// starts it again, which costs a walk and nothing else.
+    walked: Mutex<Option<String>>,
+    /// When the walk began that was last compared with the store's copies.
+    compared: Mutex<Option<SystemTime>>,
 }
 
 impl<S, N> std::fmt::Debug for Collector<S, N> {
@@ -164,6 +220,9 @@ impl<S: ControlStore, N: NodeFleet> Collector<S, N> {
             nodes,
             clock,
             held: AtomicBool::new(false),
+            answers: Mutex::default(),
+            walked: Mutex::default(),
+            compared: Mutex::default(),
         }
     }
 
@@ -189,6 +248,7 @@ impl<S: ControlStore, N: NodeFleet> Collector<S, N> {
         let held_now = match &result {
             Ok(report) => {
                 METRICS.rounds_total.with(report.outcome.label()).inc();
+                self.note(report);
                 !matches!(
                     report.outcome,
                     RoundOutcome::NotHeld { .. }
@@ -216,6 +276,33 @@ impl<S: ControlStore, N: NodeFleet> Collector<S, N> {
         }
         METRICS.tenure_held.set(i64::from(held_now));
         result
+    }
+
+    /// States why nothing was deleted, where a round waits for something.
+    fn note(&self, report: &RoundReport) {
+        let unanswered = match &report.outcome {
+            RoundOutcome::AwaitingNodes { unanswered } => unanswered.len(),
+            RoundOutcome::NotHeld { .. }
+            | RoundOutcome::Skewed
+            | RoundOutcome::TenureLost { .. } => return,
+            _ => 0,
+        };
+        let waits = matches!(
+            report.outcome,
+            RoundOutcome::AwaitingNodes { .. }
+                | RoundOutcome::DecisionRefused { .. }
+                | RoundOutcome::DeleteIncomplete { .. }
+        );
+        let now = unix_ms(self.clock.now());
+        let age = report.recorded_at.filter(|_| waits);
+        let age = age.map_or(0, |at| now.saturating_sub(at).max(0) / 1000);
+        METRICS.condemnation_age_seconds.set(age);
+        METRICS
+            .unanswered_nodes
+            .set(i64::try_from(unanswered).unwrap_or(i64::MAX));
+        if matches!(report.outcome, RoundOutcome::Purged { .. }) {
+            METRICS.last_purge_timestamp_seconds.set(now / 1000);
+        }
     }
 
     async fn run(&self) -> Result<RoundReport, CollectorError> {
@@ -272,6 +359,28 @@ impl<S: ControlStore, N: NodeFleet> Collector<S, N> {
     }
 }
 
+/// What one walk found.
+#[derive(Debug, Default)]
+struct Found {
+    /// The objects it takes, in the order of their keys.
+    candidates: Vec<CondemnedObject>,
+    /// The bytes of the copies it takes.
+    bytes: u64,
+    /// The copies it met.
+    copies: u64,
+    /// The keys it met that are of no upload, or of one whose time is not known.
+    unknown: u64,
+    /// The key after which the next walk goes on; none where this one came to the end.
+    ended_at: Option<String>,
+}
+
+impl Found {
+    fn count(&mut self, walk: &Walk<'_>) {
+        self.copies += walk.copies();
+        self.unknown += walk.skipped();
+    }
+}
+
 /// The state of one round that holds the tenure.
 struct Round<'a, S, N> {
     collector: &'a Collector<S, N>,
@@ -325,6 +434,7 @@ impl<S: ControlStore, N: NodeFleet> Round<'_, S, N> {
             .condemnations(self.origin())
             .await
             .map_err(|e| self.failed("the read of the condemnations", e))?;
+        let released = list.released;
         let mut current: Option<Condemnation> = None;
         for c in list.condemnations {
             if c.state == CondemnationState::Purged {
@@ -341,18 +451,17 @@ impl<S: ControlStore, N: NodeFleet> Round<'_, S, N> {
                 self.give_up(&c).await?;
             }
         }
-        let mut listing = None;
         let condemnation = match current {
             Some(c) => c,
             None => {
+                self.compare().await;
                 let listed_at = self.collector.clock.now();
-                let fresh = OriginListing::read(&self.collector.origin)
-                    .await
-                    .context(OriginSnafu)?;
-                self.check_tenure()?;
-                let ordered = fresh.candidates(listed_at, self.collector.settings.min_object_age());
-                let candidates = self.unreached(ordered).await?;
-                if candidates.is_empty() {
+                let found = self.walk(listed_at).await?;
+                let candidates = found.candidates;
+                // A released record whose objects are all shared or gone still has to end.
+                let ends_records = self.mode() == CondemnationMode::Enforce && released > 0;
+                if candidates.is_empty() && !ends_records {
+                    *self.collector.walked.lock() = found.ended_at;
                     self.report.outcome = RoundOutcome::Idle;
                     self.tell().await;
                     return Ok(self.report);
@@ -363,7 +472,6 @@ impl<S: ControlStore, N: NodeFleet> Round<'_, S, N> {
                     self.held.fence,
                     self.mode(),
                     unix_ms(listed_at),
-                    unix_ms(self.collector.clock.now()),
                     candidates,
                 );
                 let c = self
@@ -372,6 +480,7 @@ impl<S: ControlStore, N: NodeFleet> Round<'_, S, N> {
                     .record(self.origin(), request)
                     .await
                     .map_err(|e| self.failed("the condemnation's record", e))?;
+                *self.collector.walked.lock() = found.ended_at;
                 self.report.candidates = c.candidates.len();
                 METRICS.candidates_total.add(c.candidates.len() as u64);
                 tracing::info!(
@@ -379,14 +488,15 @@ impl<S: ControlStore, N: NodeFleet> Round<'_, S, N> {
                     condemnation = c.condemnation_id,
                     mode = %c.mode,
                     candidates = c.candidates.len(),
-                    copies = fresh.copies(),
+                    copies = found.copies,
+                    bytes = found.bytes,
                     "recorded a condemnation"
                 );
-                listing = Some(fresh);
                 c
             }
         };
         self.report.condemnation = Some(condemnation.condemnation_id);
+        self.report.recorded_at = Some(condemnation.created_at);
         if self.report.candidates == 0 {
             self.report.candidates = condemnation.candidates.len();
         }
@@ -397,7 +507,7 @@ impl<S: ControlStore, N: NodeFleet> Round<'_, S, N> {
             self.tell().await;
             return Ok(self.report);
         }
-        if condemnation.candidates.is_empty() {
+        if condemnation.candidates.is_empty() && condemnation.artifacts.is_empty() {
             // The store dropped every candidate: a record reaches each by now.
             self.finish_unchanged(&condemnation).await?;
             self.report.outcome = RoundOutcome::Idle;
@@ -421,11 +531,108 @@ impl<S: ControlStore, N: NodeFleet> Round<'_, S, N> {
             self.tell().await;
             return Ok(self.report);
         }
-        self.delete(&decided, listing).await?;
+        self.delete(&decided).await?;
         if !matches!(self.report.outcome, RoundOutcome::TenureLost { .. }) {
             self.tell().await;
         }
         Ok(self.report)
+    }
+
+    /// Compares the store's copies with those the origin holds, once a day. It repairs what a later
+    /// publication would reuse, and no round waits for it: one that fails is done again by the
+    /// next round.
+    async fn compare(&mut self) {
+        let began = self.collector.clock.now();
+        let due = self.collector.compared.lock().is_none_or(|last| {
+            began
+                .duration_since(last)
+                .is_ok_and(|age| age >= COMPARE_EVERY)
+        });
+        if !due {
+            return;
+        }
+        match self.find_lost(began).await {
+            Ok(found) => {
+                if found.whole {
+                    *self.collector.compared.lock() = Some(began);
+                    METRICS
+                        .compared_timestamp_seconds
+                        .set(unix_ms(began) / 1000);
+                }
+                self.report.lost = Some(found.lost);
+            }
+            Err(error) => tracing::warn!(
+                origin = self.origin(),
+                error = %error,
+                "the store's copies were not compared with the origin's"
+            ),
+        }
+    }
+
+    /// Tells the store the copies it holds present that a walk begun at `began` did not meet, and
+    /// names what may lack them. Both sides come in the order of the keys, a page of each at once,
+    /// and nothing is told before the walk has ended without an error.
+    async fn find_lost(&self, began: SystemTime) -> Result<Compared, CollectorError> {
+        let store = &self.collector.store;
+        let failed = |e| self.failed("the comparison of the origin's copies", e);
+        let before = unix_ms(began.checked_sub(COMPARE_MARGIN).unwrap_or(began));
+        let mut walk = Walk::new(&self.collector.origin, None);
+        let mut met = walk.next_copy().await?;
+        let mut missing = Vec::new();
+        let mut after: Option<String> = None;
+        let whole = loop {
+            self.check_tenure()?;
+            let page = store.copies(self.origin(), before, after.as_deref()).await;
+            let page = page.map_err(failed)?;
+            if walk.copies() == 0 && !page.keys.is_empty() {
+                return EmptyOriginSnafu.fail();
+            }
+            for key in page.keys {
+                while met.as_ref().is_some_and(|copy| copy.key < key) {
+                    met = walk.next_copy().await?;
+                }
+                if met.as_ref().is_none_or(|copy| copy.key != key) {
+                    missing.push(key);
+                }
+            }
+            after = page.next;
+            if after.is_none() || missing.len() >= MISSING_AT_ONCE {
+                break after.is_none();
+            }
+        };
+        for copy in missing.iter().take(NAMED) {
+            tracing::error!(origin = self.origin(), %copy, "the origin lost a copy");
+        }
+        let mut lost = 0;
+        for batch in missing.chunks(MISSING_BATCH) {
+            let request = OriginMissingCopies::new(batch.to_vec());
+            let answer = store.missing(self.origin(), request).await;
+            let answer = answer.map_err(failed)?;
+            METRICS.lost_total.add(answer.lost);
+            lost += answer.lost;
+        }
+        let (mut broken, mut after) = (0, None);
+        loop {
+            let page = store.lost_artifacts(self.origin(), after.as_deref()).await;
+            let page = page.map_err(failed)?;
+            for artifact in page.artifacts.iter().take(NAMED.saturating_sub(broken)) {
+                tracing::error!(
+                    origin = self.origin(),
+                    artifact = %artifact.artifact_id,
+                    tenant = %artifact.tenant_id,
+                    objects = artifact.objects,
+                    "an artifact may name copies the origin lost"
+                );
+            }
+            broken += page.artifacts.len();
+            after = page.next;
+            if after.is_none() {
+                break;
+            }
+        }
+        let broken = i64::try_from(broken).unwrap_or(i64::MAX);
+        METRICS.artifacts_with_lost_objects.set(broken);
+        Ok(Compared { lost, whole })
     }
 
     /// Gives up an unfinished condemnation without deleting.
@@ -461,32 +668,79 @@ impl<S: ControlStore, N: NodeFleet> Round<'_, S, N> {
         Ok(())
     }
 
-    /// The objects of `ordered`, in order, that no record reaches, at most `max_candidates`.
-    async fn unreached(&self, ordered: Vec<String>) -> Result<Vec<String>, CollectorError> {
-        let max = self.collector.settings.max_candidates;
-        let mut out = Vec::new();
-        for batch in ordered.chunks(REACH_BATCH) {
-            if out.len() >= max {
-                break;
+    /// Walks the origin from where the last walk ended until it has `max_candidates`, or to the
+    /// end. A walk that began behind the first key and found nothing goes on from there once, so
+    /// that a small origin is seen whole in one round.
+    async fn walk(&self, listed_at: SystemTime) -> Result<Found, CollectorError> {
+        let began = Instant::now();
+        let settings = &self.collector.settings;
+        let origin = &self.collector.origin;
+        let after = self.collector.walked.lock().clone();
+        let mut walk = Walk::new(origin, after.as_deref());
+        let mut again = after.is_some();
+        let mut found = Found::default();
+        let mut batch: Vec<(CondemnedObject, u64, String)> = Vec::new();
+        loop {
+            let object = walk.next_object().await?;
+            let ended = object.is_none();
+            if let Some(object) = object
+                && let Some((taken, bytes)) = object.candidate(listed_at, settings.min_object_age())
+            {
+                batch.push((taken, bytes, object.last));
             }
-            self.check_tenure()?;
-            let answer = self
-                .collector
-                .store
-                .reached(self.origin(), ObjectReachQuery::new(batch.to_vec()))
-                .await
-                .map_err(|e| self.failed("a reach question", e))?;
-            let reached: BTreeSet<&str> = answer.reached.iter().map(String::as_str).collect();
-            for key in batch {
-                if out.len() >= max {
+            if batch.len() >= REACH_BATCH || (ended && !batch.is_empty()) {
+                self.keep_unreached(std::mem::take(&mut batch), &mut found)
+                    .await?;
+                if found.candidates.len() >= settings.max_candidates {
                     break;
                 }
-                if !reached.contains(key.as_str()) {
-                    out.push(key.clone());
-                }
+            }
+            if ended && again && found.candidates.is_empty() {
+                again = false;
+                found.count(&walk);
+                walk = Walk::new(origin, None);
+            } else if ended {
+                found.ended_at = None;
+                break;
             }
         }
-        Ok(out)
+        found.count(&walk);
+        METRICS
+            .unknown_keys
+            .set(i64::try_from(found.unknown).unwrap_or(i64::MAX));
+        let taken = i64::try_from(began.elapsed().as_secs()).unwrap_or(i64::MAX);
+        METRICS.listing_seconds.set(taken);
+        let bytes = i64::try_from(found.bytes).unwrap_or(i64::MAX);
+        METRICS.unreached_bytes.set(bytes);
+        self.check_tenure()?;
+        Ok(found)
+    }
+
+    /// Adds to `found` those of `batch` that no record reaches, up to `max_candidates` in all.
+    async fn keep_unreached(
+        &self,
+        batch: Vec<(CondemnedObject, u64, String)>,
+        found: &mut Found,
+    ) -> Result<(), CollectorError> {
+        self.check_tenure()?;
+        let names = batch.iter().map(|(object, ..)| object.key.clone());
+        let answer = self
+            .collector
+            .store
+            .reached(self.origin(), ObjectReachQuery::new(names.collect()))
+            .await
+            .map_err(|e| self.failed("a reach question", e))?;
+        let reached: BTreeSet<&str> = answer.reached.iter().map(String::as_str).collect();
+        let room = self.collector.settings.max_candidates - found.candidates.len();
+        let free = batch
+            .into_iter()
+            .filter(|(object, ..)| !reached.contains(object.key.as_str()));
+        for (object, bytes, last) in free.take(room) {
+            found.candidates.push(object);
+            found.bytes += bytes;
+            found.ended_at = Some(last);
+        }
+        Ok(())
     }
 
     async fn admitted(&mut self) -> Result<Vec<AdmittedNode>, CallError> {
@@ -498,22 +752,32 @@ impl<S: ControlStore, N: NodeFleet> Round<'_, S, N> {
         Ok(nodes)
     }
 
-    /// Delivers a recorded condemnation and decides it; `None` when the round must wait.
-    async fn deliver_and_decide(
-        &mut self,
+    /// Asks each of `nodes` that has not answered yet to hold `c`; answers what they claim, all
+    /// answers so far taken together, or the incarnations that did not answer.
+    async fn ask(
+        &self,
         c: &Condemnation,
-    ) -> Result<Option<Condemnation>, CollectorError> {
-        self.check_tenure()?;
-        self.admitted = None;
-        let nodes = self
-            .admitted()
-            .await
-            .map_err(|e| self.failed("the read of the admitted nodes", e))?;
+        nodes: &[AdmittedNode],
+    ) -> Result<BTreeSet<String>, Vec<NodeInstanceKey>> {
+        let asked: Vec<AdmittedNode> = {
+            let mut answers = self.collector.answers.lock();
+            if answers.condemnation != c.condemnation_id {
+                *answers = Answers {
+                    condemnation: c.condemnation_id,
+                    claims: BTreeMap::new(),
+                };
+            }
+            nodes
+                .iter()
+                .filter(|node| !answers.claims.contains_key(&answered_by(&node.instance)))
+                .cloned()
+                .collect()
+        };
         let body = Arc::new(NodeCondemnation::new(c.mode, c.candidates.clone()));
         let limit = Arc::new(Semaphore::new(self.collector.settings.node_concurrency));
         let timeout = self.collector.settings.call_timeout();
         let mut tasks = JoinSet::new();
-        for (index, node) in nodes.iter().cloned().enumerate() {
+        for node in asked {
             let fleet = Arc::clone(&self.collector.nodes);
             let body = Arc::clone(&body);
             let limit = Arc::clone(&limit);
@@ -526,29 +790,20 @@ impl<S: ControlStore, N: NodeFleet> Round<'_, S, N> {
                     .unwrap_or_else(|_| {
                         Err(CallError::timed_out("a condemnation's delivery", timeout))
                     });
-                (index, answer)
+                (node, answer)
             });
         }
-        let candidates: BTreeSet<&str> = c.candidates.iter().map(String::as_str).collect();
-        let mut answered = vec![false; nodes.len()];
-        let mut claimed: BTreeSet<String> = BTreeSet::new();
+        let candidates: BTreeSet<&str> = c.candidates.iter().map(|c| c.key.as_str()).collect();
         while let Some(joined) = tasks.join_next().await {
-            let Ok((index, answer)) = joined else {
-                continue;
-            };
-            let Some(node) = nodes.get(index) else {
+            let Ok((node, answer)) = joined else {
                 continue;
             };
             match answer {
                 Ok(ack) if ack.instance == node.instance => {
-                    claimed.extend(
-                        ack.claimed
-                            .into_iter()
-                            .filter(|key| candidates.contains(key.as_str())),
-                    );
-                    if let Some(slot) = answered.get_mut(index) {
-                        *slot = true;
-                    }
+                    let mut claims: BTreeSet<String> = ack.claimed.into_iter().collect();
+                    claims.retain(|key| candidates.contains(key.as_str()));
+                    let mut answers = self.collector.answers.lock();
+                    answers.claims.insert(answered_by(&node.instance), claims);
                 }
                 Ok(ack) => tracing::warn!(
                     node = %node.instance.node_id,
@@ -564,16 +819,44 @@ impl<S: ControlStore, N: NodeFleet> Round<'_, S, N> {
                 ),
             }
         }
-        let unanswered: Vec<NodeInstanceKey> = nodes
-            .iter()
-            .zip(&answered)
-            .filter(|(_, answered)| !**answered)
-            .map(|(node, _)| node.instance.clone())
-            .collect();
-        if !unanswered.is_empty() {
-            self.report.outcome = RoundOutcome::AwaitingNodes { unanswered };
-            return Ok(None);
+        let answers = self.collector.answers.lock();
+        let mut claimed = BTreeSet::new();
+        let mut unanswered = Vec::new();
+        for node in nodes {
+            match answers.claims.get(&answered_by(&node.instance)) {
+                Some(claims) => claimed.extend(claims.iter().cloned()),
+                None => unanswered.push(node.instance.clone()),
+            }
         }
+        if unanswered.is_empty() {
+            Ok(claimed)
+        } else {
+            Err(unanswered)
+        }
+    }
+
+    /// Delivers a recorded condemnation and decides it; `None` when the round must wait.
+    async fn deliver_and_decide(
+        &mut self,
+        c: &Condemnation,
+    ) -> Result<Option<Condemnation>, CollectorError> {
+        self.check_tenure()?;
+        self.admitted = None;
+        // One that takes no object, only released records, is no node's concern.
+        let nodes = if c.candidates.is_empty() {
+            Vec::new()
+        } else {
+            self.admitted()
+                .await
+                .map_err(|e| self.failed("the read of the admitted nodes", e))?
+        };
+        let claimed = match self.ask(c, &nodes).await {
+            Ok(claimed) => claimed,
+            Err(unanswered) => {
+                self.report.outcome = RoundOutcome::AwaitingNodes { unanswered };
+                return Ok(None);
+            }
+        };
         self.check_tenure()?;
         let request = CondemnationDecisionRequest::new(
             self.held.holder.clone(),
@@ -622,22 +905,42 @@ impl<S: ControlStore, N: NodeFleet> Round<'_, S, N> {
         }
     }
 
-    /// Deletes a decided enforce condemnation's doomed copies, then purges it.
-    async fn delete(
+    /// What the incarnations admitted since the decision claim of a decided condemnation, each
+    /// asked to hold it first; `None` when one does not answer. A node that registers after this
+    /// read has the condemnation with its registration, so every admitted node holds it before the
+    /// first delete.
+    async fn admitted_since(
         &mut self,
         c: &Condemnation,
-        listing: Option<OriginListing>,
-    ) -> Result<(), CollectorError> {
+    ) -> Result<Option<BTreeSet<String>>, CollectorError> {
+        if c.doomed.is_empty() {
+            return Ok(Some(BTreeSet::new()));
+        }
+        self.check_tenure()?;
+        self.admitted = None;
+        let mut nodes = self
+            .admitted()
+            .await
+            .map_err(|e| self.failed("the second read of the admitted nodes", e))?;
+        nodes.retain(|node| !c.acknowledged.contains(&node.instance));
+        match self.ask(c, &nodes).await {
+            Ok(claimed) => Ok(Some(claimed)),
+            Err(unanswered) => {
+                self.report.outcome = RoundOutcome::AwaitingNodes { unanswered };
+                Ok(None)
+            }
+        }
+    }
+
+    /// Deletes the copies a decided enforce condemnation took of its doomed objects, then purges
+    /// it. An object a node admitted since claims is left out: its copies' rows stay deleted, and
+    /// a later round deletes them once the node lets go.
+    async fn delete(&mut self, c: &Condemnation) -> Result<(), CollectorError> {
         let origin = &self.collector.origin;
-        let listing = match listing {
-            Some(listing) => listing,
-            None => OriginListing::read(origin).await.context(OriginSnafu)?,
+        let Some(late) = self.admitted_since(c).await? else {
+            return Ok(());
         };
-        let taken = listing.copies_taken(
-            &c.doomed,
-            from_unix_ms(c.listed_at),
-            self.collector.settings.min_object_age(),
-        );
+        let taken = condemned_copies(c, &late);
         self.check_tenure()?;
         let ttl = self.collector.settings.lease_ttl();
         let tenure = StoreTenure::new(
@@ -683,6 +986,7 @@ impl<S: ControlStore, N: NodeFleet> Round<'_, S, N> {
         }
         self.report.deleted = gone;
         METRICS.deleted_total.add(gone as u64);
+        let stopped = deletion.stopped.is_some();
         match deletion.stopped {
             Some(Stop::Superseded { holder, fence }) => {
                 tracing::warn!(origin = origin.id(), %holder, fence, "the tenure passed; deleting nothing more");
@@ -701,7 +1005,7 @@ impl<S: ControlStore, N: NodeFleet> Round<'_, S, N> {
             }
             None => {}
         }
-        if left > 0 {
+        if stopped {
             self.report.outcome = RoundOutcome::DeleteIncomplete { left };
             return Ok(());
         }
@@ -721,7 +1025,11 @@ impl<S: ControlStore, N: NodeFleet> Round<'_, S, N> {
             deleted = gone,
             "purged a condemnation"
         );
-        self.report.outcome = RoundOutcome::Purged { deleted: gone };
+        self.report.outcome = if left > 0 {
+            RoundOutcome::DeleteIncomplete { left }
+        } else {
+            RoundOutcome::Purged { deleted: gone }
+        };
         Ok(())
     }
 

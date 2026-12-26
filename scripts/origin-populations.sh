@@ -840,7 +840,8 @@ node_config() { # <node> <rootfs source>: the node's file, from the example by e
   acc_toml_set "${file}" network.probes ipv4_endpoint "$(op_q "${probe_v4}")"
   acc_toml_set "${file}" network.probes ipv6_endpoint "$(op_q "${probe_v6}")"
   # Its plane (addresses, transit pools, marks, account and metrics ports) and its id.
-  acc_native_plane "${file}" "${index}"
+  # The node it measures is a node as it is shipped, but for the stocks the run names.
+  ACC_POOL_STOCK="${ACC_POOL_STOCK:-shipped}" acc_native_plane "${file}" "${index}"
   acc_slot_node "${file}" "${node}"
 
   # The node's own provision identity: its bearers and its ticket key.
@@ -1972,14 +1973,8 @@ teardown() {
   for node in "${nodes[@]}"; do acc_cgroup_tree_destroy "${report_dir}/${node}.log"; done
   for node in "${nodes[@]}"; do acc_native_net_destroy "${report_dir}/${node}.log" "${report_dir}/config/${node}.toml"; done
 
-  if (( ACC_FAILURES > 0 )); then
-    unported=$(acc_unported_list)
-    [[ -z ${unported} ]] || acc_note "RESULT not yet ported: ${unported}"
-    acc_note "RESULT ${ACC_FAILURES} cell(s) or step(s) failed; report in ${report_dir}"
-    exit 1
-  fi
-  acc_note "RESULT every cell measured; table in ${report_dir}/populations.tsv"
-  exit 0
+  acc_result "origin populations" "${report_dir}/populations.tsv"
+  exit $?
 }
 
 # ================================================================================================

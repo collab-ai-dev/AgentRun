@@ -1,5 +1,7 @@
-//! The `metrics` section: the files the control process writes its metrics to.
+//! The `metrics` section: the files the control process writes its metrics to; and the rule of the
+//! other processes' metrics listeners.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -73,6 +75,31 @@ impl MetricsSettings {
             );
         }
     }
+}
+
+/// Refuses a metrics listener of `section` that other hosts reach by omission: it asks for a token,
+/// or the file says that it is open.
+pub(crate) fn check_listener(
+    check: &mut Check,
+    section: &str,
+    listen: SocketAddr,
+    token_file: Option<&Path>,
+    is_open: bool,
+) {
+    let key = format!("{section}.metrics_token_file");
+    if let Some(file) = token_file {
+        check.absolute(&key, file);
+    }
+    check.rule(
+        !(is_open && token_file.is_some()),
+        &key,
+        "not beside metrics_open = true",
+    );
+    check.rule(
+        is_open || token_file.is_some() || listen.ip().is_loopback(),
+        &key,
+        "needed on a metrics listener that is not loopback, unless metrics_open = true",
+    );
 }
 
 #[cfg(test)]

@@ -59,6 +59,10 @@ read_profile() {
     value="${BASH_REMATCH[3]}"
     if [[ "${value}" =~ ^[\'\"$] ]]; then
       eval "value=${value}" 2> /dev/null || { problem "line ${number}: ${key}'s value does not read back"; continue; }
+    elif [[ "${value}" == *\\* ]]; then
+      # The bare word of `printf %q`: \[2001:db8::1\]:443.
+      # shellcheck disable=SC2162  # taking the backslashes is the point
+      IFS= read value <<< "${value}"
     fi
     [[ -n "${known[${key}]:-}" ]] || problem "line ${number}: ${key} is no key of a profile"
     [[ -z "${profile[${key}]+set}" ]] || problem "line ${number}: ${key} is set twice"

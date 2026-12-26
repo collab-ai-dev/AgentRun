@@ -5,6 +5,7 @@ use agentrun_artifact_format::{DiskChainDocument, MemoryChainDocument};
 
 use super::*;
 use crate::FailureClass;
+use crate::error::PublicationError;
 use crate::record::{Compression, MemoryPlan};
 use crate::testkit::{Checkpoint, from_store, read_disk, read_memory};
 
@@ -234,13 +235,48 @@ fn a_sealed_plan_names_the_chain_the_control_process_encoded() {
 }
 
 #[test]
-fn an_encode_meeting_a_reclaim_of_the_store_waits_retryably_and_writes_nothing() {
+fn an_encode_that_meets_a_reclaim_of_the_store_waits_for_it() {
     let root = tempfile::tempdir().unwrap();
     let checkpoint = Checkpoint::new(root.path());
     let store = store_of(root.path());
     let order = checkpoint.encode_order(Compression::Lz4);
     let reclaiming = store.reclaiming().unwrap().unwrap();
-    let error = encode(&store, &order, PRODUCER, &Stop::new()).unwrap_err();
+    let ended = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(object_files(&store).is_empty(), "nothing is written yet");
+            ended.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(reclaiming);
+        });
+        encode(&store, &order, PRODUCER, &Stop::new()).unwrap();
+        assert!(ended.load(std::sync::atomic::Ordering::SeqCst));
+    });
+}
+
+#[test]
+fn an_encode_stopped_while_it_waits_for_a_reclaim_ends_at_once() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = store_of(root.path());
+    let order = checkpoint.encode_order(Compression::Lz4);
+    let _reclaiming = store.reclaiming().unwrap().unwrap();
+    let stop = Stop::new();
+    stop.stop();
+    let error = encode(&store, &order, PRODUCER, &stop).unwrap_err();
+    assert!(matches!(error, PublicationError::Stopped { .. }), "{error}");
+    assert!(object_files(&store).is_empty());
+}
+
+#[test]
+fn an_encode_whose_reclaim_does_not_end_fails_retryably_and_writes_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = store_of(root.path());
+    let order = checkpoint.encode_order(Compression::Lz4);
+    let reclaiming = store.reclaiming().unwrap().unwrap();
+    let wait = Duration::from_millis(20);
+    let error = encode_within(&store, &order, PRODUCER, &Stop::new(), wait).unwrap_err();
     assert_eq!(error.class(), FailureClass::Retryable, "{error}");
     assert!(object_files(&store).is_empty());
     drop(reclaiming);

@@ -2,19 +2,20 @@
 //! assignment, confirmation and exhaustion that settle it. The row changes only in a transaction
 //! that changes its anchor.
 
+use agentrun_cp_rules::handoff::Handoff;
 use agentrun_internal_api::models::{
-    AnchorWrite, ArchiveCommitRequest, HandoffAssignRequest, HandoffAttempt, HandoffConfirmRequest,
-    HandoffExpiryMode, HandoffMode, HandoffOutcome, HandoffPlan, HandoffRecovery,
-    HandoffRecoveryPage, InternalOperationView, NodeInstanceKey, OperationStatus, PeerHeld,
-    SandboxAnchor, SandboxProgress,
+    AnchorWrite, ArchiveCommitRequest, HandoffAdoptedMode, HandoffAssignRequest, HandoffAttempt,
+    HandoffConfirmRequest, HandoffExpiryMode, HandoffMode, HandoffOutcome, HandoffPlan,
+    HandoffRecovery, HandoffRecoveryPage, InternalOperationView, NodeInstanceKey, OperationStatus,
+    PeerHeld, SandboxAnchor, SandboxProgress,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{anchors, from_json, operations, tenancy, to_json};
+use super::{anchors, from_json, nodes, operations, readable, ruled, tenancy, to_json};
 use crate::anchor::{self, Command, Refused};
 use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
-use crate::error::{Refusal, Result, refuse};
+use crate::error::{Refusal, Result, invariant, refuse, tell};
 use crate::schema::Table;
 
 /// What a handoff recovery row holds.
@@ -53,8 +54,43 @@ pub fn committed(tx: &mut dyn Tx, view: &InternalOperationView) -> Result<bool> 
 
 fn load(tx: &mut dyn Tx, sandbox_id: &str) -> Result<Option<(Recovery, Row)>> {
     match tx.get(Table::Handoffs, &[Value::text(sandbox_id)], Lock::Update)? {
-        Some(row) => Ok(Some((from_json("handoff", row.text("body")?)?, row))),
+        Some(row) => Ok(Some((of_row(&row)?, row))),
         None => Ok(None),
+    }
+}
+
+/// The recovery a row holds. One whose attempts do not follow each other is a defect: a driver
+/// would count on from a number nobody gave.
+pub fn of_row(row: &Row) -> Result<Recovery> {
+    let recovery: Recovery = from_json("handoff", row.text("body")?)?;
+    let sandbox_id = row.text("sandbox_id")?;
+    let mut last = tenancy(&recovery.commit.tenancy)?;
+    for attempt in &recovery.attempts {
+        let given = tenancy(&attempt.tenancy)?;
+        if given != last + 1 {
+            return invariant(
+                "handoff",
+                format!("{sandbox_id}: {given} follows tenancy {last}"),
+            );
+        }
+        last = given;
+    }
+    if recovery.commit.sandbox_id != sandbox_id || recovery.attempts.is_empty() {
+        return invariant(
+            "handoff",
+            format!("{sandbox_id}: no attempt of it was given"),
+        );
+    }
+    Ok(recovery)
+}
+
+/// A recovery with the anchor it was read with.
+fn read(tx: &mut dyn Tx, row: &Row) -> Result<HandoffRecovery> {
+    let sandbox_id = row.text("sandbox_id")?;
+    let recovery = of_row(row)?;
+    match anchors::load(tx, sandbox_id, Lock::None)? {
+        Some(anchor) => Ok(view_of(sandbox_id, &recovery, anchor)),
+        None => invariant("handoff", format!("{sandbox_id} has no anchor")),
     }
 }
 
@@ -86,6 +122,16 @@ fn save(tx: &mut dyn Tx, sandbox_id: &str, recovery: &Recovery) -> Result<()> {
     Ok(())
 }
 
+/// What the rules of a handoff know of a recovery.
+fn rule_of(recovery: &Recovery) -> Handoff<'_> {
+    Handoff {
+        source: &recovery.source,
+        attempts: &recovery.attempts,
+        retry_attempts: u64::from(recovery.plan.retry_attempts),
+        retry_until_ms: recovery.retry_until_ms,
+    }
+}
+
 fn mode_of(plan: &HandoffPlan) -> HandoffExpiryMode {
     match plan.mode {
         HandoffMode::HandoffRunningMode(_) => HandoffExpiryMode::Running,
@@ -93,7 +139,12 @@ fn mode_of(plan: &HandoffPlan) -> HandoffExpiryMode {
     }
 }
 
-fn view_of(sandbox_id: &str, recovery: &Recovery, anchor: SandboxAnchor) -> HandoffRecovery {
+/// A recovery as its drivers read it, with the anchor it was written or read with.
+pub(super) fn view_of(
+    sandbox_id: &str,
+    recovery: &Recovery,
+    anchor: SandboxAnchor,
+) -> HandoffRecovery {
     HandoffRecovery {
         sandbox_id: sandbox_id.to_owned(),
         migration_id: recovery.plan.migration_id,
@@ -121,18 +172,13 @@ pub fn list(tx: &mut dyn Tx, after: Option<&str>, limit: i64) -> Result<HandoffR
     let rows = tx.select(&select)?;
     let mut recoveries = Vec::with_capacity(rows.len());
     for row in &rows {
-        let sandbox_id = row.text("sandbox_id")?.to_owned();
-        let recovery: Recovery = from_json("handoff", row.text("body")?)?;
-        let Some(anchor) = anchors::load(tx, &sandbox_id, Lock::None)? else {
-            return crate::error::invariant("handoff", format!("{sandbox_id} has no anchor"));
-        };
-        recoveries.push(view_of(&sandbox_id, &recovery, anchor));
+        let found = read(tx, row);
+        recoveries.extend(readable("handoff", row.text("sandbox_id")?, found)?);
     }
-    let next = if rows.len() as i64 >= limit {
-        recoveries.last().map(|r| r.sandbox_id.clone())
-    } else {
-        None
-    };
+    let cut = rows.last().filter(|_| rows.len() as i64 >= limit);
+    let next = cut
+        .map(|row| row.text("sandbox_id").map(str::to_owned))
+        .transpose()?;
     Ok(HandoffRecoveryPage { recoveries, next })
 }
 
@@ -144,16 +190,12 @@ pub fn get(tx: &mut dyn Tx, sandbox_id: &str) -> Result<HandoffRecovery> {
             format!("no handoff recovery for {sandbox_id}"),
         );
     };
-    let recovery: Recovery = from_json("handoff", row.text("body")?)?;
-    let Some(anchor) = anchors::load(tx, sandbox_id, Lock::None)? else {
-        return crate::error::invariant("handoff", format!("{sandbox_id} has no anchor"));
-    };
-    Ok(view_of(sandbox_id, &recovery, anchor))
+    read(tx, &row)
 }
 
 fn refused(refused: Refused) -> Result<AnchorWrite> {
     match refused {
-        Refused::Deleted => refuse(Refusal::Gone, "the sandbox is deleted"),
+        Refused::Deleted => tell(Refusal::Gone, "the sandbox is deleted"),
         Refused::LeaseOver => refuse(Refusal::LifecycleConflict, "the lease has already passed"),
         Refused::Overflow => refuse(Refusal::LifecycleConflict, "the tenancy would overflow"),
         _ => refuse(
@@ -161,6 +203,17 @@ fn refused(refused: Refused) -> Result<AnchorWrite> {
             "the anchor is not the one the command expects",
         ),
     }
+}
+
+/// The answer to a step of a recovery that is over: a sandbox that was deleted says so.
+fn none_open(current: Option<&SandboxAnchor>, sandbox_id: &str) -> Result<AnchorWrite> {
+    if let Some(SandboxAnchor::DeletedAnchor(_)) = current {
+        return refused(Refused::Deleted);
+    }
+    refuse(
+        Refusal::NotFound,
+        format!("no handoff recovery for {sandbox_id}"),
+    )
 }
 
 /// Gives an archived handoff its next target, consuming one attempt.
@@ -171,10 +224,7 @@ pub fn assign(
 ) -> Result<AnchorWrite> {
     let current = anchors::load(tx, sandbox_id, Lock::Update)?;
     let Some((mut recovery, _)) = load(tx, sandbox_id)? else {
-        return refuse(
-            Refusal::NotFound,
-            format!("no handoff recovery for {sandbox_id}"),
-        );
+        return none_open(current.as_ref(), sandbox_id);
     };
     let expect = tenancy(&request.expect_tenancy)?;
     let artifact_id = recovery.commit.artifact.artifact_id.clone();
@@ -200,19 +250,15 @@ pub fn assign(
             replaced: None,
         });
     }
+    let source_open =
+        request.source_closed != Some(true) && nodes::admitted(tx, &recovery.source.node_id)?;
     let now = tx.now_ms()?;
-    if now >= recovery.retry_until_ms {
-        return refuse(
-            Refusal::LifecycleConflict,
-            "the handoff's retry window is spent",
-        );
-    }
-    if recovery.attempts.len() as u64 >= u64::from(recovery.plan.retry_attempts) {
-        return refuse(
-            Refusal::LifecycleConflict,
-            "the handoff's attempts are spent",
-        );
-    }
+    ruled(rule_of(&recovery).check_assign(
+        &request.target,
+        &request.operation_id,
+        source_open,
+        now,
+    ))?;
     match anchors::execute_on(
         tx,
         sandbox_id,
@@ -242,17 +288,44 @@ pub fn assign(
     }
 }
 
-fn adopted_outcome(request: &HandoffConfirmRequest) -> HandoffOutcome {
-    match request.mode {
-        agentrun_internal_api::models::HandoffAdoptedMode::Running => {
+/// How a migration ended.
+struct Ended {
+    status: OperationStatus,
+    reason: Option<&'static str>,
+    outcome: HandoffOutcome,
+    message: &'static str,
+}
+
+/// How the migration ends whose sandbox a node adopted. The source that took its sandbox back,
+/// restarted since or not, is no target: nothing moved.
+fn ended(recovery: &Recovery, request: &HandoffConfirmRequest) -> Ended {
+    let running = request.mode == HandoffAdoptedMode::Running;
+    if request.owner.node_id == recovery.source.node_id {
+        return Ended {
+            status: OperationStatus::Failed,
+            reason: Some("target_failed"),
+            outcome: if running {
+                HandoffOutcome::RunningOnSource
+            } else {
+                HandoffOutcome::PausedOnSource
+            },
+            message: "no target took the sandbox; it is on its source",
+        };
+    }
+    Ended {
+        status: OperationStatus::Completed,
+        reason: None,
+        outcome: if running {
             HandoffOutcome::RunningOnTarget
-        }
-        agentrun_internal_api::models::HandoffAdoptedMode::Paused => HandoffOutcome::PausedOnTarget,
+        } else {
+            HandoffOutcome::PausedOnTarget
+        },
+        message: "the sandbox moved",
     }
 }
 
-/// Settles a handoff on the run its target proved: confirms the exact assignment, removes the
-/// recovery, and completes the migration with where the sandbox is.
+/// Settles a handoff on the run a node proved: confirms the exact assignment, removes the
+/// recovery, and ends the migration with where the sandbox is.
 pub fn confirm(
     tx: &mut dyn Tx,
     sandbox_id: &str,
@@ -272,10 +345,7 @@ pub fn confirm(
                 replaced: None,
             });
         }
-        return refuse(
-            Refusal::NotFound,
-            format!("no handoff recovery for {sandbox_id}"),
-        );
+        return none_open(current.as_ref(), sandbox_id);
     };
     let command = Command::Confirm(anchor::Settle {
         owner: request.owner.clone(),
@@ -299,19 +369,23 @@ pub fn confirm(
                 "source_ms": recovery.source_ms,
                 "after_commit_ms": request.after_commit_ms,
             });
+            let end = ended(&recovery, request);
+            let mut facts = vec![
+                ("stop", stop),
+                ("execution_id", json!(request.execution_id)),
+                ("activated_at_ms", json!(request.activated_at_ms)),
+            ];
+            if end.status == OperationStatus::Completed {
+                facts.push(("target_node_id", json!(request.owner.node_id)));
+            }
             operations::end_migration(
                 tx,
                 &recovery.plan.migration_id,
-                OperationStatus::Completed,
-                None,
-                adopted_outcome(request),
-                "the sandbox moved",
-                &[
-                    ("stop", stop),
-                    ("target_node_id", json!(request.owner.node_id)),
-                    ("execution_id", json!(request.execution_id)),
-                    ("activated_at_ms", json!(request.activated_at_ms)),
-                ],
+                end.status,
+                end.reason,
+                end.outcome,
+                end.message,
+                &facts,
             )?;
             Ok(AnchorWrite {
                 anchor,
@@ -329,7 +403,7 @@ pub fn exhaust(tx: &mut dyn Tx, sandbox_id: &str) -> Result<AnchorWrite> {
     let anchor = match current {
         Some(a @ SandboxAnchor::ArchivedAnchor(_)) => a,
         Some(SandboxAnchor::DeletedAnchor(_)) => {
-            return refuse(Refusal::Gone, "the sandbox is deleted");
+            return tell(Refusal::Gone, "the sandbox is deleted");
         }
         Some(SandboxAnchor::ActiveAnchor(_)) => {
             return refuse(
@@ -345,6 +419,8 @@ pub fn exhaust(tx: &mut dyn Tx, sandbox_id: &str) -> Result<AnchorWrite> {
             replaced: None,
         });
     };
+    let now = tx.now_ms()?;
+    ruled(rule_of(&recovery).check_exhaust(now))?;
     tx.delete(Table::Handoffs, &[Value::text(sandbox_id)])?;
     operations::end_migration(
         tx,

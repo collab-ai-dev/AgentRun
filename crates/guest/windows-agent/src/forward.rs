@@ -1,7 +1,7 @@
 //! The port-forward line protocol on vsock port 1025.
 //!
 //! The host sends one prelude line of at most 64 bytes naming a guest port; the service dials
-//! `127.0.0.1`, then `::1`, 1 s each, with `TCP_NODELAY`, retrying a port that refuses every
+//! `127.0.0.1`, then `::1`, 2.2 s each, with `TCP_NODELAY`, retrying a port that refuses every
 //! 2 ms within the prelude's wait; it answers `OK` or `ERR <code>`, then copies bytes both ways
 //! with half-close. An open forward reads with no deadline, so an idle forward wakes no thread.
 //! At its bound the service waits up to 1 s for the prelude, then answers `forward_exhausted`.

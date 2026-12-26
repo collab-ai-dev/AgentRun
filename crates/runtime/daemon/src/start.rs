@@ -37,6 +37,9 @@ pub struct Step {
     pub composed: bool,
 }
 
+/// The step in which a process gives up what it does not need.
+pub const LANDLOCK: &str = "restrict the process with Landlock";
+
 /// A step this build composes.
 pub const fn step(does: &'static str) -> Step {
     Step {

@@ -73,11 +73,26 @@ fn answer(
             reset,
             changes,
             required,
+            missing: Vec::new(),
         },
         mandatory_epoch: 3,
         revoked: false,
         ceiling: None,
     }
+}
+
+/// Applies `answer` as the answer of the call the catalog makes now, for what it requires.
+fn apply(
+    catalog: &PolicyCatalog,
+    tenant: &TenantId,
+    answer: &internal::NodeNetworkPolicySyncResponse,
+) -> Result<Applied> {
+    let required = &answer.catalog.required;
+    let asked: Vec<_> = required
+        .iter()
+        .map(|r| r.metadata.reference.clone())
+        .collect();
+    catalog.apply_sync(tenant, &catalog.sync_request(tenant, &asked), answer)
 }
 
 #[test]
@@ -93,6 +108,7 @@ fn a_sync_names_versions_and_a_required_document_becomes_content() {
     let applied = catalog
         .apply_sync(
             &tenant(),
+            &request,
             &answer(
                 vec![metadata(
                     "other",
@@ -179,7 +195,7 @@ fn a_revoked_version_or_tenant_binds_nothing_and_the_epoch_never_moves_back() {
         false,
     );
     first.mandatory_epoch = 7;
-    catalog.apply_sync(&tenant(), &first).unwrap();
+    apply(&catalog, &tenant(), &first).unwrap();
     let mut revoked = answer(
         vec![metadata(
             "egress",
@@ -193,7 +209,7 @@ fn a_revoked_version_or_tenant_binds_nothing_and_the_epoch_never_moves_back() {
         false,
     );
     revoked.mandatory_epoch = 2;
-    catalog.apply_sync(&tenant(), &revoked).unwrap();
+    apply(&catalog, &tenant(), &revoked).unwrap();
     assert_eq!(catalog.scope(&tenant()).unwrap().mandatory_epoch, 7);
     assert!(
         catalog
@@ -201,23 +217,23 @@ fn a_revoked_version_or_tenant_binds_nothing_and_the_epoch_never_moves_back() {
             .is_none()
     );
     // An older revision of a version held changes nothing.
-    catalog
-        .apply_sync(
-            &tenant(),
-            &answer(
-                vec![metadata(
-                    "egress",
-                    "v1",
-                    &egress_digest,
-                    internal::NetworkPolicyVersionState::Active,
-                    3,
-                )],
-                Vec::new(),
-                false,
-                false,
-            ),
-        )
-        .unwrap();
+    apply(
+        &catalog,
+        &tenant(),
+        &answer(
+            vec![metadata(
+                "egress",
+                "v1",
+                &egress_digest,
+                internal::NetworkPolicyVersionState::Active,
+                3,
+            )],
+            Vec::new(),
+            false,
+            false,
+        ),
+    )
+    .unwrap();
     assert!(
         !catalog
             .version(&tenant(), "egress", "v1")
@@ -226,7 +242,7 @@ fn a_revoked_version_or_tenant_binds_nothing_and_the_epoch_never_moves_back() {
     );
     let mut whole = answer(Vec::new(), Vec::new(), false, false);
     whole.revoked = true;
-    catalog.apply_sync(&tenant(), &whole).unwrap();
+    apply(&catalog, &tenant(), &whole).unwrap();
     assert!(catalog.resolve(&tenant(), &[]).is_err());
 }
 
@@ -235,7 +251,7 @@ fn an_answer_of_another_tenant_is_refused() {
     let catalog = PolicyCatalog::in_memory();
     let mut wrong = answer(Vec::new(), Vec::new(), true, false);
     wrong.catalog.cursor.tenant_id = "t9z9z9z9".into();
-    assert!(catalog.apply_sync(&tenant(), &wrong).is_err());
+    assert!(apply(&catalog, &tenant(), &wrong).is_err());
     assert!(catalog.scope(&tenant()).is_none());
 }
 
@@ -309,7 +325,7 @@ fn the_visits_go_round_the_tenants() {
         let tenant = TenantId::from_value(value).unwrap();
         let mut sync = answer(Vec::new(), Vec::new(), true, false);
         sync.catalog.cursor.tenant_id = tenant.to_string();
-        catalog.apply_sync(&tenant, &sync).unwrap();
+        apply(&catalog, &tenant, &sync).unwrap();
     }
     let first = catalog.next_visits(TENANTS_PER_PASS);
     let second = catalog.next_visits(TENANTS_PER_PASS);
@@ -332,26 +348,26 @@ fn what_the_catalog_keeps_is_loaded_back_and_a_damaged_content_is_skipped() {
     assert_eq!(skipped, 0);
     let egress = document("10.0.0.0/8");
     let egress_digest = digest(&egress);
-    catalog
-        .apply_sync(
-            &tenant(),
-            &answer(
-                Vec::new(),
-                vec![internal::NetworkPolicyRecord {
-                    metadata: metadata(
-                        "egress",
-                        "v1",
-                        &egress_digest,
-                        internal::NetworkPolicyVersionState::Active,
-                        1,
-                    ),
-                    document: egress,
-                }],
-                true,
-                false,
-            ),
-        )
-        .unwrap();
+    apply(
+        &catalog,
+        &tenant(),
+        &answer(
+            Vec::new(),
+            vec![internal::NetworkPolicyRecord {
+                metadata: metadata(
+                    "egress",
+                    "v1",
+                    &egress_digest,
+                    internal::NetworkPolicyVersionState::Active,
+                    1,
+                ),
+                document: egress,
+            }],
+            true,
+            false,
+        ),
+    )
+    .unwrap();
     assert!(!catalog.is_persisted());
     assert_eq!(catalog.persist(PERSIST_PER_PASS), 2);
     assert!(catalog.is_persisted());
@@ -384,17 +400,17 @@ fn catalog_with(
             document: document.clone(),
         }
     };
-    catalog
-        .apply_sync(
-            &tenant(),
-            &answer(
-                Vec::new(),
-                vec![record("egress", egress, 1), record("grant", grant, 2)],
-                true,
-                false,
-            ),
-        )
-        .unwrap();
+    apply(
+        &catalog,
+        &tenant(),
+        &answer(
+            Vec::new(),
+            vec![record("egress", egress, 1), record("grant", grant, 2)],
+            true,
+            false,
+        ),
+    )
+    .unwrap();
     catalog
 }
 
@@ -510,6 +526,30 @@ fn a_binding_is_named_by_its_effective_digest_and_resolves_to_its_composition() 
 }
 
 #[test]
+fn a_binding_of_an_epoch_the_tenant_has_left_is_refused() {
+    let egress = document("10.0.0.0/8");
+    let catalog = catalog_with(&egress, &document("192.168.0.0/16"));
+    let bind = |tenant: &TenantId, epoch: u64| {
+        let binding = internal::NetworkPolicyBinding {
+            mandatory_epoch: epoch,
+            ..Default::default()
+        };
+        let profile = internal::NetworkInspectionProfile::HttpTlsSni;
+        catalog.bind(tenant, &binding, None, profile, None)
+    };
+    let refused = bind(&tenant(), 2).unwrap_err();
+    assert_eq!(
+        refused.status_code(),
+        StatusCode::Internal(InternalCode::NetworkUnavailable)
+    );
+    assert!(bind(&tenant(), 3).is_ok());
+    // The cell may know a newer epoch before the node does.
+    assert!(bind(&tenant(), 4).is_ok());
+    // A tenant the node has not synchronized has no epoch to compare with.
+    assert!(bind(&TenantId::parse("t0a1b2c4").unwrap(), 1).is_ok());
+}
+
+#[test]
 fn a_binding_the_tenant_s_scope_does_not_back_is_refused() {
     let egress = document("10.0.0.0/8");
     let grant = document("192.168.0.0/16");
@@ -529,6 +569,7 @@ fn a_binding_the_tenant_s_scope_does_not_back_is_refused() {
             reference: reference("absent", "v1"),
             content_digest: digest(&egress),
         }],
+        mandatory_epoch: 3,
         ..Default::default()
     };
     let refused = bind(&unknown, None).unwrap_err();
@@ -542,6 +583,7 @@ fn a_binding_the_tenant_s_scope_does_not_back_is_refused() {
             reference: reference("egress", "v1"),
             content_digest: digest(&grant),
         }],
+        mandatory_epoch: 3,
         ..Default::default()
     };
     assert!(bind(&other, None).is_err());
@@ -549,6 +591,7 @@ fn a_binding_the_tenant_s_scope_does_not_back_is_refused() {
     let inline = document("172.16.0.0/12");
     let named = internal::NetworkPolicyBinding {
         inline_digest: Some(digest(&egress)),
+        mandatory_epoch: 3,
         ..Default::default()
     };
     assert_eq!(
@@ -557,6 +600,7 @@ fn a_binding_the_tenant_s_scope_does_not_back_is_refused() {
     );
     let matching = internal::NetworkPolicyBinding {
         inline_digest: Some(digest(&inline)),
+        mandatory_epoch: 3,
         ..Default::default()
     };
     let bound = bind(&matching, Some(&inline)).unwrap();
@@ -590,7 +634,7 @@ fn a_binding_the_tenant_s_scope_does_not_back_is_refused() {
     // A revoked tenant binds nothing.
     let mut revoked = answer(Vec::new(), Vec::new(), false, false);
     revoked.revoked = true;
-    catalog.apply_sync(&tenant(), &revoked).unwrap();
+    apply(&catalog, &tenant(), &revoked).unwrap();
     assert!(bind(&matching, Some(&inline)).is_err());
 }
 
@@ -804,4 +848,239 @@ fn a_dns_server_the_node_refuses_refuses_the_binding_before_anything_is_kept() {
             .is_ok()
     );
     assert_eq!(catalog.binding_count(), 1);
+}
+
+// ---- what a catalog that begins again, a late page and a wrong one may change
+
+use internal::NetworkPolicyVersionState::{Active, Retired, Revoked};
+
+/// A page of the catalog `epoch` in changes `(version, state, revision)`: its cursor stands at
+/// `after` of `watermark`, and it is the last where the two agree.
+fn page(
+    epoch: u128,
+    (after, watermark): (u64, u64),
+    changes: &[(&str, internal::NetworkPolicyVersionState, u64)],
+) -> internal::NodeNetworkPolicySyncResponse {
+    let epoch = Uuid::from_bytes(epoch.to_be_bytes());
+    let content = digest(&document("10.0.0.0/8"));
+    let of = |&(version, state, revision): &(&str, _, u64)| internal::NetworkPolicyMetadata {
+        catalog_epoch: epoch,
+        ..metadata("egress", version, &content, state, revision)
+    };
+    let has_more = after < watermark;
+    let mut answer = answer(
+        changes.iter().map(of).collect(),
+        Vec::new(),
+        false,
+        has_more,
+    );
+    answer.catalog.cursor = internal::NetworkPolicyCursor {
+        tenant_id: tenant().to_string(),
+        epoch,
+        mode: if has_more {
+            internal::NetworkPolicySyncMode::Baseline
+        } else {
+            internal::NetworkPolicySyncMode::Changes
+        },
+        after,
+        watermark,
+    };
+    answer
+}
+
+fn reset(
+    mut answer: internal::NodeNetworkPolicySyncResponse,
+) -> internal::NodeNetworkPolicySyncResponse {
+    answer.catalog.reset = true;
+    answer
+}
+
+fn state(catalog: &PolicyCatalog, version: &str) -> Option<internal::NetworkPolicyVersionState> {
+    Some(catalog.version(&tenant(), "egress", version)?.state)
+}
+
+#[test]
+fn a_catalog_that_begins_again_undoes_no_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (catalog, _) = PolicyCatalog::open(dir.path()).unwrap();
+    let whole = [
+        ("v1", Revoked, 50),
+        ("v2", Active, 40),
+        ("v3", Active, 41),
+        ("v4", Retired, 42),
+    ];
+    apply(&catalog, &tenant(), &reset(page(1, (50, 50), &whole))).unwrap();
+    // The control store was restored to where v1 was active, and v3 and v4 were not made yet.
+    let first = reset(page(2, (1, 2), &[("v1", Active, 1)]));
+    assert!(apply(&catalog, &tenant(), &first).unwrap().has_more);
+    assert_eq!(state(&catalog, "v1"), Some(Revoked));
+    // Until the baseline ends, what the node held binds as before.
+    assert_eq!(state(&catalog, "v2"), Some(Active));
+    assert_eq!(state(&catalog, "v3"), Some(Active));
+    // A restart in the middle forgets none of it.
+    while catalog.persist(PERSIST_PER_PASS) > 0 {}
+    let (catalog, skipped) = PolicyCatalog::open(dir.path()).unwrap();
+    assert_eq!(skipped, 0);
+    apply(&catalog, &tenant(), &page(2, (2, 2), &[("v2", Revoked, 2)])).unwrap();
+    let states = ["v1", "v2", "v3", "v4"].map(|version| state(&catalog, version));
+    assert_eq!(states, [Some(Revoked), Some(Revoked), None, Some(Retired)]);
+}
+
+#[test]
+fn a_page_that_comes_again_moves_nothing_back() {
+    let catalog = PolicyCatalog::in_memory();
+    let asked = catalog.sync_request(&tenant(), &[]);
+    let one = reset(page(1, (1, 2), &[("v1", Active, 1)]));
+    catalog.apply_sync(&tenant(), &asked, &one).unwrap();
+    apply(&catalog, &tenant(), &page(1, (2, 2), &[("v2", Active, 2)])).unwrap();
+    apply(&catalog, &tenant(), &page(1, (3, 3), &[("v1", Revoked, 3)])).unwrap();
+    let before = catalog.sync_request(&tenant(), &[]);
+    catalog.apply_sync(&tenant(), &asked, &one).unwrap();
+    assert_eq!(catalog.sync_request(&tenant(), &[]), before);
+    assert_eq!(state(&catalog, "v1"), Some(Revoked));
+    // A late page may still say that something ended, and one of another catalog says nothing.
+    let mut late = reset(page(1, (3, 3), &[("v2", Retired, 3)]));
+    late.revoked = true;
+    catalog.apply_sync(&tenant(), &asked, &late).unwrap();
+    assert_eq!(state(&catalog, "v2"), Some(Retired));
+    assert!(catalog.scope(&tenant()).unwrap().revoked);
+    let other = reset(page(2, (9, 9), &[("v2", Revoked, 9)]));
+    assert!(catalog.apply_sync(&tenant(), &asked, &other).is_err());
+    assert_eq!(state(&catalog, "v2"), Some(Retired));
+}
+
+#[test]
+fn a_page_that_contradicts_itself_or_what_is_held_changes_nothing() {
+    let catalog = PolicyCatalog::in_memory();
+    let held = [("v1", Active, 1), ("v2", Active, 2)];
+    apply(&catalog, &tenant(), &reset(page(1, (2, 2), &held))).unwrap();
+    let before = catalog.sync_request(&tenant(), &[]);
+    let good = page(1, (3, 3), &[("v2", Revoked, 3)]);
+    let broken = |change: fn(&mut internal::NodeNetworkPolicySyncResponse)| {
+        let mut page = good.clone();
+        change(&mut page);
+        page
+    };
+    let other = digest(&document("192.168.0.0/16"));
+    let mut content = good.clone();
+    content.catalog.changes[0].content_digest = other;
+    for (what, page) in [
+        (
+            "one revision, two states",
+            page(1, (3, 3), &[("v1", Revoked, 3), ("v1", Active, 3)]),
+        ),
+        ("another content", content),
+        (
+            "a position behind the call",
+            page(1, (1, 1), &[("v1", Active, 1)]),
+        ),
+        ("another epoch without a reset", page(2, (9, 9), &[])),
+        (
+            "more to come at the end",
+            broken(|p| p.catalog.has_more = true),
+        ),
+        (
+            "no more in a baseline",
+            broken(|p| {
+                p.catalog.cursor.mode = internal::NetworkPolicySyncMode::Baseline;
+            }),
+        ),
+        (
+            "a version of another catalog",
+            broken(|p| {
+                p.catalog.changes[0].catalog_epoch = Uuid::from_bytes([9; 16]);
+            }),
+        ),
+        (
+            "a version of another tenant beside a good one",
+            broken(|p| {
+                let mut other = p.catalog.changes[0].clone();
+                "t9z8y7x6".clone_into(&mut other.tenant_id);
+                other.reference.version = "v7".to_owned();
+                p.catalog.changes.push(other);
+            }),
+        ),
+        (
+            "more changes than asked for",
+            broken(|p| {
+                p.catalog.changes = vec![p.catalog.changes[0].clone(); 129];
+            }),
+        ),
+    ] {
+        assert!(apply(&catalog, &tenant(), &page).is_err(), "{what}");
+        assert_eq!(catalog.sync_request(&tenant(), &[]), before, "{what}");
+        assert_eq!(state(&catalog, "v1"), Some(Active), "{what}");
+        assert_eq!(state(&catalog, "v2"), Some(Active), "{what}");
+    }
+    // A required version that nobody asked for.
+    let mut unasked = good.clone();
+    unasked
+        .catalog
+        .required
+        .push(internal::NetworkPolicyRecord {
+            metadata: unasked.catalog.changes[0].clone(),
+            document: document("10.0.0.0/8"),
+        });
+    let asked = catalog.sync_request(&tenant(), &[]);
+    assert!(catalog.apply_sync(&tenant(), &asked, &unasked).is_err());
+    apply(&catalog, &tenant(), &good).unwrap();
+    assert_eq!(state(&catalog, "v2"), Some(Revoked));
+}
+
+#[test]
+fn a_version_made_again_after_a_restore_is_the_new_one() {
+    let catalog = PolicyCatalog::in_memory();
+    apply(
+        &catalog,
+        &tenant(),
+        &reset(page(1, (5, 5), &[("v5", Active, 5)])),
+    )
+    .unwrap();
+    let mut again = reset(page(2, (3, 3), &[("v5", Active, 3)]));
+    let content = digest(&document("192.168.0.0/16"));
+    again.catalog.changes[0].content_digest.clone_from(&content);
+    apply(&catalog, &tenant(), &again).unwrap();
+    let held = catalog.version(&tenant(), "egress", "v5").unwrap();
+    assert_eq!((held.content_digest, held.revision), (content, 3));
+}
+
+#[test]
+fn pages_in_any_order_never_lower_a_state() {
+    // A small generator, so that a failure repeats.
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |below: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % below
+    };
+    let versions = ["v1", "v2", "v3", "v4"];
+    for _ in 0..200 {
+        let catalog = PolicyCatalog::in_memory();
+        let mut asked = Vec::new();
+        let mut highest = [0u8; 4];
+        for _ in 0..40 {
+            asked.push(catalog.sync_request(&tenant(), &[]));
+            let request = asked[usize::try_from(next(asked.len() as u64)).unwrap()].clone();
+            let n = usize::try_from(next(4)).unwrap();
+            let state = [Active, Retired, Revoked][usize::try_from(next(3)).unwrap()];
+            let at = 1 + next(20);
+            let mut answer = page(
+                1 + u128::from(next(2)),
+                (at, at + next(2)),
+                &[(versions[n], state, at)],
+            );
+            answer.catalog.reset = next(2) == 0;
+            let taken = catalog.apply_sync(&tenant(), &request, &answer).is_ok();
+            if taken {
+                highest[n] = highest[n].max(state_of(state));
+            }
+            for (version, highest) in versions.iter().zip(highest) {
+                let held = catalog.version(&tenant(), "egress", version);
+                let held = held.map(|view| state_of(view.state));
+                // Only an active version may go.
+                assert!(held == Some(highest) || (held.is_none() && highest == 0));
+            }
+        }
+    }
 }

@@ -24,7 +24,7 @@ use agentrun_vmm_driver::{
     DriverError, Ended, ExitStatus, ExitWatch, FileIdentity, HandleBack, MemoryForm,
     MemoryImageLayout, MemorySource, ProbeLine, ProbeReport, ResizeRequest, Resized,
     RestoreRequest, Result, RootCut, Round, RoundRequest, ShedRequest, SnapshotDescription,
-    StartRequest, Vm, VmShape, VmUsage,
+    StartRequest, UsageRead, Vm, VmShape, VmUsage,
 };
 use agentrun_vmm_ir::{
     Adoption, CapabilityMatrix, HostPath, HostProofs, MemoryState, OwnerKey, OwnerManifest,
@@ -849,11 +849,15 @@ impl Driver for SimBackend {
         Some(vm.process.description())
     }
 
-    fn vm_usage(&self, vm: &SimVm) -> Option<VmUsage> {
-        (!vm.process.exited()).then(|| VmUsage {
-            cpu_usec: 0,
-            memory_bytes: vm.process.description().memory_bytes(),
-        })
+    fn vm_usage(&self, vm: &SimVm) -> Option<UsageRead> {
+        let (process, host) = (Arc::clone(&vm.process), self.host.clone());
+        Some(UsageRead::new(move || {
+            (!process.exited()).then(|| VmUsage {
+                cpu_usec: host.cpu_usec(&process),
+                memory_bytes: process.description().memory_bytes(),
+                ..VmUsage::default()
+            })
+        }))
     }
 
     fn create(&self, op: OperationId, request: CreateRequest<'_>) -> Result<SimVm> {

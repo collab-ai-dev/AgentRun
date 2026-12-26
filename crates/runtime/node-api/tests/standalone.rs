@@ -300,6 +300,7 @@ async fn a_warm_profile_builds_stock_and_a_create_is_served_from_it() {
     .await;
     assert_eq!(warm.status, StatusCode::CREATED, "{:#}", warm.body);
     assert_eq!(warm.body["served_from"], "warm");
+    assert_eq!(warm.body["application_start"], "restored");
     assert_eq!(warm.body["state"], "running");
     assert_eq!(
         warm.body["labels"]["app"], "x",

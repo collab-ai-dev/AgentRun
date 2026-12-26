@@ -55,8 +55,14 @@ fn a_build_commits_warm_stock_with_no_deadline_and_a_take_hands_it_over() {
     assert!(row.entry().record.warm.is_some());
     assert_eq!(engine.warm_index().list().len(), 1);
 
+    node.clock.advance(5_000);
     let request = take(KEY);
     let taken = engine.take(request.clone()).unwrap();
+    assert_eq!(
+        taken.sandbox.entry().record.created_at_ms,
+        crate::testing::START_MS + 5_000,
+        "the sandbox is as old as its take"
+    );
     assert_eq!(taken.sandbox.sandbox_id(), id);
     assert_eq!(taken.sandbox.state(), NodeState::Running);
     assert_eq!(taken.served_from, ServedFrom::Warm);
@@ -69,7 +75,7 @@ fn a_build_commits_warm_stock_with_no_deadline_and_a_take_hands_it_over() {
     );
     assert_eq!(
         taken.sandbox.deadline_ms(),
-        crate::testing::START_MS + 600_000,
+        crate::testing::START_MS + 605_000,
         "the TTL counts from the take"
     );
     assert!(engine.warm_index().list().is_empty());
@@ -736,6 +742,47 @@ fn build_with_start(node: &FakeNode) -> agentrun_identity::SandboxId {
 }
 
 #[test]
+fn a_boot_asked_to_restart_its_application_starts_it_once_and_one_with_none_is_refused() {
+    let node = FakeNode::new();
+    let id = sandbox();
+    let options = |start: Option<serde_json::Value>| crate::StartOptions {
+        start,
+        restart_application: true,
+        environment: BTreeMap::from([("PORT".to_owned(), "9090".to_owned())]),
+        ..crate::StartOptions::default()
+    };
+    node.engine()
+        .create_with_options(
+            node.boot_request(id),
+            options(Some(start_with_environment())),
+        )
+        .unwrap();
+    {
+        let script = node.guest.script.lock();
+        assert_eq!(script.launch_environments.len(), 1);
+        assert_eq!(
+            script.launch_environments[0]
+                .1
+                .get("PORT")
+                .map(String::as_str),
+            Some("9090"),
+            "under the create's environment"
+        );
+        assert!(script.restarts.is_empty());
+    }
+    let none = sandbox();
+    let error = node
+        .engine()
+        .create_with_options(node.boot_request(none), options(None))
+        .unwrap_err();
+    assert!(
+        matches!(error, EngineError::InvalidRequest { .. }),
+        "{error}"
+    );
+    assert!(node.engine().get(none).is_err(), "it leaves no row");
+}
+
+#[test]
 fn booted_stock_launches_its_application_under_the_start_s_environment() {
     let node = FakeNode::new();
     let id = build_with_start(&node);
@@ -887,6 +934,29 @@ fn a_take_whose_application_does_not_restart_destroys_the_stock() {
 }
 
 #[test]
+fn a_take_ready_after_its_time_is_destroyed_and_not_handed_over() {
+    let node = FakeNode::new();
+    for (key, id) in [(KEY, build(&node)), (FROZEN, build_frozen(&node))] {
+        node.guest.script.lock().restart_takes = Duration::from_millis(400);
+        let mut request = take(key);
+        request.restart_application = true;
+        request.budget = Duration::from_millis(300);
+        let error = node.engine().take(request.clone()).unwrap_err();
+        assert!(
+            matches!(error, EngineError::BudgetExhausted { .. }),
+            "{error}"
+        );
+        assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
+        // Nobody finds a sandbox of the take later.
+        node.guest.script.lock().restart_takes = Duration::ZERO;
+        assert!(matches!(
+            node.engine().take(request),
+            Err(EngineError::NoWarm { .. })
+        ));
+    }
+}
+
+#[test]
 fn a_frozen_take_restarts_the_application_after_its_restore() {
     let node = FakeNode::new();
     let id = build_frozen(&node);
@@ -923,7 +993,7 @@ fn a_take_binds_live_mounts_and_one_with_no_room_gives_the_stock_back() {
 }
 
 #[test]
-fn a_take_binds_its_guard_replicas_recording_and_source_policy() {
+fn a_take_binds_its_guard_replicas_and_recording() {
     let node = FakeNode::new();
     let id = build(&node);
     let options = crate::StartOptions {
@@ -933,7 +1003,6 @@ fn a_take_binds_its_guard_replicas_recording_and_source_policy() {
             period_secs: Some(5),
             ..crate::DiagnosticsAsk::default()
         }),
-        source_policy: Some(serde_json::json!({ "kind": "local_only" })),
         ..crate::StartOptions::default()
     };
     let taken = node.engine().take_with(take(KEY), options).unwrap();
@@ -942,10 +1011,6 @@ fn a_take_binds_its_guard_replicas_recording_and_source_policy() {
     assert_eq!(record.replica_period_secs, Some(60));
     let diagnostics = serde_json::to_value(record.diagnostics.as_ref().unwrap()).unwrap();
     assert_eq!(diagnostics["period_secs"], 5);
-    assert_eq!(
-        serde_json::to_value(record.start.source_policy.as_ref().unwrap()).unwrap(),
-        serde_json::json!({ "kind": "local_only" })
-    );
     assert_eq!(node.guest.script.lock().guards, vec![(id, false)]);
 }
 
@@ -960,7 +1025,6 @@ fn a_take_that_names_none_of_them_leaves_the_stock_as_built() {
     let record = &taken.sandbox.entry().record;
     assert_eq!(record.replica_period_secs, None);
     assert!(record.diagnostics.is_none());
-    assert!(record.start.source_policy.is_none());
     assert!(
         !node
             .guest

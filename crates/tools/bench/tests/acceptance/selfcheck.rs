@@ -32,6 +32,10 @@ const TORN: u64 = u64::MAX;
 const DISK_UNITS: usize = 4096;
 const MEMORY_MIB: usize = 256;
 
+/// How long a scan may take. It reads every page of a guest's memory for the first time since its
+/// restore, beside eight guests that write: two minutes where the host is itself a guest.
+const SCANNED: Duration = Duration::from_secs(300);
+
 fn writer() -> ExecRequest {
     ExecRequest::new([
         GUEST_PROGRAM.to_owned(),
@@ -295,7 +299,7 @@ async fn dump(client: &Client, watch: &mut Watch, n: u64) -> Outcome {
     let wanted = format!("D {n}");
     let mut attaches = 0;
     loop {
-        match until_line(watch, &wanted, Duration::from_secs(120)).await {
+        match until_line(watch, &wanted, SCANNED).await {
             Ok(()) => break,
             Err(Some(Ended::Connection(error))) if attaches < 2 => {
                 attaches += 1;

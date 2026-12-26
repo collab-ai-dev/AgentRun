@@ -41,6 +41,7 @@ fn the_sandbox_definition_is_namespaced_with_status_and_a_short_name() {
         "operationId",
         "appliedSpec",
         "appliedPause",
+        "createStartedAt",
         "conditions",
     ] {
         assert!(status[field].is_object(), "{field}");
@@ -73,6 +74,10 @@ fn the_batch_definition_has_its_fields() {
         "sandboxIds",
         "ready",
         "failed",
+        "appliedSpec",
+        "sentThrough",
+        "unsettled",
+        "createStartedAt",
         "conditions",
     ] {
         assert!(status[field].is_object(), "{field}");
@@ -89,8 +94,9 @@ fn a_spec_refuses_unknown_fields_and_defaults_its_shard() {
 }
 
 #[test]
-fn keys_name_the_uid_the_generation_and_the_verb() {
+fn a_label_names_the_resource_and_a_call_what_it_changes() {
     assert_eq!(sandbox_key("u1"), "k8s:u1:1");
     assert_eq!(replica_key("u1", 7), "k8s:u1:1:7");
-    assert_eq!(idempotency_key("u1", 3, "pause"), "k8s:u1:3:pause");
+    assert_eq!(change_key("u1", 3, "pause", "e-9"), "k8s:u1:3:pause:e-9");
+    assert_eq!(kill_key("u1", "s-1"), "k8s:u1:kill:s-1");
 }

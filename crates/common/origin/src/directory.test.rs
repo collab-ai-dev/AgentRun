@@ -248,10 +248,16 @@ async fn a_listing_finds_stored_keys_in_order_and_pages() {
     assert_eq!(first.objects.len(), 1000);
     assert_eq!(first.objects[0].key, keys[0]);
     let next = first.next.clone().unwrap();
-    let second = origin.list("objects/", Some(&next)).await.unwrap();
+    let second = origin
+        .list("objects/", Some(ListFrom::Page(&next)))
+        .await
+        .unwrap();
     assert_eq!(second.objects.len(), 5);
     assert_eq!(second.next, None);
     assert_eq!(second.objects[4].key, keys[1004]);
+    let from = Some(ListFrom::After(&keys[1000]));
+    let rest = origin.list("objects/", from).await.unwrap();
+    assert_eq!(rest.objects, second.objects[1..]);
     let roots = origin.list("roots/", None).await.unwrap();
     assert_eq!(roots.objects.len(), 1);
     assert_eq!(roots.objects[0].size, 1);

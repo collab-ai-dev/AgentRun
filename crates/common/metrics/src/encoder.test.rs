@@ -3,6 +3,7 @@ use std::time::Duration;
 use super::{TextEncoder, decimal_digits, write_signed, write_unsigned};
 use crate::counter::{Counter, ShardedCounter};
 use crate::descriptor::Descriptor;
+use crate::family::{MetricFamily, MetricKind, Sample};
 use crate::gauge::Gauge;
 use crate::histogram::Histogram;
 use crate::label::LabelSet;
@@ -136,8 +137,8 @@ fn scaled_values_are_exact_decimals_and_zero_series_are_written() {
     registry.register(&BINARY);
     registry.register(&UNSEEN);
     BUSY.add_duration(Duration::from_millis(1500));
-    DRIFT.set(-250);
-    BINARY.set(512);
+    DRIFT.set_raw(-250);
+    BINARY.set_raw(512);
     let text = TextEncoder::encode_to_string(&registry);
     assert!(
         text.contains("\nagentrun_enc_busy_seconds_total 1.5\n"),
@@ -177,4 +178,57 @@ fn number_formatting() {
         TextEncoder::CONTENT_TYPE,
         "text/plain; version=0.0.4; charset=utf-8"
     );
+}
+
+/// A family whose series are made while the process runs.
+struct Guests {
+    descriptor: Descriptor,
+    guests: parking_lot::Mutex<Vec<(String, i64)>>,
+}
+
+impl MetricFamily for Guests {
+    fn descriptor(&self) -> &Descriptor {
+        &self.descriptor
+    }
+
+    fn kind(&self) -> MetricKind {
+        MetricKind::Gauge
+    }
+
+    fn label_names(&self) -> &'static [&'static str] {
+        &["guest"]
+    }
+
+    fn label_value(&self, _series: usize, _label: usize) -> &'static str {
+        ""
+    }
+
+    fn visit(&self, visitor: &mut dyn FnMut(usize, Sample<'_>)) {
+        for (at, (_, value)) in self.guests.lock().iter().enumerate() {
+            visitor(at, Sample::Gauge(*value));
+        }
+    }
+
+    fn visit_labelled(&self, visitor: &mut dyn FnMut(&[&str], Sample<'_>)) {
+        for (guest, value) in self.guests.lock().iter() {
+            visitor(&[guest], Sample::Gauge(*value));
+        }
+    }
+}
+
+#[test]
+fn a_family_may_make_its_labels_as_it_is_read() {
+    static GUESTS: Guests = Guests {
+        descriptor: Descriptor::new("agentrun_enc_guests", "Guests."),
+        guests: parking_lot::Mutex::new(Vec::new()),
+    };
+    let registry = Registry::new();
+    assert!(registry.register(&GUESTS));
+    let text = || TextEncoder::encode_to_string(&registry);
+    assert!(!text().contains("agentrun_enc_guests{"));
+    *GUESTS.guests.lock() = vec![("a\"b".to_owned(), 3), ("c".to_owned(), -1)];
+    let series = "agentrun_enc_guests{guest=\"a\\\"b\"} 3\nagentrun_enc_guests{guest=\"c\"} -1\n";
+    assert!(text().contains(series), "{}", text());
+    GUESTS.guests.lock().truncate(1);
+    assert!(!text().contains("guest=\"c\""));
 }

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The driver interface every backend implements, side-effect dispositions, borrowed endpoints, the capability matrix, the backend-neutral VM description, device layout, restore compatibility and the format key, the process pool, discovery and adoption, the simulated backend, timeouts and the VMM log |
 | Owner area | vmm |
 | Depends on | [vmm/firecracker.md](firecracker.md), [vmm/cloud-hypervisor.md](cloud-hypervisor.md), [vmm/jail.md](jail.md), [vmm/host-qualification.md](host-qualification.md), [node/restart-and-adoption.md](../node/restart-and-adoption.md) |
@@ -125,6 +125,7 @@ a guest restored from an image reads first; it is advice.
 | vhost-user-fs | No | Yes for Linux | No |
 | Memory at restore | Private map; memory device when proved | Private map; memory device | None |
 | Free page reporting, dirty tracking | Yes, yes | Yes for Linux, yes | No |
+| A running guest's disk cut apart from its memory | Yes | No | Yes |
 | vCPU resize, memory grow and shrink | Yes, after their proofs | Yes for Linux, after their proofs | Yes |
 | Hotplug | No | Yes for Linux (`vm.add-fs`) | No |
 | Network | Inherited TAP queue (required) | TAP queue sent over the API socket; a restore takes it as its owner left it | Inherited TAP queue |
@@ -267,6 +268,7 @@ of each VM whose VMM is gone and retires its empty cgroup leaf.
 | Request | Firecracker | Cloud Hypervisor |
 |---|---|---|
 | Control request | 2 s | 10 s a request |
+| Start of a booted guest | 10 s: within the request the VMM reads the guest kernel, about 30 MB, from the node's disk where the page cache does not hold it. With a control request's 2 s, a disk that others kept busy lost a boot | 10 s |
 | Snapshot create and load, a round's copy | The larger of 120 s and the guest's memory at 64 MiB/s (a bound, not a measured rate): a 64 GiB guest gets 1,024 s; a fixed wait would give up on a VMM still writing | The larger of 10 s and the memory at 64 MiB/s |
 | Pause or resume | 35 s (above Firecracker's own 30 s vCPU acknowledgement wait) | 10 s |
 | The socket of a new or stocked process | 2 s (a constant) | 15 s (`vmm.cloud_hv.api_ready_timeout_ms`) |

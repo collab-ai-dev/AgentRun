@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How a cell places creates: kinds of node, where placement runs, the placement channel, the create flow, the engine's turn and round, fairness, admission grants, candidate analysis, the sample, ranking, refusal memory, fault scores and trials, acquisition pressure, Direct and Queued paths, attempts and retries, approximate quota, what each replica keeps, invariants, failures and settings |
 | Owner area | control-plane |
 | Depends on | [node/admission-and-capacity.md](../node/admission-and-capacity.md), [contracts/placement.md](../contracts/placement.md), [control-plane/facts.md](facts.md), [lifecycle/create.md](../lifecycle/create.md) |
@@ -18,7 +18,8 @@ tenant's share; that skew is accepted, because every node still refuses what its
 
 Each node lists one kind as a capability, `virt.hardware` or `virt.pvm`, from its host probe. A tenant policy's `virt` is `any`, `hardware` or `pvm`;
 other than `any`, every placement of the tenant's sandboxes (create, stock build, archived resume, fork, migration, template prepare) requires it. A
-checkpoint's restore format names its kind, and only nodes of that kind read it.
+checkpoint's restore format names its kind, and only nodes of that kind read it. A create, a restore and a fork's child also carry the requirement to
+the node, which refuses one it does not meet before it writes anything.
 
 | Case | Answer |
 |---|---|
@@ -33,8 +34,8 @@ A pause to the disk alone resumes by a boot, which reads no VMM state, so it run
 
 Every replica runs one placement engine with its fairness and one scheduler worker for its domain. Once a second the supervisor reads the admitted nodes
 from the view, hands that exact `(node_id, incarnation)` set to the engine as membership, detaches a node that left or changed its address, dials a
-placement channel to each admitted node not attached (with a rising stream epoch and the node's control token), and sets readiness (one admitted node
-with a fresh report). The channel and its frames are [contracts/placement.md](../contracts/placement.md). **A node is live for three promised beats after
+placement channel to each admitted node not attached whose pause has passed ([facts.md](facts.md#who-dials-whom); with a rising stream epoch and the node's control
+token), and sets readiness (one admitted node with a fresh report). The channel and its frames are [contracts/placement.md](../contracts/placement.md). **A node is live for three promised beats after
 its channel last delivered a frame of any kind**, whatever the engine has applied.
 
 ## Create flow
@@ -69,15 +70,20 @@ against the loads the engine last told and what came in since, under a lock held
 
 The channel's reader, one a node, checks each report and folds it into the node's one **slot**, which holds the newest whole state; it stamps the node as heard without any lock, so a round of any
 length loses no node that spoke meanwhile. A **fact applier** moves the slots into the node view, which it shares with the engine under a lock taken for one node at a time: an idle replica applies a state at
-once; a busy one rests after each batch of 128 for as long as the batch took, at most 10 ms. Per slot it puts the facts into the view, ends the in-flight claims the report reached (after the view
-holds the report, so a reader counts a create twice for a moment and never misses one) and puts warm stock on the take board. A create its node settled goes to the engine at once and waits for no state.
+once; a busy one rests after each batch of 128 for as long as the batch took, at most 10 ms. Per slot it puts the facts into the view and puts warm stock on the take board. The next round ends the in-flight claims the report reached: after the view
+holds the report, so a reader counts a create twice for a moment and never misses one. A create its node settled goes to the engine at once and waits for no state.
 
 The engine runs one turn at a time, a plain function that waits for nothing: apply answers and dispatch results (bounded), take what came in at the door, then,
 where a tick or an arrival woke it, one admission round. Answers come first so a replica learns what its own earlier work did before it admits. A round waits
 while too many results wait for the engine (only the engine drains them, so no node can hold the gate closed). Readiness closes when the engine has not turned
-for 50 round intervals or the applier ended. Bounds per turn: 8,192 answers and dispatch results; a round waits while more than
+for 50 round intervals. It closes as well when the engine, the supervisor or the applier ended, by a panic or not: the replica's process then stops, because none of them can start again in place.
+Bounds per turn: 8,192 answers and dispatch results; a round waits while more than
 8,192 results wait for the engine; the fairness pass examines at most 4,096 newly queued operations
-(`queue_load_limit`); each node's connection mailbox holds 1,024 messages.
+(`queue_load_limit`).
+
+**A node that reads slowly costs tickets, and no channel.** Two queues lie before each channel, of 1,024 places each: the tickets, and before them the cancels of tickets and the declines of offers, which give room back. A frame is
+made and numbered as it leaves, so one that finds no place leaves no gap. A replica has at most 128 tickets out at one node, as many as a node queues for it at the default. A ticket past either bound is not sent:
+the create waits at its other nodes, or returns to the queue. A lost decline costs the node the rest of the offer's time.
 
 **An operation's states.** `queued`, `admitted`, `dispatching`, `waiting_node`, `offered`, `committing`, `indeterminate`,
 `ready`, `released`, `cancelled`, `failed`. The legal moves, which every compare-and-set checks:
@@ -190,15 +196,19 @@ A node is **statically feasible** when: it is active and in the domain; it satis
 memory or a held memory image, root realization, agent wire major, required capabilities, live mount providers with room); it has not refused this workload or a subject
 the operation carries; its catalog agrees with the operation's meanings; its allocatable holds the request and it has not refused the shape as infeasible; the operation
 has not tried it (a tried node counts as feasible but is no candidate); and it is not taking trials only, or its trial is free. A feasible node is **immediate** when its
-free room, less this replica's in-flight claims, holds the request, each provider's limit holds the start's mounts, and it is not **quiet**. The selector keeps the best eight of each set.
+free room, less this replica's in-flight claims, holds the request, each provider's limit holds the start's mounts, and it is not **quiet**. The selector keeps the best eight of each set. Where no node
+is feasible the create ends `unsupported_combination`, unless a live one that could take it drains, or one only withdrew the memory backend, the root realization or the mount provider it needs while that
+process is down: then it waits.
 
 A live node is quiet once its beat is half a beat overdue (7.5 s after its last frame at the default), until it speaks. It may be late or gone, and a create sent to a node that is gone stays in doubt until the node is
 judged lost, 15 s after its last frame. So a quiet node gets no direct create and serves no take: it is a candidate for wait tickets, which leave no doubt, and ranks behind the nodes that speak. It still counts in
 fairness, quota and headroom. Without this, creates that a lost node had left went to the next lost node: with 20 % of 500 nodes silent at once, 21 of 150,000 creates ended `outcome_ambiguous`, and none with it.
 
-With no feasible node the operation ends `unsupported`, or is requeued when no active node is in view or a node withdrew the needed backend while its remote process is down;
+With no feasible node the operation ends `unsupported`, or is requeued when no active node is in view, a node that could take it drains, or one withdrew the needed backend while its remote process is down;
 with a feasible node whose trial is out it waits as `awaiting_trial`; when every feasible node was tried it ends unplaced: `outcome_ambiguous` when an attempt may be
-unanswered, `host_faults` when an admitted attempt failed or every refusal was a fault, `snapshot_not_ready` or `internal` when the refusals say so, else `no_capacity`.
+unanswered, `host_faults` when an admitted attempt failed, else by the **heaviest refusal** it met: an ordinary one (no room, busy, draining, unfit) makes it `no_capacity`, a fault `host_faults`,
+a snapshot that is not ready `snapshot_not_ready`, and one that read the create as another sender's or another request's `internal`. So one full node among nodes that lack the snapshot leaves the
+create to be tried again.
 
 ### The sample
 
@@ -212,8 +222,8 @@ looks at other nodes than before) applies the filters and stops once it found wh
 | Is large | The eighth node that can host it now; after 256 nodes, eight that could ever hold it are enough |
 
 A create ranks the whole list when the list holds 16 nodes or
-fewer, names a memory image, or builds stock. A create that names a template walks the template's **holders** first (an index of nodes whose objects of it are local) until it
-has found the sample size of them, then walks the list and ranks both. A take samples the same way over the nodes holding idle stock of its key (eight of more than 32). Evidence (AgentRun): M-25: at 5,000 nodes the choice after four nodes takes 1.3 to 1.4 µs, a look at every node
+fewer, or builds stock. **Holders come first**: a restore walks the nodes that hold its checkpoint's memory decoded, then those that hold the memory it is based on, and a create that names a template
+then walks the nodes whose objects of it are local, each list from an index and until the sample size is found; then the create walks the list and ranks all it found. A take samples the same way over the nodes holding idle stock of its key (eight of more than 32). Evidence (AgentRun): M-25: at 5,000 nodes the choice after four nodes takes 1.3 to 1.4 µs, a look at every node
 of a cell without room 1,285 to 1,320 µs, and 19 µs where the create leaves tickets.
 
 **Layouts that keep a rank cheap.** Resource names and domain IDs are interned, each in a table of at most 4,096 for the
@@ -221,7 +231,7 @@ process's life: a copy copies a pointer, and two names compare by pointer (a nam
 resource vector is a list sorted by name, decoded from the wire by the catalog ordinal of each descriptor, with no sort. A
 node's tenants are one packed row of quantities each, in the node's resource order; its tenants, holdings and stock are maps in shared chunks, of which a change copies one. What nodes state alike
 (the catalog, the kind, the lists of templates, formats, origins and capabilities) is held once for all of them. Beside the list stand dense columns of each node's free room, which a census reads
-without touching the nodes, and an index of the holders of each template and stock key, which moves with the list. The in-flight account and the fault board
+without touching the nodes, and an index of the holders of each template, each decoded memory image and each stock key, which moves with the list. The in-flight account and the fault board
 each keep 64 shards on cache lines of their own, so a rank reads a node with one lookup under one shard lock, and a healthy
 cell's fault board answers from one atomic count. A round counts one census per kind of create (request shape, constraints,
 meanings and domain) and reuses it for every create of that kind. An API server's directory rows name their owner by an index
@@ -275,16 +285,21 @@ at least 2 while a busy hold lasts.
 | Rejection `node_busy` | Busy, with its retry-after | Its subject, else the node |
 | Failure `host_fault` or ambiguous | Fault | The node only |
 | `refused`, `guest_fault`, `invalid` and every other rejection | Nothing | — |
-| `creating` or `ready` | Success | The node and every subject the create carries (template, registered template, origin, memory image, CPU template, restore family, memory backends, roots, agent wire, each mount provider, each capability) |
+| `creating` or `ready` | Success | The node and every subject the create carries (template, registered template, origin, memory image, CPU template, restore family, memory backends, roots, agent wire, each mount provider, each capability, the tenant's network policies) |
 | A take: taken | Success | The node |
 | A take: outcome unknown, destroyed, or `node_fault` | Fault | The node |
 | A take: `node_busy` | Busy, retry-after 1,000 ms | The node |
+| A create refused `request_deadline_exceeded` while more than `clock_skew_allowance_ms` is left by the replica's clock | Fault | The node |
+| A refused ticket, with any code | Nothing | — |
+
+A ticket starts nothing, so its refusal says nothing of how starts go at the node. A node refuses the tickets of a tenant that holds its share of the ticket places there, and weighing that would
+close the node to the tenants the bound protects. What a refused ticket says of the create and its shape is kept all the same (**Refusal memory**).
 
 **The board.** One a replica, shared by its scheduler, takes and artifact planner: 64 cache-padded shards by a hash of the node
 ID, and an atomic count of entries, so a healthy cell answers every band, gate and trial query with one load. An entry holds the
 node's incarnation, its own score, at most **8 subject scores** (each with the holdings revision it was raised at), a trial out
 and the last trial's time; an answer about another incarnation replaces the entry. Only subjects that name a read score on
-their own (`origin`, `template`, `template_identity`, `artifact`); an answer naming another subject weighs against the node. A
+their own (`origin`, `template`, `template_identity`, `artifact`, `network_policy`: the tenant whose policies the node could not read of the cell); an answer naming another subject weighs against the node. A
 ninth subject **replaces the one whose decayed level is lowest now**. A template or artifact subject counts only while the node's
 holdings revision is at or below the one it was raised at, so newer holdings make it ignored; an origin's never expires so.
 Clear subjects are dropped after every write, an entry with nothing left is removed, a node that detaches is forgotten, and a
@@ -298,7 +313,7 @@ last and its busy hold is over, and **shut** otherwise: a shut node counts as fe
 whose feasible nodes are all shut waits (`awaiting_trial`) for a trial to end. A direct attempt walks the immediate nodes best
 first and takes the first not tripped, or the trial of a tripped one (skipping a node whose trial another create holds);
 tickets do the same up to their fan-out. A trial is held until its create's answer is weighed (a ticket's, until the node
-answers the enqueue), and dropping it wakes the operations awaiting a trial. A subject score never trips or gates.
+answers the enqueue: what it asks is whether the node answers, not whether it has room), and dropping it wakes the operations awaiting a trial. A subject score never trips or gates.
 
 **Refusal memory.** Each node in the view keeps three maps, cleared whole by every inventory the view applies for the node (a
 new channel's included): refusals of a shape digest (`capacity_unavailable`, `static_infeasible`, `catalog_incompatible`),
@@ -354,7 +369,8 @@ node's report reaches the reply's capacity revision, on a refusal, on detach, or
 so it serves no offer); an offer arrives on the node's offer pump; offer collection takes the first valid offer, moves the operation to
 `committing` and sends `CreateWithOffer`, or for an offer of warm stock one `TakeWarm` of the sandbox it names, with the operation's own ID and the time left; then it cancels the other tickets and declines the other offers, one-way (a node's TTL covers a
 lost one). An operation whose tickets bring no offer within `ticket_reprobe_ms` (2,000) returns to the queue and walks the view again; one with no ticket left at a node it has a channel to
-returns at once. The wait matches every event by the ticket it names, so the end of an earlier generation's ticket does not end the next wait at the same node; a ticket that ends
+returns at once. A node that refused its ticket as `node_busy` gets no other of this operation until the wait the refusal names is over (100 ms to 5 s, from the ticket on), so the next tickets go to the feasible
+nodes behind it; with no node left the operation waits in the queue for the tick. The wait matches every event by the ticket it names, so the end of an earlier generation's ticket does not end the next wait at the same node; a ticket that ends
 `generation_superseded` has a newer holder and returns nothing to the queue. An offer that comes back on a new channel for a ticket still held is used; one older than its own TTL since
 it was received is skipped. The engine is told of a redeem before its call leaves, so the attempt is known while the answer is out.
 
@@ -371,19 +387,22 @@ An operation keeps a ledger of attempts (node, `not_after`, admission knowledge:
 | Host fault | Retry while `create_retries` (1) and the budget last; else fail `host_faults` |
 | Guest fault, invalid, ambiguous | Fail |
 
-A refusal `invalid_request` is final: it fails the create with `400 invalid_request`, whose message names the refusal's code and detail. `duplicate_conflict` and `sender_mismatch`
+A refusal `invalid_request` is final: it fails the create with `400 invalid_request`, in one fixed text. The refusal's detail goes to the API server's log alone, with the operation, the request ID and the nodes tried: it is a node's own text and may name a path of the host, a format of the fleet or a provider's address. A field that a caller can put right is refused by name before the placement. `duplicate_conflict` and `sender_mismatch`
 say that the node read the create as another request or another sender's, which is a defect of the replica and not of the caller: the create leaves the node out and queues again, and
-ends `internal` when every refusal it met was one of these. A create's later settlement and a query's answer are read in the phase its attempt was sent in. Each create's end is logged
+ends `internal` when every refusal it met was one of these. A node that refuses a create `request_deadline_exceeded` or `create_cancelled` ends nothing either:
+this replica's clock and this create's caller decide when it is over, so the node is left out like any other that refused. A create's later settlement and a query's answer are read in the phase its attempt was sent in. Each create's end is logged
 at `debug` where the cell runs: the operation, its node or why none took it, and its attempt count; the counters of
 [operations/metrics.md](../operations/metrics.md#control-plane) carry the rates.
 
 An attempt is **open** from its call's lost answer, or from the node's `creating`, until its end is known. An open attempt ends by its node's word, by the loss of its node, or at the
 request deadline plus `clock_skew_allowance_ms` (1,000), where the create ends `outcome_ambiguous` with a cancel queued at its node.
 
-**A node is lost for an attempt** when it was silent for `node_silent_beats` (3) beats since its last frame and the direct way to it failed too: its channel ended and no dial brought it back, or a
-`QueryOperation` sent since that frame got no answer. Neither alone is a loss: silence may be a late beat, and a channel that ended is dialled again within a second. The rule covers an
+**A node is lost** when it was silent for `node_silent_beats` (3) beats since its last frame and the direct way to it failed too: its channel ended and no dial brought it back, or a create or
+a `QueryOperation` sent since that frame got no answer. Neither alone is a loss: silence may be a late beat, and a channel that ended is dialled again within a second. A channel that opens is no
+frame: a node that takes channels and drops them stays as silent as it was. The rule covers an
 attempt its node accepted as well as one with no answer. A beat is the period the node states in its inventory (`node.heartbeat_interval_secs`, 5 s), so a node is silent after 15 s at the
-default. Loss is judged once per node and round, not once per attempt.
+default. Loss is judged once per node and round, not once per attempt: one question
+without an answer tells of every attempt there.
 
 | The attempt's node | The create |
 |---|---|
@@ -395,21 +414,36 @@ The engine asks `QueryOperation` when an answer was lost, when the node attaches
 attempt, at most 64 a round. It sends `CancelCreate` with a backoff from 200 ms to 2 s until answered, and at the latest 5 s after the node can no longer begin the create (the deadline plus
 the skew); then the cancel **lapses** and the tenant's room comes back. A cancel the node may have missed is sent again at once when
 its node attaches or speaks again after a silence. A ready answer for an attempt the operation went on
-without is a stray sandbox to kill, and its kill ends the attempt. A replica kills at most 256 strays at once and keeps 4,096 waiting; past them the oldest is left to its time to live, with a warning.
+without is a stray sandbox to kill, and its kill ends the attempt. A replica kills at most 1,024 strays at once and keeps 4,096 waiting; past them the oldest is left to its time to live, with a warning.
 
 An operation that ended keeps its tenant, deadline, request and attempts for ten minutes, and not its start: a workload of up to 64 KiB is dropped with the create's end.
 
-**A create that ends for want of a node or of time while an attempt of it may have left a sandbox ends `outcome_ambiguous`,** whatever ended it, so the caller looks before it creates again.
+**A create that ends while an attempt of it may have left a sandbox ends `outcome_ambiguous`,** whatever ended it (a guest that failed at the next node, the tenant's limit, a request no node runs, the
+deadline, the caller), so the caller looks before it creates again and its quota charge stays.
 An attempt leaves that doubt when its node refuses, fails or cancels it for certain. The engine ends every operation by its own deadline, also where its caller's word was lost, and a caller
 whose time ended is answered by the engine, with the attempts that may have left something.
 
 ## Approximate quota
 
-Quota is approximate with an O(1) acquire: a create acquires the tenant's charge in the derived state (`{prefix}:quota:{tenant}`) before it is queued, within `quota_margin`; a full
-quota answers `429 quota_exceeded`. **Only the reap tenure holder reconciles** ([control-plane/facts.md](facts.md#quota-reconciliation)): each round counts the tenant's sandboxes from
-the live streams' rosters plus archived anchors, less deleted anchors, and writes the count under its fence; a node admitted and not live holds nothing, so its tenants' quota is
-released at the next round, and a holder with no live stream writes nothing. Without Redis a tenant degrades by its `redis_degrade`: `fail_closed` refuses `503`; `local_rate_limit`
-admits from a token bucket in the replica ([control-plane/store.md](store.md#degradation-per-call)). An unknown create attempt keeps its quota charge until it ends at its node.
+Quota is approximate with an O(1) acquire. The counter of a tenant (`{prefix}:quota:{tenant}`) lives in the derived state.
+
+| Event | The counter |
+|---|---|
+| A create | Takes one charge before it is queued, within `quota_margin`; a full counter answers `429 quota_exceeded`. A create of a tenant that the placement step would refuse by its last count (its queue is full, or it is at its running limit) takes none |
+| A fork | Takes one charge for each child that has a node to start on, all or none; one that does not fit is refused whole, before its operation exists. A retry of a fork the store holds takes none |
+| A create that is not placed | Gives its charge back: at once where it left no sandbox for sure, else when its attempts have ended at their nodes |
+| A kill, an archived delete, a kill of idle stock | Gives one charge back for the run it ended. A repeat gives none, and neither does a delete of what a failed create named |
+| An expiry, or a give-back that was lost | Corrected by the reconcile |
+
+A kill does not wait for the counter. The replica adds up what each counter is owed and sends it, and a create or a fork takes along what
+its tenant is owed: a caller that kills a sandbox to start another finds the room.
+
+**Only the reap tenure holder reconciles** ([control-plane/facts.md](facts.md#quota-reconciliation)). While no holder counts, a counter only rises by what expires. So each
+reconcile states how long its count is believed (two intervals, at least 60 s; 60 s from the first charge of a new counter). A full counter past
+that time is no answer. A counter that nobody writes for an hour leaves the store.
+
+Without an answer a tenant degrades by its `redis_degrade`: `fail_closed` refuses `503`; `local_rate_limit`
+admits from a token bucket in the replica ([control-plane/store.md](store.md#degradation-per-call)).
 
 ## What each replica keeps
 
@@ -446,7 +480,7 @@ stable hash of the operation and the node, modulo 10,000. Pressure is a rank and
 | Caller | Preference, then score |
 |---|---|
 | Archived resume, migration target, restore of a replica | `(served traffic, fault band, pressure, memory locality, node == the origin node)` |
-| Fork children | `(served traffic, placed on the node < max_per_node, starts in flight < max_starting_per_node, fault band, pressure, placed > 0, node == the origin node)`; reservations are spent as each child is assigned, so a node that fills drops back; under `relax` a node at the bound ranks last instead of being left out |
+| Fork children | `(served traffic, placed on the node < max_per_node, starts in flight < max_starting_per_node, fault band, pressure, placed > 0, node == the origin node)`; reservations are spent as each child is assigned, so a node that fills drops back; under `relax` a node at the bound ranks last instead of being left out. A child names up to 3 nodes. Without `relax` a node counts every child that names it, as its first or a later one, so the bound holds whichever nodes refuse |
 
 The planner keeps the best `top_n` (3) in a bounded heap rather than sorting every node; the head of a child's list is
 where it is tried, the rest its fallbacks. The origin of a fork's children holds the checkpoint, so it needs no remote
@@ -476,6 +510,10 @@ attempt its node has no record of is passed over at once, with a cancel: a node 
 5. Pressure, traffic and faults rank and never exclude.
 
 ## Settings
+
+The `placement` keys are of the API server's configuration and are read at its start: a reload that changes one is refused. Replicas may differ for the
+time of a rolling restart, because each node still decides what it takes. With `offers_enabled = false` a create for which no node has room waits in its
+replica's queue and asks no node; `fill_low_percent` equal to `fill_high_percent` spreads creates at any use.
 
 | Key | Default |
 |---|---|

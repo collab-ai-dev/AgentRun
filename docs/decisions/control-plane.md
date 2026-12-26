@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Informative. Proposed target design; no implementation exists. |
+| Status | Informative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The architecture-defining decisions of the cell's control plane (API servers, the control store, identity and ownership, tickets, the fact plane, placement and the store-side lifecycle rules), each with its problem, baseline, rejected alternatives, cost, failure behavior, evidence, qualification and reversal condition; and the analysis of the problems that were hardest to get right |
 | Owner area | decisions |
 | Depends on | [decisions/README.md](README.md#how-to-read-a-record), [control-plane/README.md](../control-plane/README.md), [provenance.md](../provenance.md#measurements) |
@@ -69,7 +69,7 @@ that the record names as its home; this page holds the reasons only.
 | Field | Record |
 |---|---|
 | Problem | A cell must keep creating while its store or Redis is away, including across a replica restart. |
-| Baseline | A replica takes the store's answers when they arrive within 10 s (design goal, not measured); otherwise it starts from its own boot snapshot file (tenants, policies, node registry), which it refreshes every 60 s. Redis connects in the background. A policy snapshot is replaced only by a strictly higher revision and never expires. A reload installs all of a new configuration or none of it. Home: [control-plane/api-servers.md](../control-plane/api-servers.md#boot). |
+| Baseline | A replica takes the store's answers when they arrive within 10 s (design goal, not measured); otherwise it starts from its own boot snapshot file (tenants, policies, the network ceilings they name, node registry), which it refreshes every 60 s. Redis connects in the background. A policy snapshot is replaced only by a strictly higher revision and never expires; a boot file older than a day admits reads and kills only. A reload installs all of a new configuration or none of it, and what it changes of the policies is sent to the store in the background until the store has taken it. Home: [control-plane/api-servers.md](../control-plane/api-servers.md#boot). |
 | Alternatives | Failing the start on the first dependency error: a store outage would then stop every restarted replica. One replica reading another's file: shared state between replicas. |
 | Cost | One file and two conditional reads every 60 s. |
 | Failure | A replica that starts from its file serves the last policy it saw. A revoked token is honored until the next snapshot. |
@@ -337,8 +337,8 @@ that the record names as its home; this page holds the reasons only.
 | Field | Record |
 |---|---|
 | Problem | A sandbox must not be declared gone because its node is slow or partitioned. |
-| Baseline | The reap writes a tombstone only when the node is silent past `evict_after`, expiry plus skew has passed, a fresh probe failed, fewer than 30 % of probes failed (once at least 4 did), and the round wrote fewer than 64. The tenure fence is checked again in the tombstone transaction. Home: [control-plane/workers.md](../control-plane/workers.md#lost-node-reap). |
-| Alternatives | Timeout as death. |
+| Baseline | The reap writes a tombstone only when the node is silent past `evict_after`, expiry plus skew has passed, the node is unreachable now, fewer than 30 % of the nodes gave no answer (once at least 4 gave none), and the round wrote fewer than 64. Unreachable is a probe that a held stream left unanswered or, with no stream, two dials in a row that nothing answered and API servers that did not hear the node either. The tenure fence is checked again in the tombstone transaction. Home: [control-plane/workers.md](../control-plane/workers.md#lost-node-reap). |
+| Alternatives | Timeout as death. Evidence from a held stream only: a host without power holds none, so its sandboxes are never ended. |
 | Cost | A lost node's sandboxes stay `503` until the reap's gates pass. |
 | Failure | A mass failure stops the reap at its round bound instead of tombstoning a healthy cell. |
 | Evidence | Evidence (sandbox-lab): CP-DR-10, CP-DR-25, CP-DR-134, CP-DR-135; invariants T-1 to T-5. AgentRun adds the retirement tombstone of [D-20](register.md#deviations-from-sandbox-lab). |
@@ -363,13 +363,26 @@ that the record names as its home; this page holds the reasons only.
 | Field | Record |
 |---|---|
 | Problem | A list asked every node of the cell one after another. |
-| Baseline | 64 nodes at a time under one 2 s deadline (design goal, not measured); the page reports `unreached_nodes` and `anchors_unread` instead of being silently partial. Home: [contracts/api/sandboxes.md](../contracts/api/sandboxes.md). |
+| Baseline | Only the nodes whose roster names the tenant, 64 at a time under one 2 s deadline for the page; the page merges by sandbox ID, its cursor is the last ID given, and it reports `unreached_nodes` and `anchors_unread` instead of being silently partial. Home: [contracts/api/sandboxes.md](../contracts/api/sandboxes.md). |
 | Alternatives | Asking every node; a list from a central index (a store on the read path). |
 | Cost | One call for each node that may hold the tenant. |
-| Failure | A slow node appears in `unreached_nodes`. |
+| Failure | A slow node is counted in `unreached_nodes`, and asked again by the next page. |
 | Evidence | Evidence (sandbox-lab): DR-198, CP-DR-101, issue 112. |
 | Qualification | A list test with one node partitioned. |
 | Reversal | None. |
+
+### CP-28. The browser's RDP client is the web component of IronRDP
+
+| Field | Record |
+|---|---|
+| Problem | A page needs a canvas, keyboard and pointer mapping, a decoder and the RDP security exchange. The repository has the protocol core of a page (`agentrun-desktop-web`), and none of these. |
+| Baseline | The page embeds the published packages `@devolutions/iron-remote-desktop` 0.12.1 and `@devolutions/iron-remote-desktop-rdp` 0.9.0, pinned by version and digest. The component opens the WebSocket and writes the RDCleanPath frame; the page gives it the access as its token, and the login. Home: [control-plane/desktop-gateway.md](../control-plane/desktop-gateway.md#browser-client). |
+| Alternatives | A client of our own on the `ironrdp-*` crates: it would compare the certificate's pin a second time in the browser before it lends the password, and it needs own drawing and input mapping. A canvas client in JavaScript: a second RDP implementation. |
+| Cost | The page trusts the gateway's check of the pin. Its policy allows inline styles, which run no code. |
+| Failure | A gateway that lies about the pin is not seen by the page. The gateway ends the guest's TLS and could read a session in any case; CredSSP never gives it the password in clear text. |
+| Evidence | A headless browser opened the built page under the gateway's own headers with no policy violation, and the client reached CredSSP with a fake guest. |
+| Qualification | A session on a Windows guest of a real node ([implementation/acceptance.md](../implementation/acceptance.md)). |
+| Reversal | A second check of the pin in the browser becomes necessary, or the packages are no longer published. `agentrun-desktop-web` then drives an own client. |
 
 ## Difficulties
 

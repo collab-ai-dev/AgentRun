@@ -29,6 +29,14 @@ pub struct TemplateVersion {
     pub published: bool,
     #[serde(rename = "startups")]
     pub startups: Vec<models::StartupCheckpoint>,
+    /// The node classes of the cell and whether a startup checkpoint of the version restores on each. Counted at the read from the nodes that take the caller's creates now; absent where this replica hears no node.
+    #[serde(rename = "coverage", skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<Vec<models::TemplateCoverage>>,
+    /// The root disk's size in bytes: what each start of the version is charged at least.
+    #[serde(rename = "virtual_size")]
+    pub virtual_size: u64,
+    #[serde(rename = "runtime", skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<models::TemplateRuntime>,
     #[serde(rename = "created_at_ms")]
     pub created_at_ms: u64,
 }
@@ -47,6 +55,7 @@ impl TemplateVersion {
         tools_release: Option<String>,
         published: bool,
         startups: Vec<models::StartupCheckpoint>,
+        virtual_size: u64,
         created_at_ms: u64,
     ) -> TemplateVersion {
         TemplateVersion {
@@ -61,6 +70,9 @@ impl TemplateVersion {
             tools_release,
             published,
             startups,
+            coverage: None,
+            virtual_size,
+            runtime: None,
             created_at_ms,
         }
     }

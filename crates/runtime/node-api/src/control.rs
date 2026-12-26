@@ -46,8 +46,9 @@ use crate::error::{
     IdentitySnafu, NodeApiError, Result, StaleInstanceSnafu, StaleRunSnafu, StoreSnafu,
     UnknownActionSnafu,
 };
+use crate::facts::inventory::check_kind;
 use crate::record::{
-    Owner, created_record, disk_mib, node_record, node_state, parse_uuid, resume_ready,
+    Owner, beside, created_record, node_record, node_state, parse_uuid, resume_ready,
     served_from_of, spelled,
 };
 use crate::resolve::ArtifactResolver;
@@ -142,6 +143,7 @@ impl ControlVerbs {
                 "/internal/v1/condemnations/{origin_id}/{condemnation_id}",
                 put(condemnation::<D>).delete(condemnation_forget::<D>),
             )
+            .route("/internal/v1/objects:verify", post(objects_verify::<D>))
             .route(
                 "/internal/v1/network-policies:prepare",
                 post(network_policies_prepare::<D>),
@@ -160,8 +162,8 @@ impl ControlVerbs {
     }
 }
 
-/// The process's metrics: the engine states its gauges in the reads lane first. A lane that
-/// closed for the stop leaves them as the last tick stated them.
+/// The process's metrics: the engine states its gauges in the reads lane first, and reads there
+/// what each VMM uses. A lane that closed for the stop leaves them as they were last stated.
 async fn metrics_read<D: Driver + 'static>(
     shared: &Shared<D>,
     registry: &'static Registry,
@@ -169,6 +171,7 @@ async fn metrics_read<D: Driver + 'static>(
     let noted = shared
         .run(LaneKind::Reads, |engine| {
             engine.note_state();
+            engine.note_usage();
             Ok(())
         })
         .await;
@@ -295,7 +298,7 @@ fn record_of<D: Driver + 'static>(
     view: &SandboxView,
     owner: &Owner,
 ) -> Result<internal::NodeSandboxRecord> {
-    node_record(view, owner, disk_mib(engine, view))
+    node_record(view, owner, beside(engine, view))
 }
 
 /// Runs a mutation of `sandbox` in `lane` and answers the record it leaves.
@@ -379,7 +382,7 @@ async fn create_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -> R
         .run(LaneKind::Starts, move |engine| {
             let outcome = start_workload(engine, resolver.as_deref(), start)?;
             let view = &outcome.sandbox;
-            let record = created_record(view, &owner, disk_mib(engine, view), restarted)?;
+            let record = created_record(view, &owner, beside(engine, view), restarted)?;
             Ok((
                 internal::NodeCreateResponse {
                     outcome: internal::NodeCreateOutcome::Ready,
@@ -413,7 +416,6 @@ pub(crate) fn registered_pull<D: Driver + 'static>(
     template: &internal::RegisteredTemplateRef,
     reference: &str,
     budget: std::time::Duration,
-    start: Option<&serde_json::Value>,
 ) -> Result<Option<agentrun_node::TemplatePull>> {
     if engine.holds_template(reference) {
         return Ok(None);
@@ -423,10 +425,7 @@ pub(crate) fn registered_pull<D: Driver + 'static>(
         .context(crate::error::ResolveSnafu {
             what: "a registered template",
         })
-        .and_then(|mut root| {
-            root.template.start = start.cloned();
-            Ok(engine.registered_pull(root)?)
-        });
+        .and_then(|root| Ok(engine.registered_pull(root)?));
     if let Err(error) = &pulled {
         tracing::warn!(template = %reference, %error, "a registered template's pull is refused");
     }
@@ -442,12 +441,11 @@ fn boot_pull<D: Driver + 'static>(
     resolver: Option<&dyn ArtifactResolver>,
     template: &internal::RegisteredTemplateRef,
     create: &mut CreateRequest,
-    start: Option<&serde_json::Value>,
 ) -> Result<Option<agentrun_node::TemplatePull>> {
     let StartSource::Template { reference } = &create.source else {
         return Err(NodeApiError::invalid("a boot names its template"));
     };
-    let pull = registered_pull(engine, resolver, template, reference, create.budget, start)?;
+    let pull = registered_pull(engine, resolver, template, reference, create.budget)?;
     if pull.is_none() {
         let started = std::time::Instant::now();
         engine.hold_pinned_files(template, create.budget)?;
@@ -488,17 +486,19 @@ pub(crate) fn start_workload<D: Driver + 'static>(
         registered,
         warm,
         closure,
+        unbound,
     } = start;
+    if unbound.is_some() {
+        return Err(NodeApiError::invalid(
+            "a start runs once the policies of its network are read",
+        ));
+    }
     if let Some(build) = warm {
         let pull = match registered {
             None => None,
-            Some(Registered::Template(template)) => boot_pull(
-                engine,
-                resolver,
-                &template,
-                &mut create,
-                options.start.as_ref(),
-            )?,
+            Some(Registered::Template(template)) => {
+                boot_pull(engine, resolver, &template, &mut create)?
+            }
             // Stock restored from a registered template's startup checkpoint: the node that
             // holds it restores it as it lies, any other fetches it as a restore does.
             Some(Registered::Snapshot(source, template)) => {
@@ -533,13 +533,7 @@ pub(crate) fn start_workload<D: Driver + 'static>(
     match registered {
         None => Ok(engine.create_placed(create, options)?),
         Some(Registered::Template(template)) => {
-            let pulled = boot_pull(
-                engine,
-                resolver,
-                &template,
-                &mut create,
-                options.start.as_ref(),
-            )?;
+            let pulled = boot_pull(engine, resolver, &template, &mut create)?;
             match pulled {
                 Some(pull) => Ok(engine.create_pulling_with(create, pull, options)?),
                 None => Ok(engine.create_placed(create, options)?),
@@ -638,7 +632,7 @@ pub(crate) fn resolve_published<D: Driver + 'static>(
     let mut waits = None;
     if let Some(template) = template {
         let reference = template.artifact_id.clone();
-        if let Some(pull) = registered_pull(engine, resolver, template, &reference, left(), None)? {
+        if let Some(pull) = registered_pull(engine, resolver, template, &reference, left())? {
             if engine.serve_images_for_restore(&pull, remote.served.as_mut(), options, left())? {
                 engine.pull_in_background(pull, crate::distribution::PULL_BUDGET);
             } else {
@@ -772,7 +766,10 @@ async fn patch_inner<D: Driver + 'static>(
     let patch = PatchRequest {
         mutation,
         labels: request.labels.map(|labels| labels.into_iter().collect()),
-        lifecycle: request.effective_lifecycle.as_ref().map(lifecycle_policy),
+        lifecycle: request
+            .lifecycle
+            .as_ref()
+            .map(crate::start::lifecycle_patch),
     };
     record_verb(
         shared,
@@ -1094,23 +1091,11 @@ where
         .run(LaneKind::Starts, move |engine| {
             let replayed = journaled(engine, &sandbox, &mutation.operation_id, &mutation.digest)?;
             let view = call(engine)?;
-            let ready = resume_ready(&view, &owner, disk_mib(engine, &view))?;
-            Ok((restarted_ready(ready, restarted), replayed))
+            let ready = resume_ready(&view, &owner, beside(engine, &view), restarted)?;
+            Ok((ready, replayed))
         })
         .await?;
     Ok(replayable(StatusCode::OK, &ready, replayed))
-}
-
-/// `ready`, answering a started application where the verb replaced it: a ready guest started
-/// it anew, whether the run restored the guest or booted it cold.
-fn restarted_ready(
-    mut ready: internal::NodeResumeReady,
-    restarted: bool,
-) -> internal::NodeResumeReady {
-    if restarted {
-        ready.application_start = internal::ApplicationStart::Started;
-    }
-    ready
 }
 
 async fn resume<D: Driver + 'static>(
@@ -1148,15 +1133,17 @@ async fn resume<D: Driver + 'static>(
                 return Ok(None);
             };
             match archived_replay(&view, &mutation) {
-                Some(Ok(())) => Ok(Some(resume_ready(&view, &owner, disk_mib(engine, &view))?)),
+                // The replay answers as the restore it replays did.
+                Some(Ok(())) => {
+                    let known = beside(engine, &view);
+                    resume_ready(&view, &owner, known, restart_application).map(Some)
+                }
                 Some(Err(error)) => Err(error),
                 None => Ok(None),
             }
         })
         .await?;
     if let Some(ready) = restored {
-        // The replay answers as the restore it replays did.
-        let ready = restarted_ready(ready, restart_application);
         return Ok(replayable(StatusCode::OK, &ready, true));
     }
     ready_verb(
@@ -1241,9 +1228,6 @@ async fn resize<D: Driver + 'static>(
     .await
 }
 
-/// The longest running time a lifecycle names, in seconds.
-const MAX_TTL_SECS: u64 = 604_800;
-
 /// The engine's create of an archived resume's restore.
 fn restore_create<D: Driver + 'static>(
     engine: &Engine<D>,
@@ -1285,7 +1269,7 @@ fn restore_create<D: Driver + 'static>(
 /// it. None where the restore starts the TTL again, and for a deadline past the longest TTL,
 /// which no run counts down.
 fn kept_deadline(request: &internal::NodeRestoreRequest, now_ms: i64) -> Option<i64> {
-    let longest = i64::try_from(MAX_TTL_SECS).unwrap_or(i64::MAX) * 1_000;
+    let longest = i64::try_from(agentrun_domain::TTL_SECS_MAX).unwrap_or(i64::MAX) * 1_000;
     (request.expiry == Some(internal::RestoreExpiry::Inherited)
         && request.expires_at > 0
         && request.expires_at.saturating_sub(now_ms) <= longest)
@@ -1302,6 +1286,7 @@ async fn restore<D: Driver + 'static>(
     if InstanceId::from_uuid(request.instance_uid) != shared.engine.identity().instance() {
         return StaleInstanceSnafu.fail();
     }
+    check_kind(&shared.engine, &shared.settings, request.virt)?;
     let activation_pause = request.activation == Some(internal::RestoreActivation::Pause);
     // The application is replaced once the restored guest is ready, under the environment its
     // memory kept; a restore that stays paused runs no application to replace.
@@ -1354,13 +1339,19 @@ async fn restore<D: Driver + 'static>(
             spec.exports.as_ref(),
         ),
         archive_target: Some(request.archive_target.to_string()),
-        archive_after_secs: request.archive_after_secs.filter(|secs| *secs > 0),
+        archive_after_secs: request.archive_after_secs,
         replica_period_secs: request.replica_period_secs,
         activation_pause,
+        inbound_hold: request.inbound_hold,
         deadline_ms: kept_deadline(&request, shared.engine.now_ms()),
+        created_at_ms: Some(spec.created_at),
         restart_application,
         diagnostics,
         roots: crate::start::root_set(&request.rootfs),
+        envd: spec.envd.clone().map(|daemon| agentrun_node::EnvdDefaults {
+            user: daemon.user,
+            workdir: daemon.cwd,
+        }),
         ..StartOptions::default()
     };
     let resolver = shared.settings.resolver.clone();
@@ -1371,27 +1362,23 @@ async fn restore<D: Driver + 'static>(
             let artifact = descriptor_artifact(&request.source)?;
             // The kept copy restores as it lies; a checkpoint the node does not hold is
             // fetched from its publication.
-            let remote = if engine.holds_artifact(&artifact) {
-                None
-            } else {
-                match resolver.as_deref() {
-                    Some(resolver) => Some(
-                        resolver
-                            .checkpoint(&request.source, sandbox, deadline_of(create.budget))
-                            .context(crate::error::ResolveSnafu {
-                                what: "an archived checkpoint",
-                            })?,
-                    ),
-                    None => None,
-                }
+            let resolve = |left| {
+                let resolver = resolver.as_deref();
+                let Some(resolver) = resolver.filter(|_| !engine.holds_artifact(&artifact)) else {
+                    return Ok(None);
+                };
+                let closure = resolver
+                    .checkpoint(&request.source, sandbox, deadline_of(left))
+                    .context(crate::error::ResolveSnafu {
+                        what: "an archived checkpoint",
+                    })?;
+                Ok::<_, NodeApiError>(Some(closure))
             };
-            let outcome = engine.restore_archived(create, lease, remote, options)?;
+            let outcome = engine.restore_archived_from(create, lease, options, resolve)?;
             let view = outcome.sandbox;
-            let ready = resume_ready(&view, &owner, disk_mib(engine, &view))?;
-            Ok((
-                restarted_ready(ready, restart_application),
-                outcome.replayed,
-            ))
+            let known = beside(engine, &view);
+            let ready = resume_ready(&view, &owner, known, restart_application)?;
+            Ok((ready, outcome.replayed))
         })
         .await?;
     Ok(replayable(StatusCode::OK, &ready, replayed))
@@ -1411,7 +1398,7 @@ async fn restore_status<D: Driver + 'static>(
             let ready = match state {
                 RestoreStatus::Running => {
                     let view = engine.get(sandbox)?;
-                    Some(resume_ready(&view, &owner, disk_mib(engine, &view))?)
+                    Some(resume_ready(&view, &owner, beside(engine, &view), false)?)
                 }
                 _ => None,
             };
@@ -1439,19 +1426,17 @@ async fn fence_restore<D: Driver + 'static>(
     let owner = shared.owner.clone();
     let answer = shared
         .run(LaneKind::Mutations, move |engine| {
-            Ok(match engine.fence_restore(sandbox, tenancy)? {
-                FenceOutcome::Fenced => internal::NodeRestoreFenceAnswer {
-                    outcome: internal::NodeRestoreFenceOutcome::Fenced,
-                    ready: None,
-                },
+            let (outcome, ready) = match engine.fence_restore(sandbox, tenancy)? {
+                FenceOutcome::Fenced => (internal::NodeRestoreFenceOutcome::Fenced, None),
+                FenceOutcome::Failed => (internal::NodeRestoreFenceOutcome::Failed, None),
+                FenceOutcome::Restoring => (internal::NodeRestoreFenceOutcome::Restoring, None),
                 FenceOutcome::Restored => {
                     let view = engine.get(sandbox)?;
-                    internal::NodeRestoreFenceAnswer {
-                        outcome: internal::NodeRestoreFenceOutcome::Running,
-                        ready: Some(resume_ready(&view, &owner, disk_mib(engine, &view))?),
-                    }
+                    let ready = resume_ready(&view, &owner, beside(engine, &view), false)?;
+                    (internal::NodeRestoreFenceOutcome::Running, Some(ready))
                 }
-            })
+            };
+            Ok(internal::NodeRestoreFenceAnswer { outcome, ready })
         })
         .await?;
     Ok(json(StatusCode::OK, &answer))
@@ -1553,6 +1538,7 @@ async fn warm_take_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -
             error: stock_held.then(|| internal::InternalError {
                 code: internal::InternalErrorCode::StockHeld,
                 message: "a probe holds the idle stock of the key".to_owned(),
+                public_detail: None,
                 retryable: true,
                 request_id: crate::answer::request_id(),
             }),
@@ -1751,6 +1737,7 @@ async fn disposition_inner<D: Driver + 'static>(
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or_default()
                             .to_owned(),
+                        public_detail: None,
                         retryable: value
                             .get("retryable")
                             .and_then(serde_json::Value::as_bool)
@@ -2030,6 +2017,9 @@ async fn materialize_inner<D: Driver + 'static>(
     }
     let sandbox = sandbox_id(&request.sandbox_id)?;
     check_tenant(&sandbox, &request.tenant_id)?;
+    if let Err(error) = check_kind(&shared.engine, &shared.settings, request.virt) {
+        return Ok(json(StatusCode::OK, &rejected(request.slot, &error)));
+    }
     crate::start::ensure_policies(
         &shared.settings.native(),
         shared.settings.policy_sync.as_ref(),
@@ -2069,6 +2059,8 @@ async fn materialize_inner<D: Driver + 'static>(
         options: StartOptions {
             network,
             archive_target: Some(request.archive_target.to_string()),
+            archive_after_secs: request.archive_after_secs,
+            replica_period_secs: request.replica_period_secs,
             fork_child: true,
             roots: crate::start::root_set(&request.rootfs),
             ..StartOptions::default()
@@ -2076,6 +2068,7 @@ async fn materialize_inner<D: Driver + 'static>(
         registered: Some(Registered::Snapshot(Box::new(request.source.clone()), None)),
         warm: None,
         closure: None,
+        unbound: None,
     };
     let resolver = shared.settings.resolver.clone();
     let owner = shared.owner.clone();
@@ -2092,23 +2085,21 @@ async fn materialize_inner<D: Driver + 'static>(
             sandbox: Some(record),
             error: None,
         },
-        Err(error) if refused_before_start(&error) => {
-            let wire = node_answer(&error, OperationKind::Create);
-            internal::NodeMaterializeResult {
-                outcome: internal::NodeMaterializeOutcome::Rejected,
-                slot,
-                sandbox: None,
-                error: Some(internal::InternalError {
-                    code: wire.code,
-                    message: wire.message,
-                    retryable: wire.retryable,
-                    request_id: crate::answer::request_id(),
-                }),
-            }
-        }
+        Err(error) if refused_before_start(&error) => rejected(slot, &error),
         Err(error) => return Err(error),
     };
     Ok(json(StatusCode::OK, &result))
+}
+
+/// A child that this node refused, with its error.
+fn rejected(slot: u32, error: &NodeApiError) -> internal::NodeMaterializeResult {
+    let wire = node_answer(error, OperationKind::Create);
+    internal::NodeMaterializeResult {
+        outcome: internal::NodeMaterializeOutcome::Rejected,
+        slot,
+        sandbox: None,
+        error: Some(wire.body(crate::answer::request_id())),
+    }
 }
 
 /// Whether a child's start was refused before it took any effect: a refusal the node answers
@@ -2603,13 +2594,11 @@ async fn template_targets<D: Driver + 'static>(
 /// The class the node lays out pushed startup checkpoints of, and the planes it serves them by.
 fn node_class<D: Driver + 'static>(shared: &Shared<D>) -> crate::startups::NodeClass {
     let settings = &shared.settings;
+    let (current, mut cpu_templates) =
+        crate::facts::inventory::cpu_templates(&shared.engine, settings);
+    cpu_templates.push(current);
     crate::startups::NodeClass {
-        cpu_templates: crate::facts::inventory::cpu_templates(&shared.engine, settings).map(
-            |(current, mut qualified)| {
-                qualified.push(current);
-                qualified
-            },
-        ),
+        cpu_templates: Some(cpu_templates),
         restore_format: crate::facts::inventory::restore_format(&shared.engine),
         agent_wires: settings.agent_wires.clone(),
         origins: settings.origins.clone(),
@@ -2645,6 +2634,12 @@ async fn prepare_startup_inner<D: Driver + 'static>(
         .build_images(request.hydrate.unwrap_or(true))?;
     let identity = shared.engine.identity();
     let order = crate::prepare::order_of(&request, identity.instance(), identity.node_tag())?;
+    let (current, _) = crate::facts::inventory::cpu_templates(&shared.engine, &shared.settings);
+    crate::prepare::check_class(
+        request.class.as_ref(),
+        &crate::facts::inventory::restore_format(&shared.engine),
+        &current,
+    )?;
     let tenant = order.sandbox.tenant();
     let budget = Duration::from_millis(request.workload.budget_ms);
     crate::start::ensure_policies(
@@ -2740,7 +2735,6 @@ fn artifact_of(target: &str) -> Result<agentrun_identity::ArtifactId> {
     agentrun_identity::ArtifactId::parse(target).context(IdentitySnafu { what: "artifact" })
 }
 
-/// The wire status of a publication job.
 /// The shape a publication's checkpoint was captured at: vCPUs, memory and disk in MiB, where
 /// the node holds its record.
 type CapturedShape = Option<(u32, u64, u64)>;
@@ -2752,9 +2746,26 @@ fn captured_shape<D: Driver + 'static>(engine: &Engine<D>, artifact: &ArtifactId
         .map(|record| (record.size.vcpus(), record.size.mem_mib(), record.disk_mib))
 }
 
+/// This node as a holder of what it publishes, where its remote process serves its peers: a child
+/// on another node reads from it from its first read, before any discovery.
+fn as_holder<D: Driver + 'static>(shared: &Shared<D>) -> Option<internal::PeerHolder> {
+    let endpoint = shared.settings.peer_endpoint.get()?;
+    let identity = shared.engine.identity();
+    Some(internal::PeerHolder {
+        instance: internal::NodeInstanceKey {
+            node_id: identity.node_id().to_string(),
+            instance_uid: identity.instance().uuid(),
+        },
+        endpoint_id: endpoint.endpoint_id,
+        direct_addresses: endpoint.direct_addresses,
+    })
+}
+
+/// The wire status of a publication job.
 fn publication_wire(
     status: &PublicationStatus,
     shape: CapturedShape,
+    holder: Option<internal::PeerHolder>,
 ) -> internal::NodePublicationStatus {
     let content = status.content.as_ref();
     let phase = match status.phase {
@@ -2807,8 +2818,9 @@ fn publication_wire(
         copies: crate::cell::copy_list(&status.copies, |c| {
             (c.name.to_string(), c.copy.to_string(), c.new)
         }),
+        object_count: content.map(|content| content.objects),
         failure,
-        holder: None,
+        holder,
     }
 }
 
@@ -2828,13 +2840,37 @@ async fn publication_start<D: Driver + 'static>(
             OperationId::from_uuid(request.operation_id),
             PublicationKind::Snapshot,
         );
+        let stale = request.stale.as_deref().map(|names| {
+            crate::cell::object_names(names)
+                .ok_or_else(|| NodeApiError::invalid("a stale object's name does not parse"))
+        });
+        let stale = stale.transpose()?;
         let (status, shape) = shared
             .run(LaneKind::Mutations, move |engine| {
-                let status = engine.ensure_publication(order)?;
+                if request.ready == Some(true) {
+                    let known = engine.publication_status(artifact)?.is_some();
+                    return if known {
+                        Ok((engine.publication_readied(artifact)?, None))
+                    } else {
+                        let what = format!("a publication job of {artifact}");
+                        Err(NodeApiError::not_found(what))
+                    };
+                }
+                let mut status = engine.ensure_publication(order)?;
+                // A commit of the published root was refused: its send is owed again.
+                if let Some(stale) = stale
+                    && engine.publication_stale(artifact, &stale)?
+                {
+                    status = engine.publication_status(artifact)?.unwrap_or(status);
+                }
                 Ok((status, captured_shape(engine, &artifact)))
             })
             .await?;
-        Ok(json(StatusCode::OK, &publication_wire(&status, shape)))
+        let holder = as_holder(&shared);
+        Ok(json(
+            StatusCode::OK,
+            &publication_wire(&status, shape, holder),
+        ))
     }
     .await;
     answer(result, OperationKind::Other)
@@ -2854,7 +2890,11 @@ async fn publication_status<D: Driver + 'static>(
             .await?;
         let status = status
             .ok_or_else(|| NodeApiError::not_found(format!("a publication job of {target}")))?;
-        Ok(json(StatusCode::OK, &publication_wire(&status, shape)))
+        let holder = as_holder(&shared);
+        Ok(json(
+            StatusCode::OK,
+            &publication_wire(&status, shape, holder),
+        ))
     }
     .await;
     answer(result, OperationKind::Other)
@@ -2890,7 +2930,7 @@ async fn publication_cancel<D: Driver + 'static>(
             })
             .await?
             .ok_or_else(|| NodeApiError::not_found(format!("a publication job of {target}")))?;
-        Ok(json(StatusCode::OK, &publication_wire(&status, None)))
+        Ok(json(StatusCode::OK, &publication_wire(&status, None, None)))
     }
     .await;
     answer(result, OperationKind::Other)
@@ -2968,9 +3008,10 @@ async fn condemnation<D: Driver + 'static>(
             internal::CondemnationMode::Observe => CondemnationMode::Observe,
             internal::CondemnationMode::Enforce => CondemnationMode::Enforce,
         };
+        let candidates = crate::cell::condemned(&request.candidates)?;
         let claimed = shared
             .run(LaneKind::Mutations, move |engine| {
-                Ok(engine.hold_condemnation(&origin, id, mode, request.candidates)?)
+                Ok(engine.hold_condemnation(&origin, id, mode, candidates)?)
             })
             .await?;
         let identity = shared.engine.identity();
@@ -3003,6 +3044,30 @@ async fn condemnation_forget<D: Driver + 'static>(
             })
             .await?;
         Ok(StatusCode::NO_CONTENT.into_response())
+    }
+    .await;
+    answer(result, OperationKind::Other)
+}
+
+/// `objects:verify`: reads copies at the node's durable origin whole, and answers the names whose
+/// copy holds their bytes.
+async fn objects_verify<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        let request: internal::NodeObjectVerification = decode(&body)?;
+        let Some(objects) = &shared.settings.object_checks else {
+            return Err(NodeApiError::refused(
+                agentrun_error::InternalCode::ArtifactUnavailable,
+                "the node reads no durable origin",
+            ));
+        };
+        let verified = objects.verify(request).await?;
+        Ok(json(
+            StatusCode::OK,
+            &internal::NodeObjectsVerified { verified },
+        ))
     }
     .await;
     answer(result, OperationKind::Other)

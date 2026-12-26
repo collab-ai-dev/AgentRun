@@ -162,12 +162,8 @@ teardown() {
   acc_scratch_destroy "${firecracker}"
   acc_cgroup_tree_destroy "${report_dir}/node.log"
   acc_native_net_destroy "${report_dir}/node.log"
-  if (( ACC_FAILURES > 0 )); then
-    acc_note "RESULT  ${ACC_FAILURES} step(s) failed; report in ${report_dir}"
-    exit 1
-  fi
-  acc_note "RESULT  aio acceptance passed; report in ${report_dir}"
-  exit 0
+  acc_result "aio acceptance" "${report_dir}"
+  exit $?
 }
 
 acc_scratch_create "${image}" "${mount_dir}" "${size}"
@@ -330,6 +326,8 @@ acc_wait_port "${node_port}" node 240 \
   || acc_die "the node did not listen: $(tail -n 3 "${report_dir}/node.log" | tr '\n' ' ')"
 acc_wait_ready "${node_port}" node 240 \
   || acc_die "the node did not become ready: $(tail -n 3 "${report_dir}/node.log" | tr '\n' ' ')"
+acc_wait_templates "${report_dir}/node.log" \
+  || acc_fail "the node does not hold every template of its file"
 
 # --- helpers ------------------------------------------------------------------------------------
 

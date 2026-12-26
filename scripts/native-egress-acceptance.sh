@@ -280,15 +280,8 @@ teardown() {
   acc_scratch_destroy "${firecracker}" ${cloud_hv:+"${cloud_hv}"}
   acc_cgroup_tree_destroy "${report_dir}/node.log"
   acc_native_net_destroy "${report_dir}/node.log" "${node_config}"
-  local unported
-  unported="$(acc_unported_list)"
-  [[ -n "${unported}" ]] && acc_note "not yet ported: ${unported}"
-  if (( ${ACC_FAILURES:-0} > 0 )); then
-    acc_note "RESULT ${ACC_FAILURES} step(s) failed; report in ${report_dir}"
-    exit 1
-  fi
-  acc_note "RESULT native egress acceptance passed; report in ${report_dir}"
-  exit 0
+  acc_result "native egress acceptance" "${report_dir}"
+  exit $?
 }
 
 acc_scratch_create "${image}" "${mount_dir}" "${size}" \
@@ -449,15 +442,18 @@ start_node() {
     "${bin}/agentrund" --config "${node_config}"
   acc_wait_port "${node_port}" node 240 || return 1
   acc_wait_ready "${node_port}" node 120 || return 1
+  acc_wait_templates "${report_dir}/node.log" || return 1
 }
 last_lines() { # <log> [count]
   tail -"${2:-3}" "$1" 2>/dev/null | tr '\n' ' '
 }
 
+asked_file="${report_dir}/create-asked-at" # when the last create was asked, in ms
 # One attempt and no retry: a create asked the moment the node reports ready must be served.
 # Its refusal goes to standard error, because the caller captures standard output as the id.
 create_guest() {
   local answer id
+  date +%s%3N > "${asked_file}"
   answer="$(tenant --attempts 1 sandbox create --template acceptance --vcpus 1 --mem-mib 512 2>&1)"
   printf '%s\n' "${answer}" >> "${report_dir}/cli.log"
   id="$(sandbox_id <<< "${answer}")"
@@ -468,9 +464,16 @@ create_guest() {
   printf '%s\n' "${id}"
 }
 
-since_connected_unported() { # <step>
-  acc_unported "$1: how long after the network process heard from the control process it was asked" \
-    "agentrund net logs no line when a control process connects to its channel"
+since_connected() { # <step>: how long before the create of ${asked_file} the control process was heard
+  local line heard asked
+  line="$(acc_log_plain "${report_dir}/net.log" | grep -F "a control process is connected" | tail -1)"
+  heard="$(date -d "${line%% *}" +%s%3N 2>/dev/null)"
+  asked="$(cat "${asked_file}" 2>/dev/null)"
+  if [[ -n "${line}" && "${heard}" =~ ^[0-9]+$ && "${asked}" =~ ^[0-9]+$ ]]; then
+    acc_note "$1: asked $(( asked - heard )) ms after the network process heard from the control process"
+  else
+    acc_fail "$1: the network process named no control process that connected"
+  fi
 }
 
 # Bindings in the node's policy table: one element for each guest generation's IPv4 address,
@@ -1344,7 +1347,7 @@ def take():
     return {"request_id": next(ids), "expected_instance": instance, "operation_id": next(ids),
             "tenant_id": tenant, "key": key, "resources": record["resources"],
             "effective_lifecycle": record["effective_lifecycle"], "network": network,
-            "labels": {}, "source_policy": None}
+            "labels": {}}
 
 
 (root / "warm-create-body.json").write_text(json.dumps(create, indent=2) + "\n")
@@ -1555,7 +1558,7 @@ fi
 # A first guest.
 first="$(create_guest)" || acc_die "a sandbox did not boot"
 acc_pass "${first} booted"
-since_connected_unported "${first}'s create"
+since_connected "${first}'s create"
 expect_bound "the guest is bound in the node's table while it runs" 1
 
 # The gateway is a permanent neighbour before the guest sent anything.
@@ -1614,7 +1617,7 @@ acc_stop_checked node
 start_node || acc_die "the node did not listen after its restart: $(last_lines "${report_dir}/node.log")"
 second="$(create_guest)" || acc_die "a second sandbox did not boot right after the restart"
 acc_pass "${second} booted beside ${first}"
-since_connected_unported "${second}'s create, right after the control process restarted"
+since_connected "${second}'s create, right after the control process restarted"
 expect_bound "the first guest is still bound after the node restarted, and the second joined it" 2
 egress "after the node restarted" "${first}"
 egress "the second guest" "${second}"
@@ -1915,7 +1918,12 @@ done
 timings > "${report_dir}/timings-after.txt"
 acc_note "forty creates took $(( create_ns / 1000000 )) ms and forty kills $(( kill_ns / 1000000 )) ms, as the command line saw them"
 acc_note "forty read-only requests (sandbox list), made the same way, took $(( list_ns / 1000000 )) ms: what the command line and the request cost with no work done"
-acc_unported "the server-side create time of the population" "agentrund's create answer carries no server timing, and the agentrun command line prints no response meta"
+server_creates="$(timing_summary "${report_dir}/timings-before.txt" "${report_dir}/timings-after.txt" | grep -F 'operation="vmm_create"')"
+if [[ "${server_creates}" =~ :\ ([0-9]+)\ samples ]] && (( BASH_REMATCH[1] >= 40 )); then
+  acc_pass "the node timed the population's creates itself: ${server_creates#timing }"
+else
+  acc_fail "the node timed ${server_creates:-no create} of the population's forty"
+fi
 note_lines "$(timing_summary "${report_dir}/timings-before.txt" "${report_dir}/timings-after.txt")"
 
 # Concurrent creates and kills.

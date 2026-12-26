@@ -1,7 +1,11 @@
 use agentrun_internal_api::models::{InternalErrorCode, ReapLeaseClaim};
 
+use std::time::Duration;
+
 use super::*;
+use crate::Simulation;
 use crate::exec::poll_once;
+use crate::workload::{SimConfig, Workload};
 
 fn store() -> SimStore {
     SimStore::open(SimClock::new(), SimRng::new(1)).unwrap()
@@ -13,6 +17,7 @@ fn claim(store: &SimStore, holder: &str) -> CallResult<ReapLease> {
         &ReapLeaseClaim {
             holder: holder.to_owned(),
             lease_ttl_secs: 15,
+            release: None,
         },
     ))
     .unwrap()
@@ -94,4 +99,27 @@ fn tenants_register_under_the_runs_ids_and_policies_and_profiles_land() {
     );
     let read = poll_once(store.policy_snapshot(None)).unwrap().unwrap();
     assert!(matches!(read, PolicyRead::Changed(_)));
+}
+
+/// The digest of what a run did, on SQLite or on the PostgreSQL at `store_url`.
+fn digest(workload: Workload, store_url: Option<String>) -> String {
+    let mut config = SimConfig::of(workload, 5);
+    config.load = Duration::from_secs(5);
+    config.settle = Duration::from_secs(30);
+    config.check_every_step = false;
+    config.servers.store_url = store_url;
+    let report = Simulation::new(config).unwrap().run().unwrap();
+    assert!(report.passed(), "{report}");
+    report.digest
+}
+
+#[test]
+fn a_run_on_postgresql_is_the_run_on_sqlite() {
+    let Ok(url) = std::env::var("AGENTRUN_TEST_POSTGRES_URL") else {
+        eprintln!("not run: AGENTRUN_TEST_POSTGRES_URL names no PostgreSQL database");
+        return;
+    };
+    for workload in [Workload::Store, Workload::Deadline] {
+        assert_eq!(digest(workload, None), digest(workload, Some(url.clone())));
+    }
 }

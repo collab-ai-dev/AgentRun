@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub(crate) mod cache_info;
+/// A guest's cache maintenance on read-only memory.
+pub mod cache_maintenance;
 mod fdt;
 /// Module for the global interrupt controller configuration.
 pub mod gic;

@@ -19,7 +19,7 @@ use agentrun_cp_api::derived::AnyBackend;
 use agentrun_cp_api::placement::{AdmittedTokens, Placer, TableMembership, WorkerPlacer};
 use agentrun_cp_api::server::{ApiServer, FileSecrets, Parts};
 use agentrun_cp_api::transport::HttpTransport;
-use agentrun_cp_derived::{DerivedConfig, MemoryBackend};
+use agentrun_cp_derived::{DerivedConfig, NoBackend};
 use agentrun_cp_placement::client::TlsDialer;
 use agentrun_cp_placement::worker::{
     PlacementWorker, SystemClock as WorkerClock, WorkerConfig, WorkerParts,
@@ -27,6 +27,7 @@ use agentrun_cp_placement::worker::{
 use agentrun_identity::SchedulerInstanceId;
 use agentrun_metrics::Registry;
 use agentrun_scheduling::{DomainId, PlacementSettings};
+use agentrun_secret_file::{NodeTokens, Token};
 use agentrun_tls::{
     ConnectorSettings, HopIdentity, HopListener, IdentityFiles, ListenerSettings, PeerCertificates,
     PooledConnector,
@@ -65,6 +66,11 @@ const WARM_TOKEN: &str = "warm-controller-token-0123456789";
 pub(crate) const MIGRATOR_TOKEN: &str = "migrator-token-0123456789";
 const TICKET_SEED: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
+/// Every metric of the cell's own processes, as a scrape writes them.
+pub fn scrape() -> String {
+    agentrun_metrics::TextEncoder::encode_to_string(&REGISTRY)
+}
+
 /// A CA and the identities it issues.
 pub struct Pki {
     ca_pem: String,
@@ -91,12 +97,19 @@ impl Pki {
 
     /// Writes `name`'s certificate, key and the CA under `dir`.
     fn identity(&self, dir: &Path, name: &str) -> Result<IdentityFiles, String> {
-        let mut params =
-            CertificateParams::new(vec!["localhost".to_owned()]).ctx("identity params")?;
+        self.identity_of(dir, name, &["localhost"])
+    }
+
+    /// As [`Pki::identity`], for the hosts `hosts`.
+    fn identity_of(&self, dir: &Path, name: &str, hosts: &[&str]) -> Result<IdentityFiles, String> {
+        let hosts: Vec<String> = hosts.iter().map(|&host| host.to_owned()).collect();
+        let mut params = CertificateParams::new(hosts).ctx("identity params")?;
         params
             .subject_alt_names
             .push(SanType::IpAddress(std::net::IpAddr::from([127, 0, 0, 1])));
         params.distinguished_name.push(DnType::CommonName, name);
+        // A strict verifier, as Python's since 3.13, takes no certificate without it.
+        params.use_authority_key_identifier_extension = true;
         params.extended_key_usages = vec![
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
@@ -123,9 +136,55 @@ pub struct StoreProcess {
     path: PathBuf,
     pub address: SocketAddr,
     stop: Option<CancellationToken>,
+    store: Option<agentrun_cp_store::Store>,
 }
 
 impl StoreProcess {
+    /// Moves every release `by` into the past, as if the time a released artifact still reaches
+    /// its objects had gone by.
+    pub fn age_releases(&self, by: Duration) -> Outcome {
+        use agentrun_cp_store::backend::{Access, Cond, Lock, Select, Tx, Value};
+        use agentrun_cp_store::schema::Table;
+
+        let store = self.store.as_ref().ok_or("the store does not serve")?;
+        let by = i64::try_from(by.as_millis()).map_err(|e| e.to_string())?;
+        let age = |tx: &mut dyn Tx| {
+            let released = Select::from(Table::Artifacts)
+                .when(Cond::Eq("state", Value::text("deleting")))
+                .lock(Lock::Update);
+            for row in tx.select(&released)? {
+                let id = Value::text(row.text("artifact_id")?);
+                let at = row.opt_int("deleted_at")?.unwrap_or_default() - by;
+                tx.update_where(
+                    Table::Artifacts,
+                    &[Cond::Eq("artifact_id", id)],
+                    &[("deleted_at", Value::Int(at))],
+                )?;
+            }
+            Ok(())
+        };
+        store
+            .call_blocking(Access::Write, &age)
+            .ctx("age the releases")
+    }
+
+    /// How many rows each table holds, by its name.
+    pub fn rows(&self) -> Result<Vec<(&'static str, i64)>, String> {
+        use agentrun_cp_store::backend::{Access, Tx};
+        use agentrun_cp_store::schema::Table;
+
+        let store = self.store.as_ref().ok_or("the store does not serve")?;
+        let count = |tx: &mut dyn Tx| {
+            Table::ALL
+                .iter()
+                .map(|table| Ok((table.def().name, tx.count(*table, &[])?)))
+                .collect()
+        };
+        store
+            .call_blocking(Access::Read, &count)
+            .ctx("count the store's rows")
+    }
+
     /// Opens the database and serves the store API.
     pub fn start(&mut self, runtime: &tokio::runtime::Runtime) -> Outcome {
         let settings = agentrun_cp_store::config::BackendSettings::Sqlite {
@@ -143,8 +202,10 @@ impl StoreProcess {
             STORE_SCRAPER_TOKEN.to_owned(),
         )
         .map_err(|e| format!("the store's tokens: {e:?}"))?;
+        let store = agentrun_cp_store::Store::new(db, agentrun_cp_store::CallBounds::default());
+        self.store = Some(store.clone());
         let state = agentrun_cp_store::http::AppState {
-            store: agentrun_cp_store::Store::new(db, agentrun_cp_store::CallBounds::default()),
+            store,
             tokens: Arc::new(tokens),
             registry: &REGISTRY,
         };
@@ -163,8 +224,10 @@ impl StoreProcess {
         Ok(())
     }
 
-    /// Stops serving: every call refused at the transport.
+    /// Stops serving: every call refused at the transport. The database is free once the last call
+    /// under way has ended.
     pub fn stop(&mut self) {
+        self.store = None;
         if let Some(stop) = self.stop.take() {
             stop.cancel();
         }
@@ -177,7 +240,7 @@ pub struct Replica {
     config_text: String,
     pub server: Option<Arc<ApiServer>>,
     stop: Option<CancellationToken>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    tasks: agentrun_cp_api::tasks::Tasks,
 }
 
 /// The cell.
@@ -189,6 +252,8 @@ pub struct Cell {
     pub store: StoreProcess,
     pub replicas: Vec<Replica>,
     pub nodes: Vec<Node>,
+    /// How many nodes the cell was set up with, those left for later among them.
+    known: usize,
     admin: Option<CancellationToken>,
     pub tenant: Option<agentrun_identity::TenantId>,
     /// Each node's links, where the cell was set up with them.
@@ -232,12 +297,19 @@ pub struct CellSetup {
     pub links: bool,
     /// Lines appended to each replica's `[api_server]` section.
     pub api_server: String,
+    /// Lines appended to each replica's `[e2b]` section.
+    pub e2b: String,
     /// Flags appended to the admin worker's.
     pub admin_flags: Vec<String>,
+    /// The longest a move's round may take and be its last, in milliseconds.
+    pub round_residual_ms: u32,
     /// Lines appended to the tenant `acme`'s section.
     pub tenant: String,
     /// Lines appended to each node's configuration.
     pub node: String,
+    /// Of the cell's nodes, the last ones that do not start with it: the replicas know them, and
+    /// [`Cell::join`] starts the next one.
+    pub later: usize,
 }
 
 impl Default for CellSetup {
@@ -249,11 +321,26 @@ impl Default for CellSetup {
             admin: true,
             links: false,
             api_server: String::new(),
+            e2b: String::new(),
             admin_flags: Vec::new(),
+            round_residual_ms: 200,
             tenant: String::new(),
             node: String::new(),
+            later: 0,
         }
     }
+}
+
+/// How a registered template starts over the simulated backend: the guest double answers the
+/// application running, and a guest's ports are the host's, so readiness is a command the host
+/// runs.
+fn stand_in_start() -> serde_json::Value {
+    json!({
+        "argv": ["/usr/local/bin/app"],
+        "env": {},
+        "readiness": {"probe": {"kind": "exec", "argv": ["true"]}, "period_ms": 100, "timeout_secs": 30},
+        "envd": true
+    })
 }
 
 fn node_name(index: usize) -> String {
@@ -280,6 +367,8 @@ fn replica_text(
     let nodes = setup.nodes;
     let redis = setup.redis.as_deref();
     let api_server = &setup.api_server;
+    let round_residual_ms = setup.round_residual_ms;
+    let e2b = &setup.e2b;
     let tenant = &setup.tenant;
     let r = root.display();
     // Over a real backend the cell's default guest is the nodes' own (its memory as the kit
@@ -327,7 +416,7 @@ signing_seed_file = "{r}/s/ticket-seed"
 
 [e2b]
 path_prefix = "/e2b"
-
+{e2b}
 [data_plane]
 token_file = "{r}/s/dp"
 
@@ -346,7 +435,7 @@ retry_attempts = 3
 retry_window_secs = 120
 rounds = {rounds}
 round_residual_mib = 32
-round_residual_ms = 200
+round_residual_ms = {round_residual_ms}
 rounds_secs = 10
 hold_margin_secs = 60
 
@@ -376,6 +465,199 @@ auth_epoch = 1
         ));
     }
     text
+}
+
+/// The variable that has this binary run a replica: its index and its cell's directory.
+const REPLICA: &str = "AGENTRUN_ACCEPTANCE_REPLICA";
+
+/// How long a replica's process may take to serve.
+const SERVES_WITHIN: Duration = Duration::from_secs(30);
+
+fn replica_file(root: &Path, index: usize) -> PathBuf {
+    root.join(format!("api-{index}.toml"))
+}
+
+/// A replica in a process of its own, which a scenario ends as a host would: with no destructor
+/// run and no answer sent.
+#[derive(Debug)]
+pub struct ReplicaProcess {
+    pub address: SocketAddr,
+    /// What it says to the store, and hears of it.
+    pub store: crate::link::Link,
+    child: std::process::Child,
+}
+
+impl ReplicaProcess {
+    /// Ends it with `SIGKILL`.
+    pub fn kill(mut self) -> Outcome {
+        ensure!(!self.has_ended(), "the replica ended before it was killed");
+        self.child.kill().ctx("kill the replica")?;
+        self.child.wait().map(drop).ctx("the killed replica")
+    }
+
+    fn has_ended(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+impl Drop for ReplicaProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// In a child that the harness started for it: serves a replica until it is killed; `None` in
+/// every other run of the binary.
+pub fn replica_from_env() -> Option<i32> {
+    let named = std::env::var(REPLICA).ok()?;
+    let served = named.split_once(':').ok_or("an index and a directory");
+    let served = served.map_err(str::to_owned).and_then(|(index, root)| {
+        let index = index.parse().ctx("the replica's index")?;
+        let text = std::fs::read_to_string(replica_file(Path::new(root), index)).ctx("the file")?;
+        let runtime = crate::node::Runtime::new("replica", 4)?;
+        runtime.block_on(async {
+            let _serving = serve_replica(Path::new(root), index, &text).await?;
+            std::future::pending::<Outcome>().await
+        })
+    });
+    if let Err(error) = served {
+        eprintln!("a replica's process: {error}");
+    }
+    Some(1)
+}
+
+/// Boots replica `index` of the cell at `root` as `text` configures it, and serves it.
+async fn serve_replica(
+    root: &Path,
+    index: usize,
+    text: &str,
+) -> Result<
+    (
+        Arc<ApiServer>,
+        agentrun_cp_api::tasks::Tasks,
+        CancellationToken,
+    ),
+    String,
+> {
+    let config =
+        ServerConfig::parse(text).map_err(|e| format!("replica {index}'s configuration: {e}"))?;
+    let identity = HopIdentity::load(&IdentityFiles {
+        certificate: root.join(format!("pki/api-{index}.crt")),
+        key: root.join(format!("pki/api-{index}.key")),
+        ca: root.join("pki/ca.crt"),
+    })
+    .ctx("replica identity")?;
+    let address = config.api.listen;
+    let settings = ConnectorSettings::default();
+    let transport = Arc::new(HttpTransport::new(
+        Some(PooledConnector::new(identity.clone(), settings)),
+        settings.connect_timeout,
+    ));
+    let derived = match &config.redis {
+        Some(redis) => AnyBackend::Redis(
+            agentrun_cp_derived::redis::RedisBackend::connect_in_background(
+                &redis.url,
+                &DerivedConfig {
+                    key_prefix: redis.key_prefix.clone(),
+                    deadline_ms: redis.deadline_ms,
+                    directory_ttl_secs: redis.directory_ttl_secs,
+                    directory_batch_max: config.api_server.directory_batch_max,
+                    directory_pending_max: config.api_server.directory_pending_max,
+                },
+            )
+            .map_err(|e| format!("redis: {e}"))?,
+        ),
+        None => AnyBackend::Alone(NoBackend),
+    };
+    let domain = DomainId::parse(&config.placement.domain).ctx("placement domain")?;
+    let placement_settings = PlacementSettings {
+        round_interval_ms: config.placement.round_interval_ms,
+        node_connect_timeout_ms: config.placement.node_connect_timeout_ms,
+        node_request_timeout_ms: config.placement.node_request_timeout_ms,
+        create_wait_timeout_secs: config.placement.create_wait_timeout_secs,
+        create_retries: config.placement.create_retries,
+        clock_skew_allowance_ms: config.placement.clock_skew_allowance_ms,
+        ..PlacementSettings::default()
+    }
+    .validate()
+    .map_err(|e| format!("placement settings: {e}"))?;
+    let worker_identity = identity.clone();
+    let node_connections = config.placement.connector();
+    let placer: agentrun_cp_api::server::PlacerFactory = Box::new(move |nodes, client| {
+        let pool = PooledConnector::<tonic::body::Body>::new(worker_identity, node_connections);
+        let strays = Arc::new(agentrun_cp_api::placement::StrayReaper::new(
+            Arc::clone(nodes),
+            Arc::clone(client),
+        )?);
+        let worker = PlacementWorker::start(
+            WorkerConfig {
+                settings: placement_settings,
+                ..WorkerConfig::new(SchedulerInstanceId::new_v7(), domain)
+            },
+            WorkerParts {
+                dialer: TlsDialer::new(pool),
+                keyring: Arc::new(AdmittedTokens::new(Arc::clone(client))),
+                membership: Arc::new(TableMembership::new(Arc::clone(nodes))),
+                clock: Arc::new(WorkerClock),
+                strays: Some(Arc::clone(&strays) as Arc<_>),
+            },
+        )
+        .map_err(|source| {
+            agentrun_cp_api::ApiError::config(format!("the placement worker: {source}"))
+        })?;
+        Ok(Arc::new(WorkerPlacer::new(worker, strays)) as Arc<dyn Placer>)
+    });
+    let facts =
+        PooledConnector::<tonic::body::Body>::new(identity.clone(), ConnectorSettings::default());
+    let mode = config.transport().map_err(|e| e.to_string())?;
+    let server = ApiServer::boot(
+        config,
+        Parts {
+            transport,
+            clock: Arc::new(SystemClock::new()),
+            registry: &REGISTRY,
+            secrets: Arc::new(FileSecrets),
+            derived,
+            facts: Some(Arc::new(agentrun_cp_api::facts::TlsFactDialer::new(facts))),
+            nodes: Arc::default(),
+            placer,
+        },
+    )
+    .await
+    .map_err(|e| format!("replica {index} does not boot: {e:?}"))?;
+    let tasks = server.spawn_tasks();
+    let listener = HopListener::bind(
+        address,
+        ListenerSettings::new(mode, PeerCertificates::WherePresented),
+        Some(identity),
+    )
+    .await
+    .map_err(|e| format!("replica {index} cannot listen: {e}"))?;
+    let stop = CancellationToken::new();
+    let token = stop.clone();
+    let router = server.router();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move { token.cancelled().await })
+            .await;
+    });
+    Ok((server, tasks, stop))
+}
+
+/// Waits until the cell accepted `node`'s registration.
+fn until_registered(node: &Node) -> Outcome {
+    let what = format!("{} registers with the cell", node.setup.name);
+    if crate::real::is_real() {
+        // The daemon says so in its log.
+        return until(&what, Duration::from_secs(60), || {
+            node.control_log_holds("the cell accepted the node's registration")
+        });
+    }
+    let engine = node.control()?.engine().clone();
+    until(&what, Duration::from_secs(30), || {
+        engine.identity().tag_accepted()
+    })
 }
 
 /// The cell runtime's workers: one a host CPU, at least 8 and at most 64.
@@ -426,11 +708,14 @@ impl Cell {
         .ctx("the ticket seed")?
         .issuer_key()
         .public_key_text();
-        std::fs::write(root.join("ticket-k1.pub"), ticket_public).ctx("the ticket key")?;
+        // Apart from the nodes' keys: each network process reads the key's whole directory.
+        std::fs::create_dir_all(root.join("tickets")).ctx("the ticket keys")?;
+        std::fs::write(root.join("tickets/k1.pub"), ticket_public).ctx("the ticket key")?;
         let mut store = StoreProcess {
             path: root.join("store.db"),
             address: SocketAddr::from(([127, 0, 0, 1], free_port()?)),
             stop: None,
+            store: None,
         };
         store.start(&runtime)?;
         let mut replicas = Vec::new();
@@ -442,7 +727,7 @@ impl Cell {
                 config_text: replica_text(&root, index, port, store.address, setup),
                 server: None,
                 stop: None,
-                tasks: Vec::new(),
+                tasks: agentrun_cp_api::tasks::Tasks::new(),
             });
         }
         let mut cell = Cell {
@@ -453,6 +738,7 @@ impl Cell {
             store,
             replicas,
             nodes: Vec::new(),
+            known: setup.nodes,
             admin: None,
             tenant: None,
             links: Vec::new(),
@@ -465,22 +751,11 @@ impl Cell {
             .first()
             .and_then(|replica| replica.server.as_ref())
             .and_then(|server| server.tenants().get(ACME).copied());
-        for at in 0..setup.nodes {
+        for at in 0..setup.nodes.saturating_sub(setup.later) {
             cell.add_node(at, setup.links, &setup.node)?;
         }
         for node in &cell.nodes {
-            let what = format!("{} registers with the cell", node.setup.name);
-            if crate::real::is_real() {
-                // The daemon says so in its log.
-                until(&what, Duration::from_secs(60), || {
-                    node.control_log_holds("the cell accepted the node's registration")
-                })?;
-                continue;
-            }
-            let engine = node.control()?.engine().clone();
-            until(&what, Duration::from_secs(30), || {
-                engine.identity().tag_accepted()
-            })?;
+            until_registered(node)?;
         }
         if setup.admin {
             cell.start_admin(&setup.admin_flags)?;
@@ -513,48 +788,59 @@ impl Cell {
         self.register_root(name, Some(manifest), "0.2.0", start)
     }
 
-    fn register_root(
-        &self,
-        name: &str,
-        manifest: Option<&Path>,
-        envd_version: &str,
-        start: Option<serde_json::Value>,
-    ) -> Outcome {
+    /// Registers the template `base` of the tenant `acme`, as
+    /// [`Cell::register_envd_template`] does, and answers its whole name. Over the simulated
+    /// backend its workload has the hooks of the template that the nodes are configured with.
+    pub fn registered_base(&self) -> Result<String, String> {
+        let start = (!crate::real::is_real()).then(|| {
+            let hook = |point: &str| {
+                json!({
+                    "action": {"kind": "exec", "argv": [crate::guest::HOOK_PROGRAM, point]},
+                    "mode": "sync", "on_failure": "ignore", "timeout_ms": 60_000
+                })
+            };
+            let mut start = stand_in_start();
+            start["hooks"] = json!({
+                "before_checkpoint": hook("before_checkpoint"),
+                "after_restore": hook("after_restore")
+            });
+            start
+        });
+        self.register_root("base", None, "0.2.0", start)?;
         let tenant = self.tenant.ok_or("the cell names no tenant `acme`")?;
+        Ok(format!("{}/base", tenant.as_str()))
+    }
+
+    /// Stages a tools release of stand-in images and makes it the active one.
+    pub fn activate_stand_in_tools(&self, name: &str) -> Outcome {
         let objects = self.root.join("origin").join("objects");
         std::fs::create_dir_all(&objects).ctx("the origin's objects")?;
-        let (root, tools) = if crate::real::is_real() {
-            let kit = crate::real::kit()?;
-            (
-                upload_root(manifest.unwrap_or(&kit.root_manifest), &objects)?,
-                upload_kit_tools(&objects)?,
-            )
-        } else if let Some(manifest) = manifest {
-            (
-                upload_root(manifest, &objects)?,
-                upload_stand_in_tools(&objects, envd_version)?,
-            )
-        } else {
-            (
-                self.upload_stand_in_root(name, tenant, &objects)?,
-                upload_stand_in_tools(&objects, envd_version)?,
-            )
-        };
+        let tools = upload_stand_in_tools(&objects, "0.2.0")?;
+        self.activate_tools(name, &tools).map(|_| ())
+    }
+
+    /// Stages `tools` as the release of `name` and makes it the active one; answers its name.
+    fn activate_tools(&self, name: &str, tools: &UploadedTools) -> Result<String, String> {
         let architecture = if cfg!(target_arch = "aarch64") {
             "aarch64"
         } else {
             "x86_64"
         };
         let release = format!("acceptance-{name}");
-        let mut stage = json!({"images": [{
-            "system": "linux", "architecture": architecture, "flavor": "envd",
+        // One drive under both of its flavors: a start with the SDK daemon and one without.
+        let plain = json!({
+            "system": "linux", "architecture": architecture, "flavor": "plain",
             "digest": tools.digest, "size_bytes": tools.size, "format": "tools-erofs",
             "tools_version": tools.tools_version, "agent_wire": tools.agent_wire,
-            "envd_version": tools.envd_version, "copy": tools.copy
-        }]});
+            "copy": tools.copy
+        });
+        let mut envd = plain.clone();
+        envd["flavor"] = json!("envd");
+        envd["envd_version"] = json!(tools.envd_version);
+        let mut stage = json!({"images": [plain, envd], "origin_id": "origin-a"});
         // A real backend's guest boots the release's kernel: the kit's.
         if crate::real::is_real() {
-            let mut kernel = upload_kit_kernel(&objects)?;
+            let mut kernel = upload_kit_kernel(&self.root.join("origin").join("objects"))?;
             kernel["architecture"] = json!(architecture);
             stage["kernels"] = json!([kernel]);
         }
@@ -589,6 +875,37 @@ impl Cell {
                 answer.body
             );
         }
+        Ok(release)
+    }
+
+    fn register_root(
+        &self,
+        name: &str,
+        manifest: Option<&Path>,
+        envd_version: &str,
+        start: Option<serde_json::Value>,
+    ) -> Outcome {
+        let tenant = self.tenant.ok_or("the cell names no tenant `acme`")?;
+        let objects = self.root.join("origin").join("objects");
+        std::fs::create_dir_all(&objects).ctx("the origin's objects")?;
+        let (root, tools) = if crate::real::is_real() {
+            let kit = crate::real::kit()?;
+            (
+                upload_root(manifest.unwrap_or(&kit.root_manifest), &objects)?,
+                upload_kit_tools(&objects)?,
+            )
+        } else if let Some(manifest) = manifest {
+            (
+                upload_root(manifest, &objects)?,
+                upload_stand_in_tools(&objects, envd_version)?,
+            )
+        } else {
+            (
+                self.upload_stand_in_root(name, tenant, &objects)?,
+                upload_stand_in_tools(&objects, envd_version)?,
+            )
+        };
+        let release = self.activate_tools(name, &tools)?;
         let start = if let Some(start) = start {
             start
         } else if crate::real::is_real() {
@@ -600,25 +917,18 @@ impl Cell {
                 "envd": true
             })
         } else {
-            // The guest double answers the application running; a guest's ports are the
-            // host's, so readiness is a command the host runs.
-            json!({
-                "argv": ["/usr/local/bin/app"],
-                "env": {},
-                "readiness": {"probe": {"kind": "exec", "argv": ["true"]}, "period_ms": 100, "timeout_secs": 30},
-                "envd": true
-            })
+            stand_in_start()
         };
         let registration: agentrun_sdk::models::TemplateRegistration =
             crate::steps::model(json!({
                 "backend": crate::real::backend().node_file_name(),
                 "manifest_digest": root.manifest_digest,
                 "manifest": root.manifest,
+                "chain": root.chain,
                 "lower_manifests": root.lower_manifests,
                 "origin": "origin-a",
                 "root": root.root,
                 "copies": root.copies,
-                "virtual_size": root.virtual_size,
                 "tools_release": release,
                 "start": start
             }))?;
@@ -703,15 +1013,14 @@ impl Cell {
                 ro_compat_features: 0,
             },
         )?;
-        // Every object under a copy of its own, as an operator's tool uploads it.
-        let mut copies = Vec::new();
-        for entry in std::fs::read_dir(&out)
-            .ctx("the encoded objects")?
-            .flatten()
-        {
-            let object = entry.file_name().to_string_lossy().into_owned();
-            copies.push(upload_object(&entry.path(), &object, objects)?);
-        }
+        // Every object the manifests name under a copy of its own, as an operator's tool uploads it.
+        let named: std::collections::BTreeSet<String> = [&layer, &upper]
+            .into_iter()
+            .flat_map(|image| image.blobs.iter().map(|blob| blob.digest.to_string()))
+            .collect();
+        let copies = (named.iter())
+            .map(|object| upload_object(&out.join(object), object, objects))
+            .collect::<Result<Vec<_>, _>>()?;
         let chain = upper
             .blobs
             .iter()
@@ -724,13 +1033,14 @@ impl Cell {
             .find(|copy| copy["name"] == chain.as_str())
             .cloned()
             .ok_or("the chain has no copy")?;
+        let document = std::fs::read_to_string(out.join(&chain));
         Ok(PublishedRoot {
             manifest_digest: upper.digest().to_string(),
             manifest: manifest_json(&upper)?,
+            chain: document.ctx("read the root's disk chain document")?,
             lower_manifests: vec![manifest_json(&layer)?],
             root,
             copies,
-            virtual_size: 8 * MIB,
         })
     }
 }
@@ -758,10 +1068,10 @@ fn upload_root(manifest: &Path, objects: &Path) -> Result<PublishedRoot, String>
         };
         let upper = read_manifest(manifest)?;
         let chain = chain_of(&upper)?;
-        let document = DiskChainDocument::decode(
-            &std::fs::read(dir.join(&chain)).ctx("read the root's disk chain document")?,
-        )
-        .map_err(|e| format!("the root's disk chain document: {e}"))?;
+        let text =
+            std::fs::read_to_string(dir.join(&chain)).ctx("read the root's disk chain document")?;
+        let document = DiskChainDocument::decode(text.as_bytes())
+            .map_err(|e| format!("the root's disk chain document: {e}"))?;
         let mut images = Vec::new();
         if let RootRole::OverlayUpper {
             layers, metadata, ..
@@ -795,10 +1105,10 @@ fn upload_root(manifest: &Path, objects: &Path) -> Result<PublishedRoot, String>
         Ok(PublishedRoot {
             manifest_digest: top.digest().to_string(),
             manifest: manifest_json(top)?,
+            chain: text,
             lower_manifests,
             root,
             copies,
-            virtual_size: document.virtual_size,
         })
     }
 }
@@ -814,130 +1124,129 @@ impl Cell {
         .ctx("an identity of the cell")
     }
 
+    /// Has replica `index` sign tickets with the key `kid` of `seed` from now on, where the
+    /// verifiers hold `verifiers`, by their IDs and public halves.
+    pub fn sign_with(
+        &mut self,
+        index: usize,
+        kid: &str,
+        seed: &str,
+        verifiers: &[(&str, &str)],
+    ) -> Outcome {
+        let file = self.root.join("s").join(format!("ticket-seed-{kid}"));
+        secret(&file, seed)?;
+        let replica = &mut self.replicas[index];
+        let mut text: toml::Table = toml::from_str(&replica.config_text).ctx("the file")?;
+        let keys = verifiers.iter().map(|(kid, public)| {
+            toml::Value::Table(toml::Table::from_iter([
+                ("kid".to_owned(), toml::Value::from(*kid)),
+                ("public_key".to_owned(), toml::Value::from(*public)),
+            ]))
+        });
+        let ticket = text
+            .get_mut("ticket")
+            .and_then(toml::Value::as_table_mut)
+            .ok_or("the file has no [ticket]")?;
+        ticket.insert("signing_key_id".to_owned(), toml::Value::from(kid));
+        let seed_file = toml::Value::from(file.display().to_string());
+        ticket.insert("signing_seed_file".to_owned(), seed_file);
+        ticket.insert(
+            "verifier_keys".to_owned(),
+            toml::Value::Array(keys.collect()),
+        );
+        replica.config_text = toml::to_string(&text).ctx("the file")?;
+        let config = ServerConfig::parse(&replica.config_text).ctx("the new configuration")?;
+        let server = replica.server.clone().ok_or("the replica does not run")?;
+        self.runtime
+            .block_on(server.reload(config))
+            .ctx("the replica's reload")
+    }
+
     /// Boots replica `index` over the store and serves it.
     pub fn start_replica(&mut self, index: usize) -> Outcome {
         let replica = &self.replicas[index];
-        let config = ServerConfig::parse(&replica.config_text)
-            .map_err(|e| format!("replica {index}'s configuration: {e}"))?;
-        let identity = HopIdentity::load(&IdentityFiles {
-            certificate: self.root.join(format!("pki/api-{index}.crt")),
-            key: self.root.join(format!("pki/api-{index}.key")),
-            ca: self.root.join("pki/ca.crt"),
-        })
-        .ctx("replica identity")?;
-        let address = replica.address;
-        let server = self.runtime.block_on(async {
-            let settings = ConnectorSettings::default();
-            let transport = Arc::new(HttpTransport::new(
-                Some(PooledConnector::new(identity.clone(), settings)),
-                settings.connect_timeout,
-            ));
-            let derived = match &config.redis {
-                Some(redis) => AnyBackend::Redis(
-                    agentrun_cp_derived::redis::RedisBackend::connect_in_background(
-                        &redis.url,
-                        &DerivedConfig {
-                            key_prefix: redis.key_prefix.clone(),
-                            deadline_ms: redis.deadline_ms,
-                            directory_ttl_secs: redis.directory_ttl_secs,
-                            directory_batch_max: config.api_server.directory_batch_max,
-                            directory_pending_max: config.api_server.directory_pending_max,
-                        },
-                    )
-                    .map_err(|e| format!("redis: {e}"))?,
-                ),
-                None => AnyBackend::Memory(MemoryBackend::default()),
-            };
-            let domain = DomainId::parse(&config.placement.domain).ctx("placement domain")?;
-            let placement_settings = PlacementSettings {
-                round_interval_ms: config.placement.round_interval_ms,
-                node_connect_timeout_ms: config.placement.node_connect_timeout_ms,
-                node_request_timeout_ms: config.placement.node_request_timeout_ms,
-                create_wait_timeout_secs: config.placement.create_wait_timeout_secs,
-                create_retries: config.placement.create_retries,
-                clock_skew_allowance_ms: config.placement.clock_skew_allowance_ms,
-                ..PlacementSettings::default()
-            }
-            .validate()
-            .map_err(|e| format!("placement settings: {e}"))?;
-            let worker_identity = identity.clone();
-            let node_connections = config.placement.connector();
-            let placer: agentrun_cp_api::server::PlacerFactory = Box::new(move |nodes, client| {
-                let pool =
-                    PooledConnector::<tonic::body::Body>::new(worker_identity, node_connections);
-                let worker = PlacementWorker::start(
-                    WorkerConfig {
-                        settings: placement_settings,
-                        ..WorkerConfig::new(SchedulerInstanceId::new_v7(), domain)
-                    },
-                    WorkerParts {
-                        dialer: TlsDialer::new(pool),
-                        keyring: Arc::new(AdmittedTokens::new(Arc::clone(client))),
-                        membership: Arc::new(TableMembership::new(Arc::clone(nodes))),
-                        clock: Arc::new(WorkerClock),
-                        strays: Some(Arc::new(agentrun_cp_api::placement::StrayReaper::new(
-                            Arc::clone(nodes),
-                            Arc::clone(client),
-                        )?)),
-                    },
-                )
-                .map_err(|source| {
-                    agentrun_cp_api::ApiError::config(format!("the placement worker: {source}"))
-                })?;
-                Ok(Arc::new(WorkerPlacer::new(worker)) as Arc<dyn Placer>)
-            });
-            let mode = config.transport().map_err(|e| e.to_string())?;
-            let server = ApiServer::boot(
-                config,
-                Parts {
-                    transport,
-                    clock: Arc::new(SystemClock::new()),
-                    registry: &REGISTRY,
-                    secrets: Arc::new(FileSecrets),
-                    derived,
-                    placer,
-                },
-            )
-            .await
-            .map_err(|e| format!("replica {index} does not boot: {e:?}"))?;
-            let tasks = server.spawn_tasks();
-            let listener = HopListener::bind(
-                address,
-                ListenerSettings::new(mode, PeerCertificates::WherePresented),
-                Some(identity),
-            )
-            .await
-            .map_err(|e| format!("replica {index} cannot listen: {e}"))?;
-            let stop = CancellationToken::new();
-            let token = stop.clone();
-            let router = server.router();
-            tokio::spawn(async move {
-                let _ = axum::serve(listener, router)
-                    .with_graceful_shutdown(async move { token.cancelled().await })
-                    .await;
-            });
-            Ok::<_, String>((server, tasks, stop))
-        })?;
+        let serving = serve_replica(&self.root, index, &replica.config_text);
+        let (server, tasks, stop) = self.runtime.block_on(serving)?;
         let replica = &mut self.replicas[index];
-        replica.server = Some(server.0);
-        replica.tasks = server.1;
-        replica.stop = Some(server.2);
+        replica.server = Some(server);
+        replica.tasks = tasks;
+        replica.stop = Some(stop);
         Ok(())
     }
 
+    /// Runs replica `index` as a process of its own from here on, over a link to the store.
+    pub fn start_replica_process(&mut self, index: usize) -> Result<ReplicaProcess, String> {
+        self.kill_replica(index);
+        let store = crate::link::Link::start(&self.runtime, self.store.address)?;
+        let text = &self.replicas[index].config_text;
+        let mut text: toml::Table = toml::from_str(text).ctx("the file")?;
+        let section = text.get_mut("store").and_then(toml::Value::as_table_mut);
+        let url = toml::Value::from(format!("http://{}", store.address));
+        (section.ok_or("the file has no [store]")?).insert("url".to_owned(), url);
+        let text = toml::to_string(&text).ctx("the file")?;
+        std::fs::write(replica_file(&self.root, index), text).ctx("the file")?;
+        let exe = std::env::current_exe().ctx("the acceptance binary")?;
+        let child = std::process::Command::new(exe)
+            .env(REPLICA, format!("{index}:{}", self.root.display()))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .ctx("a replica's process")?;
+        let mut process = ReplicaProcess {
+            address: self.replicas[index].address,
+            store,
+            child,
+        };
+        until("the replica's process is ready", SERVES_WITHIN, || {
+            let ready = crate::raw::call(process.address, "GET", "/readyz", "", &[], None);
+            ready.is_ok_and(|answer| answer.status == 200) || process.has_ended()
+        })?;
+        ensure!(!process.has_ended(), "the replica's process ended");
+        Ok(process)
+    }
     /// Kills replica `index`: its listener closes and its tasks stop where they stand.
     pub fn kill_replica(&mut self, index: usize) {
         let replica = &mut self.replicas[index];
         if let Some(stop) = replica.stop.take() {
             stop.cancel();
         }
-        for task in replica.tasks.drain(..) {
-            task.abort();
-        }
+        // Dropping the set stops each of them.
+        drop(std::mem::take(&mut replica.tasks));
         replica.server = None;
     }
 
     /// Adds managed node `at`, registered with replica 0.
+    /// Starts the next of the nodes the cell left for later, with `lines` appended to its
+    /// configuration, and waits until each replica's placement step may place on it; answers its
+    /// index.
+    pub fn join(&mut self, lines: &str) -> Result<usize, String> {
+        let at = self.nodes.len();
+        self.add_node(at, false, lines)?;
+        until_registered(&self.nodes[at])?;
+        let node = agentrun_scheduling::NodeKey::new(
+            agentrun_identity::NodeId::parse(&node_name(at)).ctx("the node's ID")?,
+            agentrun_identity::InstanceId::parse(&instance_of(at)).ctx("the node's incarnation")?,
+        );
+        let servers: Vec<_> = self
+            .replicas
+            .iter()
+            .filter_map(|replica| replica.server.as_ref())
+            .collect();
+        until(
+            &format!("a start may go to {}", node_name(at)),
+            Duration::from_secs(30),
+            || {
+                // A node just heard of is live before it stated its free disk, and is passed over.
+                servers.iter().all(|server| {
+                    server.state().placer.node_facts().iter().any(|facts| {
+                        facts.key == node && facts.placeable && facts.free_disk_mib.is_some()
+                    })
+                })
+            },
+        )?;
+        Ok(at)
+    }
+
     fn add_node(&mut self, at: usize, links: bool, lines: &str) -> Outcome {
         let name = node_name(at);
         let files = self.pki.identity(&self.root.join("pki"), &name)?;
@@ -977,7 +1286,7 @@ impl Cell {
             Managed {
                 instance: instance_of(at),
                 fact_port: fact,
-                ticket_key: self.root.join("ticket-k1.pub"),
+                ticket_key: self.root.join("tickets/k1.pub"),
                 identity_token: format!("{name}-identity-token-0123456789"),
                 control_token: format!("{name}-control-token-0123456789"),
                 origin: self.root.join("origin"),
@@ -1024,25 +1333,21 @@ impl Cell {
         arguments.extend(extra.iter().cloned());
         let flags = <agentrun_cp_admin::config::Flags as clap::Parser>::try_parse_from(&arguments)
             .map_err(|e| format!("the admin worker's flags: {e}"))?;
-        let node_tokens: Vec<String> = self
-            .nodes
-            .iter()
-            .map(|node| {
-                format!(
-                    "{}={}-control-token-0123456789",
-                    node.setup.name, node.setup.name
-                )
+        let node_tokens: Vec<String> = (0..self.known)
+            .map(|at| {
+                let name = node_name(at);
+                format!("{name}={name}-control-token-0123456789")
             })
             .collect();
         let node_tokens = node_tokens.join(" ");
-        let tokens = agentrun_cp_admin::config::Tokens::from_lookup(|name| match name {
-            agentrun_cp_admin::config::STORE_TOKEN_ENV => Some(STORE_ADMIN_TOKEN.to_owned()),
-            agentrun_cp_admin::config::NODE_CONTROL_TOKEN_ENV => Some(node_tokens.clone()),
-            agentrun_cp_admin::config::WARM_CONTROLLER_TOKEN_ENV => Some(WARM_TOKEN.to_owned()),
-            agentrun_cp_admin::config::MIGRATOR_TOKEN_ENV => Some(MIGRATOR_TOKEN.to_owned()),
-            _ => None,
-        })
-        .map_err(|e| format!("the admin worker's tokens: {e:?}"))?;
+        let token = |text: &str| Token::parse(text).map_err(|e| e.to_string());
+        let tokens = agentrun_cp_admin::config::Tokens {
+            store: token(STORE_ADMIN_TOKEN)?,
+            node_control: NodeTokens::parse(&node_tokens).map_err(|e| e.to_string())?,
+            warm_controller: Some(token(WARM_TOKEN)?),
+            migrator: Some(token(MIGRATOR_TOKEN)?),
+            toolkit_seal: Arc::default(),
+        };
         let epoch = agentrun_identity::ProcessEpoch::new_v7();
         let stop = CancellationToken::new();
         let token = stop.clone();
@@ -1062,7 +1367,7 @@ impl Cell {
     /// positive evidence that its host is lost.
     pub fn retire(&self, index: usize) -> Result<(), String> {
         let path = format!(
-            "/internal/v1/registry/nodes/{}/incarnations/{}",
+            "/internal/v1/registry/nodes/{}/incarnations/{}?confirm=true",
             node_name(index),
             instance_of(index)
         );
@@ -1202,6 +1507,11 @@ impl Cell {
         Ok(answer.body)
     }
 
+    /// An identity `name` of the cell's CA for the hosts `hosts`.
+    pub fn identity_for(&self, name: &str, hosts: &[&str]) -> Result<IdentityFiles, String> {
+        self.pki.identity_of(&self.root.join("pki"), name, hosts)
+    }
+
     /// The tenant's client of replica `index`.
     pub fn client(&self, index: usize) -> Result<agentrun_sdk::Client, String> {
         self.client_with(index, ACME_TOKEN)
@@ -1265,11 +1575,12 @@ impl Drop for Cell {
 struct PublishedRoot {
     manifest_digest: String,
     manifest: serde_json::Value,
+    /// The root's disk chain document.
+    chain: String,
     lower_manifests: Vec<serde_json::Value>,
     /// The copy of the root's disk chain document.
     root: serde_json::Value,
     copies: Vec<serde_json::Value>,
-    virtual_size: u64,
 }
 
 /// A tools image on the cell's origin: what a tools release's image names.

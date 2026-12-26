@@ -21,8 +21,8 @@ use agentrun_identity::{
 };
 use agentrun_launch::Charge;
 use agentrun_node::subsystems::{
-    GuestAgent, LaidOutRestore, LinkedGuest, ResolvedTemplate, RestoreMemory, StartAssembly,
-    TemplateHooks,
+    GuestAgent, LaidOutRestore, LayeredMemory, LinkedGuest, ResolvedTemplate, RestoreMemory,
+    StartAssembly, TemplateHooks,
 };
 use agentrun_node::{
     CreateRequest, Engine, EngineSettings, LifecyclePolicy, ManualClock, Mutation, StartSource,
@@ -61,7 +61,7 @@ pub fn mutation() -> Mutation {
 }
 
 /// The test assembly: the test VM description under the node's directory; a restore maps the
-/// simulated checkpoint's memory. A run that stands on memory (a restore's, or a booted guest's
+/// simulated checkpoint's memory, which for a layered one is a base and no file of its own. A run that stands on memory (a restore's, or a booted guest's
 /// first image it runs on over) captures layers, as a node over Firecracker does.
 #[derive(Debug)]
 pub struct SimAssembly {
@@ -73,6 +73,8 @@ pub struct SimAssembly {
     /// The runs that hold backings of the remote process, as a restore over served devices
     /// holds them from its layout.
     pub holding: Mutex<Vec<(SandboxId, u64)>>,
+    /// The memory of a run whose checkpoint is a layer, from its layout until its start.
+    pub layered: Mutex<BTreeMap<(SandboxId, u64), LayeredMemory>>,
 }
 
 impl StartAssembly for SimAssembly {
@@ -119,10 +121,20 @@ impl StartAssembly for SimAssembly {
         _memory: agentrun_node::flat::PlannedMemory<'_>,
     ) -> Result<LaidOutRestore, BoxError> {
         self.runs.lock().insert(sandbox, (generation.0, true));
+        let image = checkpoint.join(MEMORY_FILE);
+        if !image.exists() {
+            let memory = LayeredMemory {
+                base: image.clone(),
+                layers: Vec::new(),
+                runs: None,
+            };
+            let run = (sandbox, generation.0);
+            self.layered.lock().insert(run, memory);
+        }
         Ok(LaidOutRestore {
             spec: saved.spec().clone(),
             memory: RestoreMemory {
-                image: checkpoint.join(MEMORY_FILE),
+                image,
                 lineage: Vec::new(),
             },
             mode: RestoreMode::Mmap,
@@ -149,6 +161,14 @@ impl StartAssembly for SimAssembly {
 
     fn holds_backings(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> bool {
         self.holding.lock().contains(&(sandbox, generation.0))
+    }
+
+    fn memory_layers(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Option<LayeredMemory> {
+        self.layered.lock().remove(&(sandbox, generation.0))
     }
 
     fn memory_form(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> MemoryForm {
@@ -201,6 +221,7 @@ impl Node {
             released: Mutex::new(Vec::new()),
             runs: Mutex::new(BTreeMap::new()),
             holding: Mutex::new(Vec::new()),
+            layered: Mutex::default(),
         });
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

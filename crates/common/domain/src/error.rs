@@ -20,6 +20,16 @@ pub enum DomainError {
         location: Location,
     },
 
+    /// One named member of a value breaks its rule.
+    #[snafu(display("invalid {what} {member:?}: {reason}"))]
+    Member {
+        what: &'static str,
+        member: String,
+        reason: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     /// Valid values that cannot be combined, or a feature the target does not offer.
     #[snafu(display("unsupported {what}: {reason}"))]
     Unsupported {
@@ -72,7 +82,9 @@ pub enum DomainError {
 impl ErrorExt for DomainError {
     fn status_code(&self) -> StatusCode {
         match self {
-            DomainError::Invalid { .. } => StatusCode::Public(PublicCode::InvalidRequest.answer()),
+            DomainError::Invalid { .. } | DomainError::Member { .. } => {
+                StatusCode::Public(PublicCode::InvalidRequest.answer())
+            }
             DomainError::Unsupported { .. } => {
                 StatusCode::Public(PublicCode::UnsupportedCombination.answer())
             }
@@ -96,6 +108,24 @@ pub type Result<T, E = DomainError> = std::result::Result<T, E>;
 /// Refuses a value that breaks a field rule (`invalid_request`).
 pub(crate) fn invalid<T>(what: &'static str, reason: &'static str) -> Result<T> {
     InvalidSnafu { what, reason }.fail()
+}
+
+/// The most characters of a member's name a refusal repeats.
+const MEMBER_ECHO_MAX: usize = 64;
+
+/// Refuses the member `member` of a value (`invalid_request`), its name cut to 64 characters.
+pub(crate) fn invalid_member<T>(
+    what: &'static str,
+    member: &str,
+    reason: &'static str,
+) -> Result<T> {
+    let member: String = member.chars().take(MEMBER_ECHO_MAX).collect();
+    MemberSnafu {
+        what,
+        member,
+        reason,
+    }
+    .fail()
 }
 
 /// Refuses values that cannot be combined (`unsupported_combination`).

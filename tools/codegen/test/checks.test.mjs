@@ -8,7 +8,8 @@ import test from 'node:test';
 
 import { checkDocument, checkInternalCodes } from '../lib/checks.mjs';
 import { GenerationError, readStrictYaml } from '../lib/document.mjs';
-import { hoistInlineStructs, projectTo30, structModels } from '../lib/project.mjs';
+import { postPass } from '../lib/postpass.mjs';
+import { hoistInlineStructs, projectTo30, secretMembers, structModels } from '../lib/project.mjs';
 import { emitValidator } from '../lib/validator.mjs';
 
 const TARGET = { spec: 'doc.yaml', routeVersion: 'v1', errorCodes: 'ErrorCode' };
@@ -22,12 +23,15 @@ function base() {
       '/v1/things/{id}': {
         get: {
           operationId: 'getThing',
+          security: [{ bearer: [] }],
+          'x-agentrun-callers': ['reader'],
           parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
           responses: { 200: { description: 'ok', content: { 'application/json': { schema: { $ref: '#/components/schemas/Thing' } } } } },
         },
       },
     },
     components: {
+      securitySchemes: { bearer: { type: 'http', scheme: 'bearer', 'x-agentrun-roles': ['reader', 'writer'] } },
       schemas: {
         Thing: { type: 'object', additionalProperties: false, required: ['code'], properties: { code: { $ref: '#/components/schemas/ErrorCode' } } },
         ErrorCode: { type: 'string', enum: ['not_found', 'internal'] },
@@ -66,6 +70,34 @@ test('every versioned path uses the route version, and one route does', () => {
   none.paths['/things'].get.parameters = [];
   has(problems(none), 'no route uses the route version v1');
   has(checkDocument(base(), { ...TARGET, routeVersion: 'version1' }), 'does not match');
+});
+
+test('an operation names its callers, of the roles of its credentials', () => {
+  const found = (change) => {
+    const d = base();
+    change(d.paths['/v1/things/{id}'].get, d.components.securitySchemes);
+    return problems(d);
+  };
+  for (const callers of [undefined, [], 'reader', ['reader', 'reader']]) {
+    has(found((op) => { op['x-agentrun-callers'] = callers; }), 'names no callers');
+  }
+  has(found((op) => { op['x-agentrun-callers'] = ['reader', 'stranger']; }), 'stands for the caller stranger');
+  has(found((op) => { delete op.security; }), 'no credential scheme');
+  has(found((op) => { op.security = [{ other: [] }]; }), 'the credential scheme other is not declared');
+  has(found((op, schemes) => { delete schemes.bearer['x-agentrun-roles']; }), 'names no roles');
+  // The document speaks for an operation that names no credential.
+  const whole = base();
+  const { get } = whole.paths['/v1/things/{id}'];
+  for (const member of ['security', 'x-agentrun-callers']) {
+    whole[member] = get[member];
+    delete get[member];
+  }
+  assert.deepEqual(problems(whole), []);
+  // A credential that no caller holds stands there for nobody.
+  has(found((op, schemes) => {
+    schemes.admin = { type: 'http', scheme: 'bearer', 'x-agentrun-roles': ['admin'] };
+    op.security.push({ admin: [] });
+  }), 'no caller holds a token of admin');
 });
 
 test('a reference must be local and resolve', () => {
@@ -244,4 +276,51 @@ test('the validation emitter refuses a keyword it cannot check', () => {
   const d = base();
   d.components.schemas.Thing.properties.code = { type: 'string', multipleOf: 2 };
   assert.throws(() => emitValidator({ doc: d, models: ['Thing'], specLabel: 'doc.yaml' }), /has no validation/);
+});
+
+test('a member that sounds like a secret says whether it is one', () => {
+  for (const [member, mark, holds] of [
+    ['session_token', undefined, false],
+    ['session_token', true, true],
+    ['secret_ref', false, true],
+    ['secret_ref', 'no', false],
+    ['env', undefined, false],
+    ['envd', undefined, true],
+  ]) {
+    const d = base();
+    d.components.schemas.Thing.properties[member] = { type: 'string', ...(mark === undefined ? {} : { 'x-agentrun-secret': mark }) };
+    const found = checkDocument(d, TARGET).filter((p) => p.includes(member));
+    assert.equal(found.length, holds ? 0 : 1, `${member} ${mark}: ${found}`);
+  }
+});
+
+test('a model prints none of its secrets', () => {
+  const d = base();
+  Object.assign(d.components.schemas.Thing.properties, {
+    env: { type: 'string', 'x-agentrun-secret': true },
+    session_token: { type: 'string', 'x-agentrun-secret': true },
+  });
+  const secrets = secretMembers(d);
+  assert.deepEqual([...secrets], [['Thing', new Set(['env', 'session_token'])]]);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegen-secrets-'));
+  const model = (fields) => `#[derive(Clone, Default, Debug, PartialEq, Serialize)]\npub struct Thing {\n${fields}}\n\nimpl Thing {}\n`;
+  const field = (member, name, type) => `    #[serde(rename = "${member}")]\n    pub ${name}: ${type},\n`;
+  const pass = (fields) => {
+    fs.writeFileSync(path.join(dir, 'thing.rs'), model(fields));
+    postPass({ modelsDir: dir, structs: new Map([['Thing', true]]), secrets, specLabel: 'doc.yaml' });
+    return fs.readFileSync(path.join(dir, 'thing.rs'), 'utf8');
+  };
+  try {
+    const code = field('code', 'code', 'String') + field('env', 'env', 'String');
+    const text = pass(code + field('session_token', 'session_token', 'Option<String>'));
+    assert.match(text, /^#\[derive\(Clone, Default, PartialEq, Serialize\)\]$/m);
+    assert.match(text, /\.field\("code", &self\.code\)/);
+    assert.match(text, /\.field\("env", &"\(secret\)"\)/);
+    assert.match(text, /\.field\("session_token", &self\.session_token\.as_ref\(\)\.map\(\|_\| "\(secret\)"\)\)/);
+    assert.match(text, /^impl Thing \{\}$/m);
+    // A field the generator named otherwise is not left to print itself.
+    assert.throws(() => pass(code), GenerationError);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

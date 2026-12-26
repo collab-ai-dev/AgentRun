@@ -4,11 +4,11 @@
 //! a control process: a new backend over the same host (and system directory) is a restarted
 //! node, which discovers and adopts the VMs still running.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentrun_error::Disposition;
 use agentrun_identity::{BackendId, OperationId};
@@ -30,6 +30,9 @@ pub struct SimEvent {
     /// None where the call succeeded.
     pub failed: Option<Disposition>,
 }
+
+/// The driver calls that the host remembers: a run of thousands of VMs keeps the last of them.
+const EVENTS_KEPT: usize = 1 << 16;
 
 /// Where a simulated VM stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +82,8 @@ pub(crate) struct SimProcess {
     pub netns: FileIdentity,
     pub guest: Arc<SimulatedGuest>,
     pub state: Mutex<ProcState>,
+    /// When the process started.
+    began: Instant,
     exit: ExitSignal,
     servers: Mutex<Vec<Server>>,
 }
@@ -125,13 +130,16 @@ struct Inner {
     next_pid: AtomicU32,
     ticks: AtomicU64,
     faults: Mutex<Vec<Armed>>,
-    events: Mutex<Vec<SimEvent>>,
+    /// The last [`EVENTS_KEPT`] driver calls.
+    events: Mutex<VecDeque<SimEvent>>,
     breakpoints: Mutex<Vec<Breakpoint>>,
     workload: Mutex<Option<Arc<dyn GuestWorkload>>>,
     /// The pages each next round copies, by VM (none: any VM), oldest first.
     round_pages: Mutex<Vec<(Option<BackendId>, u64)>>,
     /// The bytes in use of the host's filesystems, as a scenario filled them.
     disk_used: Mutex<Option<u64>>,
+    /// The thousandths of one CPU that each guest uses.
+    work_permille: AtomicU64,
 }
 
 /// The size of each filesystem of the simulated host: 1 TiB.
@@ -304,6 +312,19 @@ impl SimHost {
         (SIM_DISK_BYTES, SIM_DISK_BYTES - used)
     }
 
+    /// Has every guest of the host use `permille` thousandths of one CPU since its VMM started, as
+    /// the VMM's usage states it. Until a scenario says so they use none.
+    pub fn work(&self, permille: u64) {
+        self.inner.work_permille.store(permille, Ordering::Relaxed);
+    }
+
+    /// The CPU time that the VMM of `process` has used.
+    pub(crate) fn cpu_usec(&self, process: &SimProcess) -> u64 {
+        let ran = u64::try_from(process.began.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let permille = self.inner.work_permille.load(Ordering::Relaxed);
+        ran.saturating_mul(permille) / 1_000
+    }
+
     /// Scripts the pages the next rounds copy, one value a round, for one VM or (none) any: the
     /// guest's write rate as the rounds see it. A round with no scripted value copies the
     /// default: an eighth of the guest's pages at its first round, 64 pages at each later one.
@@ -348,9 +369,9 @@ impl SimHost {
         Some(faults.remove(index).fault)
     }
 
-    /// Every driver call so far, in order.
+    /// The driver calls so far, in order: the last 65,536 of them.
     pub fn events(&self) -> Vec<SimEvent> {
-        self.inner.events.lock().clone()
+        self.inner.events.lock().iter().cloned().collect()
     }
 
     pub(crate) fn record(
@@ -360,7 +381,11 @@ impl SimHost {
         backend_id: Option<BackendId>,
         failed: Option<Disposition>,
     ) {
-        self.inner.events.lock().push(SimEvent {
+        let mut events = self.inner.events.lock();
+        if events.len() == EVENTS_KEPT {
+            events.pop_front();
+        }
+        events.push_back(SimEvent {
             call,
             op,
             backend_id,
@@ -468,6 +493,7 @@ impl SimHost {
                 captured: false,
                 rounds: SimRounds::default(),
             }),
+            began: Instant::now(),
             exit,
             servers: Mutex::new(servers),
         });

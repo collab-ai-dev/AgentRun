@@ -16,6 +16,8 @@ pub struct NodeSandboxRecord {
     pub template_ref: String,
     #[serde(rename = "tools_image", skip_serializing_if = "Option::is_none")]
     pub tools_image: Option<String>,
+    #[serde(rename = "envd", skip_serializing_if = "Option::is_none")]
+    pub envd: Option<models::SandboxSdkDaemon>,
     #[serde(rename = "backend")]
     pub backend: models::NodeBackend,
     #[serde(rename = "cpu_template")]
@@ -67,6 +69,7 @@ pub struct NodeSandboxRecord {
     pub end_reason: Option<models::SandboxEndReason>,
     #[serde(rename = "ended_here", skip_serializing_if = "Option::is_none")]
     pub ended_here: Option<bool>,
+    /// The run ended, and the control store may hold an anchor of it, or may come to hold one, although its tenancy is 0: a commit of its archive, its handoff or a replica may have been sent.
     #[serde(rename = "archive_in_flight", skip_serializing_if = "Option::is_none")]
     pub archive_in_flight: Option<bool>,
     #[serde(rename = "mounts", skip_serializing_if = "Option::is_none")]
@@ -84,6 +87,9 @@ pub struct NodeSandboxRecord {
         skip_serializing_if = "Option::is_none"
     )]
     pub replica_period_secs: Option<u64>,
+    /// When the last replica of this tenancy was committed, by the node's clock; absent before it, and where the anchor moved on without this run.
+    #[serde(rename = "replicated_at", skip_serializing_if = "Option::is_none")]
+    pub replicated_at: Option<i64>,
     #[serde(rename = "created_at")]
     pub created_at: i64,
     #[serde(rename = "updated_at")]
@@ -123,6 +129,7 @@ impl NodeSandboxRecord {
             tenant_id,
             template_ref,
             tools_image: None,
+            envd: None,
             backend,
             cpu_template,
             state,
@@ -154,6 +161,7 @@ impl NodeSandboxRecord {
             export_path: None,
             exports: None,
             replica_period_secs: None,
+            replicated_at: None,
             created_at,
             updated_at,
             expires_at,

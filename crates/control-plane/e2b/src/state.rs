@@ -1,6 +1,6 @@
 //! The state mapping: how each native state shows to the E2B SDK.
 
-use agentrun_api::models::SandboxState as NativeState;
+use agentrun_api::models::{Sandbox, SandboxState as NativeState};
 
 use crate::wire::models::SandboxState;
 
@@ -28,12 +28,21 @@ impl Shown {
             NativeState::Creating | NativeState::Restoring => {
                 Shown::ReadOnly(SandboxState::Running)
             }
-            // An archived sandbox and a pending restore are `paused` natively.
+            // An archived sandbox is `paused` natively.
             NativeState::Pausing | NativeState::Paused | NativeState::Archiving => {
                 Shown::Listed(SandboxState::Paused)
             }
             NativeState::Killing | NativeState::Quarantined => Shown::Hidden,
         }
+    }
+
+    /// The E2B state of a sandbox. One whose bytes are still the archive's is paused, its restore
+    /// pending or not: a connect resumes it, or joins its restore.
+    pub fn of_record(record: &Sandbox) -> Shown {
+        if record.archived && record.state == NativeState::Restoring {
+            return Shown::Listed(SandboxState::Paused);
+        }
+        Shown::of(record.state)
     }
 
     /// The E2B state a single read answers, or `None` where a read answers `404`.

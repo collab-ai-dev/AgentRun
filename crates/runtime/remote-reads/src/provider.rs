@@ -8,7 +8,9 @@
 //! doubling to 30 s. A provider that answers busy is passed over for 100 ms and counts as no
 //! failure; a busy answer to a background read passes it over for background reads only. A node
 //! has at most the reads in flight to one provider that the provider last granted it, and 8 before
-//! the first answer; a read past it is answered busy by the node itself, with no round trip.
+//! the first answer; a read past it is answered busy by the node itself, with no round trip. A
+//! background read that leads with a provider waits for its place there: 250 ms from the last read
+//! the provider served, and 1 s in all.
 
 use std::fmt;
 use std::sync::Arc;
@@ -16,6 +18,7 @@ use std::time::Duration;
 
 use ahash::AHashMap;
 use parking_lot::Mutex;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::source::ProviderKey;
@@ -28,6 +31,13 @@ pub const FIRST_COOLDOWN: Duration = Duration::from_secs(1);
 pub const MAX_COOLDOWN: Duration = Duration::from_secs(30);
 /// How long a busy provider is passed over.
 pub const BUSY_PASS: Duration = Duration::from_millis(100);
+/// How long a background read waits for a place at the provider it leads with while that serves no
+/// read. A restore names a whole memory at once: with no wait all but the first eight of its reads
+/// would go to the origin.
+pub const PLACE_WAIT: Duration = Duration::from_millis(250);
+/// How long it waits in all, at a provider that serves on. It holds a place of the scheduler's
+/// background budget meanwhile.
+pub const MAX_PLACE_WAIT: Duration = Duration::from_secs(1);
 /// The neutral latency of a provider never measured.
 pub const NEUTRAL_LATENCY_US: u64 = 1000;
 
@@ -67,7 +77,11 @@ struct RecordState {
     cooled_until: Option<Instant>,
     busy_until: Option<Instant>,
     busy_background_until: Option<Instant>,
+    served_at: Option<Instant>,
     granted: Option<u32>,
+    /// The reads in flight a waiting background read may join: what the provider had admitted as
+    /// it last answered one busy, and one more for each read served since.
+    background_room: Option<u32>,
     weight: u32,
 }
 
@@ -76,6 +90,8 @@ struct RecordState {
 pub struct ProviderRecord {
     key: ProviderKey,
     state: Mutex<RecordState>,
+    /// Told as a read ends, which gives its place back and may change what is granted.
+    ended: Notify,
 }
 
 /// One read in flight to a provider; it ends with [`ProviderRecord::finish`] or when dropped
@@ -112,9 +128,12 @@ impl ProviderRecord {
                 cooled_until: None,
                 busy_until: None,
                 busy_background_until: None,
+                served_at: None,
                 granted: None,
+                background_room: None,
                 weight: weight.max(1),
             }),
+            ended: Notify::new(),
         }
     }
 
@@ -147,6 +166,54 @@ impl ProviderRecord {
         after(state.cooled_until)
             && after(state.busy_until)
             && (!background || after(state.busy_background_until))
+    }
+
+    /// Whether it is passed over at `now` for a failure, and not only for being busy.
+    pub fn cooled(&self, now: Instant) -> bool {
+        self.state.lock().cooled_until.is_some_and(|t| now < t)
+    }
+
+    /// Starts a background read of `bytes` as soon as a place is free and the provider is not
+    /// passed over as busy. `None` where the provider served nothing for [`PLACE_WAIT`], where
+    /// the read waited [`MAX_PLACE_WAIT`] or until `end`, or where the provider failed.
+    pub async fn start_waiting(self: &Arc<Self>, bytes: u64, end: Instant) -> Option<InFlight> {
+        let asked = Instant::now();
+        let end = end.min(asked + MAX_PLACE_WAIT);
+        loop {
+            let ended = self.ended.notified();
+            tokio::pin!(ended);
+            // From here on an end is not missed, also one before the wait below.
+            ended.as_mut().enable();
+            let now = Instant::now();
+            let (passed_over, room, served_at) = {
+                let state = self.state.lock();
+                if state.cooled_until.is_some_and(|t| now < t) {
+                    return None;
+                }
+                (
+                    state.busy_until.max(state.busy_background_until),
+                    state.background_room.is_none_or(|n| state.in_flight < n),
+                    state.served_at,
+                )
+            };
+            let until = end.min(served_at.map_or(asked, |t| t.max(asked)) + PLACE_WAIT);
+            let again = match passed_over.filter(|t| *t > now) {
+                Some(over) => over.min(until),
+                None => {
+                    if room && let Some(read) = self.start(bytes, now) {
+                        return Some(read);
+                    }
+                    until
+                }
+            };
+            if now >= until {
+                return None;
+            }
+            tokio::select! {
+                () = ended => {}
+                () = tokio::time::sleep_until(again) => {}
+            }
+        }
     }
 
     /// Starts a read of `bytes`, or answers busy locally when the reads in flight reach what the
@@ -182,8 +249,13 @@ impl ProviderRecord {
                     Some(old) => old - old / 8 + sample / 8,
                 });
                 state.failures = 0;
+                state.served_at = Some(now);
                 state.cooled_until = None;
                 state.granted = Some(granted);
+                state.background_room = state
+                    .background_room
+                    .map(|n| n + 1)
+                    .filter(|n| *n < granted);
             }
             ProviderOutcome::Busy {
                 background,
@@ -192,6 +264,7 @@ impl ProviderRecord {
                 state.granted = Some(granted);
                 if background {
                     state.busy_background_until = Some(now + BUSY_PASS);
+                    state.background_room = Some(state.in_flight.max(1));
                 } else {
                     state.busy_until = Some(now + BUSY_PASS);
                 }
@@ -205,6 +278,8 @@ impl ProviderRecord {
                 state.cooled_until = Some(now + cooldown);
             }
         }
+        drop(state);
+        self.ended.notify_waiters();
     }
 }
 
@@ -214,6 +289,8 @@ impl Drop for InFlight {
             let mut state = self.record.state.lock();
             state.in_flight = state.in_flight.saturating_sub(1);
             state.active_bytes = state.active_bytes.saturating_sub(self.bytes);
+            drop(state);
+            self.record.ended.notify_waiters();
         }
     }
 }

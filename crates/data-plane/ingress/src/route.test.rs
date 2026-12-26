@@ -3,10 +3,16 @@ use http::HeaderValue;
 use super::*;
 
 const ID: &str = "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6";
-const SDK: Option<&str> = Some("sdk.example.com");
+
+fn domains() -> Domains {
+    Domains {
+        browser: Some("apps.example.net".to_owned()),
+        sdk: Some("sdk.example.com".to_owned()),
+    }
+}
 
 fn path(p: &str, q: Option<&str>) -> Result<Route, RequestError> {
-    parse(p, q, "ingress.example.com", SDK)
+    parse(p, q, "ingress.example.com", &domains())
 }
 
 fn reason(result: Result<Route, RequestError>) -> &'static str {
@@ -25,7 +31,7 @@ fn the_path_origin_names_the_sandbox_port_and_guest_path() {
     assert_eq!(route.port, 8080);
     assert_eq!(route.guest_path, "/api/items?x=1&y=2");
     assert_eq!(route.cap, None);
-    assert_eq!(route.cookie_path(), format!("/sandbox/{ID}/8080/"));
+    assert_eq!(route.cookie().1, format!("/sandbox/{ID}/8080/"));
     let root = path(&format!("/sandbox/{ID}/80/"), None).unwrap();
     assert_eq!(root.guest_path, "/");
     let bare = path(&format!("/sandbox/{ID}/80"), None).unwrap();
@@ -101,13 +107,13 @@ fn the_sdk_origin_is_named_by_its_host() {
         format!("49983-{ID}.SDK.Example.COM:443"),
         format!("49983-{ID}.sdk.example.com."),
     ] {
-        let route = parse("/files", Some("path=/x"), &host, SDK).unwrap();
+        let route = parse("/files", Some("path=/x"), &host, &domains()).unwrap();
         assert_eq!(route.origin, IngressOrigin::Sdk, "{host}");
         assert_eq!(route.port, 49983);
         assert_eq!(route.sandbox_text, ID);
         assert_eq!(route.guest_path, "/files?path=/x");
     }
-    let route = parse("/", None, &format!("8080-{ID}.sdk.example.com"), SDK).unwrap();
+    let route = parse("/", None, &format!("8080-{ID}.sdk.example.com"), &domains()).unwrap();
     assert_eq!(route.port, 8080);
     assert_eq!(route.guest_path, "/");
     assert_eq!(
@@ -115,7 +121,7 @@ fn the_sdk_origin_is_named_by_its_host() {
             "/",
             Some("cap=x"),
             &format!("8080-{ID}.sdk.example.com"),
-            SDK
+            &domains()
         )),
         "the SDK origin takes no cap query"
     );
@@ -125,7 +131,7 @@ fn the_sdk_origin_is_named_by_its_host() {
         format!("x-{ID}.sdk.example.com"),
         format!("80-{ID}.a.sdk.example.com"),
     ] {
-        let result = parse("/", None, &host, SDK);
+        let result = parse("/", None, &host, &domains());
         assert!(
             result.is_err()
                 || result
@@ -139,7 +145,7 @@ fn the_sdk_origin_is_named_by_its_host() {
         &format!("/sandbox/{ID}/80/"),
         None,
         &format!("49983-{ID}.sdk.example.com"),
-        None,
+        &Domains::default(),
     )
     .unwrap();
     assert_eq!(route.origin, IngressOrigin::Path);
@@ -151,11 +157,11 @@ fn host_names_drop_case_and_port() {
     assert_eq!(host_name("example.com"), "example.com");
     assert_eq!(host_name("[::1]:80"), "[::1]");
     assert_eq!(
-        sdk_label("80-x.sdk.example.com", "sdk.example.com"),
+        host_label("80-x.sdk.example.com", "sdk.example.com"),
         Some("80-x")
     );
-    assert_eq!(sdk_label("80-xsdk.example.com", "sdk.example.com"), None);
-    assert_eq!(sdk_label("sdk.example.com", "sdk.example.com"), None);
+    assert_eq!(host_label("80-xsdk.example.com", "sdk.example.com"), None);
+    assert_eq!(host_label("sdk.example.com", "sdk.example.com"), None);
 }
 
 #[test]
@@ -174,7 +180,7 @@ fn the_ticket_comes_from_the_origins_carrier() {
         Err(RequestError::NoTicket { .. })
     ));
 
-    let sdk = parse("/", None, &format!("80-{ID}.sdk.example.com"), SDK).unwrap();
+    let sdk = parse("/", None, &format!("80-{ID}.sdk.example.com"), &domains()).unwrap();
     assert!(matches!(
         ticket(&sdk, &headers),
         Err(RequestError::NoTicket { .. })
@@ -190,17 +196,25 @@ fn the_ticket_comes_from_the_origins_carrier() {
 }
 
 #[test]
-fn several_cookie_headers_are_read_in_order() {
-    let mut headers = HeaderMap::new();
-    headers.append(COOKIE, HeaderValue::from_static("x=1"));
-    headers.append(
-        COOKIE,
-        HeaderValue::from_static("__Secure-agentrun-cap=\"first\"; __Secure-agentrun-cap=second"),
-    );
-    assert_eq!(cap_cookie(&headers).as_deref(), Some("first"));
-    let mut empty = HeaderMap::new();
-    empty.append(COOKIE, HeaderValue::from_static("__Secure-agentrun-cap="));
-    assert_eq!(cap_cookie(&empty), None);
+fn two_ticket_cookies_that_differ_are_refused() {
+    let read = |cookies: &[&'static str]| {
+        let mut headers = HeaderMap::new();
+        for cookie in cookies {
+            headers.append(COOKIE, HeaderValue::from_static(cookie));
+        }
+        cap_cookie(&headers, CAP_COOKIE).map_err(|error| error.to_string())
+    };
+    let one = Ok(Some("one".to_owned()));
+    assert_eq!(read(&["x=1", "__Secure-agentrun-cap=\"one\"; y=2"]), one);
+    // The same twice says one thing, and an empty one says nothing.
+    let twice = [
+        "__Secure-agentrun-cap=one",
+        "__Secure-agentrun-cap=; __Secure-agentrun-cap=one",
+    ];
+    assert_eq!(read(&twice), one);
+    assert_eq!(read(&["__Secure-agentrun-cap="]), Ok(None));
+    assert!(read(&["__Secure-agentrun-cap=one; __Secure-agentrun-cap=two"]).is_err());
+    assert!(read(&["__Secure-agentrun-cap=one", "__Secure-agentrun-cap=two"]).is_err());
 }
 
 #[test]
@@ -211,5 +225,92 @@ fn the_cookie_is_scoped_to_its_route() {
         format!(
             "__Secure-agentrun-cap=t; Path=/sandbox/{ID}/3000/; Max-Age=120; HttpOnly; Secure; SameSite=Lax"
         )
+    );
+}
+
+#[test]
+fn the_browser_origin_gives_each_port_a_host_and_takes_the_ticket_as_the_path_origin_does() {
+    let host = format!("8080-{ID}.apps.example.net:8443");
+    let route = parse("/api", Some("a=1&cap=T&b"), &host, &domains()).unwrap();
+    assert_eq!(route.origin, IngressOrigin::Browser);
+    assert_eq!((route.port, route.sandbox_text.as_str()), (8080, ID));
+    assert_eq!(route.guest_path, "/api?a=1&b");
+    assert_eq!(ticket(&route, &HeaderMap::new()).unwrap(), "T");
+    assert_eq!(
+        set_cookie(&route, "T", 60),
+        "__Host-agentrun-cap=T; Path=/; Max-Age=60; HttpOnly; Secure; SameSite=Lax"
+    );
+    // The cookie of the path origin is none here.
+    let later = parse("/api", None, &host, &domains()).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(COOKIE, "__Secure-agentrun-cap=P".parse().unwrap());
+    assert!(ticket(&later, &headers).is_err());
+    headers.append(COOKIE, "x=y; __Host-agentrun-cap=H".parse().unwrap());
+    assert_eq!(ticket(&later, &headers).unwrap(), "H");
+}
+
+/// The redirect of a browser that opens `path` with ticket `T` at `host`.
+fn opened(host: &str, path: &str, query: Option<&str>) -> Option<Redirect> {
+    let route = parse(path, query, host, &domains()).unwrap();
+    let mut headers = HeaderMap::new();
+    let ask = |method: &Method, headers: &HeaderMap| {
+        redirect(
+            &route,
+            method,
+            headers,
+            host,
+            ForwardedScheme::Https,
+            &domains(),
+            "T",
+        )
+    };
+    assert_eq!(ask(&Method::GET, &headers), None, "no browser");
+    headers.insert("sec-fetch-mode", "cors".parse().unwrap());
+    assert_eq!(ask(&Method::GET, &headers), None, "a script's request");
+    headers.insert("sec-fetch-mode", "navigate".parse().unwrap());
+    assert_eq!(ask(&Method::POST, &headers), None, "a form");
+    ask(&Method::GET, &headers)
+}
+
+#[test]
+fn a_browser_leaves_the_ticket_out_of_its_address_bar() {
+    let host = format!("8080-{ID}.apps.example.net:8443");
+    let keep = |location: &str| {
+        Some(Redirect {
+            location: location.to_owned(),
+            keep: true,
+        })
+    };
+    assert_eq!(opened(&host, "/", Some("cap=T&a=1")), keep("/?a=1"));
+    assert_eq!(opened(&host, "/x", Some("a=1")), None, "the cookie has it");
+    // A path that names another host stays on this one.
+    for path in ["//evil.example/x", "/\\evil.example/x"] {
+        assert_eq!(
+            opened(&host, path, Some("cap=T")),
+            keep(&format!("https://{host}{path}"))
+        );
+    }
+    let sdk = format!("8080-{ID}.sdk.example.com");
+    assert_eq!(opened(&sdk, "/", None), None);
+}
+
+#[test]
+fn a_browser_goes_from_the_path_origin_to_a_host_of_the_sandbox() {
+    let path = format!("/sandbox/{ID}/8080/x");
+    let to = |location: String| {
+        Some(Redirect {
+            location,
+            keep: false,
+        })
+    };
+    assert_eq!(
+        opened("ingress.example.com", &path, Some("cap=T")),
+        to(format!("https://8080-{ID}.apps.example.net/x?cap=T"))
+    );
+    assert_eq!(
+        opened("ingress.example.com:8443", &path, Some("a=1")),
+        to(format!(
+            "https://8080-{ID}.apps.example.net:8443/x?a=1&cap=T"
+        ))
     );
 }

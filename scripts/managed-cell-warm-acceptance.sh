@@ -29,7 +29,8 @@
 # Optional groups: the DNS witness (CELL_DNS_WITNESS_*, and CELL_DNS_WITNESS_LINES for its TCP
 # loggers' lines, beside its query log by default), a toolkit source (CELL_TOOLKIT_SOURCE), live
 # mounts (CELL_LIVEMOUNT_STORE and CELL_RCLONE_BIN); a section whose group is absent is skipped with
-# a note. CELL_CA_FILE names the authority of a cell whose API answers over TLS.
+# a note. CELL_CA_FILE names the authority of a cell whose API answers over TLS, and
+# CELL_CLIENT_CERT_FILE with CELL_CLIENT_KEY_FILE the certificate its internal routes ask for.
 #
 # Quota is read where the API servers charge it, the tenant's counter in Redis, and compared with
 # the counter at the drill's start, so what the cell's earlier sections left there is not read as
@@ -264,16 +265,16 @@ wait_quota() { # <value> <secs>: status 0 once the counter reads it; the last re
   done
 }
 
-# A kill, a retirement and a trim give no charge back before agentrun-admin's quota reconcile,
-# which a warm cell holds off so the counter moves only with the drill's creates: a section whose
-# creates the counter cannot take is recorded by name rather than run into refusals.
-room_for() { # <creates> <section>: status 1 (recorded) when the tenant's quota cannot take them
+# Every kill, retirement and trim gives its charge back at once, so the counter has room for each
+# section. A counter without room holds charges of sandboxes that are gone: the section fails, and
+# is left out rather than run into refusals that say nothing more.
+room_for() { # <creates> <section>: status 1 (a failure) when the tenant's quota cannot take them
   local used
   [[ "${quota_mode}" == approx ]] || return 0
   used="$(quota_used)"
   numeric "${used}" || return 0
   (( used + $1 <= quota_limit + quota_margin )) && return 0
-  acc_unported "$2" "the tenant's quota holds ${used} of ${quota_limit}, too few for the section's $1 creates: no kill, retirement or trim gives a charge back before agentrun-admin's quota reconcile, which a warm cell holds off"
+  acc_fail "$2: the tenant's quota holds ${used} of ${quota_limit}, too few for the section's $1 creates: charges of ended sandboxes did not come back"
   return 1
 }
 
@@ -288,6 +289,29 @@ scrape_nodes() { # <label>: each node's metrics into ${dir}/<label>-<index>.prom
     curl "${args[@]}" -o "${dir}/$1-${k}.prom" "${endpoints[k]}/metrics" 2>> "${dir}/curl.log" \
       || : > "${dir}/$1-${k}.prom"
   done
+}
+
+phase_between() { # <label before> <label after> <phase>: "<count> <mean ms>" of the phase over the nodes between two scrapes
+  python3 -I - "$3" "${dir}/$1" "${dir}/$2" "${nodes}" <<'PY'
+import sys
+
+phase, before, after, nodes = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+
+
+def read(stem):
+    total = {"count": 0.0, "sum": 0.0}
+    for k in range(nodes):
+        for line in open("%s-%d.prom" % (stem, k)):
+            for what in total:
+                if line.startswith('agentrun_phase_duration_seconds_%s{phase="%s"}' % (what, phase)):
+                    total[what] += float(line.split()[-1])
+    return total
+
+
+a, b = read(before), read(after)
+count = b["count"] - a["count"]
+print("%d %.1f" % (count, 1000 * (b["sum"] - a["sum"]) / count if count else 0))
+PY
 }
 
 node_counts() { # <label> <series>: its value at that scrape on each node, in their order; "?" where a node has none
@@ -313,12 +337,14 @@ rise_of() { # <before> <after>: what a total rose by; "?" where either is not re
   if numeric "$1" && numeric "$2"; then printf '%s\n' "$(( $2 - $1 ))"; else echo '?'; fi
 }
 
-refills_started() { # the refills the API server's takes started; "?" where it does not say
+refills_built() { # the stock the API server built in place of taken stock; "?" where it does not say
   local value
   local -a args=(-sS --fail --max-time 30 -H "Authorization: Bearer $(cat "${CELL_METRICS_TOKEN_FILE}")")
   [[ -n "${CELL_CA_FILE:-}" ]] && args+=(--cacert "${CELL_CA_FILE}")
+  [[ -n "${CELL_CLIENT_CERT_FILE:-}" ]] \
+    && args+=(--cert "${CELL_CLIENT_CERT_FILE}" --key "${CELL_CLIENT_KEY_FILE}")
   value="$(curl "${args[@]}" "${CELL_API_ENDPOINT}/internal/v1/metrics" 2>> "${dir}/curl.log" \
-    | awk '$1 == "agentrun_warm_refill_total" { print $2 }')"
+    | awk '$1 == "agentrun_warm_refills_total{result=\"built\"}" { print $2 }')"
   if numeric "${value}"; then echo "${value}"; else echo '?'; fi
 }
 
@@ -348,7 +374,7 @@ wait_stock() { # <count> <secs>: status 0 once the nodes hold so much and build 
 stock_is_spread() { # <what>: over the scrape "stock"
   local k ready keys
   if (( nodes < 2 )); then
-    acc_note "SKIP $1: the cell has one node"
+    acc_skip "$1: the cell has one node"
     return
   fi
   read -r -a ready <<< "$(node_counts stock agentrun_warm_ready)"
@@ -518,7 +544,7 @@ cleanup() {
   end_all
 }
 trap 'rc=$?; cleanup; exit "${rc}"' EXIT
-trap 'acc_note "the warm drill was stopped; its sandboxes and profiles are ended"; exit 1' TERM INT
+trap 'acc_note "the warm drill was stopped; its sandboxes and profiles are ended"; exit 1' TERM INT HUP
 
 # ---------------------------------------------------------------------------------------------
 # The names every section shares.
@@ -721,11 +747,10 @@ section_take() {
   room_for 2 "a take" || return
   ready_for_take "${take_profile}" "${take_count}" || return
   scrape_nodes take-before
-  refills="$(refills_started)"
+  refills="$(refills_built)"
   q0="$(quota_used)"
   create "$(merge "{\"source\":${take_source}}" "${recorded}")"
   scrape_nodes take-after
-  refills="$(rise_of "${refills}" "$(refills_started)")"
   taken="${sid}"
   acc_expect "a take is served from warm stock" warm "${served:-${status} $(field 'd.get("code")')}"
   [[ -n "${taken}" ]] || return
@@ -751,7 +776,6 @@ section_take() {
   else
     acc_fail "the take is served by one node, which held idle stock: takes ${takes0[*]} -> ${takes1[*]}, idle before ${ready0[*]}"
   fi
-  acc_expect "the take started one refill at the API server" 1 "${refills}"
   default_digest="$(jread "${dir}/created.json" 'd["effective_network"]["policy_digest"]')"
   q1="$(quota_used)"
   if numeric "${q0}" && numeric "${q1}" && (( q1 == q0 || q1 == q0 + 1 )); then
@@ -785,6 +809,8 @@ section_take() {
   else
     acc_fail "the refill did not restore ${take_count} within 180 s: $(profile_reads)"
   fi
+  # Counted once it stands: the warm controller builds what a take's own replacement did not.
+  acc_expect "the API server built one replacement for the take" 1 "$(rise_of "${refills}" "$(refills_built)")"
   # The profile reads what the nodes last reported, which may still count the sandbox taken.
   wait_stock $(( base_stock + stock_total )) 120
   # shellcheck disable=SC2046
@@ -897,7 +923,7 @@ section_toolkit() {
   acc_note "a take with a toolkit mount"
   local format=tar status kit state deadline id written names_listed seen
   if [[ -z "${CELL_TOOLKIT_SOURCE:-}" ]]; then
-    acc_note "SKIP a take with a toolkit mount: the cell names no toolkit source (CELL_TOOLKIT_SOURCE)"
+    acc_skip "a take with a toolkit mount: the cell names no toolkit source (CELL_TOOLKIT_SOURCE)"
     return
   fi
   [[ -n "${take_profile}" ]] || { acc_fail "a toolkit take: no profile holds stock to take"; return; }
@@ -950,7 +976,7 @@ section_toolkit() {
 
 section_retirement() {
   acc_note "retirement"
-  local id other held short left q0 status expected reported=0
+  local id other held short left q0 status expected
   end_all
   # A profile reads what its nodes last reported: for a beat after the last section's take it
   # still counts the sandbox taken, and would pass for whole.
@@ -981,14 +1007,6 @@ section_retirement() {
     expected=$(( q0 - held ))
     if wait_quota "${expected}" 60; then
       acc_pass "deleting ${id} releases its charge of ${held} (quota ${q0} -> ${expected})"
-    elif [[ "${quota_now}" == "${q0}" ]] && (( held > 0 )); then
-      if (( reported )); then
-        acc_note "deleting ${id} (${held} held) leaves the quota at ${q0} too"
-      else
-        acc_unported "a retired profile's charge given back" \
-          "a retired sandbox's charge is given back only by agentrun-admin's quota reconcile, which a warm cell holds off for an hour (${id}: quota stays ${q0})"
-      fi
-      reported=1
     elif numeric "${quota_now}" && (( short > 0 && quota_now > q0 && quota_now <= q0 + short )); then
       # The profile was short of its count: a replacement the warm loop had decided on before
       # the delete was charged as the profile went, and is retired as stock no profile names.
@@ -1129,11 +1147,11 @@ wait_new_token() { # <since> <secs> <known...>: the first token opened on A sinc
 section_network_profile() {
   acc_note "a profile that names a network"
   local witness prefix doc_a doc_b net_a net_b source since stock_token token second third fourth
-  local take_one take_two t1 t2 t3 c0 c1 answer before applog outcome deadline silent witness_holds=1
+  local take_one take_two t1 t2 t3 c0 c1 answer before applog outcome deadline silent q0 held0
   if [[ -z "${CELL_DNS_WITNESS_V4:-}" || -z "${CELL_DNS_WITNESS_V6:-}" || -z "${CELL_DNS_WITNESS_PORT:-}" \
         || -z "${CELL_DNS_WITNESS_ANSWER:-}" || -z "${CELL_DNS_WITNESS_LOG:-}" \
         || -z "${CELL_DNS_WITNESS_ALLOWED_PORT:-}" || -z "${CELL_DNS_WITNESS_DENIED_PORT:-}" ]]; then
-    acc_note "SKIP a profile that names a network: the cell runs no DNS witness (CELL_DNS_WITNESS_*)"
+    acc_skip "a profile that names a network: the cell runs no DNS witness (CELL_DNS_WITNESS_*)"
     return
   fi
   lines_log="${CELL_DNS_WITNESS_LINES:-$(dirname "${CELL_DNS_WITNESS_LOG}")/dns-witness-lines.jsonl}"
@@ -1166,6 +1184,9 @@ print(json.dumps({"start": {
 PY
 )" || return
   room_for 4 "a profile that names a network" || return
+  q0="$(quota_used)"
+  scrape_nodes net-before
+  held0="$(stock_at net-before)"
   source="{\"kind\":\"boot\",\"template\":\"${tenant}/warm-net\",\"vcpus\":${vcpus},\"mem_mib\":${mem}}"
 
   since="$(now_s)"
@@ -1202,9 +1223,6 @@ PY
     applog="$(guest "${take_one}" 'cat /tmp/warm-app/log')"
     if (( c1 > c0 )); then
       acc_pass "its held connection's ticks keep coming (${c0} -> ${c1})"
-    elif (( $(witness_tool count "${port_a}" tick "${token}" 0) == 0 )) && [[ "${applog}" == *" a eof"* ]]; then
-      witness_holds=0
-      acc_unported "a held connection's ticks" "the DNS witness's TCP logger ends a connection after its first line, so a held connection cannot be witnessed"
     else
       acc_fail "its held connection's ticks stopped (${c0} -> ${c1}): ${applog//$'\n'/; }"
     fi
@@ -1216,9 +1234,9 @@ PY
   fi
 
   # A take under a network allowing only B: the same stock, its held connection silenced.
-  since="$(now_s)"
+  # The refill begins with the take, so its token may be older than the checks above.
   wait_profile warm-net "d['ready'] >= 1" 180 || acc_fail "the refill after the take did not come within 180 s: $(profile_reads)"
-  second="$(wait_new_token "${since}" 60 "${stock_token}")"
+  second="$(wait_new_token "${t1}" 60 "${stock_token}")"
   ready_for_take warm-net 1 || { delete_profile warm-net > /dev/null; return; }
   t2="$(now_s)"
   create "$(merge "{\"source\":${source}}" "{\"network\":${net_b}}")"
@@ -1232,13 +1250,7 @@ PY
     case $? in
       0) acc_pass "the held connection goes silent" ;;
       1) acc_fail "the held connection still ticks after the take (last at $(witness_tool last "${port_a}" tick "${token}"), take at ${t2})" ;;
-      *)
-        if (( witness_holds )); then
-          acc_fail "the stock's held connection never ticked, so its silence proves nothing"
-        else
-          acc_note "the held connection's silence is not judged: the witness held no connection"
-        fi
-        ;;
+      *) acc_fail "the stock's held connection never ticked, so its silence proves nothing" ;;
     esac
     # The node shuts the admission's gates before the network process closes the upstream socket,
     # so no FIN leaves the host.
@@ -1277,9 +1289,8 @@ PY
   end_sandbox "${take_two}"
 
   # A changed network retires the stock built under the old one; the new stock reaches only B.
-  since="$(now_s)"
   wait_profile warm-net "d['ready'] >= 1" 180 || acc_fail "the refill after the second take did not come within 180 s: $(profile_reads)"
-  third="$(wait_new_token "${since}" 60 "${stock_token}" "${second}")"
+  third="$(wait_new_token "${t2}" 60 "${stock_token}" "${second}")"
   t3="$(now_s)"
   acc_expect "the profile's network changes to one allowing only B" 200 \
     "$(set_profile warm-net "{\"source\":${source},\"count\":1,\"network\":${net_b}}")"
@@ -1296,13 +1307,7 @@ PY
     case "${silent}" in
       0) acc_pass "the change retires the stock built under the old network: its connection goes silent" ;;
       1) acc_fail "the stock built under the old network still ticks 150 s after the change" ;;
-      *)
-        if (( witness_holds )); then
-          acc_fail "the stock built under the old network never ticked, so its silence proves nothing"
-        else
-          acc_note "the retired stock's silence is not judged: the witness held no connection"
-        fi
-        ;;
+      *) acc_fail "the stock built under the old network never ticked, so its silence proves nothing" ;;
     esac
   else
     acc_fail "no stock under the old network opened on A before the change"
@@ -1323,6 +1328,13 @@ PY
     acc_fail "no stock under the new network reached B within 240 s: $(profile_reads)"
   fi
   acc_expect "the profile naming a network is deleted" 200 "$(delete_profile warm-net)"
+  # What reads the stock and the counter next reads them without this profile's.
+  wait_stock "${held0}" 90
+  acc_expect "and the last of its stock goes with it" "${held0}" "${stock_now}"
+  if numeric "${q0}"; then
+    wait_quota "${q0}" 150
+    acc_expect "and the tenant is charged for none of it" "${q0}" "${quota_now}"
+  fi
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -1333,18 +1345,33 @@ slot_mount() { # <slot> <guest path> <subpath> <access>: a live mount binding th
     "$1" "$2" "$3" "$4"
 }
 
+slot_writes_kept() { # <source> <live>: a third sandbox reads both users' writes from the store
+  local reader kept
+  # Read back in the guest that wrote it, a file shows only that guest's cache. A sandbox that
+  # mounts the subpath above both reads what reached the store, and under which user.
+  create "$(merge "{\"source\":$1,\"mounts\":[$(slot_mount work /mnt/work users shared_write)]}" "$2")"
+  reader="${sid}"
+  if [[ -z "${reader}" ]]; then
+    acc_fail "a sandbox that reads both users' data answered ${status}: $(head -c 300 "${out}")"
+    return
+  fi
+  kept="$(guest "${reader}" 'for i in $(seq 60); do [ -e /mnt/work/alice/by-alice ] && [ -e /mnt/work/bob/by-bob ] && break; sleep 1; done; cd /mnt/work && cat alice/by-alice bob/by-bob | tr "\n" " "; ls alice/by-bob bob/by-alice 2>/dev/null | wc -l')"
+  acc_expect "another sandbox reads each user's write under that user alone" "by-alice by-bob 0" "$(tr -s ' \n' ' ' <<< "${kept}" | sed 's/ $//')"
+  end_sandbox "${reader}"
+}
+
 section_mount_slots() {
   acc_note "mount slots"
   local source live seed seeded sessions0 sessions1 alice bob user id line types options deadline
   if [[ -z "${CELL_LIVEMOUNT_STORE:-}" || -z "${CELL_RCLONE_BIN:-}" ]]; then
-    acc_note "SKIP mount slots: the cell runs no live-mount store (CELL_LIVEMOUNT_STORE, CELL_RCLONE_BIN)"
+    acc_skip "mount slots: the cell runs no live-mount store (CELL_LIVEMOUNT_STORE, CELL_RCLONE_BIN)"
     return
   fi
   # Where a version declares slots every live mount binds one, so the read-only mount beside the
   # writable slot is a slot of its own, which a create may leave unbound.
   register warm-slot '{"mount_slots":[{"name":"work","guest_path":"/mnt/work","provider":"s3","volume":"livemount","access":"shared_write"},{"name":"ref","guest_path":"/mnt/ref","provider":"s3","volume":"livemount","access":"read_only","required":false}]}' \
     || return
-  room_for 5 "mount slots" || return
+  room_for 6 "mount slots" || return
   source="{\"kind\":\"boot\",\"template\":\"${tenant}/warm-slot\",\"vcpus\":${vcpus},\"mem_mib\":${mem}}"
   live='{"live_fs":{"delivery":"nfs","capture":"detach_on_pause"}}'
 
@@ -1367,14 +1394,23 @@ section_mount_slots() {
 
   acc_expect "a profile of the slotted template is set" 200 "$(set_profile warm-slot "{\"source\":${source},\"count\":2}")"
   ready_for_take warm-slot 2 || { delete_profile warm-slot > /dev/null; return; }
+  scrape_nodes mounts-before
   create "$(merge "{\"source\":${source},\"mounts\":[$(slot_mount work /mnt/work users/alice shared_write),$(slot_mount ref /mnt/ref users/alice read_only)]}" "${live}")"
   alice="${sid}"
   acc_expect "a take binding the slot to users/alice is served warm" warm "${served:-${status} $(field 'd.get("code")')}"
   create "$(merge "{\"source\":${source},\"mounts\":[$(slot_mount work /mnt/work users/bob shared_write)]}" "${live}")"
   bob="${sid}"
   acc_expect "a take binding the slot to users/bob is served warm" warm "${served:-${status} $(field 'd.get("code")')}"
-  acc_unported "the servers' acquire and the guests' mount at the takes, timed" \
-    "the node times no live_mount_acquire or live_mount_guest phase, only a start's mounts as one"
+  scrape_nodes mounts-after
+  local phase timed took
+  for phase in live_mount_acquire live_mount_guest; do
+    read -r timed took <<< "$(phase_between mounts-before mounts-after "${phase}")"
+    if (( ${timed:-0} >= 2 )); then
+      acc_pass "the takes' ${phase} is timed: ${timed} of them, ${took} ms on average"
+    else
+      acc_fail "the nodes timed ${timed:-no} ${phase} at two takes with live mounts"
+    fi
+  done
   # No refill: what the section measures is the two guests' servers.
   delete_profile warm-slot > /dev/null
 
@@ -1406,13 +1442,10 @@ section_mount_slots() {
       "$(guest "${alice}" 'echo x > /mnt/ref/write-test 2>/dev/null && echo wrote || echo refused')"
   fi
   sessions1="$(mount_sessions)"
-  if [[ -z "${sessions1}" ]]; then
-    acc_unported "the live mount servers' count" "no node's control process exports agentrun_mount_sessions"
-  else
-    acc_expect "three servers serve the two guests" "$(( ${sessions0:-0} + 3 ))" "${sessions1}"
-  fi
+  acc_expect "three servers serve the two guests" "$(( ${sessions0:-0} + 3 ))" "${sessions1:-uncounted}"
   end_sandbox "${alice}"
   end_sandbox "${bob}"
+  slot_writes_kept "${source}" "${live}"
   if [[ -n "${sessions1}" ]]; then
     deadline=$(( $(acc_now_ms) + 60000 ))
     while (( $(acc_now_ms) < deadline )); do
@@ -1470,7 +1503,4 @@ section_unhostable
 
 acc_note "not asserted: a domain forced to HIGH pressure (the controller's and the scheduler's own tests enumerate the response)"
 acc_note "not asserted: a take at SUSPECT or HIGH pressure (it needs a cell at its capacity, which a drill cannot reach without starving itself)"
-if unported="$(acc_unported_list)"; then
-  acc_note "not yet ported: ${unported}"
-fi
-(( ACC_FAILURES == 0 ))
+acc_verdict

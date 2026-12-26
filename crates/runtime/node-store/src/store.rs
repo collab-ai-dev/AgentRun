@@ -660,6 +660,20 @@ impl NodeStore {
         rows
     }
 
+    /// Up to `limit` ended runs that the control plane is to be told of by `now_ms`, longest due
+    /// first.
+    pub fn owed_ends(&self, now_ms: i64, limit: usize) -> Result<Vec<SandboxId>> {
+        let mut owed = Vec::new();
+        for shard in self.shards() {
+            owed.extend(shard.readers().read("look for owed ends", |conn| {
+                shard_sql::owed_ends(conn, now_ms, limit)
+            })?);
+        }
+        owed.sort_unstable_by_key(|(due, _)| *due);
+        owed.truncate(limit);
+        Ok(owed.into_iter().map(|(_, sandbox)| sandbox).collect())
+    }
+
     /// The checkpoints that sealing steps and live rows name. The sealing steps are read before
     /// the rows, so a step between its two commits is never missed.
     pub fn named_checkpoints(&self) -> NamedCheckpoints {

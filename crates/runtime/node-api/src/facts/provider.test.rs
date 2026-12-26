@@ -66,6 +66,11 @@ fn a_valid_record_is_stated_with_the_node_s_endpoint_until_it_expires() {
     );
     assert!(stated(&record(), &endpoint(), String::new(), 129_999).is_some());
     assert!(stated(&record(), &endpoint(), String::new(), 130_000).is_none());
+    // A record of a clock that was turned back since is stated once the clock is near it.
+    assert!(stated(&record(), &endpoint(), String::new(), 4_000).is_none());
+    assert!(stated(&record(), &endpoint(), String::new(), 6_000).is_some());
+    // What is stated reads as it is written.
+    assert!(agentrun_fact_wire::RangeProvider::decode(&first).is_ok());
     // A validity past 120 s is cut to it.
     let mut long = record();
     long.valid_for_secs = 600;

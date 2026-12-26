@@ -258,8 +258,25 @@ a private socket, and replica rounds are counted by outcome with a restore loggi
 sixth: the cold bench takes the realizations `served`, `assembled` or `any`, times a burst's restores to a first guest command,
 and reports the remote process's peak (VmHWM, Pss, threads).
 
-Not run: no drill of this repair has run on the lab or on a KVM host; `shellcheck` is not installed where
-the repair ran.
+### The drills on a KVM host, 2026-12-26
+
+40 of the 44 drills ran on one shared host that is itself a virtual machine (x86-64, 12 CPUs, 62 GB, one virtual disk), with the VMMs and
+kernels built from the same tree. The table holds the last run of each: 7 drills at a581d378, the others at 33ffdd0b, and `aio`, `class`,
+`oci-template`, `overlay-template` and `sentry` again at b9b366ef. No step failed in any of them.
+
+| Verdict | Drills |
+|---|---|
+| PASS (24) | `aio`, `capture-trim`, `cell`, `cell-burst`, `cell-cloudhv`, `cell-fault`, `cell-host-loss`, `cell-join`, `cell-lifecycle`, `cell-postgres`, `cell-renewals`, `cell-replicas`, `cell-store`, `cell-warm`, `class`, `disk-pressure`, `hydration-device`, `hydration-remote`, `native-egress`, `native-epoch`, `oci-template`, `overlay-template`, `paged-device`, `paged-flat` |
+| PARTIAL (16), with the steps that count as unported (`scripts/unported-steps.tsv`) | `capture-trim-served` 1, `cell-collection` 1, `cell-migration` 7, `cell-migration-cloudhv` 7, `cell-migration-held` 7, `cell-migration-s3` 7, `cloudhv` 9, `cloudhv-driver` 1, `cloudhv-served` 27, `guest-health` 7, `linux-kvm` 5, `linux-kvm-cloudhv` 5, `managed-template` 5, `scratch-disk` 3, `sentry` 9, `sentry-cloudhv` 9 |
+| SKIP (4) | `cell-e2b`, `cell-e2b-cloudhv`: another program of the host holds port 443. `paged-device-cloudhv`, `paged-flat-cloudhv`: the host has active swap |
+
+The `ci` item ran at 1bf2167d: 36 gates passed, 7 are not ported yet, and `tests` and `store-postgres` failed. After the repairs both pass:
+`store-postgres` at c2798643 (517 tests), `tests` at 33ffdd0b (11,682 passed, 0 failed, 65 ignored).
+
+Not shown by these runs: a comparison with sandbox-lab, whose drills did not run on this host; a figure of performance, since the host is
+shared; and the whole list at one commit. The commits after b9b366ef change a field of a standalone node's list and the tests' own scripts:
+on this host only `class` ran after them, with the binaries of b9b366ef. The nodes of these runs kept 64 idle VMMs each in two lanes and
+the shipped 1,024 to 2,048 in one; since ff1aa514 a drill's node keeps 8.
 
 ### The Rust acceptance on main
 

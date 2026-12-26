@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The coordinates of guest memory, the model of a base and layers over it, the memory forms of a checkpoint, the memory chain of a publication, the sources a restore maps, guest reclaim and host memory, and the page map of the memory area |
 | Owner area | memory |
 | Depends on | [node/memory/layers.md](layers.md), [node/memory/capture.md](capture.md), [node/disks/format.md](../disks/format.md), [artifacts/formats.md](../../artifacts/formats.md#memory-chain-document) |
@@ -76,8 +76,11 @@ template the node fetches and decodes that metadata once, not once per restore.
 | A memory round | While the guest runs | The control process | One more generation over the round before |
 
 An extension names its data object, frame index and bitmaps by assigned names, and hashes none of
-the pages a guest wrote. A chain holds at most 64 generations; a checkpoint that would pass it folds
-the newest generations the node holds whole into the generation it adds. Generation data is stored
+the pages a guest wrote. A chain holds at most 64 generations. A generation that would pass it (a
+checkpoint's, a round's or a stop's) takes in the chain's 32 newest, each page as the newest of them
+holds it, so a chain folds once in 32 generations and its oldest, which hold a template's pages, stay
+as they are. The node holds the chain whole before it encodes over it, and checks each object that it
+folds against its name. Generation data is stored
 as `snapshot.memory_object_compression`: `none`, `lz4`, or `zstd:1` (default) to `zstd:22`, in
 ZFile frames of 64 KiB ([artifacts/formats.md](../../artifacts/formats.md#zfile)). The value is
 resolved when the operation is admitted and recorded with it, so every retry and fold of one

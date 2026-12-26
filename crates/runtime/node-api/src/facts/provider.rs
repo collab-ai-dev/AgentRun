@@ -7,11 +7,15 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 use agentrun_fact_wire::node::v1 as facts;
+use agentrun_fact_wire::{fresh, limits};
 use agentrun_internal_api::models::NodePeerEndpoint;
 use agentrun_node::subsystems::{
     INVENTORY_RECORD, MAX_INVENTORY_VALID_SECS, ProviderInventoryRecord,
 };
 use parking_lot::Mutex;
+
+// What the remote process may write is what a reader of the facts takes.
+const _: () = assert!(MAX_INVENTORY_VALID_SECS == limits::PROVIDER_VALID_SECS);
 
 /// The provider inventory record of one run directory.
 #[derive(Debug)]
@@ -54,16 +58,22 @@ pub fn stated(
     now_ms: i64,
 ) -> Option<facts::RangeProviderInventory> {
     let valid_for = record.valid_for_secs.min(MAX_INVENTORY_VALID_SECS);
-    let until = record
-        .sampled_at_ms
-        .saturating_add(i64::from(valid_for) * 1000);
-    if until <= now_ms || record.generation == 0 || record.sequence == 0 {
+    if !fresh(record.sampled_at_ms, valid_for, now_ms)
+        || valid_for == 0
+        || record.generation == 0
+        || record.sequence == 0
+    {
         return None;
     }
     Some(facts::RangeProviderInventory {
         endpoint_id: endpoint.endpoint_id.clone(),
         node_instance,
-        direct_addresses: endpoint.direct_addresses.iter().take(32).cloned().collect(),
+        direct_addresses: endpoint
+            .direct_addresses
+            .iter()
+            .take(limits::PROVIDER_ADDRESSES)
+            .cloned()
+            .collect(),
         generation: record.generation,
         sequence: record.sequence,
         manifest_digests: record

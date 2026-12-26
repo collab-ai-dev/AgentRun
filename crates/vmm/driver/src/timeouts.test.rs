@@ -18,6 +18,13 @@ fn each_backend_has_its_bounds() {
         Duration::from_secs(35)
     );
     assert_eq!(
+        Timeouts::of(Backend::Firecracker).control,
+        Duration::from_secs(2)
+    );
+    for backend in [Backend::Firecracker, Backend::CloudHypervisor] {
+        assert_eq!(Timeouts::of(backend).boot, Duration::from_secs(10));
+    }
+    assert_eq!(
         Timeouts::of(Backend::CloudHypervisor).control,
         Duration::from_secs(10)
     );

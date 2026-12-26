@@ -14,7 +14,7 @@
 #
 # Every step is a PASS or FAIL line of <report>/summary.txt and the last line is its RESULT. A
 # failed step never stops the run; only a missing precondition does. Steps a client of this tree
-# cannot ask for stay in place as `not yet ported` failures.
+# cannot ask for stay in place and are counted as unported.
 set -uo pipefail
 export LC_ALL=C
 cd "$(dirname "$0")/.." || exit 1
@@ -182,15 +182,8 @@ teardown() {
   acc_scratch_destroy "${vmm_binary}"
   acc_cgroup_tree_destroy "${report_dir}/node.log"
   acc_native_net_destroy "${report_dir}/node.log"
-  local unported
-  unported="$(acc_unported_list)"
-  [[ -n "${unported}" ]] && acc_note "RESULT not yet ported: ${unported}"
-  if (( ${ACC_FAILURES:-0} > 0 )); then
-    acc_note "RESULT ${ACC_FAILURES} step(s) failed; report in ${report_dir}"
-    exit 1
-  fi
-  acc_note "RESULT sentry acceptance passed; report in ${report_dir}"
-  exit 0
+  acc_result "sentry acceptance" "${report_dir}"
+  exit $?
 }
 
 # A run that dies before it made the scratch has nothing to tear down.
@@ -292,8 +285,13 @@ else
   acc_overlay_template "${node_toml}" acceptance "${mount_dir}/rootfs.ext4" "${mount_dir}" "${bin}" \
     || acc_die "cannot make the acceptance overlay template"
 fi
+# An ordinary user of whatever image the run was given.
+image_user="$(debugfs -R 'cat /etc/passwd' "${mount_dir}/rootfs.ext4" 2>/dev/null \
+  | awk -F: '$1 == "ubuntu" { named = $1 } $3 >= 100 && $3 < 65534 && !first { first = $1 }
+      END { print named ? named : first }')"
+[[ -n "${image_user}" ]] || acc_die "${rootfs} lists no ordinary user"
 # The start alone puts every guest of the template in the sentry.
-if [[ "${tenant_root}" == true ]]; then start_user=root; else start_user=ubuntu; fi
+if [[ "${tenant_root}" == true ]]; then start_user=root; else start_user="${image_user}"; fi
 cat >> "${node_toml}" <<EOF
 
 [template.artifacts.acceptance.start]
@@ -327,6 +325,8 @@ acc_wait_port "${node_port}" node 240 \
 # Listening is not serving: the first step creates at once.
 acc_wait_ready "${node_port}" node 240 \
   || acc_die "the node is not ready: $(nf_tail "${report_dir}/node.log" 3)"
+acc_wait_templates "${report_dir}/node.log" \
+  || acc_die "the node does not hold its template"
 
 cli() { # <token-file> <arguments...>
   local token="$1"; shift
@@ -386,7 +386,7 @@ create() { # <what> <create arguments...>
 }
 
 # The exec's user: the start's by default, which with no tenant root must be named.
-if [[ "${tenant_root}" == true ]]; then run_as=(); else run_as=(--user ubuntu); fi
+if [[ "${tenant_root}" == true ]]; then run_as=(); else run_as=(--user "${image_user}"); fi
 # A script in the tenant's tree, as the start's user; its standard error goes to cli.log.
 sx() { # <sandbox-id> <shell script>
   tenant exec ${run_as[@]+"${run_as[@]}"} "$1" -- sh -c "$2" 2>> "${report_dir}/cli.log"
@@ -484,7 +484,8 @@ import pty
 
 pid, fd = pty.fork()
 if pid == 0:
-    print(os.ttyname(0))
+    # Written straight: Python buffers what it prints where it started with a pipe as its output.
+    os.write(1, os.ttyname(0).encode())
     os._exit(0)
 print(os.read(fd, 100).decode().strip())
 os.waitpid(pid, 0)
@@ -533,13 +534,16 @@ acc_expect "processes named agentrun-agent, agentrun-sentry or kthreadd" 0 "$(sx
 
 acc_note "2. what runs inside it"
 acc_expect "a command runs as the start's user" "${start_user}" "$(sx "${id}" 'id -un')"
-acc_expect "a command runs as a user of the image" ubuntu "$(sx_as ubuntu "${id}" 'id -un')"
+acc_expect "a command runs as a user of the image" "${image_user}" \
+  "$(sx_as "${image_user}" "${id}" 'id -un')"
 tenant exec ${run_as[@]+"${run_as[@]}"} "${id}" -- sh -c 'exit 7' >> "${report_dir}/cli.log" 2>&1
 acc_expect "an exit code is carried through" 7 "$?"
 tenant exec ${run_as[@]+"${run_as[@]}"} "${id}" -- sh -c 'sh -c "kill -9 \$\$"; exit $?' >> "${report_dir}/cli.log" 2>&1
 acc_expect "a child's signal is carried through" 137 "$?"
 acc_expect "a 100,000-line pipe" 100000 "$(sx "${id}" 'seq 100000 | wc -l | tr -d " "')"
-acc_expect "busybox from the tools drive" busybox "$(sx "${id}" '/run/agentrun-tools/bin/busybox echo busybox')"
+# The drive's busybox has only the applets the guest's init runs.
+acc_expect "busybox from the tools drive" busybox \
+  "$(sx "${id}" 'echo busybox | /run/agentrun-tools/bin/busybox cat')"
 acc_expect "python3 runs" 42 "$(sx "${id}" "python3 -c 'print(6*7)'")"
 acc_expect "multiprocessing.Pool(2).map" "[1,2]" \
   "$(tenant exec ${run_as[@]+"${run_as[@]}"} "${id}" -- python3 -c "${pool_py}" 2>> "${report_dir}/cli.log")"
@@ -612,13 +616,13 @@ if [[ "${tenant_root}" == false ]]; then
       acc_fail "an exec as ${user} answered ${status}: $(tail -n 1 <<< "${answer}")"
     fi
   done
-  acc_expect "the start's user still runs after a refusal" ubuntu "$(sx "${id}" 'id -un')"
-  acc_expect "a file it writes, and /etc/not-mine" "ubuntu refused" "$(sx "${id}" \
+  acc_expect "the start's user still runs after a refusal" "${image_user}" "$(sx "${id}" 'id -un')"
+  acc_expect "a file it writes, and /etc/not-mine" "${image_user} refused" "$(sx "${id}" \
     'touch /tmp/mine && printf "%s " "$(stat -c %U /tmp/mine)"; if touch /etc/not-mine 2>/dev/null; then echo written; else echo refused; fi')"
   if [[ "${user_namespace}" == true ]]; then bind_expected=bound; else bind_expected=13; fi
   acc_expect "bind to 127.0.0.1:80" "${bind_expected}" \
     "$(tenant exec "${run_as[@]}" "${id}" -- python3 -c "${bind_80_py}" 2>> "${report_dir}/cli.log")"
-  acc_expect "su -c 'id -un' root gives no identity" ubuntu \
+  acc_expect "su -c 'id -un' root gives no identity" "${image_user}" \
     "$(sx "${id}" 'out=$(su -c "id -un" root < /dev/null 2>/dev/null); echo "${out:-$(id -un)}"')"
   # Root of a namespace it makes, and of no file.
   acc_expect "unshare -Ur: its id, and a write to /etc" "0 refused" "$(sx "${id}" \
@@ -629,8 +633,8 @@ if [[ "${user_namespace}" == true && "${tenant_root}" == true ]]; then
   acc_note "5. the tenant's range of ids"
   acc_expect "a file the tenant's root makes" "0 0" "$(sx "${id}" 'touch /tmp/root-made && stat -c "%u %g" /tmp/root-made')"
   acc_expect "a file of the image" "0 0" "$(sx "${id}" 'stat -c "%u %g" /etc/passwd')"
-  acc_expect "a file a user of the image makes is that user's" ubuntu \
-    "$(sx_as ubuntu "${id}" 'touch /tmp/user-made && stat -c %U /tmp/user-made')"
+  acc_expect "a file a user of the image makes is that user's" "${image_user}" \
+    "$(sx_as "${image_user}" "${id}" 'touch /tmp/user-made && stat -c %U /tmp/user-made')"
   acc_expect "chown 1000:1000" 1000:1000 \
     "$(sx "${id}" 'touch /tmp/chowned && chown 1000:1000 /tmp/chowned && stat -c %u:%g /tmp/chowned')"
   # An id above 65535 has no owner of the guest.

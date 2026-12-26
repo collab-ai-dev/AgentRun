@@ -12,17 +12,9 @@ use crate::client::Phase;
 #[derive(Snafu)]
 #[snafu(visibility(pub(crate)))]
 pub enum Error {
-    #[snafu(display("the launch data or a frame is invalid"))]
+    #[snafu(display("the launch data, the page's origin or a frame is invalid"))]
     Protocol {
         source: agentrun_desktop_protocol::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("the page's origin {origin:?} is not one the gateway serves: {reason}"))]
-    Origin {
-        origin: String,
-        reason: &'static str,
         #[snafu(implicit)]
         location: Location,
     },
@@ -57,7 +49,7 @@ impl ErrorExt for Error {
         match self {
             Error::Protocol { source, .. } => source.status_code(),
             Error::Expired { .. } => StatusCode::Public(PublicCode::Unauthenticated.answer()),
-            Error::Origin { .. } | Error::Phase { .. } | Error::MessageTooLarge { .. } => {
+            Error::Phase { .. } | Error::MessageTooLarge { .. } => {
                 StatusCode::Public(PublicCode::InvalidRequest.answer())
             }
         }

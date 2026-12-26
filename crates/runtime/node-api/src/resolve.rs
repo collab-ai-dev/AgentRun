@@ -66,6 +66,11 @@ pub struct PublishedResolver {
     cpu_template: Option<String>,
 }
 
+/// The memory base a descriptor names; it ranks nodes alone, so one that does not read is none.
+fn base_of(named: Option<&str>) -> Option<agentrun_identity::ArtifactId> {
+    named.and_then(|named| agentrun_identity::ArtifactId::parse(named).ok())
+}
+
 fn boxed(error: NodeApiError) -> BoxError {
     BoxError::new(error)
 }
@@ -180,6 +185,7 @@ impl PublishedResolver {
                 rootfs_chain: chain(held.rootfs_chain.as_ref().map(|c| &c.document_digest))?,
                 memory_chain: chain(held.memory_chain.as_ref().map(|c| &c.document_digest))?,
                 cpu_template: &held.cpu_template,
+                memory_base: base_of(held.memory_base.as_deref()),
                 size: Size::new(held.vcpus, held.mem_mib).ok(),
                 disk_mib: Some(held.disk_mib),
                 deadline_unix_ms,
@@ -249,6 +255,7 @@ impl ArtifactResolver for PublishedResolver {
                 rootfs_chain: chain(ready.rootfs_chain.as_ref().map(|c| &c.document_digest))?,
                 memory_chain: chain(ready.memory_chain.as_ref().map(|c| &c.document_digest))?,
                 cpu_template: &ready.cpu_template,
+                memory_base: base_of(ready.memory_base.as_deref()),
                 size,
                 disk_mib: ready.disk_mib,
                 deadline_unix_ms,
@@ -322,6 +329,8 @@ impl ArtifactResolver for PublishedResolver {
                 rootfs_chain: chain(startup.rootfs_chain.as_ref().map(|c| &c.document_digest))?,
                 memory_chain: chain(startup.memory_chain.as_ref().map(|c| &c.document_digest))?,
                 cpu_template: &startup.cpu_template,
+                // It is a startup checkpoint: its own base.
+                memory_base: Some(artifact),
                 size: Size::new(startup.vcpus, startup.mem_mib).ok(),
                 disk_mib: Some(startup.disk_mib),
                 deadline_unix_ms,

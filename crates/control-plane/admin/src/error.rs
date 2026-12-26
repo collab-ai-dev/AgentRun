@@ -63,6 +63,7 @@ impl CallError {
             body: InternalError {
                 code,
                 message: message.to_owned(),
+                public_detail: None,
                 retryable: status >= 500 || status == 429,
                 request_id: agentrun_identity::Uuid::default(),
             },

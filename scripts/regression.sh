@@ -10,11 +10,23 @@
 #          [--kernel-source-dir DIR] [--report-dir DIR] [--scratch-dir DIR] [--images DIR[,DIR...]]
 #          [--mount-root DIR] [--oci-cache DIR] [--ci-tmpdir DIR] [--exec-samples N]
 #          [--transfer-bytes N] [--handoff-stops SPEC]
+#          [--store-postgres FILE [--postgres-stop CMD --postgres-start CMD]] [--changed COMMIT]
+#          [--pool-stock SLOTS,DEVICES|shipped] [--strict] [--aio-latest] [--base REPORT_DIR]
 #          [--no-build] [--prepare-host]
+#        scripts/regression.sh --list | --changed COMMIT --list
 #
 #   --tree DIR            the checkout whose binaries and drills are tested (default this one)
 #   --drills all|NAME,... the drills to run (default all); `ci` and `suites` name those items
-#   --lanes N             drills at once (default 3)
+#   --changed COMMIT      only the drills that the files changed since COMMIT can break, by the table
+#                         in reg_drills_of; a file the table does not know selects every drill. Before a
+#                         release the whole list runs
+#   --list                name the selected drills with the nodes each takes, and end
+#   --lanes N             drills at once (default 3); the drills with the most nodes start first, or
+#                         those that took longest in --base
+#   --store-postgres FILE a file with the URL of a PostgreSQL that cell-postgres and cell-store put a
+#                         schema of their own into; without it both are skipped
+#   --postgres-stop CMD, --postgres-start CMD
+#                         stop and start that database; without them cell-store is skipped
 #   --kvm-slot 0|auto     the native plane linux-kvm's node takes: auto (the default), the first
 #                         free one, or a number to insist on that plane and stop where it is held
 #   --envd BIN            the e2b daemon (with BIN.manifest beside it) the e2b drills' tools drive
@@ -51,11 +63,21 @@
 #   --oci-cache DIR       where the OCI layouts are saved once per host
 #                         (default /var/lib/agentrun/acceptance/oci)
 #   --ci-tmpdir DIR       the temporary directory (TMPDIR) of the ci item, on a disk with room for
-#                         its builds
+#                         its builds. Every account can enter it: its tests run VMMs and a database
+#                         server under other accounts, and a home directory often admits its owner alone
 #   --exec-samples N      the exec level's samples in linux-kvm (AGENTRUN_EXEC_SAMPLES)
 #   --transfer-bytes N    accepted and not used here: this tree builds no guest transfer bench,
-#                         which linux-kvm reports as not yet ported
+#                         which linux-kvm counts as unported
 #   --handoff-stops SPEC  cell-migration's stop table (AGENTRUN_HANDOFF_STOPS)
+#   --pool-stock S,D      what each node keeps ready: S network slots and as many idle VMM processes,
+#                         and D ublk devices (default 8,64: ACC_POOL_STOCK); `shipped` keeps the
+#                         depths of the node's own file, over two thousand idle VMM processes for
+#                         each node, for a measurement on a large host that runs nothing else
+#   --aio-latest          the newest release of the AIO image, not the pinned one
+#   --strict              a step AgentRun cannot take yet (scripts/unported-steps.tsv) fails its item
+#                         too (ACC_STRICT=1): the run before a release
+#   --base REPORT_DIR     the report of an earlier run, of the commit this one is compared with: for
+#                         each item the steps are named that fail here and did not fail there
 #   --no-build            use the tree's release binaries as they are
 #   --prepare-host        make the host accounts and the /dev/userfaultfd grant first
 #                         (agentrund --setup-host); off by default
@@ -65,8 +87,8 @@
 # AGENTRUN_CLOUD_HYPERVISOR, AGENTRUN_CLOUD_HYPERVISOR_KERNEL, AGENTRUN_E2B_PYTHON). The deployment's
 # own keys (AGENTRUN_CONFIG, _DATA_DIR, _ARTIFACT_ROOT, _ENDPOINT, the token files) name another
 # deployment's node: every item gets them empty, which no profile an item reads fills again, so
-# linux-kvm runs a node of its own. AGENTRUN_AIO_IMAGE names the AIO image
-# [ghcr.io/agent-infra/sandbox:latest].
+# linux-kvm runs a node of its own. AGENTRUN_AIO_IMAGE names the AIO image; its default is a digest,
+# so that two runs of a comparison test one image, and --aio-latest takes the newest release instead.
 #
 # The phases: first, alone, linux-kvm and linux-kvm-cloudhv (they measure latency, so they run
 # beside nothing); then every other drill in lanes, with ci.sh beside them at the scheduler's own
@@ -77,14 +99,16 @@
 # planes, node names and loopback ports, and a drill that finds a plane taken takes the next free
 # one or stops before it touches anything. A tree whose drills claim no slot (an older one, for an
 # A/B) has its drills run one at a time on the first planes, which the runner holds for each
-# drill while it runs. In lanes each node keeps a small stock of jails, devices and VMM processes
-# (ACC_POOL_STOCK=64,256) so the host's rtnl lock and ublk devices serve every lane's starts; a
-# drill run alone keeps the shipped stocks, so a number from a lane run is not comparable with
-# one from a solo run. This is a pass/fail gate.
+# drill while it runs. Each node keeps a small stock of network slots, devices and VMM processes
+# (--pool-stock), however many lanes run, so a drill takes of its host what its own sandboxes need.
+# A number from here is therefore not comparable with one of a node with the shipped stocks. This
+# is a pass/fail gate.
 #
 # The report: summary.txt (a line per item, then the RESULT line), regression.tsv (a row per item:
-# name, PASS/FAIL/SKIP, seconds, the slot it ran in, its result), <drill>/ (each drill's own
-# report) and <item>.log. An item's result is the last RESULT line of its log. Exit 0 when no item
+# name, status, seconds, the slot it ran in, its steps failed, unported and skipped, its result),
+# <drill>/ (each drill's own report) and <item>.log. An item's result is the last RESULT line of its
+# log, and its status comes from that line's counts and its exit: FAIL, PARTIAL when nothing failed
+# and a step did not run because AgentRun lacks what it needs, PASS, or SKIP. Exit 0 when no item
 # failed, 1 when any did, 2 on a usage error.
 #
 # Deliberately no `set -e`: an item that fails never stops the run; only a precondition does.
@@ -107,7 +131,7 @@ cd "${self_tree}" || exit 2
 # shellcheck source=acceptance-lib.sh
 source scripts/acceptance-lib.sh
 
-# The 36 drills, in the order they are queued.
+# The drills, in the order of the report.
 REG_DRILLS=(
   linux-kvm cell-warm cell-join overlay-template
   managed-template paged-device paged-flat hydration-device
@@ -118,16 +142,26 @@ REG_DRILLS=(
   capture-trim-served cloudhv cloudhv-served cloudhv-driver
   cell-cloudhv cell-e2b-cloudhv cell-migration-cloudhv
   linux-kvm-cloudhv paged-device-cloudhv paged-flat-cloudhv sentry-cloudhv
-  aio
+  aio cell-host-loss cell-lifecycle cell-fault cell-replicas cell-postgres cell-store cell-burst
+  cell-renewals
 )
+# The options of the cell drill that no entry above uses, each with the reason.
+# --live-mounts --rclone: needs a prepared rclone; the mounts have a privileged suite
+# --join-cold --toolkit-measure --memory-burst --placement: measurements, no verdict
+# --paused-relief: disk-pressure covers the relief on one node
+# --postgres-failover: needs a second database host
+# --keep --size --scratch-fs --port-base: how a run is set up
 # The OCI layouts the template drills read, each saved once per host from the host's docker.
 REG_OCI_IMAGES=(ubuntu=ubuntu:24.04 debian=debian:bookworm-slim alpine=alpine:3.20 python=python:3.12-alpine)
+# The AIO image, release 1.11.0.
+REG_AIO_IMAGE=ghcr.io/agent-infra/sandbox@sha256:6328d7fd2f0ff0b4c147c3d05b3df1ce331f4a482eb6e550ecd64ed1fcf906e7
 
 # drill_planes <name>: the native planes a drill's nodes take, what acc_slot_claim is called with.
 drill_planes() {
   case "$1" in
     cell-warm | cell-join | cell-migration | cell-migration-s3 | cell-migration-held | cell-migration-cloudhv) echo 3 ;;
-    managed-template) echo 2 ;;
+    cell-host-loss) echo 3 ;;
+    managed-template | cell-lifecycle | cell-fault | cell-postgres | cell-store | cell-renewals) echo 2 ;;
     cloudhv-driver) echo 0 ;;
     *) echo 1 ;;
   esac
@@ -151,6 +185,8 @@ reg_tag() {
     cell-migration) echo cm ;; cell-migration-s3) echo cms ;; cell-migration-held) echo cmh ;;
     cell-e2b) echo ce ;; cell-cloudhv) echo cch ;; cell-e2b-cloudhv) echo cec ;;
     cell-migration-cloudhv) echo cmc ;;
+    cell-host-loss) echo chl ;; cell-lifecycle) echo clc ;; cell-fault) echo cft ;; cell-replicas) echo crp ;;
+    cell-postgres) echo cpg ;; cell-store) echo cst ;; cell-burst) echo cbu ;; cell-renewals) echo crn ;;
     *) echo "$1" ;;
   esac
 }
@@ -170,6 +206,75 @@ reg_script() {
     suites) echo scripts/linux-suites.sh ;;
     *) echo "scripts/$1-acceptance.sh" ;;
   esac
+}
+
+# reg_drills_of <file>: the drills that a change of a file can break: names, `none`, or `all` for a
+# file that is not here. Whatever every drill runs is not here on purpose.
+reg_drills_of() {
+  case "$1" in
+    *.md | skills/* | fixtures/* | .github/* | crates/*/*/tests/* | *.test.rs | *.test.py) echo none ;;
+    crates/control-plane/sim/* | crates/control-plane/operator/* | crates/tools/* | crates/data-plane/desktop-gateway/*) echo none ;;
+    crates/control-plane/store/*) echo cell cell-collection cell-lifecycle cell-postgres cell-store ;;
+    crates/control-plane/collector/*) echo cell-collection ;;
+    crates/control-plane/derived/*) echo cell cell-warm cell-replicas ;;
+    crates/control-plane/e2b/*) echo cell-e2b cell-e2b-cloudhv ;;
+    crates/control-plane/admin/*) echo cell-warm cell-join cell-migration cell-host-loss cell-lifecycle ;;
+    crates/control-plane/placement/* | crates/control-plane/placement-actor/*) echo cell cell-warm cell-fault cell-burst ;;
+    crates/control-plane/*) echo cell cell-lifecycle cell-replicas cell-fault cell-migration cell-warm cell-e2b ;;
+    crates/data-plane/ingress/*) echo cell cell-e2b ;;
+    crates/sentry/*) echo sentry sentry-cloudhv ;;
+    scripts/acceptance-lib.sh | scripts/acceptance-env.sh | scripts/regression.sh) echo all ;;
+    scripts/managed-cell-warm-acceptance.sh) echo cell-warm cell-join ;;
+    scripts/managed-cell-e2b-acceptance.sh) echo cell-e2b cell-e2b-cloudhv ;;
+    scripts/managed-cell-burst-acceptance.sh) echo cell-burst ;;
+    scripts/managed-cell-fault-acceptance.sh) echo cell-fault ;;
+    scripts/replica-acceptance.sh | scripts/replica-writer.py) echo cell-host-loss ;;
+    scripts/*-acceptance.sh)
+      local name found=""
+      for name in "${REG_DRILLS[@]}"; do
+        [[ "$(reg_script "${name}")" == "$1" ]] && found+=" ${name}"
+      done
+      echo "${found:- none}" ;;
+    scripts/sentry* | scripts/bench-compare.py | scripts/verify.py | scripts/coverage.py) echo none ;;
+    *) echo all ;;
+  esac
+}
+
+# reg_changed <tree> <commit>: the drills to run for what changed since a commit, by the list's
+# order; fails where git does not know the commit.
+reg_changed() {
+  local files file name picked=" "
+  # The design pages, their schemas and their vectors reach no drill.
+  local -a but_pages=(-- ':(top,exclude)docs')
+  files="$(git -C "$1" diff --name-only "$2" "${but_pages[@]}" &&
+    git -C "$1" ls-files --others --exclude-standard "${but_pages[@]}")" || return 1
+  while IFS= read -r file; do
+    [[ -n "${file}" ]] || continue
+    picked+="$(reg_drills_of "${file}") "
+  done <<< "${files}"
+  for name in "${REG_DRILLS[@]}"; do
+    [[ "${picked}" == *" all "* || "${picked}" == *" ${name} "* ]] && echo "${name}"
+  done
+  return 0
+}
+
+# reg_alone <item>: whether an item runs with nothing beside it, before the lanes: what it measures
+# is the host's.
+reg_alone() {
+  case "$1" in linux-kvm | linux-kvm-cloudhv | cell-burst) return 0 ;; *) return 1 ;; esac
+}
+
+# reg_by_weight <base report or empty>: the drills on standard input, the longest first: by the
+# seconds they took in the base, else by their nodes, else in the order given. A long drill that
+# starts last keeps the host for itself while every other lane is idle.
+reg_by_weight() {
+  local item secs place=0
+  while IFS= read -r item; do
+    secs=0
+    [[ -z "$1" || ! -f "$1/regression.tsv" ]] \
+      || secs="$(awk -F'\t' -v item="${item}" '$1 == item && $3 ~ /^[0-9]+$/ { print $3; exit }' "$1/regression.tsv")"
+    printf '%s\t%s\t%s\t%s\n' "${secs:-0}" "$(drill_planes "${item}")" "$(( place++ ))" "${item}"
+  done | sort -k1,1nr -k2,2nr -k3,3n | cut -f4
 }
 
 reg_known() {
@@ -196,6 +301,14 @@ kvm_slot=auto
 envd=""
 e2b_python="${AGENTRUN_E2B_PYTHON:-}"
 suites=0
+strict=0
+aio_latest=0
+base_report=""
+changed=""
+list=0
+store_postgres="${AGENTRUN_STORE_POSTGRES_URL_FILE:-}"
+postgres_stop=""
+postgres_start=""
 probe_v4="${AGENTRUN_PROBE_V4:-}"
 probe_v6="${AGENTRUN_PROBE_V6:-}"
 dns_resolver="${AGENTRUN_DNS_RESOLVER:-}"
@@ -216,6 +329,7 @@ ci_tmpdir=""
 exec_samples=""
 transfer_bytes=""
 handoff_stops="${AGENTRUN_HANDOFF_STOPS:-}"
+pool_stock="${ACC_POOL_STOCK:-8,64}"
 kernel_source_dir=""
 source_file=""
 no_build=0
@@ -231,6 +345,15 @@ while (( $# > 0 )); do
     --envd) envd="${2:-}"; shift 2 || usage ;;
     --e2b-python) e2b_python="${2:-}"; shift 2 || usage ;;
     --suites) suites=1; shift ;;
+    --pool-stock) pool_stock="${2:-}"; shift 2 || usage ;;
+    --strict) strict=1; shift ;;
+    --aio-latest) aio_latest=1; shift ;;
+    --base) base_report="${2:-}"; shift 2 || usage ;;
+    --changed) changed="${2:-}"; [[ -n "${changed}" ]] || usage; shift 2 || usage ;;
+    --list) list=1; shift ;;
+    --store-postgres) store_postgres="${2:-}"; shift 2 || usage ;;
+    --postgres-stop) postgres_stop="${2:-}"; shift 2 || usage ;;
+    --postgres-start) postgres_start="${2:-}"; shift 2 || usage ;;
     --probe-v4) probe_v4="${2:-}"; shift 2 || usage ;;
     --probe-v6) probe_v6="${2:-}"; shift 2 || usage ;;
     --dns-resolver) dns_resolver="${2:-}"; shift 2 || usage ;;
@@ -262,12 +385,21 @@ while (( $# > 0 )); do
 done
 [[ "${lanes}" =~ ^[1-9][0-9]*$ ]] || { echo "regression.sh: --lanes takes a positive number" >&2; usage; }
 [[ "${kvm_slot}" == auto || "${kvm_slot}" =~ ^[0-9]$ ]] || { echo "regression.sh: --kvm-slot takes 0 to 9 or auto" >&2; usage; }
+[[ "${pool_stock}" == shipped || "${pool_stock}" =~ ^[0-9]+,[0-9]+$ ]] \
+  || { echo "regression.sh: --pool-stock takes SLOTS,DEVICES or shipped, not ${pool_stock}" >&2; usage; }
 [[ -d "${tree}" ]] || { echo "regression.sh: --tree ${tree} is not a directory" >&2; usage; }
 tree="$(cd "${tree}" && pwd)"
 
 # The items, in the order they run.
 selected=()
-if [[ "${drills}" == all ]]; then
+if [[ -n "${changed}" ]]; then
+  [[ "${drills}" == all ]] || usage_error "--changed picks the drills: --drills cannot"
+  picked="$(reg_changed "${tree}" "${changed}")" || usage_error "--changed ${changed} is no commit of ${tree}"
+  while IFS= read -r item; do
+    [[ -z "${item}" ]] || selected+=("${item}")
+  done <<< "${picked}"
+  selected+=(ci)
+elif [[ "${drills}" == all ]]; then
   selected=("${REG_DRILLS[@]}" ci)
 else
   IFS=, read -r -a named <<< "${drills}"
@@ -284,8 +416,24 @@ if (( suites )); then
   [[ " ${selected[*]} " == *" suites "* ]] || selected+=(suites)
 fi
 (( ${#selected[@]} > 0 )) || usage
+if (( list )); then
+  for item in "${selected[@]}"; do
+    case "${item}" in ci | suites) continue ;; esac
+    printf '%s\t%s\n' "${item}" "$(drill_planes "${item}")"
+  done
+  exit 0
+fi
 for value in firecracker kernel rootfs probe_v4 probe_v6 dns_resolver; do
   [[ -n "${!value}" ]] || { echo "regression.sh: --${value//_/-} is required (or its AGENTRUN_ variable)" >&2; usage; }
+done
+# Every drill with a node asks this at its start and ends there: once is enough to say it.
+for item in "${selected[@]}"; do
+  case "${item}" in ci | suites | cloudhv-driver) continue ;; esac
+  for value in probe_v4 probe_v6; do
+    acc_reachable "${!value}" \
+      || usage_error "--${value//_/-} ${!value} is not reachable from this host: no drill's node would create"
+  done
+  break
 done
 # A --tools given without --busybox is the drive this run boots: a busybox only the environment
 # or a profile names does not override what the command line asked for.
@@ -304,6 +452,11 @@ if [[ -n "${source_file}" ]]; then
   grep -qE '^[[:space:]]*(export[[:space:]]+)?AGENTRUN_[A-Z0-9_]*=' "${source_file}" \
     || usage_error "--source ${source_file} is no profile: it holds no AGENTRUN_ KEY=value line"
 fi
+if [[ -n "${postgres_stop}${postgres_start}" ]]; then
+  [[ -n "${store_postgres}" && -n "${postgres_stop}" && -n "${postgres_start}" ]] \
+    || usage_error "--postgres-stop and --postgres-start go together, and with --store-postgres"
+fi
+[[ -z "${store_postgres}" || -f "${store_postgres}" ]] || usage_error "--store-postgres ${store_postgres} is not a file"
 [[ -z "${exec_samples}" || "${exec_samples}" =~ ^[1-9][0-9]*$ ]] || usage_error "--exec-samples takes a positive number"
 [[ -z "${transfer_bytes}" || "${transfer_bytes}" =~ ^[1-9][0-9]*$ ]] || usage_error "--transfer-bytes takes a positive number"
 if [[ -n "${kernel_source_dir}" ]]; then
@@ -325,6 +478,11 @@ stamp="$(printf '%(%Y%m%d-%H%M%S)T' -1)"
 [[ -n "${report_dir}" ]] || report_dir="${scratch_dir}/report"
 acc_report_init "${report_dir}"
 report_dir="${ACC_REPORT_DIR}"
+export ACC_STRICT="${strict}"
+if [[ -n "${base_report}" ]]; then
+  [[ -d "${base_report}" ]] || acc_die "--base names no directory: ${base_report}"
+  base_report="$(cd "${base_report}" && pwd)"
+fi
 acc_require_host flock git curl jq tar docker
 mkdir -p "${scratch_dir}/images" "${scratch_dir}/tmp" || acc_die "cannot make ${scratch_dir}"
 scratch_dir="$(cd "${scratch_dir}" && pwd)"
@@ -336,14 +494,19 @@ done
 if [[ -n "${ci_tmpdir}" ]]; then
   mkdir -p "${ci_tmpdir}" || acc_die "cannot make --ci-tmpdir ${ci_tmpdir}"
   ci_tmpdir="$(cd "${ci_tmpdir}" && pwd)"
+  if (( EUID == 0 )) && ! setpriv --reuid=65534 --regid=65534 --clear-groups test -x "${ci_tmpdir}"; then
+    acc_die "other accounts cannot enter --ci-tmpdir ${ci_tmpdir}: each directory above it must admit them (chmod o+x)"
+  fi
 fi
 run="${scratch_dir}/run"
+# The verdicts that an earlier run left in this directory are not this run's.
+rm -rf "${run}"
 mkdir -p "${run}/pids" "${run}/rows" || acc_die "cannot make ${run}"
 mkdir -p -m 0711 "${mount_root}" || acc_die "cannot make the mount root ${mount_root}"
 chmod 0711 "${mount_root}"
 (( ${#mount_root} + 4 <= 37 )) || acc_die "--mount-root ${mount_root} is too long: a drill's mount must stay within 37 bytes"
 tsv="${report_dir}/regression.tsv"
-printf '# name\tstatus\tseconds\tslot\tresult\n' > "${tsv}"
+printf '# name\tstatus\tseconds\tslot\tfailed\tunported\tskipped\tresult\n' > "${tsv}"
 
 # What the items must not inherit: the deployment's own node. Each is exported empty rather than
 # unset, since an item sources the library again, and its profile fills only a value that is
@@ -364,7 +527,7 @@ acc_note "regression of ${tree} at ${commit}: ${#selected[@]} item(s), report in
 [[ -z "${busybox_set_aside}" ]] \
   || acc_note "NOTE AGENTRUN_BUSYBOX ${busybox_set_aside} is not used: --tools ${tools} was given without --busybox"
 [[ -z "${transfer_bytes}" ]] \
-  || acc_note "NOTE --transfer-bytes ${transfer_bytes} is not used here: this tree builds no guest transfer bench, which linux-kvm reports as not yet ported"
+  || acc_note "NOTE --transfer-bytes ${transfer_bytes} is not used here: this tree builds no guest transfer bench, which linux-kvm counts as unported"
 [[ -z "${kernel_source_dir}" || "${tree}" != "${self_tree}" ]] \
   || acc_note "NOTE --kernel-source-dir ${kernel_source_dir} is not used here: it serves a --tree whose kernel is not built yet, and the tree under test is this one"
 while IFS= read -r other; do
@@ -476,15 +639,34 @@ reg_ab_runtime() {
 }
 (( ab )) && reg_ab_runtime
 
+# The tree's sentry for the drive: what a node ships with carries one, and the sentry drills and
+# the AIO's sentry mode boot it. Its revision is the one its kernels' switcher must have. There is
+# none for another architecture, nor in an older tree.
+reg_sentry_args() { # fills tool_args; status 1 where the sentry does not build
+  local musl="$(uname -m)-unknown-linux-musl" built stripped revision
+  [[ "$(uname -m)" == x86_64 && -f "${tree}/crates/sentry/sentry/Cargo.toml" ]] || return 0
+  acc_note "building ${tree}'s sentry"
+  (cd "${tree}" && CARGO_TARGET_DIR="${target_dir}" cargo build --locked --profile release-sentry \
+    --target "${musl}" -p agentrun-sentry) > "${report_dir}/sentry-build.log" 2>&1 || return 1
+  built="${target_dir}/${musl}/release-sentry/agentrun-sentry"
+  stripped="${scratch_dir}/tools/agentrun-sentry"
+  mkdir -p "${scratch_dir}/tools"
+  objcopy --strip-debug "${built}" "${stripped}" 2>> "${report_dir}/sentry-build.log" || return 1
+  revision="$(sed -n 's/^pub const REVISION: u32 = \([0-9]*\);$/\1/p' "${tree}/crates/sentry/aspace-sys/src/request.rs")"
+  [[ -n "${revision}" ]] || { echo "the tree names no switcher revision" >> "${report_dir}/sentry-build.log"; return 1; }
+  tool_args+=(--sentry "${stripped}" --sentry-revision "${revision}")
+}
+
 # The tools drive every drill boots: with --busybox, built from the tree under test (its own guest
-# agent, the busybox and bwrap given), so the agent tested is the tree's; --tools is used only
-# without --busybox.
+# agent and sentry, the busybox and bwrap given), so the agent tested is the tree's; --tools is
+# used only without --busybox.
 tool_args=()
 if [[ -n "${busybox}" ]]; then
   tool_args=(--busybox "$(readlink -f "${busybox}")")
   [[ -n "${bwrap}" ]] && tool_args+=(--bwrap "$(readlink -f "${bwrap}")")
   [[ -f "${tree}/scripts/guest/build-tools-drive.sh" ]] || acc_die "${tree} has no scripts/guest/build-tools-drive.sh to build its tools drive with"
   (( ! tools_given )) || acc_note "NOTE --tools ${tools} is not used: the tools drive is built from ${tree} with --busybox"
+  reg_sentry_args || acc_die "the sentry did not build: $(tail -1 "${report_dir}/sentry-build.log")"
   tools="${scratch_dir}/tools/tools.erofs"
   mkdir -p "$(dirname "${tools}")"
   acc_note "building ${tree}'s tools drive into ${tools}"
@@ -576,7 +758,7 @@ fi
 # annotated io.containerd.manifest.subject is dropped; a layout must hold exactly one image.
 declare -A oci_missing=()
 case "$(uname -m)" in x86_64) docker_arch=amd64 ;; aarch64) docker_arch=arm64 ;; *) docker_arch="$(uname -m)" ;; esac
-aio_image="${AGENTRUN_AIO_IMAGE:-ghcr.io/agent-infra/sandbox:latest}"
+aio_image="${AGENTRUN_AIO_IMAGE:-${REG_AIO_IMAGE}}"
 aio_release="${aio_image##*:}"
 [[ "${aio_image}" == *:* ]] || aio_release=latest
 reg_oci_save() { # <name> <image>
@@ -608,6 +790,14 @@ PY
   ) 9> "${oci_cache}/.lock" >> "${report_dir}/oci-layouts.log" 2>&1 \
     || { oci_missing["${name}"]="the OCI layout of ${image} was not saved; see ${report_dir}/oci-layouts.log"; return 1; }
 }
+if (( aio_latest )) && selected_has aio; then
+  # The release of today by its digest: the cache of layouts would hand out the first one it saved.
+  docker pull -q --platform "linux/${docker_arch}" "${REG_AIO_IMAGE%%@*}:latest" >> "${report_dir}/oci-layouts.log" 2>&1 \
+    && aio_image="$(docker image inspect --format '{{index .RepoDigests 0}}' "${REG_AIO_IMAGE%%@*}:latest")" \
+    || acc_die "the newest AIO image was not pulled; see ${report_dir}/oci-layouts.log"
+  aio_release="${aio_image##*:}"
+  acc_note "the AIO image is ${aio_image}"
+fi
 if selected_has template || selected_has aio; then
   for pair in "${REG_OCI_IMAGES[@]}"; do
     reg_oci_save "${pair%%=*}" "${pair#*=}"
@@ -669,6 +859,16 @@ reg_argv() {
     cell-migration-held) REG_ARGV=(env ACC_MIGRATION_ROUNDS=0 bash "${script}" "${base[@]}" --migration) ;;
     cell-e2b) REG_ARGV+=("${base[@]}" --tools-envd "${tools_envd}" --e2b) ;;
     cell-cloudhv) REG_ARGV+=("${base[@]}" "${ch[@]}") ;;
+    cell-host-loss) REG_ARGV+=("${base[@]}" --nodes 3 --host-loss) ;;
+    cell-lifecycle) REG_ARGV+=("${base[@]}" --nodes 2 --lifecycle-drills) ;;
+    cell-fault) REG_ARGV+=("${base[@]}" --nodes 2 --fault) ;;
+    cell-replicas) REG_ARGV+=("${base[@]}" --replicas) ;;
+    cell-burst) REG_ARGV+=("${base[@]}" --burst) ;;
+    cell-renewals) REG_ARGV+=("${base[@]}" --nodes 2 --tls --renewals 900) ;;
+    cell-postgres) REG_ARGV+=("${base[@]}" --nodes 2 --store-postgres "${store_postgres}" --store-replicas) ;;
+    cell-store)
+      REG_ARGV+=("${base[@]}" --nodes 2 --store-postgres "${store_postgres}" --store-replicas --store-drill
+        --postgres-stop "${postgres_stop}" --postgres-start "${postgres_start}") ;;
     cell-migration-cloudhv) REG_ARGV+=("${base[@]}" --migration --deepest-chain --pushed-template "${ch[@]}") ;;
     cell-e2b-cloudhv) REG_ARGV+=("${base[@]}" --tools-envd "${tools_envd}" --e2b "${ch[@]}") ;;
     *) REG_ARGV+=("${base[@]}") ;;
@@ -683,6 +883,23 @@ reg_missing() {
   if [[ "${name}" == *e2b* ]]; then
     [[ -n "${e2b_missing}" ]] && { echo "FAIL missing: ${e2b_missing}"; return 0; }
     [[ -n "${e2b_skip}" ]] && { echo "SKIP ${e2b_skip}"; return 0; }
+    # The SDK dials a sandbox's name on 443 and on no other port.
+    if [[ -n "$(ss -Hltn 'sport = :443')" ]]; then
+      echo "SKIP another program of this host listens on port 443, which the drill's TLS front takes"
+      return 0
+    fi
+  fi
+  if [[ "${name}" == paged-*-cloudhv ]] && (( $(wc -l < /proc/swaps) > 1 )); then
+    echo "SKIP this host has active swap (/proc/swaps), and a capture that scans anonymous pages is refused beside any"
+    return 0
+  fi
+  case "${name}" in
+    cell-postgres | cell-store)
+      [[ -n "${store_postgres}" ]] || { echo "SKIP --store-postgres was not given (a file with the URL of a PostgreSQL)"; return 0; } ;;
+  esac
+  if [[ "${name}" == cell-store && -z "${postgres_stop}" ]]; then
+    echo "SKIP --postgres-stop and --postgres-start were not given"
+    return 0
   fi
   local layout
   case "${name}" in
@@ -696,17 +913,21 @@ reg_missing() {
   return 1
 }
 
-# reg_record <item> <PASS|FAIL|SKIP> <seconds> <slot> <result>: a row and a summary line.
+# reg_record <item> <PASS|PARTIAL|FAIL|SKIP> <seconds> <slot> <result> [<failed> <unported>
+# <skipped>]: a row and a summary line; `-` where the item counts no steps.
 reg_record() {
-  local item="$1" status="$2" secs="$3" slot="$4" result="$5"
+  local item="$1" status="$2" secs="$3" slot="$4" result="$5" row
   result="${result//$'\t'/ }"
-  printf '%s\t%s\t%s\t%s\t%s\n' "${item}" "${status}" "${secs}" "${slot}" "${result}" > "${run}/rows/${item}"
+  printf -v row '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "${item}" "${status}" "${secs}" "${slot}" \
+    "${6:--}" "${7:--}" "${8:--}" "${result}"
+  printf '%s\n' "${row}" > "${run}/rows/${item}"
   (
     flock 8
-    printf '%s\t%s\t%s\t%s\t%s\n' "${item}" "${status}" "${secs}" "${slot}" "${result}" >> "${tsv}"
+    printf '%s\n' "${row}" >> "${tsv}"
     case "${status}" in
       PASS) acc_pass "${item} (${secs} s, slot ${slot}): ${result}" ;;
       FAIL) acc_fail "${item} (${secs} s, slot ${slot}): ${result}" ;;
+      PARTIAL) acc_note "PARTIAL ${item} (${secs} s, slot ${slot}): ${result}" ;;
       *) acc_note "SKIP ${item}: ${result}" ;;
     esac
   ) 8> "${run}/record.lock"
@@ -721,27 +942,19 @@ reg_slot_of() {
   echo "${slot:-auto}"
 }
 
-# reg_verdict <item> <status> <log>: the item's verdict and result into REG_STATUS and REG_RESULT.
+# reg_verdict <item> <status> <log>: the item's verdict and result into REG_STATUS and REG_RESULT,
+# its counts into ACC_RESULT_FAILED, ACC_RESULT_UNPORTED and ACC_RESULT_SKIPPED.
 reg_verdict() {
-  local item="$1" status="$2" log="$3" result unported other
-  result="$(grep -E '^([0-9:]+ +)?RESULT' "${log}" 2>/dev/null | tail -1 | sed -E 's/^([0-9:]+ +)?RESULT +//')"
-  [[ -n "${result}" ]] || result="no RESULT line (exit ${status})"
-  unported="$(grep -c 'not yet ported' "${log}" 2>/dev/null)"
+  local item="$1" status="$2" log="$3" other
+  acc_read_result "${log}" || ACC_RESULT="no RESULT line (exit ${status})"
+  REG_RESULT="${ACC_RESULT}"
+  REG_STATUS="$(acc_item_status "${status}")"
   if [[ -f "${run}/terminated" ]] && (( status != 0 )); then
-    REG_STATUS=FAIL
-    REG_RESULT="terminated: ${result}"
-  elif (( status == 0 )); then
-    REG_STATUS=PASS
-    REG_RESULT="${result}"
-    # A baseline measured beside someone else is not silently accepted.
-    if [[ "${item}" == linux-kvm* ]] && grep -q 'WARN not alone on this host at end' "${log}"; then
-      other="$(grep -m1 -oE 'WARN not alone on this host at end.*' "${log}" | sed -E 's/^WARN not alone on this host at end[:; ]*//')"
-      REG_RESULT="baseline missed beside another node at end (warning): ${other:-unnamed}"
-    fi
-  else
-    REG_STATUS=FAIL
-    REG_RESULT="${result}"
-    (( unported > 0 )) && REG_RESULT="not yet ported (${unported} step(s)): ${result}"
+    REG_RESULT="terminated: ${REG_RESULT}"
+  # A baseline measured beside someone else is not silently accepted.
+  elif (( status == 0 )) && [[ "${item}" == linux-kvm* ]] && grep -q 'WARN not alone on this host at end' "${log}"; then
+    other="$(grep -m1 -oE 'WARN not alone on this host at end.*' "${log}" | sed -E 's/^WARN not alone on this host at end[:; ]*//')"
+    REG_RESULT="baseline missed beside another node at end (warning): ${other:-unnamed}"
   fi
 }
 
@@ -791,7 +1004,7 @@ reg_run_item() {
   local script
   script="$(reg_script "${item}")"
   if [[ ! -f "${tree}/${script}" ]]; then
-    reg_record "${item}" FAIL 0 "${slot}" "not yet ported: ${script} is not in this tree"
+    reg_record "${item}" FAIL 0 "${slot}" "${script} is not in this tree"
     return 0
   fi
   local missing
@@ -816,16 +1029,7 @@ reg_run_item() {
       ;;
   esac
   local -a env_args=(env)
-  # In lanes each node keeps a small stock, so the host's rtnl lock and ublk devices serve every
-  # lane's starts; a drill run alone (linux-kvm always, every drill with one lane) keeps the
-  # shipped stocks.
-  if [[ "${item}" == ci || "${item}" == suites ]]; then :
-  elif (( lanes > 1 )) && [[ "${item}" != linux-kvm* ]]; then
-    env_args+=(ACC_POOL_STOCK=64,256)
-  else
-    env_args+=(-u ACC_POOL_STOCK)
-  fi
-  # After the stock: env takes its options (-u) only before the first assignment.
+  [[ "${item}" == ci || "${item}" == suites ]] || env_args+=("ACC_POOL_STOCK=${pool_stock}")
   [[ "${slot}" != - ]] && env_args+=("ACC_SLOT=${slot}")
   [[ "${item}" == linux-kvm* ]] && env_args+=("AGENTRUN_COMMIT=${commit}")
   [[ "${item}" == linux-kvm* && -n "${exec_samples}" ]] && env_args+=("AGENTRUN_EXEC_SAMPLES=${exec_samples}")
@@ -879,7 +1083,8 @@ reg_run_item() {
   fi
   [[ "${slot}" == auto ]] && slot="$(reg_slot_of "${log}")"
   (( ! slots )) && [[ "${item}" != ci && "${item}" != suites ]] && slot=0
-  reg_record "${item}" "${REG_STATUS}" "${secs}" "${slot}" "${REG_RESULT}"
+  reg_record "${item}" "${REG_STATUS}" "${secs}" "${slot}" "${REG_RESULT}" \
+    "${ACC_RESULT_FAILED}" "${ACC_RESULT_UNPORTED}" "${ACC_RESULT_SKIPPED}"
 }
 
 # A run that is terminated records its items as such and sends SIGTERM to each drill it waits on;
@@ -925,20 +1130,22 @@ reg_wait() { # <pid...>: waits for each, through signals
 # ----------------------------------------------------------------------------------------------
 # The phases.
 
-# First, alone: the authoritative single-node populations.
+# First, alone: the authoritative single-node populations, and the burst.
 for item in "${selected[@]}"; do
-  [[ "${item}" == linux-kvm || "${item}" == linux-kvm-cloudhv ]] || continue
+  reg_alone "${item}" || continue
   [[ -f "${run}/terminated" ]] && break
-  acc_note "running ${item} alone (slot ${kvm_slot})"
-  reg_run_item "${item}" "${kvm_slot}"
+  alone_slot=auto
+  [[ "${item}" == linux-kvm* ]] && alone_slot="${kvm_slot}"
+  (( slots )) || alone_slot=0
+  acc_note "running ${item} alone (slot ${alone_slot})"
+  reg_run_item "${item}" "${alone_slot}"
 done
 
 # Then every other drill in lanes, with ci.sh beside them.
-: > "${run}/queue"
 for item in "${selected[@]}"; do
-  case "${item}" in linux-kvm | linux-kvm-cloudhv | ci | suites) continue ;; esac
-  printf '%s\n' "${item}" >> "${run}/queue"
-done
+  case "${item}" in ci | suites) continue ;; esac
+  reg_alone "${item}" || printf '%s\n' "${item}"
+done | reg_by_weight "${base_report}" > "${run}/queue"
 workers=()
 if [[ ! -f "${run}/terminated" ]]; then
   if [[ " ${selected[*]} " == *" ci "* ]]; then
@@ -947,7 +1154,7 @@ if [[ ! -f "${run}/terminated" ]]; then
   fi
   queued="$(wc -l < "${run}/queue")"
   if (( queued > 0 )); then
-    acc_note "running ${queued} drill(s) in ${lanes} lane(s)$( (( lanes > 1 )) && echo ', each node with ACC_POOL_STOCK=64,256')"
+    acc_note "running ${queued} drill(s) in ${lanes} lane(s), each node with a stock of ${pool_stock}"
     for (( lane = 1; lane <= lanes; lane++ )); do
       reg_lane "${lane}" &
       workers+=($!)
@@ -967,9 +1174,7 @@ if [[ " ${selected[*]} " == *" suites "* ]]; then
     reg_run_item suites -
   fi
 elif (( suites == 0 )) && [[ "${drills}" == all ]]; then
-  printf 'suites\tSKIP\t0\t-\tnot asked for (--suites)\n' > "${run}/rows/suites"
-  printf 'suites\tSKIP\t0\t-\tnot asked for (--suites)\n' >> "${tsv}"
-  acc_note "SKIP suites: not asked for (--suites)"
+  reg_record suites SKIP 0 - "not asked for (--suites)"
 fi
 
 # An item a termination kept from running is a failed one, not a missing row.
@@ -979,31 +1184,41 @@ done
 
 # The verdict table, in the order of the list, and the RESULT line.
 {
-  printf '# name\tstatus\tseconds\tslot\tresult\n'
+  printf '# name\tstatus\tseconds\tslot\tfailed\tunported\tskipped\tresult\n'
   for item in "${REG_DRILLS[@]}" ci suites; do
     [[ -f "${run}/rows/${item}" ]] && cat "${run}/rows/${item}"
   done
 } > "${tsv}.tmp" && mv "${tsv}.tmp" "${tsv}"
 total=0
-failed=0
 skipped=0
-unported_items=()
-while IFS=$'\t' read -r name status _secs _slot result; do
+failed_items=()
+partial_items=()
+while IFS=$'\t' read -r name status _; do
   [[ "${name}" == "#"* ]] && continue
   total=$(( total + 1 ))
   case "${status}" in
-    FAIL) failed=$(( failed + 1 ))
-      [[ "${result}" == *"not yet ported"* ]] && unported_items+=("${name}") ;;
+    FAIL) failed_items+=("${name}") ;;
+    PARTIAL) partial_items+=("${name}") ;;
     SKIP) skipped=$(( skipped + 1 )) ;;
   esac
 done < "${tsv}"
+# What fails here and did not fail in the base is the regression; the counts are not.
+if [[ -n "${base_report}" ]]; then
+  for item in "${selected[@]}"; do
+    if [[ ! -f "${base_report}/${item}.log" ]]; then
+      acc_note "NOTE ${item}: not in the base, nothing to compare with"
+      continue
+    fi
+    while IFS= read -r step; do
+      acc_note "NEW FAILURE ${item}: ${step}"
+    done < <(acc_new_failures "${report_dir}/${item}.log" "${base_report}/${item}.log")
+  done
+fi
 rm -rf "${run}/pids"
 rmdir "${mount_root}" 2>/dev/null
-if (( failed > 0 )); then
-  ported=""
-  (( ${#unported_items[@]} > 0 )) && ported=" (not yet ported: ${unported_items[*]})"
-  acc_note "RESULT ${failed} of ${total} item(s) failed, ${skipped} skipped${ported}; report in ${report_dir}"
-  exit 1
-fi
-acc_note "RESULT regression passed: ${total} item(s), ${skipped} skipped; report in ${report_dir}"
-exit 0
+word=passed
+(( ${#failed_items[@]} > 0 )) && word=failed
+line="RESULT regression ${word}: ${total} item(s), ${#failed_items[@]} failed${failed_items[*]:+ (${failed_items[*]})}"
+line+=", ${#partial_items[@]} partial${partial_items[*]:+ (${partial_items[*]})}, ${skipped} skipped"
+acc_note "${line}; report in ${report_dir}"
+[[ "${word}" == passed ]]

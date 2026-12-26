@@ -308,9 +308,9 @@ fn a_reader_reads_only_its_sections() {
 }
 
 #[test]
-fn a_stream_s_dictionary_holds_1024_tenants() {
+fn a_stream_s_dictionary_names_a_tenant_once_and_refuses_what_it_has_no_number_for() {
     let mut ordinals = TenantOrdinals::default();
-    for n in 0..1_024u64 {
+    for n in 0..65_536u64 {
         assert_eq!(
             ordinals.ordinal(tenant(n)).unwrap(),
             u32::try_from(n).unwrap()
@@ -321,14 +321,15 @@ fn a_stream_s_dictionary_holds_1024_tenants() {
         5,
         "a bound tenant keeps its ordinal"
     );
-    assert!(ordinals.ordinal(tenant(5_000)).is_err());
-    assert_eq!(ordinals.take_additions().len(), 1_024);
+    assert!(ordinals.ordinal(tenant(70_000)).is_err());
+    assert_eq!(ordinals.take_additions().len(), 65_536);
     ordinals.clear();
-    assert_eq!(ordinals.ordinal(tenant(5_000)).unwrap(), 0);
+    assert_eq!(ordinals.ordinal(tenant(70_000)).unwrap(), 0);
 }
 
 fn holdings(revision: u64, templates: &[(&str, u8)]) -> Option<Arc<Holdings>> {
     Some(Arc::new(Holdings {
+        cut: false,
         revision,
         templates: templates
             .iter()
@@ -575,18 +576,28 @@ fn a_reader_follows_any_history_of_states_through_the_reports_it_gets() {
 /// loses the state.
 #[test]
 fn a_stream_that_ran_out_of_ordinals_starts_its_dictionaries_again() {
+    // Each step has 512 tenants of its own, each with a warm key of its own.
+    const EACH: u64 = 512;
     let catalog = catalog();
     let mut publisher = States::default();
     let mut encoder = StateEncoder::new(ALL.iter().map(|section| *section as i32));
     let mut ordinals = TenantOrdinals::default();
     let mut reader = Reader::new(&catalog);
     let mut again = Vec::new();
-    for step in 0..5_000u64 {
-        let mut state = snapshot(
-            &catalog,
-            &[(tenant(step / 4), Charge::new(1, 1_000, 1, 1, 0))],
-        );
-        state.warm = warm(&[(tenant(step / 4), &format!("key-{step}"), 1, 0)]);
+    for step in 0..300u64 {
+        let live = step * EACH..(step + 1) * EACH;
+        let held: Vec<(TenantId, Charge)> = live
+            .clone()
+            .map(|n| (tenant(n), Charge::new(1, 1_000, 1, 1, 0)))
+            .collect();
+        let mut state = snapshot(&catalog, &held);
+        let keys: Vec<String> = live.clone().map(|n| format!("key-{n}")).collect();
+        let stock: Vec<(TenantId, &str, u64, u64)> = held
+            .iter()
+            .zip(&keys)
+            .map(|((who, _), key)| (*who, key.as_str(), 1, 0))
+            .collect();
+        state.warm = warm(&stock);
         let report = encoder
             .report(&publisher.publish(state), false, &mut ordinals)
             .unwrap();
@@ -594,15 +605,53 @@ fn a_stream_that_ran_out_of_ordinals_starts_its_dictionaries_again() {
         assert_eq!(full, report.warm_keys_reset);
         if full && step > 0 {
             assert!(report.tenants_reset);
-            assert_eq!(report.warm_keys.len(), 1, "only what is live is named");
-            assert_eq!(report.tenant_dict.len(), 1);
+            assert_eq!(report.warm_keys.len(), 512, "only what is live is named");
+            assert_eq!(report.tenant_dict.len(), 512);
             again.push(step);
         }
         reader.apply(&report);
-        assert!(reader.held(tenant(step / 4)).is_some(), "after step {step}");
+        assert_eq!(reader.state.tenants().count(), 512, "after step {step}");
+        assert_eq!(reader.state.warm().len(), 512);
+        assert!(reader.held(tenant(step * EACH)).is_some());
     }
-    // Each step names a new key and every fourth a new tenant.
-    assert_eq!(again, [4_096], "4,096 keys, or 1,024 tenants");
+    assert_eq!(again, [128, 256], "65,536 tenants, and as many keys");
+}
+
+/// A dense host's small tenants are all there at one time.
+#[test]
+fn a_node_of_five_thousand_tenants_states_them_all_and_goes_on() {
+    let catalog = catalog();
+    let mut publisher = States::default();
+    let mut encoder = StateEncoder::new(ALL.iter().map(|section| *section as i32));
+    let mut ordinals = TenantOrdinals::default();
+    let mut reader = Reader::new(&catalog);
+    let mut held: Vec<(TenantId, Charge)> = (0..5_000)
+        .map(|n| (tenant(n), Charge::new(1, 1_000, 1, 1, 0)))
+        .collect();
+    let opening = encoder
+        .report(
+            &publisher.publish(snapshot(&catalog, &held)),
+            true,
+            &mut ordinals,
+        )
+        .unwrap();
+    reader.apply(&opening);
+    assert_eq!(reader.state.tenants().count(), 5_000);
+    // Then one goes and one comes, and the stream goes on with changes.
+    held.remove(7);
+    held.push((tenant(5_000), Charge::new(1, 1_000, 1, 1, 0)));
+    let change = encoder
+        .report(
+            &publisher.publish(snapshot(&catalog, &held)),
+            false,
+            &mut ordinals,
+        )
+        .unwrap();
+    assert!(change.base_seq > 0);
+    assert_eq!(change.tenant_dict.len(), 1);
+    reader.apply(&change);
+    assert!(reader.held(tenant(7)).is_none());
+    assert!(reader.held(tenant(5_000)).is_some());
 }
 
 #[test]
@@ -610,7 +659,7 @@ fn more_live_tenants_than_a_fresh_dictionary_holds_is_an_error_and_never_a_part_
     let catalog = catalog();
     let mut publisher = States::default();
     let mut encoder = StateEncoder::new([facts::StateSection::Tenants as i32]);
-    let held: Vec<(TenantId, Charge)> = (0..1_025)
+    let held: Vec<(TenantId, Charge)> = (0..65_537)
         .map(|n| (tenant(n), Charge::new(1, 1, 1, 1, 0)))
         .collect();
     let published = publisher.publish(snapshot(&catalog, &held));
@@ -623,5 +672,166 @@ fn more_live_tenants_than_a_fresh_dictionary_holds_is_an_error_and_never_a_part_
     let report = encoder
         .report(&published, true, &mut TenantOrdinals::default())
         .unwrap();
-    assert_eq!(report.tenants.unwrap().upserts.len(), 1_024);
+    assert_eq!(report.tenants.unwrap().upserts.len(), 65_536);
+}
+
+#[test]
+fn of_more_images_than_a_node_may_state_the_first_are_stated_each_once() {
+    let held = (0..IMAGES + 9).map(|n| (format!("c{n:06}"), n % 2 == 0));
+    // One restored from its image is also one the node sealed.
+    let images = first_images([("c000001".to_owned(), true)].into_iter().chain(held));
+    assert_eq!(images.len(), IMAGES);
+    assert_eq!(images[1], ("c000001".to_owned(), true));
+    assert!(images.is_sorted() && images.last().unwrap().0 == format!("c{:06}", IMAGES - 1));
+}
+
+/// A name of the longest length, another for each `n`, that deflates to nothing smaller in
+/// practice: what a tenant may choose.
+fn longest(n: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let mut name = String::new();
+    for part in 0u8.. {
+        let digest = Sha256::digest([&n.to_be_bytes()[..], &[part]].concat());
+        name.extend(digest.iter().map(|byte| format!("{byte:02x}")));
+        if name.len() >= 240 {
+            break;
+        }
+    }
+    name.truncate(240);
+    name
+}
+
+fn digest(n: u64) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(n.to_be_bytes()).to_vec()
+}
+
+/// The state of a node that holds as much of everything as it may state, with as many tenants
+/// and warm keys as it runs sandboxes.
+fn fullest(catalog: &CatalogIndex, keys_from: u64) -> StateSnapshot {
+    use agentrun_fact_wire::limits;
+    const SANDBOXES: u64 = 4_096;
+    let tenants: Vec<(TenantId, Charge)> = (0..SANDBOXES)
+        .map(|n| (tenant(n), Charge::new(1, 1_000, 1 << 20, 1 << 20, 1)))
+        .collect();
+    let list = |from: u64| -> Vec<Vec<u8>> {
+        (0..limits::PROVIDER_DIGESTS as u64)
+            .map(|n| digest(from + n))
+            .collect()
+    };
+    let provider = facts::RangeProviderInventory {
+        endpoint_id: longest(0),
+        node_instance: longest(1),
+        direct_addresses: (0..limits::PROVIDER_ADDRESSES as u64)
+            .map(longest)
+            .collect(),
+        generation: u64::MAX,
+        sequence: u64::MAX,
+        manifest_digests: list(0),
+        root_manifests: list(10_000),
+        document_digests: list(20_000),
+        artifact_bindings: (0..limits::PROVIDER_DIGESTS as u64)
+            .map(|n| {
+                let hex = digest(n).iter().map(|byte| format!("{byte:02x}")).collect();
+                (artifact(n), hex)
+            })
+            .collect(),
+        available_read_permits: u32::MAX,
+        available_buffer_bytes: u64::MAX,
+        sampled_at_ms: i64::MAX,
+        valid_for_secs: 120,
+        ..facts::RangeProviderInventory::default()
+    };
+    let holdings = Holdings {
+        revision: u64::MAX,
+        templates: (0..limits::TEMPLATES as u64)
+            .map(|n| {
+                let holding = crate::facts::holdings::Holding {
+                    identity_digest: format!("sha256:{}", &longest(n)[..64]),
+                    readiness: 63,
+                };
+                (longest(n), holding)
+            })
+            .collect(),
+        cut: true,
+    };
+    let images = (0..limits::IMAGES as u64)
+        .map(|n| (artifact(n), true))
+        .collect();
+    let mounts = vec![u32::MAX; limits::MOUNT_PROVIDERS];
+    let stock = (0..SANDBOXES)
+        .map(|n| {
+            let count = WarmCount {
+                ready: 1,
+                creating: 1,
+                oldest_ready_age_secs: Some(u64::from(u32::MAX)),
+            };
+            ((tenant(n), longest(keys_from + n)), count)
+        })
+        .collect();
+    StateSnapshot {
+        warm: Arc::new(Warm::of(stock)),
+        vitals: Arc::new(Vitals::of(
+            Some(Arc::new(holdings)),
+            images,
+            mounts,
+            Some(provider),
+        )),
+        ..snapshot(catalog, &tenants)
+    }
+}
+
+fn artifact(n: u64) -> String {
+    format!("art1-tenant01-{}", &longest(n)[..32])
+}
+
+/// A report the frame does not take ends every stream of the node, and the next one the same: so
+/// the largest there can be is measured, as it is before it is deflated.
+#[test]
+fn the_largest_report_of_a_node_fits_a_frame() {
+    let catalog = catalog();
+    let mut publisher = States::default();
+    let sections = ALL
+        .iter()
+        .chain([&facts::StateSection::RangeProvider])
+        .map(|section| *section as i32);
+    let mut encoder = StateEncoder::new(sections);
+    let mut ordinals = TenantOrdinals::default();
+    let mut reader = Reader::new(&catalog);
+    let full = encoder
+        .report(
+            &publisher.publish(fullest(&catalog, 0)),
+            true,
+            &mut ordinals,
+        )
+        .unwrap();
+    let bytes = prost::Message::encoded_len(&full);
+    assert!(bytes > 2 << 20, "the test states too little: {bytes}");
+    assert!(
+        bytes <= agentrun_fact_wire::MAX_FRAME_BYTES * 7 / 8,
+        "the largest full report is {bytes} bytes"
+    );
+    reader.apply(&full);
+    assert_eq!(reader.state.tenants().count(), 4_096);
+    assert_eq!(reader.state.warm().len(), 4_096);
+    assert_eq!(reader.state.images().unwrap().len(), 4_096);
+    let holdings = reader.state.holdings().unwrap();
+    assert!(holdings.templates.len() == 4_096 && holdings.cut);
+    assert_eq!(
+        reader.state.range_provider().unwrap().manifests.len(),
+        1_024
+    );
+
+    // And a change of every warm key at once.
+    let change = encoder
+        .report(
+            &publisher.publish(fullest(&catalog, 1_000_000)),
+            false,
+            &mut ordinals,
+        )
+        .unwrap();
+    assert!(change.base_seq > 0);
+    assert!(prost::Message::encoded_len(&change) <= 2 << 20);
+    reader.apply(&change);
+    assert_eq!(reader.state.warm().len(), 4_096);
 }

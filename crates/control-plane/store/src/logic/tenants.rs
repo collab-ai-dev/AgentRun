@@ -1,15 +1,21 @@
 //! Tenants, their policies and their warm profiles, and the policy snapshot every API server polls.
 
+use std::convert::Infallible;
+
+use agentrun_domain::TemplatePin;
 use agentrun_identity::TenantId;
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
     StoreWarmFailureRecord, StoreWarmProfile, StoreWarmProfileSet, TenantPolicy,
-    TenantPolicySnapshot, TenantRecord, TenantRegistration, WarmSource, WarmTemplateKind,
-    WarmTemplateView,
+    TenantPolicySnapshot, TenantRecord, TenantRegistration, WarmFailure, WarmSource,
+    WarmTemplateKind, WarmTemplateView,
 };
+use ahash::AHashSet;
 
-use super::{from_json, templates, to_json};
-use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
-use crate::error::{Refusal, Result, refuse};
+use super::{from_json, network, templates, to_json};
+use crate::backend::{Cond, Horizon, Lock, Row, Select, Tx, Value};
+use crate::error::{Refusal, Result, refuse, tell};
+use crate::policy::{self, Change};
 use crate::schema::Table;
 
 /// Warm profiles one tenant holds at most.
@@ -33,24 +39,28 @@ fn record_of(row: &Row) -> Result<TenantRecord> {
     })
 }
 
-/// A uniform draw from `[0, 36^8)` by rejection sampling over random bytes.
-fn draw_tenant_id() -> TenantId {
-    const SPAN: u64 = 2_821_109_907_456; // 36^8
-    loop {
+/// A tenant ID from random bytes: the first 42 bits of a random UUID, which hold neither its
+/// version nor its variant.
+fn draw_tenant_id() -> Option<TenantId> {
+    let word = || {
         let bytes = uuid::Uuid::new_v4().into_bytes();
         let mut word = [0u8; 8];
         word.copy_from_slice(&bytes[..8]);
-        let raw = u64::from_be_bytes(word) >> 22; // 42 bits
-        if raw < SPAN
-            && let Some(id) = TenantId::from_value(raw)
-        {
-            return id;
-        }
-    }
+        Ok::<_, Infallible>(u64::from_be_bytes(word) >> 22)
+    };
+    TenantId::draw(word).unwrap_or(None)
 }
 
 /// Registers a tenant by name, or answers the tenant the name already has.
 pub fn register(tx: &mut dyn Tx, request: &TenantRegistration) -> Result<Registered> {
+    register_drawn(tx, request, draw_tenant_id)
+}
+
+fn register_drawn(
+    tx: &mut dyn Tx,
+    request: &TenantRegistration,
+    mut draw: impl FnMut() -> Option<TenantId>,
+) -> Result<Registered> {
     let existing = tx.select(
         &Select::from(Table::Tenants)
             .when(Cond::Eq("name", Value::text(&request.name)))
@@ -64,7 +74,8 @@ pub fn register(tx: &mut dyn Tx, request: &TenantRegistration) -> Result<Registe
     }
     let now = tx.now_ms()?;
     for _ in 0..TENANT_ID_DRAWS {
-        let id = draw_tenant_id().to_string();
+        let Some(id) = draw() else { break };
+        let id = id.to_string();
         if tx
             .get(Table::Tenants, &[Value::text(&id)], Lock::Share)?
             .is_some()
@@ -92,7 +103,7 @@ pub fn register(tx: &mut dyn Tx, request: &TenantRegistration) -> Result<Registe
     }
     refuse(
         Refusal::LifecycleConflict,
-        "every tenant ID drawn was taken; the registration fails closed",
+        "no free tenant ID was drawn; the registration fails closed",
     )
 }
 
@@ -110,27 +121,59 @@ fn move_policy_stamp(tx: &mut dyn Tx, mut tenant: Row) -> Result<()> {
     Ok(())
 }
 
-/// Sets a tenant's authoritative policy and moves the tenant's policy revision.
-pub fn put_policy(tx: &mut dyn Tx, policy: &TenantPolicy) -> Result<TenantPolicy> {
-    let tenant = lock_tenant(tx, &policy.tenant_id)?;
-    let now = tx.now_ms()?;
-    let mut stored = policy.clone();
-    stored.updated_at = now;
+/// Refuses a network ceiling that names no active policy version: every create of the tenant
+/// would be refused for it. The version's row is locked shared, so it is not revoked meanwhile.
+fn check_ceiling(tx: &mut dyn Tx, policy: &TenantPolicy) -> Result<()> {
+    let Some(ceiling) = &policy.network_ceiling else {
+        return Ok(());
+    };
+    if network::is_active(tx, &policy.tenant_id, ceiling)? {
+        return Ok(());
+    }
+    refuse(
+        Refusal::InvalidRequest,
+        format!(
+            "network_ceiling names {}@{}, which is not an active policy version of the tenant",
+            ceiling.policy_id, ceiling.version
+        ),
+    )
+}
+
+/// Sets a tenant's authoritative policy and moves the tenant's policy revision. A policy equal to
+/// the stored one writes nothing, and one that would take a later epoch's decision back is
+/// refused: every API server pushes what its own file names, and one of them may be behind.
+pub fn put_policy(tx: &mut dyn Tx, new: &TenantPolicy) -> Result<TenantPolicy> {
+    let tenant = lock_tenant(tx, &new.tenant_id)?;
+    let held: Option<TenantPolicy> = tx
+        .get(
+            Table::TenantPolicies,
+            &[Value::text(&new.tenant_id)],
+            Lock::Update,
+        )?
+        .map(|row| row.text("body").and_then(|b| from_json("tenant policy", b)))
+        .transpose()?;
+    if let Some(held) = &held
+        && policy::may_replace(held, new)? == Change::Nothing
+    {
+        return Ok(held.clone());
+    }
+    policy::check(new)?;
+    // A ceiling the stored policy names already is not judged again: its version may have been
+    // retired since, and that must not hold a revocation back.
+    if held.as_ref().and_then(|held| held.network_ceiling.as_ref()) != new.network_ceiling.as_ref()
+    {
+        check_ceiling(tx, new)?;
+    }
+    let mut stored = new.clone();
+    stored.updated_at = tx.now_ms()?;
     let row = Row::new(
         Table::TenantPolicies,
         vec![
-            Value::text(&policy.tenant_id),
+            Value::text(&stored.tenant_id),
             Value::text(to_json("tenant policy", &stored)?),
         ],
     )?;
-    let exists = tx
-        .get(
-            Table::TenantPolicies,
-            &[Value::text(&policy.tenant_id)],
-            Lock::Update,
-        )?
-        .is_some();
-    if exists {
+    if held.is_some() {
         tx.update(&row)?;
     } else {
         tx.insert(&row)?;
@@ -193,6 +236,19 @@ pub fn put_profile(
             format!("frozen_count {frozen} exceeds count {}", set.count),
         );
     }
+    let template = match &set.source {
+        WarmSource::BootStart(start) => &start.template,
+        WarmSource::WarmRestoreStart(start) => &start.template,
+    };
+    if TemplatePin::parse(template)
+        .and_then(TemplatePin::registered)
+        .is_err()
+    {
+        return tell(
+            Refusal::InvalidRequest,
+            "a warm profile's template is a registered one, named with its owner",
+        );
+    }
     let profiles = tx.select(
         &Select::from(Table::WarmProfiles)
             .when(Cond::Eq("tenant_id", Value::text(tenant_id)))
@@ -208,7 +264,7 @@ pub fn put_profile(
             continue;
         }
         if row.text("source_text")? == source {
-            return refuse(
+            return tell(
                 Refusal::LifecycleConflict,
                 format!("profile {id} already names this source"),
             );
@@ -221,16 +277,23 @@ pub fn put_profile(
             format!("a tenant holds at most {WARM_PROFILES_MAX} warm profiles"),
         );
     }
-    if let Some(budget) = set.budget {
-        let budget = i64::try_from(budget).unwrap_or(i64::MAX);
-        let total = others + i64::from(set.count);
-        let lowering = previous.as_ref().is_some_and(|p| set.count <= p.count);
-        if total > budget && !lowering {
-            return refuse(
-                Refusal::QuotaExceeded,
-                format!("the profiles' counts ({total}) exceed the budget {budget}"),
-            );
-        }
+    let budget = i64::try_from(set.budget).unwrap_or(i64::MAX);
+    let total = others + i64::from(set.count);
+    let lowering = previous.as_ref().is_some_and(|p| set.count <= p.count);
+    if total > budget && !lowering {
+        return tell(
+            Refusal::QuotaExceeded,
+            format!("the profiles' counts ({total}) exceed the budget {budget}"),
+        );
+    }
+    // A deployment tool sends what is there: that moves no reader, and what failed still fails.
+    if let Some(held) = previous.as_ref().filter(|held| {
+        held.source == set.source
+            && held.count == set.count
+            && held.frozen_count.unwrap_or(0) == frozen
+            && held.network == set.network
+    }) {
+        return Ok(held.clone());
     }
     let now = tx.now_ms()?;
     let profile = StoreWarmProfile {
@@ -240,17 +303,12 @@ pub fn put_profile(
         count: set.count,
         frozen_count: set.frozen_count,
         network: set.network.clone(),
-        last_failure: previous.as_ref().and_then(|p| {
-            // A changed source forgets the old source's failure.
-            if source_text(&p.source).ok().as_deref() == Some(source.as_str()) {
-                p.last_failure.clone()
-            } else {
-                None
-            }
-        }),
+        // What failed was another profile.
+        last_failure: None,
         created_at: previous.as_ref().map_or(now, |p| p.created_at),
         updated_at: now,
     };
+    super::conforms("warm profile", &profile)?;
     let row = profile_row(&profile)?;
     if previous.is_some() {
         tx.update(&row)?;
@@ -278,7 +336,9 @@ pub fn delete_profile(
     Ok(profile)
 }
 
-/// Records why the controller could not add to a profile's stock, or clears it.
+/// Records why the controller could not add to a profile's stock, or clears it. The same failure
+/// again is no news and changes nothing, its time included: every reader of the policies reads the
+/// cell's again at each change.
 pub fn put_failure(
     tx: &mut dyn Tx,
     tenant_id: &str,
@@ -301,7 +361,8 @@ pub fn put_failure(
         }
         f.message.truncate(cut);
     }
-    if profile.last_failure == failure {
+    let told = |f: &Option<WarmFailure>| f.as_ref().map(|f| (f.reason, f.message.clone()));
+    if told(&profile.last_failure) == told(&failure) {
         return Ok(profile);
     }
     profile.last_failure = failure;
@@ -319,19 +380,79 @@ fn profile_template(source: &WarmSource) -> (&str, WarmTemplateKind) {
     }
 }
 
-/// Every tenant policy, warm profile and warm view under one revision, and the template
-/// generation. The revision is the highest policy stamp at or below the horizon, or the highest
-/// catalog mark of a template a profile names, whichever is higher.
-pub fn snapshot(tx: &mut dyn Tx) -> Result<TenantPolicySnapshot> {
-    let horizon = tx.horizon()?;
-    let mut revision = tx
-        .max(
-            Table::Tenants,
-            "policy_stamp",
-            &[Cond::Le("policy_stamp", Value::Int(horizon))],
-        )?
-        .unwrap_or(0);
+/// The templates that warm profiles name, as owner and name.
+pub type NamedTemplates = AHashSet<(String, String)>;
+
+/// The highest policy stamp at or below `horizon`.
+pub fn policy_stamp(tx: &mut dyn Tx, horizon: i64) -> Result<i64> {
+    let ended = Cond::Le("policy_stamp", Value::Int(horizon));
+    let highest = tx.max(Table::Tenants, "policy_stamp", &[ended])?;
+    Ok(highest.unwrap_or(0))
+}
+
+/// The registered templates that the warm profiles name.
+pub fn named_templates(tx: &mut dyn Tx) -> Result<NamedTemplates> {
+    let mut named = NamedTemplates::default();
+    for row in tx.select(&Select::from(Table::WarmProfiles))? {
+        let profile = profile_of(&row)?;
+        let (template, _) = profile_template(&profile.source);
+        if let Some((owner, name)) = templates::name_of(template) {
+            named.insert((owner.to_owned(), name.to_owned()));
+        }
+    }
+    Ok(named)
+}
+
+/// The highest catalog mark after `after` and at or below `horizon` of one of `named`. Reads the
+/// names written since `after`, however many names there are.
+pub fn highest_mark(
+    tx: &mut dyn Tx,
+    named: &NamedTemplates,
+    after: i64,
+    horizon: i64,
+) -> Result<Option<i64>> {
+    if named.is_empty() {
+        return Ok(None);
+    }
+    let written = Select::from(Table::TemplateNames)
+        .when(Cond::Gt("stamp", Value::Int(after)))
+        .when(Cond::Le("stamp", Value::Int(horizon)));
+    let mut highest = None;
+    for row in tx.select(&written)? {
+        let name = (row.text("owner")?.to_owned(), row.text("name")?.to_owned());
+        if named.contains(&name) {
+            highest = highest.max(Some(row.int("stamp")?));
+        }
+    }
+    Ok(highest)
+}
+
+/// The place of the policy feed and the template generation. The revision is the highest
+/// policy stamp at or below the horizon, or the highest catalog mark of a template a profile
+/// names, whichever is higher.
+pub fn revision(tx: &mut dyn Tx) -> Result<(FeedMark, i64)> {
+    let Horizon {
+        epoch,
+        stamp: horizon,
+    } = tx.horizon()?;
+    let policies = policy_stamp(tx, horizon)?;
     let generation = templates::generation(tx, horizon)?;
+    let named = named_templates(tx)?;
+    let mark = highest_mark(tx, &named, policies, horizon)?;
+    let revision = u64::try_from(mark.unwrap_or(policies)).unwrap_or(0);
+    Ok((FeedMark { epoch, revision }, generation))
+}
+
+/// Every tenant policy, warm profile and warm view under one revision, and the template
+/// generation.
+pub fn snapshot(tx: &mut dyn Tx) -> Result<TenantPolicySnapshot> {
+    let (at, generation) = revision(tx)?;
+    snapshot_at(tx, at, generation)
+}
+
+/// The snapshot, for a caller that read its place and the template generation in this
+/// transaction.
+pub fn snapshot_at(tx: &mut dyn Tx, at: FeedMark, generation: i64) -> Result<TenantPolicySnapshot> {
     let policies = tx
         .select(&Select::from(Table::TenantPolicies).asc("tenant_id"))?
         .iter()
@@ -347,16 +468,12 @@ pub fn snapshot(tx: &mut dyn Tx) -> Result<TenantPolicySnapshot> {
         .map(profile_of)
         .collect::<Result<Vec<_>>>()?;
     let mut views: Vec<WarmTemplateView> = Vec::new();
+    let mut seen = AHashSet::new();
     for profile in &profiles {
         let (template, kind) = profile_template(&profile.source);
-        if views
-            .iter()
-            .any(|v| v.tenant_id == profile.tenant_id && v.template == template && v.kind == kind)
-        {
+        let latest = matches!(kind, WarmTemplateKind::Latest);
+        if !seen.insert((profile.tenant_id.as_str(), template, latest)) {
             continue;
-        }
-        if let Some(mark) = templates::mark_of_reference(tx, template, horizon)? {
-            revision = revision.max(mark);
         }
         let record = templates::warm_read(tx, &profile.tenant_id, template, kind)?;
         views.push(WarmTemplateView {
@@ -367,7 +484,8 @@ pub fn snapshot(tx: &mut dyn Tx) -> Result<TenantPolicySnapshot> {
         });
     }
     Ok(TenantPolicySnapshot {
-        revision: u64::try_from(revision).unwrap_or(0),
+        epoch: at.epoch,
+        revision: at.revision,
         template_generation: u64::try_from(generation).unwrap_or(0),
         policies,
         warm_profiles: profiles,
@@ -375,29 +493,6 @@ pub fn snapshot(tx: &mut dyn Tx) -> Result<TenantPolicySnapshot> {
     })
 }
 
-/// The snapshot's revision and template generation alone: what an idle poll costs.
-pub fn revision(tx: &mut dyn Tx) -> Result<(i64, i64)> {
-    let horizon = tx.horizon()?;
-    let mut revision = tx
-        .max(
-            Table::Tenants,
-            "policy_stamp",
-            &[Cond::Le("policy_stamp", Value::Int(horizon))],
-        )?
-        .unwrap_or(0);
-    let generation = templates::generation(tx, horizon)?;
-    let rows = tx.select(&Select::from(Table::WarmProfiles))?;
-    let mut seen: Vec<String> = Vec::new();
-    for row in &rows {
-        let profile = profile_of(row)?;
-        let (template, _) = profile_template(&profile.source);
-        if seen.iter().any(|t| t == template) {
-            continue;
-        }
-        seen.push(template.to_owned());
-        if let Some(mark) = templates::mark_of_reference(tx, template, horizon)? {
-            revision = revision.max(mark);
-        }
-    }
-    Ok((revision, generation))
-}
+#[cfg(test)]
+#[path = "tenants.test.rs"]
+mod tests;

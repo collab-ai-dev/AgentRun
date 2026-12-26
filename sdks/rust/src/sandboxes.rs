@@ -3,10 +3,11 @@
 use agentrun_api::models::{
     ApplicationStatus, ConnectTicket, CreateSandboxRequest, EnvironmentStatus, ExportRequest,
     ForkRequest, ForkResult, IngressTicket, IngressTicketRequest, NetworkBindingStatus, Operation,
-    PatchSandboxRequest, PauseRequest, PublishTemplateRequest, ResizeRequest,
-    RestartApplicationRequest, ResumeRequest, RollbackRequest, Sandbox, SandboxDiagnostics,
-    SandboxExports, SandboxList, SandboxSentryDumps, SandboxSentryDumpsRequest, SandboxState,
-    SandboxUsage, Snapshot, SnapshotRequest, UpdateEnvironmentRequest, UpdateNetworkPolicyRequest,
+    PatchSandboxRequest, PauseRequest, PortTicket, PortTicketRequest, PublishTemplateRequest,
+    ResizeRequest, RestartApplicationRequest, ResumeRequest, RollbackRequest, Sandbox,
+    SandboxDiagnostics, SandboxExports, SandboxList, SandboxSentryDumps, SandboxSentryDumpsRequest,
+    SandboxState, SandboxUsage, Snapshot, SnapshotRequest, UpdateEnvironmentRequest,
+    UpdateNetworkPolicyRequest,
 };
 use agentrun_domain::check_label_filters;
 use agentrun_error::PublicCode;
@@ -472,5 +473,18 @@ impl Client {
     ) -> Result<IngressTicket> {
         let call = Client::json_body(self.call(Method::POST, sub(id, "ingress"), &[200]), request)?;
         self.send(call).await?.json("IngressTicket")
+    }
+
+    /// `POST /v1/sandboxes/{id}/ports/{port}/ticket`: a ticket for a raw stream to one port. It is
+    /// what may leave the caller's hands, where a connect ticket would open the agent too.
+    pub async fn issue_port_ticket(
+        &self,
+        id: &SandboxId,
+        port: u16,
+        request: &PortTicketRequest,
+    ) -> Result<PortTicket> {
+        let path = sub(id, &format!("ports/{port}/ticket"));
+        let call = Client::json_body(self.call(Method::POST, path, &[200]), request)?;
+        self.send(call).await?.json("PortTicket")
     }
 }

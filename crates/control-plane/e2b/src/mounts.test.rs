@@ -3,11 +3,39 @@ use agentrun_api::models::{
     MountSourceKind,
 };
 
-use super::{VolumeUrl, live_mounts};
+use agentrun_domain::MountSlots;
+
+use super::{VolumeUrl, Volumes};
 use crate::wire::models::SandboxVolumeMount;
 
 fn mount(name: &str, path: &str) -> SandboxVolumeMount {
     SandboxVolumeMount::new(name.to_owned(), path.to_owned())
+}
+
+/// The live mounts of `mounts` on a version with no slots.
+fn live_mounts(
+    mounts: &[SandboxVolumeMount],
+) -> crate::error::Result<
+    Option<(
+        Vec<agentrun_api::models::MountDeclaration>,
+        agentrun_api::models::LiveFs,
+    )>,
+> {
+    Volumes::parse(mounts)?.declared(&MountSlots::default())
+}
+
+fn slots(value: serde_json::Value) -> MountSlots {
+    serde_json::from_value(value).unwrap()
+}
+
+fn refused(mounts: &[SandboxVolumeMount], slots: &MountSlots) -> String {
+    let answer = Volumes::parse(mounts)
+        .unwrap()
+        .declared(slots)
+        .unwrap_err()
+        .answer();
+    assert_eq!(answer.status, 400);
+    answer.message
 }
 
 #[test]
@@ -46,7 +74,6 @@ fn a_malformed_volume_url_is_refused() {
         "s3://vol?cache=yes",
         "s3://vol?mode=1",
         "s3://vol?access=read_only&access=exclusive",
-        "s3://vol?access=shared_write&cache=true",
         "s3://vol?cache_secs=soon",
         "s3://vol?cache_secs=-1",
         "s3://vol?cache_lookups=none",
@@ -79,7 +106,7 @@ fn each_mount_is_a_live_mount_vol_i_over_nfs_that_remounts_on_resume() {
     assert_eq!(live_fs.capture, LiveFsCapture::RemountOnResume);
     assert_eq!(mounts.len(), 2);
     assert_eq!(mounts[0].name, "vol0");
-    assert_eq!(mounts[0].guest_path, "/mnt/data");
+    assert_eq!(mounts[0].guest_path.as_deref(), Some("/mnt/data"));
     assert_eq!(mounts[0].snapshot_policy, MountSnapshotPolicy::Excluded);
     assert_eq!(mounts[0].source.kind, MountSourceKind::Provider);
     assert_eq!(mounts[0].source.provider.as_deref(), Some("s3"));
@@ -136,6 +163,9 @@ fn a_mount_names_its_cache_bounds_and_the_sandbox_s_hold_budget() {
     assert_eq!(mounts[0].cache_lookups, Some(MountCacheLookups::Positive));
     assert_eq!(live_fs.hold_budget_ms, Some(30_000));
 
+    let all = VolumeUrl::parse("s3://bucket?cache_lookups=all").unwrap();
+    assert_eq!(all.cache_lookups, Some(MountCacheLookups::All));
+
     // A mount that names none leaves each to the native default.
     let (mounts, live_fs) = live_mounts(&[mount("s3://bucket", "/mnt/b")])
         .unwrap()
@@ -178,4 +208,75 @@ fn two_mounts_that_name_two_hold_budgets_are_refused() {
         .unwrap();
         assert_eq!(live_fs.hold_budget_ms, Some(30_000), "{second}");
     }
+}
+
+#[test]
+fn a_mount_with_no_access_is_shared_write() {
+    let (mounts, _) = live_mounts(&[mount("s3://datasets", "/data")])
+        .unwrap()
+        .unwrap();
+    assert_eq!(mounts[0].source.access, Some(MountAccess::SharedWrite));
+    assert_eq!(mounts[0].name, "vol0");
+}
+
+#[test]
+fn a_cached_mount_must_name_an_access_that_caches() {
+    let none = MountSlots::default();
+    let unnamed = refused(&[mount("s3://datasets?cache=true", "/data")], &none);
+    assert!(unnamed.contains("names access="), "{unnamed}");
+    let shared = refused(
+        &[mount("s3://vol?access=shared_write&cache=true", "/data")],
+        &none,
+    );
+    assert!(shared.contains("shared_write"), "{shared}");
+    assert!(live_mounts(&[mount("s3://v?access=read_only&cache=true", "/data")]).is_ok());
+}
+
+#[test]
+fn a_mount_at_a_slot_s_path_binds_the_slot() {
+    let slots = slots(serde_json::json!([
+        {"name": "work", "provider": "s3", "access": "exclusive", "guest_path": "/mnt/work"},
+        {"name": "data", "provider": "s3", "access": "read_only", "guest_path": "/mnt/data",
+         "required": false}
+    ]));
+    let bound = |name: &str| {
+        let (mounts, _) = Volumes::parse(&[mount(name, "/mnt/work")])
+            .unwrap()
+            .declared(&slots)
+            .unwrap()
+            .unwrap();
+        (mounts[0].name.clone(), mounts[0].source.access)
+    };
+    assert_eq!(
+        bound("s3://acme/users/alice"),
+        ("work".to_owned(), Some(MountAccess::Exclusive))
+    );
+    // An access the name states wins, where the slot gives as much.
+    assert_eq!(
+        bound("s3://acme?access=read_only"),
+        ("work".to_owned(), Some(MountAccess::ReadOnly))
+    );
+    // The slot's access counts for the cache rule, too.
+    assert_eq!(bound("s3://acme?cache=true").0, "work");
+    for (name, path, says) in [
+        ("s3://acme?access=shared_write", "/mnt/work", "more access"),
+        ("gcs://acme", "/mnt/work", "provider"),
+        ("s3://acme", "/mnt/other", "/mnt/other is no mount slot"),
+        ("s3://acme", "/mnt/data", "needs a volume at /mnt/work"),
+    ] {
+        let text = refused(&[mount(name, path)], &slots);
+        assert!(
+            text.starts_with("volumeMounts") && text.contains(says),
+            "{text}"
+        );
+    }
+    assert!(refused(&[], &slots).contains("/mnt/work"));
+}
+
+#[test]
+fn a_required_slot_with_no_path_is_told_by_its_name() {
+    let slots =
+        slots(serde_json::json!([{"name": "any", "provider": "s3", "access": "exclusive"}]));
+    let text = refused(&[], &slots);
+    assert!(text.contains("slot any"), "{text}");
 }

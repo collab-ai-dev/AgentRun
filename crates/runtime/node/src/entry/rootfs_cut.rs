@@ -38,7 +38,6 @@ use agentrun_identity::{ExecutionId, OperationId, SandboxId};
 use agentrun_node_config::RemoteBlockSettings;
 use agentrun_node_store::{BodyCodec, OperationPhase, RootfsCutRow, WriterUse};
 use agentrun_vmm_driver::{Driver, RootCut};
-use agentrun_vmm_ir::Backend;
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
@@ -295,15 +294,29 @@ pub(crate) struct RootfsRow {
 }
 
 impl RootfsRow {
-    /// The row of a root-disk checkpoint; none for another kind of cut.
+    /// The row of a root-disk checkpoint; none for another kind of cut, and for one that does
+    /// not read.
     pub(crate) fn decode(row: &RootfsCutRow) -> Option<Self> {
-        let capture = row.body.decode::<RootfsCapture>(CUTS).ok()?;
-        (capture.kind == ROOTFS_CHECKPOINT).then(|| RootfsRow {
+        RootfsRow::read(row).ok().flatten()
+    }
+
+    /// The row of a root-disk checkpoint; none for another kind of cut. A row that does not read
+    /// is an error, for who asks what the cuts hold.
+    pub(crate) fn read(row: &RootfsCutRow) -> Result<Option<Self>> {
+        #[derive(Deserialize)]
+        struct Kind {
+            kind: String,
+        }
+        let of: Kind = row.body.decode(CUTS).context(StoreSnafu)?;
+        if of.kind != ROOTFS_CHECKPOINT {
+            return Ok(None);
+        }
+        Ok(Some(RootfsRow {
             operation: row.operation_id,
             sandbox: row.sandbox_id,
             phase: row.phase.clone(),
-            capture,
-        })
+            capture: row.body.decode(CUTS).context(StoreSnafu)?,
+        }))
     }
 
     pub(crate) fn encode(&self) -> Result<RootfsCutRow> {
@@ -558,10 +571,12 @@ impl<D: Driver + 'static> Engine<D> {
         }
         check_accepts(&entry, Command::Snapshot)?;
         crate::entry::check_run(&entry, mutation.run)?;
-        if core.driver.capabilities().backend == Backend::CloudHypervisor {
-            return Err(unsupported(
-                "a frozen cut of a Cloud Hypervisor guest's disk",
-            ));
+        let matrix = core.driver.capabilities();
+        if !matrix.disk_capture {
+            return Err(unsupported(format!(
+                "a frozen cut of a {} guest's disk",
+                matrix.backend
+            )));
         }
         let Some(execution) = entry.record.execution_id else {
             return Err(EngineError::invalid("a running row names no execution"));
@@ -893,4 +908,4 @@ pub(crate) fn abandon<D: Driver + 'static>(core: &Core<D>, row: &mut RootfsRow, 
 
 #[cfg(test)]
 #[path = "rootfs_cut.test.rs"]
-mod tests;
+pub(crate) mod tests;

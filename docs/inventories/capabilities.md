@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Inventory. Proposed target design; no implementation exists. |
+| Status | Inventory. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Every workspace package, unit, manifest, SDK, image recipe, contract, architecture page and open feature issue of sandbox-lab at the source checkpoint, with its place in the AgentRun final target and first release, any exclusion with its reason, and its owning anchor |
 | Owner area | product |
 
@@ -89,6 +89,7 @@
 | `cp-operator`: the Kubernetes intent adapter over control-plane REST. | `crates/control-plane/operator` | `agentrun-cp-operator` | yes | R2 |  | [control-plane/operator.md](../control-plane/operator.md) |
 | The canonical synchronous create boundary and the one-time node workload encoding. | `crates/control-plane/placement-api` | `agentrun-cp-api` | yes | R2 |  | [control-plane/scheduling.md](../control-plane/scheduling.md) |
 | The composition root that drives admitted placements onto nodes. | `crates/control-plane/placement-engine` | `agentrun-cp-placement` | yes | R2 |  | [control-plane/scheduling.md](../control-plane/scheduling.md) |
+| The decisions of a pause, a kill, a pending restore and an obsolete run, as pure functions the cell's processes share. | `crates/control-plane/rules` | `agentrun-cp-rules` | yes | R2 |  | [lifecycle/archive.md](../lifecycle/archive.md) |
 | Each tenant's request rate on the public APIs, as GCRA budgets in each replica's memory. | `crates/control-plane/rate-limit` | `agentrun-cp-api` | yes | R2 |  | [control-plane/api-servers.md#rate-limits](../control-plane/api-servers.md#rate-limits) |
 | The placement worker: fairness arbitration, candidate selection, node connection actors, offers. | `crates/control-plane/scheduler` | `agentrun-cp-placement` | yes | R2 |  | [control-plane/scheduling.md](../control-plane/scheduling.md) |
 | `cp-sim`: deterministic fault and scale workloads (`deadline-workload`, `node-workload`, `churn-workload`, `quota-dst`, `store-workload`, `scheduling`, `warm-workload`, `mobility-workload`). | `crates/control-plane/sim` | `agentrun-cp-sim` | yes | tooling |  | [implementation/test-strategy.md#models](../implementation/test-strategy.md#models) |

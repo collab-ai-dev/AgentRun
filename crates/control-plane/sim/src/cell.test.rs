@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use super::{CELL_SCENARIOS, run};
+use super::{CELL_SCENARIOS, Servers, run};
 
 /// The branches each scenario must have run over its seeds.
 fn branches(scenario: &str) -> &'static [&'static str] {
@@ -63,7 +63,7 @@ fn every_scenario_keeps_its_invariants_over_many_seeds_and_runs_every_branch() {
     for scenario in CELL_SCENARIOS {
         let mut totals = std::collections::BTreeMap::<String, u64>::new();
         for seed in 0..24 {
-            let report = run(scenario, seed, 12).unwrap();
+            let report = run(scenario, seed, 12, &Servers::default()).unwrap();
             assert!(
                 report.violations.is_empty(),
                 "{scenario} seed {seed}: {:?}",
@@ -85,11 +85,14 @@ fn every_scenario_keeps_its_invariants_over_many_seeds_and_runs_every_branch() {
 #[test]
 fn a_seed_is_one_run() {
     for scenario in CELL_SCENARIOS {
-        assert_eq!(run(scenario, 7, 6).unwrap(), run(scenario, 7, 6).unwrap());
+        assert_eq!(
+            run(scenario, 7, 6, &Servers::default()).unwrap(),
+            run(scenario, 7, 6, &Servers::default()).unwrap()
+        );
     }
 }
 
 #[test]
 fn an_unknown_scenario_is_refused() {
-    assert!(run("no-such-scenario", 1, 1).is_err());
+    assert!(run("no-such-scenario", 1, 1, &Servers::default()).is_err());
 }

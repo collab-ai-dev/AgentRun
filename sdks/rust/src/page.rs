@@ -64,8 +64,8 @@ pub struct Page<T> {
     pub items: Vec<T>,
     /// The cursor of the next page; `None` at the end.
     pub next_cursor: Option<String>,
-    /// The nodes whose answer a sandbox list did not get; empty for every other list.
-    pub unreached_nodes: Vec<String>,
+    /// How many nodes did not answer a sandbox list; 0 for every other list.
+    pub unreached_nodes: u32,
     /// Whether a sandbox list could not read the archived sandboxes.
     pub anchors_unread: bool,
 }
@@ -76,7 +76,7 @@ impl<T> Page<T> {
         Page {
             items,
             next_cursor,
-            unreached_nodes: Vec::new(),
+            unreached_nodes: 0,
             anchors_unread: false,
         }
     }
@@ -93,7 +93,7 @@ pub struct Pager<T> {
     cursor: Option<String>,
     done: bool,
     buffer: VecDeque<T>,
-    unreached_nodes: Vec<String>,
+    unreached_nodes: u32,
     anchors_unread: bool,
 }
 
@@ -119,7 +119,7 @@ impl<T: Send + 'static> Pager<T> {
             cursor,
             done: false,
             buffer: VecDeque::new(),
-            unreached_nodes: Vec::new(),
+            unreached_nodes: 0,
             anchors_unread: false,
         }
     }
@@ -133,11 +133,7 @@ impl<T: Send + 'static> Pager<T> {
             Ok(page) => {
                 self.cursor.clone_from(&page.next_cursor);
                 self.done = page.next_cursor.is_none();
-                for node in &page.unreached_nodes {
-                    if !self.unreached_nodes.contains(node) {
-                        self.unreached_nodes.push(node.clone());
-                    }
-                }
+                self.unreached_nodes = self.unreached_nodes.max(page.unreached_nodes);
                 self.anchors_unread |= page.anchors_unread;
                 Some(Ok(page))
             }
@@ -175,9 +171,10 @@ impl<T: Send + 'static> Pager<T> {
         self.cursor.as_deref()
     }
 
-    /// The nodes any page so far could not reach (sandbox lists only).
-    pub fn unreached_nodes(&self) -> &[String] {
-        &self.unreached_nodes
+    /// The most nodes that one page so far did not reach (sandbox lists only). Each page asks
+    /// them again, so a sum would count a node more than once.
+    pub fn unreached_nodes(&self) -> u32 {
+        self.unreached_nodes
     }
 
     /// Whether any page so far could not read the archived sandboxes (sandbox lists only).

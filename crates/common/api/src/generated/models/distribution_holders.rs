@@ -8,11 +8,11 @@ pub struct DistributionHolders {
     #[serde(rename = "level")]
     pub level: models::DistributionLevel,
     #[serde(rename = "nodes")]
-    pub nodes: Vec<String>,
+    pub nodes: u32,
 }
 
 impl DistributionHolders {
-    pub fn new(level: models::DistributionLevel, nodes: Vec<String>) -> DistributionHolders {
+    pub fn new(level: models::DistributionLevel, nodes: u32) -> DistributionHolders {
         DistributionHolders { level, nodes }
     }
 }

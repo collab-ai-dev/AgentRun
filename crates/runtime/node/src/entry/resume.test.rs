@@ -79,6 +79,23 @@ fn a_resume_s_size_is_checked_against_its_boot_before_anything_is_written() {
         resume_size(row.entry(), Some(2), Some(1_024)),
         Err(EngineError::InvalidRequest { .. })
     ));
+    // A size no boot of its shape runs at would be refused by the resize after the restore: below
+    // the memory it booted with, or between two steps.
+    for mem_mib in [1_920, 2_112, 4_095] {
+        let refused = engine.resume_with(
+            resizable,
+            ResumeRequest {
+                mem_mib: Some(mem_mib),
+                ..ResumeRequest::plain(mutation())
+            },
+        );
+        let refused = refused.unwrap_err();
+        assert!(
+            matches!(refused, EngineError::InvalidRequest { .. }),
+            "{refused}"
+        );
+        assert_eq!(engine.get(resizable).unwrap().state(), NodeState::Paused);
+    }
     // A memory restore runs at its paused size: the caller resizes after.
     let resumed = engine
         .resume_with(
@@ -134,5 +151,38 @@ fn a_resume_that_restarts_the_application_waits_for_its_readiness() {
         matches!(failed, Err(EngineError::StartFailed { .. })),
         "{failed:?}"
     );
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Running);
+}
+
+/// A resume meets a sandbox that runs already when another's was faster, or when the answer to it
+/// was lost and it did not start the run itself.
+#[test]
+fn a_resume_of_a_running_sandbox_answers_what_runs() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let id = node.create();
+    engine.pause(id, pause_request()).unwrap();
+    let paused = engine.get(id).unwrap().execution_id();
+    let resumed = engine.resume(id, mutation()).unwrap();
+    let again = engine.resume(id, mutation()).unwrap();
+    assert_eq!(again.state(), NodeState::Running);
+    assert_eq!(again.execution_id(), resumed.execution_id());
+    let generation = |view: &crate::SandboxView| view.entry().record.execution_generation;
+    assert_eq!(generation(&again), generation(&resumed));
+
+    // The application was not replaced, so who asked for that is not told that it was.
+    let restart = ResumeRequest {
+        restart_application: true,
+        ..ResumeRequest::plain(mutation())
+    };
+    let refused = engine.resume_with(id, restart).unwrap_err();
+    assert!(matches!(refused, EngineError::Conflict { .. }), "{refused}");
+    assert_eq!(node.guest.script.lock().restarts.len(), 0);
+
+    // One that names the run it found paused is told that this run is over.
+    let mut of_paused = mutation();
+    of_paused.run = paused;
+    let stale = engine.resume(id, of_paused).unwrap_err();
+    assert!(matches!(stale, EngineError::StaleRun { .. }), "{stale}");
     assert_eq!(engine.get(id).unwrap().state(), NodeState::Running);
 }

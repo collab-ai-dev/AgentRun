@@ -1,36 +1,47 @@
-//! The node table a replica routes by, and the node control client.
+//! A node as a replica knows it, and the node control client.
 //!
-//! The table holds the admitted incarnations the store registered and the configuration admits: a
-//! node's tag, its control and data-plane addresses. It is an immutable snapshot behind an atomic
-//! pointer; one writer builds the next. The client calls a node's control routes with the cell's
-//! control token for that node, each verb within its deadline class, and reads a replay from the
-//! node's `Idempotency-Replayed` header.
+//! The client calls a node's control routes with the cell's control token for that node, each verb
+//! within its deadline class, and reads a replay from the node's `Idempotency-Replayed` header.
+//! The table of the nodes is [`crate::registry`]'s.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use agentrun_domain::NodeCapability;
 use agentrun_identity::{NodeId, NodeTag};
-use agentrun_internal_api::models::{NodeRecord, NodeRegistrySnapshot};
+use agentrun_internal_api::models::NodeRecord;
+use agentrun_internal_api::path::InternalPath;
 use agentrun_internal_api::validate::Validated;
 use agentrun_scheduling::NodeKind;
 use ahash::AHashMap;
 use arc_swap::ArcSwap;
 use http::{Method, StatusCode};
 use serde::de::DeserializeOwned;
+use tokio::sync::Semaphore;
 
+use crate::addresses::origin_of;
 use crate::answer::IDEMPOTENCY_REPLAYED;
 use crate::error::{ApiError, Peer, Result};
+pub use crate::registry::{NodeTable, NodeView};
 use crate::store::{decode_reply, refusal_of};
 use crate::transport::{PeerReply, PeerRequest, PeerTransport};
 
 /// Reads, patch, a fork source's seal, a release of an artifact, export reads, warm listing.
 pub const FAST: Duration = Duration::from_secs(15);
 
+/// The longest a connection that is opened ahead takes, and how many are opened at a time.
+const OPEN: Duration = Duration::from_secs(2);
+const OPENS: usize = 32;
+
 /// A sentry dump.
 pub const GUEST_READ: Duration = Duration::from_secs(45);
 
 /// Resize, kill, touch and the other mutations of a VM.
 pub const VM_WORK: Duration = Duration::from_secs(180);
+
+/// The time a node has for a resize. A guest that gives memory back slowly has it end here, so the
+/// node answers the size reached while the caller still waits.
+pub const RESIZE_BUDGET: Duration = Duration::from_secs(30);
 
 /// The longest application restart a resume may wait for.
 pub const APPLICATION_RESTART_MAX: Duration = Duration::from_millis(1_860_000);
@@ -76,6 +87,8 @@ pub struct NodeEntry {
     pub cpu_templates: Vec<String>,
     /// The memory it sells, in bytes.
     pub memory_bytes: u64,
+    /// Whether it takes the disk of a guest that runs on, apart from its memory.
+    pub captures_disks: bool,
 }
 
 /// A node's peer endpoint as its registration stated it.
@@ -94,7 +107,7 @@ impl NodeEntry {
             node_id: NodeId::parse(&record.instance.node_id).ok()?,
             instance: record.instance.instance_uid,
             tag: NodeTag::parse(&record.node_tag).ok()?,
-            control_origin: origin_of(&record.control_address),
+            control_origin: origin_of(&record.control_address).ok()?.as_str().to_owned(),
             data_plane_address: record.data_plane_address.clone(),
             fact_address: record.fact_address.clone(),
             peer: record.peer.as_ref().map(|peer| StatedPeer {
@@ -120,6 +133,9 @@ impl NodeEntry {
                 )
                 .collect(),
             memory_bytes: record.allocatable.get("memory").copied().unwrap_or(0),
+            captures_disks: record
+                .capabilities
+                .contains(&NodeCapability::DiskCapture.to_string()),
         })
     }
 
@@ -135,79 +151,6 @@ pub fn kind_of(virt: Option<agentrun_internal_api::models::Virt>) -> Option<Node
         agentrun_internal_api::models::Virt::Hardware => NodeKind::Hardware,
         agentrun_internal_api::models::Virt::Pvm => NodeKind::Pvm,
     })
-}
-
-/// The origin of a control address: an address with a scheme as it is, `host:port` over TLS.
-pub fn origin_of(address: &str) -> String {
-    if address.starts_with("http://") || address.starts_with("https://") {
-        address.trim_end_matches('/').to_owned()
-    } else {
-        format!("https://{address}")
-    }
-}
-
-/// One snapshot of the node table.
-#[derive(Debug, Default)]
-pub struct NodeView {
-    loaded: bool,
-    revision: u64,
-    generation: u64,
-    by_id: AHashMap<NodeId, Arc<NodeEntry>>,
-    by_tag: AHashMap<NodeTag, NodeId>,
-}
-
-impl NodeView {
-    /// Whether a registry snapshot has been installed.
-    pub fn is_loaded(&self) -> bool {
-        self.loaded
-    }
-
-    /// The registry revision installed.
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    /// How many snapshots the table installed before this one.
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    /// A node by ID.
-    pub fn get(&self, node: &NodeId) -> Option<&Arc<NodeEntry>> {
-        self.by_id.get(node)
-    }
-
-    /// The node incarnation `(node, instance)`, if it is the admitted one.
-    pub fn incarnation(
-        &self,
-        node: &str,
-        instance: &agentrun_identity::Uuid,
-    ) -> Option<&Arc<NodeEntry>> {
-        let id = NodeId::parse(node).ok()?;
-        self.by_id
-            .get(&id)
-            .filter(|entry| entry.instance == *instance)
-    }
-
-    /// The node a tag names.
-    pub fn by_tag(&self, tag: &NodeTag) -> Option<&Arc<NodeEntry>> {
-        self.by_tag.get(tag).and_then(|id| self.by_id.get(id))
-    }
-
-    /// Every node, by ID.
-    pub fn nodes(&self) -> impl Iterator<Item = &Arc<NodeEntry>> {
-        self.by_id.values()
-    }
-
-    /// The number of nodes.
-    pub fn len(&self) -> usize {
-        self.by_id.len()
-    }
-
-    /// Whether the table holds no node.
-    pub fn is_empty(&self) -> bool {
-        self.by_id.is_empty()
-    }
 }
 
 /// The incarnations the configuration admits, with the tokens of each.
@@ -271,57 +214,6 @@ impl NodeAdmissions {
     }
 }
 
-/// The node table: one writer installs the next snapshot whole.
-#[derive(Debug, Default)]
-pub struct NodeTable {
-    view: ArcSwap<NodeView>,
-}
-
-impl NodeTable {
-    /// A table that is not loaded.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The current snapshot.
-    pub fn view(&self) -> Arc<NodeView> {
-        self.view.load_full()
-    }
-
-    /// Installs a registry snapshot: the registered, admitted incarnations the configuration
-    /// admits, each tag naming one node.
-    pub fn install(&self, snapshot: &NodeRegistrySnapshot, admissions: &NodeAdmissions) {
-        let generation = self.view.load().generation + 1;
-        let mut view = NodeView {
-            loaded: true,
-            revision: snapshot.revision,
-            generation,
-            ..NodeView::default()
-        };
-        for record in &snapshot.nodes {
-            if !record.admitted {
-                continue;
-            }
-            let Some(entry) = NodeEntry::of_record(record) else {
-                tracing::warn!(node = %record.instance.node_id, "a registry record does not parse");
-                continue;
-            };
-            if admissions.instance(&entry.node_id) != Some(entry.instance) {
-                continue;
-            }
-            if let Some(holder) = view.by_tag.get(&entry.tag)
-                && *holder != entry.node_id
-            {
-                tracing::warn!(tag = %entry.tag, "two nodes carry one tag; the first is kept");
-                continue;
-            }
-            view.by_tag.insert(entry.tag, entry.node_id.clone());
-            view.by_id.insert(entry.node_id.clone(), Arc::new(entry));
-        }
-        self.view.store(Arc::new(view));
-    }
-}
-
 /// A node's answer to a verb.
 #[derive(Clone, Debug)]
 pub struct NodeAnswer<T> {
@@ -338,20 +230,35 @@ pub struct NodeAnswer<T> {
 pub struct NodeClient {
     transport: Arc<dyn PeerTransport>,
     admissions: ArcSwap<NodeAdmissions>,
+    opens: Semaphore,
 }
 
 impl NodeClient {
     /// A client presenting the control tokens of `admissions`.
-    pub fn new(transport: Arc<dyn PeerTransport>, admissions: NodeAdmissions) -> Self {
+    pub fn new(transport: Arc<dyn PeerTransport>, admissions: Arc<NodeAdmissions>) -> Self {
         NodeClient {
             transport,
-            admissions: ArcSwap::from_pointee(admissions),
+            admissions: ArcSwap::new(admissions),
+            opens: Semaphore::new(OPENS),
         }
     }
 
-    /// Installs the admissions a reload read.
-    pub fn set_admissions(&self, admissions: NodeAdmissions) {
-        self.admissions.store(Arc::new(admissions));
+    /// Opens the kept connection to the control routes of `node`, so that the first kill, pause or
+    /// read it is sent waits for no handshake. Its health answer needs no token and tells nothing
+    /// here; where nothing answers, the first call dials again.
+    pub async fn open(&self, node: &NodeEntry) {
+        let Ok(_place) = self.opens.acquire().await else {
+            return;
+        };
+        let probe = PeerRequest::new(Method::GET, &InternalPath::new("/livez"), OPEN);
+        if let Err(no) = self.transport.send(&node.control_origin, probe).await {
+            tracing::debug!(node = %node.node_id, reason = %no, "no connection opened ahead");
+        }
+    }
+
+    /// Takes the admissions of a configuration.
+    pub fn set_admissions(&self, admissions: Arc<NodeAdmissions>) {
+        self.admissions.store(admissions);
     }
 
     /// The admitted incarnations.
@@ -364,7 +271,7 @@ impl NodeClient {
         &self,
         node: &NodeEntry,
         method: Method,
-        path: &str,
+        path: &InternalPath,
         body: Option<Vec<u8>>,
         deadline: Duration,
     ) -> Result<PeerReply> {
@@ -398,7 +305,7 @@ impl NodeClient {
         &self,
         node: &NodeEntry,
         method: Method,
-        path: &str,
+        path: &InternalPath,
         body: Option<Vec<u8>>,
         deadline: Duration,
     ) -> Result<NodeAnswer<T>> {
@@ -406,12 +313,20 @@ impl NodeClient {
         if !reply.status.is_success() {
             return Err(refusal_of(node.peer(), &reply));
         }
-        Ok(NodeAnswer {
-            status: reply.status,
-            replayed: replayed(&reply),
-            body: decode_reply(node.peer(), &reply)?,
-        })
+        answer_of(node, &reply)
     }
+}
+
+/// What a success of `node` says.
+pub fn answer_of<T: Validated + DeserializeOwned>(
+    node: &NodeEntry,
+    reply: &PeerReply,
+) -> Result<NodeAnswer<T>> {
+    Ok(NodeAnswer {
+        status: reply.status,
+        replayed: replayed(reply),
+        body: decode_reply(node.peer(), reply)?,
+    })
 }
 
 /// Whether a reply replays an earlier request.

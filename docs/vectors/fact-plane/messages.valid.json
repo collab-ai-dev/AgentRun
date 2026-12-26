@@ -51,5 +51,451 @@
       }
     },
     "bytes_hex": "08082a09080210d8041a02789c"
+  },
+  {
+    "name": "a whole fact request: subscribe",
+    "message": "agentrun.node.v1.FactRequest",
+    "value": {
+      "subscribe": {
+        "version": {
+          "major": 753769,
+          "minor": 668133
+        },
+        "consumer_id": "0190f1e2d3c47a5b8c6d0000000ae002",
+        "roster_cursor": 1099512321595,
+        "sections": [
+          "STATE_SECTION_DISK",
+          "STATE_SECTION_MOUNTS"
+        ]
+      }
+    },
+    "bytes_hex": "0a370a0808e9802e10e5e3281220303139306631653264336334376135623863366430303030303030616530303218bbacaa8080202202080b"
+  },
+  {
+    "name": "a whole fact request: ack",
+    "message": "agentrun.node.v1.FactRequest",
+    "value": {
+      "ack": {
+        "acked_sequence": 1099511847108
+      }
+    },
+    "bytes_hex": "120708c4b18d808020"
+  },
+  {
+    "name": "a whole fact request: resync",
+    "message": "agentrun.node.v1.FactRequest",
+    "value": {
+      "resync": {}
+    },
+    "bytes_hex": "1a00"
+  },
+  {
+    "name": "a whole node fact: inventory",
+    "message": "agentrun.node.v1.NodeFact",
+    "value": {
+      "sequence": 1099511766552,
+      "inventory": {
+        "version": {
+          "major": 898223,
+          "minor": 185379
+        },
+        "node_id": "node-a",
+        "instance_uid": "0190f1e2d3c47a5b8c6d000000004c23",
+        "node_tag": "n9x8y7w6",
+        "domain_id": "0190f1e2d3c47a5b8c6d0000000b7709",
+        "inventory_revision": 1099512500597,
+        "catalog": {
+          "revision": 1099511649521,
+          "descriptors": [
+            {
+              "name": "name-127885",
+              "unit": "RESOURCE_UNIT_BYTES",
+              "quantum": 1099512222796,
+              "capacity_family": "capacity-family-78860",
+              "allocation": "ALLOCATION_MODEL_INTEGRAL_SCALAR",
+              "accounting": "ACCOUNTING_POLICY_RESERVE_LIMIT"
+            },
+            {
+              "name": "name-670036",
+              "unit": "RESOURCE_UNIT_BYTES",
+              "quantum": 1099511716228,
+              "capacity_family": "capacity-family-743507",
+              "allocation": "ALLOCATION_MODEL_INTEGRAL_SCALAR",
+              "accounting": "ACCOUNTING_POLICY_RESERVE_REQUEST"
+            }
+          ]
+        },
+        "allocatable": {
+          "entries": [
+            {
+              "name": "name-405456",
+              "quantity": 1099512225560
+            },
+            {
+              "name": "name-299913",
+              "quantity": 1099512565117
+            }
+          ]
+        },
+        "capabilities": [
+          "capabilities-477077",
+          "capabilities-783126"
+        ],
+        "beat_interval_secs": 276070,
+        "cpu": {
+          "current_template": "current-template-525952",
+          "qualified_templates": [
+            "qualified-templates-29464",
+            "qualified-templates-750363"
+          ]
+        },
+        "restore_formats": [
+          {
+            "family": "family-676651",
+            "revision": 1099511829440
+          },
+          {
+            "family": "family-272204",
+            "revision": 1099512177125
+          }
+        ],
+        "origins": [
+          "origins-409287",
+          "origins-652548"
+        ],
+        "memory_backends": [
+          "MEMORY_BACKEND_DEVICE",
+          "MEMORY_BACKEND_DEVICE"
+        ],
+        "withdrawn_memory_backends": [
+          "MEMORY_BACKEND_DEVICE",
+          "MEMORY_BACKEND_DEVICE"
+        ],
+        "root_realizations": [
+          "ROOT_REALIZATION_SERVED",
+          "ROOT_REALIZATION_ASSEMBLED"
+        ],
+        "withdrawn_root_realizations": [
+          "ROOT_REALIZATION_ASSEMBLED",
+          "ROOT_REALIZATION_SERVED"
+        ],
+        "agent_wires": [
+          "agent-wires-852901",
+          "agent-wires-78822"
+        ],
+        "mount_providers": [
+          {
+            "name": "name-883642",
+            "max_mounts": 86557,
+            "withdrawn": true
+          },
+          {
+            "name": "name-265379",
+            "max_mounts": 810605,
+            "withdrawn": true
+          }
+        ],
+        "peer_endpoint_key": "000000000000000000000000000d1f50"
+      }
+    },
+    "bytes_hex": "0898bc8880802012cf040a0808afe93610a3a80b12066e6f64652d611a20303139306631653264336334376135623863366430303030303030303463323322086e397838793777362a20303139306631653264336334376135623863366430303030303030623737303930f5a2b58080203a6e08f1a98180802012310a0b6e616d652d313237383835100218cca8a4808020221563617061636974792d66616d696c792d37383836302802300212320a0b6e616d652d36373030333610021884b385808020221663617061636974792d66616d696c792d37343335303728023001422c0a140a0b6e616d652d3430353435361098bea48080200a140a0b6e616d652d32393939313310fd9ab98080204a136361706162696c69746965732d3437373037374a136361706162696c69746965732d37383331323650e6ec105a500a1763757272656e742d74656d706c6174652d35323539353212197175616c69666965642d74656d706c617465732d3239343634121a7175616c69666965642d74656d706c617465732d37353033363362160a0d66616d696c792d36373636353110c0a78c80802062160a0d66616d696c792d32373232303410e5c3a18080206a0e6f726967696e732d3430393238376a0e6f726967696e732d363532353438720201017a02010182010201028a010202019201126167656e742d77697265732d3835323930319201116167656e742d77697265732d37383832329a01130a0b6e616d652d383833363432109da40518019a01130a0b6e616d652d32363533373910edbc311801a20110000000000000000000000000000d1f50"
+  },
+  {
+    "name": "a whole node fact: state",
+    "message": "agentrun.node.v1.NodeFact",
+    "value": {
+      "sequence": 1099512470523,
+      "state": {
+        "state_seq": 1099511677865,
+        "base_seq": 1099512164341,
+        "beat_seq": 1099511950246,
+        "totals": {
+          "capacity_revision": 1099512005423,
+          "queue_revision": 1099512569602,
+          "committed": {
+            "entries": [
+              {
+                "catalog_ordinal": 50685,
+                "quantity": 1099511996181
+              },
+              {
+                "catalog_ordinal": 543410,
+                "quantity": 1099512506416
+              }
+            ]
+          },
+          "offered": {
+            "entries": [
+              {
+                "catalog_ordinal": 150220,
+                "quantity": 1099512159220
+              },
+              {
+                "catalog_ordinal": 722787,
+                "quantity": 1099512326289
+              }
+            ]
+          },
+          "queued_tickets": 936719,
+          "live_offers": 357241
+        },
+        "tenants": {
+          "upserts": [
+            {
+              "tenant_ordinal": 84272,
+              "held": {
+                "entries": [
+                  {
+                    "catalog_ordinal": 22082,
+                    "quantity": 1099512036670
+                  },
+                  {
+                    "catalog_ordinal": 814829,
+                    "quantity": 1099511946459
+                  }
+                ]
+              }
+            },
+            {
+              "tenant_ordinal": 605982,
+              "held": {
+                "entries": [
+                  {
+                    "catalog_ordinal": 806713,
+                    "quantity": 1099512005027
+                  },
+                  {
+                    "catalog_ordinal": 33910,
+                    "quantity": 1099511889734
+                  }
+                ]
+              }
+            }
+          ],
+          "removed": [
+            571360,
+            328675
+          ],
+          "digest": 1099511741758
+        },
+        "host": {
+          "pressure": "PRESSURE_ELEVATED",
+          "host_memory": {
+            "total_mib": 1099512037986,
+            "used_mib": 1099512197320
+          },
+          "traffic_degraded": true,
+          "draining": true,
+          "drain_progress": "DRAIN_PROGRESS_OPEN"
+        },
+        "counts": {
+          "running": 1099511837326,
+          "paused": 1099511919085,
+          "inflight": 892886
+        },
+        "holdings": {
+          "revision": 1099512543713,
+          "upserts": [
+            {
+              "template": "template-918369",
+              "identity_digest": "identity-digest-930512",
+              "head": true,
+              "encoded": true,
+              "realized": true,
+              "hot": true,
+              "flat_disk": true,
+              "flat_memory": true
+            },
+            {
+              "template": "template-522948",
+              "identity_digest": "identity-digest-760207",
+              "head": true,
+              "encoded": true,
+              "realized": true,
+              "hot": true,
+              "flat_disk": true,
+              "flat_memory": true
+            }
+          ],
+          "removed": [
+            "removed-356781",
+            "removed-870702"
+          ],
+          "digest": 1099511778308,
+          "cut": true
+        },
+        "images": {
+          "images": [
+            {
+              "checkpoint": "checkpoint-44182",
+              "mapped": true
+            },
+            {
+              "checkpoint": "checkpoint-862310",
+              "mapped": true
+            }
+          ]
+        },
+        "warm": {
+          "upserts": [
+            {
+              "tenant_ordinal": 860579,
+              "key_ordinal": 820552,
+              "ready": 1099512495515,
+              "creating": 1099512251637,
+              "oldest_ready_age_secs": 1099512034860
+            },
+            {
+              "tenant_ordinal": 395757,
+              "key_ordinal": 996717,
+              "ready": 1099512592403,
+              "creating": 1099512096656,
+              "oldest_ready_age_secs": 1099512595156
+            }
+          ],
+          "removed": [
+            {
+              "tenant_ordinal": 421905,
+              "key_ordinal": 334196
+            },
+            {
+              "tenant_ordinal": 393983,
+              "key_ordinal": 413329
+            }
+          ],
+          "digest": 1099512457747
+        },
+        "disk": {
+          "free_sandbox_bytes": 1099511734586,
+          "free_artifact_bytes": 1099511809723
+        },
+        "range_provider": {
+          "inventory": {
+            "endpoint_id": "0190f1e2d3c47a5b8c6d0000000b4188",
+            "node_instance": "node-instance-173578",
+            "direct_addresses": [
+              "direct-addresses-739014",
+              "direct-addresses-836869"
+            ],
+            "generation": 1099512129078,
+            "sequence": 1099511795183,
+            "manifest_digests": [
+              "000000000000000000000000000c1bff",
+              "000000000000000000000000000208fc"
+            ],
+            "truncated": true,
+            "available_read_permits": 565500,
+            "available_buffer_bytes": 1099512580432,
+            "draining": true,
+            "sampled_at_ms": 1099512494350,
+            "valid_for_secs": 334016,
+            "artifact_bindings": {
+              "artifact-bindings-127055": "artifact-bindings-734662"
+            },
+            "root_manifests": [
+              "00000000000000000000000000040a60",
+              "000000000000000000000000000d5d23"
+            ],
+            "document_digests": [
+              "0000000000000000000000000002d085",
+              "0000000000000000000000000007fdc6"
+            ]
+          }
+        },
+        "mounts": {
+          "counts": [
+            386856,
+            545387
+          ]
+        },
+        "tenant_dict": [
+          {
+            "ordinal": 217320,
+            "tenant_id": "t0a1b2c3"
+          },
+          {
+            "ordinal": 804144,
+            "tenant_id": "t0a1b2c3"
+          }
+        ],
+        "warm_keys": [
+          {
+            "ordinal": 699547,
+            "key": "key-377367"
+          },
+          {
+            "ordinal": 397347,
+            "key": "key-717115"
+          }
+        ],
+        "warm_keys_reset": true,
+        "tenants_reset": true
+      }
+    },
+    "bytes_hex": "08fbb7b38080201ab30708a9878380802010f5dfa080802018a6d793808020224e08af86978080201082beb98080201a1a0a0b08fd8b031095be968080200a0b08b2952110b0d0b5808020221a0a0b08cc950910f4b7a08080200a0b08e38e2c1091d1aa808020288f963930f9e6152a530a2008b09205121a0a0b08c2ac0110befa988080200a0b08eddd3110dbb9938080200a20089efe24121a0a0b08b99e3110a383978080200a0b08f6880210c6fe8f8080201206e0ef22e3871418befa8680802032180802120e08e2849980802010c8e1a28080201801200128013a12088ee58c80802010ede39180802018d6bf36429e0108e1f3b780802012350a0f74656d706c6174652d39313833363912166964656e746974792d6469676573742d39333035313218012001280130013801400112350a0f74656d706c6174652d35323239343812166964656e746974792d6469676573742d3736303230371801200128013001380140011a0e72656d6f7665642d3335363738311a0e72656d6f7665642d3837303730322084988980802028014a2d0a140a10636865636b706f696e742d343431383210010a150a11636865636b706f696e742d383632333130100152590a1d08a3c33410c88a32189bfbb480802020f589a680802028acec988080200a1d08ed931810edea3c1893f0ba8080202090cf9c80802028d485bb80802012080891e01910f4b214120808ff851810919d191893d4b28080205a0e08bac28680802010bb8d8b8080206ab7020ab4020a20303139306631653264336334376135623863366430303030303030623431383812146e6f64652d696e7374616e63652d3137333537381a176469726563742d6164647265737365732d3733393031341a176469726563742d6164647265737365732d38333638363920b6cc9e80802028ef9b8a8080203210000000000000000000000000000c1bff3210000000000000000000000000000208fc380140fcc12248d092ba8080205001588ef2b480802060c0b1146a340a1861727469666163742d62696e64696e67732d313237303535121861727469666163742d62696e64696e67732d373334363632721000000000000000000000000000040a607210000000000000000000000000000d5d237a100000000000000000000000000002d0857a100000000000000000000000000007fdc672080a06a8ce17eba4217a0e08e8a10d120874306131623263337a0e08b08a3112087430613162326333820110089bd92a120a6b65792d33373733363782011008a3a018120a6b65792d373137313135880101900101"
+  },
+  {
+    "name": "a whole node fact: roster",
+    "message": "agentrun.node.v1.NodeFact",
+    "value": {
+      "sequence": 1099511860823,
+      "roster": {
+        "from_seq": 1099512393368,
+        "to_seq": 1099512473418,
+        "reset": true,
+        "upserts": [
+          {
+            "sandbox_key": "000000000000000000000000000d8822",
+            "tenant_ordinal": 562356,
+            "execution": "000000000000000000000000000b4abe",
+            "state": "SANDBOX_STATE_ROLLING_BACK",
+            "expires_at_bucket": 1099512578959,
+            "node_tag": "n9x8y7w6",
+            "tenancy": 1099511806301,
+            "seq": 1099511659456
+          },
+          {
+            "sandbox_key": "000000000000000000000000000c6547",
+            "tenant_ordinal": 925978,
+            "execution": "0000000000000000000000000006233f",
+            "state": "SANDBOX_STATE_CREATING",
+            "expires_at_bucket": 1099512063592,
+            "node_tag": "n9x8y7w6",
+            "tenancy": 1099511989909,
+            "seq": 1099512242476
+          }
+        ],
+        "removed": [
+          "000000000000000000000000000c7af8",
+          "000000000000000000000000000521bb"
+        ],
+        "tenants": [
+          {
+            "ordinal": 484354,
+            "tenant_id": "t0a1b2c3"
+          },
+          {
+            "ordinal": 894138,
+            "tenant_id": "t0a1b2c3"
+          }
+        ],
+        "count": 1099512148970,
+        "digest": "0000000000000000000000000005357e"
+      }
+    },
+    "bytes_hex": "08d79c8e8080202287020898ddae80802010caceb38080201801224b0a10000000000000000000000000000d882210b4a9221a10000000000000000000000000000b4abe2009298f830e000001000032086e3978387937773638ddf28a80802040c0f781808020224b0a10000000000000000000000000000c6547109ac2381a100000000000000000000000000006233f20012968a606000001000032086e3978387937773638958d9680802040acc2a58080202a10000000000000000000000000000c7af82a10000000000000000000000000000521bb320e0882c81d12087430613162326333320e08bac9361208743061316232633338eae79f80802042100000000000000000000000000005357e"
+  },
+  {
+    "name": "a whole node fact: compressed",
+    "message": "agentrun.node.v1.NodeFact",
+    "value": {
+      "sequence": 1099512553258,
+      "compressed": {
+        "kind": "FACT_KIND_INVENTORY",
+        "uncompressed_bytes": 428038,
+        "data": "00000000000000000000000000081f74"
+      }
+    },
+    "bytes_hex": "08aabeb88080202a1808011086901a1a1000000000000000000000000000081f74"
   }
 ]

@@ -12,13 +12,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use agentrun_domain::SandboxClass;
+use agentrun_error::Disposition;
 use agentrun_guest_wire::RestoreSeed;
 use agentrun_identity::{
     ExecutionGeneration, ExecutionId, OperationId, SandboxId, Tenancy, TenantId,
 };
 use agentrun_vmm_driver::{
-    Driver, EndpointKind, EndpointOwner, MemorySource, NetworkAttachment, RestoreRequest,
-    StartRequest, StartSteps, Vm,
+    Driver, DriverError, EndpointKind, EndpointOwner, ExitStatus, MemorySource, NetworkAttachment,
+    RestoreRequest, StartRequest, StartSteps, Vm,
 };
 use agentrun_vmm_ir::VmDescription;
 
@@ -193,6 +194,13 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         .map_err(not_started)?,
     };
     timeline.lap(PhaseLabel::VmmProcess);
+    let _laying_out = core.reads.lay_out(input.checkpoint).map_err(|error| {
+        not_started(Core::<D>::subsystem(
+            "start assembly",
+            "read the closure a run stands on",
+            error,
+        ))
+    })?;
     let laid = core
         .assembly
         .lay_out_restore(
@@ -435,18 +443,19 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         reclaim_min_age_ms: core.settings.restored_reclaim_age(class),
     };
     timeline.lap(PhaseLabel::CreateResume);
+    let waiting = input.cancel.or_exit(core.driver.when_ended(&live.vm));
     let ready = core.guest.wait_ready_timed(
         &target,
         Some(hello),
         &crate::subsystems::ready_expectation(&description, core.driver.capabilities().backend),
         input.deadline,
-        input.cancel,
+        &waiting,
     );
     let waited = timeline.lap(PhaseLabel::Readiness);
     match ready {
         Ok((_, parts)) => record_ready(timeline, waited, &parts),
         Err(error) => {
-            let error = guest_failure(input.sandbox, error);
+            let error = wait_failure(input.sandbox, error, &waiting);
             return Err(end_after_failure(core, input.operation, live, error));
         }
     }
@@ -501,6 +510,38 @@ pub(crate) fn guest_failure(sandbox: SandboxId, error: GuestError) -> EngineErro
             reason: other.to_string(),
         }
         .build(),
+    }
+}
+
+/// The error of a start whose wait for the guest's agent, under `waiting`, failed. A VMM that
+/// exited before the agent answered says whose fault that is: a guest that ended itself ends its
+/// VMM in order, and a VMM that failed or was killed is the host's, for another node to try.
+pub(crate) fn wait_failure(
+    sandbox: SandboxId,
+    error: GuestError,
+    waiting: &CancelFlag,
+) -> EngineError {
+    let gone = match error {
+        GuestError::Disqualified { .. } | GuestError::Unsupported { .. } => None,
+        _ if waiting.is_set() => None,
+        _ => waiting.vmm_exit(),
+    };
+    match gone {
+        None => guest_failure(sandbox, error),
+        Some(ExitStatus::Exited(0)) => GuestNotReadySnafu {
+            sandbox,
+            reason: "it ended itself before its agent answered",
+        }
+        .build(),
+        Some(status) => EngineError::Driver {
+            operation: "wait for the guest",
+            source: DriverError::failed(
+                "the VMM",
+                Disposition::NotApplied,
+                format!("it {status} before the guest's agent answered"),
+            ),
+            location: snafu::location!(),
+        },
     }
 }
 

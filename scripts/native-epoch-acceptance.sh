@@ -190,15 +190,8 @@ teardown() {
   acc_scratch_destroy "${firecracker}"
   acc_cgroup_tree_destroy "${report_dir}/node.log"
   acc_native_net_destroy "${report_dir}/node.log" "${node_config}"
-  local unported
-  unported="$(acc_unported_list)"
-  [[ -n "${unported}" ]] && acc_note "not yet ported: ${unported}"
-  if (( ${ACC_FAILURES:-0} > 0 )); then
-    acc_note "RESULT ${ACC_FAILURES} step(s) failed; report in ${report_dir}"
-    exit 1
-  fi
-  acc_note "RESULT native epoch acceptance passed; report in ${report_dir}"
-  exit 0
+  acc_result "native epoch acceptance" "${report_dir}"
+  exit $?
 }
 
 acc_scratch_create "${image}" "${mount_dir}" "${size}" \
@@ -317,6 +310,7 @@ start_node() {
     "${bin}/agentrund" --config "${node_config}"
   acc_wait_port "${node_port}" node 240 || return 1
   acc_wait_ready "${node_port}" node 240 || return 1
+  acc_wait_templates "${report_dir}/node.log" || return 1
 }
 
 # One attempt and no retry; the refusal goes to standard error, because the caller captures

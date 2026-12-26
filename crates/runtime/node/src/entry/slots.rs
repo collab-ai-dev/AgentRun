@@ -8,7 +8,7 @@
 //!   anything is admitted. A template that declares no slot binds nothing.
 
 use agentrun_domain::{MountSlot, MountSlots, SlotName, SlotRequest};
-use agentrun_mounts::{Declaration, Source};
+use agentrun_mounts::{Declaration, Source, SourceKind};
 
 use crate::error::{EngineError, Result};
 
@@ -29,6 +29,19 @@ pub(crate) fn mounts_of(
     entry: &agentrun_node_store::SandboxEntry,
 ) -> Option<crate::subsystems::LiveMounts> {
     entry.record.mounts.as_ref()?.decode().ok()
+}
+
+/// The live mounts a row's start bound, with their capture policy: what a restore of the sandbox
+/// on another node binds again. None where it bound none; the scratch disks go with its
+/// checkpoint.
+pub fn row_live_mounts(
+    entry: &agentrun_node_store::SandboxEntry,
+) -> Option<crate::subsystems::LiveMounts> {
+    let mut mounts = mounts_of(entry)?;
+    mounts
+        .mounts
+        .retain(|declaration| declaration.kind() == SourceKind::Provider);
+    (!mounts.is_empty()).then_some(mounts)
 }
 
 fn invalid(what: impl Into<String>) -> EngineError {

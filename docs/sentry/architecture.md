@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The internal structure of `agentrun-sentry`: its crates and the platform boundary, the test host, the thread model, the state objects and their ownership, the bounds of its tables, a spawn, the run loop, serving a system call, the tenant's seccomp actions, waits, wakes, interrupts and kicks, the end in a thread's place, the locks and the lock-order record, the refusal model, accounting, call metrics, CPU time and change notification |
 | Owner area | sentry |
 | Depends on | [sentry/README.md](README.md), [sentry/platform.md](platform.md), [sentry/signals-and-time.md](signals-and-time.md), [sentry/memory-and-processes.md](memory-and-processes.md), [sentry/confinement.md](confinement.md), [decisions/sentry.md](../decisions/sentry.md), [provenance.md](../provenance.md) |

@@ -61,3 +61,28 @@ fn not_here_is_an_unavailable_artifact() {
     let refusal: Result<()> = refused("a ranged read", "a 200 to a ranged read");
     assert_eq!(refusal.unwrap_err().fault(), Fault::NotHere);
 }
+
+#[test]
+fn only_the_answer_that_names_the_key_says_that_the_object_is_not_there() {
+    let answer = |status: u16, code: Option<&str>| {
+        StatusSnafu {
+            what: "a ranged read",
+            status,
+            code: code.map(str::to_owned),
+        }
+        .build()
+    };
+    assert!(answer(404, Some("NoSuchKey")).is_no_such_key());
+    for (status, code) in [
+        (404, None),
+        (404, Some("NoSuchBucket")),
+        (416, Some("InvalidRange")),
+        (403, Some("AccessDenied")),
+        (503, Some("NoSuchKey")),
+    ] {
+        assert!(
+            !answer(status, code).is_no_such_key(),
+            "{status} {code:?} says nothing of the object"
+        );
+    }
+}

@@ -166,15 +166,32 @@ impl ChannelServer {
                     .await;
                 self.handoff(conn, opened).await
             }
-            other => match self.service.handle(other).await {
-                Reply::Answer(answer) => conn.answer(answer).await,
-                Reply::Background(outcome) => {
-                    conn.answer(answer::Answer::Accepted(wire::Accepted {}))
-                        .await?;
-                    let answer = outcome.await;
-                    conn.answer(answer).await
+            other => {
+                // A fetch serves its caller alone, who takes the files: it ends with the
+                // connection. Other work is the node's, and goes on whoever still listens.
+                let ends_with_its_caller = matches!(other, request::Request::FetchFiles(_));
+                match self.service.handle(other).await {
+                    Reply::Answer(answer) => conn.answer(answer).await,
+                    Reply::Background(mut outcome) => {
+                        conn.answer(answer::Answer::Accepted(wire::Accepted {}))
+                            .await?;
+                        if !ends_with_its_caller {
+                            let answer = outcome.await;
+                            return conn.answer(answer).await;
+                        }
+                        loop {
+                            let filled = tokio::select! {
+                                answer = &mut outcome => return conn.answer(answer).await,
+                                filled = conn.fill() => filled,
+                            };
+                            if matches!(filled, Ok(0) | Err(_)) {
+                                tracing::debug!(kind, "the caller of a fetch left; it ends");
+                                return Ok(());
+                            }
+                        }
+                    }
                 }
-            },
+            }
         }
     }
 

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 pub struct NetworkInput {
     #[serde(rename = "egress_mode")]
     pub egress_mode: models::EgressMode,
+    /// 1 is the only version there is; a request that names another is refused.
     #[serde(rename = "adapter_profile_version")]
     pub adapter_profile_version: u32,
     #[serde(rename = "inspection")]

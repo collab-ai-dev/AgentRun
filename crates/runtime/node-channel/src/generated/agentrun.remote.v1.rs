@@ -13,7 +13,7 @@ pub struct Request {
     pub version: ::core::option::Option<Version>,
     #[prost(
         oneof = "request::Request",
-        tags = "2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30"
+        tags = "2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31"
     )]
     pub request: ::core::option::Option<request::Request>,
 }
@@ -109,6 +109,10 @@ pub mod request {
         /// Added in 11.2.
         #[prost(message, tag = "30")]
         FetchPeerObjects(super::Record),
+        /// Read objects of the durable origin whole and answer which hold the bytes
+        /// their digests name.
+        #[prost(message, tag = "31")]
+        VerifyObjects(super::VerifyObjects),
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -292,6 +296,22 @@ pub struct FetchDocument {
     #[prost(uint64, tag = "2")]
     pub deadline_unix_millis: u64,
 }
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct VerifyObjects {
+    #[prost(message, repeated, tag = "1")]
+    pub objects: ::prost::alloc::vec::Vec<VerifyObject>,
+    #[prost(uint64, tag = "2")]
+    pub deadline_unix_millis: u64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct VerifyObject {
+    #[prost(string, tag = "1")]
+    pub key: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub digest: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "3")]
+    pub size: u64,
+}
 /// Uploads in the node's durable origin, by the key each is to, and its upload
 /// id.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -351,7 +371,7 @@ pub struct Answer {
     pub version: ::core::option::Option<Version>,
     #[prost(
         oneof = "answer::Answer",
-        tags = "2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23"
+        tags = "2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24"
     )]
     pub answer: ::core::option::Option<answer::Answer>,
 }
@@ -416,6 +436,8 @@ pub mod answer {
         /// Added in 11.2.
         #[prost(message, tag = "23")]
         PeerFetched(super::Record),
+        #[prost(message, tag = "24")]
+        Verified(super::Verified),
     }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -509,6 +531,12 @@ pub struct Stored {
 pub struct Fetched {
     #[prost(uint64, tag = "1")]
     pub bytes: u64,
+}
+/// Whether each object asked for holds its bytes, in the order asked.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Verified {
+    #[prost(bool, repeated, tag = "1")]
+    pub holds: ::prost::alloc::vec::Vec<bool>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Document {

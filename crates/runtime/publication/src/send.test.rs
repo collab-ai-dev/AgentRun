@@ -66,6 +66,7 @@ impl Bed {
             uploads: BTreeMap::new(),
             peers_only: false,
             granted: Vec::new(),
+            repair: None,
         }
     }
 
@@ -248,6 +249,59 @@ async fn a_resumed_send_replaces_a_reused_copy_condemned_since() {
             assert_eq!(a, b);
         }
     }
+}
+
+/// The commit of a sent root found copies a condemnation took: the send plans again from what it
+/// had stored, and asked again it answers the same root.
+#[tokio::test]
+async fn a_refused_commit_stores_a_new_copy_of_each_object_named_and_of_the_root() {
+    let bed = bed(|_| {});
+    let (taken, reused) = (bed.encoded.blobs[0].name, bed.encoded.manifest_object);
+    let (old, kept) = (CopyId::new_v7(), CopyId::new_v7());
+    bed.registry.insert(taken, old);
+    bed.registry.insert(reused, kept);
+    let first = bed.send(&bed.order()).await.unwrap();
+    // The control process recorded the outcome: the remote process forgot the plan.
+    bed.journal.forget_plan(&bed.checkpoint.artifact).unwrap();
+    // The cell still names the copy present where its answer is an older one's.
+    let mut order = bed.order();
+    order.repair = Some(CopyRepair {
+        location: first.location.to_string(),
+        copies: first.objects.clone(),
+        stale: vec![taken],
+    });
+    let second = bed.send(&order).await.unwrap();
+    assert_ne!(second.location.root().copy, first.location.root().copy);
+    for (before, after) in first.objects.iter().zip(&second.objects) {
+        if before.name == taken {
+            assert!(after.new && after.copy != old);
+            let key = PhysicalCopy::new(taken, after.copy).key();
+            assert_eq!(bed.origin_holds(&key), Some(after.size));
+        } else {
+            assert_eq!(before, after, "it stays where it is");
+            // One this publication stored went up once.
+            assert_eq!(bed.copies_of(&before.name).len(), usize::from(before.new));
+        }
+    }
+    let stored = bed.stored_root(&second);
+    let root = PublicationRoot::decode(&stored).unwrap().into_root();
+    for copy in &second.objects {
+        assert_eq!(root.copy_of(&copy.name), Some(copy.copy));
+    }
+    // A lost answer: the same order again names the same copies.
+    let again = bed.send(&order).await.unwrap();
+    assert_eq!(again.location, second.location);
+    assert_eq!(again.objects, second.objects);
+
+    // Only the root's own copy was taken.
+    order.repair = Some(CopyRepair {
+        location: second.location.to_string(),
+        copies: second.objects.clone(),
+        stale: Vec::new(),
+    });
+    let third = bed.send(&order).await.unwrap();
+    assert_ne!(third.location, second.location);
+    assert_eq!(third.objects, second.objects);
 }
 
 #[tokio::test]

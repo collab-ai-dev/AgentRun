@@ -14,21 +14,24 @@ mod lanes;
 mod live;
 mod locks;
 mod moves;
+mod origin_reads;
 mod revisions;
 mod stock;
+mod tasks;
 mod unrecorded;
+mod wake;
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use agentrun_domain::SandboxClass;
-use agentrun_identity::{BackendId, ExecutionGeneration, OperationId, SandboxId};
+use agentrun_identity::{ArtifactId, BackendId, ExecutionGeneration, OperationId, SandboxId};
 use agentrun_launch::{
-    Addition, AdmitConditions, BackendFit, HostMemoryAdmission, HostPressure, LaunchLease,
+    Addition, AdmitConditions, BackendFit, Charge, HostMemoryAdmission, HostPressure, LaunchLease,
     LaunchLedger, LaunchPlan, MemoryReading, MemoryReservation, MemorySources, NodeFacts,
-    PlanConditions, Planes, PressureThresholds, Refusal, Resolution, RestoreGate, RootRealization,
-    RootSources, StartKind as PlanStart, plan,
+    PlanConditions, Planes, PressureLevel, PressureThresholds, Refusal, Resolution, RestoreGate,
+    RootRealization, RootSources, StartKind as PlanStart, plan,
 };
 use agentrun_node_store::{
     Begun, NodeState, NodeStore, OperationDraft, PreparedOperation, PreparedRow, RowDraft,
@@ -56,6 +59,7 @@ pub use lanes::{Lane, LaneError, LaneKind, Lanes};
 pub use live::{Launch, Live, LiveVm};
 pub use locks::{Access, GateState, RecoveryGate, SandboxGuard, SandboxLocks};
 pub use moves::Moves;
+pub(crate) use origin_reads::{AdmittedReads, ObjectRead, OriginRead, OriginReads, Untrusted};
 pub(crate) use stock::{BuildGuard, Pick};
 pub use stock::{StockClaim, StockCount, StockView, WarmStock};
 pub use unrecorded::{UnrecordedKill, UnrecordedKills};
@@ -64,6 +68,8 @@ pub(crate) use book::demand_of;
 pub(crate) use journal::{
     advance, applied, begin, decode, failed, in_doubt, next_generation, replay, section,
 };
+pub(crate) use tasks::{Claimed, Step, Tasks, Threads};
+pub(crate) use wake::Wake;
 
 use crate::clock::{Clock, SystemClock};
 use crate::error::{EngineError, HaltedSnafu, IoSnafu, Result, StoreSnafu, SubsystemSnafu};
@@ -266,7 +272,15 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) warm_profiles: Mutex<Vec<crate::entry::WarmProfile>>,
     /// The templates whose startup build runs.
     pub(crate) startup_builds: Mutex<AHashSet<String>>,
+    /// The node file's templates whose registration has not ended: the node serves before it.
+    pub(crate) registering: Mutex<AHashSet<String>>,
     pub(crate) jobs: crate::entry::publish::JobTurns,
+    /// The archives' loop.
+    pub(crate) archive_tasks: crate::entry::archive_tasks::ArchiveTasks,
+    /// Whether a thread tells the cell of the archives and handoffs that did not commit.
+    pub(crate) telling_failures: AtomicBool,
+    /// The replicas' loop.
+    pub(crate) replica_tasks: crate::entry::replica_tasks::ReplicaTasks,
     pub(crate) pulls: crate::entry::pull::Pulls,
     pub(crate) marks: crate::entry::admit::Marks,
     /// The diagnostics store and the offers its writer confirmed; none where it did not open.
@@ -276,6 +290,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) mobility: crate::entry::handoff::Mobility<D::Vm>,
     /// The flat memory catalog.
     pub(crate) flat: Arc<crate::flat::FlatCatalog>,
+    /// The memory chains of the checkpoints restored here lately.
+    pub(crate) checkpoint_chains: crate::flat::CheckpointChains,
     /// The chains the flat memory build wants.
     pub(crate) flat_builds: crate::flat::Builds,
     /// The pushed startup checkpoints laid out here, and the fills of their jobs.
@@ -296,6 +312,10 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) ledger: crate::ledger::MaintenanceLedger,
     /// The shards the templates being decoded are homed in.
     pub(crate) homes: crate::entry::home::TemplateHomes,
+    /// What the node reads from its origin now, and what it may read there no more.
+    pub(crate) reads: Arc<crate::engine::OriginReads>,
+    /// One condemnation is held or let go at a time.
+    pub(crate) condemning: Mutex<()>,
     /// The condemnations the node database holds.
     pub(crate) condemnations: std::sync::atomic::AtomicU64,
 }
@@ -323,12 +343,17 @@ impl<D: Driver> fmt::Debug for Engine<D> {
 }
 
 impl<D: Driver + 'static> Engine<D> {
-    /// Opens the node store with the engine's book over `settings`' ceiling.
+    /// Opens the node store with the engine's book over `settings`' ceiling. An ended row stays
+    /// as long as `settings` say.
     pub fn open_store(
         config: agentrun_node_store::StoreConfig,
         identity: agentrun_node_store::StoreIdentity,
         settings: &EngineSettings,
     ) -> Result<NodeStore> {
+        let config = agentrun_node_store::StoreConfig {
+            terminal_retention: settings.terminal_retention,
+            ..config
+        };
         NodeStore::open(
             config,
             identity,
@@ -406,8 +431,14 @@ impl<D: Driver + 'static> Engine<D> {
             .set(i64::try_from(settings.max_concurrent_restores).unwrap_or(i64::MAX));
         let (drain, condemnations) = store
             .node()
-            .read(|view| Ok((view.operator_drain()?, view.condemnations()?.len())))
+            .read(|view| Ok((view.operator_drain()?, view.condemnations()?)))
             .context(StoreSnafu)?;
+        let reads = Arc::new(crate::engine::OriginReads::default());
+        reads.distrust(crate::entry::condemn::untrusted_of(&condemnations));
+        let remote = Arc::new(crate::engine::AdmittedReads {
+            inner: remote,
+            reads: Arc::clone(&reads),
+        });
         let fence = AdmissionFence::new();
         fence.close(FenceReason::Recovering);
         if drain.is_some() {
@@ -437,8 +468,10 @@ impl<D: Driver + 'static> Engine<D> {
         // Each shard keeps the flat images of its own snapshots.
         let flat = crate::flat::FlatCatalog::open(&settings.shard_dirs())?;
         let parts = crate::flat::PartStore::open(&settings.data_dir)?;
+        let replica_tasks = crate::entry::replica_tasks::ReplicaTasks::of(&store)?;
         let core = Core {
             flat,
+            checkpoint_chains: crate::flat::CheckpointChains::default(),
             flat_builds: crate::flat::Builds::default(),
             hydration: crate::entry::hydration::Hydration::default(),
             disk_settling: crate::entry::disk_settle::DiskSettling::default(),
@@ -478,7 +511,11 @@ impl<D: Driver + 'static> Engine<D> {
             moves,
             warm_profiles: Mutex::new(Vec::new()),
             startup_builds: Mutex::new(AHashSet::new()),
+            registering: Mutex::new(AHashSet::new()),
             jobs: crate::entry::publish::JobTurns::new(),
+            archive_tasks: crate::entry::archive_tasks::ArchiveTasks::new(),
+            telling_failures: AtomicBool::new(false),
+            replica_tasks,
             pulls: crate::entry::pull::Pulls::new(),
             marks: crate::entry::admit::Marks::new(
                 settings.native_marks.0,
@@ -504,8 +541,10 @@ impl<D: Driver + 'static> Engine<D> {
             locks: SandboxLocks::new(),
             attempts: Arc::new(Attempts::new()),
             live: Live::default(),
+            reads,
+            condemning: Mutex::new(()),
             condemnations: std::sync::atomic::AtomicU64::new(
-                u64::try_from(condemnations).unwrap_or(u64::MAX),
+                u64::try_from(condemnations.len()).unwrap_or(u64::MAX),
             ),
         };
         Ok(Engine {
@@ -521,6 +560,34 @@ impl<D: Driver + 'static> Engine<D> {
     /// The flat memory catalog.
     pub fn flat_memory(&self) -> &Arc<crate::flat::FlatCatalog> {
         &self.core.flat
+    }
+
+    /// The checkpoints whose memory an offered flat image holds whole, and whether an execution
+    /// maps it: those restored here lately, the last first, then those the cell pushed here.
+    pub fn decoded_checkpoints(&self) -> Vec<(ArtifactId, bool)> {
+        let mut mapped: ahash::AHashMap<agentrun_identity::ChainIdentity, bool> =
+            ahash::AHashMap::new();
+        for image in self.core.flat.view() {
+            if let (true, Some(chain)) = (image.offered && image.has_data, image.chain) {
+                *mapped.entry(chain).or_default() |= image.leases > 0;
+            }
+        }
+        if mapped.is_empty() {
+            return Vec::new();
+        }
+        let pushed = self.held_startups();
+        let pushed = pushed
+            .iter()
+            .filter_map(|held| Some((held.artifact, held.memory_chain()?)));
+        let mut said = ahash::AHashSet::new();
+        self.core
+            .checkpoint_chains
+            .recent()
+            .into_iter()
+            .chain(pushed)
+            .filter(|(artifact, _)| said.insert(*artifact))
+            .filter_map(|(artifact, chain)| Some((artifact, *mapped.get(&chain)?)))
+            .collect()
     }
 
     /// One pass of the disk guard: each filesystem above `capacity.disk.evict_above` gives up,
@@ -927,6 +994,16 @@ impl<D: Driver + 'static> Engine<D> {
 }
 
 impl<D: Driver + 'static> Core<D> {
+    /// The checkpoint a memory chain is of, where a restore or a push named it here.
+    pub(crate) fn checkpoint_of(
+        &self,
+        chain: &agentrun_identity::ChainIdentity,
+    ) -> Option<ArtifactId> {
+        self.checkpoint_chains
+            .restored_of(chain)
+            .or_else(|| self.hydration.pushed_of(chain))
+    }
+
     /// Admits `what`, which adds bytes to the node's disk: refused `disk_full` while the disk's
     /// pressure is critical.
     pub(crate) fn admit_disk(&self, what: &'static str) -> Result<()> {
@@ -1111,6 +1188,11 @@ impl<D: Driver + 'static> Core<D> {
         let ended = row
             .as_ref()
             .is_some_and(|row| row.draft().state == NodeState::Ended);
+        // A paused sandbox may have an archive under way, which ends with it.
+        let archived = ended
+            && self.store.row(&sandbox).is_some_and(|entry| {
+                matches!(entry.state, NodeState::Paused | NodeState::Archiving)
+            });
         kp::before_commit(operation);
         let written = self.store.shard_for(&sandbox).write(use_, |txn| {
             if let Some(intent) = intent {
@@ -1130,6 +1212,16 @@ impl<D: Driver + 'static> Core<D> {
         match written {
             Ok(entry) => {
                 kp::after_commit(operation);
+                if archived {
+                    self.archive_tasks.wake.notify(sandbox);
+                }
+                if ended
+                    && entry
+                        .as_ref()
+                        .is_some_and(|entry| entry.record.replica_period_secs.is_some())
+                {
+                    self.replica_tasks.tasks.wake.notify(sandbox);
+                }
                 Ok(entry)
             }
             Err(error) => {
@@ -1352,7 +1444,18 @@ impl<D: Driver + 'static> Core<D> {
         class: SandboxClass,
         guest_mib: u64,
     ) -> std::result::Result<MemoryReservation, Refusal> {
-        let level = self.pressure_now(|pressure| {
+        self.reserve_memory_beside(None, class, guest_mib)
+    }
+
+    /// As [`Core::reserve_memory`], for a start whose room the offer `held` keeps: what the node
+    /// promised it does not count against it.
+    pub(crate) fn reserve_memory_beside(
+        &self,
+        held: Option<&OperationId>,
+        class: SandboxClass,
+        guest_mib: u64,
+    ) -> std::result::Result<MemoryReservation, Refusal> {
+        let level = self.pressure_beside(held, |pressure| {
             pressure
                 .admits(Addition::Start(class))
                 .map(|()| pressure.level())
@@ -1363,10 +1466,48 @@ impl<D: Driver + 'static> Core<D> {
     /// Reads the host's pressure with the ledger's reading taken now, so a node that just gave
     /// room back no longer reads as full.
     pub(crate) fn pressure_now<R>(&self, read: impl FnOnce(&HostPressure) -> R) -> R {
-        let reached = self.with_book(|book| book.view()).any_ceiling_reached();
+        self.pressure_beside(None, read)
+    }
+
+    /// As [`Core::pressure_now`], with the room of the offer `held` read as free.
+    fn pressure_beside<R>(
+        &self,
+        held: Option<&OperationId>,
+        read: impl FnOnce(&HostPressure) -> R,
+    ) -> R {
+        let (reached, beside) = self.with_book(|book| {
+            let reached = book.view().any_ceiling_reached();
+            let beside = held.map(|offer| book.view_beside(offer).any_ceiling_reached());
+            (reached, beside)
+        });
+        self.pressure_with(reached, beside.unwrap_or(reached), read)
+    }
+
+    /// The host's pressure as a start meets it that holds the room `own` already: its own room
+    /// is no pressure to it.
+    pub(crate) fn pressure_beside_own(&self, own: &Charge) -> PressureLevel {
+        let (reached, beside) = self.with_book(|book| {
+            let view = book.view();
+            (
+                view.any_ceiling_reached(),
+                view.any_ceiling_reached_beside(own),
+            )
+        });
+        self.pressure_with(reached, beside, HostPressure::level)
+    }
+
+    /// Reads the pressure with the ledger's reading `beside`, and leaves it at `reached`.
+    fn pressure_with<R>(
+        &self,
+        reached: bool,
+        beside: bool,
+        read: impl FnOnce(&HostPressure) -> R,
+    ) -> R {
         let mut pressure = self.pressure.lock();
+        pressure.observe_ledger(beside);
+        let read = read(&pressure);
         pressure.observe_ledger(reached);
-        read(&pressure)
+        read
     }
 
     /// Records the launch a started VMM holds and arms the watch of its exit.

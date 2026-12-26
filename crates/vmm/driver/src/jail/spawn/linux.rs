@@ -25,6 +25,7 @@ const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
 const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
 const CLOSE_RANGE_UNSHARE: c_long = 1 << 1;
 const LANDLOCK_RULE_PATH_BENEATH: c_long = 1;
+const LANDLOCK_RULE_NET_PORT: c_long = 2;
 const LANDLOCK_CREATE_RULESET_VERSION: c_long = 1;
 /// The child's stack: its frames are a few system calls deep.
 const CHILD_STACK_BYTES: usize = 64 << 10;
@@ -167,6 +168,12 @@ struct PathBeneath {
     parent_fd: i32,
 }
 
+#[repr(C)]
+struct NetPort {
+    allowed_access: u64,
+    port: u64,
+}
+
 /// The size of the ruleset attribute an ABI knows: the network field from ABI 4, the scopes
 /// from ABI 6.
 fn attr_size(abi: u32) -> usize {
@@ -210,7 +217,7 @@ fn landlock_ruleset(plan: &RulesetPlan) -> io::Result<OwnedFd> {
     }
     let attr = RulesetAttr {
         handled_access_fs: plan.handled_fs,
-        handled_access_net: 0,
+        handled_access_net: plan.handled_net,
         scoped: plan.scoped,
     };
     let size = attr_size(plan.abi);
@@ -262,7 +269,51 @@ fn landlock_ruleset(plan: &RulesetPlan) -> io::Result<OwnedFd> {
             return Err(io::Error::last_os_error());
         }
     }
+    for rule in &plan.ports {
+        let port = NetPort {
+            allowed_access: rule.access,
+            port: u64::from(rule.port),
+        };
+        #[allow(unsafe_code)]
+        // SAFETY: `port` is a live `struct landlock_net_port_attr`, which the kernel only reads,
+        // and the ruleset's descriptor is open for the call.
+        let added = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_add_rule,
+                c_long::from(ruleset.as_raw_fd()),
+                LANDLOCK_RULE_NET_PORT,
+                &port as *const NetPort as c_long,
+                0 as c_long,
+            )
+        };
+        if added < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
     Ok(ruleset)
+}
+
+/// Holds the calling thread, and every thread and process it makes from now on, to `plan`, for
+/// good: call it while the process has one thread. It gives up new privileges first, without
+/// which the kernel takes a ruleset from a privileged process alone.
+pub fn restrict_self(plan: &RulesetPlan) -> io::Result<()> {
+    let ruleset = landlock_ruleset(plan)?;
+    #[allow(unsafe_code)]
+    // SAFETY: neither call passes memory: the first sets a flag of this thread, the second takes
+    // the descriptor of a ruleset that is open for the call.
+    let held = unsafe {
+        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+            && libc::syscall(
+                libc::SYS_landlock_restrict_self,
+                c_long::from(ruleset.as_raw_fd()),
+                0 as c_long,
+            ) == 0
+    };
+    if held {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// One raw system call; answers its result (negative with `errno` set on failure).

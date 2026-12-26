@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Register. Proposed target design; no implementation exists. |
+| Status | Register. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The gaps the node's lifecycle verbs, disks, memory folds, mounts, network policy updates, startup builds and acceptance harnesses met, with the reading each took |
 | Owner area | decisions |
 | Depends on | [decisions/open-questions.md](open-questions.md), [decisions/register.md](register.md) |
@@ -326,8 +326,6 @@ recording nothing: a drain and a read then answer `unsupported_combination`, and
 taken**: the row's `diagnostics` section records whether the boot's template runs the sentry, and only then does a drain ask for
 `sentry`; a restore records no sentry (its checkpoint names none), so a restored sentry guest's reports are not drained. A batch the
 writer's full queue drops leaves its offer unconfirmed; the offers of runs no longer drained are forgotten at the next listing.
-**Meanwhile**: the node record answers no `diagnostics` (the field stays absent), so a restore specification carried to another node
-does not carry the recording.
 
 ### Who checks an application's readiness at a boot
 
@@ -732,7 +730,7 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
   the admin worker drives a build whose send failed, or never left its API server, as it drives every other long operation, the
   operation keeps the source key sealed for its life. Its plan keeps the build (`toolkit_build`): the request as sent, with no key
   and no query or fragment, and, where the API servers hold toolkit seal keys (`[toolkits] seal_key_file`; the admin worker's
-  `SANDBOX_TOOLKIT_SEAL_KEYS`), the whole source sealed: AES-256-GCM under the first key, a random 96-bit nonce, the associated
+  `--toolkit-seal-key-file`), the whole source sealed: AES-256-GCM under the first key, a random 96-bit nonce, the associated
   data binding it to the operation, the toolkit and the tenant (a sealed source copied into another record does not open), the
   key named by the first 8 bytes of its SHA-256 so a rotation opens what the older key sealed. The store drops the sealed source
   in the transaction that ends the operation, whatever ends it. A pass of the worker that finds the plan's node (still admitted)
@@ -829,12 +827,10 @@ that digest to a chain document. **Reading taken**:
 
 ## Found while lifting the small refusals of takes, restores and environment updates
 
-### A take's source policy, recording and protection
+### A take's recording and protection
 
-[contracts/node-control.md](../contracts/node-control.md) gives a take `source_policy`, `diagnostics`, `memory_guard` and
-`replica_period_secs`, and [node/warm-stock.md](../node/warm-stock.md#the-take) validates the source policy without saying what stock
-satisfies it. **Reading taken**: stock is built from what the node holds (a template it holds, or a local checkpoint of one), so every
-source policy admits it; the take records the policy in the row's start. A take with a memory guard tells the guest after the owed
+[contracts/node-control.md](../contracts/node-control.md) gives a take `diagnostics`, `memory_guard` and
+`replica_period_secs`. **Reading taken**: a take with a memory guard tells the guest after the owed
 `after_restore` hook and before an application restart; its replica period and its recording bind on the `running` commit, so the
 replica rounds and the diagnostics drain pick the run up as they do a create's. A row keeps no class, so a taken run's recording names
 `latency_sensitive`.
@@ -1277,7 +1273,8 @@ the node holds. **Readings taken**:
   - The activity lock is taken by every disk encoder across its encode and its commit: a publication's encode, a round's
     root encode, a cut's export and a compaction. Each reclaim of the store holds it exclusive: the retirement, a handoff
     export's reclaim, a landed publication's eviction and an ended publication's reclaim. An encoder that finds it held
-    waits for its next pass (a publication's step fails retryably); a reclaim that finds it held waits likewise.
+    waits for its next pass; a publication's encode and a round's wait up to 10 s for it first (then the step fails
+    retryably). A reclaim that finds it held waits for its next pass, and takes it only where something is due.
   - The retirement runs in the maintenance pass and in each lifecycle sweep. An entry of the encode cache is kept for a
     reuse for an hour; past it, the object it names is recorded as a candidate (where it is not one) and the entry goes.
     A candidate older than `lifecycle.orphan_age_guard_secs` that no owner names leaves the store, whatever its name.

@@ -28,6 +28,7 @@ fn import(now: u64) -> PeerImport {
         manifest: ContentDigest::of_bytes(b"manifest"),
         root: digest(),
         source: peer(1),
+        sole_source: false,
         limits: ImportLimits {
             objects: 65_536,
             bytes: 1 << 38,

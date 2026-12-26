@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The three ways a sandbox's state leaves a node (archive drain, paused transfer, running migration), the handoff protocol end to end, and the evacuation of a node |
 | Owner area | lifecycle |
 | Depends on | [lifecycle/archive.md](archive.md), [node/memory/capture.md](../node/memory/capture.md#rounds), [node/disks/chains.md](../node/disks/chains.md#cut), [artifacts/remote-reads.md](../artifacts/remote-reads.md#peer-discovery), [control-plane/workers.md](../control-plane/workers.md) |
@@ -45,8 +45,8 @@ A value that contradicts another refuses the API server's start.
 
 1. The migrator calls `POST /internal/v1/migrations` with the sandbox, an idempotency key, an
 optional target node, an optional source node and an optional `on_timeout`: `abort` (default)
-or `force_complete`. A repeat of the key answers the operation it started. A source node that
-does not own the sandbox fails the call `409` and writes nothing.
+or `force_complete`. A repeat of the key answers the operation it started, and starts it again where nothing committed yet: the
+replica that accepted it may have stopped. A source node that does not own the sandbox fails the call `409` and writes nothing.
 
 2. A source that states no peer range endpoint makes a migration that fails at once with
 `no_target`. Placement takes only a target that states one.
@@ -57,19 +57,30 @@ operation that records both nodes, answers `202` and starts a task. The artifact
 room for the guest is passed over, so an evacuation goes to the nodes that have some. A target the
 migrator names is asked whatever its facts say, because its own ledger decides.
 
+4. The start lives in one replica, and what it does is written down in the operation. A repeat of the key starts it again at any
+replica, and so does an `advance` of a migration that was accepted 30 s ago and did not commit. A second start does no more than
+the first: the target knows the hold by the migration, the source the pause by an operation derived from it, and the store the
+end by the operation. A migration whose sandbox ended, was archived or moved meanwhile ends with that reason.
+
 ### 2. The target holds room before the first stop
 
-The task asks the target to hold the room the guest takes (`:hold-inbound`) for
-`deadline_secs + hold_margin_secs`. The target charges the guest's shape, the scratch disks of its
-template and a network slot to its ledger as a placement offer under the migration's ID. It refuses,
-as unavailable, when it is draining, its disk is full or the guest does not fit. A refusal or no
+The task first reads all that may fail (the tenant's network authority among it), then asks the target to hold the room the
+guest takes (`:hold-inbound`) for `deadline_secs + hold_margin_secs`. The target charges the guest's size, its disk
+and a network slot to its ledger as a placement offer under the migration's ID, takes a place at the server of each of the
+guest's live mounts, and begins to fetch the toolkit images that it lacks, so that the stopped guest waits for none. It refuses,
+as unavailable, when it is draining, its disk is full, the guest does not fit or a mount's provider has no place left, and as
+infeasible where it does not have the provider, or no open native network for a toolkit mount. A refusal or no
 answer fails the migration `no_target` with `running_on_source`, and no pause is sent. The hold
 lives in memory on the target's monotonic clock and is never renewed; the sweep ends it at its
-ceiling, a drain gives back every hold, and `:release-inbound` gives back one. The API server that
+ceiling, a drain gives back every hold, and `:release-inbound` gives back one, each with its places. The API server that
 records a migration's failure sends that release, whoever ended the migration (its own task, the
 source's report of a rollback, the migrator's abort): a room kept until its ceiling would refuse the
-moves that come next. The later restore is
-admitted with that room freed first under the same hold of the ledger, so no other start takes it.
+moves that come next.
+
+The restore names the hold (`inbound_hold`), and the target turns that room into the guest's in one step of its ledger: no other
+start comes in between, a node that is full but for the hold takes the guest, and the pressure of a full ledger is read without
+the held room. A restore that is refused leaves the room as it was. The places of the mounts are the restore's own from its admission
+on, and go back with it where it fails.
 
 ### 3. The handoff plan
 
@@ -81,8 +92,9 @@ carries it unchanged into its commit.
 A source that was not reached, or that answers that it recovers, began nothing of the pause: its control process
 restarts and its guests run on. The task sends the same pause, under the same operation, every 500 ms for at most 30 s,
 and no more once the migration ended; an evacuation then goes on across a restart of the drained node, and does not wait
-60 s for its next try. A pause that was sent and got no answer is not sent again: the source may run it, so the
-migration fails and the source's commit answers `superseded`.
+60 s for its next try. So is a pause that was sent and got no answer: the source knows it by its operation, and answers how it
+stands. The end of a migration that did not move is sent to the store up to 5 times, 200 ms apart at first and twice as long
+each time; the source's own report and the admin worker's look at its deadline end it otherwise.
 
 ### 4. Rounds while the guest runs
 
@@ -123,12 +135,12 @@ rounds end at `rounds` or `rounds_secs`.
 
 5. Rounds that do not converge: with `on_timeout: abort`, the source gives every round back before
 any stop and reports `not_converging`, `running_on_source`. With `force_complete`, the guest stops
-all the same. The evacuation sweep asks for `force_complete`.
+all the same. The evacuation sweep asks for `force_complete`, unless the evacuation's caller said `abort`.
 
 6. A round that fails gives every round back, so the stop captures every page.
 
-7. A memory chain with no room for a round folds its newest generations that the node holds whole
-into the first round's.
+7. A memory chain with no room for a round and the stop over it folds its newest 32 generations into
+that round's. The fold runs while the guest does; the target fetches the folded pages with the round.
 
 8. The rounds and the disk's preparation run while the row is `running` with the handoff's pause journaled; the `pausing`
 commit comes after the last round, just before the stop. The source records where its rounds stand after each round. A
@@ -161,6 +173,10 @@ the move before the stop.
 5. The publication takes one of `handoff_publications` (16) turns of its own, ahead of every
 background job, and the remote process encodes it in its own class on its serving runtime.
 
+6. After rounds, the capture's own file is no memory: it holds the last pages alone, and is whole only as the
+last generation of the rounds' chain. The source never publishes such a file for itself. Where the encode
+over the chain is not to be had, the publication is refused before the commit, and the handoff rolls back.
+
 ### 6. The commit
 
 1. The source calls `archives:handoff` with `source_ms`, the time from the VMM pause to the commit
@@ -175,35 +191,55 @@ the anchor `Active` at the next tenancy with the restore pending, a handoff reco
 artifact `held` with the root and the holders (the source and the target) and no durable
 location. The operation stays unfinished.
 
-4. If the target refuses the hold for good, or still fails it once the stop has lasted
-`hold_retry_window` (5 s), the API server answers the commit `refused` without asking the store.
+4. A target that is at work on the import is waited for as long as the commit may still be sent: the guest stands still
+meanwhile, and would stand still for longer if the move began again. If the target refuses the hold for good, or refuses it for now once the
+stop has lasted `hold_retry_window` (5 s), or is not reached for as long, the API server asks the store whether an earlier copy
+of the commit applied. Where none did, it answers `refused`, and has the target let go of what it holds of the closure.
 **The source never runs its guest on a `refused` alone**: an earlier copy of its commit, sent to another replica, may have applied. It asks the
 store to abandon the attempt (`archives:abandon`, retried every second with the guest still stopped). `abandoned` lets it run its held VM again
 (or resume locally from the checkpoint) and report `target_failed`; `committed` means the earlier copy applied: it ends its held VM, keeps its
 copy and commits locally as step 7.3 says.
 
 5. A commit the API server does not answer is sent again every second (the guest is stopped for
-every wait). Past the attempt's deadline the source asks the store to abandon the attempt and
+every wait). The call holds the target's import, so it may last until the attempt's deadline, not only
+`node.control_request_timeout_secs`. Past the attempt's deadline the source asks the store to abandon the attempt and
 stops sending the commit.
 
 ### 7. Advance and confirm
 
-1. The API server that answered the commit calls `advance`. It reads the recovery and the target's
-status. A target with no record of the attempt, no run on its roster and a live lease is sent the
-restore with `expiry: inherited` (the deadline is kept, not restarted) and `activation: run`.
+1. The API server whose commit applied sends the target the restore at once: the store's answer holds the recovery, and the
+target was told to hold the closure a moment before, so nothing else is asked while the guest stands still. The restore has
+`expiry: inherited` (the deadline is kept, not restarted) and `activation: run`. From here on the handoff belongs to no caller:
+one task for each handoff and replica drives it, and whoever calls `advance` waits for that task. It looks at the anchor and does
+the next thing; a target that this replica did not ask yet is asked for its status first, and one with no record of the attempt,
+no run on its roster and a live lease is sent the restore.
 
-2. The target restores from the closure it holds. A node of a later attempt imports the closure
-from a holder.
+2. The target restores from the closure it holds. The node of a later attempt imports the closure from a holder before the store
+names it: a node that cannot get it never becomes the owner.
 
 3. On a run the target proves, `advance` confirms the exact assignment with `after_commit_ms`. The
 store settles the recovery, completes the operation `running_on_target`, and owes the release of
 the recovery checkpoint to every other node that keeps a copy, as a node notice. The source then
 ends its held VM and commits locally: `ended` with a kept copy until its release.
 
-4. A target that fails after the commit is reverted and the next candidate gets the same plan. One
-`advance` tries at most `top_n` (3) candidates. The last attempt is the source's own, which kept the
-checkpoint. When attempts or the window are spent, the checkpoint stays `Archived` and the
-operation ends `archived`.
+4. A target that fails after the commit is reverted and the next candidate gets the same plan. So is one that falls silent, by
+the rule of a resume ([archive.md](archive.md#settling-a-pending-restore)), and one that the registry withdrew: the next candidate
+imports the closure from the nodes that hold it. The handoff goes on only at nodes that the registry knows; while it cannot be
+asked, `advance` answers `503` and decides nothing. One
+`advance` tries at most `top_n` (3) candidates and lasts at most 60 s.
+
+5. Who is next, by what the registry says of the source:
+
+| The source | An attempt before the last | The last attempt |
+|---|---|---|
+| Open: its node is there, under whichever incarnation | Another node; the source at once where no other has room | The source, which kept the checkpoint and keeps it until the sandbox runs ([archive.md](archive.md#kept-copy)) |
+| Drained: the sandbox shall leave it | Another node; the source where no other has room | Another node; the source where no other has room. It takes its own sandbox back though its admission is closed |
+| Gone | Another node | Another node |
+| Not to be told now | Another node | Waited for |
+
+Where no node has room now, `advance` answers `capacity_unavailable` with a time to come back after, and no attempt is spent: the
+sandbox is `Archived` meanwhile, and its tenant's resume may start it. When the attempts or the window are spent, the
+checkpoint stays `Archived` and the operation ends `archived`; a resume then reads it from the nodes that hold it.
 
 Any replica, the admin worker (after 10 s) and the migrator may call `advance`. No read path does.
 While the restore is pending, a tenant request gets `503 restoring`.
@@ -220,6 +256,7 @@ resume and a waking request get `409`; every mutation but a kill is refused whil
 | The held VM's resume is not answered and its VMM is still there | The guest may have written the disks its checkpoint shares: the node ends the VM and quarantines the sandbox |
 | The target did not take the last round before the stop | The source gives the rounds back before any stop; `target_failed`, `running_on_source` |
 | The export plans a file the source no longer holds | The publication is terminal and the handoff rolls back at once |
+| The encode of the stop's last pages over the rounds' chain is lost or fails | The publication is refused; `source_failed`, `running_on_source` |
 | The migrator aborts before the commit | `aborted`; the commit answers `superseded`; the source runs its guest again |
 | A tenant kills the sandbox | The anchor is deleted; the operation ends `ended` |
 | A control process of the source restarts with a VM held | It ends the held VM; the handoff goes on, or rolls back by a restore of the checkpoint |
@@ -228,7 +265,8 @@ A rollback cancels the publication and reclaims what the handoff linked for the 
 held VM runs again. The rollback gives the sandbox the deadline it had running, and does not start
 a sandbox whose deadline passed while it was stopped.
 
-**The outcome a rollback reports** (`archives:fail`'s `outcome`): `running_on_source` where the guest runs again; `ended` where
+**The outcome a rollback reports** (`archives:fail`'s `outcome`, sent until the cell has taken it,
+[archive.md](archive.md#the-word-of-a-failed-commit)): `running_on_source` where the guest runs again; `ended` where
 the row cannot run again; `paused_on_source` for any other start failure (the sandbox stays paused with its checkpoint) and for a
 paused handoff that fails, which stopped nothing. Running a held VM again goes in this order:
 
@@ -266,9 +304,9 @@ running deadline.
 
 A paused transfer is a handoff with plan mode `paused`. The source archives the checkpoint it
 already holds and stops no guest. The target holds the closure and is sent a restore with
-`activation: pause`: it installs the checkpoint, keeps the sandbox `paused` with its archive delay
-armed, records its application start as `restored`, and starts no VM. Its `restoring` row holds a
-running sandbox's charge until the step makes it paused, which holds its disk alone. A node refuses a
+`activation: pause`: it restores the guest and pauses it again at once, so that the sandbox lies `paused` on a checkpoint of
+its own with its archive delay armed. The move therefore needs the room of a running guest for that time, which the hold keeps
+as for a running one; a node that has room only for the disk is no target. Once it is paused the sandbox holds its disk alone. A node refuses a
 paused plan on a sandbox that is neither `paused` nor `archiving`.
 
 ## Lost replies and late restores
@@ -281,12 +319,15 @@ paused plan on a sandbox that is neither `paused` nor `archiving`.
 | The node crashes between the end of an archive and the guest's restart | The sandbox is left paused with no journal; a tenant's resume starts it |
 | The target's restore answer is lost | `advance` reads the target's status; a run it proves is confirmed |
 | A late restore reaches a target after a revert | The target's fence refuses every restore at that tenancy or below ([archive.md](archive.md#the-target-node)); a restore names its target instance, so a request for an old instance is refused |
-| The source dies after the commit | The target holds the closure; the recovery continues. If the target's first restore fails, the source died, and the next attempt comes after the target's copy aged out, the checkpoint is lost: three failures together. This is a stated limit. |
+| The source dies after the commit | The target holds the closure; the recovery continues |
+| The target dies after the commit | The source keeps its copy until the sandbox runs, however long that takes; the next candidate imports it |
+| The source and the target die before the sandbox runs | The checkpoint is lost with them: a handoff publishes to no origin. This is a stated limit |
 
 ## Evacuation
 
 An evacuation moves every sandbox off one node instance. The operator closes the node's admission
-with the operator drain, then calls `POST /internal/v1/evacuations` with the node and a deadline.
+with the operator drain, then calls `POST /internal/v1/evacuations` with the node, a deadline and,
+where a guest that writes faster than it is copied shall rather stay than be stopped for longer, `on_timeout: abort`.
 
 1. The API server refuses the call unless it has migration settings, knows the node, and sees it
 drained by its operator. It writes the evacuation row for the instance it holds and answers `202`.
@@ -299,17 +340,20 @@ stream: its roster, which must be complete and fresh, and its drain progress (`o
 `pausing` or `archiving` is in flight; one in another operation waits; `quarantined` is a failure
 with no call; idle warm stock stays.
 
-4. It keeps at most 16 migrations of the node in flight and starts the rest in ID order, each with
+4. It keeps at most 16 sandboxes of the node on their way, counted from the store's open
+migrations and the roster, and starts the rest in ID order, each with
 `source_node_id` set and the idempotency key of [contracts/identity.md](../contracts/identity.md#operations) (the instance, the
 sandbox and a 60 s window).
 
-5. A failed migration goes into the row with its reason (at most 1,024, with a count of those
-dropped). A final reason (unmovable, ended, aborted, deadline) is not tried again; another is
-tried again after 60 s.
+5. A failed migration goes into the row with its reason: one entry for each sandbox, the last (at
+most 1,024, with a count of those dropped). A final reason (unmovable, ended, aborted, deadline, and
+not converging under `abort`) is not tried again; another is tried again after a pause that doubles
+from 60 s to 600 s.
 
 6. The row ends `completed` when the node holds only idle warm stock and reports its drain `empty`,
-which needs no live placement offer and no unfinished peer handoff sourced at the node;
-`incomplete` when every sandbox left failed for good, or at the deadline; `cancelled` when the
+which needs no live placement offer and no unfinished peer handoff sourced at the node, whatever the
+time; `incomplete` when every sandbox left failed for good, or at the deadline, when each sandbox
+left is named with its reason; `cancelled` when the
 node is no longer the instance the row names or the operator cancels it.
 
 ## Transition table

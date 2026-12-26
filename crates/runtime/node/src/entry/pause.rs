@@ -150,14 +150,10 @@ impl<D: Driver + 'static> Engine<D> {
         }
         let entry = live_row(core, sandbox)?;
         if entry.state == NodeState::Paused {
-            // An archived pause of a paused sandbox starts its archive.
+            // An archived pause of a paused sandbox starts its archive, or takes over the one its
+            // node owes.
             if let (Some(plan), Some(snapshot)) = (plan, &entry.record.snapshot)
-                && core
-                    .store
-                    .node()
-                    .read(|view| view.archive(&sandbox))
-                    .context(crate::error::StoreSnafu)?
-                    .is_none()
+                && !crate::entry::archive::taken_over(core, sandbox, &plan, mutation.operation_id)?
             {
                 let row = crate::entry::archive::archive_row(
                     sandbox,
@@ -172,7 +168,14 @@ impl<D: Driver + 'static> Engine<D> {
                     .node()
                     .write(WriterUse::StepRecords, |txn| txn.put_archive(&row))
                     .context(crate::error::StoreSnafu)?;
+                core.archive_tasks.sealed(&row, core.now_ms());
             }
+            return Ok(self.view(entry));
+        }
+        if entry.state == NodeState::Archiving
+            && let Some(plan) = &plan
+            && crate::entry::archive::taken_over(core, sandbox, plan, mutation.operation_id)?
+        {
             return Ok(self.view(entry));
         }
         check_accepts(&entry, Command::Pause)?;
@@ -632,6 +635,9 @@ pub(crate) fn seal_pause<D: Driver + 'static>(
     };
     let mut record = checkpoint_record(pausing, operation, captured, disk_chain.clone());
     memory_form.clone_into(&mut record.memory_form);
+    if run.filesystem_only() {
+        record.memory_base = None;
+    }
     let archive = run
         .archive
         .map(|plan| {
@@ -683,6 +689,7 @@ pub(crate) fn seal_pause<D: Driver + 'static>(
     paused.updated_at_ms = now;
     paused.record.backend_id = None;
     paused.record.deadline_ms = NO_DEADLINE;
+    paused.record.memory_base = record.memory_base;
     paused.record.snapshot = Some(SnapshotRecord {
         artifact_id: run.artifact_id,
         directory: captured.directory.display().to_string(),
@@ -711,6 +718,9 @@ pub(crate) fn seal_pause<D: Driver + 'static>(
     drop(sealing);
     let paused = committed?.ok_or_else(|| EngineError::invalid("a seal wrote no row"))?;
     kp::kp_p5(&operation);
+    if let Some(archive) = &archive {
+        core.archive_tasks.sealed(archive, core.now_ms());
+    }
     core.probes.lock().remove(&sandbox);
     core.own_pauses.lock().remove(&sandbox);
     Ok(paused)

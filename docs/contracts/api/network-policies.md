@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | A tenant's egress policy as a contract: the policy document, its rules, its canonical bytes and content digest, a selection of versions, the version routes (publish, read, list, retire, revoke), the tenant catalog and its bounds |
 | Owner area | contracts |
 | Depends on | [contracts/api/README.md](README.md), [node/network/enforcement.md](../../node/network/enforcement.md#policy-representation), [control-plane/store.md](../../control-plane/store.md) |

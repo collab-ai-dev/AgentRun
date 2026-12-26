@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::backend::{Database, ManualClock, Select};
+use crate::backend::{Cond, Database, Lock, ManualClock, Select};
 use crate::error::StoreError;
 
 fn clock() -> Arc<ManualClock> {
@@ -23,7 +23,7 @@ fn tenant_row(id: &str, name: &str, at: i64) -> Row {
 
 fn write<T>(db: &SqliteDatabase, body: impl Fn(&mut dyn Tx) -> Result<T>) -> Result<T> {
     let mut out = None;
-    db.transaction(Access::Write, &mut |tx| {
+    db.transaction_by(Access::Write, None, &mut |tx| {
         out = Some(body(tx)?);
         Ok(())
     })?;
@@ -32,7 +32,7 @@ fn write<T>(db: &SqliteDatabase, body: impl Fn(&mut dyn Tx) -> Result<T>) -> Res
 
 fn read<T>(db: &SqliteDatabase, body: impl Fn(&mut dyn Tx) -> Result<T>) -> Result<T> {
     let mut out = None;
-    db.transaction(Access::Read, &mut |tx| {
+    db.transaction_by(Access::Read, None, &mut |tx| {
         out = Some(body(tx)?);
         Ok(())
     })?;
@@ -54,12 +54,27 @@ fn a_new_file_is_declared_and_reopens_at_its_layout() {
 }
 
 #[test]
+fn a_closed_file_opens_again_while_a_child_still_has_its_descriptors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let db = SqliteDatabase::open(&path, clock()).unwrap();
+    // What a child between its fork and its program holds: the same open file.
+    let of_child = db._lock.as_ref().unwrap().0.try_clone().unwrap();
+    drop(db);
+    SqliteDatabase::open(&path, clock()).unwrap();
+    drop(of_child);
+}
+
+#[test]
 fn a_second_process_cannot_hold_the_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.db");
-    let _held = SqliteDatabase::open(&path, clock()).unwrap();
+    let held = SqliteDatabase::open(&path, clock()).unwrap();
     let error = SqliteDatabase::open(&path, clock()).unwrap_err();
     assert!(matches!(error, StoreError::FileLocked { .. }), "{error:?}");
+    assert!(error.to_string().contains("store.db.lock"), "{error}");
+    drop(held);
+    SqliteDatabase::open(&path, clock()).unwrap();
 }
 
 #[test]
@@ -69,20 +84,26 @@ fn a_database_of_another_layout_is_refused() {
     {
         let _db = SqliteDatabase::open(&path, clock()).unwrap();
     }
-    {
-        let conn = Connection::open(&path).unwrap();
-        conn.execute("UPDATE store_layout SET layout = 999", [])
-            .unwrap();
-    }
-    let error = SqliteDatabase::open(&path, clock()).unwrap_err();
-    match error {
-        StoreError::LayoutMismatch {
-            found, expected, ..
-        } => {
-            assert_eq!(found, "999");
-            assert_eq!(expected, LAYOUT);
+    for of_another_build in [LAYOUT - 1, LAYOUT + 1] {
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute("UPDATE store_layout SET layout = ?1", [of_another_build])
+                .unwrap();
         }
-        other => panic!("{other:?}"),
+        let error = SqliteDatabase::open(&path, clock()).unwrap_err();
+        match &error {
+            StoreError::LayoutMismatch {
+                found, expected, ..
+            } => {
+                assert_eq!(*found, of_another_build.to_string());
+                assert_eq!(*expected, LAYOUT);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            error.to_string().contains("rebuild the database"),
+            "{error}"
+        );
     }
 }
 
@@ -283,6 +304,10 @@ fn a_row_that_breaks_a_check_is_refused_and_nothing_of_the_transaction_stays() {
                 Value::opt_text(level),
                 Value::Int(disk),
                 Value::Int(memory),
+                Value::Int(1),
+                Value::text("art1-t0a1b2c3-v1"),
+                Value::Null,
+                Value::Int(1),
             ],
         )
         .unwrap()
@@ -379,13 +404,13 @@ fn each_write_takes_the_next_stamp_once_and_the_horizon_is_the_counter() {
     let second = write(&db, |tx| tx.stamp()).unwrap();
     assert_eq!(second, first + 1);
     let horizon = read(&db, |tx| tx.horizon()).unwrap();
-    assert_eq!(horizon, second);
+    assert_eq!(horizon.stamp, second);
     // A failed write gives its stamp back.
     let _ = write(&db, |tx| {
         tx.stamp()?;
         crate::error::refuse::<()>(crate::error::Refusal::Gone, "no")
     });
-    assert_eq!(read(&db, |tx| tx.horizon()).unwrap(), second);
+    assert_eq!(read(&db, |tx| tx.horizon()).unwrap(), horizon);
 }
 
 #[test]
@@ -410,7 +435,7 @@ fn a_wrapped_database_runs_the_same_transactions() {
     assert_eq!(db.backend(), "sqlite");
     db.drop_idle();
     let mut seen = 0;
-    db.transaction(Access::Write, &mut |tx| {
+    db.transaction_by(Access::Write, None, &mut |tx| {
         assert_eq!(tx.access(), Access::Write);
         tx.insert(&tenant_row("aaaaaaaa", "one", 1))?;
         seen += 1;
@@ -445,4 +470,28 @@ fn every_declared_table_is_created_with_its_indexes() {
             assert_eq!(n, 1, "{}", index.name);
         }
     }
+}
+
+#[test]
+fn a_read_only_database_is_unavailable_and_a_value_of_another_type_is_a_defect() {
+    let db = SqliteDatabase::open_in_memory(clock()).unwrap();
+    db.conn
+        .lock()
+        .execute_batch("PRAGMA query_only=ON")
+        .unwrap();
+    // What a write meets once the file system went read-only after a disk error: it succeeds after
+    // the operator acted.
+    let error = write(&db, |tx| tx.insert(&tenant_row("aaaaaaaa", "a", 1))).unwrap_err();
+    assert!(matches!(error, StoreError::Unavailable { .. }), "{error:?}");
+    let conn = db.conn.lock();
+    conn.execute_batch(
+        "PRAGMA query_only=OFF; PRAGMA foreign_keys=OFF; DROP TABLE tenants;
+         CREATE TABLE tenants AS SELECT
+           'bbbbbbbb' AS tenant_id, x'ff' AS name, 1 AS created_at, 0 AS policy_stamp",
+    )
+    .unwrap();
+    drop(conn);
+    let error = write(&db, |tx| tx.select(&Select::from(Table::Tenants))).unwrap_err();
+    assert!(matches!(error, StoreError::Invariant { .. }), "{error:?}");
+    assert!(!error.reruns() && !error.retryable());
 }

@@ -10,6 +10,9 @@ pub struct RangeDiscoveryRequest {
     pub consumer_endpoint: String,
     #[serde(rename = "member_cursor", deserialize_with = "Option::deserialize")]
     pub member_cursor: Option<String>,
+    /// The generation of the members that the node holds whole. While it is the cell's, the answer lists no member.
+    #[serde(rename = "members_generation", skip_serializing_if = "Option::is_none")]
+    pub members_generation: Option<String>,
     #[serde(rename = "interests")]
     pub interests: Vec<models::RangeDiscoveryInterest>,
 }
@@ -23,6 +26,7 @@ impl RangeDiscoveryRequest {
         RangeDiscoveryRequest {
             consumer_endpoint,
             member_cursor,
+            members_generation: None,
             interests,
         }
     }

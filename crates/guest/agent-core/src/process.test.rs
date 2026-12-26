@@ -184,3 +184,58 @@ fn an_oom_mark_holds_only_until_the_end_is_published() {
     assert!(process.all_closed());
     assert!(format!("{process:?}").contains("pid: 10"));
 }
+
+/// An output of `left` bytes that gives at most `piece` of them to a read.
+struct Pieces {
+    piece: usize,
+    left: usize,
+}
+
+impl tokio::io::AsyncRead for Pieces {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let read = self.piece.min(self.left).min(buffer.remaining());
+        buffer.put_slice(&vec![b'x'; read]);
+        self.left -= read;
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// A process that writes short lines fills its ring with short reads. They share the blocks they
+/// were read into, so what the agent holds stays near what the ring counts.
+#[tokio::test]
+async fn short_reads_share_their_blocks() {
+    const FLOOR: u64 = 64 << 10;
+    for piece in [20, 80, 4_096, 20_000, 32_768] {
+        let process = Arc::new(process(&[OutputStream::Stdout]));
+        let budgets = Arc::new(Budgets {
+            rings: RingLimits {
+                floor: FLOOR,
+                max: 4 * FLOOR,
+            },
+            output: ByteBudget::new(0),
+            ..budgets(8, 8)
+        });
+        let output = Box::new(Pieces {
+            piece,
+            left: 200_000,
+        });
+        pump(Arc::clone(&process), 0, output, budgets, |_| {}).await;
+
+        let state = process.state.lock();
+        let ring = &state.streams[0].ring;
+        assert_eq!((ring.end(), ring.len()), (200_000, FLOOR), "{piece}");
+        // A chunk that does not begin where the one before it ends lies in another block.
+        let (mut offset, mut end, mut blocks) = (ring.start(), None, 0);
+        while let Some((_, chunk)) = ring.read(offset, usize::MAX) {
+            let range = chunk.as_ptr_range();
+            blocks += u64::from(end != Some(range.start));
+            end = Some(range.end);
+            offset += chunk.len() as u64;
+        }
+        assert!(blocks * READ_CHUNK <= 2 * FLOOR, "{piece}: {blocks} blocks");
+    }
+}

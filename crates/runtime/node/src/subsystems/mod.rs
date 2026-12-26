@@ -61,11 +61,11 @@ pub use net::{
     SlotFacts, TABLET, digest_bytes, export_entry, route_of,
 };
 pub use planes::{
-    ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, CaptureUnmounts, EgressAdmission,
-    ExportTableEntry, ExportTree, HeldSlot, LentNetwork, LiveMounts, MountPlane, MountRefusal,
-    MountedLive, NET_BEAT_BOUND, NET_GRACE, NativeGuest, NetworkPlane, NetworkTraffic, NoArchives,
-    NoMounts, NoNetwork, NoPublication, NoSessions, PolicyEvidence, PolicyStep, PolicyTransfer,
-    Publication, ReplicaAnswer, ReplicaRound, SessionActivity,
+    ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, CaptureUnmounts, EgressAdmission, EndedRun,
+    ExportTableEntry, ExportTree, FailedCommit, HeldSlot, LentNetwork, LiveMounts, MountPlane,
+    MountRefusal, MountedLive, NET_BEAT_BOUND, NET_GRACE, NativeGuest, NetworkPlane,
+    NetworkTraffic, NoArchives, NoMounts, NoNetwork, NoPublication, NoSessions, PolicyEvidence,
+    PolicyStep, PolicyTransfer, Publication, ReplicaAnswer, ReplicaRound, SessionActivity,
 };
 pub use planes::{EncodedRound, HandoffRound, RoundEncode, RoundFetched, StopEncode};
 pub use published::{
@@ -75,7 +75,7 @@ pub use published::{
 pub use remote::{
     ANSWER_BOUND, BACKGROUND_BOUND, CANCEL_BOUND, FillTarget, Forgotten, NoRemote, OPEN_BOUND,
     RELEASE_BOUND, RemoteChannel, RemoteFile, RemotePublication, RemoteStore, RemoteWatch,
-    RootRead, StoredObjects,
+    RootRead, StatedObject, StoredObjects,
 };
 pub use rounds::{ROUND_MEMORY, RoundEncoder};
 pub use runs::derive as derive_run_table;

@@ -31,7 +31,8 @@ def run(sbx, cmd, **options):
 
 
 def reached(sbx, family):
-    """Whether the guest reached the run's address of the family, and what it read."""
+    """Whether the guest reached the run's address of the family, and what it read. The node itself answers
+    a plain HTTP request that the policy denies, with a 403."""
     host, port = target.reach(family)
     name = f"[{host}]" if ":" in host else host
     try:
@@ -40,7 +41,8 @@ def reached(sbx, family):
         return False, f"exit {error.exit_code}: {' '.join(error.stderr.split())[:160]}"
     except TimeoutException:
         return False, "timed out"
-    return line.startswith("HTTP/"), line[:120] or "no answer"
+    answered = line.startswith("HTTP/") and line.split()[1:2] != ["403"]
+    return answered, line[:120] or "no answer"
 
 
 def need(family):
@@ -80,6 +82,9 @@ def case_commands_environment():
     sbx = target.create(envs={"FROM_CREATE": "created"})
     equal(run(sbx, 'echo "$FROM_CREATE"').stdout, "created\n", "a variable of the create")
     equal(run(sbx, 'echo "$FROM_RUN"', envs={"FROM_RUN": "a b"}).stdout, "a b\n", "a variable of the command")
+    over = run(sbx, 'echo "$FROM_CREATE"', envs={"FROM_CREATE": "command"})
+    equal(over.stdout, "command\n", "a variable of both")
+    equal(run(sbx, 'echo "$FROM_CREATE"').stdout, "created\n", "the next command")
 
 
 def case_commands_working_directory():
@@ -300,7 +305,8 @@ def case_egress_denies_a_denied_ipv6_address():
     check(not ok, f"the denied IPv6 address was reached: {line}")
 
 
-CASES = [
+# Every case runs something in a guest or reaches one.
+CASES = [target.needs("guest")(case) for case in (
     case_commands_run,
     case_commands_exit_code,
     case_commands_stdout_and_stderr,
@@ -326,4 +332,4 @@ CASES = [
     case_egress_deny_all_by_internet_access_reaches_only_allow_out,
     case_egress_allows_only_an_ipv6_allow_out,
     case_egress_denies_a_denied_ipv6_address,
-]
+)]

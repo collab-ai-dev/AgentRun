@@ -1,11 +1,113 @@
-# The API servers: stateless, two or more. The configuration comes from the ConfigMap
-# `agentrun-api-server`; tokens, keys and TLS files mount from the Secret `agentrun-api-server`.
+# The API servers: stateless, two or more.
+#
+# Before they start, replace what they refuse by name in the ConfigMap `agentrun-api-server`
+# (`public_endpoint`, `ingress_endpoint`), name its tenants and add its nodes, and fill the Secret
+# `agentrun-api-server` with:
+#
+#   store.token             the token of the store's API server role
+#   ticket.seed             the seed that signs tickets; its public half is the ingress's `ticket_keys`
+#   data-plane.token        the token by which the ingress calls: its `service.token`
+#   warm-controller.token, migrator.token   the tokens by which the admin worker calls
+#   toolkit-seal.key        the key for the kept sources of toolkit builds, as the admin worker has it
+#   operator.token, metrics-scraper.token   the tokens of an operator and of the scraper
+#   tls.crt, tls.key, ca.crt   the identity; the certificate names the Service and the public host
+#   tenant-default.token    the token of the tenant `default`, and one for each other tenant
+#   <node_id>.identity, <node_id>.control   of each node
+#
+# A changed Secret or ConfigMap needs a rollout: put a digest of both into the pod template's
+# annotation `agentrun.io/configuration`.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: agentrun-api-server
+type: Opaque
+data: {}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agentrun-api-server
+data:
+  api-server.toml: |
+    # Every setting and its reason: api-server.example.toml.
+
+    # The nodes the cell admits. The incarnation is `node.instance_uid` of the node's own file.
+    nodes = [
+      # { node_id = "node-a-01", instance_uid = "0190f0e87c1a70008000000000000001", identity_token_file = "/run/agentrun-api-server/secrets/node-a-01.identity", control_token_file = "/run/agentrun-api-server/secrets/node-a-01.control" },
+    ]
+
+    [api]
+    listen = "0.0.0.0:8443"
+    transport = "tls"
+    # Of nodes and platform services. A client, like the kubelet's probe, needs none.
+    platform_certificates = "required"
+    lame_duck_secs = 5
+    stop_drain_secs = 75
+
+    [tls]
+    certificate_file = "/run/agentrun-api-server/secrets/tls.crt"
+    key_file = "/run/agentrun-api-server/secrets/tls.key"
+    ca_file = "/run/agentrun-api-server/secrets/ca.crt"
+
+    [api_server]
+    # AGENTRUN_API_SERVER_REPLICA_ID, the pod's name, takes its place.
+    replica_id = "api-0"
+    public_endpoint = "REPLACE: the https URL by which clients reach this API"
+    ingress_endpoint = "REPLACE: the https URL by which clients reach the public ingress"
+    # On a volume that outlives the container: a replica that starts while the store is away serves
+    # by it.
+    boot_snapshot_file = "/var/lib/agentrun-api-server/boot.json"
+
+    [placement]
+    domain = "cell-a"
+    # As many as the Deployment below runs.
+    replicas = 2
+
+    [store]
+    url = "https://agentrun-store:2671"
+    token_file = "/run/agentrun-api-server/secrets/store.token"
+
+    [ticket]
+    signing_key_id = "cell-a-1"
+    signing_seed_file = "/run/agentrun-api-server/secrets/ticket.seed"
+
+    [toolkits]
+    seal_key_file = "/run/agentrun-api-server/secrets/toolkit-seal.key"
+
+    [data_plane]
+    token_file = "/run/agentrun-api-server/secrets/data-plane.token"
+
+    [warm_controller]
+    token_file = "/run/agentrun-api-server/secrets/warm-controller.token"
+
+    # The settings of a move: the example. Without one, every move is refused.
+    [migration]
+    token_file = "/run/agentrun-api-server/secrets/migrator.token"
+
+    [metrics_scraper]
+    token_file = "/run/agentrun-api-server/secrets/metrics-scraper.token"
+
+    [operator]
+    token_file = "/run/agentrun-api-server/secrets/operator.token"
+
+    # Whose sandboxes these are. Each tenant has a table and a token of its own.
+    [[tenants]]
+    name = "default"
+    token_file = "/run/agentrun-api-server/secrets/tenant-default.token"
+    auth_epoch = 1
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: agentrun-api-server
 spec:
   replicas: 2
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  # A new replica places creates for this long before an old one stops.
+  minReadySeconds: 5
   selector:
     matchLabels:
       app.kubernetes.io/name: agentrun-api-server
@@ -15,17 +117,58 @@ spec:
         app.kubernetes.io/name: agentrun-api-server
     spec:
       automountServiceAccountToken: false
+      # Longer than a whole stop: lame_duck_secs + stop_drain_secs + 7 s.
+      terminationGracePeriodSeconds: 90
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
+        fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentrun-api-server
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentrun-api-server
+      initContainers:
+        # A mounted Secret is links that the pod's group may read, which no AgentRun process takes
+        # for a secret file. This copy, in memory, is files of the process's own account.
+        - name: secrets
+          image: agentrun/agentrun-api-server
+          args:
+            - --install-secrets=/run/secrets-in
+            - --into=/run/agentrun-api-server/secrets
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: secrets-in
+              mountPath: /run/secrets-in
+              readOnly: true
+            - name: secrets
+              mountPath: /run/agentrun-api-server/secrets
       containers:
         - name: api-server
-          image: agentrun/agentrun-api-server:latest
+          image: agentrun/agentrun-api-server
           args:
-            - --config=/etc/agentrun-cp/api-server.toml
+            - --config=/etc/agentrun-api-server/api-server.toml
           env:
             - name: AGENTRUN_API_SERVER_REPLICA_ID
               valueFrom:
@@ -34,6 +177,35 @@ spec:
           ports:
             - name: api
               containerPort: 8443
+          # A boot waits for the store, and serves by the boot snapshot where it does not answer.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: api
+              scheme: HTTPS
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 60
+          # Ready while its placement engine turns; not ready from the first moment of a stop, in
+          # which it serves on for lame_duck_secs. A live node is no condition: the nodes register
+          # through the Service, which sends them to ready replicas only.
+          readinessProbe:
+            httpGet:
+              path: /readyz?exclude=nodes
+              port: api
+              scheme: HTTPS
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 2
+          # It answers whatever the store, Redis or a node does: their outage restarts no replica.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: api
+              scheme: HTTPS
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
           resources:
             requests:
               cpu: "1"
@@ -47,19 +219,28 @@ spec:
               drop: ["ALL"]
           volumeMounts:
             - name: config
-              mountPath: /etc/agentrun-cp
+              mountPath: /etc/agentrun-api-server
               readOnly: true
             - name: secrets
-              mountPath: /etc/agentrun-cp/secrets
+              mountPath: /run/agentrun-api-server/secrets
               readOnly: true
+            - name: state
+              mountPath: /var/lib/agentrun-api-server
       volumes:
         - name: config
           configMap:
             name: agentrun-api-server
-        - name: secrets
+        - name: secrets-in
           secret:
             secretName: agentrun-api-server
-            defaultMode: 0400
+            defaultMode: 0440
+        - name: secrets
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Mi
+        - name: state
+          emptyDir:
+            sizeLimit: 256Mi
 ---
 apiVersion: v1
 kind: Service
@@ -72,6 +253,22 @@ spec:
     - name: api
       port: 8443
       targetPort: api
+---
+# Its callers are clients, the nodes, which are no pods, and the other processes of the cell: the
+# listener is open to all of them, has TLS and asks each route for the token of its role. Nothing
+# else in the pod is reached. Where a load balancer stands in front, name its range and the nodes'.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agentrun-api-server
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: agentrun-api-server
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - port: api
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

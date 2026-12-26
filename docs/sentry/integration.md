@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The sentry's contracts with the rest of AgentRun: how the agent detects a sentry guest, prepares the tenant tree, the user namespace and the tenant with no root, starts, replaces and drives the sentry, maps executions, signals and mounts onto it, keeps the memory soft limit, and drains diagnostics; and how the control plane and the node register, pair, boot and refuse a sentry guest and its options |
 | Owner area | sentry |
 | Depends on | [sentry/README.md](README.md), [sentry/confinement.md](confinement.md), [sentry/memory-and-processes.md](memory-and-processes.md), [sentry/files-and-paths.md](files-and-paths.md), [guest/linux-agent.md](../guest/linux-agent.md), [guest/boot-contract.md](../guest/boot-contract.md#kernel-command-line), [control-plane/templates.md](../control-plane/templates.md#registration) |

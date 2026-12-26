@@ -13,11 +13,13 @@ use agentrun_internal_api::models::{
     NodeTemplatePrepareRequest, NodeTemplatePublishRequest, NodeToolkitBuild,
     NodeToolkitBuildRequest, TemplateTargetAck, TemplateTargetPush,
 };
+use agentrun_internal_api::path::{InternalPath, InternalUrl};
+use agentrun_secret_file::NodeTokens;
+use bytes::Bytes;
 use http::Method;
 
 use crate::error::{CallError, CallResult};
-use crate::http::{Call, HttpClient, decode, encode, escape};
-use crate::keyring::NodeTokens;
+use crate::http::{Call, HttpClient, decode, encode};
 
 /// Where a verb goes: one node incarnation's control address.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -41,13 +43,35 @@ impl NodeTarget {
     }
 }
 
+/// A push of the template targets as it is sent: it goes to each node of the cell and is encoded
+/// once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodedPush {
+    /// The JSON document.
+    pub body: Bytes,
+}
+
+impl EncodedPush {
+    /// Encodes `push`.
+    pub fn of(push: &TemplateTargetPush) -> CallResult<Self> {
+        let body = encode("push template targets", push)?;
+        Ok(EncodedPush { body })
+    }
+}
+
 /// The node control verbs the admin worker sends.
 pub trait NodeApi: Send + Sync + 'static {
+    /// Whether this process holds a token for the node: one that joined after the file was written
+    /// has none, and nothing here reaches it.
+    fn holds_token(&self, _node_id: &str) -> bool {
+        true
+    }
+
     /// Pushes the template targets.
     fn push_targets(
         &self,
         node: &NodeTarget,
-        push: &TemplateTargetPush,
+        push: &EncodedPush,
     ) -> impl Future<Output = CallResult<TemplateTargetAck>> + Send;
 
     /// Reads where a restore attempt stands; writes nothing.
@@ -198,16 +222,16 @@ impl HttpNodes {
 
     /// The URL of `path` on the node: an address the node registered with its scheme as it is,
     /// `host:port` under this process's own scheme.
-    fn url(&self, node: &NodeTarget, path: &str) -> String {
+    fn url(&self, node: &NodeTarget, path: &InternalPath) -> InternalUrl {
         if node.control_address.contains("://") {
-            return format!("{}{path}", node.control_address.trim_end_matches('/'));
+            return path.at(&node.control_address);
         }
         let scheme = if self.client.speaks_tls() {
             "https"
         } else {
             "http"
         };
-        format!("{scheme}://{}{path}", node.control_address)
+        path.at(&format!("{scheme}://{}", node.control_address))
     }
 
     async fn json<T, B>(
@@ -215,13 +239,32 @@ impl HttpNodes {
         what: &'static str,
         method: Method,
         node: &NodeTarget,
-        url: String,
+        url: InternalUrl,
         body: Option<&B>,
         timeout: Duration,
     ) -> CallResult<T>
     where
         T: agentrun_internal_api::validate::Validated + serde::de::DeserializeOwned,
         B: serde::Serialize,
+    {
+        let body = match body {
+            Some(b) => Some(encode(what, b)?),
+            None => None,
+        };
+        self.send(what, method, node, url, body, timeout).await
+    }
+
+    async fn send<T>(
+        &self,
+        what: &'static str,
+        method: Method,
+        node: &NodeTarget,
+        url: InternalUrl,
+        body: Option<Bytes>,
+        timeout: Duration,
+    ) -> CallResult<T>
+    where
+        T: agentrun_internal_api::validate::Validated + serde::de::DeserializeOwned,
     {
         // Nothing is sent without the node's own token.
         let token = self.tokens.of(&node.node_id).ok_or_else(|| {
@@ -230,17 +273,14 @@ impl HttpNodes {
                 format!("no control token is held for node {}", node.node_id),
             )
         })?;
-        let body = match body {
-            Some(b) => Some(encode(what, b)?),
-            None => None,
-        };
+        self.client.expect(&url, &node.node_id);
         let raw = self
             .client
             .call(Call {
                 what,
                 method,
                 url,
-                token: &token,
+                token,
                 body,
                 headers: Vec::new(),
                 timeout,
@@ -253,18 +293,22 @@ impl HttpNodes {
 const NO_BODY: Option<&()> = None;
 
 impl NodeApi for HttpNodes {
+    fn holds_token(&self, node_id: &str) -> bool {
+        self.tokens.of(node_id).is_some()
+    }
+
     async fn push_targets(
         &self,
         node: &NodeTarget,
-        push: &TemplateTargetPush,
+        push: &EncodedPush,
     ) -> CallResult<TemplateTargetAck> {
-        let url = self.url(node, "/internal/v1/template-targets");
-        self.json(
+        let url = self.url(node, &InternalPath::new("/internal/v1/template-targets"));
+        self.send(
             "push template targets",
             Method::PUT,
             node,
             url,
-            Some(push),
+            Some(push.body.clone()),
             self.call_timeout,
         )
         .await
@@ -276,10 +320,9 @@ impl NodeApi for HttpNodes {
         sandbox_id: &str,
         attempt: &NodeRestoreAttempt,
     ) -> CallResult<NodeRestoreStatus> {
-        let path = format!(
-            "/internal/v1/sandboxes/{}:restore-status",
-            escape(sandbox_id)
-        );
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox_id)
+            .verb("restore-status");
         let url = self.url(node, &path);
         self.json(
             "read a restore's status",
@@ -298,10 +341,9 @@ impl NodeApi for HttpNodes {
         sandbox_id: &str,
         fence: &NodeRestoreFence,
     ) -> CallResult<NodeRestoreFenceAnswer> {
-        let path = format!(
-            "/internal/v1/sandboxes/{}:fence-restore",
-            escape(sandbox_id)
-        );
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox_id)
+            .verb("fence-restore");
         let url = self.url(node, &path);
         self.json(
             "fence a restore",
@@ -320,7 +362,9 @@ impl NodeApi for HttpNodes {
         artifact_id: &str,
         request: &NodeArtifactReleaseRequest,
     ) -> CallResult<NodeArtifactReleaseResult> {
-        let path = format!("/internal/v1/artifacts/{}:release", escape(artifact_id));
+        let path = InternalPath::new("/internal/v1/artifacts")
+            .segment(artifact_id)
+            .verb("release");
         let url = self.url(node, &path);
         self.json(
             "release an artifact",
@@ -339,10 +383,9 @@ impl NodeApi for HttpNodes {
         sandbox_id: &str,
         request: &NodeCancelCreateRequest,
     ) -> CallResult<NodeCancelCreateAnswer> {
-        let path = format!(
-            "/internal/v1/sandboxes/{}:cancel-create",
-            escape(sandbox_id)
-        );
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox_id)
+            .verb("cancel-create");
         let url = self.url(node, &path);
         self.json(
             "cancel a create",
@@ -361,7 +404,9 @@ impl NodeApi for HttpNodes {
         sandbox_id: &str,
         request: &NodeForkSourceRequest,
     ) -> CallResult<NodeOperationAccepted> {
-        let path = format!("/internal/v1/sandboxes/{}:fork-source", escape(sandbox_id));
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox_id)
+            .verb("fork-source");
         let url = self.url(node, &path);
         self.json(
             "capture a fork source",
@@ -379,7 +424,10 @@ impl NodeApi for HttpNodes {
         node: &NodeTarget,
         request: &NodeTemplatePrepareRequest,
     ) -> CallResult<NodeOperationAccepted> {
-        let url = self.url(node, "/internal/v1/templates:prepare-startup");
+        let url = self.url(
+            node,
+            &InternalPath::new("/internal/v1/templates:prepare-startup"),
+        );
         self.json(
             "prepare a startup checkpoint",
             Method::POST,
@@ -399,10 +447,9 @@ impl NodeApi for HttpNodes {
     ) -> CallResult<NodeOperationAccepted> {
         let url = self.url(
             node,
-            &format!(
-                "/internal/v1/sandboxes/{}:publish-template",
-                escape(sandbox_id)
-            ),
+            &InternalPath::new("/internal/v1/sandboxes")
+                .segment(sandbox_id)
+                .verb("publish-template"),
         );
         self.json(
             "publish a template",
@@ -420,7 +467,9 @@ impl NodeApi for HttpNodes {
         node: &NodeTarget,
         operation_id: agentrun_identity::Uuid,
     ) -> CallResult<NodeOperationDisposition> {
-        let path = format!("/internal/v1/operations/{operation_id}/disposition");
+        let path = InternalPath::new("/internal/v1/operations")
+            .segment(operation_id)
+            .fixed("disposition");
         let url = self.url(node, &path);
         self.json(
             "read a disposition",
@@ -438,7 +487,10 @@ impl NodeApi for HttpNodes {
         node: &NodeTarget,
         request: &NodeMaterializeRequest,
     ) -> CallResult<NodeMaterializeResult> {
-        let url = self.url(node, "/internal/v1/sandboxes:materialize");
+        let url = self.url(
+            node,
+            &InternalPath::new("/internal/v1/sandboxes:materialize"),
+        );
         self.json(
             "materialize a child",
             Method::POST,
@@ -456,7 +508,9 @@ impl NodeApi for HttpNodes {
         artifact_id: &str,
         request: &NodePublicationRequest,
     ) -> CallResult<NodePublicationStatus> {
-        let path = format!("/internal/v1/artifacts/{}/publication", escape(artifact_id));
+        let path = InternalPath::new("/internal/v1/artifacts")
+            .segment(artifact_id)
+            .fixed("publication");
         let url = self.url(node, &path);
         self.json(
             "start a publication",
@@ -474,7 +528,9 @@ impl NodeApi for HttpNodes {
         node: &NodeTarget,
         artifact_id: &str,
     ) -> CallResult<NodePublicationStatus> {
-        let path = format!("/internal/v1/artifacts/{}/publication", escape(artifact_id));
+        let path = InternalPath::new("/internal/v1/artifacts")
+            .segment(artifact_id)
+            .fixed("publication");
         let url = self.url(node, &path);
         self.json(
             "read a publication",
@@ -492,7 +548,7 @@ impl NodeApi for HttpNodes {
         node: &NodeTarget,
         operation_id: agentrun_identity::Uuid,
     ) -> CallResult<NodeToolkitBuild> {
-        let path = format!("/internal/v1/toolkits/builds/{operation_id}");
+        let path = InternalPath::new("/internal/v1/toolkits/builds").segment(operation_id);
         let url = self.url(node, &path);
         self.json(
             "read a toolkit build",
@@ -510,7 +566,7 @@ impl NodeApi for HttpNodes {
         node: &NodeTarget,
         request: &NodeToolkitBuildRequest,
     ) -> CallResult<NodeToolkitBuild> {
-        let url = self.url(node, "/internal/v1/toolkits:build");
+        let url = self.url(node, &InternalPath::new("/internal/v1/toolkits:build"));
         self.json(
             "send a toolkit build",
             Method::POST,

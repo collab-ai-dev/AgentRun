@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | What each failure class does to a sandbox in each state, and the rule that keeps it safe |
 | Owner area | lifecycle |
 | Depends on | [lifecycle/README.md](README.md), [node/restart-and-adoption.md](../node/restart-and-adoption.md), [architecture/deployables.md](../architecture/deployables.md), [architecture/invariants.md](../architecture/invariants.md) |
@@ -27,7 +27,7 @@ run, a durable tombstone, or the fenced lost-node reap.
 | API server replica crash | Its in-flight requests; a create attempt it sent stays unknown | Lose an owner, a tombstone or an archive (none lives only in a replica) | Another replica serves; the admin worker advances handoffs and settles pending resumes; the stray reaper of a live replica ends ready orphans; a ready attempt the dead replica dispatched lives until its TTL (a stated limit, [create.md](create.md#charge)) |
 | Admin worker crash or tenure loss | Reaps, settles, notices, evacuation sweeps, forks in flight | Act with a stale tenure (every effect carries the tenure fence checked where it lands) | The next tenure holder; each pass is idempotent under its operation and fence |
 | Collector crash or stall | Deletes in flight | Delete a copy that a newer record names (each delete names one physical copy) | The next tenure holder ([artifacts/collection.md](../artifacts/collection.md)) |
-| Control store unavailable | Archive commits (they back off), archived resumes (retryable `503`), tombstone writes, handoff commits (the source stays stopped until its deadline) | Block an ordinary create, a take, a local pause or resume, a tenancy-zero kill, a ticket issue | Clients retry with their keys |
+| Control store unavailable | Archive commits (they back off), archived resumes (retryable `503`), tombstone writes, handoff commits (the source stays stopped until its deadline) | Block an ordinary create, a take, a local pause or resume (of a tenant with a network ceiling too), a tenancy-zero kill, a ticket issue | Clients retry with their keys |
 | Derived state (Redis) unavailable | Directory reads fall through to the tag node and the anchor; approximate quota follows the tenant's degradation policy | Assign an owner, decide quota authority, or decide a terminal state | Writers queue and drop past their bound; the directory rebuilds from fact streams |
 | Ingress proxy replica crash | Its connections | Change any state | Clients reconnect to another replica |
 | Host reboot | Every sandbox on the host | Recover node-local sandbox state | A new incarnation; protected sandboxes are restored elsewhere ([protection-and-host-loss.md](protection-and-host-loss.md)) |

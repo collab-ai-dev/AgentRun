@@ -29,6 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use agentrun_domain::BUSY_RETRY_AFTER_MS;
 use agentrun_error::{Disposition, ErrorExt, InternalCode, StatusCode as Closed};
 use agentrun_fact_wire::node::v1 as facts;
 use agentrun_fact_wire::{FactPayload, compress};
@@ -38,10 +39,11 @@ use agentrun_launch::{
     Charge, PreAdmissionClass, Refusal, RefusalCode, RefusalPhase, RefusalSubject, SandboxDemand,
 };
 use agentrun_node::{
-    AcceptedCreate, CreateRefusal, Engine, EngineError, FenceReason, LaneKind, METRICS, OfferClaim,
+    AcceptedCreate, CreateRefusal, Engine, EngineError, FactPlane, FenceReason, LaneKind, METRICS,
     PlacedCreate,
 };
 use agentrun_node_store::{NodeState, SandboxEntry};
+use agentrun_placement_actor::OfferClaim;
 use agentrun_placement_wire::PLACEMENT;
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_placement_wire::placement::v1::node_placement_server::NodePlacement;
@@ -58,10 +60,10 @@ use tonic::{Request, Response, Status, Streaming};
 
 use crate::error::{NodeApiError, StoreSnafu};
 use crate::facts::{State, StateEncoder, TenantOrdinals, admit, sections, status_of};
-use crate::record::{Owner, created_record, disk_mib, served_from_of};
+use crate::record::{Owner, beside, created_record, served_from_of};
 use crate::server::Shared;
 use crate::settings::PlacementBounds;
-use crate::start::{Attempt, WorkloadStart, workload_start};
+use crate::start::{Attempt, Bind, WorkloadStart, workload_start};
 
 mod fetch;
 mod offers;
@@ -71,11 +73,8 @@ use fetch::{Fetches, Missing};
 /// How long the end of a create is kept for a query.
 pub const COMMIT_REPLAY_TTL: Duration = Duration::from_secs(15 * 60);
 
-/// The wait a busy refusal advises, in milliseconds.
-const BUSY_RETRY_AFTER_MS: u64 = 1_000;
-
-/// The most bytes a workload holds.
-const WORKLOAD_MAX_BYTES: usize = 64 << 10;
+/// The most bytes a workload holds: what the API server sends at most.
+const WORKLOAD_MAX_BYTES: usize = agentrun_domain::WORKLOAD_BYTES_MAX;
 
 /// Frames a channel's state report waits behind at most.
 const FRAMES_PER_REPORT: u64 = 64;
@@ -415,6 +414,7 @@ fn subject(subject: &RefusalSubject) -> wire::RejectionSubject {
         RefusalSubject::MemoryBackend(_) => Kind::MemoryBackend(value),
         RefusalSubject::RootRealization(_) => Kind::RootRealization(value),
         RefusalSubject::MountProvider(_) => Kind::MountProvider(value),
+        RefusalSubject::NetworkPolicy(_) => Kind::NetworkPolicy(value),
     };
     wire::RejectionSubject { kind: Some(kind) }
 }
@@ -589,7 +589,8 @@ fn failure_of(code: InternalCode) -> (wire::FailureClass, wire::NodeErrorCode) {
         | I::ChainFull
         | I::NodeRegistrationRequired
         | I::NodeTagConflict
-        | I::NodeTagTaken => (C::HostFault, N::VmmFailed),
+        | I::NodeTagTaken
+        | I::AuthEpochConflict => (C::HostFault, N::VmmFailed),
     }
 }
 
@@ -804,9 +805,10 @@ impl<D: Driver + 'static> PlacementServer<D> {
             .map_err(|error| Status::failed_precondition(error.to_string()))
     }
 
-    /// Decodes a judged create's workload and fetches the policies it names: the engine's
-    /// create.
-    async fn prepare(
+    /// Decodes a judged create's workload: the engine's create. One whose network names a policy
+    /// the node does not hold is bound to it by its own task, once it is read: nobody's call
+    /// waits for the cell.
+    fn prepare(
         &self,
         create: &Judged<'_>,
         operation: OperationId,
@@ -819,15 +821,15 @@ impl<D: Driver + 'static> PlacementServer<D> {
         if create.budget_ms > 0 {
             workload.budget_ms = workload.budget_ms.min(create.budget_ms);
         }
-        crate::start::ensure_policies(
-            &shared.settings.native(),
-            shared.settings.policy_sync.as_ref(),
-            &tenant,
-            &workload.network,
-            Duration::from_millis(workload.budget_ms),
-        )
-        .await?;
-        workload_start(
+        let native = shared.settings.native();
+        let sync = shared.settings.policy_sync.as_ref();
+        let unbound = crate::start::lacks_policies(&native, sync, &tenant, &workload.network)
+            .then(|| Box::new(workload.network.clone()));
+        let bind = match unbound {
+            Some(_) => Bind::Later,
+            None => Bind::Now(native),
+        };
+        let start = workload_start(
             &workload,
             Some(&create.resources),
             Attempt {
@@ -844,8 +846,9 @@ impl<D: Driver + 'static> PlacementServer<D> {
                 digest: create.asked.workload,
             },
             shared.engine.settings().max_create_budget,
-            shared.settings.native(),
-        )
+            bind,
+        )?;
+        Ok(WorkloadStart { unbound, ..start })
     }
 
     /// The reply of an operation the node knows, by its records or its row. `asked` is what a
@@ -988,7 +991,7 @@ impl<D: Driver + 'static> PlacementServer<D> {
                 return Ok(judged_at(rejected(text, refusal, phase), revision));
             }
         };
-        let start = match self.prepare(&judged, operation).await {
+        let start = match self.prepare(&judged, operation) {
             Ok(start) => start,
             Err(error) => return Ok(reply_of_error(text, &error, phase)),
         };
@@ -1134,6 +1137,12 @@ async fn started<D: Driver + 'static>(
 ) -> Result<Box<wire::CreateReply>, Arc<NodeApiError>> {
     let budget = run.start.create.budget;
     let mut start = run.start;
+    if let Some(network) = start.unbound.take() {
+        let left = budget.saturating_sub(run.received.elapsed());
+        let tenant = start.create.sandbox_id.tenant();
+        let bound = fetch::network(shared, &tenant, &network, left);
+        start.options.network = unless_cancelled(&run.cancelled, bound).await??;
+    }
     let mut fetched = false;
     loop {
         let missing = {
@@ -1194,7 +1203,7 @@ fn start_accepted<D: Driver + 'static>(
     let resolver = shared.settings.resolver.as_deref();
     let outcome = crate::control::start_workload(engine, resolver, start)?;
     let view = &outcome.sandbox;
-    let record = created_record(view, owner, disk_mib(engine, view), restarted)?;
+    let record = created_record(view, owner, beside(engine, view), restarted)?;
     Ok(Step::Done(Box::new(wire::CreateReply {
         operation_id: operation.to_owned(),
         outcome: Some(wire::create_reply::Outcome::Ready(wire::CreateAccepted {
@@ -1289,7 +1298,7 @@ fn row_reply<D: Driver + 'static>(
             ended_outcome(text, row.record.end_reason.as_deref(), restart_end)
         }
         _ => {
-            let record = created_record(&view, owner, disk_mib(engine, &view), restarted)?;
+            let record = created_record(&view, owner, beside(engine, &view), restarted)?;
             Outcome::Ready(wire::CreateAccepted {
                 record: serde_json::to_vec(&record)
                     .context(crate::error::EncodeSnafu { what: "a record" })?,
@@ -1356,7 +1365,7 @@ fn judge_create<'a, D: Driver + 'static>(
     if parts.workload.is_empty() || parts.workload.len() > WORKLOAD_MAX_BYTES {
         return Err(Refusal::new(
             RefusalCode::InvalidRequest,
-            "a workload is 1 byte to 64 KiB",
+            format!("a workload is 1 byte to {} KiB", WORKLOAD_MAX_BYTES >> 10),
         ));
     }
     let (resources, charge) = judge(shared, traits, &parts.request)?;
@@ -1481,7 +1490,7 @@ fn unmet_refusal(unmet: Unmet<'_>) -> Refusal {
             RefusalSubject::Constraint("agent_wire_major".to_owned()),
             "an agent wire the node does not restore",
         ),
-        Unmet::MountProvider(name) => (
+        Unmet::MountProvider(name, _) => (
             RefusalSubject::MountProvider(name.to_owned()),
             "live mounts the node cannot hold",
         ),
@@ -1869,6 +1878,9 @@ impl ChannelWriter<'_> {
             .encoder
             .report(&state.published, full, &mut self.ordinals)
             .map_err(|error| status_of(&error))?;
+        if report.tenants_reset {
+            crate::facts::restarted(FactPlane::Placement);
+        }
         Ok(self.send(state_payload(report)?).await)
     }
 

@@ -13,7 +13,7 @@
 #   5. a paused sandbox resumes with what its guest wrote before the pause;
 #   6. a killed sandbox leaves no VMM and no run directory.
 # With --served-root the root is also proved a local writer over a read-only device, where the node
-# puts it on one: a root it kept on a file names the device's steps as not yet ported. With
+# puts it on one: a root it kept on a file leaves the device's steps unported. With
 # --virtiofsd the external vhost-user-fs steps of scripts/cloudhv-fs-lib.sh run too.
 #
 # Every step is a PASS or FAIL line of <report>/summary.txt and the last line is its RESULT. A
@@ -131,7 +131,7 @@ account_base=1879048192
 ls_oom=500  be_oom=900  rate_mib=40
 # The best-effort class's disk ceiling, the class drill's own: per vCPU, with its burst.
 be_disk_mib_per_sec=8  be_burst_secs=1
-no_disk_ceiling="the cloud-hv backend applies no class rate, and agentrund --check refuses classes.best_effort.limits.disk_mib_per_sec on it"
+no_disk_ceiling="agentrund --check refuses classes.best_effort.limits.disk_mib_per_sec on the cloud-hv backend"
 # Why a root stands on no device under --served-root.
 no_served_root="the node starts a template of its own file only over images it holds decoded, as a delta over a file, and reads remote_block.serve_held_images nowhere: no root backing was opened"
 boot_args="console=off reboot=k panic=1 i8042.dumbkbd no_timer_check noreplace-smp raid=noautodetect audit=0 quiet"
@@ -186,16 +186,8 @@ teardown() {
   acc_scratch_destroy "${cloud_hv}" ${virtiofsd:+"${virtiofsd}"}
   acc_cgroup_tree_destroy "${report_dir}/node.log"
   acc_native_net_destroy "${report_dir}/node.log"
-  if (( ${ACC_FAILURES:-0} > 0 )); then
-    local unported
-    if unported="$(acc_unported_list)"; then
-      acc_note "RESULT not yet ported: ${unported}"
-    fi
-    acc_note "RESULT ${ACC_FAILURES} step(s) failed; report in ${report_dir}"
-    exit 1
-  fi
-  acc_note "RESULT ${drill} acceptance passed; report in ${report_dir}"
-  exit 0
+  acc_result "${drill} acceptance" "${report_dir}"
+  exit $?
 }
 
 # A run that dies before it made the scratch has nothing to tear down.
@@ -348,6 +340,8 @@ acc_wait_port "${node_port}" node 240 \
 # Listening is not serving: the first step creates at once.
 acc_wait_ready "${node_port}" node 240 \
   || acc_die "the node is not ready: $(chv_tail "${report_dir}/node.log" 3)"
+acc_wait_templates "${report_dir}/node.log" \
+  || acc_die "the node does not hold its template"
 
 cli() { # <token-file> <arguments...>
   local token="$1"; shift
@@ -551,7 +545,7 @@ expect_vmm() {
   fi
 }
 
-# chv_disk_rate <label> <sandbox>: the cloud-hv backend applies no class rate, so the ceiling's
+# chv_disk_rate <label> <sandbox>: the node's file takes no class rate on this backend, so the ceiling's
 # floor is unported; the write is timed anyway, the only reading of this path.
 chv_disk_rate() {
   local label="$1" id="$2" started took

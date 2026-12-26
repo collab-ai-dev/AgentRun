@@ -59,19 +59,20 @@ fn write_family(out: &mut String, family: &dyn MetricFamily) {
     out.push_str(family.kind().as_str());
     out.push('\n');
 
-    family.visit(&mut |series, sample| match sample {
+    let names = family.label_names();
+    family.visit_labelled(&mut |values, sample| match sample {
         Sample::Counter(raw) => {
-            write_series(out, name, "", family, series, None);
+            write_series(out, name, "", names, values, None);
             write_unsigned(out, raw, scale);
             out.push('\n');
         }
         Sample::Gauge(raw) => {
-            write_series(out, name, "", family, series, None);
+            write_series(out, name, "", names, values, None);
             write_signed(out, raw, scale);
             out.push('\n');
         }
         Sample::Histogram(histogram) => {
-            write_histogram(out, name, family, series, &histogram, scale)
+            write_histogram(out, name, names, values, &histogram, scale)
         }
     });
 }
@@ -79,26 +80,26 @@ fn write_family(out: &mut String, family: &dyn MetricFamily) {
 fn write_histogram(
     out: &mut String,
     name: &str,
-    family: &dyn MetricFamily,
-    series: usize,
+    names: &[&str],
+    values: &[&str],
     histogram: &HistogramSample<'_>,
     scale: u64,
 ) {
     let mut cumulative = 0u64;
     for (edge, count) in histogram.edges.iter().zip(histogram.counts) {
         cumulative = cumulative.wrapping_add(*count);
-        write_series(out, name, "_bucket", family, series, Some(Le::Edge(*edge)));
+        write_series(out, name, "_bucket", names, values, Some(Le::Edge(*edge)));
         let _ = write!(out, "{cumulative}");
         out.push('\n');
     }
     cumulative = cumulative.wrapping_add(histogram.overflow);
-    write_series(out, name, "_bucket", family, series, Some(Le::Inf));
+    write_series(out, name, "_bucket", names, values, Some(Le::Inf));
     let _ = write!(out, "{cumulative}");
     out.push('\n');
-    write_series(out, name, "_sum", family, series, None);
+    write_series(out, name, "_sum", names, values, None);
     write_unsigned(out, histogram.sum, scale);
     out.push('\n');
-    write_series(out, name, "_count", family, series, None);
+    write_series(out, name, "_count", names, values, None);
     let _ = write!(out, "{cumulative}");
     out.push('\n');
 }
@@ -114,22 +115,21 @@ fn write_series(
     out: &mut String,
     name: &str,
     suffix: &str,
-    family: &dyn MetricFamily,
-    series: usize,
+    names: &[&str],
+    values: &[&str],
     le: Option<Le>,
 ) {
     out.push_str(name);
     out.push_str(suffix);
-    let names = family.label_names();
     if !names.is_empty() || le.is_some() {
         out.push('{');
-        for (index, label) in names.iter().enumerate() {
+        for (index, (label, value)) in names.iter().zip(values).enumerate() {
             if index > 0 {
                 out.push(',');
             }
             out.push_str(label);
             out.push_str("=\"");
-            escape_label_value(out, family.label_value(series, index));
+            escape_label_value(out, value);
             out.push('"');
         }
         if let Some(le) = le {

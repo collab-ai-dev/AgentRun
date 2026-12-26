@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_node::Phase;
-use agentrun_node_config::{DevProfile, MemoryProtection, NodeConfiguration};
+use agentrun_node_config::{DevProfile, MemoryProtection, NodeConfiguration, PlacementSettings};
 use agentrun_vmm_simulated::SimBackend;
 
 use super::{
@@ -392,6 +392,41 @@ fn a_standalone_node_signs_with_the_seed_its_keys_list() {
     )
     .unwrap();
     assert!(super::ticket_issuer(&configuration).is_err());
+}
+
+#[test]
+fn each_placement_setting_bounds_what_it_names() {
+    let set = PlacementSettings {
+        worker_queue_capacity: 11,
+        event_capacity: 12,
+        tickets: 13,
+        tickets_per_scheduler: 14,
+        tickets_per_tenant: 15,
+        live_offers: 16,
+        scheduling_classes: 17,
+    };
+    let bounds = super::placement_bounds(10, &set);
+    assert_eq!(
+        (
+            bounds.workers,
+            bounds.worker_queue_capacity,
+            bounds.event_capacity,
+            bounds.creates(),
+            bounds.frames(),
+        ),
+        (10, 11, 12, 21, 33)
+    );
+    let queue = &bounds.queue;
+    assert_eq!(
+        (
+            queue.tickets,
+            queue.tickets_per_scheduler,
+            queue.tickets_per_tenant,
+            queue.live_offers,
+            queue.scheduling_classes,
+        ),
+        (13, 14, 15, 16, 17)
+    );
 }
 
 #[test]

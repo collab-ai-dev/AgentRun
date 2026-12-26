@@ -14,9 +14,9 @@ use crate::config::StoreIdentity;
 use crate::error::{IoSnafu, LayoutMismatchSnafu, Result, StoreError, UnreadableSnafu};
 
 /// The node database's layout number.
-pub const NODE_LAYOUT: u32 = 1;
+pub const NODE_LAYOUT: u32 = 4;
 /// The shards' layout number. A change of the body dictionary moves it.
-pub const SHARD_LAYOUT: u32 = 1;
+pub const SHARD_LAYOUT: u32 = 5;
 
 /// The metadata key of the roster sequence floor.
 pub const SEQUENCE_FLOOR: &str = "sequence_floor";

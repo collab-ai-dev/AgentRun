@@ -3,7 +3,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agentrun_identity::{NodeTag, SandboxId};
-use agentrun_internal_api::models::{DataPlaneNode, DataPlaneNodeTable, DataPlaneOwner};
+use agentrun_internal_api::models::{
+    DataPlaneNode, DataPlaneNodeTable, DataPlaneOwner, InternalErrorCode,
+};
 use parking_lot::Mutex;
 
 use super::*;
@@ -35,20 +37,26 @@ impl Fake {
 }
 
 impl ControlPlane for Fake {
-    async fn node_table(&self) -> Result<DataPlaneNodeTable, ApiError> {
-        Ok(DataPlaneNodeTable::new(
+    fn endpoints(&self) -> usize {
+        1
+    }
+
+    async fn node_table(&self, _passed: &[usize]) -> Result<TableAnswer, ApiError> {
+        let table = DataPlaneNodeTable::new(
             self.table
                 .lock()
                 .iter()
                 .map(|(t, a)| DataPlaneNode::new(t.clone(), a.clone()))
                 .collect(),
-        ))
+        );
+        Ok(TableAnswer { table, endpoint: 0 })
     }
 
     async fn owner(
         &self,
         sandbox: &SandboxId,
         not_here: &[NodeTag],
+        _request_id: Option<RequestId>,
     ) -> Result<DataPlaneOwner, ApiError> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         self.not_here.lock().push(not_here.to_vec());
@@ -70,7 +78,7 @@ impl ControlPlane for Fake {
                         status,
                         retry_after,
                         ..
-                    } => ApiError::refused(code, *status, *retry_after),
+                    } => ApiError::refused(*code, *status, *retry_after),
                     ApiError::Unavailable { reason, .. } => ApiError::unavailable(reason.clone()),
                 };
                 *self.owner.lock() = Some(Err(again));
@@ -95,9 +103,21 @@ async fn lookup(fake: &Arc<Fake>) -> OwnerLookup<Fake> {
     lookup
 }
 
+/// A refusal whose wait is not what the test is about.
+fn refuse(refusal: Refusal) -> Option<Refusal> {
+    Some(refusal)
+}
+
+fn refused(candidate: Candidate) -> Option<Refusal> {
+    match candidate {
+        Candidate::Refuse { refusal, .. } => Some(refusal),
+        Candidate::Owner { .. } => None,
+    }
+}
+
 fn owner(origin: &str, source: LookupSource) -> Candidate {
     Candidate::Owner {
-        origin: origin.to_owned(),
+        origin: Arc::from(origin),
         source,
     }
 }
@@ -116,7 +136,7 @@ async fn the_tag_node_comes_first_then_the_api_then_the_cache() {
         lookup.next(&sandbox(), &attempts).await,
         owner("http://10.0.0.1:8443", LookupSource::Tag)
     );
-    attempts.not_here("http://10.0.0.1:8443");
+    attempts.not_here(&Arc::from("http://10.0.0.1:8443"));
     assert_eq!(
         lookup.next(&sandbox(), &attempts).await,
         owner("http://10.0.0.2:8443", LookupSource::Api)
@@ -135,7 +155,7 @@ async fn the_tag_node_comes_first_then_the_api_then_the_cache() {
     assert_eq!(fake.asked.load(Ordering::SeqCst), 1);
     // Passing the cached owner drops its entry.
     lookup.passed(&sandbox(), "http://10.0.0.2:8443");
-    assert!(lookup.routes().is_empty());
+    assert!(lookup.cached_routes() == 0);
 }
 
 #[tokio::test]
@@ -147,21 +167,26 @@ async fn an_api_answer_naming_a_passed_node_is_unavailable() {
     fake.answer(Ok("http://10.0.0.1:8443"));
     let lookup = lookup(&fake).await;
     let mut attempts = Attempts::default();
-    attempts.not_here("http://10.0.0.1:8443");
+    attempts.not_here(&Arc::from("http://10.0.0.1:8443"));
     assert_eq!(
-        lookup.next(&sandbox(), &attempts).await,
-        Candidate::Refuse(Refusal::OwnerUnavailable)
+        refused(lookup.next(&sandbox(), &attempts).await),
+        refuse(Refusal::OwnerUnavailable)
     );
+    assert!(
+        lookup.cached_routes() == 0,
+        "a route this request found wrong is not kept"
+    );
+    assert!(lookup.refusals.is_empty(), "the sandbox exists");
 }
 
 #[tokio::test]
 async fn refusals_are_remembered_for_their_time() {
     let fake = Arc::new(Fake::default());
-    fake.answer(Err(ApiError::refused("gone", 410, None)));
+    fake.answer(Err(ApiError::refused(InternalErrorCode::Gone, 410, None)));
     let lookup = lookup(&fake).await;
     assert_eq!(
-        lookup.next(&sandbox(), &Attempts::default()).await,
-        Candidate::Refuse(Refusal::Gone)
+        refused(lookup.next(&sandbox(), &Attempts::default()).await),
+        refuse(Refusal::Gone)
     );
     // The tombstone is remembered ahead of the tag node.
     fake.table
@@ -169,8 +194,8 @@ async fn refusals_are_remembered_for_their_time() {
         .push((tag(), "http://10.0.0.1:8443".to_owned()));
     lookup.refresh().await.unwrap();
     assert_eq!(
-        lookup.next(&sandbox(), &Attempts::default()).await,
-        Candidate::Refuse(Refusal::Gone)
+        refused(lookup.next(&sandbox(), &Attempts::default()).await),
+        refuse(Refusal::Gone)
     );
     assert_eq!(fake.asked.load(Ordering::SeqCst), 1);
 }
@@ -181,13 +206,17 @@ async fn an_absence_is_remembered_after_the_tag_node_for_two_seconds() {
     fake.table
         .lock()
         .push((tag(), "http://10.0.0.1:8443".to_owned()));
-    fake.answer(Err(ApiError::refused("not_found", 404, None)));
+    fake.answer(Err(ApiError::refused(
+        InternalErrorCode::NotFound,
+        404,
+        None,
+    )));
     let lookup = lookup(&fake).await;
     let mut passed = Attempts::default();
-    passed.not_here("http://10.0.0.1:8443");
+    passed.not_here(&Arc::from("http://10.0.0.1:8443"));
     assert_eq!(
-        lookup.next(&sandbox(), &passed).await,
-        Candidate::Refuse(Refusal::NotFound)
+        refused(lookup.next(&sandbox(), &passed).await),
+        refuse(Refusal::NotFound)
     );
     // A new request still tries the tag node first; once it passes, the memory answers.
     assert_eq!(
@@ -195,8 +224,8 @@ async fn an_absence_is_remembered_after_the_tag_node_for_two_seconds() {
         owner("http://10.0.0.1:8443", LookupSource::Tag)
     );
     assert_eq!(
-        lookup.next(&sandbox(), &passed).await,
-        Candidate::Refuse(Refusal::NotFound)
+        refused(lookup.next(&sandbox(), &passed).await),
+        refuse(Refusal::NotFound)
     );
     assert_eq!(fake.asked.load(Ordering::SeqCst), 1);
     tokio::time::advance(ABSENT_MEMORY + Duration::from_millis(1)).await;
@@ -207,20 +236,28 @@ async fn an_absence_is_remembered_after_the_tag_node_for_two_seconds() {
 #[tokio::test]
 async fn every_api_refusal_has_its_answer() {
     for (code, status, expected) in [
-        ("not_found", 404, Refusal::NotFound),
-        ("attempt_cancelled", 404, Refusal::NotFound),
-        ("explicit_resume_required", 409, Refusal::OwnerUnresolved),
-        ("gone", 410, Refusal::Gone),
-        ("restoring", 503, Refusal::OwnerUnavailable),
-        ("owner_unavailable", 503, Refusal::OwnerUnavailable),
-        ("internal", 500, Refusal::OwnerUnavailable),
+        (InternalErrorCode::NotFound, 404, Refusal::NotFound),
+        (InternalErrorCode::AttemptCancelled, 404, Refusal::NotFound),
+        (
+            InternalErrorCode::ExplicitResumeRequired,
+            409,
+            Refusal::OwnerUnresolved,
+        ),
+        (InternalErrorCode::Gone, 410, Refusal::Gone),
+        (InternalErrorCode::Restoring, 503, Refusal::Restoring),
+        (
+            InternalErrorCode::OwnerUnavailable,
+            503,
+            Refusal::OwnerUnavailable,
+        ),
+        (InternalErrorCode::Internal, 500, Refusal::OwnerUnavailable),
     ] {
         let fake = Arc::new(Fake::default());
         fake.answer(Err(ApiError::refused(code, status, None)));
         let lookup = lookup(&fake).await;
         assert_eq!(
-            lookup.next(&sandbox(), &Attempts::default()).await,
-            Candidate::Refuse(expected),
+            refused(lookup.next(&sandbox(), &Attempts::default()).await),
+            refuse(expected),
             "{code}"
         );
     }
@@ -228,8 +265,8 @@ async fn every_api_refusal_has_its_answer() {
     fake.answer(Err(ApiError::unavailable("down")));
     let lookup = lookup(&fake).await;
     assert_eq!(
-        lookup.next(&sandbox(), &Attempts::default()).await,
-        Candidate::Refuse(Refusal::OwnerUnavailable)
+        refused(lookup.next(&sandbox(), &Attempts::default()).await),
+        refuse(Refusal::OwnerUnavailable)
     );
 }
 
@@ -239,13 +276,17 @@ async fn no_refusal_is_remembered_while_a_node_was_unreachable() {
     fake.table
         .lock()
         .push((tag(), "http://10.0.0.1:8443".to_owned()));
-    fake.answer(Err(ApiError::refused("not_found", 404, None)));
+    fake.answer(Err(ApiError::refused(
+        InternalErrorCode::NotFound,
+        404,
+        None,
+    )));
     let lookup = lookup(&fake).await;
     let mut attempts = Attempts::default();
-    attempts.unreachable("http://10.0.0.1:8443");
+    attempts.unreachable(&Arc::from("http://10.0.0.1:8443"));
     assert_eq!(
-        lookup.next(&sandbox(), &attempts).await,
-        Candidate::Refuse(Refusal::NotFound)
+        refused(lookup.next(&sandbox(), &attempts).await),
+        refuse(Refusal::NotFound)
     );
     lookup.next(&sandbox(), &attempts).await;
     assert_eq!(
@@ -283,8 +324,8 @@ async fn an_answer_for_another_sandbox_or_with_a_bad_origin_is_unavailable() {
     fake.answer(Ok("not a url"));
     let lookup = lookup(&fake).await;
     assert_eq!(
-        lookup.next(&sandbox(), &Attempts::default()).await,
-        Candidate::Refuse(Refusal::OwnerUnavailable)
+        refused(lookup.next(&sandbox(), &Attempts::default()).await),
+        refuse(Refusal::OwnerUnavailable)
     );
 }
 
@@ -300,47 +341,121 @@ async fn without_a_node_table_every_request_asks_an_api_server() {
     );
 }
 
-#[tokio::test]
-async fn the_refresh_loop_keeps_the_table_and_stops() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = NodeTableFile::new(dir.path().join("nodes.json"));
-    let fake = Arc::new(Fake::default());
+fn at(origin: &str) -> Arc<str> {
+    Arc::from(origin)
+}
+
+/// A lookup whose tag node opened no connection to a request for the test's sandbox.
+async fn behind_a_dead_node(fake: &Arc<Fake>) -> (OwnerLookup<Fake>, Attempts) {
     fake.table
         .lock()
         .push((tag(), "http://10.0.0.1:8443".to_owned()));
-    let lookup = Arc::new(OwnerLookup::new(
-        Arc::clone(&fake),
-        settings(),
-        Some(file.clone()),
-    ));
-    let (stop, stopped) = tokio::sync::watch::channel(false);
-    let task = tokio::spawn(Arc::clone(&lookup).run_refresh(stopped));
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !lookup.ready() && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(lookup.ready());
-    assert_eq!(file.load().unwrap().len(), 1, "kept in its file");
-    // A new lookup starts from the kept table.
-    let restarted = OwnerLookup::new(Arc::clone(&fake), settings(), Some(file));
-    assert!(restarted.ready());
-    stop.send(true).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), task)
-        .await
-        .unwrap()
-        .unwrap();
+    let lookup = lookup(fake).await;
+    let dead = at("http://10.0.0.1:8443");
+    let mut attempts = Attempts::default();
+    lookup.peers().unreachable(&dead);
+    attempts.unreachable(&dead);
+    (lookup, attempts)
 }
 
-#[test]
-fn a_full_shard_lets_an_entry_go() {
-    let shards: Shards<u32> = Shards::new(1);
-    let a = sandbox();
-    shards.insert(a, 1);
-    assert_eq!(shards.get(&a), Some(1));
-    shards.insert(a, 2);
-    assert_eq!(shards.len(), 1);
-    shards.remove_if(&a, |v| *v == 1);
-    assert_eq!(shards.get(&a), Some(2));
-    shards.remove_if(&a, |v| *v == 2);
-    assert!(shards.is_empty());
+#[tokio::test(start_paused = true)]
+async fn no_owner_is_remembered_only_while_its_node_is_unreachable() {
+    let fake = Arc::new(Fake::default());
+    let (lookup, attempts) = behind_a_dead_node(&fake).await;
+    fake.answer(Err(ApiError::refused(
+        InternalErrorCode::OwnerUnavailable,
+        503,
+        Some(Duration::from_secs(30)),
+    )));
+    let no_owner = refuse(Refusal::OwnerUnavailable);
+    assert_eq!(refused(lookup.next(&sandbox(), &attempts).await), no_owner);
+    // The next requests cost neither a dial nor a question.
+    for _ in 0..10 {
+        assert_eq!(
+            refused(lookup.next(&sandbox(), &Attempts::default()).await),
+            no_owner
+        );
+    }
+    assert_eq!(fake.asked.load(Ordering::SeqCst), 1);
+    // The node answers another sandbox: this one is tried there at once.
+    lookup.peers().answered("http://10.0.0.1:8443");
+    assert_eq!(
+        lookup.next(&sandbox(), &Attempts::default()).await,
+        owner("http://10.0.0.1:8443", LookupSource::Tag)
+    );
+    assert!(lookup.refusals.is_empty());
+
+    // And without any answer, one second later.
+    lookup.peers().unreachable(&at("http://10.0.0.1:8443"));
+    assert_eq!(refused(lookup.next(&sandbox(), &attempts).await), no_owner);
+    tokio::time::advance(Duration::from_millis(1_001)).await;
+    assert_eq!(
+        lookup.next(&sandbox(), &Attempts::default()).await,
+        owner("http://10.0.0.1:8443", LookupSource::Tag)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreachable_node_is_used_when_no_api_server_knows_better() {
+    let fake = Arc::new(Fake::default());
+    let (lookup, _) = behind_a_dead_node(&fake).await;
+    let known = owner("http://10.0.0.1:8443", LookupSource::Tag);
+    fake.answer(Err(ApiError::unavailable("down")));
+    assert_eq!(
+        lookup.next(&sandbox(), &Attempts::default()).await,
+        known,
+        "the mark never refuses a request"
+    );
+    fake.answer(Ok("http://10.0.0.1:8443"));
+    assert_eq!(lookup.next(&sandbox(), &Attempts::default()).await, known);
+    assert_eq!(
+        fake.asked.load(Ordering::SeqCst),
+        1,
+        "the question stands for the time of the mark"
+    );
+    // A node that moved is asked about when its route is marked too.
+    fake.answer(Ok("http://10.0.0.2:8443"));
+    let mut attempts = Attempts::default();
+    attempts.not_here(&at("http://10.0.0.1:8443"));
+    lookup.next(&sandbox(), &attempts).await;
+    lookup.peers().silent(&at("http://10.0.0.2:8443"));
+    fake.answer(Ok("http://10.0.0.3:8443"));
+    tokio::time::advance(SILENT_MEMORY - Duration::from_millis(1)).await;
+    assert_eq!(
+        lookup.next(&sandbox(), &Attempts::default()).await,
+        owner("http://10.0.0.2:8443", LookupSource::Cache),
+        "asked less than five seconds ago"
+    );
+    lookup.peers().silent(&at("http://10.0.0.2:8443"));
+    tokio::time::advance(Duration::from_millis(2)).await;
+    assert_eq!(
+        lookup.next(&sandbox(), &Attempts::default()).await,
+        owner("http://10.0.0.3:8443", LookupSource::Api)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restore_is_named_and_its_wait_counts_down() {
+    let fake = Arc::new(Fake::default());
+    let restoring = |wait| Err(ApiError::refused(InternalErrorCode::Restoring, 503, wait));
+    fake.answer(restoring(Some(Duration::from_secs(5))));
+    let lookup = lookup(&fake).await;
+    let waits = |secs| Candidate::Refuse {
+        refusal: Refusal::Restoring,
+        retry_after: Duration::from_secs(secs),
+    };
+    let next = || async { lookup.next(&sandbox(), &Attempts::default()).await };
+    assert_eq!(next().await, waits(5));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(next().await, waits(3));
+    assert_eq!(fake.asked.load(Ordering::SeqCst), 1);
+
+    // A wait that would hide the sandbox for a day is cut.
+    tokio::time::advance(Duration::from_secs(3)).await;
+    fake.answer(restoring(Some(Duration::from_secs(86_400))));
+    assert_eq!(next().await, waits(60));
+    tokio::time::advance(LONGEST_MEMORY).await;
+    fake.answer(restoring(None));
+    assert_eq!(next().await, waits(1));
+    assert_eq!(fake.asked.load(Ordering::SeqCst), 3);
 }

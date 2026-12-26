@@ -33,17 +33,21 @@ agentrun-error = { path = "crates/common/error" }
 agentrun-error-macro = { path = "crates/common/error-macro" }
 agentrun-fact-wire = { path = "crates/common/fact-wire" }
 agentrun-guest-wire = { path = "crates/common/guest-wire" }
+agentrun-http-server = { path = "crates/common/http-server" }
 agentrun-identity = { path = "crates/common/identity" }
 agentrun-internal-api = { path = "crates/common/internal-api" }
 agentrun-metrics = { path = "crates/common/metrics" }
 agentrun-metrics-macro = { path = "crates/common/metrics-macro" }
 agentrun-network-policy = { path = "crates/common/network-policy" }
+agentrun-placement-actor = { path = "crates/common/placement-actor" }
 agentrun-placement-wire = { path = "crates/common/placement-wire" }
 agentrun-scheduling = { path = "crates/common/scheduling" }
 agentrun-ticket = { path = "crates/common/ticket" }
+agentrun-secret-file = { path = "crates/common/secret-file" }
 agentrun-telemetry = { path = "crates/common/telemetry" }
 agentrun-capability = { path = "crates/common/capability" }
 agentrun-tls = { path = "crates/common/tls" }
+agentrun-relay = { path = "crates/common/relay" }
 agentrun-singleflight = { path = "crates/common/singleflight" }
 agentrun-origin = { path = "crates/common/origin" }
 agentrun-vmm-ir = { path = "crates/vmm/ir" }
@@ -77,6 +81,7 @@ agentrun-cp-store = { path = "crates/control-plane/store" }
 agentrun-cp-derived = { path = "crates/control-plane/derived" }
 agentrun-cp-e2b = { path = "crates/control-plane/e2b" }
 agentrun-cp-placement = { path = "crates/control-plane/placement" }
+agentrun-cp-rules = { path = "crates/control-plane/rules" }
 agentrun-cp-api = { path = "crates/control-plane/api" }
 agentrun-cp-admin = { path = "crates/control-plane/admin" }
 agentrun-cp-operator = { path = "crates/control-plane/operator" }
@@ -121,6 +126,8 @@ futures-util = { version = "0.3", default-features = false, features = ["std", "
 # ---- HTTP: the node control API, the public API, the facade
 axum = "0.8"
 hyper = "1"
+# The HTTP/2 library under hyper: the only source of the reason a peer gave when it ended a connection.
+h2 = "0.4"
 hyper-util = "0.1"
 http = "1"
 # hyper 1's body adapters: a whole request body and the frames of a response body (the origin's client).
@@ -249,6 +256,8 @@ tempfile = "3"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 # Tests only: the browser's WebSocket client of the desktop gateway's tests (the version axum's `ws` uses).
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+# The error of a WebSocket that axum hands over, by its type: the version is the one axum uses.
+tungstenite = { version = "0.29", default-features = false }
 
 [profile.release]
 codegen-units = 1

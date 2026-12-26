@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The scenarios each release must pass on a Linux/KVM host, each with its steps and pass condition |
 | Owner area | engineering |
 | Depends on | [implementation/milestones.md](milestones.md), [implementation/test-strategy.md](test-strategy.md) |
@@ -24,11 +24,13 @@ A scenario passes only on the host its release names, recorded as [test-strategy
 | Scenario | Pass condition |
 |---|---|
 | E2B | The pinned SDK's test suite against the facade |
+| Key change | The ticket signing key and the forwarding key are replaced in the runbook's order under requests and open WebSockets: no request is refused and no socket is cut, and a ticket of the removed key is refused |
 | Warm stock (cell) | Takes of frozen stock under a burst; a take with live mounts |
 | Cell lifecycle | Every R1 lifecycle scenario through the API servers, on three nodes and two replicas |
 | Store outage | With the store down: creates and takes go on; store writes fail retryably; after it returns, the cell converges |
 | Redis loss | Ownership, termination and authorization unchanged; quota degrades per tenant policy |
 | Replica loss | A replica killed mid-burst: every create another replica answered is usable; each of the dead replica's callers gets a transport error or `create_outcome_ambiguous` with its `sandbox_ids`; every sandbox an attempt of the dead replica left is listed by `GET /v1/sandboxes`, a delete of it is safe, and it ends at its TTL at the latest ([lifecycle/create.md](../lifecycle/create.md#charge)); no other sandbox is affected |
+| Killed replica | An API server's process ended by `SIGKILL` between two steps of an operation: a create at its node, a committed archive its node has not heard of, a resume whose anchor is written and whose restore was not sent, a kill whose tombstone was not written. A repeat of the call, or the admin worker where nobody repeats it, finishes the operation: one run of each sandbox, every run listed, nothing left after the deletes |
 | Cold restores | Restores of published checkpoints on nodes that hold nothing, from the origin and from a peer holder; five bursts of 1,000 placed creates of application templates on a node pushed them at `head`, `hot` and settled `full`, the origin 30 ms away behind a link sized to its delay: every create usable and no guest hung |
 | Encode crash | A crash at each step of the selected-result protocol: exactly one chain is ever installed ([artifacts/encode.md](../artifacts/encode.md)) |
 | Archived resume replay | An exact replay of a completed archived resume answers its result |
@@ -39,7 +41,9 @@ A scenario passes only on the host its release names, recorded as [test-strategy
 |---|---|
 | Paused and running migration | Each step interrupted on either side: the sandbox ends on exactly one node, or rolls back |
 | Evacuation | A drained node empties within its deadline; failures are named |
-| Host loss | A withdrawn host's replicated sandboxes restore elsewhere; nothing restores for a node that is only silent |
+| Evacuation into full nodes | 42 guests leave a drained node for two that have sold 95 % of their memory, while others ask for the same room: each guest is given to one node only, so none is stopped for a node that then has no room (simulated backend) |
+| Host loss | A withdrawn host's replicated sandboxes restore elsewhere with what their last delta round held, on disk and in memory, and not only with the first full copy; nothing restores for a node that is only silent |
+| Protected guests | Busy guests of one node (4 for each CPU of the host, at most 32), each with a period of 30 s: every one gets its replica within its period and a tenth, and the node's own metrics say so (simulated backend; `AGENTRUN_PROTECTION_SECS` and `_PERIOD_SECS` make it longer, `_GUESTS` sets how many there are, 100 in M-372) |
 | Cloud Hypervisor, PVM | The R1 scenarios each backend admits |
 
 ## R4: other guests and the sentry
@@ -497,7 +501,7 @@ Each is a release scenario, run where its milestone ships the behavior; its expe
 
 14. **A stopped remote process.**
 
-   - The remote process is stopped for 3 s (under the 8 s hung bound): creates wait.
+   - The remote process is stopped for 3 s (under the 5 s hung bound): creates wait.
 
    - Stopped for 12 s: backings are withdrawn and creates fail at once, never `400`.
 

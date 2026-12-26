@@ -7,7 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use agentrun_artifact_format::{FilesystemProfile, RootRole};
+use agentrun_artifact_format::{FilesystemProfile, Manifest, RootRole, VersionImages};
 use agentrun_error::BoxError;
 use agentrun_identity::{ArtifactId, SandboxId};
 use agentrun_image_builder::erofs::write_image;
@@ -222,7 +222,7 @@ fn source(node: &FakeNode) -> RegisteredRoot {
             lower_manifests: vec![serde_json::from_slice(encoded.manifest.bytes()).unwrap()],
             tools: None,
             kernel: None,
-            start: None,
+            start_vm: None,
         },
         root: upper.document.bytes().to_vec(),
         images: vec![encoded.document.bytes().to_vec()],
@@ -284,7 +284,7 @@ fn a_publication_cuts_frozen_and_uploads_the_next_version() {
     assert_eq!(cut_rows(&node), 0, "the row is discharged");
     assert_eq!(pins(&node), 0, "the pin goes with the publication");
     let plans = tools.plans.lock();
-    assert_eq!(plans[0].layers.len(), 1);
+    assert!(plans[0].devices.is_empty(), "the only layer is mounted");
 
     // The version: the image of metadata, the kept layer, the new layer, the upper.
     let roles: Vec<_> = published.images.iter().map(|i| i.role).collect();
@@ -333,6 +333,24 @@ fn a_publication_cuts_frozen_and_uploads_the_next_version() {
     assert!(node.dir.path().join("origin").join(root).is_file());
     let upper: serde_json::Value = serde_json::to_value(&published.manifest).unwrap();
     assert_eq!(upper["artifact_id"], order.version.to_string());
+
+    // What it answers is one version as a registration states one: its images name each other, and
+    // its copies are of the objects they read and of no other.
+    let lowers = published.lower_manifests.iter().map(|lower| {
+        let lower = serde_json::to_value(lower).unwrap();
+        Manifest::from_json(&lower).unwrap()
+    });
+    let images = VersionImages::check(
+        Manifest::from_json(&upper).unwrap(),
+        &fs::read(node.dir.path().join("origin").join(root)).unwrap(),
+        lowers.collect(),
+    )
+    .unwrap();
+    assert_eq!(images.digest().to_string(), published.manifest_digest);
+    assert_eq!(images.virtual_size(), published.virtual_size);
+    let objects = images.objects().into_iter().map(|name| name.to_string());
+    let copies = published.copies.iter().map(|copy| copy.name.clone());
+    assert_eq!(objects.collect::<Vec<_>>(), copies.collect::<Vec<_>>());
 
     // The outcome is journaled and answered from the journal.
     node.engine()
@@ -571,20 +589,21 @@ impl PublishTools for RealTools {
         out: &Path,
         direct_out: &Path,
     ) -> Result<LayerReport, BoxError> {
-        use agentrun_image_builder::erofs::{ErofsImage, FileSource};
+        use agentrun_image_builder::erofs::FileSource;
         let head = plan.disk.head.as_deref().unwrap();
         let chain = agentrun_chains::DiskChain::from_head(&plan.disk.dir, head).unwrap();
         let reader = agentrun_chains::ChainReader::open(&chain, &plan.disk.base).unwrap();
         let disk = agentrun_image_builder::Ext4Reader::open(CutBytes(reader)).unwrap();
-        let layers: Vec<_> = plan
-            .layers
-            .iter()
-            .map(|path| ErofsImage::open(FileSource::open(path).unwrap()).unwrap())
-            .collect();
+        let open = |path: &PathBuf| FileSource::open(path).unwrap();
+        let version = agentrun_image_builder::MountedVersion::open(
+            open(&plan.lower),
+            plan.devices.iter().map(open).collect(),
+        )
+        .unwrap();
         let mut layer = Vec::new();
         let mut direct = Vec::new();
         let stats = agentrun_image_builder::SandboxLayer::default()
-            .encode(&disk, &layers, &mut layer, &mut direct)
+            .encode(&disk, &version, &mut layer, &mut direct)
             .unwrap();
         fs::write(out, layer).unwrap();
         fs::write(direct_out, direct).unwrap();
@@ -797,4 +816,40 @@ fn a_host_that_cannot_build_the_disk_refuses_the_publication_before_the_guest_is
     assert_eq!(pins(&node), 0);
     assert!(tools.0.plans.lock().is_empty());
     assert!(tools.0.stored.lock().is_empty());
+}
+
+/// Every compression of the contract is one that the images and the captures are written in, under
+/// the same text, and there is no other.
+#[test]
+fn a_compression_has_one_spelling_wherever_it_is_named() {
+    let levels = (1..=22).map(|level| format!("zstd:{level}"));
+    let texts: Vec<String> = ["none".to_owned(), "lz4".to_owned()]
+        .into_iter()
+        .chain(levels)
+        .collect();
+    let last = internal::ObjectCompression::ZstdColon22 as usize;
+    assert_eq!(
+        last + 1,
+        texts.len(),
+        "a value of the contract is not looked at"
+    );
+    let image = |text: &str| agentrun_image_builder::ObjectCompression::parse(text, 16);
+    let capture = |text: &str| agentrun_publication::Compression::parse(text);
+    let mut images = Vec::new();
+    for text in &texts {
+        let value = serde_json::Value::from(text.as_str());
+        let object: internal::ObjectCompression = serde_json::from_value(value.clone()).unwrap();
+        let memory: internal::MemoryCompression = serde_json::from_value(value).unwrap();
+        assert_eq!((&object.to_string(), &memory.to_string()), (text, text));
+        assert_eq!(&capture(text).unwrap().as_str(), text);
+        let image = image(text).unwrap();
+        assert!(!images.contains(&image), "{text}");
+        images.push(image);
+    }
+    for text in ["", "LZ4", "zstd", "zstd:", "zstd:0", "zstd:23", "gzip"] {
+        let value = serde_json::Value::from(text);
+        serde_json::from_value::<internal::ObjectCompression>(value.clone()).unwrap_err();
+        serde_json::from_value::<internal::MemoryCompression>(value).unwrap_err();
+        assert!(capture(text).is_err() && image(text).is_err(), "{text}");
+    }
 }

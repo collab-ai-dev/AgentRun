@@ -1853,7 +1853,7 @@ impl At<'_> {
 }
 
 static RE_0: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^[0-9]{1,5}\.[0-9]{1,5}$").ok());
+    LazyLock::new(|| Regex::new(r"^(0|[1-9][0-9]{0,4})[.](0|[1-9][0-9]{0,4})$").ok());
 static RE_1: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{32}$").ok());
 static RE_2: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^/[\x21-\x7e]*$").ok());
 static RE_3: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._-]{1,32}$").ok());
@@ -4159,7 +4159,7 @@ fn check_agent_wire(v: &Value, at: &At<'_>) -> R {
     refuse(
         !fits(&RE_0, v),
         at,
-        "does not match ^[0-9]{1,5}\\.[0-9]{1,5}$",
+        "does not match ^(0|[1-9][0-9]{0,4})[.](0|[1-9][0-9]{0,4})$",
     )?;
     Ok(())
 }

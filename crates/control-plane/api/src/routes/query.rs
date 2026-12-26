@@ -48,19 +48,6 @@ pub fn decode(text: &str) -> Result<String> {
         .map_err(|_| ApiError::refused(PublicCode::InvalidRequest, "the query is not UTF-8"))
 }
 
-/// Percent-encodes one component: every byte but `[A-Za-z0-9._~-]`.
-pub fn encode_component(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-') {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 /// The pairs of a query string.
 pub fn pairs(query: Option<&str>) -> Result<Vec<(String, String)>> {
     let Some(query) = query else {
@@ -101,6 +88,18 @@ pub fn number(pairs: &[(String, String)], name: &str) -> Result<Option<u64>> {
             })
         })
         .transpose()
+}
+
+/// The template version that `pairs` name, a number from 1 to 4,294,967,295.
+pub fn version(pairs: &[(String, String)]) -> Result<Option<u64>> {
+    let version = number(pairs, "version")?;
+    if version.is_some_and(|version| version == 0 || version > u64::from(u32::MAX)) {
+        return Err(ApiError::refused(
+            PublicCode::InvalidRequest,
+            "version is not a number from 1 to 4,294,967,295",
+        ));
+    }
+    Ok(version)
 }
 
 /// The value of `name` as a boolean.

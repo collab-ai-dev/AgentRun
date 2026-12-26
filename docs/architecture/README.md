@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The system in one page: its planes, the authorities and where each fact lives, the deployables, and the pages of this area |
 | Owner area | architecture |
 | Depends on | [product/README.md](../product/README.md), [architecture/invariants.md](invariants.md) |

@@ -15,6 +15,7 @@ fn claims(exp: i64) -> Remembered {
     Remembered {
         key: 0,
         port: 0,
+        profile: Profile::Connect,
         sandbox: SandboxId::parse(SANDBOX).unwrap().to_binary(),
         iat: 0,
         exp,
@@ -96,6 +97,44 @@ fn the_hand_goes_round_a_full_bucket() {
 }
 
 #[test]
+fn a_ticket_in_use_stays_while_others_come_by_once() {
+    let cache = TicketCache::new();
+    for n in 0..WAYS as u64 {
+        cache.insert(&same_bucket(n), claims(10_000), 0, 30);
+    }
+    for n in 0..64 {
+        assert!(cache.get(&same_bucket(5)).is_some(), "before insert {n}");
+        cache.insert(&same_bucket(1_000 + n), claims(10_000), 0, 30);
+    }
+    assert!(cache.get(&same_bucket(5)).is_some());
+    // All in use: one goes all the same.
+    for n in 0..64 {
+        let _ = cache.get(&same_bucket(1_000 + n));
+    }
+    cache.insert(&same_bucket(2_000), claims(10_000), 0, 30);
+    assert!(cache.get(&same_bucket(2_000)).is_some());
+    assert_eq!(cache.len(), WAYS);
+}
+
+#[test]
+fn a_quarter_of_the_places_in_use_is_nearly_always_remembered() {
+    let cache = TicketCache::new();
+    let (mut asked, mut found) = (0u32, 0u32);
+    let mut at = 1u64;
+    for _ in 0..100 * 1_024 {
+        // A full-period walk over 1,024 tickets, in no order of their places.
+        at = (at * 5 + 3) % 1_024;
+        asked += 1;
+        if cache.get(&digest(at)).is_some() {
+            found += 1;
+        } else {
+            cache.insert(&digest(at), claims(10_000), 0, 30);
+        }
+    }
+    assert!(found * 1_000 >= (asked - 1_024) * 990, "{found} of {asked}");
+}
+
+#[test]
 fn remembered_claims_give_the_ticket_back() {
     let issuer = TicketIssuer::new(KeyId::parse("k1").unwrap(), &[7; 32]);
     let keys = KeySet::new([issuer.issuer_key()]).unwrap();
@@ -118,6 +157,6 @@ fn remembered_claims_give_the_ticket_back() {
 #[test]
 fn a_bucket_stays_small() {
     // 4,096 places of claims and digests, with no token: well under half a mebibyte.
-    let table = BUCKETS * std::mem::size_of::<Mutex<Bucket>>();
-    assert!(table <= 400 * 1024, "{table} bytes");
+    let table = BUCKETS * std::mem::size_of::<CachePadded<RwLock<Bucket>>>();
+    assert!(table <= 448 * 1024, "{table} bytes");
 }

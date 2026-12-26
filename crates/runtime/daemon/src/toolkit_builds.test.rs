@@ -1,4 +1,3 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -7,57 +6,55 @@ use agentrun_internal_api::models as internal;
 use super::*;
 
 #[test]
-fn a_source_url_names_its_scheme_host_port_and_path_and_no_query() {
-    let url = SourceUrl::parse("HTTPS://Tools.Example:8443/kits/tool.tar.gz?X-Amz-Signature=s#f")
-        .unwrap();
-    assert_eq!(url.scheme, "https");
-    assert_eq!(url.host, "tools.example");
-    assert_eq!(url.port, Some(8443));
-    assert_eq!(url.path, "/kits/tool.tar.gz");
-    assert_eq!(url.file_name(), Some("tool.tar.gz"));
-    let bucket = SourceUrl::parse("s3://bucket/a/b.tar").unwrap();
-    assert_eq!(
-        (bucket.host.as_str(), bucket.path.as_str()),
-        ("bucket", "/a/b.tar")
-    );
-    assert!(SourceUrl::parse("ftp://x/y").is_err());
-    assert!(SourceUrl::parse("https://user@host/x").is_err());
-    assert!(SourceUrl::parse("no-scheme").is_err());
-    assert!(SourceUrl::parse("https://[::1]:443/x").unwrap().host == "::1");
-}
-
-#[test]
 fn only_allowed_hosts_and_reachable_addresses_are_fetched() {
     let allowed = vec!["tools.example".to_owned()];
     assert!(host_allowed("TOOLS.example", &allowed));
     assert!(!host_allowed("other.example", &allowed));
-    assert!(address_allowed(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))));
+    let admits = |filter: &AddressFilter, address: &str| filter.admits(address.parse().unwrap());
+    let closed = reachable(Arc::new(DenySet::new(&[], &[]).unwrap()));
+    assert!(admits(&closed, "203.0.113.7") && admits(&closed, "2001:db8::7"));
     for denied in [
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        IpAddr::V4(Ipv4Addr::BROADCAST),
-        IpAddr::V6(Ipv6Addr::LOCALHOST),
-        IpAddr::V6("fe80::1".parse().unwrap()),
-        IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()),
+        "127.0.0.1",
+        "169.254.169.254",
+        "0.0.0.0",
+        "255.255.255.255",
+        "224.0.0.1",
+        "::1",
+        "fe80::1",
+        "::ffff:127.0.0.1",
+        // The store or a node's control port, under an allowed name.
+        "10.0.0.5",
+        "::ffff:10.0.0.5",
+        "fd00::1",
+        // The same address through a translator.
+        "64:ff9b::10.0.0.5",
     ] {
-        assert!(!address_allowed(denied), "{denied}");
+        assert!(!admits(&closed, denied), "{denied}");
     }
+    // A registry inside a private range that the operator opened, and an address it closed.
+    let cidr = |text: &str| Cidr::parse(text).unwrap();
+    let opened = DenySet::new(&[cidr("10.9.0.0/16")], &[cidr("203.0.113.0/24")]).unwrap();
+    let opened = reachable(Arc::new(opened));
+    assert!(admits(&opened, "10.9.1.1") && !admits(&opened, "10.8.1.1"));
+    assert!(!admits(&opened, "203.0.113.7"));
 }
 
-fn entries(tar: &[u8]) -> Vec<(String, Vec<u8>)> {
-    let mut archive = tar::Archive::new(tar);
-    archive
-        .entries()
-        .unwrap()
-        .map(|entry| {
-            let mut entry = entry.unwrap();
-            let name = entry.path().unwrap().display().to_string();
-            let mut bytes = Vec::new();
-            std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
-            (name, bytes)
-        })
-        .collect()
+#[test]
+fn a_source_at_a_private_address_is_refused_before_a_dial() {
+    let fetch = HttpSourceFetch::new(Arc::new(DenySet::new(&[], &[]).unwrap()));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    for url in [
+        "https://10.0.0.5/kit.tar",
+        "https://[::ffff:10.0.0.5]/kit.tar",
+        "https://localhost/kit.tar",
+    ] {
+        let source = internal::NodeToolkitSource {
+            url: url.to_owned(),
+            ..internal::NodeToolkitSource::default()
+        };
+        let refused = fetch.fetch(&source, deadline, &mut io::sink()).unwrap_err();
+        assert!(refused.contains("may be dialled"), "{url}: {refused}");
+    }
 }
 
 fn one_tar(name: &str, data: &[u8]) -> Vec<u8> {
@@ -71,30 +68,33 @@ fn one_tar(name: &str, data: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn each_format_becomes_one_tar_stream() {
+fn a_source_goes_to_the_child_as_it_was_fetched_with_what_it_is() {
     use internal::NodeToolkitFormat as F;
-    let tar = one_tar("bin/tool", b"#!/bin/sh\n");
-    assert_eq!(tar_of(tar.clone(), F::Tar, true, "x").unwrap(), tar);
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    gz.write_all(&tar).unwrap();
-    let gz = gz.finish().unwrap();
-    assert_eq!(
-        entries(&tar_of(gz.clone(), F::TarGz, true, "x").unwrap()),
-        vec![("bin/tool".to_owned(), b"#!/bin/sh\n".to_vec())]
-    );
-    // An archive not extracted, and a file, are one entry named by the URL.
-    assert_eq!(
-        entries(&tar_of(gz.clone(), F::TarGz, false, "kit.tar.gz").unwrap()),
-        vec![("kit.tar.gz".to_owned(), gz)]
-    );
-    assert_eq!(
-        entries(&tar_of(b"data".to_vec(), F::File, true, "tool").unwrap()),
-        vec![("tool".to_owned(), b"data".to_vec())]
-    );
-    assert!(
-        tar_of(Vec::new(), F::Zip, true, "x").is_err(),
-        "an empty zip archive"
-    );
+    let form = |format, extract| {
+        let mut asked = request("https://tools.example/kit.tar.gz");
+        (asked.format, asked.extract) = (format, extract);
+        source_form(&asked, "kit.tar.gz")
+    };
+    assert_eq!(form(F::Tar, true), SourceForm::Tar);
+    assert_eq!(form(F::TarGz, true), SourceForm::TarGz);
+    assert_eq!(form(F::Zip, true), SourceForm::Zip);
+    // The listing made a tar stream already.
+    assert_eq!(form(F::Directory, true), SourceForm::Tar);
+    // An archive not extracted, and a file, are one file named by the URL.
+    for (format, extract) in [(F::File, true), (F::TarGz, false), (F::Zip, false)] {
+        assert_eq!(
+            form(format, extract),
+            SourceForm::File("kit.tar.gz".to_owned())
+        );
+    }
+    // This process unpacks nothing.
+    let source = include_str!("toolkit_builds.rs");
+    for reader in ["GzDecoder", "tar_of_zip", "tar::Archive"] {
+        assert!(
+            !source.contains(reader),
+            "the control process names {reader}"
+        );
+    }
 }
 
 struct Fixed(Vec<u8>);
@@ -104,8 +104,9 @@ impl SourceFetch for Fixed {
         &self,
         _source: &internal::NodeToolkitSource,
         _deadline: Instant,
-    ) -> Result<Vec<u8>, String> {
-        Ok(self.0.clone())
+        into: &mut dyn Write,
+    ) -> Result<(), String> {
+        into.write_all(&self.0).map_err(|error| error.to_string())
     }
 }
 
@@ -128,6 +129,16 @@ fn request(url: &str) -> internal::NodeToolkitBuildRequest {
 /// A child that copies its standard input to `--out` and reports it as the image. As the real
 /// child does, it spills into `--work` and makes no directory: a work directory that does not
 /// exist fails it.
+fn child(dir: &Path) -> ChildCommand {
+    ChildCommand {
+        program: fake_child(dir),
+        confinement: Confinement {
+            held: None,
+            heap_mib: 512,
+        },
+    }
+}
+
 fn fake_child(dir: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
     let script = dir.join("agentrund");
@@ -165,24 +176,31 @@ fn a_build_runs_the_child_over_the_stream_and_keeps_the_image() {
     let source = one_tar("bin/tool", b"#!/bin/sh\n");
     let builder = DaemonToolkitBuilder {
         fetch: Arc::new(Fixed(source.clone())),
-        child: ChildCommand {
-            program: fake_child(dir.path()),
-            confinement: Vec::new(),
-        },
+        child: child(dir.path()),
         toolkits: toolkits.clone(),
-        remote: None,
+        store: None,
     };
     let deadline = Instant::now() + Duration::from_secs(30);
-    // A host off the allow list is refused before any fetch.
-    let refused = builder
-        .build(&request("https://elsewhere.example/kit.tar"), deadline)
-        .unwrap_err();
-    assert!(refused.contains("not allowed"), "{refused}");
-    // The image is built and kept; this node has no remote process to store it.
+    // A host off the allow list is refused before any fetch, and so is an allowed one without
+    // TLS and a bucket whose name is on the list.
+    let mut bucket = request("s3://tools.example/kit.tar");
+    bucket.source.endpoint = Some("https://s3.example".to_owned());
+    for (asked, why) in [
+        (request("https://elsewhere.example/kit.tar"), "not allowed"),
+        (
+            request("http://tools.example/kit.tar"),
+            "neither https nor s3",
+        ),
+        (bucket, "s3.example is not allowed"),
+    ] {
+        let refused = builder.build(&asked, deadline).unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+    }
+    // The image is built and kept; this node has no durable origin to store it in.
     let failed = builder
         .build(&request("https://tools.example/kit.tar"), deadline)
         .unwrap_err();
-    assert!(failed.contains("no remote process"), "{failed}");
+    assert!(failed.contains("no durable origin"), "{failed}");
     let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&source)));
     let kept = agentrun_node::toolkits::toolkit_path(&toolkits, &digest).unwrap();
     assert_eq!(std::fs::read(kept).unwrap(), source);
@@ -204,20 +222,17 @@ fn a_build_makes_the_spill_directory_its_child_writes_in() {
     std::fs::create_dir_all(&toolkits).unwrap();
     let builder = DaemonToolkitBuilder {
         fetch: Arc::new(Fixed(one_tar("bin/tool", b"#!/bin/sh\n"))),
-        child: ChildCommand {
-            program: fake_child(dir.path()),
-            confinement: Vec::new(),
-        },
+        child: child(dir.path()),
         toolkits,
-        remote: None,
+        store: None,
     };
     let deadline = Instant::now() + Duration::from_secs(30);
-    // The child ran to its end: the build stops only where this node has no remote process.
+    // The child ran to its end: the build stops only where this node has no durable origin.
     let failed = builder
         .build(&request("https://tools.example/kit.tar"), deadline)
         .unwrap_err();
     assert!(!failed.contains("the build's child failed"), "{failed}");
-    assert!(failed.contains("no remote process"), "{failed}");
+    assert!(failed.contains("no durable origin"), "{failed}");
 }
 
 #[test]
@@ -271,9 +286,14 @@ fn a_listed_prefix_becomes_one_tar_stream_of_files_0644_within_its_bounds() {
         ("kit/readme".to_owned(), "readme".to_owned(), 2),
     ];
     let mut read = Vec::new();
-    let tar = directory_tar(&objects, 1 << 20, 16, |key, size| {
+    let mut tar = Vec::new();
+    directory_tar(&objects, 1 << 20, 16, &mut tar, |key| {
         read.push(key.to_owned());
-        Ok(vec![b'x'; usize::try_from(size).unwrap()])
+        Ok(if key.ends_with("readme") {
+            &b"xx"[..]
+        } else {
+            b"xxxxx"
+        })
     })
     .unwrap();
     assert_eq!(read, vec!["kit/bin/run.sh", "kit/readme"]);
@@ -295,26 +315,100 @@ fn a_listed_prefix_becomes_one_tar_stream_of_files_0644_within_its_bounds() {
         ]
     );
     // The listed sizes are checked against the bounds before any object is read.
-    let refused = directory_tar(&objects, 6, 16, |_, _| panic!("nothing is read"));
-    assert!(refused.unwrap_err().contains("past"));
-    let refused = directory_tar(&objects, 1 << 20, 1, |_, _| panic!("nothing is read"));
-    assert!(refused.unwrap_err().contains("entries"));
-    // An object that is not its listed size is refused.
-    let short = directory_tar(&objects, 1 << 20, 16, |_, _| Ok(vec![b'x'; 1]));
-    assert!(short.is_err());
+    for (max_bytes, max_entries, why) in [(6, 16, "past"), (1 << 20, 1, "entries")] {
+        let unread = |_: &str| -> Result<&[u8], String> { panic!("nothing is read") };
+        let refused = directory_tar(&objects, max_bytes, max_entries, &mut io::sink(), unread);
+        assert!(refused.unwrap_err().contains(why));
+    }
+    // An object that is not its listed size is refused, before more of it is read than that.
+    for other in [&b"x"[..], &[b'x'; 6], &[b'x'; 4_096]] {
+        let refused = directory_tar(&objects, 1 << 20, 16, &mut io::sink(), |_| Ok(other));
+        let refused = refused.unwrap_err();
+        assert!(refused.contains("not the 5 bytes"), "{refused}");
+    }
+}
+
+/// Serves each connection's one request by `answer`: the target's body.
+fn serve(answer: impl Fn(&str) -> Vec<u8> + Send + 'static) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for connection in listener.incoming() {
+            let mut connection = connection.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") && connection.read(&mut byte).unwrap() == 1 {
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8(head).unwrap();
+            let body = answer(head.split(' ').nth(1).unwrap());
+            let length = body.len();
+            let head =
+                format!("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {length}\r\n\r\n");
+            // A reader that had enough closes first.
+            let _ = connection.write_all(head.as_bytes());
+            let _ = connection.write_all(&body);
+        }
+    });
+    origin
+}
+
+/// A sink that notes how much it was given, and the most at once.
+#[derive(Default)]
+struct Noted {
+    bytes: usize,
+    most: usize,
+}
+
+impl Write for Noted {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.bytes += data.len();
+        self.most = self.most.max(data.len());
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The control process manages every sandbox of the node: it holds no source whole.
+#[test]
+fn a_source_is_written_as_it_arrives_and_not_past_its_bound() {
+    const MIB: usize = 1 << 20;
+    let anywhere = HttpSourceFetch {
+        reachable: AddressFilter::new(|_| true),
+    };
+    let client = anywhere.client().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let origin = serve(|_| vec![b'x'; 24 * MIB]);
+    let mut noted = Noted::default();
+    let mut body = get(&client, None, &format!("{origin}/kit"), deadline).unwrap();
+    io::copy(&mut body, &mut noted).unwrap();
+    assert_eq!(noted.bytes, 24 * MIB);
+    assert!(noted.most <= MIB, "{} bytes at once", noted.most);
+
+    // What the server sends past the bound is not taken.
+    let origin = serve(|_| vec![b'x'; 65 * MIB]);
+    let mut body = get(&client, None, &format!("{origin}/kit"), deadline).unwrap();
+    let mut noted = Noted::default();
+    assert!(io::copy(&mut body, &mut noted).is_err());
+    assert!(noted.bytes as u64 <= MAX_SOURCE_BYTES, "{}", noted.bytes);
 }
 
 #[test]
-fn a_directory_build_takes_the_listed_stream_as_it_is() {
-    let stream = one_tar("bin/run.sh", b"echo hi\n");
-    assert_eq!(
-        tar_of(
-            stream.clone(),
-            internal::NodeToolkitFormat::Directory,
-            true,
-            "x"
-        )
-        .unwrap(),
-        stream
-    );
+fn an_image_that_is_not_a_file_of_its_own_is_not_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let child = child(dir.path());
+    let secret = dir.path().join("secret");
+    std::fs::write(&secret, b"key").unwrap();
+    let image = dir.path().join("image");
+    std::os::unix::fs::symlink(&secret, &image).unwrap();
+    assert!(child.take(&image).is_err(), "a link");
+    std::fs::remove_file(&image).unwrap();
+    std::fs::hard_link(&secret, &image).unwrap();
+    assert!(child.take(&image).is_err(), "another name of a file");
+    std::fs::remove_file(&secret).unwrap();
+    child.take(&image).unwrap();
+    assert!(child.take(dir.path()).is_err(), "a directory");
 }

@@ -6,8 +6,8 @@ use std::any::Any;
 use std::time::Duration;
 
 use agentrun_error::{
-    Condition, ErrorExt, InternalCode, OperationKind, PublicAnswer, PublicCode, StatusCode,
-    stack_trace_debug,
+    Condition, ErrorExt, InternalCode, OperationKind, PUBLIC_DETAIL_MAX, PublicAnswer, PublicCode,
+    StatusCode, bounded, stack_trace_debug,
 };
 use agentrun_identity::SandboxId;
 use agentrun_internal_api::models::InternalErrorCode;
@@ -43,6 +43,8 @@ pub enum ApiError {
         message: String,
         sandbox_ids: Vec<SandboxId>,
         retry_after: Option<Duration>,
+        /// When the last replica of a sandbox was committed whose owner does not answer.
+        replicated_at: Option<i64>,
         #[snafu(implicit)]
         location: Location,
     },
@@ -52,7 +54,10 @@ pub enum ApiError {
     Answered {
         peer: Peer,
         code: InternalErrorCode,
+        /// What it says to the operator: logged, and never in a public body.
         message: String,
+        /// What it says to the tenant.
+        detail: Option<String>,
         retryable: bool,
         retry_after: Option<Duration>,
         #[snafu(implicit)]
@@ -66,15 +71,6 @@ pub enum ApiError {
         reason: String,
         /// Whether the peer may have received the call.
         sent: bool,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    /// A body of an internal route that does not decode as its model.
-    #[snafu(display("the {what} does not decode"))]
-    Decode {
-        what: &'static str,
-        source: agentrun_internal_api::boundary::DecodeError,
         #[snafu(implicit)]
         location: Location,
     },
@@ -177,6 +173,7 @@ impl ApiError {
             message: message.into(),
             sandbox_ids: Vec::new(),
             retry_after: None,
+            replicated_at: None,
         }
         .build()
     }
@@ -198,6 +195,14 @@ impl ApiError {
         self
     }
 
+    /// The refusal with the time of the last replica of the sandbox, in Unix milliseconds.
+    pub fn with_replicated_at(mut self, at_ms: i64) -> Self {
+        if let ApiError::Refused { replicated_at, .. } = &mut self {
+            *replicated_at = Some(at_ms);
+        }
+        self
+    }
+
     /// The refusal advising a wait before a retry.
     pub fn with_retry_after(mut self, wait: Duration) -> Self {
         match &mut self {
@@ -207,6 +212,48 @@ impl ApiError {
             _ => {}
         }
         self
+    }
+
+    /// The same failure for another caller that waited for one question.
+    pub fn for_another(&self) -> Self {
+        match self {
+            ApiError::Answered {
+                peer,
+                code,
+                message,
+                detail,
+                retryable,
+                retry_after,
+                location,
+            } => ApiError::Answered {
+                peer: peer.clone(),
+                code: *code,
+                message: message.clone(),
+                detail: detail.clone(),
+                retryable: *retryable,
+                retry_after: *retry_after,
+                location: *location,
+            },
+            ApiError::Unreachable {
+                peer,
+                reason,
+                sent,
+                location,
+            } => ApiError::Unreachable {
+                peer: peer.clone(),
+                reason: reason.clone(),
+                sent: *sent,
+                location: *location,
+            },
+            other => ApiError::Refused {
+                answer: other.public_answer(OperationKind::Other),
+                message: other.public_message(OperationKind::Other),
+                sandbox_ids: other.sandbox_ids().to_vec(),
+                retry_after: other.retry_after(),
+                replicated_at: other.replicated_at(),
+                location: snafu::location!(),
+            },
+        }
     }
 
     /// The public answer of the error for an operation of `kind`. An internal code that never
@@ -227,6 +274,15 @@ impl ApiError {
         match self {
             ApiError::Refused { sandbox_ids, .. } => sandbox_ids,
             _ => &[],
+        }
+    }
+
+    /// When the last replica was committed of a sandbox whose owner does not answer, in Unix
+    /// milliseconds.
+    pub fn replicated_at(&self) -> Option<i64> {
+        match self {
+            ApiError::Refused { replicated_at, .. } => *replicated_at,
+            _ => None,
         }
     }
 
@@ -255,19 +311,106 @@ impl ApiError {
         }
     }
 
-    /// The text a public body carries: the refusal's own message, and for a failure the server
-    /// does not classify, a fixed text (the cause is logged, never answered).
+    /// Whether a repeat gets the same refusal: somebody decided it, and says that it is not one to
+    /// try again. A call without an answer is not final, whatever became of it.
+    pub fn is_final(&self) -> bool {
+        matches!(self, ApiError::Refused { .. } | ApiError::Answered { .. })
+            && !self.public_answer(OperationKind::Other).retryable
+    }
+
+    /// The text a public body carries: the refusal's own message, what a peer wrote for the
+    /// tenant, or the fixed text of the code. The cause is logged, never answered.
     pub fn public_message(&self, kind: OperationKind) -> String {
         let answer = self.public_answer(kind);
         match self {
             ApiError::Refused { message, .. } => message.clone(),
-            ApiError::Answered { message, .. } if answer.code != PublicCode::Internal => {
-                message.clone()
-            }
+            ApiError::Answered {
+                peer, code, detail, ..
+            } => peer_message(*code, answer, detail.as_deref(), Some(peer)),
+            _ if answer == PublicAnswer::DEPENDENCY_AWAY => DEPENDENCY_AWAY.to_owned(),
             _ => generic_message(answer.code).to_owned(),
         }
     }
+
+    /// Logs what the answer does not say: a peer's own text, at `warn` where the answer is a
+    /// failure of the cell and at `info` where it is a refusal; and the cause of every other
+    /// failure.
+    pub fn note(&self, kind: OperationKind) {
+        let answer = self.public_answer(kind);
+        let request_id = agentrun_telemetry::current_request_id().map(tracing::field::display);
+        match self {
+            ApiError::Answered {
+                peer,
+                code,
+                message,
+                ..
+            } => {
+                let message = bounded(message, LOGGED_MESSAGE_MAX);
+                if self.is_peer_credential_refused() {
+                    tracing::error!(request_id, %peer, %code, ?message, "a peer refused this server's credential");
+                } else if answer.status.0 >= 500 {
+                    tracing::warn!(request_id, %peer, %code, ?message, "a peer failed a request");
+                } else {
+                    tracing::info!(request_id, %peer, %code, ?message, "a peer refused a request");
+                }
+            }
+            ApiError::Refused { .. } if answer.code != PublicCode::Internal => {}
+            _ if answer.code == PublicCode::Internal
+                || answer == PublicAnswer::DEPENDENCY_AWAY
+                || self.is_unreachable() =>
+            {
+                tracing::warn!(request_id, error = ?self, "a request failed");
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether a peer refused the credential of this server.
+    pub fn is_peer_credential_refused(&self) -> bool {
+        matches!(self, ApiError::Answered { code, detail, .. }
+            if refuses_the_caller(*code, detail.as_deref()))
+    }
 }
+
+/// The bytes of a peer's message that are logged.
+const LOGGED_MESSAGE_MAX: usize = 1_024;
+
+/// Whether `code` judges the credential of a peer's caller, which is this server and never the
+/// tenant: this server admitted the tenant itself. A peer that forbids what the tenant asks says
+/// so to the tenant, in `detail`.
+fn refuses_the_caller(code: InternalErrorCode, detail: Option<&str>) -> bool {
+    match code {
+        InternalErrorCode::Unauthenticated => true,
+        InternalErrorCode::Forbidden => detail.is_none(),
+        _ => false,
+    }
+}
+
+/// The text a tenant reads of a peer's refusal `code`, answered as `answer`: `detail`, which the
+/// peer wrote for it, or a fixed text. A detail that is too long or names the node that wrote it
+/// is not used, and a failure of the cell is never explained.
+pub fn peer_message(
+    code: InternalErrorCode,
+    answer: PublicAnswer,
+    detail: Option<&str>,
+    peer: Option<&Peer>,
+) -> String {
+    let named = |text: &str| matches!(peer, Some(Peer::Node(node)) if text.contains(node.as_str()));
+    // A peer without room says so itself. Any other code answered this way is a failure of it.
+    let is_away =
+        answer == PublicAnswer::DEPENDENCY_AWAY && code != InternalErrorCode::CapacityUnavailable;
+    if is_away {
+        return DEPENDENCY_AWAY.to_owned();
+    }
+    detail
+        .filter(|text| answer.code != PublicCode::Internal && !text.is_empty())
+        .filter(|text| text.len() <= PUBLIC_DETAIL_MAX && !named(text))
+        .unwrap_or_else(|| generic_message(answer.code))
+        .to_owned()
+}
+
+/// The text where something the request needs does not answer: which one is in the log.
+pub const DEPENDENCY_AWAY: &str = "the control plane cannot answer this now; ask again";
 
 /// The text of a code whose cause the body does not name.
 pub fn generic_message(code: PublicCode) -> &'static str {
@@ -279,21 +422,50 @@ pub fn generic_message(code: PublicCode) -> &'static str {
             "a side effect may have happened and cannot be proven"
         }
         PublicCode::Restoring => "a restore of the sandbox is pending",
-        _ => "the server could not complete the request",
+        PublicCode::InvalidRequest => "the request is not valid",
+        PublicCode::UnsupportedCombination => {
+            "the request combines what cannot be combined, or asks what is not offered here"
+        }
+        PublicCode::Unauthenticated => "the credential does not verify",
+        PublicCode::Forbidden => "the tenant or its credential is revoked",
+        PublicCode::NotFound => "no such resource",
+        PublicCode::LifecycleConflict => "the resource's state does not accept the request",
+        PublicCode::IdempotencyConflict => "the key was used with another request",
+        PublicCode::OperationSuperseded => "a newer operation replaced this one",
+        PublicCode::ExplicitResumeRequired => "the sandbox is paused: resume it first",
+        PublicCode::RevisionGap => "the revision is no longer held: read the operation again",
+        PublicCode::SnapshotNotReady => "the checkpoint is not ready",
+        PublicCode::NotCapturable => {
+            "the sandbox's mounts, disks or devices do not allow a capture now"
+        }
+        PublicCode::Gone => "the sandbox ended",
+        PublicCode::SandboxNotReady => "the guest did not become ready",
+        PublicCode::QuotaExceeded => "a limit of the tenant is reached",
+        PublicCode::RateLimited => "the tenant sends requests too fast",
+        PublicCode::SnapshotNotRestorable => "no node can restore the checkpoint now",
+        PublicCode::PublicationFailed => "the publication failed",
+        PublicCode::CreateOutcomeAmbiguous => {
+            "an attempt of the create may still run: delete the sandboxes the answer lists"
+        }
+        PublicCode::Internal => "the server could not complete the request",
     }
 }
 
 /// The status of an internal error body a peer answered: a code with a public spelling keeps its
 /// row (and the condition its retryability names); any other is an internal code whose answer
-/// depends on the operation that met it.
-pub fn peer_status(code: InternalErrorCode, retryable: bool) -> StatusCode {
+/// depends on the operation that met it. A peer that refuses the credential of this server is a
+/// fault of the cell: the tenant's own was admitted, and no retry mends it.
+pub fn peer_status(code: InternalErrorCode, detail: Option<&str>, retryable: bool) -> StatusCode {
+    if refuses_the_caller(code, detail) {
+        return StatusCode::Public(PublicCode::Internal.answer());
+    }
     let text = code.to_string();
     if let Ok(public) = text.parse::<PublicCode>() {
         let answer = match (public, retryable) {
             (PublicCode::LifecycleConflict, true) => public.answer_when(Condition::TransientState),
             (PublicCode::SnapshotNotReady, true) => public.answer_when(Condition::BeingPrepared),
             (PublicCode::NotCapturable, true) => public.answer_when(Condition::BusyHolder),
-            (PublicCode::Internal, true) => public.answer_when(Condition::RetryableDependency),
+            (PublicCode::Internal, true) => PublicAnswer::DEPENDENCY_AWAY,
             _ => public.answer(),
         };
         return StatusCode::Public(answer);
@@ -301,7 +473,7 @@ pub fn peer_status(code: InternalErrorCode, retryable: bool) -> StatusCode {
     match text.parse::<InternalCode>() {
         Ok(internal) => StatusCode::Internal(internal),
         Err(_) => StatusCode::Public(if retryable {
-            PublicCode::Internal.answer_when(Condition::RetryableDependency)
+            PublicAnswer::DEPENDENCY_AWAY
         } else {
             PublicCode::Internal.answer()
         }),
@@ -313,15 +485,15 @@ impl ErrorExt for ApiError {
         match self {
             ApiError::Refused { answer, .. } => StatusCode::Public(*answer),
             ApiError::Answered {
-                code, retryable, ..
-            } => peer_status(*code, *retryable),
+                code,
+                detail,
+                retryable,
+                ..
+            } => peer_status(*code, detail.as_deref(), *retryable),
             ApiError::Unreachable { peer, .. } => match peer {
                 Peer::Node(_) => StatusCode::Public(PublicCode::OwnerUnavailable.answer()),
-                Peer::Store => StatusCode::Public(
-                    PublicCode::Internal.answer_when(Condition::RetryableDependency),
-                ),
+                Peer::Store => StatusCode::Public(PublicAnswer::DEPENDENCY_AWAY),
             },
-            ApiError::Decode { source, .. } => source.status_code(),
             ApiError::Derived { source, .. } => source.status_code(),
             ApiError::Placement { source, .. } => source.status_code(),
             ApiError::Seal { source, .. } => source.status_code(),
@@ -349,6 +521,7 @@ impl ErrorExt for ApiError {
 
 /// The facade's error of a native operation that failed with `error`.
 pub fn native(error: ApiError, kind: OperationKind) -> agentrun_cp_e2b::NativeError {
+    error.note(kind);
     let answer = error.public_answer(kind);
     let mut native = agentrun_cp_e2b::NativeError::refused(answer, error.public_message(kind))
         .with_sandbox_ids(error.sandbox_ids().to_vec());

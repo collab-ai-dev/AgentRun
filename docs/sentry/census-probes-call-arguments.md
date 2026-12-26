@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The five census workloads `callargs-probe`, `waits-probe`, `fd-args-probe`, `path-args-probe` and `rw-args-probe`: each check they make of a call's arguments against the guest kernel, with its exact output line, its call and its answer |
 | Owner area | sentry |
 | Depends on | [sentry/census-probes.md](census-probes.md), [sentry/gates.md](gates.md#the-census), [census/workloads.tsv](census/workloads.tsv), [census/known-differences.tsv](census/known-differences.tsv) |

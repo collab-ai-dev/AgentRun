@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The node's control process: its start order, its APIs, the engine and its primitives, the lanes and thread bounds, background work, health, node identity, credentials and the control-plane link |
 | Owner area | node |
 | Depends on | [node/README.md](README.md), [node/store.md](store.md), [node/restart-and-adoption.md](restart-and-adoption.md), [lifecycle/README.md](../lifecycle/README.md), [contracts/node-control.md](../contracts/node-control.md) |
@@ -165,7 +165,7 @@ sandbox, binds the control listener and serves nothing (which refuses a warm-up 
 control process), starts no pool refill, no control-plane client and no placement, gives the set to
 the owners a push gives it to, reads where the set stands every 2 s until it is complete, the
 deadline passes or a stop arrives, prints the last report as JSON and exits zero only when the set
-is complete. An item is complete when it is held or refused ([operations/runbooks.md](../operations/runbooks.md#warm-up-a-node)).
+is complete. An item is complete when it is held or refused; a held template's item names the tools image and the kernel held with it (`tools`) and the startup checkpoints the control process lays out and fills once it runs (`startups_to_fill`) ([operations/runbooks.md](../operations/runbooks.md#warm-up-a-node)).
 
 ## APIs
 
@@ -266,8 +266,8 @@ isolates no CPU, disk queue or network bandwidth, which is a qualification measu
 
 ## Health
 
-- `/livez` answers `200` while the node makes progress, and `503` when a start step, a settling
-check or the backing keeper has not moved for `node.progress_stall_secs` (300, range 60 to 3600).
+- `/livez` answers `200` while the engine runs, and `503` once it stopped. That a start step, a settling
+check or the backing keeper has not moved for 300 s turns it to `503` too is not built.
 
 - `/readyz` answers `200` only in the serving phase. Both carry the phase, the fence reasons, the
 counts of unanswered and retrying sandboxes, the current step, `traffic_degraded` and the age of
@@ -334,9 +334,15 @@ Its other calls read: the peers that hold ranges (every 2 s), and the network po
 contents. Each cycle the node publishes its state snapshot on the fact streams that consumers
 dialed ([contracts/fact-plane.md](../contracts/fact-plane.md)). The cycle writes nothing to the
 store. A transport failure never drops a registered node back to registering; only a typed
-`node_registration_required` answer does. The same client is the archive authority: archive commit,
-handoff commit, abandon, artifact index batches, archive failure reports, handoff rounds, replica
+`node_registration_required` answer does, which the API server gives a node whose registration the
+store lost ([control-plane/facts.md](../control-plane/facts.md#incarnation-fencing)). The same client is the archive authority: archive commit,
+handoff commit, abandon, archive failure reports, handoff rounds, replica
 commits and releases.
+
+**The catalog of network policies** is taken page by page, and each answer is checked as a whole first. One that is refused changes nothing, and the node asks again:
+it is of another tenant, it names a version twice with two states, or a version it names has another content digest than the node holds. The state of a version only
+rises, from active over retired to revoked, whatever epoch or revision the answer has: a store that was loaded from an older copy undoes no revocation that a node
+knows. The cursor moves only with the answer to the request that was sent from it, so a late page adds states and nothing else.
 
 ## Invariants
 

@@ -13,8 +13,8 @@ use agentrun_sdk::models::{
     boot_source,
 };
 use agentrun_sdk::{
-    AmbiguousCreate, BodyCode, Client, DataPlaneCode, Error, ErrorExt, OperationEvent, PublicCode,
-    RetryPolicy, SandboxId, models,
+    AmbiguousCreate, BodyCode, Client, DataPlaneCode, Error, ErrorExt, PublicCode, RetryPolicy,
+    SandboxId, models,
 };
 use serde_json::json;
 use support::{Counter, Mock, OPERATION, Reply, SANDBOX, error, ok, retry_after, status};
@@ -392,13 +392,12 @@ fn operation(state: OperationState, revision: u64) -> Operation {
 }
 
 #[tokio::test]
-async fn an_operation_s_events_are_its_snapshots_until_a_revision_gap() {
+async fn an_operation_s_events_are_its_snapshots() {
     let first = serde_json::to_string(&operation(OperationState::Running, 3)).unwrap();
     let second = serde_json::to_string(&operation(OperationState::Succeeded, 4)).unwrap();
     let body = format!(
         ": keep-alive\n\nevent: operation\nid: 3\ndata: {first}\n\n\
-         event: operation\nid: 4\ndata: {second}\n\nevent: future_kind\ndata: x\n\n\
-         event: revision_gap\n\nevent: operation\nid: 9\ndata: {second}\n\n"
+         event: operation\nid: 4\ndata: {second}\n\nevent: future_kind\ndata: x\n\n"
     );
     let mock = Mock::start(move |_| Reply::Typed {
         status: 200,
@@ -411,20 +410,12 @@ async fn an_operation_s_events_are_its_snapshots_until_a_revision_gap() {
         .operation_events(id, Some(2))
         .await
         .unwrap();
-    let Some(Ok(OperationEvent::Snapshot(snapshot))) = events.next().await else {
-        panic!("a snapshot");
-    };
+    let snapshot = events.next().await.unwrap().unwrap();
     assert_eq!(snapshot.revision, 3);
     assert_eq!(events.last_event_id(), Some(3));
-    let Some(Ok(OperationEvent::Snapshot(snapshot))) = events.next().await else {
-        panic!("a snapshot");
-    };
+    let snapshot = events.next().await.unwrap().unwrap();
     assert_eq!(snapshot.state, OperationState::Succeeded);
     assert!(agentrun_sdk::is_terminal(snapshot.state));
-    assert!(matches!(
-        events.next().await,
-        Some(Ok(OperationEvent::RevisionGap))
-    ));
     assert!(events.next().await.is_none());
     assert_eq!(events.last_event_id(), Some(4));
     let recorded = mock.only();
@@ -437,7 +428,22 @@ async fn an_operation_s_events_are_its_snapshots_until_a_revision_gap() {
 }
 
 #[tokio::test]
-async fn a_stale_last_event_id_is_a_revision_gap_answer() {
+async fn the_events_of_an_operation_whose_end_is_known_are_none() {
+    let mock = Mock::start(|_| Reply::Typed {
+        status: 204,
+        content_type: "text/event-stream",
+        body: String::new(),
+    })
+    .await;
+    let mut events = client(&mock, 3)
+        .operation_events(OPERATION, Some(4))
+        .await
+        .unwrap();
+    assert!(events.next().await.is_none());
+}
+
+#[tokio::test]
+async fn a_last_event_id_ahead_of_the_operation_is_a_revision_gap_answer() {
     let mock = Mock::start(|_| error(409, "revision_gap", false)).await;
     let id = OPERATION;
     let error = client(&mock, 3)

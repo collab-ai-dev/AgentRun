@@ -7,6 +7,8 @@
 //! - [`Pager`] walks a list by its `next_cursor`.
 //! - [`data_plane`] reaches a guest through owner ingress with a connect ticket: the agent's
 //!   stream (exec, PTY sessions, file transfers) and guest ports.
+//! - [`Client::desktop_open`] and its siblings open and close a Windows guest's desktop for a
+//!   [`DesktopGrant`] that the caller saved first.
 //!
 //! The client starts no runtime of its own: it runs inside the caller's Tokio runtime.
 
@@ -14,6 +16,7 @@
 
 mod client;
 pub mod data_plane;
+mod desktop;
 mod endpoint;
 mod error;
 mod operations;
@@ -27,6 +30,10 @@ mod toolkits;
 mod transport;
 
 pub use agentrun_api::models;
+pub use agentrun_desktop_protocol::{
+    BrowserOrigin, CertificateDescriptor, CertificatePin, DesktopGrant, DesktopState, GrantId,
+    HelperExit,
+};
 pub use agentrun_domain::IdempotencyKey;
 pub use agentrun_error::{BodyCode, DataPlaneCode, ErrorBody, ErrorExt, PublicCode};
 pub use agentrun_identity::{SandboxId, TemplateName, Uuid};
@@ -34,9 +41,10 @@ pub use client::{
     AmbiguousCreate, Client, ClientBuilder, IDEMPOTENCY_KEY_HEADER, IDEMPOTENCY_REPLAYED_HEADER,
     REQUEST_ID_HEADER,
 };
+pub use desktop::{DesktopLink, HELPER_TIMEOUT, new_desktop_grant};
 pub use endpoint::Endpoint;
 pub use error::{Error, Result};
-pub use operations::{OperationEvent, OperationEvents, is_terminal};
+pub use operations::{OperationEvents, is_terminal};
 pub use page::{Page, PageQuery, Pager};
 pub use policies::{PolicyQuery, Published};
 pub use retry::RetryPolicy;

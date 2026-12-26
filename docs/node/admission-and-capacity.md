@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The node as the final authority on its capacity: what it sells, the capacity ledger and how every start, step, offer and hold passes it, host memory admission, the restore gate, planning a start, host pressure, the placement actor, typed refusals, invariants, failures and settings |
 | Owner area | node |
 | Depends on | [node/store.md](store.md), [contracts/placement.md](../contracts/placement.md), [control-plane/facts.md](../control-plane/facts.md), [node/control-process.md](control-process.md#admission-fence) |
@@ -236,8 +236,8 @@ A **create of a scheduler** is judged before it is answered, in order: protocol 
 operation, where the node knows it (below); `not_after`; scheduling domain (`sender_mismatch`); the workload's size and the
 shape (one sandbox slot, integral non-zero vCPU, memory and disk); the constraints, by the same function the scheduler
 filters by (`node_infeasible` with a subject and the holdings revision); the size of the empty node (`static_infeasible`);
-the drain; the meanings of the resources (`catalog_incompatible`); the network policies its workload names, which the node
-fetches where it lacks them; a place among `placement_workers + worker_queue_capacity` creates (`node_busy`, retry after
+the drain; the meanings of the resources (`catalog_incompatible`); the network policies its workload names, as far as the
+node holds them; a place among `placement_workers + worker_queue_capacity` creates (`node_busy`, retry after
 1 s); and last the room with the host's memory (`capacity_unavailable`), or the offer it redeems. **Only then the node
 answers `creating`, with the capacity revision of the first report that holds the create.** Nothing before the last check
 holds anything, so a caller that goes away leaves nothing behind; after it, a task of the node's own runs the create, which
@@ -255,15 +255,21 @@ searches the store for a row the index does not hold.
 
 A start of a template the node does not hold goes first to the **prepare
 stage**, which pulls the template's manifests (one flight per template, 8 pulls per origin, a busy answer about the origin
-past that) and lays out a restore's closure beside it, as tasks that hold no worker.
+past that) and lays out a restore's closure beside it, as tasks that hold no worker. The same holds for a start that names a
+network policy the node does not hold: its answer is `creating`, and its own task reads the policy of the cell within the
+create's budget, before it takes a worker. So a cell that answers slowly costs the starts that need it their time and no other
+start anything. A read the cell did not answer refuses the create `node_fault` with the subject `network_policy`, which counts
+against the node for that tenant alone; a policy the cell does not keep fails it as `node_infeasible`.
 
 A **wait ticket** reserves nothing and is judged as a create is, by what the node is. The ticket of an operation the node
 already holds is answered with it (`ticket_committed`). Tickets queue by scheduling class (the resource digest), ordered by
-(arrival, operation); in each turn the actor promotes the earliest head that fits (or that warm stock of its key serves),
+(arrival, operation). In each turn the actor first offers idle warm stock to the earliest ticket that names its key: stock takes no room,
+so its ticket waits behind no other. It then promotes the earliest head of a class that fits,
 reserves the room in the ledger (what the create will be charged: guest, overhead, disk, and the network slot when the
 ticket's resources ask for one) while the host's memory and disks would take the start, and sends the ticket's scheduler a
 **ready offer** with a fence and a TTL of 2 s ± 200 ms on the node's monotonic clock; the jitter follows from the operation.
-**An offer that lapses ends its ticket** (`ticket_expired`): its scheduler may queue the operation again. A scheduler with no
+A ticket with a live offer waits no longer: it counts among the live
+offers and not against the places of its scheduler and its tenant. **An offer that lapses ends its ticket** (`ticket_expired`): its scheduler may queue the operation again. A scheduler with no
 channel is offered nothing: its live offers go back when its channel ends, and its tickets when none came back within an
 offer's TTL. A rising drain fence evicts every ticket and offer; tickets expire at `min(not_after, now + 30 s)`. [contracts/placement.md](../contracts/placement.md) holds the messages.
 
@@ -343,7 +349,7 @@ its request said.
 | `node.placement_workers` | 0: as many as the starts lane, one for each CPU, from 32 to 256 |
 | `node.lanes.starts` | 0: one for each CPU, from 32 to 256 ([node/control-process.md](control-process.md#threads-and-bounds)) |
 | `node.lanes.reads`, `mutations`, `background` | 16, 64, 8 |
-| `node.placement.worker_queue_capacity`, `mailbox_capacity`, `event_capacity` | 256, 256, 1,024 |
+| `node.placement.worker_queue_capacity`, `event_capacity` | 256, 1,024 |
 | `node.placement.tickets`, `tickets_per_scheduler`, `tickets_per_tenant` | 256, 128, 64 |
 | `node.placement.live_offers`, `scheduling_classes` | 256, 256 |
 | `capacity.cpu.overcommit`, `reserved` | 20.0, 1 |

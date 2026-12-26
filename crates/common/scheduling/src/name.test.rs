@@ -33,3 +33,22 @@ fn names_order_by_their_text_whenever_they_were_met() {
     let texts: Vec<_> = sorted.iter().map(Name::as_str).collect();
     assert_eq!(texts, ["disk", "memory", "network", "sandbox", "vcpu"]);
 }
+
+/// A text met while the table was full is owned, and the same text may be kept elsewhere: the two are
+/// one name, or a vector would hold a resource twice.
+#[test]
+fn a_kept_name_and_an_owned_one_of_the_same_text_are_one_name() {
+    static NAMES: Names = Names::new(&MET);
+    let hash = |name: &Name| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        name.hash(&mut hasher);
+        hasher.finish()
+    };
+    let (kept, own) = (NAMES.name("disk"), Name::Own("disk".into()));
+    assert!(matches!(kept, Name::Kept(_)));
+    assert!(kept == own && own == kept);
+    assert!(kept.cmp(&own).is_eq() && own.partial_cmp(&kept).unwrap().is_eq());
+    assert_eq!(hash(&kept), hash(&own));
+    let other = Name::Own("memory".into());
+    assert!(kept != other && kept < other);
+}

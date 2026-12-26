@@ -146,16 +146,8 @@ teardown() {
   acc_scratch_destroy "${firecracker}"
   acc_cgroup_tree_destroy "${report_dir}/node.log"
   acc_native_net_destroy "${report_dir}/node.log"
-  local unported
-  if unported="$(acc_unported_list)"; then
-    acc_note "not yet ported: ${unported}"
-  fi
-  if (( ACC_FAILURES > 0 )); then
-    acc_note "RESULT  ${ACC_FAILURES} step(s) failed; report in ${report_dir}"
-    exit 1
-  fi
-  acc_note "RESULT  overlay-template acceptance passed; report in ${report_dir}"
-  exit 0
+  acc_result "overlay-template acceptance" "${report_dir}"
+  exit $?
 }
 
 acc_scratch_create "${image}" "${mount_dir}" "${size}"
@@ -289,7 +281,6 @@ def record(artifact_id, digest, origin, durable, copies, lowers, tools):
         "level": "head",
         "flat_disk": False,
         "flat_memory": False,
-        "runtime": {},
         "tools": tools,
     }
 
@@ -741,8 +732,12 @@ publish() { # <new version> <sandbox> <source version>
   printf '%s\n' "${manifest}" > "${versions}/${version}.manifest"
   verdicts "${version} published as" < <(drill published-as "${versions}/${version}.published.json" \
     "${versions}/${source}.layers" "${snapshot}" "${mount_dir}/versions/${version}/blobs")
-  acc_unported "${version}: the disk its cut was taken from" \
-    "the node's one line of a publication is 'a sandbox's change encoded', which names no disk"
+  encoded="$(acc_log_plain "${report_dir}/node.log" | grep -F "a sandbox's change encoded" | tail -1)"
+  if [[ "${encoded}" =~ \ disk=\"([^\"]+)\"\ over=\"(device|file)\" ]]; then
+    acc_pass "${version}: its cut was taken from the disk ${BASH_REMATCH[1]}, over a base read from its ${BASH_REMATCH[2]}"
+  else
+    acc_fail "${version}: the node named no disk its cut was taken from: ${encoded:-no line}"
+  fi
   drill source-of-publication "${versions}/${version}.published.json" "${origin_id}" "${versions}/tools.json" \
     "${versions}/${version}.source.json"
 }

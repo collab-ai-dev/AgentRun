@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The network process's data-plane listener: its transports, the routes it serves, the order of its checks, the route table and how a session meets a sandbox's state, sessions bound to a run, wake of a paused sandbox, the SDK route, desktop routes, the hot upgrade, logging and settings |
 | Owner area | node |
 | Depends on | [node/network/README.md](README.md), [contracts/tickets.md](../../contracts/tickets.md), [control-plane/ingress.md](../../control-plane/ingress.md), [guest/linux-agent.md](../../guest/linux-agent.md#vsock-ports) |
@@ -15,9 +15,32 @@ keys are none of its business). Transports: `loopback-cleartext` (default, a pub
 or TLS ([security/isolation.md](../../security/isolation.md#transport-between-processes)). It serves HTTP/1.1,
 and HTTP/2 with extended CONNECT (RFC 8441): the public ingress keeps HTTP/2 connections to a TLS owner, and an
 upgrade arrives as a CONNECT stream whose `:protocol` names it. The owner turns it into the HTTP/1.1 `GET` with
-`Upgrade` it stands for before it checks anything, and answers the guest's `101` as `200`. A connection carries
-up to 4,096 streams and is pinged every 20 s. Every accepted connection sets `TCP_NODELAY`
+`Upgrade` it stands for before it checks anything, and answers the guest's `101` as `200`. There a `200` says that the tunnel is open, so a guest
+that answers without switching is marked with its own status in `x-agentrun-not-switched`, and a `2xx` of it travels as `501`; the public ingress
+gives the client the guest's answer. A connection carries
+up to 4,095 streams and is pinged every 20 s. Up to 4,096 of them may be reset before the process accepted them; one more ends the
+connection. The HTTP/2 library ends it at 21, which guards a listener that strangers reach: here twenty clients that give up while the process
+gets no processor would cut the streams of every other sandbox on the connection. Every accepted connection sets `TCP_NODELAY`
 ([security/isolation.md](../../security/isolation.md#transport-between-processes)).
+
+At most `max_node_connections` + 1,024 connections are open; the next one waits in the kernel's backlog until one ends. A connection that does
+not say within `handshake_timeout_ms` whether it speaks HTTP/1.1 or HTTP/2 is closed.
+
+A refusal given before the body of an HTTP/1.1 request was read reaches a peer that is still sending: the connection closes its own side first, and
+takes what still comes for at most 10 s ([control-plane/ingress.md](../../control-plane/ingress.md#connections-of-clients)).
+
+**One stream stops only itself.** The streams of a connection belong to many tenants. Both ends of this hop give each stream a window of
+512 KiB and the connection the largest window there is, 2^31 - 1 bytes, which is above all stream windows together; a sender keeps at most
+128 KiB of a stream that its connection does not take. With the HTTP library's windows, two uploads that nobody read stopped every stream of the
+connection. Evidence (AgentRun): M-357.
+
+Both ends of the hop, and the owner's client to the guest, take heads of the same size, so that a request passes a TLS owner as it passes a cleartext one
+([control-plane/ingress.md](../../control-plane/ingress.md#heads)).
+
+Bytes that nobody reads then wait in the process. A stream is stalled when bytes for its reader are ready and the reader took none for
+30 s. One sandbox has at most 64 stalled streams and the process 1,024; past either the one that stands still for the longest time ends
+(`agentrun_net_stalled_streams_total`). The public ingress does the same for the streams its clients do not read
+(`agentrun_ingress_stalled_streams_total`). A tunnel that is quiet both ways is not stalled.
 
 **Owner ingress is the final authority on whether this node holds a sandbox.** The public ingress routes by a
 hint; a wrong hint costs one `not_here` and a retry.
@@ -55,15 +78,29 @@ The agent, port, internal and desktop routes all wait here.
 
 8. Relay bytes. An agent stream ends when either peer is silent for `agent_silence_secs` (45; both ends send a
 keepalive after 15 s of quiet, so this judges liveness, never whether a command prints). A port stream
-ends after `stream_idle_timeout_secs` (610) with no byte either way.
+ends after `stream_idle_timeout_secs` (610) with no byte either way. Its caller may name another bound in `x-agentrun-stream-idle-secs`, 60 to
+86,400, of which the node grants at most `port_stream_idle_max_secs` (86,400): the desktop gateway does, for a desktop with a still picture sends
+nothing, and the gateway's own pings tell whether its browser is there. A stream held so to a real guest still echoed after 900 s without
+a byte, and one with no bound of its own had ended after 610 s ([M-374](../../provenance.md)). A silent answer to a plain request ends by
+the same bound (`agentrun_net_silent_exchanges_total`): a guest that says nothing more, or a client that stopped reading, holds no session for ever,
+and the sandbox may pause for idleness. **An event stream must send something at least every 10 minutes**; a comment line is enough.
 
-The owner strips `Authorization`, `Cookie` and the capability header before the guest, and regenerates
-`X-Forwarded-*` and `Forwarded`.
+The owner strips `Authorization`, `Cookie` and the capability header before the guest. It removes every header in which a client may claim
+where it came from (`Forwarded`, `X-Forwarded-For`, `-Proto`, `-Host`, `-Port` and `-Server`, `X-Real-IP`, `X-Client-IP`, `True-Client-IP`,
+`CF-Connecting-IP`, `Fastly-Client-IP`), and writes `X-Forwarded-For`, `-Proto`, `-Host`, `X-Real-IP` and `Forwarded` from the sealed metadata.
+
+**Failures toward the guest.** A dial that opened no stream to the guest port, or a guest that closed the stream before the
+request went, answers 503 `owner_unavailable`. Once the request went, no answer head within its bound or a broken connection answers
+504 `outcome_unknown`: the guest may have acted on it.
 
 **Responses.** Every answer from a guest, plain HTTP or the head of an upgrade, has its hop-by-hop headers removed with every
-header its `Connection` field names (except `Upgrade` on an upgrade), `Set-Cookie` removed, `x-agentrun-owner-not-here` removed
+header its `Connection` field names (except `Upgrade` on an upgrade), `Set-Cookie` removed, `x-agentrun-owner-not-here` and `x-agentrun-not-switched` removed
 (a guest cannot speak for the node that serves it, so only the owner's own `not_here` carries the marker, set to `1`), and
-`Referrer-Policy: no-referrer` added.
+`Referrer-Policy: no-referrer` added. The version is each hop's own: a guest that answers in HTTP/1.0 ends neither the node's connection
+nor the client's. Headers that act on a whole browser origin are removed too, because sandboxes share one on the path origin
+([control-plane/ingress.md](../../control-plane/ingress.md#origins)): `Service-Worker-Allowed`, `Clear-Site-Data`, `Strict-Transport-Security`, `Alt-Svc`,
+`Public-Key-Pins`, `Public-Key-Pins-Report-Only`, `NEL`, `Report-To`, `Reporting-Endpoints` and `Origin-Agent-Cluster`. `Sec-WebSocket-Accept` belongs to the key: a request that carries `Sec-WebSocket-Key`, over
+HTTP/2 too, gets the guest's value, and one without a key gets none, because the owner made the key the guest answered.
 
 ## The route table
 
@@ -184,10 +221,12 @@ run only at an upgrade failure or a stream's end: the relay loop adds no logging
 | `network.ingress.listen`, `advertise` | `127.0.0.1:8443` |
 | `network.ingress.transport` | `loopback-cleartext` |
 | `network.ingress.max_node_connections`, `max_sandbox_connections` | 65,536, 1,024 |
-| `network.ingress.handshake_timeout_ms`, `response_header_timeout_ms` | 5,000, 30,000; the handshake bound also bounds a wait for a route on its way to running |
-| `network.ingress.stream_idle_timeout_secs` | 610 |
+| `network.ingress.handshake_timeout_ms` | 5,000; it also bounds a wait for a route on its way to running, the dial of the guest and its forwarder's answer |
+| `network.ingress.response_header_timeout_ms` | 30,000, from the end of the request's body to the guest's response head |
+| `network.ingress.stream_idle_timeout_secs` | 610, for a port stream or an answer with no byte either way, and between two frames of a request's body |
+| `network.ingress.port_stream_idle_max_secs` | 86,400, the most that a caller may name in `x-agentrun-stream-idle-secs` |
 | `network.ingress.agent_silence_secs` | 45 (at least twice the keepalive interval) |
-| `network.ingress.forwarded_metadata_key_file`, `forwarded_metadata_max_age_secs` | `/etc/agentrun/ingress-forwarding.key`, 30 |
+| `network.ingress.forwarded_metadata_key_file`, `forwarded_metadata_max_age_secs` | `/etc/agentrun/ingress-forwarding.key`, 30; the file holds one key, or two while the cell changes it |
 
 A port stream reaches the guest through the vsock relay and the agent's forwarder, not through its NIC. Evidence
 (sandbox-lab): 980 MiB/s up and 661 MiB/s down at 2.1 and 2.6 vCPU seconds a GiB on a shared host, bounds

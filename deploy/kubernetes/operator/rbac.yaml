@@ -15,6 +15,10 @@ rules:
   - apiGroups: ["agentrun.io"]
     resources: ["sandboxes/status", "sandboxbatches/status"]
     verbs: ["get", "patch"]
+  # What the operator ended, told on the resource it ended it for. A repeat patches the first.
+  - apiGroups: ["events.k8s.io"]
+    resources: ["events"]
+    verbs: ["create", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

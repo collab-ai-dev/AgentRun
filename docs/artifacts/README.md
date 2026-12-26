@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | What an artifact is, its kinds and identities, the manifest and content identity, a sealed checkpoint and its digest, what a restore trusts, registry states, restore descriptor kinds, ownership and grants, the recovery binding, and what a node holds |
 | Owner area | artifacts |
 | Depends on | [contracts/identity.md](../contracts/identity.md#artifact-id), [artifacts/formats.md](formats.md), [artifacts/encode.md](encode.md), [artifacts/publication.md](publication.md), [artifacts/collection.md](collection.md), [artifacts/remote-reads.md](remote-reads.md) |
@@ -53,7 +53,7 @@ An **artifact manifest** describes one artifact's closure:
 | `artifact_id` | The artifact's ID |
 | `kind` | One of the kinds above |
 | `tenant_id` | The owner; must equal the tenant inside `artifact_id` |
-| `parent` | The parent content digest (64 lowercase hexadecimal digits), or `null` |
+| `parent` | The parent content digest (64 lowercase hexadecimal digits), or `null`. The store takes only the digest of the parent the record holds: nothing would keep another. A recovery checkpoint has none |
 | `blobs` | One entry per stored file, in this key order: `name`, `digest` (SHA-256 as 64 lowercase hexadecimal digits), `size`, `media_type`; sorted by name |
 
 A manifest is **frozen** by validating it, sorting its blobs, and encoding it as compact JSON with the keys in the order of the table above (not
@@ -119,9 +119,9 @@ The control store holds one state per artifact:
 | `sealed` | The closure is complete on the producing node | Only under the matching operation |
 | `ready` | The durable origin holds every object and the root that names them | Yes, by the access rule |
 | `held` | Only peer nodes hold the closure (a handoff's checkpoint); the record names the root and the holders | Only by the handoff's restore |
-| `deleting` | Released; reaches no durable object | No |
+| `deleting` | Released; an hour later it reaches no durable object | No |
 | `purging` | A collector's condemnation has taken the record on an origin | No |
-| `purged` | No origin holds anything for the record | No |
+| `purged` | A collector ended the record, or no origin ever held anything for it | No |
 
 State moves forward: `staging` → `sealed` → `ready` (or `held`), then `deleting` → `purging` →
 `purged`. The one step back is `purging` → `deleting`, when a collector gives up a condemnation and no

@@ -149,7 +149,11 @@ pub(crate) async fn pause(client: &Client, id: &SandboxId, body: Value) -> Resul
 }
 
 /// Pauses the sandbox with `body` and resumes it; it must run again.
-pub(crate) async fn pause_resume(client: &Client, id: &SandboxId, body: Value) -> Outcome {
+pub(crate) async fn pause_resume(client: &Client, id: &SandboxId, mut body: Value) -> Outcome {
+    // A tenant of a cell archives a pause that names no retention.
+    if let Some(body) = body.as_object_mut() {
+        body.entry("retention").or_insert(json!("node_local"));
+    }
     let paused = pause(client, id, body).await?;
     ensure!(paused == "paused", "the pause answers `{paused}`");
     let resumed = client
@@ -307,7 +311,7 @@ fn published_restore() -> Outcome {
         node: SHED_STEPS.to_owned(),
         ..CellSetup::default()
     })?;
-    let (client, template) = crate::r2::prepare_startup(&cell)?;
+    let (client, template) = crate::r2::prepare_startup(&cell, "base")?;
     let builder = (0..2)
         .find(|&at| sheds(&cell.nodes[at]) != (0, 0))
         .ok_or("neither node logged a shed of the build")?;
@@ -331,15 +335,10 @@ fn published_restore() -> Outcome {
             .ctx("a restore of the published checkpoint")?;
         let id = id_of(&created)?;
         let vmm = vmm_of(&cell.nodes[other], &id)?;
-        let base = memory_base(&vmm)
-            .ok_or_else(|| format!("the restore maps no memory file: {:?}", vmm.manifest.memory))?;
-        let kind = std::fs::metadata(&base)
-            .map_err(|e| format!("{}: {e}", base.display()))?
-            .file_type();
         ensure!(
-            std::os::unix::fs::FileTypeExt::is_block_device(&kind),
-            "the restore's memory {} is no device the remote process serves",
-            base.display()
+            crate::paged::stands_on_device(&vmm.manifest.memory),
+            "the restore's memory stands on no device the remote process serves: {:?}",
+            vmm.manifest.memory
         );
         let sum = pattern(&client, &id, PATTERN_WRITE).await?;
         pause_resume(&client, &id, json!({})).await?;

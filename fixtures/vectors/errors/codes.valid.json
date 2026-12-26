@@ -1,7 +1,7 @@
 [
   {
     "code": "invalid_request",
-    "http": "400",
+    "http": "400; 405 for a method the path does not serve, 408 for a body that does not arrive in time, 413 for a body past its route's limit",
     "retryable": "no"
   },
   {
@@ -122,6 +122,6 @@
   {
     "code": "internal",
     "http": "500",
-    "retryable": "no; 503 and yes where a dependency reports a retryable fault"
+    "retryable": "no"
   }
 ]

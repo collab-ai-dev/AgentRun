@@ -9,6 +9,7 @@
 //! drops what it cached of a changed directory.
 
 use crate::rpc::{Accept, CallRefusal, Xdr, XdrOut, accepted, denied, parse_call};
+use crate::store::MAX_FILE_BYTES;
 use crate::volume::{
     Attributes, Caller, CreateHow, Kind, MAX_NAME, SetAttributes, SetTime, Status, Time, Volume,
 };
@@ -541,7 +542,7 @@ async fn nfs(
             out.u32(MAX_IO).u32(MAX_IO).u32(4096);
             out.u32(MAX_IO).u32(MAX_IO).u32(4096);
             out.u32(64 << 10);
-            out.u64(u64::MAX >> 1);
+            out.u64(MAX_FILE_BYTES);
             out.u32(0).u32(1);
             // FSF3_HOMOGENEOUS | FSF3_CANSETTIME
             out.u32(0x0008 | 0x0010);

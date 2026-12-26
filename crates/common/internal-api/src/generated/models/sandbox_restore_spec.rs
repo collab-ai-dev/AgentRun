@@ -3,13 +3,15 @@
 use crate::models;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxRestoreSpec {
     #[serde(rename = "template_ref")]
     pub template_ref: String,
     #[serde(rename = "tools_image", skip_serializing_if = "Option::is_none")]
     pub tools_image: Option<String>,
+    #[serde(rename = "envd", skip_serializing_if = "Option::is_none")]
+    pub envd: Option<models::SandboxSdkDaemon>,
     #[serde(rename = "backend")]
     pub backend: models::NodeBackend,
     #[serde(rename = "cpu_template")]
@@ -60,6 +62,37 @@ pub struct SandboxRestoreSpec {
     pub diagnostics: Option<models::SandboxDiagnosticsRequest>,
 }
 
+impl std::fmt::Debug for SandboxRestoreSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxRestoreSpec")
+            .field("template_ref", &self.template_ref)
+            .field("tools_image", &self.tools_image)
+            .field("envd", &self.envd)
+            .field("backend", &self.backend)
+            .field("cpu_template", &self.cpu_template)
+            .field("resources", &self.resources)
+            .field("class", &self.class)
+            .field("limits", &self.limits)
+            .field("labels", &self.labels)
+            .field("effective_lifecycle", &self.effective_lifecycle)
+            .field("effective_network", &self.effective_network)
+            .field("created_at", &self.created_at)
+            .field("environment_revision", &self.environment_revision)
+            .field("environment_reader_gid", &self.environment_reader_gid)
+            .field("application", &self.application)
+            .field("env", &self.env.as_ref().map(|_| "(secret)"))
+            .field("vcpus_max", &self.vcpus_max)
+            .field("mem_resize", &self.mem_resize)
+            .field("mounts", &self.mounts)
+            .field("live_fs", &self.live_fs)
+            .field("toolkit_mounts", &self.toolkit_mounts)
+            .field("export_path", &self.export_path)
+            .field("exports", &self.exports)
+            .field("diagnostics", &self.diagnostics)
+            .finish()
+    }
+}
+
 impl SandboxRestoreSpec {
     pub fn new(
         template_ref: String,
@@ -76,6 +109,7 @@ impl SandboxRestoreSpec {
         SandboxRestoreSpec {
             template_ref,
             tools_image: None,
+            envd: None,
             backend,
             cpu_template,
             resources,

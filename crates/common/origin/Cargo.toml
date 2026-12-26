@@ -12,6 +12,7 @@ agentrun-artifact-format.workspace = true
 agentrun-error.workspace = true
 agentrun-identity.workspace = true
 agentrun-metrics.workspace = true
+agentrun-secret-file.workspace = true
 bytes.workspace = true
 crc32c.workspace = true
 hex.workspace = true
@@ -29,6 +30,7 @@ serde_json.workspace = true
 sha2.workspace = true
 snafu.workspace = true
 tokio.workspace = true
+tower.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

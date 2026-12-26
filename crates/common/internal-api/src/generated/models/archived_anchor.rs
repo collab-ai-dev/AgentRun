@@ -30,6 +30,8 @@ pub struct ArchivedAnchor {
     pub expires_at: i64,
     #[serde(rename = "updated_at")]
     pub updated_at: i64,
+    #[serde(rename = "resume_wanted", skip_serializing_if = "Option::is_none")]
+    pub resume_wanted: Option<bool>,
 }
 
 impl ArchivedAnchor {
@@ -60,6 +62,7 @@ impl ArchivedAnchor {
             restore_spec,
             expires_at,
             updated_at,
+            resume_wanted: None,
         }
     }
 }

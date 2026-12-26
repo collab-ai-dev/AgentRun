@@ -110,6 +110,7 @@ fn restore_body(
             },
             "created_at": 1,
         },
+        "virt": "any",
         "remote_memory": ["device"],
         "rootfs": ["assembled"],
         "lease_expires_at": lease_until,
@@ -153,13 +154,214 @@ async fn a_moved_run_keeps_its_deadline_and_the_ttl_its_next_run_starts_with() {
     .await;
     assert_eq!(restored.status, StatusCode::OK, "{:#}", restored.body);
     assert_eq!(
-        restored.body["effective_lifecycle"]["ttl_secs"], 600,
+        restored.body["sandbox"]["effective_lifecycle"]["ttl_secs"], 600,
         "a move changes no lifecycle"
     );
     assert_eq!(
-        restored.body["expires_at"], deadline,
+        restored.body["sandbox"]["expires_at"], deadline,
         "the deadline is kept"
     );
+    let row = node.engine().get(sandbox).unwrap();
+    assert_eq!(
+        row.entry().record.created_at_ms,
+        1,
+        "it is as old as it was"
+    );
+}
+
+/// A guest whose deadline passed while it moved runs for a moment at its target, where its own
+/// lifecycle ends it: no restore begins with a run that is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_moved_run_whose_deadline_passed_on_its_way_ends_at_its_target() {
+    let node = TestNode::new();
+    let router = node.router();
+    let artifact = snapshot(&node);
+    let sandbox = SandboxId::standalone_create(tenant(), node.tag());
+    let now = now_ms();
+    let mut body = restore_body(&node, &artifact, 1, now + 300_000);
+    body["expiry"] = json!("inherited");
+    body["expires_at"] = json!(now - 5_000);
+    let path = verb(&sandbox, "restore");
+    let restored = call(&router, "POST", &path, Some(CONTROL), &[], Some(body)).await;
+    assert_eq!(restored.status, StatusCode::OK, "{:#}", restored.body);
+    let ends = restored.body["sandbox"]["expires_at"].as_i64().unwrap();
+    assert!((now + 1_000..=now_ms() + 1_000).contains(&ends), "{ends}");
+}
+
+/// What a node says of a restore and of a run it is to give up, as the control plane reads it.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_state_of_a_restore_and_each_end_of_a_run_has_its_own_word() {
+    let node = TestNode::new();
+    let router = node.router();
+    let artifact = snapshot(&node);
+    let ask = async |sandbox: &SandboxId, action: &str, body: Value| {
+        let path = verb(sandbox, action);
+        let answer = call(&router, "POST", &path, Some(CONTROL), &[], Some(body)).await;
+        assert_eq!(answer.status, StatusCode::OK, "{action}: {:#}", answer.body);
+        answer.body
+    };
+    let status = async |sandbox: &SandboxId| {
+        let attempt = json!({"tenancy": "2", "operation_id": Uuid::now_v7()});
+        let body = ask(sandbox, "restore-status", attempt).await;
+        valid::<internal::NodeRestoreStatus>(&body);
+        (body["state"].clone(), body["ready"].is_object())
+    };
+    let fence = async |sandbox: &SandboxId| {
+        let fence =
+            json!({"tenancy": "2", "operation_id": Uuid::now_v7(), "lease_until": now_ms()});
+        let body = ask(sandbox, "fence-restore", fence).await;
+        valid::<internal::NodeRestoreFenceAnswer>(&body);
+        (body["outcome"].clone(), body["ready"].is_object())
+    };
+    let discard = async |sandbox: &SandboxId, instance: Uuid, run: &Value| {
+        let run = json!({"instance_uid": instance, "tenancy": "2", "execution_id": run});
+        let body = ask(sandbox, "discard-superseded-run", run).await;
+        valid::<internal::NodeDiscardRunAnswer>(&body);
+        body["outcome"].clone()
+    };
+    let here = node.instance().uuid();
+
+    // A restore whose guest does not answer yet.
+    let sandbox = SandboxId::standalone_create(tenant(), node.tag());
+    let body = restore_body(&node, &artifact, 2, now_ms() + 300_000);
+    let run = body["execution_id"].clone();
+    node.host.inject(support::FakeFault::GuestSilent);
+    let restore = {
+        let (router, path) = (router.clone(), verb(&sandbox, "restore"));
+        tokio::spawn(
+            async move { call(&router, "POST", &path, Some(CONTROL), &[], Some(body)).await },
+        )
+    };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while node.host.live_of(sandbox).is_empty() {
+        assert!(std::time::Instant::now() < until, "the restore never began");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(status(&sandbox).await, (json!("restoring"), false));
+    assert_eq!(fence(&sandbox).await, (json!("restoring"), false));
+    // Another incarnation's run, or another run of this one, is not the one to give up.
+    assert_eq!(discard(&sandbox, Uuid::now_v7(), &run).await, "stale");
+    assert_eq!(
+        discard(&sandbox, here, &json!(Uuid::now_v7())).await,
+        "stale"
+    );
+    assert_eq!(discard(&sandbox, here, &run).await, "discarded");
+    assert_ne!(restore.await.unwrap().status, StatusCode::OK);
+    assert_eq!(status(&sandbox).await, (json!("failed"), false));
+    assert_eq!(fence(&sandbox).await, (json!("failed"), false));
+
+    // One that ran, and one that this node never had.
+    let sandbox = SandboxId::standalone_create(tenant(), node.tag());
+    let body = restore_body(&node, &artifact, 2, now_ms() + 300_000);
+    ask(&sandbox, "restore", body).await;
+    assert_eq!(status(&sandbox).await, (json!("running"), true));
+    assert_eq!(fence(&sandbox).await, (json!("running"), true));
+    let absent = SandboxId::standalone_create(tenant(), node.tag());
+    assert_eq!(discard(&absent, here, &run).await, "already_ended");
+    assert_eq!(status(&absent).await, (json!("unknown"), false));
+    assert_eq!(fence(&absent).await, (json!("fenced"), false));
+}
+
+/// The control plane chooses a node of the tenant's kind; a request that reaches another is
+/// refused with nothing written, so the sandbox starts elsewhere under the same tenancy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_and_a_fork_s_child_start_on_no_node_of_another_kind() {
+    let node = TestNode::new();
+    let router = node.router();
+    let artifact = snapshot(&node);
+    let sandbox = SandboxId::standalone_create(tenant(), node.tag());
+    let mut body = restore_body(&node, &artifact, 2, now_ms() + 300_000);
+    let restore = |body: &Value| {
+        let (path, body) = (verb(&sandbox, "restore"), body.clone());
+        let router = &router;
+        async move { call(router, "POST", &path, Some(CONTROL), &[], Some(body)).await }
+    };
+    body["virt"] = json!("pvm");
+    let refused = restore(&body).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{:#}", refused.body);
+    assert_eq!(refused.code(), "unsupported_combination");
+    let kinds = refused.body["message"].as_str().unwrap();
+    assert!(
+        kinds.contains("pvm") && kinds.contains("hardware"),
+        "{kinds}"
+    );
+    let status = json!({"tenancy": "2", "operation_id": Uuid::now_v7()});
+    let path = verb(&sandbox, "restore-status");
+    let status = call(&router, "POST", &path, Some(CONTROL), &[], Some(status)).await;
+    assert_eq!(status.body["state"], "unknown");
+
+    let child = |virt: &str| {
+        json!({
+            "request_id": Uuid::now_v7(),
+            "expected_instance": {"node_id": "node1", "instance_uid": node.instance().uuid()},
+            "operation_id": Uuid::now_v7(),
+            "operation_digest": SemanticDigest::of_bytes(b"fork").to_string(),
+            "slot": 3,
+            "sandbox_id": SandboxId::standalone_create(tenant(), node.tag()),
+            "tenant_id": tenant().as_str(),
+            "source": sealed(&node, &artifact),
+            "virt": virt,
+            "resources": body["restore_spec"]["resources"],
+            "class": "latency_sensitive",
+            "limits": {"disk": null, "egress": null},
+            "effective_lifecycle": body["restore_spec"]["effective_lifecycle"],
+            "network": {
+                "egress_mode": "native",
+                "required_capabilities": [],
+                "adapter_profile_version": 1,
+                "inspection": "packet",
+                "policy": {"mandatory_epoch": 0, "restrictions": []},
+            },
+            "labels": {},
+            "remote_memory": ["device"],
+            "rootfs": ["assembled"],
+            "archive_target": "object_storage",
+            "archive_after_secs": 90,
+            "replica_period_secs": 60,
+        })
+    };
+    for (virt, outcome) in [("pvm", "rejected"), ("hardware", "ready"), ("any", "ready")] {
+        let path = "/internal/v1/sandboxes:materialize";
+        let answer = call(&router, "POST", path, Some(CONTROL), &[], Some(child(virt))).await;
+        assert_eq!(answer.status, StatusCode::OK, "{:#}", answer.body);
+        valid::<internal::NodeMaterializeResult>(&answer.body);
+        assert_eq!(answer.body["outcome"], outcome, "{:#}", answer.body);
+        assert_eq!(answer.body["slot"], 3);
+        if outcome == "ready" {
+            // The child is protected and archived as the tenant's policy says of every sandbox.
+            let child = answer.body["sandbox"]["sandbox_id"].as_str().unwrap();
+            let row = node.engine().get(SandboxId::parse(child).unwrap()).unwrap();
+            let record = &row.entry().record;
+            assert_eq!(record.replica_period_secs, Some(60));
+            assert_eq!(record.archive_after_secs, Some(90));
+            assert_eq!(record.archive_target.as_deref(), Some("object_storage"));
+        }
+    }
+    // Asked for again, a child that ended says so, and its coordinator waits for it no longer.
+    let ended = child("any");
+    let path = "/internal/v1/sandboxes:materialize";
+    let materialize = async || {
+        let body = Some(ended.clone());
+        call(&router, "POST", path, Some(CONTROL), &[], body).await
+    };
+    let ready = materialize().await;
+    assert_eq!(ready.body["outcome"], "ready", "{:#}", ready.body);
+    let id = SandboxId::parse(ended["sandbox_id"].as_str().unwrap()).unwrap();
+    let operation = OperationId::from_uuid(Uuid::now_v7());
+    let kill = agentrun_node::Mutation {
+        operation_id: operation,
+        digest: SemanticDigest::of_bytes(b"kill"),
+        run: None,
+    };
+    node.engine().kill(id, kill).unwrap();
+    let gone = materialize().await;
+    assert_eq!(gone.status, StatusCode::OK, "{:#}", gone.body);
+    assert_eq!(gone.body["outcome"], "rejected");
+    assert_eq!(gone.body["error"]["code"], "gone", "{:#}", gone.body);
+
+    body["virt"] = json!("hardware");
+    let restored = restore(&body).await;
+    assert_eq!(restored.status, StatusCode::OK, "{:#}", restored.body);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -194,7 +396,7 @@ async fn an_archived_resume_restores_at_its_tenancy_and_its_status_and_fence_ans
     .await;
     assert_eq!(restored.status, StatusCode::OK, "{:#}", restored.body);
     valid::<internal::NodeResumeReady>(&restored.body);
-    assert_eq!(restored.body["tenancy"], "2");
+    assert_eq!(restored.body["sandbox"]["tenancy"], "2");
 
     let status = call(
         &router,
@@ -257,9 +459,6 @@ struct Contents {
     asked: parking_lot::Mutex<Vec<String>>,
 }
 
-type Synced<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>;
-
 impl agentrun_node_api::PolicySync for Contents {
     fn sync<'a>(
         &'a self,
@@ -267,8 +466,8 @@ impl agentrun_node_api::PolicySync for Contents {
         _tenant: agentrun_identity::TenantId,
         _required: Vec<internal::NetworkPolicyReference>,
         _deadline: tokio::time::Instant,
-    ) -> Synced<'a> {
-        Box::pin(async { Err("no version is asked here".to_owned()) })
+    ) -> agentrun_node_api::PolicyRead<'a> {
+        Box::pin(async { Err("no version is asked here".to_owned().into()) })
     }
 
     fn content<'a>(
@@ -276,13 +475,13 @@ impl agentrun_node_api::PolicySync for Contents {
         _tenant: agentrun_identity::TenantId,
         digest: &'a str,
         _deadline: tokio::time::Instant,
-    ) -> Synced<'a> {
+    ) -> agentrun_node_api::PolicyRead<'a> {
         Box::pin(async move {
             self.asked.lock().push(digest.to_owned());
             self.catalog
                 .insert_document(digest, &self.kept)
                 .map(drop)
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string().into())
         })
     }
 }
@@ -340,7 +539,7 @@ async fn a_restore_binds_the_network_its_checkpoint_s_run_was_bound_to() {
     let restored = restore(&inline).await;
     assert_eq!(restored.status, StatusCode::OK, "{:#}", restored.body);
     valid::<internal::NodeResumeReady>(&restored.body);
-    let network = &restored.body["effective_network"];
+    let network = &restored.body["sandbox"]["effective_network"];
     assert_eq!(network["policy"]["inline_digest"], json!(inline));
     let bound = catalog
         .binding(network["policy_digest"].as_str().unwrap())
@@ -400,6 +599,46 @@ async fn a_restore_at_another_incarnation_or_past_its_lease_is_refused() {
     assert_ne!(past.status, StatusCode::OK);
 }
 
+/// A child on another node reads from its first read where this names the node: discovery names it
+/// seconds later, when a small checkpoint is read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publication_names_the_node_that_holds_it_where_it_serves_peers() {
+    let endpoint = internal::NodePeerEndpoint {
+        endpoint_id: "ab".repeat(32),
+        direct_addresses: vec!["192.0.2.7:7446".to_owned()],
+    };
+    for stated in [Some(endpoint.clone()), None] {
+        let states = stated.clone();
+        let node = TestNode::build(
+            |_, api| {
+                api.peer_endpoint =
+                    agentrun_node_api::PeerEndpointSource::new(move || states.clone());
+            },
+            true,
+        );
+        let artifact = snapshot(&node);
+        let path = format!("/internal/v1/artifacts/{artifact}/publication");
+        let order = json!({"operation_id": Uuid::now_v7(), "fence": 1});
+        for (method, body) in [("PUT", Some(order)), ("GET", None)] {
+            let answer = call(&node.router(), method, &path, Some(CONTROL), &[], body).await;
+            assert_eq!(answer.status, StatusCode::OK, "{:#}", answer.body);
+            valid::<internal::NodePublicationStatus>(&answer.body);
+            let status: internal::NodePublicationStatus =
+                serde_json::from_value(answer.body).unwrap();
+            let named = status.holder.map(|holder| {
+                assert_eq!(holder.instance.node_id, "node1");
+                assert_eq!(
+                    holder.instance.instance_uid,
+                    node.api.engine().identity().instance().uuid()
+                );
+                (holder.endpoint_id, holder.direct_addresses)
+            });
+            let expected = stated.clone().map(|e| (e.endpoint_id, e.direct_addresses));
+            assert_eq!(named, expected);
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_publication_job_starts_answers_and_cancels_at_its_fence() {
     let node = TestNode::new();
@@ -436,6 +675,10 @@ async fn a_publication_job_starts_answers_and_cancels_at_its_fence() {
     )
     .await;
     assert_eq!(joined.body["operation_id"], json!(operation));
+    // One that is not published has nothing to be ready.
+    let ready = json!({"operation_id": operation, "fence": 1, "ready": true});
+    let early = call(&router, "PUT", &path, Some(CONTROL), &[], Some(ready)).await;
+    assert_eq!(early.status, StatusCode::BAD_REQUEST, "{:#}", early.body);
     let read = call(&router, "GET", &path, Some(CONTROL), &[], None).await;
     assert_eq!(read.status, StatusCode::OK);
     valid::<internal::NodePublicationStatus>(&read.body);
@@ -477,6 +720,16 @@ async fn a_publication_job_starts_answers_and_cancels_at_its_fence() {
     )
     .await;
     assert_ne!(missing.status, StatusCode::OK, "no checkpoint, no job");
+    let untold = call(
+        &router,
+        "PUT",
+        &format!("/internal/v1/artifacts/{unknown}/publication"),
+        Some(CONTROL),
+        &[],
+        Some(json!({"operation_id": Uuid::now_v7(), "fence": 1, "ready": true})),
+    )
+    .await;
+    assert_eq!(untold.status, StatusCode::NOT_FOUND, "no job is made");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -493,7 +746,6 @@ async fn a_take_of_a_key_no_stock_holds_answers_no_warm() {
         "effective_lifecycle": {"ttl_secs": 600, "on_expiry": "kill", "auto_resume": true},
         "network": network(),
         "labels": {},
-        "source_policy": null,
         "env": {"A": "1"},
     });
     valid::<internal::NodeTakeRequest>(&body);
@@ -564,7 +816,6 @@ async fn a_create_binds_its_mounts_and_a_registered_start_needs_a_resolver() {
     assert_ne!(answer.code(), "invalid_request", "{:#}", answer.body);
 
     let registered = json!({
-        "runtime": {},
         "artifact_id": agentrun_identity::ArtifactId::new_v7(false, tenant()).to_string(),
         "manifest_digest": SemanticDigest::of_bytes(b"manifest").to_string(),
         "origin": "drill",
@@ -611,7 +862,6 @@ async fn a_boot_of_a_held_template_starts_only_over_the_tools_file_it_pins() {
         let mut start = json!({
             "kind": "boot_registered",
             "registered": {
-                "runtime": {},
                 "artifact_id": artifact,
                 "manifest_digest": SemanticDigest::of_bytes(b"manifest").to_string(),
                 "origin": "drill",
@@ -717,6 +967,8 @@ async fn a_recording_a_create_asked_for_outlives_an_archived_resume() {
     let sandbox = SandboxId::standalone_create(tenant(), node.tag());
     let mut restore = restore_body(&node, &artifact, 2, now_ms() + 300_000);
     restore["restore_spec"]["diagnostics"] = created.body["sandbox"]["diagnostics"].clone();
+    let daemon = json!({"user": "user", "cwd": "/home/user"});
+    restore["restore_spec"]["envd"] = daemon.clone();
     valid::<internal::NodeRestoreRequest>(&restore);
     let restored = call(
         &router,
@@ -728,6 +980,9 @@ async fn a_recording_a_create_asked_for_outlives_an_archived_resume() {
     )
     .await;
     assert_eq!(restored.status, StatusCode::OK, "{:#}", restored.body);
+    // Its SDK daemon is one the restored run says it has, as the next archive will.
+    assert_eq!(restored.body["sandbox"]["envd"], daemon);
+    assert!(created.body["sandbox"].get("envd").is_none());
     // The restored run is one the node records, and its own archive carries the recording on.
     let row = node.engine().get(sandbox).unwrap();
     assert_eq!(
@@ -765,7 +1020,6 @@ async fn disposition_answers_the_sandbox_a_take_of_running_stock_took() {
         "effective_lifecycle": {"ttl_secs": 600, "on_expiry": "kill", "auto_resume": true},
         "network": network(),
         "labels": {},
-        "source_policy": null,
     });
     let taken = call(
         &router,

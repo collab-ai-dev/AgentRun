@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How a checkpoint's memory becomes a portable chain: when the encode runs and who runs it, the singleflight, the selected result and the order of updates across the node's stores, the repair of a conflicting projection, failures and what a pending encode holds |
 | Owner area | artifacts |
 | Depends on | [node/memory/README.md](../node/memory/README.md#memory-chains), [node/store.md](../node/store.md), [artifacts/formats.md](formats.md#memory-chain-document), [artifacts/publication.md](publication.md) |

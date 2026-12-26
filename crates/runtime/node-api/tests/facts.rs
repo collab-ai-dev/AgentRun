@@ -70,7 +70,7 @@ impl Stream {
         loop {
             match self.next().await {
                 FactEvent::State(changes) => return changes,
-                FactEvent::Gap(why) => panic!("a gap: {why:?}"),
+                FactEvent::Gap { why, .. } => panic!("a gap: {why:?}"),
                 _ => {}
             }
         }
@@ -120,18 +120,17 @@ async fn opened(node: &TestNode) -> Stream {
     stream
 }
 
-fn kill(node: &TestNode, sandbox: agentrun_identity::SandboxId) {
+fn mutation() -> Mutation {
     let operation = OperationId::from_uuid(Uuid::now_v7());
-    node.engine()
-        .kill(
-            sandbox,
-            Mutation {
-                operation_id: operation,
-                digest: SemanticDigest::of_bytes(operation.to_string().as_bytes()),
-                run: None,
-            },
-        )
-        .unwrap();
+    Mutation {
+        operation_id: operation,
+        digest: SemanticDigest::of_bytes(operation.to_string().as_bytes()),
+        run: None,
+    }
+}
+
+fn kill(node: &TestNode, sandbox: agentrun_identity::SandboxId) {
+    node.engine().kill(sandbox, mutation()).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -157,6 +156,10 @@ async fn a_stream_opens_with_the_inventory_a_full_report_and_a_roster_reset() {
             .capabilities
             .contains(&"virt.hardware".to_owned())
     );
+    // The simulated backend cuts a disk; this node has nothing to boot a registered template from.
+    let stated = &inventory.traits.capabilities;
+    assert!(stated.contains(&"capture.disk".to_owned()), "{stated:?}");
+    assert!(!stated.iter().any(|name| name.starts_with("guest.")));
     assert_eq!(inventory.traits.root_realizations, ["assembled"]);
     let FactEvent::State(changes) = stream.next().await else {
         panic!("then a full report");
@@ -178,7 +181,8 @@ async fn a_stream_opens_with_the_inventory_a_full_report_and_a_roster_reset() {
         panic!("then a roster reset");
     };
     assert!(removed.is_empty());
-    assert_eq!(upserted, [running.id()]);
+    assert_eq!(upserted.len(), 1);
+    assert_eq!(upserted[0].sandbox(), running);
     let roster = stream.consumer.roster().unwrap();
     let entry = roster.entries().next().unwrap();
     assert_eq!(entry.canonical.state, 3);
@@ -197,7 +201,7 @@ async fn rows_that_change_reach_the_roster_and_an_ack_answers_a_report() {
             panic!("an incremental delta");
         };
         assert!(removed.is_empty());
-        if upserted.contains(&sandbox.id()) {
+        if upserted.iter().any(|entry| entry.sandbox() == sandbox) {
             break;
         }
     }
@@ -226,7 +230,11 @@ async fn rows_that_change_reach_the_roster_and_an_ack_answers_a_report() {
     kill(&node, sandbox);
     loop {
         match stream.roster().await {
-            RosterOutcome::Applied { removed, .. } if removed.contains(&sandbox.id()) => break,
+            RosterOutcome::Applied { removed, .. }
+                if removed.iter().any(|entry| entry.sandbox() == sandbox) =>
+            {
+                break;
+            }
             RosterOutcome::Applied { .. } => {}
             other => panic!("an unexpected roster outcome {other:?}"),
         }
@@ -541,6 +549,32 @@ async fn the_inventory_names_the_origin_the_restore_format_and_the_peer_key_and_
     assert_eq!(state.warm().len(), 0);
 }
 
+/// The path from the store to a stream: a touch writes the sandbox's row, and the roster shows
+/// none of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_touch_moves_the_row_and_not_the_roster() {
+    let (node, mut stream) = quiet().await;
+    // Its run has no deadline, so no touch of it can cross a bucket.
+    let sandbox = node.create();
+    let shown = |stream: &Stream| {
+        let mut entries = stream.consumer.roster().unwrap().entries();
+        entries
+            .any(|entry| entry.canonical.sandbox_key == sandbox.id() && entry.canonical.state == 3)
+    };
+    while !shown(&stream) {
+        stream.roster().await;
+    }
+    let published = node.api.roster().digest();
+    let seq = |node: &TestNode| node.engine().store().roster_cursor().0;
+    let before = seq(&node);
+    for _ in 0..20 {
+        node.engine().touch(sandbox, mutation()).unwrap();
+    }
+    assert!(seq(&node) > before, "each touch is a write of the row");
+    node.api.roster().advance(seq(&node));
+    assert_eq!(node.api.roster().digest(), published);
+}
+
 /// A stream of a node whose beat is a minute away: what it says before is said of a change.
 async fn quiet() -> (TestNode, Stream) {
     let node = TestNode::build(|_, api| api.beat_interval = Duration::from_secs(60), true);
@@ -565,7 +599,7 @@ async fn room_that_is_taken_or_freed_is_reported_when_it_moves() {
     }
     let (taken, _) = totals(&stream);
     assert!(taken > first, "the room moved with its revision");
-    // Nothing asks the node: the sandbox ends on its own.
+    // Nothing asks for a report: the sandbox ends, and its room is told.
     kill(&node, sandbox);
     while totals(&stream).1 != 0 {
         stream.state().await;
@@ -591,6 +625,51 @@ async fn every_stream_of_a_node_reads_the_same_states() {
         other.state().await;
     }
     assert_eq!(totals(&one), totals(&other));
+}
+
+/// A higher revision knows more: a scheduler ends what it holds against a node by it. Sandboxes that
+/// start and stay are only ever added to what a stream has read, and each revision says the same to
+/// all of them, however many streams read while the rows move.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_state_never_goes_back_on_any_of_many_streams() {
+    const STARTS: u64 = 24;
+    let node = std::sync::Arc::new(TestNode::new());
+    let mut readers = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let mut stream = opened(&node).await;
+        readers.spawn(async move {
+            let mut read = vec![totals(&stream)];
+            while read.last().is_none_or(|(_, held)| *held < STARTS) {
+                stream.state().await;
+                read.push(totals(&stream));
+            }
+            read
+        });
+    }
+    let writers = (0..4).map(|_| {
+        let node = std::sync::Arc::clone(&node);
+        tokio::task::spawn_blocking(move || {
+            for _ in 0..STARTS / 4 {
+                node.create();
+            }
+        })
+    });
+    for writer in writers.collect::<Vec<_>>() {
+        writer.await.unwrap();
+    }
+    let mut known = std::collections::BTreeMap::new();
+    while let Some(read) = readers.join_next().await {
+        let read = read.unwrap();
+        assert!(
+            read.windows(2)
+                .all(|pair| pair[0].0 <= pair[1].0 && pair[0].1 <= pair[1].1),
+            "{read:?}"
+        );
+        for (revision, held) in read {
+            assert_eq!(*known.entry(revision).or_insert(held), held, "{revision}");
+        }
+    }
+    assert!(known.len() > 2, "{known:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

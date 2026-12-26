@@ -13,6 +13,7 @@ fn scheduler() -> SchedulerInstanceId {
     SchedulerInstanceId::from_uuid(Uuid::from_bytes([3; 16]))
 }
 
+/// A node to which the scheduler holds a channel.
 fn node(class: FailureClass) -> SimNode {
     let spec = NodeSpec {
         vcpus: 4,
@@ -20,7 +21,7 @@ fn node(class: FailureClass) -> SimNode {
         slots: 4,
         beat_secs: 1,
     };
-    SimNode::new(
+    let mut node = SimNode::new(
         0,
         NodeId::parse("node-0").unwrap(),
         NodeTag::from_value(1).unwrap(),
@@ -29,7 +30,9 @@ fn node(class: FailureClass) -> SimNode {
         class,
         SimRng::new(1),
         NOW,
-    )
+    );
+    node.subscribe(scheduler(), NOW);
+    node
 }
 
 fn op(n: u8) -> OperationId {
@@ -164,24 +167,23 @@ fn a_create_is_admitted_named_by_its_attempt_and_settled_by_a_push() {
 }
 
 #[test]
-fn a_short_start_is_answered_ready_on_its_own_call() {
+fn a_start_however_short_is_answered_creating_and_told_ready_by_a_push() {
     let fast = FailureClass {
-        start_min_ms: 10,
-        start_max_ms: 10,
+        start_min_ms: 0,
+        start_max_ms: 0,
         ..FailureClass::HEALTHY
     };
     let mut n = node(fast);
     let out = n.try_create(9, &try_create(&n, op(1), 512, NOW.plus(5_000)), NOW);
-    assert!(replies(&out).is_empty(), "the call waits for the start");
+    let answers = replies(&out);
+    assert_eq!((answers.len(), answers[0].0), (1, 9));
+    assert!(matches!(answers[0].1, NodeReply::Creating(_)));
     let [NodeTimer::StartDone(id)] = timers(&out)[..] else {
         panic!();
     };
-    let done = n.timer(NodeTimer::StartDone(id), NOW.plus(10));
-    let answers = replies(&done);
-    assert_eq!(answers.len(), 1);
-    assert_eq!(answers[0].0, 9);
-    assert!(matches!(answers[0].1, NodeReply::Ready(_)));
-    assert!(!done.iter().any(|o| matches!(o, NodeOut::Settled { .. })));
+    let done = n.timer(NodeTimer::StartDone(id), NOW);
+    assert!(replies(&done).is_empty());
+    assert!(done.iter().any(|o| matches!(o, NodeOut::Settled { .. })));
 }
 
 #[test]
@@ -199,7 +201,7 @@ fn the_ledger_refuses_what_it_cannot_hold() {
     let NodeReply::Rejected(refusal) = &replies(&out)[0].1 else {
         panic!();
     };
-    assert_eq!(refusal.code, RejectionCode::CapacityUnavailable);
+    assert_eq!(refusal.code(), RejectionCode::CapacityUnavailable);
     assert!(n.free().get(SANDBOX) == 0);
 }
 
@@ -210,20 +212,20 @@ fn a_late_or_misaddressed_create_is_refused() {
     let NodeReply::Rejected(r) = &replies(&late)[0].1 else {
         panic!()
     };
-    assert_eq!(r.code, RejectionCode::RequestDeadlineExceeded);
+    assert_eq!(r.code(), RejectionCode::RequestDeadlineExceeded);
     let mut other = try_create(&n, op(2), 512, NOW.plus(5_000));
     other.instance_uid = InstanceId::from_boot(1, Uuid::from_bytes([9; 16])).to_string();
     let wrong = n.try_create(2, &other, NOW);
     let NodeReply::Rejected(r) = &replies(&wrong)[0].1 else {
         panic!()
     };
-    assert_eq!(r.code, RejectionCode::NodeIncarnationMismatch);
+    assert_eq!(r.code(), RejectionCode::NodeIncarnationMismatch);
     n.set_draining(true, NOW);
     let draining = n.try_create(3, &try_create(&n, op(3), 512, NOW.plus(5_000)), NOW);
     let NodeReply::Rejected(r) = &replies(&draining)[0].1 else {
         panic!()
     };
-    assert_eq!(r.code, RejectionCode::NodeDraining);
+    assert_eq!(r.code(), RejectionCode::NodeDraining);
 }
 
 #[test]
@@ -373,11 +375,16 @@ fn an_expired_or_declined_offer_frees_its_room_for_the_next_ticket() {
     let declined = n.decline_offer(op(1), OfferId::parse(&offer.offer_id).unwrap(), NOW.plus(5));
     let next = offer_of(&declined).expect("the declined room goes to the next ticket");
     assert_eq!(next.operation_id, op(2).to_string());
-    let expiry = NOW.plus(millis(BOUNDS.offer_ttl + BOUNDS.offer_jitter) + 1);
-    n.timer(
-        NodeTimer::OfferExpire(OfferId::parse(&next.offer_id).unwrap()),
-        expiry,
-    );
+    // The offer nobody redeemed ends with its ticket.
+    let bounds = ActorSettings::default();
+    let expiry = NOW.plus(millis(bounds.offer_ttl + bounds.offer_jitter) + 5);
+    let ended = n.timer(NodeTimer::Placement, expiry);
+    assert!(matches!(
+        ended[..],
+        [NodeOut::TicketTerminated { operation, reason: TicketTerminalReason::TicketExpired, .. }]
+            if operation == op(2)
+    ));
+    assert_eq!(n.offers_past(expiry), 0);
     let late = n.create_with_offer(1, &redeem(&next, NOW.plus(60_000)), expiry);
     let r = match &late[..] {
         [NodeOut::Reply { reply: r, .. }, ..] => {
@@ -386,8 +393,23 @@ fn an_expired_or_declined_offer_frees_its_room_for_the_next_ticket() {
         other => panic!("{other:?}"),
     };
     assert!(
-        matches!(r, NodeReply::Rejected(ref x) if x.code == RejectionCode::OfferInvalidOrExpired)
+        matches!(r, NodeReply::Rejected(ref x) if x.code() == RejectionCode::OfferInvalidOrExpired)
     );
+}
+
+#[test]
+fn a_scheduler_without_a_channel_is_offered_nothing_and_its_tickets_end() {
+    let mut n = node(slow());
+    let held = n.enqueue_ticket(ticket(&n, op(1), 512, NOW.plus(60_000)), NOW);
+    assert!(offer_of(&held).is_some());
+    n.unsubscribe(scheduler(), NOW.plus(10));
+    assert_eq!(n.report(NOW).offered.get(SANDBOX), 0, "its offer went");
+    let waits = n.enqueue_ticket(ticket(&n, op(2), 512, NOW.plus(60_000)), NOW.plus(20));
+    assert!(offer_of(&waits).is_none());
+    let life = millis(ActorSettings::default().offer_ttl);
+    let ended = n.timer(NodeTimer::Placement, NOW.plus(10 + life));
+    assert_eq!(ended.len(), 2, "{ended:?}");
+    assert_eq!(n.report(NOW).queued_tickets, 0);
 }
 
 #[test]
@@ -400,11 +422,9 @@ fn a_ticket_ends_at_its_lateness_bound() {
             NOW,
         );
     }
-    let t = ticket(&n, op(1), 512, NOW.plus(1_000));
-    let id = t.parts().ticket_id;
-    let out = n.enqueue_ticket(t, NOW);
+    let out = n.enqueue_ticket(ticket(&n, op(1), 512, NOW.plus(1_000)), NOW);
     assert!(offer_of(&out).is_none());
-    let ended = n.timer(NodeTimer::TicketExpire(id), NOW.plus(1_000));
+    let ended = n.timer(NodeTimer::Placement, NOW.plus(1_000));
     assert!(matches!(ended[..], [NodeOut::TicketTerminated { .. }]));
 }
 
@@ -508,7 +528,7 @@ fn faults_draw_their_failures() {
         panic!()
     };
     assert_eq!(
-        (r.code, r.retry_after_ms),
+        (r.code(), r.retry_after_ms()),
         (RejectionCode::NodeBusy, BUSY_RETRY_AFTER_MS)
     );
 }
@@ -580,7 +600,7 @@ fn stock_that_becomes_idle_is_offered_to_a_waiting_ticket_of_its_key_and_taken_o
     };
     assert!(matches!(
         reply(refused, op(2), RejectionPhase::CreateWithOffer).unwrap(),
-        NodeReply::Rejected(r) if r.code == RejectionCode::OfferInvalidOrExpired
+        NodeReply::Rejected(r) if r.code() == RejectionCode::OfferInvalidOrExpired
     ));
 
     let answered = |outs: &[NodeOut]| {
@@ -627,7 +647,7 @@ fn a_take_whose_cancel_came_first_leaves_the_stock_idle() {
     };
     assert!(matches!(
         reply(late, op(1), RejectionPhase::CreateWithOffer).unwrap(),
-        NodeReply::Rejected(r) if r.code == RejectionCode::CreateCancelled
+        NodeReply::Rejected(r) if r.code() == RejectionCode::CreateCancelled
     ));
     assert_eq!(n.sandbox(&id).unwrap().state, SandboxState::Idle);
 }

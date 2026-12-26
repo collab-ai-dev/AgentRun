@@ -70,3 +70,54 @@ fn the_metrics_flags_name_absolute_files_that_differ() {
             .is_err()
     );
 }
+
+#[test]
+fn a_flag_of_the_other_backend_is_refused() {
+    use clap::Parser;
+    #[derive(Debug, Parser)]
+    struct Flags {
+        #[command(flatten)]
+        database: DatabaseFlags,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let url = write(&dir, "url", "host=127.0.0.1 user=x", 0o600);
+    let url = url.to_str().unwrap();
+    let settings = |flags: &[&str]| {
+        let given = std::iter::once("store").chain(flags.iter().copied());
+        Flags::try_parse_from(given)
+            .unwrap()
+            .database
+            .settings(16, 2)
+    };
+    let sqlite = ["--backend", "sqlite", "--sqlite-path", "/tmp/store.db"];
+    let cleartext = "loopback-cleartext";
+    let postgres = [
+        "--backend",
+        "postgres",
+        "--postgres-url-file",
+        url,
+        "--postgres-transport",
+        cleartext,
+    ];
+    settings(&sqlite).unwrap();
+    let opened = settings(&postgres).unwrap();
+    let BackendSettings::Postgres(opened) = opened else {
+        panic!("{opened:?}")
+    };
+    assert_eq!(
+        (opened.schema.as_str(), opened.reserve_connections),
+        ("agentrun", 0)
+    );
+    for (flag, value) in [
+        ("--postgres-url-file", url),
+        ("--postgres-transport", cleartext),
+        ("--postgres-ca-file", "/tmp/ca"),
+        ("--postgres-schema", "agentrun"),
+        ("--reserve-connections", "4"),
+    ] {
+        let error = settings(&[&sqlite[..], &[flag, value]].concat()).unwrap_err();
+        assert!(error.to_string().contains(flag), "{error}");
+    }
+    let error = settings(&[&postgres[..], &["--sqlite-path", "/tmp/store.db"]].concat());
+    assert!(error.unwrap_err().to_string().contains("--sqlite-path"));
+}

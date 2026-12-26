@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The processes that carry a guest's intercepted TCP and UDP: groups, assignment and versions, interception by flow kind, HTTP and TLS checks, UDP sessions, DNS judged by answers, a network's DNS servers, the resolver cache, egress audit, mount and export forwards, recovery, resource limits and settings |
 | Owner area | node |
 | Depends on | [node/network/enforcement.md](enforcement.md), [contracts/node-channels.md](../../contracts/node-channels.md#the-network-channel), [node/mounts.md](../mounts.md) |
@@ -76,7 +76,10 @@ client sends anything is opaque (a server-first protocol). A flow that is not ad
 authorities, userinfo, invalid ports, `CONNECT`, `Upgrade` and unsupported versions are refused; one
 normalized `Host` is regenerated and an origin-form target forwarded; `Connection` cannot nominate `Host`,
 framing fields or `Upgrade`; hop-by-hop headers go in both directions; request trailers are discarded;
-conflicting `Content-Length` values are refused.
+conflicting `Content-Length` values are refused. The version and the end of the upstream's connection are
+that hop's own: the guest's connection takes the next request, on a new upstream connection where the first ended.
+The worker answers a request that it does not forward itself, the body naming the reason: `400` for one it
+refuses, `403` for one that the policy denies, `502` where the upstream takes no connection or fails.
 
 **TLS and ECH.** An inspecting binding gives its guest no ECH configuration: the DNS proxy answers with the
 header and question alone where an answer holds an `SVCB` or `HTTPS` record with an `ech` parameter. A guest
@@ -116,7 +119,8 @@ refused.
 **A network's DNS servers.** A create names one to three servers, each an IP literal and a port (53 by
 default). The guest is not changed: its resolver configuration keeps the node's address and the proxy chooses
 the upstream. The API refuses a host name, a duplicate, a fourth server, and an unspecified, loopback,
-link-local, multicast or broadcast address; placement requires egress of each server's family. A node refuses
+link-local, multicast or broadcast address; placement requires egress of each server's family. An IPv4 address
+written as a mapped IPv6 one (`::ffff:192.0.2.53`) is that IPv4 server, also in the search for duplicates. A node refuses
 a server inside the deny set (by its address or by the IPv4 address a NAT64 prefix embeds) and a node address,
 as `unsupported_combination`. **Every query asks the permitted servers in order**: an I/O error, the end of an
 attempt, `SERVFAIL`, `NOTIMP` or `REFUSED` moves it to the next; each attempt has the shorter of 700 ms and its

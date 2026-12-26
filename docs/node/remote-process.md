@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The remote process: its unit and start order, its threads and runtimes, the remote channel, backings and their records, the keepers, fills and hydration, hot data, publication steps, the durable origin client, document fetches, the request scheduler, health, restart and the whole-process memory bound |
 | Owner area | node |
 | Depends on | [node/README.md](README.md), [contracts/node-channels.md](../contracts/node-channels.md#the-remote-channel), [node/ublk-devices.md](ublk-devices.md), [artifacts/remote-reads.md](../artifacts/remote-reads.md), [artifacts/publication.md](../artifacts/publication.md) |

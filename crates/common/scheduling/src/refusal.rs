@@ -277,6 +277,8 @@ pub enum Subject {
     RootRealization(String),
     /// A live-mount provider.
     MountProvider(String),
+    /// The network policies of a tenant, which a node reads of the cell.
+    NetworkPolicy(String),
 }
 
 impl Subject {
@@ -289,7 +291,15 @@ impl Subject {
                 | Subject::Template(_)
                 | Subject::TemplateIdentity(_)
                 | Subject::Artifact(_)
+                | Subject::NetworkPolicy(_)
         )
+    }
+
+    /// Whether a start reads the subject or works through it, so that the node can be busy with
+    /// it or fail over it. The others are what the node is: it has them or not.
+    pub const fn is_used_by_a_start(&self) -> bool {
+        self.keeps_fault_score()
+            || matches!(self, Subject::MemoryBackend(_) | Subject::MountProvider(_))
     }
 
     /// Whether newer holdings make an answer about the subject stale.

@@ -6,15 +6,19 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
-use agentrun_scheduling::UnixMs;
-use serde::Serialize;
+use agentrun_scheduling::{PlacementSettings, UnixMs};
+use serde::{Deserialize, Serialize};
 
+use crate::derived::SimDerived;
 use crate::error::{Result, config};
 pub use crate::event::Fault;
 use crate::rng::SimRng;
+use crate::store::SimStore;
+use crate::time::SimClock;
 
 /// A workload of the simulator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(into = "&'static str", try_from = "String")]
 pub enum Workload {
     /// Creates with tight deadlines and sandboxes with short lives; nodes go silent and the
     /// lost-node reap writes tombstones from the deadline mirror.
@@ -66,6 +70,20 @@ impl Workload {
 impl fmt::Display for Workload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
+    }
+}
+
+impl From<Workload> for &'static str {
+    fn from(workload: Workload) -> Self {
+        workload.name()
+    }
+}
+
+impl TryFrom<String> for Workload {
+    type Error = crate::SimError;
+
+    fn try_from(name: String) -> Result<Self> {
+        name.parse()
     }
 }
 
@@ -121,7 +139,7 @@ impl Arrivals {
 }
 
 /// When a node states its state.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reports {
     /// At every change, folding what changes within a few milliseconds, and at every beat.
@@ -135,7 +153,8 @@ pub enum Reports {
 /// with none of it a replica is infinitely fast, and no queue ever grows. The defaults are what
 /// the engine takes on a laptop's core: a round of one create 4 to 5 us, and 22 us a create at
 /// 5,000 creates a second, whole.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServiceTime {
     /// A turn.
     pub turn_us: u64,
@@ -158,14 +177,33 @@ impl Default for ServiceTime {
     }
 }
 
+/// A duration as whole milliseconds: what a run file holds.
+mod in_ms {
+    use std::time::Duration;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(d: &Duration, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_u64(crate::sim::millis(*d))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Duration, D::Error> {
+        u64::deserialize(from).map(Duration::from_millis)
+    }
+}
+
 /// How often a fault starts and how long it lasts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Episodes {
     /// The mean time between two starts, across the cell; zero for none.
+    #[serde(with = "in_ms")]
     pub every: Duration,
     /// The shortest episode.
+    #[serde(with = "in_ms")]
     pub min: Duration,
     /// The longest episode.
+    #[serde(with = "in_ms")]
     pub max: Duration,
 }
 
@@ -189,7 +227,8 @@ impl Episodes {
 }
 
 /// The faults a run meets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Faults {
     /// Parts per million of requests to a node lost on the way.
     pub lost_request_ppm: u32,
@@ -216,6 +255,8 @@ pub struct Faults {
     pub store_lost_reply_ppm: u32,
     /// Derived state outages: every call fails while one lasts.
     pub derived_outage: Episodes,
+    /// Restarts of the derived state without its data.
+    pub derived_loss: Episodes,
     /// Parts per million of nodes' starts failing as host faults.
     pub host_fault_ppm: u32,
     /// Parts per million of nodes' starts failing as guest faults.
@@ -224,6 +265,9 @@ pub struct Faults {
     pub busy_ppm: u32,
     /// Parts per million of callers that stop waiting before their answer.
     pub caller_leaves_ppm: u32,
+    /// Parts per million of questions about a warm profile's source that an API server refuses:
+    /// its template is not ready.
+    pub source_refused_ppm: u32,
 }
 
 impl Faults {
@@ -241,24 +285,29 @@ impl Faults {
         store_error_ppm: 0,
         store_lost_reply_ppm: 0,
         derived_outage: Episodes::NONE,
+        derived_loss: Episodes::NONE,
         host_fault_ppm: 0,
         guest_fault_ppm: 0,
         busy_ppm: 0,
         caller_leaves_ppm: 0,
+        source_refused_ppm: 0,
     };
 }
 
 /// A fault a run scripts: it starts `at` after the run's start, on one node, replica or admin
 /// worker (`target`), and lasts `length`. Drawn episodes leave a scripted target alone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Scripted {
     /// When it starts.
+    #[serde(with = "in_ms")]
     pub at: Duration,
     /// What it is.
     pub fault: Fault,
     /// The node, replica or admin worker it hits.
     pub target: usize,
     /// How long it lasts.
+    #[serde(with = "in_ms")]
     pub length: Duration,
 }
 
@@ -266,18 +315,37 @@ impl Scripted {
     /// The actor the fault hits; `None` for the store and the derived state, which are one.
     pub fn actor(&self) -> Option<crate::SimActor> {
         match self.fault {
-            Fault::Silent | Fault::Crash | Fault::Drain | Fault::Leave => {
+            Fault::Silent | Fault::Crash | Fault::Drain | Fault::Leave | Fault::NodeFails(_) => {
                 Some(crate::SimActor::Node(self.target))
             }
-            Fault::ReplicaCrash => Some(crate::SimActor::Replica(self.target)),
-            Fault::AdminCrash => Some(crate::SimActor::Admin(self.target)),
-            Fault::StoreOutage | Fault::DerivedOutage => None,
+            Fault::ReplicaCrash | Fault::ReplicaMisses => {
+                Some(crate::SimActor::Replica(self.target))
+            }
+            Fault::AdminCrash | Fault::AdminDeaf => Some(crate::SimActor::Admin(self.target)),
+            Fault::StoreOutage | Fault::DerivedOutage | Fault::DerivedLoss => None,
         }
     }
 }
 
+/// Creates that arrive at chosen instants instead of at a drawn rate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Batch {
+    /// When the first arrives, after the run's start.
+    #[serde(with = "in_ms")]
+    pub at: Duration,
+    /// The tenant, by its place in the configuration.
+    pub tenant: usize,
+    /// How many arrive.
+    pub creates: u32,
+    /// The time between two of them.
+    #[serde(with = "in_ms")]
+    pub every: Duration,
+}
+
 /// One tenant of a run: its scheduling terms, its quota and its share of the creates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TenantPlan {
     /// Its scheduling weight.
     pub weight: u32,
@@ -285,6 +353,8 @@ pub struct TenantPlan {
     pub max_admitted: u32,
     /// The most operations it may have queued.
     pub max_queued: u32,
+    /// The most sandboxes it may run.
+    pub max_running: u32,
     /// The approximate quota's limit, where the tenant has one.
     pub quota: Option<(u64, u64)>,
     /// Whether it fails closed when the derived state cannot answer.
@@ -306,6 +376,7 @@ impl TenantPlan {
             weight: 1,
             max_admitted: 1_024,
             max_queued: 1_000,
+            max_running: 10_000,
             quota: None,
             fail_closed: false,
             arrivals: 1,
@@ -316,16 +387,58 @@ impl TenantPlan {
     }
 }
 
+/// The servers a run keeps its stores on, instead of in its own memory. What the run does stays
+/// the same; a server's own time and the threads of its calls are no part of it.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Servers {
+    /// A PostgreSQL for the control store, in a schema the run makes and drops: a connection
+    /// string, over loopback or another trusted path.
+    pub store_url: Option<String>,
+    /// A Redis beside the derived state's memory backend, under a prefix of the run's own.
+    pub redis_url: Option<String>,
+}
+
+impl Servers {
+    /// The control store of a run, read by `clock`; its faults draw from `rng`.
+    pub fn store(&self, clock: &SimClock, rng: SimRng) -> Result<SimStore> {
+        match &self.store_url {
+            Some(url) => SimStore::open_on(url, clock.clone(), rng),
+            None => SimStore::open(clock.clone(), rng),
+        }
+    }
+
+    /// The derived state of a run, read by `clock`.
+    pub fn derived(&self, clock: &SimClock) -> Result<SimDerived> {
+        match &self.redis_url {
+            Some(url) => SimDerived::beside(clock.clone(), url),
+            None => Ok(SimDerived::new(clock.clone())),
+        }
+    }
+}
+
+// A connection string may hold a password.
+impl fmt::Debug for Servers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Servers")
+            .field("store_url", &self.store_url.is_some())
+            .field("redis_url", &self.redis_url.is_some())
+            .finish()
+    }
+}
+
 /// A run's configuration.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SimConfig {
     /// The run's seed.
     pub seed: u64,
     /// The workload.
     pub workload: Workload,
     /// How long creates arrive, in simulated time.
+    #[serde(with = "in_ms")]
     pub load: Duration,
     /// How long the run continues with no new create and no new fault, so every create ends.
+    #[serde(with = "in_ms")]
     pub settle: Duration,
     /// Nodes in the cell.
     pub nodes: usize,
@@ -343,10 +456,17 @@ pub struct SimConfig {
     pub tenants: Vec<TenantPlan>,
     /// Creates arriving a second, across the cell.
     pub rate_per_sec: u64,
+    /// The creates that arrive instead, where there are any.
+    pub batches: Vec<Batch>,
+    /// The placement settings of every replica; a run file has the defaults.
+    #[serde(skip)]
+    pub placement: PlacementSettings,
     /// A create's timeout, in milliseconds.
     pub create_timeout_ms: u64,
     /// How long a placed sandbox lives before its tenant deletes it, at most.
     pub dwell_max_ms: u64,
+    /// How long it lives before that at least, in milliseconds.
+    pub dwell_min_ms: u64,
     /// A sandbox's life at its node, in seconds.
     pub ttl_secs: u64,
     /// The faults.
@@ -359,6 +479,9 @@ pub struct SimConfig {
     pub reports: Reports,
     /// How long a replica's engine takes.
     pub service: ServiceTime,
+    /// The servers the run's stores are on; a run file names none.
+    #[serde(skip)]
+    pub servers: Servers,
 }
 
 impl SimConfig {
@@ -377,14 +500,18 @@ impl SimConfig {
             admins: 1,
             tenants: vec![TenantPlan::plain(); 3],
             rate_per_sec: 20,
+            batches: Vec::new(),
+            placement: PlacementSettings::default(),
             create_timeout_ms: 30_000,
             dwell_max_ms: 20_000,
+            dwell_min_ms: 1_000,
             ttl_secs: 300,
             faults: Faults::NONE,
             scripted: Vec::new(),
             check_every_step: true,
             reports: Reports::OnChange,
             service: ServiceTime::default(),
+            servers: Servers::default(),
         };
         match workload {
             Workload::Deadline => SimConfig {
@@ -399,6 +526,11 @@ impl SimConfig {
                         Duration::from_secs(25),
                         Duration::from_secs(70),
                         Duration::from_secs(110),
+                    ),
+                    derived_loss: Episodes::new(
+                        Duration::from_secs(90),
+                        Duration::from_millis(200),
+                        Duration::from_secs(2),
                     ),
                     lost_reply_ppm: 5_000,
                     ..Faults::NONE
@@ -585,10 +717,16 @@ impl SimConfig {
                 settle: Duration::from_secs(150),
                 faults: Faults {
                     lost_reply_ppm: 10_000,
+                    source_refused_ppm: 100_000,
                     crash: Episodes::new(
                         Duration::from_secs(45),
                         Duration::from_secs(5),
                         Duration::from_secs(15),
+                    ),
+                    drain: Episodes::new(
+                        Duration::from_secs(60),
+                        Duration::from_secs(20),
+                        Duration::from_secs(40),
                     ),
                     ..Faults::NONE
                 },
@@ -632,6 +770,9 @@ impl SimConfig {
         }
         if self.load.is_zero() {
             return config("the load must last some time");
+        }
+        if self.batches.iter().any(|b| b.tenant >= self.tenants.len()) {
+            return config("a batch names no tenant");
         }
         for s in &self.scripted {
             let exists = match s.actor() {

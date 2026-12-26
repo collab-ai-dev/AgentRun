@@ -31,6 +31,8 @@ pub struct NodeRestoreRequest {
     pub source: models::AuthorizedArtifactDescriptor,
     #[serde(rename = "restore_spec")]
     pub restore_spec: models::SandboxRestoreSpec,
+    #[serde(rename = "virt")]
+    pub virt: models::TenantVirt,
     #[serde(rename = "remote_memory")]
     pub remote_memory: Vec<models::RemoteMemoryBackend>,
     #[serde(rename = "rootfs")]
@@ -39,6 +41,7 @@ pub struct NodeRestoreRequest {
     pub lease_expires_at: i64,
     #[serde(rename = "expires_at")]
     pub expires_at: i64,
+    /// How long after a pause of its own the node archives the sandbox: 0 at once, absent never.
     #[serde(rename = "archive_after_secs", skip_serializing_if = "Option::is_none")]
     pub archive_after_secs: Option<u64>,
     #[serde(rename = "network_authority")]
@@ -56,6 +59,8 @@ pub struct NodeRestoreRequest {
     pub expiry: Option<models::RestoreExpiry>,
     #[serde(rename = "activation", skip_serializing_if = "Option::is_none")]
     pub activation: Option<models::RestoreActivation>,
+    #[serde(rename = "inbound_hold", skip_serializing_if = "Option::is_none")]
+    pub inbound_hold: Option<agentrun_identity::Uuid>,
 }
 
 impl NodeRestoreRequest {
@@ -70,6 +75,7 @@ impl NodeRestoreRequest {
         resume_mode: models::ResumeMode,
         source: models::AuthorizedArtifactDescriptor,
         restore_spec: models::SandboxRestoreSpec,
+        virt: models::TenantVirt,
         remote_memory: Vec<models::RemoteMemoryBackend>,
         rootfs: Vec<models::RootfsRealization>,
         lease_expires_at: i64,
@@ -89,6 +95,7 @@ impl NodeRestoreRequest {
             resume_mode,
             source,
             restore_spec,
+            virt,
             remote_memory,
             rootfs,
             lease_expires_at,
@@ -100,6 +107,7 @@ impl NodeRestoreRequest {
             diagnostics: None,
             expiry: None,
             activation: None,
+            inbound_hold: None,
         }
     }
 }

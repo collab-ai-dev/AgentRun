@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Register. Proposed target design; no implementation exists. |
+| Status | Register. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Every question this design leaves to a later measurement or to the team, with what AgentRun does meanwhile, and the owner's choices settled on 2026-11-30, with the options not taken |
 | Owner area | decisions |
 | Depends on | [decisions/register.md](register.md), [product/capabilities.md](../product/capabilities.md#excluded) |
@@ -108,9 +108,10 @@ A start holds the node store's one writer on its answer path (group commit is in
 
 ### Round fetch after a target restart
 
-A target that restarted seconds before a running move can refuse both of a round's chain documents from its source, and the target fetches each round once, so the move fails
-as `target_failed` and the sandbox runs on at the source. **Settled**: one fetch for each round, as built; the move is asked again. **Options not taken**: the target asks again within the
-round's call when the refusal is temporary; the source publishes a round before it asks.
+A target that restarted seconds before a running move failed a round's fetch in about 10 ms, so the move ended as `target_failed`. **Cause**: the source's view of the members trails
+the cell by a refresh, so it does not name the target's new incarnation yet, and the target took the first answer of the one peer it has to ask. **Settled**: that answer is busy, also where the
+view still names the node's incarnation from before its restart, and a read with one peer to ask waits it out until the read's deadline
+([open-questions-mobility.md](open-questions-mobility.md#smaller-readings-of-the-rounds)). **Option not taken**: the source publishes a round before it asks.
 
 ### Control process memory at CPU-sized lanes
 
@@ -125,9 +126,9 @@ threads, and no CPU is pinned (the owner's rule). **Options not taken**, since b
 ### A reap during a split between the API servers and the admin worker
 
 The lost-node reap reads the admin worker's own view of a node. Where API server replicas still reach a node and only the admin worker does not, a
-tenant's explicit pause of an `on_expiry: kill` sandbox goes unseen by the reap, which may tombstone it. **Settled**: as built (D-52 covers the
-node's own pauses). **Option not taken**: before the first tombstone of a node in a round, the admin worker asks one API server replica whether its fact stream
-of that node is live, and a node any replica hears is not unreachable (one internal call per suspect node per round).
+tenant's explicit pause of an `on_expiry: kill` sandbox goes unseen by the reap, which might tombstone it. **Settled**: a node the worker has no stream to is unreachable only
+when no API server heard it either, asked in one call to each server for all such nodes of a round ([control-plane/workers.md](../control-plane/workers.md#lost-node-reap)). What stays open is a node that hangs on
+the stream the worker holds and answers an API server: its reap follows the worker's probe alone (D-52 covers the node's own pauses).
 
 ### Live epoch retirement
 
@@ -198,9 +199,10 @@ runbook drains every node and evacuates before admission reopens ([operations/ru
 
 ### Operator sandbox lifetime
 
-The Kubernetes resources carry no lifecycle field, so an operator-made sandbox runs to the deployment's default TTL and ends; what the operator does with
-an ended sandbox is not settled (the source's reconcile does not name the case). Its dedupe by label rests on a list that may lag a create, so two reconciles close together can create twice.
-**Settled**: sandbox-lab's behavior: the resources carry no lifecycle field, and a create there carries no idempotency key.
+The Kubernetes resources carry no lifecycle field, so an operator-made sandbox runs to the deployment's default TTL and ends. The source's reconcile does not name what follows, and its dedupe by label rests on a
+list that may lag a create, so two reconciles close together create twice there. **Settled**: the resources carry no lifecycle field. A `Sandbox` whose sandbox ended is never made again, and a batch replaces a replica that ended.
+A create carries no idempotency key, so the operator records it in the resource's status before it is sent and repeats it only after a whole list, taken once no list can lag it
+([control-plane/operator.md](../control-plane/operator.md#create)). A key on the public create would make the wait of 150 s unnecessary; it is not built.
 
 ### Store layout migration
 

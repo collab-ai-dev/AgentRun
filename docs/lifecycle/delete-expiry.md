@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The state machines of a kill (node and cluster), a delete of a row, TTL expiry on the node and on a lost node, quarantine, a VMM that exits, and an agent that stops answering |
 | Owner area | lifecycle |
 | Depends on | [lifecycle/README.md](README.md), [control-plane/anchors.md](../control-plane/anchors.md), [control-plane/workers.md](../control-plane/workers.md#lost-node-reap) |
@@ -27,8 +27,16 @@ VMM exits; the jail is reset and its addresses go back only after the exit. `lau
 (32) release launches at once. A stopping node releases the launches still waiting with as many
 threads.
 
-A kill of an `ended` row answers `not_held`: the row holds no run, and resolution reads the row or
-the anchor instead.
+A kill of a row that ended here answers `gone`, and its row tells the caller what the store may still
+hold of the run. A row whose sandbox left the node, by an archive, a handoff or a discard, answers
+`not_held`: the anchor says where the sandbox is.
+
+The `ended` commit records two facts of the run in its row:
+
+| Fact | When | Read by |
+|---|---|---|
+| `commit_may_land` (`archive_in_flight` on the wire) | A commit of its archive or its handoff was sent and has no decoded answer, or a replica of it was committed or sent | Whoever kills it: the store may hold an anchor although the run never moved |
+| The end is owed (`owed_at`) | The run ended here, and its tenancy is above 0 or a commit may land | [The node's report](#the-nodes-report) |
 
 ### Cluster side
 
@@ -38,15 +46,44 @@ finds:
 
 | Found | Action |
 |---|---|
-| A run on its owner | The node kills it and marks its row "ended here". The API server writes the tombstone only when the run may have an anchor: its tenancy is above zero, or the node answers `archive_in_flight` (an archive or a handoff of the run had sent its commit, or may have). A kill of any other run makes no store call. |
-| The owner's row says the sandbox ended there | `410`, with no store call |
-| No run and no anchor | Cancel the attempt at the tag node (`cancel-create`), then `404`. A run that became ready is killed. |
+| A run on its owner | The node kills it and marks its row "ended here". The API server writes the tombstone only when the run may have an anchor: its tenancy is above zero, or the node answers `archive_in_flight` (a commit of its archive, its handoff or a replica was sent, or may have been). A kill of any other run makes no store call. |
+| The owner's row says the sandbox ended there | The tombstone, where the run may have an anchor, by the same rule; then `410` |
+| No run and no anchor | Cancel the attempt at the tag node (`cancel-create`), then `404`. A run that became ready is killed. A tag node that does not answer is `503`. The node forgets the cancel once no such create can come. |
 | `Archived` | Write the tombstone, which releases the archive and owes each node that keeps a copy its release as a node notice; tell the source node once at once |
 | A pending restore | Fence the target first; kill a run it holds; then write the tombstone. An unreachable target answers `503`, never a tombstone. |
 | `Deleted` by this same operation | Replay: answer the tombstone's record |
 
-If the tombstone write meets a newer anchor, the kill reads it and acts on it, at most 3 rounds.
-Then the kill releases the tenant's quota charge.
+Each tombstone states the anchor it replaces, exactly: active at this owner and tenancy, pending under
+this attempt, archived with this artifact, or absent. If it meets another anchor, the kill reads that
+one and acts on it, at most 3 rounds, and then answers `503`. The kill gives the tenant's quota charge
+back once. It answers success only when the run is over and no anchor names it any more: with the store
+away after the node's kill it answers `503`, and the repeat writes the tombstone.
+
+A crash, or a lost answer, at any step leaves a state that the next one ends:
+
+| After | Is left | Who ends it |
+|---|---|---|
+| The node ended the run | An `ended` row; an anchor that still names the run, where it has one | The caller's repeat: the node replays, and the tombstone follows. Else the node's report |
+| The target of a pending restore was fenced | A pending anchor whose target answers `failed` | The repeat; else the settling round reverts it |
+| The tombstone was written | Nothing | The repeat finds the tombstone of its own operation, and is answered its record |
+
+### The node's report
+
+A run that ends at its node on its own, at its deadline for example, has an anchor too where it once
+moved, and nobody else knows that it ended. The node tells the cell of each run whose end it owes:
+`runs:ended {sandbox_id, tenancy, kill_operation_id, commit_may_land}`, in its lifecycle sweep, at most
+64 of them. A run that ended on its own is told of at once, one that a kill ended 60 s later, for the
+case that whoever asked for the kill could not write the tombstone. The API server acts on the anchor:
+
+| Anchor | The run was killed | The run ended on its own |
+|---|---|---|
+| Active, settled, at this owner and tenancy | Tombstone, `settled` | Tombstone (`expired`), `settled` |
+| Pending, any | `pending`: the restore is settled first, and the node asks again after 30 s | The same |
+| Archived at this tenancy by this node, and never reverted to | Tombstone, `settled` | Stays, `settled`: a paused sandbox has no deadline |
+| None, and a commit may land | Tombstone, `settled`: the late commit is answered `deleted` | `settled` |
+| Any other | `settled` | `settled` |
+
+History retention keeps the row of an end that nobody has heard of.
 
 ## Delete of a row
 
@@ -78,7 +115,7 @@ checkpoint directory removes no byte a running guest reads.
 The TTL bounds **running time**. The node installs it at ready and starts it again at every restore
 that runs the sandbox. A paused sandbox has no deadline. `ttl_secs` is 1 to 604800. `on_expiry` is
 `kill` (default) or `pause`. A request that names no TTL takes the node's `lifecycle.expire_ttl`
-(24 h) on a standalone node, and the API servers' `api_server.default_lifecycle` (`ttl_secs` 3,600) on a managed cell.
+(24 h) on a standalone node, and the API servers' `api_server.default_ttl_secs` (3,600) on a managed cell.
 
 ### Expiry on the node
 
@@ -106,8 +143,8 @@ handoff of it has sent its commit.
 
 The control plane writes an `expired` tombstone only for a node it has lost, and only through the
 fenced lost-node reap of the admin worker ([control-plane/workers.md](../control-plane/workers.md#lost-node-reap)).
-All five criteria must hold: a long silence, a passed deadline, a fresh unreachable probe, a failed
-share below 30%, and a round bound of 64 tombstones. A paused sandbox and idle warm stock never
+All five criteria must hold: a long silence, a passed deadline, fresh evidence that nothing reaches the
+node, a silent share below 30%, and a round bound of 64 tombstones. A paused sandbox and idle warm stock never
 pass the deadline criterion. A silent node holds nothing for quota, but its sandboxes are never
 declared dead by silence alone.
 
@@ -159,7 +196,7 @@ another VMM, or that an operation has moved on, is left as it is.
 ## An agent that stops answering
 
 A thread asks each running guest's agent for the opening exchange of a connection once per
-`agent_probe_period_secs` (60), each ask bounded by `agent_probe_check_bound_ms` (5000), with no
+`agent_probe_period_secs` (60), each ask bounded to 5 s (`agent_probe_check_bound`), with no
 lock held. An agent that misses `agent_probe_misses` (3) checks in a row is reported unresponsive:
 a log warning, a gauge and `agent_unresponsive_since_ms` in the sandbox's usage. An answer clears
 the report. **Nothing ends the sandbox for it**: agent silence never manufactures a terminal state.
@@ -169,9 +206,11 @@ the report. **Nothing ends the sandbox for it**: agent silence never manufacture
 | From, command | Fence | Commitment point | After success | Process death |
 |---|---|---|---|---|
 | any, kill | Lock (`kill` access) | The `ended` commit | `ended`, `200` | Control after `killing`: recovery finds `killing` with its journal and finishes the kill. The kill's record in `unrecorded-kills` survives a control restart. |
+| `ended`, report | The row's sequence | The store transaction; then the row's write | Anchor `Deleted` where it named the run | The next sweep tells it again |
 | `ended`, delete row | Optional exact run | The row delete | Row gone | Nothing to recover |
 | live, expiry | The deadline in the decoded row | The `ended` commit or the own pause's commit | `ended` or `paused` | The next sweep retries |
 | anchor, tombstone | The anchor the run implies; for the reap, the tenure fence, the probe freshness (at most 5 s at the transaction's read) and the node's admitted instance | The store transaction | anchor `Deleted` | A lost tombstone answer: the kill replays and reads `Deleted` by its own operation |
 
 Replay of a kill answers the recorded outcome. A kill has no conflicting replay that matters: a
-second kill under another key of an ended sandbox answers `404` or `410` from the row or the anchor.
+second kill under another key of an ended sandbox answers `410`, or `404` once its row and its tombstone
+are gone.

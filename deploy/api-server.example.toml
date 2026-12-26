@@ -2,41 +2,75 @@
 #
 # A managed-cell drill copies this file and edits keys: its listen address, its endpoints, its
 # store, its tenants and the nodes it admits. Every value is the default unless a comment says
-# otherwise; a key left out takes its default. Paths name files the server reads at start.
+# otherwise; a key left out takes its default. Paths name files the server reads at start; the
+# secret ones have mode 0400 and belong to the account agentrun-api-server.
 
 [api]
 listen = "0.0.0.0:8443"
 # `tls` serves the public API over the certificate below; `loopback-cleartext` only on a
 # loopback address, behind a TLS front.
 transport = "tls"
+# Nodes and platform services show a certificate of the cell beside their token, which the listener
+# asks no tenant for; `optional` lets a cell move to it. They may have a listener of their own, and
+# the public one then serves none of their routes.
+platform_certificates = "required"
+# internal_listen = "0.0.0.0:8444"
+# internal_transport = "tls"
+# A stop: `/readyz` answers 503 while everything is served for `lame_duck_secs`, longer than the
+# balancer takes to see it; then open requests get `stop_drain_secs`, longer than a create waits.
+lame_duck_secs = 5
+stop_drain_secs = 75
+# Connections open at once, of one client address and in all, and requests of all tenants.
+max_connections = 8192
+max_connections_per_address = 2048
+max_in_flight = 16384
 
 [tls]
-certificate_file = "/etc/agentrun/tls/api.crt"
-key_file = "/etc/agentrun/tls/api.key"
-ca_file = "/etc/agentrun/tls/ca.crt"
+certificate_file = "/etc/agentrun-api-server/tls.crt"
+key_file = "/etc/agentrun-api-server/tls.key"
+ca_file = "/etc/agentrun-api-server/ca.crt"
 
 [api_server]
 # Unique within the cell.
 replica_id = "api-0"
 public_endpoint = "https://api.cell-a.example.net"
 ingress_endpoint = "https://ingress.cell-a.example.net"
+# The ingress's `browser_domain`: ingress URLs then name a host below it, one for each port of each
+# sandbox. Without it they are paths of `ingress_endpoint`, which a browser takes for one site.
+# browser_domain = "apps.cell-a.example.net"
 default_vcpus = 2
 default_mem_mib = 2048
 default_disk_mib = 4096
 default_runtime_profile = "default"
 default_ttl_secs = 3600
+# The network of a create that names none and has no warm profile. It must be the same on every API
+# server of the cell: its egress mode and adapter profile are part of every warm key.
+# default_network = { egress_mode = "native", adapter_profile_version = 1, inspection = "http_tls_sni", policy = { restrictions = [] }, dns = { servers = [{ address = "1.1.1.1", port = 53 }] } }
 list_concurrency = 64
 list_deadline_ms = 2000
 # The replica's last view of the cell, read at start when the store is slow.
-boot_snapshot_file = "/var/lib/agentrun-api/boot.json"
+boot_snapshot_file = "/var/lib/agentrun-api-server/boot.json"
 boot_snapshot_interval_secs = 60
 boot_store_deadline_ms = 10000
+boot_snapshot_max_age_secs = 86400
 tag_question_timeout_ms = 200
+pause_operation_ttl_secs = 3600
+# The resume of an archived sandbox: how long a caller waits for it, how long a node may take a
+# restore on, the age at which a restore that its node does not know is refused there, and how long a
+# node that this server hears nothing of may leave its questions unanswered before the sandbox goes
+# back to its archive.
+archived_resume_timeout_secs = 180
+restore_lease_secs = 900
+restore_fence_after_ms = 2000
+silent_target_after_ms = 10000
 ticket_ttl_secs = 300
 lost_declare_after_secs = 600
 evict_after_secs = 3600
 directory_batch_max = 512
 directory_pending_max = 16384
+# Event streams of operations one replica holds: of one tenant, and of all.
+event_streams_per_tenant = 64
+event_streams_max = 4096
 resizable_vcpus_max = 32
 # A restore of a checkpoint goes to no node with this many starts under way, nor to one with less
 # free disk, in MiB, in either of its trees.
@@ -45,7 +79,9 @@ min_free_disk_mib = 1
 
 [placement]
 domain = "eu-west"
-replicas = 1
+# How many API servers run: a tenant's request rate is divided among them. With `[redis]` they count
+# each other, and this number holds until the first count.
+replicas = 2
 create_wait_timeout_secs = 60
 create_return_margin_ms = 1000
 create_return_margin_from_ms = 3000
@@ -56,7 +92,7 @@ clock_skew_allowance_ms = 1000
 
 [store]
 url = "https://store.cell-a.example.net:2671"
-token_file = "/etc/agentrun/api/store.token"
+token_file = "/etc/agentrun-api-server/store.token"
 
 # The derived state every replica shares: the approximate quota's counters and the directory of
 # sandbox owners. Without it each replica keeps its own in memory, and an `approx` quota is refused.
@@ -72,17 +108,23 @@ directory_ttl_secs = 3600
 
 [ticket]
 signing_key_id = "cell-a-1"
-signing_seed_file = "/etc/agentrun/api/ticket-cell-a-1.seed"
+signing_seed_file = "/etc/agentrun-api-server/ticket-cell-a-1.seed"
+# The public halves that the ingress's `ticket_keys` lists: a start or a reload refuses to sign with
+# a key that is not among them. Left out, nothing is compared.
+# verifier_keys = [{ kid = "cell-a-1", public_key = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo" }]
+# Whether the cell issues tickets for a raw stream to one port, which a browser's desktop link
+# carries. A node of an older build refuses them: set it once every node of the cell is new.
+port_tickets = false
 
 # The cell's services, each with the bearer it calls this server with.
 [data_plane]
-token_file = "/etc/agentrun/api/data-plane.token"
+token_file = "/etc/agentrun-api-server/data-plane.token"
 
 [warm_controller]
-token_file = "/etc/agentrun/api/warm-controller.token"
+token_file = "/etc/agentrun-api-server/warm-controller.token"
 
 [metrics_scraper]
-token_file = "/etc/agentrun/api/metrics-scraper.token"
+token_file = "/etc/agentrun-api-server/metrics-scraper.token"
 
 # Where the replica writes its metrics beside serving them: once when it stops, to `exit_file`,
 # whose last text is kept with `.last` added to its name; and, where `[metrics.periodic]` names a
@@ -91,13 +133,13 @@ token_file = "/etc/agentrun/api/metrics-scraper.token"
 # `exit_snapshot = false`, a stop writes none; a file that cannot be written is logged and never
 # holds a stop.
 [metrics]
-exit_file = "/run/agentrun-api/metrics/exit.prom"
+exit_file = "/run/agentrun-api-server/metrics/exit.prom"
 # [metrics.periodic]
-# file = "/run/agentrun-api/metrics/now.prom"
+# file = "/run/agentrun-api-server/metrics/now.prom"
 # interval_secs = 60
 
 [operator]
-token_file = "/etc/agentrun/api/operator.token"
+token_file = "/etc/agentrun-api-server/operator.token"
 
 # Moving a running sandbox to another node, and the credential of the party that starts and steps
 # those moves (agentrun-admin's handoff round is one). The token admits the migration routes and no
@@ -117,7 +159,7 @@ token_file = "/etc/agentrun/api/operator.token"
 # runs. The section names every setting or none: one that names none admits the migrator's calls
 # and refuses every move. Remove the section to admit no migration. Design goals, not measured.
 [migration]
-token_file = "/etc/agentrun/api/migration.token"
+token_file = "/etc/agentrun-api-server/migration.token"
 deadline_secs = 600
 stop_timeout_secs = 120
 restore_lease_secs = 120
@@ -151,13 +193,13 @@ burst_secs = 1
 # carry.
 name = "accept01"
 # The tenant's bearer tokens, one per line, all of the credential epoch `auth_epoch` (above 0).
-token_file = "/etc/agentrun/api/tenants/accept01.token"
+token_file = "/etc/agentrun-api-server/tenants/accept01.token"
 auth_epoch = 1
 # Set true to refuse every call of the tenant's and every new ticket at once.
 revoked = false
 # The tenant's e2b API key (`e2b_` and 64 lowercase hex digits) for the e2b-compatible API, valid
 # only beside `[e2b]`; it authorizes what the bearer token does.
-e2b_key_file = "/etc/agentrun/api/tenants/accept01.e2b-key"
+e2b_key_file = "/etc/agentrun-api-server/tenants/accept01.e2b-key"
 # The quota is off by default. `approx` here: a create takes one charge in Redis's counters while
 # the tenant holds fewer than `quota_limit` plus `quota_margin`, and a full counter answers
 # `429 quota_exceeded`; it needs `[redis]` and a limit above 0.
@@ -194,8 +236,8 @@ virt = "any"
 
 # The tenant's request rate, by group of routes: a group left out is not checked, and a tenant
 # with no table is not checked at all. Each budget is `rate` requests a `period_secs` (1 unset,
-# at most 3600) with a `burst` (`rate` unset). Each replica holds the budget divided by
-# `placement.replicas`, in its own memory. A refusal is `429 rate_limited` with `Retry-After`.
+# at most 3600) with a `burst` (`rate` unset). Each replica holds the budget divided by the
+# number of replicas, in its own memory. A refusal is `429 rate_limited` with `Retry-After`.
 # `enforced`, the default, refuses the requests past a budget; `shadow` here counts and admits
 # them, to size a budget against real traffic first.
 [tenants.rate_limits]
@@ -206,12 +248,29 @@ create = { rate = 50, burst = 100 }
 delete = { rate = 50, burst = 100 }
 ticket = { rate = 100, burst = 200 }
 mutate = { rate = 50, burst = 100 }
+# Requests open at once at each replica: creates wait for a guest, so they have their own count.
+max_in_flight = { create = 1024, other = 1024 }
 # Each sandbox's own budget of pauses, not divided among the replicas.
 pause_per_sandbox = { limit = 10, period_secs = 60 }
+
+# The addresses that nodes state at their registration, where the cell then sends their tokens. By
+# default TLS is needed where `api.transport` is `tls`, and loopback, link-local and multicast
+# addresses are refused; `allowed_cidrs` names the networks of the nodes in their place.
+[node_addresses]
+require_tls = true
+# allowed_cidrs = ["10.0.0.0/8"]
+# Whether a node's certificate must carry the URI name `agentrun-node:<node_id>`.
+require_name = false
+
+# Who changed what: one JSON line for each change, in a file of this process alone. `trusted_proxies`
+# names the networks of the proxies in front, whose `X-Forwarded-For` holds the client's address.
+# [audit]
+# file = "/var/log/agentrun/api-server.audit"
+# trusted_proxies = ["10.0.0.0/8"]
 
 # The nodes the cell admits, each by its incarnation and its two bearers.
 [[nodes]]
 node_id = "node-a-01"
 instance_uid = "0190f0e87c1a70008000000000000001"
-identity_token_file = "/etc/agentrun/api/nodes/node-a-01.identity"
-control_token_file = "/etc/agentrun/api/nodes/node-a-01.control"
+identity_token_file = "/etc/agentrun-api-server/nodes/node-a-01.identity"
+control_token_file = "/etc/agentrun-api-server/nodes/node-a-01.control"

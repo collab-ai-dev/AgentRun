@@ -2,8 +2,8 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
-| Scope | Step-by-step operator procedures: drain a node, warm up a node, enable collection on an origin, replace a lost host, restore the control store, rotate a credential, stage and activate a tools release |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
+| Scope | Step-by-step operator procedures: drain a node, warm up a node, enable collection on an origin, replace a lost host, restore the control store, rotate a credential or the forwarded metadata key, stage and activate a tools release |
 | Owner area | operations |
 | Depends on | [operations/README.md](README.md), [lifecycle/migration.md](../lifecycle/migration.md), [artifacts/collection.md](../artifacts/collection.md) |
 
@@ -25,37 +25,120 @@ holds every image and level (or reports what it could not). Then start the units
 
 ## Enable collection on an origin
 
-1. Read the `dry_run` ledger of what a round would condemn.
+1. Read the `dry_run` ledger of what a round would condemn: with the collector's store token,
+`GET /internal/v1/origins/{origin_id}/condemnations` names the latest condemnation and how many objects it took, and
+`GET /internal/v1/origins/{origin_id}/condemnations/{condemnation_id}` answers each with its copies.
 
 2. Set the origin's collector mode to `observe` and let it run.
 
 3. Check that no node counts a touch of a condemned copy (`agentrun_condemned_object_touches_total` stays 0) and that every
 admitted node answered every round.
 
-4. Set `enforce` ([artifacts/collection.md](../artifacts/collection.md#modes-and-rollout)).
+4. Set `enforce` ([artifacts/collection.md](../artifacts/collection.md#modes-and-rollout)). A collector refuses the mode at start until step 3 has been seen to hold in a cell under load, and says so.
+
+## Nothing is collected
+
+`agentrun_collector_condemnation_age_seconds` above 86400: a condemnation waits, and until it ends nothing is deleted from its origin.
+
+1. `agentrun_collector_unanswered_nodes` above 0: the collector's log names, each round, the admitted nodes that did not answer.
+
+2. A node that runs and does not answer: its `agentrun_condemnation_holders_unreadable` is 1 while a record of it does not read, and its log names the record.
+
+3. A node whose host is gone or powered off, and only that: [retire its incarnation](#replace-a-lost-host). The next round decides without it. Nothing retires a silent
+node by itself: one that comes back may still read what was condemned.
+
+4. No node is silent: the last outcome in `agentrun_collector_rounds_total{outcome}` says why the round did not end.
 
 ## Replace a lost host
 
 1. A silent node is suspected, never declared dead; its sandboxes keep their anchors.
 
-2. Retire the incarnation: `DELETE /internal/v1/registry/nodes/{node_id}/incarnations/{instance_uid}` on the store. Retirement withdraws it: replicated sandboxes restore elsewhere in the next
-rounds; archived ones resume on demand; every other anchored sandbox of the incarnation gets its tombstone (`host_lost`) in the admin worker's
-next retirement round ([control-plane/facts.md](../control-plane/facts.md#retirement)). Retire only a host that is gone or powered off.
+2. Retire the incarnation: `DELETE /internal/v1/registry/nodes/{node_id}/incarnations/{instance_uid}` on the store. Where sandboxes end with it, the call answers `409` and says how many: check that this is the lost
+host, and ask again with `?confirm=true`. Retirement withdraws the incarnation: replicated sandboxes restore elsewhere in the next rounds; archived ones resume on demand; every other anchored sandbox there gets its tombstone
+(`host_lost`) within a minute ([control-plane/facts.md](../control-plane/facts.md#retirement)). `agentrun_admin_retired_unsettled` is 0 once nothing is left there. Retire only a host that is gone or powered off.
 
 3. Install the new host, run host setup, start the units with the same node ID: a new incarnation registers.
 
 ## Restore the control store
 
-PostgreSQL's own replication and point-in-time recovery are the store's durability; the maintenance tool runs online backups, integrity checks and a scheduled restore drill. After a restore
-that lost no acknowledged commit, start the store, then the admin worker: the next rounds reconcile quota, deliver owed notices and settle pending resumes from the nodes' facts.
+PostgreSQL's own replication and point-in-time recovery are the store's durability; a nightly job takes a [copy](../control-plane/store.md#copies-of-the-database) and drills its restore.
+
+1. Stop the store's replicas. API servers serve their last policies and templates meanwhile.
+
+2. Put the database back, by the first of these that works:
+
+   - **Promote a replica of the database, or recover it to a point in time.** The server's timeline changes, and every reader of a feed reads again by itself. Where the recovery kept the
+   timeline (a file system snapshot, a `pg_dump` loaded by hand), run `agentrun-store-maintenance new-epoch` before the store starts.
+
+   - **Load a copy** into an empty database: `agentrun-store-maintenance restore --from FILE`. It starts a new epoch itself.
+
+3. Run `agentrun-store-maintenance integrity`. A store that refuses to start because its stamps are ahead of the database's counter needs `new-epoch`.
+
+4. Start the store. After a restore that lost no acknowledged commit, start the admin worker: the next rounds reconcile quota, deliver owed notices and settle pending resumes from the nodes' facts.
+
 **After a restore or failover that may have lost acknowledged commits**, the store's invariants no longer hold for what nodes did meanwhile
 ([decisions/open-questions.md](../decisions/open-questions.md#store-durability-after-a-lossy-restore)): keep the API servers in maintenance (no admission), drain every node,
 evacuate or end its sandboxes, and reopen admission only once every node's roster agrees with the anchors.
+
+The collector's first round after its start compares the store's copies with the origin's; restart it after a restore. `agentrun_collector_artifacts_with_lost_objects` above 0
+then names what has to be published again ([artifacts/collection.md](../artifacts/collection.md#copies-the-origin-lost)).
+
+Keep the collector in `dry_run` after a restore until the newest object the store knows is older than `min_object_age_secs`: an object uploaded after the copy has no record.
+
+A revocation of a network policy version that was made after the copy is known to the nodes only: each node keeps the highest state it ever saw of a version, and a sandbox
+starts under none that a node knows as revoked. Revoke the version again. A tenant policy that was written after the copy is lost with it: post it again,
+with an `auth_epoch` above the one it had.
+
+## The store's feeds stand still
+
+`agentrun_control_store_feed_lag_seconds` above 15: a write transaction somewhere on the PostgreSQL server is open, and no policy, node or template change reaches a replica until it ends.
+
+1. The store's log names the transactions open longest: process, application, database, age. Without `pg_read_all_stats` it sees only its own user's; ask the server as its owner:
+`SELECT pid, application_name, datname, now() - xact_start FROM pg_stat_activity WHERE backend_xid IS NOT NULL ORDER BY xact_start`.
+
+2. End it by its process (`SELECT pg_terminate_backend(PID)`). A prepared transaction that nobody ends (`pg_prepared_xacts`) holds the feeds in the same way.
+
+3. Give the cell's database a server of its own.
 
 ## Rotate a credential
 
 Add the new secret beside the old, reload every holder (`SIGHUP`), move every presenter to it, remove the old one, reload again. For ticket keys, add the public half to every verifier first, sign
 with the new key, and remove the old public half once the longest ticket lifetime has passed.
+
+| Credential | Both at once | Holders to reload | Then |
+|---|---|---|---|
+| A tenant's bearer | Lines of the tenant's `token_file` | Every API server | Give the tenant the new token; remove the old line once no client sends it |
+| A tenant's E2B key | Lines of its `e2b_key_file`, at most 4 | Every API server | The same; a file with one key refuses the clients that hold the other |
+| A service token (`data_plane`, `warm_controller`, `migration`, `metrics_scraper`, `operator`) | Lines of the section's `token_file` | Every API server | Reload the service that presents it, then remove the old line |
+| A node's identity token | Lines of the node's `identity_token_file` | Every API server | Restart the node's control process with the new one, then remove the old line |
+| The ticket key | Public halves at every ingress and node | Every verifier, then every API server | [Below](#rotate-the-ticket-key) |
+
+Raise a tenant's `auth_epoch` only to cut a credential that leaked: a planned rotation needs none, and a raised epoch refuses the old credential at once.
+
+### Rotate the ticket key
+
+A key gets a new ID: an API server refuses another seed under the ID in use.
+
+1. Add the new public half beside the old one to `ticket_keys` of every public ingress and to the ticket keys of every node, reload them, and wait for all of them. On a node its file lies in
+the directory of the old one: a network process that holds itself to a ruleset (`node.landlock`) reads no other, refuses the reload and keeps its keys.
+
+2. On every API server, add it to `ticket.verifier_keys`, set `ticket.signing_key_id` to the new ID, put the new seed into a file for `ticket.signing_seed_file`, and send
+`SIGHUP`. The log says "tickets are signed with another key". A refused reload names what it found and signs with the old key.
+
+3. Wait 86,400 s, the longest life of a ticket, and the clock skew that the verifiers allow. Then remove the old public half everywhere, and the old seed file.
+
+### Rotate the forwarded metadata key
+
+Nodes take the new key before any proxy uses it, and give up the old one after the last proxy did.
+
+1. On every node write the new key above the old one into `network.ingress.forwarded_metadata_key_file` (mode 0400) and send the network process `SIGHUP`. A log line names the file it refused, and
+the old keys stay then.
+
+2. Give every public ingress the new key alone (`metadata_key_file`), and `SIGHUP`, or a rollout for pods.
+
+3. Wait until `agentrun_net_forwarded_total{key="second"}` stands still on every node for `forwarded_metadata_max_age_secs`. A proxy that was missed keeps it growing.
+
+4. On every node leave the new key alone in the file, and `SIGHUP`.
 
 ## Stage and activate a tools release
 

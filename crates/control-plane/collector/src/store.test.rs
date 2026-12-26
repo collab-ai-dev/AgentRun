@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use agentrun_internal_api::models::{
     CondemnationDecisionRequest, CondemnationMode, CondemnationPurgeRequest,
-    CondemnationRecordRequest, NodeCondemnation, NodeInstanceKey, ObjectReachQuery, ReapLeaseClaim,
+    CondemnationRecordRequest, CondemnedObject, NodeCondemnation, NodeInstanceKey,
+    ObjectReachQuery, ReapLeaseClaim,
 };
 use axum::Router;
 use axum::body::Bytes;
@@ -16,10 +17,11 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::error::CallError;
-use crate::keyring::NodeTokens;
 use crate::nodes::{HttpNodes, NodeFleet};
+use agentrun_secret_file::NodeTokens;
 
 const UID: &str = "0190d0d0000070008000000000000001";
+const COPY: &str = "0190f000aaaa7bbb8ccc000000000001";
 
 #[derive(Default)]
 struct Log {
@@ -29,10 +31,15 @@ struct Log {
 fn condemnation(state: &str) -> Value {
     json!({
         "origin_id": "o1", "condemnation_id": 4, "fence": 2, "holder": "c1", "mode": "enforce",
-        "state": state, "listed_at": 1000, "candidates": [blob(1)], "doomed": [],
-        "acknowledged": [], "artifacts": [], "deleted": false, "created_at": 1000,
+        "state": state, "listed_at": 1000, "deleted_before": 1000,
+        "candidates": [{"key": blob(1), "copies": [COPY]}], "candidate_count": 1,
+        "doomed": [], "doomed_count": 0, "acknowledged": [], "artifacts": [], "deleted": false, "created_at": 1000,
         "decided_at": null, "purged_at": null
     })
+}
+
+fn condemned(n: u8) -> CondemnedObject {
+    CondemnedObject::new(blob(n), vec![COPY.to_owned()])
 }
 
 fn blob(n: u8) -> String {
@@ -48,9 +55,8 @@ fn node(id: &str, admitted: bool) -> Value {
         "fact_address": null,
         "admitted": admitted,
         "beat_interval_secs": 5,
-        "last_contact_at": 0,
         "updated_at": 0,
-        "catalog": {"revision": 1, "descriptors": []},
+        "catalog": {"revision": 1, "descriptors": ["cpu_millis"]},
         "capabilities": [],
         "allocatable": {"cpu_millis": 8000},
         "network": {
@@ -68,20 +74,25 @@ fn node(id: &str, admitted: bool) -> Value {
 
 fn answer(method: &str, path: &str) -> Response {
     let body = match (method, path) {
-        ("PUT", "/internal/v1/reap-leases/collector:o1") => json!({
-            "cell_id": "collector:o1", "holder": "c1", "fence": 2,
+        ("PUT", "/internal/v1/reap-leases/collector%3Ao1") => json!({
+            "cell_id": "collector:o1", "granted": true, "holder": "c1", "fence": 2,
             "lease_until": 61000, "observer_resumed_at": 1000
         }),
         ("GET", "/internal/v1/origins/o1/condemnations") => {
-            json!({"condemnations": [condemnation("recorded")]})
+            json!({"condemnations": [condemnation("recorded")], "released": 3})
         }
         ("POST", "/internal/v1/origins/o1/reached") => json!({"reached": [blob(1)]}),
         ("POST", "/internal/v1/origins/o1/condemnations") => condemnation("recorded"),
         ("PUT", "/internal/v1/origins/o1/condemnations/4/decision") => condemnation("decided"),
         ("PUT", "/internal/v1/origins/o1/condemnations/4/purge") => condemnation("purged"),
-        ("GET", "/internal/v1/nodes/snapshot") => json!({
-            "revision": 9,
-            "nodes": [node("node-a", true), node("node-b", false)]
+        ("GET", "/internal/v1/nodes/watch") => json!({
+            "epoch": "e", "reset": false, "more": false,
+            "requested_after": 0,
+            "current_revision": 9,
+            "events": [
+                {"revision": 3, "node": node("node-a", true)},
+                {"revision": 5, "node": node("node-b", false)}
+            ]
         }),
         ("PUT", "/internal/v1/condemnations/o1/4") => json!({
             "instance": {"node_id": "node-a", "instance_uid": UID},
@@ -137,7 +148,7 @@ async fn every_store_call_takes_its_route_and_model() {
     let store = HttpStore::new(
         caller,
         &format!("http://{address}/"),
-        "store-token".to_owned(),
+        Token::parse("store-token-0123456789").unwrap(),
     );
 
     let lease = store
@@ -146,7 +157,7 @@ async fn every_store_call_takes_its_route_and_model() {
         .unwrap();
     assert_eq!((lease.holder.as_str(), lease.fence), ("c1", 2));
     let list = store.condemnations("o1").await.unwrap();
-    assert_eq!(list.condemnations.len(), 1);
+    assert_eq!((list.condemnations.len(), list.released), (1, 3));
     let reached = store
         .reached("o1", ObjectReachQuery::new(vec![blob(1), blob(2)]))
         .await
@@ -160,8 +171,7 @@ async fn every_store_call_takes_its_route_and_model() {
                 2,
                 CondemnationMode::Enforce,
                 1000,
-                1000,
-                vec![blob(2)],
+                vec![condemned(2)],
             ),
         )
         .await
@@ -205,25 +215,28 @@ async fn every_store_call_takes_its_route_and_model() {
     assert_eq!(
         routes,
         vec![
-            ("PUT", "/internal/v1/reap-leases/collector:o1"),
+            ("PUT", "/internal/v1/reap-leases/collector%3Ao1"),
             ("GET", "/internal/v1/origins/o1/condemnations"),
             ("POST", "/internal/v1/origins/o1/reached"),
             ("POST", "/internal/v1/origins/o1/condemnations"),
             ("PUT", "/internal/v1/origins/o1/condemnations/4/decision"),
             ("PUT", "/internal/v1/origins/o1/condemnations/4/purge"),
-            ("GET", "/internal/v1/nodes/snapshot"),
+            ("GET", "/internal/v1/nodes/watch"),
         ]
     );
     assert!(
         log.calls
             .iter()
-            .all(|(_, _, _, token)| token.as_deref() == Some("Bearer store-token"))
+            .all(|(_, _, _, token)| token.as_deref() == Some("Bearer store-token-0123456789"))
     );
     assert_eq!(
         log.calls[0].2,
         json!({"holder": "c1", "lease_ttl_secs": 60})
     );
-    assert_eq!(log.calls[3].2["deleted_before"], json!(1000));
+    assert_eq!(
+        log.calls[3].2["candidates"],
+        json!([{"key": blob(2), "copies": [COPY]}])
+    );
     assert_eq!(
         log.calls[5].2,
         json!({"holder": "c1", "fence": 2, "deleted": true})
@@ -252,7 +265,7 @@ async fn a_node_is_asked_to_hold_and_to_forget_at_its_control_address() {
             &node,
             "o1",
             4,
-            &NodeCondemnation::new(CondemnationMode::Observe, vec![blob(1)]),
+            &NodeCondemnation::new(CondemnationMode::Observe, vec![condemned(1)]),
         )
         .await
         .unwrap();
@@ -267,7 +280,7 @@ async fn a_node_is_asked_to_hold_and_to_forget_at_its_control_address() {
     );
     assert_eq!(
         log.calls[0].2,
-        json!({"mode": "observe", "candidates": [blob(1)]})
+        json!({"mode": "observe", "candidates": [{"key": blob(1), "copies": [COPY]}]})
     );
     // The node's own token, and no other node's.
     assert_eq!(
@@ -299,7 +312,7 @@ async fn a_node_the_collector_holds_no_token_for_is_not_called() {
             &node,
             "o1",
             4,
-            &NodeCondemnation::new(CondemnationMode::Observe, vec![blob(1)]),
+            &NodeCondemnation::new(CondemnationMode::Observe, vec![condemned(1)]),
         )
         .await;
     assert!(matches!(held, Err(CallError::NoToken { .. })), "{held:?}");

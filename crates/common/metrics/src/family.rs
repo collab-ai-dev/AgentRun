@@ -71,11 +71,25 @@ pub trait MetricFamily: Send + Sync {
     /// The label names of every series, in order.
     fn label_names(&self) -> &'static [&'static str];
 
-    /// The value of label number `label` in series number `series`.
+    /// The value of label number `label` in series number `series`; empty in a family whose labels
+    /// are made while the process runs, which only [`MetricFamily::visit_labelled`] tells.
     fn label_value(&self, series: usize, label: usize) -> &'static str;
 
     /// Calls `visitor` once per series, in series order, with its reading.
     fn visit(&self, visitor: &mut dyn FnMut(usize, Sample<'_>));
+
+    /// Calls `visitor` once per series, in series order, with its label values, one per label name,
+    /// and its reading. A family whose series come and go implements this itself, so that a
+    /// series' labels and its reading are of one moment.
+    fn visit_labelled(&self, visitor: &mut dyn FnMut(&[&str], Sample<'_>)) {
+        let labels = self.label_names().len();
+        let mut values = Vec::with_capacity(labels);
+        self.visit(&mut |series, sample| {
+            values.clear();
+            values.extend((0..labels).map(|label| self.label_value(series, label)));
+            visitor(&values, sample);
+        });
+    }
 }
 
 /// A struct of families. Derive it with `#[derive(Collection)]`, which also writes the struct's

@@ -1,14 +1,20 @@
 //! The reap master's view of the nodes: one fact stream per admitted incarnation, held only while
 //! this process holds the tenure. What the master round and the warm controller read of it:
-//! contact evidence, each node's roster and drain progress, its idle warm stock, and probes on
-//! the held stream ([`stream::StreamFacts`] in production).
+//! contact evidence, each node's roster and drain progress, its idle warm stock, probes on the
+//! held stream, and a dial of a node that has none ([`stream::StreamFacts`] in production).
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
-use agentrun_internal_api::models::NodeRecord;
+use agentrun_internal_api::models::{NodeInstanceKey, NodeRecord};
 
+pub mod dial;
+#[cfg(any(test, feature = "test-support"))]
+pub mod script;
 pub mod stream;
+
+pub use dial::Dialled;
 
 /// A node incarnation as the facts name it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -25,6 +31,22 @@ impl NodeIdentity {
         NodeIdentity {
             node_id: record.instance.node_id.clone(),
             instance_uid: record.instance.instance_uid,
+        }
+    }
+
+    /// The identity of a wire key.
+    pub fn of_key(key: &NodeInstanceKey) -> Self {
+        NodeIdentity {
+            node_id: key.node_id.clone(),
+            instance_uid: key.instance_uid,
+        }
+    }
+
+    /// The wire key of this identity.
+    pub fn key(&self) -> NodeInstanceKey {
+        NodeInstanceKey {
+            node_id: self.node_id.clone(),
+            instance_uid: self.instance_uid,
         }
     }
 }
@@ -68,6 +90,26 @@ impl RosterState {
             13 => RosterState::Quarantined,
             14 => RosterState::Warm,
             other => RosterState::Other(other),
+        }
+    }
+
+    /// Whether a run in this state shows that the start which made it finished.
+    pub fn shows_finished_restore(self) -> bool {
+        match self {
+            RosterState::Running
+            | RosterState::Snapshotting
+            | RosterState::Pausing
+            | RosterState::Paused
+            | RosterState::Forking
+            | RosterState::RollingBack
+            | RosterState::Archiving => true,
+            RosterState::Creating
+            | RosterState::Restoring
+            | RosterState::Resuming
+            | RosterState::Killing
+            | RosterState::Quarantined
+            | RosterState::Warm
+            | RosterState::Other(_) => false,
         }
     }
 
@@ -147,6 +189,9 @@ pub struct NodeView {
     pub verified: bool,
     /// The stream delivered its inventory, a full report and a roster reset.
     pub open: bool,
+    /// Which of this process's streams this is. A node whose control process started again is
+    /// heard on another one, and holds nothing that it was told before.
+    pub stream: u64,
     /// When this process last received a frame (its wall clock).
     pub last_frame_ms: Option<i64>,
     /// When the last state report arrived (its wall clock).
@@ -155,10 +200,11 @@ pub struct NodeView {
     pub beat_ms: i64,
     /// The node's drain.
     pub drain: Drain,
-    /// The node's roster, once a reset arrived.
-    pub roster: Option<Vec<RosterSandbox>>,
+    /// The node's roster, once a reset arrived. The same one until a change of it arrives, so who
+    /// kept the last one sees by the pointer that nothing changed.
+    pub roster: Option<Arc<Vec<RosterSandbox>>>,
     /// The node's idle warm stock.
-    pub warm: Vec<WarmHolding>,
+    pub warm: Arc<Vec<WarmHolding>>,
 }
 
 impl NodeView {
@@ -174,7 +220,7 @@ impl NodeView {
     /// The roster, when it is complete and fresh at `now_ms`.
     pub fn fresh_roster(&self, now_ms: i64) -> Option<&[RosterSandbox]> {
         if self.live(now_ms) {
-            self.roster.as_deref()
+            self.roster.as_ref().map(|roster| roster.as_slice())
         } else {
             None
         }
@@ -189,11 +235,9 @@ pub enum Probe {
         /// When the answer arrived.
         at_ms: i64,
     },
-    /// The node did not answer on a verified stream: evidence of unreachability.
-    Unreachable {
-        /// When the probe was sent.
-        probed_at_ms: i64,
-    },
+    /// The node did not answer on a verified stream until the time was over: evidence of
+    /// unreachability.
+    Unreachable,
     /// No verified stream is held: no evidence either way.
     NoStream,
 }
@@ -204,12 +248,19 @@ pub trait FactView: Send + Sync + 'static {
     /// any whose incarnation left the list.
     fn watch(&self, nodes: &[NodeRecord]);
 
-    /// Every watched node's view.
+    /// Every watched node's view. It costs a pointer for a node of which nothing changed.
     fn views(&self) -> Vec<NodeView>;
 
     /// Probes a node on its held stream: sends an acknowledgement and waits up to `timeout`
     /// for the next frame.
     fn probe(&self, node: &NodeIdentity, timeout: Duration) -> impl Future<Output = Probe> + Send;
+
+    /// Dials a node that this process holds no stream of, on a connection of its own, for at most
+    /// `within`.
+    fn dial(&self, node: &NodeRecord, within: Duration) -> impl Future<Output = Dialled> + Send;
+
+    /// When this process last received a frame of a watched node (its wall clock).
+    fn heard_at(&self, node: &NodeIdentity) -> Option<i64>;
 
     /// Closes every stream: the tenure ended.
     fn release(&self);

@@ -59,6 +59,10 @@ pub struct ErrorBody {
     /// Present where `Retry-After` is sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
+    /// Only where the owner of a protected sandbox does not answer: when its last replica was
+    /// committed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replicated_at_ms: Option<u64>,
 }
 
 impl ErrorBody {

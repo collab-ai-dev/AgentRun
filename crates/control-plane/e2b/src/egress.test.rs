@@ -1,8 +1,12 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
 use agentrun_api::models::{
     EgressMode, NetworkInput, NetworkInspectionProfile, NetworkPolicyAllowMode,
-    NetworkPolicyDocument, NetworkPolicySelection, NetworkPolicyTransport,
+    NetworkPolicyDocument, NetworkPolicyReference, NetworkPolicySelection, NetworkPolicyTransport,
 };
-use agentrun_network_policy::{Allow, Cidr, PolicyDocument};
+use agentrun_network_policy::{Allow, Cidr, Flow, FlowTransport, PolicyDocument};
+use proptest::prelude::*;
+use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 
 use super::{
     DOMAIN_NEEDS_DENY_ALL, Egress, EgressEntry, network_input, subtract, translate, wire_document,
@@ -94,13 +98,18 @@ fn allow_internet_access_false_is_a_deny_of_all_traffic() {
     let document = wire(translate(Some(false), Some(&config)).unwrap());
     assert_eq!(document.allow.mode, NetworkPolicyAllowMode::Rules);
 
-    // Both families close: no allow rule names an IPv6 range.
-    let only_v4 = network(&["192.168.0.0/16"], &["0.0.0.0/0", "10.0.0.0/8"]);
-    let doc = policy(translate(None, Some(&only_v4)).unwrap());
-    let Allow::Rules(rules) = doc.allow() else {
-        panic!("expected rules");
-    };
-    assert_eq!(texts(rules[0].cidrs()), ["192.168.0.0/16"]);
+    // Both families close: no allow rule names an IPv6 range. A deny rule would win over the
+    // allow list, so none is left of a range that is denied beside everything.
+    let all = &["0.0.0.0/0", "10.0.0.0/8"][..];
+    for (access, deny) in [(None, all), (Some(false), &all[1..])] {
+        let only_v4 = network(&["10.1.0.0/16"], deny);
+        let doc = policy(translate(access, Some(&only_v4)).unwrap());
+        let Allow::Rules(rules) = doc.allow() else {
+            panic!("expected rules");
+        };
+        assert_eq!(texts(rules[0].cidrs()), ["10.1.0.0/16"]);
+        assert!(doc.deny().is_empty());
+    }
 }
 
 #[test]
@@ -156,7 +165,7 @@ fn a_deny_names_an_address_or_a_cidr_only() {
     let answer = translate(None, Some(&config)).unwrap_err().answer();
     assert_eq!(answer.status, 400);
     assert!(
-        answer.message.contains("network.denyOut"),
+        answer.message.contains("network.denyOut") && answer.message.contains("example.com"),
         "{}",
         answer.message
     );
@@ -198,17 +207,24 @@ fn entries_are_addresses_cidrs_or_domain_patterns() {
         "*",
         "exa mple.com",
         "-a.com",
+        "a*.example.com",
+        "not a host",
         "",
     ] {
         let error = EgressEntry::parse("network.allowOut", bad).unwrap_err();
         let answer = error.answer();
         assert_eq!(answer.status, 400, "{bad}");
         assert!(
-            answer.message.starts_with("network.allowOut"),
+            answer.message.starts_with("network.allowOut") && answer.message.contains(bad),
             "{bad}: {}",
             answer.message
         );
     }
+    // The network of the unspecified address is a range as any other.
+    assert!(matches!(
+        EgressEntry::parse("f", "0.0.0.0/8").unwrap(),
+        EgressEntry::Cidr(_)
+    ));
 }
 
 #[test]
@@ -265,6 +281,30 @@ fn subtraction_leaves_the_fewest_aligned_networks() {
         texts(&subtract(&cidrs(&["0.0.0.0/0"]), &cidrs(&["128.0.0.0/1"])).unwrap()),
         ["0.0.0.0/1"]
     );
+    let left = |of: &str, holes: &[&str]| texts(&subtract(&cidrs(&[of]), &cidrs(holes)).unwrap());
+    // Two holes in one range; one that touches the other, and one inside the other.
+    let two = [
+        "10.128.0.0/10",
+        "10.192.0.0/13",
+        "10.201.0.0/16",
+        "10.202.0.0/15",
+        "10.204.0.0/14",
+        "10.208.0.0/12",
+        "10.224.0.0/11",
+    ];
+    assert_eq!(left("10.0.0.0/8", &["10.0.0.0/9", "10.200.0.0/16"]), two);
+    assert_eq!(
+        left("10.0.0.0/8", &["10.0.0.0/10", "10.64.0.0/10"]),
+        ["10.128.0.0/9"]
+    );
+    assert_eq!(
+        left("10.0.0.0/8", &["10.1.0.0/16", "10.0.0.0/9"]),
+        ["10.128.0.0/9"]
+    );
+    assert_eq!(
+        left("2001:db8::/32", &["2001:db8::/33", "2001:db8:c000::/34"]),
+        ["2001:db8:8000::/34"]
+    );
     // Families never mix.
     assert_eq!(
         texts(&subtract(&cidrs(&["::/0", "10.0.0.0/8"]), &cidrs(&["10.0.0.0/8"])).unwrap()),
@@ -301,10 +341,30 @@ fn default_network(inspection: NetworkInspectionProfile) -> NetworkInput {
 #[test]
 fn the_inline_policy_goes_over_the_default_network() {
     let doc = policy(translate(Some(false), Some(&network(&["example.com"], &[]))).unwrap());
-    let input = network_input(default_network(NetworkInspectionProfile::HttpTlsSni), &doc).unwrap();
-    assert_eq!(input.inspection, NetworkInspectionProfile::HttpTlsSni);
-    assert_eq!(input.adapter_profile_version, 1);
-    assert_eq!(input.policy.inline, Some(wire_document(&doc)));
+    let mut default = default_network(NetworkInspectionProfile::HttpTlsSni);
+    default.dns =
+        serde_json::from_value(serde_json::json!({"servers": [{"address": "10.0.0.2"}]})).unwrap();
+    default.policy.restrictions = vec![NetworkPolicyReference::new(
+        "corp".to_owned(),
+        "1".to_owned(),
+    )];
+    let input = network_input(default.clone(), &doc).unwrap();
+    // Only the inline policy is the caller's: what the deployment restricts stays restricted.
+    default.policy.inline = Some(wire_document(&doc));
+    assert_eq!(input, default);
+}
+
+/// One digest is one compiled policy on a node, however many sandboxes ask for it.
+#[test]
+fn requests_that_mean_the_same_give_one_policy() {
+    let digest = |deny: &[&str]| {
+        let egress = translate(None, Some(&network(&[], deny))).unwrap();
+        policy(egress).digest()
+    };
+    let one = digest(&["10.0.0.0/8", "192.168.0.0/16"]);
+    let other = digest(&["192.168.0.0/16", "10.0.0.0/8", "192.168.0.0/16"]);
+    assert_eq!(one, other);
+    assert_ne!(one, digest(&["10.0.0.0/8"]));
 }
 
 #[test]
@@ -336,4 +396,147 @@ fn packet_inspection_refuses_an_allowed_domain() {
         )
         .is_ok()
     );
+}
+
+/// A network drawn where networks overlap often: IPv4 of 10.0.0.0/6, IPv6 of fd00::/8's first
+/// addresses.
+fn any_cidr() -> impl Strategy<Value = Cidr> {
+    prop_oneof![
+        3 => (any::<u32>(), 6u8..=32).prop_map(|(bits, prefix)| {
+            let address = Ipv4Addr::from(0x0800_0000 | (bits & 0x03ff_ffff));
+            Cidr::new(IpAddr::V4(address), prefix).unwrap()
+        }),
+        1 => (any::<u16>(), 112u8..=128).prop_map(|(bits, prefix)| {
+            let address = Ipv6Addr::from((0xfd00_u128 << 112) | u128::from(bits));
+            Cidr::new(IpAddr::V6(address), prefix).unwrap()
+        }),
+    ]
+}
+
+/// The addresses at both ends of each network and beside them, and some anywhere.
+fn probes(networks: &[Cidr], anywhere: &[u32]) -> Vec<IpAddr> {
+    let mut out: Vec<IpAddr> = anywhere
+        .iter()
+        .map(|bits| IpAddr::V4(Ipv4Addr::from(0x0800_0000 | (bits & 0x07ff_ffff))))
+        .collect();
+    out.push(IpAddr::V6(Ipv6Addr::from(0x2001_0db8_u128 << 96)));
+    for network in networks {
+        let host = network.family().width() - network.prefix();
+        let span = 1u128
+            .checked_shl(u32::from(host))
+            .map_or(u128::MAX, |n| n - 1);
+        match network.network() {
+            IpAddr::V4(first) => {
+                let first = u32::from(first);
+                let last = first + u32::try_from(span).unwrap();
+                for bits in [first, last, first - 1, last + 1] {
+                    out.push(IpAddr::V4(Ipv4Addr::from(bits)));
+                }
+            }
+            IpAddr::V6(first) => {
+                let first = u128::from(first);
+                for bits in [first, first + span, first - 1, first + span + 1] {
+                    out.push(IpAddr::V6(Ipv6Addr::from(bits)));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether one of `networks` holds `address`.
+fn within(networks: &[Cidr], address: IpAddr) -> bool {
+    networks.iter().any(|network| network.contains(address))
+}
+
+/// Whether `document` lets a guest reach `address`.
+fn lets(document: &PolicyDocument, address: IpAddr) -> bool {
+    document
+        .judge_flow(&Flow::new(FlowTransport::Tcp(443), address))
+        .is_allowed()
+}
+
+/// Runs `check` over 256 drawn requests, the same ones each run.
+fn over_requests(
+    check: impl Fn(Vec<Cidr>, Vec<Cidr>, Vec<u32>) -> Result<(), TestCaseError>,
+) -> Result<(), String> {
+    let rng = TestRng::deterministic_rng(RngAlgorithm::ChaCha);
+    let config = Config {
+        failure_persistence: None,
+        ..Config::with_cases(256)
+    };
+    let lists = (
+        prop::collection::vec(any_cidr(), 0..=5),
+        prop::collection::vec(any_cidr(), 1..=5),
+        prop::collection::vec(any::<u32>(), 16),
+    );
+    TestRunner::new_with_rng(config, rng)
+        .run(&lists, |(allow, deny, anywhere)| {
+            check(allow, deny, anywhere)
+        })
+        .map_err(|error| error.to_string())
+}
+
+/// The network configuration that lists `allow` and `deny`.
+fn asks(allow: &[Cidr], deny: &[Cidr]) -> SandboxNetworkConfig {
+    let list = |cidrs: &[Cidr]| (!cidrs.is_empty()).then(|| texts(cidrs));
+    SandboxNetworkConfig {
+        allow_out: list(allow),
+        deny_out: list(deny),
+        ..SandboxNetworkConfig::new()
+    }
+}
+
+/// The rule in the API's own words: what `allowOut` holds is allowed, else what `denyOut` holds is
+/// refused, else it is allowed. The policy says it the other way round, as a deny that wins.
+#[test]
+fn a_partial_deny_gives_the_verdict_of_the_two_lists() {
+    over_requests(|allow, deny, anywhere| {
+        let egress = translate(None, Some(&asks(&allow, &deny))).unwrap();
+        for address in probes(&[allow.clone(), deny.clone()].concat(), &anywhere) {
+            let expected = within(&allow, address) || !within(&deny, address);
+            let actual = match &egress {
+                Egress::Default => true,
+                Egress::Inline(document) => lets(document, address),
+            };
+            prop_assert_eq!(actual, expected, "{} of {:?} {:?}", address, allow, deny);
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_deny_of_everything_gives_the_verdict_of_allow_out_over_both_families() {
+    over_requests(|allow, _, anywhere| {
+        let network = asks(&allow, &[]);
+        let document = policy(translate(Some(false), Some(&network)).unwrap());
+        for address in probes(&allow, &anywhere) {
+            let actual = lets(&document, address);
+            prop_assert_eq!(
+                actual,
+                within(&allow, address),
+                "{} of {:?}",
+                address,
+                allow
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// The requests drawn above tell a translation apart that leaves out all but one allowed network.
+#[test]
+fn the_drawn_requests_find_a_translation_that_forgets_an_allowed_network() {
+    let found = over_requests(|allow, deny, anywhere| {
+        let first = allow.first().copied().into_iter().collect::<Vec<_>>();
+        let closed = subtract(&deny, &first).unwrap();
+        for address in probes(&[allow.clone(), deny.clone()].concat(), &anywhere) {
+            let expected = within(&allow, address) || !within(&deny, address);
+            prop_assert_eq!(!within(&closed, address), expected);
+        }
+        Ok(())
+    });
+    assert!(found.is_err());
 }

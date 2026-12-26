@@ -49,6 +49,8 @@ pub struct Registration {
     pub manifest_digest: String,
     /// The template's manifest.
     pub manifest: serde_json::Value,
+    /// The disk chain document the manifest names, as it is stored.
+    pub chain: String,
     /// The manifests of the images under it, bottom up.
     pub lower_manifests: Vec<serde_json::Value>,
     /// The origin the objects went to.
@@ -57,8 +59,6 @@ pub struct Registration {
     pub root: ObjectCopy,
     /// Every object the manifests name, with its copy, by name.
     pub copies: Vec<ObjectCopy>,
-    /// The root disk's size in bytes.
-    pub virtual_size: u64,
 }
 
 /// One image of the template: its manifest and its disk chain document.
@@ -111,6 +111,14 @@ fn manifest_json(image: &Image) -> Result<serde_json::Value> {
     serde_json::from_slice(image.manifest.bytes()).context(JsonSnafu {
         what: "a manifest".to_owned(),
     })
+}
+
+/// An image's disk chain document as text: it is JSON, and stored as one spelling.
+fn chain_text(image: &Image) -> Result<String> {
+    match std::str::from_utf8(image.document.bytes()) {
+        Ok(text) => Ok(text.to_owned()),
+        Err(error) => invalid("a disk chain document", error.to_string()),
+    }
 }
 
 /// Uploads the template's objects, bottom up and each before what names it, as new copies on
@@ -187,11 +195,11 @@ pub async fn publish(request: &PublishRequest) -> Result<Registration> {
         backend: request.backend.clone(),
         manifest_digest: request.manifest.to_string(),
         manifest: manifest_json(top)?,
+        chain: chain_text(top)?,
         lower_manifests,
         origin: origin.id().to_owned(),
         root,
         copies: copies.into_values().collect(),
-        virtual_size: top.document.virtual_size,
     })
 }
 

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Tenants and their policies, and the routes operators and platform services call on API servers: nodes, evacuations, migrations, tools releases, toolkit hosts, warm stock for the warm controller, the data plane's reads, and metrics; each with its credential role |
 | Owner area | contracts |
 | Depends on | [contracts/api/README.md](README.md), [security/keys-and-credentials.md](../../security/keys-and-credentials.md), [control-plane/store.md](../../control-plane/store.md), [lifecycle/migration.md](../../lifecycle/migration.md) |
@@ -14,8 +14,8 @@ a secret ([security/keys-and-credentials.md](../../security/keys-and-credentials
 
 | Role | Routes |
 |---|---|
-| `operator` | Evacuations on API servers. The node snapshot, tools releases and toolkit hosts are **control store** routes of the store's admin role (`SANDBOX_STORE_ADMIN_TOKEN`), not API server routes; `GET /internal/v1/tools-releases` also takes an API server's store token ([control-plane/store.md](../../control-plane/store.md)) |
-| `migrator` | Migrations and evacuations, and the admin worker's handoff round and evacuation sweep |
+| `operator` | Evacuations on API servers. The node snapshot, tools releases and toolkit hosts are **control store** routes of the store's admin worker role, not API server routes; `GET /internal/v1/tools-releases` also takes an API server's store token ([control-plane/store.md](../../control-plane/store.md)) |
+| `migrator` | Migrations and evacuations, the admin worker's handoff round and evacuation sweep, and when a server heard a node |
 | `warm_controller` | The warm-stock routes |
 | `data_plane` | The node table and owner resolution, for the public ingress |
 | `metrics_scraper` | `/internal/v1/metrics` |
@@ -40,8 +40,8 @@ store from the operating system's random source, again on a collision, at most 8
 | `remote_memory`, `root` | The backends the tenant's sandboxes may use; a request narrows them, never widens (defaults: `device`; `served` and `assembled`) |
 | `virt` | The kind of node the tenant's sandboxes run on: `any` (default), `hardware` or `pvm` ([control-plane/scheduling.md](../../control-plane/scheduling.md)) |
 | `network_ceiling` | A policy version every selection is intersected with |
-| `revoked` | Every tenant route answers `403` from the next policy poll; issued tickets run to their expiry |
-| `auth_epoch` | Raising it rotates the tenant's credentials: a credential of any other epoch answers `403`, a newer one too until its policy arrives; a revoked tenant answers as an unknown one, `403` |
+| `revoked` | Every tenant route answers `403` from the next policy poll; issued tickets run to their expiry, and its idle warm stock is ended within two rounds of the warm controller |
+| `auth_epoch` | Raising it rotates the tenant's credentials: a credential of any other epoch answers `403`, a newer one too until its policy arrives; a revoked tenant answers as an unknown one, `403`. It never goes back, and a change of `revoked` or `network_ceiling` needs a higher one ([control-plane/store.md](../../control-plane/store.md#which-policy-may-replace-another)) |
 | `artifact_sharing` | Whom the tenant may share artifacts with |
 
 ## Nodes
@@ -49,6 +49,8 @@ store from the operating system's random source, again on a collision, at most 8
 | Route | Behavior |
 |---|---|
 | `GET /internal/v1/nodes/snapshot` | A control store route: the authoritative admitted-node snapshot: every node with its registration, incarnation, facts freshness, fence reasons, drain state and capacity |
+| `DELETE /internal/v1/registry/nodes/{node_id}/incarnations/{instance_uid}` | A control store route: retire the incarnation of a host that is gone. It answers the node and how many sandboxes end, are restored and go back to their archive; where any ends, it needs `?confirm=true` ([control-plane/facts.md](../../control-plane/facts.md#retirement)) |
+| `POST /internal/v1/nodes:heard` | `{instances[1..1024]}`: how long ago this API server heard each incarnation, `silent_ms`, or null where it never did; migrator token. It is the answering server's own word, so the lost-node reap asks each one ([control-plane/workers.md](../../control-plane/workers.md#lost-node-reap)) |
 | `POST /internal/v1/evacuations`, `GET .../{node_id}`, `POST .../{node_id}:cancel` | Evacuate a node: move each sandbox that can move ([lifecycle/migration.md](../../lifecycle/migration.md#evacuation)) |
 
 A node is drained on the node itself: `POST /v1/drain` on its admin API, with the node's admin token, closes new admissions (a fence

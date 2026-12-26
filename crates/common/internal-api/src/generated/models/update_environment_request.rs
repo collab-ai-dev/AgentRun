@@ -4,7 +4,7 @@ use crate::models;
 use serde::{Deserialize, Serialize};
 
 /// UpdateEnvironmentRequest : User defaults; names and values total at most 131072 UTF-8 bytes. NUL and reserved platform names are refused.
-#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateEnvironmentRequest {
     #[serde(rename = "operation_id")]
@@ -21,6 +21,20 @@ pub struct UpdateEnvironmentRequest {
     pub remove: Vec<String>,
     #[serde(rename = "reader_gid", skip_serializing_if = "Option::is_none")]
     pub reader_gid: Option<u64>,
+}
+
+impl std::fmt::Debug for UpdateEnvironmentRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateEnvironmentRequest")
+            .field("operation_id", &self.operation_id)
+            .field("expected_epoch", &self.expected_epoch)
+            .field("expected_revision", &self.expected_revision)
+            .field("mode", &self.mode)
+            .field("env", &"(secret)")
+            .field("remove", &self.remove)
+            .field("reader_gid", &self.reader_gid)
+            .finish()
+    }
 }
 
 impl UpdateEnvironmentRequest {

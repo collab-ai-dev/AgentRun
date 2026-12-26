@@ -2,7 +2,7 @@
 //!
 //! The host sends one prelude line naming a guest port, `FORWARD <port>\n`, or
 //! `FORWARD <port> <wait_ms>\n` to wait up to `wait_ms` (at most 60,000) for a port that refuses;
-//! bytes after its newline are forwarded. The agent dials `127.0.0.1`, then `::1`, 1 s each, and
+//! bytes after its newline are forwarded. The agent dials `127.0.0.1`, then `::1`, 2.2 s each, and
 //! answers `OK\n` or `ERR <code>\n`, then copies bytes both ways with half-close.
 
 use std::fmt;
@@ -17,7 +17,12 @@ pub const MAX_PRELUDE_BYTES: usize = 64;
 pub const MAX_WAIT_MS: u32 = 60_000;
 
 /// The bound of one dial inside the guest.
-pub const DIAL_TIMEOUT: Duration = Duration::from_secs(1);
+///
+/// A server whose queue of new connections is full, as a small one's is after a tenth of a second
+/// of standing still, has the kernel drop a connection's first packet. Linux sends it again after
+/// one second, and from 6.5 again after two: a dial of one second would end just before the first
+/// of them. Both dials together stay under the 5 s that the network process gives the forward.
+pub const DIAL_TIMEOUT: Duration = Duration::from_millis(2_200);
 
 /// How often a waiting forward dials a port that refuses.
 pub const RETRY_EVERY: Duration = Duration::from_millis(2);

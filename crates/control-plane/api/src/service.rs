@@ -6,38 +6,44 @@
 //! repeat with the same digest replays the first answer and another digest is
 //! `idempotency_conflict`. Lifecycle verbs are routed to the owner the resolver finds.
 
-use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_api::models as public;
 use agentrun_cp_placement::planner::Children;
-use agentrun_domain::{IdempotencyKey, PageLimit};
+use agentrun_domain::IdempotencyKey;
 use agentrun_error::PublicCode;
-use agentrun_identity::{DigestRoute, NodeId, OperationId, SandboxId, TenantId};
-use agentrun_internal_api::models as internal;
+use agentrun_fact_wire::follow::spread;
+use agentrun_identity::{DigestRoute, InstanceId, NodeTag, OperationId, SandboxId, TenantId};
+use agentrun_internal_api::models::{self as internal, SandboxAnchor};
+use agentrun_internal_api::path::InternalPath;
 use agentrun_internal_api::seal::SealKeys;
 use agentrun_internal_api::validate::Validated;
 use agentrun_scheduling::NodeKey;
+use agentrun_singleflight::FlightGroup;
 use arc_swap::ArcSwap;
-use base64::Engine as _;
 use http::{Method, StatusCode};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 
-use crate::answer::same_shape;
+use crate::answer::{document_of, same_shape};
 use crate::clock::Clock;
 use crate::convert;
-use crate::create::CreateBoundary;
-use crate::error::{ApiError, Result};
+use crate::create::{CreateBoundary, narrowed};
+use crate::error::{ApiError, Peer, Result};
+pub use crate::list::ListQuery;
+use crate::list::Lister;
+use crate::metrics::API_METRICS;
 use crate::nodes::{self, NodeAnswer, NodeClient, NodeEntry, NodeTable};
-use crate::owner::{OwnerResolution, Resolved};
-use crate::policy::TenantCaller;
+use crate::owner::{Found, OwnerResolution, Resolved, Tried, restoring};
+use crate::policy::{PolicyHolder, TenantCaller};
+use crate::quota::{Charge, QuotaGate};
+use crate::resume::{Driven, Resume};
 use crate::store::{StoreClient, encode};
 use crate::targets::{self, Memory, Restore, Room};
 use crate::tickets::TicketIssue;
-
-const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use crate::transport::PeerReply;
 
 /// A native operation's answer.
 #[derive(Clone, Debug)]
@@ -97,60 +103,19 @@ pub struct ForkPlan {
     pub drop_page_cache: Option<bool>,
 }
 
-/// An archived restore's lease, in milliseconds.
-const RESTORE_LEASE_MS: i64 = 900_000;
+/// How often a write of an anchor is sent at most, and in what time: a store whose primary moves
+/// takes seconds to answer again.
+const ANCHOR_SENDS: usize = 5;
+const ANCHOR_SENDS_WITHIN: Duration = Duration::from_secs(2);
 
-/// The settings of a list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ListSettings {
-    /// Nodes asked at once.
-    pub concurrency: usize,
-    /// How long a list waits for a node.
-    pub deadline: Duration,
-}
+/// The pause before an anchor write is sent again: it doubles.
+const ANCHOR_SEND_PAUSE: Duration = Duration::from_millis(50);
 
-/// A list query.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ListQuery {
-    /// The page size.
-    pub limit: Option<u32>,
-    /// The page's cursor.
-    pub cursor: Option<String>,
-    /// The states listed; empty lists every state.
-    pub states: Vec<public::SandboxState>,
-    /// Label filters, each `key=value`.
-    pub labels: Vec<(String, String)>,
-    /// Fail instead of answering a partial page.
-    pub consistent: bool,
-}
+/// The pause between two looks at a sandbox that is on its way without an anchor.
+const LOOK_AGAIN: Duration = Duration::from_millis(100);
 
-/// Where a list stands: each node's own cursor (`None` once the node is done) and the archived
-/// anchors' position.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ListCursor {
-    nodes: BTreeMap<String, Option<String>>,
-    anchors_after: Option<String>,
-    anchors_done: bool,
-}
-
-impl ListCursor {
-    fn encode(&self) -> String {
-        B64.encode(serde_json::to_vec(self).unwrap_or_default())
-    }
-
-    fn decode(text: &str) -> Result<Self> {
-        B64.decode(text)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .ok_or_else(|| {
-                ApiError::refused(
-                    PublicCode::InvalidRequest,
-                    "the cursor is not one this API answered",
-                )
-            })
-    }
-}
+/// The node that resumed a sandbox, with its answer.
+type Resumed = (Arc<NodeEntry>, NodeAnswer<internal::NodeResumeReady>);
 
 /// What an owner answered: its entry, the record the call's body was built from, and the answer.
 type OwnerAnswer<T> = (
@@ -159,12 +124,50 @@ type OwnerAnswer<T> = (
     NodeAnswer<T>,
 );
 
+/// How long a hinted node has to prove itself to the data plane, whose own wait is two seconds.
+const DATA_PLANE_PATIENCE: Duration = Duration::from_secs(1);
+
+/// The node that runs a sandbox, with the record it answered.
+pub(crate) type Owned = (Arc<NodeEntry>, Arc<internal::NodeSandboxRecord>);
+
+/// What a verb for the owner came to.
+pub(crate) enum Sent {
+    /// The node did it, and answered this.
+    Node(Arc<NodeEntry>, PeerReply),
+    /// No node runs the sandbox, as this anchor says: it is archived, or on its way to a node.
+    NoNode(Box<SandboxAnchor>),
+}
+
+/// The refusal of a verb that only a node can do, of a sandbox that `anchor` says no node runs.
+pub(crate) fn no_node(anchor: &SandboxAnchor) -> ApiError {
+    match anchor {
+        SandboxAnchor::ArchivedAnchor(_) => explicit_resume(),
+        _ => restoring(),
+    }
+}
+
 /// One verb to an owner node.
 #[derive(Clone, Debug)]
-struct OwnerCall<'a> {
-    method: Method,
-    path: &'a str,
-    deadline: Duration,
+pub(crate) struct OwnerCall<'a> {
+    pub(crate) method: Method,
+    pub(crate) path: &'a InternalPath,
+    pub(crate) deadline: Duration,
+}
+
+/// The path of a read of `document` of a sandbox, for the caller's tenant.
+fn document_path(
+    caller: &TenantCaller,
+    sandbox: SandboxId,
+    document: &'static str,
+    query: &[(&'static str, u64)],
+) -> InternalPath {
+    let path = InternalPath::new("/internal/v1/sandboxes")
+        .segment(sandbox)
+        .fixed(document)
+        .query("tenant_id", caller.tenant);
+    query
+        .iter()
+        .fold(path, |path, (name, value)| path.query(name, value))
 }
 
 /// Every native operation.
@@ -175,10 +178,19 @@ pub struct ApiService {
     client: Arc<NodeClient>,
     store: Arc<StoreClient>,
     create: Arc<CreateBoundary>,
+    quota: Arc<QuotaGate>,
     tickets: Arc<TicketIssue>,
+    policies: Option<Arc<PolicyHolder>>,
     clock: Arc<dyn Clock>,
-    list: ListSettings,
+    list: Lister,
     migration: Option<crate::config::MigrationSettings>,
+    archive: crate::config::ArchiveSettings,
+    /// The archived sandboxes this replica restores now, each for all who asked for it.
+    resumes: FlightGroup<SandboxId, Driven>,
+    /// The committed handoffs that this replica drives.
+    handoffs: crate::handoff::Drives,
+    /// The migrations that this replica is starting.
+    starts: FlightGroup<agentrun_identity::Uuid, ()>,
     toolkit_seal: ArcSwap<SealKeys>,
 }
 
@@ -198,11 +210,11 @@ fn digest_of<T: Serialize>(route: DigestRoute, body: &T) -> Result<String> {
         })
 }
 
-fn uuid_of(operation: OperationId) -> agentrun_identity::Uuid {
+pub(crate) fn uuid_of(operation: OperationId) -> agentrun_identity::Uuid {
     operation.uuid()
 }
 
-fn request_uuid() -> agentrun_identity::Uuid {
+pub(crate) fn request_uuid() -> agentrun_identity::Uuid {
     agentrun_telemetry::request_id_or_new().uuid()
 }
 
@@ -264,10 +276,11 @@ pub fn resize_owed(
 
 /// Checks the size an archived resume names against its restore's spec, as a node checks a local
 /// resume's; answers whether it differs from the spec's. A vCPU change needs `vcpus_max` and a
-/// count in `1..=vcpus_max`, a memory change `mem_resize` and at most its maximum (`409` each). A
-/// cold boot takes a memory whose distance to the maximum is a multiple of 128 MiB (`400`); a
-/// memory restore shrinks memory only of a `grow_and_shrink` boot (`409`) and does not grow one
-/// resource while it shrinks the other (`400`).
+/// count in `1..=vcpus_max`, a memory change `mem_resize` and at most its maximum (`409` each). The
+/// distance of the memory to the maximum is a multiple of 128 MiB (`400`): the resize after a
+/// memory restore would refuse another when the sandbox runs already. A memory restore shrinks
+/// memory only of a `grow_and_shrink` boot (`409`) and does not grow one resource while it shrinks
+/// the other (`400`).
 pub fn check_archived_size(
     spec: &internal::SandboxRestoreSpec,
     mode: internal::ResumeMode,
@@ -294,23 +307,18 @@ pub fn check_archived_size(
         if target_mem > resize.max_mib {
             return Err(conflict("a resume to a memory above its boot's maximum"));
         }
-        match mode {
-            internal::ResumeMode::ColdBoot => {
-                if !(resize.max_mib - target_mem).is_multiple_of(128) {
-                    return Err(invalid(
-                        "a cold boot's memory is its maximum less a multiple of 128 MiB",
-                    ));
-                }
-            }
-            internal::ResumeMode::MemoryRestore => {
-                if target_mem < current.mem_mib
-                    && resize.mode != internal::MemResizeMode::GrowAndShrink
-                {
-                    return Err(conflict(
-                        "a memory restore shrinks only a grow_and_shrink boot: pause it filesystem_only",
-                    ));
-                }
-            }
+        if mode == internal::ResumeMode::MemoryRestore
+            && target_mem < current.mem_mib
+            && resize.mode != internal::MemResizeMode::GrowAndShrink
+        {
+            return Err(conflict(
+                "a memory restore shrinks only a grow_and_shrink boot: pause it filesystem_only",
+            ));
+        }
+        if !(resize.max_mib - target_mem).is_multiple_of(agentrun_domain::MEMORY_STEP_MIB) {
+            return Err(invalid(
+                "a sandbox's memory is its maximum less a multiple of 128 MiB",
+            ));
         }
     }
     if mode == internal::ResumeMode::MemoryRestore {
@@ -346,7 +354,24 @@ pub fn archived_room(
     }
 }
 
-fn explicit_resume() -> ApiError {
+/// Whether a node refused a resume for the state that the sandbox is in there.
+fn is_of_the_state(error: &ApiError) -> bool {
+    matches!(
+        error.public_code(agentrun_error::OperationKind::Other),
+        PublicCode::LifecycleConflict | PublicCode::ExplicitResumeRequired
+    )
+}
+
+/// Whether `anchor` names a node that runs the sandbox, or did.
+fn has_owner(anchor: &SandboxAnchor) -> bool {
+    match anchor {
+        SandboxAnchor::ActiveAnchor(active) => active.pending.is_none(),
+        SandboxAnchor::ArchivedAnchor(_) => false,
+        SandboxAnchor::DeletedAnchor(_) => true,
+    }
+}
+
+pub(crate) fn explicit_resume() -> ApiError {
     ApiError::refused(
         PublicCode::ExplicitResumeRequired,
         "the sandbox is archived; resume it first",
@@ -359,6 +384,38 @@ fn unsupported(message: &str) -> ApiError {
 
 /// The budget a node's live policy update is given: the most it takes.
 const POLICY_UPDATE_BUDGET_MS: u32 = 30_000;
+
+/// How long a publication may run past the step before it.
+const PUBLICATION_LIFETIME_MS: i64 = 1_800_000;
+/// How long a fork stays open: its children's 600 s, then a publication.
+const FORK_LIFETIME_MS: i64 = 600_000 + PUBLICATION_LIFETIME_MS;
+/// How long the capture that is asked for ahead of the worker is waited for: its answer is that the
+/// node took it.
+const CAPTURE_AHEAD: Duration = Duration::from_secs(10);
+/// How long a template publication stays open.
+const TEMPLATE_PUBLISH_LIFETIME_MS: i64 = PUBLICATION_LIFETIME_MS;
+/// How long a startup build stays open: its start's 120 s, then a publication.
+const TEMPLATE_PREPARE_LIFETIME_MS: i64 = 120_000 + PUBLICATION_LIFETIME_MS;
+/// How long a toolkit build stays open: its own deadline, then a publication.
+const TOOLKIT_BUILD_LIFETIME_MS: i64 = TOOLKIT_BUILD_DEADLINE_MS + PUBLICATION_LIFETIME_MS;
+
+/// The deadline of an operation accepted now that may stay open for `lifetime_ms`. Every operation
+/// has one: an open operation nobody can finish would hold its place among the open ones for ever.
+pub(crate) fn operation_deadline(service: &ApiService, lifetime_ms: i64) -> i64 {
+    i64::try_from(service.clock.unix_ms())
+        .unwrap_or(i64::MAX)
+        .saturating_add(lifetime_ms)
+}
+
+/// Names `parent` last to each child that has a node and does not name it: the checkpoint lies
+/// there, so the child can still start where it cannot be published.
+fn last_at(children: &mut [Vec<NodeKey>], parent: &NodeKey) {
+    for nodes in children {
+        if !nodes.is_empty() && !nodes.contains(parent) {
+            nodes.push(parent.clone());
+        }
+    }
+}
 
 fn run_fence(record: &internal::NodeSandboxRecord) -> Result<internal::NodeRunFence> {
     let execution = record.execution_id.ok_or_else(|| {
@@ -382,9 +439,10 @@ impl ApiService {
         client: Arc<NodeClient>,
         store: Arc<StoreClient>,
         create: Arc<CreateBoundary>,
+        quota: Arc<QuotaGate>,
         tickets: Arc<TicketIssue>,
         clock: Arc<dyn Clock>,
-        list: ListSettings,
+        list: Lister,
     ) -> Self {
         ApiService {
             owner,
@@ -392,11 +450,35 @@ impl ApiService {
             client,
             store,
             create,
+            quota,
             tickets,
+            policies: None,
             clock,
             list,
             migration: None,
+            archive: crate::config::ArchiveSettings::default(),
+            resumes: FlightGroup::new(),
+            handoffs: FlightGroup::new(),
+            starts: FlightGroup::new(),
             toolkit_seal: ArcSwap::from_pointee(SealKeys::default()),
+        }
+    }
+
+    /// Refuses creates and tickets once `policies` are too old to go by.
+    pub fn with_policies(mut self, policies: Arc<PolicyHolder>) -> Self {
+        self.policies = Some(policies);
+        self
+    }
+
+    /// Refuses to start a sandbox or to sign a ticket by policies nobody vouched for since a boot
+    /// from a file that is too old: a revoked tenant would gain by it.
+    fn vouched_for(&self) -> Result<()> {
+        match &self.policies {
+            Some(policies) if policies.is_expired() => Err(ApiError::refused(
+                PublicCode::CapacityUnavailable,
+                "the replica started from an old boot snapshot and waits for the control store",
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -420,6 +502,30 @@ impl ApiService {
     /// The cell's migration settings, where it states them.
     pub fn migration_settings(&self) -> Option<crate::config::MigrationSettings> {
         self.migration
+    }
+
+    /// The same service under the bounds of archived pauses and resumes.
+    pub fn with_archive(mut self, settings: crate::config::ArchiveSettings) -> Self {
+        self.archive = settings;
+        self
+    }
+
+    /// The bounds of archived pauses and resumes.
+    pub fn archive_settings(&self) -> crate::config::ArchiveSettings {
+        self.archive
+    }
+
+    /// The archived sandboxes under way.
+    pub(crate) fn resumes(&self) -> &FlightGroup<SandboxId, Driven> {
+        &self.resumes
+    }
+
+    pub(crate) fn handoffs(&self) -> &crate::handoff::Drives {
+        &self.handoffs
+    }
+
+    pub(crate) fn starts(&self) -> &FlightGroup<agentrun_identity::Uuid, ()> {
+        &self.starts
     }
 
     /// The node table.
@@ -452,6 +558,11 @@ impl ApiService {
         &self.owner
     }
 
+    /// The quota's counters.
+    pub(crate) fn quota(&self) -> &Arc<QuotaGate> {
+        &self.quota
+    }
+
     /// The clock.
     pub fn clock(&self) -> &Arc<dyn Clock> {
         &self.clock
@@ -463,54 +574,115 @@ impl ApiService {
         caller: &TenantCaller,
         request: public::CreateSandboxRequest,
     ) -> Result<public::Sandbox> {
+        self.vouched_for()?;
         self.create.create(caller, request).await
     }
 
-    async fn owner_node(
-        &self,
-        caller: &TenantCaller,
-        sandbox: SandboxId,
-    ) -> Result<(Arc<NodeEntry>, Arc<internal::NodeSandboxRecord>)> {
-        match self.owner.resolve(caller.tenant, sandbox).await? {
-            Resolved::Node { node, record } => Ok((node, record)),
-            Resolved::Archived(_) => Err(explicit_resume()),
-        }
-    }
-
-    /// Reads a sandbox's record: the owner's, with its data plane, or the archived one.
+    /// Reads a sandbox's record: the owner's, with its data plane, the archived one, or the one of
+    /// a sandbox whose restore is pending.
     pub async fn get(&self, caller: &TenantCaller, sandbox: SandboxId) -> Result<public::Sandbox> {
-        match self.owner.resolve(caller.tenant, sandbox).await? {
+        match self.locate(caller, sandbox).await? {
             Resolved::Node { node, record } => {
                 convert::record(&record, Some(&node.data_plane_address))
             }
             Resolved::Archived(anchor) => convert::archived(&anchor),
+            Resolved::Restoring(anchor) => convert::restoring(&anchor),
         }
     }
 
-    /// Sends a verb to the owner node, its body built from the owner's record; a node that says it
-    /// does not hold the sandbox makes the resolver read the tag node and the anchor once more,
-    /// and the second answer stands.
+    /// Where a sandbox of the caller's is, with the record its owner answered.
+    async fn locate(&self, caller: &TenantCaller, sandbox: SandboxId) -> Result<Resolved> {
+        self.owner
+            .resolve(caller.tenant, sandbox, nodes::FAST)
+            .await
+    }
+
+    /// The node that runs a sandbox of the caller's, with the record it answered.
+    pub(crate) async fn owner_node(
+        &self,
+        caller: &TenantCaller,
+        sandbox: SandboxId,
+    ) -> Result<Owned> {
+        match self.locate(caller, sandbox).await? {
+            Resolved::Node { node, record } => Ok((node, record)),
+            Resolved::Archived(_) => Err(explicit_resume()),
+            Resolved::Restoring(_) => Err(restoring()),
+        }
+    }
+
+    /// Sends a verb whose body needs nothing of the owner's record. The node a hint names gets it
+    /// at once, and judges whether it holds the run. Only a node that disowns the run, or that
+    /// received nothing, lets the verb go to another one, past the hints and once: so no two
+    /// nodes run it, and the second answer stands.
+    pub(crate) async fn send_owner(
+        &self,
+        caller: &TenantCaller,
+        sandbox: SandboxId,
+        call: OwnerCall<'_>,
+        body: Option<Vec<u8>>,
+    ) -> Result<Sent> {
+        let send = async |node: &NodeEntry| {
+            let (method, body) = (call.method.clone(), body.clone());
+            let reply = self
+                .client
+                .send(node, method, call.path, body, call.deadline)
+                .await?;
+            if reply.status.is_success() {
+                Ok(reply)
+            } else {
+                Err(crate::store::refusal_of(node.peer(), &reply))
+            }
+        };
+        let mut tried = None;
+        if let Some(hinted) = self.owner.hinted(caller.tenant, &sandbox).await? {
+            match send(&hinted.node).await {
+                Ok(reply) => {
+                    self.owner.held(&hinted);
+                    return Ok(Sent::Node(hinted.node, reply));
+                }
+                Err(error) => tried = Some(self.owner.refused(&sandbox, hinted, error)?),
+            }
+        }
+        match self.owner.past_hints(sandbox, tried).await? {
+            Resolved::Node { node, .. } => {
+                let reply = send(&node).await?;
+                Ok(Sent::Node(node, reply))
+            }
+            Resolved::Archived(anchor) => Ok(Sent::NoNode(Box::new(
+                SandboxAnchor::ArchivedAnchor(anchor.as_ref().clone()),
+            ))),
+            Resolved::Restoring(anchor) => Ok(Sent::NoNode(Box::new(SandboxAnchor::ActiveAnchor(
+                anchor.as_ref().clone(),
+            )))),
+        }
+    }
+
+    /// [`Self::send_owner`] of a verb that only a node can do, its answer decoded.
     async fn on_owner<T: Validated + DeserializeOwned>(
         &self,
         caller: &TenantCaller,
         sandbox: SandboxId,
         call: OwnerCall<'_>,
-        body: impl Fn(&internal::NodeSandboxRecord) -> Result<Option<Vec<u8>>> + Send + Sync,
+        body: Option<Vec<u8>>,
     ) -> Result<(Arc<NodeEntry>, NodeAnswer<T>)> {
-        self.on_owner_record(caller, sandbox, call, body)
-            .await
-            .map(|(node, _, answer)| (node, answer))
+        match self.send_owner(caller, sandbox, call, body).await? {
+            Sent::Node(node, reply) => {
+                let answer = nodes::answer_of(&node, &reply)?;
+                Ok((node, answer))
+            }
+            Sent::NoNode(anchor) => Err(no_node(&anchor)),
+        }
     }
 
-    /// [`Self::on_owner`], with the owner's record the answering call's body was built from.
+    /// Sends a verb whose body is built from the owner's record, which is read first. A node that
+    /// disowns the run between the two is not asked again, and the second answer stands.
     async fn on_owner_record<T: Validated + DeserializeOwned>(
         &self,
-        caller: &TenantCaller,
         sandbox: SandboxId,
+        (node, record): Owned,
         call: OwnerCall<'_>,
         body: impl Fn(&internal::NodeSandboxRecord) -> Result<Option<Vec<u8>>> + Send + Sync,
     ) -> Result<OwnerAnswer<T>> {
-        let (node, record) = self.owner_node(caller, sandbox).await?;
         let first = self
             .client
             .verb::<T>(
@@ -526,7 +698,12 @@ impl ApiService {
                 if let Some(entry) = crate::owner::entry_of(&node, &record) {
                     self.owner.forget(&sandbox, entry.version);
                 }
-                let (node, record) = self.owner_node(caller, sandbox).await?;
+                let tried = Tried::Disowned(node.instance);
+                let Resolved::Node { node, record } =
+                    self.owner.past_hints(sandbox, Some(tried)).await?
+                else {
+                    return Err(explicit_resume());
+                };
                 let answer = self
                     .client
                     .verb::<T>(&node, call.method, call.path, body(&record)?, call.deadline)
@@ -541,12 +718,14 @@ impl ApiService {
         &self,
         caller: &TenantCaller,
         sandbox: SandboxId,
-        verb: &str,
+        verb: &'static str,
         body: &B,
         deadline: Duration,
     ) -> Result<Reply<public::Sandbox>> {
         let bytes = encode("node request", body)?;
-        let path = format!("/internal/v1/sandboxes/{sandbox}:{verb}");
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox)
+            .verb(verb);
         let (node, answer) = self
             .on_owner::<internal::NodeSandboxRecord>(
                 caller,
@@ -556,7 +735,7 @@ impl ApiService {
                     path: &path,
                     deadline,
                 },
-                |_| Ok(Some(bytes.clone())),
+                Some(bytes),
             )
             .await?;
         self.owner.publish(&node, &answer.body);
@@ -576,7 +755,7 @@ impl ApiService {
         key: &IdempotencyKey,
     ) -> Result<Reply<public::Sandbox>> {
         if let Some(labels) = &request.labels {
-            agentrun_domain::check_labels(labels.len())
+            agentrun_domain::check_labels(labels.iter().map(|(k, v)| (k.as_str(), v.as_str())))
                 .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
         }
         let (_, mutation) = mutation(
@@ -586,32 +765,24 @@ impl ApiService {
             &request,
             key,
         )?;
-        let path = format!("/internal/v1/sandboxes/{sandbox}");
+        let path = InternalPath::new("/internal/v1/sandboxes").segment(sandbox);
+        let call = OwnerCall {
+            method: Method::PATCH,
+            path: &path,
+            deadline: nodes::FAST,
+        };
+        let patch = internal::NodeSandboxPatchRequest {
+            mutation: mutation.clone(),
+            labels: request.labels.clone(),
+            lifecycle: request
+                .lifecycle
+                .as_ref()
+                .map(lifecycle_patch)
+                .transpose()?,
+        };
+        let body = encode("patch", &patch)?;
         let (node, answer) = self
-            .on_owner::<internal::NodeSandboxRecord>(
-                caller,
-                sandbox,
-                OwnerCall {
-                    method: Method::PATCH,
-                    path: &path,
-                    deadline: nodes::FAST,
-                },
-                |record| {
-                    let lifecycle = match &request.lifecycle {
-                        Some(asked) => Some(merge_lifecycle(&record.effective_lifecycle, asked)?),
-                        None => None,
-                    };
-                    encode(
-                        "patch",
-                        &internal::NodeSandboxPatchRequest {
-                            mutation: mutation.clone(),
-                            labels: request.labels.clone(),
-                            effective_lifecycle: lifecycle,
-                        },
-                    )
-                    .map(Some)
-                },
-            )
+            .on_owner::<internal::NodeSandboxRecord>(caller, sandbox, call, Some(body))
             .await?;
         Ok(Reply {
             status: StatusCode::OK,
@@ -620,264 +791,36 @@ impl ApiService {
         })
     }
 
-    /// Kills a running sandbox or deletes a paused one, and answers the final record. A repeat
-    /// answers the final record: the node replays it from its journal, the store from the
-    /// tombstone.
-    pub async fn kill(
-        &self,
-        caller: &TenantCaller,
-        sandbox: SandboxId,
-        key: &IdempotencyKey,
-    ) -> Result<Reply<public::Sandbox>> {
-        let empty = serde_json::Map::new();
-        let (operation, mutation) = mutation(
-            caller.tenant,
-            &sandbox,
-            DigestRoute::SandboxesKill,
-            &empty,
-            key,
-        )?;
-        let body = encode(
-            "kill",
-            &internal::NodeKillRequest {
-                mutation,
-                run: None,
-            },
-        )?;
-        let path = format!("/internal/v1/sandboxes/{sandbox}:kill");
-        let resolved = self.owner.resolve(caller.tenant, sandbox).await;
-        let node = match resolved {
-            Ok(Resolved::Archived(anchor)) => {
-                return self.delete_archived(&anchor, operation).await;
-            }
-            Ok(Resolved::Node { node, .. }) => node,
-            Err(error)
-                if error.public_code(agentrun_error::OperationKind::Other) == PublicCode::Gone =>
-            {
-                // A repeat of a kill: the node that ended the run answers its final record.
-                let Some(node) = self.nodes.view().by_tag(&sandbox.tag()).cloned() else {
-                    return Err(error);
-                };
-                node
-            }
-            Err(error) => return Err(error),
-        };
-        let answer = self
-            .client
-            .verb::<internal::NodeSandboxRecord>(
-                &node,
-                Method::POST,
-                &path,
-                Some(body),
-                nodes::VM_WORK,
-            )
-            .await?;
-        let mut record = answer.body;
-        // The final record of a kill: the run ended.
-        if record.state == internal::NodeSandboxLifecycle::TerminalLocal {
-            record.state = internal::NodeSandboxLifecycle::Killing;
-        }
-        if let Some(entry) = crate::owner::entry_of(&node, &record) {
-            self.owner.forget(&sandbox, entry.version);
-        }
-        Ok(Reply {
-            status: StatusCode::OK,
-            body: convert::record(&record, None)?,
-            replayed: answer.replayed,
-        })
-    }
-
-    async fn delete_archived(
-        &self,
-        anchor: &internal::ArchivedAnchor,
-        operation: OperationId,
-    ) -> Result<Reply<public::Sandbox>> {
-        let command = internal::AnchorCommand::DeleteAnchorCommand(internal::DeleteAnchorCommand {
-            command: internal::delete_anchor_command::Command::Delete,
-            expect: internal::AnchorExpectation::ArchivedAnchorExpectation(
-                internal::ArchivedAnchorExpectation {
-                    kind: internal::archived_anchor_expectation::Kind::Archived,
-                    artifact_id: anchor.artifact_id.clone(),
-                    tenancy: anchor.tenancy.clone(),
-                },
-            ),
-            reason: internal::DeletedReason::Killed,
-            operation_id: Some(uuid_of(operation)),
-            source: Some(anchor.source.clone()),
-            restore_spec: Some(anchor.restore_spec.clone()),
-            expires_at: anchor.expires_at,
-            node_fence: None,
-        });
-        let body = encode("anchor command", &command)?;
-        let (_, write): (_, internal::AnchorWrite) = self
-            .store
-            .call(
-                Method::PUT,
-                &format!("/internal/v1/anchors/{}", anchor.sandbox_id),
-                Some(body),
-            )
-            .await?;
-        let mut record = convert::archived(anchor)?;
-        record.state = public::SandboxState::Killing;
-        Ok(Reply {
-            status: StatusCode::OK,
-            body: record,
-            replayed: write.replaced.is_none(),
-        })
-    }
-
-    /// Pauses a sandbox: a local pause answers the record, an archived one the operation.
-    pub async fn pause(
-        &self,
-        caller: &TenantCaller,
-        sandbox: SandboxId,
-        request: public::PauseRequest,
-        key: &IdempotencyKey,
-    ) -> Result<Reply<Paused>> {
-        let policy = &caller.policy;
-        if request.archive_after_secs.is_some() {
-            if request.retention.is_some() {
-                return Err(unsupported("archive_after_secs takes no retention"));
-            }
-            if policy.archive_target != internal::ArchiveTarget::ObjectStorage {
-                return Err(ApiError::refused(
-                    PublicCode::LifecycleConflict,
-                    "archive_after_secs needs the tenant's archive target object_storage",
-                ));
-            }
-        }
-        let hook_timeout_ms = request
-            .hook_timeout_ms
-            .map(|ms| {
-                u32::try_from(ms).map_err(|_| {
-                    ApiError::refused(PublicCode::InvalidRequest, "hook_timeout_ms is too large")
-                })
-            })
-            .transpose()?;
-        let retention = match request.retention {
-            Some(public::PauseRetention::Archived) => internal::PauseRetention::Archived,
-            _ => internal::PauseRetention::NodeLocal,
-        };
-        if retention == internal::PauseRetention::Archived
-            && policy.archive_target != internal::ArchiveTarget::ObjectStorage
-        {
-            return Err(ApiError::refused(
-                PublicCode::LifecycleConflict,
-                "an archived pause needs the tenant's archive target object_storage",
-            ));
-        }
-        let (operation, mutation) = mutation(
-            caller.tenant,
-            &sandbox,
-            DigestRoute::SandboxesPause,
-            &request,
-            key,
-        )?;
-        let archive_after_secs = request.archive_after_secs.or((policy.archive_after_secs > 0
-            && policy.archive_target == internal::ArchiveTarget::ObjectStorage)
-            .then_some(policy.archive_after_secs));
-        let node_request = internal::NodePauseRequest {
-            mutation: mutation.clone(),
-            kind: match request.kind {
-                Some(kind) => same_shape("pause kind", &kind)?,
-                None => internal::PauseKind::Memory,
-            },
-            retention,
-            reuse: None,
-            archive_after_secs,
-            archive_target: Some(policy.archive_target),
-            memory_compression: request
-                .memory_compression
-                .map(|c| same_shape("memory compression", &c))
-                .transpose()?,
-            handoff: None,
-            hook_timeout_ms,
-            drop_page_cache: request.drop_page_cache,
-        };
-        let mut store_replayed = false;
-        if retention == internal::PauseRetention::Archived {
-            let (_, created) = self
-                .store
-                .create_operation(&internal::OperationCreateRequest {
-                    operation_id: uuid_of(operation),
-                    tenant_id: caller.tenant.to_string(),
-                    idempotency_key: key.as_str().to_owned(),
-                    request_digest: mutation.operation_digest.clone(),
-                    sandbox_id: Some(sandbox.to_string()),
-                    kind: internal::OperationKind::Pause,
-                    requested_completion: internal::RequestedCompletion::ArchiveCommitted,
-                    coordinator_plan: None,
-                    artifact_stage: None,
-                    children: Vec::new(),
-                    deadline: None,
-                })
-                .await?;
-            store_replayed = !created;
-        }
-        let body = encode("pause", &node_request)?;
-        let path = format!("/internal/v1/sandboxes/{sandbox}:pause");
-        let deadline = nodes::pause_deadline(request.hook_timeout_ms);
-        let (node, reply) = {
-            let (node, _) = self.owner_node(caller, sandbox).await?;
-            let reply = self
-                .client
-                .send(&node, Method::POST, &path, Some(body), deadline)
-                .await?;
-            (node, reply)
-        };
-        if !reply.status.is_success() {
-            return Err(crate::store::refusal_of(node.peer(), &reply));
-        }
-        let replayed = nodes::replayed(&reply) || store_replayed;
-        if reply.status == StatusCode::ACCEPTED {
-            let accepted: internal::NodeOperationAccepted =
-                crate::store::decode_reply(node.peer(), &reply)?;
-            let view = self
-                .store
-                .operation(accepted.operation_id)
-                .await?
-                .ok_or_else(|| {
-                    ApiError::refused(PublicCode::Internal, "the pause's operation is not stored")
-                })?;
-            return Ok(Reply {
-                status: StatusCode::ACCEPTED,
-                body: Paused::Operation(Box::new(convert::operation(&view)?)),
-                replayed,
-            });
-        }
-        let record: internal::NodeSandboxRecord = crate::store::decode_reply(node.peer(), &reply)?;
-        self.owner.publish(&node, &record);
-        // An archived pause answers its operation whichever way the node answered: the archive
-        // commits after the node journaled the pause.
-        if retention == internal::PauseRetention::Archived {
-            let view = self
-                .store
-                .operation(uuid_of(operation))
-                .await?
-                .ok_or_else(|| {
-                    ApiError::refused(PublicCode::Internal, "the pause's operation is not stored")
-                })?;
-            return Ok(Reply {
-                status: StatusCode::ACCEPTED,
-                body: Paused::Operation(Box::new(convert::operation(&view)?)),
-                replayed,
-            });
-        }
-        Ok(Reply {
-            status: StatusCode::OK,
-            body: Paused::Record(Box::new(convert::record(
-                &record,
-                Some(&node.data_plane_address),
-            )?)),
-            replayed,
-        })
-    }
-
     /// Resumes a paused sandbox on its owner node; a running one answers its record. An archived
-    /// sandbox's resume restores it on a placed node, which this cell does not offer yet: it
-    /// answers a retryable refusal.
+    /// sandbox is restored on a placed node, and one whose restore is pending is waited for: the
+    /// caller hears what became of it, whoever began it.
+    ///
+    /// The resume goes on where its caller leaves, with the resize that belongs to it.
     pub async fn resume(
-        &self,
+        self: &Arc<Self>,
+        caller: &TenantCaller,
+        sandbox: SandboxId,
+        request: public::ResumeRequest,
+        key: &IdempotencyKey,
+    ) -> Result<Reply<public::Sandbox>> {
+        let (service, caller, key) = (Arc::clone(self), caller.clone(), key.clone());
+        tokio::spawn(async move {
+            service
+                .resume_to_the_end(&caller, sandbox, request, &key)
+                .await
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::error!(%sandbox, error = %error, "a resume ended before its answer");
+            Err(ApiError::refused(
+                PublicCode::Internal,
+                "the resume ended before its answer",
+            ))
+        })
+    }
+
+    async fn resume_to_the_end(
+        self: &Arc<Self>,
         caller: &TenantCaller,
         sandbox: SandboxId,
         request: public::ResumeRequest,
@@ -897,14 +840,11 @@ impl ApiService {
             &request,
             key,
         )?;
-        let remote_memory = match &request.remote_memory {
-            Some(asked) => same_shape("remote memory", asked)?,
-            None => caller.policy.remote_memory.clone(),
-        };
-        let rootfs = match &request.root {
-            Some(asked) => same_shape("root", asked)?,
-            None => caller.policy.rootfs.clone(),
-        };
+        let (remote_memory, rootfs) = narrowed(
+            &caller.policy,
+            request.remote_memory.as_deref(),
+            request.root.as_deref(),
+        )?;
         let body = internal::NodeResumeRequest {
             restart_application: request.restart_application,
             request_id: mutation.request_id,
@@ -926,40 +866,165 @@ impl ApiService {
         } else {
             nodes::VM_WORK
         };
-        if let Resolved::Archived(anchor) = self.owner.resolve(caller.tenant, sandbox).await? {
-            return self
-                .resume_archived(caller, sandbox, &anchor, &request, &body)
-                .await;
-        }
-        let path = format!("/internal/v1/sandboxes/{sandbox}:resume");
-        let (node, before, answer) = self
-            .on_owner_record::<internal::NodeResumeReady>(
-                caller,
-                sandbox,
-                OwnerCall {
-                    method: Method::POST,
-                    path: &path,
-                    deadline,
+        let resume = Resume {
+            caller,
+            sandbox,
+            operation,
+            request: &request,
+            body: &body,
+            until: tokio::time::Instant::now()
+                + if request.restart_application == Some(true) {
+                    deadline.max(self.archive.resume_timeout)
+                } else {
+                    self.archive.resume_timeout
                 },
-                |owner| {
-                    // A vCPU count takes the limits its class gives it.
-                    let mut body = body.clone();
-                    if let Some(vcpus) = request.vcpus {
-                        body.limits = Some(self.create.class_limits(&owner.class, vcpus)?);
+        };
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox)
+            .verb("resume");
+        let call = OwnerCall {
+            method: Method::POST,
+            path: &path,
+            deadline,
+        };
+        let mut refused = false;
+        let (node, answer) = loop {
+            let found = match self.resume_at_node(caller, sandbox, &call, &body).await {
+                Ok(ControlFlow::Break(resumed)) => break resumed,
+                Ok(ControlFlow::Continue(found)) => found,
+                // The restore that the node refused it for may have ended since: once more. What
+                // the node says of any other state stands.
+                Err(error) if is_of_the_state(&error) && !refused => {
+                    let now = (self.owner).resolve(caller.tenant, sandbox, nodes::FAST);
+                    match now.await {
+                        Ok(Resolved::Node { record, .. })
+                            if record.state == internal::NodeSandboxLifecycle::Running => {}
+                        _ => return Err(error),
                     }
-                    encode("resume", &body).map(Some)
-                },
-            )
-            .await?;
-        let record = convert::ready_record(&before, &answer.body);
+                    refused = true;
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            if let Some(found) = found
+                && let Some(reply) = self.restore_archived(&resume, found).await?
+            {
+                return Ok(reply);
+            }
+            if tokio::time::Instant::now() >= resume.until {
+                return Err(restoring());
+            }
+            tokio::time::sleep(LOOK_AGAIN).await;
+        };
+        let internal::NodeResumeReady {
+            sandbox: record,
+            data_plane,
+            ..
+        } = answer.body;
         self.owner.publish(&node, &record);
         let record = self
             .resize_after_resume(caller, sandbox, operation, &request, record)
             .await?;
         Ok(Reply {
             status: StatusCode::OK,
-            body: convert::record(&record, Some(&answer.body.data_plane.endpoint))?,
+            body: convert::record(&record, Some(&data_plane.endpoint))?,
             replayed: answer.replayed,
+        })
+    }
+
+    /// Has the node of the sandbox resume it, or says what stands where none can: the anchor of
+    /// one that is archived or on its way, or nothing where that is over by now.
+    ///
+    /// The node gets the resume at once. Only one that names vCPUs reads the record first, whose
+    /// class and rates say those of the new size.
+    async fn resume_at_node(
+        &self,
+        caller: &TenantCaller,
+        sandbox: SandboxId,
+        call: &OwnerCall<'_>,
+        body: &internal::NodeResumeRequest,
+    ) -> Result<ControlFlow<Resumed, Option<SandboxAnchor>>> {
+        let sent = if let Some(vcpus) = body.vcpus {
+            match (self.owner)
+                .resolve(caller.tenant, sandbox, nodes::FAST)
+                .await?
+            {
+                Resolved::Node { record, .. }
+                    if record.state == internal::NodeSandboxLifecycle::CreatingFromArtifact =>
+                {
+                    return Ok(ControlFlow::Continue(self.store.anchor(&sandbox).await?));
+                }
+                Resolved::Node { node, record } => self
+                    .on_owner_record(sandbox, (node, record), call.clone(), |owner| {
+                        let limits = Some(self.limits_at(owner, vcpus)?);
+                        let body = internal::NodeResumeRequest {
+                            limits,
+                            ..body.clone()
+                        };
+                        encode("resume", &body).map(Some)
+                    })
+                    .await
+                    .map(|(node, _, answer)| (node, answer)),
+                Resolved::Archived(anchor) => {
+                    let anchor = SandboxAnchor::ArchivedAnchor(anchor.as_ref().clone());
+                    return Ok(ControlFlow::Continue(Some(anchor)));
+                }
+                Resolved::Restoring(anchor) => {
+                    let anchor = SandboxAnchor::ActiveAnchor(anchor.as_ref().clone());
+                    return Ok(ControlFlow::Continue(Some(anchor)));
+                }
+            }
+        } else {
+            let body = encode("resume", body)?;
+            match self
+                .send_owner(caller, sandbox, call.clone(), Some(body))
+                .await
+            {
+                Ok(Sent::Node(node, reply)) => {
+                    nodes::answer_of(&node, &reply).map(|answer| (node, answer))
+                }
+                Ok(Sent::NoNode(anchor)) => return Ok(ControlFlow::Continue(Some(*anchor))),
+                Err(error) => Err(error),
+            }
+        };
+        match sent {
+            Ok(resumed) => Ok(ControlFlow::Break(resumed)),
+            // It is on its way to the node, or the archive of a paused one was just committed.
+            Err(error) if is_of_the_state(&error) => match self.store.anchor(&sandbox).await? {
+                Some(anchor) if !has_owner(&anchor) => Ok(ControlFlow::Continue(Some(anchor))),
+                _ => Err(error),
+            },
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The limits of `owner`'s sandbox at `vcpus`: its own as they are where that changes nothing.
+    fn limits_at(
+        &self,
+        owner: &internal::NodeSandboxRecord,
+        vcpus: u32,
+    ) -> Result<internal::SandboxLimits> {
+        if vcpus == owner.resources.vcpus {
+            return Ok(owner.limits.clone());
+        }
+        self.create
+            .resized_limits(&owner.class, &owner.limits, owner.resources.vcpus, vcpus)
+    }
+
+    /// The resize of `owner`'s sandbox to `target`, sent to its node. Its rates follow its vCPUs; a
+    /// memory change moves none.
+    fn resize_request(
+        &self,
+        mutation: &internal::NodeMutationRequest,
+        owner: &internal::NodeSandboxRecord,
+        target: &public::ResizeRequest,
+    ) -> Result<internal::NodeResizeRequest> {
+        Ok(internal::NodeResizeRequest {
+            mutation: mutation.clone(),
+            budget_ms: u64::try_from(nodes::RESIZE_BUDGET.as_millis()).unwrap_or(u64::MAX),
+            vcpus: target.vcpus,
+            mem_mib: target.mem_mib,
+            limits: self.limits_at(owner, target.vcpus.unwrap_or(owner.resources.vcpus))?,
         })
     }
 
@@ -967,7 +1032,7 @@ impl ApiService {
     /// once the resume answered ready, does not have it (a cold boot always has it): through the
     /// ordinary resize, under the operation derived from the resume's, so a retried resume
     /// resizes once. Answers the record the sandbox runs at.
-    async fn resize_after_resume(
+    pub(crate) async fn resize_after_resume(
         &self,
         caller: &TenantCaller,
         sandbox: SandboxId,
@@ -984,32 +1049,21 @@ impl ApiService {
             operation_digest: digest_of(DigestRoute::SandboxesResize, &target)?,
             tenant_id: caller.tenant.to_string(),
         };
-        let path = format!("/internal/v1/sandboxes/{sandbox}:resize");
-        let (node, answer) = self
-            .on_owner::<internal::NodeSandboxRecord>(
-                caller,
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox)
+            .verb("resize");
+        let owner = self.owner_node(caller, sandbox).await?;
+        let (node, _, answer) = self
+            .on_owner_record::<internal::NodeSandboxRecord>(
                 sandbox,
+                owner,
                 OwnerCall {
                     method: Method::POST,
                     path: &path,
-                    deadline: nodes::VM_WORK,
+                    deadline: nodes::RESIZE_BUDGET + nodes::FAST,
                 },
                 |owner| {
-                    // A vCPU count the resume named takes the limits its class gives it.
-                    let limits = match request.vcpus {
-                        Some(vcpus) if vcpus != owner.resources.vcpus => {
-                            self.create.class_limits(&owner.class, vcpus)?
-                        }
-                        _ => owner.limits.clone(),
-                    };
-                    let body = internal::NodeResizeRequest {
-                        mutation: mutation.clone(),
-                        budget_ms: u64::try_from(nodes::VM_WORK.as_millis()).unwrap_or(u64::MAX),
-                        vcpus: target.vcpus,
-                        mem_mib: target.mem_mib,
-                        limits,
-                    };
-                    encode("resize", &body).map(Some)
+                    encode("resize", &self.resize_request(&mutation, owner, &target)?).map(Some)
                 },
             )
             .await?;
@@ -1031,15 +1085,30 @@ impl ApiService {
         request: ForkPlan,
         key: &IdempotencyKey,
     ) -> Result<Reply<public::Operation>> {
+        self.vouched_for()?;
         let policy = &caller.policy;
         let (operation, mutation) =
             mutation(caller.tenant, &sandbox, request.route, &request.body, key)?;
-        let (parent, record) = self.owner_node(caller, sandbox).await?;
+        let found = self.repeat_or(&mutation, self.owner_node(caller, sandbox));
+        let (parent, record) = match found.await? {
+            ControlFlow::Break(repeat) => return Ok(repeat),
+            ControlFlow::Continue(owner) => owner,
+        };
         if record.execution_id.is_none() {
             return Err(ApiError::refused(
                 PublicCode::LifecycleConflict,
                 "the sandbox has no running guest",
             ));
+        }
+        if request.count > 0 {
+            // Each child is a sandbox of the parent's size, which the tenant may not start any
+            // more where its ceiling was lowered since. A snapshot starts nothing.
+            check_size_ceiling(
+                policy.sandbox_vcpus_max,
+                policy.sandbox_mem_mib_max,
+                Some(record.resources.vcpus),
+                Some(record.resources.mem_mib),
+            )?;
         }
         let parent_key = internal::NodeInstanceKey {
             node_id: parent.node_id.to_string(),
@@ -1051,18 +1120,14 @@ impl ApiService {
             operation,
             agentrun_identity::ArtifactPurpose::ForkSource,
         );
-        let remote_memory = match &request.remote_memory {
-            Some(asked) => same_shape("remote memory", asked)?,
-            None => policy.remote_memory.clone(),
-        };
-        let rootfs = match &request.root {
-            Some(asked) => same_shape("root", asked)?,
-            None => policy.rootfs.clone(),
-        };
+        let (remote_memory, rootfs) = narrowed(
+            policy,
+            request.remote_memory.as_deref(),
+            request.root.as_deref(),
+        )?;
         if let Some(spread) = &request.spread
             && !request.publish
             && request.count > spread.max_per_node
-            && spread.when_unsatisfiable == public::fork_spread::WhenUnsatisfiable::Reject
         {
             return Err(ApiError::refused(
                 PublicCode::UnsupportedCombination,
@@ -1079,9 +1144,10 @@ impl ApiService {
                 template_ref: &record.template_ref,
                 // A child has its template's mounts, not its parent's.
                 mounts: &[],
+                network: &record.effective_network.required_capabilities,
                 rootfs: &rootfs,
                 remote_memory: &remote_memory,
-                memory: Some(Memory::of_guest(&record.cpu_template, Some(&parent))),
+                memory: Some(Memory::of_running(&record, &parent)),
             }
             .start()?
             .from_holder(parent.node_id.clone());
@@ -1097,13 +1163,20 @@ impl ApiService {
                     spread.when_unsatisfiable == public::fork_spread::WhenUnsatisfiable::Relax
                 }),
             };
-            self.create.placer().plan_children(&start, children, &among)
+            let mut laid = self.create.placer().plan_children(&start, children, &among);
+            let is_strict = request.spread.as_ref().is_some_and(|spread| {
+                spread.when_unsatisfiable == public::fork_spread::WhenUnsatisfiable::Reject
+            });
+            if !is_strict {
+                let incarnation = InstanceId::from_uuid(parent.instance);
+                last_at(
+                    &mut laid,
+                    &NodeKey::new(parent.node_id.clone(), incarnation),
+                );
+            }
+            laid
         };
-        // A retry of a fork that was accepted replays it, whatever room there is now.
-        if request.count > 0
-            && laid.iter().all(Vec::is_empty)
-            && self.store.operation(uuid_of(operation)).await?.is_none()
-        {
+        if request.count > 0 && laid.iter().all(Vec::is_empty) {
             return Err(targets::no_target(
                 &self.create.placer().node_facts(),
                 crate::policy::virt_of(policy),
@@ -1138,6 +1211,7 @@ impl ApiService {
                 remote_memory: remote_memory.clone(),
                 rootfs: rootfs.clone(),
                 archive_target: policy.archive_target,
+                archive_after_secs: crate::pause::own_pause_delay(policy),
                 replica_period_secs: policy.replica_period_secs,
             })
             .collect();
@@ -1162,12 +1236,16 @@ impl ApiService {
             hook_timeout_ms,
             drop_page_cache: request.drop_page_cache,
         };
+        let capture = serde_json::to_vec(&fork_source).unwrap_or_default();
         let now = i64::try_from(self.clock.unix_ms()).unwrap_or(i64::MAX);
         let authority = self
             .create
             .network_authority(caller.tenant, &caller.policy)
             .await?;
-        let (view, created) = self
+        let charge = self
+            .charge_children(caller, operation, children.iter())
+            .await?;
+        let asked = self
             .store
             .create_operation(&internal::OperationCreateRequest {
                 operation_id: uuid_of(operation),
@@ -1187,6 +1265,7 @@ impl ApiService {
                     fork_source_request: Some(fork_source),
                     accepted_at: u64::try_from(now).unwrap_or(0),
                     fork_network_authority: Some(authority),
+                    fork_virt: Some(caller.policy.virt),
                     template_prepare_request: None,
                     template_publish: None,
                     migration_on_timeout: None,
@@ -1202,14 +1281,100 @@ impl ApiService {
                     toolkit: None,
                 }),
                 children,
-                deadline: None,
+                deadline: operation_deadline(self, FORK_LIFETIME_MS),
             })
-            .await?;
+            .await;
+        // The children of an operation the store holds have the charge, and so may those of one it
+        // did not answer about.
+        if !matches!(&asked, Ok((_, true)) | Err(ApiError::Unreachable { .. })) {
+            self.quota.release(charge);
+        }
+        let (view, created) = asked?;
+        if created {
+            self.capture_ahead(parent, sandbox, capture);
+        }
         Ok(Reply {
             status: StatusCode::ACCEPTED,
-            body: convert::operation(&view)?,
+            body: self.operation_heard(&view)?,
             replayed: !created,
         })
+    }
+
+    /// What a request for a cluster operation finds: the operation that its first delivery began,
+    /// whatever became of the sandbox since, or else what `first` answers. The two are asked at
+    /// once, and a repeat does not wait for the second.
+    async fn repeat_or<T>(
+        &self,
+        mutation: &internal::NodeMutationRequest,
+        first: impl Future<Output = Result<T>>,
+    ) -> Result<ControlFlow<Reply<public::Operation>, T>> {
+        let earlier = self
+            .store
+            .replayed(mutation.operation_id, &mutation.operation_digest);
+        let (mut earlier, mut first) = (std::pin::pin!(earlier), std::pin::pin!(first));
+        let (earlier, early) = tokio::select! {
+            biased;
+            earlier = &mut earlier => (earlier?, None),
+            first = &mut first => (earlier.await?, Some(first)),
+        };
+        if let Some(view) = earlier {
+            return Ok(ControlFlow::Break(Reply {
+                status: StatusCode::ACCEPTED,
+                body: self.operation_heard(&view)?,
+                replayed: true,
+            }));
+        }
+        Ok(ControlFlow::Continue(match early {
+            Some(first) => first?,
+            None => first.await?,
+        }))
+    }
+
+    /// Has the parent's node capture a fork's source now, and not when the worker comes to the
+    /// operation. The worker asks for the same capture under the same operation, so one that
+    /// fails here, or that this replica dies before, costs the time saved and nothing else.
+    fn capture_ahead(&self, node: Arc<NodeEntry>, sandbox: SandboxId, request: Vec<u8>) {
+        let client = Arc::clone(&self.client);
+        tokio::spawn(async move {
+            let path = InternalPath::new("/internal/v1/sandboxes")
+                .segment(sandbox)
+                .verb("fork-source");
+            let asked = client.verb::<internal::NodeOperationAccepted>(
+                &node,
+                Method::POST,
+                &path,
+                Some(request),
+                CAPTURE_AHEAD,
+            );
+            if let Err(error) = asked.await {
+                tracing::debug!(%sandbox, node = %node.node_id, %error, "a capture is left to the worker");
+            }
+        });
+    }
+
+    /// Takes a charge of the tenant's quota for each of `children` that has a node to start on. A
+    /// retry of a fork the store holds takes none, whatever the tenant holds now.
+    async fn charge_children(
+        &self,
+        caller: &TenantCaller,
+        operation: OperationId,
+        children: impl Iterator<Item = &internal::InternalOperationChild>,
+    ) -> Result<Charge> {
+        let starting = children
+            .filter(|child| child.state == internal::OperationChildState::Pending)
+            .count() as u64;
+        let refused = match self
+            .quota
+            .acquire(caller.tenant, &caller.policy, starting)
+            .await
+        {
+            Ok(charge) => return Ok(charge),
+            Err(refused) => refused,
+        };
+        match self.store.operation(uuid_of(operation)).await? {
+            Some(_) => Ok(Charge::Nothing),
+            None => Err(refused),
+        }
     }
 
     /// Replaces a running sandbox's VM with a restore of one of its own ready checkpoints, on
@@ -1228,33 +1393,29 @@ impl ApiService {
             &request,
             key,
         )?;
-        let record: internal::InternalArtifactRecord = self
-            .store
-            .find(&format!(
-                "/internal/v1/artifacts/{}?reader={}",
-                request.snapshot_id, caller.tenant
-            ))
-            .await?
-            .ok_or_else(|| ApiError::refused(PublicCode::NotFound, "no such snapshot"))?;
+        let snapshots = self.create.catalog();
+        let record = snapshots
+            .snapshot(caller.tenant, &request.snapshot_id)
+            .await?;
         if record.kind != internal::ArtifactKind::Snapshot || record.recovery.is_some() {
             return Err(ApiError::refused(PublicCode::NotFound, "no such snapshot"));
         }
         let ready = convert::ready_descriptor(&record).ok_or_else(|| {
             ApiError::refused(PublicCode::SnapshotNotReady, "the snapshot is not ready")
         })?;
-        let remote_memory = match &request.remote_memory {
-            Some(asked) => same_shape("remote memory", asked)?,
-            None => caller.policy.remote_memory.clone(),
-        };
-        let rootfs = match &request.root {
-            Some(asked) => same_shape("root", asked)?,
-            None => caller.policy.rootfs.clone(),
-        };
-        let path = format!("/internal/v1/sandboxes/{sandbox}:rollback");
-        let (node, before, answer) = self
+        let (remote_memory, rootfs) = narrowed(
+            &caller.policy,
+            request.remote_memory.as_deref(),
+            request.root.as_deref(),
+        )?;
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox)
+            .verb("rollback");
+        let owner = self.owner_node(caller, sandbox).await?;
+        let (node, _, answer) = self
             .on_owner_record::<internal::NodeResumeReady>(
-                caller,
                 sandbox,
+                owner,
                 OwnerCall {
                     method: Method::POST,
                     path: &path,
@@ -1278,292 +1439,58 @@ impl ApiService {
                 },
             )
             .await?;
-        let record = convert::ready_record(&before, &answer.body);
-        self.owner.publish(&node, &record);
+        let ready = answer.body;
+        self.owner.publish(&node, &ready.sandbox);
         Ok(Reply {
             status: StatusCode::OK,
-            body: convert::record(&record, Some(&answer.body.data_plane.endpoint))?,
+            body: convert::record(&ready.sandbox, Some(&ready.data_plane.endpoint))?,
             replayed: answer.replayed,
         })
     }
 
-    /// An archived resume: the anchor's resume is written before any node restores. The targets
-    /// are the planner's, with room for the start, a memory restore's for the larger of its
-    /// paused size and the size it is resized to. Each attempt
-    /// writes `Resume` on the anchor at the archived tenancy plus one, under an attempt operation
-    /// derived from the request's and the tenancy, then sends the restore. On ready the anchor is
-    /// confirmed (best effort; the admin worker settles a pending one); a target that refuses
-    /// before any effect is reverted and the next one tried at a higher tenancy; a target whose
-    /// outcome is unknown leaves the anchor pending, which the settler resolves, and the caller
-    /// is answered `503 restoring`.
-    async fn resume_archived(
-        &self,
-        caller: &TenantCaller,
-        sandbox: SandboxId,
-        anchor: &internal::ArchivedAnchor,
-        request: &public::ResumeRequest,
-        resume: &internal::NodeResumeRequest,
-    ) -> Result<Reply<public::Sandbox>> {
-        // The size applies to the archived start: a cold boot boots at it, with the limits its
-        // class gives its vCPUs; a memory restore restores at the paused size and is resized
-        // after.
-        let mut restore_spec = anchor.restore_spec.clone();
-        let sized = check_archived_size(
-            &restore_spec,
-            anchor.resume_mode,
-            request.vcpus,
-            request.mem_mib,
-        )?;
-        if sized && anchor.resume_mode == internal::ResumeMode::ColdBoot {
-            if let Some(vcpus) = request.vcpus {
-                restore_spec.resources.vcpus = vcpus;
-                restore_spec.limits = self.create.class_limits(&restore_spec.class, vcpus)?;
-            }
-            if let Some(mem_mib) = request.mem_mib {
-                restore_spec.resources.mem_mib = mem_mib;
-            }
-        }
-        // A restore that replaces the application waits for its readiness too.
-        let deadline = if request.restart_application == Some(true) {
-            nodes::RESUME_RESTARTING
-        } else {
-            nodes::VM_WORK
-        };
-        let artifact: internal::InternalArtifactRecord = self
-            .store
-            .find(&format!(
-                "/internal/v1/artifacts/{}?reader={}",
-                anchor.artifact_id, caller.tenant
-            ))
-            .await?
-            .ok_or_else(|| {
-                ApiError::refused(
-                    PublicCode::ArtifactUnavailable,
-                    "the sandbox's archive is not held by the cell",
-                )
-            })?;
-        if artifact.manifest_digest.as_deref() != Some(anchor.manifest_digest.as_str()) {
-            return Err(ApiError::refused(
-                PublicCode::LifecycleConflict,
-                "the archive's checkpoint is not the one the anchor names",
-            ));
-        }
-        let ready = convert::ready_descriptor(&artifact).ok_or_else(|| {
-            ApiError::refused(
-                PublicCode::ArtifactUnavailable,
-                "the sandbox's archive is not ready",
-            )
-        })?;
-        let request_operation = OperationId::from_uuid(resume.operation_id);
-        let mut tenancy: u64 = anchor.tenancy.parse().map_err(|_| {
-            ApiError::refused(PublicCode::Internal, "the anchor's tenancy is not a number")
-        })?;
-        let view = self.nodes.view();
-        let reverted: Vec<agentrun_identity::Uuid> = anchor
-            .reverted_owner
-            .iter()
-            .map(|reverted| reverted.instance_uid)
-            .collect();
-        let (vcpus, mem_mib) = archived_room(
-            &anchor.restore_spec.resources,
-            anchor.resume_mode,
-            request.vcpus,
-            request.mem_mib,
-        );
-        let virt = crate::policy::virt_of(&caller.policy);
-        let mut start = Restore {
-            operation: request_operation,
-            room: Room {
-                vcpus,
-                mem_mib,
-                disk_mib: anchor.restore_spec.resources.disk_mib,
-            },
-            virt,
-            template_ref: &anchor.restore_spec.template_ref,
-            mounts: anchor.restore_spec.mounts.as_deref().unwrap_or_default(),
-            rootfs: &resume.rootfs,
-            remote_memory: &resume.remote_memory,
-            // A start from the disk alone takes a node of any class.
-            memory: (anchor.resume_mode == internal::ResumeMode::MemoryRestore)
-                .then(|| Memory::of_checkpoint(&anchor.restore_spec.cpu_template, &artifact)),
-        }
-        .start()?;
-        if let Ok(source) = NodeId::parse(&anchor.source.node_id) {
-            start = start.from_node(source);
-        }
-        let placer = self.create.placer().as_ref();
-        let targets = targets::targets(placer, &view, &start, |node| {
-            !reverted.contains(&node.instance)
-        });
-        if targets.is_empty() {
-            return Err(targets::no_target(&placer.node_facts(), virt));
-        }
-        let mut expect_artifact = anchor.artifact_id.clone();
-        let mut last = None;
-        for target in targets {
-            let expect_tenancy = tenancy;
-            tenancy = tenancy.saturating_add(1);
-            let attempt = OperationId::resume_attempt(request_operation, tenancy);
-            let target_key = internal::NodeInstanceKey {
-                node_id: target.node_id.to_string(),
-                instance_uid: target.instance,
-            };
-            let now = i64::try_from(self.clock.unix_ms()).unwrap_or(i64::MAX);
-            let lease_until = now.saturating_add(RESTORE_LEASE_MS);
-            let command =
-                internal::AnchorCommand::ResumeAnchorCommand(internal::ResumeAnchorCommand {
-                    command: internal::resume_anchor_command::Command::Resume,
-                    expect_artifact_id: expect_artifact.clone(),
-                    expect_tenancy: expect_tenancy.to_string(),
-                    target: target_key.clone(),
-                    operation_id: uuid_of(attempt),
-                    lease_until,
-                    replica_of: None,
-                });
-            self.anchor_write(sandbox, &command).await?;
-            let node = targets::key_of(&target);
-            placer.start_sent(&start, &node);
-            let restore = internal::NodeRestoreRequest {
-                restart_application: request.restart_application,
-                request_id: request_uuid(),
-                operation_id: uuid_of(attempt),
-                operation_digest: resume.operation_digest.clone(),
-                tenant_id: caller.tenant.to_string(),
-                tenancy: tenancy.to_string(),
-                instance_uid: target.instance,
-                execution_id: agentrun_identity::ExecutionId::resume_execution(attempt).uuid(),
-                resume_mode: anchor.resume_mode,
-                source: internal::AuthorizedArtifactDescriptor {
-                    kind: internal::AuthorizedArtifactKind::Ready,
-                    sealed: None,
-                    committed: None,
-                    ready: Some(ready.clone()),
-                    held: None,
-                },
-                restore_spec: restore_spec.clone(),
-                remote_memory: resume.remote_memory.clone(),
-                rootfs: resume.rootfs.clone(),
-                lease_expires_at: lease_until,
-                expires_at: anchor.expires_at,
-                archive_after_secs: None,
-                network_authority: resume.network_authority.clone(),
-                archive_target: caller.policy.archive_target,
-                replica_period_secs: None,
-                diagnostics: None,
-                expiry: None,
-                activation: None,
-            };
-            let path = format!("/internal/v1/sandboxes/{sandbox}:restore");
-            let answered = self
-                .client
-                .verb::<internal::NodeResumeReady>(
-                    &target,
-                    Method::POST,
-                    &path,
-                    Some(encode("restore", &restore)?),
-                    deadline,
-                )
-                .await;
-            placer.start_answered(&start, &node, targets::said(&answered));
-            match answered {
-                Ok(ready) => {
-                    let confirm = internal::AnchorCommand::ConfirmAnchorCommand(
-                        internal::ConfirmAnchorCommand {
-                            command: internal::confirm_anchor_command::Command::Confirm,
-                            owner: target_key,
-                            tenancy: tenancy.to_string(),
-                            operation_id: uuid_of(attempt),
-                        },
-                    );
-                    if let Err(error) = self.anchor_write(sandbox, &confirm).await {
-                        tracing::warn!(%sandbox, error = %error, "an archived resume's confirm was not written; the settler confirms it");
-                    }
-                    let record = match self.owner.resolve(caller.tenant, sandbox).await? {
-                        Resolved::Node { record, .. } => record,
-                        Resolved::Archived(_) => {
-                            return Err(ApiError::refused(
-                                PublicCode::Restoring,
-                                "the sandbox is restoring",
-                            ));
-                        }
-                    };
-                    let record = self
-                        .resize_after_resume(
-                            caller,
-                            sandbox,
-                            request_operation,
-                            request,
-                            std::sync::Arc::unwrap_or_clone(record),
-                        )
-                        .await?;
-                    return Ok(Reply {
-                        status: StatusCode::OK,
-                        body: convert::record(&record, Some(&ready.body.data_plane.endpoint))?,
-                        replayed: ready.replayed,
-                    });
-                }
-                Err(error)
-                    if error.peer_code().is_some_and(|code| {
-                        !matches!(
-                            code,
-                            internal::InternalErrorCode::OperationOutcomeAmbiguous
-                                | internal::InternalErrorCode::CreateOutcomeAmbiguous
-                                | internal::InternalErrorCode::Internal
-                        )
-                    }) =>
-                {
-                    let revert = internal::AnchorCommand::RevertAnchorCommand(
-                        internal::RevertAnchorCommand {
-                            command: internal::revert_anchor_command::Command::Revert,
-                            owner: target_key,
-                            tenancy: tenancy.to_string(),
-                            operation_id: uuid_of(attempt),
-                        },
-                    );
-                    let reverted = self.anchor_write(sandbox, &revert).await?;
-                    if let internal::SandboxAnchor::ArchivedAnchor(archived) = &reverted.anchor {
-                        expect_artifact.clone_from(&archived.artifact_id);
-                        tenancy = archived.tenancy.parse().unwrap_or(tenancy);
-                    }
-                    last = Some(error);
-                }
-                Err(_) => {
-                    return Err(ApiError::refused(
-                        PublicCode::Restoring,
-                        "the sandbox is restoring; ask again",
-                    ));
-                }
-            }
-        }
-        Err(last.unwrap_or_else(|| {
-            ApiError::refused(
-                PublicCode::CapacityUnavailable,
-                "no node restored the sandbox",
-            )
-        }))
-    }
-
     /// Writes one anchor command; answers what it did.
-    async fn anchor_write(
+    pub(crate) async fn anchor_write(
         &self,
         sandbox: SandboxId,
         command: &internal::AnchorCommand,
     ) -> Result<internal::AnchorWrite> {
         let body = encode("anchor command", command)?;
-        let mut tries = 0;
+        let path = InternalPath::new("/internal/v1/anchors").segment(sandbox);
+        self.store_write(Method::PUT, &path, body).await
+    }
+
+    /// Sends the store a write that it knows again: one whose answer is lost is sent once more.
+    pub(crate) async fn store_write<T>(
+        &self,
+        method: Method,
+        path: &InternalPath,
+        body: Vec<u8>,
+    ) -> Result<T>
+    where
+        T: Validated + DeserializeOwned,
+    {
+        let began = tokio::time::Instant::now();
+        let mut pause = ANCHOR_SEND_PAUSE;
+        let mut sends = 1;
         loop {
-            match self
+            let written = self
                 .store
-                .call::<internal::AnchorWrite>(
-                    Method::PUT,
-                    &format!("/internal/v1/anchors/{sandbox}"),
-                    Some(body.clone()),
-                )
-                .await
-            {
+                .call::<T>(method.clone(), path, Some(body.clone()))
+                .await;
+            match written {
                 Ok((_, write)) => return Ok(write),
-                Err(error) if error.is_unreachable() && tries < 2 => tries += 1,
-                Err(error) => return Err(error),
+                Err(error)
+                    if error.is_final()
+                        || sends == ANCHOR_SENDS
+                        || began.elapsed() + pause > ANCHOR_SENDS_WITHIN =>
+                {
+                    return Err(error);
+                }
+                Err(_) => {
+                    tokio::time::sleep(spread(pause, 0.25)).await;
+                    pause *= 2;
+                    sends += 1;
+                }
             }
         }
     }
@@ -1589,25 +1516,31 @@ impl ApiService {
             &request,
             key,
         )?;
-        let path = format!("/internal/v1/sandboxes/{sandbox}:resize");
-        let (node, answer) = self
-            .on_owner::<internal::NodeSandboxRecord>(
-                caller,
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox)
+            .verb("resize");
+        let owner = self.owner_node(caller, sandbox).await?;
+        let (node, _, answer) = self
+            .on_owner_record::<internal::NodeSandboxRecord>(
                 sandbox,
+                owner,
                 OwnerCall {
                     method: Method::POST,
                     path: &path,
-                    deadline: nodes::VM_WORK,
+                    deadline: nodes::RESIZE_BUDGET + nodes::FAST,
                 },
                 |record| {
-                    let body = internal::NodeResizeRequest {
-                        mutation: mutation.clone(),
-                        budget_ms: u64::try_from(nodes::VM_WORK.as_millis()).unwrap_or(u64::MAX),
-                        vcpus: request.vcpus,
-                        mem_mib: request.mem_mib,
-                        limits: record.limits.clone(),
-                    };
-                    encode("resize", &body).map(Some)
+                    check_size_ceiling(
+                        caller.policy.sandbox_vcpus_max,
+                        caller.policy.sandbox_mem_mib_max,
+                        request
+                            .vcpus
+                            .filter(|asked| *asked > record.resources.vcpus),
+                        request
+                            .mem_mib
+                            .filter(|asked| *asked > record.resources.mem_mib),
+                    )?;
+                    encode("resize", &self.resize_request(&mutation, record, &request)?).map(Some)
                 },
             )
             .await?;
@@ -1644,14 +1577,11 @@ impl ApiService {
         &self,
         caller: &TenantCaller,
         sandbox: SandboxId,
-        document: &str,
-        query: &str,
+        document: &'static str,
+        query: &[(&'static str, u64)],
     ) -> Result<P> {
-        let path = format!(
-            "/internal/v1/sandboxes/{sandbox}/{document}?tenant_id={}{query}",
-            caller.tenant
-        );
-        let (_, answer) = self
+        let path = document_path(caller, sandbox, document, query);
+        let (node, answer) = self
             .on_owner::<T>(
                 caller,
                 sandbox,
@@ -1660,49 +1590,56 @@ impl ApiService {
                     path: &path,
                     deadline: nodes::FAST,
                 },
-                |_| Ok(None),
+                None,
             )
             .await?;
-        same_shape("document", &answer.body)
+        document_of(Peer::Node(node.node_id.to_string()), sandbox, &answer.body)
     }
 
     /// Reads the samples a sandbox's node stored of it, which outlive the run on that node. The
     /// node asked is the one that runs it; for a sandbox that ended or is archived, the one its
     /// anchor last named, else the one its ID was minted for (a kill of a sandbox that never
-    /// moved writes no anchor). A node that holds nothing of it answers `404`.
+    /// moved writes no anchor). A node that holds nothing of it answers `404`. One that ran it
+    /// before it moved still has the samples of that time and would answer them, so a hint alone
+    /// chooses no node: the owner is found by its record.
     pub async fn read_diagnostics<P: DeserializeOwned>(
         &self,
         caller: &TenantCaller,
         sandbox: SandboxId,
-        query: &str,
+        query: &[(&'static str, u64)],
     ) -> Result<P> {
-        let owned = self
-            .read_document::<internal::SandboxDiagnostics, P>(caller, sandbox, "diagnostics", query)
-            .await;
-        let ended = match owned {
-            // The resolver proved the sandbox this tenant's before it answered either.
-            Err(error)
-                if matches!(
-                    error.public_code(agentrun_error::OperationKind::Other),
-                    PublicCode::Gone | PublicCode::ExplicitResumeRequired
-                ) =>
-            {
-                error
+        let node = match self.owner_node(caller, sandbox).await {
+            Ok((node, _)) => node,
+            Err(error) => {
+                let last = match error.public_code(agentrun_error::OperationKind::Other) {
+                    // The resolver proved the sandbox this tenant's before it answered either.
+                    PublicCode::Gone | PublicCode::ExplicitResumeRequired => {
+                        self.last_node(sandbox).await?
+                    }
+                    // A node keeps the samples of a sandbox for longer than its row. One without
+                    // an anchor ran on the node that made its ID and nowhere else.
+                    PublicCode::NotFound
+                        if error.peer_code().is_none() && sandbox.tenant() == caller.tenant =>
+                    {
+                        match self.owner().place(sandbox, None).await {
+                            Ok(Found::Absent(made_it)) => made_it,
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let Some(last) = last else {
+                    return Err(error);
+                };
+                last
             }
-            answered => return answered,
         };
-        let Some(node) = self.last_node(sandbox).await? else {
-            return Err(ended);
-        };
-        let path = format!(
-            "/internal/v1/sandboxes/{sandbox}/diagnostics?tenant_id={}{query}",
-            caller.tenant
-        );
+        let path = document_path(caller, sandbox, "diagnostics", query);
         let answer = self
             .client
             .verb::<internal::SandboxDiagnostics>(&node, Method::GET, &path, None, nodes::FAST)
             .await?;
-        same_shape("document", &answer.body)
+        document_of(Peer::Node(node.node_id.to_string()), sandbox, &answer.body)
     }
 
     /// The node that last held a sandbox no node runs: the one its anchor names, whatever its
@@ -1730,6 +1667,7 @@ impl ApiService {
         request: public::UpdateEnvironmentRequest,
         key: &IdempotencyKey,
     ) -> Result<Reply<public::EnvironmentStatus>> {
+        crate::create::check_env(&request.env)?;
         let (operation, mutation) = mutation(
             caller.tenant,
             &sandbox,
@@ -1737,11 +1675,14 @@ impl ApiService {
             &request,
             key,
         )?;
-        let path = format!("/internal/v1/sandboxes/{sandbox}/environment");
-        let (_, answer) = self
-            .on_owner::<internal::EnvironmentStatus>(
-                caller,
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox)
+            .fixed("environment");
+        let owner = self.owner_node(caller, sandbox).await?;
+        let (_, _, answer) = self
+            .on_owner_record::<internal::EnvironmentStatus>(
                 sandbox,
+                owner,
                 OwnerCall {
                     method: Method::PUT,
                     path: &path,
@@ -1794,11 +1735,14 @@ impl ApiService {
             .creator()
             .selection(caller.tenant, &caller.policy, &request.policy)
             .await?;
-        let path = format!("/internal/v1/sandboxes/{sandbox}/network-policy");
-        let (_, answer) = self
-            .on_owner::<internal::NetworkBindingStatus>(
-                caller,
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox)
+            .fixed("network-policy");
+        let owner = self.owner_node(caller, sandbox).await?;
+        let (_, _, answer) = self
+            .on_owner_record::<internal::NetworkBindingStatus>(
                 sandbox,
+                owner,
                 OwnerCall {
                     method: Method::PUT,
                     path: &path,
@@ -1848,12 +1792,15 @@ impl ApiService {
             &request,
             key,
         )?;
-        let path = format!("/internal/v1/sandboxes/{sandbox}/application/restart");
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox)
+            .fixed("application/restart");
         let wait = nodes::VM_WORK + Duration::from_millis(request.timeout_ms.unwrap_or(0));
-        let (_, answer) = self
-            .on_owner::<internal::ApplicationStatus>(
-                caller,
+        let owner = self.owner_node(caller, sandbox).await?;
+        let (_, _, answer) = self
+            .on_owner_record::<internal::ApplicationStatus>(
                 sandbox,
+                owner,
                 OwnerCall {
                     method: Method::POST,
                     path: &path,
@@ -1890,12 +1837,12 @@ impl ApiService {
         sandbox: SandboxId,
         request: public::SandboxSentryDumpsRequest,
     ) -> Result<public::SandboxSentryDumps> {
-        let path = format!(
-            "/internal/v1/sandboxes/{sandbox}/diagnostics/sentry-dumps?tenant_id={}",
-            caller.tenant
-        );
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox)
+            .fixed("diagnostics/sentry-dumps")
+            .query("tenant_id", caller.tenant);
         let body = encode("sentry dumps", &request)?;
-        let (_, answer) = self
+        let (node, answer) = self
             .on_owner::<internal::SandboxSentryDumps>(
                 caller,
                 sandbox,
@@ -1904,10 +1851,10 @@ impl ApiService {
                     path: &path,
                     deadline: nodes::GUEST_READ,
                 },
-                |_| Ok(Some(body.clone())),
+                Some(body),
             )
             .await?;
-        same_shape("sentry dumps", &answer.body)
+        document_of(Peer::Node(node.node_id.to_string()), sandbox, &answer.body)
     }
 
     /// Issues a renewed connect ticket: reads no owner.
@@ -1916,6 +1863,7 @@ impl ApiService {
         caller: &TenantCaller,
         sandbox: SandboxId,
     ) -> Result<public::ConnectTicket> {
+        self.vouched_for()?;
         self.tickets.connect(caller.tenant, sandbox)
     }
 
@@ -1926,7 +1874,26 @@ impl ApiService {
         sandbox: SandboxId,
         request: &public::IngressTicketRequest,
     ) -> Result<public::IngressTicket> {
+        self.vouched_for()?;
         self.tickets.ingress(caller.tenant, sandbox, request)
+    }
+
+    /// Issues a ticket for a raw stream to one port: reads no owner.
+    pub fn port_ticket(
+        &self,
+        caller: &TenantCaller,
+        sandbox: SandboxId,
+        port: u16,
+        request: &public::PortTicketRequest,
+    ) -> Result<public::PortTicket> {
+        self.vouched_for()?;
+        self.tickets.port(caller.tenant, sandbox, port, request)
+    }
+
+    /// What a caller is answered of an operation that the store answered.
+    fn operation_heard(&self, view: &internal::InternalOperationView) -> Result<public::Operation> {
+        self.create.catalog().names().heard_of(view);
+        convert::operation(view)
     }
 
     /// Reads a cluster operation of the caller's.
@@ -1937,288 +1904,95 @@ impl ApiService {
     ) -> Result<public::Operation> {
         let view = self.store.operation(operation).await?;
         match view {
-            Some(view) if view.tenant_id == caller.as_str() => convert::operation(&view),
+            Some(view) if view.tenant_id == caller.as_str() => self.operation_heard(&view),
             _ => Err(ApiError::refused(PublicCode::NotFound, "no such operation")),
         }
     }
 
-    /// Lists the caller's sandboxes on every node, and its archived ones.
+    /// Lists the caller's sandboxes, its archived ones among them.
     pub async fn list(
         &self,
         caller: &TenantCaller,
         query: ListQuery,
     ) -> Result<public::SandboxList> {
-        let limit = PageLimit::or_default(query.limit)
-            .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?
-            .get() as usize;
-        agentrun_domain::check_label_filters(query.labels.len())
-            .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
-        let mut cursor = match &query.cursor {
-            Some(text) => ListCursor::decode(text)?,
-            None => ListCursor::default(),
-        };
-        let view = self.nodes.view();
-        let mut pending: Vec<(Arc<NodeEntry>, Option<String>)> = Vec::new();
-        let mut ids: Vec<&Arc<NodeEntry>> = view.nodes().collect();
-        ids.sort_by(|a, b| a.node_id.as_str().cmp(b.node_id.as_str()));
-        for node in ids {
-            match cursor.nodes.get(node.node_id.as_str()) {
-                Some(None) => {}
-                Some(Some(at)) => pending.push((Arc::clone(node), Some(at.clone()))),
-                // A node the list has not asked yet (one that joined after it began included)
-                // is listed from its start.
-                None => pending.push((Arc::clone(node), None)),
-            }
-        }
-        let asked: Vec<_> = pending.into_iter().take(limit.max(1)).collect();
-        let per_node = (limit / asked.len().max(1)).max(1);
-        let states: Vec<internal::NodeSandboxLifecycle> = query
-            .states
-            .iter()
-            .flat_map(|s| convert::node_states(*s).iter().copied())
-            .collect();
-        let labels: Option<std::collections::HashMap<String, String>> =
-            (!query.labels.is_empty()).then(|| query.labels.iter().cloned().collect());
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(self.list.concurrency.max(1)));
-        let mut calls = tokio::task::JoinSet::new();
-        for (node, at) in asked {
-            let request = internal::NodeSandboxQueryRequest {
-                tenant_id: caller.tenant.to_string(),
-                cursor: at,
-                limit: per_node as u32,
-                labels: labels.clone(),
-                states: (!states.is_empty()).then(|| states.clone()),
-            };
-            let client = Arc::clone(&self.client);
-            let semaphore = Arc::clone(&semaphore);
-            let deadline = self.list.deadline;
-            calls.spawn(async move {
-                let _permit = semaphore.acquire_owned().await;
-                let body = encode("query", &request);
-                let answer = match body {
-                    Ok(body) => client
-                        .verb::<internal::NodeSandboxQueryResponse>(
-                            &node,
-                            Method::POST,
-                            "/internal/v1/sandboxes/query",
-                            Some(body),
-                            deadline,
-                        )
-                        .await
-                        .map(|a| a.body),
-                    Err(e) => Err(e),
-                };
-                (node, answer)
-            });
-        }
-        let mut sandboxes = Vec::new();
-        let mut unreached = Vec::new();
-        while let Some(joined) = calls.join_next().await {
-            let Ok((node, answer)) = joined else { continue };
-            match answer {
-                Ok(page) => {
-                    for record in &page.sandboxes {
-                        if record.tenant_id != caller.tenant.as_str() {
-                            continue;
-                        }
-                        if let Ok(sandbox) = convert::record(record, None) {
-                            sandboxes.push(sandbox);
-                        }
-                    }
-                    cursor
-                        .nodes
-                        .insert(node.node_id.to_string(), page.next_cursor);
-                }
-                Err(error) => {
-                    tracing::info!(node = %node.node_id, error = %error, "a list did not reach a node");
-                    unreached.push(node.node_id.to_string());
-                    // The page names it unreached and the list goes on without it, so a node
-                    // that stays down never keeps a list from ending.
-                    cursor.nodes.insert(node.node_id.to_string(), None);
-                }
-            }
-        }
-        let wants_paused =
-            query.states.is_empty() || query.states.contains(&public::SandboxState::Paused);
-        let mut anchors_unread = false;
-        if wants_paused && !cursor.anchors_done {
-            let mut path = format!(
-                "/internal/v1/anchors/archived?tenant_id={}&limit={}",
-                caller.tenant,
-                per_node.min(1_024)
-            );
-            if let Some(after) = &cursor.anchors_after {
-                path.push_str(&format!("&after={after}"));
-            }
-            match self
-                .store
-                .call::<internal::SandboxAnchorSnapshot>(Method::GET, &path, None)
-                .await
-            {
-                Ok((_, page)) => {
-                    let count = page.anchors.len();
-                    for anchor in page.anchors {
-                        if let internal::SandboxAnchor::ArchivedAnchor(archived) = anchor {
-                            cursor.anchors_after = Some(archived.sandbox_id.clone());
-                            let labels_match = query
-                                .labels
-                                .iter()
-                                .all(|(k, v)| archived.restore_spec.labels.get(k) == Some(v));
-                            if labels_match && let Ok(record) = convert::archived(&archived) {
-                                sandboxes.push(record);
-                            }
-                        }
-                    }
-                    if count < per_node.min(1_024) {
-                        cursor.anchors_done = true;
-                    }
-                }
-                Err(error) => {
-                    tracing::info!(error = %error, "a list did not read the archived anchors");
-                    anchors_unread = true;
-                }
-            }
-        } else if !wants_paused {
-            cursor.anchors_done = true;
-        }
-        if query.consistent && (!unreached.is_empty() || anchors_unread) {
-            return Err(ApiError::refused(
-                PublicCode::OwnerUnavailable,
-                "a consistent list could not reach every node or read the archived sandboxes",
-            ));
-        }
-        sandboxes.sort_by(|a, b| a.sandbox_id.cmp(&b.sandbox_id));
-        let done = cursor.anchors_done
-            && view
-                .nodes()
-                .all(|node| matches!(cursor.nodes.get(node.node_id.as_str()), Some(None)));
-        unreached.sort();
-        Ok(public::SandboxList {
-            sandboxes,
-            next_cursor: (!done).then(|| cursor.encode()),
-            unreached_nodes: unreached,
-            anchors_unread,
-        })
+        self.list.list(caller, query).await
     }
 
     /// Reads a node's answer for the data plane: the owner's address of a sandbox.
-    pub async fn data_plane_owner(&self, sandbox: SandboxId) -> Result<internal::DataPlaneOwner> {
-        match self.owner.resolve(sandbox.tenant(), sandbox).await? {
+    pub async fn data_plane_owner(
+        &self,
+        sandbox: SandboxId,
+        not_here: &[NodeTag],
+    ) -> Result<internal::DataPlaneOwner> {
+        let tenant = sandbox.tenant();
+        match self
+            .owner
+            .resolve(tenant, sandbox, DATA_PLANE_PATIENCE)
+            .await?
+        {
+            Resolved::Node { node, .. } if not_here.contains(&node.tag) => {
+                // Its control process says that it holds the run, and its network process that it
+                // does not. The first is the authority, so nothing is forgotten here; naming the
+                // node again would only send the client back to it.
+                API_METRICS.not_here_disagreements_total.inc();
+                tracing::warn!(
+                    %sandbox, node = %node.node_id,
+                    "a node's network process does not hold a sandbox that its control process holds"
+                );
+                Err(ApiError::refused(
+                    PublicCode::OwnerUnavailable,
+                    "the sandbox's node does not serve it yet",
+                )
+                .with_retry_after(Duration::from_secs(1)))
+            }
             Resolved::Node { node, .. } => Ok(internal::DataPlaneOwner {
                 sandbox_id: sandbox.to_string(),
                 data_plane_address: node.data_plane_address.clone(),
             }),
             Resolved::Archived(_) => Err(explicit_resume()),
+            Resolved::Restoring(_) => Err(restoring()),
         }
     }
 }
 
-/// A lifecycle patch merged over the lifecycle in force.
-pub fn merge_lifecycle(
-    current: &internal::LifecyclePolicy,
-    asked: &public::LifecycleRequest,
-) -> Result<internal::LifecyclePolicy> {
+/// What a patch changes of the lifecycle: its node lays the members over those in force, under
+/// the sandbox's lock, so that two patches at once both hold.
+pub fn lifecycle_patch(asked: &public::LifecycleRequest) -> Result<internal::LifecyclePolicy> {
     if let Some(ttl) = asked.ttl_secs {
         agentrun_domain::TtlSecs::new(ttl)
             .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
     }
-    Ok(internal::LifecyclePolicy {
-        ttl_secs: asked.ttl_secs.or(current.ttl_secs),
-        on_expiry: match asked.on_expiry {
-            Some(action) => Some(same_shape("expiry", &action)?),
-            None => current.on_expiry,
-        },
-        auto_resume: asked.auto_resume.or(current.auto_resume),
-        expiry_pause_kind: match asked.expiry_pause_kind {
-            Some(kind) => Some(same_shape("pause kind", &kind)?),
-            None => current.expiry_pause_kind,
-        },
-        idle_timeout_secs: asked.idle_timeout_secs.or(current.idle_timeout_secs),
-    })
+    if asked.expiry_pause_kind.is_some() && asked.on_expiry == Some(public::ExpiryAction::Kill) {
+        return Err(ApiError::refused(
+            PublicCode::UnsupportedCombination,
+            "expiry_pause_kind needs on_expiry pause",
+        ));
+    }
+    same_shape("a lifecycle patch", asked)
 }
 
-/// The most names of an owner a publication reads to find the version its sandbox booted.
-const SOURCE_SEARCH_NAMES: usize = 1_024;
-
 impl ApiService {
-    /// The registered version whose artifact is `artifact`, as `caller` may read it: first among
-    /// the versions of `hint` (the name the publication registers, where its sandbox booted an
-    /// earlier version of it), then among every name of the version's owner.
+    /// The registered version whose artifact is `artifact`, as `caller` may read it.
     async fn source_version(
         &self,
         caller: &TenantCaller,
         artifact: &str,
-        hint: &str,
     ) -> Result<internal::StoreTemplateRecord> {
-        let missing = || {
+        let found = match agentrun_identity::ArtifactId::parse(artifact) {
+            Ok(artifact) => {
+                let path = InternalPath::new("/internal/v1/template-versions")
+                    .segment(artifact)
+                    .query("reader", caller.tenant);
+                self.store.find(&path).await?
+            }
+            Err(_) => None,
+        };
+        found.ok_or_else(|| {
             ApiError::refused(
                 PublicCode::UnsupportedCombination,
                 "the sandbox booted no registered template the caller may read",
             )
-        };
-        let owner = agentrun_identity::ArtifactId::parse(artifact)
-            .map_err(|_| missing())?
-            .tenant();
-        let versions_of = async |name: &str| -> Result<Option<internal::StoreTemplateRecord>> {
-            let mut after: Option<String> = None;
-            loop {
-                let mut path = format!(
-                    "/internal/v1/templates/{owner}/{name}/versions?reader={}&limit=256",
-                    caller.tenant
-                );
-                if let Some(after) = &after {
-                    path.push_str(&format!("&after={after}"));
-                }
-                let Some(page) = self
-                    .store
-                    .find::<internal::StoreTemplatePage>(&path)
-                    .await?
-                else {
-                    return Ok(None);
-                };
-                if let Some(found) = page
-                    .templates
-                    .into_iter()
-                    .find(|v| v.artifact_id == artifact)
-                {
-                    return Ok(Some(found));
-                }
-                match page.next {
-                    Some(next) => after = Some(next),
-                    None => return Ok(None),
-                }
-            }
-        };
-        if owner == caller.tenant
-            && let Some(found) = versions_of(hint).await?
-        {
-            return Ok(found);
-        }
-        let mut after: Option<String> = None;
-        let mut read = 0usize;
-        loop {
-            let mut path = format!("/internal/v1/templates?owner={owner}&limit=256");
-            if let Some(after) = &after {
-                path.push_str(&format!("&after={after}"));
-            }
-            let Some(page) = self
-                .store
-                .find::<internal::StoreTemplatePage>(&path)
-                .await?
-            else {
-                return Err(missing());
-            };
-            for name in &page.templates {
-                read += 1;
-                if let Some(found) = versions_of(&name.name).await? {
-                    return Ok(found);
-                }
-            }
-            match page.next {
-                Some(next) if read < SOURCE_SEARCH_NAMES => after = Some(next),
-                _ => return Err(missing()),
-            }
-        }
+        })
     }
 
     /// `POST /v1/sandboxes/{id}:template`: stages a `template_publish` operation whose
@@ -2253,7 +2027,11 @@ impl ApiService {
             &request,
             key,
         )?;
-        let (node, record) = self.owner_node(caller, sandbox).await?;
+        let found = self.repeat_or(&mutation, self.owner_node(caller, sandbox));
+        let (node, record) = match found.await? {
+            ControlFlow::Break(repeat) => return Ok(repeat),
+            ControlFlow::Continue(owner) => owner,
+        };
         if record.execution_id.is_none() {
             return Err(ApiError::refused(
                 PublicCode::LifecycleConflict,
@@ -2270,9 +2048,19 @@ impl ApiService {
                 "a sandbox with a toolkit mount or an export path publishes no template",
             ));
         }
-        let source = self
-            .source_version(caller, &record.template_ref, &request.name)
-            .await?;
+        if !node.captures_disks {
+            return Err(unsupported(
+                "the sandbox's node does not take the disk of a guest that runs on, which a template \
+                 is published from",
+            ));
+        }
+        let source = self.source_version(caller, &record.template_ref).await?;
+        // A whole disk has no change over its layers to publish.
+        if crate::create::boots_firmware(&source) {
+            return Err(unsupported(
+                "a version whose root is a whole disk publishes no template from its sandboxes",
+            ));
+        }
         if source.origin != request.origin {
             return Err(unsupported(
                 "the origin does not hold the source version's objects",
@@ -2291,7 +2079,11 @@ impl ApiService {
             agentrun_identity::ArtifactPurpose::TemplatePublishStartup,
         );
         let start = match &request.start {
-            Some(start) => Some(same_shape("start", start)?),
+            Some(start) => {
+                agentrun_domain::check_template_start(start)
+                    .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
+                Some(same_shape("start", start)?)
+            }
             None => source.start.clone(),
         };
         let object_compression = match request.object_compression {
@@ -2355,6 +2147,7 @@ impl ApiService {
                     fork_source_request: None,
                     accepted_at: u64::try_from(now).unwrap_or(0),
                     fork_network_authority: None,
+                    fork_virt: None,
                     template_prepare_request: None,
                     template_publish: Some(plan),
                     migration_on_timeout: None,
@@ -2370,12 +2163,12 @@ impl ApiService {
                     toolkit: None,
                 }),
                 children: Vec::new(),
-                deadline: None,
+                deadline: operation_deadline(self, TEMPLATE_PUBLISH_LIFETIME_MS),
             })
             .await?;
         Ok(Reply {
             status: StatusCode::ACCEPTED,
-            body: convert::operation(&view)?,
+            body: self.operation_heard(&view)?,
             replayed: !created,
         })
     }
@@ -2411,6 +2204,10 @@ impl ApiService {
             operation_digest: digest_of(DigestRoute::TemplatesStartup, &request)?,
             tenant_id: caller.tenant.to_string(),
         };
+        // Looked up before a node is chosen: a repeat needs no node, and a full cell refuses none.
+        if let ControlFlow::Break(repeat) = self.repeat_or(&mutation, async { Ok(()) }).await? {
+            return Ok(repeat);
+        }
         let artifact = agentrun_identity::ArtifactId::of_operation(
             false,
             caller.tenant,
@@ -2441,6 +2238,7 @@ impl ApiService {
                     fork_source_request: None,
                     accepted_at: u64::try_from(now).unwrap_or(0),
                     fork_network_authority: None,
+                    fork_virt: None,
                     template_prepare_request: Some(build.request),
                     template_publish: None,
                     migration_on_timeout: None,
@@ -2456,12 +2254,12 @@ impl ApiService {
                     toolkit: None,
                 }),
                 children: Vec::new(),
-                deadline: None,
+                deadline: operation_deadline(self, TEMPLATE_PREPARE_LIFETIME_MS),
             })
             .await?;
         Ok(Reply {
             status: StatusCode::ACCEPTED,
-            body: convert::operation(&view)?,
+            body: self.operation_heard(&view)?,
             replayed: !created,
         })
     }
@@ -2499,21 +2297,9 @@ pub fn worker_resends(error: &ApiError) -> bool {
         )
 }
 
-/// The host of a source URL (`scheme://[user@]host[:port]/...`), lowercase.
-pub fn source_host(url: &str) -> Option<String> {
-    let (_, rest) = url.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = match host_port.strip_prefix('[') {
-        Some(v6) => v6.split_once(']')?.0,
-        None => host_port.split(':').next()?,
-    };
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
-}
-
 impl ApiService {
-    /// `POST /v1/toolkits`: takes the source's key out of the request first, checks the
-    /// source's hosts against the cell's allow list, records the build operation with the
+    /// `POST /v1/toolkits`: takes the source's key out of the request first, checks that
+    /// the source can be fetched and that its host is on the cell's allow list, records the build operation with the
     /// toolkit staged under it on the roomiest node of the table and the build in its plan, sends
     /// the node the build with the key, and answers `202` with the toolkit and its operation. A
     /// replay sends the build again (the node answers the one its operation started).
@@ -2538,18 +2324,32 @@ impl ApiService {
         };
         let kept = keyless(&request);
         let invalid = |m: String| ApiError::refused(PublicCode::InvalidRequest, m);
-        let catalog = crate::resources::toolkit_catalog(&self.store).await?;
-        for (what, url) in std::iter::once(("url", Some(&secret.url)))
-            .chain(std::iter::once(("endpoint", secret.endpoint.as_ref())))
+        let server = agentrun_domain::fetch_host(&secret.url, secret.endpoint.as_deref())
+            .map_err(|error| invalid(error.to_string()))?;
+        let toolkits = self.create.catalog().toolkits();
+        let held = toolkits
+            .allowing(std::slice::from_ref(&server.host))
+            .await?;
+        if !held.allows(&server.host) {
+            return Err(invalid(format!(
+                "the source's host {} is not on the cell's allow list",
+                server.host
+            )));
+        }
+        // Half a key signs nothing, and the node would find it out after the build was recorded.
+        if secret.access_key_id.is_some() != secret.secret_access_key.is_some()
+            || (secret.session_token.is_some() && secret.access_key_id.is_none())
         {
-            let Some(url) = url else { continue };
-            let host = source_host(url)
-                .ok_or_else(|| invalid(format!("the source's {what} names no host")))?;
-            if !catalog.hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
-                return Err(invalid(format!(
-                    "the source's host {host} is not on the cell's allow list"
-                )));
-            }
+            return Err(invalid(
+                "access_key_id and secret_access_key come together, a session_token with them"
+                    .to_owned(),
+            ));
+        }
+        if request.format == public::ToolkitFormat::Directory && secret.endpoint.is_none() {
+            return Err(invalid(
+                "a directory source is a prefix of a bucket: an s3 URL with its endpoint"
+                    .to_owned(),
+            ));
         }
         let operation = OperationId::mutation(caller.tenant, "toolkits", key.as_str());
         let digest = digest_of(DigestRoute::ToolkitsCreate, &kept)?;
@@ -2593,7 +2393,7 @@ impl ApiService {
             owner: owner.clone(),
             max_image_bytes: TOOLKIT_IMAGE_MAX_BYTES,
             deadline_ms: u64::try_from(now.saturating_add(TOOLKIT_BUILD_DEADLINE_MS)).unwrap_or(0),
-            allowed_hosts: catalog.hosts.clone(),
+            allowed_hosts: held.hosts().to_vec(),
         };
         let sealed_source = self
             .toolkit_seal
@@ -2625,6 +2425,7 @@ impl ApiService {
                     fork_source_request: None,
                     accepted_at: u64::try_from(now).unwrap_or(0),
                     fork_network_authority: None,
+                    fork_virt: None,
                     template_prepare_request: None,
                     template_publish: None,
                     migration_on_timeout: None,
@@ -2647,7 +2448,7 @@ impl ApiService {
                     }),
                 }),
                 children: Vec::new(),
-                deadline: None,
+                deadline: operation_deadline(self, TOOLKIT_BUILD_LIFETIME_MS),
             })
             .await?;
         // The build goes to the node the operation names, which a replay may not have picked, as
@@ -2678,7 +2479,7 @@ impl ApiService {
                 .verb::<internal::NodeToolkitBuild>(
                     &node,
                     Method::POST,
-                    "/internal/v1/toolkits:build",
+                    &InternalPath::new("/internal/v1/toolkits:build"),
                     Some(body),
                     nodes::FAST,
                 )
@@ -2695,17 +2496,13 @@ impl ApiService {
                 Err(error) => return Err(error),
             }
         }
-        let stored = crate::resources::toolkit_catalog(&self.store)
-            .await
-            .ok()
-            .and_then(|c| {
-                c.toolkits
-                    .into_iter()
-                    .find(|t| t.id == artifact.to_string())
-            });
-        let toolkit = stored
+        let id = artifact.to_string();
+        let held = toolkits.now().await.ok();
+        let stored = held
             .as_ref()
-            .and_then(crate::resources::toolkit)
+            .and_then(|toolkits| toolkits.get(caller.tenant, &id));
+        let toolkit = stored
+            .and_then(|stored| crate::resources::toolkit(stored))
             .unwrap_or_else(|| public::Toolkit {
                 toolkit_id: artifact.to_string(),
                 state: public::ToolkitState::Building,
@@ -2719,7 +2516,7 @@ impl ApiService {
             status: StatusCode::ACCEPTED,
             body: public::ToolkitAccepted {
                 toolkit,
-                operation: convert::operation(&view_op)?,
+                operation: self.operation_heard(&view_op)?,
             },
             replayed: !created,
         })
@@ -2736,9 +2533,9 @@ impl ApiService {
     ) -> Result<public::SandboxExports> {
         let _ = key;
         digest_of(DigestRoute::SandboxesExports, &request)?;
-        let catalog = crate::resources::toolkit_catalog(&self.store).await?;
-        let (stored, digest, size_bytes) =
-            crate::resources::usable_toolkit(&catalog, caller.tenant, &request.toolkit)?;
+        let toolkits = self.create.catalog().toolkits();
+        let held = toolkits.with(caller.tenant, &[&request.toolkit]).await?;
+        let (stored, digest, size_bytes) = held.usable(caller.tenant, &request.toolkit)?;
         let body = encode(
             "export",
             &internal::NodeExportRequest {
@@ -2750,10 +2547,10 @@ impl ApiService {
                 copy: stored.copy.clone(),
             },
         )?;
-        let path = format!(
-            "/internal/v1/sandboxes/{sandbox}/exports?tenant_id={}",
-            caller.tenant
-        );
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox)
+            .fixed("exports")
+            .query("tenant_id", caller.tenant);
         let (_, answer) = self
             .on_owner::<internal::NodeSandboxExports>(
                 caller,
@@ -2763,7 +2560,7 @@ impl ApiService {
                     path: &path,
                     deadline: nodes::VM_WORK,
                 },
-                |_| Ok(Some(body.clone())),
+                Some(body),
             )
             .await?;
         same_shape("exports", &answer.body)

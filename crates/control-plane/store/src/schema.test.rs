@@ -13,6 +13,30 @@ const LAYOUTS: &[(i64, &str)] = &[
         2,
         "34de255290068b69616fb50c4431e30cd3917f1cfb6ab31a5de134d3058cbce8",
     ),
+    (
+        3,
+        "33e6ce9db57caf2ad2045308b6b9332c38a75afc604b3c7210dbe9d2ae0181bc",
+    ),
+    (
+        4,
+        "1b38fc0b2ecb2ca8acdace305ac9eb4bc0ffc66541f9b36709dbd789855d4fd5",
+    ),
+    (
+        5,
+        "07817c23776dde54581df05a20ee4a7ced50abbdb20bc832029ffd032cade996",
+    ),
+    (
+        6,
+        "f920cbb850790d88c1d82dcce4e51c2fa371723558c02a00444aea8eb39ffe9a",
+    ),
+    (
+        7,
+        "e0ab31856cd8026d796fc8c1e3a8d1b297160d9f9b6b0a1c207a3898a5885d97",
+    ),
+    (
+        8,
+        "7b77d15a7d68a9056fea6c2186256cc11df2a5ce8edd4557a717c8ac997252a2",
+    ),
 ];
 
 fn digest() -> String {
@@ -57,7 +81,12 @@ fn every_key_index_and_reference_names_declared_columns() {
                 assert!(def.position(c).is_some(), "{}: index column {c}", def.name);
             }
             match &index.partial {
-                Some(Partial::Equals(c, _) | Partial::EqualsText(c, _) | Partial::NotNull(c)) => {
+                Some(
+                    Partial::Equals(c, _)
+                    | Partial::EqualsText(c, _)
+                    | Partial::DiffersText(c, _)
+                    | Partial::NotNull(c),
+                ) => {
                     assert!(
                         def.position(c).is_some(),
                         "{}: partial column {c}",
@@ -125,6 +154,20 @@ fn every_key_index_and_reference_names_declared_columns() {
     assert_eq!(unique.len(), names.len(), "two tables share a name");
 }
 
+/// The database numbers a row only by a key that is the number alone.
+#[test]
+fn a_drawn_number_is_the_whole_key_of_its_table() {
+    let mut numbered = Vec::new();
+    for def in Table::ALL.iter().map(|t| t.def()) {
+        for c in def.columns.iter().filter(|c| c.ty == ColumnType::Serial) {
+            assert_eq!(def.key, [c.name], "{}", def.name);
+            assert!(!c.nullable, "{}", def.name);
+            numbered.push(def.name);
+        }
+    }
+    assert_eq!(numbered, ["node_notices"]);
+}
+
 /// A check's condition holds a flag of 0 everywhere, a flag of 1 only beside a named value, and
 /// never beside a null: the same text renders in both backends.
 #[test]
@@ -164,7 +207,6 @@ fn the_store_holds_every_table_of_its_schema() {
         "operations",
         "anchors",
         "archive_attempts",
-        "archive_objects",
         "handoffs",
         "evacuations",
         "node_notices",
@@ -178,8 +220,8 @@ fn the_store_holds_every_table_of_its_schema() {
         "template_names",
         "templates",
         "template_startups",
-        "template_catalog_marks",
         "toolkit_hosts",
+        "feed_revisions",
         "tools_releases",
         "network_policy_contents",
         "network_policy_versions",

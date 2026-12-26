@@ -49,7 +49,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use snafu::ResultExt;
 
-use crate::engine::{Access, Core, Engine, ErrorRecord, OperationRequest, applied, begin, failed};
+use crate::engine::{
+    Access, Core, Engine, ErrorRecord, ObjectRead, OperationRequest, OriginRead, applied, begin,
+    failed,
+};
 use crate::entry::registered::{RegisteredRoot, decoded_path};
 use crate::entry::rootfs_cut::read_descriptor;
 use crate::entry::{Command, Mutation, check_accepts, check_run, live_row};
@@ -92,14 +95,17 @@ pub(crate) struct CutRecord {
     pub generation: u64,
 }
 
-/// What the confined child reads: the cut's chain and base, and the version's layers.
+/// What the confined child reads: the cut's chain and base, and the version's images.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LayerPlan {
     /// The cut.
     pub disk: CutDisk,
-    /// The version's EROFS layers, top first.
-    pub layers: Vec<PathBuf>,
+    /// The EROFS image that the guest mounts under its overlay: the image of metadata over the
+    /// version's layers, or the only layer.
+    pub lower: PathBuf,
+    /// The layers under the image of metadata, the base first, as its device table has them.
+    pub devices: Vec<PathBuf>,
     /// The most entries of both streams.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_entries: Option<u64>,
@@ -133,6 +139,8 @@ pub struct LayerReport {
     pub layer_bytes: u64,
     /// The entries of the direct subtrees' stream.
     pub direct_entries: u64,
+    /// The sockets left out of both streams.
+    pub sockets: u64,
 }
 
 /// What a publication's disk work asks of its host: the confined child, the writable disk's
@@ -204,6 +212,9 @@ struct PinnedCut {
     pin: Option<Pin>,
     plan: LayerPlan,
     size: u64,
+    /// The chain of the served device the encode reads, which may outlive the sandbox it was cut
+    /// from.
+    reading: Option<OriginRead>,
 }
 
 impl Drop for PinnedCut {
@@ -222,7 +233,22 @@ struct SourceRoot {
     direct: Vec<String>,
     runtime: Option<agentrun_artifact_format::Runtime>,
     layer_paths: Vec<PathBuf>,
+    /// The image of metadata over the layers.
+    metadata_path: Option<PathBuf>,
     virtual_size: u64,
+}
+
+impl SourceRoot {
+    /// The image the guest mounts, and the devices of it.
+    fn mounted(&self) -> Result<(PathBuf, Vec<PathBuf>)> {
+        match (&self.metadata_path, self.layer_paths.as_slice()) {
+            (Some(metadata), layers) => Ok((metadata.clone(), layers.to_vec())),
+            (None, [only]) => Ok((only.clone(), Vec::new())),
+            (None, _) => Err(unavailable(
+                "the source's documents name no image of metadata over its layers",
+            )),
+        }
+    }
 }
 
 fn unsupported(what: impl Into<String>) -> EngineError {
@@ -333,23 +359,25 @@ fn source_root(data_dir: &Path, source: &RegisteredRoot) -> Result<SourceRoot> {
             "the source's documents do not name each of its images",
         ));
     }
-    let mut layer_paths = Vec::with_capacity(layers.len());
-    for bytes in &source.images[skip..] {
+    let mut paths = Vec::with_capacity(source.images.len());
+    for bytes in &source.images {
         let document = decode_document(bytes)?;
         let path = decoded_path(data_dir, &document);
         if !path.is_file() {
             return Err(unavailable(format!(
-                "the source's layer {} is not decoded on this node",
+                "the source's image {} is not decoded on this node",
                 document.subject
             )));
         }
-        layer_paths.push(path);
+        paths.push(path);
     }
+    let layer_paths = paths.split_off(skip);
     Ok(SourceRoot {
         layers: layers.clone(),
         direct: direct.clone(),
         runtime: *runtime,
         layer_paths,
+        metadata_path: paths.pop(),
         virtual_size: root.virtual_size,
     })
 }
@@ -425,7 +453,14 @@ impl<D: Driver + 'static> Engine<D> {
         let report = tools
             .encode_layer(&cut.plan, &layer, &direct)
             .map_err(tooling("encode the sandbox's change"))?;
-        tracing::info!(%sandbox, %operation, ?report, "a sandbox's change encoded");
+        tracing::info!(
+            %sandbox,
+            %operation,
+            disk = cut.plan.disk.head.as_deref(),
+            over = if cut.reading.is_some() { "device" } else { "file" },
+            ?report,
+            "a sandbox's change encoded"
+        );
         let version = order.version.to_string();
         let images = work.join("images");
         std::fs::create_dir(&images).map_err(io("create the images' directory", &images))?;
@@ -644,6 +679,7 @@ impl<D: Driver + 'static> Engine<D> {
         let pin = Pin::create(root, &format!("publish-{operation}")).context(ChainSnafu {
             what: "create a publication's pin",
         })?;
+        let (lower, devices) = source.mounted()?;
         let mut pinned = PinnedCut {
             plan: LayerPlan {
                 disk: CutDisk {
@@ -651,11 +687,13 @@ impl<D: Driver + 'static> Engine<D> {
                     head: Some(head.clone()),
                     base: PathBuf::new(),
                 },
-                layers: source.layer_paths.iter().rev().cloned().collect(),
+                lower,
+                devices,
                 max_entries: None,
             },
             size: 0,
             pin: Some(pin),
+            reading: None,
         };
         let chain = DiskChain::from_head(dir, &head).context(ChainSnafu {
             what: "walk the cut's chain",
@@ -701,9 +739,16 @@ impl<D: Driver + 'static> Engine<D> {
                 })?;
                 pin.dir().join(&base)
             }
-            None => pin.keep_device(dir, &base).context(ChainSnafu {
-                what: "keep the cut's served device",
-            })?,
+            None => {
+                let descriptor = read_descriptor(&dir.join(&base))?;
+                let chain = chain_documents::told(&core.settings.data_dir, &descriptor.content);
+                let layers = chain.iter().flat_map(|chain| &chain.lowers);
+                let objects = layers.map(|layer| ObjectRead::of_key(&layer.name.to_string()));
+                pinned.reading = Some(core.reads.admit(objects.collect())?);
+                pin.keep_device(dir, &base).context(ChainSnafu {
+                    what: "keep the cut's served device",
+                })?
+            }
         };
         pinned.size = chain.size();
         Ok(pinned)

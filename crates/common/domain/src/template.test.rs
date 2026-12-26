@@ -93,3 +93,12 @@ fn serde_goes_through_the_parser() {
     let local: LocalTemplateName = serde_json::from_str("\"base\"").unwrap();
     assert_eq!(local.as_str(), "base");
 }
+
+#[test]
+fn a_version_is_read_by_its_owner_and_by_whom_it_is_shared_with() {
+    let grants = ["tenant02".to_owned()];
+    let reads = |reader, published| template_readable(reader, "tenant01", published, &grants);
+    assert!(reads("tenant01", false) && reads("tenant02", false));
+    assert!(!reads("tenant03", false) && !reads("", false));
+    assert!(reads("tenant03", true));
+}

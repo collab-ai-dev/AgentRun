@@ -61,7 +61,7 @@ impl PublishTools for DaemonPublishTools {
             .arg(out)
             .arg("--direct-out")
             .arg(direct_out)
-            .args(&self.child.confinement)
+            .args(self.child.confinement.words())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -69,6 +69,9 @@ impl PublishTools for DaemonPublishTools {
             .map_err(|error| refused(format!("the encode's child did not start: {error}")))?;
         let _ = std::fs::remove_file(&plan_path);
         if !output.status.success() {
+            // The child makes both streams before it reads a byte.
+            let _ = std::fs::remove_file(out);
+            let _ = std::fs::remove_file(direct_out);
             let stderr = String::from_utf8_lossy(&output.stderr);
             let last = stderr.lines().last().unwrap_or_default();
             return Err(refused(format!(

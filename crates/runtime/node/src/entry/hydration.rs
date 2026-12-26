@@ -285,6 +285,14 @@ pub(crate) struct Hydration {
 }
 
 impl Hydration {
+    /// The startup checkpoint pushed here whose memory chain is `chain`.
+    pub(crate) fn pushed_of(&self, chain: &ChainIdentity) -> Option<ArtifactId> {
+        let state = self.state.lock();
+        let mut held = state.held.iter();
+        held.find(|startup| startup.memory_chain().as_ref() == Some(chain))
+            .map(|startup| startup.artifact)
+    }
+
     /// The memory chains of the startup checkpoints pushed here.
     pub(crate) fn pushed_chains(&self) -> Vec<ChainIdentity> {
         self.state
@@ -371,6 +379,11 @@ impl Hydration {
     pub(crate) fn create_running(&self) -> CreateRunning<'_> {
         self.creates.lock().0 += 1;
         CreateRunning { hydration: self }
+    }
+
+    /// Whether a create or a restore runs now.
+    pub(crate) fn starts_run(&self) -> bool {
+        self.creates.lock().0 > 0
     }
 
     /// Whether starts are hot at `now`: a create runs, or the last ended less than 100 ms ago.
@@ -828,7 +841,7 @@ impl<D: Driver + 'static> Engine<D> {
     fn settle_ready(&self) {
         let core = &self.core;
         let held = core.hydration.state.lock().held.clone();
-        let ready: Vec<ArtifactId> = held
+        let found: Vec<&HeldStartup> = held
             .iter()
             .filter(|startup| {
                 startup.ready(
@@ -836,18 +849,23 @@ impl<D: Driver + 'static> Engine<D> {
                     core.disk_settling.laid(startup.artifact),
                 )
             })
-            .map(|startup| startup.artifact)
             .collect();
+        let ready: Vec<ArtifactId> = found.iter().map(|startup| startup.artifact).collect();
         let mut state = core.hydration.state.lock();
         // A push that replaced the held set meanwhile is settled by its own call.
         if state.held != held {
             return;
         }
-        for artifact in ready
+        for startup in found
             .iter()
-            .filter(|artifact| !state.ready.contains(artifact))
+            .filter(|startup| !state.ready.contains(&startup.artifact))
         {
-            tracing::info!(%artifact, "a pushed startup checkpoint is ready");
+            tracing::info!(
+                artifact = %startup.artifact,
+                level = ?startup.level,
+                memory = startup.memory_chain().map(tracing::field::display),
+                "a pushed startup checkpoint is ready"
+            );
         }
         let moved = i64::try_from(ready.len()).unwrap_or(i64::MAX)
             - i64::try_from(state.ready.len()).unwrap_or(i64::MAX);

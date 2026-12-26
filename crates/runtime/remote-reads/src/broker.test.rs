@@ -706,16 +706,106 @@ async fn a_foreground_read_races_the_origin_and_a_peer() {
     peer.behavior.lock().latency = Duration::from_millis(5);
     let rig = peer_rig(o, &origin, &[(endpoint.clone(), Arc::clone(&peer))]);
     let started = Instant::now();
+    let from_peers = crate::metrics::METRICS.peer_fetched_bytes();
     let got = read(&rig.broker, &o, 0, 100, ReadKind::Guest)
         .await
         .unwrap();
     assert_eq!(got, &data[..100]);
     assert!(started.elapsed() < Duration::from_millis(50));
+    // At least this read's: the process's other tests count there too.
+    assert!(crate::metrics::METRICS.peer_fetched_bytes() - from_peers >= 100);
     assert_eq!(origin.requests().len(), 1);
     assert_eq!(peer.requests().len(), 1);
     // The peer's record learned its latency.
     let record = rig.engine.providers().record(&endpoint.provider(), 1);
     assert!(record.latency_us().is_some());
+}
+
+/// A rig whose background reads lead with a known peer.
+fn peer_first(rig: Rig, origin: &Arc<Fake>, peer: &Arc<Fake>, endpoint: &PeerEndpoint) -> Rig {
+    let map = [(
+        endpoint.endpoint_id().to_owned(),
+        Arc::clone(peer) as Arc<dyn RemoteSource>,
+    )];
+    let broker = RangeBroker::new(
+        Arc::clone(&rig.engine),
+        BrokerConfig {
+            settings: BrokerSettings {
+                kind: BrokerKind::Memory,
+                background_peer_first: true,
+                ..BrokerSettings::default()
+            },
+            complete: Vec::new(),
+            cache: Some(Arc::clone(&rig.cache) as Arc<dyn ChunkStore>),
+            sources: vec![Arc::clone(origin) as Arc<dyn RemoteSource>],
+            peers: Some(Arc::new(Peers(map.into_iter().collect()))),
+        },
+        Handle::current(),
+    )
+    .unwrap();
+    Rig { broker, ..rig }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_burst_of_background_reads_waits_for_the_peer_it_leads_with() {
+    const READS: u64 = 40;
+    let o = object(15, READS * 16 * K);
+    let data = pattern((READS * 16 * K) as usize, 15);
+    let origin = Arc::new(Fake::new(&[(o, &data)]));
+    let (endpoint, peer) = peer_fake(o, &data, 5);
+    peer.behavior.lock().latency = Duration::from_millis(20);
+    let rig = peer_rig(o, &origin, &[(endpoint.clone(), Arc::clone(&peer))]);
+    let rig = peer_first(rig, &origin, &peer, &endpoint);
+    let rig = Arc::new(rig);
+    let reads: Vec<_> = (0..READS)
+        .map(|n| {
+            let rig = Arc::clone(&rig);
+            let len = (16 * K) as usize;
+            tokio::spawn(
+                async move { read(&rig.broker, &o, n * 16 * K, len, ReadKind::Fill).await },
+            )
+        })
+        .collect();
+    for (n, got) in (0..READS).zip(reads) {
+        let at = (n * 16 * K) as usize;
+        let got = got.await.unwrap().unwrap();
+        assert_eq!(got, &data[at..at + (16 * K) as usize]);
+    }
+    assert_eq!(peer.requests().len() as u64, READS);
+    assert!(origin.requests().is_empty(), "{:?}", origin.requests());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_guest_does_not_wait_for_a_place_at_a_peer() {
+    let o = object(16, 16 * 16 * K);
+    let data = pattern((16 * 16 * K) as usize, 16);
+    let origin = Arc::new(Fake::new(&[(o, &data)]));
+    let (endpoint, peer) = peer_fake(o, &data, 6);
+    peer.behavior.lock().then = Step::Slow(Duration::from_secs(2));
+    let rig = peer_rig(o, &origin, &[(endpoint.clone(), Arc::clone(&peer))]);
+    let rig = Arc::new(peer_first(rig, &origin, &peer, &endpoint));
+    let fill = |n: u64| {
+        let rig = Arc::clone(&rig);
+        tokio::spawn(async move {
+            let len = (16 * K) as usize;
+            read(&rig.broker, &o, n * 16 * K, len, ReadKind::Fill).await
+        })
+    };
+    // Eight hold every place of the peer; the ninth waits for one.
+    let mut fills: Vec<_> = (0..8).map(fill).collect();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    fills.push(fill(8));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!((peer.requests().len(), origin.requests().len()), (8, 0));
+
+    let asked = Instant::now();
+    let got = read(&rig.broker, &o, 8 * 16 * K, 100, ReadKind::Guest).await;
+    let at = (8 * 16 * K) as usize;
+    assert_eq!(got.unwrap(), &data[at..at + 100]);
+    assert!(asked.elapsed() < Duration::from_millis(20));
+    for fill in fills {
+        fill.await.unwrap().unwrap();
+    }
 }
 
 #[tokio::test(start_paused = true)]

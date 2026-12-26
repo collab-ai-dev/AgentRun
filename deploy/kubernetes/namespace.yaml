@@ -4,3 +4,14 @@ metadata:
   name: agentrun
   labels:
     app.kubernetes.io/part-of: agentrun
+---
+# No pod of the namespace takes a connection that a policy beside it does not name, so a pod added
+# here is closed until somebody says who calls it. It needs a network plugin that enforces policies.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agentrun-closed
+  namespace: agentrun
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]

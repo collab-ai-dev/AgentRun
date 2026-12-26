@@ -71,6 +71,7 @@ fn place(operation: OperationId) -> PlaceRequest {
         tenant: tenant(),
         arrival: NOW,
         not_after: NOW.plus(30_000),
+        queue_until: UnixMs(u64::MAX),
         request: ResourceVector::of(&[(MEMORY, 512 << 20), (SANDBOX, 1), (VCPU, 1_000)]).unwrap(),
         meanings: Vec::new(),
         constraints: PlacementConstraints::default(),
@@ -156,7 +157,7 @@ fn a_cancelled_caller_is_settled_at_the_next_turn() {
     let report = r.turn(NOW.plus(1), false).unwrap();
     assert!(report.effects.iter().any(|e| matches!(
         e,
-        Effect::Settle { operation, outcome: Err(why) } if *operation == op && why.reason == Reason::Cancelled
+        Effect::Settle { operation, outcome: Err(why), .. } if *operation == op && why.reason == Reason::Cancelled
     )));
 }
 

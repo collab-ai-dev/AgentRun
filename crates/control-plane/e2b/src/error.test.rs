@@ -1,8 +1,6 @@
 use std::time::Duration;
 
-use agentrun_error::{
-    BoxError, Condition, ErrorExt, InternalCode, OperationKind, PublicCode, StatusCode,
-};
+use agentrun_error::{BoxError, ErrorExt, InternalCode, OperationKind, PublicCode, StatusCode};
 use agentrun_identity::SandboxId;
 
 use super::{E2bAnswer, FacadeError, NativeError};
@@ -46,10 +44,9 @@ fn retry_after_is_sent_on_429_and_503_only_and_rounds_up() {
         OperationKind::Other,
     );
     assert_eq!(answer.retry_after_secs, Some(1));
-    // A retryable internal fault is 503 natively but 500 in E2B: no Retry-After.
+    // A defect is not worth asking again.
     let answer = native(
-        NativeError::code_when(PublicCode::Internal, Condition::RetryableDependency, "x")
-            .with_retry_after(Duration::from_secs(5)),
+        NativeError::code(PublicCode::Internal, "x").with_retry_after(Duration::from_secs(5)),
         OperationKind::Other,
     );
     assert_eq!((answer.status, answer.retry_after_secs), (500, None));
@@ -82,10 +79,10 @@ fn a_failed_create_names_every_attempt_it_may_have_left() {
 
 #[test]
 fn an_error_of_the_model_answers_by_its_status_code() {
-    // A host fault: on a create it answers `capacity_unavailable`, elsewhere `internal`.
+    // A fault of a host that is known to pass, on a create and elsewhere.
     let fault = || NativeError::failed(BoxError::new(StoreSnafu.build()));
     assert_eq!(native(fault(), OperationKind::Create).status, 503);
-    assert_eq!(native(fault(), OperationKind::Other).status, 500);
+    assert_eq!(native(fault(), OperationKind::Other).status, 503);
     // An internal code that never reaches a client answers `internal`.
     let hidden = NativeError::failed(BoxError::new(NoWarmSnafu.build()));
     assert_eq!(native(hidden, OperationKind::Other).status, 500);

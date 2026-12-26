@@ -4,6 +4,7 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use agentrun_guest_wire::GuestWireVersion;
 use agentrun_internal_api::models as internal;
 use agentrun_node::policies::PolicyCatalog;
 
@@ -32,7 +33,7 @@ pub struct PlacementBounds {
     pub event_capacity: usize,
     /// The bounds of the wait queue: `node.placement`'s tickets, live offers and scheduling
     /// classes. The offers of a turn follow the workers.
-    pub queue: agentrun_node::ActorSettings,
+    pub queue: agentrun_placement_actor::ActorSettings,
 }
 
 impl Default for PlacementBounds {
@@ -41,7 +42,7 @@ impl Default for PlacementBounds {
             workers: 32,
             worker_queue_capacity: 256,
             event_capacity: 1_024,
-            queue: agentrun_node::ActorSettings::default(),
+            queue: agentrun_placement_actor::ActorSettings::default(),
         }
     }
 }
@@ -182,6 +183,9 @@ pub struct NodeApiSettings {
     /// The remote process's provider inventory record, which the facts state; none states no
     /// inventory.
     pub range_inventory: Option<Arc<crate::facts::ProviderInventorySource>>,
+    /// What the node reaches its network over now, which its inventory states among its
+    /// capabilities; none states no family.
+    pub network_reach: Option<Arc<dyn crate::facts::NetworkReach>>,
     /// The node's network policy catalog: a managed node's cell fills it, and on a node with
     /// native networking every start's network is bound in it, named by its effective digest.
     /// With none, a preparation hint is refused `network_unavailable`, and a native start's
@@ -193,6 +197,9 @@ pub struct NodeApiSettings {
     pub policy_sync: Option<Arc<dyn crate::start::PolicySync>>,
     /// The node's toolkit builds; none refuses a build as not offered here.
     pub toolkit_builds: Option<Arc<crate::toolkits::ToolkitBuilds>>,
+    /// What reads whole objects of the node's durable origin; none refuses a check of stored
+    /// objects as not offered here.
+    pub object_checks: Option<Arc<crate::objects::ObjectChecks>>,
     /// The node's template publications; none refuses a publication as not offered here.
     pub publications: Option<Arc<crate::publish::Publications>>,
     /// The network a standalone create that names none runs under; none on a node with no
@@ -231,7 +238,7 @@ impl Default for NodeApiSettings {
             data_plane_address: String::new(),
             domain_id: String::new(),
             capabilities: Vec::new(),
-            agent_wires: vec!["1.0".to_owned()],
+            agent_wires: vec![GuestWireVersion::CURRENT.to_string()],
             cpu_template: String::new(),
             host: HostFacts::default(),
             beat_interval: agentrun_domain::NODE_BEAT,
@@ -248,9 +255,11 @@ impl Default for NodeApiSettings {
             peer_key: PeerKey::default(),
             peer_endpoint: PeerEndpointSource::default(),
             range_inventory: None,
+            network_reach: None,
             policies: None,
             policy_sync: None,
             toolkit_builds: None,
+            object_checks: None,
             publications: None,
             default_network: None,
         }

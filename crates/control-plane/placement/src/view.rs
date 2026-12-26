@@ -25,10 +25,11 @@ use agentrun_scheduling::{
     UnixMs,
 };
 
-use crate::nodes::HolderIndex;
 pub use crate::nodes::NodeList;
+use crate::nodes::{HolderIndex, OnNode};
 use crate::slot::Update;
 use crate::takes::StockView;
+pub use agentrun_fact_wire::RangeProvider;
 use agentrun_fact_wire::{DrainProgress, Facts, Held, Inventory, NodeState};
 
 /// What admission reads of the view: taken once a round, and complete without it.
@@ -81,7 +82,7 @@ const fn quiet_after(beat_ms: u64) -> u64 {
 pub struct Pulse(Arc<AtomicU64>);
 
 impl Pulse {
-    /// Of a channel that opened at `at`.
+    /// Of a node last heard at `at`.
     pub fn new(at: UnixMs) -> Self {
         Pulse(Arc::new(AtomicU64::new(at.0)))
     }
@@ -174,12 +175,10 @@ struct NodeEntry {
     /// overdue, then when it goes silent; none while it is not live.
     due: Option<UnixMs>,
     refusals: Arc<RefusalMemory>,
-    /// Its number in the index of template holders.
+    /// Its number in the index of holders.
     ordinal: u32,
     /// Where it stands in the kept list; none while it is not in it.
     place: Option<usize>,
-    /// Its provider inventory as last stated.
-    range: Option<Arc<RangeInventory>>,
 }
 
 impl NodeEntry {
@@ -234,8 +233,6 @@ pub struct NodeView {
     /// A node came into the list or left it: it is made again.
     relist: bool,
     holders: HolderIndex,
-    /// The provider inventories as last collected; none once one of them changed.
-    ranges: Option<Arc<[Arc<RangeInventory>]>>,
     /// The most of each resource one live node holds; none until it is worked out again.
     bound: Option<ResourceVector>,
     refreshed: Option<UnixMs>,
@@ -268,7 +265,6 @@ impl NodeView {
             dirty: BTreeSet::new(),
             relist: false,
             holders: HolderIndex::default(),
-            ranges: None,
             bound: None,
             refreshed: None,
             due: BTreeSet::new(),
@@ -324,11 +320,13 @@ impl NodeView {
     }
 
     /// Starts a node's facts over for a new channel: its last state stays out until the
-    /// channel's opening frames arrive. Answers the pulse the channel's reader stamps.
+    /// channel's opening frames arrive. Answers the pulse the channel's reader stamps. A channel
+    /// that opened is no word of the node: one that takes channels and drops them stays as silent
+    /// as it was, and its first frame is what counts.
     pub fn attach(&mut self, key: NodeKey, now: UnixMs) -> Pulse {
         self.detach(&key);
-        let pulse = Pulse::new(now);
         let departed = self.departed.remove(&key);
+        let pulse = Pulse::new(departed.map_or(now, |before| before.heard.at));
         let ordinal = self.holders.join();
         self.waiting.insert(key.clone());
         self.nodes.insert(
@@ -345,7 +343,6 @@ impl NodeView {
                 refusals: Arc::default(),
                 ordinal,
                 place: None,
-                range: None,
             },
         );
         pulse
@@ -367,8 +364,7 @@ impl NodeView {
         self.waiting.remove(key);
         self.refusing.remove(key);
         self.relist |= entry.place.is_some();
-        self.holders.leave(entry.ordinal, templates(&entry.facts));
-        self.ranges = None;
+        self.holders.leave(entry.ordinal, on_node(&entry.facts));
         if self.membership.contains(key) {
             self.departed.insert(
                 key.clone(),
@@ -433,25 +429,13 @@ impl NodeView {
         };
         let before = std::mem::replace(&mut entry.facts, update.facts);
         self.holders
-            .moved(entry.ordinal, templates(&before), templates(&entry.facts));
+            .moved(entry.ordinal, on_node(&before), on_node(&entry.facts));
         self.dirty.extend(entry.place);
         self.relist |= entry.place.is_some() != entry.facts.is_open();
         if update.inventory {
             self.bound = None;
             entry.refusals = Arc::default();
             self.refusing.remove(key);
-        }
-        let same_range = match (
-            before.state.range_provider(),
-            entry.facts.state.range_provider(),
-        ) {
-            (Some(before), Some(after)) => std::ptr::eq(before, after),
-            (None, None) => true,
-            _ => false,
-        };
-        if !same_range {
-            entry.range = range_of(key, &entry.facts.state).map(Arc::new);
-            self.ranges = None;
         }
         let revision = |facts: &Facts| {
             facts
@@ -779,20 +763,6 @@ impl NodeView {
         }
     }
 
-    /// The provider inventory each opened node's facts last stated: the replica's index of who
-    /// holds what for peer discovery, of at most [`MAX_RANGE_PROVIDERS`] providers.
-    pub fn range_inventories(&mut self) -> Arc<[Arc<RangeInventory>]> {
-        let nodes = &self.nodes;
-        Arc::clone(self.ranges.get_or_insert_with(|| {
-            nodes
-                .values()
-                .filter(|entry| entry.facts.is_open())
-                .filter_map(|entry| entry.range.clone())
-                .take(MAX_RANGE_PROVIDERS)
-                .collect()
-        }))
-    }
-
     /// Prunes the nodes' expired refusals; one that expired is never read, so no list is built
     /// again for it.
     pub fn prune_refusals(&mut self, now: UnixMs) {
@@ -888,6 +858,13 @@ fn templates(facts: &Facts) -> Option<&SharedMap<Arc<str>, Holding>> {
     facts.state.holdings().map(|holdings| &holdings.templates)
 }
 
+fn on_node(facts: &Facts) -> OnNode<'_> {
+    OnNode {
+        templates: templates(facts),
+        images: facts.state.images(),
+    }
+}
+
 fn scalars_of(facts: &Facts) -> Scalars {
     let Some(inventory) = &facts.inventory else {
         return Scalars::default();
@@ -903,76 +880,6 @@ fn scalars_of(facts: &Facts) -> Scalars {
         capacity: inventory.allocatable.clone(),
         headroom,
     }
-}
-
-/// The most providers a replica's discovery index holds.
-pub const MAX_RANGE_PROVIDERS: usize = 2_048;
-
-/// A node's provider inventory as its facts last stated it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RangeInventory {
-    /// The node.
-    pub key: NodeKey,
-    /// The manifests it holds any object of complete.
-    pub manifests: std::collections::BTreeSet<[u8; 32]>,
-    /// The publication roots it holds.
-    pub roots: std::collections::BTreeSet<[u8; 32]>,
-    /// The canonical blob documents it holds.
-    pub documents: std::collections::BTreeSet<[u8; 32]>,
-    /// The manifest each root it holds binds its artifact to, by artifact.
-    pub bindings: std::collections::BTreeMap<String, [u8; 32]>,
-    /// The peer reads it admitted when sampled.
-    pub read_permits: u32,
-    /// The buffer bytes those reads might take.
-    pub buffer_bytes: u64,
-    /// It drains: it is hinted to no reader.
-    pub draining: bool,
-    /// Its remote process's incarnation.
-    pub generation: u64,
-    /// The statement's number in that incarnation.
-    pub sequence: u64,
-    /// When the statement stops being valid, in Unix milliseconds.
-    pub valid_until_ms: i64,
-}
-
-fn range_of(key: &NodeKey, state: &NodeState) -> Option<RangeInventory> {
-    let inventory = state.range_provider()?.inventory.as_ref()?;
-    let digests = |list: &[Vec<u8>]| -> BTreeSet<[u8; 32]> {
-        list.iter()
-            .filter_map(|digest| <[u8; 32]>::try_from(digest.as_slice()).ok())
-            .collect()
-    };
-    Some(RangeInventory {
-        key: key.clone(),
-        manifests: digests(&inventory.manifest_digests),
-        roots: digests(&inventory.root_manifests),
-        documents: digests(&inventory.document_digests),
-        bindings: inventory
-            .artifact_bindings
-            .iter()
-            .filter_map(|(artifact, manifest)| Some((artifact.clone(), hex32(manifest)?)))
-            .collect(),
-        read_permits: inventory.available_read_permits,
-        buffer_bytes: inventory.available_buffer_bytes,
-        draining: inventory.draining,
-        generation: inventory.generation,
-        sequence: inventory.sequence,
-        valid_until_ms: inventory
-            .sampled_at_ms
-            .saturating_add(i64::from(inventory.valid_for_secs.min(120)) * 1000),
-    })
-}
-
-/// The 32 bytes of a 64-digit hex digest.
-fn hex32(text: &str) -> Option<[u8; 32]> {
-    if text.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (index, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(text.get(index * 2..index * 2 + 2)?, 16).ok()?;
-    }
-    Some(out)
 }
 
 /// A node's free room: allocatable less committed and offered.
@@ -1015,6 +922,7 @@ fn snapshot_of(entry: &NodeEntry) -> Option<NodeSnapshot> {
             .map(|disk| disk.free_sandbox_bytes.min(disk.free_artifact_bytes) >> 20),
         mounts_held: inventory.mounts_held(state.mounts().unwrap_or(&[])),
         holdings: templates(&entry.facts).cloned(),
+        holdings_cut: state.holdings().is_some_and(|holdings| holdings.cut),
         holdings_revision: state.holdings().map_or(0, |holdings| holdings.revision),
         images: state.images().cloned().unwrap_or_default(),
         capacity_revision: state.totals().map_or(0, |totals| totals.capacity_revision),

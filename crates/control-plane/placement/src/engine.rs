@@ -22,18 +22,19 @@ use agentrun_error::{InternalCode, OperationKind, PublicAnswer, PublicCode};
 use agentrun_identity::{OperationId, SandboxId, SchedulerInstanceId, TenantId};
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_scheduling::{
-    AdmissionGeneration, AdmissionGrant, Answer, AttemptKnowledge, AttemptSummary, ChargeEvent,
-    ChargePhase, DomainId, EnqueueRefusal, FORGET_TERMINAL_AFTER_MS, FailureClass, FairScheduler,
-    NodeErrorCode, NodeKey, OperationState, PlacementConstraints, PlacementSettings, Pressure,
-    QUEUE_LOAD_LIMIT, QueuedCreate, RECONCILE_PER_ROUND, Refusal, RejectionCode, RejectionPhase,
-    ResourceMeaning, ResourceVector, RetryDecision, Round, ShapeDigest, TenantLoad, TenantTerms,
-    UnixMs, Unplaced, WaitTicket, WarmKeyText,
+    AdmissionGeneration, AdmissionGrant, Answer, AttemptKnowledge, AttemptSummary,
+    BUSY_HOLD_MAX_MS, BUSY_HOLD_MIN_MS, ChargeEvent, ChargePhase, DomainId, EnqueueRefusal,
+    FORGET_TERMINAL_AFTER_MS, FailureClass, FairScheduler, NodeErrorCode, NodeKey, OperationState,
+    PlacementConstraints, PlacementSettings, Pressure, QUEUE_LOAD_LIMIT, QueuedCreate,
+    RECONCILE_PER_ROUND, Refusal, RefusalWeight, RejectionCode, RejectionPhase, ResourceMeaning,
+    ResourceVector, RetryDecision, Round, ShapeDigest, TenantLoad, TenantTerms, UnixMs, Unplaced,
+    WaitTicket, WarmKeyText,
 };
 use ahash::AHashMap;
 use snafu::ResultExt;
 
 use crate::acquisition::Acquisition;
-use crate::board::FaultBoard;
+use crate::board::{FaultBoard, Trial};
 use crate::choice::Order;
 use crate::claims::InFlightClaims;
 use crate::client::{CallOutcome, CancelAnswer};
@@ -41,7 +42,7 @@ use crate::create::Create;
 use crate::error::{Result, SchedulingSnafu};
 use crate::metrics::{
     AttemptResult, Mechanism as SentBy, OperationsIn, PLACEMENT_METRICS, PassedOver, Requeue, Step,
-    StrayReason,
+    StrayReason, WireRepair,
 };
 use crate::redeem::Redeem;
 use crate::sample::census;
@@ -75,6 +76,9 @@ pub struct PlaceRequest {
     pub arrival: UnixMs,
     /// The original request deadline; it never moves.
     pub not_after: UnixMs,
+    /// Until when it may wait for a node, where that is sooner: the rest of its time is what its
+    /// start is known to need, so a cell with no room is answered for when the wait is over.
+    pub queue_until: UnixMs,
     /// The normalized resources.
     pub request: ResourceVector,
     /// What each resource means.
@@ -143,8 +147,27 @@ pub struct Placed {
     pub record: Vec<u8>,
     /// The admission that placed it.
     pub generation: AdmissionGeneration,
-    /// It was idle stock, which an offer named and a take handed over.
-    pub from_stock: bool,
+    /// How it came to be.
+    pub born: Born,
+}
+
+/// How a placed sandbox came to be: which of its facts a caller can check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Born {
+    /// The attempt started it: it carries the ID the attempt derives.
+    Attempt,
+    /// It was idle stock, which an offer named and a take handed over: it carries the ID of the
+    /// operation that built it.
+    Stock,
+    /// The operation built it as stock for later takes; it carries the ID the attempt derives.
+    Build,
+}
+
+/// An attempt that left: its node, and the sandbox it names there where that is known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Sent {
+    pub(crate) node: NodeKey,
+    pub(crate) sandbox: Option<SandboxId>,
 }
 
 /// Why a create was not placed.
@@ -172,6 +195,8 @@ pub enum Reason {
         /// What the refusal says: the node's detail, which names a code its phase rewrote, or
         /// why the engine refused the request.
         detail: String,
+        /// Whether a node said it: its words are for the operator.
+        by_node: bool,
     },
     /// Its deadline passed.
     DeadlineExceeded,
@@ -182,17 +207,19 @@ pub enum Reason {
 }
 
 /// A create that was not placed: why, and the attempt ledger, every node an attempt of it was
-/// dispatched to, in dispatch order. A caller names each attempt's sandbox from it, so a failed
-/// create (an ambiguous one above all) lists every sandbox it may have left.
+/// dispatched to, in dispatch order, and the sandbox each attempt names. A failed create (an
+/// ambiguous one above all) lists them, so its caller can end what it may have left.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unplaceable {
     /// Why it was not placed.
     pub reason: Reason,
     /// The nodes its attempts went to, each once, in dispatch order.
     pub attempts: Vec<NodeKey>,
-    /// The sandboxes of idle stock its takes asked for and may have left it: they carry an ID of
-    /// their own, not one a create derives at its node.
-    pub taken: Vec<SandboxId>,
+    /// The sandboxes its attempts name: the one each start derives at its node, also of a node
+    /// that left since, and the idle one a take asked for and may have been given.
+    pub sandboxes: Vec<SandboxId>,
+    /// The nodes whose attempts name a sandbox the engine cannot tell: it knows no tag of them.
+    pub unnamed: Vec<NodeKey>,
 }
 
 impl Unplaceable {
@@ -201,7 +228,33 @@ impl Unplaceable {
         Unplaceable {
             reason,
             attempts: Vec::new(),
-            taken: Vec::new(),
+            sandboxes: Vec::new(),
+            unnamed: Vec::new(),
+        }
+    }
+
+    /// A create the engine stopped before it could end, whose attempts went where `sent` says.
+    /// One that sent nothing may be tried again at once.
+    pub(crate) fn stopped(sent: Vec<Sent>) -> Self {
+        let mut why = Self::before_any_attempt(Reason::Unplaced(if sent.is_empty() {
+            Unplaced::NoCapacity
+        } else {
+            Unplaced::OutcomeAmbiguous
+        }));
+        for Sent { node, sandbox } in sent {
+            why.name(&node, sandbox);
+            why.attempts.push(node);
+        }
+        why
+    }
+
+    /// Names the sandbox of an attempt at `node`.
+    fn name(&mut self, node: &NodeKey, sandbox: Option<SandboxId>) {
+        match sandbox {
+            Some(sandbox) if !self.sandboxes.contains(&sandbox) => self.sandboxes.push(sandbox),
+            Some(_) => {}
+            None if !self.unnamed.contains(node) => self.unnamed.push(node.clone()),
+            None => {}
         }
     }
 
@@ -211,18 +264,16 @@ impl Unplaceable {
     }
 
     /// Whether the create left no sandbox for sure: it sent nothing, or every attempt it sent
-    /// ended. Only then is its quota charge given back. An ambiguous end names no attempt where
-    /// the engine stopped before it could say.
+    /// ended. Only then is its quota charge given back.
     pub fn leaves_no_sandbox(&self) -> bool {
-        match &self.reason {
+        !matches!(
+            self.reason,
             Reason::Unplaced(Unplaced::OutcomeAmbiguous)
-            | Reason::Failed {
-                class: FailureClass::Ambiguous,
-                ..
-            } => false,
-            Reason::Cancelled => self.attempts.is_empty(),
-            _ => true,
-        }
+                | Reason::Failed {
+                    class: FailureClass::Ambiguous,
+                    ..
+                }
+        )
     }
 }
 
@@ -248,6 +299,7 @@ impl Reason {
         Reason::Rejected {
             code: RejectionCode::InvalidRequest,
             detail: detail.into(),
+            by_node: false,
         }
     }
 
@@ -334,6 +386,8 @@ pub enum Effect {
         dispatch: u64,
         /// One ticket per node.
         tickets: Vec<WaitTicket>,
+        /// The trials among them: a node's answer to its ticket ends its trial.
+        trials: Vec<Trial>,
         /// What redeems the offer.
         redeem: Arc<Redeem>,
         /// How long the tickets may bring no offer.
@@ -375,6 +429,13 @@ pub enum Effect {
         operation: OperationId,
         /// The answer.
         outcome: Outcome,
+        /// What became of every attempt is known.
+        ended: bool,
+    },
+    /// What became of every attempt of an answered operation is known now.
+    Ended {
+        /// The operation.
+        operation: OperationId,
     },
 }
 
@@ -437,7 +498,7 @@ pub enum DispatchResult {
         /// Why.
         why: Unsent,
         /// The trials it took and has no use for.
-        trials: Vec<NodeKey>,
+        trials: Vec<Trial>,
     },
     /// A direct create is about to leave: told before the call, so the attempt is known while
     /// its answer is out. [`DispatchResult::Direct`] follows.
@@ -450,8 +511,8 @@ pub enum DispatchResult {
         node: NodeKey,
         /// The sandbox the attempt names there.
         sandbox: Option<SandboxId>,
-        /// The create is the trial of a tripped node.
-        trial: bool,
+        /// The trial of the node, where it is tripped.
+        trial: Option<Trial>,
     },
     /// Wait tickets are about to leave. [`DispatchResult::Tickets`] follows.
     Waiting {
@@ -459,8 +520,8 @@ pub enum DispatchResult {
         operation: OperationId,
         /// The dispatch.
         dispatch: u64,
-        /// The nodes whose trial a ticket is.
-        trials: Vec<NodeKey>,
+        /// The trials among the tickets.
+        trials: Vec<Trial>,
     },
     /// A direct create's answer.
     Direct {
@@ -564,8 +625,6 @@ struct Attempt {
     query_due: Option<UnixMs>,
     /// When the question now out was sent.
     asked_at: Option<UnixMs>,
-    /// When the last question was sent, where no answer to it came.
-    unanswered_at: Option<UnixMs>,
     cancel_due: Option<UnixMs>,
     /// Past this the cancel lapses; none until it was sent.
     cancel_until: Option<UnixMs>,
@@ -608,7 +667,6 @@ impl Attempt {
             creating: false,
             query_due: None,
             asked_at: None,
-            unanswered_at: None,
             cancel_due: None,
             cancel_until: None,
             cancel_backoff_ms: CANCEL_BACKOFF_MIN_MS,
@@ -688,6 +746,43 @@ fn attempt_sandbox(view: &NodeView, request: &Create, node: &NodeKey) -> Option<
     })
 }
 
+/// Whether `sandbox` is the one the attempt of `operation` at `node` asked for: the idle sandbox an
+/// offer named, else the ID both sides derive from the operation and the node's incarnation. Where
+/// the attempt knows no tag of its node, the tag is read from the answer: the ID is of this
+/// operation all the same, and whether the tag is the node's is the caller's to check.
+fn names_its_own(
+    op: Option<&Operation>,
+    operation: OperationId,
+    node: &NodeKey,
+    sandbox: SandboxId,
+) -> bool {
+    let expected = op
+        .and_then(|op| op.attempt(node))
+        .and_then(|attempt| attempt.sandbox);
+    expected.unwrap_or_else(|| {
+        SandboxId::create_attempt(
+            op.map_or(sandbox.tenant(), |op| op.request.tenant),
+            operation,
+            node.incarnation,
+            sandbox.tag(),
+        )
+    }) == sandbox
+}
+
+/// A node answered a create with a sandbox it was not asked for. Nothing is done to that sandbox:
+/// it may be another tenant's, and a node must not have a sandbox killed by naming it.
+fn foreign_answer(operation: OperationId, node: &NodeKey, sandbox: SandboxId) {
+    PLACEMENT_METRICS.foreign_answers_total.inc();
+    tracing::error!(%node, %operation, %sandbox, "a node answered a create with a sandbox it was not asked for");
+}
+
+/// The holdings revision `node` last reported.
+fn holdings_revision(view: &NodeView, node: &NodeKey) -> u64 {
+    view.state(node)
+        .and_then(|state| state.holdings())
+        .map_or(0, |holdings| holdings.revision)
+}
+
 /// Whether the membership replaced `node`'s incarnation: it names the node at another one, so
 /// everything the replaced incarnation ran is dead.
 fn withdrawn(membership: &BTreeSet<NodeKey>, node: &NodeKey) -> bool {
@@ -712,16 +807,21 @@ struct Operation {
     grant: Option<AdmissionGrant>,
     attempts: Vec<Attempt>,
     tried: BTreeSet<NodeKey>,
+    /// The nodes that had no place for its ticket, and until when each asked to be left alone.
+    busy: BTreeMap<NodeKey, UnixMs>,
     retries_left: u32,
     dispatch: Option<u64>,
     parked: bool,
     settled_at: Option<UnixMs>,
+    /// When the engine looks whether its time is over, while its caller waits.
+    expires_at: UnixMs,
     /// When it entered the queue, or last returned to it.
     queued_at: UnixMs,
     admitted_at: UnixMs,
     sent_at: UnixMs,
-    trials: Vec<NodeKey>,
-    refused: Refusals,
+    trials: Vec<Trial>,
+    /// What the refusals it met say together.
+    refused: Option<RefusalWeight>,
     /// An attempt a node took failed by the host's fault.
     admitted_failed: bool,
     /// A node failed to read its own store.
@@ -731,40 +831,6 @@ struct Operation {
     left: Option<Reason>,
     /// The node of the sandbox the caller was answered with.
     placed: Option<NodeKey>,
-}
-
-/// How many refusals of each kind an operation met.
-#[derive(Clone, Copy, Debug, Default)]
-struct Refusals {
-    all: u32,
-    faults: u32,
-    /// The snapshot it restores is not ready there.
-    snapshots: u32,
-    /// The node read the request as another sender's or another request's: this replica's defect,
-    /// not the caller's and no want of room.
-    sender_defects: u32,
-}
-
-impl Refusals {
-    fn count(&mut self, code: RejectionCode) {
-        self.all = self.all.saturating_add(1);
-        // Only a fault is a fault: a busy node (every placement worker and queue place taken)
-        // refuses for want of room, so a create every node refused as busy ends with no
-        // capacity, never as host faults.
-        let counter = match code {
-            RejectionCode::NodeFault => &mut self.faults,
-            RejectionCode::SnapshotNotReady => &mut self.snapshots,
-            RejectionCode::DuplicateConflict | RejectionCode::SenderMismatch => {
-                &mut self.sender_defects
-            }
-            _ => return,
-        };
-        *counter = counter.saturating_add(1);
-    }
-
-    fn all_were(&self, count: u32) -> bool {
-        self.all > 0 && count == self.all
-    }
 }
 
 impl Operation {
@@ -783,9 +849,8 @@ impl Operation {
         AttemptSummary {
             unanswered: self.in_doubt(),
             admitted_failed: self.admitted_failed,
-            all_refusals_faults: self.refused.all_were(self.refused.faults),
-            snapshot_not_ready: self.refused.all_were(self.refused.snapshots),
-            internal: self.store_failed || self.refused.all_were(self.refused.sender_defects),
+            store_failed: self.store_failed,
+            refused: self.refused,
         }
     }
 
@@ -844,6 +909,9 @@ fn millis(ms: u64) -> Duration {
 /// not report yet.
 const SURVEY_MS: u64 = 30_000;
 
+/// How often a create that a node starts is looked at once its time to find a node is over.
+const QUEUE_CHECK_MS: u64 = 1_000;
+
 /// How often the engine forgets idle shapes and expired claims.
 const KEEP_EVERY_MS: u64 = 1_000;
 
@@ -875,6 +943,9 @@ pub struct PlacementEngine {
     surveyed: bool,
     /// An attempt was filed at a node outside the membership.
     departed: bool,
+    /// When the latest question or create was sent to each node that gave it no answer. An answer
+    /// of the node, whatever it says, takes it out.
+    unanswered: BTreeMap<NodeKey, UnixMs>,
     parked: AHashMap<ResourceVector, u64>,
     /// What each tenant holds whose holdings moved and the fairness has not observed.
     unobserved: BTreeMap<TenantId, ResourceVector>,
@@ -910,6 +981,7 @@ impl PlacementEngine {
             started: None,
             surveyed: false,
             departed: false,
+            unanswered: BTreeMap::new(),
             parked: AHashMap::new(),
             unobserved: BTreeMap::new(),
             moved: BTreeSet::new(),
@@ -940,6 +1012,11 @@ impl PlacementEngine {
     /// The state of an operation the engine holds.
     pub fn state(&self, operation: OperationId) -> Option<OperationState> {
         self.operations.get(&operation).map(|op| op.state)
+    }
+
+    /// The pressure this replica reads for creates of `shape`.
+    pub fn pressure(&self, shape: &ResourceVector) -> Pressure {
+        self.acquisition.pressure(shape)
     }
 
     /// How many operations the engine holds.
@@ -1009,7 +1086,8 @@ impl PlacementEngine {
         if self.operations.contains_key(&operation) {
             return;
         }
-        self.track.expire_at(operation, self.ends_at(&create));
+        let expires_at = create.queue_until.min(self.ends_at(&create));
+        self.track.expire_at(operation, expires_at);
         if create.build_key().is_some() {
             self.builds.push(operation);
         }
@@ -1021,15 +1099,17 @@ impl PlacementEngine {
                 grant: None,
                 attempts: Vec::new(),
                 tried: BTreeSet::new(),
+                busy: BTreeMap::new(),
                 retries_left: self.settings.create_retries,
                 dispatch: None,
                 parked: false,
                 settled_at: None,
+                expires_at,
                 queued_at: now,
                 admitted_at: now,
                 sent_at: now,
                 trials: Vec::new(),
-                refused: Refusals::default(),
+                refused: None,
                 admitted_failed: false,
                 store_failed: false,
                 pending_load: true,
@@ -1073,7 +1153,6 @@ impl PlacementEngine {
         outcome: std::result::Result<Placed, Reason>,
         now: UnixMs,
     ) {
-        let skew = self.settings.clock_skew_allowance_ms;
         let Some(op) = self.operations.get_mut(&operation) else {
             return;
         };
@@ -1081,24 +1160,22 @@ impl PlacementEngine {
             return;
         }
         op.settled_at = Some(now);
-        let ends_at = op.request.not_after.plus(skew);
-        self.track.answered(operation, ends_at);
+        self.track.answered(operation, op.expires_at);
         self.track
             .forget_at(operation, now.plus(FORGET_TERMINAL_AFTER_MS));
         let Some(op) = self.operations.get(&operation) else {
             return;
         };
-        let outcome = outcome.map_err(|reason| Unplaceable {
-            reason,
-            attempts: op.ledger(),
-            taken: op
-                .attempts
-                .iter()
-                .filter(|attempt| {
-                    attempt.takes_stock && attempt.knowledge != AttemptKnowledge::Refused
-                })
-                .filter_map(|attempt| attempt.sandbox)
-                .collect(),
+        let outcome = outcome.map_err(|reason| {
+            let mut why = Unplaceable::before_any_attempt(reason);
+            why.attempts = op.ledger();
+            for attempt in &op.attempts {
+                // Stock a take was refused is somebody else's to take.
+                if !attempt.takes_stock || attempt.knowledge != AttemptKnowledge::Refused {
+                    why.name(&attempt.node, attempt.sandbox);
+                }
+            }
+            why
         });
         // Each create's end, where the cell reads it: which node, or why none, after how many
         // attempts.
@@ -1122,7 +1199,12 @@ impl PlacementEngine {
                 );
             }
         }
-        self.effects.push(Effect::Settle { operation, outcome });
+        let ended = !op.in_doubt();
+        self.effects.push(Effect::Settle {
+            operation,
+            outcome,
+            ended,
+        });
         // It is sent no more, and its record stays for a while: the large part of it goes now.
         if let Some(op) = self.operations.get_mut(&operation) {
             match Arc::get_mut(&mut op.request) {
@@ -1146,9 +1228,14 @@ impl PlacementEngine {
         let ends_at = op.request.not_after.plus(skew);
         let attempt = op.attempt_mut(node)?;
         let was = attempt.filed(ends_at);
+        let had_ended = attempt.ended;
         let result = change(attempt);
         let is = attempt.filed(ends_at);
+        let ends = attempt.ended && !had_ended;
         self.track.refile(operation, node, &was, &is);
+        if ends && op.caller_answered() && !op.in_doubt() {
+            self.effects.push(Effect::Ended { operation });
+        }
         Some(result)
     }
 
@@ -1192,6 +1279,31 @@ impl PlacementEngine {
     /// operation may have left, from its attempts.
     pub fn expire(&mut self, operation: OperationId, now: UnixMs) {
         self.leave(operation, Reason::DeadlineExceeded, now);
+    }
+
+    /// The time `operation` was filed under came: its caller's, or what it had to find a node in.
+    /// One that a node starts by then goes on, and is looked at again while it does: a node that
+    /// has no room after all may still hand it a wait ticket.
+    fn time_ended(&mut self, operation: OperationId, now: UnixMs) {
+        let Some(op) = self.operations.get(&operation) else {
+            return;
+        };
+        let ends_at = self.ends_at(&op.request);
+        let starts = matches!(
+            op.state,
+            OperationState::Dispatching
+                | OperationState::Committing
+                | OperationState::Indeterminate
+        );
+        if now >= ends_at || !starts {
+            self.expire(operation, now);
+            return;
+        }
+        let expires_at = now.plus(QUEUE_CHECK_MS).min(ends_at);
+        if let Some(op) = self.operations.get_mut(&operation) {
+            op.expires_at = expires_at;
+        }
+        self.track.expire_at(operation, expires_at);
     }
 
     fn leave(&mut self, operation: OperationId, why: Reason, now: UnixMs) {
@@ -1239,23 +1351,18 @@ impl PlacementEngine {
         }
     }
 
-    /// Why an operation ends. A create that ends for want of a node or of time while an attempt
-    /// of it may have left a sandbox is ambiguous, whatever ended it: a caller told to try again
-    /// would start a second one.
+    /// Why an operation ends: `why`, unless an attempt of it may have left a sandbox. Then the
+    /// end is ambiguous, whatever ended it: a caller told to try again would start a second one,
+    /// and one told that nothing runs would look for nothing.
     fn end_reason(&self, operation: OperationId, why: Reason) -> Reason {
-        match why {
-            Reason::QuotaExceeded
-            | Reason::Unsupported
-            | Reason::Unplaced(_)
-            | Reason::DeadlineExceeded
-                if self
-                    .operations
-                    .get(&operation)
-                    .is_some_and(Operation::in_doubt) =>
-            {
-                Reason::Unplaced(Unplaced::OutcomeAmbiguous)
-            }
-            why => why,
+        let in_doubt = self
+            .operations
+            .get(&operation)
+            .is_some_and(Operation::in_doubt);
+        if in_doubt {
+            Reason::Unplaced(Unplaced::OutcomeAmbiguous)
+        } else {
+            why
         }
     }
 
@@ -1308,12 +1415,7 @@ impl PlacementEngine {
         if self.fair.charge_phase(operation).is_none() {
             let _ = self.fair.cancel(operation);
         }
-        let to = if why == Reason::Cancelled {
-            OperationState::Cancelled
-        } else {
-            OperationState::Failed
-        };
-        self.move_to(operation, to);
+        self.move_to(operation, OperationState::Failed);
         self.settle(operation, Err(why), now);
     }
 
@@ -1323,7 +1425,7 @@ impl PlacementEngine {
         let Some(op) = self.operations.get(&operation) else {
             return;
         };
-        if now > op.request.not_after {
+        if now > op.request.not_after.min(op.request.queue_until) {
             self.fail(operation, Reason::DeadlineExceeded, true, now);
             return;
         }
@@ -1366,9 +1468,9 @@ impl PlacementEngine {
 
     fn end_trials(&mut self, operation: OperationId, ctx: &Context<'_>, now: UnixMs) {
         if let Some(op) = self.operations.get_mut(&operation) {
-            for node in op.trials.drain(..) {
+            for trial in op.trials.drain(..) {
                 // A create that waits for the trial's end goes on at once.
-                self.wake |= ctx.board.end_trial(&node, now);
+                self.wake |= ctx.board.end_trial(&trial, now);
             }
         }
     }
@@ -1393,7 +1495,46 @@ impl PlacementEngine {
         self.parked.get(shape).copied().unwrap_or(0)
     }
 
-    fn remember(
+    /// What a node's refusal of a create says of the node: a node that failed, or whose placement
+    /// workers and their queue are full, is no good node for the next start either. One that says
+    /// the deadline passed while the time left here is more than clocks may differ by has a clock
+    /// nothing should be started by.
+    fn weigh_refusal(
+        &self,
+        node: &NodeKey,
+        operation: OperationId,
+        refusal: &NodeRejection,
+        ctx: &Context<'_>,
+        now: UnixMs,
+    ) {
+        let Some(op) = self.operations.get(&operation) else {
+            return;
+        };
+        let left = op.request.not_after.since(now);
+        let skewed = refusal.code() == RejectionCode::RequestDeadlineExceeded
+            && left > self.settings.clock_skew_allowance_ms;
+        let answer = if skewed {
+            PLACEMENT_METRICS.clock_skew_refusals_total.inc();
+            tracing::warn!(%node, %operation, left_ms = left, "a node says that a create's deadline passed: its clock runs ahead");
+            Answer::Failed {
+                class: FailureClass::HostFault,
+            }
+        } else {
+            Answer::Rejected {
+                code: refusal.code(),
+                subject: refusal.subject(),
+                retry_after_ms: refusal.retry_after_ms(),
+            }
+        };
+        let holdings_revision = refusal
+            .holdings_revision()
+            .max(holdings_revision(ctx.view, node));
+        ctx.board
+            .weigh(node, answer, op.request.subjects(), holdings_revision, now);
+    }
+
+    /// Keeps what a refusal says of the create and of its shape at the node.
+    fn recall(
         &mut self,
         node: &NodeKey,
         operation: OperationId,
@@ -1404,29 +1545,20 @@ impl PlacementEngine {
         let Some(op) = self.operations.get_mut(&operation) else {
             return;
         };
-        op.refused.count(refusal.code);
+        op.refused = op.refused.max(Some(RefusalWeight::of(refusal.code())));
+        for repair in refusal.repairs() {
+            PLACEMENT_METRICS
+                .wire_repaired_total
+                .with(WireRepair::of(*repair))
+                .inc();
+        }
         let create = Arc::clone(&op.request);
-        let holdings_revision = ctx
-            .view
-            .state(node)
-            .and_then(|state| state.holdings())
-            .map_or(0, |holdings| holdings.revision);
+        let holdings_revision = holdings_revision(ctx.view, node);
         let capacity_revision = ctx.view.capacity_revision(node);
-        ctx.board.weigh(
-            node,
-            Answer::Rejected {
-                code: refusal.code,
-                subject: refusal.subject.as_ref(),
-                retry_after_ms: refusal.retry_after_ms,
-            },
-            create.subjects(),
-            refusal.holdings_revision.max(holdings_revision),
-            now,
-        );
         let kept = Refusal {
-            code: refusal.code,
-            subject: refusal.subject.clone(),
-            holdings_revision: refusal.holdings_revision,
+            code: refusal.code(),
+            subject: refusal.subject().cloned(),
+            holdings_revision: refusal.holdings_revision(),
         };
         if !kept.is_remembered() {
             return;
@@ -1476,8 +1608,8 @@ impl PlacementEngine {
                 why,
                 trials,
             } => {
-                for node in trials {
-                    self.wake |= ctx.board.end_trial(&node, now);
+                for trial in trials {
+                    self.wake |= ctx.board.end_trial(&trial, now);
                 }
                 if self.take_dispatch(operation, dispatch) {
                     self.unsent(operation, why, now);
@@ -1491,7 +1623,7 @@ impl PlacementEngine {
                 trial,
             } => {
                 if let Some(op) = self.dispatched(operation, dispatch) {
-                    op.trials.extend(trial.then(|| node.clone()));
+                    op.trials.extend(trial);
                     self.attempting(operation, &node, sandbox, RejectionPhase::DirectCreate, now);
                     self.cancel_if_left(operation, &node, now);
                 }
@@ -1690,6 +1822,9 @@ impl PlacementEngine {
         }
     }
 
+    /// What the nodes that refused tickets say. A ticket starts nothing, so its refusal says
+    /// nothing of how starts go at the node: a full queue of tickets, which bounds what one tenant
+    /// holds there, must not close the node to the others.
     fn ticket_refusals(
         &mut self,
         operation: OperationId,
@@ -1698,11 +1833,27 @@ impl PlacementEngine {
         now: UnixMs,
     ) {
         for (node, refusal) in refusals {
-            self.remember(node, operation, refusal, ctx, now);
+            self.recall(node, operation, refusal, ctx, now);
+        }
+        if let Some(op) = self.operations.get_mut(&operation) {
+            // Counted from the ticket: the refusal came while the others still waited.
+            let sent = op.admitted_at;
+            op.busy.retain(|_, until| now < *until);
+            op.busy.extend(
+                refusals
+                    .iter()
+                    .filter(|(_, refusal)| refusal.code() == RejectionCode::NodeBusy)
+                    .map(|(node, refusal)| {
+                        let wait = refusal
+                            .retry_after_ms()
+                            .clamp(BUSY_HOLD_MIN_MS, BUSY_HOLD_MAX_MS);
+                        (node.clone(), sent.plus(wait))
+                    }),
+            );
         }
         if refusals
             .iter()
-            .any(|(_, refusal)| refusal.code == RejectionCode::CapacityUnavailable)
+            .any(|(_, refusal)| refusal.code() == RejectionCode::CapacityUnavailable)
         {
             self.feed(operation, true, now);
         }
@@ -1779,8 +1930,21 @@ impl PlacementEngine {
         now: UnixMs,
     ) {
         let reply = match outcome {
-            CallOutcome::Answered(reply) => convert::reply(&reply, operation, phase).ok(),
-            CallOutcome::Unknown(_) => None,
+            CallOutcome::Answered(reply) => {
+                self.unanswered.remove(node);
+                convert::reply(&reply, operation, phase).ok()
+            }
+            CallOutcome::Unknown(_) => {
+                let sent = self
+                    .operations
+                    .get(&operation)
+                    .and_then(|op| op.attempt(node))
+                    .map(|attempt| attempt.sent_at);
+                if let Some(sent) = sent {
+                    self.no_answer(node, sent);
+                }
+                None
+            }
             CallOutcome::NotSent => {
                 self.not_sent(operation, node, ctx, now);
                 return;
@@ -1805,7 +1969,9 @@ impl PlacementEngine {
         };
         match &reply {
             NodeReply::Ready(_) | NodeReply::Creating(_) => self.feed(operation, false, now),
-            NodeReply::Rejected(refusal) if refusal.code == RejectionCode::CapacityUnavailable => {
+            NodeReply::Rejected(refusal)
+                if refusal.code() == RejectionCode::CapacityUnavailable =>
+            {
                 self.feed(operation, true, now);
             }
             _ => {}
@@ -1970,12 +2136,16 @@ impl PlacementEngine {
     ) {
         let Some(op) = self.operations.get(&operation) else {
             if let NodeReply::Ready(accepted) = reply {
-                self.stray(
-                    operation,
-                    node,
-                    accepted.sandbox,
-                    StrayReason::UnknownOperation,
-                );
+                if names_its_own(None, operation, node, accepted.sandbox) {
+                    self.stray(
+                        operation,
+                        node,
+                        accepted.sandbox,
+                        StrayReason::UnknownOperation,
+                    );
+                } else {
+                    foreign_answer(operation, node, accepted.sandbox);
+                }
             }
             return;
         };
@@ -1983,6 +2153,26 @@ impl PlacementEngine {
         let subjects = create.subjects();
         let owns_charge = op.owns_charge(node);
         let placed_here = op.placed.as_ref() == Some(node);
+        // The caller's ticket and every kill follow the sandbox a node names, so a node is
+        // believed only about the one sandbox it was asked for.
+        let reply = match reply {
+            NodeReply::Ready(accepted) | NodeReply::Creating(accepted)
+                if !names_its_own(Some(op), operation, node, accepted.sandbox) =>
+            {
+                foreign_answer(operation, node, accepted.sandbox);
+                ctx.board.weigh(
+                    node,
+                    Answer::Failed {
+                        class: FailureClass::HostFault,
+                    },
+                    subjects,
+                    0,
+                    now,
+                );
+                NodeReply::Indeterminate
+            }
+            reply => reply,
+        };
         let takes_stock = op.attempt(node).is_some_and(|attempt| attempt.takes_stock);
         if placed_here && !matches!(reply, NodeReply::Ready(_)) {
             // The caller has this attempt's ready sandbox: a stale answer changes nothing.
@@ -2049,7 +2239,11 @@ impl PlacementEngine {
                         sandbox: accepted.sandbox,
                         record: accepted.record,
                         generation,
-                        from_stock: takes_stock,
+                        born: match create.kind {
+                            _ if takes_stock => Born::Stock,
+                            CreateKind::Create { .. } => Born::Attempt,
+                            CreateKind::Build { .. } => Born::Build,
+                        },
                     }),
                     now,
                 );
@@ -2070,7 +2264,8 @@ impl PlacementEngine {
             }
             NodeReply::Rejected(refusal) => {
                 ctx.claims.release(node, operation);
-                self.remember(node, operation, &refusal, ctx, now);
+                self.weigh_refusal(node, operation, &refusal, ctx, now);
+                self.recall(node, operation, &refusal, ctx, now);
                 self.set_knowledge(operation, node, AttemptKnowledge::Refused);
                 self.note_end(operation, node, None);
                 if went_on {
@@ -2079,24 +2274,19 @@ impl PlacementEngine {
                     }
                     return;
                 }
-                match refusal.code {
-                    // No node runs the request. A node that read it as another sender's or
-                    // another request's says nothing about the request itself: that node is left
-                    // out and the create is placed again.
-                    RejectionCode::InvalidRequest => {
-                        let why = Reason::Rejected {
-                            code: refusal.code,
-                            detail: refusal.detail,
-                        };
-                        self.fail(operation, why, true, now);
-                    }
-                    RejectionCode::RequestDeadlineExceeded => {
-                        self.fail(operation, Reason::DeadlineExceeded, true, now);
-                    }
-                    RejectionCode::CreateCancelled => {
-                        self.fail(operation, Reason::Cancelled, true, now);
-                    }
-                    _ => self.requeue(operation, Requeue::Refused, now),
+                // Only a request no node runs ends here. Any other refusal is of this node, which
+                // is left out: it may have read the request as another sender's, have a clock that
+                // runs ahead, or hold a cancel of an earlier attempt. This replica's own clock and
+                // its own caller decide when the create is over.
+                if refusal.code() == RejectionCode::InvalidRequest {
+                    let why = Reason::Rejected {
+                        code: refusal.code(),
+                        detail: refusal.detail().to_owned(),
+                        by_node: true,
+                    };
+                    self.fail(operation, why, true, now);
+                } else {
+                    self.requeue(operation, Requeue::Refused, now);
                 }
             }
             NodeReply::Indeterminate => self.unknown(operation, node, ctx, now),
@@ -2248,6 +2438,8 @@ impl PlacementEngine {
         owns_charge: bool,
         ctx: &Context<'_>,
     ) {
+        // An answer that comes after its node left: the next round ends what it holds there.
+        self.departed |= !ctx.view.membership().contains(node);
         let sent = self
             .operations
             .get(&operation)
@@ -2309,12 +2501,12 @@ impl PlacementEngine {
             NodeEvent::Detached { node } => {
                 // The view counts nothing of the node any more, so a charge that waited for its
                 // report ends. An attempt stays: the channel may be back in a second, and only
-                // silence tells that the node is lost.
+                // silence tells that the node is lost. The claims at the node and what is held
+                // against it went when the channel ended: by now the node's next channel may have
+                // some of its own.
                 for operation in self.track.take_commits(&node) {
                     self.end_commit(operation);
                 }
-                ctx.claims.forget(&node);
-                ctx.board.forget(&node.node_id);
             }
             NodeEvent::Attached { node } => {
                 // Ask at once about every create at the node with no end: an unknown outcome,
@@ -2346,6 +2538,12 @@ impl PlacementEngine {
         }
     }
 
+    /// What was sent to `node` at `sent` got no answer.
+    fn no_answer(&mut self, node: &NodeKey, sent: UnixMs) {
+        let latest = self.unanswered.entry(node.clone()).or_insert(sent);
+        *latest = sent.max(*latest);
+    }
+
     /// A node answered a question about the attempt at `node`, or did not.
     fn answered(
         &mut self,
@@ -2355,18 +2553,23 @@ impl PlacementEngine {
         ctx: &mut Context<'_>,
         now: UnixMs,
     ) {
-        let silent = answer.is_err();
-        self.change(operation, node, |attempt| {
-            let asked = attempt.asked_at.take();
-            attempt.unanswered_at = if silent { asked.or(Some(now)) } else { None };
-        });
+        let asked = self
+            .change(operation, node, |attempt| attempt.asked_at.take())
+            .flatten();
         let reply = match answer {
-            Ok(Some(reply)) => reply,
+            Ok(Some(reply)) => {
+                self.unanswered.remove(node);
+                reply
+            }
             Ok(None) => {
+                self.unanswered.remove(node);
                 self.pass_over(operation, node, PassedOver::NoRecord, now);
                 return;
             }
-            Err(_) => return,
+            Err(_) => {
+                self.no_answer(node, asked.unwrap_or(now));
+                return;
+            }
         };
         let phase = self.attempt_phase(operation, node);
         match convert::reply(&reply, operation, phase) {
@@ -2377,6 +2580,10 @@ impl PlacementEngine {
                 let Some(op) = self.operations.get(&operation) else {
                     return;
                 };
+                if !names_its_own(Some(op), operation, node, accepted.sandbox) {
+                    foreign_answer(operation, node, accepted.sandbox);
+                    return;
+                }
                 if !op.waits_on(node) {
                     if op.placed.as_ref() != Some(node) {
                         self.went_on_accepted(operation, node, accepted, true, ctx, now);
@@ -2463,6 +2670,7 @@ impl PlacementEngine {
         let Ok(answer) = answer else {
             return;
         };
+        self.unanswered.remove(node);
         let Some(op) = self.operations.get_mut(&operation) else {
             return;
         };
@@ -2512,6 +2720,7 @@ impl PlacementEngine {
         self.membership_epoch = Some(epoch);
         self.departed = false;
         let membership = ctx.view.membership();
+        self.unanswered.retain(|node, _| membership.contains(node));
         for node in self.track.nodes() {
             if membership.contains(&node) {
                 continue;
@@ -2733,15 +2942,13 @@ impl PlacementEngine {
 
     fn grant(&mut self, cell: Cell, now: UnixMs) -> Result<()> {
         // 7. Read the live headroom and usage.
+        // One tenant's usage that cannot be taken in, or an error half way through the grants,
+        // stops nothing else of the round: it is told at its end, and every sum made again.
         self.unobserved.extend(cell.moved);
-        self.fair
-            .set_capacity(cell.capacity)
-            .context(SchedulingSnafu)?;
+        let mut ended = self.fair.set_capacity(cell.capacity);
         while let Some((tenant, usage)) = self.unobserved.pop_first() {
             let running = running_of(&usage);
-            self.fair
-                .observe(tenant, usage, running)
-                .context(SchedulingSnafu)?;
+            ended = ended.and(self.fair.observe(tenant, usage, running));
         }
         for operation in self.fair.set_bound(cell.bound.filter(|_| self.surveyed)) {
             self.fail(operation, Reason::Unsupported, false, now);
@@ -2750,7 +2957,7 @@ impl PlacementEngine {
         // 8. Ask the fairness for grants; 9. end what no node holds.
         let unreported = self.fair.unreported_charges();
         let mut round = Round::new(self.round_seq, now, &cell.headroom, unreported);
-        let grants = self.fair.round(&mut round).context(SchedulingSnafu)?;
+        let (grants, filled) = self.fair.round(&mut round);
         for operation in grants.quota_exceeded {
             self.fail(operation, Reason::QuotaExceeded, false, now);
         }
@@ -2780,7 +2987,7 @@ impl PlacementEngine {
             };
             self.dispatch(grant, create, &cell.nodes, of_shape, now);
         }
-        Ok(())
+        ended.and(filled).context(SchedulingSnafu)
     }
 
     /// The pressure of `create`'s shape, and whether it is calm, after a census of the cell.
@@ -2846,13 +3053,14 @@ impl PlacementEngine {
         }
     }
 
-    /// Ends the attempts at lost nodes. A node is lost for an attempt when it said nothing for its
-    /// silent beats and the direct way to it failed too: its channel ended and no dial brought it
-    /// back, or a question sent since its last frame got no answer. Silence alone may be a late
-    /// beat of a healthy node.
+    /// Ends the attempts at lost nodes. A node is lost when it said nothing for its silent beats and
+    /// the direct way to it failed too: its channel ended and no dial brought it back, or a question
+    /// or a create sent since its last frame got no answer. Silence alone may be a late beat of a
+    /// healthy node. One question without an answer tells of every attempt at the node: the
+    /// questions of a round are bounded, and the attempts at a node are not.
     ///
-    /// It asks every node with an open attempt, so it runs as often as the view judges its nodes,
-    /// and not once for each arrival.
+    /// It looks at every node with an open attempt, so it runs as often as the view judges its
+    /// nodes, and not once for each arrival.
     fn pass_over_lost(&mut self, view: &NodeView, now: UnixMs) {
         let silent: Vec<NodeKey> = self
             .track
@@ -2861,20 +3069,18 @@ impl PlacementEngine {
             .cloned()
             .collect();
         for node in silent {
-            let attached = view.is_attached(&node);
             let Some(heard) = view.last_heard(&node) else {
                 continue;
             };
+            let unanswered = self
+                .unanswered
+                .get(&node)
+                .is_some_and(|sent| *sent >= heard.at);
+            if view.is_attached(&node) && !unanswered {
+                continue;
+            }
             for operation in self.track.open_at(&node) {
-                let unanswered = self
-                    .operations
-                    .get(&operation)
-                    .and_then(|op| op.attempt(&node))
-                    .and_then(|attempt| attempt.unanswered_at)
-                    .is_some_and(|asked| asked >= heard.at);
-                if !attached || unanswered {
-                    self.pass_over(operation, &node, PassedOver::NodeLost, now);
-                }
+                self.pass_over(operation, &node, PassedOver::NodeLost, now);
             }
         }
     }
@@ -2904,7 +3110,7 @@ impl PlacementEngine {
 
         // What still waits for a node ends too, also where its caller's word was lost.
         while let Some(operation) = self.track.take_expired(now) {
-            self.expire(operation, now);
+            self.time_ended(operation, now);
         }
 
         let lost_after = self
@@ -2915,6 +3121,7 @@ impl PlacementEngine {
             let Some((operation, node)) = self.track.question_due(now) else {
                 break;
             };
+            let mut ended_untold = None;
             let ask = self.change(operation, &node, |attempt| {
                 attempt.query_due = Some(now.plus(QUERY_INTERVAL_MS));
                 // One question at a time; one whose end was never told counts as unanswered.
@@ -2922,11 +3129,14 @@ impl PlacementEngine {
                     if now.since(asked) < lost_after {
                         return false;
                     }
-                    attempt.unanswered_at = Some(asked);
+                    ended_untold = Some(asked);
                 }
                 attempt.asked_at = Some(now);
                 true
             });
+            if let Some(asked) = ended_untold {
+                self.no_answer(&node, asked);
+            }
             if ask == Some(true) {
                 self.effects.push(Effect::Query { node, operation });
             }
@@ -3033,6 +3243,7 @@ impl PlacementEngine {
             grant,
             create,
             tried: op.tried.clone(),
+            busy: op.busy.clone(),
             summary: op.summary(),
             nodes: nodes.clone(),
             pressure,

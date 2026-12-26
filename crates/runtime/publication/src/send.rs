@@ -6,7 +6,10 @@
 //!    answer (a new copy is always correct). The plan is kept before any upload, so a send resumed
 //!    after a lost reply or a crash stores each object under the copy it chose first: a stat
 //!    finds what an earlier attempt stored, and no second copy is made. A resumed send asks again
-//!    for the copies it reuses, and replaces one the cell no longer holds `present`.
+//!    for the copies it reuses, and replaces one the cell no longer holds `present`. A send whose
+//!    root a commit refused, for copies a condemnation took meanwhile, plans once more: a new copy
+//!    of the root and of each object named, whatever the refused plan chose, and the other copies
+//!    as they are.
 //! 3. Each new copy is stored, four objects at a time; a stopped multipart upload is kept in the
 //!    outcome's `open` map for the next attempt to resume.
 //! 4. The root, the commit, is stored last: a reader that finds it finds every object it names.
@@ -26,7 +29,7 @@ use agentrun_artifact_format::{
     ChainRef, CopyEntry, MAX_ROOT_BYTES, ObjectName, PublicationRoot, RawJson, Refusal,
     SizedObject, root_name,
 };
-use agentrun_identity::{ArtifactId, ChainIdentity, CopyId};
+use agentrun_identity::{ArtifactId, ChainIdentity, ContentDigest, CopyId};
 use agentrun_origin::{DurableLocation, PhysicalCopy, RootCopy, UploadOutcome};
 use bytes::Bytes;
 use snafu::ResultExt;
@@ -39,7 +42,7 @@ use crate::error::{
 };
 use crate::journal::{SendPlan, StepJournal};
 use crate::metrics::METRICS;
-use crate::record::{SendOrder, SentCopy};
+use crate::record::{CopyRepair, SendOrder, SentCopy};
 use crate::stop::Stop;
 use crate::store::{PublicationStore, StoredObject};
 use crate::target::{CopyRegistry, PRESENT_BATCH, PublicationOrigin};
@@ -264,10 +267,23 @@ async fn plan<O: PublicationOrigin, R: CopyRegistry>(
     objects: &[StoredObject],
 ) -> Result<SendPlan> {
     let names: BTreeSet<ObjectName> = objects.iter().map(|o| o.name).collect();
-    if let Some(mut kept) = ctx.journal.read_plan(artifact)?
-        && kept.manifest_digest == order.manifest_digest
-        && kept.copies.iter().map(|c| c.name).collect::<BTreeSet<_>>() == names
-    {
+    let names_all =
+        |copies: &[SentCopy]| copies.iter().map(|c| c.name).collect::<BTreeSet<_>>() == names;
+    let repair = order.repair.as_ref().filter(|r| names_all(&r.copies));
+    let refused = repair.map(|r| DurableLocation::parse(&r.location));
+    let refused = refused.transpose().context(OriginSnafu {
+        what: "a refused root's location",
+    })?;
+    let kept = ctx.journal.read_plan(artifact)?.filter(|kept| {
+        kept.manifest_digest == order.manifest_digest
+            && names_all(&kept.copies)
+            && refused
+                .as_ref()
+                .is_none_or(|root| kept.root_copy != root.root().copy)
+    });
+    let fresh = kept.is_none();
+    let kept = kept.or_else(|| repair.map(|repair| repaired(repair, order.manifest_digest)));
+    if let Some(mut kept) = kept {
         let reused: Vec<ObjectName> = kept
             .copies
             .iter()
@@ -275,7 +291,7 @@ async fn plan<O: PublicationOrigin, R: CopyRegistry>(
             .map(|c| c.name)
             .collect();
         let answers = present(ctx, &reused).await?;
-        let mut changed = false;
+        let mut changed = fresh;
         for copy in kept.copies.iter_mut().filter(|c| !c.new) {
             let answer = answers.get(&copy.name).copied().flatten();
             if answer != Some(copy.copy) {
@@ -290,7 +306,7 @@ async fn plan<O: PublicationOrigin, R: CopyRegistry>(
             }
         }
         if changed {
-            ctx.journal.write_plan(artifact, &kept, false)?;
+            ctx.journal.write_plan(artifact, &kept, fresh)?;
         }
         return Ok(kept);
     }
@@ -323,6 +339,27 @@ async fn plan<O: PublicationOrigin, R: CopyRegistry>(
     };
     ctx.journal.write_plan(artifact, &plan, true)?;
     Ok(plan)
+}
+
+/// The plan after a refused commit: what an earlier attempt stored under a copy that stays
+/// is found there by a stat.
+fn repaired(repair: &CopyRepair, manifest_digest: ContentDigest) -> SendPlan {
+    let copies = repair.copies.iter().map(|copy| {
+        if repair.stale.contains(&copy.name) {
+            SentCopy {
+                copy: CopyId::new_v7(),
+                new: true,
+                ..*copy
+            }
+        } else {
+            *copy
+        }
+    });
+    SendPlan {
+        manifest_digest,
+        root_copy: CopyId::new_v7(),
+        copies: copies.collect(),
+    }
 }
 
 /// The present copy of each of `names`, asked 4,096 names a call. A lookup that fails, or that

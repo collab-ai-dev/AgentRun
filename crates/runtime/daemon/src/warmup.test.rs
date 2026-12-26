@@ -255,6 +255,32 @@ fn a_set_is_complete_once_every_image_is_held() {
 }
 
 #[test]
+fn a_held_template_names_the_files_its_starts_open_and_the_startups_still_to_fill() {
+    let mut pushed = template(internal::NodeBackend::Firecracker, "main");
+    pushed.tools = Some(internal::ToolsImage {
+        digest: "sha256:tools".to_owned(),
+        ..Default::default()
+    });
+    pushed.kernel = Some(internal::ToolsKernel {
+        digest: "sha256:kernel".to_owned(),
+        ..Default::default()
+    });
+    pushed.startups = vec![internal::RegisteredStartupRef {
+        artifact_id: "b1".to_owned(),
+        ..Default::default()
+    }];
+    let (tools, startups) = super::opened_by_starts(&pushed);
+    assert_eq!(tools, ["sha256:tools", "sha256:kernel"]);
+    assert_eq!(startups, ["b1"]);
+    // An item with neither says nothing of them.
+    let bare = serde_json::to_value(WarmUpItem::of("template", "a1".to_owned())).unwrap();
+    assert_eq!(
+        bare,
+        serde_json::json!({"kind": "template", "id": "a1", "state": "pending"})
+    );
+}
+
+#[test]
 fn an_unreachable_origin_leaves_the_set_incomplete_at_its_deadline() {
     let dir = tempfile::tempdir().unwrap();
     let set = WarmUpSet {

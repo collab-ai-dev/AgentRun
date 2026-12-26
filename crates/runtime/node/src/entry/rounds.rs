@@ -214,11 +214,13 @@ pub(crate) fn rounds_dir(directory: &Path) -> PathBuf {
 }
 
 /// Owes the encode of a held capture taken after rounds over the rounds' chain, as the record
-/// of the rounds names it; a capture with no rounds standing owes nothing.
+/// of the rounds names it; a capture with no rounds standing owes nothing. `sealing` is held
+/// until the sandbox's row names the capture.
 pub(crate) fn owe_stop<D: Driver + 'static>(
     core: &Core<D>,
     run: &PauseRun,
     sandbox: agentrun_identity::SandboxId,
+    sealing: &agentrun_node_store::SealGuard,
 ) -> crate::error::Result<()> {
     let dir = rounds_dir(&run.directory);
     let record = RoundsRecord::read(&dir).map_err(|error| crate::error::EngineError::Io {
@@ -241,7 +243,7 @@ pub(crate) fn owe_stop<D: Driver + 'static>(
                 "the record of the handoff's rounds names no chain of this checkpoint",
             )
         })?;
-    crate::entry::encode::owe_encode_over(core, run.artifact_id, sandbox, parent)
+    crate::entry::encode::owe_encode_over(core, run.artifact_id, sandbox, parent, sealing)
 }
 
 /// Whether the checkpoint in `directory` holds its memory as a diff over a handoff's rounds:
@@ -493,7 +495,7 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
                 }
                 Err(error) => {
                     // The root's chain has no room for another cut beside the stop's seal.
-                    tracing::debug!(%sandbox, %error, "a round's root cut was refused");
+                    tracing::info!(%sandbox, round = number, %error, "a round's root cut was refused");
                     deepest = true;
                     cuts = false;
                     None
@@ -556,7 +558,15 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
     let (Some(end), Some(memory_chain)) = (end, chain) else {
         return give_back(core, live, operation, &dir, RoundsOutcome::None);
     };
-    tracing::info!(%sandbox, rounds = record.rounds, end = end.as_str(), "a handoff's rounds ended");
+    tracing::info!(
+        %sandbox,
+        migration = %handoff.migration,
+        artifact = %run.artifact_id,
+        rounds = record.rounds,
+        root_cuts = cuts,
+        end = end.as_str(),
+        "a handoff's rounds ended"
+    );
     if end != RoundsEnd::Converged && budget.on_timeout == OnTimeout::Abort {
         return give_back(
             core,

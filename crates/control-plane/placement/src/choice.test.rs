@@ -119,6 +119,7 @@ impl Rig {
             tenant: tenant(),
             arrival: now,
             not_after: now.plus(60_000),
+            queue_until: UnixMs(u64::MAX),
             meanings: Vec::new(),
             constraints,
             workload: b"{}".to_vec(),
@@ -130,6 +131,7 @@ impl Rig {
             grant: AdmissionGrant::first(operation(n), tenant(), now.plus(60_000), domain),
             create,
             tried: BTreeSet::new(),
+            busy: BTreeMap::new(),
             summary: AttemptSummary::default(),
             nodes: self.nodes.clone(),
             pressure: self.pressure,
@@ -315,6 +317,25 @@ fn a_build_is_direct_while_its_shape_is_calm_and_declined_otherwise() {
     );
 }
 
+/// The create ends; the round goes on, and nothing is held for what was not sent.
+#[test]
+fn a_create_that_cannot_be_put_on_the_wire_ends_alone() {
+    let unheard = || vec!["unheard-of".to_owned()];
+    let offers = |traits: &mut NodeTraits| traits.memory_backends = unheard();
+    let rig = Rig::new([with_traits(node("node-a", 192), offers)]);
+    let constraints = PlacementConstraints {
+        memory_backends: unheard(),
+        ..PlacementConstraints::default()
+    };
+    let failed = PLACEMENT_METRICS.dispatch_errors_total.get(());
+    let choice = rig.ask(1, PLAIN, size(16), constraints, NOW);
+    let internal = Reason::Unplaced(Unplaced::Internal);
+    assert_eq!(*why(&choice), Unsent::Fail(internal));
+    assert!(PLACEMENT_METRICS.dispatch_errors_total.get(()) > failed);
+    assert_eq!(rig.claims.count(&testkit::key("node-a", 1)), 0);
+    assert_eq!(rig.sent(2, PLAIN, NOW), "node-a");
+}
+
 #[test]
 fn a_tripped_node_takes_one_trial_a_second_and_a_create_waits_for_it() {
     let rig = Rig::new([node("node-a", 192)]);
@@ -333,18 +354,18 @@ fn a_tripped_node_takes_one_trial_a_second_and_a_create_waits_for_it() {
             told => panic!("{told:?}"),
         }
     };
-    assert_eq!(trial(1, NOW), Some(true));
+    let first = trial(1, NOW).flatten().expect("the node's trial");
     assert_eq!(trial(2, NOW), None);
     // The trial ended and told nothing: the next is due a second after it was taken.
-    rig.board.end_trial(&at, NOW.plus(10));
+    rig.board.end_trial(&first, NOW.plus(10));
     assert_eq!(trial(2, NOW.plus(999)), None);
-    assert_eq!(trial(2, NOW.plus(1_000)), Some(true));
+    let second = trial(2, NOW.plus(1_000)).flatten().expect("the next one");
     // It served: the node is open to all.
     rig.board
         .weigh(&at, Answer::Accepted, &[], 0, NOW.plus(1_020));
-    rig.board.end_trial(&at, NOW.plus(1_020));
-    assert_eq!(trial(3, NOW.plus(1_021)), Some(false));
-    assert_eq!(trial(4, NOW.plus(1_021)), Some(false));
+    rig.board.end_trial(&second, NOW.plus(1_020));
+    assert_eq!(trial(3, NOW.plus(1_021)), Some(None));
+    assert_eq!(trial(4, NOW.plus(1_021)), Some(None));
 }
 
 #[test]
@@ -362,7 +383,13 @@ fn a_choice_taken_back_leaves_its_room_and_its_trial_free() {
         panic!("{told:?}");
     };
     assert_eq!(why, Unsent::Requeue(Requeue::NoRoom));
-    assert_eq!(trials, [at]);
+    assert_eq!(
+        trials,
+        [Trial {
+            node: at,
+            taken_at: NOW
+        }]
+    );
 }
 
 /// The node each of 16 creates goes to: one name, whatever the order the tie gives.
@@ -498,6 +525,31 @@ fn a_create_goes_to_the_one_node_that_presents_what_it_needs() {
         let alone = Rig::new([lacks]).ask(1, PLAIN, size(16), constraints, NOW);
         assert_eq!(why(&alone), &Unsent::Fail(Reason::Unsupported), "{what}");
     }
+}
+
+#[test]
+fn a_create_waits_for_a_mount_provider_whose_server_is_away() {
+    let served = |withdrawn| {
+        with_traits(node("serves", 256), |traits| {
+            traits.mounts = vec![MountProvider {
+                name: "fuse".to_owned(),
+                max_mounts: 4,
+                withdrawn,
+            }];
+        })
+    };
+    let mounts = || PlacementConstraints {
+        mounts: vec![MountDemand {
+            provider: "fuse".to_owned(),
+            count: 1,
+        }],
+        ..PlacementConstraints::default()
+    };
+    let away = Rig::new([served(true), node("lacks", 256)]);
+    let asked = away.ask(1, PLAIN, size(16), mounts(), NOW);
+    assert_eq!(why(&asked), &Unsent::Requeue(Requeue::NoRoom));
+    let back = Rig::new([served(false), node("lacks", 256)]);
+    assert_eq!(all_to(&back, &mounts()), "serves");
 }
 
 /// A node that stated no holdings may hold the template: it is asked where no holder has room.

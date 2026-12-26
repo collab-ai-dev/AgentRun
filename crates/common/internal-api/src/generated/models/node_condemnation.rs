@@ -9,11 +9,14 @@ pub struct NodeCondemnation {
     #[serde(rename = "mode")]
     pub mode: models::CondemnationMode,
     #[serde(rename = "candidates")]
-    pub candidates: Vec<String>,
+    pub candidates: Vec<models::CondemnedObject>,
 }
 
 impl NodeCondemnation {
-    pub fn new(mode: models::CondemnationMode, candidates: Vec<String>) -> NodeCondemnation {
+    pub fn new(
+        mode: models::CondemnationMode,
+        candidates: Vec<models::CondemnedObject>,
+    ) -> NodeCondemnation {
         NodeCondemnation { mode, candidates }
     }
 }

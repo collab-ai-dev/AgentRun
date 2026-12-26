@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Informative. Proposed target design; no implementation exists. |
+| Status | Informative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The architecture-defining decisions of the node's remote process and of artifacts (one remote process, chunks that cross once, permits, write-behind, miss widening and hedging, trust of origin bytes, the root's bootstrap bundle, peers on membership over HTTP/2, publication turns and collection), and the analysis of the problems that cost most to get right |
 | Owner area | decisions |
 | Depends on | [decisions/README.md](README.md#how-to-read-a-record), [node/remote-process.md](../node/remote-process.md), [artifacts/remote-reads.md](../artifacts/remote-reads.md), [artifacts/publication.md](../artifacts/publication.md) |
@@ -128,6 +128,19 @@ DR-395, DR-452, DR-456, DR-473 and CP-DR-38, and its issues 018, 073, 098, 101, 
 | Evidence | DR-452 ("not offered again as a burst lever without a new mechanism") |
 | Qualification | The 1,000-restore cells |
 | Reversal | A new mechanism, measured |
+
+### RM-10. A background read that leads with a peer waits for its place there
+
+| Field | Record |
+|---|---|
+| Problem | A restore asks for a whole memory at once, a provider takes 8 reads of a node before its first answer, and every read past those went to the origin at once: a fork's child on another node read 9 % of its memory from the peer that held it |
+| Baseline | The read waits for a place while the provider serves: 250 ms from its last served read, 1 s in all ([artifacts/remote-reads.md](../artifacts/remote-reads.md)) |
+| Alternatives | More reads before the first answer (a provider's bound for all its consumers, spent on one); a fixed wait of 250 ms (33 to 50 % from the peer on a busy host) |
+| Cost | Up to 1 s of a place in the scheduler's background budget; a read that waited in vain begins that much later |
+| Failure | A provider that stalls costs each read 250 ms, one that failed costs none; a guest that comes to wait asks the origin at once |
+| Evidence | M-375 |
+| Qualification | `r2.fork.peer` on both VMMs |
+| Reversal | A provider slower than the origin for whole memories, measured |
 
 ## Difficulties
 

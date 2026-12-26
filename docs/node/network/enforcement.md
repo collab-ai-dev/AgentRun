@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The kernel rulesets that judge a guest's traffic: the hub's elements and packet path, the node's policy table, the deny set, how a policy is represented on a node, admissions and marks, the claim and the mark ledger, open and close, the release behind a pause, epoch retirement, live policy updates, and trusted direct routes |
 | Owner area | node |
 | Depends on | [node/network/topology.md](topology.md), [contracts/api/network-policies.md](../../contracts/api/network-policies.md), [node/store.md](../store.md) |
@@ -85,7 +85,7 @@ A frame from a TAP passes, in order:
 
 1. `bounds` (prerouting, priority -460): drop a TAP's fragments past its rate, before reassembly holds
 them. The hub's limits (`network.native.hub.*`, the owner's values): `fragments_per_second` 1,000, `fragment_burst`
-200, `fragment_seconds` 2 and `fragment_memory_mib` 256, which the hub's own `ipfrag_time`, `ipfrag_high_thresh` and
+200, a fragment queue's 2 s and the 256 MiB of all of them, which the hub's own `ipfrag_time`, `ipfrag_high_thresh` and
 `ipfrag_low_thresh` (three quarters of the high) take for both families; `errors_per_second` 50 with `error_burst` 20. Each
 limit is a dynamic set of size 65,535 with `timeout 60s` (`fragments` and `solicitations` keyed by input interface index,
 `errors` by generation mark), applied as `add @<set> { <key> limit rate over <N>/second burst <B> packets } drop`. A fragment queue is
@@ -542,10 +542,8 @@ holds the address (by binding it) and refuses the flow if it does.
 
       2. For each masquerade source: `<ip|ip6> saddr <pool> meta l4proto { tcp, icmp, ipv6-icmp } masquerade fully-random`, then `<ip|ip6> saddr <pool> masquerade`.
 
-   - **Masquerade sources.** The IPv4 pool is one where `network.native.ipv4_masquerade` (`true`); the IPv6 pool where
-`network.native.ipv6_mode` is `nat66` (the default). `routed` needs a globally routed pool (inside `2000::/3`, a prefix of
-at least 3, not overlapping `2001:db8::/32`), otherwise the start fails ("use nat66 for ULA or documentation space"). A pool
-that is not a masquerade source leaves the host under its own transit addresses, so the operator routes it back to the node.
+   - **Masquerade sources.** Both pools are, the IPv6 one as `nat66`. The plan takes each pool with or without it; the daemon sets both, and no key
+turns one off: routed IPv6, whose guests leave the host under a globally routed prefix, is not built.
 
 - **A binding's elements.** For each transit address A of the generation, with the interface = the uplink root end:
 
@@ -634,7 +632,9 @@ explicit deny of every component, and the node's deny set, wins.**
 
 - The control plane resolves references into immutable content pins. The node validates the tenant's
 metadata independently of content availability; a cached object alone grants no authority. Tenant
-authority follows the tenant's `auth_epoch`, independent of the catalog cursor.
+authority follows the tenant's `auth_epoch`, independent of the catalog cursor. A start whose binding names an older epoch than
+the tenant's scope is refused `network_unavailable`: the ceiling changes only with the epoch, so an older epoch is an older
+ceiling.
 
 - The **effective digest** names the composition, the inspection profile, the node's deny set and the DNS servers: a pair
 of a policy and a server list has kernel chains of its own, and `d_<digest>` holds the deny set, so a change of the deny
@@ -658,7 +658,7 @@ format and content before reuse. **Every prepared object stays resident for the 
 nothing is evicted**: a hit performs no I/O, and resident memory grows with the distinct policies the
 process has seen, which the tenant catalog limits bound. Each process loads all persisted objects on a
 thread of its own at start, serving meanwhile (an object not loaded yet is read on first use).
-`network.native.policy_cache` bounds only concurrent preparations. A file that cannot be restored is
+A bound holds only for concurrent preparations. A file that cannot be restored is
 counted, left in place, and repaired from its exact source on first use. A bounded background worker polls
 the tenant catalogs and receives preparation hints; a create miss synchronizes within that request's
 deadline; a hit needs no RPC, file write or persistence barrier. Retirement prevents new references;
@@ -687,7 +687,7 @@ closure carries none.
 
 - **Sync gate:** at most 8 tenants synchronize at once, and one sync per tenant. At most 128 waiters; one past that is refused `network_unavailable` ("waiter limit reached"), and so is one whose deadline passes.
 
-- **`network.native.policy_cache`:** `max_preparations` 8 (must be nonzero) and `max_waiters` 64 across all keys.
+- **Preparations at once:** 8, and at most 64 waiters across all keys. No key changes either.
 
 ## Admissions and marks
 

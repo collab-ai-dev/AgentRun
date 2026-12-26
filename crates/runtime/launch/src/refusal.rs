@@ -57,6 +57,31 @@ pub enum RefusalPhase {
     CreateWithOffer,
 }
 
+impl From<agentrun_scheduling::RejectionCode> for RefusalCode {
+    fn from(code: agentrun_scheduling::RejectionCode) -> Self {
+        use agentrun_scheduling::RejectionCode as C;
+        match code {
+            C::CapacityUnavailable => RefusalCode::CapacityUnavailable,
+            C::NodeBusy => RefusalCode::NodeBusy,
+            C::NodeDraining => RefusalCode::NodeDraining,
+            C::StaticInfeasible => RefusalCode::StaticInfeasible,
+            C::StaleGeneration => RefusalCode::StaleGeneration,
+            C::SenderMismatch => RefusalCode::SenderMismatch,
+            C::CatalogIncompatible => RefusalCode::CatalogIncompatible,
+            C::InvalidRequest => RefusalCode::InvalidRequest,
+            C::OfferInvalidOrExpired => RefusalCode::OfferInvalidOrExpired,
+            C::DuplicateConflict => RefusalCode::DuplicateConflict,
+            C::NodeIncarnationMismatch => RefusalCode::NodeIncarnationMismatch,
+            C::NodeInfeasible => RefusalCode::NodeInfeasible,
+            C::RequestDeadlineExceeded => RefusalCode::RequestDeadlineExceeded,
+            C::CreateCancelled => RefusalCode::CreateCancelled,
+            C::WarmCeiling => RefusalCode::WarmCeiling,
+            C::SnapshotNotReady => RefusalCode::SnapshotNotReady,
+            C::NodeFault => RefusalCode::NodeFault,
+        }
+    }
+}
+
 impl RefusalPhase {
     /// Every phase.
     pub const ALL: [RefusalPhase; 3] = [
@@ -250,6 +275,8 @@ pub enum RefusalSubject {
     RootRealization(String),
     /// A live mount provider.
     MountProvider(String),
+    /// The tenant whose network policies the node could not read.
+    NetworkPolicy(String),
 }
 
 impl RefusalSubject {
@@ -266,6 +293,7 @@ impl RefusalSubject {
             RefusalSubject::MemoryBackend(_) => "memory_backend",
             RefusalSubject::RootRealization(_) => "root_realization",
             RefusalSubject::MountProvider(_) => "mount_provider",
+            RefusalSubject::NetworkPolicy(_) => "network_policy",
         }
     }
 
@@ -281,7 +309,8 @@ impl RefusalSubject {
             | RefusalSubject::Constraint(value)
             | RefusalSubject::MemoryBackend(value)
             | RefusalSubject::RootRealization(value)
-            | RefusalSubject::MountProvider(value) => value,
+            | RefusalSubject::MountProvider(value)
+            | RefusalSubject::NetworkPolicy(value) => value,
         }
     }
 }

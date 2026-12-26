@@ -8,7 +8,9 @@ use base64::Engine as _;
 use ed25519_dalek::{Signer, SigningKey};
 use snafu::{OptionExt, ensure};
 
-use crate::error::{IngressPortSnafu, InvalidSeedSnafu, IssueError, KeyError, LifetimeSnafu};
+use crate::error::{
+    DaemonPortSnafu, InvalidSeedSnafu, IssueError, KeyError, LifetimeSnafu, PortSnafu,
+};
 use crate::key::{IssuerKey, KeyId};
 use crate::text::{B64U, decode_32, encode_32};
 use crate::ticket::{TOKEN_PREFIX, Ticket, TicketKind};
@@ -19,13 +21,23 @@ pub const CONNECT_TTL_DEFAULT_SECS: u32 = 300;
 /// The lifetime of an `ingress` ticket whose request names none, in seconds.
 pub const INGRESS_TTL_DEFAULT_SECS: u32 = 300;
 
+/// The lifetime of a `port` ticket whose request names none, in seconds: a working day.
+pub const PORT_TTL_DEFAULT_SECS: u32 = 28_800;
+
+/// The shortest lifetime of a `port` ticket, in seconds.
+pub const PORT_TTL_MIN_SECS: u32 = 60;
+
 /// The longest lifetime of any ticket, in seconds.
 pub const TTL_MAX_SECS: u32 = 86_400;
 
-fn check_ttl(ttl_secs: u32) -> Result<u32, IssueError> {
+/// The SDK daemon's port of a guest. An HTTP origin of its own serves it, which checks each
+/// request; no ticket opens a raw stream to this port alone.
+pub const SDK_DAEMON_PORT: u16 = 49_983;
+
+fn check_ttl(ttl_secs: u32, min_secs: u32) -> Result<u32, IssueError> {
     ensure!(
-        (1..=TTL_MAX_SECS).contains(&ttl_secs),
-        LifetimeSnafu { ttl_secs }
+        (min_secs..=TTL_MAX_SECS).contains(&ttl_secs),
+        LifetimeSnafu { ttl_secs, min_secs }
     );
     Ok(ttl_secs)
 }
@@ -65,7 +77,7 @@ impl TicketIssuer {
     /// The issuer with another `connect` lifetime, 1 to 86,400 seconds.
     pub fn with_connect_ttl_secs(self, ttl_secs: u32) -> Result<Self, IssueError> {
         Ok(TicketIssuer {
-            connect_ttl_secs: check_ttl(ttl_secs)?,
+            connect_ttl_secs: check_ttl(ttl_secs, 1)?,
             ..self
         })
     }
@@ -101,10 +113,27 @@ impl TicketIssuer {
         ttl_secs: Option<u32>,
         now: i64,
     ) -> Result<IssuedTicket, IssueError> {
-        let port = NonZeroU16::new(port).context(IngressPortSnafu)?;
-        let ttl_secs = check_ttl(ttl_secs.unwrap_or(INGRESS_TTL_DEFAULT_SECS))?;
+        let port = NonZeroU16::new(port).context(PortSnafu)?;
+        let ttl_secs = check_ttl(ttl_secs.unwrap_or(INGRESS_TTL_DEFAULT_SECS), 1)?;
         let exp = now.saturating_add(i64::from(ttl_secs));
         Ok(self.sign(TicketKind::Ingress { port }, sandbox_id, now, exp))
+    }
+
+    /// A `port` ticket for a raw stream to one port of `sandbox_id`, issued at `now` (Unix
+    /// seconds). It lives `ttl_secs`, 60 to 86,400, or 28,800 seconds when the request names none.
+    pub fn issue_port(
+        &self,
+        sandbox_id: SandboxId,
+        port: u16,
+        ttl_secs: Option<u32>,
+        now: i64,
+    ) -> Result<IssuedTicket, IssueError> {
+        ensure!(port != SDK_DAEMON_PORT, DaemonPortSnafu);
+        let port = NonZeroU16::new(port).context(PortSnafu)?;
+        let ttl_secs = ttl_secs.unwrap_or(PORT_TTL_DEFAULT_SECS);
+        let ttl_secs = check_ttl(ttl_secs, PORT_TTL_MIN_SECS)?;
+        let exp = now.saturating_add(i64::from(ttl_secs));
+        Ok(self.sign(TicketKind::Port { port }, sandbox_id, now, exp))
     }
 
     /// Signs exactly these claims: `iat` and `exp` are taken as given.

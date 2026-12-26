@@ -22,6 +22,8 @@ pub struct NodeMaterializeRequest {
     pub tenant_id: String,
     #[serde(rename = "source")]
     pub source: models::AuthorizedArtifactDescriptor,
+    #[serde(rename = "virt")]
+    pub virt: models::TenantVirt,
     #[serde(rename = "resources")]
     pub resources: models::ResourceRequest,
     #[serde(rename = "class")]
@@ -40,6 +42,9 @@ pub struct NodeMaterializeRequest {
     pub rootfs: Vec<models::RootfsRealization>,
     #[serde(rename = "archive_target")]
     pub archive_target: models::ArchiveTarget,
+    /// How long after a pause of its own the node archives the sandbox: 0 at once, absent never.
+    #[serde(rename = "archive_after_secs", skip_serializing_if = "Option::is_none")]
+    pub archive_after_secs: Option<u64>,
     #[serde(
         rename = "replica_period_secs",
         skip_serializing_if = "Option::is_none"
@@ -57,6 +62,7 @@ impl NodeMaterializeRequest {
         sandbox_id: String,
         tenant_id: String,
         source: models::AuthorizedArtifactDescriptor,
+        virt: models::TenantVirt,
         resources: models::ResourceRequest,
         class: models::SandboxClass,
         limits: models::SandboxLimits,
@@ -76,6 +82,7 @@ impl NodeMaterializeRequest {
             sandbox_id,
             tenant_id,
             source,
+            virt,
             resources,
             class,
             limits,
@@ -85,6 +92,7 @@ impl NodeMaterializeRequest {
             remote_memory,
             rootfs,
             archive_target,
+            archive_after_secs: None,
             replica_period_secs: None,
         }
     }

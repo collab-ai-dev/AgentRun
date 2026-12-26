@@ -7,7 +7,6 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use agentrun_sdk::models::ResumeRequest;
-use agentrun_vmm_ir::MemoryState;
 use serde_json::json;
 
 use crate::cell::{Cell, CellSetup};
@@ -75,7 +74,7 @@ pub fn flush_memory_fails() -> Outcome {
         replicas: 1,
         ..CellSetup::default()
     })?;
-    let (client, template) = crate::r2::prepare_startup(&cell)?;
+    let (client, template) = crate::r2::prepare_startup(&cell, "base")?;
     let builder = (0..2)
         .find(|&at| {
             cell.nodes[at].control_log_holds("a startup checkpoint's first reads are recorded")
@@ -104,18 +103,10 @@ pub fn flush_memory_fails() -> Outcome {
         Ok::<_, String>((id, sum.trim().to_owned()))
     })?;
     let vmm = vmm_of(&cell.nodes[other], &id)?;
-    let MemoryState::Layered { base, .. } = &vmm.manifest.memory else {
-        return Err(format!(
-            "the restore's memory is no layer: {:?}",
-            vmm.manifest.memory
-        ));
-    };
     ensure!(
-        std::fs::metadata(base.as_path()).is_ok_and(|meta| {
-            std::os::unix::fs::FileTypeExt::is_block_device(&meta.file_type())
-        }),
-        "the restore's memory base {} is no device",
-        base.as_path().display()
+        crate::paged::stands_on_device(&vmm.manifest.memory),
+        "the restore's memory stands on no device: {:?}",
+        vmm.manifest.memory
     );
     let kit = crate::real::kit()?;
     let symbols = linkage_names(&kit.agentrund, &MEMORY_FLUSH)?;
@@ -134,10 +125,12 @@ pub fn flush_memory_fails() -> Outcome {
         symbol,
         &crate::node::log_path(&cell.nodes[other].root, "gdb-p8"),
     )?;
+    // The cell archives a pause at once where the request does not keep it on the node.
     let pausing = {
         let client = client.clone();
+        let kept = json!({"retention": "node_local"});
         cell.runtime
-            .spawn(async move { pause(&client, &id, json!({})).await })
+            .spawn(async move { pause(&client, &id, kept).await })
     };
     let reached = point.wait_held(Duration::from_secs(5));
     let paused = cell

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Register. Proposed target design; no implementation exists. |
+| Status | Register. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The gaps handoffs, migrations, protection and the rounds of a running handoff met, with the reading each took |
 | Owner area | decisions |
 | Depends on | [decisions/open-questions.md](open-questions.md), [decisions/register.md](register.md) |
@@ -88,10 +88,10 @@ rounds' chain ([where the rounds are encoded](#where-the-rounds-are-encoded)).
 - A round's target fetch that fails (the cell or the target refused it, or no answer came) is a round that failed: every round is
   given back and the stop captures every page, rather than failing the move.
 - A peer answers `busy` to a caller its view of the members does not name yet; the view trails the cell by a refresh (asked
-  every 2 s), so a target whose node joined moments ago meets it. **Reading taken**: a round's fetch has no other holder, so its
-  chain document is asked again while answered busy, the pause doubling from 100 ms to 1 s, for at most 5 s and never past the
-  fetch's deadline (its objects' range reads already ask again until the deadline). A closure's import from a holder does not:
-  the next holder, then the origin, is tried, and a busy holder that held the import to its deadline would starve them. Rounds that cannot be given back refuse the capture:
+  every 2 s), so a target whose node joined or started again moments ago meets it. **Reading taken**: a read that has one peer to
+  ask (a round's fetch, and a closure's import where the hold names one holder) asks again while answered busy, the pause doubling
+  from 50 ms to 500 ms, until its deadline. An import with another holder to try does not: a busy holder that held it to its
+  deadline would starve the next one. Rounds that cannot be given back refuse the capture:
   the guest runs on and the migration is told `source_failed`, `running_on_source`.
 - A root cut a driver refuses as unsupported (the root is no local chain) ends the cuts and the rounds go on; any other refusal is
   read as no room in the root's chain and ends the rounds `deepest`. Each cut takes an operation of its own, since a driver names
@@ -131,8 +131,8 @@ captures every page:
   their order, are in [node/memory/capture.md](../node/memory/capture.md#what-the-first-round-lies-over). A checkpoint
   that lies over a served closure carries that closure's record; the chain in it holds none of the checkpoint's own layers;
 - the node's publication store holds the chain's document and every object it names, so the target can fetch them from
-  this node as its peer, with room for one round and the stop (`max_generation_depth`). A chain with no such room is not
-  folded into the first round ([lifecycle/migration.md](../lifecycle/migration.md), step 7): its guest takes no round.
+  this node as its peer. A chain with no room for one round and the stop (`max_generation_depth`) folds into the round
+  ([lifecycle/migration.md](../lifecycle/migration.md), step 7).
 
 The round's document keeps the chain's regions, VMM and state, and the stop's generation names its own. A generation over a
 chain of another checkpoint is encoded only with the encode told so (`lineage`), and only where that checkpoint is the
@@ -197,7 +197,8 @@ out as it lays a disk out. Before the closure is placed, the remote process flat
 stands for (the flatten of the image catalog, with no part and no device). It reads the chain's objects from the
 publication store where a peer import or this node's publication left them whole, and from the hydration of a fetch
 beside the staging otherwise, each fetched by the copy the root grants. The file is sealed read-only and the closure
-keeps no served record, so the restore maps an image. A chain that does not decode is refused before anything is fetched.
+keeps no served record, so the restore maps an image: that file, whichever name it has, which is `memory.base` for a
+checkpoint taken as layers and the backend's own memory file otherwise. A chain that does not decode is refused before anything is fetched.
 The cost is the decode's writes of the non-zero pages inside the restore's budget, where a device would page them in.
 
 ### What the simulated backend states of its memory

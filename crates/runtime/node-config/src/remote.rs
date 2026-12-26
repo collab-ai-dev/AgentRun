@@ -23,7 +23,7 @@ pub const REMOTE_THREADS_MAX: u32 = 1_024;
 pub const ENDPOINT_ID_LEN: usize = 64;
 
 /// The `[remote]` section: the remote process.
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RemoteSettings {
     /// The startup class floor; 0 is 8.
@@ -73,6 +73,11 @@ pub struct RemoteSettings {
     /// Where the process serves `GET /metrics`.
     #[serde(deserialize_with = "socket_address")]
     pub metrics_listen: SocketAddr,
+    /// The secret file of the scraper's bearer tokens for it, one a line. A listener that other
+    /// hosts reach needs one, or `metrics_open`.
+    pub metrics_token_file: Option<PathBuf>,
+    /// Whether it answers whoever reaches it, on a listener that other hosts reach.
+    pub metrics_open: bool,
 }
 
 impl Default for RemoteSettings {
@@ -100,12 +105,21 @@ impl Default for RemoteSettings {
             serving_threads: 16,
             background_threads: 2,
             metrics_listen: SocketAddr::from(([127, 0, 0, 1], 2_677)),
+            metrics_token_file: None,
+            metrics_open: false,
         }
     }
 }
 
 impl RemoteSettings {
     pub(crate) fn check(&self, check: &mut Check) {
+        crate::metrics::check_listener(
+            check,
+            "remote",
+            self.metrics_listen,
+            self.metrics_token_file.as_deref(),
+            self.metrics_open,
+        );
         check.at_most(
             "remote.memory_read_ahead_kib",
             self.memory_read_ahead_kib,

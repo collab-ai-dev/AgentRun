@@ -133,6 +133,12 @@ fn bad(reason: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.into())
 }
 
+/// The byte `offset` past `start`: a file's length is what its inode says, so the sum may pass a
+/// `u64`, and what saturates is past every image.
+fn past(start: u64, offset: u64) -> u64 {
+    start.saturating_add(offset)
+}
+
 fn le16(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([bytes[at], bytes[at + 1]])
 }
@@ -370,7 +376,7 @@ impl<S: ImageBytes> Erofs<S> {
             LAYOUT_FLAT_PLAIN => {
                 let blkaddr = blkaddr.ok_or_else(|| bad("data with no block"))?;
                 self.bytes
-                    .read_exact_at(blkaddr * BLOCK_SIZE + offset, buf)?;
+                    .read_exact_at(past(blkaddr * BLOCK_SIZE, offset), buf)?;
             }
             LAYOUT_FLAT_INLINE => {
                 let full = inode.size.div_ceil(BLOCK_SIZE).saturating_sub(1) * BLOCK_SIZE;
@@ -383,7 +389,7 @@ impl<S: ImageBytes> Erofs<S> {
                     let n = (full - offset).min(count as u64) as usize;
                     let blkaddr = blkaddr.ok_or_else(|| bad("data with no block"))?;
                     self.bytes
-                        .read_exact_at(blkaddr * BLOCK_SIZE + offset, &mut buf[..n])?;
+                        .read_exact_at(past(blkaddr * BLOCK_SIZE, offset), &mut buf[..n])?;
                     done = n;
                 }
                 if done < count {

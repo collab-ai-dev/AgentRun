@@ -19,6 +19,10 @@ mod source;
 mod tar;
 mod zfile;
 
+#[cfg(test)]
+#[path = "fuzz.test.rs"]
+mod fuzz;
+
 pub use buffers::{BufferPool, DECODE_POOL_BYTES, Decoded, Encoded};
 pub use chain::{ChainReader, OpenLayer};
 pub use crc::{BLOCK_SALT, crc32c_raw};

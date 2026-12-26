@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Record. Proposed target design; no implementation exists. |
+| Status | Record. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Two readings of the design by a reader with access to `docs/` alone: the findings, the fifteen questions an implementer asks, the worked traces, the assumptions the reader had to supply, how each was checked, and what was fixed or left open |
 | Owner area | validation |
 | Depends on | [validation/checks.md](checks.md) |

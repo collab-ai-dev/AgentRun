@@ -24,7 +24,7 @@ use crate::error::{
     TimeoutSnafu, TransportSnafu, UnexpectedAnswerSnafu,
 };
 use crate::retry::{Failure, Replay, RetryPolicy, Verdict, advised_wait, judge};
-use crate::transport::{Roots, Transport, parse_pem};
+use crate::transport::{ClientIdentity, Roots, Transport, parse_pem};
 
 /// The request header that names a request.
 pub const REQUEST_ID_HEADER: &str = "x-agentrun-request-id";
@@ -54,7 +54,9 @@ pub struct ClientBuilder {
     retry: RetryPolicy,
     request_timeout: Duration,
     connect_timeout: Duration,
+    helper_timeout: Duration,
     roots: Roots,
+    identity: Option<ClientIdentity>,
     ambiguous_create: AmbiguousCreate,
     user_agent: String,
 }
@@ -68,6 +70,7 @@ impl fmt::Debug for ClientBuilder {
             .field("request_timeout", &self.request_timeout)
             .field("connect_timeout", &self.connect_timeout)
             .field("roots", &self.roots)
+            .field("identity", &self.identity)
             .field("ambiguous_create", &self.ambiguous_create)
             .finish()
     }
@@ -99,9 +102,23 @@ impl ClientBuilder {
         self
     }
 
+    /// The bound of one call of a guest's one-shot helper, such as the one that opens a desktop
+    /// ([`HELPER_TIMEOUT`](crate::HELPER_TIMEOUT) by default).
+    pub fn helper_timeout(mut self, timeout: Duration) -> Self {
+        self.helper_timeout = timeout;
+        self
+    }
+
     /// Trusts only the certificate authorities of this PEM bundle, in place of the host's.
     pub fn root_certificates_pem(mut self, pem: &[u8]) -> Result<Self> {
         self.roots = Roots::Only(parse_pem(pem)?);
+        Ok(self)
+    }
+
+    /// Shows this certificate to a server that asks for one, as a cell's own listeners do: the
+    /// certificate with its chain, and its private key, each PEM text.
+    pub fn client_certificate_pem(mut self, chain: &[u8], key: &[u8]) -> Result<Self> {
+        self.identity = Some(ClientIdentity::parse(chain, key)?);
         Ok(self)
     }
 
@@ -152,7 +169,7 @@ impl ClientBuilder {
             }
             .fail();
         }
-        let transport = Transport::new(&self.roots, self.connect_timeout)?;
+        let transport = Transport::new(&self.roots, self.identity.as_ref(), self.connect_timeout)?;
         Ok(Client {
             inner: Arc::new(Inner {
                 endpoint,
@@ -160,6 +177,7 @@ impl ClientBuilder {
                 transport,
                 retry: self.retry,
                 request_timeout: self.request_timeout,
+                helper_timeout: self.helper_timeout,
                 user_agent,
                 ambiguous_create: self.ambiguous_create,
             }),
@@ -184,6 +202,7 @@ pub(crate) struct Inner {
     pub(crate) transport: Transport,
     pub(crate) retry: RetryPolicy,
     pub(crate) request_timeout: Duration,
+    pub(crate) helper_timeout: Duration,
     pub(crate) user_agent: HeaderValue,
     pub(crate) ambiguous_create: AmbiguousCreate,
 }
@@ -299,7 +318,9 @@ impl Client {
             retry: RetryPolicy::default(),
             request_timeout: Duration::from_secs(90),
             connect_timeout: Duration::from_secs(10),
+            helper_timeout: crate::HELPER_TIMEOUT,
             roots: Roots::Native,
+            identity: None,
             ambiguous_create: AmbiguousCreate::default(),
             user_agent: concat!("agentrun-sdk/", env!("CARGO_PKG_VERSION")).to_string(),
         }

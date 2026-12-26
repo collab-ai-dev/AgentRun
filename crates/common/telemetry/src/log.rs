@@ -2,8 +2,8 @@
 
 use std::ffi::OsString;
 use std::fmt::{self, Write as _};
-use std::io::IsTerminal;
-use std::sync::Arc;
+use std::io::{self, IsTerminal};
+use std::sync::{Arc, OnceLock};
 
 use snafu::{OptionExt, ResultExt, ensure};
 use tracing::{Event, Subscriber};
@@ -19,7 +19,7 @@ use crate::error::{
     AlreadyInitializedSnafu, EmptyFilterSnafu, Error, InvalidFilterSnafu, InvalidFormatSnafu,
     InvalidSwitchSnafu, NotUnicodeSnafu,
 };
-use crate::lossy::LossyWriter;
+use crate::lossy::{LossyLine, LossyWriter};
 
 const RUST_LOG: &str = "RUST_LOG";
 const AGENTRUN_LOG: &str = "AGENTRUN_LOG";
@@ -249,21 +249,40 @@ pub enum LogWriter {
     /// Straight to standard error: the thread that logs writes its line.
     Stderr,
     /// Through the lossy writer's queue to standard error: the thread that logs never waits, and
-    /// an event that finds the queue full is dropped and counted.
+    /// an event that finds the queue full is dropped and counted. The queue has a thread, and a
+    /// process that restricts itself does so with one thread: until the process calls
+    /// [`start_log_writer`] its lines go straight to standard error.
     Lossy,
+}
+
+/// The process's lossy writer, where [`init`] chose one: empty until [`start_log_writer`].
+static LOSSY: OnceLock<OnceLock<LossyWriter>> = OnceLock::new();
+
+/// Starts the lossy writer's thread, where [`init`] chose [`LogWriter::Lossy`]: from then on no
+/// thread that logs waits. A second call does nothing.
+pub fn start_log_writer() -> Result<(), Error> {
+    if let Some(lossy) = LOSSY.get()
+        && lossy.get().is_none()
+    {
+        // Of two calls at once, the later writer stops as it drops.
+        let _ = lossy.set(LossyWriter::stderr()?);
+    }
+    Ok(())
 }
 
 /// What [`init`] leaves the process: dropping it writes out the lossy writer's queue and stops
 /// its thread.
 #[must_use = "dropping the guard stops the lossy log writer"]
 pub struct LogGuard {
-    lossy: Option<Arc<LossyWriter>>,
+    lossy: bool,
 }
 
 impl LogGuard {
     /// Writes out the queued events and stops the lossy writer, if there is one.
     pub fn flush(&self) {
-        if let Some(lossy) = &self.lossy {
+        if self.lossy
+            && let Some(lossy) = LOSSY.get().and_then(OnceLock::get)
+        {
             lossy.stop();
         }
     }
@@ -278,19 +297,44 @@ impl Drop for LogGuard {
 impl fmt::Debug for LogGuard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LogGuard")
-            .field("lossy", &self.lossy.is_some())
+            .field("lossy", &self.lossy)
             .finish()
     }
 }
 
-/// The lossy writer shared between the subscriber and the guard.
-struct SharedLossy(Arc<LossyWriter>);
+/// The writer of a process that logs through the lossy writer once that has started.
+struct Lossy(&'static OnceLock<LossyWriter>);
 
-impl<'a> MakeWriter<'a> for SharedLossy {
-    type Writer = crate::lossy::LossyLine<'a>;
+/// One event's writer, before the lossy writer has started and after.
+enum LossyOrStraight<'a> {
+    Straight(io::Stderr),
+    Lossy(LossyLine<'a>),
+}
+
+impl io::Write for LossyOrStraight<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            LossyOrStraight::Straight(stderr) => stderr.write(buf),
+            LossyOrStraight::Lossy(line) => line.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            LossyOrStraight::Straight(stderr) => stderr.flush(),
+            LossyOrStraight::Lossy(line) => line.flush(),
+        }
+    }
+}
+
+impl<'a> MakeWriter<'a> for Lossy {
+    type Writer = LossyOrStraight<'a>;
 
     fn make_writer(&'a self) -> Self::Writer {
-        self.0.make_writer()
+        match self.0.get() {
+            Some(lossy) => LossyOrStraight::Lossy(lossy.make_writer()),
+            None => LossyOrStraight::Straight(io::stderr()),
+        }
     }
 }
 
@@ -303,13 +347,10 @@ pub fn init(
     style: &LogStyle,
     writer: LogWriter,
 ) -> Result<LogGuard, Error> {
-    let (subscriber, lossy) = match writer {
-        LogWriter::Stderr => (style.subscriber(service, std::io::stderr)?, None),
-        LogWriter::Lossy => {
-            let lossy = Arc::new(LossyWriter::stderr()?);
-            let subscriber = style.subscriber(service, SharedLossy(Arc::clone(&lossy)))?;
-            (subscriber, Some(lossy))
-        }
+    let lossy = writer == LogWriter::Lossy;
+    let subscriber = match writer {
+        LogWriter::Stderr => style.subscriber(service, io::stderr)?,
+        LogWriter::Lossy => style.subscriber(service, Lossy(LOSSY.get_or_init(OnceLock::new)))?,
     };
     tracing::subscriber::set_global_default(subscriber).context(AlreadyInitializedSnafu)?;
     tracing::info!(
@@ -322,7 +363,7 @@ pub fn init(
         location = style.location,
         log_target = style.target,
         threads = style.threads,
-        lossy = lossy.is_some(),
+        lossy,
         "logging initialized"
     );
     Ok(LogGuard { lossy })

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_daemon::control::ControlProcess;
 use agentrun_daemon::systemd::Manager;
-use agentrun_identity::Uuid;
+use agentrun_identity::{CopyId, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_node::FenceReason;
 use agentrun_node_config::NodeConfiguration;
@@ -36,6 +36,7 @@ fn refusal(code: internal::InternalErrorCode) -> Response {
         Json(internal::InternalError {
             code,
             message: "refused".into(),
+            public_detail: None,
             retryable: false,
             request_id: Uuid::now_v7(),
         }),
@@ -52,7 +53,14 @@ fn condemnation() -> internal::Condemnation {
         mode: internal::CondemnationMode::Enforce,
         state: internal::CondemnationState::Decided,
         listed_at: 1,
-        candidates: vec!["blobs/aa".into(), "blobs/bb".into()],
+        deleted_before: 1,
+        candidates: ["blobs/aa", "blobs/bb"]
+            .map(|key| {
+                internal::CondemnedObject::new(key.into(), vec![CopyId::new_v7().to_string()])
+            })
+            .to_vec(),
+        candidate_count: 2,
+        doomed_count: 1,
         doomed: vec!["blobs/bb".into()],
         acknowledged: Vec::new(),
         artifacts: Vec::new(),
@@ -184,11 +192,12 @@ fn a_managed_node_registers_through_a_tag_conflict_and_a_taken_tag_and_adopts_th
         })
         .await;
         until("three registrations", || seen.lock().len() >= 3).await;
-        until("the answer is adopted", || engine.identity().tag_accepted()).await;
-        assert!(
-            !engine.fence().has(FenceReason::TagConflict),
-            "an accepted registration clears the conflict"
-        );
+        // The last step of the adoption.
+        until("an accepted registration clears the conflict", || {
+            !engine.fence().has(FenceReason::TagConflict)
+        })
+        .await;
+        assert!(engine.identity().tag_accepted());
         let seen = seen.lock().clone();
         assert_eq!(seen.len(), 3, "a registered node registers no more");
         assert!(
@@ -220,6 +229,11 @@ fn a_managed_node_registers_through_a_tag_conflict_and_a_taken_tag_and_adopts_th
                 .unwrap()
                 .contains(&serde_json::json!("backend.simulated"))
         );
+        let guests: Vec<&str> = (body["capabilities"].as_array().unwrap().iter())
+            .filter_map(|name| name.as_str()?.strip_prefix("guest."))
+            .collect();
+        let architecture = std::env::consts::ARCH;
+        assert_eq!(guests, ["linux", &format!("linux.{architecture}")]);
         assert!(
             !body["catalog"]["descriptors"]
                 .as_array()

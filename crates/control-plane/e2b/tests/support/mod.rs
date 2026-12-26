@@ -13,9 +13,9 @@ use agentrun_api::models::{
     SandboxUsage,
 };
 use agentrun_cp_e2b::{
-    Caller, E2bKey, FacadeBackend, FacadeConfig, KeyEntry, KeyRing, NativeError, NativeListQuery,
-    PathPrefix, PauseOutcome, RateDecision, RateGroup, RateHeaders, RateVerdict, ResolvedTemplate,
-    SdkDomain, router,
+    Caller, E2bKey, FacadeBackend, FacadeConfig, NativeError, NativeListQuery, PathPrefix,
+    PauseOutcome, RateDecision, RateGroup, RateHeaders, RateVerdict, ResolvedTemplate, SdkDomain,
+    Startup, router,
 };
 use agentrun_domain::{IdempotencyKey, TemplatePin};
 use agentrun_error::PublicCode;
@@ -24,7 +24,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request};
 use parking_lot::Mutex;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tower::ServiceExt;
 
 pub const SDK_DOMAIN: &str = "sdk.cell.example";
@@ -34,6 +34,7 @@ pub const ENVD_RELEASE: &str = "0.5.28";
 pub const BASE_ARTIFACT: &str = "art1-tenant01-0123456789ab7123a123456789abcdef0";
 pub const SNAP_ARTIFACT: &str = "art1-tenant01-0123456789ab7123a123456789abcdef1";
 pub const PLAIN_ARTIFACT: &str = "art1-tenant01-0123456789ab7123a123456789abcdef2";
+pub const SLOTTED_ARTIFACT: &str = "art1-tenant01-0123456789ab7123a123456789abcdef3";
 /// The start of the in-memory clock, in Unix milliseconds.
 pub const START_MS: u64 = 1_780_000_000_000;
 
@@ -44,6 +45,11 @@ pub fn key(digit: char) -> String {
 /// The key of tenant `tenant01`.
 pub fn alice() -> String {
     key('a')
+}
+
+/// The key `tenant01` moves to: it works beside the one in use.
+pub fn alice_next() -> String {
+    key('5')
 }
 
 /// The key of tenant `tenant02`.
@@ -80,9 +86,13 @@ struct State {
     templates: Vec<(String, ResolvedTemplate)>,
     releases: HashMap<String, String>,
     default_network: Option<NetworkInput>,
+    network_sources: Vec<CreateSource>,
+    starts: Vec<Startup>,
+    refused_fields: Vec<String>,
     epochs: HashMap<TenantId, u64>,
     revoked: Vec<TenantId>,
     rate: Option<RateDecision>,
+    is_crowded: bool,
     rate_checks: Vec<RateGroup>,
     failures: HashMap<&'static str, VecDeque<NativeError>>,
     calls: Vec<Call>,
@@ -94,6 +104,8 @@ struct State {
     archive: Option<VecDeque<Operation>>,
     transitions: HashMap<String, VecDeque<SandboxState>>,
     envd: Option<SandboxEnvdUsage>,
+    /// How long a resume takes.
+    resume_takes: std::time::Duration,
     next_id: u128,
     next_ticket: u64,
 }
@@ -101,7 +113,8 @@ struct State {
 /// The in-memory backend.
 #[derive(Debug)]
 pub struct Memory {
-    ring: Arc<KeyRing>,
+    /// Each key's tenant, under the credential epoch it was configured at.
+    keys: HashMap<String, (TenantId, u64)>,
     now_ms: AtomicU64,
     state: Mutex<State>,
 }
@@ -114,29 +127,16 @@ impl Default for Memory {
 
 impl Memory {
     pub fn new() -> Self {
-        let entry = |t: &str, epoch| KeyEntry {
-            tenant: tenant(t),
-            credential_epoch: epoch,
-        };
-        let ring = KeyRing::new([
-            (
-                E2bKey::parse(alice().as_bytes()).unwrap(),
-                entry("tenant01", 1),
-            ),
-            (
-                E2bKey::parse(bob().as_bytes()).unwrap(),
-                entry("tenant02", 1),
-            ),
-            (
-                E2bKey::parse(revoked().as_bytes()).unwrap(),
-                entry("tenant03", 1),
-            ),
-            (
-                E2bKey::parse(stale().as_bytes()).unwrap(),
-                entry("tenant04", 1),
-            ),
-        ])
-        .unwrap();
+        let keys = [
+            (alice(), "tenant01"),
+            (alice_next(), "tenant01"),
+            (bob(), "tenant02"),
+            (revoked(), "tenant03"),
+            (stale(), "tenant04"),
+        ]
+        .into_iter()
+        .map(|(key, t)| (key, (tenant(t), 1)))
+        .collect();
         let mut state = State::default();
         for (t, epoch) in [
             ("tenant01", 1),
@@ -150,17 +150,27 @@ impl Memory {
         state
             .releases
             .insert(TOOLS_IMAGE.to_owned(), ENVD_RELEASE.to_owned());
-        for (name, artifact, envd, startup_ready) in [
-            ("base", BASE_ARTIFACT, true, false),
-            ("snap", SNAP_ARTIFACT, true, true),
-            ("plain", PLAIN_ARTIFACT, false, false),
+        let work = json!([{"name": "work", "provider": "s3", "access": "exclusive",
+            "guest_path": "/mnt/work"}]);
+        for (name, artifact, envd, startup, slots) in [
+            ("base", BASE_ARTIFACT, true, Startup::NoNode, json!([])),
+            ("snap", SNAP_ARTIFACT, true, Startup::Restorable, json!([])),
+            (
+                "plain",
+                PLAIN_ARTIFACT,
+                false,
+                Startup::Unprepared,
+                json!([]),
+            ),
+            ("slotted", SLOTTED_ARTIFACT, true, Startup::Unprepared, work),
         ] {
             let resolved = ResolvedTemplate {
                 version: TemplateVersion::parse(&format!("tenant01/{name}@2")).unwrap(),
                 artifact_id: artifact.to_owned(),
                 envd,
                 envd_version: ENVD_RELEASE.to_owned(),
-                startup_ready,
+                startup,
+                mount_slots: serde_json::from_value(slots).unwrap(),
             };
             state
                 .templates
@@ -188,7 +198,7 @@ impl Memory {
         });
         state.next_id = 1;
         Memory {
-            ring: Arc::new(ring),
+            keys,
             now_ms: AtomicU64::new(START_MS),
             state: Mutex::new(state),
         }
@@ -196,6 +206,10 @@ impl Memory {
 
     pub fn now(&self) -> u64 {
         self.now_ms.load(Ordering::SeqCst)
+    }
+
+    pub fn resume_takes(&self, wait: std::time::Duration) {
+        self.state.lock().resume_takes = wait;
     }
 
     pub fn advance_ms(&self, ms: u64) {
@@ -247,8 +261,28 @@ impl Memory {
         self.state.lock().rate = Some(decision);
     }
 
+    /// The tenant has as many calls open as it may.
+    pub fn crowd(&self) {
+        self.state.lock().is_crowded = true;
+    }
+
     pub fn set_default_network(&self, network: NetworkInput) {
         self.state.lock().default_network = Some(network);
+    }
+
+    /// What each create was counted as starting from, in order.
+    /// The fields requests were refused for, which the qualified SDK release does not send.
+    pub fn refused_fields(&self) -> Vec<String> {
+        self.state.lock().refused_fields.clone()
+    }
+
+    pub fn starts(&self) -> Vec<Startup> {
+        self.state.lock().starts.clone()
+    }
+
+    /// The sources whose network was asked, in order.
+    pub fn network_sources(&self) -> Vec<CreateSource> {
+        self.state.lock().network_sources.clone()
     }
 
     pub fn set_envd(&self, envd: Option<SandboxEnvdUsage>) {
@@ -424,31 +458,41 @@ fn find<'a>(
 }
 
 impl FacadeBackend for Memory {
-    fn key_ring(&self) -> Arc<KeyRing> {
-        Arc::clone(&self.ring)
-    }
+    type Place = ();
 
-    fn authorize(&self, key: &KeyEntry) -> Result<Caller, NativeError> {
+    fn authorize(&self, key: &E2bKey) -> Result<Option<Caller>, NativeError> {
+        let key = std::str::from_utf8(key.as_bytes()).unwrap();
+        let Some((tenant, credential_epoch)) = self.keys.get(key).copied() else {
+            return Ok(None);
+        };
         let s = self.state.lock();
-        if s.revoked.contains(&key.tenant) {
+        if s.revoked.contains(&tenant) {
             return Err(refuse(PublicCode::Forbidden, "the tenant is revoked"));
         }
-        if s.epochs.get(&key.tenant) != Some(&key.credential_epoch) {
+        if s.epochs.get(&tenant) != Some(&credential_epoch) {
             return Err(refuse(
                 PublicCode::Forbidden,
                 "the credential epoch rotated",
             ));
         }
-        Ok(Caller {
-            tenant: key.tenant,
-            credential_epoch: key.credential_epoch,
-        })
+        Ok(Some(Caller {
+            tenant,
+            credential_epoch,
+        }))
     }
 
     fn check_rate(&self, _caller: &Caller, group: RateGroup) -> RateDecision {
         let mut s = self.state.lock();
         s.rate_checks.push(group);
         s.rate.unwrap_or(RateDecision::UNLIMITED)
+    }
+
+    fn enter(&self, _caller: &Caller, _group: RateGroup) -> Result<(), NativeError> {
+        if self.state.lock().is_crowded {
+            return Err(refuse(PublicCode::RateLimited, "too many requests open")
+                .with_retry_after(std::time::Duration::from_secs(1)));
+        }
+        Ok(())
     }
 
     fn now_unix_ms(&self) -> u64 {
@@ -476,12 +520,21 @@ impl FacadeBackend for Memory {
             .ok_or_else(|| refuse(PublicCode::NotFound, &format!("no template {text}")))
     }
 
-    async fn default_network(
+    fn refuses_field(&self, field: &str) {
+        self.state.lock().refused_fields.push(field.to_owned());
+    }
+
+    fn starts_from(&self, startup: Startup) {
+        self.state.lock().starts.push(startup);
+    }
+
+    fn default_network(
         &self,
         _caller: &Caller,
-        _source: &CreateSource,
+        source: &CreateSource,
     ) -> Result<NetworkInput, NativeError> {
-        let s = self.begin("default_network", None, None)?;
+        let mut s = self.begin("default_network", None, None)?;
+        s.network_sources.push(source.clone());
         Ok(s.default_network.clone().unwrap_or_else(|| {
             NetworkInput::new(
                 EgressMode::Native,
@@ -566,7 +619,7 @@ impl FacadeBackend for Memory {
         let limit = query.limit.get() as usize;
         let page: Vec<Sandbox> = matching.iter().skip(start).take(limit).cloned().collect();
         let next = (start + limit < matching.len()).then(|| format!("after:{}", start + limit));
-        Ok(SandboxList::new(page, next, Vec::new(), false))
+        Ok(SandboxList::new(page, next, 0, false))
     }
 
     async fn kill(
@@ -646,7 +699,11 @@ impl FacadeBackend for Memory {
         key: IdempotencyKey,
     ) -> Result<Sandbox, NativeError> {
         let now = self.now();
-        let mut s = self.begin("resume", Some(sandbox), Some(&key))?;
+        let wait = self
+            .begin("resume", Some(sandbox), Some(&key))?
+            .resume_takes;
+        tokio::time::sleep(wait).await;
+        let mut s = self.state.lock();
         let record = find(&mut s, caller, sandbox)?;
         match record.state {
             SandboxState::Paused
@@ -876,6 +933,7 @@ pub fn operation(state: OperationState, error: Option<(&str, bool)>) -> Operatio
         request_id: Default::default(),
         sandbox_ids: None,
         retry_after_ms: retryable.then_some(2_500),
+        replicated_at_ms: None,
     });
     op
 }

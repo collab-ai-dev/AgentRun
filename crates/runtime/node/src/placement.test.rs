@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 use agentrun_identity::{OperationId, Uuid};
 use agentrun_launch::{Charge, MemoryReading, RefusalCode};
 use agentrun_node_store::NodeState;
-
-use super::{
-    ActorEvent, ActorSettings, OfferClaim, OfferView, PlacementActor, TicketEnd, TicketRequest,
+use agentrun_placement_actor::{
+    ActorEvent, ActorSettings, OfferClaim, OfferView, PlacementActor, TicketEnd,
 };
+
+use super::TicketRequest;
 use crate::entry::warm::warm_request;
 use crate::testing::{FakeDriver, FakeNode, sandbox, tenant};
 
@@ -356,16 +357,34 @@ fn no_more_is_offered_than_the_host_s_memory_holds() {
         available_bytes: kept + 2 * one + one / 2,
         ..MemoryReading::default()
     });
-    let mut made = 0;
+    let mut made = Vec::new();
     for _ in 0..4 {
         let mut request = ticket(&node, op(), 1);
         request.charge = small(1);
-        made += offers(&actor.enqueue(request, now, 10).unwrap()).len();
+        made.extend(offers(&actor.enqueue(request, now, 10).unwrap()));
     }
-    assert_eq!(made, 2);
-    // A create that redeems its offer keeps the memory it was promised.
+    assert_eq!(made.len(), 2);
     let held = actor.held();
     assert_eq!(held, (4, 2));
+    // A create that redeems its offer has the memory it was promised, whatever was read since;
+    // the others are offered nothing more.
+    engine.record_memory(&MemoryReading {
+        total_bytes: 256 * GIB,
+        available_bytes: kept,
+        ..MemoryReading::default()
+    });
+    for offer in &made {
+        drop(actor.redeem(&claim(offer), now).unwrap());
+    }
+    assert!(offers(&actor.run(now)).is_empty());
+    assert_eq!(actor.held(), (2, 0));
+    // The host's memory is back: whoever waited is offered it.
+    engine.record_memory(&MemoryReading {
+        total_bytes: 256 * GIB,
+        available_bytes: kept + 8 * one,
+        ..MemoryReading::default()
+    });
+    assert_eq!(offers(&actor.run(now)).len(), 2);
 }
 
 #[test]
@@ -545,17 +564,42 @@ fn the_tenant_s_ticket_places_are_bounded() {
 }
 
 #[test]
-fn an_offer_s_ttl_differs_by_its_operation() {
-    let settings = ActorSettings::default();
-    let mut seen = std::collections::BTreeSet::new();
-    for _ in 0..64 {
-        let operation = op();
-        let ttl = super::offer_ttl(&settings, &operation);
-        assert!((1_800..=2_200).contains(&ttl.as_millis()));
-        assert_eq!(super::offer_ttl(&settings, &operation), ttl);
-        seen.insert(ttl);
+fn a_ticket_with_a_live_offer_takes_no_place_among_those_that_wait() {
+    let node = FakeNode::new();
+    let actor = PlacementActor::new(
+        node.engine().clone(),
+        ActorSettings {
+            tickets: 1,
+            tickets_per_scheduler: 1,
+            tickets_per_tenant: 1,
+            offers_per_turn: 1,
+            offer_jitter: Duration::ZERO,
+            ..ActorSettings::default()
+        },
+    );
+    actor.subscribe(SCHEDULER);
+    let now = Instant::now();
+    let queue = |request| actor.enqueue(request, now, 10);
+    for offered in 1..=3 {
+        let events = queue(ticket(&node, op(), 1)).unwrap();
+        assert_eq!(offers(&events).len(), 1);
+        assert_eq!(actor.held(), (offered, offered));
     }
-    assert!(seen.len() > 32);
+    // Room for no other: the next one waits, in the one place there is.
+    let mut large = ticket(&node, op(), 1);
+    large.charge = node.engine().settings().ceiling;
+    assert!(offers(&queue(large).unwrap()).is_empty());
+    assert_eq!(
+        queue(ticket(&node, op(), 1)).unwrap_err().code(),
+        RefusalCode::NodeBusy
+    );
+    // The scheduler leaves: its offers go, and its tickets wait again.
+    actor.unsubscribe(SCHEDULER, now);
+    assert_eq!(actor.held(), (4, 0));
+    assert_eq!(
+        queue(ticket(&node, op(), 1)).unwrap_err().code(),
+        RefusalCode::NodeBusy
+    );
 }
 
 #[test]
@@ -792,6 +836,18 @@ fn a_ticket_the_node_could_never_serve_leaves_nothing_behind() {
         );
     }
     assert_eq!(actor.queue(), (revision, 0, 0), "nothing is remembered");
+}
+
+/// A placement that stopped at a failed check starts nothing more: every scheduler hears it as it
+/// hears of a drain, and none asks the node again.
+#[test]
+fn a_node_whose_placement_stopped_says_it_takes_no_create() {
+    let node = FakeNode::new();
+    let draining = |stopped| node.engine().node_standing(stopped).0.draining;
+    assert!(!draining(false));
+    assert!(draining(true));
+    node.engine().hold_drain("maintenance").unwrap();
+    assert!(draining(false));
 }
 
 /// Whichever of an offer and the end of its scheduler's channel comes first, the room is back

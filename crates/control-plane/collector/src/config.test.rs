@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use agentrun_internal_api::models::CondemnationMode;
+use agentrun_tls::PeerGuard as _;
 
 use super::*;
 
@@ -11,8 +12,23 @@ id = "o1"
 root = "/var/lib/agentrun/origin"
 "#;
 
+/// Every configuration names them, and no check reads them.
+const TOKENS: &str = r#"
+store_token_file = "/etc/agentrun-collector/store.token"
+node_control_token_file = "/etc/agentrun-collector/nodes.tokens"
+"#;
+
 fn parse(text: &str) -> Result<CollectorConfig, CollectorError> {
-    CollectorConfig::parse(text, Path::new("collector.toml"))
+    CollectorConfig::parse(&format!("{TOKENS}{text}"), Path::new("collector.toml"))
+}
+
+#[test]
+fn the_token_files_are_required() {
+    let error = CollectorConfig::parse(ORIGIN, Path::new("collector.toml")).unwrap_err();
+    assert!(
+        format!("{error:?}").contains("store_token_file"),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -25,7 +41,7 @@ fn the_defaults_are_the_documented_ones() {
     assert_eq!(c.lease_ttl_secs, 60);
     assert_eq!(c.min_object_age_secs, 86_400);
     assert_eq!(c.max_candidates, 10_000);
-    assert_eq!(c.call_timeout_secs, 10);
+    assert_eq!(c.call_timeout_secs, 20);
     assert_eq!(c.delete_concurrency, 16);
     assert_eq!(c.node_concurrency, 16);
     assert_eq!(config.metrics.listen.to_string(), "127.0.0.1:2673");
@@ -39,7 +55,7 @@ fn every_setting_is_read() {
         r#"
 store_url = "https://store.cell:2671"
 [collector]
-mode = "enforce"
+mode = "observe"
 interval_secs = 30
 lease_ttl_secs = 90
 min_object_age_secs = 3600
@@ -47,21 +63,36 @@ max_candidates = 50000
 call_timeout_secs = 5
 delete_concurrency = 4
 node_concurrency = 8
+[node_addresses]
+require_tls = true
+allowed_cidrs = ["10.0.0.0/8"]
+require_name = true
 [metrics]
 listen = "0.0.0.0:9000"
+token_file = "/etc/agentrun-collector/scraper.token"
 [tls]
-certificate = "/etc/agentrun-cp/tls/cert.pem"
-key = "/etc/agentrun-cp/tls/key.pem"
-ca = "/etc/agentrun-cp/tls/ca.pem"
+certificate = "/etc/agentrun-collector/cert.pem"
+key = "/etc/agentrun-collector/key.pem"
+ca = "/etc/agentrun-collector/ca.pem"
 {ORIGIN}"#
     );
     let config = parse(&text).unwrap();
-    assert_eq!(config.collector.mode, CondemnationMode::Enforce);
+    assert_eq!(config.collector.mode, CondemnationMode::Observe);
     assert_eq!(config.collector.lease_ttl().as_secs(), 90);
     assert_eq!(config.collector.min_object_age().as_secs(), 3600);
     assert_eq!(config.collector.call_timeout().as_secs(), 5);
     assert_eq!(config.collector.interval().as_secs(), 30);
+    let nodes = config.stated_nodes().unwrap();
+    assert!(nodes.addresses().require_tls);
+    assert_eq!(nodes.addresses().allowed.len(), 1);
+    let demand = nodes
+        .demand(&"https://10.0.0.1:1".parse().unwrap())
+        .unwrap();
+    assert!(demand.name.is_some(), "no node was told");
     assert_eq!(config.metrics.listen.port(), 9000);
+    let access = config.metrics.access();
+    access.check(config.metrics.listen).unwrap();
+    assert!(access.token_file.unwrap().ends_with("scraper.token"));
     let files = config.tls.unwrap().files();
     assert!(files.key.ends_with("key.pem"));
 }
@@ -75,6 +106,14 @@ fn an_unknown_key_is_refused() {
     ));
     let text = format!("colour = 1\n{ORIGIN}");
     assert!(parse(&text).is_err());
+}
+
+#[test]
+fn a_collector_that_deletes_is_refused() {
+    let text = format!("[collector]\nmode = \"enforce\"\n{ORIGIN}");
+    let refused = parse(&text).unwrap_err();
+    assert!(matches!(refused, CollectorError::InvalidConfig { .. }));
+    assert!(refused.to_string().contains("enforce"), "{refused}");
 }
 
 #[test]
@@ -127,6 +166,43 @@ fn an_https_store_needs_an_identity() {
         parse(&text),
         Err(CollectorError::InvalidConfig { .. })
     ));
+}
+
+#[test]
+fn a_token_leaves_the_host_in_cleartext_only_by_name() {
+    let remote = "store_url = \"http://store:2671\"";
+    let error = parse(&format!("{remote}\n{ORIGIN}")).unwrap_err();
+    assert!(error.to_string().contains("cleartext"), "{error}");
+    let named = format!("{remote}\nstore_transport = \"trusted-proxy\"\n{ORIGIN}");
+    assert!(parse(&named).is_ok());
+    let unknown = format!("{remote}\nstore_transport = \"cleartext\"\n{ORIGIN}");
+    assert!(parse(&unknown).is_err());
+}
+
+#[test]
+fn where_the_nodes_may_be_follows_the_way_to_the_store() {
+    let rule = |text: &str| {
+        let config = parse(&format!("{text}\n{ORIGIN}")).unwrap();
+        config.stated_nodes().unwrap().addresses().as_ref().clone()
+    };
+    // A store on this host is the cell of a developer, with its nodes beside it.
+    let beside = rule("");
+    assert!(beside.own_host && !beside.require_tls);
+    let tls = "store_url = \"https://store.cell:2671\"";
+    let files = "[tls]\ncertificate = \"/c\"\nkey = \"/k\"\nca = \"/a\"";
+    let far = rule(&format!("{tls}\n{files}"));
+    assert!(!far.own_host && far.require_tls);
+    let vouched = rule(&format!(
+        "{tls}\n[node_addresses]\nrequire_tls = false\n{files}"
+    ));
+    assert!(!vouched.require_tls);
+
+    let bad = format!("[node_addresses]\nallowed_cidrs = [\"10.0.0.0/33\"]\n{ORIGIN}");
+    let refused = parse(&bad).unwrap_err().to_string();
+    assert!(
+        refused.contains("node_addresses.allowed_cidrs"),
+        "{refused}"
+    );
 }
 
 #[test]

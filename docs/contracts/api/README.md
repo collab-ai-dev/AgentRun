@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The native public API: its surfaces and resources, the rules every route keeps, authentication, headers, idempotency, synchronous answers and operations, events, pagination, units, rate limits, versioning, and how it relates to the standalone node and the E2B facade |
 | Owner area | contracts |
 | Depends on | [contracts/README.md](../README.md), [contracts/errors.md](../errors.md), [contracts/identity.md](../identity.md), [inventories/api-lessons.md](../../inventories/api-lessons.md) |
@@ -23,7 +23,7 @@ one difference in shape is sandbox-lab's: a standalone fork answers `201` with i
 
 | Resource | Routes | Page |
 |---|---|---|
-| Sandboxes | `POST /v1/sandboxes`, `GET /v1/sandboxes`, `GET`, `PATCH`, `DELETE /v1/sandboxes/{id}`, actions `:pause`, `:resume`, `:snapshot`, `:fork`, `:rollback`, `:resize`, `:touch`, `:template`; `environment`, `application`, `network-policy`, `usage`, `diagnostics`, `exports`, `connect`, `ingress` | [sandboxes.md](sandboxes.md) |
+| Sandboxes | `POST /v1/sandboxes`, `GET /v1/sandboxes`, `GET`, `PATCH`, `DELETE /v1/sandboxes/{id}`, actions `:pause`, `:resume`, `:snapshot`, `:fork`, `:rollback`, `:resize`, `:touch`, `:template`; `environment`, `application`, `network-policy`, `usage`, `diagnostics`, `exports`, `connect`, `ingress`, `ports/{port}/ticket` | [sandboxes.md](sandboxes.md) |
 | Operations | `GET /v1/operations/{id}`, `GET /v1/operations/{id}/events` | [Operations](#synchronous-answers-and-operations) |
 | Snapshots | `GET /v1/snapshots`, `GET`, `DELETE /v1/snapshots/{artifact_id}` | [sandboxes.md](sandboxes.md#snapshots) |
 | Templates | `GET /v1/templates`, `PUT`, `GET`, `DELETE /v1/templates/{owner}/{name}`, `GET .../versions`, `POST .../startup`, `PUT`, `GET`, `DELETE .../distribution` | [templates.md](templates.md) |
@@ -93,7 +93,7 @@ One rule for the public API, the standalone node and the guest agent:
 | Request | `Idempotency-Key` |
 |---|---|
 | `POST /v1/sandboxes` (create) | **None**: every create mints a fresh sandbox ID; a failed create names its attempts in `sandbox_ids`, and a delete of each is safe |
-| Ticket issue (`connect`, `ingress`) | None: issuing has no effect to repeat |
+| Ticket issue (`connect`, `ingress`, `ports/{port}/ticket`) | None: issuing has no effect to repeat |
 | `PUT /v1/templates/{owner}/{name}` | None: content-idempotent; the same content answers the version that holds it ([templates.md](templates.md)) |
 | Every other mutation | **Required** |
 
@@ -102,41 +102,59 @@ One rule for the public API, the standalone node and the guest agent:
 
 - A repeat with the same key and the same **semantic digest** of the request (the canonical request digest of
 [contracts/identity.md](../identity.md#canonical-request-digest)) replays the first answer with `Idempotency-Replayed: true`; another
-digest is `409 idempotency_conflict`.
+digest is `409 idempotency_conflict`. A repeat that comes after the sandbox was paused, moved or ended still finds what the first
+request began.
 
 - The answer is kept by whoever owns the operation: the owner node's journal for a node mutation, for
 `lifecycle.terminal_retention_secs` (86,400) after it ends; the control store for a cluster operation, for
-`operations.retention_secs` (604,800; design goal, not measured). A key presented after its retention is a new operation.
+7 days (a constant; design goal, not measured). A key presented after its retention is a new operation.
 
-- Template and policy versions are also **content-idempotent**: a `PUT` of the same content answers `200` with the version that holds it.
+- Template and policy versions are also **content-idempotent**: a `PUT` of the same content answers `200` with the version that holds it. A template version published with the memory of its source is not such an answer: it is another version than its disk alone.
 
 ## Synchronous answers and operations
 
 | Route | Answer |
 |---|---|
-| Create | `201` with the record once the guest is ready; the caller waits at most `timeout_secs` (default and ceiling `placement.create_wait_timeout_secs`, 60) |
-| Local pause, resume (local or archived), rollback, resize, touch, patch, kill, delete, snapshot | `200` with the record; an archived resume whose restore outlasts the caller's wait answers `503 restoring`, retryable, and a retry joins it |
+| Create | `201` with the record once the guest is ready; the caller waits at most `timeout_secs` (default and ceiling `placement.create_wait_timeout_secs`, 60, and [what the start is known to need](../../lifecycle/create.md#cluster-side-managed-cell)) |
+| Local pause, resume (local or archived), rollback, resize, touch, patch, kill, delete, snapshot | `200` with the record; an archived resume whose restore outlasts the caller's wait answers `503 restoring`, retryable, and a retry joins it, as does the resume of any other caller. Meanwhile a read answers the state `restoring` with `archived: true`, and every other verb `503 restoring` |
 | Archived pause, fork, template publication, template startup, toolkit build, migration | `202` with an operation resource; `Location` names `/v1/operations/{id}`. On a standalone node a fork answers `201` with `{operation_id, sandboxes}` once every child settled, and the node serves no operations route ([lifecycle/snapshot-fork.md](../../lifecycle/snapshot-fork.md#fork-on-a-standalone-node)) |
 
 `GET /v1/operations/{id}` answers the operation's snapshot: `operation_id`, `kind`, `state` (`accepted`, `running`, `succeeded`,
-`failed`, `cancelled`), `revision`, the resource it acts on, its result or its error, and `created_at_ms`, `updated_at_ms`.
-`GET /v1/operations/{id}/events` is a server-sent event stream of **the operation's latest snapshot**: the store keeps one row per operation and no
-history, so the stream polls it every second and sends `event: operation` with `id` the revision whenever the revision moved by one, a keep-alive
-comment otherwise (and every 15 s), and `event: revision_gap` followed by the stream's end when more than one revision passed between two polls. An
-end state does not end the stream. `Last-Event-ID` (a u64, 0 when absent) is checked once at the open: a revision above the current one, or a nonzero
-one more than one behind, answers `409 revision_gap`; the client then refetches the snapshot. A cluster operation is kept `operations.retention_secs` after it ends.
+`failed`, `cancelled`), `revision`, the resource it acts on, its result or its error, and `created_at_ms`, `updated_at_ms`. A fork that asked for children also has `fork`, in
+every state: `requested`, `ready`, `failed` and `pending` children, `ready_nodes` and `max_ready_per_node` (how the ready ones are spread over
+nodes, two incarnations of a node being one; no node is named), and `failures`, the failed children counted by public code and `retryable`.
+A template's publication and its startup build name in `result.template` the version they are of (`owner`, `name`, `version`, `artifact_id`)
+and the checkpoint they made (`startup_artifact_id`): two builds of one name at once each name their own version.
+`GET /v1/operations/{id}/events` is a server-sent event stream of **the operation's latest snapshot**: `event: operation` with `id` the
+revision whenever a newer snapshot was read, and a keep-alive comment after 15 s of silence. The store keeps one row per operation and no
+history, so a snapshot replaces the ones before it and a stream may skip a revision. A replica reads the operations that have a stream once a
+second, up to 512 in one read of the store, whatever the number of streams. A stream ends:
+
+- after the snapshot of an end state;
+- 30 minutes after its open, and when the replica stops;
+- when the credential it was opened with is no longer admitted, asked at each event and each keep-alive.
+
+A client that has seen no end state opens the stream again with `Last-Event-ID` (a u64, 0 when absent). A revision above the current one
+answers `409 revision_gap`: the client refetches the snapshot. The revision of an end state answers `204`: nothing follows. A replica holds at
+most `api_server.event_streams_per_tenant` (64) streams of one tenant and `api_server.event_streams_max` (4,096) in all; past either, an open
+answers `429 rate_limited` with `Retry-After`. A cluster operation is kept 7 days after it ends.
 
 ## Rate limits
 
 A tenant's `rate_limits` give each route group a GCRA budget (`rate` requests a `period_secs`, with a `burst`): `list` (the
-list `GET`s), `read` (every other `GET`), `create` (create and `:fork`), `delete` (every `DELETE`), `ticket` (`:connect` and
-`:ingress`), `pause_per_sandbox` (`:pause`, a budget per sandbox), and `mutate` (every other `POST`, `PUT` and `PATCH`). Each replica checks a request
-after authentication and before its handler, in its own memory, holding the rate and burst divided by `placement.replicas` (the burst never
+list `GET`s), `read` (every other `GET`), `create` (create and `:fork`), `delete` (every `DELETE`), `ticket` (the three
+ticket routes), `pause_per_sandbox` (`:pause`, a budget per sandbox), and `mutate` (every other `POST`, `PUT` and `PATCH`). Each replica checks a request
+after authentication and before its handler, in its own memory, holding the rate and burst divided by the number of replicas (the burst never
 below one; a pause budget is not divided): **no limiter is shared across replicas**, and the cell-wide rate is the budget when traffic
 spreads over the replicas ([control-plane/api-servers.md](../../control-plane/api-servers.md#rate-limits)). A request past its budget answers
 `429 rate_limited` ("retry after N s") with `Retry-After`; in the enforced mode every checked answer carries the `RateLimit-*` headers;
 `mode = "shadow"` counts and admits and sends no `RateLimit-*` header and never `Retry-After`. A reload installs new budgets at
 once, counting what the old budget admitted within its window again at the new rate, so a reload gives no free burst.
+A replica keeps the pause budgets of at most 65,536 sandboxes of a tenant: a pause past them, or of an ID that is another tenant's, draws on `mutate`.
+
+**Open requests.** `max_in_flight = {create, other}` bounds the requests a tenant has open at one replica: creates and forks, and every other request
+but the event streams. Both are 1,024 for a tenant that names none, are not divided by the replicas, and hold in shadow mode too. A request past its
+bound answers `429 rate_limited` with `Retry-After: 1`, after its rate was checked and spent.
 
 **The budget.** `{rate > 0, burst? (the rate by default, > 0), period_secs? (1 by default, 1 to 3,600)}`; a pause budget is
 `{limit > 0, period_secs 1 to 3,600}` with a burst of its limit. A group the tenant does not name, or a tenant with no

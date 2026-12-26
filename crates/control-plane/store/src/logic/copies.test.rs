@@ -5,10 +5,13 @@ use agentrun_identity::{ObjectDigest, Uuid};
 use super::*;
 use crate::backend::sqlite::SqliteDatabase;
 use crate::backend::{Access, Database, ManualClock};
-use crate::call::run;
+use crate::error::StoreError;
+use crate::{CallBounds, Store};
 
-fn database() -> Database {
-    Database::Sqlite(SqliteDatabase::open_in_memory(Arc::new(ManualClock::new(1_000))).unwrap())
+fn database() -> Store {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let db = Database::Sqlite(SqliteDatabase::open_in_memory(clock).unwrap());
+    Store::new(db, CallBounds::default())
 }
 
 fn name(seed: u8) -> ObjectName {
@@ -24,33 +27,26 @@ fn copy(ms: u64, tail: u8) -> CopyId {
     CopyId::from_uuid(Uuid::from_bytes(bytes))
 }
 
-fn row(db: &Database, origin: &str, key: &str, object: &str, state: &str) {
+fn row(db: &Store, origin: &str, key: &str, object: &str, state: &str) {
     let (origin, key, object, state) = (
         origin.to_owned(),
         key.to_owned(),
         object.to_owned(),
         state.to_owned(),
     );
-    run(db, Access::Write, &|tx| {
-        tx.insert(&Row::new(
-            Table::ArtifactCopies,
-            vec![
-                Value::text(&origin),
-                Value::text(&key),
-                Value::text(&object),
-                Value::Null,
-                Value::text(&state),
-            ],
-        )?)
+    db.call_blocking(Access::Write, &|tx| {
+        tx.insert(&super::row(&origin, &key, &object, None, &state, 1)?)
     })
     .unwrap();
 }
 
-fn ask(db: &Database, origin: &str, names: &[ObjectName]) -> Vec<Option<String>> {
+fn ask(db: &Store, origin: &str, names: &[ObjectName]) -> Vec<Option<String>> {
     let request = OriginCopiesRequest {
         names: names.iter().map(ToString::to_string).collect(),
     };
-    let answer = run(db, Access::Read, &|tx| present(tx, origin, &request)).unwrap();
+    let answer = db
+        .call_blocking(Access::Read, &|tx| present(tx, origin, &request))
+        .unwrap();
     assert_eq!(answer.copies.len(), names.len());
     for (item, name) in answer.copies.iter().zip(names) {
         assert_eq!(
@@ -96,42 +92,6 @@ fn a_name_answers_its_newest_present_copy_on_its_origin_alone() {
 }
 
 #[test]
-fn an_object_a_condemnation_took_whole_answers_none() {
-    let db = database();
-    let a = name(4);
-    let present_copy = copy(5_000, 3);
-    row(
-        &db,
-        "o1",
-        &copy_key(&a.to_string(), &present_copy),
-        &a.to_string(),
-        "present",
-    );
-    row(
-        &db,
-        "o1",
-        &format!("blobs/{a}"),
-        &a.to_string(),
-        "condemned",
-    );
-    assert_eq!(ask(&db, "o1", &[a]), vec![None]);
-    // A kept object's row is present again: its copies answer.
-    run(&db, Access::Write, &|tx| {
-        let mut row = tx
-            .get(
-                Table::ArtifactCopies,
-                &[Value::text("o1"), Value::text(format!("blobs/{a}"))],
-                Lock::Update,
-            )?
-            .unwrap();
-        row.set("state", "present")?;
-        tx.update(&row)
-    })
-    .unwrap();
-    assert_eq!(ask(&db, "o1", &[a]), vec![Some(present_copy.to_string())]);
-}
-
-#[test]
 fn a_row_that_names_no_copy_of_the_name_is_ignored() {
     let db = database();
     let a = name(5);
@@ -169,7 +129,9 @@ fn a_lookup_names_object_names_within_its_bound() {
             .collect(),
     ] {
         let request = OriginCopiesRequest { names };
-        let refused = run(&db, Access::Read, &|tx| present(tx, "o1", &request)).unwrap_err();
+        let refused = db
+            .call_blocking(Access::Read, &|tx| present(tx, "o1", &request))
+            .unwrap_err();
         assert_eq!(
             refused.refusal(),
             Some(Refusal::InvalidRequest),
@@ -179,7 +141,7 @@ fn a_lookup_names_object_names_within_its_bound() {
 }
 
 #[test]
-fn many_names_are_read_in_chunks_and_answered_in_order() {
+fn many_names_are_answered_in_the_order_asked() {
     let db = database();
     let names: Vec<ObjectName> = (0..1_200u32)
         .map(|i| {
@@ -204,33 +166,6 @@ fn many_names_are_read_in_chunks_and_answered_in_order() {
     }
 }
 
-#[test]
-fn recording_a_present_copy_is_idempotent_and_never_revives_a_condemned_one() {
-    let db = database();
-    let a = name(6);
-    let first = copy(1_000, 4);
-    for _ in 0..2 {
-        run(&db, Access::Write, &|tx| {
-            record_present(tx, "o1", &a.to_string(), &first, "art")
-        })
-        .unwrap();
-    }
-    assert_eq!(ask(&db, "o1", &[a]), vec![Some(first.to_string())]);
-    let condemned = copy(2_000, 5);
-    row(
-        &db,
-        "o1",
-        &copy_key(&a.to_string(), &condemned),
-        &a.to_string(),
-        "condemned",
-    );
-    let refused = run(&db, Access::Write, &|tx| {
-        record_present(tx, "o1", &a.to_string(), &condemned, "art")
-    })
-    .unwrap_err();
-    assert_eq!(refused.refusal(), Some(Refusal::LifecycleConflict));
-}
-
 fn bound(name: &ObjectName, copy: &CopyId, new: bool) -> ObjectCopyRef {
     ObjectCopyRef {
         name: name.to_string(),
@@ -246,20 +181,20 @@ fn a_transition_binds_its_new_copies_present_and_refuses_a_reused_one_not_presen
     let (first, second) = (copy(1_000, 1), copy(2_000, 2));
     // A new copy gets a present row; binding it again keeps it.
     for _ in 0..2 {
-        run(&db, Access::Write, &|tx| {
-            bind(tx, "origin-a", &[bound(&a, &first, true)], "art-1")
+        db.call_blocking(Access::Write, &|tx| {
+            bind(tx, "origin-a", &[bound(&a, &first, true)], None, "art-1")
         })
         .unwrap();
     }
     assert_eq!(ask(&db, "origin-a", &[a]), vec![Some(first.to_string())]);
     // A reused copy that is present binds; one with no row, or condemned, refuses.
-    run(&db, Access::Write, &|tx| {
-        bind(tx, "origin-a", &[bound(&a, &first, false)], "art-2")
+    db.call_blocking(Access::Write, &|tx| {
+        bind(tx, "origin-a", &[bound(&a, &first, false)], None, "art-2")
     })
     .unwrap();
     assert!(
-        run(&db, Access::Write, &|tx| {
-            bind(tx, "origin-a", &[bound(&b, &second, false)], "art-2")
+        db.call_blocking(Access::Write, &|tx| {
+            bind(tx, "origin-a", &[bound(&b, &second, false)], None, "art-2")
         })
         .is_err()
     );
@@ -270,20 +205,30 @@ fn a_transition_binds_its_new_copies_present_and_refuses_a_reused_one_not_presen
         &b.to_string(),
         "condemned",
     );
-    assert!(
-        run(&db, Access::Write, &|tx| {
-            bind(tx, "origin-a", &[bound(&b, &second, true)], "art-3")
+    let refused = db
+        .call_blocking(Access::Write, &|tx| {
+            bind(
+                tx,
+                "origin-a",
+                &[bound(&a, &first, true), bound(&b, &second, true)],
+                None,
+                "art-3",
+            )
         })
-        .is_err(),
-        "a condemned copy never comes back"
-    );
+        .unwrap_err();
+    let StoreError::StaleCopies { objects, .. } = &refused else {
+        panic!("{refused}");
+    };
+    assert_eq!(objects, &[b.to_string()], "the answer names what to repair");
+    assert_eq!(refused.refusal(), Some(Refusal::LifecycleConflict));
     // One object bound twice, and a copy that is no UUID, refuse.
     assert!(
-        run(&db, Access::Write, &|tx| {
+        db.call_blocking(Access::Write, &|tx| {
             bind(
                 tx,
                 "origin-a",
                 &[bound(&a, &first, true), bound(&a, &second, true)],
+                None,
                 "art-4",
             )
         })
@@ -295,12 +240,62 @@ fn a_transition_binds_its_new_copies_present_and_refuses_a_reused_one_not_presen
         new: Some(true),
     };
     assert!(
-        run(&db, Access::Write, &|tx| bind(
+        db.call_blocking(Access::Write, &|tx| bind(
             tx,
             "origin-a",
             std::slice::from_ref(&bad),
+            None,
             "art-5"
         ))
         .is_err()
     );
+}
+
+#[test]
+fn a_root_is_bound_by_its_own_key_and_refused_once_it_is_taken() {
+    let db = database();
+    let a = name(7);
+    let (first, root_copy) = (copy(1_000, 1), copy(2_000, 2).to_string());
+    let root = format!("roots/{}", name(8));
+    let entries = [bound(&a, &first, true)];
+    let bind_root = || {
+        db.call_blocking(Access::Write, &|tx| {
+            bind(tx, "o1", &entries, Some((&root, &root_copy)), "art")
+        })
+    };
+    bind_root().unwrap();
+    let key = [
+        Value::text("o1"),
+        Value::text(format!("{root}.{root_copy}")),
+    ];
+    db.call_blocking(Access::Write, &|tx| {
+        let mut row = tx.get(Table::ArtifactCopies, &key, Lock::Update)?.unwrap();
+        assert_eq!(row.text("object")?, root);
+        assert_eq!(row.text("state")?, PRESENT);
+        row.set("state", DELETED)?;
+        tx.update(&row)
+    })
+    .unwrap();
+    let refused = bind_root().unwrap_err();
+    assert!(
+        matches!(&refused, StoreError::StaleCopies { objects, .. } if objects == std::slice::from_ref(&root)),
+        "{refused}"
+    );
+}
+
+#[test]
+fn the_key_of_a_copy_a_listing_took_is_the_key_its_upload_wrote() {
+    let copy = copy(1_000, 1);
+    let object = name(1).to_string();
+    assert_eq!(
+        taken_key(&format!("blobs/{object}"), &copy.to_string()),
+        copy_key(&object, &copy)
+    );
+    let root = format!("roots/{object}");
+    assert_eq!(
+        taken_key(&root, &copy.to_string()),
+        format!("{root}.{copy}")
+    );
+    assert_eq!(reach_name(&format!("blobs/{object}")), object);
+    assert_eq!(reach_name(&root), root);
 }

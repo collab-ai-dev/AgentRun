@@ -5,7 +5,10 @@
 mod support;
 
 use agentrun_placement_wire::PLACEMENT;
-use agentrun_placement_wire::placement::v1::{CreateReply, SchedulerFrame};
+use agentrun_placement_wire::placement::v1::{
+    CancelCreateReply, CancelCreateRequest, CreateReply, CreateWithOfferRequest, NodeFrame,
+    QueryOperationReply, QueryOperationRequest, SchedulerFrame, TakeWarmRequest, TryCreateRequest,
+};
 use serde_json::Value;
 
 fn valid(pool: &prost_reflect::DescriptorPool, item: &Value) {
@@ -14,6 +17,28 @@ fn valid(pool: &prost_reflect::DescriptorPool, item: &Value) {
             support::decode_valid::<SchedulerFrame>(pool, item);
         }
         "agentrun.placement.v1.CreateReply" => support::decode_valid::<CreateReply>(pool, item),
+        "agentrun.placement.v1.NodeFrame" => support::decode_valid::<NodeFrame>(pool, item),
+        "agentrun.placement.v1.TryCreateRequest" => {
+            support::decode_valid::<TryCreateRequest>(pool, item)
+        }
+        "agentrun.placement.v1.CreateWithOfferRequest" => {
+            support::decode_valid::<CreateWithOfferRequest>(pool, item)
+        }
+        "agentrun.placement.v1.TakeWarmRequest" => {
+            support::decode_valid::<TakeWarmRequest>(pool, item)
+        }
+        "agentrun.placement.v1.QueryOperationRequest" => {
+            support::decode_valid::<QueryOperationRequest>(pool, item)
+        }
+        "agentrun.placement.v1.QueryOperationReply" => {
+            support::decode_valid::<QueryOperationReply>(pool, item)
+        }
+        "agentrun.placement.v1.CancelCreateRequest" => {
+            support::decode_valid::<CancelCreateRequest>(pool, item)
+        }
+        "agentrun.placement.v1.CancelCreateReply" => {
+            support::decode_valid::<CancelCreateReply>(pool, item)
+        }
         other => panic!("no generated type is checked for {other}"),
     }
 }

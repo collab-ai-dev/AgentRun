@@ -19,17 +19,19 @@ use std::collections::BTreeMap;
 
 use agentrun_cp_store::backend::{Access, Tx};
 use agentrun_cp_store::logic::{
-    anchors, archives, artifacts, copies, network, nodes, notices, operations, templates, tenants,
+    Limits, anchors, archives, artifacts, copies, network, nodes, notices, operations, templates,
+    tenants, toolkits,
 };
 use agentrun_identity::{
     ArtifactId, ArtifactPurpose, CopyId, NodeTag, OperationId, SandboxId, TenantId, Uuid,
 };
 use agentrun_internal_api::models::{
     AnchorCommand, ArchiveCommitOutcome, ArtifactReadyRequest, ArtifactSealRequest,
-    ArtifactStageRequest, NetworkPolicyDocument, NetworkPolicySyncRequest, NodeInstanceKey,
-    NodeRecord, ObjectCopyRef, OperationCreateRequest, OperationLeaseRequest,
-    OperationUpdateRequest, OriginCopiesRequest, StoreArchiveCommit, StoreTemplateDistribution,
-    StoreTemplateRegistration, StoreWarmProfileSet, TenantPolicy,
+    ArtifactStageRequest, CoordinatorPlan, NetworkPolicyDocument, NetworkPolicySyncRequest,
+    NodeForkSourceRequest, NodeInstanceKey, NodeMutationRequest, NodePublishStartup, NodeRecord,
+    ObjectCopyRef, OperationCreateRequest, OperationLeaseRequest, OperationUpdateRequest,
+    OriginCopiesRequest, PublishedStartupPlan, StoreArchiveCommit, StoreTemplateDistribution,
+    StoreTemplateRegistration, StoreWarmProfileSet, TemplatePublishPlan, TenantPolicy,
 };
 use agentrun_scheduling::UnixMs;
 use serde::Serialize;
@@ -37,12 +39,13 @@ use serde_json::{Value, json};
 
 use crate::error::{Result, SimError};
 use crate::mobility::{
-    START_MS, TENANT, artifact, decode, digest, hash, instance, key_json, node_record,
-    restore_spec, uuid,
+    START_MS, TENANT, artifact, copy_of, decode, digest, hash, instance, key_json, new_copy,
+    node_record, restore_spec, root_location, uuid,
 };
 use crate::rng::SimRng;
 use crate::store::SimStore;
 use crate::time::SimClock;
+use crate::workload::Servers;
 
 /// The name the command line gives every cell scenario at once.
 pub const CELL_WORKLOAD: &str = "cell-workload";
@@ -137,11 +140,11 @@ struct Cell {
 }
 
 impl Cell {
-    fn open(scenario: &str, seed: u64) -> Result<Self> {
+    fn open(scenario: &str, seed: u64, servers: &Servers) -> Result<Self> {
         let clock = SimClock::new();
         clock.advance_to(UnixMs(START_MS));
         let mut rng = SimRng::new(seed);
-        let store = SimStore::open(clock.clone(), rng.fork(1))?;
+        let store = servers.store(&clock, rng.fork(1))?;
         let tenant = TenantId::parse(TENANT).map_err(config)?;
         store.register_tenant("tenant-cell", tenant)?;
         let policy: TenantPolicy = decode(json!({
@@ -156,6 +159,18 @@ impl Cell {
             "updated_at": 0
         }))?;
         store.put_policy(&policy)?;
+        // Every registration pins the tools a guest of it boots: the release active from here.
+        let release = decode(json!({"images": [{
+            "system": "linux", "architecture": "x86_64", "flavor": "plain",
+            "digest": format!("sha256:{}", "70".repeat(32)), "size_bytes": 1024, "format": "tools-erofs",
+            "agent_wire": "1.0"
+        }]}))?;
+        store
+            .direct(Access::Write, &|tx| {
+                toolkits::stage(tx, "tools-1", &release)?;
+                toolkits::activate(tx, "tools-1").map(drop)
+            })
+            .map_err(config)?;
         let tags: Vec<String> = ["tagaaaaa", "tagbbbbb", "tagccccc"]
             .iter()
             .map(|t| (*t).to_owned())
@@ -260,7 +275,7 @@ impl Cell {
     }
 
     fn artifact_state(&self, id: &str) -> String {
-        self.read(&|tx| artifacts::read(tx, id, None))
+        self.read(&|tx| artifacts::read(tx, id, None, true))
             .map(|record| view(&record)["state"].as_str().unwrap_or("").to_owned())
             .unwrap_or_else(|_| "absent".to_owned())
     }
@@ -496,7 +511,14 @@ fn fork_across_nodes(cell: &mut Cell, rounds: usize) -> Result<()> {
                 })
             })
             .collect();
-        let create: OperationCreateRequest = decode(json!({
+        let source_id = ArtifactId::of_operation(
+            false,
+            cell.tenant,
+            OperationId::from_uuid(operation),
+            ArtifactPurpose::ForkSource,
+        )
+        .to_string();
+        let mut create: OperationCreateRequest = decode(json!({
             "operation_id": operation.to_string(),
             "tenant_id": TENANT,
             "idempotency_key": format!("fork-{operation}"),
@@ -505,11 +527,25 @@ fn fork_across_nodes(cell: &mut Cell, rounds: usize) -> Result<()> {
             "kind": "fork",
             "requested_completion": "children_terminal",
             "coordinator_plan": null,
-            "artifact_stage": null,
+            "artifact_stage": {
+                "artifact_id": source_id, "tenant_id": TENANT, "created_by": "api",
+                "kind": "snapshot", "parent_id": null, "operation_id": operation.to_string()
+            },
             "children": children,
             "deadline": cell.now() + 600_000
         }))?;
-        if let Err(error) = cell.write(&|tx| operations::create(tx, &create)) {
+        create.coordinator_plan = Some(CoordinatorPlan {
+            source_node: Some(cell.nodes[parent_node].clone()),
+            fork_source_request: Some(NodeForkSourceRequest {
+                mutation: mutation(operation),
+                artifact_id: source_id,
+                ..NodeForkSourceRequest::default()
+            }),
+            ..CoordinatorPlan::default()
+        });
+        if let Err(error) =
+            cell.write(&|tx| operations::create(tx, &create, Limits::default().max_open_operations))
+        {
             cell.violate(format!("a fork was not created: {error}"));
             continue;
         }
@@ -656,6 +692,41 @@ fn fork_across_nodes(cell: &mut Cell, rounds: usize) -> Result<()> {
 
 // ---------------------------------------------------------------- snapshot and rollback
 
+/// The seal and the readiness of the checkpoint `id`, which `operation` staged and `node` made.
+fn checkpoint(
+    id: &str,
+    operation: Uuid,
+    node: &NodeInstanceKey,
+    seed: &str,
+) -> Result<(ArtifactSealRequest, ArtifactReadyRequest)> {
+    let seal = decode(json!({
+        "operation_id": operation.to_string(),
+        "compatibility_fingerprint": "fp",
+        "cpu_template": "t1",
+        "restore_format": {"family": "firecracker", "revision": 1},
+        "agent_wire": "1.0",
+        "memory_base": null,
+        "boot_fingerprint": digest("boot"),
+        "origin": key_json(node)
+    }))?;
+    let (manifest, manifest_digest) = manifest(id, "snapshot", seed)?;
+    let ready = decode(json!({
+        "operation_id": operation.to_string(),
+        "manifest": manifest,
+        "manifest_digest": manifest_digest,
+        "durable_locations": [root_location("o1", &digest(id))],
+        "memory_chain": null,
+        "rootfs_chain": null,
+        "copies": [new_copy(&digest(seed))],
+        "object_digests": [digest(seed)],
+        "object_count": 1,
+        "vcpus": 1,
+        "mem_mib": 512,
+        "disk_mib": 1024
+    }))?;
+    Ok((seal, ready))
+}
+
 fn snapshot_rollback(cell: &mut Cell, rounds: usize) -> Result<()> {
     for round in 0..rounds {
         let id = cell.artifact_id();
@@ -665,29 +736,8 @@ fn snapshot_rollback(cell: &mut Cell, rounds: usize) -> Result<()> {
             "artifact_id": id, "tenant_id": TENANT, "created_by": "api",
             "kind": "snapshot", "parent_id": null, "operation_id": operation.to_string()
         }))?;
-        let seal: ArtifactSealRequest = decode(json!({
-            "operation_id": operation.to_string(),
-            "compatibility_fingerprint": "fp",
-            "cpu_template": "t1",
-            "restore_format": {"family": "firecracker", "revision": 1},
-            "agent_wire": "1.0",
-            "memory_base": null,
-            "boot_fingerprint": digest("boot"),
-            "origin": key_json(&cell.nodes[node])
-        }))?;
-        let (manifest, manifest_digest) = manifest(&id, "snapshot", &format!("snap-{round}"))?;
-        let ready: ArtifactReadyRequest = decode(json!({
-            "operation_id": operation.to_string(),
-            "manifest": manifest,
-            "manifest_digest": manifest_digest,
-            "durable_locations": [format!("origin://o1/roots/{}", digest(&id))],
-            "memory_chain": null,
-            "rootfs_chain": null,
-            "object_digests": [digest(&format!("obj-{id}"))],
-            "vcpus": 1,
-            "mem_mib": 512,
-            "disk_mib": 1024
-        }))?;
+        let seed = format!("snap-{round}");
+        let (seal, ready) = checkpoint(&id, operation, &cell.nodes[node], &seed)?;
         // Each step, its answer perhaps lost and sent again; a rollback asked before readiness
         // finds no ready snapshot.
         let twice = |cell: &mut Cell| if cell.chance(300_000) { 2 } else { 1 };
@@ -732,10 +782,7 @@ fn snapshot_rollback(cell: &mut Cell, rounds: usize) -> Result<()> {
         if held {
             cell.write(&|tx| artifacts::add_ref(tx, &id, &holder, artifacts::refs::ANCHOR))
                 .map_err(config)?;
-            if cell
-                .write(&|tx| artifacts::delete(tx, &id, Some(TENANT)))
-                .is_ok()
-            {
+            if cell.write(&|tx| artifacts::delete(tx, &id, TENANT)).is_ok() {
                 cell.violate(format!("{id}: a snapshot an anchor holds was deleted"));
             } else {
                 cell.count("held snapshot kept");
@@ -743,7 +790,7 @@ fn snapshot_rollback(cell: &mut Cell, rounds: usize) -> Result<()> {
             cell.write(&|tx| artifacts::drop_ref(tx, &id, &holder))
                 .map_err(config)?;
         }
-        match cell.write(&|tx| artifacts::delete(tx, &id, Some(TENANT))) {
+        match cell.write(&|tx| artifacts::delete(tx, &id, TENANT)) {
             Ok(_) => cell.count("deleted"),
             Err(error) => cell.violate(format!(
                 "{id}: a free snapshot's delete was refused: {error}"
@@ -754,7 +801,7 @@ fn snapshot_rollback(cell: &mut Cell, rounds: usize) -> Result<()> {
         }
         // A delete sent again answers the same.
         if cell
-            .write(&|tx| artifacts::delete(tx, &id, Some(TENANT)))
+            .write(&|tx| artifacts::delete(tx, &id, TENANT))
             .is_err()
         {
             cell.violate(format!("{id}: a delete sent again was refused"));
@@ -772,8 +819,9 @@ fn registration(
     id: &str,
     origin: &str,
 ) -> Result<StoreTemplateRegistration> {
+    let layer = digest(&format!("layer-{id}"));
     decode(json!({
-        "runtime": {"system": "linux", "architecture": "x86_64"},
+        "runtime": {"platform": {"os": "linux", "architecture": "x86_64"}, "boot": {"kind": "linux_kernel"}},
         "artifact_id": id,
         "owner": owner,
         "name": name,
@@ -781,8 +829,9 @@ fn registration(
         "backend": "simulated",
         "manifest_digest": digest(&format!("m-{id}")),
         "origin": origin,
-        "durable_location": format!("origin://{origin}/roots/{}", digest(id)),
-        "object_digests": [digest(&format!("layer-{id}"))],
+        "durable_location": format!("origin://{origin}/objects/{layer}.{}", copy_of(&layer)),
+        "copies": [new_copy(&layer)],
+        "object_digests": [layer],
         "virtual_size": 1024
     }))
 }
@@ -1072,7 +1121,7 @@ fn copies_present(cell: &mut Cell, rounds: usize) -> Result<()> {
                 }
             }
             let refs: Vec<ObjectCopyRef> = decode(Value::Array(refs.clone()))?;
-            match cell.write(&|tx| copies::bind(tx, origin, &refs, &artifact_id)) {
+            match cell.write(&|tx| copies::bind(tx, origin, &refs, None, &artifact_id)) {
                 Ok(()) => {
                     for r in &refs {
                         let r = view(r);
@@ -1098,7 +1147,7 @@ fn copies_present(cell: &mut Cell, rounds: usize) -> Result<()> {
         let reuse: Vec<ObjectCopyRef> =
             decode(json!([{"name": picked[0], "copy": never, "new": false}]))?;
         if cell
-            .write(&|tx| copies::bind(tx, origin, &reuse, "art-stray"))
+            .write(&|tx| copies::bind(tx, origin, &reuse, None, "art-stray"))
             .is_ok()
         {
             cell.violate(format!(
@@ -1381,8 +1430,22 @@ fn policy_update(cell: &mut Cell, rounds: usize) -> Result<()> {
 
 // ---------------------------------------------------------------- template publication
 
+/// What names `operation` in the request that its plan sends to a node.
+fn mutation(operation: Uuid) -> NodeMutationRequest {
+    NodeMutationRequest {
+        operation_id: operation,
+        tenant_id: TENANT.to_owned(),
+        ..NodeMutationRequest::default()
+    }
+}
+
 fn template_publication(cell: &mut Cell, rounds: usize) -> Result<()> {
     let mut given: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+    // The version the published sandboxes booted.
+    let base = cell.artifact_id();
+    let request = registration(TENANT, "base", &base, "o1")?;
+    cell.write(&|tx| templates::register(tx, &request))
+        .map_err(config)?;
     for round in 0..rounds {
         let operation = OperationId::from_uuid(cell.fresh());
         let artifact_id = ArtifactId::of_operation(
@@ -1403,7 +1466,7 @@ fn template_publication(cell: &mut Cell, rounds: usize) -> Result<()> {
             ArtifactPurpose::TemplatePublishStartup,
         )
         .to_string();
-        let create: OperationCreateRequest = decode(json!({
+        let mut create: OperationCreateRequest = decode(json!({
             "operation_id": operation.to_string(),
             "tenant_id": TENANT,
             "idempotency_key": format!("publish-{round}"),
@@ -1419,10 +1482,33 @@ fn template_publication(cell: &mut Cell, rounds: usize) -> Result<()> {
             "children": [],
             "deadline": cell.now() + 600_000
         }))?;
+        let mut plan = TemplatePublishPlan {
+            artifact_id: artifact_id.clone(),
+            startup: Some(PublishedStartupPlan {
+                snapshot_artifact_id: startup_id.clone(),
+                ..PublishedStartupPlan::default()
+            }),
+            ..TemplatePublishPlan::default()
+        };
+        plan.request.mutation = mutation(operation.uuid());
+        plan.request.sandbox_id.clone_from(&sandbox);
+        plan.request.source.artifact_id.clone_from(&base);
+        plan.request.startup = Some(NodePublishStartup {
+            snapshot_artifact_id: startup_id.clone(),
+            version_artifact_id: artifact_id.clone(),
+            ..NodePublishStartup::default()
+        });
+        create.coordinator_plan = Some(CoordinatorPlan {
+            source_node: Some(cell.nodes[0].clone()),
+            template_publish: Some(plan),
+            ..CoordinatorPlan::default()
+        });
         // The create, perhaps sent again: one operation, one artifact.
         let sends = if cell.chance(300_000) { 2 } else { 1 };
         for _ in 0..sends {
-            if let Err(error) = cell.write(&|tx| operations::create(tx, &create)) {
+            if let Err(error) = cell
+                .write(&|tx| operations::create(tx, &create, Limits::default().max_open_operations))
+            {
                 cell.violate(format!(
                     "publication {round}: a create was refused: {error}"
                 ));
@@ -1445,6 +1531,19 @@ fn template_publication(cell: &mut Cell, rounds: usize) -> Result<()> {
         if staged != "staging" {
             cell.violate(format!(
                 "publication {round}: the artifact is {staged}, not staged by its operation"
+            ));
+        }
+        // The checkpoint is published before the version that starts from it.
+        let source = cell.nodes[0].clone();
+        let seed = format!("startup-{round}");
+        let (seal, ready) = checkpoint(&startup_id, operation.uuid(), &source, &seed)?;
+        let made = cell.write(&|tx| {
+            artifacts::seal(tx, &startup_id, &seal)?;
+            artifacts::ready(tx, &startup_id, &ready)
+        });
+        if let Err(error) = made {
+            cell.violate(format!(
+                "publication {round}: its checkpoint was refused: {error}"
             ));
         }
         // Its registration, perhaps lost and sent again: the same version.
@@ -1520,9 +1619,10 @@ fn template_publication(cell: &mut Cell, rounds: usize) -> Result<()> {
     Ok(())
 }
 
-/// Runs the cell scenario `scenario` for `rounds` rounds under `seed`.
-pub fn run(scenario: &str, seed: u64, rounds: usize) -> Result<CellReport> {
-    let mut cell = Cell::open(scenario, seed)?;
+/// Runs the cell scenario `scenario` for `rounds` rounds under `seed`, its store on the one of
+/// `servers`.
+pub fn run(scenario: &str, seed: u64, rounds: usize, servers: &Servers) -> Result<CellReport> {
+    let mut cell = Cell::open(scenario, seed, servers)?;
     match scenario {
         "archived-resume" => archived_resume(&mut cell, rounds)?,
         "fork-across-nodes" => fork_across_nodes(&mut cell, rounds)?,

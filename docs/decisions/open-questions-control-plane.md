@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Register. Proposed target design; no implementation exists. |
+| Status | Register. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The gaps the cell's lifecycle, warm stock and registered starts met, with the reading each took |
 | Owner area | decisions |
 | Depends on | [decisions/open-questions.md](open-questions.md), [decisions/register.md](register.md) |
@@ -15,8 +15,8 @@ A part of [open-questions.md](open-questions.md). Each entry is a gap or a confl
 
 [control-plane/templates.md](../control-plane/templates.md#registration) checks "the inline manifest against `manifest_digest`" and refuses a
 backend "the guest runtime's profile does not run", but names neither the digest's bytes nor where the runtime is read. **Reading taken**:
-the digest is SHA-256 over the manifest's canonical JSON; the runtime is the manifest's `runtime` object (system, architecture, flavor), absent
-reads the store's defaults; the virtual size is the manifest's `virtual_size`, else 0. A copy is a UUIDv7 (32 hexadecimal digits) and an
+the digest is SHA-256 over the manifest's canonical JSON; the runtime is the one the root's disk chain document names, which the registration
+carries in `runtime` since the manifest names that document only by its digest; the virtual size is the manifest's `virtual_size`, else 0. A copy is a UUIDv7 (32 hexadecimal digits) and an
 object name an origin object name; the root is bound with the copies.
 
 ### Warm stock of a bare name in a cell
@@ -38,9 +38,9 @@ guest is ready), not the call timeout.
 ### A cell fork's candidates and a snapshot's end
 
 [lifecycle/snapshot-fork.md](../lifecycle/snapshot-fork.md#fork) has the API server rank candidates for each child without naming the rank.
-**Reading taken**: each child names the parent's node first; with `publish` every other admitted node follows, rotated by the slot so the
-children spread; a `spread` moves the children past `max_per_node` to start off the parent's node; a child names at most 8 nodes. A
-snapshot is a fork of no children that always publishes: it completes once its artifact is ready and fails with the fork source's own
+**Reading taken**: the planner of every other start lays the children out one after the other, each with the room of those before it
+taken ([control-plane/scheduling.md](../control-plane/scheduling.md#what-each-replica-keeps)); a child names at most 3 nodes, and the
+parent's node last where no strict `spread` forbids it. A snapshot is a fork of no children that always publishes: it completes once its artifact is ready and fails with the fork source's own
 error or `publication_failed`. Its operation's result names `artifact_id`, and a fork's also names `sandbox_ids` (the children that
 started), where the store recorded no result. A fork source's `disposition_url` names the node by its ID (`node://<node_id>/…`).
 
@@ -102,11 +102,11 @@ now fills; a pin without one is booted only from the pool.
 [artifacts/README.md](../artifacts/README.md#the-manifest-and-content-identity) makes a manifest's digest the SHA-256 of its frozen
 encoding (keys in table order, `parent` kept as `null`), while the API server checked a registration's manifest against its sorted
 canonical JSON, which no real manifest passes, and took the version's disk size from a `virtual_size` member no manifest has. **Reading
-taken**: a registration's value that is an artifact manifest is rebuilt into its one encoding (`Manifest::from_json`: members in any order,
-an absent `parent` read as its `null`, as canonical JSON drops it); a value that is no artifact manifest keeps the canonical-JSON check.
-Each of `lower_manifests` must be an artifact manifest. **Resolved in `specs/`**: `TemplateRegistration.virtual_size` (the root disk's
-bytes, which `publish` reports from the chain document) is what each start of the version is charged at least; a registration without it
-falls back to the manifest's member, else 0, and a node refuses a start below its template's disk.
+taken**: a registration's manifest is rebuilt into its one encoding (`Manifest::from_json`: members in any order, an absent `parent` read as
+its `null`, as canonical JSON drops it), and a value that is no artifact manifest is refused. **Resolved in `specs/`**: the registration
+carries the root's disk chain document as text (`TemplateRegistration.chain`), since a document's bytes are its one spelling and its digest
+is of them; the size that each start of the version is charged at least, its runtime and its layers are read from it. A node refuses a
+start below its template's disk.
 
 ### The VM of a registered template, and the tools pool
 
@@ -201,12 +201,10 @@ counter. It belongs to the node's handling of held condemnations.
 
 ## Found while running a startup build through the cell on Firecracker
 
-### The memory backends of a build and of a local-only create
+### The memory backends of a build
 
 [contracts/node-control.md](../contracts/node-control.md) gives a workload `remote_memory`, the memory backends its start accepts,
-and the internal schema required exactly one. [contracts/api/sandboxes.md](../contracts/api/sandboxes.md) has a create's
-`source_policy: local_only` narrow the tenant's memory backends, whose only member is `device`: a local-only create named none,
-which the schema refused, so every node refused the create as invalid. **Reading taken**: a workload's `remote_memory` holds at
+and the internal schema required exactly one. **Reading taken**: a workload's `remote_memory` holds at
 most one backend and may hold none; the other requests that name memory backends still name one. The startup build's workload
 names the tenant's backends, as a create's does: its recorder restores over a memory device, as a later start of the checkpoint
 may.
@@ -253,3 +251,12 @@ artifact. The `PUT` and `DELETE` answers count them the same way. Each level map
 A node states `hot` by what the pushed level asks of its startup checkpoints. Only at a `full` ask does `hot` mean their
 chains are whole, so only then does it count toward `full`. The answer always lists the four levels, each with its nodes
 named once and in order. A node at two incarnations counts once.
+
+### What a create's source policy may promise
+
+A create could name `source_policy` (`local_only`, or the remote source classes it allows). Only `local_only` had an effect, and only on
+the memory backends: the root was still served or pulled from a remote source, and the other form changed nothing. To keep the promise, a
+node's resolver would skip the classes a start may not use and refuse a start that needs one, and placement would ask for a node that
+holds the template whole. **Reading taken**: neither exists, so a create that names the field is refused as `unsupported_combination`. A
+snapshot restore narrows its memory backends and root realizations with its own two lists. The field stays in the contract for the day the
+resolver reads it. A take of warm stock carries no such field.

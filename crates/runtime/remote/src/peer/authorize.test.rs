@@ -27,7 +27,12 @@ fn membership_admits_the_exact_incarnation_and_waits_for_the_rest() {
     );
     let authorization = Authorization::Membership(Arc::clone(&view));
     assert_eq!(authorization.judge("a", "n1/i1", 1_000), Verdict::Admit);
-    assert_eq!(authorization.judge("a", "n1/i2", 1_000), Verdict::Refuse);
+    assert_eq!(
+        authorization.judge("a", "n1/i2", 1_000),
+        Verdict::Busy,
+        "the node started again, or an old incarnation of it still asks"
+    );
+    assert_eq!(authorization.judge("a", "n2/i1", 1_000), Verdict::Refuse);
     assert_eq!(authorization.judge("c", "n3/i1", 1_000), Verdict::Busy);
     assert_eq!(
         authorization.judge("b", "n2/i1", 1_050),

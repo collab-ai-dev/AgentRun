@@ -32,13 +32,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cell::CellClient;
 use crate::error::{DaemonError, Result, boxed};
-use crate::start::{Progress, RunMode, Step, not_composed, step};
+use crate::start::{LANDLOCK, Progress, RunMode, Step, not_composed, step};
 use crate::systemd::Manager;
 
 /// The remote process's start order.
 pub const START_ORDER: &[Step] = &[
     step("take the descriptors systemd kept"),
     step("check the thread bound against the host's limits"),
+    step(LANDLOCK),
     step("lock the remote lock"),
     step("raise the descriptor limit and mark an I/O flusher"),
     step("build the serving and background runtimes"),
@@ -114,23 +115,23 @@ pub fn own_start_time() -> u64 {
 /// The ublk device plane of a Linux host that qualifies ublk: the host's capabilities decided
 /// for the remote process, the driver's features read, the mark minted in
 /// `pool.ublk.mark_directory`, its starts supplied by the device stock (`pool.ublk`).
-/// Embedded (no host qualification), no plane runs.
+/// Without `probes` (embedded, with no host qualification) no plane runs.
 #[cfg(target_os = "linux")]
 fn device_plane(
     configuration: &NodeConfiguration,
     settings: &ProcessSettings,
-    mode: RunMode,
+    probes: Option<agentrun_capability::ProbeContext>,
 ) -> Result<
     Option<agentrun_remote::driver::stock::StockedPlane<agentrun_remote::driver::ublk::UblkPlane>>,
 > {
     use agentrun_capability::{CapabilityFamily, HostCapabilities, HostProber, Process};
     use agentrun_remote::driver::ahead::{AheadPlane, AheadSettings, StartedAhead};
     use agentrun_remote::driver::stock::{PlaneStock, StockSettings, StockedPlane};
-    if !mode.qualify_host {
+    let Some(probes) = probes else {
         return Ok(None);
-    }
+    };
     let wanted = crate::backend::decided_capabilities(Process::Remote, None, configuration);
-    let prober = HostProber::new(crate::backend::probe_context(Some(configuration)));
+    let prober = HostProber::new(probes);
     let host =
         HostCapabilities::decide(Process::Remote, &wanted, &prober, &CapabilityFamily::new())
             .map_err(boxed("qualify the host"))?;
@@ -327,12 +328,15 @@ static REGISTRY: agentrun_metrics::Registry = agentrun_metrics::Registry::new();
 /// listener cannot bind: a guest's reads never wait on metrics.
 async fn serve_metrics(
     listen: std::net::SocketAddr,
+    access: &agentrun_telemetry::MetricsAccess,
 ) -> Option<(CancellationToken, tokio::task::JoinHandle<()>)> {
     for collection in agentrun_remote::metrics::collections() {
         REGISTRY.register_collection(*collection);
     }
+    agentrun_tls::register_metrics(&REGISTRY);
     let listener = agentrun_telemetry::MetricsListener::bind(
         agentrun_telemetry::MetricsAddress::Tcp(listen),
+        access,
         &REGISTRY,
     )
     .await;
@@ -340,15 +344,7 @@ async fn serve_metrics(
         Ok(listener) => {
             tracing::info!(address = %listen, "the remote process serves its metrics");
             let stop = CancellationToken::new();
-            let cancelled = stop.clone();
-            let served = tokio::spawn(async move {
-                if let Err(error) = listener
-                    .serve(async move { cancelled.cancelled().await })
-                    .await
-                {
-                    tracing::warn!(%error, "the metrics listener ended");
-                }
-            });
+            let served = tokio::spawn(listener.serve(stop.clone().cancelled_owned()));
             Some((stop, served))
         }
         Err(error) => {
@@ -400,6 +396,17 @@ pub fn run(
         Err(error) => return Err(boxed("check the thread bound")(error)),
     }
 
+    // What the probes know of the host's accounts, which the ruleset leaves out.
+    let probes = mode
+        .qualify_host
+        .then(|| crate::backend::probe_context(Some(configuration)));
+    if mode.qualify_host {
+        progress.enter(LANDLOCK);
+        crate::restrict::restrict("remote process", configuration.node.landlock, |abi| {
+            crate::restrict::remote(abi, configuration, &settings)
+        })?;
+    }
+
     progress.enter("lock the remote lock");
     let _lock = ProcessLock::take(&settings.unit.lock_path()).map_err(boxed("take the lock"))?;
 
@@ -426,6 +433,10 @@ pub fn run(
 
     progress.enter("build the serving and background runtimes");
     let runtimes = Runtimes::build(&settings.bounds).map_err(boxed("build the runtimes"))?;
+    let metrics_access = agentrun_telemetry::MetricsAccess {
+        token_file: configuration.remote.metrics_token_file.clone(),
+        is_open: configuration.remote.metrics_open,
+    };
     let device_reads = runtimes.device_reads.handle().clone();
     let background = runtimes.background.handle().clone();
     let shared = &manager;
@@ -434,7 +445,7 @@ pub fn run(
         // Bound before the channel socket, so a process that can be dialled answers its
         // scrapes. A listener that cannot bind is logged and the process serves on without it.
         // No step of the start order: the order is the one a restart is read against.
-        let metrics = serve_metrics(settings.metrics_listen).await;
+        let metrics = serve_metrics(settings.metrics_listen, &metrics_access).await;
         progress.enter("bind the channel socket or take the kept one; send READY=1");
         let listener = match kept {
             Some(fd) => {
@@ -457,7 +468,7 @@ pub fn run(
             &settings,
             listener,
             manager,
-            mode,
+            probes,
             device_reads,
             background,
         )
@@ -466,6 +477,9 @@ pub fn run(
         progress.enter("serve");
         manager.status("serving");
         let watchdog = CancellationToken::new();
+        tokio::spawn(agentrun_tls::keep_identities(
+            watchdog.clone().cancelled_owned(),
+        ));
         let fed = {
             let manager = Arc::clone(manager);
             let service = Arc::clone(process.service());
@@ -505,7 +519,7 @@ async fn start(
     settings: &ProcessSettings,
     listener: tokio::net::UnixListener,
     manager: &Manager,
-    mode: RunMode,
+    probes: Option<agentrun_capability::ProbeContext>,
     device_reads: tokio::runtime::Handle,
     background: tokio::runtime::Handle,
 ) -> Result<RemoteProcess> {
@@ -526,12 +540,12 @@ async fn start(
     let composed = compose(
         settings,
         composition,
-        device_plane(configuration, settings, mode)?,
+        device_plane(configuration, settings, probes)?,
     )
     .await;
     #[cfg(not(target_os = "linux"))]
     let composed = {
-        let _ = mode;
+        let _ = probes;
         compose::<agentrun_remote::compose::NoPlane>(settings, composition, None).await
     };
     let Composed {

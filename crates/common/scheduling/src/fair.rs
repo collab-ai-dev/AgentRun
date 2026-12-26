@@ -211,11 +211,18 @@ impl FairScheduler {
             return Ok(());
         }
         self.capacity = capacity;
+        self.refile_all()
+    }
+
+    /// Files every tenant again. One whose sums do not add up is filed nowhere and stops no
+    /// other; the first such error comes back.
+    fn refile_all(&mut self) -> Result<()> {
         let tenants: Vec<TenantId> = self.tenants.keys().copied().collect();
+        let mut ended = Ok(());
         for tenant in tenants {
-            self.refile(tenant)?;
+            ended = ended.and(self.refile(tenant));
         }
-        Ok(())
+        ended
     }
 
     /// The live capacity.
@@ -387,11 +394,7 @@ impl FairScheduler {
             book.charged.checked_add_assign(&create.request)?;
             count_phase(&mut self.phases, book, charge.phase, true);
         }
-        let tenants: Vec<TenantId> = self.tenants.keys().copied().collect();
-        for tenant in tenants {
-            self.refile(tenant)?;
-        }
-        Ok(())
+        self.refile_all()
     }
 
     /// Queues a create behind the tenant's queue at its arrival.
@@ -639,7 +642,7 @@ impl FairScheduler {
                 continue;
             };
             let usage = book.usage()?;
-            if let Some(operation) = admissible(book, &usage, &self.capacity, room)? {
+            if let Some(operation) = admissible(book, &usage, &self.capacity, room) {
                 return Ok(Some(Decision {
                     tenant: key.tenant,
                     operation,
@@ -677,9 +680,8 @@ impl FairScheduler {
             for entry in book.queue.values().take(1 + FIT_SCAN_LIMIT) {
                 let request = &entry.create.request;
                 if request.fits_in(room)
-                    && book
-                        .terms
-                        .within_max_share(&usage.checked_add(request)?, &self.capacity)
+                    && let Ok(with_it) = usage.checked_add(request)
+                    && book.terms.within_max_share(&with_it, &self.capacity)
                 {
                     return Ok(Some(Decision {
                         tenant: key.tenant,
@@ -694,8 +696,16 @@ impl FairScheduler {
     /// One round: withdraws what no live node holds, admits until the round's room is spent, then
     /// ends the queued creates of tenants at their running limit, also of those that reached it
     /// in this round.
-    pub fn round(&mut self, round: &mut Round) -> Result<RoundGrants> {
+    ///
+    /// What it decided before an error stands and comes back beside it: a grant holds its charge,
+    /// so one that is not carried out would hold it until its create's deadline.
+    pub fn round(&mut self, round: &mut Round) -> (RoundGrants, Result<()>) {
         let mut out = RoundGrants::default();
+        let ended = self.fill(round, &mut out);
+        (out, ended)
+    }
+
+    fn fill(&mut self, round: &mut Round, out: &mut RoundGrants) -> Result<()> {
         for operation in std::mem::take(&mut self.oversized) {
             let entry = self.take_queued(operation)?;
             self.forget_if_idle(entry.create.tenant);
@@ -707,7 +717,14 @@ impl FairScheduler {
                 // `decide` only answers entries the room holds.
                 break;
             }
-            out.grants.push(self.admit(decision.operation)?);
+            match self.admit(decision.operation) {
+                Ok(grant) => out.grants.push(grant),
+                Err(error) => {
+                    // The charge may be there already.
+                    out.grants.extend(self.grant_held(decision.operation));
+                    return Err(error);
+                }
+            }
         }
         for tenant in std::mem::take(&mut self.limited) {
             let operations: Vec<OperationId> = self
@@ -721,7 +738,12 @@ impl FairScheduler {
             }
             self.forget_if_idle(tenant);
         }
-        Ok(out)
+        Ok(())
+    }
+
+    /// The grant of the charge `operation` holds.
+    fn grant_held(&self, operation: OperationId) -> Option<AdmissionGrant> {
+        self.charges.get(&operation)?.entry.grant.clone()
     }
 
     /// Takes the tenants whose terms, load or usage moved since the last call: whoever keeps
@@ -790,20 +812,21 @@ fn admissible(
     usage: &ResourceVector,
     capacity: &ResourceVector,
     room: &ResourceVector,
-) -> Result<Option<OperationId>> {
+) -> Option<OperationId> {
     for entry in book.queue.values().take(1 + FIT_SCAN_LIMIT) {
         let request = &entry.create.request;
         if !request.fits_in(room) {
             continue;
         }
-        if book
-            .terms
-            .within_max_share(&usage.checked_add(request)?, capacity)
-        {
-            return Ok(Some(entry.create.operation));
+        // A sum past what a number holds is past every share.
+        let Ok(with_it) = usage.checked_add(request) else {
+            continue;
+        };
+        if book.terms.within_max_share(&with_it, capacity) {
+            return Some(entry.create.operation);
         }
     }
-    Ok(None)
+    None
 }
 
 #[cfg(test)]

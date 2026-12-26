@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The eight census workloads that hold the argument checks of the IPC, memory, signal, wait and time, process, socket, mount and keyring calls to the guest kernel's answers (`ipc-args-probe`, `mem-args-probe`, `sig-args-probe`, `time-args-probe`, `proc-args-probe`, `net-args-probe`, `mount-args-probe`, `keyring-rules-probe`): every line each one prints, the call behind the line and its answer |
 | Owner area | sentry |
 | Depends on | [sentry/census-probes.md](census-probes.md), [sentry/gates.md](gates.md#the-census), [census/workloads.tsv](census/workloads.tsv), [census/known-differences.tsv](census/known-differences.tsv) |

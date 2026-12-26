@@ -1,10 +1,13 @@
-use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId, Uuid};
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use agentrun_artifact_format::ObjectName;
+use agentrun_identity::{ArtifactId, CopyId, OperationId, SandboxId, TenantId, Uuid};
 use agentrun_internal_api::models as internal;
-use agentrun_node::subsystems::{ArchiveAnswer, ArchiveAttempt};
+use agentrun_node::subsystems::{ArchiveAnswer, ArchiveAttempt, FailedCommit};
 
 use super::{
-    abandon_answer, archive_abandon, archive_fail, commit_answer, committed_expiry, handoff_root,
-    restore_spec,
+    Held, SPEC_KEYS, abandon_answer, archive_abandon, archive_fail, commit_answer,
+    committed_expiry, handoff_root, restore_spec,
 };
 
 fn attempt(operation: Option<OperationId>) -> ArchiveAttempt {
@@ -26,25 +29,58 @@ fn attempt(operation: Option<OperationId>) -> ArchiveAttempt {
 }
 
 #[test]
-fn an_abandon_names_the_attempt_and_a_fail_only_an_operation_s_archive() {
+fn an_abandon_names_the_attempt() {
     let id = Uuid::now_v7();
-    let node_own = attempt(None);
-    let abandon = archive_abandon(&node_own, id);
+    let abandon = archive_abandon(&attempt(None), id);
     assert_eq!(abandon.archive_attempt_id, id);
     assert_eq!(abandon.tenancy, "3");
     assert_eq!(abandon.commit_not_after, 1_000);
-    assert!(archive_fail(&node_own, "lost").is_none());
+}
+
+#[test]
+fn a_failure_names_its_operation_its_reason_and_where_a_handoff_left_the_sandbox() {
+    use agentrun_node::HandoffOutcome as Left;
+    use internal::ArchiveFailure as F;
     let operation = OperationId::from_uuid(Uuid::now_v7());
-    let fail = archive_fail(&attempt(Some(operation)), "lost");
-    assert!(
-        fail.is_some_and(|fail| fail.operation_id == operation.uuid()
-            && fail.failure == internal::ArchiveFailure::PublicationFailed)
-    );
+    let told = |reason: &str, outcome| {
+        let fail = archive_fail(&FailedCommit {
+            operation,
+            sandbox: attempt(None).sandbox,
+            reason: reason.to_owned(),
+            outcome,
+        });
+        assert_eq!(fail.operation_id, operation.uuid());
+        assert_eq!(fail.sandbox_id, attempt(None).sandbox.to_string());
+        assert!(fail.message.contains(reason), "{}", fail.message);
+        (fail.failure, fail.outcome)
+    };
+    for (reason, failure) in [
+        ("publication_failed", F::PublicationFailed),
+        ("resumed", F::Resumed),
+        ("sandbox_ended", F::SandboxEnded),
+    ] {
+        assert_eq!(told(reason, None), (failure, None));
+    }
+    let paused = Some(internal::HandoffOutcome::PausedOnSource);
+    for (reason, failure) in [
+        ("stop_timeout", F::Expired),
+        ("source_failed", F::PublicationFailed),
+        ("not_converging", F::NotConverging),
+        ("aborted", F::Resumed),
+        ("target_failed", F::TargetFailed),
+    ] {
+        let left = Some(Left::PausedOnSource);
+        assert_eq!(told(reason, left), (failure, paused));
+    }
+    let running = Some(internal::HandoffOutcome::RunningOnSource);
+    assert_eq!(told("aborted", Some(Left::RunningOnSource)).1, running);
+    let ended = Some(internal::HandoffOutcome::Ended);
+    assert_eq!(told("aborted", Some(Left::Ended)).1, ended);
 }
 
 #[test]
 fn every_decided_answer_moves_the_archive_and_a_refusal_does_not() {
-    let answer = |outcome| commit_answer(&internal::ArchiveCommitAnswer { outcome });
+    let answer = |outcome| commit_answer(&internal::ArchiveCommitAnswer::new(outcome));
     assert_eq!(
         answer(internal::ArchiveCommitOutcome::Committed),
         Some(ArchiveAnswer::Committed)
@@ -62,12 +98,73 @@ fn every_decided_answer_moves_the_archive_and_a_refusal_does_not() {
         Some(ArchiveAnswer::Expired)
     );
     assert_eq!(answer(internal::ArchiveCommitOutcome::Refused), None);
+    let name = ObjectName::parse(&format!("sha256:{}", "ab".repeat(32))).unwrap();
+    let mut stale = internal::ArchiveCommitAnswer::new(internal::ArchiveCommitOutcome::StaleCopies);
+    assert_eq!(
+        commit_answer(&stale),
+        Some(ArchiveAnswer::StaleCopies(Vec::new())),
+        "only the root's own copy was taken"
+    );
+    stale.stale = Some(vec![name.to_string()]);
+    assert_eq!(
+        commit_answer(&stale),
+        Some(ArchiveAnswer::StaleCopies(vec![name]))
+    );
+    stale.stale = Some(vec!["no object".to_owned()]);
+    assert_eq!(commit_answer(&stale), None, "asked again");
     assert_eq!(
         abandon_answer(&internal::ArchiveAbandonAnswer {
             outcome: internal::ArchiveAbandonOutcome::Committed
         }),
         ArchiveAnswer::Committed
     );
+}
+
+/// A condemnation this incarnation was admitted after: a decided one takes the doomed objects
+/// alone, at their copies, and asks for no claim; an open one names every candidate.
+#[test]
+fn a_registration_s_condemnation_is_held_by_the_copies_it_takes() {
+    let object = |byte: &str| internal::CondemnedObject {
+        key: format!("blobs/sha256:{}", byte.repeat(32)),
+        copies: vec![CopyId::new_v7().to_string()],
+    };
+    let candidates = vec![object("aa"), object("bb")];
+    let mut condemnation = internal::Condemnation {
+        origin_id: "origin-a".to_owned(),
+        condemnation_id: 7,
+        fence: 1,
+        holder: "collector".to_owned(),
+        mode: internal::CondemnationMode::Enforce,
+        state: internal::CondemnationState::Decided,
+        listed_at: 1,
+        deleted_before: 1,
+        candidates: candidates.clone(),
+        candidate_count: 2,
+        doomed: vec![candidates[1].key.clone()],
+        doomed_count: 1,
+        acknowledged: Vec::new(),
+        artifacts: Vec::new(),
+        deleted: false,
+        created_at: 1,
+        decided_at: Some(2),
+        purged_at: None,
+    };
+    let held = Held::of(&condemnation).unwrap();
+    assert!(held.decided);
+    assert_eq!(held.objects.len(), 1);
+    assert_eq!(held.objects[0].key, candidates[1].key);
+    assert_eq!(
+        held.objects[0].copies[0].to_string(),
+        candidates[1].copies[0]
+    );
+
+    condemnation.state = internal::CondemnationState::Recorded;
+    let held = Held::of(&condemnation).unwrap();
+    assert!(!held.decided);
+    assert_eq!(held.objects.len(), 2);
+
+    condemnation.candidates[0].copies = vec!["no copy".to_owned()];
+    assert!(Held::of(&condemnation).is_err());
 }
 
 #[test]
@@ -81,17 +178,52 @@ fn a_restore_specification_keeps_the_record_s_start_and_nothing_of_its_run() {
         created_at: 5,
         expires_at: 9,
         diagnostics: Some(internal::SandboxDiagnosticsRequest::new(true)),
+        envd: Some(internal::SandboxSdkDaemon {
+            user: Some("user".into()),
+            cwd: None,
+        }),
         ..internal::NodeSandboxRecord::default()
     };
     let spec = restore_spec(&record).unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(spec.template_ref, "t0a1b2c3/base:1");
     assert_eq!(spec.cpu_template, "t2");
     assert_eq!(spec.created_at, 5);
+    // The resumed guest runs the SDK daemon that it ran.
+    assert_eq!(spec.envd, record.envd);
     // The resumed run is recorded as its create asked.
     assert_eq!(
         spec.diagnostics,
         Some(internal::SandboxDiagnosticsRequest::new(true))
     );
+}
+
+/// The next node sees nothing of the old run but the specification: every field that both have is
+/// in it, and nothing of the run.
+#[test]
+fn a_restore_specification_has_every_field_that_it_shares_with_the_record() {
+    let fields = |schema: &str| -> std::collections::BTreeSet<String> {
+        let contract = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../specs/openapi/internal.yaml"
+        ));
+        let from = contract.find(&format!("\n    {schema}:\n")).unwrap();
+        let schema = &contract[from + 1..];
+        let schema = schema.split_once("      properties:\n").unwrap().1;
+        let of_schema = schema.lines().take_while(|line| line.starts_with("      "));
+        of_schema
+            .filter_map(|line| line.strip_prefix("        "))
+            .filter(|line| line.starts_with(|c: char| c.is_ascii_lowercase()))
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, _)| name.to_owned())
+            .collect()
+    };
+    let record = fields("NodeSandboxRecord");
+    let specification = fields("SandboxRestoreSpec");
+    assert!(record.contains("tenancy") && specification.contains("env"));
+    let shared: Vec<&String> = record.intersection(&specification).collect();
+    let mut kept: Vec<String> = SPEC_KEYS.map(str::to_owned).to_vec();
+    kept.sort();
+    assert_eq!(kept.iter().collect::<Vec<_>>(), shared);
 }
 
 #[test]

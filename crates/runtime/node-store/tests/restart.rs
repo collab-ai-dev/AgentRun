@@ -140,6 +140,7 @@ fn run_steps(plan: &Plan) {
                             attempt: 0,
                             next_at_ms: 0,
                             body: JsonBody::empty(),
+                            class: agentrun_node_store::ArchiveClass::Archive,
                         })?;
                         maybe_die(plan, step);
                         Ok(())

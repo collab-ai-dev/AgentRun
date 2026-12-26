@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The node's SQLite databases: their files, pragmas and durability, the schema table by table, the write path and its writers, the in-memory row cache, retention, and what survives each failure class |
 | Owner area | node |
 | Depends on | [node/control-process.md](control-process.md), [lifecycle/README.md](../lifecycle/README.md), [contracts/identity.md](../contracts/identity.md) |
@@ -105,6 +105,8 @@ commit decides the step. What a paused row stands on commits in the node databas
 that writer alone; the step then takes its shard's writer for the row. Between the two commits
 the step is **sealing**: it names its sandbox and the checkpoint path its row will name, so a
 reconcile passes over it and the release of unclaimed checkpoints counts its path as named.
+A running handoff's stop is sealing from before it owes the encode of its last pages, which it does
+ahead of the seal.
 
 6. A failure between the two commits leaves a record that no row stands on. The reconcile drops it
 at every open and before every pass of history retention.
@@ -191,6 +193,7 @@ survives. "Shard" tables live in every shard; "node" tables in the node database
 | `state` | TEXT | Each step | The node state ([lifecycle/README.md](../lifecycle/README.md#node-states)) |
 | `updated_at` | INTEGER ms | Each step | Indexed only for `ended` rows |
 | `seq` | TEXT NOT NULL | Each committed change | The roster sequence of the row, as a decimal string; empty while unstamped |
+| `owed_at` | INTEGER ms NULL | At the end; cleared by the cell's answer | When the cell is told of the ended run, where the run may have an anchor ([lifecycle/delete-expiry.md](../lifecycle/delete-expiry.md#the-nodes-report)); indexed where set |
 | `body` | BLOB | Each step | The encoded sandbox record below |
 
 The sandbox record in `body`:
@@ -210,7 +213,8 @@ The sandbox record in `body`:
 | `warm` | The warm key, `ready_at`, frozen or running |
 | `hooks`, `application`, `environment` | The hooks the guest holds, the application start, the environment epoch and revision with delivery acknowledgements |
 | `backend_id` | The VMM's ID while a VM may exist; kept on a quarantined row |
-| `end_reason`, `ended_here` | Set by the end. `ended_here` is true when the node ended the run by a kill, or at its deadline with no archive commit sent; it is unset for an end by which the sandbox left the node (an archive commit, a handoff), and for an archived restore whose run failed before it ran here (the sandbox stays archived on the checkpoint it restored from), so owner resolution follows the anchor ([control-plane/anchors.md](../control-plane/anchors.md#owner-resolution)) |
+| `end_reason`, `ended_here` | Set by the end. `ended_here` is true when the node ended the run by a kill, or at its deadline with no archive commit sent; it is false for an end by which the sandbox left the node (an archive commit, a handoff, a run that its node discarded because the sandbox runs elsewhere), and for an archived restore whose run failed before it ran here (the sandbox stays archived on the checkpoint it restored from), so owner resolution follows the anchor ([control-plane/anchors.md](../control-plane/anchors.md#owner-resolution)) |
+| `commit_may_land`, `end_owed` | Set by the end: whether the control store may come to hold an anchor of the run, and the end the cell has yet to hear of, with the kill's operation ([lifecycle/delete-expiry.md](../lifecycle/delete-expiry.md#kill)) |
 | `served_from`, `timing` | The create's answer fields |
 | `template_identity` | The template's content identity, frozen at the create, since a name can be registered again |
 | `agent_wire` | The agent's wire version: the node's own at a create or a disk boot, the checkpoint's at a memory restore; every later checkpoint records it |
@@ -221,12 +225,12 @@ The sandbox record in `body`:
 | `envd` | The SDK daemon's run, with its credential, which leaves the node only for the guest |
 | `placement_phase` | The phase a recovered rejection reports |
 | `before_checkpoint`, `after_restore`, `after_restore_owed` | The hook flags |
-| `cpu_template`, `tools_image`, `vcpus_max`, `mem_resize` | The machine the run was started as |
+| `cpu_template`, `tools_image`, `vcpus_max`, `mem_resize` | The machine the run was started as. The tools image a row names stays in the node's pool |
 | `class`, `limits` | The class and the disk and egress rates the create asked for, which the record answers; a row that names none is latency-sensitive and unlimited |
 | `role` | `build` for a startup build's sandbox and recorder, which a restart's inventory ends ([control-plane/templates.md](../control-plane/templates.md#startup-checkpoints)); absent for a tenant's sandbox |
 
 Retention: an `ended` row stays `lifecycle.terminal_retention_secs` (86,400), then history retention deletes
-it. Survives: a process restart; not a host reboot.
+it, once the cell has heard of an end it is owed. Survives: a process restart; not a host reboot.
 
 ### `operations` (shard)
 
@@ -252,6 +256,7 @@ answers from the record. Survives: a process restart.
 | Table | Holds | Key | Retention |
 |---|---|---|---|
 | `restore_refusals` | Restores of a sandbox the node refuses at or below a tenancy | `sandbox_id`, `keep_until` | Until `keep_until`: the latest lease the node admitted |
+| `restore_attempts` | The archived restore a sandbox's node took on: its tenancy, the request's digest, and how it failed. It stands from before the checkpoint is resolved until the row is written, and after that only where the restore failed ([lifecycle/archive.md](../lifecycle/archive.md#the-target-node)) | `sandbox_id`, `keep_until` | An hour past the restore's lease |
 | `create_cancellations` | Create attempts the node refuses, with the operation and the end (`ended`) of a create a restart ended | `sandbox_id`; indexes on `keep_until` and, where set, `placement_operation_id` | `create_operation_lifetime_secs + max_create_budget_secs` |
 | `network_resources` | The native network journal: each slot's state (`prepared`, `active`, `releasing`) and generation | `sandbox_id` | Until the slot is released |
 | `native_admissions` | Each run's network admission, generation, mark and phase, and the slot the run holds | `sandbox_id` | Until the admission closes for the last time: a `retired` record stays while its sandbox's row lives, for the next admission to replace, and goes in the write that ends the row ([node/network/enforcement.md](network/enforcement.md#open-and-close)) |
@@ -266,9 +271,10 @@ answers from the record. Survives: a process restart.
 | `templates` | Registered templates as the node holds them, with the document they carried; a registered template's name is its artifact ID | `name` | template pulls | Until evicted |
 | `metadata` | `sequence_floor`, the write probe, `operator_drain` while held | `key` | — | Forever |
 | `node_identity` | The node tag for each node ID, and whether the control plane accepted it | `node_id` | registration | Forever |
-| `archives` | Each paused sandbox's archive: stage, attempt, `next_at` | `sandbox_id`; indexes on `next_at` and `artifact_id` | step records | Until the archive ends |
-| `memory_encodes` | The encodes of sealed memory still owed, each owned by a pause or a fork source; the **selected result** once an encode finished ([artifacts/encode.md](../artifacts/encode.md#the-selected-result)) | `artifact_id`; unique per pausing `sandbox_id` | step records | Until every projection is installed |
-| `kept_copies` | Checkpoints of committed archives kept as refetchable copies | `artifact_id` (deleted with its artifact row); index on `kept_at` | step records | [lifecycle/archive.md](../lifecycle/archive.md#kept-copy) |
+| `archives` | Each paused sandbox's archive: stage, attempt, `next_at`, and its class (0 a handoff, 1 any other), by which the due ones are read | `sandbox_id`; indexes on (`class`, `next_at`) and `artifact_id` | step records | Until the archive ends |
+| `memory_encodes` | The encodes of sealed memory still owed, each owned by a pause or a fork source; the **selected result** once an encode finished ([artifacts/encode.md](../artifacts/encode.md#the-selected-result)) | `artifact_id`; unique per pausing `sandbox_id`: the next pause of the sandbox replaces the row of the one before | step records | Until every projection is installed |
+| `kept_copies` | Checkpoints of committed archives kept as refetchable copies; `ask_at` on one that other nodes were told to read | `artifact_id` (deleted with its artifact row); index on `kept_at`, and on `ask_at` where set | step records | [lifecycle/archive.md](../lifecycle/archive.md#kept-copy) |
+| `failure_reports` | The operations of the cell that are owed the word that no commit comes: the sandbox, the reason, where a handoff left the sandbox, and when it is sent next | `operation_id`; index on `due_at` | step records | Until the cell has taken it ([lifecycle/archive.md](../lifecycle/archive.md#the-word-of-a-failed-commit)) |
 | `publication_intents` | Publications the node owes, with a phase changed by compare-and-set | `artifact_id`; index on `phase` | publications | Until the publication ends, then `terminal_retention_secs` |
 | `rootfs_cuts`, `rootfs_heads`, `rootfs_objects` | Disk captures (with a phase; indexes by phase and by sandbox), publication heads (execution and revision, changed by compare-and-set), object reclamation candidates with the time each was recorded | `operation_id`, `sandbox_id`, `digest` | disk records | Until published and released |
 | `mount_sessions`, `mount_attachments`, `mount_pins` | The mount ledgers | `session_id`; (`sandbox_id`, `mount_name`) with an index on the session; (`sandbox_id`, `mount_name`, `digest`) | mounts | Until released |
@@ -322,7 +328,7 @@ pass with nothing due holds no writer.
 | Failure | Shards | Node database |
 |---|---|---|
 | Control process crash | Every committed transaction | Every committed transaction |
-| Host reboot | Removed at the next open | Kept; every sandbox record forgotten in one transaction: `archives`, the pause-owned `memory_encodes`, `mount_pins`, `mount_attachments`, `mount_sessions`, `rootfs_cuts`, `rootfs_heads`, `rootfs_objects`, `replicas` |
+| Host reboot | Removed at the next open | Kept; every sandbox record forgotten in one transaction: `archives`, `failure_reports`, the pause-owned `memory_encodes`, `mount_pins`, `mount_attachments`, `mount_sessions`, `rootfs_cuts`, `rootfs_heads`, `rootfs_objects`, `replicas` |
 | Host power loss or kernel crash | Removed (another boot) | The file may not open as a database: the control process then refuses to start. The operator removes the node's store; the node starts with an empty store and joins as a node that holds nothing: its local artifacts, templates, kept copies, node tag and operator drain are gone. A file that opens but fails a later read as corrupt closes the `store_degraded` fence and stops the process; the operator removes the store the same way |
 | Filesystem read-only or full at start | The control process waits in place, 1 s doubling to 30 s | Same |
 | Filesystem refuses writes while serving | The `store_degraded` fence closes admission; reads and adopted sandboxes keep serving; a kill stops its VM and is remembered in `<run_dir>/unrecorded-kills/` | Same |

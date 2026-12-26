@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use agentrun_node_channel::net::v1 as wire;
+use agentrun_telemetry::MetricsAccess;
 use snafu::ResultExt;
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::channel::ChannelServer;
@@ -135,7 +136,7 @@ pub struct NetworkProcess<D> {
     guard: Arc<UpgradeGuard>,
     executable: PathBuf,
     arguments: Vec<OsString>,
-    registry: Option<&'static agentrun_metrics::Registry>,
+    scraped: Option<(&'static agentrun_metrics::Registry, MetricsAccess)>,
 }
 
 impl<D> std::fmt::Debug for NetworkProcess<D> {
@@ -163,13 +164,18 @@ impl<D: GuestDial> NetworkProcess<D> {
             guard: Arc::new(UpgradeGuard::new()),
             executable,
             arguments,
-            registry: None,
+            scraped: None,
         }
     }
 
-    /// The same process serving `GET /metrics` of `registry` on its metrics listener.
-    pub fn with_metrics(mut self, registry: &'static agentrun_metrics::Registry) -> Self {
-        self.registry = Some(registry);
+    /// The same process serving `GET /metrics` of `registry` on its metrics listener, to the
+    /// callers of `access`.
+    pub fn with_metrics(
+        mut self,
+        registry: &'static agentrun_metrics::Registry,
+        access: MetricsAccess,
+    ) -> Self {
+        self.scraped = Some((registry, access));
         self
     }
 
@@ -190,18 +196,12 @@ impl<D: GuestDial> NetworkProcess<D> {
     ) -> Result<()> {
         let accepting = CancellationToken::new();
         let kept = listeners.duplicate()?;
-        listeners.data.set_nonblocking(true).context(UpgradeSnafu {
-            step: "serve the data listener",
-        })?;
         listeners
             .channel
             .set_nonblocking(true)
             .context(UpgradeSnafu {
                 step: "serve the channel listener",
             })?;
-        let data = TcpListener::from_std(listeners.data).context(UpgradeSnafu {
-            step: "serve the data listener",
-        })?;
         let channel = UnixListener::from_std(listeners.channel).context(UpgradeSnafu {
             step: "serve the channel listener",
         })?;
@@ -232,17 +232,13 @@ impl<D: GuestDial> NetworkProcess<D> {
 
         // Served before the data plane: a process that takes sessions answers its scrapes.
         let scrapes = CancellationToken::new();
-        if let (Some(listener), Some(registry)) = (listeners.metrics, self.registry) {
-            serve_metrics(listener, registry, scrapes.clone());
+        if let (Some(listener), Some((registry, access))) = (listeners.metrics, &self.scraped) {
+            serve_metrics(listener, access, registry, scrapes.clone());
         }
         let channel_stop = CancellationToken::new();
         tokio::spawn(Arc::clone(&self.channel).serve(channel, channel_stop.clone()));
-        let serving = tokio::spawn(serve(
-            Arc::clone(&self.ingress),
-            data,
-            self.transport.clone(),
-            accepting.clone(),
-        ));
+        let data = self.transport.listen(listeners.data)?;
+        let serving = tokio::spawn(serve(Arc::clone(&self.ingress), data, accepting.clone()));
 
         if let Some(mut stream) = handoff {
             tokio::time::timeout(CANDIDATE_DEADLINE, confirm_serving(&mut stream))
@@ -386,17 +382,14 @@ impl<D: GuestDial> NetworkProcess<D> {
 /// listener that cannot be served is logged: sessions never wait on metrics.
 fn serve_metrics(
     listener: std::net::TcpListener,
+    access: &MetricsAccess,
     registry: &'static agentrun_metrics::Registry,
     stop: CancellationToken,
 ) {
-    match agentrun_telemetry::MetricsListener::from_tcp(listener, registry) {
+    match agentrun_telemetry::MetricsListener::from_tcp(listener, access, registry) {
         Ok(listener) => {
             tracing::info!(address = %listener.local_address(), "the network process serves its metrics");
-            tokio::spawn(async move {
-                if let Err(error) = listener.serve(stop.cancelled_owned()).await {
-                    tracing::warn!(%error, "the metrics listener ended");
-                }
-            });
+            tokio::spawn(listener.serve(stop.cancelled_owned()));
         }
         Err(error) => tracing::warn!(%error, "the process serves no metrics"),
     }

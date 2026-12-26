@@ -22,6 +22,8 @@ pub struct CoordinatorPlan {
         skip_serializing_if = "Option::is_none"
     )]
     pub fork_network_authority: Option<models::NodeNetworkAuthority>,
+    #[serde(rename = "fork_virt", skip_serializing_if = "Option::is_none")]
+    pub fork_virt: Option<models::TenantVirt>,
     #[serde(
         rename = "template_prepare_request",
         skip_serializing_if = "Option::is_none"
@@ -51,6 +53,7 @@ impl CoordinatorPlan {
             fork_source_request,
             accepted_at,
             fork_network_authority: None,
+            fork_virt: None,
             template_prepare_request: None,
             template_publish: None,
             migration_on_timeout: None,

@@ -3,136 +3,27 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
-use agentrun_cp_derived::backend::DeadlineWrite;
 use agentrun_cp_derived::redis::RedisBackend;
-use agentrun_cp_derived::{
-    Answer, DeadlineMirror, DerivedBackend, DerivedConfig, Entry, MemoryBackend, QuotaCounter,
-    Version,
-};
+use agentrun_cp_derived::{AnyBackend, DeadlineMirror, DerivedConfig, MemoryBackend, QuotaCounter};
 use agentrun_identity::ProcessEpoch;
-use agentrun_tls::{ConnectorSettings, HopIdentity, IdentityFiles, PooledConnector};
+use agentrun_tls::{DialMode, HopIdentity, IdentityFiles};
 
-use crate::api::HttpApiServers;
+use crate::addresses::NodeAddresses;
+use crate::api::{HttpApiServers, MAX_API_SERVERS};
 use crate::clock::{Clock, SystemClock};
 use crate::config::{Flags, Settings, Tokens};
 use crate::context::{Context, Ports};
+use crate::directory::DirectoryReader;
 use crate::error::{ConfigSnafu, DerivedSnafu, Result};
 use crate::facts::stream::StreamFacts;
 use crate::http::HttpClient;
 use crate::metrics::METRICS;
 use crate::nodes::HttpNodes;
+use crate::registry::RegistryFeed;
 use crate::store::HttpStore;
 use crate::tenure::Tenure;
 use snafu::IntoError;
-
-/// The derived state's backend: Redis, or this process's memory.
-#[derive(Clone, Debug)]
-pub enum Backend {
-    /// Redis, connected in the background.
-    Redis(Arc<RedisBackend>),
-    /// This process's memory.
-    Memory(MemoryBackend),
-}
-
-impl DerivedBackend for Backend {
-    async fn publish(
-        &self,
-        key: &str,
-        entry: &Entry,
-        ttl_secs: u64,
-    ) -> agentrun_cp_derived::Result<Answer> {
-        match self {
-            Backend::Redis(r) => r.publish(key, entry, ttl_secs).await,
-            Backend::Memory(m) => m.publish(key, entry, ttl_secs).await,
-        }
-    }
-
-    async fn remove(&self, key: &str, version: &Version) -> agentrun_cp_derived::Result<Answer> {
-        match self {
-            Backend::Redis(r) => r.remove(key, version).await,
-            Backend::Memory(m) => m.remove(key, version).await,
-        }
-    }
-
-    async fn read(
-        &self,
-        key: &str,
-        sandbox_id: &str,
-    ) -> agentrun_cp_derived::Result<Option<Entry>> {
-        match self {
-            Backend::Redis(r) => r.read(key, sandbox_id).await,
-            Backend::Memory(m) => m.read(key, sandbox_id).await,
-        }
-    }
-
-    async fn write_deadlines(
-        &self,
-        key: &str,
-        write: &DeadlineWrite,
-    ) -> agentrun_cp_derived::Result<bool> {
-        match self {
-            Backend::Redis(r) => r.write_deadlines(key, write).await,
-            Backend::Memory(m) => m.write_deadlines(key, write).await,
-        }
-    }
-
-    async fn read_deadlines(
-        &self,
-        key: &str,
-    ) -> agentrun_cp_derived::Result<Vec<(String, String)>> {
-        match self {
-            Backend::Redis(r) => r.read_deadlines(key).await,
-            Backend::Memory(m) => m.read_deadlines(key).await,
-        }
-    }
-
-    async fn quota_acquire(
-        &self,
-        key: &str,
-        ceiling: u64,
-    ) -> agentrun_cp_derived::Result<Option<u64>> {
-        match self {
-            Backend::Redis(r) => r.quota_acquire(key, ceiling).await,
-            Backend::Memory(m) => m.quota_acquire(key, ceiling).await,
-        }
-    }
-
-    async fn quota_adjust(&self, key: &str, delta: i64) -> agentrun_cp_derived::Result<u64> {
-        match self {
-            Backend::Redis(r) => r.quota_adjust(key, delta).await,
-            Backend::Memory(m) => m.quota_adjust(key, delta).await,
-        }
-    }
-
-    async fn quota_reconcile(
-        &self,
-        key: &str,
-        used: u64,
-        fence: u64,
-        lease_until_ms: i64,
-        margin_ms: i64,
-    ) -> agentrun_cp_derived::Result<bool> {
-        match self {
-            Backend::Redis(r) => {
-                r.quota_reconcile(key, used, fence, lease_until_ms, margin_ms)
-                    .await
-            }
-            Backend::Memory(m) => {
-                m.quota_reconcile(key, used, fence, lease_until_ms, margin_ms)
-                    .await
-            }
-        }
-    }
-
-    async fn now_ms(&self) -> agentrun_cp_derived::Result<i64> {
-        match self {
-            Backend::Redis(r) => r.now_ms().await,
-            Backend::Memory(m) => m.now_ms().await,
-        }
-    }
-}
 
 /// The production clients.
 #[derive(Debug)]
@@ -144,11 +35,12 @@ impl Ports for Production {
     type Warm = HttpApiServers;
     type Migrator = HttpApiServers;
     type Facts = StreamFacts;
-    type Quota = QuotaCounter<Backend>;
-    type Derived = Backend;
+    type Quota = QuotaCounter<AnyBackend>;
+    type Derived = AnyBackend;
 }
 
-fn identity(flags: &Flags) -> Result<Option<HopIdentity>> {
+/// The transport identity of the flags' files.
+pub fn identity(flags: &Flags) -> Result<Option<HopIdentity>> {
     match (&flags.tls_cert, &flags.tls_key, &flags.tls_ca) {
         (None, None, None) => Ok(None),
         (Some(cert), Some(key), Some(ca)) => {
@@ -171,26 +63,65 @@ fn identity(flags: &Flags) -> Result<Option<HopIdentity>> {
     }
 }
 
-/// Checks the flags and the environment without starting anything.
-pub fn check(flags: &Flags, tokens: &Tokens) -> Result<Settings> {
+/// Checks the flags without starting anything. It reads no file.
+pub fn check(flags: &Flags) -> Result<Settings> {
+    let settings = settings(flags)?;
+    let has_warm = flags.warm_controller_token_file.is_some();
+    check_roles(flags, has_warm, flags.migrator_token_file.is_some())?;
+    flags
+        .metrics_access()
+        .check(flags.metrics_listen)
+        .or_else(|error| {
+            let reason = error.to_string();
+            ConfigSnafu { reason }.fail()
+        })?;
+    Ok(settings)
+}
+
+/// Refuses a worker that has API servers and may not call them: it would run, and keep no warm
+/// stock, move nothing and restore nothing.
+fn check_roles(flags: &Flags, has_warm: bool, has_migrator: bool) -> Result<()> {
+    let refuse = |reason: &str| {
+        let reason = reason.to_owned();
+        ConfigSnafu { reason }.fail()
+    };
+    let servers = flags.api_server_url.len();
+    if servers > MAX_API_SERVERS {
+        let reason =
+            format!("--api-server-url is given {servers} times, and {MAX_API_SERVERS} is the most");
+        return refuse(&reason);
+    }
+    if servers == 0 {
+        return Ok(());
+    }
+    if !has_warm && !flags.no_warm_controller {
+        return refuse(
+            "with --api-server-url the worker needs --warm-controller-token-file, or --no-warm-controller where the cell keeps no warm stock",
+        );
+    }
+    if !has_migrator {
+        return refuse("with --api-server-url the worker needs --migrator-token-file");
+    }
+    Ok(())
+}
+
+/// The settings that the flags say, and whether each address can be called.
+fn settings(flags: &Flags) -> Result<Settings> {
     let settings = Settings::from_flags(flags)?;
     let mut derived = DerivedConfig::admin_worker(flags.redis_key_prefix.clone());
     derived.deadline_ms = flags.redis_deadline_ms;
     derived
         .validate()
         .map_err(|source| DerivedSnafu.into_error(source))?;
-    if !flags.store_url.starts_with("http://") && !flags.store_url.starts_with("https://") {
-        return ConfigSnafu {
-            reason: "--store-url is an http or https URL".to_owned(),
+    let store = std::iter::once((&flags.store_url, flags.store_transport));
+    let api_servers = flags.api_server_url.iter();
+    for (url, stated) in store.chain(api_servers.map(|url| (url, flags.api_server_transport))) {
+        if let Err(error) = DialMode::of(url, stated, flags.tls_cert.is_some()) {
+            let reason = error.to_string();
+            return ConfigSnafu { reason }.fail();
         }
-        .fail();
     }
-    if flags.store_url.starts_with("https://") && flags.tls_cert.is_none() {
-        return ConfigSnafu {
-            reason: "an https store needs --tls-cert, --tls-key and --tls-ca".to_owned(),
-        }
-        .fail();
-    }
+    NodeAddresses::of(flags)?;
     if let Some(file) = &flags.metrics_file
         && !file.is_absolute()
     {
@@ -199,13 +130,18 @@ pub fn check(flags: &Flags, tokens: &Tokens) -> Result<Settings> {
         }
         .fail();
     }
-    if tokens.store.is_empty() || tokens.node_control.is_empty() {
-        return ConfigSnafu {
-            reason: "the store and node control tokens are required".to_owned(),
-        }
-        .fail();
-    }
     Ok(settings)
+}
+
+/// Reads every file that a start reads, so that what would fail a start fails before the running
+/// worker is stopped.
+pub fn check_files(flags: &Flags) -> Result<()> {
+    Tokens::read(flags)?;
+    flags.metrics_access().check_file().or_else(|error| {
+        let reason = format!("{error}: {error:?}");
+        ConfigSnafu { reason }.fail()
+    })?;
+    identity(flags).map(drop)
 }
 
 /// The composed worker's context.
@@ -214,7 +150,12 @@ pub fn build(
     tokens: Tokens,
     epoch: ProcessEpoch,
 ) -> Result<Arc<Context<Production>>> {
-    let settings = check(flags, &tokens)?;
+    let settings = settings(flags)?;
+    check_roles(
+        flags,
+        tokens.warm_controller.is_some(),
+        tokens.migrator.is_some(),
+    )?;
     let identity = identity(flags)?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
     let client = HttpClient::new(identity.clone());
@@ -224,13 +165,19 @@ pub fn build(
         tokens.store.clone(),
         settings.call_timeout,
     );
+    let addresses = NodeAddresses::of(flags)?;
     let nodes = HttpNodes::new(
-        client.clone(),
+        HttpClient::to_nodes(identity.clone(), addresses.guard()),
         tokens.node_control.clone(),
         settings.call_timeout,
         settings.start_timeout,
     );
     let warm = match (&tokens.warm_controller, flags.api_server_url.is_empty()) {
+        // The controller judges the stock by the fact streams, and there are none without it.
+        _ if identity.is_none() => {
+            tracing::warn!("no TLS identity: no node is heard, and no warm stock is built");
+            None
+        }
         (Some(token), false) => Some(
             HttpApiServers::new(
                 client.clone(),
@@ -240,8 +187,9 @@ pub fn build(
             )
             .with_start_timeout(settings.start_timeout),
         ),
+        _ if flags.no_warm_controller => None,
         _ => {
-            tracing::warn!("no API server URL or warm controller token: no warm stock is built");
+            tracing::warn!("no API server URL: no warm stock is built");
             None
         }
     };
@@ -254,20 +202,19 @@ pub fn build(
         )),
         _ => {
             tracing::warn!(
-                "no API server URL or migrator token: the handoff round, the evacuation sweep and replica restores do not run"
+                "no API server URL: the handoff round, the evacuation sweep and replica restores do not run, and no node whose stream ended is taken for lost"
             );
             None
         }
     };
-    if tokens.toolkit_seal.is_empty() {
+    if tokens.toolkit_seal.load().is_empty() {
         tracing::info!(
             "no toolkit seal key: a toolkit build whose send failed waits for its caller's retry"
         );
     }
-    let pool = identity
-        .map(|id| PooledConnector::<tonic::body::Body>::new(id, ConnectorSettings::default()));
     let facts = StreamFacts::new(
-        pool,
+        identity,
+        addresses,
         tokens.node_control.clone(),
         consumer_id(&settings.worker_id),
         Arc::clone(&clock),
@@ -275,16 +222,17 @@ pub fn build(
     let mut derived = DerivedConfig::admin_worker(flags.redis_key_prefix.clone());
     derived.deadline_ms = flags.redis_deadline_ms;
     let backend = match &flags.redis_url {
-        Some(url) => Backend::Redis(
+        Some(url) => AnyBackend::Redis(
             RedisBackend::connect_in_background(url, &derived)
                 .map_err(|source| DerivedSnafu.into_error(source))?,
         ),
-        None => Backend::Memory(MemoryBackend::new(clock.now_ms())),
+        None => AnyBackend::Memory(MemoryBackend::new(clock.now_ms())),
     };
     let backend = Arc::new(backend);
     let quota = QuotaCounter::new(Arc::clone(&backend), derived.clone())
         .map_err(|source| DerivedSnafu.into_error(source))?;
-    let deadlines = DeadlineMirror::new(backend, derived);
+    let deadlines = DeadlineMirror::new(Arc::clone(&backend), derived.clone());
+    let directory = DirectoryReader::new(backend, derived);
     let tenure = Tenure::new(
         settings.cell_id.clone(),
         format!("{}/{}", settings.worker_id, epoch),
@@ -292,6 +240,7 @@ pub fn build(
         Arc::clone(&clock),
     );
     Ok(Arc::new(Context {
+        registry: RegistryFeed::default(),
         quota,
         settings,
         store,
@@ -300,10 +249,11 @@ pub fn build(
         migrator,
         facts,
         deadlines,
+        directory,
         clock,
         tenure,
         metrics: &METRICS,
-        toolkit_seal: tokens.toolkit_seal.clone(),
+        toolkit_seal: Arc::clone(&tokens.toolkit_seal),
     }))
 }
 
@@ -348,9 +298,6 @@ pub fn export_settings(flags: &Flags) -> Option<agentrun_metrics::ExportSettings
             }),
     })
 }
-
-/// How long the worker waits for its loops to stop.
-pub const STOP_GRACE: Duration = Duration::from_secs(10);
 
 #[cfg(test)]
 #[path = "production.test.rs"]

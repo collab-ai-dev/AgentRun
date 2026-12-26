@@ -6,7 +6,16 @@
 //! text for every layout number ever used, so the change fails until [`LAYOUT`] moves to a new number.
 
 /// The layout number this build declares. A number is never used twice.
-pub const LAYOUT: i64 = 2;
+pub const LAYOUT: i64 = 8;
+
+/// The columns that hold the stamps of the feeds, with the rows a feed reads of each. Every one is
+/// the first of an index.
+pub const STAMPED: [(Table, &str, &str); 4] = [
+    (Table::Nodes, "stamp", ""),
+    (Table::Tenants, "policy_stamp", ""),
+    (Table::TemplateNames, "stamp", ""),
+    (Table::Operations, "stamp", " WHERE open = 1"),
+];
 
 /// A column's type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +24,10 @@ pub enum ColumnType {
     Int,
     /// Text, ordered by bytes.
     Text,
+    /// A number the database draws for a new row, higher than every one it drew before: the whole
+    /// key of its table. Transactions that insert side by side draw apart and never wait for each
+    /// other, so numbers may be skipped and may commit out of order; none is drawn twice.
+    Serial,
 }
 
 /// One column.
@@ -32,6 +45,8 @@ pub enum Partial {
     Equals(&'static str, i64),
     /// Rows whose text column equals the value.
     EqualsText(&'static str, &'static str),
+    /// Rows whose text column holds another value.
+    DiffersText(&'static str, &'static str),
     /// Rows whose column is not null.
     NotNull(&'static str),
 }
@@ -127,6 +142,14 @@ const fn int_null(name: &'static str) -> Column {
     }
 }
 
+const fn serial(name: &'static str) -> Column {
+    Column {
+        name,
+        ty: ColumnType::Serial,
+        nullable: false,
+    }
+}
+
 const fn text(name: &'static str) -> Column {
     Column {
         name,
@@ -198,7 +221,7 @@ macro_rules! tables {
 tables! {
     StoreLayout => TableDef {
         name: "store_layout",
-        columns: &[int("layout")],
+        columns: &[int("layout"), text("epoch"), int("stamp_offset")],
         key: &["layout"],
         indexes: &[],
         foreign_keys: &[],
@@ -257,13 +280,18 @@ tables! {
             text("node_tag"),
             int("admitted"),
             text_null("withdrawal"),
+            // 1 while a retired incarnation may still have an active anchor.
+            int("unsettled"),
             int("last_contact_at"),
             int("updated_at"),
             int("stamp"),
             text("body"),
         ],
         key: &["node_id", "instance_uid"],
-        indexes: &[index("nodes_stamp", &["stamp"])],
+        indexes: &[
+            index("nodes_stamp", &["stamp"]),
+            partial("nodes_unsettled", &["node_id"], Partial::Equals("unsettled", 1)),
+        ],
         foreign_keys: &[],
         checks: &[],
         sqlite_only: false,
@@ -303,7 +331,7 @@ tables! {
             text_null("sandbox_id"),
             int("revision"),
             int("open"),
-            int_null("deadline_at"),
+            int("deadline_at"),
             text_null("lease_holder"),
             int("lease_fence"),
             int("lease_until"),
@@ -316,6 +344,13 @@ tables! {
         key: &["operation_id"],
         indexes: &[
             partial("operations_open", &["stamp"], Partial::Equals("open", 1)),
+            partial("operations_open_kind", &["kind", "stamp"], Partial::Equals("open", 1)),
+            partial("operations_open_tenant", &["tenant_id", "kind"], Partial::Equals("open", 1)),
+            partial(
+                "operations_deadline",
+                &["deadline_at", "operation_id"],
+                Partial::Equals("open", 1),
+            ),
             index("operations_ended", &["ended_at"]),
         ],
         foreign_keys: &[],
@@ -334,6 +369,7 @@ tables! {
             int("pending"),
             int("replicated"),
             int_null("written_at"),
+            text_null("inline_policy"),
             int("updated_at"),
             text("body"),
         ],
@@ -341,12 +377,17 @@ tables! {
         indexes: &[
             partial("anchors_pending", &["sandbox_id"], Partial::Equals("pending", 1)),
             partial(
-                "anchors_replicated",
+                "anchors_owner",
                 &["owner_node", "owner_instance", "sandbox_id"],
-                Partial::Equals("replicated", 1),
+                Partial::NotNull("owner_node"),
             ),
             partial("anchors_tombstones", &["written_at"], Partial::NotNull("written_at")),
             index("anchors_tenant_state", &["tenant_id", "state", "sandbox_id"]),
+            partial(
+                "anchors_inline_policy",
+                &["tenant_id", "inline_policy"],
+                Partial::NotNull("inline_policy"),
+            ),
         ],
         foreign_keys: &[],
         checks: &[],
@@ -365,21 +406,6 @@ tables! {
         ],
         key: &["attempt_id"],
         indexes: &[index("archive_attempts_deadline", &["commit_not_after"])],
-        foreign_keys: &[],
-        checks: &[],
-        sqlite_only: false,
-    };
-    ArchiveObjects => TableDef {
-        name: "archive_objects",
-        columns: &[
-            text("artifact_id"),
-            text("object_digest"),
-            text("sandbox_id"),
-            text("node_id"),
-            int("indexed_at"),
-        ],
-        key: &["artifact_id", "object_digest"],
-        indexes: &[index("archive_objects_indexed", &["indexed_at"])],
         foreign_keys: &[],
         checks: &[],
         sqlite_only: false,
@@ -411,16 +437,19 @@ tables! {
     NodeNotices => TableDef {
         name: "node_notices",
         columns: &[
+            serial("notice_id"),
             text("kind"),
             text("subject"),
             text("node_id"),
-            int("notice_id"),
             text_null("instance_uid"),
             text("tenant_id"),
             int("owed_at"),
         ],
-        key: &["kind", "subject", "node_id"],
-        indexes: &[unique("node_notices_id", &["notice_id"])],
+        key: &["notice_id"],
+        indexes: &[
+            unique("node_notices_owed", &["kind", "subject", "node_id"]),
+            index("node_notices_node", &["node_id"]),
+        ],
         foreign_keys: &[],
         checks: &[],
         sqlite_only: false,
@@ -438,14 +467,35 @@ tables! {
             text_null("operation_id"),
             int_null("ready_revision"),
             int_null("deleted_at"),
+            text_null("releasing_origin"),
+            int_null("purged_at"),
+            // Whether it is a sandbox's recovery checkpoint, which no list of snapshots shows.
+            int("recovery"),
             int("updated_at"),
             text("body"),
         ],
         key: &["artifact_id"],
         indexes: &[
-            index("artifacts_tenant", &["tenant_id", "state", "kind"]),
+            index(
+                "artifacts_tenant",
+                &["tenant_id", "state", "kind", "recovery", "artifact_id"],
+            ),
             index("artifacts_parent", &["parent_id"]),
-            index("artifacts_state", &["state", "deleted_at"]),
+            partial(
+                "artifacts_toolkits",
+                &["state", "artifact_id"],
+                Partial::EqualsText("kind", "toolkit"),
+            ),
+            partial(
+                "artifacts_releasing",
+                &["releasing_origin", "deleted_at", "artifact_id"],
+                Partial::EqualsText("state", "deleting"),
+            ),
+            partial(
+                "artifacts_purged",
+                &["purged_at"],
+                Partial::EqualsText("state", "purged"),
+            ),
         ],
         foreign_keys: &[ForeignKey { columns: &["parent_id"], table: Table::Artifacts }],
         checks: &[],
@@ -495,9 +545,23 @@ tables! {
             text("object"),
             text_null("artifact_id"),
             text("state"),
+            int_null("decided_at"),
+            int("created_at"),
         ],
         key: &["origin", "copy_key"],
-        indexes: &[index("artifact_copies_object", &["object"])],
+        indexes: &[
+            index("artifact_copies_object", &["object"]),
+            partial(
+                "artifact_copies_lost",
+                &["origin", "object"],
+                Partial::EqualsText("state", "lost"),
+            ),
+            partial(
+                "artifact_copies_decided",
+                &["decided_at"],
+                Partial::EqualsText("state", "deleted"),
+            ),
+        ],
         foreign_keys: &[],
         checks: &[],
         sqlite_only: false,
@@ -507,12 +571,25 @@ tables! {
         columns: &[
             text("origin"),
             int("condemnation_id"),
-            int("fence"),
             text("state"),
+            text_null("digest"),
+            int_null("purged_at"),
             text("body"),
         ],
         key: &["origin", "condemnation_id"],
-        indexes: &[index("condemnations_state", &["state", "origin"])],
+        indexes: &[
+            Index {
+                name: "condemnations_unfinished",
+                columns: &["origin"],
+                unique: true,
+                partial: Some(Partial::DiffersText("state", "purged")),
+            },
+            partial(
+                "condemnations_purged",
+                &["purged_at"],
+                Partial::EqualsText("state", "purged"),
+            ),
+        ],
         foreign_keys: &[],
         checks: &[],
         sqlite_only: false,
@@ -525,13 +602,24 @@ tables! {
             text_null("distribution_level"),
             int("flat_disk"),
             int("flat_memory"),
+            // The highest version number the name ever gave out: no number is used twice.
+            int("last_version"),
+            // The artifact of the latest version, and of the highest version that has a startup
+            // checkpoint: a read of either opens one version, however many the name has.
+            text("latest"),
+            text_null("ready"),
+            // The stamp of the last write that changed what a read of the name answers.
+            int("stamp"),
         ],
         key: &["owner", "name"],
-        indexes: &[partial(
-            "template_names_distributed",
-            &["owner", "name"],
-            Partial::NotNull("distribution_level"),
-        )],
+        indexes: &[
+            partial(
+                "template_names_distributed",
+                &["owner", "name"],
+                Partial::NotNull("distribution_level"),
+            ),
+            index("template_names_stamp", &["stamp"]),
+        ],
         foreign_keys: &[],
         // A settled form only at a level that holds what it is made from: a laid-out disk at
         // `disk` and `full`, flat memory at `full`.
@@ -558,10 +646,15 @@ tables! {
             text("artifact_id"),
             text_null("tools_release"),
             text("content_key"),
+            // Set once its owner deleted the version: no read answers it from then on.
+            int_null("deleted_at"),
             text("body"),
         ],
         key: &["owner", "name", "version"],
-        indexes: &[index("templates_artifact", &["artifact_id"])],
+        indexes: &[
+            unique("templates_artifact", &["artifact_id"]),
+            index("templates_content", &["owner", "name", "content_key"]),
+        ],
         foreign_keys: &[],
         checks: &[],
         sqlite_only: false,
@@ -573,22 +666,18 @@ tables! {
             text("name"),
             int("version"),
             text("node_class"),
+            // The version's artifact, then the checkpoint: a row stands for as long as its
+            // version is not deleted and its checkpoint is ready.
+            text("template"),
             text("artifact_id"),
-            text("state"),
             text("made_by"),
             text("body"),
         ],
         key: &["owner", "name", "version", "node_class"],
-        indexes: &[],
-        foreign_keys: &[],
-        checks: &[],
-        sqlite_only: false,
-    };
-    TemplateCatalogMarks => TableDef {
-        name: "template_catalog_marks",
-        columns: &[text("owner"), text("name"), int("stamp")],
-        key: &["owner", "name"],
-        indexes: &[index("template_catalog_marks_stamp", &["stamp"])],
+        indexes: &[
+            index("template_startups_template", &["template"]),
+            index("template_startups_artifact", &["artifact_id"]),
+        ],
         foreign_keys: &[],
         checks: &[],
         sqlite_only: false,
@@ -597,6 +686,17 @@ tables! {
         name: "toolkit_hosts",
         columns: &[text("host")],
         key: &["host"],
+        indexes: &[],
+        foreign_keys: &[],
+        checks: &[],
+        sqlite_only: false,
+    };
+    // How often what a feed answers has changed, counted in the order the writes commit: a writer
+    // holds its feed's row to its end.
+    FeedRevisions => TableDef {
+        name: "feed_revisions",
+        columns: &[text("feed"), int("revision")],
+        key: &["feed"],
         indexes: &[],
         foreign_keys: &[],
         checks: &[],
@@ -619,9 +719,9 @@ tables! {
     };
     NetworkPolicyContents => TableDef {
         name: "network_policy_contents",
-        columns: &[text("tenant_id"), text("digest"), text("body")],
+        columns: &[text("tenant_id"), text("digest"), int("used_at"), text("body")],
         key: &["tenant_id", "digest"],
-        indexes: &[],
+        indexes: &[index("network_policy_contents_used", &["used_at"])],
         foreign_keys: &[],
         checks: &[],
         sqlite_only: false,
@@ -637,7 +737,7 @@ tables! {
             int("revision"),
         ],
         key: &["tenant_id", "policy_id", "version"],
-        indexes: &[],
+        indexes: &[index("network_policy_versions_revision", &["tenant_id", "revision"])],
         foreign_keys: &[],
         checks: &[],
         sqlite_only: false,

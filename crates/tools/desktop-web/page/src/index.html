@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Desktop</title>
+    <link rel="stylesheet" href="./style.css" />
+    <script type="module" src="./main.js"></script>
+  </head>
+  <body>
+    <header>
+      <p id="state" role="status">Loading</p>
+      <p id="until"></p>
+      <nav>
+        <button id="menu" hidden>Start menu</button>
+        <button id="keys" hidden>Ctrl+Alt+Delete</button>
+        <button id="leave" hidden>Disconnect</button>
+        <button id="again" hidden>Reconnect</button>
+      </nav>
+    </header>
+    <main id="screen" hidden></main>
+    <dialog id="ask">
+      <p id="question"></p>
+      <form method="dialog">
+        <button value="no" id="no" autofocus></button>
+        <button value="yes" id="yes"></button>
+      </form>
+    </dialog>
+    <noscript>This page needs JavaScript and WebAssembly.</noscript>
+  </body>
+</html>

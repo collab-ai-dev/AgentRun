@@ -159,17 +159,32 @@ impl SourceBody for HttpBody {
     }
 }
 
+/// Who is told of a copy that the origin does not hold though a root names it.
+pub trait MissingReport: Send + Sync + fmt::Debug {
+    /// The origin answered "no such key" for the copy `key`.
+    fn missing(&self, key: &str);
+}
+
 /// The node's durable origin as a read source: an object's physical copy, by the copy its root
 /// names. An object with no known copy is not here.
 #[derive(Debug, Clone)]
 pub struct OriginSource {
     origin: Origin,
+    report: Option<Arc<dyn MissingReport>>,
 }
 
 impl OriginSource {
     /// A source over `origin`.
     pub fn new(origin: Origin) -> Self {
-        OriginSource { origin }
+        OriginSource {
+            origin,
+            report: None,
+        }
+    }
+
+    /// The same source, which tells `report` of each copy the origin does not hold.
+    pub fn reporting(self, report: Option<Arc<dyn MissingReport>>) -> Self {
+        OriginSource { report, ..self }
     }
 }
 
@@ -197,7 +212,14 @@ impl RemoteSource for OriginSource {
             let stream = self
                 .origin
                 .read_range(&key, request.offset, request.length, bounds)
-                .await?;
+                .await
+                .inspect_err(|error| {
+                    if let Some(report) = &self.report
+                        && error.is_no_such_key()
+                    {
+                        report.missing(&key);
+                    }
+                })?;
             Ok(Box::new(StreamBody(stream)) as Box<dyn SourceBody>)
         })
     }

@@ -9,12 +9,12 @@ mod support;
 use std::time::Duration;
 
 use agentrun_api::models::{
-    CreateSource, EgressMode, ExpiryAction, NetworkInput, NetworkInspectionProfile,
-    NetworkPolicyAllowMode, NetworkPolicySelection, OperationState, PauseKind, RestoreFrom,
-    SandboxState,
+    CreateSource, EgressMode, ExpiryAction, LiveFsCapture, MountAccess, NetworkInput,
+    NetworkInspectionProfile, NetworkPolicyAllowMode, NetworkPolicySelection, OperationState,
+    PauseKind, RestoreFrom, SandboxState,
 };
 use agentrun_cp_e2b::{
-    NEXT_TOKEN_HEADER, NativeError, RateDecision, RateGroup, RateHeaders, RateVerdict,
+    NEXT_TOKEN_HEADER, NativeError, RateDecision, RateGroup, RateHeaders, RateVerdict, Startup,
 };
 use agentrun_domain::PageLimit;
 use agentrun_error::{Condition, PublicCode};
@@ -23,8 +23,8 @@ use axum::body::Body;
 use axum::http::Request;
 use serde_json::json;
 use support::{
-    BASE_ARTIFACT, ENVD_RELEASE, Harness, SDK_DOMAIN, SNAP_ARTIFACT, START_MS, alice, bob, key,
-    operation, revoked, stale,
+    BASE_ARTIFACT, ENVD_RELEASE, Harness, SDK_DOMAIN, SNAP_ARTIFACT, START_MS, alice, alice_next,
+    bob, key, operation, revoked, stale,
 };
 
 /// A sandbox ID of `tenant01` that no backend holds.
@@ -65,13 +65,44 @@ async fn a_call_without_a_configured_key_answers_401() {
 }
 
 #[tokio::test]
+async fn a_tenant_s_second_key_is_the_same_caller() {
+    let h = Harness::new();
+    let made = h
+        .call_as(
+            Some(&alice()),
+            "POST",
+            "/sandboxes",
+            Some(sdk_create("base")),
+        )
+        .await;
+    assert_eq!(made.status, 201);
+    for key in [alice(), alice_next()] {
+        let reply = h.call_as(Some(&key), "GET", "/v2/sandboxes", None).await;
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body.as_array().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn a_revoked_tenant_or_a_stale_epoch_answers_403() {
     let h = Harness::new();
+    let one = format!("/sandboxes/{UNKNOWN}");
     for key in [revoked(), stale()] {
-        let reply = h.call_as(Some(&key), "GET", "/v2/sandboxes", None).await;
-        assert_eq!(reply.status, 403);
-        reply.error_message();
+        for (method, path, body) in [
+            ("GET", "/v2/sandboxes", None),
+            ("GET", one.as_str(), None),
+            ("POST", "/sandboxes", Some(sdk_create("base"))),
+        ] {
+            let reply = h.call_as(Some(&key), method, path, body).await;
+            assert_eq!(reply.status, 403, "{method} {path}");
+            reply.error_message();
+        }
     }
+    assert_eq!(
+        h.backend.ops(),
+        [""; 0],
+        "nothing is read, no template either"
+    );
 }
 
 #[tokio::test]
@@ -242,6 +273,17 @@ async fn a_spent_budget_answers_429_and_runs_nothing() {
 }
 
 #[tokio::test]
+async fn a_tenant_with_too_many_calls_open_is_refused_and_runs_nothing() {
+    let h = Harness::new();
+    h.backend.crowd();
+    let reply = h.call("POST", "/sandboxes", Some(sdk_create("base"))).await;
+    assert_eq!(reply.status, 429);
+    assert_eq!(reply.error_message(), "too many requests open");
+    assert_eq!(reply.header("retry-after"), Some("1"));
+    assert!(h.backend.calls().is_empty());
+}
+
+#[tokio::test]
 async fn a_shadow_limiter_sends_no_ratelimit_header() {
     let h = Harness::new();
     h.backend.set_rate(RateDecision::UNLIMITED);
@@ -282,7 +324,8 @@ async fn create_answers_201_with_a_ticket_for_the_daemon() {
     let id = body["sandboxID"].as_str().unwrap();
     assert_eq!(SandboxId::parse(id).unwrap().tenant().as_str(), "tenant01");
 
-    // One native create of the exact version, a boot (no startup checkpoint is ready).
+    // One native create of the exact version, a boot: no live node restores its startup checkpoint.
+    assert_eq!(h.backend.starts(), [Startup::NoNode]);
     let creates = h.backend.creates();
     assert_eq!(creates.len(), 1);
     let create = &creates[0];
@@ -294,7 +337,13 @@ async fn create_answers_201_with_a_ticket_for_the_daemon() {
     assert_eq!(lifecycle.ttl_secs, Some(15));
     assert_eq!(lifecycle.on_expiry, Some(ExpiryAction::Kill));
     assert_eq!(lifecycle.auto_resume, Some(false));
-    assert!(create.labels.is_none() && create.env.is_none() && create.network.is_none());
+    assert!(create.labels.is_none() && create.env.is_none());
+    // The network is that of a create of the name the SDK sent, not of the version it resolved to.
+    assert!(create.network.is_some());
+    match &h.backend.network_sources()[..] {
+        [CreateSource::BootSource(boot)] => assert_eq!(boot.template, "tenant01/base"),
+        other => panic!("{other:?}"),
+    }
     assert!(create.mounts.is_none() && create.live_fs.is_none());
 
     // The ticket is for the daemon's port and lives a day.
@@ -304,12 +353,36 @@ async fn create_answers_201_with_a_ticket_for_the_daemon() {
     assert_eq!(tickets[0].ttl_secs, Some(86_400));
     assert_eq!(
         h.backend.ops(),
-        ["resolve_template", "create", "issue_ticket"]
+        [
+            "resolve_template",
+            "default_network",
+            "create",
+            "issue_ticket"
+        ]
     );
 }
 
 #[tokio::test]
-async fn a_ready_startup_checkpoint_starts_a_restore() {
+async fn volumes_do_not_keep_a_create_from_its_startup_checkpoint() {
+    let h = Harness::new();
+    let mut create = sdk_create("snap:2");
+    create["volumeMounts"] = json!([
+        {"name": "s3://data?access=read_only", "path": "/mnt/data"},
+        {"name": "s3://work?access=exclusive", "path": "/mnt/work"}
+    ]);
+    let reply = h.call("POST", "/sandboxes", Some(create)).await;
+    assert_eq!(reply.status, 201, "{reply:?}");
+    let create = &h.backend.creates()[0];
+    assert!(matches!(create.source, CreateSource::RestoreSource(_)));
+    let paths = create.mounts.iter().flatten();
+    let paths: Vec<_> = paths.map(|mount| mount.guest_path.as_deref()).collect();
+    assert_eq!(paths, [Some("/mnt/data"), Some("/mnt/work")]);
+    let capture = create.live_fs.as_ref().unwrap().capture;
+    assert_eq!(capture, LiveFsCapture::RemountOnResume);
+}
+
+#[tokio::test]
+async fn a_restorable_startup_checkpoint_starts_a_restore() {
     let h = Harness::new();
     let reply = h
         .call("POST", "/sandboxes", Some(sdk_create("snap:2")))
@@ -317,6 +390,7 @@ async fn a_ready_startup_checkpoint_starts_a_restore() {
     assert_eq!(reply.status, 201);
     assert_eq!(reply.body["templateID"], SNAP_ARTIFACT);
     assert_eq!(reply.body["alias"], "snap:2");
+    assert_eq!(h.backend.starts(), [Startup::Restorable]);
     match &h.backend.creates()[0].source {
         CreateSource::RestoreSource(restore) => {
             assert_eq!(restore.template, "tenant01/snap@2");
@@ -370,6 +444,26 @@ async fn every_create_field_reaches_the_native_create() {
 }
 
 #[tokio::test]
+async fn a_volume_at_a_slot_s_path_binds_the_slot() {
+    let h = Harness::new();
+    let reply = h
+        .call(
+            "POST",
+            "/sandboxes",
+            Some(json!({
+                "templateID": "slotted",
+                "volumeMounts": [{"name": "s3://acme/users/alice", "path": "/mnt/work"}]
+            })),
+        )
+        .await;
+    assert_eq!(reply.status, 201, "{reply:?}");
+    let create = &h.backend.creates()[0];
+    let mount = &create.mounts.as_ref().unwrap()[0];
+    assert_eq!(mount.name, "work");
+    assert_eq!(mount.source.access, Some(MountAccess::Exclusive));
+}
+
+#[tokio::test]
 async fn create_refusals_answer_before_any_native_create() {
     let h = Harness::new();
     let cases = [
@@ -382,7 +476,7 @@ async fn create_refusals_answer_before_any_native_create() {
         (
             json!({"templateID": "base", "cpuCount": 2}),
             400,
-            "$.cpuCount",
+            "cpuCount",
         ),
         (json!({"templateID": "base", "mcp": {"x": {}}}), 400, "mcp"),
         (
@@ -420,6 +514,16 @@ async fn create_refusals_answer_before_any_native_create() {
             400,
             "volumeMounts",
         ),
+        (
+            json!({"templateID": "slotted"}),
+            400,
+            "needs a volume at /mnt/work",
+        ),
+        (
+            json!({"templateID": "slotted", "volumeMounts": [{"name": "s3://a", "path": "/mnt/b"}]}),
+            400,
+            "/mnt/b is no mount slot",
+        ),
         (json!({"templateID": "nope"}), 404, "no template"),
         (json!({"templateID": "plain"}), 400, "envd"),
     ];
@@ -430,6 +534,8 @@ async fn create_refusals_answer_before_any_native_create() {
         assert!(message.contains(needle), "{body}: {message}");
     }
     assert!(h.backend.creates().is_empty());
+    // A field of a later SDK release is counted by its name; one the contract names is not.
+    assert_eq!(h.backend.refused_fields(), ["cpuCount"]);
 
     for raw in ["", "{", "[]", "null"] {
         let reply = h.call_raw("POST", "/sandboxes", raw).await;
@@ -575,7 +681,7 @@ async fn list_answers_running_and_paused_sandboxes_with_their_fields() {
     );
 
     let first = &listed[0];
-    assert_eq!(first["templateID"], BASE_ARTIFACT);
+    assert_eq!(first["templateID"], "tenant01/base:2");
     assert_eq!(first["clientID"], "");
     assert_eq!(first["state"], "running");
     assert_eq!(first["startedAt"], "2026-05-28T20:26:40Z");
@@ -596,14 +702,10 @@ async fn list_answers_running_and_paused_sandboxes_with_their_fields() {
     assert_eq!(query.limit, PageLimit::new(100).unwrap());
     assert_eq!(query.states.len(), 8);
     assert!(!query.states.contains(&SandboxState::Creating));
-    // Templates resolve once per page.
     assert_eq!(
-        h.backend
-            .ops()
-            .iter()
-            .filter(|op| **op == "resolve_template")
-            .count(),
-        1
+        h.backend.ops(),
+        ["list"],
+        "one call, whatever the page holds"
     );
 }
 
@@ -707,11 +809,58 @@ async fn an_unknown_tools_release_answers_503_retry_after_1() {
     let h = Harness::new();
     let id = h.backend.insert(SandboxState::Running);
     h.backend.forget_release();
-    for path in ["/v2/sandboxes".to_owned(), format!("/sandboxes/{id}")] {
-        let reply = h.call("GET", &path, None).await;
-        assert_eq!(reply.status, 503, "{path}");
+    let connect = format!("/sandboxes/{id}/connect");
+    for reply in [
+        h.call("GET", &format!("/sandboxes/{id}"), None).await,
+        h.call("POST", &connect, Some(json!({"timeout": 0}))).await,
+    ] {
+        assert_eq!(reply.status, 503, "{reply:?}");
         assert_eq!(reply.header("retry-after"), Some("1"));
     }
+}
+
+#[tokio::test]
+async fn one_sandbox_of_an_unknown_release_hides_no_other() {
+    let h = Harness::new();
+    let ids: Vec<String> = (0..3)
+        .map(|_| h.backend.insert(SandboxState::Running))
+        .collect();
+    h.backend.update(&ids[0], |r| {
+        r.tools_image = Some(format!("sha256:{}", "f".repeat(64)));
+    });
+    // A native create of a template without the SDK daemon.
+    h.backend.update(&ids[1], |r| r.tools_image = None);
+    let reply = h.call("GET", "/v2/sandboxes", None).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let releases: Vec<&str> = reply
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["envdVersion"].as_str().unwrap())
+        .collect();
+    assert_eq!(releases, ["0.0.0", "0.0.0", ENVD_RELEASE]);
+}
+
+#[tokio::test]
+async fn a_sandbox_that_runs_is_read_while_no_template_is() {
+    let h = Harness::new();
+    let id = h.backend.insert(SandboxState::Running);
+    for call in [
+        h.call("GET", &format!("/sandboxes/{id}"), None).await,
+        h.call("GET", "/v2/sandboxes", None).await,
+        h.call(
+            "POST",
+            &format!("/sandboxes/{id}/connect"),
+            Some(json!({"timeout": 0})),
+        )
+        .await,
+    ] {
+        assert_eq!(call.status, 200, "{call:?}");
+        let body = call.body.get(0).unwrap_or(&call.body);
+        assert_eq!(body["templateID"], "tenant01/base:2");
+    }
+    assert!(!h.backend.ops().contains(&"resolve_template"));
 }
 
 // ---------------------------------------------------------------- get
@@ -727,7 +876,7 @@ async fn get_answers_the_detail_with_a_fresh_ticket_on_every_call() {
     assert_eq!(first.status, 200, "{first:?}");
     let body = &first.body;
     assert_eq!(body["sandboxID"], id);
-    assert_eq!(body["templateID"], BASE_ARTIFACT);
+    assert_eq!(body["templateID"], "tenant01/base:2");
     assert_eq!(body["clientID"], "");
     assert_eq!(body["state"], "running");
     assert_eq!(body["domain"], SDK_DOMAIN);
@@ -804,6 +953,8 @@ async fn kill_answers_204_and_a_second_kill_404() {
     assert_eq!(keys.len(), 2);
     assert_ne!(keys[0], keys[1]);
     assert!(keys.iter().all(|k| k.starts_with("e2b-") && k.len() == 36));
+    let path = format!("/sandboxes/{id}/pause");
+    assert_eq!(h.call("POST", &path, None).await.status, 404);
 }
 
 // ---------------------------------------------------------------- pause
@@ -876,6 +1027,10 @@ async fn a_pause_the_mounts_do_not_allow_raises_in_the_sdk() {
         )
         .await;
     assert_eq!(reply.status, 400);
+    let raw = h
+        .call_raw("POST", &format!("/sandboxes/{id}/pause"), "[]")
+        .await;
+    assert_eq!(raw.status, 400);
 }
 
 #[tokio::test(start_paused = true)]
@@ -928,6 +1083,16 @@ async fn a_failed_archive_answers_503_when_retryable_and_500_otherwise() {
         .await;
     assert_eq!(reply.status, 500);
     assert_eq!(reply.header("retry-after"), None);
+
+    // A 409 would tell the SDK that the sandbox is paused already.
+    let id = h.backend.insert(SandboxState::Running);
+    let mut conflict = operation(OperationState::Failed, Some(("another verb runs", false)));
+    conflict.error.as_mut().unwrap().code = agentrun_api::models::ErrorCode::LifecycleConflict;
+    h.backend.archive_with(vec![conflict]);
+    let path = format!("/sandboxes/{id}/pause");
+    let reply = h.call("POST", &path, None).await;
+    assert_eq!(reply.status, 500);
+    assert!(reply.error_message().contains("another verb runs"));
 
     let id = h.backend.insert(SandboxState::Running);
     h.backend
@@ -987,7 +1152,7 @@ async fn connect_to_a_running_sandbox_extends_where_the_timeout_reaches_past_the
     assert!(h.backend.patches().is_empty());
     assert!(!h.backend.ops().contains(&"touch"));
     assert_eq!(reply.body["sandboxID"], id);
-    assert_eq!(reply.body["templateID"], BASE_ARTIFACT);
+    assert_eq!(reply.body["templateID"], "tenant01/base:2");
     assert_eq!(reply.body["envdAccessToken"], "ticket-1");
     assert_eq!(reply.body["domain"], SDK_DOMAIN);
     assert!(reply.body.get("alias").is_none());
@@ -1040,7 +1205,67 @@ async fn connect_resumes_a_paused_sandbox_whatever_its_auto_resume() {
     // The resume restarted the TTL of 300 s, which reaches past 30 s: no patch.
     assert!(h.backend.patches().is_empty());
     let ops = h.backend.ops();
-    assert_eq!(ops, ["get", "resume", "resolve_template", "issue_ticket"]);
+    assert_eq!(ops, ["get", "resume", "issue_ticket"]);
+}
+
+/// A later release of the SDK has a path of its own for a create and for a connect, sends a key with
+/// the create, and means 300 s by a timeout that it leaves out.
+#[tokio::test]
+async fn the_paths_of_a_later_sdk_serve_the_same_create_and_connect() {
+    let h = Harness::new();
+    let mut create = sdk_create("base");
+    let fields = create.as_object_mut().unwrap();
+    fields.remove("timeout");
+    fields.remove("secure");
+    let reply = h.call("POST", "/v2/sandboxes", Some(create)).await;
+    assert_eq!(reply.status, 201, "{reply:?}");
+    let id = reply.body["sandboxID"].as_str().unwrap().to_owned();
+    assert_eq!(reply.body["envdAccessToken"], "ticket-1");
+    let lifecycle = h.backend.sandbox(&id).unwrap().effective_lifecycle;
+    assert_eq!(lifecycle.ttl_secs, Some(300));
+
+    let detail = h.call("GET", &format!("/sandboxes/{id}"), None).await;
+    for member in ["pausedRetentionSeconds", "expiresAt"] {
+        assert!(detail.body[member].is_null(), "{detail:?}");
+        assert!(detail.body.as_object().unwrap().contains_key(member));
+    }
+
+    let connect = format!("/v2/sandboxes/{id}/connect");
+    h.backend
+        .update(&id, |r| r.effective_lifecycle.ttl_secs = Some(60));
+    h.backend.update(&id, |r| r.state = SandboxState::Paused);
+    let reply = h.call("POST", &connect, Some(json!({}))).await;
+    assert_eq!(reply.status, 201, "{reply:?}");
+    let patch = h.backend.patches()[0].lifecycle.clone().unwrap();
+    assert_eq!(patch.ttl_secs, Some(300));
+    let reply = h.call("POST", &connect, Some(json!({"timeout": 60}))).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    // What only a later release has is refused by its name.
+    for (path, body) in [
+        (
+            "/v2/sandboxes",
+            json!({"templateID": "base", "cpuCount": 2}),
+        ),
+        (connect.as_str(), json!({"memory": false})),
+    ] {
+        let reply = h.call("POST", path, Some(body)).await;
+        assert_eq!(reply.status, 400, "{reply:?}");
+    }
+}
+
+/// The lifetime the sandbox was created with ends sooner than the one asked for now.
+#[tokio::test]
+async fn connect_gives_a_resumed_sandbox_the_timeout_it_names() {
+    let h = Harness::new();
+    let id = h.backend.insert(SandboxState::Paused);
+    h.backend
+        .update(&id, |r| r.effective_lifecycle.ttl_secs = Some(60));
+    let path = format!("/sandboxes/{id}/connect");
+    let reply = h.call("POST", &path, Some(json!({"timeout": 600}))).await;
+    assert_eq!(reply.status, 201, "{reply:?}");
+    let record = h.backend.sandbox(&id).unwrap();
+    assert_eq!(record.state, SandboxState::Running);
+    assert_eq!(record.expires_at_ms, Some(h.backend.now() + 600_000));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1082,6 +1307,35 @@ async fn connect_to_a_sandbox_still_pausing_after_50_s_answers_503() {
     assert_eq!(reply.header("retry-after"), Some("1"));
     assert!(reply.error_message().contains("archiving"));
     assert!(!h.backend.ops().contains(&"resume"));
+}
+
+/// The archive of a sandbox comes back on a node, asked for by somebody else.
+#[tokio::test(start_paused = true)]
+async fn connect_joins_a_restore_and_gives_up_before_the_sdk_does() {
+    let h = Harness::new();
+    let restoring = || {
+        let id = h.backend.insert(SandboxState::Restoring);
+        h.backend.update(&id, |r| r.archived = true);
+        id
+    };
+    let id = restoring();
+    let read = h.call("GET", &format!("/sandboxes/{id}"), None).await;
+    assert_eq!(read.body["state"], "paused", "{read:?}");
+    let connect = async |id: &str| {
+        let path = format!("/sandboxes/{id}/connect");
+        h.call("POST", &path, Some(json!({"timeout": 30}))).await
+    };
+    h.backend.resume_takes(Duration::from_secs(20));
+    let reply = connect(&id).await;
+    assert_eq!(reply.status, 201, "{reply:?}");
+    assert!(reply.body["envdAccessToken"].is_string());
+
+    h.backend.resume_takes(Duration::from_secs(90));
+    let began = tokio::time::Instant::now();
+    let reply = connect(&restoring()).await;
+    assert_eq!(reply.status, 503, "{reply:?}");
+    assert_eq!(began.elapsed(), Duration::from_secs(50));
+    assert!(reply.error_message().contains("restoring"));
 }
 
 #[tokio::test]
@@ -1166,6 +1420,10 @@ async fn timeout_of_a_paused_sandbox_answers_404() {
         .await;
     assert_eq!(reply.status, 404);
     assert!(reply.error_message().ends_with("is paused"));
+    h.backend.update(&id, |r| r.archived = true);
+    let path = format!("/sandboxes/{id}/timeout");
+    let archived = h.call("POST", &path, Some(json!({"timeout": 30}))).await;
+    assert_eq!(archived.status, 404, "an archived one is a paused one");
     assert!(h.backend.patches().is_empty());
 }
 

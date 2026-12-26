@@ -1,15 +1,17 @@
 //! The collector's configuration file: the store it calls, the collection settings (`[collector]`),
-//! the origin it collects (`[origin]`), where it serves metrics (`[metrics]`) and its transport
-//! identity (`[tls]`, needed for an `https` store or node). Every unknown key, value out of range
+//! the origin it collects (`[origin]`), where the nodes may be (`[node_addresses]`), where it serves
+//! metrics (`[metrics]`) and its transport identity (`[tls]`, needed for an `https` store or node). Every unknown key, value out of range
 //! and incompatible combination is refused at start.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_internal_api::models::CondemnationMode;
 use agentrun_origin::OriginConfig;
-use agentrun_tls::IdentityFiles;
+use agentrun_telemetry::MetricsAccess;
+use agentrun_tls::{AddressRule, DialMode, IdentityFiles, StatedNodes};
 use serde::Deserialize;
 use snafu::ResultExt;
 
@@ -33,11 +35,22 @@ pub struct CollectorConfig {
     /// The control store's API.
     #[serde(default = "default_store_url")]
     pub store_url: String,
+    /// `tls`, `loopback-cleartext` or `trusted-proxy`; the URL's scheme says which where this is
+    /// absent, and cleartext off the host needs `trusted-proxy`.
+    #[serde(default)]
+    pub store_transport: Option<String>,
+    /// The token of the store's collector role: a secret file.
+    pub store_token_file: PathBuf,
+    /// Each node's control token, a `node_id=token` line for each: a secret file.
+    pub node_control_token_file: PathBuf,
     /// The collection settings.
     #[serde(default)]
     pub collector: CollectionSettings,
     /// The origin this collector deletes from.
     pub origin: OriginConfig,
+    /// What is asked of the addresses that nodes state.
+    #[serde(default)]
+    pub node_addresses: NodeAddressSettings,
     /// The metrics listener.
     #[serde(default)]
     pub metrics: MetricsSettings,
@@ -76,7 +89,7 @@ impl Default for CollectionSettings {
             lease_ttl_secs: 60,
             min_object_age_secs: 86_400,
             max_candidates: 10_000,
-            call_timeout_secs: 10,
+            call_timeout_secs: 20,
             delete_concurrency: 16,
             node_concurrency: 16,
         }
@@ -129,6 +142,16 @@ impl CollectionSettings {
                 self.max_candidates
             ));
         }
+        if self.mode == CondemnationMode::Enforce {
+            // A node's claims name all that its running sandboxes read. A claim that is missing
+            // would show in `observe` as a read of a condemned object, and here as lost data.
+            return refuse(
+                "collector.mode is \"dry_run\" or \"observe\": \"enforce\" is refused until rounds \
+                 in \"observe\" under real load have ended with no read of a condemned object \
+                 (agentrun_condemned_object_touches_total stays 0 on every node)"
+                    .to_owned(),
+            );
+        }
         if !(1..=1024).contains(&self.delete_concurrency) {
             return refuse(format!(
                 "collector.delete_concurrency is 1 to 1024, not {}",
@@ -145,18 +168,50 @@ impl CollectionSettings {
     }
 }
 
+/// `[node_addresses]`: where the nodes may be, which each states itself. A node's control token goes
+/// there.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct NodeAddressSettings {
+    /// Whether an `http://` address off this host is refused. Absent, it is where the store is
+    /// reached over TLS.
+    pub require_tls: Option<bool>,
+    /// The networks the nodes are in; without any, every address but loopback, link-local,
+    /// multicast and unspecified ones.
+    pub allowed_cidrs: Vec<String>,
+    /// Whether the certificate of a node must carry the URI name `agentrun-node:<node_id>`.
+    pub require_name: bool,
+}
+
 /// `[metrics]`: where the registry is served.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct MetricsSettings {
     /// The listener; the `--metrics-listen` flag overrides it.
     pub listen: SocketAddr,
+    /// The secret file of the scraper's bearer tokens, one a line. A listener that other hosts
+    /// reach needs it, or `open`.
+    pub token_file: Option<PathBuf>,
+    /// Whether the metrics are for whoever reaches the listener.
+    pub open: bool,
+}
+
+impl MetricsSettings {
+    /// Who may read them.
+    pub fn access(&self) -> MetricsAccess {
+        MetricsAccess {
+            token_file: self.token_file.clone(),
+            is_open: self.open,
+        }
+    }
 }
 
 impl Default for MetricsSettings {
     fn default() -> Self {
         MetricsSettings {
             listen: SocketAddr::from(([127, 0, 0, 1], 2673)),
+            token_file: None,
+            open: false,
         }
     }
 }
@@ -202,36 +257,38 @@ impl CollectorConfig {
         Self::parse(&text, path)
     }
 
+    /// What a dial asks of a node.
+    pub fn stated_nodes(&self) -> Result<StatedNodes, CollectorError> {
+        let section = &self.node_addresses;
+        let allowed = (section.allowed_cidrs.iter())
+            .map(|text| {
+                text.parse().map_err(|_| {
+                    InvalidConfigSnafu {
+                        reason: format!("node_addresses.allowed_cidrs: {text:?} is not a CIDR"),
+                    }
+                    .build()
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let store = std::iter::once(self.store_url.as_str());
+        let rule = AddressRule::beside(store, section.require_tls, allowed);
+        Ok(StatedNodes::new(Arc::new(rule), section.require_name))
+    }
+
     /// Checks the whole configuration.
     pub fn validate(&self) -> Result<(), CollectorError> {
         self.collector.validate()?;
+        self.stated_nodes()?;
         self.origin.validate().context(OriginSnafu)?;
-        let scheme = self
-            .store_url
-            .split_once("://")
-            .map(|(scheme, rest)| (scheme, rest.is_empty()));
-        match scheme {
-            Some(("http", false)) => {}
-            Some(("https", false)) if self.tls.is_some() => {}
-            Some(("https", false)) => {
-                return InvalidConfigSnafu {
-                    reason: "an https store_url needs [tls]".to_owned(),
+        let stated = self.store_transport.as_deref().map(str::parse).transpose();
+        stated
+            .and_then(|stated| DialMode::of(&self.store_url, stated, self.tls.is_some()))
+            .map_err(|error| {
+                InvalidConfigSnafu {
+                    reason: format!("the control store: {error}"),
                 }
-                .fail();
-            }
-            _ => {
-                return InvalidConfigSnafu {
-                    reason: format!("store_url {:?} is not an http or https URL", self.store_url),
-                }
-                .fail();
-            }
-        }
-        if self.store_url.parse::<http::Uri>().is_err() {
-            return InvalidConfigSnafu {
-                reason: format!("store_url {:?} does not parse", self.store_url),
-            }
-            .fail();
-        }
+                .build()
+            })?;
         Ok(())
     }
 }

@@ -646,7 +646,6 @@ pub fn push_templates(
             .map(Checkpoint::startup)
             .collect::<Result<Vec<_>>>()?;
         templates.push(json!({
-            "runtime": {},
             "artifact_id": ArtifactId::new_v7(false, tenant).to_string(),
             "manifest_digest": startups[0].manifest_digest,
             "origin": args.origin_id.clone().unwrap_or_else(|| "origin".to_owned()),
@@ -768,6 +767,7 @@ pub fn restore_body(args: &OriginArgs, checkpoint: &Checkpoint, instance: Uuid) 
         "resume_mode": "memory_restore",
         "source": {"kind": "ready", "ready": checkpoint.ready(args.peer_endpoint.as_deref())?},
         "restore_spec": spec,
+        "virt": "any",
         "remote_memory": if args.remote_memory { json!(["device"]) } else { json!([]) },
         "rootfs": args.realizations(),
         "lease_expires_at": lease_until,

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | macOS guests on Cloud Hypervisor: the image and its shape, the node, the agent daemon, bootstrap, readiness, resume, what the profile admits, image preparation and limits |
 | Owner area | guest |
 | Depends on | [guest/README.md](README.md), [guest/boot-contract.md](boot-contract.md#agent-disk), [vmm/cloud-hypervisor.md](../vmm/cloud-hypervisor.md#macos-devices), [guest/desktop-services.md](desktop-services.md#macos) |

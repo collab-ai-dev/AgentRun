@@ -160,6 +160,13 @@ on a different subset each run (only a create that redeems a ready offer meets t
   acceptance's message when the node's setting is ignored.
 - `r2.cell-lifecycle` (simulated): 11 passed, twice.
 
+### Follow-up (2026-12-24)
+
+The detail no longer reaches the tenant: it is text that another process wrote, and may name a path of the
+host, a CPU template or a provider's address. The API answers one fixed text, and the line `a create was not
+placed` carries the reason with its detail, the operation, the request ID and the nodes tried. The first half
+of this issue (the detail can be read nowhere) is closed by that line; the acceptance run above is still owed.
+
 ## References
 
 - Issue 0069 (the window that produced the host faults)

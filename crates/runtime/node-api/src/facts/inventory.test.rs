@@ -99,12 +99,38 @@ fn a_node_that_states_nothing_remote_is_never_moved_by_the_remote_process() {
 }
 
 #[test]
-fn the_revision_moves_once_for_each_change_of_the_remote_process() {
+fn the_revision_moves_once_for_each_change_of_the_remote_process_and_of_the_network() {
     let revision = Revision::default();
-    assert_eq!(revision.at(100, true), 100);
-    assert_eq!(revision.at(100, true), 100);
-    assert_eq!(revision.at(100, false), 101);
-    assert_eq!(revision.at(100, false), 101);
-    assert_eq!(revision.at(100, true), 102);
-    assert_eq!(Revision::default().at(0, false), 1);
+    let v4 = || vec![internal::NodeNetworkRequirement::EgressConnectV4];
+    let at = |serves, reached| revision.at(100, &Standing { serves, reached });
+    assert_eq!(at(true, v4()), 100);
+    assert_eq!(at(true, v4()), 100);
+    assert_eq!(at(false, v4()), 101);
+    assert_eq!(at(false, v4()), 101);
+    assert_eq!(at(true, v4()), 102);
+    assert_eq!(at(true, Vec::new()), 103);
+    assert_eq!(at(true, Vec::new()), 103);
+    assert_eq!(Revision::default().at(0, &Standing::default()), 1);
+}
+
+#[test]
+fn a_node_states_a_backend_and_a_root_by_the_names_a_tenant_s_policy_has() {
+    use internal::{RemoteMemoryBackend, RootfsRealization};
+    // One of each, so a new one does not compile until it is listed here.
+    let backends = [RemoteMemoryBackend::Device].map(|backend| match backend {
+        RemoteMemoryBackend::Device => backend,
+    });
+    for backend in backends {
+        let stated =
+            agentrun_fact_wire::convert::memory_backend_name(memory_backend(backend) as i32);
+        assert_eq!(stated.unwrap(), backend.to_string());
+    }
+    let roots = [RootfsRealization::Served, RootfsRealization::Assembled].map(|root| match root {
+        RootfsRealization::Served | RootfsRealization::Assembled => root,
+    });
+    for root in roots {
+        let stated =
+            agentrun_fact_wire::convert::root_realization_name(root_realization(root) as i32);
+        assert_eq!(stated.unwrap(), root.to_string());
+    }
 }

@@ -288,7 +288,11 @@ enum Step {
     Members(u8),
     Attach(usize),
     Detach(usize),
-    Inventory(usize),
+    /// The node states its inventory, with so much memory.
+    Inventory {
+        node: usize,
+        memory: u64,
+    },
     Full {
         node: usize,
         tenants: Vec<(usize, u64, u64)>,
@@ -314,6 +318,16 @@ enum Step {
         node: usize,
         mask: u8,
     },
+    /// The node has so many idle sandboxes of the first tenant.
+    Stock {
+        node: usize,
+        ready: u64,
+    },
+    /// The node refused creates of so many vCPUs for good.
+    Refuses {
+        node: usize,
+        shape: u8,
+    },
     BadBase(usize),
     Heard(usize),
     Advance(u64),
@@ -324,7 +338,10 @@ fn step() -> impl Strategy<Value = Step> {
         (0..8u8).prop_map(Step::Members),
         (0..3usize).prop_map(Step::Attach),
         (0..3usize).prop_map(Step::Detach),
-        (0..3usize).prop_map(Step::Inventory),
+        (0..3usize, 1..4u64).prop_map(|(node, quarters)| Step::Inventory {
+            node,
+            memory: quarters * 64
+        }),
         (
             0..3usize,
             proptest::collection::vec((0..3usize, 0..5u64, 0..40u64), 0..3),
@@ -348,6 +365,8 @@ fn step() -> impl Strategy<Value = Step> {
         (0..3usize, 0..3usize).prop_map(|(node, tenant)| Step::Remove { node, tenant }),
         (0..3usize, any::<bool>()).prop_map(|(node, draining)| Step::Drain { node, draining }),
         (0..3usize, 0..16u8).prop_map(|(node, mask)| Step::Holds { node, mask }),
+        (0..3usize, 0..3u64).prop_map(|(node, ready)| Step::Stock { node, ready }),
+        (0..3usize, 0..3u8).prop_map(|(node, shape)| Step::Refuses { node, shape }),
         (0..3usize).prop_map(Step::BadBase),
         (0..3usize).prop_map(Step::Heard),
         (0..9_000u64).prop_map(Step::Advance),
@@ -436,12 +455,16 @@ fn run(view: &mut FedView, model: &mut Model, now: &mut u64, step: &Step) {
             view.detach(&node_key(*node));
             model.remove(node);
         }
-        Step::Inventory(node) => {
-            let _ = view.apply(
-                &node_key(*node),
-                &FactPayload::inventory(testkit::inventory(node_key(*node).node_id.as_str(), 1)),
-                at,
-            );
+        Step::Inventory { node, memory } => {
+            let key = node_key(*node);
+            let mut inventory = testkit::inventory(key.node_id.as_str(), 1);
+            inventory.inventory_revision = view.inventory(&key).map_or(0, |held| held.revision) + 1;
+            for entry in &mut inventory.allocatable.as_mut().unwrap().entries {
+                if entry.name == "memory" {
+                    entry.quantity = *memory;
+                }
+            }
+            let _ = view.apply(&key, &FactPayload::inventory(inventory), at);
         }
         Step::Full {
             node,
@@ -587,11 +610,69 @@ fn run(view: &mut FedView, model: &mut Model, now: &mut u64, step: &Step) {
                     upserts,
                     removed,
                     digest,
+                    cut: false,
                 }),
                 ..facts::StateReport::default()
             };
             // A channel that waits for a full report takes no other.
             let _ = view.apply(&key, &FactPayload::state(report), at);
+        }
+        Step::Stock { node, ready } => {
+            let key = node_key(*node);
+            let Some(state) = view.state(&key).filter(|state| state.is_initialized()) else {
+                return;
+            };
+            let mut report = facts::StateReport {
+                state_seq: state.state_seq() + 1,
+                base_seq: state.state_seq(),
+                beat_seq: state.state_seq() + 1,
+                warm_keys: vec![facts::WarmKeyDictEntry {
+                    ordinal: 0,
+                    key: "k".to_owned(),
+                }],
+                tenant_dict: dict(),
+                ..facts::StateReport::default()
+            };
+            let entry = facts::WarmStockEntry {
+                tenant_ordinal: 0,
+                key_ordinal: 0,
+                ready: *ready,
+                creating: 0,
+                oldest_ready_age_secs: None,
+            };
+            let digest = testkit::warm_digest(&[(tenant(0).as_str(), "k", *ready, 0, None)]);
+            report.warm = Some(facts::WarmSection {
+                upserts: vec![entry],
+                removed: Vec::new(),
+                digest,
+            });
+            if let Ok(Fed::Taken) = view.apply(&key, &FactPayload::state(report), at) {
+                let stock = view.stock_view(&key).unwrap().stock;
+                let idle: u64 = stock.iter().map(|(_, stock)| stock.ready).sum();
+                assert_eq!(idle, *ready);
+            }
+        }
+        Step::Refuses { node, shape } => {
+            let refusal = agentrun_scheduling::Refusal {
+                code: agentrun_scheduling::RejectionCode::StaticInfeasible,
+                subject: None,
+                holdings_revision: 0,
+            };
+            let refused = agentrun_scheduling::RefusalQuery {
+                shape: agentrun_scheduling::ShapeDigest([*shape; 16]),
+                workload: agentrun_scheduling::WorkloadDigest([0; 16]),
+                subjects: &[],
+                holds_image: false,
+            };
+            let key = node_key(*node);
+            let stood = agentrun_scheduling::NodeRevisions {
+                incarnation: key.incarnation,
+                capacity_revision: 0,
+                holdings_revision: 0,
+            };
+            view.remember(&key, |memory| {
+                memory.remember(&refusal, &refused, stood, at);
+            });
         }
         Step::BadBase(node) => {
             let report = facts::StateReport {
@@ -626,6 +707,13 @@ proptest! {
         for (step, takes) in &steps {
             run(&mut view, &mut model, &mut now, step);
             prop_assert_eq!(view.totals(), &view.rebuild_totals(), "after {:?}", step);
+            // The most of each resource that one live node has, whether it drains or not.
+            let live = (0..3).map(node_key).filter(|node| view.is_live(node));
+            let sizes: Vec<_> = live
+                .filter_map(|node| Some(view.inventory(&node)?.allocatable.get("memory")))
+                .collect();
+            let bound = view.bound().map(|bound| bound.get("memory"));
+            prop_assert_eq!(bound, sizes.into_iter().max(), "after {:?}", step);
             if matches!(step, Step::Advance(_)) {
                 for node in (0..3).map(node_key) {
                     let live = view.is_live_at(&node, UnixMs(now));
@@ -659,60 +747,6 @@ proptest! {
             prop_assert_eq!(was, copied(&list));
         }
     }
-}
-
-#[test]
-fn a_node_s_stated_provider_inventory_is_indexed_until_it_withdraws_it() {
-    let mut view = view();
-    let a = key("node-a", 1);
-    view.set_membership(members(std::slice::from_ref(&a)));
-    let mut report = full_report(1, 1, &[], &[]);
-    assert!(view.range_inventories().is_empty());
-    report.range_provider = Some(facts::RangeProviderSection {
-        inventory: Some(facts::RangeProviderInventory {
-            endpoint_id: "e".repeat(64),
-            node_instance: "node-a/1".to_owned(),
-            generation: 3,
-            sequence: 4,
-            manifest_digests: vec![vec![7; 32], vec![1; 5]],
-            available_read_permits: 2,
-            available_buffer_bytes: 1 << 20,
-            sampled_at_ms: 1_000,
-            valid_for_secs: 600,
-            root_manifests: vec![vec![8; 32]],
-            document_digests: vec![vec![9; 32]],
-            artifact_bindings: [
-                ("art1-a".to_owned(), "07".repeat(32)),
-                ("art1-b".to_owned(), "not hex".to_owned()),
-            ]
-            .into(),
-            ..Default::default()
-        }),
-    });
-    open(&mut view, &a, report, UnixMs(10));
-    let index = view.range_inventories();
-    assert_eq!(index.len(), 1);
-    assert_eq!(index[0].key, a);
-    // A digest of another length is not indexed; validity is at most 120 s.
-    assert_eq!(
-        index[0].manifests.iter().collect::<Vec<_>>(),
-        vec![&[7u8; 32]]
-    );
-    assert_eq!(index[0].valid_until_ms, 121_000);
-    assert_eq!(index[0].roots.iter().collect::<Vec<_>>(), vec![&[8u8; 32]]);
-    assert_eq!(
-        index[0].documents.iter().collect::<Vec<_>>(),
-        vec![&[9u8; 32]]
-    );
-    // A binding whose manifest is not a digest is not indexed.
-    assert_eq!(index[0].bindings, [("art1-a".to_owned(), [7u8; 32])].into());
-    assert_eq!((index[0].generation, index[0].sequence), (3, 4));
-    // An empty section withdraws it.
-    let mut withdrawn = full_report(1, 2, &[], &[]);
-    withdrawn.range_provider = Some(facts::RangeProviderSection { inventory: None });
-    view.apply(&a, &FactPayload::state(withdrawn), UnixMs(20))
-        .unwrap();
-    assert!(view.range_inventories().is_empty());
 }
 
 #[test]

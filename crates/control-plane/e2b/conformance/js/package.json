@@ -1,0 +1,11 @@
+{
+  "name": "agentrun-e2b-conformance",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The qualified release of the E2B JavaScript SDK, which suite.mjs runs",
+  "license": "Apache-2.0",
+  "type": "module",
+  "dependencies": {
+    "e2b": "2.28.0"
+  }
+}

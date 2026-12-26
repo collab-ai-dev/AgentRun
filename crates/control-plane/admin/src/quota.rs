@@ -10,12 +10,14 @@ use agentrun_cp_derived::{DerivedBackend, QuotaCounter};
 
 /// The sink of reconciled quota.
 pub trait QuotaSink: Send + Sync + 'static {
-    /// Overwrites each tenant's count under `fence`; `false` when the write was refused.
+    /// Overwrites each tenant's count under `fence`, to be believed for `trusted_ms`; `false` when
+    /// a write was refused.
     fn reconcile(
         &self,
         counts: &BTreeMap<String, u64>,
         fence: u64,
         lease_until_ms: i64,
+        trusted_ms: i64,
     ) -> impl Future<Output = agentrun_cp_derived::Result<bool>> + Send;
 }
 
@@ -25,8 +27,9 @@ impl<B: DerivedBackend> QuotaSink for QuotaCounter<B> {
         counts: &BTreeMap<String, u64>,
         fence: u64,
         lease_until_ms: i64,
+        trusted_ms: i64,
     ) -> impl Future<Output = agentrun_cp_derived::Result<bool>> + Send {
-        QuotaCounter::reconcile(self, counts, fence, lease_until_ms)
+        QuotaCounter::reconcile(self, counts, fence, lease_until_ms, trusted_ms)
     }
 }
 

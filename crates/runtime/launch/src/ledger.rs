@@ -172,7 +172,13 @@ impl LedgerView {
     /// host pressure, which is then critical. A resource with a ceiling of 0 (a plane that is
     /// off) is not counted.
     pub fn any_ceiling_reached(&self) -> bool {
-        let used = self.used();
+        self.any_ceiling_reached_beside(&Charge::ZERO)
+    }
+
+    /// As [`LedgerView::any_ceiling_reached`], with the room `own` of one start left out: what
+    /// the others hold.
+    pub fn any_ceiling_reached_beside(&self, own: &Charge) -> bool {
+        let used = self.used().map(|used| used.saturating_sub(own));
         crate::charge::Resource::ALL.into_iter().any(|resource| {
             let ceiling = self.ceiling.get(resource);
             ceiling > 0 && used.is_none_or(|used| used.get(resource) >= ceiling)

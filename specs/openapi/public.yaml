@@ -16,6 +16,7 @@ paths:
       summary: Create a sandbox and answer once the guest is ready
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/RequestId"}
       requestBody:
@@ -46,6 +47,7 @@ paths:
       summary: List sandboxes by state and label
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/Cursor"}
         - {$ref: "#/components/parameters/Limit"}
@@ -94,6 +96,7 @@ paths:
       summary: Read a sandbox from its owner node, or from its anchor when archived
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/SandboxId"}
         - {$ref: "#/components/parameters/RequestId"}
@@ -119,6 +122,7 @@ paths:
       summary: Change labels and lifecycle
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -151,6 +155,7 @@ paths:
       summary: Kill a running sandbox or delete a paused one, and answer the final record
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -179,6 +184,7 @@ paths:
       summary: Pause locally or to the archive
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -221,6 +227,7 @@ paths:
       summary: Resume a paused sandbox
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -254,6 +261,7 @@ paths:
       summary: Capture a checkpoint of a running sandbox
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -296,6 +304,7 @@ paths:
       summary: Fork a running sandbox into children
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -338,6 +347,7 @@ paths:
       summary: Replace the VM with a restore of one of its own checkpoints
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -371,6 +381,7 @@ paths:
       summary: Grow or shrink vCPUs and memory
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -404,6 +415,7 @@ paths:
       summary: Set the deadline to now plus the TTL and restart the idle timer
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -432,6 +444,7 @@ paths:
       summary: Register the next version of a template from this sandbox
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -466,6 +479,7 @@ paths:
       summary: Read environment names, epoch, revision and delivery; no values
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/SandboxId"}
         - {$ref: "#/components/parameters/RequestId"}
@@ -491,6 +505,7 @@ paths:
       summary: Replace or patch a running sandbox's environment
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -524,6 +539,7 @@ paths:
       summary: Read the application's generation and its last launch or replacement
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/SandboxId"}
         - {$ref: "#/components/parameters/RequestId"}
@@ -550,6 +566,7 @@ paths:
       summary: Restart the application with the acknowledged environment
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -583,6 +600,7 @@ paths:
       summary: Read the desired, prepared, active and last-applied revisions
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/SandboxId"}
         - {$ref: "#/components/parameters/RequestId"}
@@ -608,6 +626,7 @@ paths:
       summary: Change the policy selection live
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -641,6 +660,7 @@ paths:
       summary: Read the guest's counters since the run started
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/SandboxId"}
         - {$ref: "#/components/parameters/RequestId"}
@@ -667,6 +687,7 @@ paths:
       summary: Read the diagnostic samples the sandbox's node stored
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/SandboxId"}
         - name: from_ms
@@ -704,6 +725,7 @@ paths:
       summary: Read a dump of each sentry of a running sandbox
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/SandboxId"}
         - {$ref: "#/components/parameters/RequestId"}
@@ -735,6 +757,7 @@ paths:
       summary: Export a toolkit into the sandbox's export path
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -767,6 +790,7 @@ paths:
       summary: Read the sandbox's exports
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/SandboxId"}
         - {$ref: "#/components/parameters/RequestId"}
@@ -792,6 +816,7 @@ paths:
       summary: Issue a renewed connect ticket
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/SandboxId"}
         - {$ref: "#/components/parameters/RequestId"}
@@ -816,6 +841,7 @@ paths:
       summary: Issue an ingress ticket for one port
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/SandboxId"}
         - {$ref: "#/components/parameters/RequestId"}
@@ -839,12 +865,48 @@ paths:
         "429": {$ref: "#/components/responses/TooManyRequests"}
         "500": {$ref: "#/components/responses/ServerError"}
         "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/sandboxes/{id}/ports/{port}/ticket:
+    post:
+      operationId: issuePortTicket
+      summary: Issue a ticket for a raw stream to one port
+      description: What leaves the caller's hands, a browser's desktop link or a forwarded port, carries this ticket and not a connect ticket, which also opens the agent.
+      security:
+        - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
+      parameters:
+        - {$ref: "#/components/parameters/SandboxId"}
+        - name: port
+          in: path
+          required: true
+          schema: {type: integer, format: int32, minimum: 1, maximum: 65535}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PortTicketRequest"}
+      responses:
+        "200":
+          description: The ticket.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/PortTicket"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
   /v1/operations/{id}:
     get:
       operationId: getOperation
       summary: Read an operation's latest snapshot
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - name: id
           in: path
@@ -870,9 +932,10 @@ paths:
     get:
       operationId: streamOperationEvents
       summary: Stream an operation's latest snapshot as server-sent events
-      description: "Sends `event: operation` with `id` the revision whenever the revision moved by one, a keep-alive comment otherwise and every 15 s, and `event: revision_gap` then the end when more than one revision passed between two polls. An end state does not end the stream."
+      description: "Sends `event: operation` with the newest snapshot, and `id` its revision, whenever a newer one was read, and a keep-alive comment after 15 s of silence. The stream ends after an end state, 30 minutes after its open, when the server stops, and when the credential is no longer admitted. A client that has seen no end state opens it again with `Last-Event-ID`."
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - name: id
           in: path
@@ -892,6 +955,10 @@ paths:
           content:
             text/event-stream:
               schema: {type: string}
+        "204":
+          description: "`Last-Event-ID` is the revision of an end state: nothing follows."
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
         "400": {$ref: "#/components/responses/BadRequest"}
         "401": {$ref: "#/components/responses/Unauthenticated"}
         "403": {$ref: "#/components/responses/Forbidden"}
@@ -906,6 +973,7 @@ paths:
       summary: List the ready checkpoints the tenant may read
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/Cursor"}
         - {$ref: "#/components/parameters/Limit"}
@@ -931,6 +999,7 @@ paths:
       summary: Read a snapshot
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - name: artifact_id
           in: path
@@ -957,6 +1026,7 @@ paths:
       summary: Delete a snapshot
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - name: artifact_id
@@ -987,6 +1057,7 @@ paths:
       summary: List the caller's own template names, each at its latest version
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/Cursor"}
         - {$ref: "#/components/parameters/Limit"}
@@ -1012,6 +1083,7 @@ paths:
       summary: Register a template version (content-idempotent)
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - name: owner
           in: path
@@ -1056,6 +1128,7 @@ paths:
       summary: Read one version, else the latest
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - name: owner
           in: path
@@ -1090,6 +1163,7 @@ paths:
       summary: Delete one template version
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - name: owner
@@ -1128,6 +1202,7 @@ paths:
       summary: List the versions the caller may read, oldest first
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - name: owner
           in: path
@@ -1161,6 +1236,7 @@ paths:
       summary: Build a startup checkpoint of a template version
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - name: owner
@@ -1201,6 +1277,7 @@ paths:
       summary: Ask nodes to hold the template ahead of starts
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - name: owner
@@ -1238,6 +1315,7 @@ paths:
       summary: Read the level asked and the nodes that hold each level and settled form
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - name: owner
           in: path
@@ -1268,6 +1346,7 @@ paths:
       summary: Stop asking nodes to hold the name ahead of starts
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - name: owner
@@ -1301,6 +1380,7 @@ paths:
       summary: List the tenant's warm profiles
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/Cursor"}
         - {$ref: "#/components/parameters/Limit"}
@@ -1326,6 +1406,7 @@ paths:
       summary: Create or change a warm profile
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - name: profile_id
@@ -1351,6 +1432,7 @@ paths:
         "401": {$ref: "#/components/responses/Unauthenticated"}
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
         "429": {$ref: "#/components/responses/TooManyRequests"}
         "500": {$ref: "#/components/responses/ServerError"}
         "503": {$ref: "#/components/responses/Unavailable"}
@@ -1359,6 +1441,7 @@ paths:
       summary: Read a warm profile
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - name: profile_id
           in: path
@@ -1385,6 +1468,7 @@ paths:
       summary: Delete a warm profile; the controller retires its stock
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - name: profile_id
@@ -1414,6 +1498,7 @@ paths:
       summary: List the tenant's policy versions
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/Cursor"}
         - {$ref: "#/components/parameters/Limit"}
@@ -1443,6 +1528,7 @@ paths:
       summary: Publish a policy version (content-idempotent)
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - name: policy_id
           in: path
@@ -1487,6 +1573,7 @@ paths:
       summary: Read an exact policy version, its digest and its state
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - name: policy_id
           in: path
@@ -1517,6 +1604,7 @@ paths:
       summary: "Retire a version: no new selection may reference it"
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - name: policy_id
@@ -1551,6 +1639,7 @@ paths:
       summary: Revoke a version irreversibly and close or replace every binding that pins it
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - name: policy_id
@@ -1585,6 +1674,7 @@ paths:
       summary: Publish a toolkit image
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/RequestId"}
@@ -1616,6 +1706,7 @@ paths:
       summary: List the caller's toolkits
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/Cursor"}
         - {$ref: "#/components/parameters/Limit"}
@@ -1641,6 +1732,7 @@ paths:
       summary: Read a toolkit
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - name: toolkit_id
           in: path
@@ -1667,6 +1759,7 @@ paths:
       summary: Delete a toolkit; running sandboxes keep the image they hold
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - name: toolkit_id
@@ -1697,6 +1790,7 @@ paths:
       summary: Set whether nodes hold the image ahead of starts
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - name: toolkit_id
@@ -1731,6 +1825,7 @@ components:
       type: http
       scheme: bearer
       description: The tenant's bearer token, checked against the tenant's credential epoch on every route.
+      x-agentrun-roles: [tenant]
   parameters:
     IdempotencyKey:
       name: Idempotency-Key
@@ -1916,7 +2011,7 @@ components:
       required: [sandbox_id, ticket, expires_at_ms]
       properties:
         sandbox_id: {$ref: "#/components/schemas/SandboxId"}
-        ticket: {type: string}
+        ticket: {type: string, x-agentrun-secret: true}
         expires_at_ms: {type: integer, format: int64, minimum: 0}
     CreateSandboxRequest:
       type: object
@@ -1926,22 +2021,26 @@ components:
       properties:
         source: {$ref: "#/components/schemas/CreateSource"}
         delivery: {$ref: "#/components/schemas/Delivery"}
-        restart_application: {type: boolean, description: Replace the template's application after a restore or a take.}
+        restart_application:
+          type: boolean
+          description: |
+            The application runs with this create's environment: a restore or a take of warm stock stops the template's application and starts it again. A boot starts it once with that environment, so the flag changes nothing there. A template that declares no application refuses it.
         lifecycle: {$ref: "#/components/schemas/LifecycleRequest"}
         network:
           $ref: "#/components/schemas/NetworkInput"
-          description: "Absent: the network of the tenant's warm profile whose source is the create's, else the deployment's default."
+          description: "Absent: the network of the tenant's warm profile whose source is written as the create's is (kind, template and size, before any default), else the deployment's default. No other field of the create changes the answer."
         labels: {$ref: "#/components/schemas/Labels"}
         class:
           $ref: "#/components/schemas/SandboxClass"
           description: "Absent: the tenant's default class. Above the tenant's highest class the create is refused, never lowered."
         limits: {$ref: "#/components/schemas/LimitsRequest"}
-        env: {$ref: "#/components/schemas/Env", description: "With warm stock, only with `restart_application: true`."}
+        env: {$ref: "#/components/schemas/Env", description: "With warm stock, only with `restart_application: true`.", x-agentrun-secret: true}
         timeout_secs:
           type: integer
           format: int64
           minimum: 1
-          description: How long the caller waits for ready; the deployment's ceiling is the default.
+          description: |
+            How long the caller waits for ready. Absent or above the ceiling: the ceiling, which is the deployment's wait budget and what the start is known to need: a boot, the template's readiness timeout; a restore, a synchronous after_restore hook, and with `restart_application` the application's stop and readiness timeouts.
         mounts:
           type: array
           maxItems: 16
@@ -1956,7 +2055,7 @@ components:
         memory_guard: {$ref: "#/components/schemas/SandboxMemoryGuardRequest"}
         source_policy:
           $ref: "#/components/schemas/SourcePolicy"
-          description: Narrows the tenant's memory and root backends; never widens them.
+          description: "Refused as `unsupported_combination`: no node keeps a start off a class of source. A snapshot restore's `remote_memory` and `root` name the backends it may use."
     CreateSource:
       description: What the sandbox starts from. A source never falls back.
       oneOf:
@@ -1989,9 +2088,7 @@ components:
       required: [level, nodes]
       properties:
         level: {$ref: "#/components/schemas/DistributionLevel"}
-        nodes:
-          type: array
-          items: {type: string}
+        nodes: {type: integer, format: int32, minimum: 0}
     DistributionLevel: {type: string, enum: [head, hot, disk, full]}
     EffectiveNetwork:
       type: object
@@ -2043,6 +2140,11 @@ components:
           description: "Only on a failed create: every attempt it dispatched. A delete of each is safe."
           items: {$ref: "#/components/schemas/SandboxId"}
         retry_after_ms: {type: integer, format: int64, minimum: 0, description: Present where `Retry-After` is sent.}
+        replicated_at_ms:
+          type: integer
+          format: int64
+          minimum: 0
+          description: "Only on `owner_unavailable` where the cell looked past the silent owner: when the last replica of the protected sandbox was committed. A sandbox whose host is lost restores from it."
     ErrorCode:
       type: string
       enum: [invalid_request, unsupported_combination, unauthenticated, forbidden, not_found, lifecycle_conflict, idempotency_conflict, operation_superseded, explicit_resume_required, revision_gap, snapshot_not_ready, not_capturable, gone, sandbox_not_ready, quota_exceeded, rate_limited, capacity_unavailable, owner_unavailable, restoring, artifact_unavailable, snapshot_not_restorable, publication_failed, create_outcome_ambiguous, operation_outcome_ambiguous, internal]
@@ -2091,6 +2193,28 @@ components:
         root: {$ref: "#/components/schemas/RootfsRealizations"}
         hook_timeout_ms: {type: integer, format: int64, minimum: 1}
         drop_page_cache: {type: boolean, default: false}
+    ForkFailure:
+      type: object
+      required: [code, retryable, count]
+      properties:
+        code: {$ref: "#/components/schemas/ErrorCode"}
+        retryable: {type: boolean, description: Whether asking for these children again may start them.}
+        count: {type: integer, format: int64, minimum: 1}
+    ForkProgress:
+      type: object
+      description: The children of a cell's fork by what became of them.
+      required: [requested, ready, failed, pending, ready_nodes, max_ready_per_node, failures]
+      properties:
+        requested: {type: integer, format: int64, minimum: 1}
+        ready: {type: integer, format: int64, minimum: 0}
+        failed: {type: integer, format: int64, minimum: 0, description: The children that will not start.}
+        pending: {type: integer, format: int64, minimum: 0, description: The children whose outcome is not known yet.}
+        ready_nodes: {type: integer, format: int64, minimum: 0, description: The nodes that run the ready children.}
+        max_ready_per_node: {type: integer, format: int64, minimum: 0, description: The most ready children that one node runs.}
+        failures:
+          type: array
+          description: The failed children by why they failed, in the order of the codes.
+          items: {$ref: "#/components/schemas/ForkFailure"}
     ForkResult:
       type: object
       description: A standalone node's fork, once every child settled.
@@ -2271,7 +2395,7 @@ components:
       type: object
       required: [ticket, expires_at_ms, url]
       properties:
-        ticket: {type: string}
+        ticket: {type: string, x-agentrun-secret: true}
         expires_at_ms: {type: integer, format: int64, minimum: 0}
         url: {type: string, format: uri}
     IngressTicketRequest:
@@ -2281,11 +2405,24 @@ components:
       properties:
         port: {type: integer, format: int32, minimum: 1, maximum: 65535}
         ttl_secs: {type: integer, format: int64, minimum: 1, maximum: 86400, default: 300}
+    PortTicket:
+      type: object
+      required: [sandbox_id, port, ticket, expires_at_ms]
+      properties:
+        sandbox_id: {$ref: "#/components/schemas/SandboxId"}
+        port: {type: integer, format: int32, minimum: 1, maximum: 65535}
+        ticket: {type: string, x-agentrun-secret: true}
+        expires_at_ms: {type: integer, format: int64, minimum: 0}
+    PortTicketRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        ttl_secs: {type: integer, format: int64, minimum: 60, maximum: 86400, default: 28800}
     Labels:
       type: object
       maxProperties: 128
       additionalProperties: {type: string, maxLength: 4096}
-      description: At most 128 string labels.
+      description: At most 128 string labels, and 16,384 bytes of names and values.
     LifecyclePolicy:
       type: object
       additionalProperties: false
@@ -2365,10 +2502,10 @@ components:
     MountDeclaration:
       type: object
       additionalProperties: false
-      required: [name, guest_path, source, snapshot_policy]
+      required: [name, source, snapshot_policy]
       properties:
         name: {type: string, pattern: "^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$", maxLength: 32}
-        guest_path: {type: string, minLength: 2, maxLength: 4096}
+        guest_path: {type: string, minLength: 2, maxLength: 4096, description: "Where the guest sees the mount. A provider's mount that binds a mount slot of the template may leave it out where the slot fixes it, as it may the source's provider, volume and access; every other mount names it."}
         source: {$ref: "#/components/schemas/MountSource"}
         snapshot_policy: {$ref: "#/components/schemas/MountSnapshotPolicy"}
         device_profile: {$ref: "#/components/schemas/MountDeviceProfile"}
@@ -2415,7 +2552,7 @@ components:
         mode: {type: integer, format: int64, minimum: 0, maximum: 4095}
         access: {$ref: "#/components/schemas/MountAccess"}
         subpath: {type: string, minLength: 1, maxLength: 512}
-        secret_ref: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"}
+        secret_ref: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", x-agentrun-secret: false}
     MountSourceKind: {type: string, enum: [host_directory, external_socket, ephemeral, in_band, provider]}
     NetworkBindingPhase: {type: string, enum: [preparing, transferring, applied, closing, closed]}
     NetworkBindingStatus:
@@ -2460,7 +2597,7 @@ components:
       required: [egress_mode, adapter_profile_version, inspection, policy]
       properties:
         egress_mode: {$ref: "#/components/schemas/EgressMode"}
-        adapter_profile_version: {type: integer, format: int32, minimum: 1}
+        adapter_profile_version: {type: integer, format: int32, minimum: 1, description: "1 is the only version there is; a request that names another is refused."}
         inspection: {$ref: "#/components/schemas/NetworkInspectionProfile"}
         policy: {$ref: "#/components/schemas/NetworkPolicySelection"}
         dns: {$ref: "#/components/schemas/NetworkDns"}
@@ -2597,6 +2734,14 @@ components:
         next_cursor: {$ref: "#/components/schemas/NextCursor"}
     NetworkPolicyVersionName: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"}
     NetworkPolicyVersionState: {type: string, enum: [active, retired, revoked]}
+    NodeClass:
+      type: object
+      additionalProperties: false
+      description: What the nodes that restore a checkpoint have in common. A node of the class reads the format at this revision, and one of a newer revision reads it too.
+      required: [restore_format, cpu_template]
+      properties:
+        restore_format: {$ref: "#/components/schemas/RestoreFormat"}
+        cpu_template: {type: string, minLength: 1, maxLength: 512, description: The processor a guest sees.}
     NextCursor: {type: [string, "null"], description: The cursor of the next page; null at the end.}
     ObjectCompression:
       type: string
@@ -2619,7 +2764,10 @@ components:
         state: {$ref: "#/components/schemas/OperationState"}
         revision: {type: integer, format: int64, minimum: 1}
         resource: {$ref: "#/components/schemas/OperationResource"}
-        result: {type: [object, "null"], description: The operation's result once it succeeded.}
+        result:
+          type: [object, "null"]
+          description: "The operation's result once it succeeded. A template's publication and its startup build name the version in `template`: `owner`, `name`, `version`, `artifact_id`, and the `startup_artifact_id` of the checkpoint they made."
+        fork: {$ref: "#/components/schemas/ForkProgress", description: "Of a fork that asked for children: how far they are, and what they came to."}
         error:
           oneOf:
             - {$ref: "#/components/schemas/ErrorBody"}
@@ -2738,6 +2886,14 @@ components:
         expected_revision: {type: integer, format: int64, minimum: 0}
         expected_generation: {type: integer, format: int64, minimum: 0}
         timeout_ms: {type: integer, format: int64, minimum: 100, maximum: 1860000}
+    RestoreFormat:
+      type: object
+      additionalProperties: false
+      required: [family, revision]
+      properties:
+        family: {type: string, minLength: 1, maxLength: 512}
+        revision: {type: integer, format: int64, minimum: 0}
+        virt: {$ref: "#/components/schemas/Virtualization"}
     RestoreFrom:
       oneOf:
         - {$ref: "#/components/schemas/StartupRestore"}
@@ -2756,10 +2912,10 @@ components:
         template: {$ref: "#/components/schemas/TemplateRef"}
         remote_memory:
           $ref: "#/components/schemas/RemoteMemoryBackends"
-          description: "A snapshot restore only: the memory backends it may use."
+          description: "A snapshot restore only: the memory backends it may use, each one the tenant may use; absent, all of the tenant's."
         root:
           $ref: "#/components/schemas/RootfsRealizations"
-          description: "A snapshot restore only: the root realizations it may use."
+          description: "A snapshot restore only: the root realizations it may use, each one the tenant may use; absent, all of the tenant's."
     ResumeMode: {type: string, enum: [memory_restore, cold_boot]}
     ResumePlacement: {type: string, enum: [local, any]}
     ResumeRequest:
@@ -2845,8 +3001,13 @@ components:
             - {type: "null"}
           description: The checkpoint it resumes from, while paused.
         survives_node_failure: {type: boolean, description: Whether a replica or an archive protects it.}
+        replicated_at_ms:
+          type: integer
+          format: int64
+          minimum: 0
+          description: "Of a sandbox with `replica_period_secs`: when its last replica was committed, in Unix milliseconds. What it did since is lost with its host. An idle guest takes no replica, so an old time may be current. Absent before the first replica, without protection, and while it is archived."
         served_from: {$ref: "#/components/schemas/ServedFrom", description: "On a create's answer: how the create was served."}
-        connect_ticket: {type: string, description: "On a create's and a take's answer: the first connect ticket."}
+        connect_ticket: {type: string, description: "On a create's and a take's answer: the first connect ticket.", x-agentrun-secret: true}
         ticket_expires_at:
           type: integer
           format: int64
@@ -2990,9 +3151,12 @@ components:
           items: {$ref: "#/components/schemas/Sandbox"}
         next_cursor: {$ref: "#/components/schemas/NextCursor"}
         unreached_nodes:
-          type: array
-          description: The nodes whose answer the list did not get.
-          items: {type: string}
+          type: integer
+          format: int32
+          minimum: 0
+          description: >-
+            How many nodes did not answer the list in time. Their sandboxes may be missing from this
+            page; the next page asks them again.
         anchors_unread: {type: boolean, description: Whether archived sandboxes could not be read.}
     SandboxMemoryGuardRequest:
       type: object
@@ -3176,12 +3340,15 @@ components:
         mapping: {local_only: "#/components/schemas/LocalOnlySourcePolicy", remote: "#/components/schemas/RemoteSourcePolicy"}
     StartupCheckpoint:
       type: object
-      required: [artifact_id, vcpus, mem_mib, built_at_ms]
+      required: [artifact_id, vcpus, mem_mib, built_at_ms, class, ready]
       properties:
         artifact_id: {$ref: "#/components/schemas/ArtifactId"}
         vcpus: {type: integer, format: int32, minimum: 1}
         mem_mib: {type: integer, format: int64, minimum: 1}
         built_at_ms: {type: integer, format: int64, minimum: 0}
+        class: {$ref: "#/components/schemas/NodeClass", description: The class of the node that built it.}
+        ready: {type: boolean, description: "Whether a create can start from it: its artifact exists and is ready."}
+        nodes: {type: integer, format: int64, minimum: 0, description: "The nodes that take creates now and restore it, by the rule that places a create. Absent where this replica hears no node."}
     StartupRestore:
       type: object
       additionalProperties: false
@@ -3204,9 +3371,23 @@ components:
         owner: {$ref: "#/components/schemas/TenantId"}
         name: {$ref: "#/components/schemas/TemplateName"}
         latest: {$ref: "#/components/schemas/TemplateVersion"}
+    TemplateCoverage:
+      type: object
+      required: [class, nodes, covered]
+      properties:
+        class: {$ref: "#/components/schemas/NodeClass"}
+        nodes: {type: integer, format: int64, minimum: 1, description: The nodes of the class.}
+        covered: {type: boolean, description: "Whether a ready startup checkpoint of the version restores on a node of the class. Where it is false, a startup build that names the class makes the checkpoint its nodes lack."}
+    TemplateDiskSectors:
+      type: object
+      additionalProperties: false
+      required: [logical_sector_bytes, physical_sector_bytes]
+      properties:
+        logical_sector_bytes: {type: integer, format: int32, minimum: 1}
+        physical_sector_bytes: {type: integer, format: int32, minimum: 1}
     TemplateDistribution:
       type: object
-      required: [level, flat_disk, flat_memory, holders, flat_disk_nodes, flat_memory_nodes]
+      required: [level, flat_disk, flat_memory, wanted_nodes, holders, flat_disk_nodes, flat_memory_nodes]
       properties:
         level:
           oneOf:
@@ -3215,16 +3396,17 @@ components:
           description: The level asked; null once withdrawn.
         flat_disk: {type: boolean}
         flat_memory: {type: boolean}
+        wanted_nodes:
+          type: integer
+          format: int32
+          minimum: 0
+          description: The nodes the distribution asks; 0 once withdrawn.
         holders:
           type: array
-          description: The nodes that hold each level.
+          description: How many nodes hold each level.
           items: {$ref: "#/components/schemas/DistributionHolders"}
-        flat_disk_nodes:
-          type: array
-          items: {type: string}
-        flat_memory_nodes:
-          type: array
-          items: {type: string}
+        flat_disk_nodes: {type: integer, format: int32, minimum: 0}
+        flat_memory_nodes: {type: integer, format: int32, minimum: 0}
     TemplateDistributionRequest:
       type: object
       additionalProperties: false
@@ -3235,6 +3417,23 @@ components:
         flat_disk: {type: boolean}
         flat_memory: {type: boolean}
     TemplateExpiryHookAbort: {type: string, enum: [kill, filesystem_only]}
+    TemplateFirmware:
+      type: object
+      additionalProperties: false
+      required: [sha256, size_bytes]
+      properties:
+        sha256: {type: string, pattern: "^[0-9a-f]{64}$"}
+        size_bytes: {type: integer, format: int64, minimum: 1}
+    TemplateFirmwareBoot:
+      type: object
+      additionalProperties: false
+      required: [kind, firmware, firmware_state, disk]
+      properties:
+        kind: {type: string, enum: [uefi]}
+        firmware: {$ref: "#/components/schemas/TemplateFirmware"}
+        firmware_state: {type: string, enum: [volatile]}
+        disk: {$ref: "#/components/schemas/TemplateDiskSectors"}
+        vm_shape: {$ref: "#/components/schemas/TemplateVmShape"}
     TemplateHook:
       type: object
       additionalProperties: false
@@ -3260,6 +3459,12 @@ components:
       properties:
         before_checkpoint: {$ref: "#/components/schemas/TemplateHook"}
         after_restore: {$ref: "#/components/schemas/TemplateHook"}
+    TemplateKernelBoot:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      properties:
+        kind: {type: string, enum: [linux_kernel]}
     TemplateList:
       type: object
       required: [templates, next_cursor]
@@ -3297,6 +3502,13 @@ components:
         access: {$ref: "#/components/schemas/SandboxMountAccess"}
         required: {type: boolean}
     TemplateName: {type: string, pattern: "^[a-z0-9][a-z0-9._-]{0,127}$"}
+    TemplatePlatform:
+      type: object
+      additionalProperties: false
+      required: [os, architecture]
+      properties:
+        os: {type: string, enum: [linux, android, windows, macos]}
+        architecture: {type: string, enum: [x86_64, aarch64]}
     TemplateReadiness:
       type: object
       additionalProperties: false
@@ -3314,23 +3526,24 @@ components:
       type: object
       additionalProperties: false
       description: Register a template version. The same content answers the version that holds it.
-      required: [backend, manifest_digest, manifest, origin, root, copies]
+      required: [backend, manifest_digest, manifest, chain, origin, root, copies]
       properties:
         backend: {$ref: "#/components/schemas/Backend"}
         manifest_digest: {$ref: "#/components/schemas/Digest"}
-        manifest: {type: object, description: The image manifest whose digest is `manifest_digest`.}
+        manifest: {type: object, description: The manifest of the root image; its digest is `manifest_digest`.}
+        chain: {type: string, minLength: 2, maxLength: 1048576, description: "The disk chain document that `manifest` names, byte for byte as it is stored. The version's layers, its runtime and the size of its root disk are read from it."}
         lower_manifests:
           type: array
-          maxItems: 64
+          maxItems: 5
+          description: The manifests of the images that `chain` names (its layers and its image of metadata), each once and no other.
           items: {type: object}
         origin: {$ref: "#/components/schemas/OriginId"}
-        root: {$ref: "#/components/schemas/ObjectCopy"}
+        root: {$ref: "#/components/schemas/ObjectCopy", description: The copy of `chain`.}
         copies:
           type: array
           maxItems: 4096
-          description: The copy of every object the manifests name; a longer list is indexed first.
+          description: The copy of every object the manifests name.
           items: {$ref: "#/components/schemas/ObjectCopy"}
-        virtual_size: {type: integer, format: int64, minimum: 0, description: "The root disk's size in bytes, as its disk chain document states it: what each start of the version is charged at least. The publishing tool reports it."}
         start: {$ref: "#/components/schemas/TemplateStart"}
         mount_slots:
           type: array
@@ -3344,6 +3557,22 @@ components:
           items: {$ref: "#/components/schemas/TenantId"}
         tools_release: {$ref: "#/components/schemas/ToolsReleaseName"}
     TemplateRestart: {type: string, enum: [never, on_failure, always]}
+    TemplateRuntime:
+      type: object
+      additionalProperties: false
+      description: The runtime that the root's disk chain document names, in the document's own form. Absent where it names none, which is a Linux guest of an architecture not stated.
+      required: [platform, boot]
+      properties:
+        platform: {$ref: "#/components/schemas/TemplatePlatform"}
+        boot:
+          oneOf:
+            - {$ref: "#/components/schemas/TemplateKernelBoot"}
+            - {$ref: "#/components/schemas/TemplateFirmwareBoot"}
+          discriminator:
+            propertyName: kind
+            mapping:
+              linux_kernel: "#/components/schemas/TemplateKernelBoot"
+              uefi: "#/components/schemas/TemplateFirmwareBoot"
     TemplateSentryOptions:
       type: object
       additionalProperties: false
@@ -3374,6 +3603,7 @@ components:
           items: {type: string, minLength: 1, maxLength: 4096}
         env:
           type: object
+          x-agentrun-secret: true
           maxProperties: 128
           additionalProperties: {type: string, maxLength: 32768}
         cwd:
@@ -3401,7 +3631,8 @@ components:
         version: {type: integer, format: int64, minimum: 1, maximum: 4294967295}
         vcpus: {type: integer, format: int32, minimum: 1, maximum: 32}
         mem_mib: {type: integer, format: int64, minimum: 1}
-        class: {$ref: "#/components/schemas/SandboxClass"}
+        class: {$ref: "#/components/schemas/SandboxClass", description: The service class the build's sandbox runs in.}
+        node_class: {$ref: "#/components/schemas/NodeClass", description: "The class of node that builds, and whose checkpoint the build makes: one that `coverage` names. Any class where absent."}
         memory_compression: {$ref: "#/components/schemas/MemoryCompression"}
         hydrate:
           type: boolean
@@ -3410,7 +3641,7 @@ components:
     TemplateVersion:
       type: object
       description: One version of a template.
-      required: [owner, name, version, backend, manifest_digest, origin, start, mount_slots, tools_release, published, startups, created_at_ms]
+      required: [owner, name, version, backend, manifest_digest, origin, start, mount_slots, tools_release, published, startups, virtual_size, created_at_ms]
       properties:
         owner: {$ref: "#/components/schemas/TenantId"}
         name: {$ref: "#/components/schemas/TemplateName"}
@@ -3435,6 +3666,12 @@ components:
           type: array
           maxItems: 8
           items: {$ref: "#/components/schemas/StartupCheckpoint"}
+        coverage:
+          type: array
+          description: The node classes of the cell and whether a startup checkpoint of the version restores on each. Counted at the read from the nodes that take the caller's creates now; absent where this replica hears no node.
+          items: {$ref: "#/components/schemas/TemplateCoverage"}
+        virtual_size: {type: integer, format: int64, minimum: 0, description: "The root disk's size in bytes: what each start of the version is charged at least."}
+        runtime: {$ref: "#/components/schemas/TemplateRuntime"}
         created_at_ms: {type: integer, format: int64, minimum: 0}
     TemplateVersionList:
       type: object
@@ -3445,6 +3682,13 @@ components:
           type: array
           items: {$ref: "#/components/schemas/TemplateVersion"}
         next_cursor: {$ref: "#/components/schemas/NextCursor"}
+    TemplateVmShape:
+      type: object
+      additionalProperties: false
+      required: [vcpus, memory_mib]
+      properties:
+        vcpus: {type: integer, format: int32, minimum: 1}
+        memory_mib: {type: integer, format: int64, minimum: 1}
     TenantId: {type: string, pattern: "^[a-z0-9]{8}$", minLength: 8, maxLength: 8}
     TokenRate:
       type: object
@@ -3524,8 +3768,8 @@ components:
         endpoint: {type: string, minLength: 8, maxLength: 1024}
         region: {type: string, minLength: 1, maxLength: 64}
         access_key_id: {type: string, minLength: 1, maxLength: 256}
-        secret_access_key: {type: string, minLength: 1, maxLength: 1024}
-        session_token: {type: string, minLength: 1, maxLength: 4096}
+        secret_access_key: {type: string, minLength: 1, maxLength: 1024, x-agentrun-secret: true}
+        session_token: {type: string, minLength: 1, maxLength: 4096, x-agentrun-secret: true}
     ToolkitState: {type: string, enum: [building, ready, failed]}
     ToolsReleaseName: {type: string, pattern: "^[a-z0-9][a-z0-9._-]{0,63}$"}
     UpdateEnvironmentRequest:
@@ -3537,7 +3781,7 @@ components:
         expected_epoch: {type: string, pattern: "^[0-9a-f]{32}$"}
         expected_revision: {type: integer, format: int64, minimum: 0}
         mode: {$ref: "#/components/schemas/EnvironmentUpdateMode"}
-        env: {$ref: "#/components/schemas/Env", description: "An empty string is a value, not a deletion."}
+        env: {$ref: "#/components/schemas/Env", description: "An empty string is a value, not a deletion.", x-agentrun-secret: true}
         remove:
           type: array
           maxItems: 128
@@ -3558,6 +3802,7 @@ components:
       required: [max_vcpus]
       properties:
         max_vcpus: {type: integer, format: int32, minimum: 1, maximum: 32}
+    Virtualization: {type: string, enum: [hardware, pvm], description: The kind of node a memory was saved on; only that kind reads it.}
     WarmFailure:
       type: object
       additionalProperties: false
@@ -3604,10 +3849,14 @@ components:
       additionalProperties: false
       required: [source, count]
       properties:
-        source: {$ref: "#/components/schemas/WarmSource", description: A bare template name is refused.}
+        source:
+          $ref: "#/components/schemas/WarmSource"
+          description: A registered template the tenant may read, at a size within its plan. A bare template name and a resizable boot are refused, since no stock serves either.
         count: {type: integer, format: int32, minimum: 1}
         frozen_count: {type: integer, format: int32, minimum: 0, default: 0}
-        network: {$ref: "#/components/schemas/NetworkInput"}
+        network:
+          $ref: "#/components/schemas/NetworkInput"
+          description: "Checked as a create's is. Its egress mode and adapter profile are the deployment default's."
     WarmRestoreStart:
       type: object
       additionalProperties: false

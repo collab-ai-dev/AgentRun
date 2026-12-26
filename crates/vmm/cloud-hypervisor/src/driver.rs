@@ -46,8 +46,8 @@ use agentrun_vmm_driver::{
     BalloonRequest, BootLine, Capture, CaptureForm, CaptureRequest, Checkpointed, CreateRequest,
     Driver, DriverError, Ended, ExitStatus, ExitWatch, HandleBack, MemoryForm, MemoryImageLayout,
     MetricSample, ProbeLine, ProbeReport, ResizeRequest, Resized, RestoreRequest, Result, Round,
-    RoundRequest, ShedRequest, SnapshotDescription, StartRequest, StartStep, StepLaps, VmShape,
-    VmUsage,
+    RoundRequest, ShedRequest, SnapshotDescription, StartRequest, StartStep, StepLaps, UsageRead,
+    VmShape,
 };
 use agentrun_vmm_ir::{
     CapabilityMatrix, FsAttachment, GuestOs, HostPath, JailNetwork, JailShape, MemoryState,
@@ -1008,7 +1008,11 @@ impl Inner {
             }
             taken
                 .api
-                .put_empty(endpoint::BOOT, &[], Instant::now() + control)
+                .put_empty(
+                    endpoint::BOOT,
+                    &[],
+                    Instant::now() + self.config.timeouts.boot,
+                )
                 .map_err(|error| error.into_driver("vm.boot", Disposition::NotApplied))?;
             laps.lap(StartStep::Configure);
             Ok(manifest)
@@ -1816,8 +1820,9 @@ impl Driver for CloudHypervisorDriver {
             .map_err(|error| DriverError::io("tap_queues", Disposition::NotApplied, error))
     }
 
-    fn vm_usage(&self, vm: &ChVm) -> Option<VmUsage> {
-        vm.leaf.usage().ok()
+    fn vm_usage(&self, vm: &ChVm) -> Option<UsageRead> {
+        let leaf = Arc::clone(&vm.leaf);
+        Some(UsageRead::new(move || leaf.usage().ok()))
     }
 
     fn vm_oom_kills(&self, vm: &ChVm) -> Option<u64> {

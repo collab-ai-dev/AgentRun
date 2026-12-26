@@ -28,6 +28,12 @@ pub enum TicketKind {
         /// The one port.
         port: NonZeroU16,
     },
+    /// A raw stream to one guest port and nothing else: what a browser's desktop link or a
+    /// forwarded port needs.
+    Port {
+        /// The one port.
+        port: NonZeroU16,
+    },
 }
 
 impl TicketKind {
@@ -36,14 +42,15 @@ impl TicketKind {
         match self {
             TicketKind::Connect => "connect",
             TicketKind::Ingress { .. } => "ingress",
+            TicketKind::Port { .. } => "port",
         }
     }
 
-    /// The port an `ingress` ticket names.
+    /// The port an `ingress` or a `port` ticket names.
     pub const fn port(self) -> Option<u16> {
         match self {
             TicketKind::Connect => None,
-            TicketKind::Ingress { port } => Some(port.get()),
+            TicketKind::Ingress { port } | TicketKind::Port { port } => Some(port.get()),
         }
     }
 }
@@ -53,7 +60,7 @@ impl TicketKind {
 pub enum Access {
     /// The agent stream (`connect`).
     Agent,
-    /// A raw stream to a guest port (`connect`, any port).
+    /// A raw stream to a guest port (`connect`, any port; `port`, that port only).
     PortStream(u16),
     /// A desktop guest's screen (`connect`).
     Screen,
@@ -102,7 +109,7 @@ impl Ticket {
         self.kind
     }
 
-    /// The port an `ingress` ticket names.
+    /// The port an `ingress` or a `port` ticket names.
     pub const fn port(&self) -> Option<u16> {
         self.kind.port()
     }
@@ -152,7 +159,8 @@ impl Ticket {
                 TicketKind::Connect,
                 Access::Agent | Access::PortStream(_) | Access::Screen | Access::Pointer,
             ) => Ok(()),
-            (TicketKind::Ingress { port }, Access::Ingress(wanted)) => {
+            (TicketKind::Ingress { port }, Access::Ingress(wanted))
+            | (TicketKind::Port { port }, Access::PortStream(wanted)) => {
                 ensure!(
                     port.get() == wanted,
                     ScopeDeniedSnafu {
@@ -186,9 +194,9 @@ impl Ticket {
         out.extend_from_slice(b",\"kid\":\"");
         out.extend_from_slice(self.kid.as_str().as_bytes());
         out.push(b'"');
-        if let TicketKind::Ingress { port } = self.kind {
+        if let Some(port) = self.kind.port() {
             out.extend_from_slice(b",\"port\":");
-            out.extend_from_slice(Decimal::new(i64::from(port.get())).as_bytes());
+            out.extend_from_slice(Decimal::new(i64::from(port)).as_bytes());
         }
         out.extend_from_slice(b",\"profile\":\"");
         out.extend_from_slice(self.kind.profile().as_bytes());

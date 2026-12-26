@@ -55,6 +55,9 @@ fn a_mutation_names_its_operation_by_tenant_resource_and_key() {
     )
     .unwrap();
     assert_eq!(a, c, "the same key names the same operation");
+    // A node reads the digest as one.
+    let read = agentrun_identity::SemanticDigest::parse(&ma.operation_digest).unwrap();
+    assert_eq!(read.to_string(), ma.operation_digest);
     assert_ne!(
         ma.operation_digest, mc.operation_digest,
         "another body is another digest"
@@ -87,14 +90,7 @@ fn a_mutation_names_its_operation_by_tenant_resource_and_key() {
 }
 
 #[test]
-fn a_lifecycle_patch_merges_over_the_lifecycle_in_force() {
-    let current = internal::LifecyclePolicy {
-        ttl_secs: Some(100),
-        on_expiry: Some(internal::ExpiryAction::Kill),
-        auto_resume: Some(true),
-        expiry_pause_kind: None,
-        idle_timeout_secs: Some(5),
-    };
+fn a_lifecycle_patch_names_what_changes_and_nothing_else() {
     let asked = public::LifecycleRequest {
         ttl_secs: Some(200),
         on_expiry: None,
@@ -102,33 +98,39 @@ fn a_lifecycle_patch_merges_over_the_lifecycle_in_force() {
         auto_resume: Some(false),
         idle_timeout_secs: None,
     };
-    let merged = merge_lifecycle(&current, &asked).unwrap();
-    assert_eq!(merged.ttl_secs, Some(200));
-    assert_eq!(merged.on_expiry, Some(internal::ExpiryAction::Kill));
-    assert_eq!(merged.auto_resume, Some(false));
-    assert_eq!(merged.idle_timeout_secs, Some(5));
+    let sent = serde_json::to_value(lifecycle_patch(&asked).unwrap()).unwrap();
+    assert_eq!(
+        sent,
+        serde_json::json!({"ttl_secs": 200, "auto_resume": false})
+    );
     let too_long = public::LifecycleRequest {
         ttl_secs: Some(10_000_000),
+        ..asked.clone()
+    };
+    assert_eq!(
+        code_of(lifecycle_patch(&too_long)),
+        PublicCode::InvalidRequest
+    );
+    let kind = public::LifecycleRequest {
+        expiry_pause_kind: Some(public::PauseKind::Memory),
         ..asked
     };
-    assert!(merge_lifecycle(&current, &too_long).is_err());
-}
-
-#[test]
-fn a_list_cursor_round_trips_and_refuses_another() {
-    let mut cursor = ListCursor::default();
-    cursor.nodes.insert("nodea".into(), Some("c1".into()));
-    cursor.nodes.insert("nodeb".into(), None);
-    cursor.anchors_after = Some("x".into());
-    assert_eq!(ListCursor::decode(&cursor.encode()).unwrap(), cursor);
-    assert!(ListCursor::decode("!!").is_err());
+    assert!(lifecycle_patch(&kind).is_ok(), "the node knows the expiry");
+    let killed = public::LifecycleRequest {
+        on_expiry: Some(public::ExpiryAction::Kill),
+        ..kind
+    };
+    assert_eq!(
+        code_of(lifecycle_patch(&killed)),
+        PublicCode::UnsupportedCombination
+    );
 }
 
 #[test]
 fn a_toolkit_request_s_identity_holds_no_key_and_no_query() {
     let request: public::ToolkitRequest = serde_json::from_value(serde_json::json!({
         "source": {
-            "url": "s3://bucket/kits/a.tar?versionId=7#x",
+            "url": "https://a.example.com/kits/a.tar?versionId=7#x",
             "endpoint": "https://minio.example.com:9000/?token=t",
             "region": "eu-1",
             "access_key_id": "AKID",
@@ -139,7 +141,7 @@ fn a_toolkit_request_s_identity_holds_no_key_and_no_query() {
     }))
     .unwrap();
     let kept = keyless(&request);
-    assert_eq!(kept.source.url, "s3://bucket/kits/a.tar");
+    assert_eq!(kept.source.url, "https://a.example.com/kits/a.tar");
     assert_eq!(
         kept.source.endpoint.as_deref(),
         Some("https://minio.example.com:9000/")
@@ -149,21 +151,14 @@ fn a_toolkit_request_s_identity_holds_no_key_and_no_query() {
     for gone in ["AKID", "secret", "session", "versionId", "token"] {
         assert!(!text.contains(gone), "{gone} in {text}");
     }
-}
-
-#[test]
-fn a_source_s_host_is_its_authority_without_user_or_port() {
-    assert_eq!(
-        source_host("https://u:p@Tools.Example.com:8443/a?b").as_deref(),
-        Some("tools.example.com")
-    );
-    assert_eq!(source_host("s3://bucket/key").as_deref(), Some("bucket"));
-    assert_eq!(
-        source_host("http://[2001:db8::1]:80/x").as_deref(),
-        Some("2001:db8::1")
-    );
-    assert_eq!(source_host("no-scheme/x"), None);
-    assert_eq!(source_host("https:///x"), None);
+    // A log line that prints the request as it came has no secret of it either.
+    let mut request = request;
+    request.source.secret_access_key = Some("s3cr3t".to_owned());
+    request.source.session_token = Some("s3ss10n".to_owned());
+    let printed = format!("{request:?} {kept:?}");
+    for gone in ["s3cr3t", "s3ss10n"] {
+        assert!(!printed.contains(gone), "{printed}");
+    }
 }
 
 fn code_of<T: std::fmt::Debug>(result: Result<T>) -> agentrun_error::PublicCode {
@@ -302,10 +297,13 @@ fn an_archived_resume_s_size_is_checked_against_its_restore() {
     // A cold boot takes a smaller memory, and a mixed size, on the 128 MiB steps below the
     // maximum.
     assert!(check_archived_size(&growable, ColdBoot, Some(4), Some(640)).unwrap());
-    assert_eq!(
-        code_of(check_archived_size(&growable, ColdBoot, None, Some(600))),
-        InvalidRequest
-    );
+    // Between two steps no boot runs, and a memory restore is told so before it starts.
+    for mode in [ColdBoot, MemoryRestore] {
+        assert_eq!(
+            code_of(check_archived_size(&shrinkable, mode, None, Some(600))),
+            InvalidRequest
+        );
+    }
 }
 
 #[test]

@@ -31,13 +31,18 @@ if [[ -f "${ACC_LIB_DIR}/acceptance-env.sh" ]]; then
   source "${ACC_LIB_DIR}/acceptance-env.sh"
 fi
 
+# acc_pass, acc_fail, acc_skip, acc_unported and the RESULT line.
+# shellcheck source=drill-verdict.sh
+source "${ACC_LIB_DIR}/drill-verdict.sh"
+
 # State of this run. Arrays are this shell's own; a nested drill claims or inherits by the
 # exported values below.
-: "${ACC_FAILURES:=0}"
 : "${ACC_SUMMARY:=/dev/null}"
 : "${ACC_OWN_NODE_IDS:=}"
 : "${ACC_OWN_CONFIGS:=}"
-ACC_UNPORTED=()
+# What acc_http adds to each call: a cell whose listeners take mutual TLS names the CA and an
+# identity here.
+ACC_CURL_ARGS=()
 ACC_SLOT_FDS=()
 ACC_CLAIM_FD=""
 ACC_BOUNDS=()
@@ -77,17 +82,6 @@ acc_note() {
   fi
 }
 
-# acc_pass <text>: a passed step.
-acc_pass() {
-  acc_note "PASS $*"
-}
-
-# acc_fail <text>: a failed step; the run goes on and its verdict is FAIL.
-acc_fail() {
-  ACC_FAILURES=$(( ${ACC_FAILURES:-0} + 1 ))
-  acc_note "FAIL $*"
-}
-
 # acc_die <text>: a precondition the run cannot continue without. Exits 1, which runs the
 # drill's EXIT trap (its teardown) when one is installed.
 acc_die() {
@@ -99,31 +93,13 @@ acc_die() {
   exit 1
 }
 
-# acc_unported <step> <why>: a step the run keeps but AgentRun cannot take yet. It fails by name,
-# naming what is missing, and the run goes on.
-acc_unported() {
-  local step="${1:-}" why="${2:-}"
-  ACC_UNPORTED+=("${step}")
-  acc_fail "not yet ported: ${step}: ${why}"
-}
-
-# acc_unported_list: the steps acc_unported met, as one line, for the RESULT; status 1 when none.
-acc_unported_list() {
-  (( ${#ACC_UNPORTED[@]} > 0 )) || return 1
-  local out="" step
-  for step in "${ACC_UNPORTED[@]}"; do
-    out+="${out:+; }${step}"
-  done
-  printf '%s\n' "${out}"
-}
-
 # acc_expect <description> <expected> <actual>: the comparison every assertion goes through,
 # string equality. A pass prints "<description> (<actual>)", a failure
 # "<description>: expected E, got A".
 acc_expect() {
   local description="$1" expected="$2" actual="${3:-}"
   if [[ "${actual}" == "${expected}" ]]; then
-    acc_pass "${description} (${actual})"
+    acc_pass "${description} (${actual})" "${description}"
     return 0
   fi
   acc_fail "${description}: expected ${expected}, got ${actual}"
@@ -890,18 +866,20 @@ acc_require_socket_fit() {
 
 # acc_vmm_accounts: each VMM runs under an account of its own (its base plus its process id) in
 # the group agentrun.sysusers.conf makes, and opens /dev/userfaultfd through that group. A host
-# without the group gets it from the sysusers file (as agentrund --setup-host would), and the
+# without the group, or without the account of the nodes' children, gets them from the sysusers
+# file (as agentrund --setup-host would), and the
 # device is given to the group, mode 0660. Prints nothing on standard output, which a drill keeps
 # for its own report.
 acc_vmm_accounts() {
   local group="${ACC_VMM_GROUP:-agentrun-vmm}" sysusers="${ACC_TREE}/deploy/systemd/agentrun.sysusers.conf"
-  if ! getent group "${group}" > /dev/null; then
+  if ! getent group "${group}" > /dev/null || ! getent passwd agentrun-build > /dev/null; then
     command -v systemd-sysusers > /dev/null \
-      || acc_die "the host has no ${group} group, and making it needs systemd-sysusers (or agentrund --setup-host, a drill's --prepare-host)"
+      || acc_die "the host lacks the ${group} group or the agentrun-build account, and making them needs systemd-sysusers (or agentrund --setup-host, a drill's --prepare-host)"
     # An absolute path: a relative one is looked for in sysusers.d, not here.
     systemd-sysusers "${sysusers}" >&2 || acc_die "systemd-sysusers refused ${sysusers}"
   fi
   getent group "${group}" > /dev/null || acc_die "the host has no ${group} group after ${sysusers}"
+  getent passwd agentrun-build > /dev/null || acc_die "the host has no agentrun-build account after ${sysusers}"
   if [[ -c /dev/userfaultfd && "$(stat -c %G:%a /dev/userfaultfd)" != "${group}:660" ]]; then
     chgrp "${group}" /dev/userfaultfd && chmod 0660 /dev/userfaultfd \
       || acc_die "cannot give /dev/userfaultfd to ${group}"
@@ -1492,8 +1470,15 @@ _acc_net_unit_text() {
           secret="$(acc_toml_get "${config}" auth "${secret}" "")"
           [[ -n "${secret}" ]] && printf 'InaccessiblePaths=-%s\n' "${secret}"
         done
-        secret="$(acc_toml_get "${config}" node node_token_file "")"
-        [[ -n "${secret}" ]] && printf 'InaccessiblePaths=-%s\n' "${secret}"
+        for secret in "node node_token_file" "tls key_file" "mounts credentials_dir"; do
+          secret="$(acc_toml_get "${config}" ${secret} "")"
+          [[ -n "${secret}" ]] && printf 'InaccessiblePaths=-%s\n' "${secret}"
+        done
+        acc_toml_get "${config}" auth tenants "[]" | python3 -I -c '
+import json, sys
+for tenant in json.load(sys.stdin):
+    if tenant.get("token_file"):
+        print("InaccessiblePaths=-" + tenant["token_file"])'
         ;;
       *) printf '%s\n' "${line}" ;;
     esac
@@ -1719,6 +1704,31 @@ acc_wait_ready() {
       return 1
     fi
     sleep 0.25
+  done
+}
+
+# acc_wait_templates <log> [secs]: a node serves before it holds the templates its file names, and
+# refuses a start of one until then. Waits (300 s) for the last start of the node with this log to
+# have registered them all; status 1 with why one did not.
+acc_wait_templates() {
+  local log="$1" secs="${2:-300}" deadline line
+  deadline=$(( $(acc_now_ms) + secs * 1000 ))
+  while :; do
+    line="$(acc_log_plain "${log}" | awk '
+      /logging initialized/ { line = "" }
+      /the node file.s templates are registered/ { line = $0 }
+      END { print line }')"
+    if [[ "${line}" =~ held=([0-9]+)\ configured=([0-9]+) ]]; then
+      (( BASH_REMATCH[1] == BASH_REMATCH[2] )) && return 0
+      echo "the node holds ${BASH_REMATCH[1]} of the ${BASH_REMATCH[2]} templates its file names: $(acc_log_plain "${log}" \
+        | grep 'a configured template' | tail -1 | cut -c1-400)" >&2
+      return 1
+    fi
+    if (( $(acc_now_ms) >= deadline )); then
+      echo "the node registered no template of its file within ${secs} s: $(tail -1 "${log}" | cut -c1-300)" >&2
+      return 1
+    fi
+    sleep 0.2
   done
 }
 
@@ -2001,7 +2011,7 @@ acc_http() {
   local -a args=(-sS -o "${out}" -w '%{http_code}' -X "${method}" --max-time "${ACC_HTTP_SECS:-60}")
   [[ "${token}" != - ]] && args+=(-H "Authorization: Bearer $(cat "${token}")")
   [[ -n "${body}" ]] && args+=(-H 'content-type: application/json' --data "${body}")
-  curl "${args[@]}" "${url}"
+  curl "${args[@]}" ${ACC_CURL_ARGS[@]+"${ACC_CURL_ARGS[@]}"} "${url}"
 }
 
 # acc_metric <url> <token-file|-> <series>: one series' value from a Prometheus exposition
@@ -2047,7 +2057,7 @@ acc_check_exit_snapshot() {
   local name="$1" what="$2" file="$3" dir="$4"
   shift 4
   if [[ " ${ACC_EXITING[*]-} " != *" ${name} "* ]]; then
-    acc_note "SKIP ${what}'s exit metrics snapshot: it did not run as the teardown began"
+    acc_skip "${what}'s exit metrics snapshot: it did not run as the teardown began"
     return 0
   fi
   if [[ ! -s "${file}" || ! "${file}" -nt "${ACC_RUN_DIR}/exit-mark" ]]; then
@@ -2680,14 +2690,40 @@ acc_slot_node() {
   export ACC_OWN_NODE_IDS
 }
 
+# acc_pool_stock <config>: what a node keeps ready for the starts to come, by ACC_POOL_STOCK:
+# "<slots>,<devices>", with as many VMM processes as slots (8,64 where it is unset), or `shipped`
+# for the depths of the node's own file. Those are made for a node alone on a large host: over two
+# thousand idle VMM processes, which a drill of a few sandboxes has no use for and a small host no
+# room. A number measured with one stock is not compared with one measured with another.
+acc_pool_stock() {
+  local config="$1" stock="${ACC_POOL_STOCK:-8,64}" slots devices key depth
+  [[ "${stock}" == shipped ]] && return 0
+  [[ "${stock}" =~ ^([0-9]+),([0-9]+)$ ]] \
+    || acc_die "ACC_POOL_STOCK is <slots>,<devices> or shipped, not ${stock}"
+  slots="${BASH_REMATCH[1]}"
+  devices="${BASH_REMATCH[2]}"
+  acc_toml_set "${config}" pool.slot low_watermark "${slots}"
+  acc_toml_set "${config}" pool.slot high_watermark "${slots}"
+  acc_toml_set "${config}" pool.ublk high_watermark "${devices}"
+  acc_toml_set "${config}" pool.ublk.disk low_watermark "$(( devices / 2 ))"
+  acc_toml_set "${config}" pool.ublk.disk started_high_watermark "$(( devices / 2 ))"
+  acc_toml_set "${config}" pool.ublk.memory low_watermark "$(( devices / 2 ))"
+  # A smaller depth the drill chose (none, to count its VMMs) stays.
+  for key in low_watermark high_watermark ready_leaves; do
+    depth="$(acc_toml_get "${config}" pool.process "${key}" "")"
+    [[ "${depth}" =~ ^[0-9]+$ ]] && (( depth <= slots )) && continue
+    acc_toml_set "${config}" pool.process "${key}" "${slots}"
+  done
+}
+
 # acc_native_plane <config> [index]: gives a node its plane, the claim's first plane plus index:
 # its policy directory and guest profile, its network account, its marks, its transit pools (a
 # plane above 0), its metrics ports (19300 + 10 x plane for the remote process, the next for
 # the network process) and, where the file still names a deployment's address, its peer endpoint
 # on loopback (the port after those). Dies unless acc_slot_claim ran first: a node takes a native
-# plane only through a claim. Also applies what the environment asks of every node: ACC_POOL_STOCK
-# ("<slots>,<devices>", a lane's small stocks, with as many VMM processes as slots),
-# ACC_NODE_LANDLOCK, ACC_CAPTURE_WRITES and ACC_VMM_LANDLOCK (a step this tree cannot take).
+# plane only through a claim. Also gives the node a drill's stocks (acc_pool_stock), and applies
+# what the environment asks of every node: ACC_NODE_LANDLOCK, ACC_CAPTURE_WRITES and
+# ACC_VMM_LANDLOCK (a step this tree cannot take).
 acc_native_plane() {
   local config="$1" index="${2:-0}" plane prefix uid profile peer
   [[ "${ACC_SLOT_HELD:-0}" == 1 && "${ACC_SLOT:-}" =~ ^[0-9]+$ ]] \
@@ -2718,25 +2754,7 @@ acc_native_plane() {
     acc_toml_set "${config}" remote_block.range_provider bind_addr \
       "\"127.0.0.1:$(( 19302 + 10 * plane ))\""
   fi
-  if [[ -n "${ACC_POOL_STOCK:-}" ]]; then
-    local slots="${ACC_POOL_STOCK%%,*}" devices="${ACC_POOL_STOCK##*,}"
-    [[ "${slots}" =~ ^[0-9]+$ && "${devices}" =~ ^[0-9]+$ ]] || acc_die "ACC_POOL_STOCK is <slots>,<devices>, not ${ACC_POOL_STOCK}"
-    acc_toml_set "${config}" pool.slot low_watermark "${slots}"
-    acc_toml_set "${config}" pool.slot high_watermark "${slots}"
-    acc_toml_set "${config}" pool.ublk high_watermark "${devices}"
-    acc_toml_set "${config}" pool.ublk.disk low_watermark "$(( devices / 2 ))"
-    acc_toml_set "${config}" pool.ublk.disk started_high_watermark "$(( devices / 2 ))"
-    acc_toml_set "${config}" pool.ublk.memory low_watermark "$(( devices / 2 ))"
-    # And at most as many VMM processes made ahead as slots, with their leaves: the node's own
-    # depth, made for a node alone on its host, is thousands of processes for each node of a
-    # lane. A smaller depth the drill chose (none, to count its VMMs) stays.
-    local key depth
-    for key in low_watermark high_watermark ready_leaves; do
-      depth="$(acc_toml_get "${config}" pool.process "${key}" "${slots}")"
-      [[ "${depth}" =~ ^[0-9]+$ ]] && (( depth <= slots )) && continue
-      acc_toml_set "${config}" pool.process "${key}" "${slots}"
-    done
-  fi
+  acc_pool_stock "${config}"
   [[ -n "${ACC_NODE_LANDLOCK:-}" ]] && acc_toml_set "${config}" node landlock "\"${ACC_NODE_LANDLOCK}\""
   [[ -n "${ACC_CAPTURE_WRITES:-}" ]] && acc_toml_set "${config}" vmm capture_writes "\"${ACC_CAPTURE_WRITES}\""
   if [[ -n "${ACC_VMM_LANDLOCK:-}" ]]; then

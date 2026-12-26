@@ -77,9 +77,9 @@ pub(crate) fn usage_status(view: &UsageView) -> internal::SandboxUsage {
         host: internal::SandboxHostUsage {
             cpu_usec: view.cpu_usec,
             memory_bytes: view.memory_bytes,
-            memory_peak_bytes: None,
-            io_read_bytes: None,
-            io_write_bytes: None,
+            memory_peak_bytes: view.memory_peak_bytes,
+            io_read_bytes: view.io.map(|io| io.read_bytes),
+            io_write_bytes: view.io.map(|io| io.write_bytes),
         },
         network: view.network.map(|traffic| internal::SandboxNetworkUsage {
             to_guest_bytes: traffic.to_guest_bytes,
@@ -89,7 +89,20 @@ pub(crate) fn usage_status(view: &UsageView) -> internal::SandboxUsage {
             since_ms: u64::try_from(traffic.since_ms).unwrap_or(0),
         }),
         guest: view.guest.as_ref().and_then(guest_usage),
-        envd: None,
+        envd: view.daemon.map(|figures| internal::SandboxEnvdUsage {
+            cpu_count: figures.cpu_count,
+            // Of a guest's word only a number that JSON has goes on.
+            cpu_used_pct: if figures.cpu_used_pct.is_finite() {
+                figures.cpu_used_pct.max(0.0)
+            } else {
+                0.0
+            },
+            mem_total: figures.mem_total,
+            mem_used: figures.mem_used,
+            mem_cache: figures.mem_cache,
+            disk_used: figures.disk_used,
+            disk_total: figures.disk_total,
+        }),
         agent_unresponsive_since_ms: view
             .agent_unresponsive_since_ms
             .and_then(|ms| u64::try_from(ms).ok()),
@@ -109,6 +122,7 @@ pub(crate) fn exports_status(view: &ExportsView) -> internal::NodeSandboxExports
                 digest: export.digest.clone(),
                 size_bytes: export.size_bytes,
                 index: export.index,
+                copy: None,
             })
             .collect(),
     }

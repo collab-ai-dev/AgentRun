@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use agentrun_error::{ErrorExt as _, OperationKind};
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
@@ -18,7 +19,7 @@ use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
 
-use crate::backend::{Caller, FacadeBackend, RateVerdict};
+use crate::backend::{Caller, FacadeBackend, RateGroup, RateVerdict};
 use crate::config::{BODY_LIMIT, FacadeConfig};
 use crate::error::{
     FacadeError, InvalidSnafu, NotServedSnafu, RateLimitedSnafu, Result, TooLargeSnafu, invalid,
@@ -27,6 +28,9 @@ use crate::list::{check_metrics_query, parse_list_query};
 use crate::ops::{Connected, Facade};
 use crate::route::E2bRoute;
 use crate::wire::{self, models};
+
+/// The seconds a sandbox gets where a call of a later release of the SDK names none.
+const DEFAULT_TIMEOUT_SECS_V2: u64 = 300;
 
 /// The header of the next page's token.
 pub const NEXT_TOKEN_HEADER: &str = "x-next-token";
@@ -55,7 +59,9 @@ pub fn router<B: FacadeBackend>(backend: Arc<B>, config: FacadeConfig) -> Router
         )
         .route(
             E2bRoute::List.path(),
-            get(list::<B>).route_layer(rate(E2bRoute::List)),
+            get(list::<B>)
+                .route_layer(rate(E2bRoute::List))
+                .merge(post(create_v2::<B>).route_layer(rate(E2bRoute::CreateV2))),
         )
         .route(
             E2bRoute::Get.path(),
@@ -70,6 +76,10 @@ pub fn router<B: FacadeBackend>(backend: Arc<B>, config: FacadeConfig) -> Router
         .route(
             E2bRoute::Connect.path(),
             post(connect::<B>).route_layer(rate(E2bRoute::Connect)),
+        )
+        .route(
+            E2bRoute::ConnectV2.path(),
+            post(connect_v2::<B>).route_layer(rate(E2bRoute::ConnectV2)),
         )
         .route(
             E2bRoute::SetTimeout.path(),
@@ -99,6 +109,10 @@ impl IntoResponse for FacadeError {
             StatusCode::from_u16(answer.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let body = models::Error::new(u64::from(answer.status), answer.message);
         let mut response = (status, Json(body)).into_response();
+        // For whoever counts the answers.
+        if let Some(public) = self.status_code().public_answer(OperationKind::Other) {
+            response.extensions_mut().insert(public.code);
+        }
         if let Some(secs) = answer.retry_after_secs {
             response
                 .headers_mut()
@@ -182,7 +196,16 @@ async fn rate_check<B: FacadeBackend>(
     };
     let decision = state.facade.backend.check_rate(&caller, group);
     let mut response = match decision.verdict {
-        RateVerdict::Admitted => next.run(request).await,
+        RateVerdict::Admitted => match state.facade.backend.enter(&caller, group) {
+            Ok(_place) => next.run(request).await,
+            Err(error) => {
+                let kind = match group {
+                    RateGroup::Create => OperationKind::Create,
+                    _ => OperationKind::Other,
+                };
+                FacadeError::native("the call", kind, error).into_response()
+            }
+        },
         RateVerdict::Limited { retry_after_secs } => RateLimitedSnafu {
             retry_after_secs: retry_after_secs.max(1),
         }
@@ -195,6 +218,7 @@ async fn rate_check<B: FacadeBackend>(
         headers.insert(RATE_LIMIT_REMAINING, HeaderValue::from(rate.remaining));
         headers.insert(RATE_LIMIT_RESET, HeaderValue::from(rate.reset_secs));
     }
+    response.extensions_mut().insert(caller);
     response
 }
 
@@ -230,16 +254,31 @@ fn body_bytes(body: std::result::Result<Bytes, BytesRejection>) -> Result<Bytes>
     }
 }
 
-/// A body a route requires.
-fn required<T>(body: std::result::Result<Bytes, BytesRejection>) -> Result<T>
+/// The request `bytes` hold. A field the qualified SDK release does not send is counted: the first sign of
+/// a client with a later one.
+fn decode<B, T>(facade: &Facade<B>, bytes: &[u8]) -> Result<T>
 where
+    B: FacadeBackend,
+    T: wire::validate::Validated + serde::de::DeserializeOwned,
+{
+    wire::decode(bytes).inspect_err(|error| {
+        if let FacadeError::UnknownField { field, .. } = error {
+            facade.backend().refuses_field(field);
+        }
+    })
+}
+
+/// A body a route requires.
+fn required<B, T>(facade: &Facade<B>, body: std::result::Result<Bytes, BytesRejection>) -> Result<T>
+where
+    B: FacadeBackend,
     T: wire::validate::Validated + serde::de::DeserializeOwned,
 {
     let bytes = body_bytes(body)?;
     if bytes.is_empty() {
         return invalid("a JSON body is required");
     }
-    wire::decode(&bytes)
+    decode(facade, &bytes)
 }
 
 fn respond(result: Result<Response>) -> Response {
@@ -253,7 +292,23 @@ async fn create<B: FacadeBackend>(
 ) -> Response {
     respond(
         async {
-            let body: models::NewSandbox = required(body)?;
+            let body: models::NewSandbox = required(&facade, body)?;
+            let sandbox = facade.create(&caller, body).await?;
+            Ok((StatusCode::CREATED, Json(sandbox)).into_response())
+        }
+        .await,
+    )
+}
+
+async fn create_v2<B: FacadeBackend>(
+    State(facade): State<Arc<Facade<B>>>,
+    Extension(caller): Extension<Caller>,
+    body: std::result::Result<Bytes, BytesRejection>,
+) -> Response {
+    respond(
+        async {
+            let mut body: models::NewSandbox = required(&facade, body)?;
+            body.timeout.get_or_insert(DEFAULT_TIMEOUT_SECS_V2);
             let sandbox = facade.create(&caller, body).await?;
             Ok((StatusCode::CREATED, Json(sandbox)).into_response())
         }
@@ -326,7 +381,7 @@ async fn pause<B: FacadeBackend>(
             let body: Option<models::PauseSandbox> = if bytes.is_empty() {
                 None
             } else {
-                Some(wire::decode(&bytes)?)
+                Some(decode(&facade, &bytes)?)
             };
             facade.pause(&caller, &raw, body).await?;
             Ok(StatusCode::NO_CONTENT.into_response())
@@ -344,16 +399,38 @@ async fn connect<B: FacadeBackend>(
     respond(
         async {
             let raw = sandbox_path(path)?;
-            let body: models::ConnectSandbox = required(body)?;
-            let (connected, sandbox) = facade.connect(&caller, &raw, body).await?;
-            let status = match connected {
-                Connected::Running => StatusCode::OK,
-                Connected::Resumed => StatusCode::CREATED,
-            };
-            Ok((status, Json(sandbox)).into_response())
+            let body: models::ConnectSandbox = required(&facade, body)?;
+            let connected = facade.connect(&caller, &raw, body.timeout).await?;
+            Ok(connected_answer(connected))
         }
         .await,
     )
+}
+
+async fn connect_v2<B: FacadeBackend>(
+    State(facade): State<Arc<Facade<B>>>,
+    Extension(caller): Extension<Caller>,
+    path: std::result::Result<Path<String>, PathRejection>,
+    body: std::result::Result<Bytes, BytesRejection>,
+) -> Response {
+    respond(
+        async {
+            let raw = sandbox_path(path)?;
+            let body: models::ConnectSandboxV2 = required(&facade, body)?;
+            let timeout = body.timeout.unwrap_or(DEFAULT_TIMEOUT_SECS_V2);
+            let connected = facade.connect(&caller, &raw, timeout).await?;
+            Ok(connected_answer(connected))
+        }
+        .await,
+    )
+}
+
+fn connected_answer((connected, sandbox): (Connected, models::Sandbox)) -> Response {
+    let status = match connected {
+        Connected::Running => StatusCode::OK,
+        Connected::Resumed => StatusCode::CREATED,
+    };
+    (status, Json(sandbox)).into_response()
 }
 
 async fn set_timeout<B: FacadeBackend>(
@@ -365,7 +442,7 @@ async fn set_timeout<B: FacadeBackend>(
     respond(
         async {
             let raw = sandbox_path(path)?;
-            let body: models::SandboxTimeout = required(body)?;
+            let body: models::SandboxTimeout = required(&facade, body)?;
             facade.set_timeout(&caller, &raw, body).await?;
             Ok(StatusCode::NO_CONTENT.into_response())
         }

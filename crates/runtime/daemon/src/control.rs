@@ -26,11 +26,9 @@ use agentrun_node::subsystems::{
     PublishedReader, RemoteBackings, RemoteChannel, RemoteHealth, RemotePublication, RoundEncoder,
     StartAssembly,
 };
-use agentrun_node::{
-    ActorSettings, Background, Engine, EngineParts, EngineSettings, LaneBounds, NodeIdentity,
-};
+use agentrun_node::{Background, Engine, EngineParts, EngineSettings, LaneBounds, NodeIdentity};
 use agentrun_node_api::{
-    Credentials, NodeApi, NodeApiSettings, PlacementBounds, PublishedResolver,
+    Credentials, NetworkReach, NodeApi, NodeApiSettings, PlacementBounds, PublishedResolver,
 };
 use agentrun_node_config::{
     Listen, MemoryProtection, NodeConfiguration, PlacementSettings, TokenSource, Transport,
@@ -706,6 +704,20 @@ pub fn confined_work(
     Some((program, configuration.artifact_root().join("toolkits")))
 }
 
+/// Where a child over hostile bytes goes and as whom: the node's empty network namespace, as the
+/// build's account. A node of the simulated backend has neither and runs no guest.
+fn child_hold(kind: BackendKind, netns: &Path) -> Result<Option<crate::command::Held>> {
+    if kind == BackendKind::Simulated {
+        return Ok(None);
+    }
+    let passwd = std::fs::read_to_string("/etc/passwd")
+        .map_err(|error| DaemonError::io("read", "/etc/passwd", error))?;
+    Ok(Some(crate::command::Held {
+        netns: netns.to_path_buf(),
+        user: crate::children::build_account(&passwd)?,
+    }))
+}
+
 /// The bounds of the placement service: `workers` run the creates, the rest is as set.
 fn placement_bounds(workers: u64, set: &PlacementSettings) -> PlacementBounds {
     let bound = |of: u64| usize::try_from(of).unwrap_or(usize::MAX);
@@ -713,13 +725,13 @@ fn placement_bounds(workers: u64, set: &PlacementSettings) -> PlacementBounds {
         workers: bound(workers),
         worker_queue_capacity: bound(set.worker_queue_capacity),
         event_capacity: bound(set.event_capacity),
-        queue: ActorSettings {
+        queue: agentrun_placement_actor::ActorSettings {
             tickets: bound(set.tickets),
             tickets_per_scheduler: bound(set.tickets_per_scheduler),
             tickets_per_tenant: bound(set.tickets_per_tenant),
             live_offers: bound(set.live_offers),
             scheduling_classes: bound(set.scheduling_classes),
-            ..ActorSettings::default()
+            ..agentrun_placement_actor::ActorSettings::default()
         },
     }
 }
@@ -796,6 +808,7 @@ fn control_metrics<B: Backend>() -> &'static Registry {
     REGISTRY.register_collection(&agentrun_node_store::METRICS);
     REGISTRY.register_collection(&agentrun_net::NET_METRICS);
     REGISTRY.register_collection(&agentrun_mounts::METRICS);
+    agentrun_tls::register_metrics(&REGISTRY);
     &REGISTRY
 }
 
@@ -1453,6 +1466,10 @@ impl<B: Backend> ControlProcess<B> {
         // remote process; one only peers hold, from what its hold imported into the store.
         let published =
             Arc::new(PublishedReader::new(Arc::new(remote.clone())).with_store(published_store));
+        let object_checks = agentrun_node_api::objects::ObjectChecks::new(
+            Arc::clone(&published),
+            crate::cell::origins_of(&configuration),
+        );
         parts.publication = Arc::new(RemotePublication::new(remote).with_rounds(rounds));
         if let Some(archives) = archives {
             parts.archives = archives;
@@ -1507,6 +1524,12 @@ impl<B: Backend> ControlProcess<B> {
         set_default_network(&mut api_settings, &configuration)?;
         crate::cell::fill_settings(&mut api_settings, &configuration, &mounts, policies.clone());
         let peer_endpoint = api_settings.peer_endpoint.clone();
+        // What the node's network reaches is known before the node is a target.
+        let probe = Arc::new(crate::probes::NetworkProbe::default());
+        if configuration.network.native.enabled {
+            probe.look(&configuration.network.probes).await;
+            api_settings.network_reach = Some(Arc::clone(&probe) as Arc<dyn NetworkReach>);
+        }
         if let (Some(catalog), Some(client)) = (&policies, &cell)
             && let Some(registration) = client.registration().cloned()
         {
@@ -1522,31 +1545,48 @@ impl<B: Backend> ControlProcess<B> {
             &configuration,
             std::env::args_os().next().map(PathBuf::from),
         ) {
+            let held = child_hold(B::KIND, &qualified.netns)?;
+            let network = &configuration.network;
+            let deny = agentrun_net::deny_set_from_files(
+                network.internal_allow_file.as_deref(),
+                network.deny_always_file.as_deref(),
+            )
+            .map_err(boxed("read the node's deny lists"))?;
+            let deny = Arc::new(deny);
+            let child = |heap_mib| crate::toolkit_builds::ChildCommand {
+                program: program.clone(),
+                confinement: crate::command::Confinement {
+                    held: held.clone(),
+                    heap_mib,
+                },
+            };
             api_settings.publications = Some(agentrun_node_api::publish::Publications::new(
                 Arc::new(crate::publish_tools::DaemonPublishTools {
-                    child: crate::toolkit_builds::ChildCommand {
-                        program: program.clone(),
-                        confinement: vec!["--heap-mib".to_owned(), "1024".to_owned()],
-                    },
+                    child: child(1024),
                     remote: Some(RemoteChannel::new(node.run_dir.join("remote.sock"))),
                 }),
             ));
             api_settings.toolkit_builds = Some(agentrun_node_api::toolkits::ToolkitBuilds::new(
                 Arc::new(crate::toolkit_builds::DaemonToolkitBuilder {
-                    fetch: Arc::new(crate::toolkit_builds::HttpSourceFetch),
-                    child: crate::toolkit_builds::ChildCommand {
-                        program,
-                        confinement: vec!["--heap-mib".to_owned(), "512".to_owned()],
-                    },
+                    fetch: Arc::new(crate::toolkit_builds::HttpSourceFetch::new(deny)),
+                    child: child(512),
                     toolkits,
-                    remote: Some(RemoteChannel::new(node.run_dir.join("remote.sock"))),
+                    store: crate::cell::origins_of(&configuration)
+                        .into_iter()
+                        .next()
+                        .map(|origin_id| crate::toolkit_builds::ImageStore {
+                            origin_id,
+                            remote: RemoteChannel::new(node.run_dir.join("remote.sock")),
+                        }),
                 }),
             ));
         }
+        api_settings.object_checks = Some(Arc::new(object_checks));
         api_settings.resolver = Some(Arc::new(
             PublishedResolver::new(published)
                 .with_node(&api_settings.agent_wires, &api_settings.cpu_template),
         ));
+        tracing::info!(agent_wires = %api_settings.agent_wires.join(","), "the guest agent wires the node speaks");
         let api = NodeApi::new(engine.clone(), api_settings, credentials, tickets)
             .map_err(boxed("build the node's interfaces"))?;
         let _ = interfaces.set(api.downgrade());
@@ -1583,6 +1623,9 @@ impl<B: Backend> ControlProcess<B> {
                 "fact",
             ));
         }
+        tokio::spawn(agentrun_tls::keep_identities(
+            draining.clone().cancelled_owned(),
+        ));
         manager.ready(&format!("serves on {control}; taking inventory"));
 
         progress.enter("take inventory");
@@ -1590,7 +1633,8 @@ impl<B: Backend> ControlProcess<B> {
         let told = Arc::clone(&manager);
         let templates = configuration.template.clone();
         // Inventory, then the mount sessions' reconciliation, then the settling phase; then
-        // the node file's templates are registered (a held one answers at once).
+        // the node file's templates are registered (a held one answers at once), beside the serving.
+        engine.expect_configured(&templates);
         let settling = native.clone();
         let recovery = tokio::task::spawn_blocking(move || match mounts.start(&recovering) {
             Ok((inventory, settled)) => {
@@ -1651,6 +1695,9 @@ impl<B: Backend> ControlProcess<B> {
             engine.clone(),
             draining.clone(),
         ));
+        if configuration.network.native.enabled {
+            tokio::spawn(probe.keep(configuration.network.probes, draining.clone()));
+        }
         // The other spare groups, and a version offered later, are prepared off the start's path.
         if let Some(supervisor) = &egress {
             tokio::spawn(prepare_workers(Arc::clone(supervisor), draining.clone()));

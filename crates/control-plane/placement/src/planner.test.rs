@@ -433,10 +433,13 @@ fn starts_of_one_size_spread_over_nodes_that_are_alike() {
     assert_eq!(rig.targets(&one), rig.targets(&one));
 }
 
+fn device() -> Vec<String> {
+    texts(&["device"])
+}
+
 #[test]
 fn a_restore_reads_what_a_node_offers_now() {
     let offers = |name, traits| with_traits(node(name, 8_192), traits);
-    let device = || texts(&["device"]);
     let checkpoint = image();
     let remote = PlacementConstraints {
         memory_backends: device(),
@@ -619,6 +622,41 @@ fn a_resume_goes_to_its_memory_then_to_the_node_it_left() {
     assert_eq!(rig.targets(&resume(anything())), ["node-b"]);
 }
 
+/// The archives of a template's guests hold what each guest wrote, over the template's memory. Five
+/// of twenty nodes have that memory: the resumes go there while they have room, though every other
+/// node has more, and are spread over the five.
+#[test]
+fn the_resumes_of_a_template_s_guests_go_to_the_nodes_that_serve_it() {
+    const SERVE: usize = 5;
+    let base = image();
+    let mut taken = [0_u64; 20];
+    for n in 0..240 {
+        let rig = Rig::new(taken.iter().enumerate().map(|(at, taken)| {
+            let serves = at < SERVE;
+            let room = if serves { 40 } else { 60 };
+            NodeSnapshot {
+                images: Arc::new(serves.then_some((base, false)).into_iter().collect()),
+                free: sized(64 - taken, (room - taken) * 1_024, 1_000),
+                ..node(&format!("node-{at:02}"), 0)
+            }
+        }));
+        // Each checkpoint is its own, which no node holds.
+        let archive = start(
+            1_024,
+            PlacementConstraints {
+                memory_image: Some(image()),
+                memory_base: Some(base),
+                ..anything()
+            },
+        );
+        let first = rig.targets(&archive)[0].clone();
+        let at: usize = first.trim_start_matches("node-").parse().unwrap();
+        assert_eq!(at < SERVE, n < 200, "resume {n} goes to {first}: {taken:?}");
+        taken[at] += 1;
+    }
+    assert_eq!(taken[..SERVE], [40; SERVE]);
+}
+
 #[test]
 fn the_caller_admits_the_nodes_and_three_are_kept() {
     let rig = Rig::new((0..9).map(|n| node(&format!("node-{n}"), 4_096 * (n + 1))));
@@ -640,6 +678,41 @@ fn the_caller_admits_the_nodes_and_three_are_kept() {
         },
     );
     assert_eq!(Rig::new([no_disk, elsewhere]).targets(&one), ["node-a"]);
+}
+
+/// Three are kept while the nodes are read once: the same three that a sort of all of them begins
+/// with.
+#[test]
+fn the_targets_kept_are_the_first_of_all_nodes_in_order() {
+    let mut draw = 7u64;
+    let mut below = |bound: u64| {
+        draw = draw.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (draw >> 33) % bound
+    };
+    for round in 0..50 {
+        let rig = Rig::new((0..40).map(|n| NodeSnapshot {
+            traffic_degraded: below(4) == 0,
+            pressure: [PressureLevel::Normal, PressureLevel::Elevated][below(2) as usize],
+            starting: below(20) as u32,
+            ..node(&format!("node-{n:02}"), 512 * below(6))
+        }));
+        let start = start_of(round, 1, 1_024, anything());
+        let mut ranks = Vec::new();
+        let (kept, first) = rig.planner(|planner| {
+            planner.each(&start, |place, node, room| {
+                if planner.starting(node) < planner.settings.max_starting_per_node {
+                    ranks.push(planner.rank(&start, place, node, room));
+                }
+            });
+            ranks.sort();
+            let first: Vec<_> = ranks[..TARGETS]
+                .iter()
+                .map(|rank| planner.nodes[rank.place].key.clone())
+                .collect();
+            (planner.targets(&start, &|_| true), first)
+        });
+        assert_eq!(names(&kept), names(&first), "round {round}");
+    }
 }
 
 /// A fork of `count` children of 1 vCPU and `mem_mib` whose parent runs on `node-a`.
@@ -700,7 +773,7 @@ fn a_fork_packs_within_room_spread_and_pressure() {
     let rig = Rig::new([node("node-a", 32_768), node("node-b", 32_768)]);
     assert_eq!(
         rig.children(&fork(2_048), laid(3, Some(1), false)),
-        [vec!["node-a", "node-b"], vec!["node-b"], none.to_vec()]
+        [vec!["node-a"], vec!["node-b"], none.to_vec()]
     );
     let relaxed = rig.children(&fork(2_048), laid(3, Some(1), true));
     let firsts: Vec<&str> = relaxed.iter().map(|nodes| nodes[0].as_str()).collect();
@@ -724,6 +797,28 @@ fn a_fork_packs_within_room_spread_and_pressure() {
         rig.children(&fork(2_048), laid(1, None, false)),
         [["node-b", "node-a"]]
     );
+}
+
+#[test]
+fn a_strict_spread_holds_whichever_nodes_refuse() {
+    let cell = ["node-a", "node-b", "node-c", "node-d", "node-e"];
+    for (count, bound) in [(4, 1), (7, 2), (10, 2), (12, 2), (9, 3)] {
+        let rig = Rig::new(cell.map(|name| node(name, 65_536)));
+        let children = rig.children(&fork(2_048), laid(count, Some(bound), false));
+        let placed = children.iter().filter(|nodes| !nodes.is_empty()).count();
+        assert_eq!(placed, count.min(5 * bound) as usize, "{count} of {bound}");
+        // Each child may end at any node it names: all of them may end at the same one.
+        for name in cell {
+            let may = children
+                .iter()
+                .filter(|nodes| nodes.iter().any(|n| n == name));
+            assert!(may.count() <= bound as usize, "{count} of {bound}: {name}");
+        }
+    }
+    // A place that no first choice needs is somebody's second.
+    let rig = Rig::new(cell.map(|name| node(name, 65_536)));
+    let children = rig.children(&fork(2_048), laid(3, Some(1), false));
+    assert_eq!(children.iter().map(Vec::len).sum::<usize>(), 5);
 }
 
 #[test]
@@ -764,4 +859,37 @@ fn the_children_s_room_is_taken_together() {
     let held = rig.claims.held(&at).unwrap();
     assert_eq!((held.get(MEMORY) / MIB, held.get(SANDBOX)), (6_144, 3));
     assert_eq!(rig.claims.count(&at), 1);
+}
+
+#[test]
+fn a_named_node_is_judged_by_what_it_is_and_not_by_its_room() {
+    let asked = PlacementConstraints {
+        cpu_template: Some("t1".to_owned()),
+        memory_backends: device(),
+        ..anything()
+    };
+    let start = start(1_024, asked);
+    let of = |cpu: &str, serves: &[&str], withdrew: &[&str]| {
+        with_traits(
+            node("node-a", 0),
+            NodeTraits {
+                cpu_templates: texts(&[cpu]),
+                memory_backends: texts(serves),
+                withdrawn_memory_backends: texts(withdrew),
+                ..NodeTraits::default()
+            },
+        )
+    };
+    let backend = device();
+    let backend: Vec<&str> = backend.iter().map(String::as_str).collect();
+    // It has no room now, which its own ledger says; one that withdrew its backend lays out.
+    assert!(start.is_met_by(&of("t1", &backend, &[])));
+    assert!(start.is_met_by(&of("t1", &[], &backend)));
+    assert!(!start.is_met_by(&of("t2", &backend, &[])));
+    assert!(!start.is_met_by(&of("t1", &[], &[])));
+    let drains = NodeSnapshot {
+        placeable: false,
+        ..of("t1", &backend, &[])
+    };
+    assert!(!start.is_met_by(&drains));
 }

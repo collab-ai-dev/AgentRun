@@ -570,6 +570,23 @@ pub struct SendOrder {
     /// reads from the origin what no peer serves it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub granted: Vec<GrantedCopy>,
+    /// What a commit of the root an earlier send stored was refused for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<CopyRepair>,
+}
+
+/// A sent root whose commit named copies a condemnation took: the send stores a new copy of each
+/// such object and of the root, and keeps every other copy the root bound.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CopyRepair {
+    /// The refused root's durable location. A plan that names its copy is the refused attempt's.
+    pub location: String,
+    /// Every copy the refused root bound.
+    pub copies: Vec<SentCopy>,
+    /// The objects whose copy was taken; none where only the root's was.
+    #[serde(with = "object_names_text")]
+    pub stale: Vec<ObjectName>,
 }
 
 /// A copy of an object the origin holds, as the root that granted it names it.
@@ -753,6 +770,22 @@ pub(crate) mod object_name_text {
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<ObjectName, D::Error> {
         let text = <std::borrow::Cow<'de, str>>::deserialize(d)?;
         ObjectName::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+mod object_names_text {
+    use agentrun_artifact_format::ObjectName;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(names: &[ObjectName], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(names.iter().map(ToString::to_string))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<ObjectName>, D::Error> {
+        Vec::<String>::deserialize(d)?
+            .iter()
+            .map(|text| ObjectName::parse(text).map_err(serde::de::Error::custom))
+            .collect()
     }
 }
 

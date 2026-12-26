@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The public meaning of an outcome, a retry, a synchronous answer and an operation, a TTL and a deadline, completion and release, restart, reboot and loss, and recovery-point freshness |
 | Owner area | product |
 | Depends on | [contracts/errors.md](../contracts/errors.md), [contracts/api/README.md](../contracts/api/README.md), [lifecycle/README.md](../lifecycle/README.md), [lifecycle/protection-and-host-loss.md](../lifecycle/protection-and-host-loss.md) |
@@ -33,7 +33,7 @@ from the tenant, the target resource and the key ([contracts/identity.md](../con
 and changes nothing.
 
 - A key is retained as long as its operation's record: `lifecycle.terminal_retention_secs` (86,400) after it ends on a node,
-`operations.retention_secs` (604,800) after it ends in the control store. A replay after that runs as a new request.
+7 days after it ends in the control store. A replay after that runs as a new request.
 
 - A create takes no key. A retry of a create is a new create; the error of a failed create lists
 every sandbox it may have left, and a delete of each is safe.

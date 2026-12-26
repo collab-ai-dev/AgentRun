@@ -1,0 +1,73 @@
+# The drill steps that AgentRun cannot take yet, one a line: the drill (a script here, or `any` for a
+# step of a file that several drills source), the step as the drill names it, and the open issue that
+# says what is missing. `*` in a step stands for what the drill fills in. A listed step counts as
+# unported, neither passed nor failed; its line goes in the change that makes it run.
+any	the agent of * is upgraded in place	0253
+any	the API server asks adapter profile *	0254
+any	ACC_VMM_LANDLOCK=*	0255
+any	the AIO templates' prime in their start	0256
+any	the AIO templates' prime in their wire start	0256
+capture-trim-acceptance	a boot of the template on a served root	0257
+cloudhv-acceptance	set the best-effort disk ceiling of * MiB/s per vCPU, * s burst	0258
+cloudhv-acceptance	*: its disk is held to its class's ceiling	0258
+cloudhv-acceptance	*: the tools drive shares its immutable store inode	0259
+cloudhv-acceptance	*: the root is a local writer over a device	0257
+cloudhv-acceptance	*: the root names its device	0257
+cloudhv-acceptance	*: every block descriptor the VMM holds is O_RDONLY	0257
+cloudhv-driver-acceptance	a real VMM on a TAP of the test's own namespace, adopted by a driver that replaces the one that started it, and restored into a second namespace	0260
+guest-health-acceptance	start flaky, supervised with restart on-failure	0092
+guest-health-acceptance	start hung, supervised with restart always and a liveness check of tcp:8099	0092
+guest-health-acceptance	a failing command is started again	0092
+guest-health-acceptance	its last end is its exit	0092
+guest-health-acceptance	a command whose check fails is ended	0092
+guest-health-acceptance	and started again	0092
+guest-health-acceptance	a resumed guest goes on supervising	0092
+linux-kvm-acceptance	the sandboxed-exec level	0099
+linux-kvm-acceptance	the guest * bench	0262
+linux-kvm-acceptance	the address-space switcher's self-tests	0262
+managed-cell-acceptance	an enforcing round takes both orphans and leaves the archive	0270
+managed-cell-acceptance	its new node read the policy from the checkpoint's closure	0266
+managed-cell-acceptance	* read no inline policy from the control plane	0266
+managed-cell-acceptance	the take and snapshot populations with a toolkit mount and an export path	0263
+managed-cell-e2b-acceptance	an inline policy's cost through agentrun-bench	0263
+managed-template-acceptance	*: the version keeps its source's layers	0267
+managed-template-acceptance	*: and its disk stands on its source's	0267
+managed-template-acceptance	the version keeps its source's layer and adds one	0267
+native-egress-acceptance	the worker inventory probe build	0262
+native-egress-acceptance	the egress worker probes	0262
+native-egress-acceptance	egress worker crash recovery and version replacement	0262
+native-egress-acceptance	old worker exits after its last execution ends	0262
+native-egress-acceptance	the 50-guest worker resource population	0262
+native-egress-acceptance	the transport probes' protocol targets	0262
+native-egress-acceptance	guest SSH, MySQL/TLS and QUIC probes at boot	0262
+native-egress-acceptance	guest SSH, MySQL/TLS and QUIC probes after resume	0262
+native-egress-acceptance	failed egress candidate is rejected without replacing the active version	0261
+origin-populations	--prefault-threads *	0264
+origin-populations	--prefault-threads-node *	0264
+origin-populations	--ublk-copy *	0264
+origin-populations	--ublk-batch *	0264
+origin-populations	*'s memory of * GiB (--node-memory-gib *=*)	0264
+origin-populations	--cycler-memory *	0264
+origin-populations	--cold-captures *	0264
+origin-populations	--verify-empty-base	0264
+origin-populations	--capture-mode, --capture-cgroup and --capture-consumer-cgroup	0264
+origin-populations	--verify-disk-outage	0264
+origin-populations	--outage-cgroup *	0264
+origin-populations	--verify-flat-outage	0264
+origin-populations	--verify-missing-outage	0264
+origin-populations	--registered-template	0264
+origin-populations	--aio's registered templates	0264
+origin-populations	memory=*	0264
+origin-populations	*: --*	0264
+scratch-disk-acceptance	put a template with a scratch disk	0265
+scratch-disk-acceptance	the template put built the base ext4-1g.img	0265
+scratch-disk-acceptance	the base is read-only	0265
+sentry-acceptance	the published environment is a file of the tenant's /run	0268
+sentry-acceptance	a hardened command is refused	0099
+sentry-acceptance	a bubblewrap sandbox is refused	0099
+sentry-acceptance	start flaky, supervised with restart on-failure	0092
+sentry-acceptance	a failing command is started again	0092
+sentry-acceptance	start bystander, supervised with restart on-failure	0092
+sentry-acceptance	a second command runs beside it	0092
+sentry-acceptance	the other commands run on	0092
+sentry-acceptance	what ran before the pause runs after it	0092

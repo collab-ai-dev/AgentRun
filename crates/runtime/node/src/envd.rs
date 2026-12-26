@@ -148,6 +148,15 @@ pub enum EnvdPhase {
     Closed,
 }
 
+/// What a template's start gives its SDK daemon.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EnvdDefaults {
+    /// The template's user, the daemon's default.
+    pub user: Option<String>,
+    /// The template's directory, the daemon's default.
+    pub workdir: Option<String>,
+}
+
 /// The SDK daemon's run, as the row's `envd` section holds it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -206,16 +215,33 @@ impl EnvdRun {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned)
         };
-        Ok(Some(EnvdRun {
+        let defaults = EnvdDefaults {
+            user: text("user"),
+            workdir: text("cwd"),
+        };
+        Self::fresh(sandbox, defaults).map(Some)
+    }
+
+    /// A run that no daemon took yet, with a fresh credential.
+    pub(crate) fn fresh(sandbox: SandboxId, defaults: EnvdDefaults) -> Result<Self> {
+        Ok(EnvdRun {
             port: SDK_PORT,
             credential: EnvdCredential::mint(sandbox)?,
             launch: 0,
             epoch: 0,
             phase: EnvdPhase::Starting,
             execution: None,
-            user: text("user"),
-            workdir: text("cwd"),
-        }))
+            user: defaults.user,
+            workdir: defaults.workdir,
+        })
+    }
+
+    /// What the daemon runs with that is its template's.
+    pub fn defaults(&self) -> EnvdDefaults {
+        EnvdDefaults {
+            user: self.user.clone(),
+            workdir: self.workdir.clone(),
+        }
     }
 
     /// The run a row records; none for a row whose template runs no daemon.

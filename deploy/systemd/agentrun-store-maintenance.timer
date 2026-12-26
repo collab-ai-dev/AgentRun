@@ -1,0 +1,12 @@
+# The control store's maintenance, once a night. Enable it on one host:
+# `systemctl enable --now agentrun-store-maintenance.timer`.
+[Unit]
+Description=AgentRun: the control store's nightly copy
+
+[Timer]
+OnCalendar=*-*-* 03:17:00
+# A host that was off at that time makes the copy once it is up.
+Persistent=yes
+
+[Install]
+WantedBy=timers.target

@@ -67,6 +67,21 @@ fn a_record_whose_node_counts_no_deadline_states_no_expiry() {
 }
 
 #[test]
+fn a_protected_record_says_when_its_last_replica_was_committed() {
+    let instance = agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1));
+    let mut node = record(ID, "node-a", instance);
+    let told = |node: &internal::NodeSandboxRecord| {
+        let sandbox = record_of(node);
+        (sandbox.survives_node_failure, sandbox.replicated_at_ms)
+    };
+    assert_eq!(told(&node), (false, None));
+    node.replica_period_secs = Some(300);
+    assert_eq!(told(&node), (true, None), "before its first replica");
+    node.replicated_at = Some(1_700_000_000_123);
+    assert_eq!(told(&node), (true, Some(1_700_000_000_123)));
+}
+
+#[test]
 fn a_paused_record_has_no_expiry_and_warm_stock_is_absent() {
     let mut node = record(
         ID,
@@ -108,12 +123,14 @@ fn an_operation_maps_its_status_and_error() {
         error: Some(internal::InternalError {
             code: internal::InternalErrorCode::AnchorSuperseded,
             message: "superseded".into(),
+            public_detail: None,
             retryable: false,
             request_id: agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1)),
         }),
         deadline: None,
         created_at: 10,
         updated_at: 20,
+        template_write: None,
     };
     let public = operation(&view).unwrap();
     assert_eq!(public.state, public::OperationState::Failed);
@@ -129,4 +146,108 @@ fn an_operation_maps_its_status_and_error() {
         operation_state(internal::OperationStatus::Completed),
         public::OperationState::Succeeded
     );
+}
+
+fn child(
+    slot: u32,
+    state: internal::OperationChildState,
+    node: &str,
+    incarnation: u128,
+    error: Option<internal::InternalErrorCode>,
+) -> internal::InternalOperationChild {
+    internal::InternalOperationChild {
+        slot,
+        state,
+        sandbox_id: Some(ID.into()),
+        nodes: vec![internal::NodeInstanceKey {
+            node_id: node.to_owned(),
+            instance_uid: agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(incarnation)),
+        }],
+        error: error.map(|code| internal::InternalError {
+            code,
+            message: format!("{node} said no"),
+            retryable: code == internal::InternalErrorCode::CapacityUnavailable,
+            ..internal::InternalError::default()
+        }),
+        ..internal::InternalOperationChild::default()
+    }
+}
+
+fn fork(
+    status: internal::OperationStatus,
+    children: Vec<internal::InternalOperationChild>,
+) -> public::ForkProgress {
+    let view = internal::InternalOperationView {
+        kind: internal::OperationKind::Fork,
+        sandbox_id: Some(ID.into()),
+        status,
+        children,
+        ..internal::InternalOperationView::default()
+    };
+    let answer = operation(&view).unwrap();
+    let text = serde_json::to_string(&answer).unwrap();
+    assert!(!text.contains("node-"), "a node is named: {text}");
+    answer.fork.unwrap()
+}
+
+#[test]
+fn a_fork_says_what_became_of_each_child_and_how_they_are_spread() {
+    use internal::InternalErrorCode as Code;
+    use internal::OperationChildState as State;
+    let children = vec![
+        child(0, State::Ready, "node-a", 1, None),
+        // The same machine after its node started again: what fails it fails both.
+        child(1, State::Ready, "node-a", 2, None),
+        child(2, State::Ready, "node-b", 3, None),
+        child(
+            3,
+            State::Rejected,
+            "node-c",
+            4,
+            Some(Code::CapacityUnavailable),
+        ),
+        child(
+            4,
+            State::Rejected,
+            "node-d",
+            5,
+            Some(Code::CapacityUnavailable),
+        ),
+        child(5, State::Rejected, "node-e", 6, Some(Code::InvalidRequest)),
+        child(6, State::Pending, "node-f", 7, None),
+        child(7, State::Indeterminate, "node-g", 8, None),
+    ];
+    let running = fork(internal::OperationStatus::Running, children.clone());
+    let failure = |code, retryable, count| public::ForkFailure {
+        code,
+        retryable,
+        count,
+    };
+    let full = public::ErrorCode::CapacityUnavailable;
+    let wrong = public::ErrorCode::InvalidRequest;
+    assert_eq!(
+        running,
+        public::ForkProgress {
+            requested: 8,
+            ready: 3,
+            failed: 3,
+            pending: 2,
+            ready_nodes: 2,
+            max_ready_per_node: 2,
+            failures: vec![failure(full, true, 2), failure(wrong, false, 1)],
+        }
+    );
+    // Once the operation ended, nothing is still to come.
+    let ended = fork(internal::OperationStatus::Completed, children);
+    assert_eq!((ended.failed, ended.pending), (5, 0));
+}
+
+#[test]
+fn a_snapshot_has_no_children_to_tell_of() {
+    let view = internal::InternalOperationView {
+        kind: internal::OperationKind::Fork,
+        sandbox_id: Some(ID.into()),
+        ..internal::InternalOperationView::default()
+    };
+    assert_eq!(operation(&view).unwrap().fork, None);
 }

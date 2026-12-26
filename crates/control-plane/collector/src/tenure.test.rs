@@ -3,7 +3,8 @@ use std::time::{Duration, SystemTime};
 
 use agentrun_internal_api::models::{
     Condemnation, CondemnationDecisionRequest, CondemnationList, CondemnationPurgeRequest,
-    CondemnationRecordRequest, ObjectReachAnswer, ObjectReachQuery, ReapLease, ReapLeaseClaim,
+    CondemnationRecordRequest, LostArtifactPage, ObjectReachAnswer, ObjectReachQuery,
+    OriginCopyPage, OriginMissingAnswer, OriginMissingCopies, ReapLease, ReapLeaseClaim,
 };
 use agentrun_origin::Tenure;
 use parking_lot::Mutex;
@@ -15,6 +16,7 @@ use crate::store::{AdmittedNode, ControlStore};
 fn lease(holder: &str, fence: u64, until: SystemTime) -> ReapLease {
     ReapLease::new(
         "collector:o1".to_owned(),
+        holder == "c1",
         holder.to_owned(),
         fence,
         unix_ms(until),
@@ -133,6 +135,26 @@ struct Claims {
 }
 
 impl ControlStore for Claims {
+    async fn copies(&self, _: &str, _: i64, _: Option<&str>) -> Result<OriginCopyPage, CallError> {
+        Err(CallError::timed_out("unused", Duration::ZERO))
+    }
+
+    async fn missing(
+        &self,
+        _: &str,
+        _: OriginMissingCopies,
+    ) -> Result<OriginMissingAnswer, CallError> {
+        Err(CallError::timed_out("unused", Duration::ZERO))
+    }
+
+    async fn lost_artifacts(
+        &self,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<LostArtifactPage, CallError> {
+        Err(CallError::timed_out("unused", Duration::ZERO))
+    }
+
     async fn claim_tenure(
         &self,
         name: &str,

@@ -97,10 +97,14 @@ async fn an_origin_s_pulls_are_bounded_and_another_s_are_not_theirs() {
 #[tokio::test]
 async fn every_start_that_waited_hears_why_its_pull_failed_and_the_next_pulls_again() {
     let fetches = Arc::new(Fetches::default());
-    let failed = fetches
-        .join("t", "o", 8, || Err(NodeApiError::invalid("no such root")))
-        .await;
-    assert!(failed.unwrap_err().to_string().contains("no such root"));
+    // A start that comes once the failure is told never hears of it.
+    for _ in 0..200 {
+        let failed = fetches
+            .join("t", "o", 8, || Err(NodeApiError::invalid("no such root")))
+            .await;
+        assert!(failed.unwrap_err().to_string().contains("no such root"));
+        fetches.join("t", "o", 8, || Ok(())).await.unwrap();
+    }
     let panicked = fetches.join("t", "o", 8, || panic!("a bug")).await;
     assert_eq!(code(&panicked).0, RefusalCode::NodeFault);
     fetches.join("t", "o", 8, || Ok(())).await.unwrap();

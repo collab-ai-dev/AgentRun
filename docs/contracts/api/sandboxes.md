@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Every public route on a sandbox: the record and its state, create, get, list, patch, kill and delete, pause, resume, snapshot, fork, rollback, resize, touch, template publication, environment, application, network policy, usage and diagnostics, exports, tickets, and snapshots |
 | Owner area | contracts |
 | Depends on | [contracts/api/README.md](README.md), [lifecycle/README.md](../../lifecycle/README.md), [contracts/errors.md](../errors.md), [contracts/identity.md](../identity.md) |
@@ -12,7 +12,7 @@
 | Field | Meaning |
 |---|---|
 | `sandbox_id` | The sandbox's ID ([contracts/identity.md](../identity.md#sandbox-id)) |
-| `tenant_id`, `template`, `tools_image` | The owner, the template version (`owner/name@N` or a bare name), the tools image digest |
+| `tenant_id`, `template`, `tools_image` | The owner, the template version (`owner/name@N` or a bare name), the digest of the tools image its guest runs (a restored one that of the guest it was saved from) |
 | `state` | One public state ([State](#state)) |
 | `archived` | `true` when the paused sandbox's checkpoint is archived (it then has no owner node) |
 | `execution_id` | The current run, for correlation only; `null` while paused |
@@ -25,7 +25,8 @@
 | `pause_kind`, `resume_mode` | How it paused (`memory`, `filesystem_only`) and how it resumes (`memory_restore`, `cold_boot`); `null` while running |
 | `checkpoint_artifact_id` | The checkpoint it resumes from, while paused |
 | `survives_node_failure` | Whether a replica or an archive protects it |
-| `served_from` | On a create's answer: `warm`, `snapshot` or `template` |
+| `replicated_at_ms` | Of a sandbox with `replica_period_secs`: when its last replica was committed. Absent before the first one, without protection, and while the sandbox is archived or restoring. What the sandbox did since is lost with its host. A sandbox whose node is silent has no record to answer: its `503 owner_unavailable` carries the time |
+| `served_from` | On a create's answer: `warm`, `snapshot` or `template`. No other answer has it, a resume's neither: its `placement: local` is how a caller asks for no archive |
 | `connect_ticket`, `ticket_expires_at` | On a create's and a take's answer: the first connect ticket and its end ([Tickets](#tickets)) |
 | `application_start` | The outcome of the application's start on a create, a resume or a take: `started` for a boot of a template that declares an application and for a restore or take that asked for a restart, `restored` for a restore or a take of warm stock, `none` for a boot of a template that declares none; a replayed create answers what its source says (`restored` for a restore, whatever its restart) |
 | `data_plane` | `{mode: redirect, endpoint, protocol: sandbox-vsock-http-upgrade-v1}`: the owner node's data-plane address. A create, take, resume, restore and rollback answer name it, and so does a single-sandbox `GET`; a list and an archived record omit it |
@@ -55,22 +56,22 @@ state accepts.
 
 | Field | Rule |
 |---|---|
-| `source` | **A tagged union; a source never falls back**: `{kind: boot, template, vcpus?, mem_mib?, vcpus_resize?, mem_resize?}`, `{kind: restore, from: {kind: startup}, template}`, or `{kind: restore, from: {kind: snapshot, snapshot}, template, remote_memory?, root?}` |
+| `source` | **A tagged union; a source never falls back**: `{kind: boot, template, vcpus?, mem_mib?, vcpus_resize?, mem_resize?}`, `{kind: restore, from: {kind: startup}, template}`, or `{kind: restore, from: {kind: snapshot, snapshot}, template, remote_memory?, root?}`. A boot that names no size takes the cell's default; a template whose firmware fits one shape boots at that shape, and a create of it that names another, or a resize, is `400` |
 | `vcpus_resize`, `mem_resize` | A resizable boot: `vcpus_resize{max_vcpus}` (the size up to 32) and `mem_resize{mode: grow \| grow_and_shrink, max_mib}`; `grow` grows while running and shrinks only by a filesystem-only pause and a resume that names a size; `grow_and_shrink` also shrinks by `:resize` to the size it was created with ([lifecycle/resize.md](../../lifecycle/resize.md)) |
 | `delivery.warm` | `prefer` (default) or `never`: the only control over warm stock |
-| `restart_application` | Replace the template's application after a restore or a take ([guest/linux-agent.md](../../guest/linux-agent.md#the-application-and-its-replacement)) |
-| `lifecycle` | `ttl_secs` 1 to 604,800 (default `api_server.default_lifecycle`; a standalone node's `lifecycle.expire_ttl`), `on_expiry` `kill` or `pause`, `expiry_pause_kind` `memory` or `filesystem_only`, `auto_resume` (default `true`), `idle_timeout_secs` |
-| `network` | A network input: `egress_mode`, `adapter_profile_version`, `inspection` (`packet`, `http_tls_sni`), `policy` (a selection, [network-policies.md](network-policies.md)), `dns.servers` (1 to 3). Absent: the network of the tenant's warm profile whose source is the create's, else the deployment's default: on a cell `api_server.default_network` (built in: `native` egress, adapter profile 1 (dual-stack), inspection `http_tls_sni`, an empty policy selection, which allows everything but the deny set within the tenant's ceiling); on a standalone node its `network.native.guest_profile`, `http_tls_sni`, and `network.default_policy` or no policy (an empty selection); a node's startup build boots under the same network |
-| `labels` | As in the record |
+| `restart_application` | The application runs with this create's environment: a restore or a take stops it and starts it again ([guest/linux-agent.md](../../guest/linux-agent.md#the-application-and-its-replacement)). A boot starts it once with that environment, so the flag changes nothing there and the answer does not depend on whether stock was idle. A template that declares no application: `400` |
+| `lifecycle` | `ttl_secs` 1 to 604,800 (default `api_server.default_ttl_secs`; a standalone node's `lifecycle.expire_ttl`), `on_expiry` `kill` or `pause`, `expiry_pause_kind` `memory` or `filesystem_only`, `auto_resume` (default `true`), `idle_timeout_secs` |
+| `network` | A network input: `egress_mode`, `adapter_profile_version` (1; another is `invalid_request`), `inspection` (`packet`, `http_tls_sni`), `policy` (a selection, [network-policies.md](network-policies.md)), `dns.servers` (1 to 3). Absent: the network of the tenant's warm profile whose source is **written as the create's is** (kind, template and size as the owner wrote them; a resize is no part of it), else the deployment's default. No other field changes the answer: not `delivery`, `env`, `mounts` or `limits`, nor a new version of the template. A profile network the replica cannot read refuses the create. The default is on a cell `api_server.default_network` (built in: `native` egress, adapter profile 1 (dual-stack), inspection `http_tls_sni`, an empty policy selection, which allows everything but the deny set within the tenant's ceiling); on a standalone node its `network.native.guest_profile`, `http_tls_sni`, and `network.default_policy` or no policy (an empty selection); a node's startup build boots under the same network |
+| `labels` | As in the record: at most 128, and 16,384 bytes of names and values |
 | `class` | Absent: the tenant's default class; above the tenant's highest class: `400` (never lowered) |
-| `limits` | `disk` and `egress` `{bytes_per_sec?, operations_per_sec?}`, each at most the class's ceiling per vCPU times the vCPUs |
-| `env` | At most 128 names and 131,072 bytes; never answered back; with warm stock, only with `restart_application: true` |
-| `timeout_secs` | How long the caller waits for ready: default and ceiling `placement.create_wait_timeout_secs` (60) |
+| `limits` | `disk` and `egress` `{bytes_per_sec?, operations_per_sec?}`, each with at least one of the two, and at most the class's ceiling per vCPU times the vCPUs. A later change of the vCPUs [moves them](../../lifecycle/resize.md#what-a-resize-does) |
+| `env` | At most 128 names of 1 to 256 bytes (`[A-Za-z_][A-Za-z0-9_]*`, not the reserved prefix `AGENTRUN_`), values of at most 32,768 bytes with no NUL, 131,072 bytes together, and 163,840 bytes as JSON; never answered back; with warm stock, only with `restart_application: true` |
+| `timeout_secs` | How long the caller waits for ready, 1 or more. The default is the ceiling, and a value above it is cut to it. **The ceiling** is `placement.create_wait_timeout_secs` (60) and [what the start is known to need](../../lifecycle/create.md#cluster-side-managed-cell) |
 | `mounts`, `live_fs` | Live mounts ([node/mounts.md](../../node/mounts.md#live-mounts)); a create with a provider's mount (`source.kind: provider`) names `live_fs` (`delivery: nfs`, `capture`, optional `hold_budget_ms` 1 to 600,000), one with none names none: a scratch disk or a filesystem device alone names none. A cached provider's mount may bound its cache: `cache_secs` (1 to 3,600) and `cache_lookups` (`all`, `positive`); either on a mount that is not cached is `400` |
 | `toolkits`, `exports` | Toolkit mounts (at most 8) and an export path ([node/toolkits-and-exports.md](../../node/toolkits-and-exports.md)) |
 | `diagnostics` | `{enabled, period_secs?, top_n?, watermark_percent?, include_cmdline?}` |
 | `memory_guard.early_kill` | Absent: the node's default |
-| `source_policy` | `local_only`, or `remote{allowed: [...]}`: narrows the tenant's memory and root backends, never widens them |
+| `source_policy` | Refused, `unsupported_combination`: no node keeps a start off a class of source. A snapshot restore's `remote_memory` and `root` name the backends it may use: each must be one the tenant may use (`400` names the one that is not), and on any other source they are `400` |
 
 | Answer | When |
 |---|---|
@@ -95,16 +96,33 @@ never answers an endpoint, so it reads no owner.
 
 ## List
 
-`GET /v1/sandboxes?cursor&limit&state&label=key=value&consistent` filters by repeated labels (at most 16) and states on each node. The answer carries
-`sandboxes`, `next_cursor`, `unreached_nodes` (the nodes whose answer it did not get) and `anchors_unread` (whether archived sandboxes could
-not be read); archived sandboxes are listed as `paused` with `archived: true`. With `consistent=true` a list that cannot reach every node or
-read the anchors fails, retryable, instead of answering a partial page.
+`GET /v1/sandboxes?cursor&limit&state&label=key=value&consistent` filters by repeated labels (at most 16, all of which
+a sandbox has to bear; one key with two values is `400`) and states. The answer carries
+`sandboxes`, `next_cursor`, `unreached_nodes` (how many nodes did not answer) and `anchors_unread` (whether archived sandboxes could
+not be read); archived sandboxes are listed as `paused` with `archived: true`.
+
+1. The list is in the order of the sandbox IDs, over all pages. `next_cursor` stands for the last ID given, so its length does not depend on the
+size of the cell. A cursor that is not one of the caller's lists answers `400`.
+
+2. A page asks the nodes that may hold a sandbox of the tenant: those whose roster names one that is not idle warm stock, and those whose
+roster the replica has not read ([control-plane/facts.md](../../control-plane/facts.md#the-roster-and-the-directory)). Each is asked for the first
+`limit + 1` records after the cursor (at most 1,000).
+
+3. One deadline holds for the page, `api_server.list_deadline_ms` (2,000). At most `api_server.list_concurrency` (64) nodes are asked at a time. The
+archived sandboxes are read after the nodes, in the last 500 ms or more, so a sandbox that is archived meanwhile is found.
+
+4. Where two sources name one sandbox, the record of the higher tenancy is given, and at one tenancy the archived one.
+
+5. A node that did not answer is asked again by the next page, for the IDs after the cursor. What it holds before the cursor is missing from this
+walk: a caller that needs every sandbox starts the list again, or asks with `consistent=true`.
+
+6. `consistent=true` asks every node, and fails, retryable, instead of answering a partial page.
 
 ## Patch, kill and delete
 
 | Route | Body | Answer |
 |---|---|---|
-| `PATCH /v1/sandboxes/{id}` | `labels?`, `lifecycle?` | `200` with the record; a lifecycle patch of a running sandbox restarts nothing |
+| `PATCH /v1/sandboxes/{id}` | `labels?`, `lifecycle?` | `200` with the record. `labels` replaces them all; of `lifecycle` the members named change and the others stay. An `expiry_pause_kind` with an expiry that kills is refused `unsupported_combination`; a change of the expiry to `kill` drops the kind. A lifecycle patch of a running sandbox restarts nothing |
 | `DELETE /v1/sandboxes/{id}` | — | `200` with the final record; kills a running sandbox, deletes a paused one's checkpoint, cancels an unborn attempt at its node; a repeat answers the final record |
 
 A kill of a sandbox that never moved writes no tombstone ([lifecycle/delete-expiry.md](../../lifecycle/delete-expiry.md)).
@@ -123,11 +141,12 @@ A kill of a sandbox that never moved writes no tombstone ([lifecycle/delete-expi
 | `drop_page_cache` | Default `false` |
 
 `200` with the record for a local pause (no store write); `202` with an operation for an archived pause (the node commits the archive).
+A request that names no `retention` gets either, by the tenant's policy: with the default policy, which archives at once, it is `202`.
 A pause of a paused sandbox answers the record (an archived pause of a local one starts its archive).
 
 `POST /v1/sandboxes/{id}:resume {restart_application?, placement?: local|any, remote_memory?, root?, vcpus?, mem_mib?}` answers `200` with
 the record. A local resume restores on the owner node; an archived resume makes one conditional anchor write, restores, and answers
-synchronously; a size applies to a sandbox paused to its disk alone. An exact replay of a completed resume answers its result from the
+synchronously; `remote_memory` and `root` narrow the tenant's as a create's do; a size applies to a sandbox paused to its disk alone. An exact replay of a completed resume answers its result from the
 node's journal. A resume of a running sandbox answers the record.
 
 ## Snapshot, fork and rollback
@@ -154,7 +173,9 @@ runs at is `200` and changes nothing ([lifecycle/resize.md](../../lifecycle/resi
 ## Template publication
 
 `POST /v1/sandboxes/{id}:template {name, origin, start?, object_compression?, published?, grants?, memory?: none|source, memory_compression?, tools_release?, drop_page_cache?}` answers `202` with an operation that registers the next version of the caller's template `name`
-([artifacts/template-images.md](../../artifacts/template-images.md#layers-from-a-sandbox)).
+([artifacts/template-images.md](../../artifacts/template-images.md#layers-from-a-sandbox)). `published` and `grants` name nobody who may
+not read the version that the sandbox booted, where that is another tenant's (`403`;
+[control-plane/templates.md](../../control-plane/templates.md#a-version-that-holds-another-tenants-bytes)).
 
 ## Environment
 
@@ -210,11 +231,15 @@ an ended one `410`. The node bounds the read at 30 s and the API server at 45 s;
 |---|---|---|
 | `POST /v1/sandboxes/{id}/connect` | — | `{sandbox_id, ticket, expires_at_ms}`: a renewed `connect` ticket. It names no endpoint |
 | `POST /v1/sandboxes/{id}/ingress` | `{port, ttl_secs?}` | `{ticket, expires_at_ms, url}`: an `ingress` ticket |
+| `POST /v1/sandboxes/{id}/ports/{port}/ticket` | `{ttl_secs?}` | `{sandbox_id, port, ticket, expires_at_ms}`: a `port` ticket. It is what may leave the caller's hands: a raw stream to one port and nothing else |
 
 Issuing reads no owner and no store: it checks the caller's tenant against the ID and signs ([contracts/tickets.md](../tickets.md)).
 **The first connect ticket comes with the create**: a create's answer, and a take's, carry `connect_ticket` and
 `ticket_expires_at` (issue time plus `api_server.ticket_ttl_secs`, 300). A resume's and a rollback's answers carry none. An ingress
-ticket without `ttl_secs` lives 300 s, at most 86,400.
+ticket without `ttl_secs` lives 300 s, at most 86,400; a port ticket 28,800 s, 60 to 86,400.
+
+A cell issues port tickets once its operator says that every node knows them (`ticket.port_tickets`): before, the route answers `400 unsupported_combination`, and no
+other ticket takes their place. A standalone node needs no such word. Port 49983, the SDK daemon's, has no port ticket: an `ingress` ticket opens it.
 
 ## Snapshots
 

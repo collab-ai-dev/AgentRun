@@ -71,6 +71,8 @@ pub struct Holdings {
     pub revision: u64,
     /// Each template held, by reference.
     pub templates: BTreeMap<String, Holding>,
+    /// The node holds more: these are the ones it may state.
+    pub cut: bool,
 }
 
 /// What the holdings read of the node: its templates' roots and its laid-out startup checkpoints.
@@ -195,12 +197,13 @@ impl TemplateHoldings {
                 },
             );
         }
-        keep_within(&mut templates, TEMPLATES);
-        if templates != cached.holdings.templates {
+        let cut = keep_within(&mut templates, TEMPLATES);
+        if cut != cached.holdings.cut || templates != cached.holdings.templates {
             let revision = cached.holdings.revision + u64::from(!first);
             cached.holdings = Arc::new(Holdings {
                 revision,
                 templates,
+                cut,
             });
         }
         cached.flagged_at = Some(Instant::now());
@@ -209,10 +212,10 @@ impl TemplateHoldings {
 }
 
 /// Leaves out what is past `limit`, which readers refuse: first the templates the node holds no
-/// bytes of.
-fn keep_within(templates: &mut BTreeMap<String, Holding>, limit: usize) {
+/// bytes of. Whether there were such.
+fn keep_within(templates: &mut BTreeMap<String, Holding>, limit: usize) -> bool {
     let Some(past) = templates.len().checked_sub(limit).filter(|past| *past > 0) else {
-        return;
+        return false;
     };
     tracing::warn!(
         held = templates.len(),
@@ -232,6 +235,7 @@ fn keep_within(templates: &mut BTreeMap<String, Holding>, limit: usize) {
     for reference in left_out {
         templates.remove(&reference);
     }
+    true
 }
 
 /// The readiness byte of the template `known` keeps, its root read through `source`, `pushed`

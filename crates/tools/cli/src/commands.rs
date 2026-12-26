@@ -11,14 +11,14 @@ use agentrun_sdk::data_plane::{
 use agentrun_sdk::models::{
     CreateSandboxRequest, NetworkPolicyDocument, Operation, RollbackRequest, TemplateRegistration,
 };
-use agentrun_sdk::{Client, PauseOutcome, RetryPolicy, SnapshotOutcome, Uuid};
+use agentrun_sdk::{Client, ClientBuilder, PauseOutcome, RetryPolicy, SnapshotOutcome, Uuid};
 use serde::de::DeserializeOwned;
 use snafu::ResultExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::cli::{
-    Cli, Command, FilesCommand, Global, OperationCommand, PolicyCommand, SandboxCommand,
-    SnapshotCommand, TemplateCommand, resume_request,
+    Cli, Command, FilesCommand, Global, MetricsArgs, OperationCommand, PolicyCommand,
+    SandboxCommand, SnapshotCommand, TemplateCommand, resume_request,
 };
 use crate::error::{
     CliError, PolicySnafu, ReadFileSnafu, TerminalSnafu, UsageSnafu, WriteFileSnafu,
@@ -38,12 +38,29 @@ pub enum Outcome {
     Exit(u8),
 }
 
-fn print(output: Output) -> Result<Outcome, CliError> {
+/// The outcome that prints `output`.
+pub fn print(output: Output) -> Result<Outcome, CliError> {
     Ok(Outcome::Print(Box::new(output)))
 }
 
 /// The client the global options name.
 pub fn client(global: &Global) -> Result<Client, CliError> {
+    let client = builder(global)?.build()?;
+    Ok(match &global.idempotency_key {
+        Some(key) => client.with_idempotency_key(key.clone()),
+        None => client,
+    })
+}
+
+/// The bytes of a local file.
+fn read_file(path: &Path) -> Result<Vec<u8>, CliError> {
+    std::fs::read(path).context(ReadFileSnafu {
+        path: path.display().to_string(),
+    })
+}
+
+/// A builder of the client the global options name.
+fn builder(global: &Global) -> Result<ClientBuilder, CliError> {
     let Some(endpoint) = global.endpoint.clone() else {
         return UsageSnafu {
             message: "no endpoint: give --endpoint or set AGENTRUN_ENDPOINT",
@@ -73,16 +90,9 @@ pub fn client(global: &Global) -> Result<Client, CliError> {
         builder = builder.token(token);
     }
     if let Some(path) = &global.ca_file {
-        let pem = std::fs::read(path).context(ReadFileSnafu {
-            path: path.display().to_string(),
-        })?;
-        builder = builder.root_certificates_pem(&pem)?;
+        builder = builder.root_certificates_pem(&read_file(path)?)?;
     }
-    let client = builder.build()?;
-    Ok(match &global.idempotency_key {
-        Some(key) => client.with_idempotency_key(key.clone()),
-        None => client,
-    })
+    Ok(builder)
 }
 
 /// Reads a JSON file as `T`.
@@ -125,9 +135,32 @@ pub async fn run(cli: &Cli) -> Result<Outcome, CliError> {
         Command::Sandbox(command) => sandbox(&client(global)?, global, command).await,
         Command::Files(command) => files(&client(global)?, command).await,
         Command::Policy(command) => policy(&client(global)?, command).await,
+        Command::Desktop(command) => crate::desktop::run(&client(global)?, command).await,
         Command::Snapshot(command) => snapshot(&client(global)?, command).await,
         Command::Operation(command) => operation(&client(global)?, command).await,
+        Command::Metrics(args) => metrics(global, args).await,
     }
+}
+
+/// Reads a process's metrics, to standard output or to a file of their own.
+async fn metrics(global: &Global, args: &MetricsArgs) -> Result<Outcome, CliError> {
+    let mut builder = builder(global)?;
+    if let (Some(cert), Some(key)) = (&args.cert_file, &args.key_file) {
+        builder = builder.client_certificate_pem(&read_file(cert)?, &read_file(key)?)?;
+    }
+    let exposition = builder.build()?.metrics(&args.path).await?;
+    let Some(file) = &args.file else {
+        return print(Output::Metrics(
+            String::from_utf8_lossy(&exposition).into_owned(),
+        ));
+    };
+    let path = file.display().to_string();
+    crate::desktop::write_private(file, &exposition)
+        .context(WriteFileSnafu { path: path.clone() })?;
+    print(Output::MetricsFile {
+        file: path,
+        bytes: exposition.len(),
+    })
 }
 
 async fn wait(client: &Client, operation: &Operation, secs: u64) -> Result<Operation, CliError> {
@@ -257,7 +290,7 @@ async fn sandbox(
                 print(Output::Sandboxes {
                     sandboxes,
                     next_cursor: None,
-                    unreached_nodes: pager.unreached_nodes().to_vec(),
+                    unreached_nodes: pager.unreached_nodes(),
                     anchors_unread: pager.anchors_unread(),
                 })
             } else {

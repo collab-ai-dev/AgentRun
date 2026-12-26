@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The node as a whole: its three processes, their units, what each owns, what a restart of each interrupts, standalone and managed mode, files and directories, host capabilities, and how a node boots from an empty data directory |
 | Owner area | node |
 | Depends on | [architecture/deployables.md](../architecture/deployables.md), [node/control-process.md](control-process.md), [node/remote-process.md](remote-process.md), [node/network/README.md](network/README.md), [vmm/host-qualification.md](../vmm/host-qualification.md) |
@@ -94,7 +94,7 @@ A configuration that mixes the two modes is refused.
 | Path (default) | Holder | Contents |
 |---|---|---|
 | `/etc/agentrun/config.toml` | all three | The node configuration |
-| `/etc/agentrun/*.token`, `ticket.seed` | control | Credentials. The network unit cannot read them (`InaccessiblePaths=`). |
+| `/etc/agentrun/*.token`, `ticket.seed`, `tls/node.key`, `tenants/`, `mount-credentials/` | control; `node.token` and `tls/node.key` also remote | Credentials. The network unit cannot read them (`InaccessiblePaths=`). |
 | `/var/lib/agentrun` (`node.system_dir`) | control, remote | `node.sqlite`, `live/`, `diagnostics.sqlite`, `owner.key`, `range-identity.key`, `vms/` (each VMM's control directory: sockets, logs, owner manifest), `exports/`, `templates/` and `template-heads/` (the templates held whole and at their head), `sparse-chunks/`, `egress-workers/`, the jail stock record, the records the control and remote processes share, the empty memory bases. Any filesystem; its disk fails as the whole node |
 | `/var/lib/agentrun/vms` | control, read by network | One directory per VMM, with its vsock sockets |
 | `node.data_dirs` (one on each disk; default the system directory) | control, remote, VMMs | A shard each: `deltas/`, `hydrated/`, `decoded/`, `materialized/`, `snapshots/`, `flat-memory/`, `memory-parts/`, `retained-bases/`; the first also `scratch-bases/` ([node/disks/roots.md](disks/roots.md#data-directories)). The system directory may be one of them. ext4 in production |
@@ -118,7 +118,7 @@ On an empty host, in this order:
 1. The operator installs the release: the `agentrund` binary, the pinned VMM binaries, the guest
 kernels and the tools images, and the units ([operations/units-and-manifests.md](../operations/units-and-manifests.md)).
 
-2. `systemd-sysusers` creates `agentrun-net` and the `agentrun-vmm` group; `systemd-tmpfiles`
+2. `systemd-sysusers` creates `agentrun-net`, `agentrun-build` and the `agentrun-vmm` group; `systemd-tmpfiles`
 creates the shared directories; udev gives `/dev/userfaultfd` to the VMM group; modprobe raises
 the `ublk_drv` device limit to 8192; sysctl raises `vm.max_map_count`.
 

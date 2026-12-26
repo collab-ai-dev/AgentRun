@@ -67,12 +67,14 @@ SUBSYSTEM=="block", KERNEL=="ublkb[0-9]*", TAG-="systemd", ENV{SYSTEMD_READY}="0
 KERNEL=="userfaultfd", GROUP="agentrun-vmm", MODE="0660"
 "#;
 
-/// The node's accounts: the network account and the VMMs' group.
+/// The node's accounts: the network account, the build's account and the VMMs' group.
 pub const SYSUSERS: &str = "\
 # Installed by agentrund --setup-host: the network process and the egress workers run as
-# agentrun-net; every VMM account is a member of agentrun-vmm.
+# agentrun-net; the children that read a tenant's archive or a guest's disk run as agentrun-build;
+# every VMM account is a member of agentrun-vmm.
 g agentrun-vmm -
 u agentrun-net - \"AgentRun network process\" - -
+u agentrun-build - \"AgentRun builds\" - -
 ";
 
 /// A kernel limit the node needs, and its least value.

@@ -4,35 +4,38 @@
 //! facts. It answers from memory with no VMM: a start is a timer drawn from the node's failure
 //! class.
 //!
+//! Its wait tickets and offers are the production placement actor's, over the room of this node's
+//! ledger: the queue, its bounds, the offers' life and every refusal of the actor are the real
+//! ones. The rest is a model.
+//!
 //! The node returns what it does as [`NodeOut`]s; the simulation carries each one over the
 //! network with its delay and its faults.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use agentrun_domain::TicketBounds;
+use agentrun_domain::BUSY_RETRY_AFTER_MS;
 use agentrun_identity::{
-    InstanceId, NodeId, NodeTag, OfferId, OperationId, SandboxId, SchedulerInstanceId, TenantId,
-    Uuid, WaitTicketId,
+    ContentDigest, InstanceId, NodeId, NodeTag, OfferId, OperationId, SandboxId,
+    SchedulerInstanceId, TenantId, Uuid, WaitTicketId,
+};
+use agentrun_placement_actor::{
+    ActorEvent, ActorSettings, OfferClaim, PlacementActor, PlacementRoom, Refused, TicketEnd,
+    TicketRequest,
 };
 use agentrun_placement_wire::convert;
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_scheduling::{
-    MEMORY, NodeKey, RejectionCode, RejectionPhase, ResourceVector, SANDBOX, TicketTerminalReason,
-    UnixMs, VCPU, WaitTicket, WaitTicketParts, WarmKeyText,
+    MEMORY, NodeKey, PressureLevel, RejectionCode, RejectionPhase, ResourceVector, SANDBOX,
+    TicketTerminalReason, UnixMs, VCPU, WaitTicket, WarmKeyText,
 };
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::facts::{NodeReport, NodeTraits, WarmCount};
 use crate::rng::SimRng;
 use crate::sim::millis;
-
-/// The queue bounds of every simulated node: those of a real one.
-pub const BOUNDS: TicketBounds = TicketBounds::DEFAULT;
-/// A start shorter than this is answered `ready` on the create's own call; a longer one is
-/// answered `creating` and settled by a push.
-pub const READY_INLINE_MS: u64 = 50;
-/// The advised wait of a busy refusal.
-pub const BUSY_RETRY_AFTER_MS: u64 = 500;
 
 /// The start a create carries, as the simulation encodes it in the workload bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +111,18 @@ impl FailureClass {
     };
 }
 
+/// How a node that fails every create does so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeFailure {
+    /// It refuses each at once: its disk is full, a helper of it died.
+    Refuses,
+    /// It admits each, and no start ends well.
+    FailsAfterAdmission,
+    /// It answers none.
+    NeverAnswers,
+}
+
 /// Whether a node runs, has gone quiet, or is down.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Life {
@@ -159,8 +174,6 @@ pub struct Sandbox {
     pub expires_at: Option<UnixMs>,
     /// The create's lateness bound.
     pub not_after: UnixMs,
-    /// The call waiting for its ready answer, where the start was short.
-    pub inline_call: Option<u64>,
     /// Whether its start fails, and how.
     pub fails: Option<wire::FailureClass>,
 }
@@ -171,22 +184,183 @@ struct Record {
     reply: wire::CreateReply,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Ticket {
-    ticket: WaitTicket,
-    offered: Option<OfferId>,
+/// What the node's actor decides by, and what it reserves.
+#[derive(Debug)]
+struct Ledger {
+    allocatable: ResourceVector,
+    /// The room of the node's sandboxes.
+    committed: ResourceVector,
+    draining: bool,
+    revision: u64,
+    /// The room promised to the offer of each operation.
+    offered: BTreeMap<OperationId, ResourceVector>,
+    /// The idle sandbox the offer of each operation holds in place of room.
+    held: BTreeMap<OperationId, SandboxId>,
+    /// The idle sandboxes, the oldest of each tenant and key first.
+    idle: BTreeSet<(TenantId, String, Option<UnixMs>, SandboxId)>,
+    ids: SimRng,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct LiveOffer {
-    wire: wire::ReadyOffer,
-    operation: OperationId,
-    scheduler: SchedulerInstanceId,
-    request: ResourceVector,
-    tenant: TenantId,
-    /// The idle sandbox it holds in place of room.
-    stock: Option<SandboxId>,
-    expires: UnixMs,
+impl Ledger {
+    fn promised(&self) -> ResourceVector {
+        sum(self.offered.values())
+    }
+
+    fn free(&self) -> ResourceVector {
+        self.allocatable
+            .saturating_sub(&self.committed)
+            .saturating_sub(&self.promised())
+    }
+
+    /// Whether an offer of `operation` is live.
+    fn promises(&self, operation: &OperationId) -> bool {
+        self.offered.contains_key(operation) || self.held.contains_key(operation)
+    }
+}
+
+fn sum<'a>(of: impl Iterator<Item = &'a ResourceVector>) -> ResourceVector {
+    of.fold(ResourceVector::new(), |sum, next| {
+        sum.checked_add(next).unwrap_or(sum)
+    })
+}
+
+/// The ledger as the production actor reads it.
+#[derive(Clone, Debug)]
+struct Room(Arc<Mutex<Ledger>>);
+
+impl PlacementRoom for Room {
+    type Charge = ResourceVector;
+    /// The code, and when to ask again.
+    type Refusal = (RejectionCode, u64);
+    type Accepted = ResourceVector;
+    type Stock = ();
+
+    fn refuse(&self, why: Refused) -> Self::Refusal {
+        (why.code(), why.retry_after_ms().unwrap_or(0))
+    }
+
+    /// Drawn from the run's seed.
+    fn offer_id(&self) -> OfferId {
+        OfferId::from_uuid(Uuid::from_bytes(self.0.lock().ids.bytes16()))
+    }
+
+    fn capacity_revision(&self) -> u64 {
+        self.0.lock().revision
+    }
+
+    fn moved(&self) {}
+
+    fn drains(&self) -> bool {
+        self.0.lock().draining
+    }
+
+    fn fits_empty(&self, charge: &ResourceVector) -> Result<(), Self::Refusal> {
+        if charge.fits_in(&self.0.lock().allocatable) {
+            return Ok(());
+        }
+        Err((RejectionCode::StaticInfeasible, 0))
+    }
+
+    fn free(&self) -> ResourceVector {
+        self.0.lock().free()
+    }
+
+    fn rest(free: &ResourceVector, charge: &ResourceVector) -> Option<ResourceVector> {
+        charge.fits_in(free).then(|| free.saturating_sub(charge))
+    }
+
+    fn adds_up(&self) -> Result<(), String> {
+        let ledger = self.0.lock();
+        let used = ledger.committed.checked_add(&ledger.promised());
+        match used {
+            Ok(used) if used.fits_in(&ledger.allocatable) => Ok(()),
+            used => Err(format!("{used:?} of {:?}", ledger.allocatable)),
+        }
+    }
+
+    fn pressure(&self) -> Result<PressureLevel, Self::Refusal> {
+        Ok(PressureLevel::Normal)
+    }
+
+    fn check_offer(&self, _: PressureLevel, _: u64, _: u64) -> Result<(), Self::Refusal> {
+        Ok(())
+    }
+
+    fn start_reservation(&self, _: u64) -> u64 {
+        0
+    }
+
+    fn reserve_offer(
+        &self,
+        operation: OperationId,
+        room: ResourceVector,
+    ) -> Result<(), Self::Refusal> {
+        let mut ledger = self.0.lock();
+        if !room.fits_in(&ledger.free()) {
+            return Err((RejectionCode::CapacityUnavailable, 0));
+        }
+        ledger.offered.insert(operation, room);
+        ledger.revision += 1;
+        Ok(())
+    }
+
+    fn release_offer(&self, operation: &OperationId) {
+        let mut ledger = self.0.lock();
+        if ledger.offered.remove(operation).is_some() {
+            ledger.revision += 1;
+        }
+    }
+
+    fn accept_offer(
+        &self,
+        operation: OperationId,
+        _: TenantId,
+        _: u64,
+    ) -> Result<ResourceVector, Self::Refusal> {
+        let mut ledger = self.0.lock();
+        ledger.revision += 1;
+        ledger
+            .offered
+            .remove(&operation)
+            .ok_or((RejectionCode::OfferInvalidOrExpired, 0))
+    }
+
+    fn hold_stock(&self, tenant: TenantId, key: &str, operation: OperationId) -> Option<SandboxId> {
+        let mut ledger = self.0.lock();
+        let sandbox = ledger
+            .idle
+            .iter()
+            .filter(|(of, warm, _, _)| *of == tenant && warm == key)
+            .map(|(_, _, _, sandbox)| *sandbox)
+            .find(|sandbox| !ledger.held.values().any(|held| held == sandbox))?;
+        ledger.held.insert(operation, sandbox);
+        ledger.revision += 1;
+        Some(sandbox)
+    }
+
+    fn release_stock(&self, operation: &OperationId) {
+        let mut ledger = self.0.lock();
+        if ledger.held.remove(operation).is_some() {
+            ledger.revision += 1;
+        }
+    }
+
+    /// The stock stays held for the operation until its take ends.
+    fn held_stock(&self, _: OperationId) {}
+}
+
+/// The scheduling class of a request: tickets of one class queue behind each other.
+fn class_of(request: &ResourceVector) -> [u8; 32] {
+    *ContentDigest::of_bytes(format!("{request:?}").as_bytes()).as_bytes()
+}
+
+fn ended(reason: TicketEnd) -> TicketTerminalReason {
+    match reason {
+        TicketEnd::Cancelled => TicketTerminalReason::Cancelled,
+        TicketEnd::Expired => TicketTerminalReason::TicketExpired,
+        TicketEnd::Superseded => TicketTerminalReason::GenerationSuperseded,
+        TicketEnd::Draining => TicketTerminalReason::NodeDraining,
+    }
 }
 
 /// A timer a node sets.
@@ -196,10 +370,8 @@ pub enum NodeTimer {
     StartDone(SandboxId),
     /// A sandbox reaches its expiry.
     Expire(SandboxId),
-    /// An offer's life ends.
-    OfferExpire(OfferId),
-    /// A ticket's create passed its lateness bound.
-    TicketExpire(WaitTicketId),
+    /// A ticket or an offer may be over: the actor's tick.
+    Placement,
 }
 
 /// What a node does, for the simulation to carry.
@@ -225,6 +397,15 @@ pub enum NodeOut {
         scheduler: SchedulerInstanceId,
         /// The offer.
         offer: wire::ReadyOffer,
+    },
+    /// Queues a ticket.
+    TicketQueued {
+        /// The replica.
+        scheduler: SchedulerInstanceId,
+        /// The operation.
+        operation: OperationId,
+        /// The ticket.
+        ticket: WaitTicketId,
     },
     /// Refuses a ticket.
     TicketRejected {
@@ -317,8 +498,8 @@ pub struct SimNode {
     pub class: FailureClass,
     /// Whether it runs.
     pub life: Life,
-    /// Whether it drains.
-    pub draining: bool,
+    /// How it fails every create it is sent, while it does.
+    pub failing: Option<NodeFailure>,
     /// When its life last changed.
     pub life_since: UnixMs,
     /// Incarnations it had, oldest first.
@@ -327,9 +508,12 @@ pub struct SimNode {
     records: BTreeMap<OperationId, Record>,
     /// Creates and takes whose cancel came before them.
     cancelled: BTreeSet<OperationId>,
-    tickets: VecDeque<Ticket>,
-    offers: BTreeMap<OfferId, LiveOffer>,
-    capacity_revision: u64,
+    room: Room,
+    actor: PlacementActor<Room>,
+    /// When the offer of each operation ends.
+    offers: BTreeMap<OperationId, UnixMs>,
+    /// The instant that stands for a time of the run in the actor's calls.
+    epoch: (Instant, UnixMs),
     rng: SimRng,
 }
 
@@ -423,7 +607,6 @@ struct Admission {
     not_after: UnixMs,
     ttl_ms: u64,
     warm_key: Option<WarmKeyText>,
-    call: u64,
 }
 
 impl SimNode {
@@ -436,9 +619,19 @@ impl SimNode {
         incarnation: InstanceId,
         spec: NodeSpec,
         class: FailureClass,
-        rng: SimRng,
+        mut rng: SimRng,
         now: UnixMs,
     ) -> Self {
+        let room = Room(Arc::new(Mutex::new(Ledger {
+            allocatable: spec.allocatable(),
+            committed: ResourceVector::new(),
+            draining: false,
+            revision: 1,
+            offered: BTreeMap::new(),
+            held: BTreeMap::new(),
+            idle: BTreeSet::new(),
+            ids: SimRng::new(rng.next_u64()),
+        })));
         SimNode {
             index,
             node_id,
@@ -447,15 +640,16 @@ impl SimNode {
             spec,
             class,
             life: Life::Up,
-            draining: false,
+            failing: None,
             life_since: now,
             restarts: 0,
             sandboxes: BTreeMap::new(),
             records: BTreeMap::new(),
             cancelled: BTreeSet::new(),
-            tickets: VecDeque::new(),
+            actor: PlacementActor::new(room.clone(), ActorSettings::default()),
+            room,
             offers: BTreeMap::new(),
-            capacity_revision: 1,
+            epoch: (Instant::now(), now),
             rng,
         }
     }
@@ -497,37 +691,29 @@ impl SimNode {
 
     /// The capacity revision now.
     pub fn capacity_revision(&self) -> u64 {
-        self.capacity_revision
+        self.room.0.lock().revision
+    }
+
+    /// Whether it drains.
+    pub fn draining(&self) -> bool {
+        self.room.0.lock().draining
     }
 
     fn committed(&self) -> ResourceVector {
-        self.sandboxes
-            .values()
-            .fold(ResourceVector::new(), |sum, s| {
-                sum.checked_add(&s.request).unwrap_or(sum)
-            })
-    }
-
-    fn offered(&self) -> ResourceVector {
-        self.offers.values().fold(ResourceVector::new(), |sum, o| {
-            sum.checked_add(&o.request).unwrap_or(sum)
-        })
+        sum(self.sandboxes.values().map(|sandbox| &sandbox.request))
     }
 
     /// Room neither committed nor offered.
     pub fn free(&self) -> ResourceVector {
-        self.spec
-            .allocatable()
-            .saturating_sub(&self.committed())
-            .saturating_sub(&self.offered())
+        self.room.0.lock().free()
     }
 
     /// The operation whose offer holds the idle sandbox `id`.
     fn held_for(&self, id: &SandboxId) -> Option<OperationId> {
-        self.offers
-            .values()
-            .find(|offer| offer.stock.as_ref() == Some(id))
-            .map(|offer| offer.operation)
+        let ledger = self.room.0.lock();
+        let mut held = ledger.held.iter();
+        held.find(|(_, held)| *held == id)
+            .map(|(operation, _)| *operation)
     }
 
     /// The oldest idle sandbox of `(tenant, key)` that no offer but `operation`'s holds.
@@ -580,20 +766,41 @@ impl SimNode {
                 }
             }
         }
+        let (tickets, offers) = self.actor.held();
+        let ledger = self.room.0.lock();
         NodeReport {
-            capacity_revision: self.capacity_revision,
-            committed: self.committed(),
-            offered: self.offered(),
+            capacity_revision: ledger.revision,
+            committed: ledger.committed.clone(),
+            offered: ledger.promised(),
             tenants,
             warm,
-            draining: self.draining,
-            queued_tickets: u32::try_from(self.tickets.len()).unwrap_or(u32::MAX),
-            live_offers: u32::try_from(self.offers.len()).unwrap_or(u32::MAX),
+            draining: ledger.draining,
+            queued_tickets: u32::try_from(tickets).unwrap_or(u32::MAX),
+            live_offers: u32::try_from(offers).unwrap_or(u32::MAX),
         }
     }
 
+    /// The sandboxes changed: the ledger reads them again.
     fn changed(&mut self) {
-        self.capacity_revision += 1;
+        let committed = self.committed();
+        let idle = self
+            .sandboxes
+            .values()
+            .filter(|sandbox| sandbox.state == SandboxState::Idle)
+            .filter_map(|sandbox| {
+                let key = sandbox.warm_key.as_ref()?.as_str().to_owned();
+                Some((sandbox.tenant, key, sandbox.ready_at, sandbox.id))
+            })
+            .collect();
+        let mut ledger = self.room.0.lock();
+        ledger.committed = committed;
+        ledger.idle = idle;
+        ledger.revision += 1;
+    }
+
+    /// The instant of `now` in the actor's calls.
+    fn at(&self, now: UnixMs) -> Instant {
+        self.epoch.0 + Duration::from_millis(now.since(self.epoch.1))
     }
 
     fn start_length(&mut self) -> u64 {
@@ -604,14 +811,14 @@ impl SimNode {
     fn admit(&mut self, a: Admission, now: UnixMs, out: &mut Vec<NodeOut>) -> wire::CreateReply {
         let sandbox = SandboxId::create_attempt(a.tenant, a.operation, self.incarnation, self.tag);
         let length = self.start_length();
-        let fails = if self.rng.chance(self.class.host_fault_ppm) {
+        let faulty = self.failing == Some(NodeFailure::FailsAfterAdmission);
+        let fails = if faulty || self.rng.chance(self.class.host_fault_ppm) {
             Some(wire::FailureClass::HostFault)
         } else if self.rng.chance(self.class.guest_fault_ppm) {
             Some(wire::FailureClass::GuestFault)
         } else {
             None
         };
-        let inline = length <= READY_INLINE_MS;
         self.sandboxes.insert(
             sandbox,
             Sandbox {
@@ -628,7 +835,6 @@ impl SimNode {
                 ready_at: None,
                 expires_at: None,
                 not_after: a.not_after,
-                inline_call: inline.then_some(a.call),
                 fails,
             },
         );
@@ -646,7 +852,7 @@ impl SimNode {
             at: now.plus(length),
             timer: NodeTimer::StartDone(sandbox),
         });
-        let reply = accepted(a.operation, &sandbox, self.capacity_revision, false);
+        let reply = accepted(a.operation, &sandbox, self.capacity_revision(), false);
         self.records.insert(
             a.operation,
             Record {
@@ -695,7 +901,7 @@ impl SimNode {
             out.push(reject(RejectionCode::RequestDeadlineExceeded, 0));
             return out;
         }
-        if self.draining {
+        if self.draining() {
             out.push(reject(RejectionCode::NodeDraining, 0));
             return out;
         }
@@ -710,6 +916,14 @@ impl SimNode {
             out.push(reject(RejectionCode::InvalidRequest, 0));
             return out;
         };
+        match self.failing {
+            Some(NodeFailure::Refuses) => {
+                out.push(reject(RejectionCode::NodeFault, 0));
+                return out;
+            }
+            Some(NodeFailure::NeverAnswers) => return out,
+            Some(NodeFailure::FailsAfterAdmission) | None => {}
+        }
         if self.rng.chance(self.class.busy_ppm) {
             out.push(reject(RejectionCode::NodeBusy, BUSY_RETRY_AFTER_MS));
             return out;
@@ -732,180 +946,158 @@ impl SimNode {
                 not_after: UnixMs(request.not_after_unix_ms),
                 ttl_ms: start.ttl_secs.saturating_mul(1_000),
                 warm_key,
-                call,
             },
             now,
             &mut out,
         );
-        if !self.answers_inline(operation) {
-            out.push(NodeOut::Reply { call, reply });
-        }
+        out.push(NodeOut::Reply { call, reply });
         out
-    }
-
-    fn answers_inline(&self, operation: OperationId) -> bool {
-        self.records
-            .get(&operation)
-            .and_then(|r| self.sandboxes.get(&r.sandbox))
-            .is_some_and(|s| s.inline_call.is_some())
     }
 
     /// Queues a wait ticket; offers room at once where some is free.
     pub fn enqueue_ticket(&mut self, ticket: WaitTicket, now: UnixMs) -> Vec<NodeOut> {
         let mut out = Vec::new();
-        let parts = ticket.parts().clone();
-        let refuse = |code, retry| NodeOut::TicketRejected {
-            scheduler: parts.scheduler,
-            operation: parts.operation,
-            rejection: wire::Rejection {
+        let parts = ticket.parts();
+        let queued = if parts.node == self.key() {
+            let request = TicketRequest {
                 ticket_id: parts.ticket_id.to_string(),
-                ..rejection(
-                    parts.operation,
-                    code,
-                    RejectionPhase::TicketAdmission,
-                    retry,
-                )
-            },
+                operation: parts.operation,
+                scheduler: parts.scheduler.to_string(),
+                tenant: parts.tenant,
+                charge: parts.request.clone(),
+                guest_mib: 0,
+                class: class_of(&parts.request),
+                warm_key: parts.warm_key.as_ref().map(|key| key.as_str().to_owned()),
+                generation: parts.generation.get(),
+                not_after_ms: Some(parts.not_after.0),
+                arrival_ms: parts.arrival.0,
+            };
+            self.actor.enqueue(request, self.at(now), now.0)
+        } else {
+            Err((RejectionCode::NodeIncarnationMismatch, 0))
         };
-        if parts.node != self.key() {
-            out.push(refuse(RejectionCode::NodeIncarnationMismatch, 0));
-            return out;
+        match queued {
+            Ok(events) => self.tell(events, now, &mut out),
+            Err((code, retry)) => out.push(NodeOut::TicketRejected {
+                scheduler: parts.scheduler,
+                operation: parts.operation,
+                rejection: wire::Rejection {
+                    ticket_id: parts.ticket_id.to_string(),
+                    ..rejection(
+                        parts.operation,
+                        code,
+                        RejectionPhase::TicketAdmission,
+                        retry,
+                    )
+                },
+            }),
         }
-        if self.draining {
-            out.push(refuse(RejectionCode::NodeDraining, 0));
-            return out;
+        out
+    }
+
+    /// The room moved, or time passed: the actor ends what is over and offers what is free.
+    fn serve_tickets(&mut self, now: UnixMs, out: &mut Vec<NodeOut>) {
+        let events = self.actor.run(self.at(now));
+        self.tell(events, now, out);
+    }
+
+    /// Tells the schedulers what a turn of the actor did, and wakes it when the next may be due.
+    fn tell(&mut self, events: Vec<ActorEvent>, now: UnixMs, out: &mut Vec<NodeOut>) {
+        for event in events {
+            match event {
+                ActorEvent::Queued {
+                    scheduler,
+                    operation,
+                    ticket_id,
+                    effective_deadline_ms,
+                    ..
+                } => {
+                    let (Ok(scheduler), Ok(ticket)) = (
+                        SchedulerInstanceId::parse(&scheduler),
+                        WaitTicketId::parse(&ticket_id),
+                    ) else {
+                        continue;
+                    };
+                    out.push(NodeOut::Timer {
+                        at: UnixMs(effective_deadline_ms),
+                        timer: NodeTimer::Placement,
+                    });
+                    out.push(NodeOut::TicketQueued {
+                        scheduler,
+                        operation,
+                        ticket,
+                    });
+                }
+                ActorEvent::Ended {
+                    scheduler,
+                    operation,
+                    ticket_id,
+                    reason,
+                } => {
+                    let (Ok(scheduler), Ok(ticket)) = (
+                        SchedulerInstanceId::parse(&scheduler),
+                        WaitTicketId::parse(&ticket_id),
+                    ) else {
+                        continue;
+                    };
+                    out.push(NodeOut::TicketTerminated {
+                        scheduler,
+                        operation,
+                        ticket,
+                        reason: ended(reason),
+                    });
+                }
+                ActorEvent::Offered { scheduler, offer } => {
+                    let Ok(scheduler) = SchedulerInstanceId::parse(&scheduler) else {
+                        continue;
+                    };
+                    let expires = now.plus(millis(offer.remaining_ttl));
+                    self.offers.insert(offer.operation, expires);
+                    out.push(NodeOut::Offer {
+                        scheduler,
+                        offer: wire::ReadyOffer {
+                            offer_id: offer.offer_id.to_string(),
+                            offer_fence: offer.fence,
+                            operation_id: offer.operation.to_string(),
+                            node_id: self.node_id.to_string(),
+                            instance_uid: self.incarnation.to_string(),
+                            resource_digest: offer.class.to_vec(),
+                            generation: offer.generation,
+                            remaining_ttl_ms: millis(offer.remaining_ttl),
+                            warm_sandbox_id: offer
+                                .warm_sandbox
+                                .map_or_else(String::new, |id| id.to_string()),
+                        },
+                    });
+                    out.push(NodeOut::Timer {
+                        at: expires,
+                        timer: NodeTimer::Placement,
+                    });
+                }
+            }
         }
-        if now > parts.not_after {
-            out.push(refuse(RejectionCode::RequestDeadlineExceeded, 0));
-            return out;
-        }
-        if !parts.request.fits_in(&self.spec.allocatable()) {
-            out.push(refuse(RejectionCode::StaticInfeasible, 0));
-            return out;
-        }
-        let of_scheduler = self
-            .tickets
-            .iter()
-            .filter(|t| t.ticket.parts().scheduler == parts.scheduler)
-            .count();
-        let of_tenant = self
-            .tickets
-            .iter()
-            .filter(|t| t.ticket.parts().tenant == parts.tenant)
-            .count();
-        if self.tickets.len() >= BOUNDS.tickets as usize
-            || of_scheduler >= BOUNDS.tickets_per_scheduler as usize
-            || of_tenant >= BOUNDS.tickets_per_tenant as usize
-        {
-            out.push(refuse(RejectionCode::NodeBusy, BUSY_RETRY_AFTER_MS));
-            return out;
-        }
-        // A ticket of the same operation replaces an older generation's.
-        self.end_tickets(
-            |held| held.operation == parts.operation,
-            TicketTerminalReason::GenerationSuperseded,
-            &mut out,
-        );
-        out.push(NodeOut::Timer {
-            at: parts.not_after,
-            timer: NodeTimer::TicketExpire(parts.ticket_id),
-        });
-        self.tickets.push_back(Ticket {
-            ticket,
-            offered: None,
-        });
+        let ledger = self.room.0.lock();
+        self.offers
+            .retain(|operation, _| ledger.promises(operation));
+    }
+
+    /// A channel of `scheduler` opened: its tickets may be offered room.
+    pub fn subscribe(&mut self, scheduler: SchedulerInstanceId, now: UnixMs) -> Vec<NodeOut> {
+        let mut out = Vec::new();
+        self.actor.subscribe(&scheduler.to_string());
         self.serve_tickets(now, &mut out);
         out
     }
 
-    /// Offers free room to queued tickets, oldest first.
-    fn serve_tickets(&mut self, now: UnixMs, out: &mut Vec<NodeOut>) {
-        if self.draining {
-            return;
-        }
-        let mut made = Vec::new();
-        for i in 0..self.tickets.len() {
-            if self.tickets[i].offered.is_some() {
-                continue;
-            }
-            let parts = self.tickets[i].ticket.parts().clone();
-            // Idle stock of the ticket's key serves it and takes no room.
-            let stock = parts
-                .warm_key
-                .as_ref()
-                .and_then(|key| self.idle(parts.tenant, key, parts.operation));
-            if stock.is_none() && !parts.request.fits_in(&self.free()) {
-                continue;
-            }
-            let offer_id = OfferId::from_uuid(Uuid::from_bytes(self.rng.bytes16()));
-            let (life, jitter) = (millis(BOUNDS.offer_ttl), millis(BOUNDS.offer_jitter));
-            let ttl = life - jitter + self.rng.below(2 * jitter + 1);
-            let wire = wire::ReadyOffer {
-                offer_id: offer_id.to_string(),
-                offer_fence: self.capacity_revision,
-                operation_id: parts.operation.to_string(),
-                node_id: self.node_id.to_string(),
-                instance_uid: self.incarnation.to_string(),
-                resource_digest: agentrun_identity::ContentDigest::of_bytes(
-                    &parts.operation.as_bytes()[..],
-                )
-                .as_bytes()
-                .to_vec(),
-                generation: parts.generation.get(),
-                remaining_ttl_ms: ttl,
-                warm_sandbox_id: stock.map_or_else(String::new, |id| id.to_string()),
-            };
-            self.offers.insert(
-                offer_id,
-                LiveOffer {
-                    wire: wire.clone(),
-                    operation: parts.operation,
-                    scheduler: parts.scheduler,
-                    request: if stock.is_some() {
-                        ResourceVector::new()
-                    } else {
-                        parts.request.clone()
-                    },
-                    tenant: parts.tenant,
-                    stock,
-                    expires: now.plus(ttl),
-                },
-            );
-            self.tickets[i].offered = Some(offer_id);
-            made.push((offer_id, parts.scheduler, wire, now.plus(ttl)));
-        }
-        for (offer_id, scheduler, offer, expires) in made {
-            out.push(NodeOut::Offer { scheduler, offer });
-            out.push(NodeOut::Timer {
-                at: expires,
-                timer: NodeTimer::OfferExpire(offer_id),
-            });
-        }
-    }
-
-    /// Ends the tickets `which` names with their offers, and tells their schedulers.
-    fn end_tickets(
-        &mut self,
-        which: impl Fn(&WaitTicketParts) -> bool,
-        reason: TicketTerminalReason,
-        out: &mut Vec<NodeOut>,
-    ) {
-        for held in std::mem::take(&mut self.tickets) {
-            let parts = held.ticket.parts();
-            if !which(parts) {
-                self.tickets.push_back(held);
-                continue;
-            }
-            if let Some(offer) = held.offered {
-                self.offers.remove(&offer);
-            }
-            out.push(NodeOut::TicketTerminated {
-                scheduler: parts.scheduler,
-                operation: parts.operation,
-                ticket: parts.ticket_id,
-                reason,
-            });
-        }
+    /// A channel of `scheduler` ended: its offers go, and its tickets an offer's life later.
+    pub fn unsubscribe(&mut self, scheduler: SchedulerInstanceId, now: UnixMs) -> Vec<NodeOut> {
+        let mut out = vec![NodeOut::Timer {
+            at: now.plus(millis(ActorSettings::default().offer_ttl)),
+            timer: NodeTimer::Placement,
+        }];
+        self.actor.unsubscribe(&scheduler.to_string(), self.at(now));
+        self.serve_tickets(now, &mut out);
+        out
     }
 
     /// Ends a ticket its scheduler cancelled.
@@ -916,11 +1108,8 @@ impl SimNode {
         now: UnixMs,
     ) -> Vec<NodeOut> {
         let mut out = Vec::new();
-        self.end_tickets(
-            |held| held.operation == operation && held.ticket_id == ticket,
-            TicketTerminalReason::Cancelled,
-            &mut out,
-        );
+        let events = self.actor.cancel(&operation, &ticket.to_string());
+        self.tell(events, now, &mut out);
         // The room of its offer goes to the next ticket.
         self.serve_tickets(now, &mut out);
         out
@@ -928,7 +1117,11 @@ impl SimNode {
 
     /// How many offers still hold room after their end.
     pub fn offers_past(&self, now: UnixMs) -> usize {
-        self.offers.values().filter(|o| o.expires < now).count()
+        let ledger = self.room.0.lock();
+        self.offers
+            .iter()
+            .filter(|(operation, expires)| **expires < now && ledger.promises(operation))
+            .count()
     }
 
     /// Releases an offer its scheduler declined.
@@ -939,19 +1132,9 @@ impl SimNode {
         now: UnixMs,
     ) -> Vec<NodeOut> {
         let mut out = Vec::new();
-        if self
-            .offers
-            .get(&offer)
-            .is_some_and(|o| o.operation == operation)
-        {
-            self.offers.remove(&offer);
-            self.end_tickets(
-                |held| held.operation == operation,
-                TicketTerminalReason::Cancelled,
-                &mut out,
-            );
-            self.serve_tickets(now, &mut out);
-        }
+        let events = self.actor.decline(&operation, &offer);
+        self.tell(events, now, &mut out);
+        self.serve_tickets(now, &mut out);
         out
     }
 
@@ -984,56 +1167,61 @@ impl SimNode {
             });
             return out;
         }
-        let live = OfferId::parse(&offer.offer_id)
-            .ok()
-            .and_then(|id| self.offers.get(&id).map(|o| (id, o.clone())));
-        let Some((offer_id, live)) = live.filter(|(_, o)| {
-            o.operation == operation
-                && o.stock.is_none()
-                && o.wire.offer_fence == offer.offer_fence
-                && o.expires >= now
-        }) else {
-            out.push(NodeOut::Reply {
-                call,
-                reply: rejected(operation, RejectionCode::OfferInvalidOrExpired, phase, 0),
-            });
-            return out;
-        };
-        self.offers.remove(&offer_id);
-        self.tickets
-            .retain(|t| t.ticket.parts().operation != operation);
-        if now.0 > request.not_after_unix_ms {
-            out.push(NodeOut::Reply {
-                call,
-                reply: rejected(operation, RejectionCode::RequestDeadlineExceeded, phase, 0),
-            });
-            self.serve_tickets(now, &mut out);
-            return out;
-        }
         let start = Start::decode(&request.workload);
+        let tenant = start
+            .as_ref()
+            .and_then(|start| TenantId::parse(&start.tenant).ok());
+        let claim = OfferId::parse(&offer.offer_id).ok().and_then(|offer_id| {
+            Some(OfferClaim {
+                offer_id,
+                fence: offer.offer_fence,
+                operation,
+                generation: offer.generation,
+                class: offer.resource_digest.as_slice().try_into().ok()?,
+            })
+        });
+        let taken = match (claim, tenant) {
+            (Some(claim), Some(tenant)) => self
+                .actor
+                .redeem(&claim, self.at(now))
+                .map(|room| (tenant, room)),
+            _ => Err((RejectionCode::InvalidRequest, 0)),
+        };
+        let taken = taken.and_then(|taken| {
+            if now.0 > request.not_after_unix_ms {
+                return Err((RejectionCode::RequestDeadlineExceeded, 0));
+            }
+            Ok(taken)
+        });
+        let (tenant, room) = match taken {
+            Ok(taken) => taken,
+            Err((code, retry)) => {
+                out.push(NodeOut::Reply {
+                    call,
+                    reply: rejected(operation, code, phase, retry),
+                });
+                self.serve_tickets(now, &mut out);
+                return out;
+            }
+        };
         let ttl_ms = start
             .as_ref()
             .map_or(0, |s| s.ttl_secs.saturating_mul(1_000));
-        let scheduler = SchedulerInstanceId::parse(&request.scheduler_instance_id)
-            .ok()
-            .or(Some(live.scheduler));
+        let scheduler = SchedulerInstanceId::parse(&request.scheduler_instance_id).ok();
         let reply = self.admit(
             Admission {
                 operation,
                 scheduler,
-                tenant: live.tenant,
-                request: live.request,
+                tenant,
+                request: room,
                 not_after: UnixMs(request.not_after_unix_ms),
                 ttl_ms,
                 warm_key: None,
-                call,
             },
             now,
             &mut out,
         );
-        if !self.answers_inline(operation) {
-            out.push(NodeOut::Reply { call, reply });
-        }
+        out.push(NodeOut::Reply { call, reply });
         out
     }
 
@@ -1077,18 +1265,21 @@ impl SimNode {
             .idle(tenant, &key, operation)
             .filter(|id| id.to_string() == request.sandbox_id);
         let mut out = Vec::new();
-        self.offers
-            .retain(|_, offer| offer.operation != operation || offer.stock.is_none());
-        self.tickets
-            .retain(|t| t.ticket.parts().operation != operation);
+        if let Some(sandbox) = still {
+            self.actor.redeem_stock(&operation, &sandbox, self.at(now));
+        }
         let reply = match still {
             Some(_) => {
                 let (taken, outs) = self.take(tenant, &key, operation, ttl_ms, now);
                 out.extend(outs);
-                taken.map(|id| accepted(operation, &id, self.capacity_revision, true))
+                taken.map(|id| accepted(operation, &id, self.capacity_revision(), true))
             }
             None => None,
         };
+        // The take is decided, and the stock is held for it no longer.
+        if still.is_some() {
+            self.room.0.lock().held.remove(&operation);
+        }
         let reply = match (reply, still) {
             (Some(reply), Some(sandbox)) => {
                 self.records.insert(
@@ -1201,6 +1392,12 @@ impl SimNode {
         }
     }
 
+    /// The key a sandbox is stock of.
+    pub fn warm_key_of(&self, sandbox: &SandboxId) -> Option<String> {
+        let key = self.sandboxes.get(sandbox)?.warm_key.as_ref()?;
+        Some(key.as_str().to_owned())
+    }
+
     /// Takes one idle sandbox of `(tenant, key)` for `operation`: it runs for its tenant from now.
     pub fn take(
         &mut self,
@@ -1293,25 +1490,7 @@ impl SimNode {
                     self.serve_tickets(now, &mut out);
                 }
             }
-            NodeTimer::OfferExpire(id) => {
-                if self.offers.get(&id).is_some_and(|o| o.expires <= now) {
-                    self.offers.remove(&id);
-                    for t in self.tickets.iter_mut() {
-                        if t.offered == Some(id) {
-                            t.offered = None;
-                        }
-                    }
-                    self.serve_tickets(now, &mut out);
-                }
-            }
-            NodeTimer::TicketExpire(id) => {
-                self.end_tickets(
-                    |held| held.ticket_id == id && held.not_after <= now,
-                    TicketTerminalReason::TicketExpired,
-                    &mut out,
-                );
-                self.serve_tickets(now, &mut out);
-            }
+            NodeTimer::Placement => self.serve_tickets(now, &mut out),
         }
         out
     }
@@ -1370,21 +1549,17 @@ impl SimNode {
                 out.push(NodeOut::Ready { sandbox: id });
                 if s.warm_key.is_some() {
                     // A ticket of its key may wait for it.
+                    self.changed();
                     self.serve_tickets(now, out);
                 }
-                accepted(s.operation, &id, self.capacity_revision, true)
+                accepted(s.operation, &id, self.capacity_revision(), true)
             }
         };
         if let Some(record) = self.records.get_mut(&s.operation) {
             record.reply = reply.clone();
         }
-        match s.inline_call {
-            Some(call) => out.push(NodeOut::Reply { call, reply }),
-            None => {
-                if let Some(scheduler) = s.scheduler {
-                    out.push(NodeOut::Settled { scheduler, reply });
-                }
-            }
+        if let Some(scheduler) = s.scheduler {
+            out.push(NodeOut::Settled { scheduler, reply });
         }
     }
 
@@ -1398,8 +1573,7 @@ impl SimNode {
         self.sandboxes.clear();
         self.records.clear();
         self.cancelled.clear();
-        self.tickets.clear();
-        self.offers.clear();
+        self.empty();
         self.life = Life::Down;
         self.life_since = now;
         lost
@@ -1410,9 +1584,23 @@ impl SimNode {
         self.incarnation = incarnation;
         self.life = Life::Up;
         self.life_since = now;
-        self.draining = false;
         self.restarts += 1;
-        self.capacity_revision = 1;
+        self.empty();
+    }
+
+    /// A process that starts: an empty ledger and an actor that holds nothing.
+    fn empty(&mut self) {
+        {
+            let mut ledger = self.room.0.lock();
+            ledger.committed = ResourceVector::new();
+            ledger.draining = false;
+            ledger.revision = 1;
+            ledger.offered.clear();
+            ledger.held.clear();
+            ledger.idle.clear();
+        }
+        self.offers.clear();
+        self.actor = PlacementActor::new(self.room.clone(), ActorSettings::default());
     }
 
     /// The node goes quiet, or speaks again.
@@ -1430,13 +1618,9 @@ impl SimNode {
     /// The node stops admitting (a drain) or opens again.
     pub fn set_draining(&mut self, draining: bool, now: UnixMs) -> Vec<NodeOut> {
         let mut out = Vec::new();
-        self.draining = draining;
-        if draining {
-            self.end_tickets(|_| true, TicketTerminalReason::NodeDraining, &mut out);
-        } else {
-            self.serve_tickets(now, &mut out);
-        }
+        self.room.0.lock().draining = draining;
         self.changed();
+        self.serve_tickets(now, &mut out);
         out
     }
 }

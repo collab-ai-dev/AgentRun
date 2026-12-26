@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How a capture finds and writes a guest's pages: the paused capture step by step, first and later captures (pagemap and the dirty log), the device dirty record, memory rounds while the vCPUs run, the cut that sets the next boundary, consistency of disk, device and memory, the page cache policy, the run cap and joins, the seal of a memory layer, and what a failed capture leaves |
 | Owner area | memory |
 | Depends on | [node/memory/README.md](README.md), [node/memory/layers.md](layers.md), [node/disks/chains.md](../disks/chains.md#cut), [vmm/firecracker.md](../../vmm/firecracker.md#dirty-page-rounds), [lifecycle/snapshot-fork.md](../../lifecycle/snapshot-fork.md#capture-failure) |
@@ -196,7 +196,7 @@ these takes no round, and the stop captures every page.
 | `converged` | The last round copied `round_residual_mib` or less and took `round_residual_ms` or less from the start of its copy to the end of its target's fetch |
 | `most_rounds` | `rounds` rounds were taken |
 | `out_of_time` | The next round, if it takes as long as the last, ends after `rounds_secs` |
-| `deepest` | The rounds left are none: the smaller of the memory chain's generations left (beside the stop's, after the first round's fold) and, for a disk whose chain has a depth ceiling, the cuts left beside the stop's seal |
+| `deepest` | The root's chain has no room for another cut beside the stop's seal. The memory chain never ends the rounds: a round that would pass its 64 generations folds the newest of them ([README.md](README.md)) |
 | `stalled` | With at least three rounds taken, each of the last two copied more than 90 percent of the round before (90 is a design goal, not measured) |
 
 Only `converged` is convergence. After any other end, the plan's `on_timeout` decides

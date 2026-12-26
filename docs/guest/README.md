@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | What runs inside a sandbox's VM: the guest runtime as a platform and a boot, the guest profiles and how behavior is dispatched from them, the agents, the capability of each guest system, and the pages of this area |
 | Owner area | guest |
 | Depends on | [contracts/guest-wire.md](../contracts/guest-wire.md), [vmm/README.md](../vmm/README.md), [product/capabilities.md](../product/capabilities.md) |

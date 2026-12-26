@@ -103,6 +103,29 @@ fn an_admission_is_idempotent_per_sandbox() {
 }
 
 #[test]
+fn the_places_that_await_a_sandbox_are_its_own_once_it_is_admitted() {
+    let (s3, gcs) = (provider("s3"), provider("gcs"));
+    let room = LiveRoom::new([(s3.clone(), 1), (gcs.clone(), 1)]);
+    room.await_sandbox(sandbox(), std::slice::from_ref(&s3))
+        .unwrap();
+    assert!(room.admit(sibling(), std::slice::from_ref(&s3)).is_err());
+    // It asks for what it has by then, which may be more.
+    room.admit(sandbox(), &[gcs.clone(), s3.clone()]).unwrap();
+    assert_eq!((room.held(&s3), room.held(&gcs)), (1, 1));
+    assert!(!room.end_awaited(&sandbox()), "nothing awaits it any more");
+    assert!(room.holds(&sandbox()));
+    room.give_back(&sandbox());
+
+    room.await_sandbox(sandbox(), std::slice::from_ref(&s3))
+        .unwrap();
+    let more = room.admit(sandbox(), &[s3.clone(), s3.clone()]);
+    assert!(more.is_err());
+    assert_eq!(room.held(&s3), 1, "a refusal leaves what awaited it");
+    assert!(room.end_awaited(&sandbox()));
+    assert_eq!(room.held(&s3), 0);
+}
+
+#[test]
 fn an_unregistered_provider_is_infeasible() {
     let room = LiveRoom::new([(provider("s3"), 4)]);
     let error = room.admit(sandbox(), &[provider("gcs")]).unwrap_err();

@@ -28,6 +28,11 @@ fn words(text: &str) -> BTreeSet<bool> {
         .collect()
 }
 
+/// The statuses `invalid_request` has where the exchange itself is refused, before a request is
+/// read: a method its path does not serve, a body that is late, and one that is too large. The
+/// server that refuses it names the status; the code's own table holds none of them.
+const OF_THE_EXCHANGE: [u16; 3] = [405, 408, 413];
+
 #[test]
 fn every_public_code_answers_its_row() {
     let text = std::fs::read_to_string(vectors().join("errors/codes.valid.json")).unwrap();
@@ -49,7 +54,13 @@ fn every_public_code_answers_its_row() {
             .union(&numbers(row["retryable"].as_str().unwrap()))
             .copied()
             .collect();
-        assert_eq!(statuses, stated, "{name}");
+        let extra: BTreeSet<u16> = stated.difference(&statuses).copied().collect();
+        assert!(statuses.is_subset(&stated), "{name}: {statuses:?}");
+        let expected: &[u16] = match expected {
+            PublicCode::InvalidRequest => &OF_THE_EXCHANGE,
+            _ => &[],
+        };
+        assert!(extra.iter().eq(expected), "{name}: {extra:?}");
         assert_eq!(
             retryable,
             words(row["retryable"].as_str().unwrap()),

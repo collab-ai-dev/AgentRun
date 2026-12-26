@@ -33,6 +33,10 @@ mod stream;
 pub mod transport;
 pub mod version;
 
+#[cfg(test)]
+#[path = "fuzz.test.rs"]
+mod fuzz;
+
 pub use attestation::{ToolsAttestation, ToolsFormat, ToolsVersion};
 pub use boot::BootArguments;
 pub use control::{

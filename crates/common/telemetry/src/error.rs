@@ -12,6 +12,15 @@ use snafu::{Location, Snafu};
 #[derive(Snafu)]
 #[snafu(visibility(pub(crate)))]
 pub enum Error {
+    #[snafu(display("cannot open the audit file {}", path.display()))]
+    AuditFile {
+        path: PathBuf,
+        #[snafu(source)]
+        error: std::io::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("{variable} names an empty log filter"))]
     EmptyFilter {
         variable: &'static str,
@@ -79,6 +88,30 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("the metrics listener on {listen} is refused: {reason}"))]
+    Access {
+        listen: std::net::SocketAddr,
+        reason: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the scraper's token file is refused"))]
+    TokenFile {
+        source: agentrun_secret_file::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("{} holds {found} tokens, not 1 to {most}", path.display()))]
+    TokenList {
+        path: PathBuf,
+        found: usize,
+        most: usize,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("cannot remove the stale metrics socket {}", path.display()))]
     RemoveStaleSocket {
         path: PathBuf,
@@ -110,32 +143,27 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
     },
-
-    #[snafu(display("the metrics listener stopped"))]
-    Serve {
-        #[snafu(source)]
-        error: std::io::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
 }
 
 impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         match self {
-            Error::EmptyFilter { .. }
+            Error::AuditFile { .. }
+            | Error::EmptyFilter { .. }
             | Error::InvalidFilter { .. }
             | Error::NotUnicode { .. }
             | Error::InvalidSwitch { .. }
             | Error::InvalidFormat { .. }
+            | Error::Access { .. }
+            | Error::TokenList { .. }
             | Error::NotASocket { .. } => StatusCode::Public(PublicCode::InvalidRequest.answer()),
             Error::AlreadyInitialized { .. }
             | Error::SpawnWriter { .. }
             | Error::Bind { .. }
             | Error::RemoveStaleSocket { .. }
-            | Error::SocketPermissions { .. }
-            | Error::Serve { .. } => StatusCode::Public(PublicCode::Internal.answer()),
+            | Error::SocketPermissions { .. } => StatusCode::Public(PublicCode::Internal.answer()),
             Error::ExportSettings { source, .. } => source.status_code(),
+            Error::TokenFile { source, .. } => source.status_code(),
         }
     }
 

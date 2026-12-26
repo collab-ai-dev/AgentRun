@@ -131,7 +131,7 @@ async fn a_create_is_placed_over_mutual_tls_on_a_local_socket() {
         },
     )
     .unwrap();
-    worker.supervise_now().await;
+    worker.supervise_now();
     eventually(|| worker.is_ready()).await;
     let arrival = now();
     let placed = worker
@@ -140,6 +140,7 @@ async fn a_create_is_placed_over_mutual_tls_on_a_local_socket() {
             tenant: tenant(),
             arrival,
             not_after: arrival.plus(10_000),
+            queue_until: agentrun_scheduling::UnixMs(u64::MAX),
             request: ResourceVector::of(&[("memory", 64), ("sandbox", 1)]).unwrap(),
             meanings: Vec::new(),
             constraints: PlacementConstraints::default(),

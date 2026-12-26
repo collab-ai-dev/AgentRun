@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The releases from the first usable one to the final target, what each adds, and what each needs from its hosts |
 | Owner area | product |
 | Depends on | [product/capabilities.md](capabilities.md), [implementation/milestones.md](../implementation/milestones.md) |

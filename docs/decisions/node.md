@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Informative. Proposed target design; no implementation exists. |
+| Status | Informative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The architecture-defining decisions of the node's control process (its store in boot-scoped shards, a capacity ledger beside the writer, admission without durable writes, restart with kept listeners, overcommit and pressure, incarnation and sequences, warm stock, resize), and the analysis of the problems that cost most to get right |
 | Owner area | decisions |
 | Depends on | [decisions/README.md](README.md#how-to-read-a-record), [node/README.md](../node/README.md), [provenance.md](../provenance.md#measurements) |

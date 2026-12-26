@@ -14,6 +14,7 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use agentrun_artifact_format::{ObjectName, PublicationRoot, root_name};
 use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest, TenantId};
@@ -21,7 +22,9 @@ use agentrun_origin::{
     CopyKey, DurableLocation, Origin, PartPermits, PutOutcome, ReadBounds, RootCopy, Upload,
     UploadOutcome,
 };
-use agentrun_remote_reads::{ObjectRef, Permit, ReadKind, RequestClass, RequestScheduler};
+use agentrun_remote_reads::{
+    MissingReport, ObjectRef, Permit, ReadKind, RequestClass, RequestScheduler,
+};
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use snafu::ResultExt;
@@ -102,6 +105,7 @@ pub struct DurableOrigin {
     fills: Arc<Fills>,
     fetches: AtomicU64,
     peers: std::sync::OnceLock<DocumentPeers>,
+    report: Option<Arc<dyn MissingReport>>,
 }
 
 /// The holders a root or document read asks before the origin: discovery's hints, read through
@@ -251,6 +255,12 @@ fn check_digest(key: &str, digest: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The bytes one request of a whole object's check reads.
+const VERIFY_RANGE: u64 = 64 << 20;
+
+/// The most a check waits for one frame of a response.
+const VERIFY_FRAME_BOUND: Duration = Duration::from_secs(30);
+
 impl DurableOrigin {
     /// The client of `origin`, drawing its turns from `scheduler`, reading files through
     /// `fills`' sources.
@@ -267,7 +277,13 @@ impl DurableOrigin {
             fills,
             fetches: AtomicU64::new(0),
             peers: std::sync::OnceLock::new(),
+            report: None,
         }
+    }
+
+    /// The same client, which tells `report` of each document the origin does not hold.
+    pub fn reporting(self, report: Option<Arc<dyn MissingReport>>) -> Self {
+        DurableOrigin { report, ..self }
     }
 
     /// Reads roots and documents from the holders `peers` hints before the origin. Set once; a
@@ -449,6 +465,44 @@ impl DurableOrigin {
         self.read_through(key, kind, ask, deadline).await
     }
 
+    /// Whether the object at `key` holds `size` bytes of `digest`, read whole from the origin:
+    /// no holder's word and no cached copy stands for it.
+    pub async fn holds(
+        &self,
+        key: &str,
+        digest: &ObjectDigest,
+        size: u64,
+        deadline: Instant,
+    ) -> Result<bool> {
+        let held = self.origin.head(key).await.context(OriginSnafu)?;
+        if held.is_none_or(|meta| meta.size != size) {
+            return Ok(false);
+        }
+        let mut hash = Sha256::new();
+        let mut offset = 0;
+        while offset < size {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(RemoteError::refused("the read's deadline passed", true));
+            }
+            let length = VERIFY_RANGE.min(size - offset);
+            let bounds = ReadBounds {
+                timeout: left.min(VERIFY_FRAME_BOUND),
+                deadline: Some(deadline),
+            };
+            let mut range = self
+                .origin
+                .read_range(key, offset, length, bounds)
+                .await
+                .context(OriginSnafu)?;
+            while let Some(frame) = range.next_frame().await.context(OriginSnafu)? {
+                hash.update(&frame);
+            }
+            offset += length;
+        }
+        Ok(hash.finalize().as_slice() == digest.as_bytes())
+    }
+
     /// Fetches the root `root` names and checks it binds `artifact` and `manifest`: from a
     /// hinted holder first, read for `tenant`.
     pub async fn read_root(
@@ -486,6 +540,7 @@ impl DurableOrigin {
     ) -> Result<HeldDocument> {
         let origin = self.origin.clone();
         let owned = key.to_string();
+        let report = self.report.clone();
         let peers = ask.and_then(|ask| Some((self.peers.get()?.clone(), ask)));
         self.documents
             .read(key, kind, Some(deadline), move || async move {
@@ -494,7 +549,7 @@ impl DurableOrigin {
                 {
                     return Ok(bytes);
                 }
-                read_document(&origin, &owned, kind, deadline).await
+                read_document(&origin, &owned, kind, deadline, report.as_deref()).await
             })
             .await
     }
@@ -565,24 +620,33 @@ async fn read_document(
     key: &str,
     kind: DocumentKind,
     deadline: Instant,
+    report: Option<&dyn MissingReport>,
 ) -> Result<Bytes> {
-    let meta = origin
-        .head(key)
-        .await
-        .context(OriginSnafu)?
-        .ok_or_else(|| RemoteError::refused(format!("the origin holds no {key}"), false))?;
+    let bounds = || ReadBounds {
+        timeout: deadline.saturating_duration_since(Instant::now()),
+        deadline: Some(deadline),
+    };
+    let Some(meta) = origin.head(key).await.context(OriginSnafu)? else {
+        // The answer to a HEAD has no body, so it does not say what is missing: a read does.
+        if let Some(report) = report
+            && let Err(error) = origin.read_range(key, 0, 1, bounds()).await
+            && error.is_no_such_key()
+        {
+            report.missing(key);
+        }
+        return Err(RemoteError::refused(
+            format!("the origin holds no {key}"),
+            false,
+        ));
+    };
     if meta.size > kind.max_bytes() {
         return Err(RemoteError::refused(
             format!("{key} is {} bytes, over its kind's bound", meta.size),
             false,
         ));
     }
-    let bounds = ReadBounds {
-        timeout: deadline.saturating_duration_since(Instant::now()),
-        deadline: Some(deadline),
-    };
     let mut stream = origin
-        .read_range(key, 0, meta.size, bounds)
+        .read_range(key, 0, meta.size, bounds())
         .await
         .context(OriginSnafu)?;
     stream.collect().await.context(OriginSnafu)

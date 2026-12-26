@@ -19,12 +19,12 @@ fn an_ordinal_binds_once() {
 fn unknown_and_out_of_range_ordinals_are_refused() {
     let mut tenants = TenantDictionary::tenants();
     assert!(tenants.get(0).is_err());
-    tenants.bind(1_023, tenant("aaaaaaaa")).unwrap();
-    assert!(tenants.get(1_022).is_err());
-    assert!(tenants.bind(1_024, tenant("bbbbbbbb")).is_err());
+    tenants.bind(65_535, tenant("aaaaaaaa")).unwrap();
+    assert!(tenants.get(65_534).is_err());
+    assert!(tenants.bind(65_536, tenant("bbbbbbbb")).is_err());
     let mut keys = WarmKeyDictionary::warm_keys();
-    keys.bind(4_095, WarmKeyText::parse("k").unwrap()).unwrap();
-    assert!(keys.bind(4_096, WarmKeyText::parse("k").unwrap()).is_err());
+    keys.bind(65_535, WarmKeyText::parse("k").unwrap()).unwrap();
+    assert!(keys.bind(65_536, WarmKeyText::parse("k").unwrap()).is_err());
 }
 
 #[test]

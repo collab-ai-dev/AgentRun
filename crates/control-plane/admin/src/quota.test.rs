@@ -18,7 +18,9 @@ fn sink() -> (Arc<MemoryBackend>, QuotaCounter<MemoryBackend>) {
 }
 
 async fn reconcile(sink: &impl QuotaSink, n: u64, fence: u64, until: i64) -> bool {
-    sink.reconcile(&counts(n), fence, until).await.unwrap()
+    sink.reconcile(&counts(n), fence, until, 60_000)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]

@@ -12,9 +12,14 @@
 //! transport error is sent again after 2 s, doubling to 300 s. A local resume settles the
 //! archive first, on the node.
 
+use std::time::{Duration, Instant};
+
 use agentrun_error::ErrorExt as _;
 use agentrun_identity::{ArtifactId, OperationId, SandboxId};
-use agentrun_node_store::{ArchiveRow, BodyCodec, KeptCopyRow, NodeState, SandboxEntry, WriterUse};
+use agentrun_node_store::{
+    ArchiveClass, ArchiveRow, BodyCodec, FailureReportRow, KeptCopyRow, NodeState, SandboxEntry,
+    WriterUse,
+};
 use agentrun_publication::{EncodeOrder, StepClass};
 use agentrun_vmm_driver::Driver;
 use serde::{Deserialize, Serialize};
@@ -22,18 +27,28 @@ use snafu::ResultExt;
 
 pub use crate::engine::{ArchiveOwner, ArchivePlan};
 use crate::engine::{Core, Engine, HandoffRecord};
-use crate::entry::handoff::{HandoffFailure, Owed};
+use crate::entry::archive_tasks::LOOK;
+use crate::entry::failures;
+use crate::entry::handoff::{HandoffFailure, HandoffOutcome, Owed};
 use crate::entry::publish::{JobPhase, PublicationKind, PublicationOrder};
 use crate::entry::{end_run, ended_draft};
 use crate::error::{EngineError, Result, StoreSnafu};
 use crate::kp;
+use crate::metrics::{ArchiveWake, HandoffPhase, METRICS};
 use crate::subsystems::{ArchiveAnswer, ArchiveAttempt};
 
 /// The table an archive's record is encoded for.
 const TABLE: &str = "archives";
 
 /// The archives one pass looks at.
-const PASS: usize = 64;
+pub(crate) const PASS: usize = 64;
+/// The wait before the cell is asked again about a kept copy that it still needs, or of which it
+/// said nothing.
+const ASK_AGAIN_MS: i64 = 600_000;
+
+/// The steps an archive takes in one turn: a commit refused and then settled, each step after
+/// the last with no pause.
+const STEPS: usize = 4;
 
 /// An archive's stage, as its row names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -88,6 +103,11 @@ struct ArchiveRecord {
     /// the archive succeeds.
     #[serde(default)]
     backoff_ms: u64,
+    /// The commit was refused for copies a condemnation took, and the publication stores new
+    /// ones. The archive stays `committing`: an earlier copy of the commit may still land, so
+    /// only the store's word ends the attempt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    recopying: bool,
     /// The handoff the archive commits, where it commits one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     handoff: Option<HandoffRecord>,
@@ -124,7 +144,28 @@ impl Archive {
             attempt: self.attempt,
             next_at_ms: self.next_at_ms,
             body: BodyCodec::json(TABLE, &self.record).context(StoreSnafu)?,
+            class: if self.record.handoff.is_some() {
+                ArchiveClass::Handoff
+            } else {
+                ArchiveClass::Archive
+            },
         })
+    }
+
+    /// What the operation that owns the archive is told of its end for `reason`; none where the
+    /// archive is the node's own.
+    fn failure(&self, reason: &str, now_ms: i64) -> Result<Option<FailureReportRow>> {
+        (self.record.owner == ArchiveOwner::Operation)
+            .then(|| failures::of_archive(self.record.operation_id, self.sandbox, reason, now_ms))
+            .transpose()
+    }
+
+    /// When the archive looks at its publication again by itself: the publication's end wakes
+    /// it, and the attempt's deadline ends the wait.
+    fn look_at(&self, now_ms: i64) -> i64 {
+        let look = i64::try_from(LOOK.as_millis()).unwrap_or(i64::MAX);
+        let deadline = self.record.commit_not_after_ms.saturating_add(1);
+        now_ms.saturating_add(look).min(deadline.max(now_ms + 1))
     }
 
     fn attempt<D: Driver + 'static>(&self, engine: &Engine<D>) -> ArchiveAttempt {
@@ -154,7 +195,8 @@ impl Archive {
 
 /// The archive a node's own pause of `entry` owes: the node's own, after the row's delay, where
 /// the row names an archive target other than `none` and a delay, and the node has a control
-/// store to commit it to; none otherwise.
+/// store to commit it to; none otherwise. A delay of 0 still leaves traffic a second to wake the
+/// sandbox, which then meets a paused one and no commit under way.
 pub(crate) fn row_plan<D: Driver + 'static>(
     core: &Core<D>,
     entry: &SandboxEntry,
@@ -168,7 +210,7 @@ pub(crate) fn row_plan<D: Driver + 'static>(
         .archive_after_secs
         .map(|delay_secs| ArchivePlan {
             owner: ArchiveOwner::Node,
-            delay_secs,
+            delay_secs: delay_secs.max(1),
         })
 }
 
@@ -197,6 +239,7 @@ pub(crate) fn archive_row(
             commit_not_after_ms: 0,
             publication: None,
             backoff_ms: 0,
+            recopying: false,
             handoff,
         },
     }
@@ -214,6 +257,19 @@ pub struct ArchiveReport {
     pub ended: usize,
     /// Calls a transport error failed, to be sent again.
     pub retried: usize,
+}
+
+/// Where a turn of an archive left it.
+#[derive(Debug)]
+pub(crate) enum Driven {
+    /// It waits for its time or for the end of its publication, or it is gone.
+    Rests,
+    /// More of it is due at once.
+    Again,
+    /// It is due and its step changed nothing: the next one waits a moment.
+    Paced,
+    /// A handoff rolled back whose guest's checkpoint restore is owed, for a reason.
+    Owed(Box<ArchiveAttempt>, &'static str),
 }
 
 /// Where a paused sandbox's archive stands, as the disk's relief judges it.
@@ -280,7 +336,71 @@ pub(crate) fn bring_forward<D: Driver + 'static>(
     }
     archive.next_at_ms = now_ms;
     write_archive(core, &archive)?;
+    core.archive_tasks.wake.notify(*sandbox);
     Ok(true)
+}
+
+/// Whether a commit of `sandbox`'s run may have been sent to the control store: of its archive or
+/// its handoff, whose outcome nobody has decoded, or of a replica.
+pub(crate) fn commit_may_land<D: Driver + 'static>(core: &Core<D>, sandbox: &SandboxId) -> bool {
+    let read = core
+        .store
+        .node()
+        .read(|view| Ok((view.archive(sandbox)?, view.replica(sandbox)?)));
+    let (archive, replica) = match read {
+        Ok(rows) => rows,
+        Err(error) => {
+            // A question too many to the control store is better than an anchor left behind.
+            tracing::warn!(%sandbox, %error, "an ended run's commits do not read");
+            return true;
+        }
+    };
+    let undecided = archive.is_some_and(|row| {
+        matches!(
+            ArchiveStage::read(&row.stage),
+            ArchiveStage::Committing | ArchiveStage::Abandoning
+        )
+    });
+    undecided || replica.is_some_and(|row| crate::entry::replica::may_have_committed(&row))
+}
+
+/// Whether `sandbox` has an archive already, which the pause `operation` then waits for.
+///
+/// An archived pause of a sandbox whose node owes its own archive takes that one over: the
+/// archive starts now in place of after its delay, and its commit ends the operation. Once the
+/// node's own commit may have been sent the operation cannot be named in it any more, so the
+/// pause is refused until that attempt is settled.
+pub(crate) fn taken_over<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: SandboxId,
+    plan: &ArchivePlan,
+    operation: OperationId,
+) -> Result<bool> {
+    let Some(mut archive) = read_archive(core, &sandbox)? else {
+        return Ok(false);
+    };
+    if plan.owner != ArchiveOwner::Operation || archive.record.operation_id == operation {
+        return Ok(true);
+    }
+    match (archive.record.owner, archive.stage) {
+        (ArchiveOwner::Node, ArchiveStage::Due | ArchiveStage::Publishing) => {
+            archive.record.owner = ArchiveOwner::Operation;
+            archive.record.operation_id = operation;
+            if archive.stage == ArchiveStage::Due {
+                archive.next_at_ms = core.now_ms();
+            }
+            write_archive(core, &archive)?;
+            core.archive_tasks.wake.notify(sandbox);
+            Ok(true)
+        }
+        // Another operation's archive, or one that may have committed: the pause cannot be
+        // the one that the commit ends.
+        _ => Err(EngineError::ArchiveSettling {
+            sandbox,
+            reason: "another archive of the sandbox is under way".to_owned(),
+            location: snafu::location!(),
+        }),
+    }
 }
 
 fn read_archive<D: Driver + 'static>(
@@ -308,15 +428,31 @@ fn write_archive<D: Driver + 'static>(core: &Core<D>, archive: &Archive) -> Resu
 }
 
 fn delete_archive<D: Driver + 'static>(core: &Core<D>, archive: &Archive) -> Result<()> {
+    end_archive(core, archive, None)
+}
+
+/// Ends the archive's row, and owes `failure` from the same write on: whoever waits for the
+/// commit is told, whatever becomes of this process.
+fn end_archive<D: Driver + 'static>(
+    core: &Core<D>,
+    archive: &Archive,
+    failure: Option<FailureReportRow>,
+) -> Result<()> {
     core.check_alive()?;
     kp::before_commit(&archive.record.operation_id);
     core.store
         .node()
         .write(WriterUse::StepRecords, |txn| {
+            if let Some(failure) = &failure {
+                txn.put_failure_report(failure)?;
+            }
             txn.delete_archive(&archive.sandbox)
         })
         .context(StoreSnafu)?;
     kp::after_commit(&archive.record.operation_id);
+    if failure.is_some() {
+        core.archive_tasks.wake.nudge();
+    }
     Ok(())
 }
 
@@ -380,9 +516,23 @@ fn backoff<D: Driver + 'static>(core: &Core<D>, archive: &mut Archive, now: i64)
     archive.next_at_ms = now.saturating_add(i64::try_from(wait).unwrap_or(i64::MAX));
 }
 
+fn observe(phase: HandoffPhase, took: Duration) {
+    let phases = METRICS.handoff_phase_seconds.with(phase);
+    phases.observe_duration(took);
+}
+
+/// Counts a publication found ended at the archive's own look, where its end was to name it.
+fn missed_wake(early: bool) {
+    if !early {
+        METRICS.archive_wakes_total.with(ArchiveWake::Missed).inc();
+    }
+}
+
 impl<D: Driver + 'static> Engine<D> {
-    /// One pass of the archives: each due archive takes its next step, under its sandbox's
-    /// lock; a sandbox another call holds is passed over until the next pass.
+    /// One pass of the archives on the caller's thread: each archive that is due, or that an
+    /// event named, goes as far as it goes without waiting, under its sandbox's lock; a sandbox
+    /// another call holds is passed over until the next pass. The background loop steps each on a
+    /// thread of its own instead.
     pub fn run_archives(&self) -> ArchiveReport {
         let core = &self.core;
         let mut report = ArchiveReport::default();
@@ -390,34 +540,76 @@ impl<D: Driver + 'static> Engine<D> {
             return report;
         }
         let now = core.now_ms();
-        let due = match core.store.node().read(|view| view.archives_due(now, PASS)) {
+        let due = core.store.node().read(|view| {
+            let mut due = Vec::new();
+            for class in ArchiveClass::ALL {
+                due.extend(view.archives_due(class, now, PASS)?);
+            }
+            Ok(due)
+        });
+        let due = match due {
             Ok(due) => due,
             Err(error) => {
                 tracing::warn!(%error, "the archives do not read");
                 return report;
             }
         };
-        for row in due {
-            let owed = {
-                let Some(_lock) = core.locks.try_acquire(row.sandbox_id) else {
-                    continue;
-                };
-                match self.step_archive(&row, &mut report) {
-                    Ok(owed) => owed,
-                    Err(error) => {
-                        tracing::warn!(sandbox = %row.sandbox_id, %error, "an archive's step failed");
-                        None
-                    }
-                }
-            };
-            // A rolled-back running handoff whose VM a restart ended restores its checkpoint,
-            // under the lock the resume takes, and then tells the migration.
-            if let Some((attempt, reason)) = owed {
-                let outcome = self.restore_after_rollback(attempt.sandbox);
-                self.tell_handoff(&attempt, HandoffFailure { reason, outcome });
+        let mut sandboxes: Vec<SandboxId> = due.iter().map(|row| row.sandbox_id).collect();
+        for named in core.archive_tasks.wake.take() {
+            if !sandboxes.contains(&named) {
+                sandboxes.push(named);
             }
         }
+        for sandbox in sandboxes {
+            let driven = {
+                let Some(_lock) = core.locks.try_acquire(sandbox) else {
+                    core.archive_tasks.wake.keep(sandbox);
+                    continue;
+                };
+                self.drive_archive(&sandbox, &mut report)
+            };
+            match driven {
+                Ok(Driven::Owed(attempt, reason)) => self.settle_rollback(&attempt, reason),
+                Ok(Driven::Again) => core.archive_tasks.wake.keep(sandbox),
+                Ok(Driven::Rests | Driven::Paced) => {}
+                Err(error) => tracing::warn!(%sandbox, %error, "an archive's step failed"),
+            }
+        }
+        self.report_failures();
         report
+    }
+
+    /// Takes the archive of `sandbox` as far as it goes without waiting: an answer leads to the
+    /// next call with no pause. The caller holds the sandbox's lock.
+    pub(crate) fn drive_archive(
+        &self,
+        sandbox: &SandboxId,
+        report: &mut ArchiveReport,
+    ) -> Result<Driven> {
+        let core = &self.core;
+        let mut before = None;
+        for _ in 0..STEPS {
+            let row = core
+                .store
+                .node()
+                .read(|view| view.archive(sandbox))
+                .context(StoreSnafu)?;
+            let Some(row) = row else {
+                return Ok(Driven::Rests);
+            };
+            if let Some(stage) = before.replace(row.stage.clone()) {
+                if row.next_at_ms > core.now_ms() {
+                    return Ok(Driven::Rests);
+                }
+                if stage == row.stage {
+                    return Ok(Driven::Paced);
+                }
+            }
+            if let Some((attempt, reason)) = self.step_archive(&row, report)? {
+                return Ok(Driven::Owed(Box::new(attempt), reason));
+            }
+        }
+        Ok(Driven::Again)
     }
 
     /// The archive row of `sandbox`: its stage and the handoff it commits, where it has one.
@@ -429,9 +621,11 @@ impl<D: Driver + 'static> Engine<D> {
             .map(|archive| (archive.stage, archive.record.handoff.clone())))
     }
 
-    fn tell_handoff(&self, attempt: &ArchiveAttempt, failure: HandoffFailure) {
-        if let Err(error) = self.core.archives.fail_handoff(attempt, failure) {
-            tracing::info!(sandbox = %attempt.sandbox, %error, "a handoff's failure was not told");
+    /// Owes the migration of `attempt` the end of its handoff.
+    pub(crate) fn tell_handoff(&self, attempt: &ArchiveAttempt, failure: HandoffFailure) {
+        if let Some(handoff) = &attempt.handoff {
+            let migration = OperationId::from_uuid(handoff.migration);
+            failures::owe_handoff(&self.core, migration, attempt.sandbox, failure);
         }
     }
 
@@ -454,16 +648,33 @@ impl<D: Driver + 'static> Engine<D> {
             ) {
                 self.keep_copy(&archive)?;
             }
-            if archive.record.handoff.is_some() {
+            let failure = if let Some(handoff) = &archive.record.handoff {
                 self.end_held(&archive.sandbox, archive.record.operation_id);
-            }
+                // Its migration would wait for a commit that cannot come. Where the commit came
+                // all the same, the store has ended the migration with the sandbox.
+                let failure = HandoffFailure {
+                    reason: "sandbox_ended",
+                    outcome: HandoffOutcome::Ended,
+                };
+                let migration = OperationId::from_uuid(handoff.migration);
+                let owed = failures::of_handoff(migration, archive.sandbox, failure, now)?;
+                Some(owed)
+            } else {
+                archive.failure("sandbox_ended", now)?
+            };
             self.cancel_archive_publication(&archive);
-            delete_archive(core, &archive)?;
+            end_archive(core, &archive, failure)?;
             report.ended += 1;
             return Ok(None);
         };
+        // Named by an event, not by its time: only the end of its publication, and of its
+        // sandbox above, are events to it. A delay and a wait after a failure run out first.
+        let early = archive.next_at_ms > now;
+        if early && archive.stage != ArchiveStage::Publishing && !archive.record.recopying {
+            return Ok(None);
+        }
         if archive.record.handoff.is_some() {
-            return self.step_handoff(&entry, archive, report);
+            return self.step_handoff(&entry, archive, early, report);
         }
         match archive.stage {
             ArchiveStage::Due => {
@@ -491,7 +702,7 @@ impl<D: Driver + 'static> Engine<D> {
                 }
                 archive.record.publication = Some(operation);
                 archive.stage = ArchiveStage::Publishing;
-                archive.next_at_ms = now;
+                archive.next_at_ms = archive.look_at(now);
                 write_archive(core, &archive)?;
                 report.started += 1;
             }
@@ -507,6 +718,7 @@ impl<D: Driver + 'static> Engine<D> {
                 let status = self.publication_status(archive.artifact)?;
                 match status.map(|status| status.phase) {
                     Some(JobPhase::Published) => {
+                        missed_wake(early);
                         set_state(
                             core,
                             &entry,
@@ -522,13 +734,18 @@ impl<D: Driver + 'static> Engine<D> {
                         self.attempt_failed(&entry, archive, "publication_failed", report)?;
                     }
                     Some(JobPhase::Encoding | JobPhase::Sending | JobPhase::Blocked) => {
-                        // The publication schedule turns the job: look again shortly.
-                        archive.next_at_ms = now.saturating_add(1_000);
-                        write_archive(core, &archive)?;
+                        // The end of the job wakes the archive.
+                        if !early {
+                            archive.next_at_ms = archive.look_at(now);
+                            write_archive(core, &archive)?;
+                        }
                     }
                 }
             }
             ArchiveStage::Committing | ArchiveStage::Abandoning => {
+                if !self.copies_stored(&mut archive, early)? {
+                    return Ok(None);
+                }
                 let call = archive.attempt(self);
                 let answered = if archive.stage == ArchiveStage::Committing {
                     core.archives.commit(&call)
@@ -551,6 +768,59 @@ impl<D: Driver + 'static> Engine<D> {
         Ok(None)
     }
 
+    /// A commit was refused for copies a condemnation took of the objects `stale`: the archive
+    /// waits, under the same attempt, for the publication to store new ones. Where nothing can
+    /// store them the attempt is abandoned.
+    fn await_new_copies(
+        &self,
+        mut archive: Archive,
+        stale: &[agentrun_artifact_format::ObjectName],
+    ) -> Result<()> {
+        let core = &self.core;
+        let now = core.now_ms();
+        // The archive waits before the send is owed: a stop between the two finds a publication
+        // that stands published, and its commit is refused, and repaired, once more.
+        archive.record.recopying = true;
+        archive.next_at_ms = archive.look_at(now);
+        write_archive(core, &archive)?;
+        if self.publication_stale(archive.artifact, stale)? {
+            return Ok(());
+        }
+        archive.record.recopying = false;
+        archive.stage = ArchiveStage::Abandoning;
+        archive.next_at_ms = now;
+        write_archive(core, &archive)
+    }
+
+    /// Whether the archive's next call may be sent: at once, but after a commit that was
+    /// refused for copies a condemnation took. That one waits for the publication to store new
+    /// ones, and the attempt is abandoned where it ends without, or past its deadline.
+    fn copies_stored(&self, archive: &mut Archive, early: bool) -> Result<bool> {
+        if !archive.record.recopying {
+            return Ok(true);
+        }
+        let core = &self.core;
+        let now = core.now_ms();
+        let phase = self.publication_status(archive.artifact)?.map(|s| s.phase);
+        let expired = now > archive.record.commit_not_after_ms;
+        match phase {
+            Some(JobPhase::Published) if !expired => missed_wake(early),
+            Some(JobPhase::Encoding | JobPhase::Sending | JobPhase::Blocked) if !expired => {
+                // The end of the job wakes the archive.
+                if !early {
+                    archive.next_at_ms = archive.look_at(now);
+                    write_archive(core, archive)?;
+                }
+                return Ok(false);
+            }
+            _ => archive.stage = ArchiveStage::Abandoning,
+        }
+        archive.record.recopying = false;
+        archive.next_at_ms = now;
+        write_archive(core, archive)?;
+        Ok(archive.stage == ArchiveStage::Committing)
+    }
+
     /// Acts on a decoded answer of a commit or an abandon.
     fn settle_answer(
         &self,
@@ -561,7 +831,7 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<()> {
         let core = &self.core;
         let operation = archive.record.operation_id;
-        archive.record.backoff_ms = 0;
+        let waited = std::mem::take(&mut archive.record.backoff_ms);
         match answer {
             ArchiveAnswer::Committed => {
                 self.commit_archived(entry, &archive)?;
@@ -588,9 +858,18 @@ impl<D: Driver + 'static> Engine<D> {
             ArchiveAnswer::Abandoned => {
                 self.attempt_failed(entry, archive, "publication_failed", report)?;
             }
-            ArchiveAnswer::Expired | ArchiveAnswer::Refused => {
-                archive.stage = ArchiveStage::Abandoning;
-                archive.next_at_ms = core.now_ms();
+            ArchiveAnswer::StaleCopies(stale) if archive.stage == ArchiveStage::Committing => {
+                self.await_new_copies(archive, &stale)?;
+            }
+            ArchiveAnswer::Expired | ArchiveAnswer::Refused | ArchiveAnswer::StaleCopies(_) => {
+                if archive.stage == ArchiveStage::Abandoning {
+                    // The abandon itself did not settle the attempt: it is sent again later.
+                    archive.record.backoff_ms = waited;
+                    backoff(core, &mut archive, core.now_ms());
+                } else {
+                    archive.stage = ArchiveStage::Abandoning;
+                    archive.next_at_ms = core.now_ms();
+                }
                 write_archive(core, &archive)?;
             }
         }
@@ -603,6 +882,7 @@ impl<D: Driver + 'static> Engine<D> {
         &self,
         entry: &std::sync::Arc<SandboxEntry>,
         mut archive: Archive,
+        early: bool,
         report: &mut ArchiveReport,
     ) -> Result<Option<(ArchiveAttempt, &'static str)>> {
         let core = &self.core;
@@ -634,7 +914,11 @@ impl<D: Driver + 'static> Engine<D> {
                 };
                 archive.record.commit_not_after_ms = stopped.saturating_add(bound);
                 archive.stage = ArchiveStage::Publishing;
-                archive.next_at_ms = now;
+                archive.next_at_ms = archive.look_at(now);
+                if handoff.stopped_at_ms > 0 {
+                    let since = u64::try_from(now.saturating_sub(stopped)).unwrap_or(0);
+                    observe(HandoffPhase::Seal, Duration::from_millis(since));
+                }
                 if let Err(error) = self.start_publication(&archive, operation) {
                     // The guest is stopped for every wait: a closure the node cannot lay out for
                     // the target now moves nowhere, and the guest runs on here at once.
@@ -651,6 +935,7 @@ impl<D: Driver + 'static> Engine<D> {
                 }
                 match self.publication_status(archive.artifact)?.map(|s| s.phase) {
                     Some(JobPhase::Published) => {
+                        missed_wake(early);
                         set_state(
                             core,
                             entry,
@@ -666,14 +951,21 @@ impl<D: Driver + 'static> Engine<D> {
                         self.handoff_failed(entry, &archive, "source_failed", report)
                     }
                     Some(JobPhase::Encoding | JobPhase::Sending | JobPhase::Blocked) => {
-                        archive.next_at_ms = now.saturating_add(200);
-                        write_archive(core, &archive)?;
+                        if !early {
+                            archive.next_at_ms = archive.look_at(now);
+                            write_archive(core, &archive)?;
+                        }
                         Ok(None)
                     }
                 }
             }
             ArchiveStage::Committing => {
+                if !self.copies_stored(&mut archive, early)? {
+                    return Ok(None);
+                }
+                let sent = Instant::now();
                 let answered = core.archives.handoff(&archive.attempt(self));
+                observe(HandoffPhase::Commit, sent.elapsed());
                 kp::kp_h4(&archive.record.operation_id);
                 match answered {
                     Ok(ArchiveAnswer::Committed) => {
@@ -686,6 +978,10 @@ impl<D: Driver + 'static> Engine<D> {
                         archive.stage = ArchiveStage::Abandoning;
                         archive.next_at_ms = now;
                         write_archive(core, &archive)?;
+                        Ok(None)
+                    }
+                    Ok(ArchiveAnswer::StaleCopies(stale)) => {
+                        self.await_new_copies(archive, &stale)?;
                         Ok(None)
                     }
                     Ok(ArchiveAnswer::Superseded) => {
@@ -802,7 +1098,10 @@ impl<D: Driver + 'static> Engine<D> {
             tracing::info!(artifact = %archive.artifact, %error, "a rolled-back handoff's export waits for the sweep");
         }
         set_state(core, entry, &archive.record.operation_id, NodeState::Paused)?;
-        delete_archive(core, archive)?;
+        // The migration hears of it even where this process ends before the rollback does.
+        let migration = OperationId::from_uuid(handoff.migration);
+        let owed = failures::of_rollback(migration, archive.sandbox, reason, core.now_ms())?;
+        end_archive(core, archive, Some(owed))?;
         report.ended += 1;
         kp::kp_hr(&archive.record.operation_id);
         let entry = core
@@ -834,10 +1133,8 @@ impl<D: Driver + 'static> Engine<D> {
         match archive.record.owner {
             // A handoff's failures are its own (its rollback); one met here ends the archive.
             ArchiveOwner::Operation | ArchiveOwner::Handoff => {
-                if let Err(error) = core.archives.fail(&archive.attempt(self), reason) {
-                    tracing::info!(sandbox = %archive.sandbox, %error, "an archive's failure was not told");
-                }
-                delete_archive(core, &archive)?;
+                let failure = archive.failure(reason, core.now_ms())?;
+                end_archive(core, &archive, failure)?;
                 report.ended += 1;
             }
             ArchiveOwner::Node => {
@@ -880,9 +1177,13 @@ impl<D: Driver + 'static> Engine<D> {
 
     fn keep_copy(&self, archive: &Archive) -> Result<()> {
         let core = &self.core;
+        let now = core.now_ms();
+        // Its target reads it, and so does each next one until the sandbox runs.
+        let read_by_others = archive.record.handoff.is_some();
         let row = KeptCopyRow {
             artifact_id: archive.artifact,
-            kept_at_ms: core.now_ms(),
+            kept_at_ms: now,
+            ask_at_ms: read_by_others.then(|| now.saturating_add(self.kept_copy_age_ms())),
             body: BodyCodec::json(
                 "kept_copies",
                 &serde_json::json!({ "sandbox_id": archive.sandbox.to_string() }),
@@ -936,15 +1237,12 @@ impl<D: Driver + 'static> Engine<D> {
             });
         }
         match archive.stage {
-            ArchiveStage::Due => delete_archive(core, &archive),
-            ArchiveStage::Publishing => {
-                self.cancel_archive_publication(&archive);
-                if archive.record.owner == ArchiveOwner::Operation
-                    && let Err(error) = core.archives.fail(&archive.attempt(self), "resumed")
-                {
-                    tracing::info!(%sandbox, %error, "an overtaken archive's operation was not told");
+            ArchiveStage::Due | ArchiveStage::Publishing => {
+                if archive.stage == ArchiveStage::Publishing {
+                    self.cancel_archive_publication(&archive);
                 }
-                delete_archive(core, &archive)
+                let failure = archive.failure("resumed", core.now_ms())?;
+                end_archive(core, &archive, failure)
             }
             ArchiveStage::Committing | ArchiveStage::Abandoning => {
                 let answered = if core.archives.available() {
@@ -962,10 +1260,17 @@ impl<D: Driver + 'static> Engine<D> {
                             location: snafu::location!(),
                         })
                     }
-                    Ok(ArchiveAnswer::Abandoned | ArchiveAnswer::Superseded) => {
+                    Ok(answer @ (ArchiveAnswer::Abandoned | ArchiveAnswer::Superseded)) => {
                         set_state(core, entry, &archive.record.operation_id, NodeState::Paused)?;
                         self.cancel_archive_publication(&archive);
-                        delete_archive(core, &archive)
+                        // An abandon ends the attempt and not the operation.
+                        let failure = match answer {
+                            ArchiveAnswer::Abandoned => {
+                                archive.failure("resumed", core.now_ms())?
+                            }
+                            _ => None,
+                        };
+                        end_archive(core, &archive, failure)
                     }
                     Ok(ArchiveAnswer::Deleted) => {
                         end_run(
@@ -982,13 +1287,15 @@ impl<D: Driver + 'static> Engine<D> {
                             location: snafu::location!(),
                         })
                     }
-                    Ok(ArchiveAnswer::Expired | ArchiveAnswer::Refused) => {
-                        Err(EngineError::ArchiveSettling {
-                            sandbox,
-                            reason: "the attempt expired and its abandon is owed".to_owned(),
-                            location: snafu::location!(),
-                        })
-                    }
+                    Ok(
+                        ArchiveAnswer::Expired
+                        | ArchiveAnswer::Refused
+                        | ArchiveAnswer::StaleCopies(_),
+                    ) => Err(EngineError::ArchiveSettling {
+                        sandbox,
+                        reason: "the attempt expired and its abandon is owed".to_owned(),
+                        location: snafu::location!(),
+                    }),
                     Err(error) => Err(EngineError::ArchiveSettling {
                         sandbox,
                         reason: error.to_string(),
@@ -999,12 +1306,68 @@ impl<D: Driver + 'static> Engine<D> {
         }
     }
 
+    fn kept_copy_age_ms(&self) -> i64 {
+        i64::try_from(self.core.settings.kept_copy_max_age.as_millis()).unwrap_or(i64::MAX)
+    }
+
+    /// Asks the cell about the kept copies that other nodes were told to read, and removes each
+    /// that nobody needs any more: answers how many. The cell's notice ends such a copy as soon as
+    /// the sandbox runs; the question is for a notice that is owed no more, or never was. While
+    /// the cell does not answer, every such copy stays: it may be the only one there is.
+    pub(crate) fn remove_unneeded_copies(&self) -> usize {
+        let core = &self.core;
+        let now = core.now_ms();
+        let read = core
+            .store
+            .node()
+            .read(|view| Ok((view.kept_for_others()?, view.kept_copies_to_ask(now, PASS)?)));
+        let (held, due) = match read {
+            Ok(read) => read,
+            Err(error) => {
+                tracing::warn!(%error, "the kept copies of moved sandboxes do not read");
+                return 0;
+            }
+        };
+        METRICS
+            .handoff_exports_held
+            .set(i64::try_from(held).unwrap_or(i64::MAX));
+        let mut removed = 0;
+        for copy in due {
+            let Some(sandbox) = kept_copy_sandbox(&copy) else {
+                continue;
+            };
+            match core.archives.copy_needed(sandbox, copy.artifact_id) {
+                Ok(false) if self.remove_kept_copy(&copy) => {
+                    removed += 1;
+                    continue;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::info!(%sandbox, artifact = %copy.artifact_id, %error,
+                        "the control plane does not say whether a kept copy is needed");
+                    break;
+                }
+            }
+            let later = KeptCopyRow {
+                ask_at_ms: Some(now.saturating_add(ASK_AGAIN_MS)),
+                ..copy
+            };
+            if let Err(error) = core
+                .store
+                .node()
+                .write(WriterUse::StepRecords, |txn| txn.put_kept_copy(&later))
+            {
+                tracing::warn!(artifact = %later.artifact_id, %error, "a kept copy's next question was not recorded");
+            }
+        }
+        removed
+    }
+
     /// Removes the kept copies past their age: their checkpoints and records. Answers how many.
+    /// One that other nodes were told to read has no age.
     pub(crate) fn remove_kept_copies(&self) -> usize {
         let core = &self.core;
-        let max_age =
-            i64::try_from(core.settings.kept_copy_max_age.as_millis()).unwrap_or(i64::MAX);
-        let cutoff = core.now_ms().saturating_sub(max_age);
+        let cutoff = core.now_ms().saturating_sub(self.kept_copy_age_ms());
         let kept = match core
             .store
             .node()

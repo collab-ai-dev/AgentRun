@@ -11,3 +11,9 @@ resources:
   - crds.yaml
   - rbac.yaml
   - deployment.yaml
+# Which build runs: a tag may name another one tomorrow. No registry has the digest of zeros, so a
+# pod waits with ErrImagePull until it is replaced by that of the image you pushed:
+#   kustomize edit set image agentrun/agentrun-operator=<registry>/agentrun-operator@sha256:<digest>
+images:
+  - name: agentrun/agentrun-operator
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000

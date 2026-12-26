@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use agentrun_identity::SandboxId;
 use ahash::{AHashMap, AHashSet};
@@ -169,6 +170,23 @@ impl SandboxLocks {
         let guard = SandboxGuard { slot, sandbox };
         gate.check(&sandbox, access)?;
         Ok(guard)
+    }
+
+    /// Takes the lock for recovery, the sweep or a background step, waiting up to `patience`
+    /// while another call holds it: none where it did not come free.
+    pub fn acquire_within(&self, sandbox: SandboxId, patience: Duration) -> Option<SandboxGuard> {
+        let until = Instant::now() + patience;
+        let slot = Arc::clone(self.slots.lock().entry(sandbox).or_default());
+        {
+            let mut held = slot.held.lock();
+            while *held {
+                if slot.released.wait_until(&mut held, until).timed_out() && *held {
+                    return None;
+                }
+            }
+            *held = true;
+        }
+        Some(SandboxGuard { slot, sandbox })
     }
 
     /// Takes the lock only where no call holds it.

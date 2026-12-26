@@ -13,15 +13,15 @@ use agentrun_sdk::models::{
     self, ApplicationStatus, ConnectTicket, CreateSandboxRequest, CreateSource, EnvironmentStatus,
     ExportRequest, ForkRequest, ForkResult, IngressTicket, IngressTicketRequest,
     NetworkBindingStatus, NetworkPolicyDocument, NetworkPolicyVersion, NetworkPolicyVersionList,
-    Operation, OperationKind, OperationState, PatchSandboxRequest, PauseRequest,
-    PublishTemplateRequest, ResizeRequest, RestartApplicationRequest, ResumeRequest,
-    RollbackRequest, Sandbox, SandboxDiagnostics, SandboxExports, SandboxList, SandboxSentryDumps,
-    SandboxSentryDumpsRequest, SandboxState, SandboxUsage, Snapshot, SnapshotList, SnapshotRequest,
-    Template, TemplateDistribution, TemplateDistributionRequest, TemplateList,
-    TemplateRegistration, TemplateStartupRequest, TemplateVersion, TemplateVersionList, Toolkit,
-    ToolkitAccepted, ToolkitDistributionRequest, ToolkitList, ToolkitRequest,
-    UpdateEnvironmentRequest, UpdateNetworkPolicyRequest, WarmProfile, WarmProfileList,
-    WarmProfileRequest,
+    Operation, OperationKind, OperationState, PatchSandboxRequest, PauseRequest, PortTicket,
+    PortTicketRequest, PublishTemplateRequest, ResizeRequest, RestartApplicationRequest,
+    ResumeRequest, RollbackRequest, Sandbox, SandboxDiagnostics, SandboxExports, SandboxList,
+    SandboxSentryDumps, SandboxSentryDumpsRequest, SandboxState, SandboxUsage, Snapshot,
+    SnapshotList, SnapshotRequest, Template, TemplateDistribution, TemplateDistributionRequest,
+    TemplateList, TemplateRegistration, TemplateStartupRequest, TemplateVersion,
+    TemplateVersionList, Toolkit, ToolkitAccepted, ToolkitDistributionRequest, ToolkitList,
+    ToolkitRequest, UpdateEnvironmentRequest, UpdateNetworkPolicyRequest, WarmProfile,
+    WarmProfileList, WarmProfileRequest,
 };
 use agentrun_sdk::{
     Client, DiagnosticsQuery, ForkOutcome, IdempotencyKey, PageQuery, PauseOutcome, PolicyQuery,
@@ -152,7 +152,7 @@ async fn create_sends_no_key_and_answers_the_record() {
 
 #[tokio::test]
 async fn list_encodes_every_filter() {
-    let list = SandboxList::new(vec![sandbox()], Some("next".to_string()), vec![], false);
+    let list = SandboxList::new(vec![sandbox()], Some("next".to_string()), 0, false);
     let mock = mock(ok(value(&list))).await;
     let query = SandboxQuery {
         page: PageQuery {
@@ -209,11 +209,11 @@ async fn iteration_follows_next_cursor_and_keeps_partial_marks() {
             ok(value(&SandboxList::new(
                 vec![sandbox()],
                 Some("p2".to_string()),
-                vec!["node-b".to_string()],
+                1,
                 false,
             )))
         } else {
-            ok(value(&SandboxList::new(vec![other], None, vec![], true)))
+            ok(value(&SandboxList::new(vec![other], None, 0, true)))
         }
     })
     .await;
@@ -226,7 +226,7 @@ async fn iteration_follows_next_cursor_and_keeps_partial_marks() {
         ids.push(sandbox.unwrap().sandbox_id);
     }
     assert_eq!(ids, vec![SANDBOX, support::OTHER_SANDBOX]);
-    assert_eq!(pager.unreached_nodes(), ["node-b"]);
+    assert_eq!(pager.unreached_nodes(), 1);
     assert!(pager.anchors_unread());
     let targets: Vec<_> = mock.requests().iter().map(|r| r.target.clone()).collect();
     assert_eq!(
@@ -609,6 +609,25 @@ async fn tickets_are_issued_without_a_key() {
         &format!("/v1/sandboxes/{SANDBOX}/ingress"),
         false,
         Some(json!({"port": 8080, "ttl_secs": 600})),
+    );
+    let port = PortTicket::new(SANDBOX.to_string(), 3389, "atk1.p.t".to_string(), 99);
+    let mock = self::mock(ok(value(&port))).await;
+    let request = PortTicketRequest {
+        ttl_secs: Some(3_600),
+    };
+    assert_eq!(
+        client(&mock)
+            .issue_port_ticket(&id(), 3389, &request)
+            .await
+            .unwrap(),
+        port
+    );
+    expect(
+        &mock.only(),
+        "POST",
+        &format!("/v1/sandboxes/{SANDBOX}/ports/3389/ticket"),
+        false,
+        Some(json!({"ttl_secs": 3_600})),
     );
 }
 
@@ -1101,4 +1120,27 @@ async fn an_endpoint_prefix_is_kept() {
     let recorded = mock.only();
     assert_eq!(recorded.target, format!("/gateway/v1/sandboxes/{SANDBOX}"));
     assert_eq!(recorded.header("authorization"), None);
+}
+
+#[tokio::test]
+async fn metrics_come_as_the_process_served_them() {
+    let text = "agentrun_events_total 3\nagentrun_events_total{kind=\"left\"} 1\n";
+    let mock = mock(Reply::Typed {
+        status: 200,
+        content_type: "text/plain; version=0.0.4",
+        body: text.to_string(),
+    })
+    .await;
+    let read = client(&mock).metrics("/internal/v1/metrics").await.unwrap();
+    assert_eq!(read, text);
+    let request = mock.only();
+    expect(&request, "GET", "/internal/v1/metrics", false, None);
+    assert_eq!(request.header("accept"), Some("text/plain"));
+    for path in ["metrics", "", "/metrics?all=1", "/metrics#top"] {
+        let error = client(&mock).metrics(path).await.unwrap_err();
+        assert!(error.to_string().contains("path"), "{path}: {error}");
+    }
+    let refused = self::mock(support::error(403, "forbidden", false)).await;
+    let error = client(&refused).metrics("/internal/v1/metrics").await;
+    assert_eq!(error.unwrap_err().status(), Some(403));
 }

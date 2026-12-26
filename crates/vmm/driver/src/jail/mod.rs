@@ -17,6 +17,7 @@ pub mod run_dir;
 pub mod seccomp;
 pub mod sockets;
 pub mod spawn;
+pub mod usage;
 
 use std::path::Path;
 

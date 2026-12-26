@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How a checkpoint becomes durable: the publication job and its steps, input holds, object keys and physical copies, multipart uploads, root-last order, registry readiness separate from bytes, lost commit replies, peer exports, and the release of inputs |
 | Owner area | artifacts |
 | Depends on | [artifacts/README.md](README.md), [artifacts/formats.md](formats.md#publication-root), [artifacts/encode.md](encode.md), [artifacts/collection.md](collection.md), [node/remote-process.md](../node/remote-process.md#publication-steps) |
@@ -90,6 +90,8 @@ Before `send`, the node asks which of its object names have a `present` copy on 
 name's present copy or none) ([contracts/node-control.md](../contracts/node-control.md#node-to-cell-calls)). It uploads each name that has none as a new copy, and reuses the present copies of the rest.
 Copies from two concurrent publications of one name are both valid; the ready transition binds one,
 and the other, unreferenced, is collected ([artifacts/collection.md](collection.md#physical-copies)).
+An answered copy is neither uploaded nor looked at, so a row whose bytes are gone would give every later artifact the same hole: what the origin
+lost leaves `present` ([artifacts/collection.md](collection.md#copies-the-origin-lost)), and the next publication uploads it again.
 
 **A reader resolves an object's key from the root alone.** The root's `copies` names, for every object it references, the copy the publication
 stored or reused ([artifacts/formats.md](formats.md#publication-root)), and the ready transition binds exactly those copies. A restore that
@@ -119,7 +121,7 @@ header overwrites anyway (an S3 gateway that ignores all three) leaves it unset.
 |---|---|
 | `static` | Access key and secret in the configuration (tests) |
 | `environment` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and an optional session token, read once |
-| `file {path}` | A file in the `credential_process` JSON form, checked by a stat at most once a second and read again when it changes |
+| `file {path}` | A [secret file](../security/keys-and-credentials.md) in the `credential_process` JSON form, checked by a stat at most once a second and read again when it changes. One that breaks the rule of secret files, or holds no credential, refuses the start; one that is missing may still come |
 | `process {command}` | A command whose output is the `credential_process` JSON form |
 
 A refresh is due at `fetched + max(lifetime / 4, min(lifetime / 2, lifetime − 15 min))`, where `lifetime` is the expiry minus
@@ -137,9 +139,9 @@ changes the protocol.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `origin.s3.part_bytes` | 16 MiB (at least 5 MiB) | Multipart part size |
-| `origin.s3.max_concurrent_parts` | 4 | Parts in flight per object |
-| `origin.s3.request_timeout_secs` | 60 | One request |
+| `artifact_storage.origin.part_bytes` | 0 = 16 MiB (at least 5 MiB) | Multipart part size |
+| `artifact_storage.origin.max_concurrent_parts` | 0 = 4 | Parts in flight per object |
+| `artifact_storage.origin.request_timeout_secs` | 0 = 60 | One request |
 | Attempts of a transient failure | 4 | Per request |
 | Objects in flight | 4 | Per publication |
 
@@ -177,11 +179,28 @@ under, checks that the list is complete (it names every blob of the manifest and
 chain the record names; an empty or short list is refused), binds each object to its copy (it inserts a `present` row for a copy the request names as new, and refuses a reused
 copy whose row is not `present`), records the content digest, and moves the artifact `sealed` → `ready`.
 
-- A copy that was condemned between the lookup and the ready transition refuses the transaction for
-that object: the node uploads a new copy and asks again.
+- A copy that a collector took between the lookup and the ready transition undoes the transaction, and the answer is `stale_copies` with
+the objects concerned: a decision of the store, not an error, so the same request is never sent again. The node uploads a new copy of
+each and asks again. For a publication the admin worker drives, the worker starts the node's publication again with those names.
+- A reused copy of an object that only artifacts of other tenants hold is answered the same way, whether it is there or not. The copy
+the node then stores of its own proves that it has the bytes, and nobody learns who else does. A name that comes without any copy is
+refused with `403`.
 
-- One call carries at most 4,096 objects; a longer list is indexed first, in batches, under the
-artifact, and the ready call names the index.
+**The repair after `stale_copies`** is one more `send` of the same job, under the next fence. Its order carries the refused root's
+location, every copy that root bound, and the names the store answered. The remote process plans from them: a new copy of each object
+named and of the root, whatever it had chosen for them; every other copy stays, and a copy it had reused is asked for again. Nothing is
+encoded again, and an object an earlier send stored is found there by a stat. An empty list says that only the root's own copy was
+taken. A plan of the repair that is kept already is finished, not replaced, so an order sent twice stores nothing twice. An
+attempt has at most three repairs, since a new copy is too young to be condemned: refused once more, the publication ends `failed`
+with the names in its reason
+(tests `a_refused_commit_stores_a_new_copy_of_each_object_named_and_of_the_root`, `a_refused_commit_owes_one_send_that_names_what_was_taken`).
+`agentrun_publication_stale_copies_total` counts the refusals. A handoff's closure held for the node's peers has no copy in
+an origin, so it has no repair.
+
+- The request states how many objects the publication encoded (`object_count`). A list of another length is refused, so a list cut
+short never makes a record that reaches less than its bytes (test `a_commit_that_does_not_name_every_object_is_refused`). A list holds at most 4,096 objects: an object is a whole file of a chain, so an artifact has tens.
+
+- The objects, the copies and the root's own copy are bound together. The record reaches the objects of the list; the copies' rows say which bytes they are.
 
 - An archive commit is a ready transition plus the anchor's `Archived` write and the operation's end,
 in the same transaction ([lifecycle/archive.md](../lifecycle/archive.md#archived-pause)).
@@ -217,7 +236,7 @@ or head names.
 
 | Event | Released |
 |---|---|
-| `ready` acknowledged | The job's row ends (kept `lifecycle.terminal_retention_secs`); the laid-out closure stays as the publication store's objects while referenced |
+| `ready` acknowledged: by the node's own commit, or by the admin worker's word (`ready` in the publication's request) once the store holds the artifact | The job's row ends (kept `lifecycle.terminal_retention_secs`); the laid-out closure stays as the publication store's objects while referenced. A published job that hears nothing for half that time ends by itself |
 | A kept copy goes | Its checkpoint directory and hold |
 | An origin holds the publication and disk pressure is high | Refetchable local copies ([node/disks/roots.md](../node/disks/roots.md#accounting-by-filesystem)) |
 | The artifact is released | Its record goes `deleting`; its origin node is asked to drop its row ([collection.md](collection.md#node-side-collection)); its copies go when the collector condemns and deletes them |

@@ -14,7 +14,7 @@
 # what else ran). Every step is a PASS or FAIL line of <report>/summary.txt and the last line is
 # its RESULT; counts.tsv (or served.tsv) holds a row per capture. A failed step never stops the
 # run; only a missing precondition does. With --served, a node that boots the template on no
-# served root fails that one step as `not yet ported` and counts nothing.
+# served root counts that one step as unported and measures nothing.
 set -uo pipefail
 export LC_ALL=C
 cd "$(dirname "$0")/.." || exit 1
@@ -155,15 +155,8 @@ teardown() {
   acc_scratch_destroy "${firecracker}"
   acc_cgroup_tree_destroy "${report_dir}/node.log"
   acc_native_net_destroy "${report_dir}/node.log"
-  local unported
-  unported="$(acc_unported_list)"
-  [[ -n "${unported}" ]] && acc_note "RESULT not yet ported: ${unported}"
-  if (( ${ACC_FAILURES:-0} > 0 )); then
-    acc_note "RESULT ${ACC_FAILURES} step(s) failed; report in ${report_dir}"
-    exit 1
-  fi
-  acc_note "RESULT capture trim acceptance passed; report in ${report_dir}"
-  exit 0
+  acc_result "capture trim acceptance" "${report_dir}"
+  exit $?
 }
 
 # A run that dies before it made the scratch has nothing to tear down.

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The HTTP API a node serves to the cell (the node control routes) and to an operator (the node admin routes): transport and credentials, the rules every verb keeps, each verb, and how the standalone node's public API relates to it |
 | Owner area | contracts |
 | Depends on | [contracts/README.md](README.md), [contracts/errors.md](errors.md#internal-codes), [contracts/identity.md](identity.md#operations), [node/control-process.md](../node/control-process.md) |
@@ -44,10 +44,10 @@ toolkit build and `checkpoint-rootfs` answer `202` and run on; their operation i
 | Verb | Purpose |
 |---|---|
 | `GET /internal/v1/sandboxes/{id}`, `POST /internal/v1/sandboxes/query` | One record; records by IDs, labels and states for a list |
-| `PATCH /internal/v1/sandboxes/{id}` | Labels and lifecycle |
+| `PATCH /internal/v1/sandboxes/{id}` | Labels, replaced, and the members of the `lifecycle` that change: the node lays them over the row under its lock, so two patches at once both hold |
 | `POST .../{id}:kill` | Kill, idempotent by operation |
 | `POST .../{id}:pause` | Pause (local or archived, with the archive target and delay) |
-| `POST .../{id}:resume`, `:rollback`, `:resize`, `:touch` | As the public routes |
+| `POST .../{id}:resume`, `:rollback`, `:resize`, `:touch` | As the public routes. A resume and a rollback answer as `:restore` does |
 | `POST .../{id}:checkpoint-rootfs` | Capture a running guest's root disk for publication without stopping it; answers `202` with the operation, the owned block count and the reserved head revision ([node/disks/chains.md](../node/disks/chains.md#the-persistent-root-disk-checkpoint)) |
 | `POST .../{id}:fork-source` | Capture the parent of a fork with its child plan digest |
 | `POST /internal/v1/sandboxes:materialize` | Start fork or batch children from an authorized ready artifact, one result per slot (a place in the restore gate, which a child waits for; then a place of the starts lane, which it waits for holding no thread). An archived restore uses `:restore` |
@@ -57,7 +57,7 @@ toolkit build and `checkpoint-rootfs` answer `202` and run on; their operation i
 | `POST .../{id}:cancel-create` | End an unborn create attempt |
 | `POST .../{id}:hold-inbound`, `:release-inbound` | A migration target's hold of room (with live mount and toolkit demands), and its release |
 | `POST .../{id}:publish-template`, `:checkpoint-root` | Template publication; the disk cut a template build needs |
-| `PUT /internal/v1/artifacts/{artifact_id}/publication`, `GET` the same | Start or join the publication of an artifact the node holds, `{operation_id, fence}`; answers its status: `phase`, `manifest`, `manifest_digest`, `memory_chain`, `rootfs_chain`, `object_digests`, `durable_location`, `vcpus`, `mem_mib`, `disk_mib`, `failure` (the admin worker drives it, [control-plane/workers.md](../control-plane/workers.md)) |
+| `PUT /internal/v1/artifacts/{artifact_id}/publication`, `GET` the same | Start or join the publication of an artifact the node holds, `{operation_id, fence, stale?, ready?}` (`stale`: objects whose copies the store refused; `ready: true`: the store holds the artifact, and the published job ends); answers its status: `phase`, `manifest`, `manifest_digest`, `memory_chain`, `rootfs_chain`, `object_digests`, `durable_location`, `vcpus`, `mem_mib`, `disk_mib`, `failure` (the admin worker drives it, [control-plane/workers.md](../control-plane/workers.md)) |
 | `GET`, `PUT .../{id}/environment`; `GET .../{id}/application`, `POST .../application/restart` | As the public routes, at the owner |
 | `GET`, `PUT .../{id}/network-policy`; `GET`, `POST .../{id}/exports`; `GET .../{id}/usage`, `.../diagnostics`; `POST .../{id}/diagnostics/sentry-dumps` | As the public routes, at the owner |
 | `POST /internal/v1/artifacts/{artifact_id}:release` | `{tenant_id}`: drop this node's row of an artifact nothing will consume here again; idempotent; answers `{artifact_id, dropped}`. Sent by the API server after a snapshot delete, by the admin worker for a `release_kept_copy` notice and for an unpublished fork's checkpoint |
@@ -66,7 +66,7 @@ toolkit build and `checkpoint-rootfs` answer `202` and run on; their operation i
 | `PUT /internal/v1/template-targets` | The pushed set of templates, toolkits and tools images, with a fence and a revision |
 | `POST /internal/v1/toolkits:build`, `GET /internal/v1/toolkits/builds/{operation_id}` | A toolkit build and its result |
 | `GET /internal/v1/operations/{operation_id}/disposition` | Whether an operation's side effect happened: one disposition of [contracts/errors.md](errors.md#side-effect-dispositions), or `running` while it is in flight |
-| `PUT /internal/v1/condemnations/{origin_id}/{condemnation_id}` | Hold a collector's condemnation and acknowledge it with the candidates the node still claims (may still read); forget it once purged ([artifacts/collection.md](../artifacts/collection.md#the-condemnation-protocol)) |
+| `PUT /internal/v1/condemnations/{origin_id}/{condemnation_id}` | Hold a collector's condemnation, which names each object with the copies taken, and acknowledge it with the candidates the node still claims (may still read); forget it once purged ([artifacts/collection.md](../artifacts/collection.md#the-condemnation-protocol)) |
 
 ## Bodies
 
@@ -75,7 +75,7 @@ The executable form of every route of this page, the node-to-cell calls and the 
 (JSON Schema 2020-12). The tables below summarize the bodies the lifecycle pages name. JSON as [contracts/README.md](README.md#shared-encodings)
 says: request objects refuse unknown fields, integers only, times in Unix milliseconds unless named `*_secs`. Types named here are the public API's where they share a name ([contracts/api/sandboxes.md](api/sandboxes.md)).
 
-**NodeStart** (the placement protocol's `workload`, canonical JSON, at most 64 KiB):
+**NodeStart** (the placement protocol's `workload`, canonical JSON, at most 320 KiB):
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -88,7 +88,7 @@ says: request objects refuse unknown fields, integers only, times in Unix millis
 | `class`, `limits` | object | The sandbox class and its limits |
 | `remote_memory`, `rootfs` | arrays of enum | The memory backends and root realizations the start accepts |
 | `archive_target` | `none` or an origin | Where a pause archives |
-| `restart_application` | bool, default false | Replace the template's application |
+| `restart_application` | bool, default false | Replace the application of a restore. A boot starts it once with the workload's environment, so the flag changes nothing there; a template that declares none is refused |
 | `diagnostics`, `memory_guard` | object, optional | As the create named them |
 | `archive_after_secs`, `replica_period_secs` | int, optional | Pause and protection timers |
 | `env` | map text → text, optional | The environment ([guest/linux-agent.md](../guest/linux-agent.md)) |
@@ -99,11 +99,11 @@ template start's shape: the node fills it from its configuration's template; a r
 
 **NodeTake** (the placement protocol's `take`): `request_id`, `expected_instance` (absent in a take the placement protocol carries, whose request
 names the node and the incarnation; required on the HTTP route), `operation_id`, `tenant_id`, `key` (the warm key), `resources`,
-`effective_lifecycle`, `network`, `labels`, `source_policy` (or null); optional `restart_application`, `env`, `budget_ms`, `replica_period_secs`,
+`effective_lifecycle`, `network`, `labels`; optional `restart_application`, `env`, `budget_ms`, `replica_period_secs`,
 `diagnostics`, `memory_guard`, `mounts` (at most 16), `live_fs`, `toolkit_mounts` (at most 8), `export_path`. Answer: `outcome` (`taken`, `no_warm`,
 `rejected`), `sandbox` (a NodeRecord, or null), `error` (or null).
 
-**NodeRecord** (at most 64 KiB): `sandbox_id`, `execution_id` (or null), `tenant_id`, `template_ref`, `tools_image?`, `backend`, `cpu_template`, `state`,
+**NodeRecord** (at most 128 KiB): `sandbox_id`, `execution_id` (or null), `tenant_id`, `template_ref`, `tools_image?`, `envd?`, `backend`, `cpu_template`, `state`,
 `tenancy`, `owner` (node and incarnation), `seq`, `resources`, `vcpus_max?`, `mem_resize?`, `class`, `limits`, `diagnostics?`, `memory_guard?`, `labels`,
 `effective_lifecycle`, `effective_network`, `pause_kind` (or null), `resume_mode` (or null), `checkpoint_artifact_id` (or null), `memory_base?`,
 `application_start?`, `warm_key?`, `end_reason?`, `ended_here?`, `archive_in_flight?`, `mounts?`, `live_fs?`, `toolkit_mounts?`, `export_path?`,
@@ -115,10 +115,17 @@ node bound it to and the row's binding revision. The node keeps the statement in
 selection names its digest); a live update that does not apply leaves the statement that stood. A run with no native network states the empty
 binding.
 
+`created_at` is when the sandbox was created: no verb moves it, a restore on another node takes it from the restore specification, and
+stock taken for a create is as old as its take. `updated_at` is the row's last write.
+
+`memory_base` is the startup checkpoint whose memory lies under the guest's own: a startup checkpoint is its own base, a guest restored from
+a checkpoint has that checkpoint's, and one that booted has none. A seal, an archive's commit and every descriptor carry it, so that a restore
+goes first to a node that has that memory decoded.
+
 | Call | Request | Answer |
 |---|---|---|
-| `:restore` | `request_id`, `operation_id`, `operation_digest`, `tenant_id`, `tenancy`, `instance_uid`, `execution_id`, `resume_mode`, `source` (an authorized artifact descriptor), `restore_spec`, `remote_memory`, `rootfs`, `lease_expires_at`, `expires_at`, `network_authority`, `archive_target`; optional `restart_application`, `archive_after_secs`, `replica_period_secs`, `diagnostics`, `expiry` (`inherited` or a new one), `activation` (`run` or `pause`) | `sandbox_id`, `execution_id`, `tenancy`, `seq`, `resume_mode`, `effective_lifecycle`, `effective_network`, `data_plane`, `expires_at`, `application_start`, `resources?` |
-| `sandboxes:materialize` | `request_id`, `expected_instance`, `operation_id`, `operation_digest`, `slot`, `sandbox_id`, `tenant_id`, `source`, `resources`, `class`, `limits`, `effective_lifecycle`, `network`, `labels`, `remote_memory`, `rootfs`, `archive_target`, `replica_period_secs?` | `outcome` (`ready`, `rejected`, `indeterminate`), `slot`, `sandbox` (or null), `error` (or null) |
+| `:restore` | `request_id`, `operation_id`, `operation_digest`, `tenant_id`, `tenancy`, `instance_uid`, `execution_id`, `resume_mode`, `source` (an authorized artifact descriptor), `restore_spec` (`envd` in it says that the sandbox ran the SDK daemon, and with which user and directory: the restored one runs it again, under a credential of its own), `virt` (the kind of node the tenant requires), `remote_memory`, `rootfs`, `lease_expires_at`, `expires_at`, `network_authority`, `archive_target`; optional `restart_application`, `archive_after_secs`, `replica_period_secs`, `diagnostics`, `expiry` (`inherited` or a new one), `activation` (`run` or `pause`), `inbound_hold` (the migration whose hold keeps the room: the restore takes it over in the step that admits it) | `sandbox` (a NodeRecord, as the node runs it now), `resume_mode` (how it was brought back), `data_plane` |
+| `sandboxes:materialize` | `request_id`, `expected_instance`, `operation_id`, `operation_digest`, `slot`, `sandbox_id`, `tenant_id`, `source`, `virt`, `resources`, `class`, `limits`, `effective_lifecycle`, `network`, `labels`, `remote_memory`, `rootfs`, `archive_target`, `replica_period_secs?` | `outcome` (`ready`, `rejected`, `indeterminate`), `slot`, `sandbox` (or null), `error` (or null) |
 | `artifacts/{id}:prefetch` | `migration_id`, `sandbox_id`, `memory_chain`, `holders` (1 to 16 peers), `deadline_at`, `rootfs_chain?`, `rootfs_base?` | `objects`, `bytes`, `fetched_bytes` |
 | `artifacts/{id}:hold` | `migration_id`, `sandbox_id`, `tenancy`, `held` (the artifact descriptor), `deadline_at` | `artifact_id`, `already_held`, `objects`, `bytes` |
 | `warm:kill` | `tenant_id`, `sandbox_id` | `outcome` (`killed`, `taken`, `held_for_offer`, `busy`, `not_found`), `sandbox` (or null) |
@@ -140,7 +147,8 @@ needs its fence; a fence below the job's is refused; an ended job answers as it 
 ### Template targets
 
 `PUT /internal/v1/template-targets` is invalid (`400`) with a fence or revision of 0 or more than 1,024 templates. It is accepted
-when its fence is above the accepted one, or equal with a higher revision; otherwise `409` and nothing changes. Toolkits, tools
+when its fence is above the accepted one, or equal with a higher revision. The accepted push itself, sent again because its answer
+was lost, is answered as it was the first time; any other is `409` and nothing changes. Toolkits, tools
 images and kernels are replaced only when the set advances. Each entry may be refused on its own, checked in order: `duplicate`,
 `backend_not_linked`, `origin_not_read`, `disks_not_served`; a refused entry never blocks the others. The answer is
 `{fence, revision, refused}`. A template leaving the set is not evicted for it, and a node that hears nothing keeps its last set.
@@ -148,7 +156,7 @@ images and kernels are replaced only when the set advances. Each entry may be re
 ### Registration
 
 A registration's answer carries `{view_epoch, condemnations}`: every decided condemnation not yet purged. The node adopts them
-before it counts itself registered (it marks itself registered, clears a tag conflict, then adopts), since an incarnation
+before it counts itself registered (its tag is accepted, it adopts them, then it clears a tag conflict), since an incarnation
 admitted after a decision never hears it from the collector ([artifacts/collection.md](../artifacts/collection.md#on-the-node)).
 
 ## Node-to-cell calls
@@ -162,12 +170,16 @@ registration):
 | `POST /internal/v1/archives:commit` | Commit an archived pause: the artifact's ready transition, the anchor's `Archived` write and the operation's end in one transaction ([artifacts/publication.md](../artifacts/publication.md#readiness)) |
 | `POST /internal/v1/archives:handoff`, `:handoff-round`, `:abandon`, `:fail` | A migration's commit, its round, and an archive the node gives up or failed |
 | `POST /internal/v1/replicas:commit`, `replicas:release` | A protection round's replica on the anchor, and its release |
-| `POST /internal/v1/artifacts/{artifact_id}:index` | Index a long object list in batches (at most 4,096 digests a call) before a node-driven commit names it |
+| `POST /internal/v1/runs:ended` | A run that ended on the node and may have an anchor: the cell ends the anchor ([lifecycle/delete-expiry.md](../lifecycle/delete-expiry.md#the-nodes-report)) |
+| `POST /internal/v1/kept-copies:check` | `{sandbox_id, artifact_id}`: answers `{needed}`, whether the sandbox's anchor names a checkpoint that the node keeps for other nodes; read-only ([lifecycle/archive.md](../lifecycle/archive.md)) |
 | `POST /internal/v1/origins/{origin_id}/copies:present` | `{names}` (at most 4,096): answers each name's `present` copy on the origin, or none; read-only ([artifacts/publication.md](../artifacts/publication.md#object-keys-and-copies)) |
+| `POST /internal/v1/origins/{origin_id}/copies:missing` | `{keys}` (at most 256 copy keys): the origin answered "not there" for these, asked by their exact keys with credentials it took. The store answers how many were `present` until then; none of them is answered to a publication again, and nothing is deleted ([artifacts/collection.md](../artifacts/collection.md#copies-the-origin-lost)) |
 | `POST /internal/v1/artifacts/ranges:discover` | Peer discovery ([control-plane/facts.md](../control-plane/facts.md#peer-discovery)) |
-| `POST /internal/v1/nodes/network-policy-catalog:sync`, `POST /internal/v1/nodes/network-policy-content:read` | The tenant policy catalogs and content a node needs (`NetworkPolicySyncRequest` answered `NodeNetworkPolicySyncResponse`, up to 18 MiB; `NetworkPolicyContentRequest` answered the document or `404`; every other node call answers at most 4 MiB). The API servers send `network-policies:prepare {tenant_id, required}` (at most 16, unique) to 8 nodes, those holding the tenant first, then by the SHA-256 of `"{tenant}:{node_id}"`, within 2 s; a node answers `202`, or `network_unavailable` with no policy source or with 1,024 tenants queued and this one not among them; a newer hint replaces an older one, and each maintenance pass takes 4 hints, 5 s each, a failed one queued again unless a newer one came |
+| `POST /internal/v1/nodes/network-policy-catalog:sync`, `POST /internal/v1/nodes/network-policy-content:read` | The tenant policy catalogs and content a node needs (`NetworkPolicySyncRequest` answered `NodeNetworkPolicySyncResponse`, up to 18 MiB, which names each version asked for that it does not bring as `unknown` or `revoked`; `NetworkPolicyContentRequest` answered the document or `404`; every other node call answers at most 4 MiB). The API servers send `network-policies:prepare {tenant_id, required}` (at most 16, unique) to 8 nodes, those holding the tenant first, then by the SHA-256 of `"{tenant}:{node_id}"`, within 2 s; a node answers `202`, or `network_unavailable` with no policy source or with 1,024 tenants queued and this one not among them; a newer hint replaces an older one, and each maintenance pass takes 4 hints, 5 s each, a failed one queued again unless a newer one came |
 
-Each is idempotent by its operation or artifact: a lost answer is asked again and answered the same.
+Each is idempotent by its operation or artifact: a lost answer is asked again and answered the same. An `archives:commit` or
+`replicas:commit` that names a copy a collector took answers `stale_copies` with the objects: nothing was committed, and the node stores a new copy of each
+before it asks again ([artifacts/publication.md](../artifacts/publication.md#readiness)).
 
 ## Node admin
 
@@ -175,7 +187,7 @@ Each is idempotent by its operation or artifact: a lost answer is asked again an
 |---|---|
 | `POST /v1/drain` | Close new admissions (the operator's fence reason); `DELETE /v1/drain` reopens; running sandboxes stay |
 | `PUT /v1/templates/{name}` | `{backend, rootfs {path}, mounts (at most 64)}`, answered `{template}`: register a node-configured template (a standalone node's first template) |
-| `POST /v1/templates/{name}/startup` | `{vcpus (1), mem_mib (512)}`, answered `{template, vcpus, mem_mib, built_at}`: build its startup checkpoint synchronously in a place of the mutations lane; a later build replaces it, a request during a build is told to retry, and until one exists a start of the bare name answers `snapshot_not_ready` |
+| `POST /v1/templates/{name}/startup` | `{vcpus (1), mem_mib (512)}`, answered `{template, vcpus, mem_mib, built_at}`: build its startup checkpoint synchronously in a place of the mutations lane; a later build replaces it, a request during a build, or while the node still registers the template its file names, is told to retry, and until one exists a start of the bare name answers `snapshot_not_ready` |
 | `GET /v1/info` | `{version, draining, backends (name to capabilities), host {kvm, page_size, soft_dirty, vhost_vsock}}` |
 | `GET /livez` | `200` while the node makes progress ([node/control-process.md](../node/control-process.md#health)) |
 | `GET /readyz` | `200` in the serving phase; the body carries the fence reasons and `traffic_degraded`, neither of which changes the status |

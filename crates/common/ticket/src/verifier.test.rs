@@ -70,6 +70,24 @@ fn a_ticket_that_passed_is_remembered_and_checked_again_for_expiry() {
     assert_eq!(late.data_plane_code(), DataPlaneCode::CapabilityExpired);
 }
 
+/// Two profiles name a port: the table gives each back as what it was.
+#[test]
+fn a_remembered_ticket_keeps_its_profile() {
+    let k1 = issuer("k1", 1);
+    let v = verifier(&[&k1]);
+    let raw = k1.issue_port(sid(), 3389, None, NOW).unwrap();
+    let http = k1.issue_ingress(sid(), 3389, None, NOW).unwrap();
+    for round in 0..3 {
+        let raw = v.verify(raw.token(), NOW).unwrap();
+        raw.authorize(&sid(), Access::PortStream(3389)).unwrap();
+        assert!(raw.authorize(&sid(), Access::Ingress(3389)).is_err());
+        let http = v.verify(http.token(), NOW).unwrap();
+        http.authorize(&sid(), Access::Ingress(3389)).unwrap();
+        assert!(http.authorize(&sid(), Access::PortStream(3389)).is_err());
+        assert_eq!(v.cached_tickets(), 2, "round {round}");
+    }
+}
+
 #[test]
 fn an_expired_or_refused_ticket_is_not_remembered() {
     let k1 = issuer("k1", 1);
@@ -199,10 +217,16 @@ fn authorize_runs_every_step() {
     let k1 = issuer("k1", 1);
     let v = verifier(&[&k1]);
     let ingress = k1.issue_ingress(sid(), 8080, None, NOW).unwrap();
-    let ticket = v
+    let first = v
         .authorize(ingress.token(), NOW, &sid(), Access::Ingress(8080))
         .unwrap();
-    assert_eq!(ticket.port(), Some(8080));
+    assert_eq!(first.ticket.port(), Some(8080));
+    assert!(!first.remembered);
+    let again = v
+        .authorize(ingress.token(), NOW, &sid(), Access::Ingress(8080))
+        .unwrap();
+    assert_eq!(again.ticket, first.ticket);
+    assert!(again.remembered);
     let denied = v
         .authorize(ingress.token(), NOW, &sid(), Access::Ingress(80))
         .unwrap_err();

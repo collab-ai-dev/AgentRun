@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Informative. Proposed target design; no implementation exists. |
+| Status | Informative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The architecture-defining decisions of the ublk devices the remote process serves (ublk over other block transports, one device a checkpoint shared by its restores, a device stock, kept devices, marks, ring threads, the descriptor order and recovery), and the analysis of the problems that cost most to get right |
 | Owner area | decisions |
 | Depends on | [decisions/README.md](README.md#how-to-read-a-record), [node/ublk-devices.md](../node/ublk-devices.md), [node/remote-process.md](../node/remote-process.md) |

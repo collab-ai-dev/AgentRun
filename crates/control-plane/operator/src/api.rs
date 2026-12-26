@@ -3,25 +3,36 @@
 //! never calls a node and never joins placement.
 
 use std::future::Future;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use agentrun_api::models::{
     CreateSandboxRequest, ErrorBody, ErrorCode, PauseKind, PauseRequest, PauseRetention,
     ResumeRequest, Sandbox, SandboxList,
 };
+use agentrun_secret_file::Token;
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, RETRY_AFTER};
 use http::{Method, Request};
 use http_body_util::{BodyExt, Full, Limited};
-use hyper_rustls::HttpsConnector;
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio::sync::Notify;
+
+use crate::connect::Dialer;
+use crate::metrics::{AnswerCode, CallLabels, METRICS, Route};
 
 /// The header that carries a mutation's idempotency key.
 pub const IDEMPOTENCY_KEY: &str = "idempotency-key";
+
+/// The header that carries a request's ID, by which the API's log names it.
+pub const REQUEST_ID: &str = "x-agentrun-request-id";
+
+/// The entries of one page of a list: the most the API gives.
+pub const LIST_LIMIT: u32 = 1_000;
+
+/// The longest a call waits that no guest's start is part of.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The largest answer the operator reads.
 const MAX_ANSWER: usize = 16 << 20;
@@ -31,6 +42,13 @@ const MAX_ANSWER: usize = 16 << 20;
 pub enum ApiError {
     /// No answer, or one that does not read.
     Transport(String),
+    /// A list that is not the whole of what it lists, so nothing follows from what it leaves out.
+    Incomplete {
+        /// What is missing.
+        reason: String,
+        /// The wait the API advises.
+        retry_after: Option<Duration>,
+    },
     /// The API answered a refusal.
     Refused {
         /// The HTTP status.
@@ -53,17 +71,60 @@ impl ApiError {
             ApiError::Refused {
                 retry_after: Some(d),
                 ..
+            }
+            | ApiError::Incomplete {
+                retry_after: Some(d),
+                ..
             } => *d,
             _ => Duration::from_secs(10),
         }
     }
 
-    /// Whether the API answered `not_found` or `gone`.
+    /// Whether the API answered that the sandbox is not there. Such a status without the API's own
+    /// code is another server's answer, and says nothing of a sandbox.
     pub fn absent(&self) -> bool {
         matches!(
             self,
             ApiError::Refused {
-                status: 404 | 410,
+                code: Some(ErrorCode::NotFound | ErrorCode::Gone),
+                ..
+            }
+        )
+    }
+
+    /// Whether the token is refused: the API does not know it, or it may not do this.
+    pub fn unauthorized(&self) -> bool {
+        matches!(
+            self,
+            ApiError::Refused {
+                status: 401 | 403,
+                ..
+            }
+        )
+    }
+
+    /// Whether a create that ended so left no sandbox behind and none on its way. Every refusal of
+    /// the API says so but those that name an outcome it does not know itself; a lost answer and
+    /// one that is not the API's say nothing.
+    pub fn settles_a_create(&self) -> bool {
+        matches!(
+            self,
+            ApiError::Refused { code: Some(code), .. } if !matches!(
+                code,
+                ErrorCode::CreateOutcomeAmbiguous
+                    | ErrorCode::OperationOutcomeAmbiguous
+                    | ErrorCode::OwnerUnavailable
+                    | ErrorCode::Internal
+            )
+        )
+    }
+
+    /// Whether the same request will be refused again.
+    pub fn is_final(&self) -> bool {
+        matches!(
+            self,
+            ApiError::Refused {
+                retryable: false,
                 ..
             }
         )
@@ -74,13 +135,14 @@ impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ApiError::Transport(reason) => write!(f, "no answer: {reason}"),
+            ApiError::Incomplete { reason, .. } => write!(f, "the list is not whole: {reason}"),
             ApiError::Refused {
                 status,
                 code,
                 message,
                 ..
             } => match code {
-                Some(code) => write!(f, "{status} {code:?}: {message}"),
+                Some(code) => write!(f, "{status} {code}: {message}"),
                 None => write!(f, "{status}: {message}"),
             },
         }
@@ -98,7 +160,8 @@ pub trait SandboxApi: Send + Sync + 'static {
         request: &CreateSandboxRequest,
     ) -> impl Future<Output = ApiResult<Sandbox>> + Send;
 
-    /// A page of the tenant's sandboxes whose label `key` is `value`.
+    /// A page of the tenant's sandboxes whose label `key` is `value`, of a list that asks every
+    /// node and fails where one does not answer.
     fn list(
         &self,
         key: &str,
@@ -112,24 +175,23 @@ pub trait SandboxApi: Send + Sync + 'static {
     /// Pauses a sandbox on its node, under an idempotency key.
     fn pause(&self, sandbox_id: &str, key: &str) -> impl Future<Output = ApiResult<()>> + Send;
 
-    /// Resumes a paused sandbox, under an idempotency key.
-    fn resume(
-        &self,
-        sandbox_id: &str,
-        key: &str,
-    ) -> impl Future<Output = ApiResult<Sandbox>> + Send;
+    /// Resumes a paused sandbox, under an idempotency key. The answer names no state: a repeat is
+    /// answered as the first call was, whatever has become of the sandbox since.
+    fn resume(&self, sandbox_id: &str, key: &str) -> impl Future<Output = ApiResult<()>> + Send;
 
     /// Kills a sandbox, under an idempotency key.
     fn kill(&self, sandbox_id: &str, key: &str) -> impl Future<Output = ApiResult<()>> + Send;
 }
 
-/// The public API over HTTPS (or HTTP inside a cluster).
+/// The public API over HTTPS, or over HTTP where something else encrypts the path.
 #[derive(Clone)]
 pub struct HttpPublicApi {
-    client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    dialer: Dialer,
     base: String,
-    token: String,
-    timeout: Duration,
+    token: Token,
+    /// Told when the API refuses the token: the file may hold a newer one.
+    refused: Arc<Notify>,
+    create_timeout: Duration,
 }
 
 impl std::fmt::Debug for HttpPublicApi {
@@ -154,35 +216,64 @@ pub fn escape(text: &str) -> String {
 }
 
 impl HttpPublicApi {
-    /// The API at `base` with `token`; every call bounded by `timeout` (a create waits for its
-    /// guest, so the operator's timeout covers a start).
-    pub fn new(base: &str, token: String, timeout: Duration) -> std::io::Result<Self> {
-        let connector = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_native_roots()?
-            .https_or_http()
-            .enable_http1()
-            .build();
-        Ok(HttpPublicApi {
-            client: Client::builder(TokioExecutor::new()).build(connector),
+    /// The API at `base` with `token`. A create waits for its guest, `create_timeout` at most;
+    /// every other call has 30 s, or `create_timeout` where that is shorter.
+    pub fn new(base: &str, token: Token, dialer: Dialer, create_timeout: Duration) -> Self {
+        HttpPublicApi {
+            dialer,
             base: base.trim_end_matches('/').to_owned(),
             token,
-            timeout,
-        })
+            refused: Arc::default(),
+            create_timeout,
+        }
+    }
+
+    /// Told each time the API refuses the token.
+    pub fn refusals(&self) -> Arc<Notify> {
+        Arc::clone(&self.refused)
     }
 
     async fn call<B: Serialize, T: DeserializeOwned>(
         &self,
+        route: Route,
         method: Method,
         path: &str,
         body: Option<&B>,
         key: Option<&str>,
     ) -> ApiResult<Option<T>> {
+        let started = Instant::now();
+        let result = self.exchange(route, method, path, body, key).await;
+        METRICS
+            .api_call_seconds
+            .with(route)
+            .observe_duration(started.elapsed());
+        let code = AnswerCode::of(&result);
+        METRICS
+            .api_calls_total
+            .with(CallLabels { route, code })
+            .inc();
+        if code == AnswerCode::Unauthenticated {
+            self.refused.notify_one();
+        }
+        result
+    }
+
+    async fn exchange<B: Serialize, T: DeserializeOwned>(
+        &self,
+        route: Route,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+        key: Option<&str>,
+    ) -> ApiResult<Option<T>> {
+        let request_id = agentrun_identity::RequestId::new_v7().to_string();
         let mut builder = Request::builder()
             .method(method)
             .uri(format!("{}{path}", self.base))
+            .header(REQUEST_ID, &request_id)
             .header(
                 AUTHORIZATION,
-                HeaderValue::from_str(&format!("Bearer {}", self.token)).map_err(|_| {
+                HeaderValue::from_str(&format!("Bearer {}", self.token.get())).map_err(|_| {
                     ApiError::Transport("the token is not a header value".to_owned())
                 })?,
             );
@@ -203,10 +294,11 @@ impl HttpPublicApi {
             .map_err(|e| ApiError::Transport(e.to_string()))?;
         let exchange = async {
             let response = self
-                .client
+                .dialer
+                .client()
                 .request(request)
                 .await
-                .map_err(|e| ApiError::Transport(e.to_string()))?;
+                .map_err(|e| ApiError::Transport(whole(&e)))?;
             let status = response.status().as_u16();
             let retry_after = response
                 .headers()
@@ -221,11 +313,31 @@ impl HttpPublicApi {
                 .to_bytes();
             Ok::<_, ApiError>((status, retry_after, bytes))
         };
-        let (status, retry_after, bytes) = tokio::time::timeout(self.timeout, exchange)
+        let longest = match route {
+            Route::Create => self.create_timeout,
+            _ => self.create_timeout.min(READ_TIMEOUT),
+        };
+        let (status, retry_after, bytes) = tokio::time::timeout(longest, exchange)
             .await
             .map_err(|_| ApiError::Transport("the call timed out".to_owned()))??;
-        decode_answer(status, retry_after, &bytes)
+        let answer = decode_answer(status, retry_after, &bytes);
+        if let Err(error) = &answer {
+            tracing::debug!(%error, route = ?route, %request_id, "the public API refused a call");
+        }
+        answer
     }
+}
+
+/// An error with what caused it: the client's own text ends at "client error (Connect)".
+fn whole(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut next = error.source();
+    while let Some(cause) = next {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        next = cause.source();
+    }
+    text
 }
 
 /// Reads an answer: a model on `2xx` (none on an empty body), a refusal otherwise.
@@ -267,23 +379,31 @@ const NO_BODY: Option<&()> = None;
 
 impl SandboxApi for HttpPublicApi {
     async fn create(&self, request: &CreateSandboxRequest) -> ApiResult<Sandbox> {
+        let path = "/v1/sandboxes";
         required(
-            self.call(Method::POST, "/v1/sandboxes", Some(request), None)
+            self.call(Route::Create, Method::POST, path, Some(request), None)
                 .await?,
         )
     }
 
     async fn list(&self, key: &str, value: &str, cursor: Option<&str>) -> ApiResult<SandboxList> {
-        let mut path = format!("/v1/sandboxes?label={}", escape(&format!("{key}={value}")));
+        let label = escape(&format!("{key}={value}"));
+        let mut path = format!("/v1/sandboxes?consistent=true&limit={LIST_LIMIT}&label={label}");
         if let Some(cursor) = cursor {
             path.push_str(&format!("&cursor={}", escape(cursor)));
         }
-        required(self.call(Method::GET, &path, NO_BODY, None).await?)
+        required(
+            self.call(Route::List, Method::GET, &path, NO_BODY, None)
+                .await?,
+        )
     }
 
     async fn get(&self, sandbox_id: &str) -> ApiResult<Sandbox> {
         let path = format!("/v1/sandboxes/{}", escape(sandbox_id));
-        required(self.call(Method::GET, &path, NO_BODY, None).await?)
+        required(
+            self.call(Route::Get, Method::GET, &path, NO_BODY, None)
+                .await?,
+        )
     }
 
     async fn pause(&self, sandbox_id: &str, key: &str) -> ApiResult<()> {
@@ -293,27 +413,34 @@ impl SandboxApi for HttpPublicApi {
             retention: Some(PauseRetention::NodeLocal),
             ..PauseRequest::default()
         };
-        self.call::<_, serde_json::Value>(Method::POST, &path, Some(&request), Some(key))
-            .await
-            .map(|_| ())
+        self.call::<_, serde_json::Value>(
+            Route::Pause,
+            Method::POST,
+            &path,
+            Some(&request),
+            Some(key),
+        )
+        .await
+        .map(|_| ())
     }
 
-    async fn resume(&self, sandbox_id: &str, key: &str) -> ApiResult<Sandbox> {
+    async fn resume(&self, sandbox_id: &str, key: &str) -> ApiResult<()> {
         let path = format!("/v1/sandboxes/{}:resume", escape(sandbox_id));
-        required(
-            self.call(
-                Method::POST,
-                &path,
-                Some(&ResumeRequest::default()),
-                Some(key),
-            )
-            .await?,
+        let request = ResumeRequest::default();
+        self.call::<_, serde_json::Value>(
+            Route::Resume,
+            Method::POST,
+            &path,
+            Some(&request),
+            Some(key),
         )
+        .await
+        .map(|_| ())
     }
 
     async fn kill(&self, sandbox_id: &str, key: &str) -> ApiResult<()> {
         let path = format!("/v1/sandboxes/{}", escape(sandbox_id));
-        self.call::<(), serde_json::Value>(Method::DELETE, &path, None, Some(key))
+        self.call::<(), serde_json::Value>(Route::Kill, Method::DELETE, &path, None, Some(key))
             .await
             .map(|_| ())
     }

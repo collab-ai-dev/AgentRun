@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | What AgentRun is, its principles, its two modes, its tenant and workload trust model, the life of a sandbox and the kinds of state it has, and its guarantees and non-guarantees |
 | Owner area | product |
 | Depends on | [product/semantics.md](semantics.md), [product/capabilities.md](capabilities.md), [architecture/README.md](../architecture/README.md), [security/README.md](../security/README.md) |

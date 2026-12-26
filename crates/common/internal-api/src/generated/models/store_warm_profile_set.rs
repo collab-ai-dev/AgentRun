@@ -14,12 +14,13 @@ pub struct StoreWarmProfileSet {
     pub frozen_count: Option<u32>,
     #[serde(rename = "network", skip_serializing_if = "Option::is_none")]
     pub network: Option<models::NetworkInput>,
-    #[serde(rename = "budget", deserialize_with = "Option::deserialize")]
-    pub budget: Option<u64>,
+    /// The most the counts of all the tenant's profiles may add up to. A write that lowers a count is taken whatever the sum is.
+    #[serde(rename = "budget")]
+    pub budget: u64,
 }
 
 impl StoreWarmProfileSet {
-    pub fn new(source: models::WarmSource, count: u32, budget: Option<u64>) -> StoreWarmProfileSet {
+    pub fn new(source: models::WarmSource, count: u32, budget: u64) -> StoreWarmProfileSet {
         StoreWarmProfileSet {
             source,
             count,

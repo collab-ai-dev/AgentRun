@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How one node's remote process reads artifact bytes from another's: the endpoint, TLS 1.3 with raw Ed25519 keys, kept HTTP/2 connections, addresses, the three requests and their messages, provider authorization, admission and fair-share grants, priorities, limits, and what a provider must prove before it serves |
 | Owner area | contracts |
 | Depends on | [artifacts/remote-reads.md](../artifacts/remote-reads.md#peer-discovery), [contracts/README.md](README.md#versioning), [security/keys-and-credentials.md](../security/keys-and-credentials.md) |
@@ -68,7 +68,7 @@ A provider authorizes before it reads metadata or bytes; the request's own claim
 
 | Mode | Selected by | Check |
 |---|---|---|
-| Trusted node membership (default) | No explicit list | The caller key is a current member bound to the exact node incarnation the request names; a key the view does not name, or names with a lapsed entry, is answered busy (the view trails the cluster by a refresh); a key named as another incarnation is refused |
+| Trusted node membership (default) | No explicit list | The caller key is a current member bound to the exact node incarnation the request names; a key the view does not name, or names with a lapsed entry or as another incarnation of the node, is answered busy (the view trails the cluster by a refresh); a key that names itself another node is refused |
 | Endpoint allow list | `remote_block.range_provider.allowed_endpoints` | The caller key is on the list (standalone nodes) |
 
 **The nodes of a cluster trust each other** at this layer: a provider serves only an object it holds complete and pinned under its own name, and that

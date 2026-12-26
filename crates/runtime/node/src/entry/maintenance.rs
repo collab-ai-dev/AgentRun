@@ -810,11 +810,44 @@ impl<D: Driver + 'static> Engine<D> {
         Ok(swapped)
     }
 
-    /// Retires the candidates older than the orphan guard that nothing names, only while the
-    /// maintenance ledger is idle: a running job may read an object no row names yet.
-    /// Retires the candidates no owner names, and first ages the encode cache: see the module.
+    /// Whether a retirement would have something to do now: a candidate past the orphan guard or
+    /// an aged entry of the encode cache, and no publication or job whose objects are not named
+    /// yet. It is asked before the store is held, so that an encode waits for no pass that takes
+    /// nothing.
+    fn retirement_is_due(&self, store: &PublicationStore, cutoff: i64) -> Result<bool> {
+        let core = &self.core;
+        if !core.ledger.idle() || crate::entry::publish::owes_work(core)? {
+            return Ok(false);
+        }
+        let candidates = core
+            .store
+            .node()
+            .read(|view| view.rootfs_objects_before(cutoff, 1))
+            .context(StoreSnafu)?;
+        if !candidates.is_empty() {
+            return Ok(true);
+        }
+        let entries = agentrun_publication::disk::cache_entries(store)
+            .map_err(publication("list the encode cache"))?;
+        Ok(entries.iter().any(is_aged))
+    }
+
+    /// Retires the candidates older than the orphan guard that no owner names, only while the
+    /// maintenance ledger is idle: a running job may read an object no row names yet. It first
+    /// ages the encode cache: see the module.
     pub(crate) fn retire_objects(&self, store: &PublicationStore, report: &mut MaintenanceReport) {
         let core = &self.core;
+        let cutoff = core.now_ms().saturating_sub(
+            i64::try_from(core.settings.orphan_age_guard.as_millis()).unwrap_or(i64::MAX),
+        );
+        match self.retirement_is_due(store, cutoff) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                tracing::warn!(%error, "whether objects are to be retired was not read");
+                return;
+            }
+        }
         // No encoder writes an object it has not named yet while this is held.
         let _activity = match store.reclaiming() {
             Ok(Some(activity)) => activity,
@@ -839,9 +872,6 @@ impl<D: Driver + 'static> Engine<D> {
             }
         };
         self.age_cache(store);
-        let cutoff = core.now_ms().saturating_sub(
-            i64::try_from(core.settings.orphan_age_guard.as_millis()).unwrap_or(i64::MAX),
-        );
         let candidates = match core
             .store
             .node()
@@ -900,14 +930,7 @@ impl<D: Driver + 'static> Engine<D> {
                 return;
             }
         };
-        let now = std::time::SystemTime::now();
-        let aged: Vec<_> = entries
-            .into_iter()
-            .filter(|entry| {
-                now.duration_since(entry.written)
-                    .is_ok_and(|age| age >= CACHE_KEPT)
-            })
-            .collect();
+        let aged: Vec<_> = entries.into_iter().filter(is_aged).collect();
         if aged.is_empty() {
             return;
         }
@@ -929,19 +952,26 @@ impl<D: Driver + 'static> Engine<D> {
     }
 }
 
+/// Whether an entry of the encode cache was kept for its whole hour.
+fn is_aged(entry: &agentrun_publication::disk::CacheEntry) -> bool {
+    entry.written.elapsed().is_ok_and(|age| age >= CACHE_KEPT)
+}
+
 /// The names of the objects `heads` hold: each head's own and the lower layers its document
-/// references.
-pub(crate) fn head_names(heads: &[RootfsHeadRow]) -> BTreeSet<String> {
+/// references. A head that does not read is an error: nothing says what it holds.
+pub(crate) fn head_names(heads: &[RootfsHeadRow]) -> Result<BTreeSet<String>> {
     let mut named = BTreeSet::new();
     for head in heads {
-        if let Ok(record) = decode_head(head) {
-            if let Ok(document) = record.document() {
-                named.extend(document.lowers.iter().map(|lower| lower.name.to_string()));
-            }
-            named.extend(record.objects.into_iter().map(|object| object.name));
-        }
+        let unread = |error: EngineError| {
+            let who = format!("the disk head of {}", head.sandbox_id);
+            crate::entry::owners::unreadable(who, &error)
+        };
+        let record = decode_head(head).map_err(unread)?;
+        let document = record.document().map_err(unread)?;
+        named.extend(document.lowers.iter().map(|lower| lower.name.to_string()));
+        named.extend(record.objects.into_iter().map(|object| object.name));
     }
-    named
+    Ok(named)
 }
 
 /// How an export ended.
@@ -1057,4 +1087,4 @@ fn record_candidates<D: Driver + 'static>(
 
 #[cfg(test)]
 #[path = "maintenance.test.rs"]
-mod tests;
+pub(crate) mod tests;

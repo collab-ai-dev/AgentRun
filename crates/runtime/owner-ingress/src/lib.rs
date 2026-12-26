@@ -43,13 +43,13 @@ mod wake;
 
 pub use body::{Body, BodyError};
 pub use channel::{BEAT_INTERVAL, ChannelServer};
-pub use config::{DEFAULT_STOP_DRAIN, IngressConfig, load_forwarding_key, load_ticket_keys};
+pub use config::{DEFAULT_STOP_DRAIN, IngressConfig, load_forwarding_keys, load_ticket_keys};
 pub use control::{ControlLink, OUTBOUND_QUEUE};
 pub use error::{IngressError, Result};
 pub use metrics::{
     EVENTS, IngressMetrics, METRICS, NetEvent, REQUESTS, register as register_metrics,
 };
-pub use refusal::{Answer, NOT_HERE_HEADER, Refusal, RefusalReason};
+pub use refusal::{Answer, Refusal, RefusalReason};
 pub use route::{DataPlane, Lifecycle, Meets, ResumeMode, Route, RouteRefusal, SdkRoute};
 pub use service::{Ingress, OpenedForwarded, Stops};
 pub use session::{LimitHit, SessionLimits, SessionPermit};

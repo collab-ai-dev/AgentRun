@@ -3,8 +3,9 @@
 //!
 //! - A pause that carries a handoff plan is the source's handoff: the plan is kept unchanged in
 //!   the archive row, and the node commits it itself (`archives:handoff`).
-//! - `:hold-inbound` charges the guest's room as an offer under the migration for its ceiling;
-//!   `:release-inbound` gives it back.
+//! - `:hold-inbound` charges the guest's room as an offer under the migration for its ceiling,
+//!   takes a place at the server of each of its live mounts and begins to fetch its toolkits'
+//!   images; `:release-inbound` gives the room and the places back.
 //! - `artifacts/{id}:hold` is the target's hold of the closure before the commit: it refuses a
 //!   CPU template the node has not qualified and an agent wire it does not restore. The closure is
 //!   imported from the holders it names, and the hold is refused where none of them gives it. A
@@ -15,11 +16,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use agentrun_domain::ProviderName;
 use agentrun_error::ErrorExt as _;
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, SemanticDigest};
 use agentrun_internal_api::models as internal;
 use agentrun_launch::SandboxDemand;
-use agentrun_node::{HandoffRecord, LaneKind, Mutation};
+use agentrun_node::{Engine, HandoffRecord, InboundNeeds, LaneKind, Mutation, ToolkitImageRef};
 use agentrun_vmm_driver::Driver;
 use axum::response::Response;
 use http::StatusCode;
@@ -28,8 +30,11 @@ use snafu::ResultExt;
 use crate::answer::json;
 use crate::boundary::internal as decode;
 use crate::error::{IdentitySnafu, NodeApiError, Result};
-use crate::record::{disk_mib, node_record};
+use crate::record::{beside, node_record};
 use crate::server::Shared;
+
+/// The most live mounts of one sandbox.
+const MOUNTS_MAX: usize = 64;
 
 /// The shortest replica period a start admits.
 pub const MIN_REPLICA_PERIOD_SECS: u64 = 30;
@@ -81,7 +86,7 @@ pub(crate) async fn handoff_pause<D: Driver + 'static>(
     let view = shared
         .run(LaneKind::Mutations, move |engine| {
             let view = engine.handoff_pause(sandbox, mutation, record)?;
-            node_record(&view, &owner, disk_mib(engine, &view))
+            node_record(&view, &owner, beside(engine, &view))
         })
         .await?;
     Ok(json(StatusCode::OK, &view))
@@ -101,8 +106,28 @@ pub(crate) async fn hold_inbound<D: Driver + 'static>(
         scratch_mib: 0,
         native_network: request.egress_mode == internal::EgressMode::Native,
     };
+    let mut mounts = Vec::new();
+    for (provider, count) in request.mounts.iter().flatten() {
+        let provider = ProviderName::parse(provider)
+            .map_err(|error| NodeApiError::invalid(format!("a mount's provider: {error}")))?;
+        let count = usize::try_from(*count).unwrap_or(0).min(MOUNTS_MAX);
+        mounts.extend(std::iter::repeat_n(provider, count));
+    }
+    let needs = InboundNeeds {
+        sandbox,
+        size: demand,
+        mounts,
+        toolkits: (request.toolkit_images.iter().flatten())
+            .map(|image| ToolkitImageRef {
+                digest: image.digest.clone(),
+                size_bytes: image.size_bytes,
+                copy: image.copy.clone(),
+            })
+            .collect(),
+    };
     let ceiling = Duration::from_secs(u64::from(request.ceiling_secs.max(1)));
     let migration = request.migration_id;
+    let toolkits = needs.toolkits.clone();
     let held_before = shared
         .run(LaneKind::Mutations, move |engine| {
             if engine
@@ -114,9 +139,12 @@ pub(crate) async fn hold_inbound<D: Driver + 'static>(
                     "the node holds a run of the sandbox: it is no target of its move",
                 ));
             }
-            Ok(engine.hold_inbound(migration, demand, ceiling)?)
+            Ok(engine.hold_inbound(migration, &needs, ceiling)?)
         })
         .await?;
+    if !held_before && !toolkits.is_empty() {
+        fetch_ahead(shared.engine.clone(), sandbox, toolkits, ceiling);
+    }
     Ok(json(
         StatusCode::OK,
         &internal::NodeInboundHoldResult {
@@ -124,6 +152,33 @@ pub(crate) async fn hold_inbound<D: Driver + 'static>(
             held_before,
         },
     ))
+}
+
+/// Fetches the images of a sandbox that is to move here, so that its stopped guest waits for none.
+/// One that cannot be had is the restore's to refuse: the source has the guest until then.
+fn fetch_ahead<D: Driver + 'static>(
+    engine: Engine<D>,
+    sandbox: SandboxId,
+    toolkits: Vec<ToolkitImageRef>,
+    ceiling: Duration,
+) {
+    let fetching = engine.clone();
+    let fetch = move || {
+        let deadline = std::time::SystemTime::now() + ceiling;
+        let deadline = deadline
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |at| u64::try_from(at.as_millis()).unwrap_or(u64::MAX));
+        for image in &toolkits {
+            if let Err(error) = fetching.hold_toolkit(image, deadline) {
+                tracing::warn!(%sandbox, image = %image.digest, %error, "a toolkit image of a sandbox that moves here was not fetched ahead");
+            }
+        }
+    };
+    tokio::spawn(async move {
+        if let Err(error) = engine.lanes().run(LaneKind::Background, fetch).await {
+            tracing::debug!(%sandbox, %error, "no toolkit image was fetched ahead");
+        }
+    });
 }
 
 /// `:release-inbound`.
@@ -407,11 +462,10 @@ fn imports_of(
         0 => now_ms + IMPORT_MOST_MS,
         at => at.min(now_ms + IMPORT_MOST_MS),
     };
-    request
-        .held
-        .holders
-        .iter()
-        .filter_map(named_peer)
+    let sources: Vec<_> = request.held.holders.iter().filter_map(named_peer).collect();
+    let sole_source = sources.len() == 1;
+    sources
+        .into_iter()
         .map(|source| agentrun_node::subsystems::PeerImport {
             attempt: OperationId::new_create(),
             holder: String::new(),
@@ -419,6 +473,7 @@ fn imports_of(
             manifest,
             root,
             source,
+            sole_source,
             limits: IMPORT_LIMITS,
             deadline_unix_millis: deadline,
         })

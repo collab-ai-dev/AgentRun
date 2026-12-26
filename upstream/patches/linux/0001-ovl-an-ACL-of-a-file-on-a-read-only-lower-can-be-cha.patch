@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Fri, 25 Dec 2026 12:00:00 +0000
+Subject: [PATCH] ovl: an ACL of a file on a read-only lower can be changed
+
+ovl_set_acl() refuses with -EOPNOTSUPP when the inode operations of the
+real inode have no set_acl. Until a file is copied up its real inode is the
+lower one, and a read-only filesystem has none: on a lower of EROFS (or
+squashfs) setfacl, and the removal of an ACL, fail on each file nothing
+changed yet, and work on the same file once a chmod copied it up.
+
+The ACL is never written to the lower. ovl_set_or_remove_acl() copies the
+file up first and changes the copy, so what matters is whether the upper
+filesystem can change one. Ask that of the work directory, which is on it
+and of which the check before already asks whether ACLs are on.
+
+Against Amazon Linux kernel6.18-6.18.48-109.150.amzn2023
+(fb0c2f9564186d5d5facfbaf8ea01286b52d76d5).
+
+Signed-off-by: AgentRun <agentrun@invalid>
+---
+ fs/overlayfs/inode.c | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/fs/overlayfs/inode.c b/fs/overlayfs/inode.c
+index 1cc1b60fc..4ac6cd990 100644
+--- a/fs/overlayfs/inode.c
++++ b/fs/overlayfs/inode.c
+@@ -538,11 +538,10 @@ int ovl_set_acl(struct mnt_idmap *idmap, struct dentry *dentry,
+ 	int err;
+ 	struct inode *inode = d_inode(dentry);
+ 	struct dentry *workdir = ovl_workdir(dentry);
+-	struct inode *realinode = ovl_inode_real(inode);
+ 
+ 	if (!IS_POSIXACL(d_inode(workdir)))
+ 		return -EOPNOTSUPP;
+-	if (!realinode->i_op->set_acl)
++	if (!d_inode(workdir)->i_op->set_acl)
+ 		return -EOPNOTSUPP;
+ 	if (type == ACL_TYPE_DEFAULT && !S_ISDIR(inode->i_mode))
+ 		return acl ? -EACCES : 0;

@@ -29,6 +29,10 @@ pub mod volume;
 
 pub use error::{MountServerError, Result};
 
+#[cfg(test)]
+#[path = "fuzz.test.rs"]
+mod fuzz;
+
 /// A fake S3-compatible store, for the tests of this crate and of the node's provider.
 #[cfg(any(test, feature = "test-support"))]
 #[path = "../tests/support/s3.rs"]

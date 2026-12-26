@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Informative. Proposed target design; no implementation exists. |
+| Status | Informative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The architecture-defining decisions of local copy-on-write disks (one writer in the VMM over an immutable base, ownership by allocation, no fsync, no reflink, allocate-ahead, tiered folds and a mapped chain index, queues and transport, the tail fold at the depth ceiling), and the analysis of the problems that cost most to get right |
 | Owner area | decisions |
 | Depends on | [decisions/README.md](README.md#how-to-read-a-record), [node/disks/README.md](../node/disks/README.md), [provenance.md](../provenance.md#measurements) |

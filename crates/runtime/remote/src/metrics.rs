@@ -61,6 +61,8 @@ pub struct RemoteMetrics {
     pub fill_objects_total: Counter,
     /// Bytes a fill brought in.
     pub fill_bytes_total: Counter,
+    /// Bytes a stopped fill had written whole, which the next one took up again.
+    pub fill_resumed_bytes_total: Counter,
     /// Objects a fill failed.
     pub fill_failures_total: Counter,
     /// Flattens that ended flattened.

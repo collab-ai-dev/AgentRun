@@ -1,27 +1,35 @@
-//! A model of the control store's collection logic, of nodes and of publication, over a real
-//! directory origin, for the collection model tests.
+//! A cell for the collection tests: the control store's own logic over a database in memory, a
+//! model of nodes and of publication, and a real directory origin.
 
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use agentrun_cp_collector::{
     AdmittedNode, CallError, CollectionSettings, Collector, ControlStore, Mode, NodeFleet,
     RoundReport, from_unix_ms, object_key, unix_ms,
 };
+use agentrun_cp_store::backend::sqlite::SqliteDatabase;
+use agentrun_cp_store::backend::{Access, Cond, Database, Lock, Select, Tx, Value};
+use agentrun_cp_store::logic::{artifacts, condemnations, copies, nodes, tenures};
+use agentrun_cp_store::schema::Table;
+use agentrun_cp_store::{CallBounds, Store, StoreError};
+use agentrun_identity::{CopyId, ObjectDigest};
 use agentrun_internal_api::models::{
-    Condemnation, CondemnationDecisionRequest, CondemnationList, CondemnationMode,
-    CondemnationPurgeRequest, CondemnationRecordRequest, CondemnationState, NodeCondemnation,
-    NodeCondemnationAck, NodeInstanceKey, ObjectReachAnswer, ObjectReachQuery, ReapLease,
-    ReapLeaseClaim,
+    ArtifactManifest, Condemnation, CondemnationDecisionRequest, CondemnationList,
+    CondemnationMode, CondemnationPurgeRequest, CondemnationRecordRequest, CondemnedObject,
+    LostArtifactPage, NodeCondemnation, NodeCondemnationAck, NodeInstanceKey, NodeRecord,
+    ObjectReachAnswer, ObjectReachQuery, OriginCopiesRequest, OriginCopyPage, OriginMissingAnswer,
+    OriginMissingCopies, ReapLease, ReapLeaseClaim,
 };
-use agentrun_origin::{CopyKey, DirectoryOrigin, ObjectName, Origin, PhysicalCopy};
+use agentrun_origin::{CopyKey, DirectoryOrigin, ObjectName, Origin, PhysicalCopy, RootCopy};
 use bytes::Bytes;
 use parking_lot::Mutex;
+use serde_json::json;
 use tokio::sync::Notify;
 
 pub const DAY: Duration = Duration::from_secs(86_400);
@@ -43,58 +51,46 @@ impl TestClock {
     }
 }
 
+impl agentrun_cp_store::backend::Clock for TestClock {
+    fn now_ms(&self) -> i64 {
+        TestClock::now_ms(self)
+    }
+}
+
 impl agentrun_cp_collector::Clock for TestClock {
     fn now(&self) -> SystemTime {
         from_unix_ms(self.now_ms())
     }
 }
 
-fn refuse(code: &str, message: &str) -> CallError {
-    let status = match code {
-        "not_found" => 404,
-        "invalid_request" => 400,
-        _ => 409,
-    };
-    CallError::refused("a store call", status, code, message, false)
-}
-
-#[derive(Clone, Debug)]
-struct Tenure {
-    holder: String,
-    fence: u64,
-    lease_until: i64,
+/// The refusal of a store call, as the collector's client reads it from the store's answer.
+fn refused(error: &StoreError) -> CallError {
+    let code = serde_json::to_value(error.wire_code()).unwrap();
+    let code = code.as_str().unwrap();
+    let message = error.to_string();
+    CallError::refused(
+        "a store call",
+        error.http_status(),
+        code,
+        &message,
+        error.retryable(),
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CopyState {
     Present,
     Condemned,
+    Lost,
     Deleted,
 }
 
-#[derive(Clone, Debug)]
-struct CopyRow {
-    object: String,
-    state: CopyState,
-}
-
+/// What the test knows of a record: the copies it named, and whether it was released.
 #[derive(Clone, Debug)]
 pub struct Record {
     pub copies: Vec<CopyKey>,
+    pub root: CopyKey,
     pub live: bool,
-}
-
-#[derive(Default)]
-struct State {
-    tenures: BTreeMap<String, Tenure>,
-    copies: BTreeMap<CopyKey, CopyRow>,
-    records: BTreeMap<u64, Record>,
-    next_record: u64,
-    condemnations: Vec<Condemnation>,
-    admitted: Vec<AdmittedNode>,
-    claims_by_holder: BTreeMap<String, u32>,
-    decisions: u32,
-    admit_before_decide: Vec<AdmittedNode>,
 }
 
 struct Stall {
@@ -104,113 +100,114 @@ struct Stall {
     release: Arc<Notify>,
 }
 
-/// The store's collection logic, kept in memory.
-pub struct ModelStore {
-    pub clock: Arc<TestClock>,
-    state: Mutex<State>,
+const TENANT: &str = "tenant01";
+const ORIGIN: &str = "o1";
+
+/// The control store itself, on a database in memory and the cell's clock, with what a test needs
+/// around it: its own ledger of the records, and calls it can stall.
+pub struct CellStore {
+    store: Store,
+    records: Mutex<BTreeMap<u64, Record>>,
     stalls: Mutex<Vec<Stall>>,
+    claims_by_holder: Mutex<BTreeMap<String, u32>>,
+    admit_before_decide: Mutex<Vec<AdmittedNode>>,
+    admit_after_decide: Mutex<Vec<AdmittedNode>>,
+    /// The pages of an origin's copies it answers before it fails.
+    pub copy_pages: AtomicUsize,
 }
 
-fn rank(mode: CondemnationMode) -> u8 {
-    match mode {
-        CondemnationMode::DryRun => 0,
-        CondemnationMode::Observe => 1,
-        CondemnationMode::Enforce => 2,
-    }
+fn node_record(node: &AdmittedNode) -> NodeRecord {
+    let body = json!({
+        "instance": node.instance,
+        "node_tag": format!("{:a<8}", node.instance.node_id.replace('-', "")),
+        "control_address": node.control_address,
+        "data_plane_address": node.control_address,
+        "fact_address": null,
+        "admitted": true,
+        "beat_interval_secs": 5,
+        "updated_at": 0,
+        "catalog": {"revision": 1, "descriptors": ["cpu_millis"]},
+        "capabilities": [],
+        "allocatable": {"cpu_millis": 8000},
+        "network": {
+            "egress_connect_v4": true, "egress_connect_v6": false, "nat64": false,
+            "native_guest_families": ["ipv4"], "dns": true, "mtu": 1500,
+            "probe_generation": 1, "observed_at": 0, "valid_until": 0
+        },
+        "cpu": {
+            "vendor": "test", "family": "6", "model": "1",
+            "current_template": "t1", "qualified_templates": ["t1"]
+        },
+        "restore_format": null,
+        "remote_memory": [],
+        "rootfs": []
+    });
+    serde_json::from_value(body).unwrap()
 }
 
-impl State {
-    fn check_fence(
-        &self,
-        origin: &str,
-        holder: &str,
-        fence: u64,
-        now: i64,
-    ) -> Result<(), CallError> {
-        let name = format!("collector:{origin}");
-        match self.tenures.get(&name) {
-            Some(t) if t.fence == fence && t.holder == holder && t.lease_until > now => Ok(()),
-            Some(t) => Err(refuse(
-                "lifecycle_conflict",
-                &format!(
-                    "fence {fence} of {holder} is not {}'s {}",
-                    t.holder, t.fence
-                ),
-            )),
-            None => Err(refuse("lifecycle_conflict", "no tenure")),
-        }
-    }
+fn artifact_id(n: u64) -> String {
+    let id = 0x0190_0000_0000_8000_8000_0000_0000_0000 + u128::from(n);
+    let id = agentrun_identity::Uuid::from_bytes(id.to_be_bytes());
+    format!("art1-{TENANT}-{id}")
+}
 
-    fn reached(&self, object: &str) -> bool {
-        self.records
-            .values()
-            .any(|r| r.live && r.copies.iter().any(|copy| object_key(copy) == object))
-    }
-
-    fn set_object(&mut self, object: &str, from: CopyState, to: CopyState) {
-        for row in self.copies.values_mut() {
-            if row.object == object && row.state == from {
-                row.state = to;
-            }
-        }
-    }
-
-    /// Whether `copy`, uploaded at `uploaded_ms`, was taken by an unfinished condemnation.
-    fn condemned_upload(&self, copy: &CopyKey, uploaded_ms: i64) -> bool {
-        let object = object_key(copy);
-        self.condemnations.iter().any(|c| {
-            c.state != CondemnationState::Purged
-                && c.mode != CondemnationMode::DryRun
-                && c.listed_at >= uploaded_ms
-                && c.candidates.contains(&object)
-                && (c.state == CondemnationState::Recorded || c.doomed.contains(&object))
-        })
-    }
-
-    fn give_up(&mut self, index: usize, now: i64) {
-        let candidates = self.condemnations[index].candidates.clone();
-        if self.condemnations[index].mode != CondemnationMode::DryRun {
-            for object in &candidates {
-                self.set_object(object, CopyState::Condemned, CopyState::Present);
-            }
-        }
-        let c = &mut self.condemnations[index];
-        c.state = CondemnationState::Purged;
-        c.deleted = false;
-        c.purged_at = Some(now);
+fn parts(copy: &CopyKey) -> (String, String) {
+    match copy {
+        CopyKey::Object(copy) => (copy.name.to_string(), copy.copy.to_string()),
+        CopyKey::Root(_) => panic!("a record names its objects"),
     }
 }
 
-impl ModelStore {
+impl CellStore {
     pub fn new(clock: Arc<TestClock>) -> Self {
-        ModelStore {
-            clock,
-            state: Mutex::new(State {
-                next_record: 1,
-                ..State::default()
-            }),
-            stalls: Mutex::new(Vec::new()),
+        let db = SqliteDatabase::open_in_memory(clock).unwrap();
+        CellStore {
+            store: Store::new(Database::Sqlite(db), CallBounds::default()),
+            records: Mutex::default(),
+            stalls: Mutex::default(),
+            claims_by_holder: Mutex::default(),
+            admit_before_decide: Mutex::default(),
+            admit_after_decide: Mutex::default(),
+            copy_pages: AtomicUsize::new(usize::MAX),
         }
+    }
+
+    fn call<T>(
+        &self,
+        access: Access,
+        body: impl Fn(&mut dyn Tx) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        self.store.call_blocking(access, &body)
+    }
+
+    fn answer<T>(
+        &self,
+        body: impl Fn(&mut dyn Tx) -> Result<T, StoreError>,
+    ) -> Result<T, CallError> {
+        self.call(Access::Write, body).map_err(|e| refused(&e))
     }
 
     pub fn admit(&self, node: AdmittedNode) {
-        self.state.lock().admitted.push(node);
+        self.call(Access::Write, |tx| nodes::register(tx, &node_record(&node)))
+            .unwrap();
     }
 
     pub fn withdraw(&self, instance: &NodeInstanceKey) {
-        self.state
-            .lock()
-            .admitted
-            .retain(|n| &n.instance != instance);
+        let uid = instance.instance_uid.to_string();
+        self.call(Access::Write, |tx| {
+            nodes::retire(tx, &instance.node_id, &uid)
+        })
+        .unwrap();
     }
 
     /// Admits `node` just before the next decision reads the admitted incarnations.
     pub fn admit_before_decide(&self, node: AdmittedNode) {
-        self.state.lock().admit_before_decide.push(node);
+        self.admit_before_decide.lock().push(node);
     }
 
-    pub fn admitted(&self) -> Vec<AdmittedNode> {
-        self.state.lock().admitted.clone()
+    /// Admits `node` just after the next decision committed.
+    pub fn admit_after_decide(&self, node: AdmittedNode) {
+        self.admit_after_decide.lock().push(node);
     }
 
     /// Stalls `holder`'s `nth` tenure claim (from 1) until the test releases it.
@@ -227,106 +224,221 @@ impl ModelStore {
     }
 
     pub fn condemnation(&self, id: u64) -> Option<Condemnation> {
-        self.state
-            .lock()
-            .condemnations
-            .iter()
+        self.condemnations_all()
+            .into_iter()
             .find(|c| c.condemnation_id == id)
-            .cloned()
     }
 
     pub fn condemnations_all(&self) -> Vec<Condemnation> {
-        self.state.lock().condemnations.clone()
+        self.call(Access::Read, |tx| {
+            let all = Select::from(Table::Condemnations).asc("condemnation_id");
+            tx.select(&all)?
+                .iter()
+                .map(|row| Ok(serde_json::from_str(row.text("body")?).unwrap()))
+                .collect()
+        })
+        .unwrap()
     }
 
-    pub fn decisions(&self) -> u32 {
-        self.state.lock().decisions
+    pub fn decisions(&self) -> usize {
+        let all = self.condemnations_all();
+        all.iter().filter(|c| c.decided_at.is_some()).count()
     }
 
     pub fn copy_state(&self, copy: &CopyKey) -> Option<CopyState> {
-        self.state.lock().copies.get(copy).map(|r| r.state)
+        let key = [Value::text(ORIGIN), Value::text(copy.key())];
+        self.call(Access::Read, |tx| {
+            let row = tx.get(Table::ArtifactCopies, &key, Lock::None)?;
+            row.map(|row| {
+                Ok(match row.text("state")? {
+                    copies::PRESENT => CopyState::Present,
+                    copies::CONDEMNED => CopyState::Condemned,
+                    copies::DELETED => CopyState::Deleted,
+                    copies::LOST => CopyState::Lost,
+                    other => panic!("a copy is {other}"),
+                })
+            })
+            .transpose()
+        })
+        .unwrap()
     }
 
     pub fn records(&self) -> BTreeMap<u64, Record> {
-        self.state.lock().records.clone()
+        self.records.lock().clone()
     }
 
     pub fn live_copies(&self) -> BTreeSet<CopyKey> {
-        self.state
+        self.records
             .lock()
-            .records
             .values()
             .filter(|r| r.live)
             .flat_map(|r| r.copies.iter().copied())
             .collect()
     }
 
+    /// The root of every record.
+    pub fn roots(&self) -> Vec<CopyKey> {
+        self.records.lock().values().map(|r| r.root).collect()
+    }
+
     /// The present copy of `name`, as the store answers a publication.
     pub fn present_copy(&self, name: &ObjectName) -> Option<CopyKey> {
-        let object = format!("blobs/{name}");
-        self.state
-            .lock()
-            .copies
-            .iter()
-            .find(|(_, row)| row.object == object && row.state == CopyState::Present)
-            .map(|(copy, _)| *copy)
+        let request = OriginCopiesRequest::new(vec![name.to_string()]);
+        let answer = self
+            .call(Access::Read, |tx| copies::present(tx, ORIGIN, &request))
+            .unwrap();
+        let copy = answer.copies[0].copy.as_ref()?;
+        CopyKey::parse(&format!("objects/{name}.{copy}"))
     }
 
-    /// The ready transition: a record naming `existing` copies (referenced: refused unless
-    /// present) and `new` uploads (refused when a condemnation took them).
-    pub fn ready(&self, existing: &[CopyKey], new: &[(CopyKey, i64)]) -> Result<u64, String> {
-        let mut state = self.state.lock();
-        for copy in existing {
-            match state.copies.get(copy) {
-                Some(row) if row.state == CopyState::Present => {}
-                other => return Err(format!("{copy} is not present: {other:?}")),
-            }
-        }
-        for (copy, uploaded) in new {
-            if state.copies.contains_key(copy) || state.condemned_upload(copy, *uploaded) {
-                return Err(format!("{copy} was condemned"));
-            }
-        }
-        for (copy, _) in new {
-            let object = object_key(copy);
-            state.copies.insert(
-                *copy,
-                CopyRow {
-                    object,
-                    state: CopyState::Present,
-                },
-            );
-        }
-        let id = state.next_record;
-        state.next_record += 1;
-        let copies = existing
+    /// The ready transition: a record that names `existing` copies, which it reuses, and `new`
+    /// uploads.
+    pub fn ready(&self, existing: &[CopyKey], new: &[CopyKey]) -> Result<u64, StoreError> {
+        let n = u64::try_from(self.records.lock().len()).unwrap() + 1;
+        let named: Vec<CopyKey> = existing.iter().chain(new).copied().collect();
+        let (id, operation) = (artifact_id(n), agentrun_identity::Uuid::now_v7());
+        let blobs: Vec<_> = named
             .iter()
-            .copied()
-            .chain(new.iter().map(|(c, _)| *c))
+            .map(|copy| {
+                let (name, _) = parts(copy);
+                let digest = name.strip_prefix("sha256:").unwrap().to_owned();
+                json!({
+                    "name": digest, "digest": digest, "size": 5,
+                    "media_type": "application/octet-stream"
+                })
+            })
             .collect();
-        state.records.insert(id, Record { copies, live: true });
-        Ok(id)
+        let manifest: ArtifactManifest = serde_json::from_value(json!({
+            "version": 1, "artifact_id": id, "kind": "snapshot", "tenant_id": TENANT,
+            "parent": null, "blobs": blobs
+        }))
+        .unwrap();
+        let root = RootCopy {
+            root: ObjectDigest::parse(&format!("sha256:{n:064x}")).unwrap(),
+            copy: CopyId::new_v7(),
+        };
+        let entries: Vec<_> = named
+            .iter()
+            .map(|copy| {
+                let (name, id) = parts(copy);
+                json!({"name": name, "copy": id, "new": new.contains(copy)})
+            })
+            .collect();
+        let stage = json!({
+            "artifact_id": id, "tenant_id": TENANT, "created_by": "test", "kind": "snapshot",
+            "parent_id": null, "operation_id": operation
+        });
+        let seal = json!({
+            "operation_id": operation, "compatibility_fingerprint": "fp", "cpu_template": "t1",
+            "restore_format": {"family": "firecracker", "revision": 1}, "agent_wire": "1.0",
+            "memory_base": null, "boot_fingerprint": format!("sha256:{:064x}", 1),
+            "origin": {"node_id": "node-a", "instance_uid": operation}
+        });
+        let ready = json!({
+            "operation_id": operation, "manifest": manifest,
+            "manifest_digest": artifacts::manifest_digest(&manifest).unwrap(),
+            "durable_locations": [format!("origin://{ORIGIN}/{}", CopyKey::Root(root).key())],
+            "memory_chain": null, "rootfs_chain": null,
+            "object_digests": named.iter().map(|c| parts(c).0).collect::<Vec<_>>(),
+            "object_count": named.len(), "copies": entries,
+            "vcpus": 1, "mem_mib": 512, "disk_mib": 1024
+        });
+        let stage = serde_json::from_value(stage).unwrap();
+        let seal = serde_json::from_value(seal).unwrap();
+        let ready = serde_json::from_value(ready).unwrap();
+        self.call(Access::Write, |tx| {
+            artifacts::stage(tx, &stage)?;
+            artifacts::seal(tx, &id, &seal)?;
+            artifacts::ready(tx, &id, &ready)
+        })?;
+        let record = Record {
+            copies: named,
+            root: CopyKey::Root(root),
+            live: true,
+        };
+        self.records.lock().insert(n, record);
+        Ok(n)
     }
 
+    /// Releases a record, longer ago than a released one still reaches its objects.
     pub fn release(&self, record: u64) {
-        if let Some(r) = self.state.lock().records.get_mut(&record) {
+        let id = artifact_id(record);
+        self.call(Access::Write, |tx| {
+            artifacts::delete(tx, &id, TENANT)?;
+            let long_ago = tx.now_ms()? - condemnations::RELEASE_GRACE_MS - 1;
+            tx.update_where(
+                Table::Artifacts,
+                &[Cond::Eq("artifact_id", Value::text(&id))],
+                &[("deleted_at", Value::Int(long_ago))],
+            )
+        })
+        .unwrap();
+        if let Some(r) = self.records.lock().get_mut(&record) {
             r.live = false;
         }
     }
+
+    /// The stored state of a record.
+    pub fn record_state(&self, record: u64) -> String {
+        let id = artifact_id(record);
+        self.call(Access::Read, |tx| {
+            artifacts::load(tx, &id, Lock::None, false)
+        })
+        .unwrap()
+        .unwrap()
+        .state
+    }
 }
 
-impl ControlStore for ModelStore {
+impl ControlStore for CellStore {
+    async fn copies(
+        &self,
+        origin: &str,
+        before: i64,
+        after: Option<&str>,
+    ) -> Result<OriginCopyPage, CallError> {
+        let left = |pages: usize| pages.checked_sub(1);
+        if self
+            .copy_pages
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, left)
+            .is_err()
+        {
+            return Err(CallError::refused(
+                "a store call",
+                503,
+                "store_unavailable",
+                "injected",
+                true,
+            ));
+        }
+        // Three to a page, so that a comparison reads several.
+        self.answer(|tx| copies::page(tx, origin, before, after, 3))
+    }
+
+    async fn missing(
+        &self,
+        origin: &str,
+        request: OriginMissingCopies,
+    ) -> Result<OriginMissingAnswer, CallError> {
+        self.answer(|tx| copies::lose(tx, origin, &request))
+    }
+
+    async fn lost_artifacts(
+        &self,
+        origin: &str,
+        after: Option<&str>,
+    ) -> Result<LostArtifactPage, CallError> {
+        self.answer(|tx| copies::lost_artifacts(tx, origin, after, 2))
+    }
+
     async fn claim_tenure(
         &self,
         name: &str,
         claim: ReapLeaseClaim,
     ) -> Result<ReapLease, CallError> {
         let stall = {
-            let mut state = self.state.lock();
-            let count = state
-                .claims_by_holder
-                .entry(claim.holder.clone())
-                .or_insert(0);
+            let mut claims = self.claims_by_holder.lock();
+            let count = claims.entry(claim.holder.clone()).or_insert(0);
             *count += 1;
             let n = *count;
             let mut stalls = self.stalls.lock();
@@ -339,72 +451,23 @@ impl ControlStore for ModelStore {
             stall.reached.notify_one();
             stall.release.notified().await;
         }
-        let now = self.clock.now_ms();
-        let until = now + i64::try_from(claim.lease_ttl_secs * 1000).unwrap();
-        let mut state = self.state.lock();
-        let next = match state.tenures.get(name) {
-            Some(t) if t.lease_until > now && t.holder == claim.holder => Tenure {
-                lease_until: until.max(t.lease_until),
-                ..t.clone()
-            },
-            Some(t) if t.lease_until > now => t.clone(),
-            Some(t) => Tenure {
-                holder: claim.holder.clone(),
-                fence: t.fence + 1,
-                lease_until: until,
-            },
-            None => Tenure {
-                holder: claim.holder.clone(),
-                fence: 1,
-                lease_until: until,
-            },
-        };
-        state.tenures.insert(name.to_owned(), next.clone());
-        Ok(ReapLease::new(
-            name.to_owned(),
-            next.holder,
-            next.fence,
-            next.lease_until,
-            now,
-        ))
+        self.answer(|tx| tenures::claim(tx, name, &claim))
     }
 
     async fn condemnations(&self, origin: &str) -> Result<CondemnationList, CallError> {
-        let state = self.state.lock();
-        let mut out: Vec<Condemnation> = state
-            .condemnations
-            .iter()
-            .filter(|c| c.origin_id == origin && c.state != CondemnationState::Purged)
-            .cloned()
-            .collect();
-        if let Some(latest) = state
-            .condemnations
-            .iter()
-            .filter(|c| c.origin_id == origin && c.state == CondemnationState::Purged)
-            .max_by_key(|c| c.condemnation_id)
-        {
-            out.insert(0, latest.clone());
-        }
-        Ok(CondemnationList::new(out))
+        self.answer(|tx| condemnations::list(tx, origin))
     }
 
     async fn reached(
         &self,
-        _: &str,
+        origin: &str,
         query: ObjectReachQuery,
     ) -> Result<ObjectReachAnswer, CallError> {
         assert!(
             query.keys.len() <= 1000,
             "a reach question names at most 1,000 keys"
         );
-        let state = self.state.lock();
-        Ok(ObjectReachAnswer::new(
-            query
-                .keys
-                .into_iter()
-                .filter(|k| state.reached(k))
-                .collect(),
-        ))
+        self.answer(|tx| condemnations::reach(tx, origin, &query))
     }
 
     async fn record(
@@ -412,65 +475,7 @@ impl ControlStore for ModelStore {
         origin: &str,
         request: CondemnationRecordRequest,
     ) -> Result<Condemnation, CallError> {
-        assert!(request.candidates.len() <= 50_000);
-        let now = self.clock.now_ms();
-        let mut state = self.state.lock();
-        state.check_fence(origin, &request.holder, request.fence, now)?;
-        let unfinished: Vec<usize> = (0..state.condemnations.len())
-            .filter(|&i| state.condemnations[i].state != CondemnationState::Purged)
-            .collect();
-        for i in unfinished {
-            let c = &state.condemnations[i];
-            if c.holder == request.holder
-                && c.fence == request.fence
-                && c.listed_at == request.listed_at
-                && c.mode == request.mode
-            {
-                return Ok(c.clone());
-            }
-            if rank(request.mode) < rank(c.mode) {
-                state.give_up(i, now);
-                continue;
-            }
-            return Err(refuse("lifecycle_conflict", "a condemnation is unfinished"));
-        }
-        let candidates: Vec<String> = request
-            .candidates
-            .iter()
-            .filter(|k| !state.reached(k))
-            .cloned()
-            .collect();
-        let id = state
-            .condemnations
-            .iter()
-            .map(|c| c.condemnation_id)
-            .max()
-            .unwrap_or(0)
-            + 1;
-        if request.mode != CondemnationMode::DryRun {
-            for object in &candidates {
-                state.set_object(object, CopyState::Present, CopyState::Condemned);
-            }
-        }
-        let c = Condemnation::new(
-            origin.to_owned(),
-            id,
-            request.fence,
-            request.holder.clone(),
-            request.mode,
-            CondemnationState::Recorded,
-            request.listed_at,
-            candidates,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            false,
-            now,
-            None,
-            None,
-        );
-        state.condemnations.push(c.clone());
-        Ok(c)
+        self.answer(|tx| condemnations::record(tx, origin, &request))
     }
 
     async fn decide(
@@ -479,58 +484,15 @@ impl ControlStore for ModelStore {
         condemnation: u64,
         request: CondemnationDecisionRequest,
     ) -> Result<Condemnation, CallError> {
-        let now = self.clock.now_ms();
-        let mut state = self.state.lock();
-        let late = std::mem::take(&mut state.admit_before_decide);
-        state.admitted.extend(late);
-        state.check_fence(origin, &request.holder, request.fence, now)?;
-        let index = state
-            .condemnations
-            .iter()
-            .position(|c| c.condemnation_id == condemnation)
-            .ok_or_else(|| refuse("not_found", "no such condemnation"))?;
-        match state.condemnations[index].state {
-            CondemnationState::Decided => return Ok(state.condemnations[index].clone()),
-            CondemnationState::Purged => return Err(refuse("lifecycle_conflict", "purged")),
-            CondemnationState::Recorded => {}
+        for node in std::mem::take(&mut *self.admit_before_decide.lock()) {
+            self.admit(node);
         }
-        let mut admitted: Vec<String> = state
-            .admitted
-            .iter()
-            .map(|n| format!("{}/{}", n.instance.node_id, n.instance.instance_uid))
-            .collect();
-        admitted.sort();
-        let mut acknowledged: Vec<String> = request
-            .acknowledged
-            .iter()
-            .map(|n| format!("{}/{}", n.node_id, n.instance_uid))
-            .collect();
-        acknowledged.sort();
-        acknowledged.dedup();
-        if acknowledged != admitted {
-            return Err(refuse(
-                "lifecycle_conflict",
-                "the acknowledgements are not from exactly the admitted incarnations",
-            ));
+        let id = i64::try_from(condemnation).unwrap();
+        let decided = self.answer(|tx| condemnations::decide(tx, origin, id, &request))?;
+        for node in std::mem::take(&mut *self.admit_after_decide.lock()) {
+            self.admit(node);
         }
-        let candidates = state.condemnations[index].candidates.clone();
-        let mut doomed = Vec::new();
-        for object in candidates {
-            if request.claimed.contains(&object) || state.reached(&object) {
-                if state.condemnations[index].mode != CondemnationMode::DryRun {
-                    state.set_object(&object, CopyState::Condemned, CopyState::Present);
-                }
-            } else {
-                doomed.push(object);
-            }
-        }
-        state.decisions += 1;
-        let c = &mut state.condemnations[index];
-        c.doomed = doomed;
-        c.acknowledged = request.acknowledged;
-        c.state = CondemnationState::Decided;
-        c.decided_at = Some(now);
-        Ok(c.clone())
+        Ok(decided)
     }
 
     async fn purge(
@@ -539,43 +501,19 @@ impl ControlStore for ModelStore {
         condemnation: u64,
         request: CondemnationPurgeRequest,
     ) -> Result<Condemnation, CallError> {
-        let now = self.clock.now_ms();
-        let mut state = self.state.lock();
-        state.check_fence(origin, &request.holder, request.fence, now)?;
-        let index = state
-            .condemnations
-            .iter()
-            .position(|c| c.condemnation_id == condemnation)
-            .ok_or_else(|| refuse("not_found", "no such condemnation"))?;
-        let c = state.condemnations[index].clone();
-        if c.state == CondemnationState::Purged {
-            if c.deleted == request.deleted {
-                return Ok(c);
-            }
-            return Err(refuse("lifecycle_conflict", "purged"));
-        }
-        if !request.deleted {
-            state.give_up(index, now);
-            return Ok(state.condemnations[index].clone());
-        }
-        if c.state != CondemnationState::Decided || c.mode != CondemnationMode::Enforce {
-            return Err(refuse(
-                "lifecycle_conflict",
-                "only a decided enforce condemnation deletes",
-            ));
-        }
-        for object in &c.doomed {
-            state.set_object(object, CopyState::Condemned, CopyState::Deleted);
-        }
-        let c = &mut state.condemnations[index];
-        c.state = CondemnationState::Purged;
-        c.deleted = true;
-        c.purged_at = Some(now);
-        Ok(c.clone())
+        let id = i64::try_from(condemnation).unwrap();
+        self.answer(|tx| condemnations::purge(tx, origin, id, &request))
     }
 
     async fn admitted_nodes(&self) -> Result<Vec<AdmittedNode>, CallError> {
-        Ok(self.state.lock().admitted.clone())
+        let snapshot = self.answer(nodes::snapshot)?;
+        let admitted = snapshot.nodes.into_iter().filter(|node| node.admitted);
+        Ok(admitted
+            .map(|node| AdmittedNode {
+                instance: node.instance,
+                control_address: node.control_address,
+            })
+            .collect())
     }
 }
 
@@ -593,7 +531,7 @@ pub struct NodeModel {
     /// Objects the node may still read.
     pub claims: BTreeSet<String>,
     /// The condemnations it holds: origin and ID to candidates.
-    pub held: BTreeMap<(String, u64), (CondemnationMode, Vec<String>)>,
+    pub held: BTreeMap<(String, u64), (CondemnationMode, Vec<CondemnedObject>)>,
     pub forgotten: Vec<(String, u64)>,
 }
 
@@ -636,7 +574,7 @@ impl ModelNodes {
         let untrusted = n
             .held
             .values()
-            .any(|(_, candidates)| candidates.iter().any(|c| c == object));
+            .any(|(_, candidates)| candidates.iter().any(|c| c.key == object));
         if untrusted && !n.claims.contains(object) {
             return false;
         }
@@ -705,8 +643,8 @@ impl NodeFleet for ModelNodes {
                 let claimed = body
                     .candidates
                     .iter()
-                    .filter(|c| n.claims.contains(*c))
-                    .cloned()
+                    .map(|c| c.key.clone())
+                    .filter(|key| n.claims.contains(key))
                     .collect();
                 Ok(NodeCondemnationAck::new(node.instance.clone(), claimed))
             }
@@ -733,13 +671,13 @@ impl NodeFleet for ModelNodes {
     }
 }
 
-/// A cell: a directory origin, the store model, nodes, and collectors over them.
+/// A cell: a directory origin, the store, nodes, and collectors over them.
 pub struct Cell {
     pub dir: tempfile::TempDir,
     pub origin: Origin,
     pub directory: DirectoryOrigin,
     pub clock: Arc<TestClock>,
-    pub store: Arc<ModelStore>,
+    pub store: Arc<CellStore>,
     pub nodes: Arc<ModelNodes>,
 }
 
@@ -772,7 +710,7 @@ impl Cell {
         Cell {
             origin: Origin::Directory(directory.clone()),
             directory,
-            store: Arc::new(ModelStore::new(Arc::clone(&clock))),
+            store: Arc::new(CellStore::new(Arc::clone(&clock))),
             nodes: Arc::new(ModelNodes::default()),
             clock,
             dir,
@@ -793,7 +731,7 @@ impl Cell {
         &self,
         holder: &str,
         settings: CollectionSettings,
-    ) -> Collector<ModelStore, ModelNodes> {
+    ) -> Collector<CellStore, ModelNodes> {
         Collector::new(
             holder.to_owned(),
             settings,
@@ -804,7 +742,7 @@ impl Cell {
         )
     }
 
-    fn path(&self, copy: &CopyKey) -> PathBuf {
+    pub fn path_of(&self, copy: &CopyKey) -> PathBuf {
         self.directory.path_of(&copy.key()).unwrap()
     }
 
@@ -819,10 +757,21 @@ impl Cell {
         copy
     }
 
+    /// Uploads the root of every record that has none on the origin, which [`Cell::publish`] leaves
+    /// out: what a comparison with the origin reads.
+    pub async fn upload_roots(&self) {
+        for root in self.store.roots() {
+            if !self.exists(&root) {
+                let bytes = Bytes::from_static(b"root");
+                self.origin.put(&root.key(), bytes).await.unwrap();
+            }
+        }
+    }
+
     pub fn set_age(&self, copy: &CopyKey, age: Duration) {
         let file = std::fs::File::options()
             .write(true)
-            .open(self.path(copy))
+            .open(self.path_of(copy))
             .unwrap();
         // Upload times are on the cell's clock, as the collectors read it.
         file.set_modified(from_unix_ms(self.clock.now_ms()) - age)
@@ -832,24 +781,15 @@ impl Cell {
     /// Makes every stored copy older by `by`.
     pub fn age_all(&self, by: Duration) {
         for copy in self.stored() {
-            let path = self.path(&copy);
+            let path = self.path_of(&copy);
             let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
             let file = std::fs::File::options().write(true).open(&path).unwrap();
             file.set_modified(modified - by).unwrap();
         }
     }
 
-    pub fn uploaded_ms(&self, copy: &CopyKey) -> i64 {
-        unix_ms(
-            std::fs::metadata(self.path(copy))
-                .unwrap()
-                .modified()
-                .unwrap(),
-        )
-    }
-
     pub fn exists(&self, copy: &CopyKey) -> bool {
-        self.path(copy).exists()
+        self.path_of(copy).exists()
     }
 
     /// Every copy the origin holds.
@@ -879,8 +819,7 @@ impl Cell {
         let mut age = age_if_new;
         loop {
             let copy = self.upload(name, age).await;
-            let uploaded = self.uploaded_ms(&copy);
-            if let Ok(id) = self.store.ready(&[], &[(copy, uploaded)]) {
+            if let Ok(id) = self.store.ready(&[], &[copy]) {
                 return (id, copy);
             }
             // The store refused the copy: a new upload, under a new key.
@@ -888,7 +827,7 @@ impl Cell {
         }
     }
 
-    pub async fn round(&self, collector: &Collector<ModelStore, ModelNodes>) -> RoundReport {
+    pub async fn round(&self, collector: &Collector<CellStore, ModelNodes>) -> RoundReport {
         collector.round().await.unwrap()
     }
 

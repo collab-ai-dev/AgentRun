@@ -2,34 +2,44 @@
 //! caller authorized by the replica's own tables and its rate checked by the replica's own
 //! limiter. The facade holds no state, no limiter and no credential store of its own.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use agentrun_api::models as public;
 use agentrun_cp_e2b::{
-    Caller, FacadeBackend, KeyEntry, KeyRing, NativeError, NativeListQuery, PauseOutcome,
-    RateDecision, RateGroup, ResolvedTemplate,
+    Caller, E2bKey, FacadeBackend, NativeError, NativeListQuery, PauseOutcome, RateDecision,
+    RateGroup, ResolvedTemplate, Startup, create::restore,
 };
 use agentrun_domain::{IdempotencyKey, TemplatePin};
 use agentrun_error::{OperationKind, PublicCode};
 use agentrun_identity::{SandboxId, TemplateVersion};
+use parking_lot::Mutex;
 
+use crate::answer::same_shape;
 use crate::auth::Auth;
 use crate::catalog::Catalog;
 use crate::clock::Clock;
 use crate::error::{ApiError, native};
+use crate::metrics::{FacadeStart, REPLICA_METRICS};
 use crate::policy::TenantCaller;
+use crate::rate::InFlight;
 use crate::service::{ApiService, ListQuery, Paused};
 use crate::tools::ToolsCatalog;
 
 /// The API server's side of the E2B facade.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct FacadeService {
     service: Arc<ApiService>,
     auth: Arc<Auth>,
     catalog: Arc<Catalog>,
     tools: Arc<ToolsCatalog>,
     clock: Arc<dyn Clock>,
+    unknown_fields: Mutex<BTreeSet<String>>,
 }
+
+/// The fields no qualified SDK release sends whose names the replica keeps. A client names them, so past
+/// this many it counts them and logs no more.
+const UNKNOWN_FIELDS_KEPT: usize = 32;
 
 const OTHER: OperationKind = OperationKind::Other;
 
@@ -48,6 +58,7 @@ impl FacadeService {
             catalog,
             tools,
             clock,
+            unknown_fields: Mutex::default(),
         }
     }
 
@@ -63,23 +74,22 @@ fn other(error: ApiError) -> NativeError {
 }
 
 impl FacadeBackend for FacadeService {
-    fn key_ring(&self) -> Arc<KeyRing> {
-        Arc::clone(&self.auth.tables().e2b)
-    }
+    type Place = InFlight;
 
-    fn authorize(&self, key: &KeyEntry) -> Result<Caller, NativeError> {
-        let caller = self
-            .auth
-            .tenant_of(key.tenant, key.credential_epoch)
-            .map_err(other)?;
-        Ok(Caller {
+    fn authorize(&self, key: &E2bKey) -> Result<Option<Caller>, NativeError> {
+        let caller = self.auth.facade_tenant(key).map_err(other)?;
+        Ok(caller.map(|caller| Caller {
             tenant: caller.tenant,
             credential_epoch: caller.epoch,
-        })
+        }))
     }
 
     fn check_rate(&self, caller: &Caller, group: RateGroup) -> RateDecision {
         self.auth.check_rate(caller.tenant, group)
+    }
+
+    fn enter(&self, caller: &Caller, group: RateGroup) -> Result<InFlight, NativeError> {
+        self.auth.enter(caller.tenant, group).map_err(other)
     }
 
     fn now_unix_ms(&self) -> u64 {
@@ -117,18 +127,56 @@ impl FacadeBackend for FacadeService {
             envd_version: image
                 .and_then(|i| i.envd_version.clone())
                 .unwrap_or_default(),
-            // A create of a version with a ready startup checkpoint restores it, as a native
-            // startup restore does.
-            startup_ready: crate::create::has_ready_startup(&record),
+            startup: self
+                .service
+                .creator()
+                .startup_of(
+                    &self.caller(caller)?,
+                    &record,
+                    &restore(template.to_string()),
+                )
+                .map_err(other)?,
+            mount_slots: record
+                .mount_slots
+                .as_ref()
+                .map(|slots| same_shape("mount slots", slots))
+                .transpose()
+                .map_err(other)?
+                .unwrap_or_default(),
         })
     }
 
-    async fn default_network(
+    fn refuses_field(&self, field: &str) {
+        REPLICA_METRICS.e2b_unknown_fields_total.inc();
+        let mut seen = self.unknown_fields.lock();
+        if seen.len() < UNKNOWN_FIELDS_KEPT && seen.insert(field.to_owned()) {
+            tracing::info!(
+                field,
+                qualified = agentrun_cp_e2b::QUALIFIED_SDK,
+                "a request through the E2B facade has a field its qualified SDK release does not send"
+            );
+        }
+    }
+
+    fn starts_from(&self, startup: Startup) {
+        let from = match startup {
+            Startup::Restorable => FacadeStart::Startup,
+            Startup::Unprepared => FacadeStart::Unprepared,
+            Startup::OtherNetwork => FacadeStart::OtherNetwork,
+            Startup::NoNode => FacadeStart::NoNode,
+        };
+        REPLICA_METRICS.e2b_starts_total.with(from).inc();
+    }
+
+    fn default_network(
         &self,
-        _caller: &Caller,
-        _source: &public::CreateSource,
+        caller: &Caller,
+        source: &public::CreateSource,
     ) -> Result<public::NetworkInput, NativeError> {
-        Ok(crate::create::default_network())
+        self.service
+            .creator()
+            .network_of(caller.tenant, source)
+            .map_err(other)
     }
 
     async fn create(
@@ -272,7 +320,10 @@ impl FacadeBackend for FacadeService {
         let caller = self.caller(caller)?;
         self.service
             .read_document::<agentrun_internal_api::models::SandboxUsage, _>(
-                &caller, sandbox, "usage", "",
+                &caller,
+                sandbox,
+                "usage",
+                &[],
             )
             .await
             .map_err(other)

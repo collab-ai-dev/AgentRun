@@ -49,6 +49,7 @@ fn import_of(node: &FakeNode, artifact: ArtifactId) -> PeerImport {
             instance: "peer-1".to_owned(),
             addresses: vec!["127.0.0.1:7000".parse().unwrap()],
         },
+        sole_source: false,
         limits: ImportLimits {
             objects: 16,
             bytes: 1 << 20,

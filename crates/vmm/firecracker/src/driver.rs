@@ -44,7 +44,7 @@ use agentrun_vmm_driver::{
     BalloonRequest, Capture, CaptureForm, CaptureRequest, Checkpointed, CreateRequest, Driver,
     DriverError, Ended, ExitStatus, ExitWatch, HandleBack, MemorySource, MetricSample, ProbeLine,
     ProbeReport, ResizeRequest, Resized, RestoreRequest, Result, RootCut, Round, RoundRequest,
-    ShedRequest, SnapshotDescription, StartRequest, StartStep, StepLaps, VmShape, VmUsage,
+    ShedRequest, SnapshotDescription, StartRequest, StartStep, StepLaps, UsageRead, VmShape,
 };
 use agentrun_vmm_ir::{
     CapabilityMatrix, HostPath, HostProofs, MemoryState, OwnerManifest, RestoreFormatKey,
@@ -906,13 +906,21 @@ impl FirecrackerDriver {
             }
             inner
                 .api()
-                .call(call, &[], self.config.timeouts.control)
+                .call(call, &[], self.boot_bound(call))
                 .map_err(|error| self.abandon(&Self::parts(&inner), "create", error))?;
         }
         inner.state.lock().phase = Phase::Running;
         laps.lap(StartStep::Configure);
         tracing::debug!(backend_id = %inner.backend_id, %op, "booted");
         Ok(FirecrackerVm { inner })
+    }
+
+    /// The bound of one of a boot's requests: the last of them reads the guest's kernel.
+    pub(crate) fn boot_bound(&self, call: &ApiCall) -> Duration {
+        match call {
+            ApiCall::InstanceStart => self.config.timeouts.boot,
+            _ => self.config.timeouts.control,
+        }
     }
 
     fn load(&self, op: OperationId, request: &RestoreRequest<'_>) -> Result<FirecrackerVm> {
@@ -1527,8 +1535,9 @@ impl Driver for FirecrackerDriver {
         vm.inner.process.exit_fd()
     }
 
-    fn vm_usage(&self, vm: &FirecrackerVm) -> Option<VmUsage> {
-        self.host.usage(&vm.inner.leaf)
+    fn vm_usage(&self, vm: &FirecrackerVm) -> Option<UsageRead> {
+        let (host, leaf) = (Arc::clone(&self.host), vm.inner.leaf.clone());
+        Some(UsageRead::new(move || host.usage(&leaf)))
     }
 
     fn vm_oom_kills(&self, vm: &FirecrackerVm) -> Option<u64> {

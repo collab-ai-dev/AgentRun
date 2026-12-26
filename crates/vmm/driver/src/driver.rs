@@ -356,11 +356,44 @@ pub struct JailClaim<'a> {
     pub queues: Vec<BorrowedEndpoint<'a>>,
 }
 
-/// What the VM uses now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What the VM uses now. The counters are the VMM's: another VMM of the sandbox counts from zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VmUsage {
     pub cpu_usec: u64,
     pub memory_bytes: u64,
+    /// The most memory the VMM had; none where the host does not keep it.
+    pub memory_peak_bytes: Option<u64>,
+    /// None where the host does not count it.
+    pub io: Option<VmIo>,
+}
+
+/// The bytes a VMM read from its devices and wrote to them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmIo {
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+}
+
+/// A reading of what a VM uses, which needs its handle no more: whoever holds a lock for the
+/// handle reads after it let go of it. None where the VMM is gone, or its host says nothing.
+pub struct UsageRead(Box<dyn FnOnce() -> Option<VmUsage> + Send>);
+
+impl UsageRead {
+    /// A reading that `read` takes.
+    pub fn new(read: impl FnOnce() -> Option<VmUsage> + Send + 'static) -> Self {
+        UsageRead(Box::new(read))
+    }
+
+    /// Reads. It may block.
+    pub fn read(self) -> Option<VmUsage> {
+        (self.0)()
+    }
+}
+
+impl fmt::Debug for UsageRead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UsageRead").finish_non_exhaustive()
+    }
 }
 
 /// One host feature the driver probed.
@@ -435,8 +468,8 @@ pub trait Driver: Send + Sync {
         None
     }
 
-    /// What the VM uses now.
-    fn vm_usage(&self, vm: &Self::Vm) -> Option<VmUsage> {
+    /// The reading of what the VM uses; none where the backend has none.
+    fn vm_usage(&self, vm: &Self::Vm) -> Option<UsageRead> {
         let _ = vm;
         None
     }

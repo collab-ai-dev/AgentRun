@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_cp_placement::client::{CallOutcome, NodeClient};
-use agentrun_cp_placement::engine::{CreateKind, PlaceRequest, Reason, StockTake};
+use agentrun_cp_placement::engine::{Born, CreateKind, PlaceRequest, Reason, StockTake};
 use agentrun_cp_placement::worker::{PlacementWorker, WorkerConfig, WorkerParts};
 use agentrun_identity::{OperationId, SchedulerInstanceId, Uuid};
 use agentrun_placement_wire::placement::v1 as wire;
@@ -48,6 +48,7 @@ fn request(n: u8, memory: u64) -> PlaceRequest {
         tenant: tenant(),
         arrival,
         not_after: arrival.plus(10_000),
+        queue_until: UnixMs(u64::MAX),
         request: ResourceVector::of(&[("memory", memory), ("sandbox", 1)]).unwrap(),
         meanings: Vec::new(),
         constraints: PlacementConstraints::default(),
@@ -55,6 +56,10 @@ fn request(n: u8, memory: u64) -> PlaceRequest {
         kind: CreateKind::Create { stock: None },
     }
 }
+
+/// A small create goes to the first of these: it stays below the level every node fills to before
+/// any other is filled further.
+const FIRST_AND_SECOND: [(&str, u64); 2] = [("node-a", 0), ("node-b", 100)];
 
 struct Cell {
     worker: PlacementWorker<FakeDialer>,
@@ -90,7 +95,7 @@ async fn cell(nodes: &[(&str, u64)], settings: PlacementSettings) -> Cell {
         },
     )
     .unwrap();
-    worker.supervise_now().await;
+    worker.supervise_now();
     let expected = nodes.len();
     eventually(|| worker.connected().len() == expected && worker.is_ready()).await;
     Cell {
@@ -109,7 +114,7 @@ async fn a_channel_opens_with_the_hello_and_the_node_control_token() {
     assert_eq!(hello.scheduler_instance_id, scheduler().to_string());
     assert_eq!(hello.version.unwrap().major, 1);
     assert!(hello.stream_epoch > 0);
-    assert_eq!(hello.sections.len(), 10);
+    assert_eq!(hello.sections.len(), 9);
     assert_eq!(
         node.seen(|seen| seen.tokens[0].clone()),
         Some(format!("Bearer {}", token_of(&node.key())))
@@ -142,18 +147,16 @@ async fn a_create_is_placed_directly() {
 
 #[tokio::test]
 async fn a_refusal_sends_the_create_to_another_node() {
-    let cell = cell(&[("node-a", 0), ("node-b", 0)], settings()).await;
+    let cell = cell(&FIRST_AND_SECOND, settings()).await;
     cell.nodes[0].on_create(OnCreate::Reject(wire::RejectionCode::CapacityUnavailable));
     for n in 1..=4 {
-        let before = cell.nodes[0].seen(|seen| seen.try_creates.len());
-        let placed = cell.worker.place(request(n, 64)).await.unwrap();
+        let placed = cell.worker.place(request(n, 16)).await.unwrap();
         assert_eq!(placed.node, cell.nodes[1].key());
-        let refused = cell.nodes[0].seen(|seen| seen.try_creates.len()) - before;
-        // A create node-a refused came back to the queue and was admitted again.
-        assert_eq!(placed.generation.get(), 1 + refused as u64);
+        // The first came back to the queue and was admitted again; for the others of the shape its
+        // refusal is remembered.
+        assert_eq!(placed.generation.get(), if n == 1 { 2 } else { 1 });
     }
-    // node-a refused one create of the shape at most: its refusal is remembered.
-    assert!(cell.nodes[0].seen(|seen| seen.try_creates.len()) <= 1);
+    assert_eq!(cell.nodes[0].seen(|seen| seen.try_creates.len()), 1);
 }
 
 #[tokio::test]
@@ -181,15 +184,15 @@ async fn a_guest_fault_fails_and_a_host_fault_is_retried() {
     assert!(matches!(why.reason, Reason::Failed { .. }));
     assert_eq!(why.attempts, vec![single.nodes[0].key()]);
 
-    let pair = cell(&[("node-a", 0), ("node-b", 0)], settings()).await;
+    let pair = cell(&FIRST_AND_SECOND, settings()).await;
     pair.nodes[0].on_create(OnCreate::Fail(wire::FailureClass::HostFault));
     for n in 2..=4 {
-        let before = pair.nodes[0].seen(|seen| seen.try_creates.len());
-        let placed = pair.worker.place(request(n, 64)).await.unwrap();
+        let placed = pair.worker.place(request(n, 16)).await.unwrap();
         assert_eq!(placed.node, pair.nodes[1].key());
-        let faulted = pair.nodes[0].seen(|seen| seen.try_creates.len()) - before;
-        assert_eq!(placed.generation.get(), 1 + faulted as u64);
+        // A node that failed one is behind the other for those that follow.
+        assert_eq!(placed.generation.get(), if n == 2 { 2 } else { 1 });
     }
+    assert_eq!(pair.nodes[0].seen(|seen| seen.try_creates.len()), 1);
 }
 
 #[tokio::test]
@@ -205,36 +208,23 @@ async fn a_create_a_node_took_and_then_failed_for_its_host_goes_to_another_node(
     ));
     // Every node failed it after taking it: a host fault, never an internal error.
     let why = pair.worker.place(request(1, 64)).await.unwrap_err();
-    assert!(
-        matches!(
-            why.reason,
-            Reason::Unplaced(Unplaced::HostFaults) | Reason::DeadlineExceeded
-        ),
-        "{:?}",
-        why.reason
-    );
+    assert_eq!(why.reason, Reason::Unplaced(Unplaced::HostFaults));
     let alone = cell(&[("node-a", 0)], settings()).await;
     alone.nodes[0].on_create(OnCreate::CreatingThenFail(
         Duration::from_millis(300),
         wire::FailureClass::HostFault,
     ));
     let why = alone.worker.place(request(3, 64)).await.unwrap_err();
-    assert!(
-        matches!(
-            why.reason,
-            Reason::Unplaced(Unplaced::HostFaults) | Reason::DeadlineExceeded
-        ),
-        "alone: {:?}",
-        why.reason
-    );
-    let single = cell(&[("node-a", 0), ("node-b", 0)], settings()).await;
+    assert_eq!(why.reason, Reason::Unplaced(Unplaced::HostFaults));
+    let single = cell(&FIRST_AND_SECOND, settings()).await;
     single.nodes[0].on_create(OnCreate::CreatingThenFail(
         Duration::from_millis(300),
         wire::FailureClass::HostFault,
     ));
     single.nodes[1].on_create(OnCreate::CreatingThenReady(Duration::from_millis(50)));
-    let placed = single.worker.place(request(2, 64)).await.unwrap();
+    let placed = single.worker.place(request(2, 16)).await.unwrap();
     assert_eq!(placed.node, single.nodes[1].key());
+    assert_eq!(placed.generation.get(), 2);
 }
 
 #[tokio::test]
@@ -243,6 +233,7 @@ async fn a_creating_create_is_settled_by_the_node_push() {
     cell.nodes[0].on_create(OnCreate::CreatingThenReady(Duration::from_millis(50)));
     let placed = cell.worker.place(request(1, 64)).await.unwrap();
     assert_eq!(placed.node, cell.nodes[0].key());
+    assert!(cell.nodes[0].seen(|seen| seen.queries.is_empty()));
 }
 
 #[tokio::test]
@@ -308,7 +299,7 @@ async fn an_offer_of_idle_stock_is_redeemed_by_one_take_of_the_sandbox_it_names(
         }),
     };
     let placed = cell.worker.place(request).await.unwrap();
-    assert!(placed.from_stock);
+    assert_eq!(placed.born, Born::Stock);
     assert_eq!(placed.sandbox, support::idle_stock());
     let mut takes = Vec::new();
     for node in &cell.nodes {
@@ -361,7 +352,8 @@ async fn tickets_that_bring_no_offer_are_tried_again_until_the_deadline() {
         .iter()
         .map(|node| node.seen(|seen| seen.tickets.len()))
         .sum();
-    assert!(tickets >= 3, "{tickets} tickets");
+    // Three at once, and three again at each re-probe.
+    assert!(tickets >= 6, "{tickets} tickets");
 }
 
 #[tokio::test]
@@ -373,7 +365,13 @@ async fn refused_tickets_return_the_create_at_once() {
     let mut short = request(1, 64);
     short.not_after = short.arrival.plus(500);
     let outcome = cell.worker.place(short).await;
-    assert!(outcome.is_err());
+    assert_eq!(outcome.unwrap_err().reason, Reason::DeadlineExceeded);
+    // A create that waited for its re-probe asks twice in that time, and one that asks the same
+    // three in every round never comes to the fourth. Each is left alone for the shortest wait.
+    for node in &cell.nodes {
+        let tickets = node.seen(|seen| seen.tickets.len());
+        assert!((3..=6).contains(&tickets), "{tickets} at {}", node.key());
+    }
 }
 
 #[tokio::test]
@@ -395,18 +393,162 @@ async fn a_caller_that_leaves_cancels_and_a_late_sandbox_is_a_stray() {
 }
 
 #[tokio::test]
+async fn a_placed_sandbox_its_caller_does_not_accept_is_a_stray_and_an_accepted_one_is_none() {
+    let cell = cell(&[("node-a", 0)], settings()).await;
+    cell.worker.place(request(1, 16)).await.unwrap().accept();
+    let unused = cell.worker.place(request(2, 16)).await.unwrap();
+    assert!(cell.strays.strays.lock().is_empty());
+    let expected = (unused.node.clone(), operation(2), unused.sandbox);
+    drop(unused);
+    assert_eq!(*cell.strays.strays.lock(), [expected]);
+}
+
+#[tokio::test]
+async fn callers_that_leave_at_any_moment_leave_no_sandbox_nobody_ends() {
+    let mut settings = settings();
+    settings.round_interval_ms = 1;
+    let cell = Arc::new(cell(&[("node-a", 0)], settings).await);
+    cell.nodes[0].on_create(OnCreate::Slow(Duration::from_millis(4)));
+    let mut callers = Vec::new();
+    for n in 1..=200u8 {
+        let cell = Arc::clone(&cell);
+        // The node answers at about the time the caller leaves.
+        let stays = Duration::from_micros(u64::from(n) * 60);
+        callers.push(async move {
+            let place = cell.worker.place(request(n, 1));
+            let placed = tokio::time::timeout(stays, place).await;
+            placed.is_ok_and(|placed| {
+                let placed = placed.unwrap();
+                placed.accept();
+                true
+            })
+        });
+    }
+    let mut accepted = std::collections::BTreeSet::new();
+    for (n, caller) in callers.into_iter().enumerate() {
+        if caller.await {
+            accepted.insert(operation(u8::try_from(n + 1).unwrap()));
+        }
+    }
+    assert!(accepted.len() < 200, "nobody left");
+    // Each sandbox the node was asked for is a caller's, or a stray, or was cancelled there.
+    eventually(|| {
+        let strays = cell.strays.strays.lock();
+        let cancels = cell.nodes[0].seen(|seen| {
+            let cancels = seen.cancels.iter().map(|cancel| &cancel.operation_id);
+            cancels.cloned().collect::<std::collections::BTreeSet<_>>()
+        });
+        let asked = cell.nodes[0].seen(|seen| {
+            let asked = seen.try_creates.iter().map(|create| &create.operation_id);
+            asked.cloned().collect::<Vec<_>>()
+        });
+        asked.iter().all(|op| {
+            accepted.iter().any(|taken| taken.to_string() == *op)
+                || cancels.contains(op)
+                || strays.iter().any(|(_, stray, _)| stray.to_string() == *op)
+        })
+    })
+    .await;
+    {
+        let strays = cell.strays.strays.lock();
+        assert!(strays.iter().all(|(_, op, _)| !accepted.contains(op)));
+    }
+    // Whoever holds something for a create is told that nothing of it is in doubt any more.
+    for n in 1..=200 {
+        let end = cell.worker.ended(operation(n));
+        let end = tokio::time::timeout(Duration::from_secs(10), end).await;
+        assert_eq!(end, Ok(true));
+    }
+}
+
+#[tokio::test]
 async fn a_node_that_leaves_the_membership_is_detached() {
     let cell = cell(&[("node-a", 0), ("node-b", 0)], settings()).await;
     cell.membership.set(&[cell.nodes[1].key()]);
-    cell.worker.supervise_now().await;
+    cell.worker.supervise_now();
     eventually(|| cell.worker.connected() == vec![cell.nodes[1].key()]).await;
     let placed = cell.worker.place(request(1, 64)).await.unwrap();
     assert_eq!(placed.node, cell.nodes[1].key());
 }
 
 #[tokio::test]
+async fn a_node_that_is_reached_elsewhere_now_is_dialled_there() {
+    let cell = cell(&[("node-a", 0)], settings()).await;
+    let node = &cell.nodes[0];
+    let hellos = || node.seen(|seen| seen.hellos.len());
+    // The same address again changes nothing.
+    cell.membership.set(&[node.key()]);
+    cell.worker.supervise_now();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(hellos(), 1);
+    let elsewhere = "elsewhere:7443".to_owned();
+    cell.membership.set_addressed(&[(node.key(), elsewhere)]);
+    cell.worker.supervise_now();
+    eventually(|| hellos() == 2 && cell.worker.is_ready()).await;
+    assert!(cell.worker.place(request(1, 64)).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_replica_that_starts_dials_a_bounded_number_at_once_and_the_unreachable_seldom() {
+    let dialer = FakeDialer::default();
+    let membership = Arc::new(FakeMembership::default());
+    let nodes: Vec<FakeNode> = (0..200)
+        .map(|n| FakeNode::new(&format!("node-{n}"), 0))
+        .collect();
+    // Half of them are there.
+    let (there, away) = nodes.split_at(100);
+    for node in there {
+        dialer.add(node);
+    }
+    membership.set(&nodes.iter().map(FakeNode::key).collect::<Vec<_>>());
+    let mut config = WorkerConfig::new(scheduler(), DomainId::default_domain());
+    config.supervise_every = Duration::from_millis(20);
+    let (dials, most_open) = (Arc::clone(&dialer.dials), Arc::clone(&dialer.most_open));
+    let worker = PlacementWorker::start(
+        config,
+        WorkerParts {
+            dialer,
+            keyring: Arc::new(NodeTokens),
+            membership,
+            clock: clock(),
+            strays: None,
+        },
+    )
+    .unwrap();
+    eventually(|| worker.connected().len() == there.len()).await;
+    // The supervisor looks 25 times more; the pause of a node that is away doubles at each dial.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let dials = dials.lock();
+    let of = |node: &FakeNode| dials.iter().filter(|key| **key == node.key()).count();
+    assert!(there.iter().all(|node| of(node) == 1));
+    assert!(away.iter().all(|node| (1..=8).contains(&of(node))));
+    let most = most_open.load(std::sync::atomic::Ordering::Relaxed);
+    assert!((2..=64).contains(&most), "{most} dials at once");
+}
+
+#[tokio::test]
+async fn a_node_that_leaves_hears_that_the_create_it_took_goes_on_elsewhere() {
+    let cell = Arc::new(cell(&[("node-a", 0)], settings()).await);
+    cell.nodes[0].on_create(OnCreate::CreatingThenReady(Duration::from_secs(60)));
+    let placing = Arc::clone(&cell);
+    let placed = tokio::spawn(async move { placing.worker.place(request(1, 64)).await });
+    eventually(|| cell.nodes[0].seen(|seen| !seen.try_creates.is_empty())).await;
+    cell.membership.set(&[]);
+    cell.worker.supervise_now();
+    // Its channel is closed by the time the engine gives the attempt up.
+    eventually(|| cell.worker.connected().is_empty()).await;
+    eventually(|| cell.nodes[0].seen(|seen| !seen.cancels.is_empty())).await;
+    placed.abort();
+}
+
+#[tokio::test]
 async fn a_channel_the_node_ends_is_dialled_again_with_a_rising_epoch() {
     let cell = cell(&[("node-a", 0)], settings()).await;
+    // How long ago it was heard is known while it has a channel and after that ended; of a node
+    // that never had one, nothing is.
+    let silent = |node: &FakeNode| cell.worker.silent_for(&node.key());
+    assert!(silent(&cell.nodes[0]).unwrap() < Duration::from_secs(60));
+    assert_eq!(silent(&FakeNode::new("node-z", 0)), None);
     let first = cell.nodes[0].seen(|seen| seen.hellos[0].stream_epoch);
     cell.nodes[0].end_channel();
     eventually(|| cell.nodes[0].seen(|seen| seen.hellos.len() >= 2)).await;
@@ -417,23 +559,17 @@ async fn a_channel_the_node_ends_is_dialled_again_with_a_rising_epoch() {
 }
 
 #[tokio::test]
-async fn a_request_no_node_holds_is_unsupported_and_limits_refuse_at_once() {
+async fn a_request_no_node_holds_is_unsupported_and_one_past_its_time_is_not_sent() {
     let cell = cell(&[("node-a", 0)], settings()).await;
     let why = cell.worker.place(request(1, 1_000)).await.unwrap_err();
     assert_eq!(why.reason, Reason::Unsupported);
     assert!(why.attempts.is_empty());
-    cell.worker
-        .set_terms(
-            tenant(),
-            agentrun_scheduling::TenantTerms {
-                max_queued_operations: 1,
-                ..agentrun_scheduling::TenantTerms::default()
-            },
-        )
-        .unwrap();
     let mut late = request(2, 64);
     late.not_after = UnixMs(1);
-    assert!(cell.worker.place(late).await.is_err());
+    let why = cell.worker.place(late).await.unwrap_err();
+    let refused = matches!(why.reason, Reason::Rejected { by_node: false, .. });
+    assert!(refused, "{:?}", why.reason);
+    assert!(cell.nodes[0].seen(|seen| seen.try_creates.is_empty()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -544,6 +680,31 @@ async fn a_call_waits_no_longer_than_the_create_has_left() {
     assert!(begun.elapsed() < Duration::from_secs(5));
     let asked = node.seen(|seen| (seen.try_creates[0].budget_ms, seen.queries.len()));
     assert!(asked.0 <= 200 && asked.1 >= 1, "{asked:?}");
+}
+
+#[tokio::test]
+async fn a_node_that_never_answers_delays_no_create_of_another() {
+    let mut patient = settings();
+    patient.node_request_timeout_ms = 30_000;
+    let cell = cell(&[("node-a", 0), ("node-b", 0)], patient).await;
+    for node in &cell.nodes {
+        node.on_create(OnCreate::Slow(Duration::from_secs(20)));
+    }
+    let asked = |node: &FakeNode| node.seen(|seen| !seen.try_creates.is_empty());
+    let other = async {
+        eventually(|| cell.nodes.iter().any(asked)).await;
+        let hung = cell.nodes.iter().position(asked).unwrap();
+        let free = &cell.nodes[1 - hung];
+        free.on_create(OnCreate::Ready);
+        // Only the other node has this much left.
+        let place = cell.worker.place(request(2, 224));
+        let placed = tokio::time::timeout(Duration::from_secs(5), place).await;
+        assert_eq!(placed.unwrap().unwrap().node, free.key());
+    };
+    tokio::select! {
+        ended = cell.worker.place(request(1, 64)) => panic!("nothing answered it: {ended:?}"),
+        () = other => {}
+    }
 }
 
 #[tokio::test]

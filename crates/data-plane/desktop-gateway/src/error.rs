@@ -66,10 +66,8 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("the listener failed"))]
-    Serve {
-        #[snafu(source)]
-        error: std::io::Error,
+    #[snafu(display("a setting changed that needs a restart"))]
+    NeedsRestart {
         #[snafu(implicit)]
         location: Location,
     },
@@ -81,12 +79,11 @@ impl ErrorExt for Error {
             Error::Listen { source, .. } => source.status_code(),
             Error::Metrics { source, .. } => source.status_code(),
             Error::OwnerClient { error, .. } => error.status_code(),
-            Error::Read { .. } | Error::Serve { .. } => {
-                StatusCode::Public(PublicCode::Internal.answer())
-            }
-            Error::Parse { .. } | Error::Setting { .. } | Error::Assets { .. } => {
-                StatusCode::Public(PublicCode::InvalidRequest.answer())
-            }
+            Error::Read { .. } => StatusCode::Public(PublicCode::Internal.answer()),
+            Error::Parse { .. }
+            | Error::Setting { .. }
+            | Error::Assets { .. }
+            | Error::NeedsRestart { .. } => StatusCode::Public(PublicCode::InvalidRequest.answer()),
         }
     }
 

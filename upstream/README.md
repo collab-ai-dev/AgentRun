@@ -24,7 +24,7 @@ import plus its patch series applied in order.**
 |---|---|
 | `series` | The patch file names in apply order, one a line; `#` starts a comment |
 | `NNNN-<slug>.patch` | `git format-patch` output: a `From: AgentRun <agentrun@invalid>` header, a subject, a message saying what the change does and why, then the diff with paths relative to the tree's root (`a/src/vmm/...`), applying with `git apply -p1` in order. Numbered from 0001, contiguous, in series order |
-| `tests` | The upstream-tests gate's input: one selection a line, `<package> <test filter> [cargo test option...]` (for example `vmm local_cow --features local-cow`). A non-empty series with no test listed fails: a suite that runs no test fails, and so does a selection that matches no test |
+| `tests` | The upstream-tests gate's input: one selection a line, `<package> <test filter> [cargo test option...]` (for example `vmm local_cow --features local-cow`). A non-empty series with no test listed fails: a suite that runs no test fails, and so does a selection that matches no test. A line that starts with `[aarch64]` or `[x86_64]` runs on that architecture only |
 | `staged` | The first-party packages the staged build links by path, one a line (`agentrun-cow`) |
 
 Each kernel patch's message names the tag and the commit above.

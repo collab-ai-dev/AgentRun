@@ -6,10 +6,10 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::backend::{SqlResult, enum_col, opt_text_col, schema, text_col, u64_col, u64_param};
 use crate::body::JsonBody;
 use crate::record::{
-    ArchiveRow, ArtifactRow, CondemnationRow, CustodyCheckpointRow, CustodyRow, EncodeOwner,
-    KeptCopyRow, MemoryEncodeRow, MountAttachmentRow, MountPinRow, MountSessionRow,
-    NodeIdentityRow, PublicationIntentRow, ReplicaRow, RootfsCutRow, RootfsHeadRow,
-    RootfsObjectRow, TemplateRow,
+    ArchiveClass, ArchiveRow, ArtifactRow, CondemnationRow, CustodyCheckpointRow, CustodyRow,
+    EncodeOwner, FailureReportRow, KeptCopyRow, MemoryEncodeRow, MountAttachmentRow, MountPinRow,
+    MountSessionRow, NodeIdentityRow, PublicationIntentRow, ReplicaRow, RootfsCutRow,
+    RootfsHeadRow, RootfsObjectRow, TemplateRow,
 };
 
 fn body(row: &Row<'_>, index: usize) -> SqlResult<JsonBody> {
@@ -161,7 +161,8 @@ pub(crate) fn identities(conn: &Connection) -> SqlResult<Vec<NodeIdentityRow>> {
 
 // ---------------------------------------------------------------- archives
 
-const ARCHIVE: &str = "SELECT sandbox_id, artifact_id, stage, attempt, next_at, body FROM archives";
+const ARCHIVE: &str =
+    "SELECT sandbox_id, artifact_id, stage, attempt, next_at, body, class FROM archives";
 
 fn archive(row: &Row<'_>) -> SqlResult<ArchiveRow> {
     Ok(ArchiveRow {
@@ -171,16 +172,18 @@ fn archive(row: &Row<'_>) -> SqlResult<ArchiveRow> {
         attempt: row.get(3)?,
         next_at_ms: row.get(4)?,
         body: body(row, 5)?,
+        class: ArchiveClass::of_number(row.get(6)?),
     })
 }
 
 pub(crate) fn put_archive(conn: &Connection, row: &ArchiveRow) -> SqlResult<()> {
     conn.prepare_cached(
-        "INSERT INTO archives (sandbox_id, artifact_id, stage, attempt, next_at, body)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        "INSERT INTO archives (sandbox_id, artifact_id, stage, attempt, next_at, body, class)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT (sandbox_id) DO UPDATE SET
              artifact_id = excluded.artifact_id, stage = excluded.stage,
-             attempt = excluded.attempt, next_at = excluded.next_at, body = excluded.body",
+             attempt = excluded.attempt, next_at = excluded.next_at, body = excluded.body,
+             class = excluded.class",
     )?
     .execute(params![
         row.sandbox_id.to_string(),
@@ -188,7 +191,8 @@ pub(crate) fn put_archive(conn: &Connection, row: &ArchiveRow) -> SqlResult<()> 
         row.stage,
         row.attempt,
         row.next_at_ms,
-        row.body.as_bytes()
+        row.body.as_bytes(),
+        row.class.number()
     ])?;
     Ok(())
 }
@@ -201,15 +205,31 @@ pub(crate) fn get_archive(conn: &Connection, id: &SandboxId) -> SqlResult<Option
 
 pub(crate) fn archives_due(
     conn: &Connection,
+    class: ArchiveClass,
     now_ms: i64,
     limit: usize,
 ) -> SqlResult<Vec<ArchiveRow>> {
     collect(
         conn,
-        &format!("{ARCHIVE} WHERE next_at <= ?1 ORDER BY next_at LIMIT ?2"),
-        params![now_ms, limit as i64],
+        &format!("{ARCHIVE} WHERE class = ?1 AND next_at <= ?2 ORDER BY next_at LIMIT ?3"),
+        params![class.number(), now_ms, limit as i64],
         archive,
     )
+}
+
+pub(crate) fn next_archive_due(conn: &Connection, now_ms: i64) -> SqlResult<Option<i64>> {
+    let mut next = None;
+    for class in ArchiveClass::ALL {
+        // One seek of the index a class.
+        let due: Option<i64> = conn
+            .prepare_cached("SELECT MIN(next_at) FROM archives WHERE class = ?1 AND next_at > ?2")?
+            .query_row(params![class.number(), now_ms], |row| row.get(0))?;
+        next = match (next, due) {
+            (Some(next), Some(due)) => Some(std::cmp::min::<i64>(next, due)),
+            (next, due) => next.or(due),
+        };
+    }
+    Ok(next)
 }
 
 pub(crate) fn archives_of_artifact(
@@ -321,25 +341,27 @@ pub(crate) fn delete_pausing_encode(
 
 // ---------------------------------------------------------------- kept copies
 
-const KEPT: &str = "SELECT artifact_id, kept_at, body FROM kept_copies";
+const KEPT: &str = "SELECT artifact_id, kept_at, ask_at, body FROM kept_copies";
 
 fn kept(row: &Row<'_>) -> SqlResult<KeptCopyRow> {
     Ok(KeptCopyRow {
         artifact_id: text_col(row, 0, "artifact_id", ArtifactId::parse)?,
         kept_at_ms: row.get(1)?,
-        body: body(row, 2)?,
+        ask_at_ms: row.get(2)?,
+        body: body(row, 3)?,
     })
 }
 
 pub(crate) fn put_kept(conn: &Connection, row: &KeptCopyRow) -> SqlResult<()> {
     conn.prepare_cached(
-        "INSERT INTO kept_copies (artifact_id, kept_at, body) VALUES (?1, ?2, ?3)
+        "INSERT INTO kept_copies (artifact_id, kept_at, ask_at, body) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (artifact_id) DO UPDATE SET
-             kept_at = excluded.kept_at, body = excluded.body",
+             kept_at = excluded.kept_at, ask_at = excluded.ask_at, body = excluded.body",
     )?
     .execute(params![
         row.artifact_id.to_string(),
         row.kept_at_ms,
+        row.ask_at_ms,
         row.body.as_bytes()
     ])?;
     Ok(())
@@ -358,16 +380,97 @@ pub(crate) fn kept_before(
 ) -> SqlResult<Vec<KeptCopyRow>> {
     collect(
         conn,
-        &format!("{KEPT} WHERE kept_at < ?1 ORDER BY kept_at LIMIT ?2"),
+        &format!("{KEPT} WHERE ask_at IS NULL AND kept_at < ?1 ORDER BY kept_at LIMIT ?2"),
         params![cutoff_ms, limit as i64],
         kept,
     )
+}
+
+pub(crate) fn kept_to_ask(
+    conn: &Connection,
+    now_ms: i64,
+    limit: usize,
+) -> SqlResult<Vec<KeptCopyRow>> {
+    collect(
+        conn,
+        &format!("{KEPT} WHERE ask_at <= ?1 ORDER BY ask_at LIMIT ?2"),
+        params![now_ms, limit as i64],
+        kept,
+    )
+}
+
+pub(crate) fn kept_for_others(conn: &Connection) -> SqlResult<u64> {
+    let count: i64 = conn
+        .prepare_cached("SELECT COUNT(*) FROM kept_copies WHERE ask_at IS NOT NULL")?
+        .query_row([], |row| row.get(0))?;
+    Ok(u64::try_from(count).unwrap_or(0))
 }
 
 pub(crate) fn delete_kept(conn: &Connection, id: &ArtifactId) -> SqlResult<bool> {
     changed(
         conn,
         "DELETE FROM kept_copies WHERE artifact_id = ?1",
+        [id.to_string()],
+    )
+}
+
+// ---------------------------------------------------------------- failure reports
+
+const FAILURE: &str = "SELECT operation_id, due_at, body FROM failure_reports";
+
+fn failure(row: &Row<'_>) -> SqlResult<FailureReportRow> {
+    Ok(FailureReportRow {
+        operation_id: text_col(row, 0, "operation_id", OperationId::parse)?,
+        due_at_ms: row.get(1)?,
+        body: body(row, 2)?,
+    })
+}
+
+pub(crate) fn put_failure(conn: &Connection, row: &FailureReportRow) -> SqlResult<()> {
+    conn.prepare_cached(
+        "INSERT INTO failure_reports (operation_id, due_at, body) VALUES (?1, ?2, ?3)
+         ON CONFLICT (operation_id) DO UPDATE SET
+             due_at = excluded.due_at, body = excluded.body",
+    )?
+    .execute(params![
+        row.operation_id.to_string(),
+        row.due_at_ms,
+        row.body.as_bytes()
+    ])?;
+    Ok(())
+}
+
+pub(crate) fn get_failure(
+    conn: &Connection,
+    id: &OperationId,
+) -> SqlResult<Option<FailureReportRow>> {
+    conn.prepare_cached(&format!("{FAILURE} WHERE operation_id = ?1"))?
+        .query_row([id.to_string()], failure)
+        .optional()
+}
+
+pub(crate) fn failures_due(
+    conn: &Connection,
+    now_ms: i64,
+    limit: usize,
+) -> SqlResult<Vec<FailureReportRow>> {
+    collect(
+        conn,
+        &format!("{FAILURE} WHERE due_at <= ?1 ORDER BY due_at LIMIT ?2"),
+        params![now_ms, limit as i64],
+        failure,
+    )
+}
+
+pub(crate) fn next_failure(conn: &Connection) -> SqlResult<Option<i64>> {
+    conn.prepare_cached("SELECT MIN(due_at) FROM failure_reports")?
+        .query_row([], |row| row.get(0))
+}
+
+pub(crate) fn delete_failure(conn: &Connection, id: &OperationId) -> SqlResult<bool> {
+    changed(
+        conn,
+        "DELETE FROM failure_reports WHERE operation_id = ?1",
         [id.to_string()],
     )
 }
@@ -444,6 +547,23 @@ pub(crate) fn intents_in_phase(
         [phase],
         intent,
     )
+}
+
+/// Calls `each` with the intents in a phase, one row in memory at a time, until it answers that
+/// it wants no more.
+pub(crate) fn each_intent_in_phase(
+    conn: &Connection,
+    phase: &str,
+    mut each: impl FnMut(PublicationIntentRow) -> bool,
+) -> SqlResult<()> {
+    let mut statement =
+        conn.prepare_cached(&format!("{INTENT} WHERE phase = ?1 ORDER BY artifact_id"))?;
+    for row in statement.query_map([phase], intent)? {
+        if !each(row?) {
+            break;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn delete_intent(conn: &Connection, id: &ArtifactId) -> SqlResult<bool> {

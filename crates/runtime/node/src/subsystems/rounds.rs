@@ -87,11 +87,11 @@ impl RoundEncoder {
         )
     }
 
-    /// Whether the store holds `chain` whole, with room for a round and the stop over it: a
-    /// guest whose memory stands on it lays its first round over it.
+    /// Whether the store holds `chain` whole: a guest whose memory stands on it lays its first
+    /// round over it.
     pub fn holds(&self, chain: ChainIdentity) -> bool {
         let held = PublicationStore::open(&self.store)
-            .and_then(|store| agentrun_publication::memory::holds_whole(&store, chain, 2));
+            .and_then(|store| agentrun_publication::memory::holds_whole(&store, chain));
         match held {
             Ok(held) => held,
             Err(error) => {

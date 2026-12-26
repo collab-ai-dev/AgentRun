@@ -17,7 +17,7 @@ use crate::metrics::WriterUse;
 use crate::record::{
     ArchiveRow, CancelRecord, EncodeOwner, MemoryEncodeRow, MountAttachmentRow, NodeState,
     OperationDraft, OperationKind, OperationPhase, OperationRecord, PublicationIntentRow,
-    RestoreRefusal, RowDraft, Section,
+    RestoreAttempt, RestoreRefusal, RowDraft, Section,
 };
 use crate::roster::{RowChange, RowObserver};
 use crate::sealing::SealingStep;
@@ -474,6 +474,7 @@ fn archive(sandbox: SandboxId, artifact: ArtifactId) -> ArchiveRow {
         attempt: 0,
         next_at_ms: 0,
         body: BodyCodec::json("archives", &serde_json::json!({})).unwrap(),
+        class: crate::ArchiveClass::Archive,
     }
 }
 
@@ -617,6 +618,15 @@ fn history_retention_deletes_in_batches_and_passes_over_held_mounts() {
                 tenancy: agentrun_identity::Tenancy(1),
                 keep_until_ms: now - 1,
             })?;
+            for (sandbox_id, keep_until_ms) in [(alive, now - 1), (recent, now + 1)] {
+                txn.put_restore_attempt(&RestoreAttempt {
+                    sandbox_id,
+                    tenancy: agentrun_identity::Tenancy(2),
+                    digest: agentrun_identity::SemanticDigest::of_bytes(b"a restore"),
+                    keep_until_ms,
+                    failure: None,
+                })?;
+            }
             txn.put_cancellation(&CancelRecord {
                 sandbox_id: recent,
                 placement_operation_id: None,
@@ -651,7 +661,10 @@ fn history_retention_deletes_in_batches_and_passes_over_held_mounts() {
     assert_eq!(report.rows, 4, "{report:?}");
     assert_eq!(report.passed_over, 1);
     assert_eq!(report.operations, 3);
-    assert_eq!(report.refusals, 1);
+    assert_eq!(report.refusals, 2, "a refusal and an attempt");
+    let attempt = |id| shard.read(|view| view.restore_attempt(&id)).unwrap();
+    assert!(attempt(alive).is_none());
+    assert!(attempt(recent).is_some());
     assert_eq!(report.node_rows, 1);
     assert!(report.holds >= 3, "batches of two: {report:?}");
 

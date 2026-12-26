@@ -32,6 +32,12 @@ impl Summary {
     }
 }
 
+/// The median of the samples there are, by nearest rank.
+pub fn median(samples: impl IntoIterator<Item = f64>) -> Option<f64> {
+    let samples: Vec<f64> = samples.into_iter().collect();
+    Summary::of(&samples).map(|summary| summary.p50)
+}
+
 /// The nearest-rank percentile of sorted, non-empty samples.
 fn nearest_rank(sorted: &[f64], percent: usize) -> f64 {
     let rank = (percent * sorted.len()).div_ceil(100).max(1);

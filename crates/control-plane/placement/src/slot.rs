@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
 use crate::error::{ChannelEndedSnafu, FactsSnafu, Result};
-use crate::view::{DEFAULT_BEAT_MS, Pulse};
+use crate::view::Pulse;
 use snafu::ResultExt;
 
 /// What a channel's reader made of its node's facts since the view last took them.
@@ -60,27 +60,22 @@ pub enum Read {
 #[derive(Clone, Debug)]
 pub struct FactReader {
     consumer: FactConsumer,
-    silent_beats: u64,
-    /// Since when the state has a gap no full report closed.
-    gap_since: Option<UnixMs>,
     /// The capacity revision of the last report.
     revision: u64,
 }
 
 impl FactReader {
-    /// A reader of a new channel to `node`, which is silent after `silent_beats` beats.
-    pub fn new(node: NodeKey, silent_beats: u32) -> Self {
+    /// A reader of a new channel to `node`.
+    pub fn new(node: NodeKey) -> Self {
         FactReader {
             consumer: FactConsumer::new(node, false),
-            silent_beats: u64::from(silent_beats.max(1)),
-            gap_since: None,
             revision: 0,
         }
     }
 
-    /// Reads one payload at `now`. An error ends the channel: a malformed payload, a report that
-    /// fails the scheduler's checks, or a gap the node did not close within its silent beats.
-    pub fn read(&mut self, payload: &FactPayload, now: UnixMs) -> Result<Read> {
+    /// Reads one payload. An error ends the channel: a malformed payload, a report that fails the
+    /// scheduler's checks, or a gap the node did not close in time.
+    pub fn read(&mut self, payload: &FactPayload) -> Result<Read> {
         let mut update = match self.consumer.apply(payload).context(FactsSnafu)? {
             FactEvent::Inventory { .. } => Update {
                 inventory: true,
@@ -90,24 +85,11 @@ impl FactReader {
                 full: changes.full,
                 ..Update::default()
             },
-            FactEvent::Gap(gap) => {
-                let beat_ms = self
-                    .consumer
-                    .inventory()
-                    .map_or(DEFAULT_BEAT_MS, |inventory| inventory.beat_ms);
-                let Some(since) = self.gap_since else {
-                    self.gap_since = Some(now);
-                    return Ok(Read::Resync(gap));
-                };
-                if now.since(since) >= self.silent_beats.saturating_mul(beat_ms) {
-                    return self.ended();
-                }
-                return Ok(Read::Waiting);
-            }
+            FactEvent::Gap { why, first: true } => return Ok(Read::Resync(why)),
+            FactEvent::Gap { first: false, .. } => return Ok(Read::Waiting),
             // A placement channel carries no roster, and the consumer refuses one.
             FactEvent::Roster(_) => return Ok(Read::Waiting),
         };
-        self.gap_since = None;
         update.facts = self.consumer.facts();
         if !update.inventory
             && let Some(inventory) = &update.facts.inventory

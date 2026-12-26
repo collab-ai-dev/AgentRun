@@ -257,6 +257,7 @@ fn a_warm_ceiling_marks_the_node_for_five_seconds_or_until_its_next_inventory() 
 fn subjects_with_scores_of_their_own() {
     assert!(Subject::Origin(String::new()).keeps_fault_score());
     assert!(Subject::Artifact(String::new()).keeps_fault_score());
+    assert!(Subject::NetworkPolicy(String::new()).keeps_fault_score());
     assert!(!Subject::CpuTemplate(String::new()).keeps_fault_score());
     assert!(!Subject::Origin(String::new()).follows_holdings());
     assert!(Subject::Template(String::new()).follows_holdings());

@@ -224,6 +224,7 @@ fn settings(url: &str, ca_file: &Path) -> PostgresSettings {
         schema: "agentrun".to_owned(),
         call_threads: 1,
         replicas: 1,
+        reserve_connections: 0,
     }
 }
 

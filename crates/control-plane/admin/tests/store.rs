@@ -12,17 +12,22 @@ use std::time::Duration;
 use agentrun_cp_admin::CallResult;
 use agentrun_cp_admin::clock::{Clock, SystemClock};
 use agentrun_cp_admin::http::{Call, HttpClient, Raw, decode};
+use agentrun_cp_admin::reconcile::COORDINATED;
+use agentrun_cp_admin::registry::RegistryFeed;
 use agentrun_cp_admin::store::{HttpStore, PolicyRead, StoreApi};
 use agentrun_cp_admin::tenure::{Claim, Tenure};
 use agentrun_cp_store::backend::sqlite::SqliteDatabase;
 use agentrun_cp_store::backend::{Database, SystemClock as StoreClock};
 use agentrun_cp_store::http::{AppState, Tokens, router};
 use agentrun_cp_store::{CallBounds, Store};
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
-    AnchorPruneRequest, AnchorStateQuery, ArtifactManifest, NodeContactRecord, NodeInstanceKey,
-    NodeNoticeBatch, OperationLeaseRequest, QuotaMode, ReapLeaseClaim, StoreWarmFailureRecord,
-    TenantRecord, ToolkitFailRequest, ToolkitReadyRequest,
+    AnchorPruneRequest, AnchorStateQuery, ArtifactManifest, NodeContact, NodeContactQuery,
+    NodeContacts, NodeInstanceKey, NodeNotice, NodeNoticeBatch, NodeNoticeRequest,
+    OperationLeaseRequest, QuotaMode, ReapLeaseClaim, StoreWarmFailureRecord, TenantRecord,
+    ToolkitReadyRequest,
 };
+use agentrun_internal_api::path::InternalPath;
 use agentrun_metrics::Registry;
 use http::Method;
 use serde_json::{Value, json};
@@ -64,16 +69,16 @@ async fn send(
     base: &str,
     token: &str,
     method: Method,
-    path: &str,
+    path: &'static str,
     body: Option<Value>,
 ) -> CallResult<Raw> {
     client
         .call(Call {
             what: "a setup call",
             method,
-            url: format!("{base}{path}"),
-            token,
-            body: body.map(|b| serde_json::to_vec(&b).unwrap()),
+            url: InternalPath::new(path).at(base),
+            token: token.into(),
+            body: body.map(|b| serde_json::to_vec(&b).unwrap().into()),
             headers: Vec::new(),
             timeout: TIMEOUT,
         })
@@ -98,9 +103,8 @@ fn node_record(node: &NodeInstanceKey) -> Value {
         "fact_address": "https://node-a.cell:7003",
         "admitted": true,
         "beat_interval_secs": 5,
-        "last_contact_at": 0,
         "updated_at": 0,
-        "catalog": {"revision": 1, "descriptors": []},
+        "catalog": {"revision": 1, "descriptors": ["cpu_millis"]},
         "capabilities": [],
         "allocatable": {"cpu_millis": 8000},
         "network": {
@@ -181,6 +185,26 @@ async fn cell(dir: &std::path::Path, client: &HttpClient) -> (String, String) {
     .await
     .unwrap();
     assert_eq!(policy.status, 200, "{:?}", policy.body);
+    let images = json!({"images": [{
+        "system": "linux", "architecture": "x86_64", "flavor": "plain", "digest": digest(0x70),
+        "size_bytes": 1024, "format": "tools-erofs", "agent_wire": "1.0"
+    }]});
+    for (method, path, body) in [
+        (
+            Method::PUT,
+            "/internal/v1/tools-releases/tools-1",
+            Some(images),
+        ),
+        (
+            Method::POST,
+            "/internal/v1/tools-releases/tools-1:activate",
+            None,
+        ),
+    ] {
+        let answer = send(client, &base, ADMIN, method, path, body).await;
+        let answer = answer.unwrap();
+        assert!(matches!(answer.status, 200 | 201), "{:?}", answer.body);
+    }
     (base, tenant.tenant_id)
 }
 
@@ -189,7 +213,12 @@ async fn the_admin_worker_reads_and_writes_the_store_under_its_role() {
     let dir = tempfile::tempdir().unwrap();
     let client = HttpClient::new(None);
     let (base, tenant) = cell(dir.path(), &client).await;
-    let store = HttpStore::new(client.clone(), &base, ADMIN.to_owned(), TIMEOUT);
+    let store = HttpStore::new(
+        client.clone(),
+        &base,
+        agentrun_secret_file::Token::parse(ADMIN).unwrap(),
+        TIMEOUT,
+    );
     let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
 
     // The cell tenure: the first replica takes it, a second finds it held.
@@ -210,24 +239,38 @@ async fn the_admin_worker_reads_and_writes_the_store_under_its_role() {
     assert_eq!(other.claim(&store).await, Claim::Elsewhere);
     let held = tenure.current().unwrap();
 
-    // The node snapshot: what the master round reaps from and watches.
-    let snapshot = store.node_snapshot().await.unwrap();
-    assert_eq!(snapshot.nodes.len(), 1);
-    assert!(snapshot.nodes[0].admitted);
-    assert_eq!(snapshot.nodes[0].instance, node());
+    // The node feed: what the master round reaps from and watches.
+    let feed = RegistryFeed::default();
+    let registry = feed.refresh(&store).await.unwrap();
+    assert_eq!(registry.records().count(), 1);
+    assert!(registry.admitted(&node()));
     // Contact evidence is written under the tenure's fence.
     let observed_at = clock.now_ms();
-    store
-        .record_contact(&NodeContactRecord::new(
-            node(),
-            "cell-a".to_owned(),
-            held.fence,
+    let contacts = |fence, instance| NodeContacts {
+        cell_id: "cell-a".to_owned(),
+        fence,
+        contacts: vec![NodeContact {
+            instance,
             observed_at,
-        ))
-        .await
-        .unwrap();
-    let snapshot = store.node_snapshot().await.unwrap();
-    assert_eq!(snapshot.nodes[0].last_contact_at, observed_at);
+        }],
+    };
+    let answer = store.record_contacts(&contacts(held.fence, node())).await;
+    assert!(answer.unwrap().not_admitted.is_empty());
+    let mut gone = node();
+    gone.instance_uid = uuid(0x77);
+    let of_gone = contacts(held.fence, gone.clone());
+    let answer = store.record_contacts(&of_gone).await.unwrap();
+    assert_eq!(answer.not_admitted, [gone.clone()]);
+    let query = NodeContactQuery {
+        instances: vec![node(), gone],
+    };
+    let known = store.last_contacts(&query).await.unwrap().contacts;
+    assert_eq!(known.len(), 1);
+    assert!(known[0].admitted);
+    assert_eq!(known[0].last_contact_at, observed_at);
+    // The feed tells nobody of a contact.
+    let after = feed.refresh(&store).await.unwrap();
+    assert!(Arc::ptr_eq(&registry, &after));
 
     // The tenant policy snapshot: what the quota reconcile filters approximate tenants by.
     let PolicyRead::Changed(policies) = store.policy_snapshot(None).await.unwrap() else {
@@ -239,11 +282,9 @@ async fn the_admin_worker_reads_and_writes_the_store_under_its_role() {
         .find(|p| p.tenant_id == tenant)
         .unwrap();
     assert_eq!(policy.quota_mode, QuotaMode::Approx);
+    let mark = FeedMark::new(&policies.epoch, policies.revision);
     assert!(matches!(
-        store
-            .policy_snapshot(Some(policies.revision))
-            .await
-            .unwrap(),
+        store.policy_snapshot(Some(&mark)).await.unwrap(),
         PolicyRead::Unchanged { .. }
     ));
 
@@ -259,7 +300,8 @@ async fn the_admin_worker_reads_and_writes_the_store_under_its_role() {
     assert!(store.archived_counts().await.unwrap().tenants.is_empty());
 
     // The other reads of a round and of reconciliation.
-    store.pending_operations(32).await.unwrap();
+    store.pending_operations(&COORDINATED, 0, 32).await.unwrap();
+    store.expired_operations(1, None, 32).await.unwrap();
     store.pending_anchors(None, 32).await.unwrap();
     store.notices(0, 32).await.unwrap();
     store.evacuations(None, 32).await.unwrap();
@@ -319,9 +361,12 @@ fn artifact_id(tenant: &str, n: u128) -> String {
 }
 
 /// The version a publication of `tenant`'s registers, with `startup` as its startup checkpoint.
+/// The ID of every copy these requests name.
+const COPY: &str = "0190f000aaaa7bbb8ccc000000000001";
+
 fn registration(tenant: &str, startup: Option<&str>) -> Value {
     let mut registration = json!({
-        "runtime": {"system": "linux", "architecture": "x86_64"},
+        "runtime": {"platform": {"os": "linux", "architecture": "x86_64"}, "boot": {"kind": "linux_kernel"}},
         "artifact_id": artifact_id(tenant, 0x10),
         "owner": tenant,
         "name": "layered",
@@ -329,7 +374,8 @@ fn registration(tenant: &str, startup: Option<&str>) -> Value {
         "backend": "simulated",
         "manifest_digest": digest(1),
         "origin": "o1",
-        "durable_location": format!("origin://o1/roots/{}", digest(2)),
+        "durable_location": format!("origin://o1/objects/{}.{COPY}", digest(3)),
+        "copies": [{"name": digest(3), "copy": COPY, "new": true}],
         "object_digests": [digest(3)],
         "virtual_size": 1024
     });
@@ -344,7 +390,8 @@ fn registration(tenant: &str, startup: Option<&str>) -> Value {
                 "cpu_template": "t1"
             },
             "built_at": 1,
-            "producer": "source"
+            "producer": "source",
+            "tools_drive_digest": digest(0x70)
         });
     }
     registration
@@ -386,10 +433,12 @@ fn ready(tenant: &str, artifact: &str, operation: agentrun_identity::Uuid) -> Va
         "operation_id": operation.to_string(),
         "manifest": manifest,
         "manifest_digest": manifest_digest,
-        "durable_locations": [format!("origin://o1/roots/{}", digest(6))],
+        "durable_locations": [format!("origin://o1/roots/{}.{COPY}", digest(6))],
         "memory_chain": null,
         "rootfs_chain": null,
-        "object_digests": [digest(7)],
+        "copies": [{"name": digest(5), "copy": COPY, "new": true}],
+        "object_digests": [digest(5)],
+        "object_count": 1,
         "vcpus": 1,
         "mem_mib": 512,
         "disk_mib": 1024
@@ -401,7 +450,12 @@ async fn the_admin_worker_registers_a_template_version_under_its_role() {
     let dir = tempfile::tempdir().unwrap();
     let client = HttpClient::new(None);
     let (base, tenant) = cell(dir.path(), &client).await;
-    let store = HttpStore::new(client.clone(), &base, ADMIN.to_owned(), TIMEOUT);
+    let store = HttpStore::new(
+        client.clone(),
+        &base,
+        agentrun_secret_file::Token::parse(ADMIN).unwrap(),
+        TIMEOUT,
+    );
 
     // What a publication's pass does: its startup checkpoint staged, sealed and readied, then
     // the version registered with it.
@@ -465,7 +519,12 @@ async fn every_call_of_the_admin_worker_reaches_a_route_of_its_role() {
     let dir = tempfile::tempdir().unwrap();
     let client = HttpClient::new(None);
     let (base, tenant) = cell(dir.path(), &client).await;
-    let store = HttpStore::new(client.clone(), &base, ADMIN.to_owned(), TIMEOUT);
+    let store = HttpStore::new(
+        client.clone(),
+        &base,
+        agentrun_secret_file::Token::parse(ADMIN).unwrap(),
+        TIMEOUT,
+    );
     let operation = uuid(0x30);
     let artifact = artifact_id(&tenant, 0x31);
     let sandbox = format!("ar1-{tenant}-0000000000000000000000001-nodeaaaa");
@@ -473,10 +532,22 @@ async fn every_call_of_the_admin_worker_reaches_a_route_of_its_role() {
 
     let claim = ReapLeaseClaim::new("admin-a".to_owned(), 15);
     reached("claim_tenure", store.claim_tenure("cell-a", &claim).await);
-    reached("node_snapshot", store.node_snapshot().await);
-    let contact = NodeContactRecord::new(node(), "cell-a".to_owned(), 1, 1);
-    reached("record_contact", store.record_contact(&contact).await);
-    reached("pending_operations", store.pending_operations(8).await);
+    reached(
+        "node_changes",
+        store.node_changes(&FeedMark::default(), 8).await,
+    );
+    let contacts = NodeContacts::new("cell-a".to_owned(), 1, Vec::new());
+    reached("record_contacts", store.record_contacts(&contacts).await);
+    let query = NodeContactQuery::default();
+    reached("last_contacts", store.last_contacts(&query).await);
+    reached(
+        "pending_operations",
+        store.pending_operations(&COORDINATED, 0, 8).await,
+    );
+    reached(
+        "expired_operations",
+        store.expired_operations(1, None, 8).await,
+    );
     reached("operation", store.operation(operation).await);
     let update = model(json!({
         "expected_revision": 1, "holder": "admin-a", "lease_fence": 1,
@@ -505,6 +576,10 @@ async fn every_call_of_the_admin_worker_reaches_a_route_of_its_role() {
         "replicated_anchors",
         store.replicated_anchors("node-a", uid, None, 8).await,
     );
+    reached("retired_incarnations", store.retired_incarnations().await);
+    let retired = node();
+    let settled = store.settle_retired(&retired, "default", 1, Some(&sandbox));
+    reached("settle_retired", settled.await);
     reached("anchor", store.anchor(&sandbox).await);
     let delete = model(json!({
         "command": "delete", "expect": {"kind": "absent"}, "reason": "killed",
@@ -531,15 +606,18 @@ async fn every_call_of_the_admin_worker_reaches_a_route_of_its_role() {
         store.evacuation_progress("node-a", &progress).await,
     );
     reached("notices", store.notices(0, 8).await);
-    let notice = model(json!({
+    let notice: NodeNoticeRequest = model(json!({
         "kind": "release_kept_copy", "subject": artifact, "node_id": "node-a",
         "instance_uid": uid.to_string(), "tenant_id": tenant
     }));
     reached(
         "owe_notices",
-        store.owe_notices(&NodeNoticeBatch::new(vec![notice])).await,
+        store
+            .owe_notices(&NodeNoticeBatch::new(vec![notice.clone()]))
+            .await,
     );
-    reached("forget_notice", store.forget_notice(1).await);
+    let owed = NodeNotice::new(1, notice, 1);
+    reached("forget_notice", store.forget_notice(&owed).await);
     reached("artifact", store.artifact(&artifact).await);
     reached(
         "seal_artifact",
@@ -566,13 +644,14 @@ async fn every_call_of_the_admin_worker_reaches_a_route_of_its_role() {
             .await,
     );
     reached("pushed_toolkits", store.pushed_toolkits().await);
-    let settled = ToolkitReadyRequest::new(operation, digest(8), 1, "o1".to_owned());
+    let key = format!("objects/{}.{COPY}", digest(8));
+    let holder = "w1".to_owned();
+    let settled =
+        ToolkitReadyRequest::new(operation, holder, 1, digest(8), 1, "o1".to_owned(), key);
     reached(
         "toolkit_ready",
         store.toolkit_ready(&artifact, &settled).await,
     );
-    let failed = ToolkitFailRequest::new(operation, "a test".to_owned());
-    reached("toolkit_fail", store.toolkit_fail(&artifact, &failed).await);
     reached("tools_releases", store.tools_releases().await);
     reached("policy_snapshot", store.policy_snapshot(None).await);
     reached(
@@ -581,12 +660,4 @@ async fn every_call_of_the_admin_worker_reaches_a_route_of_its_role() {
             .put_warm_failure(&tenant, "p1", &StoreWarmFailureRecord::new(None))
             .await,
     );
-
-    // No pass of the worker indexes an archive's objects: that route stays the API server's.
-    let index = model(json!({
-        "caller": {"node_id": "node-a", "instance_uid": uid.to_string()},
-        "index": {"sandbox_id": sandbox, "object_digests": [digest(9)]}
-    }));
-    let refused = store.index_objects(&artifact, &index).await.unwrap_err();
-    assert_eq!(refused.status(), Some(403));
 }

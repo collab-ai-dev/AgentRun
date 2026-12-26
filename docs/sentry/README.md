@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | `agentrun-sentry`, the user-space kernel every tenant process of a sentry guest runs in, and its address space switcher and OCI runtime: when a guest runs it, its parts, the document map of this area, the order to rebuild it from an empty repository, what it serves and what it passes to the guest kernel, its invariants and its limits |
 | Owner area | sentry |
 | Depends on | [sentry/switcher.md](switcher.md), [sentry/architecture.md](architecture.md), [sentry/integration.md](integration.md), [sentry/gates.md](gates.md), [guest/boot-contract.md](../guest/boot-contract.md#kernel), [implementation/milestones.md](../implementation/milestones.md) |

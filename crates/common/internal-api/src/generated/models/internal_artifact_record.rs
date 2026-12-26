@@ -69,8 +69,6 @@ pub struct InternalArtifactRecord {
     pub ready_revision: Option<u64>,
     #[serde(rename = "deleted_at", deserialize_with = "Option::deserialize")]
     pub deleted_at: Option<i64>,
-    #[serde(rename = "purges")]
-    pub purges: Vec<models::ArtifactPurge>,
     #[serde(rename = "created_at")]
     pub created_at: i64,
     #[serde(rename = "updated_at")]
@@ -107,7 +105,6 @@ impl InternalArtifactRecord {
         recovery: Option<models::RecoveryBinding>,
         ready_revision: Option<u64>,
         deleted_at: Option<i64>,
-        purges: Vec<models::ArtifactPurge>,
         created_at: i64,
         updated_at: i64,
     ) -> InternalArtifactRecord {
@@ -142,7 +139,6 @@ impl InternalArtifactRecord {
             recovery,
             ready_revision,
             deleted_at,
-            purges,
             created_at,
             updated_at,
         }

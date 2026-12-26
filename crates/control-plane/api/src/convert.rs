@@ -1,6 +1,8 @@
 //! What a public record says of a node's record or an anchor: the state a client sees, the
 //! effective network as a selection, and the data plane of a single read.
 
+use std::collections::BTreeMap;
+
 use agentrun_api::models as public;
 use agentrun_error::PublicCode;
 use agentrun_internal_api::models as internal;
@@ -167,6 +169,7 @@ pub fn record(
         checkpoint_artifact_id: node.checkpoint_artifact_id.clone(),
         // A run whose start named a replica period survives the loss of its node.
         survives_node_failure: node.replica_period_secs.is_some(),
+        replicated_at_ms: node.replicated_at.map(millis),
         served_from: None,
         connect_ticket: None,
         ticket_expires_at: None,
@@ -183,42 +186,56 @@ pub fn record(
     })
 }
 
-/// The record of a sandbox that a resume made ready: the owner's record the resume was sent on,
-/// with the new run the node's ready answer names. A ready run is running, so nothing of a pause
-/// is left on it.
-pub fn ready_record(
-    before: &internal::NodeSandboxRecord,
-    ready: &internal::NodeResumeReady,
-) -> internal::NodeSandboxRecord {
-    let mut record = before.clone();
-    record.state = Node::Running;
-    record.execution_id = Some(ready.execution_id);
-    record.tenancy = ready.tenancy.clone();
-    record.seq = ready.seq.clone();
-    record.effective_lifecycle = ready.effective_lifecycle.clone();
-    record.effective_network = ready.effective_network.clone();
-    record.expires_at = ready.expires_at;
-    record.application_start = Some(ready.application_start);
-    if let Some(resources) = &ready.resources {
-        record.resources = resources.clone();
-    }
-    record.pause_kind = None;
-    record.resume_mode = None;
-    record.checkpoint_artifact_id = None;
-    record
-}
-
 /// The public record of an archived sandbox, from its anchor: paused, archived, no owner node
 /// and no data plane.
 pub fn archived(anchor: &internal::ArchivedAnchor) -> Result<public::Sandbox> {
-    let spec = &anchor.restore_spec;
     Ok(public::Sandbox {
-        sandbox_id: anchor.sandbox_id.clone(),
-        tenant_id: anchor.tenant_id.clone(),
-        template: spec.template_ref.clone(),
-        tools_image: spec.tools_image.clone(),
         state: public::SandboxState::Paused,
         archived: true,
+        resume_mode: Some(same_shape("resume mode", &anchor.resume_mode)?),
+        checkpoint_artifact_id: Some(anchor.artifact_id.clone()),
+        survives_node_failure: true,
+        ..without_a_run(
+            &anchor.sandbox_id,
+            &anchor.tenant_id,
+            &anchor.restore_spec,
+            anchor.updated_at,
+        )?
+    })
+}
+
+/// The answer of a kill, from the tombstone it wrote; none where the tombstone's writer knew
+/// nothing of the sandbox but its ID.
+pub fn deleted(anchor: &internal::DeletedAnchor) -> Result<Option<public::Sandbox>> {
+    anchor
+        .restore_spec
+        .as_ref()
+        .map(|spec| {
+            without_a_run(
+                &anchor.sandbox_id,
+                &anchor.tenant_id,
+                spec,
+                anchor.updated_at,
+            )
+        })
+        .transpose()
+}
+
+/// A sandbox that no node runs, as its anchor's restore spec tells it: one that is over, unless
+/// the caller knows more.
+fn without_a_run(
+    sandbox_id: &str,
+    tenant_id: &str,
+    spec: &internal::SandboxRestoreSpec,
+    updated_at: i64,
+) -> Result<public::Sandbox> {
+    Ok(public::Sandbox {
+        sandbox_id: sandbox_id.to_owned(),
+        tenant_id: tenant_id.to_owned(),
+        template: spec.template_ref.clone(),
+        tools_image: spec.tools_image.clone(),
+        state: public::SandboxState::Killing,
+        archived: false,
         execution_id: None,
         backend: backend(spec.backend),
         cpu_template: (!spec.cpu_template.is_empty()).then(|| spec.cpu_template.clone()),
@@ -237,17 +254,48 @@ pub fn archived(anchor: &internal::ArchivedAnchor) -> Result<public::Sandbox> {
         effective_lifecycle: same_shape("lifecycle", &spec.effective_lifecycle)?,
         effective_network: effective_network(&spec.effective_network)?,
         pause_kind: None,
-        resume_mode: Some(same_shape("resume mode", &anchor.resume_mode)?),
-        checkpoint_artifact_id: Some(anchor.artifact_id.clone()),
-        survives_node_failure: true,
+        resume_mode: None,
+        checkpoint_artifact_id: None,
+        survives_node_failure: false,
+        replicated_at_ms: None,
         served_from: None,
         connect_ticket: None,
         ticket_expires_at: None,
         application_start: None,
         data_plane: None,
         created_at_ms: millis(spec.created_at),
-        updated_at_ms: millis(anchor.updated_at),
+        updated_at_ms: millis(updated_at),
         expires_at_ms: None,
+    })
+}
+
+/// The public record of a sandbox whose restore is pending, from its anchor: its bytes are still
+/// the archive's, and no node answers for it yet.
+pub fn restoring(anchor: &internal::ActiveAnchor) -> Result<public::Sandbox> {
+    let Some(pending) = &anchor.pending else {
+        return Err(ApiError::refused(
+            PublicCode::Internal,
+            "the anchor names no pending restore",
+        ));
+    };
+    let from = internal::ArchivedAnchor {
+        state: internal::archived_anchor::State::Archived,
+        sandbox_id: anchor.sandbox_id.clone(),
+        tenant_id: anchor.tenant_id.clone(),
+        tenancy: anchor.tenancy.clone(),
+        artifact_id: pending.artifact_id.clone(),
+        manifest_digest: pending.manifest_digest.clone(),
+        source: pending.source.clone(),
+        reverted_owner: None,
+        resume_mode: pending.resume_mode,
+        restore_spec: anchor.restore_spec.clone(),
+        expires_at: anchor.expires_at,
+        updated_at: anchor.updated_at,
+        resume_wanted: None,
+    };
+    Ok(public::Sandbox {
+        state: public::SandboxState::Restoring,
+        ..archived(&from)?
     })
 }
 
@@ -306,6 +354,74 @@ pub fn ready_descriptor(
     })
 }
 
+/// The public code and retryability of a stored error.
+fn public_answer(error: &internal::InternalError) -> agentrun_error::PublicAnswer {
+    crate::error::peer_status(error.code, error.public_detail.as_deref(), error.retryable)
+        .public_answer(agentrun_error::OperationKind::Other)
+        .unwrap_or_else(|| PublicCode::Internal.answer())
+}
+
+fn public_code(code: PublicCode) -> public::ErrorCode {
+    same_shape("error code", &code.as_str()).unwrap_or(public::ErrorCode::Internal)
+}
+
+/// How far the children of a fork are. No node is named: how the ready ones are spread is told in
+/// numbers, over nodes and not over their incarnations, because the children on one machine fail
+/// together however often its node started again.
+fn fork_progress(view: &internal::InternalOperationView) -> Option<public::ForkProgress> {
+    use internal::OperationChildState as State;
+    if view.kind != internal::OperationKind::Fork || view.children.is_empty() {
+        return None;
+    }
+    let ended = matches!(
+        operation_state(view.status),
+        public::OperationState::Succeeded
+            | public::OperationState::Failed
+            | public::OperationState::Cancelled
+    );
+    let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let mut ready: BTreeMap<Option<&str>, u64> = BTreeMap::new();
+    let mut failures: BTreeMap<(&'static str, bool), (PublicCode, u64)> = BTreeMap::new();
+    for child in &view.children {
+        match child.state {
+            State::Ready => {
+                let node = child.nodes.first().map(|node| node.node_id.as_str());
+                *ready.entry(node).or_default() += 1;
+            }
+            State::Pending | State::Indeterminate if !ended => {}
+            State::Pending | State::Indeterminate | State::Rejected => {
+                let answer = child
+                    .error
+                    .as_ref()
+                    .map_or_else(|| PublicCode::CapacityUnavailable.answer(), public_answer);
+                failures
+                    .entry((answer.code.as_str(), answer.retryable))
+                    .or_insert((answer.code, 0))
+                    .1 += 1;
+            }
+        }
+    }
+    let requested = count(view.children.len());
+    let started = ready.values().sum();
+    let failed = failures.values().map(|(_, count)| count).sum();
+    Some(public::ForkProgress {
+        requested,
+        ready: started,
+        failed,
+        pending: requested.saturating_sub(started).saturating_sub(failed),
+        ready_nodes: count(ready.len()),
+        max_ready_per_node: ready.values().copied().max().unwrap_or(0),
+        failures: failures
+            .into_iter()
+            .map(|((_, retryable), (code, count))| public::ForkFailure {
+                code: public_code(code),
+                retryable,
+                count,
+            })
+            .collect(),
+    })
+}
+
 /// The result a fork operation answers when the store recorded none: its checkpoint and the
 /// children that started.
 fn fork_result(
@@ -358,22 +474,16 @@ pub fn operation(view: &internal::InternalOperationView) -> Result<public::Opera
         },
     };
     let error = view.error.as_ref().map(|error| {
-        let status = crate::error::peer_status(error.code, error.retryable);
-        let answer = status
-            .public_answer(agentrun_error::OperationKind::Other)
-            .unwrap_or_else(|| PublicCode::Internal.answer());
+        let detail = error.public_detail.as_deref();
+        let answer = public_answer(error);
         public::ErrorBody {
-            code: same_shape::<_, public::ErrorCode>("error code", &answer.code.as_str())
-                .unwrap_or(public::ErrorCode::Internal),
-            message: if answer.code == PublicCode::Internal {
-                crate::error::generic_message(answer.code).to_owned()
-            } else {
-                error.message.clone()
-            },
+            code: public_code(answer.code),
+            message: crate::error::peer_message(error.code, answer, detail, None),
             retryable: answer.retryable,
             request_id: error.request_id.to_string(),
             sandbox_ids: None,
             retry_after_ms: None,
+            replicated_at_ms: None,
         }
     });
     Ok(public::Operation {
@@ -387,6 +497,7 @@ pub fn operation(view: &internal::InternalOperationView) -> Result<public::Opera
             .clone()
             .or_else(|| fork_result(view))
             .map(|r| serde_json::Value::Object(r.into_iter().collect())),
+        fork: fork_progress(view),
         error,
         created_at_ms: millis(view.created_at),
         updated_at_ms: millis(view.updated_at),

@@ -28,14 +28,25 @@ async fn one_owner(options: Options) -> (Harness, FakeOwner) {
     (start(control, options).await, owner)
 }
 
+fn bounds(body_idle: u64, head: u64) -> agentrun_relay::HeadBounds {
+    agentrun_relay::HeadBounds {
+        body_idle: Duration::from_millis(body_idle),
+        head: Duration::from_millis(head),
+    }
+}
+
 fn assert_refusal(raw: &Raw, status: u16, code: &str) {
+    let retryable = matches!(
+        code,
+        "connection_limit" | "restoring" | "owner_unavailable" | "route_closed"
+    );
+    assert_refused(raw, status, code, retryable);
+}
+
+fn assert_refused(raw: &Raw, status: u16, code: &str, retryable: bool) {
     assert_eq!(raw.status, status, "{raw:?}");
     let body = raw.json();
     assert_eq!(body["code"], code, "{raw:?}");
-    let retryable = matches!(
-        code,
-        "connection_limit" | "owner_unavailable" | "route_closed"
-    );
     assert_eq!(body["retryable"], retryable, "{code}");
     assert!(
         body["request_id"]
@@ -162,6 +173,60 @@ async fn the_sdk_origin_takes_its_ticket_from_x_access_token() {
         "127.0.0.1",
         "an untrusted peer is the client"
     );
+}
+
+#[tokio::test]
+async fn the_sdk_origin_keeps_its_ticket_to_its_header_and_its_port() {
+    let (h, owner) = one_owner(Options::default()).await;
+    let token = format!("X-Access-Token: {}", ticket(ID, 8080));
+    let host = sdk_host(8080);
+
+    // The guest's own credential is not the ingress's to judge: the node removes it.
+    let raw = get(
+        h.address,
+        &host,
+        "/",
+        &[&token, "Authorization: Basic dTpw"],
+    )
+    .await;
+    assert_eq!(raw.status, 200, "{raw:?}");
+    assert_eq!(owner.last().headers["authorization"], "Basic dTpw");
+    assert_eq!(raw.header("set-cookie"), None);
+
+    let raw = get(h.address, &sdk_host(9090), "/", &[&token]).await;
+    assert_refusal(&raw, 403, "capability_scope_denied");
+    let cap = format!("/?cap={}", ticket(ID, 8080));
+    for target in ["/a/../b", "/a/%2e%2e/b", &cap] {
+        let raw = get(h.address, &host, target, &[&token]).await;
+        assert_refusal(&raw, 400, "invalid_ingress_request");
+        assert_eq!(raw.header("set-cookie"), None);
+    }
+    assert_eq!(owner.count(), 1);
+}
+
+/// A length and a transfer coding on one request are how a request hides behind another. The
+/// coding decides, and the connection ends with the answer, so that what follows is no request.
+#[tokio::test]
+async fn a_request_with_a_length_and_a_coding_is_the_last_of_its_connection() {
+    let (h, owner) = one_owner(Options::default()).await;
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let (length, coding) = ("Content-Length: 5\r\n", "Transfer-Encoding: chunked\r\n");
+    for (nth, framing) in [[length, coding].concat(), [coding, length].concat()]
+        .iter()
+        .enumerate()
+    {
+        let hidden = format!("GET {target} HTTP/1.1\r\nHost: {HOST}\r\n\r\n");
+        let request = format!(
+            "POST {target} HTTP/1.1\r\nHost: {HOST}\r\n{framing}\r\n3\r\nabc\r\n0\r\n\r\n{hidden}"
+        );
+        // Reads to the end of the connection.
+        let raw = send_raw(h.address, request.as_bytes()).await;
+        assert_eq!(raw.status, 200, "{raw:?}");
+        assert_eq!(raw.body, b"abc", "the coding's body and no second answer");
+        assert_eq!(owner.count(), nth + 1, "the owner sees one request");
+        assert_eq!(owner.last().body, "abc");
+        assert!(owner.last().headers.get("content-length").is_none());
+    }
 }
 
 #[tokio::test]
@@ -317,7 +382,7 @@ async fn api_refusals_answer_their_codes_and_are_remembered() {
         ("attempt_cancelled", 404, "not_found", 404),
         ("explicit_resume_required", 409, "owner_unresolved", 409),
         ("gone", 410, "gone", 410),
-        ("restoring", 503, "owner_unavailable", 503),
+        ("restoring", 503, "restoring", 503),
         ("owner_unavailable", 503, "owner_unavailable", 503),
     ] {
         // No node holds the tag: the API server is asked.
@@ -451,7 +516,7 @@ async fn a_not_here_after_the_body_went_is_never_sent_again() {
         1,
         "the owner is found for the client's retry"
     );
-    // The retry goes to the owner the API server named.
+    // The retry goes to the owner the API server named, and asks it no second time.
     let raw = post(
         h.address,
         HOST,
@@ -462,6 +527,7 @@ async fn a_not_here_after_the_body_went_is_never_sent_again() {
     .await;
     assert_eq!(raw.status, 200);
     assert_eq!(current.count(), 1);
+    assert_eq!(h.control.asked(), 1);
 }
 
 #[tokio::test]
@@ -486,44 +552,324 @@ async fn an_unreachable_owner_passes_to_the_next_candidate() {
     assert_eq!(current.last().body, "kept", "the body was taken back whole");
 }
 
+/// The origin of a port that nothing listens on.
+fn dead_origin() -> String {
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    format!("http://{}", dead.local_addr().unwrap())
+}
+
 #[tokio::test]
-async fn a_failure_after_the_request_went_is_unavailable_and_not_repeated() {
+async fn a_kept_route_to_a_dead_owner_gives_way_to_what_the_api_server_says() {
+    let (birth, first, second) = (fake_owner().await, dead_origin(), fake_owner().await);
+    birth.set(Behavior::NotHere);
+    let control = FakeControl::default();
+    control.route_tag_to(&birth.origin());
+    control.answer_owner(&first);
+    let h = start(control, Options::default()).await;
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    // The API server's answer is out of date.
+    assert_eq!(get(h.address, HOST, &target, &[]).await.status, 503);
+    h.control.answer_owner(&second.origin());
+    let raw = get(h.address, HOST, &target, &[]).await;
+    assert_eq!(raw.status, 200, "{raw:?}");
+    let asked = h.control.asked();
+    for _ in 0..3 {
+        assert_eq!(get(h.address, HOST, &target, &[]).await.status, 200);
+    }
+    assert_eq!(h.control.asked(), asked, "the new route is kept");
+    assert_eq!(second.count(), 4);
+}
+
+#[tokio::test]
+async fn a_node_that_drops_every_packet_costs_one_connect_bound() {
+    // A listener whose backlog is full answers no handshake.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let full = socket.listen(1).unwrap();
+    let address = full.local_addr().unwrap();
+    let mut waiting = Vec::new();
+    while let Ok(Ok(stream)) = tokio::time::timeout(
+        Duration::from_millis(200),
+        tokio::net::TcpStream::connect(address),
+    )
+    .await
+    {
+        waiting.push(stream);
+        assert!(waiting.len() < 1_000, "the backlog has no end here");
+    }
+    let current = fake_owner().await;
+    let control = FakeControl::default();
+    control.route_tag_to(&format!("http://{address}"));
+    control.answer_owner(&current.origin());
+    let options = Options {
+        connect_timeout: Duration::from_millis(500),
+        ..Options::default()
+    };
+    let h = start(control, options).await;
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let began = std::time::Instant::now();
+    assert_eq!(get(h.address, HOST, &target, &[]).await.status, 200);
+    let first = began.elapsed();
+    assert!(
+        first >= Duration::from_millis(500) && first < Duration::from_millis(1_000),
+        "{first:?}"
+    );
+    let began = std::time::Instant::now();
+    assert_eq!(get(h.address, HOST, &target, &[]).await.status, 200);
+    assert!(began.elapsed() < Duration::from_millis(250));
+}
+
+#[tokio::test]
+async fn a_failure_after_the_request_went_is_an_unknown_outcome_and_not_repeated() {
     let (h, owner) = one_owner(Options::default()).await;
     owner.set(Behavior::Hangup);
-    let raw = get(
-        h.address,
-        HOST,
-        &path_target(8080, "/", &ticket(ID, 8080)),
-        &[],
-    )
-    .await;
-    assert_refusal(&raw, 503, "owner_unavailable");
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let raw = post(h.address, HOST, &target, &[], "an order").await;
+    assert_refused(&raw, 504, "outcome_unknown", false);
     assert_eq!(owner.count(), 1);
+    // A method with no effect by contract may be asked again, and the client is told so.
+    let raw = get(h.address, HOST, &target, &[]).await;
+    assert_refused(&raw, 504, "outcome_unknown", true);
+    assert_eq!(owner.count(), 2);
+    assert_eq!(
+        h.control.asked(),
+        1,
+        "an owner that did not answer is asked about before it is used again"
+    );
+}
+
+#[tokio::test]
+async fn a_settled_refusal_after_the_body_went_is_the_answer() {
+    for (code, status, answered) in [
+        ("gone", 410, "gone"),
+        ("not_found", 404, "not_found"),
+        ("explicit_resume_required", 409, "owner_unresolved"),
+    ] {
+        let (h, birth) = one_owner(Options::default()).await;
+        birth.set(Behavior::NotHereAfterBody);
+        h.control.refuse(code, status);
+        let target = path_target(8080, "/upload", &ticket(ID, 8080));
+        let raw = post(h.address, HOST, &target, &[], "the body went").await;
+        assert_refused(&raw, status, answered, false);
+        assert_eq!((birth.count(), h.control.asked()), (1, 1), "{code}");
+    }
+}
+
+#[tokio::test]
+async fn a_client_hears_that_its_sandbox_is_being_restored_and_how_long_to_wait() {
+    let control = FakeControl::default();
+    control.refuse("restoring", 503);
+    *control.retry_after.lock() = Some(Duration::from_secs(5));
+    let h = start(control, Options::default()).await;
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let raw = get(h.address, HOST, &target, &[]).await;
+    assert_eq!((raw.status, raw.code().as_str()), (503, "restoring"));
+    assert_eq!(raw.header("retry-after"), Some("5"));
+    assert_eq!(raw.json()["retry_after_ms"], 5_000);
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let raw = get(h.address, HOST, &target, &[]).await;
+    assert_eq!(
+        (raw.code().as_str(), raw.header("retry-after")),
+        ("restoring", Some("4"))
+    );
+    assert_eq!(h.control.asked(), 1);
+}
+
+/// An owner that took a request and never answered it.
+async fn silent_owner() -> (Harness, FakeOwner, String) {
+    let (h, owner) = one_owner(Options {
+        head_bounds: bounds(1_000, 150),
+        ..Options::default()
+    })
+    .await;
+    owner.set(Behavior::Never);
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let raw = get(h.address, HOST, &target, &[]).await;
+    assert_refused(&raw, 504, "outcome_unknown", true);
+    assert_eq!((owner.count(), h.control.asked()), (1, 0));
+    (h, owner, target)
+}
+
+#[tokio::test]
+async fn a_sandbox_restored_elsewhere_is_found_after_one_silent_answer() {
+    let (h, hung, target) = silent_owner().await;
+    let current = fake_owner().await;
+    h.control.answer_owner(&current.origin());
+    for n in 1..=3 {
+        let raw = get(h.address, HOST, &target, &[]).await;
+        assert_eq!(raw.status, 200, "{raw:?}");
+        assert_eq!((hung.count(), current.count()), (1, n));
+        assert_eq!(h.control.asked(), 1, "the new owner is kept as the route");
+    }
+}
+
+#[tokio::test]
+async fn a_silent_owner_that_still_holds_the_sandbox_is_asked_about_once_and_used() {
+    let (h, owner, target) = silent_owner().await;
+    h.control.answer_owner(&owner.origin());
+    for n in 2..=3 {
+        let raw = get(h.address, HOST, &target, &[]).await;
+        assert_refused(&raw, 504, "outcome_unknown", true);
+        assert_eq!((owner.count(), h.control.asked()), (n, 1));
+    }
+    // One answer clears the mark, for every sandbox of the node.
+    owner.set(Behavior::Echo);
+    assert_eq!(get(h.address, HOST, &target, &[]).await.status, 200);
+    let sibling = target_of(&sibling(1));
+    assert_eq!(get(h.address, HOST, &sibling, &[]).await.status, 200);
+    assert_eq!(h.control.asked(), 1);
+}
+
+#[tokio::test]
+async fn a_refusal_of_the_api_server_spares_a_silent_owner_the_request() {
+    let (h, owner, target) = silent_owner().await;
+    h.control.refuse("gone", 410);
+    let raw = get(h.address, HOST, &target, &[]).await;
+    assert_refused(&raw, 410, "gone", false);
+    assert_eq!(owner.count(), 1);
+}
+
+#[tokio::test]
+async fn a_client_that_breaks_its_upload_is_not_held_against_the_owner() {
+    let (h, owner) = one_owner(Options::default()).await;
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let mut client = tokio::net::TcpStream::connect(h.address).await.unwrap();
+    let head =
+        format!("POST {target} HTTP/1.1\r\nHost: {HOST}\r\nTransfer-Encoding: chunked\r\n\r\n");
+    client.write_all(head.as_bytes()).await.unwrap();
+    client
+        .write_all(b"4\r\ndata\r\nnot a length\r\n")
+        .await
+        .unwrap();
+    let raw = read_raw(&mut client).await;
+    assert!(raw.status >= 400, "{raw:?}");
+    assert!(h.ingress.owners().peers().is_empty());
+    assert_eq!(get(h.address, HOST, &target, &[]).await.status, 200);
     assert_eq!(h.control.asked(), 0);
+    drop(owner);
 }
 
 #[tokio::test]
 async fn a_late_owner_answer_times_out() {
     let (h, owner) = one_owner(Options {
-        handshake_timeout: Duration::from_millis(200),
+        head_bounds: bounds(1_000, 200),
         ..Options::default()
     })
     .await;
     owner.set(Behavior::Slow(Duration::from_secs(3)));
-    let raw = get(
-        h.address,
-        HOST,
-        &path_target(8080, "/", &ticket(ID, 8080)),
-        &[],
-    )
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let raw = get(h.address, HOST, &target, &[]).await;
+    assert_refused(&raw, 504, "outcome_unknown", true);
+    let raw = post(h.address, HOST, &target, &[], "an order").await;
+    assert_refused(&raw, 504, "outcome_unknown", false);
+}
+
+/// Sends a request head and a body of `frames` pieces, one each `every`, of `declared` bytes.
+async fn slow_upload(
+    address: std::net::SocketAddr,
+    declared: usize,
+    frames: usize,
+    every: Duration,
+) -> (Raw, Duration) {
+    let started = std::time::Instant::now();
+    let target = path_target(8080, "/upload", &ticket(ID, 8080));
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let head = format!(
+        "POST {target} HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    for _ in 0..frames {
+        tokio::time::sleep(every).await;
+        stream.write_all(b"0123456789").await.unwrap();
+    }
+    let raw = read_raw(&mut stream).await;
+    (raw, started.elapsed())
+}
+
+#[tokio::test]
+async fn an_upload_longer_than_every_bound_gets_its_answer() {
+    let (h, owner) = one_owner(Options {
+        head_bounds: bounds(1_000, 300),
+        connect_timeout: Duration::from_millis(100),
+        ..Options::default()
+    })
     .await;
+    owner.set(Behavior::Slow(Duration::from_millis(100)));
+    let (raw, _) = slow_upload(h.address, 100, 10, Duration::from_millis(200)).await;
+    assert_eq!(raw.status, 200, "{raw:?}");
+    assert_eq!(raw.body.len(), 100);
+}
+
+#[tokio::test]
+async fn an_upload_that_stands_still_ends_one_idle_bound_after_its_last_piece() {
+    let (h, _owner) = one_owner(Options {
+        head_bounds: bounds(500, 5_000),
+        ..Options::default()
+    })
+    .await;
+    let (raw, elapsed) = slow_upload(h.address, 100, 3, Duration::from_millis(100)).await;
+    assert_refused(&raw, 504, "outcome_unknown", false);
+    assert!(
+        raw.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains("stood still")
+    );
+    assert!(elapsed >= Duration::from_millis(800), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(1_500), "{elapsed:?}");
+}
+
+#[tokio::test]
+async fn an_owner_that_never_answers_ends_at_the_head_bound() {
+    let (h, owner) = one_owner(Options {
+        head_bounds: bounds(5_000, 300),
+        connect_timeout: Duration::from_millis(100),
+        ..Options::default()
+    })
+    .await;
+    owner.set(Behavior::Never);
+    let started = std::time::Instant::now();
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let raw = get(h.address, HOST, &target, &[]).await;
+    assert_refused(&raw, 504, "outcome_unknown", true);
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(900), "{elapsed:?}");
+    assert_eq!(owner.count(), 1);
+}
+
+#[tokio::test]
+async fn a_not_here_before_the_first_piece_of_a_slow_body_passes_the_whole_body_on() {
+    let birth = fake_owner().await;
+    let current = fake_owner().await;
+    birth.set(Behavior::NotHere);
+    let control = FakeControl::default();
+    control.route_tag_to(&birth.origin());
+    control.answer_owner(&current.origin());
+    let h = start(control, Options::default()).await;
+    let (raw, _) = slow_upload(h.address, 10, 1, Duration::from_millis(200)).await;
+    assert_eq!(raw.status, 200, "{raw:?}");
+    assert_eq!((birth.count(), current.count()), (1, 1));
+    assert_eq!(current.last().body, "0123456789");
+}
+
+#[tokio::test]
+async fn a_post_that_reached_no_owner_may_be_sent_again() {
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_origin = format!("http://{}", dead.local_addr().unwrap());
+    drop(dead);
+    let control = FakeControl::default();
+    control.route_tag_to(&dead_origin);
+    let h = start(control, Options::default()).await;
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let raw = post(h.address, HOST, &target, &[], "an order").await;
     assert_refusal(&raw, 503, "owner_unavailable");
 }
 
 #[tokio::test]
 async fn the_connection_limit_answers_429() {
     let (h, owner) = one_owner(Options {
-        max_connections: 1,
+        admission: relays(1),
         ..Options::default()
     })
     .await;
@@ -652,7 +998,8 @@ async fn a_draining_replica_lets_relays_finish_and_refuses_new_requests() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let drain = Arc::clone(&h.drain);
-    let stopping = tokio::spawn(async move { drain.stop(Duration::from_secs(10)).await });
+    let stopping =
+        tokio::spawn(async move { drain.stop(stop(0, 10_000), std::future::pending()).await });
     while h.drain.is_open() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -701,6 +1048,8 @@ async fn an_upgrade_is_relayed_end_to_end() {
     let seen = owner.last();
     assert_eq!(seen.target, format!("/internal/v1/ingress/{ID}/8080/ws"));
     assert!(seen.sealed);
+    let id = seen.headers[REQUEST_ID].to_str().unwrap();
+    assert!(lower.contains(&format!("{REQUEST_ID}: {id}")), "{head}");
     assert_eq!(seen.headers.get("upgrade").unwrap(), "websocket");
     assert_eq!(
         seen.headers.get("sec-websocket-key").unwrap(),
@@ -716,4 +1065,165 @@ async fn an_upgrade_is_relayed_end_to_end() {
         assert_eq!(echoed, message);
     }
     drop(stream);
+}
+
+#[tokio::test]
+async fn every_answer_names_the_request_the_owner_saw() {
+    let (h, owner) = one_owner(Options::default()).await;
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let given = "0190f000aaaa7bbb8ccc000000000009";
+    let mut seen = Vec::new();
+    for asked in [None, Some(given), Some("not-an-id")] {
+        let header = asked.map(|id| format!("{REQUEST_ID}: {id}"));
+        let headers: Vec<&str> = header.iter().map(String::as_str).collect();
+        let raw = get(h.address, HOST, &target, &headers).await;
+        assert_eq!(raw.status, 200, "{raw:?}");
+        let id = owner.last().headers[REQUEST_ID]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            raw.all(REQUEST_ID),
+            [id.as_str()],
+            "one, and not the guest's"
+        );
+        seen.push(id);
+    }
+    assert_eq!(seen[1], given);
+    assert_ne!(seen[2], "not-an-id");
+    // A refusal names it in its header as in its body.
+    let refused = get(h.address, HOST, "/nope", &[]).await;
+    assert_eq!(
+        refused.all(REQUEST_ID),
+        [refused.json()["request_id"].as_str().unwrap()]
+    );
+}
+
+#[tokio::test]
+async fn a_question_for_http2_is_answered_over_http1() {
+    let (h, owner) = one_owner(Options::default()).await;
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {HOST}\r\nConnection: Upgrade, HTTP2-Settings, close\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n",
+        path_target(8080, "/", &ticket(ID, 8080))
+    );
+    let raw = send_raw(h.address, request.as_bytes()).await;
+    assert_eq!(raw.status, 200, "{raw:?}");
+    for name in ["upgrade", "http2-settings"] {
+        assert!(!owner.last().headers.contains_key(name), "{name}");
+    }
+    let connection = owner.last().headers.get("connection").cloned();
+    assert!(connection.is_none(), "{connection:?}");
+}
+
+#[tokio::test]
+async fn two_ticket_cookies_reach_no_owner() {
+    let (h, owner) = one_owner(Options::default()).await;
+    let cookies = format!(
+        "Cookie: __Secure-agentrun-cap={}; __Secure-agentrun-cap={}",
+        ticket(ID, 8080),
+        connect_ticket(ID)
+    );
+    let raw = get(
+        h.address,
+        HOST,
+        &format!("/sandbox/{ID}/8080/"),
+        &[&cookies],
+    )
+    .await;
+    assert_refusal(&raw, 400, "invalid_ingress_request");
+    assert_eq!(owner.count(), 0);
+}
+
+#[tokio::test]
+async fn a_proxy_that_names_no_client_is_counted_and_served() {
+    let (h, owner) = one_owner(Options {
+        trusted: vec!["127.0.0.0/8".parse().unwrap()],
+        ..Options::default()
+    })
+    .await;
+    let events = &agentrun_dp_ingress::EVENTS;
+    let ambiguous = agentrun_dp_ingress::IngressEvent::AmbiguousForwardedFor;
+    let before = events.count(ambiguous);
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let raw = get(h.address, HOST, &target, &[]).await;
+    assert_eq!(raw.status, 200, "{raw:?}");
+    let client = owner.last().headers["x-agentrun-forwarded-for"].clone();
+    assert_eq!(client, "127.0.0.1");
+    assert!(events.count(ambiguous) > before);
+}
+
+/// A `GET` as a browser sends it when a person opens the URL.
+async fn open(address: std::net::SocketAddr, host: &str, target: &str) -> Raw {
+    get(address, host, target, &["Sec-Fetch-Mode: navigate"]).await
+}
+
+#[tokio::test]
+async fn a_browser_gets_an_origin_for_each_port_and_keeps_no_ticket_in_its_address_bar() {
+    let (h, owner) = one_owner(Options {
+        browser_domain: Some("apps.example.net".to_owned()),
+        ..Options::default()
+    })
+    .await;
+    let cap = ticket(ID, 8080);
+    let host = format!("8080-{ID}.apps.example.net");
+
+    let first = open(h.address, &host, &format!("/?cap={cap}&a=1")).await;
+    assert_eq!(first.status, 303, "{first:?}");
+    assert_eq!(first.header("location"), Some("/?a=1"));
+    assert_eq!(first.header("cache-control"), Some("no-store"));
+    let cookie = first.header("set-cookie").unwrap().to_owned();
+    assert!(
+        cookie.starts_with(&format!("__Host-agentrun-cap={cap}; Path=/; ")),
+        "{cookie}"
+    );
+    assert!(!cookie.contains("Domain"), "{cookie}");
+    assert_eq!(owner.count(), 0);
+
+    // The page itself, and what a program sends without a redirect.
+    let kept = format!("Cookie: {}", cookie.split(';').next().unwrap());
+    let page = get(
+        h.address,
+        &host,
+        "/?a=1",
+        &["Sec-Fetch-Mode: navigate", &kept],
+    )
+    .await;
+    assert_eq!(page.status, 200);
+    let program = get(h.address, &host, &format!("/?cap={cap}&a=2"), &[]).await;
+    assert_eq!(program.status, 200);
+    let seen: Vec<_> = owner
+        .seen
+        .lock()
+        .iter()
+        .map(|seen| seen.target.clone())
+        .collect();
+    assert_eq!(
+        seen,
+        [1, 2].map(|a| format!("/internal/v1/ingress/{ID}/8080/?a={a}"))
+    );
+
+    // Neither another port's ticket nor the daemon's port is served there.
+    let other = format!("8081-{ID}.apps.example.net");
+    let refused = open(h.address, &other, &format!("/?cap={cap}")).await;
+    assert_refusal(&refused, 403, "capability_scope_denied");
+    let daemon = format!("49983-{ID}.apps.example.net");
+    let refused = open(h.address, &daemon, "/").await;
+    assert_refusal(&refused, 403, "sdk_port_needs_sdk_origin");
+
+    // A URL of the path origin leads a browser there, and only with a valid ticket.
+    let moved = open(h.address, HOST, &path_target(8080, "/x", &cap)).await;
+    assert_eq!(moved.status, 303, "{moved:?}");
+    assert_eq!(
+        moved.header("location"),
+        Some(format!("https://{host}/x?cap={cap}").as_str())
+    );
+    assert_eq!(moved.header("set-cookie"), None);
+    let expired = open(
+        h.address,
+        HOST,
+        &path_target(8080, "/x", &expired_ticket(8080)),
+    )
+    .await;
+    assert_refusal(&expired, 401, "capability_expired");
+    assert_eq!(owner.count(), 2);
 }

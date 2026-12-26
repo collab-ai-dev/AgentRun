@@ -993,14 +993,14 @@ fn a_read_answered_on_the_ring_thread_and_one_handed_to_the_pool_are_counted_by_
     );
     fake.request(0, 0, desc(UBLK_IO_OP_READ, 0, 8));
     assert_eq!(fake.commit(0, 0, 1), 4096);
-    assert_eq!(METRICS.reads_of(ReadPath::Ring), before.0 + 1);
+    // Other tests count here too: each of these grows by this read at least.
+    assert!(METRICS.reads_of(ReadPath::Ring) > before.0);
     assert!(METRICS.steps_of(ReadStep::Ring).0 > before.2);
     assert!(METRICS.steps_of(ReadStep::Commit).0 > before.3);
 
     gated.open(4096);
     fake.request(0, 1, desc(UBLK_IO_OP_READ, 8, 8));
     assert_eq!(fake.commit(0, 1, 1), 4096);
-    // Other tests hand reads to the pool at once: the count grows by this one at least.
     assert!(METRICS.reads_of(ReadPath::RingThenPool) > before.1);
     assert!(METRICS.steps_of(ReadStep::Back).0 > 0);
     assert!(

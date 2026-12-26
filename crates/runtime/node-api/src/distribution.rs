@@ -379,6 +379,7 @@ impl PushedTemplates {
                     ),
                     end => tracing::info!(
                         template = %template.artifact_id,
+                        manifest = %template.manifest_digest,
                         level = ?template.level,
                         ?end,
                         took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -459,7 +460,6 @@ impl<D: Driver + 'static> Puller for EnginePuller<D> {
             template,
             &template.artifact_id,
             PULL_BUDGET,
-            None,
         )
         .and_then(|pull| match pull {
             None => Ok(()),

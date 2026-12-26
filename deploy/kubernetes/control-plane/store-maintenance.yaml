@@ -1,0 +1,127 @@
+# The control store's maintenance, once a night: a copy of the database read while it serves, then
+# the drill that restores the newest copy into a scratch database and checks it. A job that fails
+# says that there is no copy to go back to. The copies hold what the database holds: the volume
+# belongs in a storage class that encrypts, and off the machines of the database.
+#
+# It complements the database's own replication and point-in-time recovery, which lose less.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: agentrun-store-backups
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 64Gi
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: agentrun-store-maintenance
+spec:
+  schedule: "17 3 * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 7200
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: agentrun-store-maintenance
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          initContainers:
+            - name: secrets
+              image: agentrun/agentrun-store
+              args:
+                - --install-secrets=/run/secrets-in
+                - --into=/run/agentrun-store/secrets
+              securityContext: &confined
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: secrets-in
+                  mountPath: /run/secrets-in
+                  readOnly: true
+                - name: secrets
+                  mountPath: /run/agentrun-store/secrets
+            - name: backup
+              image: agentrun/agentrun-store
+              command: [agentrun-store-maintenance]
+              args:
+                - --backend=postgres
+                - --postgres-url-file=/run/agentrun-store/secrets/postgres-url
+                - --postgres-transport=tls
+                - --postgres-ca-file=/run/agentrun-store/secrets/postgres-ca.crt
+                - backup
+                - --into=/var/lib/agentrun-store-backups
+                - --keep=14
+              securityContext: *confined
+              volumeMounts:
+                - name: secrets
+                  mountPath: /run/agentrun-store/secrets
+                  readOnly: true
+                - name: backups
+                  mountPath: /var/lib/agentrun-store-backups
+          containers:
+            - name: drill
+              image: agentrun/agentrun-store
+              command: [agentrun-store-maintenance]
+              args:
+                - --backend=postgres
+                - --postgres-url-file=/run/agentrun-store/secrets/postgres-url
+                - --postgres-transport=tls
+                - --postgres-ca-file=/run/agentrun-store/secrets/postgres-ca.crt
+                - drill
+                - --newest-in=/var/lib/agentrun-store-backups
+                - --scratch=/scratch
+              resources:
+                requests:
+                  cpu: 250m
+                  memory: 256Mi
+                limits:
+                  memory: 2Gi
+              securityContext: *confined
+              volumeMounts:
+                - name: secrets
+                  mountPath: /run/agentrun-store/secrets
+                  readOnly: true
+                - name: backups
+                  mountPath: /var/lib/agentrun-store-backups
+                  readOnly: true
+                - name: scratch
+                  mountPath: /scratch
+          volumes:
+            - name: secrets-in
+              secret:
+                secretName: agentrun-store
+                defaultMode: 0440
+                items:
+                  - key: postgres-url
+                    path: postgres-url
+                  - key: postgres-ca.crt
+                    path: postgres-ca.crt
+            - name: secrets
+              emptyDir:
+                medium: Memory
+                sizeLimit: 8Mi
+            - name: backups
+              persistentVolumeClaim:
+                claimName: agentrun-store-backups
+            - name: scratch
+              emptyDir:
+                sizeLimit: 64Gi

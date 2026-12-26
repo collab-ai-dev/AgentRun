@@ -341,3 +341,21 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0250](test-infra/0250-behaviour-main-changed-is-pinned-against-linux.md) | test-infra | Behaviour main changed is pinned against Linux | closed | p1 | S10 |
 | [0251](bug/0251-a-directory-with-a-mount-below-it-cannot-be-renamed.md) | bug | A directory with a mount below it cannot be renamed | closed | p3 | S10 |
 | [0252](bug/0252-cwd-and-root-of-a-process-outside-the-reader-s-root-lead-to-the-wrong-place.md) | bug | Following cwd or root of a process outside the reader's root walks the shown text | closed | p3 | S10 |
+| [0253](feature/0253-no-route-replaces-a-running-guest-s-agent.md) | feature | No route replaces a running guest's agent: a new agent reaches a guest only with a tools release that a later boot pins | open | p3 | none |
+| [0254](feature/0254-a-cell-cannot-choose-the-egress-adapter-profile-version.md) | feature | A cell cannot choose the version of the egress adapter profile that its creates ask for | open | p3 | none |
+| [0255](feature/0255-the-node-file-has-no-landlock-choice-for-the-vmms.md) | feature | The node file has no Landlock choice for the VMMs | open | p3 | none |
+| [0256](feature/0256-a-template-start-has-no-prime.md) | feature | A template's start has no prime: a startup build runs only its settle commands | open | p3 | none |
+| [0257](feature/0257-a-template-of-the-node-s-own-file-boots-on-no-served-root.md) | feature | A template of the node's own file boots over decoded images only, never on a served root | open | p2 | none |
+| [0258](feature/0258-the-node-file-refuses-a-class-rate-on-cloud-hypervisor.md) | feature | The node's file refuses a class disk rate on the Cloud Hypervisor backend | open | p2 | none |
+| [0259](feature/0259-a-standalone-node-keeps-no-immutable-copy-of-its-tools-drive.md) | feature | A standalone node boots its configured tools drive in place and keeps no immutable copy of it | open | p3 | none |
+| [0260](test-infra/0260-the-cloud-hypervisor-driver-is-tested-against-a-fake-api-only.md) | test-infra | The Cloud Hypervisor driver's adoption and TAP attachment are tested against a fake API only | open | p2 | none |
+| [0261](feature/0261-a-replaced-egress-worker-is-taken-only-at-a-node-s-start.md) | feature | A replaced egress worker executable is offered to the supervisor only when the node starts | open | p3 | none |
+| [0262](test-infra/0262-the-drills-name-bench-programs-that-are-not-built.md) | test-infra | The drills name bench programs that this repository does not build | open | p2 | none |
+| [0263](test-infra/0263-the-bench-sends-no-inline-policy-toolkit-path-or-confinement.md) | test-infra | The bench cannot send an inline network policy, a toolkit mount with its path, or an export path | open | p3 | none |
+| [0264](test-infra/0264-the-origin-bench-refuses-eleven-options-of-its-populations.md) | test-infra | The origin bench refuses eleven options of its populations: a node's answers name no VMM, image or data directory | open | p3 | none |
+| [0265](feature/0265-a-template-cannot-declare-a-scratch-disk.md) | feature | A template cannot declare a scratch disk | open | p3 | none |
+| [0266](feature/0266-a-checkpoint-carries-no-network-policy-document.md) | feature | A checkpoint's closure carries no network policy document, so a restore reads an inline policy from the control plane | open | p2 | none |
+| [0267](feature/0267-a-template-version-does-not-record-its-layers.md) | feature | A template version's record does not name its layers | open | p3 | none |
+| [0268](bug/0268-the-published-environment-is-not-in-the-tenant-s-run.md) | bug | The published environment file is not in the tenant's /run | open | p3 | none |
+| [0269](feature/0269-drill-steps-wait-for-something-the-node-does-not-say.md) | feature | Drill steps wait for something the node does not say | closed | p2 | none |
+| [0270](feature/0270-the-collector-does-not-delete-yet.md) | feature | The collector's configuration refuses to delete until a cell has observed under load | open | p1 | none |

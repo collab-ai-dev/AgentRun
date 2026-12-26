@@ -80,6 +80,11 @@ fn usage_carries_the_guests_counters_without_its_memory_scope() {
         sampled_at_ms: 9,
         cpu_usec: 100,
         memory_bytes: 200,
+        memory_peak_bytes: Some(300),
+        io: Some(agentrun_vmm_driver::VmIo {
+            read_bytes: 7,
+            write_bytes: 9,
+        }),
         network: Some(agentrun_node::subsystems::NetworkTraffic {
             to_guest_bytes: 5_000,
             to_guest_packets: 4,
@@ -88,6 +93,15 @@ fn usage_carries_the_guests_counters_without_its_memory_scope() {
             since_ms: 1_700_000_000_000,
         }),
         guest: Some(guest),
+        daemon: Some(agentrun_node::DaemonFigures {
+            cpu_count: 2,
+            cpu_used_pct: 12.5,
+            mem_total: 512 << 20,
+            mem_used: 100 << 20,
+            mem_cache: Some(0),
+            disk_used: None,
+            disk_total: Some(1 << 30),
+        }),
         agent_unresponsive_since_ms: Some(1_700_000_000_000),
     };
     let usage = usage_status(&view);
@@ -105,7 +119,13 @@ fn usage_carries_the_guests_counters_without_its_memory_scope() {
         (2, 1)
     );
     let answer: public::SandboxUsage = public_of("usage", &usage).unwrap();
-    assert_eq!(answer.host.cpu_usec, 100);
+    let host = &answer.host;
+    assert_eq!(host.cpu_usec, 100);
+    assert_eq!(host.memory_peak_bytes, Some(300));
+    assert_eq!(
+        (host.io_read_bytes, host.io_write_bytes),
+        (Some(7), Some(9))
+    );
     let network = answer.network.as_ref().unwrap();
     assert_eq!(
         (network.to_guest_bytes, network.from_guest_bytes),
@@ -116,6 +136,13 @@ fn usage_carries_the_guests_counters_without_its_memory_scope() {
         (4, 3)
     );
     assert_eq!(network.since_ms, 1_700_000_000_000);
+    let envd = answer.envd.as_ref().unwrap();
+    assert_eq!((envd.cpu_count, envd.cpu_used_pct), (2, 12.5));
+    assert_eq!((envd.mem_total, envd.mem_used), (512 << 20, 100 << 20));
+    assert_eq!(
+        (envd.mem_cache, envd.disk_used, envd.disk_total),
+        (Some(0), None, Some(1 << 30))
+    );
     let guest = answer.guest.unwrap();
     assert_eq!(guest.uptime_us, 7);
     assert_eq!(guest.supervised[0].name, "web");
@@ -123,13 +150,20 @@ fn usage_carries_the_guests_counters_without_its_memory_scope() {
     // A silent guest leaves its part out.
     let bare = usage_status(&UsageView {
         guest: None,
+        daemon: None,
         network: None,
+        memory_peak_bytes: None,
+        io: None,
         ..view
     });
-    assert!(bare.guest.is_none());
+    assert!(bare.guest.is_none() && bare.envd.is_none());
     assert!(
         bare.network.is_none(),
         "a guest nothing counts has no zeros"
+    );
+    assert_eq!(
+        (bare.host.memory_peak_bytes, bare.host.io_read_bytes),
+        (None, None)
     );
     // An agent that answers is reported answering.
     let answering = usage_status(&UsageView {
@@ -146,8 +180,11 @@ fn bare_view() -> UsageView {
         sampled_at_ms: 9,
         cpu_usec: 100,
         memory_bytes: 200,
+        memory_peak_bytes: None,
+        io: None,
         network: None,
         guest: None,
+        daemon: None,
         agent_unresponsive_since_ms: Some(5),
     }
 }

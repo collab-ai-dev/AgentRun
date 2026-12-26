@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Record. Proposed target design; no implementation exists. |
+| Status | Record. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | One review of whether a team can build AgentRun from this directory alone: the readings, what they found, how each finding was checked, what was fixed, and what remains before the design is enough to build from |
 | Owner area | validation |
 | Depends on | [validation/reader-audit.md](reader-audit.md), [validation/checks.md](checks.md) |

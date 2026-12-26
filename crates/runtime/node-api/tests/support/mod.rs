@@ -393,6 +393,24 @@ impl Driver for FakeDriver {
         None
     }
 
+    /// Host counters stand in for a cgroup: they are gone with the VMM's process.
+    fn vm_usage(&self, vm: &FakeVm) -> Option<agentrun_vmm_driver::UsageRead> {
+        let (host, backend_id) = (self.host.clone(), vm.backend_id);
+        Some(agentrun_vmm_driver::UsageRead::new(move || {
+            let state = host.state.lock();
+            let spec = state.procs.get(&backend_id)?.description.spec();
+            Some(agentrun_vmm_driver::VmUsage {
+                cpu_usec: 2_500_000,
+                memory_bytes: spec.size.mem_mib() << 20,
+                memory_peak_bytes: Some(3 << 30),
+                io: Some(agentrun_vmm_driver::VmIo {
+                    read_bytes: 4_096,
+                    write_bytes: 512,
+                }),
+            })
+        }))
+    }
+
     fn vm_oom_kills(&self, vm: &FakeVm) -> Option<u64> {
         self.host
             .state

@@ -8,6 +8,8 @@ pub enum ArchiveFailure {
     PublicationFailed,
     #[serde(rename = "resumed")]
     Resumed,
+    #[serde(rename = "sandbox_ended")]
+    SandboxEnded,
     #[serde(rename = "expired")]
     Expired,
     #[serde(rename = "not_converging")]
@@ -21,6 +23,7 @@ impl std::fmt::Display for ArchiveFailure {
         match self {
             Self::PublicationFailed => write!(f, "publication_failed"),
             Self::Resumed => write!(f, "resumed"),
+            Self::SandboxEnded => write!(f, "sandbox_ended"),
             Self::Expired => write!(f, "expired"),
             Self::NotConverging => write!(f, "not_converging"),
             Self::TargetFailed => write!(f, "target_failed"),

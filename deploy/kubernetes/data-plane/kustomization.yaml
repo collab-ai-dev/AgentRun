@@ -1,5 +1,5 @@
-# The data plane: the public ingress (two replicas and a disruption budget), its configuration and
-# a Secret of its own.
+# The data plane: the public ingress and the desktop gateway, each with two replicas, a disruption
+# budget and its configuration.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 labels:
@@ -8,3 +8,15 @@ labels:
       app.kubernetes.io/component: data-plane
 resources:
   - ingress.yaml
+  - desktop-gateway.yaml
+# Which build runs: a tag may name another one tomorrow. No registry has the digest of zeros, so a
+# pod waits with ErrImagePull until it is replaced by that of the image you pushed:
+#   kustomize edit set image agentrun/agentrun-ingress=<registry>/agentrun-ingress@sha256:<digest>
+images:
+  - name: agentrun/agentrun-ingress
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  - name: agentrun/agentrun-desktop-gateway
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  # 1.29-alpine as of 25 December 2026, for every platform it is built for.
+  - name: nginxinc/nginx-unprivileged
+    digest: sha256:0c79d56aee561a1d81c63f00eee5fb5fe29279560cdc55e91425133104c7fbe6

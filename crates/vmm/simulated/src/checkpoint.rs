@@ -1,6 +1,8 @@
 //! A simulated checkpoint: placeholder files (the memory a sparse file of the guest's size) and
 //! a manifest. A restore rebuilds the VM from the manifest rather than mapping an image. A diff
-//! names the runs it wrote in the round's format.
+//! names the runs it wrote in the round's format. A layer's pages lie in the writer the node
+//! lent, as with the real backends, so its checkpoint holds no memory file: one beside the base
+//! would be published as a blob of the guest's size.
 
 use std::fs;
 use std::io::{self, Write};
@@ -75,8 +77,8 @@ pub fn memory_len(memory_bytes: u64) -> u64 {
 }
 
 /// The layout of a checkpoint's memory file where it holds `form`: one region of the guest's
-/// size from guest address 0, the state file beside it. None for another form, or a checkpoint
-/// that recorded none.
+/// size from guest address 0, the state file beside it, `image` naming the memory file, which a
+/// layered checkpoint does not hold. None for another form, or a checkpoint that recorded none.
 pub fn memory_layout(
     checkpoint: &SimCheckpoint,
     form: SimMemoryForm,
@@ -97,17 +99,20 @@ pub fn memory_layout(
 /// The backend a simulated memory chain names.
 pub const MEMORY_BACKEND: &str = "simulated";
 
-/// Writes the placeholders, then the manifest by rename, so a manifest names a whole checkpoint.
+/// Writes the placeholders (no memory file for a layer), then the manifest by rename, so a
+/// manifest names a whole checkpoint.
 pub fn write(dir: &Path, checkpoint: &SimCheckpoint) -> io::Result<Vec<CapturedFile>> {
     fs::create_dir_all(dir)?;
-    fs::write(dir.join(MEMORY_FILE), MEMORY_PLACEHOLDER)?;
-    // The memory is the guest's size, holes past the placeholder: the base a layer of a later
-    // capture lies over.
-    let memory_len = memory_len(checkpoint.memory_bytes);
-    fs::OpenOptions::new()
-        .write(true)
-        .open(dir.join(MEMORY_FILE))?
-        .set_len(memory_len)?;
+    let own_memory = checkpoint.memory_form != Some(SimMemoryForm::Layered);
+    if own_memory {
+        fs::write(dir.join(MEMORY_FILE), MEMORY_PLACEHOLDER)?;
+        // The memory is the guest's size, holes past the placeholder: the base a layer of a
+        // later capture lies over.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join(MEMORY_FILE))?
+            .set_len(memory_len(checkpoint.memory_bytes))?;
+    }
     fs::write(dir.join(STATE_FILE), STATE_PLACEHOLDER)?;
     // A diff names the runs it wrote, as a round does: its first page, where the placeholder
     // lies. The rest of the file reads as the chain beneath, on any filesystem.
@@ -124,11 +129,13 @@ pub fn write(dir: &Path, checkpoint: &SimCheckpoint) -> io::Result<Vec<CapturedF
     fs::File::create(&temporary)?.write_all(&json)?;
     fs::rename(&temporary, dir.join(CHECKPOINT_FILE))?;
     let mut files = vec![
-        // The bytes the capture holds: the holes past the placeholder hold none.
-        file(MEMORY_FILE, MEMORY_PLACEHOLDER.len()),
         file(STATE_FILE, STATE_PLACEHOLDER.len()),
         file(CHECKPOINT_FILE, json.len()),
     ];
+    if own_memory {
+        // The bytes the capture holds: the holes past the placeholder hold none.
+        files.push(file(MEMORY_FILE, MEMORY_PLACEHOLDER.len()));
+    }
     if let Some(len) = owned {
         files.push(CapturedFile {
             name: ROUND_OWNED_FILE.to_owned(),

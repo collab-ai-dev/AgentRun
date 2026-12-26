@@ -1,5 +1,6 @@
 //! The placement settings the scheduling vocabulary reads, with their defaults and bounds.
 
+use crate::candidate::SELECTOR_KEEP;
 use crate::error::{Result, invalid};
 
 /// The placement settings.
@@ -68,8 +69,13 @@ impl PlacementSettings {
                 "fill levels not 0 <= low <= high <= 100",
             );
         }
-        if self.ticket_fanout == 0 || self.large_ticket_fanout == 0 {
-            return invalid("placement settings", "a ticket fanout of zero");
+        // No more nodes are kept for a create than this, so no more could get a ticket.
+        let fanouts = 1..=SELECTOR_KEEP as u32;
+        if !fanouts.contains(&self.ticket_fanout) || !fanouts.contains(&self.large_ticket_fanout) {
+            return invalid(
+                "placement settings",
+                "ticket_fanout or large_ticket_fanout not of 1 to 8",
+            );
         }
         if self.node_silent_beats < 2 {
             return invalid("placement settings", "fewer than 2 silent beats");

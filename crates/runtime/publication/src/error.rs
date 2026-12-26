@@ -188,13 +188,6 @@ pub enum PublicationError {
         location: Location,
     },
 
-    #[snafu(display("the ready transition failed"))]
-    Readiness {
-        source: BoxError,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("the step was stopped"))]
     Stopped {
         #[snafu(implicit)]
@@ -238,8 +231,7 @@ impl PublicationError {
                 }
                 Fault::NotHere | Fault::Permanent => FailureClass::Blocked,
             },
-            PublicationError::Readiness { source, .. }
-            | PublicationError::EncodeStore { source, .. } => {
+            PublicationError::EncodeStore { source, .. } => {
                 if source.is_retryable() {
                     FailureClass::Retryable
                 } else {
@@ -278,8 +270,7 @@ impl ErrorExt for PublicationError {
     fn status_code(&self) -> StatusCode {
         match self {
             PublicationError::Origin { source, .. } => source.status_code(),
-            PublicationError::Readiness { source, .. }
-            | PublicationError::EncodeStore { source, .. } => source.status_code(),
+            PublicationError::EncodeStore { source, .. } => source.status_code(),
             PublicationError::Chain { source, .. } => source.status_code(),
             PublicationError::Fenced { .. } => StatusCode::Internal(InternalCode::Conflict),
             _ => match self.class() {

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How a team builds AgentRun from this design: the order of work, what proves each step, and the pages of this area |
 | Owner area | engineering |
 | Depends on | [product/releases.md](../product/releases.md), [architecture/workspace.md](../architecture/workspace.md) |

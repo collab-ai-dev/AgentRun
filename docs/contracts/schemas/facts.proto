@@ -182,7 +182,6 @@ message StateReport {
   optional MemoryImages images = 9;
   optional WarmSection warm = 10;
   optional DiskState disk = 11;
-  optional NetworkState network = 12;
   optional RangeProviderSection range_provider = 13;
   optional MountsSection mounts = 14;
   repeated TenantDictEntry tenant_dict = 15;   // additions, in the report that first uses them
@@ -220,7 +219,7 @@ message TenantOccupancy {
   OccupancyVector held = 2;
 }
 
-message TenantDictEntry { uint32 ordinal = 1; string tenant_id = 2; } // ordinals 0..1023 per connection
+message TenantDictEntry { uint32 ordinal = 1; string tenant_id = 2; } // ordinals 0..65535 per connection
 
 message HostState {
   Pressure pressure = 1;
@@ -261,6 +260,7 @@ message HoldingsSection {
   repeated TemplateHolding upserts = 2;
   repeated string removed = 3; // template references
   uint64 digest = 4;
+  bool cut = 5;                // the node holds more templates than it may state: one it does not name may be held
 }
 
 message TemplateHolding {
@@ -295,24 +295,11 @@ message WarmStockEntry {
 }
 
 message WarmStockRef { uint32 tenant_ordinal = 1; uint32 key_ordinal = 2; }
-message WarmKeyDictEntry { uint32 ordinal = 1; string key = 2; } // ordinals 0..4095 per connection
+message WarmKeyDictEntry { uint32 ordinal = 1; string key = 2; } // ordinals 0..65535 per connection
 
 message DiskState {
   uint64 free_sandbox_bytes = 1;
   uint64 free_artifact_bytes = 2;
-}
-
-message NetworkState {
-  bool egress_connect_v4 = 1;
-  bool egress_connect_v6 = 2;
-  bool nat64 = 3;
-  bool guest_ipv4 = 4;
-  bool guest_ipv6 = 5;
-  bool dns = 6;
-  uint32 mtu = 7;
-  uint64 probe_generation = 8;
-  int64 observed_at_ms = 9;
-  int64 valid_until_ms = 10;
 }
 
 message RangeProviderSection {

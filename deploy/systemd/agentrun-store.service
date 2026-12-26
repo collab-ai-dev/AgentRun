@@ -1,0 +1,53 @@
+# The control store, on a host of the control plane. Run two or more, over one PostgreSQL database.
+# Its flags are in /etc/agentrun-store/store.env (store.example.env).
+[Unit]
+Description=AgentRun: the control store
+After=network-online.target systemd-sysusers.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=agentrun-store
+Group=agentrun-store
+EnvironmentFile=/etc/agentrun-store/store.env
+ExecStartPre=/usr/bin/agentrun-store --check $AGENTRUN_STORE_DATABASE_FLAGS $AGENTRUN_STORE_FLAGS
+ExecStart=/usr/bin/agentrun-store $AGENTRUN_STORE_DATABASE_FLAGS $AGENTRUN_STORE_FLAGS
+# Reads the role tokens and the certificate again; no connection ends, and a file it refuses changes
+# nothing.
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=1s
+# Longer than a whole stop: --lame-duck-secs, and 30 s for the calls that are open.
+TimeoutStopSec=45s
+# A descriptor for each connection of --max-connections.
+LimitNOFILE=65536
+# The metrics it writes when it stops, which are read afterwards.
+RuntimeDirectory=agentrun-store
+RuntimeDirectoryPreserve=yes
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

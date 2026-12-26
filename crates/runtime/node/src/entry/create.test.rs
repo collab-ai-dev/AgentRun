@@ -495,6 +495,13 @@ fn a_ceiling_fills_only_the_rates_a_create_leaves_out() {
     let eleven = agentrun_domain::SandboxLimits::new(Some(rate(Some(11 << 20), None, 30)), None);
     assert!(super::capped_limits(&ceiling, 1, &eleven).is_err());
     assert!(super::capped_limits(&ceiling, 2, &eleven).is_ok());
+    // A product past 64 bits is an error, never "no limit".
+    let huge = agentrun_node_config::ClassLimits {
+        disk_iops: Some(u64::MAX / 2),
+        ..ceiling
+    };
+    let none = agentrun_domain::SandboxLimits::UNLIMITED;
+    assert!(super::capped_limits(&huge, 4, &none).is_err());
 }
 
 #[test]
@@ -562,6 +569,19 @@ fn a_restore_and_its_resume_run_at_the_sandbox_s_class_and_limits_not_the_checkp
     let restored = node.engine().create(request).unwrap();
     let spec = |backend| node.host.description(backend).unwrap().spec().clone();
     let first = spec(restored.sandbox.backend_id().unwrap());
+    // Its row names the tools image it runs, as a boot's does: what the pool keeps for it.
+    let tools_of = |id| {
+        node.engine()
+            .get(id)
+            .unwrap()
+            .entry()
+            .record
+            .tools_image
+            .clone()
+    };
+    let tools = first.tools.image.digest.to_string();
+    assert_eq!(tools_of(id), Some(tools));
+    assert_eq!(tools_of(id), tools_of(source));
     assert_eq!(first.priority, agentrun_domain::SandboxClass::BestEffort);
     assert_eq!(first.limits, asked);
     node.engine()
@@ -744,6 +764,13 @@ fn archived(node: &FakeNode) -> (agentrun_identity::SandboxId, agentrun_identity
             },
         )
         .unwrap();
+    archive_all(node);
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
+    (id, paused.checkpoint().unwrap())
+}
+
+/// Runs the archives to their commits.
+fn archive_all(node: &FakeNode) {
     for _ in 0..6 {
         node.clock.advance(1_000);
         node.engine().run_chores();
@@ -752,8 +779,6 @@ fn archived(node: &FakeNode) -> (agentrun_identity::SandboxId, agentrun_identity
             node.engine().turn_publication(status.artifact_id).unwrap();
         }
     }
-    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
-    (id, paused.checkpoint().unwrap())
 }
 
 /// Marks the checkpoint `artifact` of `id` as a held capture's diff over the rounds' chain
@@ -764,12 +789,18 @@ fn diff_over(
     artifact: agentrun_identity::ArtifactId,
     parent: agentrun_identity::ChainIdentity,
 ) {
-    crate::entry::encode::owe_encode_over(&node.engine().core, artifact, id, parent).unwrap();
+    let core = &node.engine().core;
+    let checkpoint = crate::entry::create::load_checkpoint(core, &artifact).unwrap();
+    let sealing = core.store.begin_sealing(agentrun_node_store::SealingStep {
+        sandbox_id: id,
+        artifact_id: artifact,
+        directory: checkpoint.directory.clone(),
+    });
+    crate::entry::encode::owe_encode_over(core, artifact, id, parent, &sealing).unwrap();
     assert_eq!(
         node.engine().pending_parent(artifact).unwrap(),
         Some(parent)
     );
-    let checkpoint = crate::entry::create::load_checkpoint(&node.engine().core, &artifact).unwrap();
     crate::testing::FakeDriver::mark_diff(std::path::Path::new(&checkpoint.directory));
 }
 
@@ -799,6 +830,25 @@ fn restore_archived(
     id: agentrun_identity::SandboxId,
     artifact: agentrun_identity::ArtifactId,
 ) -> crate::Result<crate::CreateOutcome> {
+    restore_archived_at(node, id, artifact, 1)
+}
+
+fn restore_archived_at(
+    node: &FakeNode,
+    id: agentrun_identity::SandboxId,
+    artifact: agentrun_identity::ArtifactId,
+    tenancy: u64,
+) -> crate::Result<crate::CreateOutcome> {
+    restore_archived_with(node, id, artifact, tenancy, crate::StartOptions::default())
+}
+
+fn restore_archived_with(
+    node: &FakeNode,
+    id: agentrun_identity::SandboxId,
+    artifact: agentrun_identity::ArtifactId,
+    tenancy: u64,
+    options: crate::StartOptions,
+) -> crate::Result<crate::CreateOutcome> {
     let mut request = node.boot_request(id);
     request.source = crate::StartSource::Checkpoint {
         artifact_id: artifact,
@@ -807,13 +857,210 @@ fn restore_archived(
     node.engine().restore_archived(
         request,
         crate::ArchivedLease {
-            tenancy: agentrun_identity::Tenancy(1),
+            tenancy: agentrun_identity::Tenancy(tenancy),
             lease_until_ms: crate::Clock::now_ms(&node.clock) + 900_000,
             execution: None,
         },
         None,
-        crate::StartOptions::default(),
+        options,
     )
+}
+
+#[test]
+fn a_full_node_that_holds_the_room_takes_the_guest() {
+    let node = FakeNode::new();
+    let (id, artifact) = archived(&node);
+    let engine = node.engine();
+    let needs = crate::InboundNeeds {
+        sandbox: id,
+        size: agentrun_launch::SandboxDemand {
+            vcpus: 1,
+            memory_mib: 256,
+            disk_mib: 1_024,
+            scratch_mib: 0,
+            native_network: false,
+        },
+        mounts: Vec::new(),
+        toolkits: Vec::new(),
+    };
+    let hold = |n: u128| {
+        let migration = agentrun_identity::Uuid::from_bytes(n.to_be_bytes());
+        let ceiling = std::time::Duration::from_secs(600);
+        let held = engine.hold_inbound(migration, &needs, ceiling);
+        held.map(|_| migration)
+    };
+    let migration = hold(1).unwrap();
+    // The others take what is left, to the last guest that fits.
+    let others = (2..100_000).take_while(|n| hold(*n).is_ok()).count();
+    assert!(others < 90_000, "the node was never full");
+    let error = restore_archived(&node, id, artifact).unwrap_err();
+    let refusal = error.refusal().unwrap();
+    assert_eq!(refusal.code(), RefusalCode::CapacityUnavailable);
+    still_archived(&node, id);
+    assert!(engine.holds_inbound(migration), "a refusal takes nothing");
+
+    let held = crate::StartOptions {
+        inbound_hold: Some(migration),
+        ..crate::StartOptions::default()
+    };
+    // The attempt that was refused stays refused: the anchor gives the next one a tenancy more.
+    let restored = restore_archived_with(&node, id, artifact, 2, held).unwrap();
+    assert_eq!(restored.sandbox.state(), NodeState::Running);
+    assert!(!engine.holds_inbound(migration), "the guest has the room");
+    assert!(!engine.release_inbound(migration));
+    assert_eq!(engine.inbound_holds(), others);
+    // Its room came once: nobody else fits, now as before.
+    assert!(hold(200_000).is_err());
+}
+
+/// The SDK daemon of a sandbox that comes back from its archive is one its checkpoint does not
+/// name: the restore says what it ran, and the daemon takes a credential of the new run.
+#[test]
+fn an_archived_restore_runs_the_daemon_that_its_sandbox_ran() {
+    let ran = crate::EnvdDefaults {
+        user: Some("user".to_owned()),
+        workdir: Some("/home/user".to_owned()),
+    };
+    let envd_of = |node: &FakeNode, envd| {
+        let (id, artifact) = archived(node);
+        let options = crate::StartOptions {
+            envd,
+            ..crate::StartOptions::default()
+        };
+        let restored = restore_archived_with(node, id, artifact, 1, options).unwrap();
+        crate::EnvdRun::of(&restored.sandbox.entry().record)
+    };
+    let node = FakeNode::new();
+    let run = envd_of(&node, Some(ran.clone())).unwrap();
+    assert!(run.is_ready());
+    assert_eq!(run.defaults(), ran);
+    let (_, body) = node.guest.script.lock().envd_inits.last().unwrap().clone();
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["accessToken"], run.credential.text());
+    assert_eq!(body["defaultWorkdir"], "/home/user");
+    // A sandbox that ran none gets none.
+    assert_eq!(envd_of(&node, None), None);
+}
+
+/// Whoever asks again for a child hears what became of it, and waits for none that is over.
+#[test]
+fn a_child_asked_for_again_says_whether_it_ran_or_ended() {
+    let node = FakeNode::new();
+    let source = node.create();
+    let snapshot = crate::SnapshotRequest {
+        mutation: mutation(),
+        hook_timeout_ms: None,
+    };
+    let artifact_id = node
+        .engine()
+        .snapshot(source, snapshot)
+        .unwrap()
+        .artifact_id;
+    let child = || {
+        let mut request = node.boot_request(sandbox());
+        request.source = crate::StartSource::Checkpoint { artifact_id };
+        request
+    };
+    let ask = |request: &crate::CreateRequest| {
+        let options = crate::StartOptions {
+            fork_child: true,
+            ..crate::StartOptions::default()
+        };
+        node.engine().create_with_options(request.clone(), options)
+    };
+    let pause = |id, archived| {
+        let request = crate::PauseRequest {
+            mutation: mutation(),
+            filesystem_only: false,
+            drop_page_cache: false,
+            hook_timeout_ms: None,
+            archived,
+        };
+        node.engine().pause(id, request).unwrap();
+    };
+
+    let kept = child();
+    assert!(!ask(&kept).unwrap().replayed);
+    pause(kept.sandbox_id, false);
+    let again = ask(&kept).unwrap();
+    assert!(again.replayed);
+    assert_eq!(again.sandbox.state(), NodeState::Paused);
+
+    let killed = child();
+    ask(&killed).unwrap();
+    node.engine().kill(killed.sandbox_id, mutation()).unwrap();
+    let over = ask(&killed).unwrap_err();
+    assert!(matches!(over, crate::EngineError::Ended { .. }), "{over}");
+
+    // It lives on in its archive.
+    let left = child();
+    ask(&left).unwrap();
+    pause(left.sandbox_id, true);
+    archive_all(&node);
+    let row = node.engine().get(left.sandbox_id).unwrap();
+    assert_eq!(row.state(), NodeState::Ended);
+    assert!(ask(&left).unwrap().replayed);
+    // Another create of the ID is none of its deliveries.
+    let mut other = left;
+    other.digest = agentrun_identity::SemanticDigest::of_bytes(b"other");
+    let refused = ask(&other).unwrap_err();
+    assert!(matches!(
+        refused,
+        crate::EngineError::IdempotencyConflict { .. }
+    ));
+}
+
+#[test]
+fn a_restore_has_the_place_of_its_mount_that_its_hold_took() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounts = live_mounts(dir.path(), 1);
+    let node = FakeNode::with_mounts(TemplateHooks::default(), mounts.clone() as _);
+    let (id, artifact) = archived(&node);
+    let provider = agentrun_domain::ProviderName::parse(LIVE_PROVIDER).unwrap();
+    let needs = crate::InboundNeeds {
+        sandbox: id,
+        size: agentrun_launch::SandboxDemand {
+            vcpus: 1,
+            memory_mib: 256,
+            disk_mib: 1_024,
+            scratch_mib: 0,
+            native_network: false,
+        },
+        mounts: vec![provider.clone()],
+        toolkits: Vec::new(),
+    };
+    let migration = agentrun_identity::Uuid::from_bytes(1_u128.to_be_bytes());
+    let minute = std::time::Duration::from_secs(60);
+    node.engine()
+        .hold_inbound(migration, &needs, minute)
+        .unwrap();
+    let volume = |name| mounted(vec![live_mount("data", "/data", name)]);
+    let request = node.boot_request(sandbox());
+    let refused = node.engine().create_with_options(request, volume("vol-b"));
+    assert_eq!(
+        refused.unwrap_err().refusal().unwrap().code(),
+        RefusalCode::CapacityUnavailable
+    );
+    let held = crate::StartOptions {
+        inbound_hold: Some(migration),
+        ..volume("vol-a")
+    };
+    restore_archived_with(&node, id, artifact, 1, held).unwrap();
+    assert!(!node.engine().release_inbound(migration));
+    assert_eq!(mounts.plane().room().held(&provider), 1);
+}
+
+#[test]
+fn a_hold_that_is_over_leaves_the_restore_to_the_room_there_is() {
+    let node = FakeNode::new();
+    let (id, artifact) = archived(&node);
+    let gone = agentrun_identity::Uuid::from_bytes(9_u128.to_be_bytes());
+    let held = crate::StartOptions {
+        inbound_hold: Some(gone),
+        ..crate::StartOptions::default()
+    };
+    let restored = restore_archived_with(&node, id, artifact, 1, held).unwrap();
+    assert_eq!(restored.sandbox.state(), NodeState::Running);
 }
 
 fn restores(node: &FakeNode) -> usize {
@@ -921,9 +1168,12 @@ fn a_failed_archived_restore_leaves_the_sandbox_archived() {
     node.host
         .inject(FakeFault::RestoreFails(Disposition::NotApplied));
     assert!(restore_archived(&node, id, artifact).is_err());
-    // The run never ran here: the row does not say the sandbox ended here, and a later
-    // restore of the kept checkpoint runs.
+    // The run never ran here: the row does not say the sandbox ended here. Its tenancy is over,
+    // since its caller was told so and gives the sandbox to the next; the next restore of the
+    // kept checkpoint runs.
     still_archived(&node, id);
-    let restored = restore_archived(&node, id, artifact).unwrap();
+    let again = restore_archived(&node, id, artifact).unwrap_err();
+    assert!(again.to_string().contains("vmm_failed"), "{again}");
+    let restored = restore_archived_at(&node, id, artifact, 2).unwrap();
     assert_eq!(restored.sandbox.state(), NodeState::Running);
 }

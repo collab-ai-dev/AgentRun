@@ -16,6 +16,7 @@ use agentrun_guest_wire::operations::{
 use agentrun_guest_wire::{Hello, HelloAck, IdempotencyKey, ReclaimGuestRequest, ReclaimStep};
 use tokio::runtime::Handle;
 
+use crate::metrics::{PHASES, PhaseLabel};
 use crate::subsystems::{
     ApplicationRestart, CancelFlag, CommandEnd, EnvdLaunch, EnvdWatchEnd, EnvironmentDelivery,
     EnvironmentMode, GuestAgent, GuestApplication, GuestEnvironment, GuestError, GuestTarget,
@@ -107,6 +108,61 @@ impl LinkedGuest {
         self.runtime
             .block_on(async move { link.wait_ready(&Hello::fresh(), deadline).await })
             .map_err(classify)
+    }
+
+    /// Sends the HTTP `request`, which closes its connection, to the daemon on the guest's `port`
+    /// through the agent's forward, and answers its status and at most `most` characters of its
+    /// body; `what` names the exchange in an error.
+    fn ask_port(
+        &self,
+        target: &GuestTarget,
+        port: u16,
+        request: &str,
+        what: &str,
+        most: usize,
+        bound: Duration,
+    ) -> Result<HttpAnswer, GuestError> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let link = self.link(target);
+        let failed = |reason: String| GuestError::Unanswered { reason };
+        // The forward waits inside the guest for the port to accept, within the bound.
+        let prelude = agentrun_guest_wire::ForwardPrelude {
+            port,
+            wait_ms: Some(millis_u32(bound).min(agentrun_guest_wire::forward::MAX_WAIT_MS)),
+        };
+        self.runtime.block_on(async {
+            let exchanged = tokio::time::timeout(bound, async {
+                let mut stream = link.forward(prelude).await.map_err(classify)?;
+                stream
+                    .write_all(request.as_bytes())
+                    .await
+                    .map_err(|error| {
+                        failed(format!("the daemon's {what} was not sent: {error}"))
+                    })?;
+                let mut answer = Vec::with_capacity(512);
+                let mut buffer = [0u8; 512];
+                while answer.len() < HTTP_ANSWER_MAX && !answer_complete(&answer, most) {
+                    match stream.read(&mut buffer).await {
+                        Ok(0) => break,
+                        Ok(read) => answer.extend_from_slice(&buffer[..read]),
+                        Err(error) if answer.is_empty() => {
+                            return Err(failed(format!(
+                                "the daemon did not answer its {what}: {error}"
+                            )));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                http_answer(&answer, most).ok_or_else(|| {
+                    failed(format!(
+                        "the daemon's answer to its {what} is no HTTP answer"
+                    ))
+                })
+            })
+            .await;
+            exchanged
+                .unwrap_or_else(|_| Err(failed(format!("the daemon's {what} ran past its bound"))))
+        })
     }
 
     /// Asks one request of the agent within `bound`.
@@ -245,9 +301,13 @@ impl GuestAgent for LinkedGuest {
                 .collect(),
         };
         let key = mount_key(target, &format!("mount-nfs:{generation}"));
-        let bound = deadline.saturating_duration_since(Instant::now());
+        let asked = Instant::now();
+        let bound = deadline.saturating_duration_since(asked);
         match self.ask(target, &key, AgentRequest::MountNfs(request), bound)? {
-            AgentResponse::NfsMounted(_) => Ok(()),
+            AgentResponse::NfsMounted(_) => {
+                PHASES.observe(PhaseLabel::LiveMountGuest, asked.elapsed());
+                Ok(())
+            }
             other => Err(unexpected(&other)),
         }
     }
@@ -287,9 +347,13 @@ impl GuestAgent for LinkedGuest {
             mounts: mounts.to_vec(),
         };
         let key = mount_key(target, "mount-toolkits");
-        let bound = deadline.saturating_duration_since(Instant::now());
+        let asked = Instant::now();
+        let bound = deadline.saturating_duration_since(asked);
         match self.ask(target, &key, AgentRequest::MountToolkits(request), bound)? {
-            AgentResponse::ToolkitsMounted(_) => Ok(()),
+            AgentResponse::ToolkitsMounted(_) => {
+                PHASES.observe(PhaseLabel::ToolkitMountGuest, asked.elapsed());
+                Ok(())
+            }
             other => Err(unexpected(&other)),
         }
     }
@@ -1182,58 +1246,26 @@ impl GuestAgent for LinkedGuest {
         body: &str,
         bound: Duration,
     ) -> Result<HttpAnswer, GuestError> {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let link = self.link(target);
-        // The forward waits inside the guest for the port to accept, within the bound.
-        let wait_ms = millis_u32(bound).min(agentrun_guest_wire::forward::MAX_WAIT_MS);
         let request = format!(
             "POST /init HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
-        self.runtime.block_on(async {
-            let exchanged = tokio::time::timeout(bound, async {
-                let mut stream = link
-                    .forward(agentrun_guest_wire::ForwardPrelude {
-                        port,
-                        wait_ms: Some(wait_ms),
-                    })
-                    .await
-                    .map_err(classify)?;
-                stream
-                    .write_all(request.as_bytes())
-                    .await
-                    .map_err(|error| GuestError::Unanswered {
-                        reason: format!("the daemon's initialization was not sent: {error}"),
-                    })?;
-                let mut answer = Vec::with_capacity(512);
-                let mut buffer = [0u8; 512];
-                while answer.len() < HTTP_ANSWER_MAX && !answer_complete(&answer) {
-                    match stream.read(&mut buffer).await {
-                        Ok(0) => break,
-                        Ok(read) => answer.extend_from_slice(&buffer[..read]),
-                        Err(error) if answer.is_empty() => {
-                            return Err(GuestError::Unanswered {
-                                reason: format!(
-                                    "the daemon did not answer its initialization: {error}"
-                                ),
-                            });
-                        }
-                        Err(_) => break,
-                    }
-                }
-                http_answer(&answer).ok_or_else(|| GuestError::Unanswered {
-                    reason: "the daemon's answer to its initialization is no HTTP answer"
-                        .to_owned(),
-                })
-            })
-            .await;
-            exchanged.unwrap_or_else(|_| {
-                Err(GuestError::Unanswered {
-                    reason: "the daemon's initialization ran past its bound".to_owned(),
-                })
-            })
-        })
+        self.ask_port(target, port, &request, "initialization", EXCERPT_MAX, bound)
+    }
+
+    fn envd_metrics(
+        &self,
+        target: &GuestTarget,
+        port: u16,
+        credential: &str,
+        bound: Duration,
+    ) -> Result<HttpAnswer, GuestError> {
+        let request = format!(
+            "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Access-Token: {credential}\r\n\
+             Connection: close\r\n\r\n"
+        );
+        self.ask_port(target, port, &request, "reading", READING_MAX, bound)
     }
 
     fn watch_envd(
@@ -1294,6 +1326,9 @@ const HTTP_ANSWER_MAX: usize = 4096;
 
 /// The longest excerpt of an answer's body an error carries.
 const EXCERPT_MAX: usize = 256;
+
+/// The longest body of a daemon's reading: a few numbers by name.
+const READING_MAX: usize = 2048;
 
 /// A request's idempotency key, refused where it is not one.
 fn key_of(key: String) -> Result<IdempotencyKey, GuestError> {
@@ -1357,13 +1392,13 @@ async fn attach_execution(
 
 /// Whether `bytes` hold an HTTP answer's head and as much of its body as an excerpt takes: a
 /// daemon that keeps its connection open is not waited for past its answer.
-fn answer_complete(bytes: &[u8]) -> bool {
+fn answer_complete(bytes: &[u8], most: usize) -> bool {
     let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") else {
         return false;
     };
     let head = String::from_utf8_lossy(&bytes[..end]);
     let body = bytes.len() - end - 4;
-    if http_answer(&bytes[..end]).is_some_and(|answer| answer.status == 204) {
+    if http_answer(&bytes[..end], most).is_some_and(|answer| answer.status == 204) {
         return true;
     }
     let length = head.lines().find_map(|line| {
@@ -1374,13 +1409,13 @@ fn answer_complete(bytes: &[u8]) -> bool {
         value.trim().parse::<usize>().ok()
     });
     match length {
-        Some(length) => body >= length.min(EXCERPT_MAX),
-        None => body >= EXCERPT_MAX,
+        Some(length) => body >= length.min(most),
+        None => body >= most,
     }
 }
 
 /// An HTTP answer's status and the start of its body; none where `bytes` hold no status line.
-fn http_answer(bytes: &[u8]) -> Option<HttpAnswer> {
+fn http_answer(bytes: &[u8], most: usize) -> Option<HttpAnswer> {
     let text = String::from_utf8_lossy(bytes);
     let mut words = text.split_ascii_whitespace();
     if !words.next()?.starts_with("HTTP/") {
@@ -1394,7 +1429,7 @@ fn http_answer(bytes: &[u8]) -> Option<HttpAnswer> {
         .split_once("\r\n\r\n")
         .map(|(_, body)| body)
         .unwrap_or_default();
-    let excerpt = body.chars().take(EXCERPT_MAX).collect();
+    let excerpt = body.chars().take(most).collect();
     Some(HttpAnswer { status, excerpt })
 }
 

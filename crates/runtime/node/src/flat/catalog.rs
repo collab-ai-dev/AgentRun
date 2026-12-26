@@ -102,6 +102,9 @@ pub struct ImageView {
     pub chain: Option<ChainIdentity>,
     /// How many generations it holds.
     pub generations: usize,
+    /// Whether it holds anything a guest wrote: the empty base of a length is an image of its
+    /// chain's first generation alone.
+    pub has_data: bool,
     /// Whether it is offered.
     pub offered: bool,
     /// The leases that hold it.
@@ -782,6 +785,10 @@ impl FlatCatalog {
                     .entry
                     .as_ref()
                     .map_or(0, |entry| entry.generations.len()),
+                has_data: image
+                    .entry
+                    .as_ref()
+                    .is_some_and(|entry| entry.generations.iter().any(|g| g.data.is_some())),
                 offered: image.offered,
                 leases: image.leases,
             })

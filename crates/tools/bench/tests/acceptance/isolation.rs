@@ -44,6 +44,8 @@ const WITNESS_INSIDE: &str = "ar-witness-in";
 pub const BANNER_PORT: u16 = 7007;
 /// The TCP echo ports.
 pub const ECHO_PORTS: [u16; 2] = [7008, 7009];
+/// The TCP port that answers one HTTP request with an empty `200` and closes.
+pub const HTTP_PORT: u16 = 80;
 /// The datagram echo port.
 pub const UDP_ECHO_PORT: u16 = 7010;
 /// A port nothing listens on: a datagram to it is answered by an ICMP port unreachable.
@@ -479,7 +481,7 @@ mod witness {
     use std::io::{Read as _, Write as _};
     use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 
-    use super::{BANNER_PORT, ECHO_PORTS, NAMES, UDP_ECHO_PORT, WITNESS_NS};
+    use super::{BANNER_PORT, ECHO_PORTS, HTTP_PORT, NAMES, UDP_ECHO_PORT, WITNESS_NS};
     use crate::runner::Outcome;
 
     /// Starts a thread inside the witness's namespace that binds with `bind`, then serves with
@@ -528,6 +530,23 @@ mod witness {
                     .map(|address| address.ip().to_string())
                     .unwrap_or_default();
                 let _ = stream.write_all(format!("witness-banner {local}\n").as_bytes());
+            }
+        })?;
+        inside(tcp(HTTP_PORT), |listener| {
+            for mut stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    // The whole head first: closing with bytes unread would reset the answer.
+                    let (mut head, mut buf) = (Vec::new(), [0u8; 1024]);
+                    while !head.windows(4).any(|end| end == b"\r\n\r\n") {
+                        match stream.read(&mut buf) {
+                            Ok(n) if n > 0 && head.len() < 16_384 => {
+                                head.extend_from_slice(&buf[..n]);
+                            }
+                            _ => return,
+                        }
+                    }
+                    let _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n");
+                });
             }
         })?;
         for port in ECHO_PORTS {

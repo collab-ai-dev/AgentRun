@@ -39,14 +39,6 @@ use crate::subsystems::{
     GuestTarget,
 };
 
-/// The most entries a sandbox environment holds.
-pub const MAX_ENTRIES: usize = 128;
-/// The longest name of an entry, in bytes.
-pub const MAX_NAME_BYTES: usize = 256;
-/// The longest value of an entry, in bytes.
-pub const MAX_VALUE_BYTES: usize = 32_768;
-/// The most bytes of names and values together.
-pub const MAX_TOTAL_BYTES: usize = 131_072;
 /// The bound of a delivery or a read of the guest.
 const GUEST_BOUND: Duration = Duration::from_secs(15);
 /// The longest application restart.
@@ -243,38 +235,15 @@ pub struct ApplicationRestartRequest {
     pub timeout: Option<Duration>,
 }
 
-/// Checks a map against the environment's bounds and its names' grammar: 1 to 256 bytes of
-/// ASCII letters, digits and `_`, not starting with a digit.
+/// Checks a map against the environment's bounds and its names' grammar: the rule every party
+/// that takes an environment checks.
 pub fn check_entries(entries: &BTreeMap<String, String>) -> Result<()> {
-    if entries.len() > MAX_ENTRIES {
-        return Err(EngineError::invalid(format!(
-            "an environment holds at most {MAX_ENTRIES} entries"
-        )));
-    }
-    let mut total = 0usize;
-    for (name, value) in entries {
-        let grammar = !name.is_empty()
-            && name.len() <= MAX_NAME_BYTES
-            && !name.as_bytes()[0].is_ascii_digit()
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        if !grammar {
-            return Err(EngineError::invalid(format!(
-                "an environment name {name:?} is 1 to {MAX_NAME_BYTES} bytes of letters, digits and _, not starting with a digit"
-            )));
-        }
-        if value.len() > MAX_VALUE_BYTES || value.contains('\0') {
-            return Err(EngineError::invalid(format!(
-                "the value of {name} is at most {MAX_VALUE_BYTES} bytes and holds no NUL"
-            )));
-        }
-        total = total.saturating_add(name.len() + value.len());
-    }
-    if total > MAX_TOTAL_BYTES {
-        return Err(EngineError::invalid(format!(
-            "an environment holds at most {MAX_TOTAL_BYTES} bytes"
-        )));
-    }
-    Ok(())
+    agentrun_domain::check_env(
+        entries
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+    )
+    .map_err(|error| EngineError::invalid(error.to_string()))
 }
 
 /// The row's environment section, where a delivery wrote one.

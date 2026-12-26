@@ -19,10 +19,15 @@ use agentrun_guest_wire::{
 };
 use agentrun_identity::{BackendId, ExecutionGeneration, ExecutionId, SandboxId, Tenancy};
 use agentrun_mounts::live::GuestLiveMount;
+use agentrun_vmm_driver::{ExitStatus, ExitWatch};
 
 /// A flag a call polls to learn that its attempt was cancelled. Cloning it shares it.
 #[derive(Clone, Default)]
-pub struct CancelFlag(Arc<AtomicBool>);
+pub struct CancelFlag {
+    cancelled: Arc<AtomicBool>,
+    /// The VMM whose exit ends the call too.
+    vmm: Option<ExitWatch>,
+}
 
 impl CancelFlag {
     /// A flag not set.
@@ -32,12 +37,32 @@ impl CancelFlag {
 
     /// Sets the flag.
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.cancelled.store(true, Ordering::SeqCst);
     }
 
-    /// Whether the flag is set.
+    /// Whether the call has nothing to wait for: its attempt was cancelled, or the VMM it
+    /// follows has exited.
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.is_set() || self.vmm_exit().is_some()
+    }
+
+    /// This flag for a call to the guest of the VMM that `vmm` watches: no agent answers from a
+    /// guest that is gone, so its exit ends the call and not the attempt's budget.
+    pub fn or_exit(&self, vmm: ExitWatch) -> Self {
+        CancelFlag {
+            cancelled: Arc::clone(&self.cancelled),
+            vmm: Some(vmm),
+        }
+    }
+
+    /// Whether the attempt itself was cancelled.
+    pub fn is_set(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// How the VMM that the call follows ended.
+    pub fn vmm_exit(&self) -> Option<ExitStatus> {
+        self.vmm.as_ref()?.status()
     }
 }
 
@@ -714,6 +739,20 @@ pub trait GuestAgent: Send + Sync {
         })
     }
 
+    /// Asks the daemon on the guest's `port` for `/metrics` with its `credential`, bounded by
+    /// `bound`; answers the status and the body.
+    fn envd_metrics(
+        &self,
+        _target: &GuestTarget,
+        _port: u16,
+        _credential: &str,
+        _bound: Duration,
+    ) -> Result<HttpAnswer, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link asks no SDK daemon".to_owned(),
+        })
+    }
+
     /// Holds a connection attached to the daemon's `execution` without a thread of its own,
     /// and calls `ended` once with how the hold ended: the daemon's exit, or the connection's
     /// loss. An attach that fails calls nothing and answers the error.
@@ -752,7 +791,8 @@ pub enum EnvdWatchEnd {
 pub struct HttpAnswer {
     /// The status code.
     pub status: u16,
-    /// The body's first bytes, as text, at most a few hundred.
+    /// The body's first bytes, as text: a few hundred of an initialization's, a few thousand of
+    /// a reading's.
     pub excerpt: String,
 }
 

@@ -61,7 +61,7 @@ impl FedView {
     pub fn attach(&mut self, node: NodeKey, now: UnixMs) -> Pulse {
         let pulse = self.view.attach(node.clone(), now);
         self.readers
-            .insert(node.clone(), (FactReader::new(node, 3), pulse.clone()));
+            .insert(node.clone(), (FactReader::new(node), pulse.clone()));
         pulse
     }
 
@@ -76,7 +76,7 @@ impl FedView {
             return Ok(Fed::Dropped);
         };
         pulse.beat(now);
-        Ok(match reader.read(payload, now)? {
+        Ok(match reader.read(payload)? {
             Read::Update(update) => {
                 if self.view.put(node, pulse, update, now) {
                     Fed::Taken

@@ -58,20 +58,24 @@ pub enum Order {
 
 /// Orders an incoming version against a stored one.
 pub fn order(incoming: &Version, stored: &Version) -> Order {
-    if incoming.tenancy != stored.tenancy {
-        return if incoming.tenancy > stored.tenancy {
-            Order::Newer
-        } else {
-            Order::Older
-        };
-    }
-    if incoming.owner != stored.owner {
-        return Order::Conflict;
-    }
-    match incoming.seq.cmp(&stored.seq) {
-        std::cmp::Ordering::Greater => Order::Newer,
-        std::cmp::Ordering::Equal => Order::Same,
-        std::cmp::Ordering::Less => Order::Older,
+    order_of(
+        (incoming.tenancy, incoming.seq),
+        (stored.tenancy, stored.seq),
+        incoming.owner == stored.owner,
+    )
+}
+
+/// Orders an incoming `(tenancy, seq)` against a stored one, given whether both name one owner.
+pub fn order_of(incoming: (u64, u64), stored: (u64, u64), one_owner: bool) -> Order {
+    use std::cmp::Ordering;
+
+    match (incoming.0.cmp(&stored.0), incoming.1.cmp(&stored.1)) {
+        (Ordering::Greater, _) => Order::Newer,
+        (Ordering::Less, _) => Order::Older,
+        (Ordering::Equal, _) if !one_owner => Order::Conflict,
+        (Ordering::Equal, Ordering::Greater) => Order::Newer,
+        (Ordering::Equal, Ordering::Equal) => Order::Same,
+        (Ordering::Equal, Ordering::Less) => Order::Older,
     }
 }
 
@@ -118,7 +122,12 @@ pub struct Decision {
 
 /// A publish replaces only an older copy; one that matches the stored copy renews its life.
 pub fn decide_publish(incoming: &Version, stored: Option<&Version>) -> Decision {
-    match stored.map(|s| order(incoming, s)) {
+    publish_over(stored.map(|s| order(incoming, s)))
+}
+
+/// What a publish does over a stored copy it compares with as `stored`.
+pub fn publish_over(stored: Option<Order>) -> Decision {
+    match stored {
         None | Some(Order::Newer) => Decision {
             answer: Answer::Written,
             refresh: true,
@@ -140,7 +149,12 @@ pub fn decide_publish(incoming: &Version, stored: Option<&Version>) -> Decision 
 
 /// A removal wins over an older copy and over a tie, so it is never lost to the publish it undoes.
 pub fn decide_remove(incoming: &Version, stored: Option<&Version>) -> Answer {
-    match stored.map(|s| order(incoming, s)) {
+    remove_over(stored.map(|s| order(incoming, s)))
+}
+
+/// What a removal does over a stored copy it compares with as `stored`.
+pub fn remove_over(stored: Option<Order>) -> Answer {
+    match stored {
         None | Some(Order::Older) => Answer::Unchanged,
         Some(Order::Newer | Order::Same) => Answer::Written,
         Some(Order::Conflict) => Answer::Conflict,
@@ -330,11 +344,12 @@ impl Change {
     }
 
     /// Whether this change supersedes `other`, a change of the same sandbox: the newer version
-    /// wins, a removal wins a tie, and at a conflict the later change is kept.
+    /// wins, a removal wins a tie, and at a conflict the one that waits stays, as the stored copy
+    /// does.
     pub fn supersedes(&self, other: &Change) -> bool {
         match order(self.version(), other.version()) {
-            Order::Newer | Order::Conflict => true,
-            Order::Older => false,
+            Order::Newer => true,
+            Order::Older | Order::Conflict => false,
             Order::Same => {
                 matches!(self, Change::Remove { .. }) || matches!(other, Change::Publish(_))
             }

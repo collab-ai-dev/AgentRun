@@ -169,6 +169,9 @@ impl Simulation {
         let Some(call) = self.calls.get(&id) else {
             return;
         };
+        if self.nodes[n].failing.is_some() && matches!(call.kind, CallKind::TryCreate { .. }) {
+            self.stats.trouble.attempts += 1;
+        }
         let (outs, reply) = match &call.kind {
             CallKind::TryCreate { request, .. } => {
                 let request = request.clone();
@@ -271,13 +274,16 @@ impl Simulation {
                     ..
                 },
                 CallReply::Create(reply),
-            ) => self.redeemed(
-                replica,
-                operation,
-                dispatch,
-                offer,
-                CallOutcome::Answered(*reply),
-            ),
+            ) => {
+                self.stats.offers_redeemed += 1;
+                self.redeemed(
+                    replica,
+                    operation,
+                    dispatch,
+                    offer,
+                    CallOutcome::Answered(*reply),
+                );
+            }
             (CallKind::Query { replica, operation }, CallReply::Query(answer)) => self
                 .engine_hears(
                     replica,
@@ -304,6 +310,9 @@ impl Simulation {
             }
             (CallKind::Kill { sandbox }, CallReply::Killed) => {
                 self.killing.remove(&sandbox);
+                if self.returning.remove(&sandbox) {
+                    self.kill_returned(sandbox);
+                }
             }
             _ => {}
         }
@@ -441,6 +450,11 @@ impl Simulation {
                 NodeOut::Offer { scheduler, offer } => {
                     self.push_to(n, scheduler, NodePush::Offer(Box::new(offer)));
                 }
+                NodeOut::TicketQueued {
+                    scheduler,
+                    operation,
+                    ticket,
+                } => self.push_to(n, scheduler, NodePush::TicketQueued(operation, ticket)),
                 NodeOut::TicketRejected {
                     scheduler,
                     operation,
@@ -483,6 +497,7 @@ impl Simulation {
                         );
                     }
                     self.stats.admitted += 1;
+                    self.stats.trouble.admitted(n, now);
                     self.alive.insert(sandbox);
                     self.lives.insert(
                         sandbox,
@@ -628,12 +643,26 @@ impl Simulation {
         }
         let key = self.nodes[n].key();
         self.held.retain(|_, (stream, _)| stream.node() != n);
-        self.reporters.retain(|(node, _), _| *node != n);
         for r in 0..self.replicas.len() {
+            self.channel_let_go(n, r);
             if self.replicas[r].up && self.replicas[r].epoch(&key).is_some() {
                 self.stats.channels_ended += 1;
                 self.detached(r, &key);
                 self.wake(r);
+            }
+        }
+        self.admin_streams_end(&key, None);
+    }
+
+    /// The fact streams of `node` end at admin worker `at`, or at every one.
+    pub(crate) fn admin_streams_end(&self, node: &NodeKey, at: Option<usize>) {
+        let identity = agentrun_cp_admin::facts::NodeIdentity {
+            node_id: node.node_id.to_string(),
+            instance_uid: node.incarnation.uuid(),
+        };
+        for admin in &self.admins {
+            if at.is_none_or(|at| at == admin.index) {
+                admin.facts().ended(&identity);
             }
         }
     }
@@ -756,13 +785,7 @@ impl Simulation {
                 },
             );
         }
-        let identity = agentrun_cp_admin::facts::NodeIdentity {
-            node_id: key.node_id.to_string(),
-            instance_uid: key.incarnation.uuid(),
-        };
-        for admin in &self.admins {
-            admin.facts().ended(&identity);
-        }
+        self.admin_streams_end(&key, None);
     }
 
     /// The host is gone for good, and its operator retires its incarnation.
@@ -859,6 +882,10 @@ impl Simulation {
                 continue;
             };
             let state = reporter.change(&report, &self.catalog);
+            if self.replica_misses(r) {
+                self.stats.states_missed += 1;
+                continue;
+            }
             let generation = self.replicas[r].generation;
             self.stream_send(
                 n,
@@ -982,7 +1009,7 @@ impl Simulation {
                 self.stats.channels_ended += 1;
                 self.detached(r, key);
                 if let Some(n) = self.node_for(key) {
-                    self.reporters.remove(&(n, r));
+                    self.channel_let_go(n, r);
                 }
             }
         }
@@ -1018,7 +1045,7 @@ impl Simulation {
         for key in gone {
             self.waits_lose(r, &key);
             if let Some(n) = self.node_of_id(key.node_id.as_str()) {
-                self.reporters.remove(&(n, r));
+                self.channel_let_go(n, r);
             }
         }
         for key in membership {
@@ -1073,6 +1100,7 @@ impl Simulation {
         let mut reporter = ChannelReporter::new();
         let report = self.nodes[n].report(now);
         let full = reporter.full(&report, &self.catalog);
+        self.channel_let_go(n, r);
         self.reporters.insert((n, r), (epoch, reporter));
         let opening = inventory(&self.nodes[n].traits(), &self.catalog);
         let at = self.stream_at(Stream::ToReplica {
@@ -1091,6 +1119,19 @@ impl Simulation {
                 },
             );
         }
+        let outs = self.nodes[n].subscribe(self.replicas[r].scheduler, now);
+        self.node_outs(n, outs);
+    }
+
+    /// The channel of replica `r` to node `n` is over at the node, if it holds one.
+    pub(crate) fn channel_let_go(&mut self, n: usize, r: usize) {
+        if self.reporters.remove(&(n, r)).is_none() {
+            return;
+        }
+        let now = self.clock.now();
+        let outs = self.nodes[n].unsubscribe(self.replicas[r].scheduler, now);
+        self.node_outs(n, outs);
+        self.report_soon(n);
     }
 
     pub(crate) fn channel_ended(&mut self, r: usize, generation: u64, key: &NodeKey, epoch: u64) {
@@ -1161,6 +1202,9 @@ impl Simulation {
                     self.channel_send(r, key, ChannelMsg::Decline(operation, offer_id));
                 }
             }
+            NodePush::TicketQueued(operation, ticket) => {
+                self.wait_hears(r, operation, WaitEvent::Queued { ticket });
+            }
             NodePush::TicketRejected(operation, rejection) => {
                 self.wait_hears(
                     r,
@@ -1187,13 +1231,14 @@ impl Simulation {
             operation,
             dispatch,
             tickets,
+            trials,
             redeem,
             reprobe_ms,
         } = effect
         else {
             return;
         };
-        let mut wait = OfferWait::new(&tickets);
+        let mut wait = OfferWait::new(&tickets, &trials);
         for ticket in &tickets {
             let node = &ticket.parts().node;
             if !self.channel_send(r, node, ChannelMsg::Ticket(Box::new(ticket.clone()))) {
@@ -1239,14 +1284,20 @@ impl Simulation {
     /// dispatch task does; answers whether anything waits.
     fn wait_hears(&mut self, r: usize, operation: OperationId, event: WaitEvent) -> bool {
         let now = self.clock.now();
-        let Some(c) = self.replicas[r]
+        let replica = &mut self.replicas[r];
+        let Some(c) = replica
             .collections
             .get_mut(&operation)
             .filter(|c| c.redeeming.is_none())
         else {
             return false;
         };
-        match c.wait.on(event, now) {
+        let trial = c.wait.trial_ended(&event);
+        let step = c.wait.on(event, now);
+        if trial.is_some_and(|trial| replica.end_trial(&trial, now)) {
+            self.wake(r);
+        }
+        match step {
             WaitStep::Wait => {}
             WaitStep::Decline { offer, end } => {
                 self.channel_send(

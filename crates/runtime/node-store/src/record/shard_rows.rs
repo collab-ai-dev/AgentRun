@@ -1,6 +1,6 @@
 //! The shard's tables beside the sandboxes and the operations.
 
-use agentrun_identity::{OperationId, SandboxId, Tenancy};
+use agentrun_identity::{OperationId, SandboxId, SemanticDigest, Tenancy};
 
 use crate::body::ShardBody;
 use crate::record::text::text_enum;
@@ -15,6 +15,22 @@ pub struct RestoreRefusal {
     pub tenancy: Tenancy,
     /// Until when, Unix milliseconds.
     pub keep_until_ms: i64,
+}
+
+/// An archived restore the node took on, from before its checkpoint is resolved until its row is
+/// written, and after that only where it failed. One stands for each sandbox: the newest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreAttempt {
+    /// The sandbox.
+    pub sandbox_id: SandboxId,
+    /// The tenancy the attempt restores at.
+    pub tenancy: Tenancy,
+    /// The semantic digest of its request.
+    pub digest: SemanticDigest,
+    /// Until when the record stands, Unix milliseconds.
+    pub keep_until_ms: i64,
+    /// How it failed, as the engine writes it; none while it is under way.
+    pub failure: Option<String>,
 }
 
 text_enum! {

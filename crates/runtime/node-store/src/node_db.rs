@@ -13,9 +13,10 @@ use crate::error::{ConflictSnafu, Result, SqliteSnafu};
 use crate::metrics::WriterUse;
 use crate::readers::ReaderPool;
 use crate::record::{
-    ArchiveRow, ArtifactRow, CondemnationRow, CustodyCheckpointRow, CustodyRow, KeptCopyRow,
-    MemoryEncodeRow, MountAttachmentRow, MountPinRow, MountSessionRow, NodeIdentityRow,
-    PublicationIntentRow, ReplicaRow, RootfsCutRow, RootfsHeadRow, RootfsObjectRow, TemplateRow,
+    ArchiveClass, ArchiveRow, ArtifactRow, CondemnationRow, CustodyCheckpointRow, CustodyRow,
+    FailureReportRow, KeptCopyRow, MemoryEncodeRow, MountAttachmentRow, MountPinRow,
+    MountSessionRow, NodeIdentityRow, PublicationIntentRow, ReplicaRow, RootfsCutRow,
+    RootfsHeadRow, RootfsObjectRow, TemplateRow,
 };
 use crate::writer::StoreWriter;
 
@@ -136,6 +137,18 @@ impl NodeView<'_> {
         self.run("read metadata", |c| backend::get_metadata(c, key))
     }
 
+    /// Calls `each` with the publication intents in a phase, one in memory at a time, until it
+    /// answers that it wants no more: a node keeps the ended ones for an hour, which are many.
+    pub fn each_publication_intent(
+        &self,
+        phase: &str,
+        each: impl FnMut(PublicationIntentRow) -> bool,
+    ) -> Result<()> {
+        self.run("each_publication_intent", |c| {
+            node_sql::each_intent_in_phase(c, phase, each)
+        })
+    }
+
     /// The operator drain, while one is held.
     pub fn operator_drain(&self) -> Result<Option<String>> {
         self.metadata(OPERATOR_DRAIN)
@@ -156,8 +169,10 @@ impl NodeView<'_> {
         identities() -> Vec<NodeIdentityRow> = node_sql::identities;
         /// A paused sandbox's archive.
         archive(sandbox: &SandboxId) -> Option<ArchiveRow> = node_sql::get_archive;
-        /// Up to `limit` archives due at `now_ms`, earliest first.
-        archives_due(now_ms: i64, limit: usize) -> Vec<ArchiveRow> = node_sql::archives_due;
+        /// Up to `limit` archives of `class` due at `now_ms`, earliest first.
+        archives_due(class: ArchiveClass, now_ms: i64, limit: usize) -> Vec<ArchiveRow> = node_sql::archives_due;
+        /// When the next archive after `now_ms` is due: none where every archive is due already.
+        next_archive_due(now_ms: i64) -> Option<i64> = node_sql::next_archive_due;
         /// The archives of a checkpoint.
         archives_of_artifact(id: &ArtifactId) -> Vec<ArchiveRow> = node_sql::archives_of_artifact;
         /// Every archive.
@@ -170,8 +185,19 @@ impl NodeView<'_> {
         memory_encodes() -> Vec<MemoryEncodeRow> = node_sql::encodes;
         /// A kept copy.
         kept_copy(id: &ArtifactId) -> Option<KeptCopyRow> = node_sql::get_kept;
-        /// Up to `limit` kept copies kept before `cutoff_ms`, oldest first.
+        /// Up to `limit` kept copies kept before `cutoff_ms`, oldest first, without those that
+        /// other nodes were told to read.
         kept_copies_before(cutoff_ms: i64, limit: usize) -> Vec<KeptCopyRow> = node_sql::kept_before;
+        /// Up to `limit` kept copies that the cell is to be asked about by `now_ms`.
+        kept_copies_to_ask(now_ms: i64, limit: usize) -> Vec<KeptCopyRow> = node_sql::kept_to_ask;
+        /// How many kept copies other nodes were told to read.
+        kept_for_others() -> u64 = node_sql::kept_for_others;
+        /// The report owed to an operation.
+        failure_report(id: &OperationId) -> Option<FailureReportRow> = node_sql::get_failure;
+        /// Up to `limit` failure reports due at `now_ms`, earliest first.
+        failure_reports_due(now_ms: i64, limit: usize) -> Vec<FailureReportRow> = node_sql::failures_due;
+        /// When the next failure report is due.
+        next_failure_report() -> Option<i64> = node_sql::next_failure;
         /// A publication intent.
         publication_intent(id: &ArtifactId) -> Option<PublicationIntentRow> = node_sql::get_intent;
         /// The publication intents in a phase.
@@ -368,6 +394,10 @@ impl NodeTxn<'_> {
         put_kept_copy(row: &KeptCopyRow) -> () = node_sql::put_kept;
         /// Removes a kept copy.
         delete_kept_copy(id: &ArtifactId) -> bool = node_sql::delete_kept;
+        /// Writes a failure report.
+        put_failure_report(row: &FailureReportRow) -> () = node_sql::put_failure;
+        /// Removes a failure report.
+        delete_failure_report(id: &OperationId) -> bool = node_sql::delete_failure;
         /// Removes a publication intent.
         delete_publication_intent(id: &ArtifactId) -> bool = node_sql::delete_intent;
         /// Writes a disk cut.

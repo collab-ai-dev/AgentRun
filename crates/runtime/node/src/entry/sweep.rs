@@ -49,6 +49,8 @@ pub struct SweepReport {
     pub holds_released: usize,
     /// Kept copies of committed archives removed past their age.
     pub kept_copies_removed: usize,
+    /// Kept copies of moved sandboxes removed on the control plane's word.
+    pub unneeded_copies_removed: usize,
     /// History retention's pass.
     pub history: Option<HistoryReport>,
     /// Locks forgotten.
@@ -57,6 +59,8 @@ pub struct SweepReport {
     pub disk: crate::flat::DiskGuardReport,
     /// The disk's relief: kept copies evicted, archives brought forward, pauses deleted.
     pub relief: crate::entry::ReliefReport,
+    /// Ended runs whose anchors the control plane said are gone.
+    pub ends_settled: usize,
     /// The reconciliation of the custody of peer imports.
     pub custody: crate::entry::custody::CustodyReport,
     /// Handoff exports reclaimed whose artifact has no row.
@@ -145,6 +149,8 @@ impl<D: Driver + 'static> Engine<D> {
         report.holds_released = self.release_orphan_holds();
         report.kept_copies_removed = self.remove_kept_copies();
         if core.store.degraded().is_none() {
+            report.ends_settled = self.report_ends();
+            report.unneeded_copies_removed = self.remove_unneeded_copies();
             report.custody = self.reconcile_custody();
             report.exports_reclaimed = self.reclaim_orphan_exports();
             report.retired = self.sweep_publication_store();
@@ -158,8 +164,9 @@ impl<D: Driver + 'static> Engine<D> {
         // owners hold back has the rest of it before retention drops its row.
         let retention_ms =
             i64::try_from(core.store.config().terminal_retention.as_millis()).unwrap_or(i64::MAX);
-        report.ended_reclaimed =
-            crate::entry::publish::reclaim_ended(core, now.saturating_sub(retention_ms / 2));
+        let half = now.saturating_sub(retention_ms / 2);
+        crate::entry::publish::end_untold(core, half);
+        report.ended_reclaimed = crate::entry::publish::reclaim_ended(core, half);
         match core.store.history_pass(now) {
             Ok(history) => report.history = Some(history),
             Err(error) => tracing::warn!(%error, "history retention failed"),
@@ -202,7 +209,8 @@ impl<D: Driver + 'static> Engine<D> {
                     let operation =
                         begin(kill.operation_id, sandbox, &OperationRequest::Kill, None)?;
                     let now = core.now_ms();
-                    let draft = ended_draft(&entry, None, true, now)?;
+                    let mut draft = ended_draft(&entry, None, true, now)?;
+                    crate::entry::ended::state_end(core, &mut draft, Some(kill.operation_id));
                     let done = applied(&operation, None, now);
                     if core.operation(&sandbox, &kill.operation_id)?.is_none() {
                         core.commit(

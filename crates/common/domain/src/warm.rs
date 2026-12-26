@@ -36,6 +36,62 @@ use crate::network::GuestNetworkShape;
 use crate::shape::Size;
 use crate::text::{parse_hex, parse_u32, parse_u64, text_serde};
 
+/// The most bytes of a warm profile's ID.
+pub const WARM_PROFILE_ID_MAX_BYTES: usize = 63;
+
+/// The ID a tenant gives a warm profile: a lowercase letter or a digit, then up to 62 lowercase
+/// letters, digits, `.`, `_` and `-`.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WarmProfileId(Box<str>);
+
+impl WarmProfileId {
+    /// Parses a profile ID.
+    pub fn parse(text: &str) -> Result<Self> {
+        const WHAT: &str = "warm profile ID";
+        let b = text.as_bytes();
+        if b.is_empty() || b.len() > WARM_PROFILE_ID_MAX_BYTES {
+            return invalid(WHAT, "an ID is 1 to 63 characters");
+        }
+        if !b
+            .iter()
+            .all(|&c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+        {
+            return invalid(WHAT, "a character is outside [a-z0-9._-]");
+        }
+        if !b[0].is_ascii_alphanumeric() {
+            return invalid(WHAT, "the first character is not a letter or digit");
+        }
+        Ok(WarmProfileId(text.into()))
+    }
+
+    /// The ID's text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for WarmProfileId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Debug for WarmProfileId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "WarmProfileId({})", self.0)
+    }
+}
+
+impl FromStr for WarmProfileId {
+    type Err = DomainError;
+
+    fn from_str(text: &str) -> Result<Self> {
+        WarmProfileId::parse(text)
+    }
+}
+
+text_serde!(WarmProfileId);
+
 /// The most bytes of a warm key's text.
 pub const WARM_KEY_MAX_BYTES: usize = 240;
 

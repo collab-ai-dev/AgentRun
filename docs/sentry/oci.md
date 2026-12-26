@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | `agentrun-sentry-oci`: an OCI runtime with runc's command line that runs each container in a sentry of its own: where it runs, packaging, the command line, errors, state, what it reads of a spec, create, the sentry's launch, mounts, the user namespace, namespaces, the keeper, cgroups, the seccomp compiler, the console, start, exec, the other commands, the guest index, and limits |
 | Owner area | sentry |
 | Depends on | [sentry/README.md](README.md), [sentry/confinement.md](confinement.md), [sentry/integration.md](integration.md), [guest/boot-contract.md](../guest/boot-contract.md#tools-drive) |

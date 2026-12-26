@@ -2,7 +2,7 @@
 # The registered-template lifecycle on a small managed cell of the drill's own.
 #
 # The cell: `agentrun-store` (SQLite), `agentrun-api-server`, `agentrun-admin` and two managed nodes,
-# node-a and node-b, of three processes each, sharing one directory origin; no Redis, no migrator,
+# node-a and node-b, of three processes each, sharing one directory origin; no Redis,
 # no proxy. Two tenants, `acceptance` and `acceptance-other`, quota off, 64 operations admitted and
 # 64 sandboxes running. Only node-a starts at first.
 #
@@ -14,7 +14,7 @@
 # publication with its memory, and the size of /dev/shm.
 #
 # Every step is a PASS or FAIL line of <report>/summary.txt; the last line is the RESULT. A step the
-# tree cannot take yet is kept and recorded as not yet ported. The exit status is 1 when any step
+# tree cannot take yet is kept and counted as unported. The exit status is 1 when any step
 # failed. A missing precondition ends the run at once.
 #
 # Deliberately no `set -e`: every assertion counts its failure and the run goes on to its teardown.
@@ -435,25 +435,27 @@ shm_kib() { # <id>: the size of the guest's /dev/shm in KiB, as its mount states
   [[ "${row}" =~ size=([0-9]+)k ]] && echo "${BASH_REMATCH[1]}"
 }
 
-holders() { # <name> <any|level>: the nodes its distribution names, sorted, space-separated
-  local out="${work}/distribution.$BASHPID.json" level="$2"
+holders() { # <name> <any|level>: how many nodes its distribution says hold it. A tenant reads no node's name.
+  local out="${work}/distribution.$BASHPID.json" of='True'
   http "${out}" GET "${api_url}/v1/templates/${tenant_id}/$1/distribution" "${tenant_token}" > /dev/null
-  if [[ "${level}" == any ]]; then
-    # A node that holds any level holds the manifest.
-    jpy "${out}" '" ".join(sorted({n for h in d["holders"] for n in h["nodes"]}))'
-  else
-    jpy "${out}" "\" \".join(sorted(n for h in d[\"holders\"] if h[\"level\"] == \"${level}\" for n in h[\"nodes\"]))"
-  fi
+  # A node that holds any level holds the manifest.
+  [[ "$2" == any ]] || of="h[\"level\"] == \"$2\""
+  jpy "${out}" "max([h[\"nodes\"] for h in d[\"holders\"] if ${of}], default=0)"
   rm -f "${out}"
 }
 
-holds() { # <name> <any|level> <node id>...: every node named holds it at that level
-  local have node
-  have=" $(holders "$1" "$2") "
-  shift 2
-  for node in "$@"; do
-    [[ "${have}" == *" ${node} "* ]] || return 1
-  done
+holds() { # <name> <any|level> <count>: so many nodes hold it at that level
+  local have
+  have="$(holders "$1" "$2")"
+  [[ "${have}" =~ ^[0-9]+$ ]] && (( have >= $3 ))
+}
+
+pulled() { # <index> <name> [level]: the node's pull of the template's latest version ended with the node holding it
+  local manifest
+  call "${tenant_token}" GET "/v1/templates/${tenant_id}/$2"
+  manifest="$(jv "${last}" manifest_digest)"
+  [[ -n "$(acc_log_plain "$(node_log "$1")" 2>/dev/null | grep -F "a pushed template's pull ended" \
+    | grep -F "manifest=${manifest:-none} level=${3:-}" | grep 'end=Held')" ]]
 }
 
 op_state=""
@@ -528,9 +530,15 @@ published() { # <label> <sandbox> <body>: a publication followed to its end; sta
 
 layers_unported="AgentRun's origin keeps no manifest and its template record names none, so a version's layers are not read"
 
-capture_unported() { # <label>: what a publication with its memory captured, which nothing names
-  acc_unported "$1: the snapshot is the capture, made from its source" \
-    "AgentRun's template_publish operation records no result and its startup checkpoint names no producer"
+operation_names() { # <field>: what the ended publication ${pub_op} made, by its result
+  jv "${ops_dir}/${pub_op}.json" "result.template.$1"
+}
+
+captured() { # <label> <name>: the version's one checkpoint is what the publication captured of its source
+  local record="${report_dir}/$2-registration.json"
+  http "${record}" GET "${store_url}/internal/v1/templates/${tenant_id}/$2?reader=${tenant_id}" "${secrets}/store-token" > /dev/null
+  acc_expect "$1: the snapshot is the capture, made from its source" "$(operation_names startup_artifact_id) source" \
+    "$(jpy "${record}" '"%s %s" % (d["startups"][0]["artifact_id"], d["startups"][0]["producer"])')"
   acc_unported "$1: the version keeps its source's layers" "${layers_unported}"
   acc_unported "$1: and its disk stands on its source's" "${layers_unported}"
 }
@@ -589,12 +597,12 @@ make_secrets() {
   acc_ed25519 "${secrets}/ticket-1" || acc_die "cannot make the ticket key"
 }
 
-node_control_tokens() { # "<node id>=<token> ..." for the admin worker
-  local k out=""
+write_node_control_tokens() { # a "<node id>=<token>" line for each node, for the admin worker
+  local k
   for k in 0 1; do
-    out+="${out:+ }${node_ids[k]}=$(cat "${secrets}/$(node_stem "$k")-control-token")"
-  done
-  echo "${out}"
+    printf '%s=%s\n' "${node_ids[k]}" "$(cat "${secrets}/$(node_stem "$k")-control-token")"
+  done > "${secrets}/node-control-tokens"
+  chmod 0600 "${secrets}/node-control-tokens"
 }
 
 make_certificates() {
@@ -706,6 +714,8 @@ write_api_config() {
   acc_api_network "${f}"
   acc_toml_set "${f}" api listen "$(toml_str "127.0.0.1:${api_port}")"
   acc_toml_set "${f}" api transport '"loopback-cleartext"'
+  # The shipped file asks a platform caller for a certificate, which no cleartext call has.
+  acc_toml_set "${f}" api platform_certificates '"optional"'
   acc_toml_set "${f}" tls certificate_file "$(toml_str "${certs}/api-server.crt")"
   acc_toml_set "${f}" tls key_file "$(toml_str "${certs}/api-server.key")"
   acc_toml_set "${f}" tls ca_file "$(toml_str "${certs}/ca.crt")"
@@ -781,13 +791,15 @@ start_admin() {
   local -a args=(--worker-id admin-1 --cell-id cell-1 --store-url "${store_url}" --interval-secs 5
     --metrics-exit-file "${mount_dir}/metrics/agentrun-admin.prom" --api-server-url "${api_url}"
     --metrics-listen "127.0.0.1:${admin_metrics_port}"
-    --tls-cert "${certs}/admin.crt" --tls-key "${certs}/admin.key" --tls-ca "${certs}/ca.crt")
-  local -a envs=(SANDBOX_STORE_TOKEN="$(cat "${secrets}/store-admin-token")"
-    SANDBOX_NODE_CONTROL_TOKEN="$(node_control_tokens)"
-    SANDBOX_WARM_CONTROLLER_TOKEN="$(cat "${secrets}/warm-controller-token")")
-  env "${envs[@]}" "${bin}/agentrun-admin" "${args[@]}" --check > "${report_dir}/check-admin.log" 2>&1 \
+    --tls-cert "${certs}/admin.crt" --tls-key "${certs}/admin.key" --tls-ca "${certs}/ca.crt"
+    --store-token-file "${secrets}/store-admin-token"
+    --node-control-token-file "${secrets}/node-control-tokens"
+    --warm-controller-token-file "${secrets}/warm-controller-token"
+    --migrator-token-file "${secrets}/migrator-token")
+  write_node_control_tokens
+  "${bin}/agentrun-admin" "${args[@]}" --check=full > "${report_dir}/check-admin.log" 2>&1 \
     || acc_die "agentrun-admin refuses its settings: $(tail -n 2 "${report_dir}/check-admin.log" | tr '\n' ' ')"
-  acc_start admin "${report_dir}/admin.log" env RUST_LOG=agentrun=info,warn "${envs[@]}" "${bin}/agentrun-admin" "${args[@]}"
+  acc_start admin "${report_dir}/admin.log" env RUST_LOG=agentrun=info,warn "${bin}/agentrun-admin" "${args[@]}"
   acc_wait_port "${admin_metrics_port}" admin 60 \
     || acc_die "agentrun-admin did not listen: $(tail -n 3 "${report_dir}/admin.log" | tr '\n' ' ')"
 }
@@ -861,13 +873,8 @@ teardown() {
     acc_cgroup_tree_destroy "$(node_log "$k")"
     acc_native_net_destroy "$(node_log "$k")" "${report_dir}/config/$(node_stem "$k").toml"
   done
-  if (( ACC_FAILURES > 0 )); then
-    unported="$(acc_unported_list)" && acc_note "RESULT not yet ported: ${unported}"
-    acc_note "RESULT ${ACC_FAILURES} step(s) failed; report in ${report_dir}"
-    exit 1
-  fi
-  acc_note "RESULT managed-template acceptance passed; report in ${report_dir}"
-  exit 0
+  acc_result "managed-template acceptance" "${report_dir}"
+  exit $?
 }
 
 on_signal() {
@@ -987,9 +994,8 @@ section_registration() {
 section_hot() {
   acc_note "hot: the level a name has from its first registration"
   check "within 60 s ${node_ids[0]} holds drill-base's manifest without being asked" \
-    mc_until 60 holds drill-base any "${node_ids[0]}"
-  acc_unported "node_a pulled the template's manifest" \
-    "AgentRun's node logs no line naming a registered template it pulled"
+    mc_until 60 holds drill-base any 1
+  check "node_a pulled the template's manifest" mc_until 10 pulled 0 drill-base
   create "$(boot_body "$(tref drill-base)")"
   acc_expect "a boot of drill-base answers" 201 "${st}"
   acc_expect "it is served from the template" template "$(jv "${last}" served_from)"
@@ -1015,11 +1021,10 @@ section_full() {
   start_node 1
   acc_note "${node_ids[1]} started at $(node_url 1)"
   check "within 120 s both nodes hold drill-base's manifest" \
-    mc_until 120 holds drill-base any "${node_ids[0]}" "${node_ids[1]}"
-  acc_unported "node_b had pulled the template ahead of the start" \
-    "AgentRun's node logs no line naming a registered template it pulled"
+    mc_until 120 holds drill-base any 2
+  check "node_b had pulled the template ahead of the start" mc_until 10 pulled 1 drill-base
   check "within 600 s both nodes hold every block of drill-base" \
-    mc_until 600 holds drill-base full "${node_ids[0]}" "${node_ids[1]}"
+    mc_until 600 holds drill-base full 2
   local k fetched served=0 value
   for k in 0 1; do
     fetched="$(fetched_of "$k")"
@@ -1060,9 +1065,9 @@ section_withdrawal() {
   acc_expect "drill-base's distribution withdrawn answers" 200 "${st}"
   acc_expect "its level" null "$(jv "${last}" level)"
   check "the withdrawal evicts nothing: both nodes still hold drill-base" \
-    holds drill-base any "${node_ids[0]}" "${node_ids[1]}"
+    holds drill-base any 2
   sleep 15
-  check "15 s later both nodes still hold drill-base" holds drill-base any "${node_ids[0]}" "${node_ids[1]}"
+  check "15 s later both nodes still hold drill-base" holds drill-base any 2
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -1181,8 +1186,12 @@ section_start() {
   for id in $(jpy "${last}" '" ".join(d.get("sandbox_ids") or [])'); do
     end_sandbox "${id}"
   done
-  acc_unported "its node naming why" \
-    "AgentRun's node logs no line naming a start whose application was never ready"
+  if { acc_log_plain "$(node_log 0)"; acc_log_plain "$(node_log 1)"; } \
+    | grep -F "a started guest is ended: its start failed" | grep -qF "readiness check did not pass"; then
+    acc_pass "its node named why: the readiness check did not pass"
+  else
+    acc_fail "neither node named a start whose readiness check did not pass"
+  fi
 }
 
 section_no_start() {
@@ -1199,6 +1208,32 @@ section_no_start() {
 
 # ---------------------------------------------------------------------------------------------
 # Publication through the control plane.
+
+section_publication_deadline() { # <source>: a publication whose node answers nothing until its deadline, half an hour
+  if [[ "${ACC_PUBLICATION_DEADLINE:-0}" != 1 ]]; then
+    acc_skip "a publication's deadline: its half hour is waited for only with ACC_PUBLICATION_DEADLINE=1"
+    return
+  fi
+  local op ended
+  hold_process admin || acc_fail "agentrun-admin could not be stopped"
+  publish "$1" "{\"name\":\"drill-late\",\"origin\":\"${origin_id}\"}"
+  op="${pub_op}"
+  acc_expect "drill-late: the publication answers" 202 "${st}"
+  hold_process node-b || acc_fail "${node_ids[1]}'s control process could not be stopped"
+  release_process admin || acc_fail "agentrun-admin could not be let go"
+  wait_operation "${op:-none}" 1980
+  acc_expect "drill-late: the deadline passes, after the publication was accepted" failed "${op_state:-unanswered}"
+  acc_expect "drill-late: with its outcome unknown" operation_outcome_ambiguous "$(jv "${ops_dir}/${op}.json" error.code)"
+  ended="$(jv "${ops_dir}/${op}.json" revision)"
+  release_process node-b || acc_fail "${node_ids[1]}'s control process could not be let go"
+  check "${node_ids[1]} comes back (/livez 200)" mc_until 60 node_live 1
+  # Its node may go on with what it had taken: nothing of it is registered.
+  sleep 60
+  wait_operation "${op:-none}" 5
+  acc_expect "drill-late: the ended operation stays ended" "failed ${ended}" "${op_state} $(jv "${ops_dir}/${op}.json" revision)"
+  call "${tenant_token}" GET "/v1/templates/${tenant_id}/drill-late"
+  acc_expect "drill-late: and registered no version" 404 "${st}"
+}
 
 section_publication() {
   acc_note "publication through the control plane"
@@ -1221,10 +1256,9 @@ section_publication() {
   call "${tenant_token}" GET "/v1/templates/${tenant_id}/drill-published"
   acc_expect "drill-published: its record reads" 200 "${st}"
   acc_note "drill-published: version $(jv "${last}" version), startup snapshot $(jv "${last}" startups.0.artifact_id)"
-  acc_unported "and names the version it registered" \
-    "AgentRun's template_publish operation records no result: its resource is the sandbox it published"
-  acc_unported "naming the startup snapshot the node built" \
-    "AgentRun's template_publish operation records no result: its resource is the sandbox it published"
+  acc_expect "drill-published: the operation names the version it registered" "$(jv "${last}" version)" "$(operation_names version)"
+  acc_expect "drill-published: and the startup snapshot the node built" "$(jv "${last}" startups.0.artifact_id)" \
+    "$(operation_names startup_artifact_id)"
   publish "${source}" "${body}" "${key}"
   acc_expect "drill-published: a retry under the same key answers" 202 "${st}"
   acc_expect "drill-published: the same operation" "${op:-none}" "${pub_op}"
@@ -1259,14 +1293,7 @@ section_publication() {
     acc_note "drill-unanswered: the held publication then ended ${op_state:-unanswered}"
   fi
   published "drill-unanswered: a fresh publication" "${source}" "{\"name\":\"drill-unanswered\",\"origin\":\"${origin_id}\"}"
-  acc_unported "the deadline passes, after the publication was accepted" \
-    "AgentRun's template_publish operation carries no deadline"
-  acc_unported "with its outcome unknown" \
-    "AgentRun's template_publish operation carries no deadline, so none ends as operation_outcome_ambiguous"
-  acc_unported "the ended operation stays ended" \
-    "AgentRun's template_publish operation carries no deadline, so nothing ended it"
-  acc_unported "and registered no version" \
-    "AgentRun's template_publish operation carries no deadline, so nothing ends it before its node answers"
+  section_publication_deadline "${source}"
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -1355,7 +1382,8 @@ for direct in report.get("direct") or []:
   call "${tenant_token}" PUT "/v1/templates/${tenant_id}/drill-overlay/distribution" '{"level":"full"}'
   acc_expect "drill-overlay: distributed full answers" 200 "${st}"
   check "drill-overlay: within 600 s ${node_ids[1]} holds every block" \
-    mc_until 600 holds drill-overlay full "${node_ids[1]}"
+    mc_until 600 pulled 1 drill-overlay Full
+  check "drill-overlay: and its distribution counts it" mc_until 30 holds drill-overlay full 1
 
   create "$(boot_body "$(tref drill-overlay)")"
   source="${sid}"
@@ -1417,7 +1445,7 @@ section_memory() {
   fi
   guest "${source}" "echo ${token1} > /dev/shm/held && echo ${token1} > /root/held && sync" > /dev/null
   published "drill-held" "${source}" "{\"name\":\"drill-held\",\"origin\":\"${origin_id}\",\"memory\":\"source\"}"
-  capture_unported drill-held
+  captured drill-held drill-held
   end_sandbox "${source}"
   call "${tenant_token}" GET "/v1/templates/${tenant_id}/drill-held"
   acc_expect "drill-held: the version holds exactly one startup snapshot" 1 "$(jpy "${last}" 'len(d["startups"])')"
@@ -1439,7 +1467,7 @@ section_memory() {
     guest "${restored}" "echo ${token2} > /dev/shm/again && echo ${token2} > /root/again && sync" > /dev/null
     published "drill-held-again" "${restored}" \
       "{\"name\":\"drill-held-again\",\"origin\":\"${origin_id}\",\"memory\":\"source\"}"
-    capture_unported drill-held-again
+    captured drill-held-again drill-held-again
     end_sandbox "${restored}"
     create "$(restore_body "$(tref drill-held-again)")"
     again="${sid}"

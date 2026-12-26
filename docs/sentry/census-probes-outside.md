@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The census workloads that start sentries of their own and probe them from outside, as a launcher, an operator or an OCI runtime does (`obs-probe`, `obs-oci-probe`, `oci-spec-probe`, `cgroup-probe`), the probe of what root in the sentry must not reach (`escape-probe`), and the agent's drills in a census guest (`agent-drill`): every line each one prints and the rule of each verdict |
 | Owner area | sentry |
 | Depends on | [sentry/census-probes.md](census-probes.md), [sentry/gates.md](gates.md#the-census), [census/workloads.tsv](census/workloads.tsv), [census/known-differences.tsv](census/known-differences.tsv) |

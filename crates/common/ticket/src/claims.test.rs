@@ -230,7 +230,7 @@ fn a_profile_is_connect_or_ingress() {
 }
 
 #[test]
-fn a_port_is_on_an_ingress_ticket_only_and_in_range() {
+fn a_port_is_on_the_tickets_that_open_one_and_in_range() {
     for extra in [r#","port":80"#, r#","port":null"#, r#","port":"80""#] {
         assert_eq!(
             malformation(&connect(extra)),
@@ -238,7 +238,9 @@ fn a_port_is_on_an_ingress_ticket_only_and_in_range() {
             "connect{extra}"
         );
     }
-    let ingress = |extra: &str| connect(extra).replace(r#""connect""#, r#""ingress""#);
+    let of = |profile: &str, extra: &str| {
+        connect(extra).replace(r#""connect""#, &format!(r#""{profile}""#))
+    };
     for extra in [
         "",
         r#","port":0"#,
@@ -250,15 +252,17 @@ fn a_port_is_on_an_ingress_ticket_only_and_in_range() {
         r#","port":true"#,
         r#","port":null"#,
     ] {
-        assert_eq!(
-            malformation(&ingress(extra)),
-            Some(Malformation::Port),
-            "ingress{extra}"
-        );
+        for profile in ["ingress", "port"] {
+            assert_eq!(
+                malformation(&of(profile, extra)),
+                Some(Malformation::Port),
+                "{profile}{extra}"
+            );
+        }
     }
-    for port in [1u16, 65535] {
-        let t = parse(ingress(&format!(r#","port":{port}"#)).as_bytes()).unwrap();
-        assert_eq!(t.port(), Some(port));
+    for (profile, port) in [("ingress", 1u16), ("ingress", 65535), ("port", 3389)] {
+        let t = parse(of(profile, &format!(r#","port":{port}"#)).as_bytes()).unwrap();
+        assert_eq!((t.kind().profile(), t.port()), (profile, Some(port)));
     }
 }
 

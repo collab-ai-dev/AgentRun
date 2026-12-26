@@ -49,6 +49,29 @@ impl GuestDial for FakeGuest {
     }
 }
 
+type GuestBody = http_body_util::combinators::BoxBody<Bytes, io::Error>;
+
+fn whole(body: Full<Bytes>) -> GuestBody {
+    body.map_err(|never| match never {}).boxed()
+}
+
+/// A body that gives one piece and then nothing, or one piece after the other for ever.
+fn endless(flood: bool) -> GuestBody {
+    let (mut sender, body) = http_body_util::channel::Channel::<Bytes, io::Error>::new(1);
+    tokio::spawn(async move {
+        while sender
+            .send_data(Bytes::from(vec![b'x'; 16 * 1024]))
+            .await
+            .is_ok()
+        {
+            if !flood {
+                std::future::pending::<()>().await;
+            }
+        }
+    });
+    body.boxed()
+}
+
 async fn guest_side(mut stream: DuplexStream, port: u32, refuse: Option<&'static str>) {
     if port == AGENT_PORT {
         let mut buffer = [0u8; 1024];
@@ -81,6 +104,8 @@ async fn guest_side(mut stream: DuplexStream, port: u32, refuse: Option<&'static
     let _ = stream.write_all(b"OK\n").await;
     let service = service_fn(|mut request: Request<hyper::body::Incoming>| async move {
         if request.uri().path() == "/ws" {
+            let key = request.headers()["sec-websocket-key"].clone();
+            let version = request.headers()["sec-websocket-version"].clone();
             let upgrade = hyper::upgrade::on(&mut request);
             tokio::spawn(async move {
                 if let Ok(upgraded) = upgrade.await {
@@ -97,10 +122,33 @@ async fn guest_side(mut stream: DuplexStream, port: u32, refuse: Option<&'static
                 .status(StatusCode::SWITCHING_PROTOCOLS)
                 .header("connection", "upgrade")
                 .header("upgrade", "websocket")
-                .header("sec-websocket-accept", "x")
+                .header(
+                    "sec-websocket-accept",
+                    if key == "dGhlIHNhbXBsZSBub25jZQ==" {
+                        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+                    } else {
+                        "an answer to another key"
+                    },
+                )
+                .header("sec-websocket-protocol", "chat")
+                .header("x-seen-version", version)
                 .body(Full::new(Bytes::new()))
                 .unwrap();
-            return Ok::<_, std::convert::Infallible>(response);
+            return Ok::<_, io::Error>(response.map(whole));
+        }
+        match request.uri().path() {
+            "/never" => return std::future::pending().await,
+            "/hangup" => return Err(io::ErrorKind::ConnectionReset.into()),
+            path @ ("/quiet" | "/flood") => {
+                let flood = path == "/flood";
+                return Ok(Response::new(endless(flood)));
+            }
+            "/http10" => {
+                let mut response = Response::new(whole(Full::new(Bytes::from("of 1.0"))));
+                *response.version_mut() = http::Version::HTTP_10;
+                return Ok(response);
+            }
+            _ => {}
         }
         let mut seen = String::new();
         seen.push_str(&format!("{} {}\n", request.method(), request.uri()));
@@ -122,7 +170,7 @@ async fn guest_side(mut stream: DuplexStream, port: u32, refuse: Option<&'static
             .header("x-access-token", "daemon-secret")
             .header("connection", "x-hidden")
             .header("x-hidden", "1")
-            .body(Full::new(Bytes::from(seen)))
+            .body(whole(Full::new(Bytes::from(seen))))
             .unwrap();
         Ok(response)
     });
@@ -149,7 +197,7 @@ pub(crate) fn harness_with(config: IngressConfig, guest: FakeGuest) -> Harness {
         table,
         link,
         keys,
-        ForwardingKey::new(&FORWARDING_KEY),
+        ForwardingKey::new(&FORWARDING_KEY).into(),
         guest,
     ));
     Harness {
@@ -184,6 +232,17 @@ pub(crate) fn forwarded_request(
     path: &str,
     method: Method,
 ) -> Request<Full<Bytes>> {
+    sealed_request(token, port, path, method, &FORWARDING_KEY)
+}
+
+/// The same, sealed with a key of its own.
+fn sealed_request(
+    token: &str,
+    port: u16,
+    path: &str,
+    method: Method,
+    key: &[u8; 32],
+) -> Request<Full<Bytes>> {
     let now = crate::clock::unix_secs();
     let id = sandbox(1).to_string();
     let metadata = ForwardedMetadata {
@@ -197,7 +256,7 @@ pub(crate) fn forwarded_request(
         host: "app.example.com",
         ticket: token,
     };
-    let signature = metadata.sign(&ForwardingKey::new(&FORWARDING_KEY));
+    let signature = metadata.sign(&ForwardingKey::new(key));
     Request::builder()
         .method(method)
         .uri(format!("/internal/v1/ingress/{id}/{port}{path}"))
@@ -232,6 +291,17 @@ async fn text_of(response: Response<crate::body::Body>) -> (StatusCode, http::He
         parts.headers,
         String::from_utf8_lossy(&bytes).into_owned(),
     )
+}
+
+/// Waits until no session is open: the task that talks to the guest gives it back.
+async fn no_session(h: &Harness) {
+    for _ in 0..200 {
+        if h.ingress.limits.open() == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("{} sessions are still open", h.ingress.limits.open());
 }
 
 fn state(h: &Harness, routes: Vec<crate::route::Route>) {
@@ -301,7 +371,7 @@ async fn a_sandbox_not_held_is_not_here_on_the_forwarded_route_and_unavailable_o
         .handle(forwarded_request(&token, 8080, "/", Method::GET))
         .await;
     assert_eq!(response.status(), StatusCode::MISDIRECTED_REQUEST);
-    assert_eq!(response.headers()[crate::NOT_HERE_HEADER], "1");
+    assert_eq!(response.headers()[agentrun_relay::NOT_HERE_HEADER], "1");
 
     let token = connect_ticket(&h.issuer, sandbox(1));
     let (status, code, _) =
@@ -408,18 +478,14 @@ async fn the_forwarded_route_rewrites_headers_both_ways() {
         assert!(!seen.contains(gone), "{gone} reached the guest: {seen}");
     }
     assert!(headers.get("set-cookie").is_none());
-    assert!(headers.get(crate::NOT_HERE_HEADER).is_none());
+    assert!(headers.get(agentrun_relay::NOT_HERE_HEADER).is_none());
     assert!(headers.get("x-hidden").is_none());
     assert_eq!(headers["referrer-policy"], "no-referrer");
     assert_eq!(
         headers["x-access-token"], "daemon-secret",
         "not the SDK route"
     );
-    assert_eq!(
-        h.ingress.limits.open(),
-        0,
-        "the session ended with its body"
-    );
+    no_session(&h).await;
 }
 
 #[tokio::test]
@@ -464,7 +530,7 @@ async fn the_sandbox_bound_answers_connection_limit() {
         (StatusCode::TOO_MANY_REQUESTS, Some("connection_limit"))
     );
     drop(held);
-    assert_eq!(h.ingress.limits.open(), 0);
+    no_session(&h).await;
 }
 
 #[tokio::test]
@@ -659,18 +725,130 @@ async fn a_desktop_route_without_a_display_is_unsupported_and_a_paused_one_unava
 }
 
 #[tokio::test]
+async fn a_guest_of_http_1_0_is_answered_for_in_the_version_of_this_hop() {
+    let h = harness();
+    state(&h, vec![running(sandbox(1), run(1, 1))]);
+    let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+    let response = Arc::clone(&h.ingress)
+        .handle(forwarded_request(&token, 8080, "/http10", Method::GET))
+        .await;
+    assert_eq!(
+        (response.status(), response.version()),
+        (StatusCode::OK, http::Version::HTTP_11)
+    );
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body, "of 1.0");
+}
+
+#[tokio::test]
 async fn a_run_change_ends_a_flowing_body() {
     let h = harness();
     state(&h, vec![running(sandbox(1), run(1, 1))]);
     let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
     let response = Arc::clone(&h.ingress)
-        .handle(forwarded_request(&token, 8080, "/", Method::GET))
+        .handle(forwarded_request(&token, 8080, "/quiet", Method::GET))
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     h.ingress.table.upsert(running(sandbox(1), run(2, 2)));
     let result = response.into_body().collect().await;
     assert!(result.is_err(), "the old run's body ends");
-    assert_eq!(h.ingress.limits.open(), 0);
+    no_session(&h).await;
+}
+
+/// Neither a guest that says nothing more nor a client that reads nothing holds a session for
+/// longer than its bound, and the client learns that the answer is not whole.
+#[tokio::test]
+async fn an_answer_on_which_nothing_moves_gives_its_session_back() {
+    let bound = Duration::from_millis(300);
+    let h = harness_with(
+        IngressConfig {
+            stream_idle_timeout: bound,
+            response_header_timeout: bound,
+            ..IngressConfig::default()
+        },
+        FakeGuest::default(),
+    );
+    state(&h, vec![running(sandbox(1), run(1, 1))]);
+    let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+    for path in ["/quiet", "/flood"] {
+        let response = Arc::clone(&h.ingress)
+            .handle(forwarded_request(&token, 8080, path, Method::GET))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(h.ingress.limits.open(), 1);
+        // The client holds the answer and does not ask for more of it.
+        let started = std::time::Instant::now();
+        no_session(&h).await;
+        assert!(started.elapsed() >= Duration::from_millis(200), "{path}");
+        assert!(response.into_body().collect().await.is_err(), "{path}");
+    }
+}
+
+/// An answer that flows for longer than the bound is not silent.
+#[tokio::test]
+async fn an_answer_that_is_read_slowly_lives() {
+    let h = harness_with(
+        IngressConfig {
+            stream_idle_timeout: Duration::from_millis(300),
+            response_header_timeout: Duration::from_millis(300),
+            ..IngressConfig::default()
+        },
+        FakeGuest::default(),
+    );
+    state(&h, vec![running(sandbox(1), run(1, 1))]);
+    let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+    let response = Arc::clone(&h.ingress)
+        .handle(forwarded_request(&token, 8080, "/flood", Method::GET))
+        .await;
+    let mut body = response.into_body();
+    for _ in 0..12 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for _ in 0..4 {
+            body.frame().await.unwrap().unwrap();
+        }
+    }
+}
+
+/// The four steps in which a cell changes the key of the forwarded metadata. No request is refused
+/// as long as an owner holds the key of every proxy, and the counters tell when the old one may go.
+#[tokio::test]
+async fn a_change_of_the_forwarding_key_refuses_no_request() {
+    use base64::Engine as _;
+    const NEW: [u8; 32] = [77; 32];
+    let h = harness();
+    state(&h, vec![running(sandbox(1), run(1, 1))]);
+    let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+    let send = |key: &'static [u8; 32]| {
+        let request = sealed_request(&token, 8080, "/", Method::GET, key);
+        let ingress = Arc::clone(&h.ingress);
+        async move { code_of(ingress.handle(request).await).await }
+    };
+    let line = |key: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key);
+    let reload = |text: String| {
+        let keys = agentrun_ticket::KeySet::new([h.issuer.issuer_key()]).unwrap();
+        let forwarding = agentrun_ticket::ForwardingKeys::from_key_text(&text).unwrap();
+        h.ingress.reload_keys(keys, forwarding);
+    };
+    let sealed = |key| METRICS.forwarded_total.get(key);
+
+    assert_eq!(send(&FORWARDING_KEY).await.0, StatusCode::OK);
+    let (status, code, _) = send(&NEW).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(code.as_deref(), Some("invalid_ingress_request"));
+
+    // The nodes hold both, whichever a proxy has.
+    reload(format!("{}\n{}\n", line(&NEW), line(&FORWARDING_KEY)));
+    let before = (sealed(ForwardedKey::First), sealed(ForwardedKey::Second));
+    assert_eq!(send(&FORWARDING_KEY).await.0, StatusCode::OK);
+    assert_eq!(send(&NEW).await.0, StatusCode::OK);
+    // Other tests of this binary count too.
+    assert!(sealed(ForwardedKey::First) > before.0);
+    assert!(sealed(ForwardedKey::Second) > before.1);
+
+    // Every proxy has the new one.
+    reload(line(&NEW));
+    assert_eq!(send(&NEW).await.0, StatusCode::OK);
+    assert_eq!(send(&FORWARDING_KEY).await.0, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -679,8 +857,10 @@ async fn reloading_other_keys_refuses_tickets_of_the_removed_key() {
     state(&h, vec![running(sandbox(1), run(1, 1))]);
     let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
     let other = TicketIssuer::new(agentrun_ticket::KeyId::parse("other").unwrap(), &[8; 32]);
-    h.ingress
-        .reload_keys(agentrun_ticket::KeySet::new([other.issuer_key()]).unwrap());
+    h.ingress.reload_keys(
+        agentrun_ticket::KeySet::new([other.issuer_key()]).unwrap(),
+        ForwardingKey::new(&FORWARDING_KEY).into(),
+    );
     let (status, code, _) = code_of(
         Arc::clone(&h.ingress)
             .handle(forwarded_request(&token, 8080, "/", Method::GET))
@@ -715,4 +895,115 @@ async fn the_listener_counts_and_times_each_answer_and_an_id_that_is_no_uuid() {
     assert!(EVENTS.count(NetEvent::InvalidRequestId) > replaced);
     assert!(REQUESTS.answered(StatusClass::ServerError) > unavailable);
     assert!(REQUESTS.timed() > timed);
+}
+
+/// The code, the retryability and the `Retry-After` of the internal route's refusal.
+async fn refusal_of(h: &Harness, path: &str, method: Method) -> (StatusCode, String, bool, bool) {
+    let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+    let response = Arc::clone(&h.ingress)
+        .handle(forwarded_request(&token, 8080, path, method))
+        .await;
+    let retry_after = response.headers().contains_key("retry-after");
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body: ErrorBody = serde_json::from_slice(&bytes).unwrap();
+    (
+        status,
+        body.code.as_str().to_owned(),
+        body.retryable,
+        retry_after,
+    )
+}
+
+#[tokio::test]
+async fn a_request_that_reached_the_guest_and_got_no_answer_has_an_unknown_outcome() {
+    let config = IngressConfig {
+        response_header_timeout: Duration::from_millis(100),
+        ..IngressConfig::default()
+    };
+    let h = harness_with(config, FakeGuest::default());
+    state(&h, vec![running(sandbox(1), run(1, 1))]);
+    let unknown = || (StatusCode::GATEWAY_TIMEOUT, "outcome_unknown".to_owned());
+    for path in ["/never", "/hangup"] {
+        let (status, code, retryable, retry_after) = refusal_of(&h, path, Method::POST).await;
+        assert_eq!((status, code), unknown(), "{path}");
+        assert!(!retryable && !retry_after, "{path}: a POST may have run");
+        let (status, code, retryable, retry_after) = refusal_of(&h, path, Method::GET).await;
+        assert_eq!((status, code), unknown(), "{path}");
+        assert!(retryable && retry_after, "{path}: a GET has no effect");
+    }
+}
+
+#[tokio::test]
+async fn an_upload_longer_than_the_head_bound_gets_the_guests_answer() {
+    let config = IngressConfig {
+        response_header_timeout: Duration::from_millis(300),
+        stream_idle_timeout: Duration::from_secs(1),
+        ..IngressConfig::default()
+    };
+    let h = harness_with(config, FakeGuest::default());
+    state(&h, vec![running(sandbox(1), run(1, 1))]);
+    let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+    let upload = |frames: usize| {
+        let (parts, _) = forwarded_request(&token, 8080, "/up", Method::POST).into_parts();
+        let (mut sender, body) = http_body_util::Channel::<Bytes, BodyError>::new(1);
+        tokio::spawn(async move {
+            for _ in 0..frames {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if sender
+                    .send_data(Bytes::from_static(b"piece "))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            if frames < 5 {
+                std::future::pending::<()>().await;
+            }
+        });
+        Request::from_parts(parts, body)
+    };
+    let (status, _, seen) = text_of(Arc::clone(&h.ingress).handle(upload(5)).await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        seen.contains("body: piece piece piece piece piece"),
+        "{seen}"
+    );
+
+    // A body that stands still ends at the idle bound, not at the head's.
+    let started = std::time::Instant::now();
+    let (status, code, _) = code_of(Arc::clone(&h.ingress).handle(upload(1)).await).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(code.as_deref(), Some("outcome_unknown"));
+    assert!(started.elapsed() >= Duration::from_millis(1_200));
+}
+
+/// The caller of a port stream names its bound, within the node's most; without a word of it the
+/// node's own holds.
+#[tokio::test]
+async fn a_port_stream_lives_as_its_caller_asks_within_the_nodes_most() {
+    let h = harness_with(
+        IngressConfig {
+            port_stream_idle_max: Duration::from_secs(3_600),
+            ..IngressConfig::default()
+        },
+        FakeGuest::default(),
+    );
+    let idle = |values: &[&str]| {
+        let headers = values
+            .iter()
+            .map(|value| (STREAM_IDLE_HEADER.parse().unwrap(), value.parse().unwrap()));
+        h.ingress
+            .port_idle(&HeaderMap::from_iter(headers))
+            .map(|idle| idle.as_secs())
+    };
+    assert_eq!(idle(&[]).unwrap(), 610);
+    assert_eq!(idle(&["60"]).unwrap(), 60);
+    assert_eq!(idle(&["1200"]).unwrap(), 1_200);
+    assert_eq!(idle(&["86400"]).unwrap(), 3_600);
+    for wrong in [&["59"][..], &["86401"], &["60s"], &["-1"], &["60", "60"]] {
+        let refusal = idle(wrong).unwrap_err();
+        assert_eq!(refusal.status(), StatusCode::BAD_REQUEST, "{wrong:?}");
+    }
 }

@@ -1,14 +1,18 @@
 //! Node notices: what the store holds owed to nodes (the release of a kept copy, the cancel of a
 //! fork child), written by the transaction that owes it and forgotten when the node answers.
 
+use agentrun_identity::{ArtifactId, SandboxId};
 use agentrun_internal_api::models::{
     NodeNotice, NodeNoticeBatch, NodeNoticeKind, NodeNoticePage, NodeNoticeRequest,
 };
 
 use super::instance_text;
 use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
-use crate::error::{Refusal, Result, refuse};
+use crate::error::{ContendedSnafu, Refusal, Result, refuse};
 use crate::schema::Table;
+
+/// How often one call owes a notice that is forgotten beside it before the whole call runs again.
+const OWE_ATTEMPTS: u32 = 3;
 
 fn kind_text(kind: NodeNoticeKind) -> &'static str {
     match kind {
@@ -31,7 +35,7 @@ fn notice_of(row: &Row) -> Result<NodeNotice> {
         None => None,
     };
     Ok(NodeNotice {
-        notice_id: u64::try_from(row.int("notice_id")?).unwrap_or(0),
+        notice_id: row.count("notice_id")?,
         notice: NodeNoticeRequest {
             kind: kind_of(row.text("kind")?)?,
             subject: row.text("subject")?.to_owned(),
@@ -45,41 +49,65 @@ fn notice_of(row: &Row) -> Result<NodeNotice> {
 
 /// Owes one notice, unless it is owed already. A cancel names the exact incarnation it goes to.
 pub fn owe(tx: &mut dyn Tx, notice: &NodeNoticeRequest) -> Result<()> {
-    if notice.kind == NodeNoticeKind::CancelForkChild && notice.instance_uid.is_none() {
-        return refuse(
-            Refusal::InvalidRequest,
-            "a cancel names the exact incarnation it goes to",
-        );
-    }
-    let key = [
-        Value::text(kind_text(notice.kind)),
-        Value::text(&notice.subject),
-        Value::text(&notice.node_id),
-    ];
-    if let Some(row) = tx.get(Table::NodeNotices, &key, Lock::Update)? {
-        // A cancel owed again to a newer incarnation replaces the older one.
-        let instance = notice.instance_uid.as_ref().map(instance_text);
-        if row.opt_text("instance_uid")?.map(str::to_owned) != instance {
-            let mut row = row;
-            row.set("instance_uid", Value::opt_text(instance))?;
-            tx.update(&row)?;
-        }
-        return Ok(());
-    }
-    let next = tx.max(Table::NodeNotices, "notice_id", &[])?.unwrap_or(0) + 1;
-    let now = tx.now_ms()?;
-    tx.insert(&Row::new(
+    check(notice)?;
+    let row = Row::new(
         Table::NodeNotices,
         vec![
-            key[0].clone(),
-            key[1].clone(),
-            key[2].clone(),
-            Value::Int(next),
+            Value::Null,
+            Value::text(kind_text(notice.kind)),
+            Value::text(&notice.subject),
+            Value::text(&notice.node_id),
             Value::opt_text(notice.instance_uid.as_ref().map(instance_text)),
             Value::text(&notice.tenant_id),
-            Value::Int(now),
+            Value::Int(tx.now_ms()?),
         ],
-    )?)
+    )?;
+    // A notice owed already may be answered and forgotten beside this call: then it is owed anew.
+    for _ in 0..OWE_ATTEMPTS {
+        if tx.insert_new(&row)? {
+            return Ok(());
+        }
+        let owed = Select::from(Table::NodeNotices)
+            .when(Cond::Eq("kind", Value::text(kind_text(notice.kind))))
+            .when(Cond::Eq("subject", Value::text(&notice.subject)))
+            .when(Cond::Eq("node_id", Value::text(&notice.node_id)))
+            .lock(Lock::Update);
+        let Some(owed) = tx.select(&owed)?.pop() else {
+            continue;
+        };
+        if owed.opt_text("instance_uid")? == row.opt_text("instance_uid")? {
+            return Ok(());
+        }
+        // A cancel owed again to another incarnation is another notice, under its own number: the
+        // answer of the older incarnation does not forget it.
+        tx.delete(Table::NodeNotices, &owed.key())?;
+    }
+    ContendedSnafu {
+        reason: format!(
+            "a notice about {} is answered again and again",
+            notice.subject
+        ),
+    }
+    .fail()
+}
+
+/// Refuses a notice that its node could only refuse, round after round.
+fn check(notice: &NodeNoticeRequest) -> Result<()> {
+    let wrong = |why| refuse(Refusal::InvalidRequest, why);
+    let of = match notice.kind {
+        NodeNoticeKind::ReleaseKeptCopy if notice.instance_uid.is_some() => {
+            return wrong("a release goes to its node, whatever incarnation runs there");
+        }
+        NodeNoticeKind::ReleaseKeptCopy => ArtifactId::parse(&notice.subject).map(|id| id.tenant()),
+        NodeNoticeKind::CancelForkChild if notice.instance_uid.is_none() => {
+            return wrong("a cancel names the exact incarnation it goes to");
+        }
+        NodeNoticeKind::CancelForkChild => SandboxId::parse(&notice.subject).map(|id| id.tenant()),
+    };
+    match of {
+        Ok(tenant) if tenant.as_str() == notice.tenant_id => Ok(()),
+        _ => wrong("a release is of an artifact and a cancel of a sandbox, each of its tenant's"),
+    }
 }
 
 /// Owes the release of a kept copy of `artifact_id` to `node_id`.
@@ -109,7 +137,8 @@ pub fn owe_batch(tx: &mut dyn Tx, batch: &NodeNoticeBatch) -> Result<()> {
     Ok(())
 }
 
-/// The notices still owed, oldest first.
+/// The notices still owed, in the order of their numbers. A notice may commit after a later one,
+/// so a page can miss it: the next round starts from the first notice again.
 pub fn page(tx: &mut dyn Tx, after: i64, limit: i64) -> Result<NodeNoticePage> {
     let rows = tx.select(
         &Select::from(Table::NodeNotices)
@@ -117,16 +146,29 @@ pub fn page(tx: &mut dyn Tx, after: i64, limit: i64) -> Result<NodeNoticePage> {
             .asc("notice_id")
             .limit(limit),
     )?;
-    Ok(NodeNoticePage {
-        notices: rows.iter().map(notice_of).collect::<Result<_>>()?,
-    })
+    let notices: Vec<NodeNotice> = rows.iter().map(notice_of).collect::<Result<_>>()?;
+    let full = notices.len() as i64 >= limit;
+    let next = notices.last().filter(|_| full).map(|n| n.notice_id);
+    Ok(NodeNoticePage { notices, next })
 }
 
-/// Forgets a notice a node answered. A notice already forgotten answers the same.
-pub fn forget(tx: &mut dyn Tx, notice_id: i64) -> Result<()> {
+/// Forgets a notice a node answered. The caller names what it delivered beside the number, and a
+/// notice about anything else is kept. A notice already forgotten answers the same.
+pub fn forget(
+    tx: &mut dyn Tx,
+    notice_id: i64,
+    kind: NodeNoticeKind,
+    subject: &str,
+    node_id: &str,
+) -> Result<()> {
     tx.delete_where(
         Table::NodeNotices,
-        &[Cond::Eq("notice_id", Value::Int(notice_id))],
+        &[
+            Cond::Eq("notice_id", Value::Int(notice_id)),
+            Cond::Eq("kind", Value::text(kind_text(kind))),
+            Cond::Eq("subject", Value::text(subject)),
+            Cond::Eq("node_id", Value::text(node_id)),
+        ],
     )?;
     Ok(())
 }

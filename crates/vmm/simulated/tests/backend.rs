@@ -447,6 +447,10 @@ fn an_image_is_refused_past_a_booted_guests_first_capture_as_firecracker_refuses
     };
     let layer = node.backend.snapshot(op(), &vm, layered).unwrap();
     assert_eq!(layer.memory, MemoryForm::Layered);
+    // The layer is the writer the node lent: the checkpoint has no memory file of its own, which
+    // a publication would store whole beside the layers.
+    assert!(!node.capture_dir("l2").join(MEMORY_FILE).exists());
+    assert!(layer.files.iter().all(|file| file.name != MEMORY_FILE));
     node.backend.kill(op(), vm).unwrap();
 
     // Each checkpoint states its memory's layout by the form it holds, as Firecracker's
@@ -1019,7 +1023,12 @@ fn optional_operations_keep_their_defaults() {
     .unwrap();
     assert!(node.backend.exit_fd(&vm).is_none());
     assert!(node.backend.tap_queues(&vm).unwrap().is_empty());
-    assert_eq!(node.backend.vm_usage(&vm).unwrap().memory_bytes, 2048 << 20);
+    let usage = node.backend.vm_usage(&vm).unwrap().read().unwrap();
+    assert_eq!((usage.memory_bytes, usage.cpu_usec), (2048 << 20, 0));
+    node.backend.host().work(500);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let usage = node.backend.vm_usage(&vm).unwrap().read().unwrap();
+    assert!(usage.cpu_usec >= 10_000, "{usage:?}");
     for error in [
         node.backend.cut_root(op(), &vm).unwrap_err(),
         node.backend.start_pool_refill().unwrap_err(),

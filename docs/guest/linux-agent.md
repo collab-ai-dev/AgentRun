@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | `agentrun-agent`, PID 1 of every Linux guest: its start, threads and caps, processes and sessions, identity and confinement, the environment file, the application and its replacement, supervision, the memory guard, diagnostics, hooks, files, watches and forwards, workspaces, lifecycle work, resize, readiness as the node sees it, the SDK daemon, Android mode, invariants and failures |
 | Owner area | guest |
 | Depends on | [contracts/guest-wire.md](../contracts/guest-wire.md), [guest/boot-contract.md](boot-contract.md), [node/mounts.md](../node/mounts.md), [contracts/e2b-facade.md](../contracts/e2b-facade.md), [sentry/integration.md](../sentry/integration.md), [sentry/memory-and-processes.md](../sentry/memory-and-processes.md#the-memory-watch) |
@@ -132,6 +132,8 @@ offset it holds for each stream.
 2. Each output stream keeps its last bytes in a ring addressed by offset, at most 256 KiB, under one budget: a ring keeps a
 floor of 64 KiB and grows past it only while there is room; a stream that wants room evicts the output of the process
 that exited first. A stream is read whether or not a client is attached, so a detached process never blocks.
+Short reads share the 32 KiB blocks they are read into, so a process that writes short lines makes the agent hold little more than
+its rings count.
 
 3. An attached client more than its ring's window behind stops the stream's reader: a slow client slows its process as a
 pipe would, and loses no byte.
@@ -258,12 +260,13 @@ the limit; it then looks at most once per look interval.
 | The kernel ended a process | Waits for its memory to come back |
 | Memory the kernel cannot reclaim, within a margin of the limit | Ends a process |
 | File pages that fault back in fast enough, for several looks in a row | Ends a process |
+| A killed process that still exits, the kernel's or its own | Waits, at most 10 s from the kill: another end would take a second process. A kill of the kernel's during the guard's walk is one too: the guard reads the count again before it ends a process |
 | No process worth ending | Raises the limit by half the reserve, up to a rescue cap, never into the kernel's floor |
 | The workload let go during a rescue | Lowers the limit again |
 
 The guard chooses as the kernel does (resident pages plus the adjustment as a share of the limit), leaves PID 1 and a process with a
 negative adjustment alone, takes one at -1000 last, and passes over one that would free less than the margin. A create may turn early
-kills off (`memory_guard.early_kill`; the node's default is `lifecycle.guest_early_kill`), and the node then sends `SetMemoryGuard`
+kills off (`memory_guard.early_kill`; without it they are on), and the node then sends `SetMemoryGuard`
 once the guest is ready; off, the guard ends nothing but still rescues. The guard allocates nothing once it runs, apart from a kill's
 record; it costs 256 KiB and one thread.
 
@@ -281,6 +284,7 @@ leader `oom_killed` and counts as an OOM kill of the cgroup's scope with its res
 | Look interval | 1 s |
 | Looks of churn in a row before a kill | 3 |
 | Gap after a kill | 2 s |
+| Longest wait for a killed process to exit before another is ended | 10 s |
 | Margin of the limit | A 64th of the limit, at most 16 MiB |
 | Churn | At least 1,024 file pages a second and at least a quarter of the file pages |
 | Processes walked a look | 4,096 |

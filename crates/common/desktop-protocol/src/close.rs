@@ -22,11 +22,16 @@ pub enum GatewayClose {
     BrowserSilent,
     /// A write to the browser or the guest stalled past its deadline.
     WriteStalled,
+    /// The guest's stream was cut without a word of the guest: the node ended it, or the sandbox
+    /// was paused. The desktop and its programs are still there.
+    TransportEnded,
+    /// The same desktop was opened elsewhere, which ends an older session of it.
+    Replaced,
 }
 
 impl GatewayClose {
     /// Every close.
-    pub const ALL: [GatewayClose; 9] = [
+    pub const ALL: [GatewayClose; 11] = [
         GatewayClose::GuestClosed,
         GatewayClose::GatewayStopping,
         GatewayClose::BrowserProtocol,
@@ -36,6 +41,8 @@ impl GatewayClose {
         GatewayClose::GuestFailed,
         GatewayClose::BrowserSilent,
         GatewayClose::WriteStalled,
+        GatewayClose::TransportEnded,
+        GatewayClose::Replaced,
     ];
 
     /// The WebSocket close code.
@@ -50,6 +57,8 @@ impl GatewayClose {
             GatewayClose::GuestFailed => 1011,
             GatewayClose::BrowserSilent => 4000,
             GatewayClose::WriteStalled => 4001,
+            GatewayClose::TransportEnded => 4002,
+            GatewayClose::Replaced => 4003,
         }
     }
 
@@ -65,6 +74,8 @@ impl GatewayClose {
             GatewayClose::GuestFailed => "guest stream failed",
             GatewayClose::BrowserSilent => "browser silent",
             GatewayClose::WriteStalled => "write stalled",
+            GatewayClose::TransportEnded => "desktop transport ended",
+            GatewayClose::Replaced => "replaced by a new connection",
         }
     }
 
@@ -84,6 +95,7 @@ impl GatewayClose {
                 | GatewayClose::GuestFailed
                 | GatewayClose::BrowserSilent
                 | GatewayClose::WriteStalled
+                | GatewayClose::TransportEnded
         )
     }
 }

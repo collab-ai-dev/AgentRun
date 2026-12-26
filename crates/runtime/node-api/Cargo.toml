@@ -9,9 +9,11 @@ publish.workspace = true
 
 [dependencies]
 agentrun-api.workspace = true
+agentrun-artifact-format.workspace = true
 agentrun-domain.workspace = true
 agentrun-error.workspace = true
 agentrun-fact-wire.workspace = true
+agentrun-guest-wire.workspace = true
 agentrun-identity.workspace = true
 agentrun-internal-api.workspace = true
 agentrun-launch.workspace = true
@@ -19,6 +21,7 @@ agentrun-metrics.workspace = true
 agentrun-mounts.workspace = true
 agentrun-node.workspace = true
 agentrun-node-store.workspace = true
+agentrun-placement-actor.workspace = true
 agentrun-placement-wire.workspace = true
 agentrun-scheduling.workspace = true
 agentrun-telemetry.workspace = true
@@ -40,8 +43,6 @@ tonic.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-agentrun-artifact-format.workspace = true
-agentrun-guest-wire.workspace = true
 agentrun-image-builder.workspace = true
 agentrun-vmm-ir = { workspace = true, features = ["test-support"] }
 http-body-util.workspace = true

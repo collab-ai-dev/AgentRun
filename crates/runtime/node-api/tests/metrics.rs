@@ -56,6 +56,23 @@ async fn a_scrape_states_the_rows_the_condemnations_and_the_refused_creates() {
     node.create();
     let text = scrape().await;
     assert_eq!(value(&text, "agentrun_sandboxes{state=\"running\"}"), 2);
+    // Each guest's VMM is read as the scrape is answered.
+    let of = |family: &str| {
+        let tenant = tenant();
+        format!("agentrun_sandbox_{family}{{sandbox_id=\"{running}\",tenant_id=\"{tenant}\"}}")
+    };
+    assert!(
+        text.contains(&format!("{} 2.5\n", of("cpu_seconds_total"))),
+        "{text}"
+    );
+    let row = node.engine().get(running).unwrap();
+    let mem_mib = i64::try_from(row.entry().record.size.mem_mib()).unwrap();
+    assert_eq!(value(&text, &of("memory_bytes")), mem_mib << 20);
+    assert_eq!(value(&text, &of("memory_peak_bytes")), 3 << 30);
+    assert_eq!(value(&text, &of("io_read_bytes_total")), 4_096);
+    assert_eq!(value(&text, &of("io_write_bytes_total")), 512);
+    let series = |text: &str| text.matches("agentrun_sandbox_memory_bytes{").count();
+    assert_eq!(series(&text), 2);
     let killed = call(
         &router,
         "POST",
@@ -68,11 +85,17 @@ async fn a_scrape_states_the_rows_the_condemnations_and_the_refused_creates() {
     assert_eq!(killed.status, StatusCode::OK, "{:?}", killed.body);
     let text = scrape().await;
     assert_eq!(value(&text, "agentrun_sandboxes{state=\"running\"}"), 1);
+    // The killed one has no series, not one at zero.
+    assert_eq!(series(&text), 1);
+    assert!(!text.contains(&running.to_string()), "{text}");
 
     let condemnation = "/internal/v1/condemnations/drill/7";
     let candidates = json!({
         "mode": "observe",
-        "candidates": [format!("blobs/sha256:{}", "ab".repeat(32))],
+        "candidates": [{
+            "key": format!("blobs/sha256:{}", "ab".repeat(32)),
+            "copies": ["0190f000aaaa7bbb8ccc000000000001"],
+        }],
     });
     for _ in 0..2 {
         // Delivered twice, held once.

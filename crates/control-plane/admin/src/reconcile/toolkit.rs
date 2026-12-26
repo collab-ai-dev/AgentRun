@@ -10,16 +10,16 @@
 //! caller's retry sends the build, and a node that keeps no result 30 s past the operation's
 //! start fails it. A plan's node no longer admitted is never sent the build.
 
+use agentrun_error::{PUBLIC_DETAIL_MAX, bounded};
 use agentrun_internal_api::models::{
-    ArtifactProgress, ArtifactProgressState, InternalErrorCode, InternalOperationView,
-    NodeToolkitBuild, NodeToolkitBuildState, OperationPhase, OperationStatus, ToolkitBuildPlan,
-    ToolkitFailRequest, ToolkitReadyRequest,
+    InternalError, InternalErrorCode, InternalOperationView, NodeToolkitBuild,
+    NodeToolkitBuildState, ToolkitBuildPlan, ToolkitReadyRequest,
 };
 
 use crate::context::{Context, Ports};
 use crate::error::{CallError, MalformedSnafu, Result};
 use crate::nodes::{NodeApi, NodeTarget};
-use crate::reconcile::{Lease, call, fail_with, internal_error, milestone};
+use crate::reconcile::{Lease, Outcome, call, fail_with, untold_error};
 use crate::registry::Registry;
 use crate::store::StoreApi;
 
@@ -33,6 +33,7 @@ pub enum Verdict {
     Ready {
         digest: String,
         size_bytes: u64,
+        origin_id: String,
         origin: String,
     },
     /// The build failed.
@@ -76,10 +77,12 @@ pub fn judge(
                     .unwrap_or_else(|| "the build failed".to_owned()),
             ),
             NodeToolkitBuildState::Ready => {
-                match (&build.digest, build.size_bytes, &build.origin) {
-                    (Some(digest), Some(size_bytes), Some(origin)) => Verdict::Ready {
+                let origin = build.origin_id.as_ref().zip(build.origin.as_ref());
+                match (&build.digest, build.size_bytes, origin) {
+                    (Some(digest), Some(size_bytes), Some((origin_id, origin))) => Verdict::Ready {
                         digest: digest.clone(),
                         size_bytes,
+                        origin_id: origin_id.clone(),
                         origin: origin.clone(),
                     },
                     _ => Verdict::Failed(
@@ -106,7 +109,7 @@ fn resendable<'a, P: Ports>(
             build
                 .sealed_source
                 .as_ref()
-                .is_some_and(|sealed| ctx.toolkit_seal.holds(&sealed.key_id))
+                .is_some_and(|sealed| ctx.toolkit_seal.load().holds(&sealed.key_id))
         })
 }
 
@@ -123,7 +126,7 @@ async fn send<P: Ports>(
         return Ok(Verdict::Wait);
     };
     let mut request = kept.request.clone();
-    request.source = match ctx.toolkit_seal.open(&kept.request, sealed) {
+    request.source = match ctx.toolkit_seal.load().open(&kept.request, sealed) {
         Ok(source) => source,
         Err(error) => {
             return Ok(Verdict::Failed(format!(
@@ -152,7 +155,7 @@ pub async fn pass<P: Ports>(
     registry: &Registry,
     lease: &Lease,
     view: InternalOperationView,
-) -> Result<()> {
+) -> Result<Outcome> {
     let Some(stage) = view.artifact_stage.clone() else {
         return MalformedSnafu {
             what: "a toolkit build",
@@ -184,46 +187,42 @@ pub async fn pass<P: Ports>(
     }
     lease.check()?;
     match verdict {
-        Verdict::Wait | Verdict::Send => Ok(()),
+        // A node that answers nothing is asked less often than one that still builds.
+        Verdict::Wait | Verdict::Send => Ok(match &answer {
+            Some(Err(error)) if error.unknown() => Outcome::Unanswered,
+            _ => Outcome::Waiting,
+        }),
         Verdict::Ready {
             digest,
             size_bytes,
+            origin_id,
             origin,
         } => {
             let request = ToolkitReadyRequest {
                 operation_id: view.operation_id,
-                digest: digest.clone(),
+                holder: lease.holder().to_owned(),
+                lease_fence: lease.fence(),
+                digest,
                 size_bytes,
+                origin_id,
                 origin,
             };
             ctx.store
                 .toolkit_ready(&stage.artifact_id, &request)
                 .await
                 .map_err(call("settle a toolkit ready"))?;
-            milestone(&ctx.store, lease, &view, |u| {
-                u.status = OperationStatus::Completed;
-                u.phase = OperationPhase::Finalizing;
-                u.artifact_progress = Some(ArtifactProgress {
-                    state: ArtifactProgressState::Ready,
-                    manifest_digest: Some(digest),
-                    ready_revision: None,
-                    error: None,
-                });
-            })
-            .await
-            .map(|_| ())
+            Ok(Outcome::Done)
         }
         Verdict::Failed(message) => {
-            let request = ToolkitFailRequest {
-                operation_id: view.operation_id,
-                error: message.clone(),
+            // The operation's end settles the toolkit as failed too.
+            let code = InternalErrorCode::ArtifactUnavailable;
+            let error = InternalError {
+                public_detail: Some(bounded(&message, PUBLIC_DETAIL_MAX).to_owned()),
+                ..untold_error(code, message, false)
             };
-            ctx.store
-                .toolkit_fail(&stage.artifact_id, &request)
+            fail_with(&ctx.store, lease, &view, error)
                 .await
-                .map_err(call("settle a toolkit failed"))?;
-            let error = internal_error(InternalErrorCode::ArtifactUnavailable, message, false);
-            fail_with(&ctx.store, lease, &view, error).await.map(|_| ())
+                .map(|_| Outcome::Done)
         }
     }
 }

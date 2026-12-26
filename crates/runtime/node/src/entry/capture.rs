@@ -138,11 +138,12 @@ pub(crate) fn checkpoint_record(
         after_restore: record.after_restore,
         agent_wire: record.agent_wire,
         cpu_template: record.cpu_template.clone(),
+        memory_base: record.memory_base,
         tenancy: record.tenancy.0,
         generation: record.execution_generation.0,
         disk_chain,
         memory_chain: None,
-        toolkits: crate::entry::toolkits::captured_toolkits(entry),
+        toolkits: crate::entry::toolkits::row_toolkits(entry),
         scratch: crate::entry::capture_mounts::dropped_scratch(entry, &captured.capture),
         layout: sealed_layout(&captured.directory),
     }

@@ -130,6 +130,12 @@ pub(crate) fn diagnostics_of(
     }
 }
 
+/// Refuses labels past their bounds.
+pub(crate) fn check_labels(labels: &std::collections::HashMap<String, String>) -> Result<()> {
+    agentrun_domain::check_labels(labels.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .context(DomainSnafu)
+}
+
 /// A start's environment, checked against the environment's bounds.
 fn environment_of(
     env: Option<&std::collections::HashMap<String, String>>,
@@ -199,13 +205,74 @@ pub(crate) fn restored_toolkits(
                     name: export.name.clone(),
                     digest: export.digest.clone(),
                     size_bytes: export.size_bytes,
-                    copy: None,
+                    copy: export.copy.clone(),
                     index: export.index,
                 })
                 .collect()
         })
         .unwrap_or_default();
     start
+}
+
+/// The toolkit mounts, export path and exports of a row as its record states them:
+/// [`restored_toolkits`] reads them back.
+pub(crate) fn kept_toolkits(start: &agentrun_node::ToolkitStart) -> KeptToolkits {
+    let mounts = start.mounts.iter().map(|mount| internal::NodeToolkitMount {
+        toolkit: mount.toolkit.clone(),
+        digest: mount.digest.clone(),
+        size_bytes: mount.size_bytes,
+        path: mount.path.clone(),
+        mode: match mount.mode {
+            agentrun_node::ToolkitMode::Rw => internal::NodeToolkitMountMode::Rw,
+            agentrun_node::ToolkitMode::Ro => internal::NodeToolkitMountMode::Ro,
+        },
+        index: mount.index,
+        copy: mount.copy.clone(),
+    });
+    KeptToolkits {
+        mounts: some_of(mounts.collect()),
+        export_path: start.export_path.clone(),
+        exports: some_of(start.exports.iter().map(node_export).collect()),
+    }
+}
+
+/// What a record states of its sandbox's toolkits.
+#[derive(Debug, Default)]
+pub(crate) struct KeptToolkits {
+    /// The toolkit mounts.
+    pub(crate) mounts: Option<Vec<internal::NodeToolkitMount>>,
+    /// The guest path exports land under.
+    pub(crate) export_path: Option<String>,
+    /// The exports.
+    pub(crate) exports: Option<Vec<internal::NodeExport>>,
+}
+
+fn some_of<T>(items: Vec<T>) -> Option<Vec<T>> {
+    (!items.is_empty()).then_some(items)
+}
+
+/// An export as the wire names it.
+fn node_export(export: &agentrun_node::ExportEntry) -> internal::NodeExport {
+    internal::NodeExport {
+        toolkit: export.toolkit.clone(),
+        name: export.name.clone(),
+        digest: export.digest.clone(),
+        size_bytes: export.size_bytes,
+        index: export.index,
+        copy: export.copy.clone(),
+    }
+}
+
+/// What a patch of the cell changes of a lifecycle.
+pub(crate) fn lifecycle_patch(asked: &internal::LifecyclePolicy) -> agentrun_node::LifecyclePatch {
+    let policy = lifecycle_policy(asked);
+    agentrun_node::LifecyclePatch {
+        ttl_secs: asked.ttl_secs,
+        on_expiry: asked.on_expiry.map(|_| policy.on_expiry),
+        expiry_pause_kind: policy.expiry_pause_kind,
+        auto_resume: asked.auto_resume,
+        idle_timeout_secs: asked.idle_timeout_secs,
+    }
 }
 
 /// The lifecycle policy of the wire's effective lifecycle.
@@ -285,6 +352,23 @@ pub(crate) struct WorkloadStart {
     pub(crate) warm: Option<StockBuild>,
     /// The closure of the published checkpoint it restores, where it was resolved already.
     pub(crate) closure: Option<crate::control::Closure>,
+    /// The network to bind before it runs, where that needs policies the node must read first.
+    pub(crate) unbound: Option<Box<internal::NodeNetworkInput>>,
+}
+
+/// When a start's network is bound.
+#[derive(Clone, Debug)]
+pub(crate) enum Bind {
+    /// As the start is decoded: the node holds the policies it names.
+    Now(Native),
+    /// Before the start runs, from [`WorkloadStart::unbound`].
+    Later,
+}
+
+impl<T: Into<Native>> From<T> for Bind {
+    fn from(native: T) -> Self {
+        Bind::Now(native.into())
+    }
 }
 
 /// The stock a boot's warm specification builds: its key, egress open where it runs under its
@@ -364,6 +448,24 @@ pub(crate) fn live_mounts(
     })
 }
 
+/// The live mounts of a row as its record states them, with their capture policy: [`live_mounts`]
+/// reads them back.
+pub(crate) fn kept_mounts(
+    kept: &LiveMounts,
+) -> Result<(Vec<internal::NodeMountDeclaration>, internal::NodeLiveFs)> {
+    let mounts = kept
+        .mounts
+        .iter()
+        .map(|mount| same_shape("a mount declaration", mount))
+        .collect::<Result<Vec<_>>>()?;
+    let live_fs = internal::NodeLiveFs {
+        delivery: internal::NodeLiveFsDelivery::Nfs,
+        capture: same_shape("a live filesystem capture", &kept.capture())?,
+        hold_budget_ms: kept.hold_budget_ms,
+    };
+    Ok((mounts, live_fs))
+}
+
 /// What a start's network is bound with: whether the node runs a native network, and the
 /// policy catalog that names each binding by its effective digest.
 #[derive(Clone, Debug, Default)]
@@ -424,6 +526,37 @@ pub(crate) fn default_network(policy: Option<&serde_json::Value>) -> Result<publ
     ))
 }
 
+/// Why a policy the node lacks was not read of the cell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PolicyMiss {
+    /// The cell did not answer, or answered with something else.
+    Unanswered(String),
+    /// The cell keeps no such policy.
+    Absent(String),
+}
+
+impl From<String> for PolicyMiss {
+    fn from(why: String) -> Self {
+        PolicyMiss::Unanswered(why)
+    }
+}
+
+impl PolicyMiss {
+    /// The refusal of what needed `what`.
+    fn refusal(self, what: std::fmt::Arguments<'_>) -> NodeApiError {
+        let (code, why) = match self {
+            PolicyMiss::Unanswered(why) => (InternalCode::NetworkUnavailable, why),
+            PolicyMiss::Absent(why) => (InternalCode::NodeInfeasible, why),
+        };
+        NodeApiError::refused(code, format!("{what}: {why}"))
+    }
+}
+
+/// A read of policies on its way.
+pub type PolicyRead<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = std::result::Result<(), PolicyMiss>> + Send + 'a>,
+>;
+
 /// What synchronizes one tenant's policy catalog from the cell, holding the sync gate's place
 /// for the tenant, asking for `required` (the versions a start's binding misses), before
 /// `deadline`.
@@ -435,20 +568,16 @@ pub trait PolicySync: Send + Sync + std::fmt::Debug {
         tenant: TenantId,
         required: Vec<internal::NetworkPolicyReference>,
         deadline: tokio::time::Instant,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = std::result::Result<(), String>> + Send + 'a>,
-    >;
+    ) -> PolicyRead<'a>;
 
     /// Reads the content `digest` the cell keeps for `tenant` into the catalog, before
-    /// `deadline`; fails where the cell keeps none.
+    /// `deadline`; [`PolicyMiss::Absent`] where the cell keeps none.
     fn content<'a>(
         &'a self,
         tenant: TenantId,
         digest: &'a str,
         deadline: tokio::time::Instant,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = std::result::Result<(), String>> + Send + 'a>,
-    >;
+    ) -> PolicyRead<'a>;
 }
 
 /// The digest of the inline policy `network` names without its document and `catalog` does not
@@ -465,6 +594,20 @@ fn missing_inline<'a>(
         .inline_digest
         .as_deref()
         .filter(|digest| catalog.content_of(digest).is_none())
+}
+
+/// Whether a native start names a policy the node does not hold and `sync` can read.
+pub(crate) fn lacks_policies(
+    native: &Native,
+    sync: Option<&Arc<dyn PolicySync>>,
+    tenant: &TenantId,
+    network: &internal::NodeNetworkInput,
+) -> bool {
+    let (true, Some(catalog), Some(_)) = (native.enabled, &native.catalog, sync) else {
+        return false;
+    };
+    missing_inline(catalog, network).is_some()
+        || !catalog.missing_pins(tenant, &network.policy).is_empty()
 }
 
 /// A create miss: a native start whose binding names a version the tenant's scope does not hold
@@ -487,11 +630,10 @@ pub(crate) async fn ensure_policies(
     if let Some(digest) = missing_inline(catalog, network) {
         sync.content(*tenant, digest, deadline)
             .await
-            .map_err(|why| {
-                NodeApiError::refused(
-                    InternalCode::NetworkUnavailable,
-                    format!("the inline policy {digest} of tenant {tenant} was not read: {why}"),
-                )
+            .map_err(|miss| {
+                miss.refusal(format_args!(
+                    "the inline policy {digest} of tenant {tenant} was not read"
+                ))
             })?;
     }
     if catalog.missing_pins(tenant, &network.policy).is_empty() {
@@ -508,11 +650,10 @@ pub(crate) async fn ensure_policies(
     }
     sync.sync(&place, *tenant, missing, deadline)
         .await
-        .map_err(|why| {
-            NodeApiError::refused(
-                InternalCode::NetworkUnavailable,
-                format!("the policies of tenant {tenant} were not synchronized: {why}"),
-            )
+        .map_err(|miss| {
+            miss.refusal(format_args!(
+                "the policies of tenant {tenant} were not synchronized"
+            ))
         })
 }
 
@@ -812,7 +953,7 @@ pub(crate) fn workload_start(
     resources: Option<&internal::ResourceRequest>,
     attempt: Attempt,
     max_budget: Duration,
-    native: impl Into<Native>,
+    bind: impl Into<Bind>,
 ) -> Result<WorkloadStart> {
     let diagnostics = diagnostics_of(workload.diagnostics.as_ref())?;
     if workload
@@ -825,7 +966,10 @@ pub(crate) fn workload_start(
     }
     let environment = environment_of(workload.env.as_ref())?;
     let tenant = attempt.sandbox.tenant();
-    let network = network_binding(&workload.network, &tenant, &native.into())?;
+    let network = match bind.into() {
+        Bind::Now(native) => network_binding(&workload.network, &tenant, &native)?,
+        Bind::Later => None,
+    };
     let roots = root_set(&workload.rootfs);
     if workload.tenant_id != tenant.as_str() {
         return Err(NodeApiError::invalid(
@@ -941,6 +1085,10 @@ pub(crate) fn workload_start(
             )
         }
     };
+    let slots = match &registered {
+        Some(Registered::Template(template)) => version_slots(template)?,
+        _ => agentrun_domain::MountSlots::default(),
+    };
     let boot = matches!(source, StartSource::Template { .. });
     let size = match resources.filter(|_| boot) {
         Some(resources) => {
@@ -951,7 +1099,7 @@ pub(crate) fn workload_start(
     let budget = Duration::from_millis(workload.budget_ms);
     if budget.is_zero() || budget > max_budget {
         return Err(NodeApiError::invalid(
-            "budget_ms is above 0 and at most the node's longest create budget",
+            "budget_ms is above 0 and at most the node's lifecycle.max_create_budget_secs",
         ));
     }
     let create = CreateRequest {
@@ -982,12 +1130,6 @@ pub(crate) fn workload_start(
             .map(|resources| resources.disk_mib)
             .filter(|disk| *disk > 0),
     };
-    let restore = matches!(create.source, StartSource::Checkpoint { .. });
-    if workload.restart_application == Some(true) && !restore {
-        return Err(NodeApiError::invalid(
-            "an application is replaced after a restore, not a boot",
-        ));
-    }
     if workload
         .archive_after_secs
         .is_some_and(|_| workload.archive_target == internal::ArchiveTarget::None)
@@ -1003,20 +1145,32 @@ pub(crate) fn workload_start(
             network,
             environment,
             archive_target: Some(workload.archive_target.to_string()),
-            archive_after_secs: workload.archive_after_secs.filter(|secs| *secs > 0),
+            archive_after_secs: workload.archive_after_secs,
             early_kill: workload.memory_guard.as_ref().map(|guard| guard.early_kill),
             restart_application: workload.restart_application == Some(true),
             diagnostics,
             replica_period_secs: workload.replica_period_secs,
             toolkits,
             start: application,
+            slots,
             roots,
             ..StartOptions::default()
         },
         registered,
         warm,
         closure: None,
+        unbound: None,
     })
+}
+
+/// The mount slots of a registered template's version.
+fn version_slots(
+    template: &internal::RegisteredTemplateRef,
+) -> Result<agentrun_domain::MountSlots, NodeApiError> {
+    match &template.mount_slots {
+        Some(slots) => same_shape("the version's mount slots", slots),
+        None => Ok(agentrun_domain::MountSlots::default()),
+    }
 }
 
 /// The root realizations a start's list allows: both where it names none.
@@ -1031,7 +1185,9 @@ pub(crate) fn root_set(rootfs: &[internal::RootfsRealization]) -> agentrun_node:
 }
 
 /// A registered version's start as the engine takes it: the template start's shape.
-fn start_of(start: Option<&internal::TemplateStart>) -> Result<Option<serde_json::Value>> {
+pub(crate) fn start_of(
+    start: Option<&internal::TemplateStart>,
+) -> Result<Option<serde_json::Value>> {
     start
         .map(|start| {
             serde_json::to_value(start).map_err(|error| {
@@ -1262,7 +1418,7 @@ pub(crate) fn public_start(
     refuse_items(&request.toolkits, "a toolkit")?;
     let environment = environment_of(request.env.as_ref())?;
     if let Some(labels) = &request.labels {
-        agentrun_domain::check_labels(labels.len()).context(DomainSnafu)?;
+        check_labels(labels)?;
     }
     let mounts = public_live_mounts(request.mounts.as_ref(), request.live_fs.as_ref())?;
     let network = request
@@ -1372,6 +1528,20 @@ pub(crate) fn public_start(
         network: request.network.clone(),
         default_network,
     })
+}
+
+/// What a public patch changes of a lifecycle.
+pub(crate) fn public_lifecycle_patch(
+    asked: &public::LifecycleRequest,
+) -> agentrun_node::LifecyclePatch {
+    let policy = public_lifecycle(asked);
+    agentrun_node::LifecyclePatch {
+        ttl_secs: asked.ttl_secs,
+        on_expiry: asked.on_expiry.map(|_| policy.on_expiry),
+        expiry_pause_kind: policy.expiry_pause_kind,
+        auto_resume: asked.auto_resume,
+        idle_timeout_secs: asked.idle_timeout_secs,
+    }
 }
 
 /// The lifecycle policy a public request names.

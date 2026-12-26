@@ -1,6 +1,6 @@
-//! What a start that reads a sandbox's checkpoint asks of its node, and the nodes it is tried on:
-//! an archived resume, a migration's target, a handoff's next candidate, the restore of a replica
-//! and the children of a fork.
+//! What a start asks of its node: a create, and a start that reads a sandbox's checkpoint (an
+//! archived resume, a migration's target, a handoff's next candidate, the restore of a replica
+//! and the children of a fork).
 //!
 //! The placement step's planner chooses: every filter and every rank is its own. Here the
 //! checkpoint, the sandbox's plan and the tenant's policy become what it filters by.
@@ -10,12 +10,14 @@ use std::sync::Arc;
 
 use agentrun_cp_placement::nodes::NodeList;
 use agentrun_cp_placement::planner::{Start, StartAnswer};
+use agentrun_domain::NodeCapability;
 use agentrun_error::PublicCode;
 use agentrun_identity::{ArtifactId, InstanceId, OperationId};
 use agentrun_internal_api::models as internal;
+use agentrun_internal_api::models::template_platform;
 use agentrun_scheduling::{
     DISK, MEMORY, MountDemand, NATIVE_NETWORK_SLOTS, NodeKey, NodeKind, NodeSnapshot,
-    PlacementConstraints, ResourceVector, RestoreFormat, SANDBOX, VCPU, VirtRequirement,
+    PlacementConstraints, ResourceVector, RestoreFormat, SANDBOX, Unmet, VCPU, VirtRequirement,
 };
 
 use crate::error::{ApiError, Result};
@@ -45,7 +47,8 @@ impl Room {
         }
     }
 
-    fn request(self) -> agentrun_scheduling::Result<ResourceVector> {
+    /// What it takes of a node.
+    pub fn request(self) -> agentrun_scheduling::Result<ResourceVector> {
         ResourceVector::of(&[
             (SANDBOX, 1),
             (NATIVE_NETWORK_SLOTS, 1),
@@ -87,6 +90,46 @@ impl Memory {
         }
     }
 
+    /// The memory of the sandbox `record`, which runs on `node`. A node that holds the checkpoint
+    /// it is based on reads only what differs.
+    pub fn of_running(record: &internal::NodeSandboxRecord, node: &NodeEntry) -> Self {
+        let base = record.memory_base.as_deref();
+        Memory {
+            base: base.and_then(|base| ArtifactId::parse(base).ok()),
+            ..Memory::of_guest(&record.cpu_template, Some(node))
+        }
+    }
+
+    /// What a node of the kind `virt` asks for must present to restore it, whatever else the
+    /// start needs.
+    pub(crate) fn asks(self, virt: VirtRequirement) -> PlacementConstraints {
+        PlacementConstraints {
+            virt,
+            cpu_template: Some(self.cpu_template).filter(|template| !template.is_empty()),
+            restore_format: self.restore_format,
+            agent_wire_major: self.agent_wire_major,
+            ..PlacementConstraints::default()
+        }
+    }
+
+    /// The memory of the ready checkpoint `ready`.
+    pub fn of_ready(ready: &internal::ReadyArtifactDescriptor) -> Self {
+        Memory {
+            cpu_template: ready.cpu_template.clone(),
+            restore_format: Some(RestoreFormat {
+                family: ready.restore_format.family.clone(),
+                revision: ready.restore_format.revision,
+            }),
+            kind: kind_of(ready.restore_format.virt),
+            agent_wire_major: wire_major(&ready.agent_wire),
+            image: ArtifactId::parse(&ready.artifact_id).ok(),
+            base: ready
+                .memory_base
+                .as_deref()
+                .and_then(|base| ArtifactId::parse(base).ok()),
+        }
+    }
+
     /// The memory of the checkpoint `record`, of a guest under `cpu_template`.
     pub fn of_checkpoint(cpu_template: &str, record: &internal::InternalArtifactRecord) -> Self {
         let format = record.restore_format.as_ref();
@@ -108,8 +151,109 @@ impl Memory {
 }
 
 /// The major of an agent wire's version, `major.minor`.
-fn wire_major(text: &str) -> Option<u32> {
+pub(crate) fn wire_major(text: &str) -> Option<u32> {
     text.split('.').next()?.parse().ok()
+}
+
+/// The origin a durable location, `origin://<origin>/<key>`, lies at.
+fn origin_in(location: &str) -> Option<&str> {
+    let (origin, key) = location.strip_prefix("origin://")?.split_once('/')?;
+    (!origin.is_empty() && !key.is_empty()).then_some(origin)
+}
+
+/// The origin a start reads: where its checkpoint lies, or its template. A node reads one origin,
+/// so a start whose checkpoint and template lie at two runs on none.
+pub(crate) fn one_origin(
+    checkpoint: Option<&internal::ReadyArtifactDescriptor>,
+    template: Option<&internal::StoreTemplateRecord>,
+) -> Result<Option<String>> {
+    let checkpoint = checkpoint.and_then(|ready| origin_in(&ready.object_url));
+    let template = template.map(|record| record.origin.as_str());
+    match (checkpoint, template) {
+        (Some(one), Some(other)) if one != other => Err(ApiError::refused(
+            PublicCode::InvalidRequest,
+            "the checkpoint and the template are kept at two origins, and a node reads one",
+        )),
+        (one, other) => Ok(one.or(other).map(str::to_owned)),
+    }
+}
+
+/// What a start asks of its node beside room.
+#[derive(Clone, Debug, Default)]
+pub struct Needs {
+    /// The registered template it starts from.
+    pub template: Option<ArtifactId>,
+    /// The origin it reads, where it is known.
+    pub origin: Option<String>,
+    /// The major of the wire that the agent it boots speaks, where it is known; a restored
+    /// agent's is its memory's.
+    pub agent_wire_major: Option<u32>,
+    /// The VMM a boot's template was made for, whose kernel it carries; a restore's is its
+    /// memory's.
+    pub backend: Option<internal::NodeBackend>,
+    /// The guest it boots, by the capability of a node that boots it; none for a restore, whose
+    /// guest is its memory's.
+    pub guest: Option<String>,
+    /// What its mounts ask of each live-mount provider.
+    pub mounts: Vec<MountDemand>,
+    /// What its network needs of a node.
+    pub network: Vec<String>,
+    /// The memory it restores; none for a start that reads none, and for one whose checkpoint
+    /// its node resolves.
+    pub memory: Option<Memory>,
+}
+
+/// What the tenant's policy lets a start use, as its request narrowed it.
+#[derive(Clone, Copy, Debug)]
+pub struct Allowed<'a> {
+    /// The kind of node.
+    pub virt: VirtRequirement,
+    /// The remote memory backends a restore may read through; a start that names none is held to
+    /// none, and a node that needs one refuses it.
+    pub remote_memory: &'a [internal::RemoteMemoryBackend],
+    /// The realizations its root may take; any where it names none.
+    pub rootfs: &'a [internal::RootfsRealization],
+}
+
+impl Needs {
+    /// What the placement step filters and ranks the nodes by. A checkpoint whose memory only
+    /// the other kind of node reads than the tenant asks for is refused with both named.
+    ///
+    /// Every constraint is named here, so one that is added is decided on for every start.
+    pub fn constraints(self, allowed: Allowed<'_>) -> Result<PlacementConstraints> {
+        let reads_memory = self.memory.is_some();
+        let memory = self.memory.unwrap_or_default();
+        let virt = match memory.kind {
+            Some(kind) if !allowed.virt.admits(kind) => return Err(other_kind(allowed.virt, kind)),
+            Some(NodeKind::Hardware) => VirtRequirement::Hardware,
+            Some(NodeKind::Pvm) => VirtRequirement::Pvm,
+            None => allowed.virt,
+        };
+        Ok(PlacementConstraints {
+            // All else that a node may lack has a constraint of its own below.
+            required_capabilities: (self.backend.map(backend_capability).into_iter())
+                .chain(self.guest)
+                .chain(self.network)
+                .collect(),
+            pinned_node: None,
+            cpu_template: Some(memory.cpu_template).filter(|template| !template.is_empty()),
+            restore_format: memory.restore_format,
+            // A template a node file names is on every node that names it, and no node states it.
+            template: None,
+            origin: self.origin,
+            memory_backends: match reads_memory {
+                true => named(allowed.remote_memory),
+                false => Vec::new(),
+            },
+            root_realizations: named(allowed.rootfs),
+            memory_image: memory.image,
+            agent_wire_major: memory.agent_wire_major.or(self.agent_wire_major),
+            virt,
+            mounts: self.mounts,
+            registered_template: self.template,
+            memory_base: memory.base,
+        })
+    }
 }
 
 /// A start that reads a checkpoint.
@@ -125,6 +269,8 @@ pub struct Restore<'a> {
     pub template_ref: &'a str,
     /// The sandbox's mounts.
     pub mounts: &'a [internal::NodeMountDeclaration],
+    /// What its network needs of a node.
+    pub network: &'a [internal::NodeNetworkRequirement],
     /// The realizations its root may take; any where it names none.
     pub rootfs: &'a [internal::RootfsRealization],
     /// The remote memory backends it may take; a start that names none is held to none.
@@ -137,33 +283,22 @@ impl Restore<'_> {
     /// What the placement step plans by. A checkpoint whose memory only the other kind of node
     /// reads than the tenant asks for is refused with both named.
     pub fn start(self) -> Result<Start> {
-        let mut constraints = PlacementConstraints {
-            virt: self.virt,
-            // A registered template is held under its artifact's ID; a configured one is on every
-            // node that names it, and no node states it.
-            registered_template: ArtifactId::parse(self.template_ref).ok(),
-            root_realizations: named(self.rootfs),
+        let constraints = Needs {
+            // A registered template is held under its artifact's ID.
+            template: ArtifactId::parse(self.template_ref).ok(),
+            origin: None,
+            agent_wire_major: None,
+            backend: None,
+            guest: None,
             mounts: mount_demands(self.mounts),
-            ..PlacementConstraints::default()
-        };
-        if let Some(memory) = self.memory {
-            if let Some(kind) = memory.kind {
-                if !self.virt.admits(kind) {
-                    return Err(other_kind(self.virt, kind));
-                }
-                constraints.virt = match kind {
-                    NodeKind::Hardware => VirtRequirement::Hardware,
-                    NodeKind::Pvm => VirtRequirement::Pvm,
-                };
-            }
-            constraints.cpu_template =
-                Some(memory.cpu_template).filter(|template| !template.is_empty());
-            constraints.restore_format = memory.restore_format;
-            constraints.agent_wire_major = memory.agent_wire_major;
-            constraints.memory_backends = named(self.remote_memory);
-            constraints.memory_image = memory.image;
-            constraints.memory_base = memory.base;
+            network: named(self.network),
+            memory: self.memory,
         }
+        .constraints(Allowed {
+            virt: self.virt,
+            remote_memory: self.remote_memory,
+            rootfs: self.rootfs,
+        })?;
         self.room
             .request()
             .and_then(|request| Start::new(self.operation, request, constraints))
@@ -173,11 +308,67 @@ impl Restore<'_> {
     }
 }
 
+/// What a node lacks for a start, in words.
+pub(crate) fn lacking(unmet: Unmet<'_>) -> String {
+    match unmet {
+        Unmet::Pinned => "it is not the node the start names".to_owned(),
+        Unmet::Kind(virt) => format!("it is not a {} node", virt.as_str()),
+        Unmet::Capability(name) => format!("it does not have {name}"),
+        Unmet::CpuTemplate(name) => format!("it does not run the CPU template {name}"),
+        Unmet::RestoreFormat(format) => format!(
+            "it does not read the restore format {} of revision {}",
+            format.family, format.revision
+        ),
+        Unmet::Template(name) => format!("it does not hold the template {name}"),
+        Unmet::Origin(name) => format!("it does not read the origin {name}"),
+        Unmet::MemoryBackends(names, _) => {
+            format!("it serves none of the memory backends {}", names.join(", "))
+        }
+        Unmet::RootRealizations(names, _) => {
+            format!("it serves none of the roots {}", names.join(", "))
+        }
+        Unmet::AgentWire(major) => format!("it runs no agent of wire {major}"),
+        Unmet::MountProvider(name, false) => format!("it has no room for mounts of {name}"),
+        Unmet::MountProvider(name, true) => format!("its server of {name} is away"),
+    }
+}
+
+/// The capability by which a node states that it runs `backend`.
+fn backend_capability(backend: internal::NodeBackend) -> String {
+    let vmm = match backend {
+        internal::NodeBackend::Firecracker => "firecracker",
+        internal::NodeBackend::CloudHv => "cloud-hypervisor",
+        internal::NodeBackend::Simulated => "simulated",
+    };
+    NodeCapability::Backend(vmm).to_string()
+}
+
+/// The capability of a node that boots the guests of a template of `runtime`. A template that
+/// names none has Linux guests, and does not say of which architecture.
+pub fn guest_capability(runtime: Option<&internal::TemplateRuntime>) -> String {
+    match runtime {
+        None => NodeCapability::GuestSystem("linux").to_string(),
+        Some(runtime) => {
+            let system = match runtime.platform.os {
+                template_platform::Os::Linux => "linux",
+                template_platform::Os::Android => "android",
+                template_platform::Os::Windows => "windows",
+                template_platform::Os::Macos => "macos",
+            };
+            let architecture = match runtime.platform.architecture {
+                template_platform::Architecture::X8664 => "x86_64",
+                template_platform::Architecture::Aarch64 => "aarch64",
+            };
+            NodeCapability::Guest(system, architecture).to_string()
+        }
+    }
+}
+
 fn other_kind(virt: VirtRequirement, kind: NodeKind) -> ApiError {
     ApiError::refused(
         PublicCode::UnsupportedCombination,
         format!(
-            "the sandbox's memory is of a {} node and the tenant's sandboxes run on {} nodes",
+            "the checkpoint's memory is of a {} node, the tenant's sandboxes run on {} nodes, and a guest's memory stays on the kind it was saved on",
             kind.as_str(),
             virt.as_str(),
         ),
@@ -185,7 +376,7 @@ fn other_kind(virt: VirtRequirement, kind: NodeKind) -> ApiError {
 }
 
 /// The names nodes state these by, sorted, each once.
-fn named<T: ToString>(of: &[T]) -> Vec<String> {
+pub(crate) fn named<T: ToString>(of: &[T]) -> Vec<String> {
     let mut names: Vec<String> = of.iter().map(ToString::to_string).collect();
     names.sort_unstable();
     names.dedup();
@@ -193,7 +384,7 @@ fn named<T: ToString>(of: &[T]) -> Vec<String> {
 }
 
 /// What `mounts` ask of each live-mount provider.
-fn mount_demands(mounts: &[internal::NodeMountDeclaration]) -> Vec<MountDemand> {
+pub(crate) fn mount_demands(mounts: &[internal::NodeMountDeclaration]) -> Vec<MountDemand> {
     let mut demand: BTreeMap<&str, u32> = BTreeMap::new();
     for provider in mounts
         .iter()
@@ -226,6 +417,28 @@ pub fn is_of_kind(node: &NodeEntry, facts: &NodeList, virt: VirtRequirement) -> 
     virt == VirtRequirement::Any || stated.or(node.kind).is_some_and(|kind| virt.admits(kind))
 }
 
+/// Whether `node` can take `start` whatever room it has, as far as its facts say. Of a node with
+/// no facts only the kind `virt` asks for is known.
+pub fn can_take(node: &NodeEntry, facts: &NodeList, virt: VirtRequirement, start: &Start) -> bool {
+    match fact_of(facts, node) {
+        Some(fact) => start.is_met_by(fact),
+        None => is_of_kind(node, facts, virt),
+    }
+}
+
+/// Those of `nodes` that are of the kind `virt` asks for; a cell without one is refused.
+pub fn of_kind<'a>(
+    nodes: impl Iterator<Item = &'a NodeEntry>,
+    facts: &NodeList,
+    virt: VirtRequirement,
+) -> Result<Vec<&'a NodeEntry>> {
+    let nodes: Vec<&NodeEntry> = nodes.filter(|node| is_of_kind(node, facts, virt)).collect();
+    if nodes.is_empty() {
+        return Err(no_target(facts, virt));
+    }
+    Ok(nodes)
+}
+
 /// The entry of an incarnation in the node table.
 pub fn entry_of<'a>(view: &'a NodeView, key: &NodeKey) -> Option<&'a Arc<NodeEntry>> {
     view.incarnation(key.node_id.as_str(), &key.incarnation.uuid())
@@ -247,6 +460,64 @@ pub fn targets(
         .collect()
 }
 
+/// Refuses a start that no node of the cell takes, before anything is charged for it.
+///
+/// Where no node takes creates now nothing is decided: placement waits for one. Where some do,
+/// a tenant bound to a kind of node of which none does is told whether the cell has such nodes,
+/// and a checkpoint no node restores is told so at once.
+pub(crate) fn check_nodes(
+    constraints: &PlacementConstraints,
+    table: &NodeView,
+    facts: &NodeList,
+) -> Result<()> {
+    let of_kind = PlacementConstraints {
+        virt: constraints.virt,
+        ..PlacementConstraints::default()
+    };
+    let restores = PlacementConstraints {
+        cpu_template: constraints.cpu_template.clone(),
+        restore_format: constraints.restore_format.clone(),
+        // A boot's agent is refused by the nodes that do not speak its wire, with the wire named.
+        agent_wire_major: constraints
+            .agent_wire_major
+            .filter(|_| constraints.restore_format.is_some()),
+        ..of_kind.clone()
+    };
+    if facts.any_placeable(&restores) || !facts.takes_creates() {
+        return Ok(());
+    }
+    if facts.any_placeable(&of_kind) {
+        return Err(ApiError::refused(
+            PublicCode::SnapshotNotRestorable,
+            "no live node of the cell restores the checkpoint",
+        ));
+    }
+    let virt = constraints.virt;
+    let stated = |node: &Arc<NodeSnapshot>| node.traits.kind.is_some_and(|kind| virt.admits(kind));
+    // A node that never spoke may be of the kind though its registration does not say so.
+    let registered = |node: &Arc<NodeEntry>| match fact_of(facts, node) {
+        Some(_) => false,
+        None => node.kind.is_none_or(|kind| virt.admits(kind)),
+    };
+    Err(
+        if facts.iter().any(stated) || table.nodes().any(registered) {
+            ApiError::refused(
+                PublicCode::CapacityUnavailable,
+                format!("no {} node of the cell takes creates now", virt.as_str()),
+            )
+        } else {
+            no_node_of(virt)
+        },
+    )
+}
+
+fn no_node_of(virt: VirtRequirement) -> ApiError {
+    ApiError::refused(
+        PublicCode::UnsupportedCombination,
+        format!("the cell has no {} node", virt.as_str()),
+    )
+}
+
 /// Why no node takes a restore: a cell with no node of the tenant's kind never will.
 pub fn no_target(facts: &NodeList, virt: VirtRequirement) -> ApiError {
     let kind = |node: &Arc<NodeSnapshot>| node.traits.kind;
@@ -254,14 +525,11 @@ pub fn no_target(facts: &NodeList, virt: VirtRequirement) -> ApiError {
         && !facts.is_empty()
         && !facts.iter().filter_map(kind).any(|kind| virt.admits(kind))
     {
-        return ApiError::refused(
-            PublicCode::UnsupportedCombination,
-            format!("the cell has no {} node", virt.as_str()),
-        );
+        return no_node_of(virt);
     }
     ApiError::refused(
         PublicCode::CapacityUnavailable,
-        "no node with room can restore the sandbox",
+        "no node with room can run the sandbox",
     )
 }
 

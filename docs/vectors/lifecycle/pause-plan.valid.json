@@ -1,0 +1,72 @@
+[
+  {
+    "retention": "archived",
+    "archive_after_secs": "absent",
+    "target": "object_storage",
+    "tenant_delay": "any",
+    "plan": "archived"
+  },
+  {
+    "retention": "archived",
+    "archive_after_secs": "absent",
+    "target": "none",
+    "tenant_delay": "any",
+    "plan": "lifecycle_conflict"
+  },
+  {
+    "retention": "node_local",
+    "archive_after_secs": "absent",
+    "target": "any",
+    "tenant_delay": "any",
+    "plan": "local"
+  },
+  {
+    "retention": "absent",
+    "archive_after_secs": "absent",
+    "target": "none",
+    "tenant_delay": "any",
+    "plan": "local"
+  },
+  {
+    "retention": "absent",
+    "archive_after_secs": "absent",
+    "target": "object_storage",
+    "tenant_delay": "0",
+    "plan": "archived"
+  },
+  {
+    "retention": "absent",
+    "archive_after_secs": "absent",
+    "target": "object_storage",
+    "tenant_delay": "N > 0",
+    "plan": "local_then_archive"
+  },
+  {
+    "retention": "absent",
+    "archive_after_secs": "N",
+    "target": "object_storage",
+    "tenant_delay": "any",
+    "plan": "local_then_archive"
+  },
+  {
+    "retention": "absent",
+    "archive_after_secs": "N",
+    "target": "none",
+    "tenant_delay": "any",
+    "plan": "lifecycle_conflict"
+  },
+  {
+    "retention": "archived",
+    "archive_after_secs": "N",
+    "target": "any",
+    "tenant_delay": "any",
+    "plan": "unsupported_combination"
+  },
+  {
+    "retention": "node_local",
+    "archive_after_secs": "N",
+    "target": "any",
+    "tenant_delay": "any",
+    "plan": "unsupported_combination"
+  }
+]

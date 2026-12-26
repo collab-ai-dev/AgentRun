@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Every identity of AgentRun: its derivation, canonical encoding, validation, uniqueness scope and lifetime; the shared hash construction; canonical request digests |
 | Owner area | contracts |
 | Depends on | [contracts/README.md](README.md), [lifecycle/README.md](../lifecycle/README.md), [artifacts/formats.md](../artifacts/formats.md) |

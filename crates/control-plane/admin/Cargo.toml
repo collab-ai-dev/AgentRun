@@ -14,9 +14,15 @@ path = "src/lib.rs"
 name = "agentrun-admin"
 path = "src/main.rs"
 
+[features]
+# The script of a node's life that every carrier of the reap master's facts is held to.
+test-support = []
+
 [dependencies]
 agentrun-allocator.workspace = true
+agentrun-artifact-format.workspace = true
 agentrun-cp-derived = { workspace = true, features = ["redis"] }
+agentrun-cp-rules.workspace = true
 agentrun-domain.workspace = true
 agentrun-error.workspace = true
 agentrun-fact-wire.workspace = true
@@ -24,9 +30,11 @@ agentrun-identity.workspace = true
 agentrun-internal-api.workspace = true
 agentrun-metrics.workspace = true
 agentrun-scheduling.workspace = true
+agentrun-secret-file.workspace = true
 agentrun-telemetry.workspace = true
 agentrun-tls.workspace = true
 ahash.workspace = true
+arc-swap.workspace = true
 bytes.workspace = true
 clap.workspace = true
 http.workspace = true
@@ -37,13 +45,20 @@ serde.workspace = true
 serde_json.workspace = true
 snafu.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
-tokio-stream.workspace = true
 tonic.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+agentrun-artifact-format = { workspace = true, features = ["test-support"] }
 agentrun-cp-store.workspace = true
+agentrun-fact-wire = { workspace = true, features = ["test-support"] }
+agentrun-secret-file = { workspace = true, features = ["test-support"] }
 axum.workspace = true
+hyper = { workspace = true, features = ["http2", "server"] }
+hyper-util = { workspace = true, features = ["service"] }
+proptest.workspace = true
+rcgen.workspace = true
+serde-saphyr.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

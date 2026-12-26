@@ -2,8 +2,8 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
-| Scope | How a number is measured and when it counts (authority, baselines, A/B in turns, noise floors, quiet hosts, sample counts, population design), the benches and what each decided, the runs still owed, the control store bench, the scheduling harness and the sentry's performance comparison |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
+| Scope | How a number is measured and when it counts (authority, baselines, A/B in turns, noise floors, quiet hosts, sample counts, population design), the benches and what each decided, the runs still owed, the control store bench, the admin worker's rounds, the scheduling harness and the sentry's performance comparison |
 | Owner area | engineering |
 | Depends on | [architecture/hot-paths.md](../architecture/hot-paths.md), [provenance.md](../provenance.md#measurements), [implementation/test-strategy.md](test-strategy.md#reporting) |
 
@@ -45,7 +45,19 @@ never judged against the sequential baseline. The metrics are wall p50 and p90 a
 baseline files live in the repository, one per host and level; a change meant to cost time replaces its host's file in the same
 commit, so a regression is always a visible diff.
 
+The baselines of the levels are judged by `agentrun-bench-baseline`. Of any other bench, `scripts/bench-compare.py baseline` makes
+one file of at least 10 exclusive reports of one tree, one host and one set of arguments, and `scripts/bench-compare.py judge` names
+each figure whose median over the new reports is worse than the baseline's worst run. Both refuse a report that is not `exclusive`.
+
 ### A/B in turns
+
+**`scripts/bench-compare.py ab --base REV --bench "COMMAND"` is the daily tool.** It builds the bench of both trees, each into a target
+directory of its own, and refuses a pair of programs that name the same tree or not the tree they should: a shared target directory
+has handed one tree's program to the other. A round runs each program twice, A B B A and the next one B A A B. The two runs of one
+program in a round should be equal, so the most they ever differ by is the noise of that figure on that host. A figure differs only
+where the ratio of the arms is outside its noise, the same way, in at least four rounds of five; at least five rounds count. A round
+in which other programs used more than 5 % of the bench's processors (`--cpus`, with the threads that share their cores) is dropped;
+`--shared` keeps it, and the result says so. It ends with 1 when a figure is worse.
 
 Two arms run **in turns on one host in one session**: A, B, B, A, or interleaved rounds whose first arm alternates, judged on the
 paired difference. **Read the pair, not the column**: one binary's burst p50 ranged from 10 to 18 ms between runs (M-104), so two
@@ -154,7 +166,7 @@ commit whose CI and privileged Linux suites passed.
 
 The scheduling harness and the origin models are **diagnostic, never a ceiling**. The harness's mock nodes run the production
 placement actor with the production limits, not copies of them (tickets 256, 128 a scheduler and 64 a tenant; offers live
-2,000 ± 200 ms; the mailbox and event capacities), because a run with other bounds measures another system; its defaults are
+2,000 ± 200 ms; the event capacity), because a run with other bounds measures another system; its defaults are
 32 nodes, 3 schedulers and an oversubscription of 1.0 (at most 8), and a report names each bound a run widens. What still differs
 from production: the node ledger counts vCPU, memory and sandboxes only, and nodes answer from memory, with no VMM.
 
@@ -197,13 +209,21 @@ source's runs, and AgentRun's own where a row names its commit.
 | Placement concurrency | Threads, replicas, ingest, view and list | The view's memory (M-100) |
 | Placement rounds | Whole engine rounds over simulated nodes; the time inside `place()` before its first wait | One call a create; fairness inside the engine (M-26) |
 | Fact plane | Encoded sizes, the cost of a report, and the memory a replica keeps of a node | State reports (M-16, M-24) |
-| Control store calls | The store router over loopback on a real disk, SQLite and PostgreSQL | M-1, M-22, tombstone retention |
+| Control store calls (`agentrun-bench-control store-calls`) | The store router over loopback on a real disk, SQLite and PostgreSQL, called by the API server's client: a sandbox's archive, resume, confirm and kill, reads of its anchor, polls of a registry at rest, resumes that race; by callers and by tombstones held | M-1, M-22, tombstone retention |
 | Node store, node store burst | A commit beside readers; writer holds and waits | A shard a boot (M-42), the store build and background steps (M-52) |
-| Owner lookup | The proxy's caches, born and moved, 1 to 64 threads | Padded shards (M-17) |
-| Ticket verify | The full check against a remembered ticket | M-23, M-101 |
-| TLS hop | Kept, resumed or full handshakes; HTTP/2 or HTTP/1.1 | Kept mutual-TLS connections (M-69) |
-| Metrics | The registry's cost at 1 and 16 threads | The metrics layout |
-| Stock replay | The stock rule against an arrival-rate rule | The stock rule stays |
+| Owner lookup (`agentrun-bench-owner-lookup`) | The proxy's caches: a cell where no sandbox moved, those that stayed, and the mix; 1 to 64 threads | Padded shards (M-17), no lock on an empty shard |
+| Ticket verify (`agentrun-bench-ticket-verify`) | The full check, a remembered ticket, one ticket on every thread, and more tickets than the table has places; 1 to 64 threads | The table (M-23, M-101); a shared lock and a use mark for each bucket. CI runs it with 1 and 64 threads: a remembered check may take at most 2.5 times longer beside the others than alone, once the processors are shared out |
+| Public path (`agentrun-bench-hop`) | The public ingress and owner ingress over loopback, each on a runtime of its own whose processor time is counted: requests, bulk data through 1 and 64 tunnels, and a dial in clear, resumed and with a full handshake | Kept mutual-TLS connections (M-69), the tunnels' copy |
+| Desktop (`agentrun-bench-desktop`) | The desktop gateway between a fake browser and a fake guest over loopback, on a runtime of its own whose processor time is counted: screen data of 1 and 16 sessions, input events alone and beside screen data at full speed, and the memory of 128 sessions | The buffers of the relay |
+| Admission (`agentrun-bench-admission`) | A relay's place in a replica, taken and given back: the replica's bound alone, many tenants, one tenant, one sandbox; 1 to 64 threads | A count for each tenant and sandbox in padded shards: 0.15 µs a request |
+| Head limit (`agentrun-bench-head-limit`) | The HTTP/1.1 server alone, without a socket: the library's own bound of headers and bounds of 128 to 512 | The bound of 256 headers on every hop: 0.2 µs a request, whatever the bound |
+| Credential lookup (`agentrun-bench-credential-lookup`) | Who a token names, in a keyring of 10 and of 10,000 credentials, and a token of nobody; 1 to 64 threads | One table by digest: 0.18 µs, the same whatever the keyring holds (M-370) |
+| Create cost (the ignored test `create_cost` of `agentrun-cp-api`) | A create from its bytes to its answer, less what the placement step held it; at 10 to 5,000 nodes, by kind of start | Profiles indexed when they are installed: 39 to 51 µs at the median, whatever the nodes (M-371). The goal is less than 50 µs for a create without stock |
+| Control store load (`agentrun-bench-control store-load`) | The store's logic in the bench's process, over a store that is filled first: time, statements and reruns of each call, by callers ([below](#control-store)) | M-1, M-22, tombstone retention |
+| Registrations (`agentrun-bench-control registrations`) | A cell after a power cut: 200 nodes register at once, 30 times, 16 at a time, while 3 API servers follow the registry in pages of 1,024; SQLite and PostgreSQL: the time of a registration and of a page. Each follower must hold the last registration of every node at the end | How many nodes one store takes |
+| View (`agentrun-bench-control view`) | A replica's view of where every sandbox runs, at 10,000, 100,000 and 1,000,000 of them: its bytes for one, and the time to take in a change, to renew, find and remove one, and to walk over one | The view's memory (M-100) |
+| Metrics (`agentrun-bench-control metrics`) | An increment of a counter, of a family by thread, of a sharded counter and of a histogram; 1 to 64 threads | The metrics layout |
+| Stock replay (`agentrun-bench-control stock`) | Patterns of takes against the product's rule, which keeps a count, and a rule that follows the arrival rate: misses and idle unit-seconds. The patterns are generated from a seed, or read from a file of recorded takes; nothing else is random, so the figures are the same on every host | The stock rule stays |
 | Template publish and start | Publication; a start from a snapshot or a boot; origin directory, S3 or external | Overlay roots, playback, the startup settle (M-60) |
 
 ### Network
@@ -286,7 +306,7 @@ needs (quiet, lab, cell), what it decides, what must exist first, and its state.
 
 | Decides | Run |
 |---|---|
-| Regression detection | The first baselines (10 exclusive runs a level and host); the A/B script that runs A, B, B, A |
+| Regression detection | The first baselines (10 exclusive runs a level and host, and of each control-plane bench) |
 | Burst defaults | 400 and 500 distinct restores; device spare buffers; playback floors at 16, 32 and 64; local resumes in a burst; the writer's hold histograms at 1,000 × 2; the cross-node application cells again with the page cache dropped before every burst, at 1 ms and 30 ms (no cell has run so; M-319's cells met the page cache their push left); a burst of more than 128 distinct checkpoints at the default started devices |
 | Distribution (application templates) | The origin's requests by object (base image layers, memory chain, writable disk) through a first start 30 ms away, with and without the memory record held; why twenty templates held `hot` or `head` take 12 s to usable in their first burst at 30 ms where one template takes 4.2 to 4.5 s; every earlier figure with a round trip above 1 ms on a sized link |
 | Guest path (bursts) | The Cloud Hypervisor burst whose last fifth answers its first vsock connection 0.35 to 1.3 s late (one burst in six); the 0.6 to 1.7 s of a create's answer no stage covers (one burst in six); the first command of a create, which takes about three quarters of its time to usable; a restore of a snapshot built with the reclaim stopped |
@@ -301,15 +321,149 @@ needs (quiet, lab, cell), what it decides, what must exist first, and its state.
 | AgentRun's own additions | The CRCs of the delta formats on the capture and restore paths ([D-14](../decisions/register.md#deviations-from-sandbox-lab)); the build's optimization level and link-time optimization |
 | Every shared-host figure this design quotes | A quiet-host rerun before it is published as a result |
 
+## The admin worker's rounds
+
+What a round of the admin worker costs grows with the cell. Two tests run every round over peers in memory and count the calls and the
+bytes each peer gets, which no machine changes. A round's time is a simulated one: a call of the store or of Redis takes 1 ms, one of a node
+or an API server 5 ms, and what the worker computes takes nothing. A node that never answers holds a call until the worker gives it up.
+
+| Axis | Small | Large |
+|---|---|---|
+| Nodes, of which never answer | 20, 0 | 2,000, 40 |
+| Sandboxes, one in ten of which moved once | 1,000 | 200,000 |
+| Tenants with an approximate quota | 50 | 10,000 |
+| Warm profiles of two sandboxes | 20 | 2,000 |
+| Open startup builds; resumes that nobody finished | 10; 10 | 2,000; 2,000 |
+
+Calls and time, on 2026-12-25 at `bdf83006`; the judgement of a new holder with the change of the same day that asks the silent nodes apart:
+
+| Round | Small: store, Redis, nodes, API servers | Time | Large: store, Redis, nodes, API servers | Bodies | Time |
+|---|---|---|---|---|---|
+| Contacts, of a new holder | 2, 20, 0, 0 | 4 ms | 3, 2,000, 0, 0 | 226 KiB | 128 ms |
+| Contacts, nothing changed | 2, 0, 0, 0 | 2 ms | 3, 0, 0, 0 | 222 KiB | 3 ms |
+| Judgement, of a new holder | 22, 1, 30, 0 | 24 ms | 2,045, 120, 3,960, 0 | 1.5 MiB | 3.0 s |
+| Judgement, nothing changed | 10, 1, 0, 0 | 11 ms | 29, 40, 0, 0 | 957 KiB | 54 ms |
+| Judgement, the silent nodes silent for an hour | 11, 1, 0, 0 | 12 ms | 31, 80, 40, 0 | 960 KiB | 5.1 s |
+| Moves, none open | 4, 0, 0, 0 | 4 ms | 4, 0, 0, 0 | 0 | 4 ms |
+| Warm, of a new holder | 0, 0, 0, 20 | 4.8 s | 0, 0, 0, 2,000 | 135 KiB | 5.0 s |
+| Warm, every profile empty | 0, 0, 0, 60 | 50 ms | 0, 0, 0, 6,000 | 662 KiB | 5.0 s |
+| Warm, stock complete | 0, 0, 0, 0 | 0 | 0, 0, 0, 0 | 0 | 0 |
+| Startup builds, until the last one ended | 105, 0, 50, 0 | 1.1 s | 20,008, 0, 10,000, 0 | 5.4 MiB | 3.0 s |
+
+- **A cell at rest costs a few calls whatever its size.** What grows is the quota: a question about the sandboxes that moved for each 1,024 of
+  them, and a write of the counters for each 256 tenants, every 30 s.
+- **The two long judgement rounds wait for the 40 silent nodes.** A new holder asks the nodes that spoke lately about their resumes 16 at a
+  time, and the silent ones beside them 64 at a time, for 2 s each: the first resume is settled after 8 ms and all of them after 2.7 s.
+  Later the round waits once for the probes' 5 s, all at once. That wait has no lower bound here: on a stream that is held open one
+  probe without an answer makes a node unreachable, so a shorter one would judge a slow node.
+- The first warm round spreads its questions over 5 s on purpose. A warm create takes a node longer than 5 ms, so the time to fill a cell is
+  that of its virtual machines and not the one of this table.
+- **What a large cell's rounds take of a processor**, the worker's part and that of its peers in memory together, in a release build on an
+  Apple M3 (medians of 3 runs, 2026-12-25): the first contacts 306 ms and the later ones 4; the judgement of a new holder 207 ms, 82 with
+  nothing changed and 90 with nodes silent for an hour; the moves 0.5 ms; the first warm round 69 ms, one that finds every profile empty
+  1.2 s and one with complete stock 14 ms; the 2,000 startup builds 237 ms.
+
+The small cell runs with every test and has a fixed limit of calls for each round and peer (test
+`a_round_costs_a_small_cell_no_more_calls_than_this`). The large one prints the table: `cargo test -p agentrun-cp-admin --lib
+a_large_cell_keeps_its_periods -- --ignored --nocapture` (`--release` for the last column, the processor's work). Neither says what
+memory a round takes.
+
 ## Control store
 
 A bench of the control store's calls (anchor writes and reads, operations, the ready transition, condemnations) on SQLite and on
 PostgreSQL, with concurrent callers, decides the store's throughput ceiling and its lock order's cost (M-1 is SQLite on a shared
 host; M-22 compares SQLite and PostgreSQL on one disk).
 
+`agentrun-bench-control store-calls --backend sqlite` measures a file of its own in `--dir`; `--backend postgres --postgres-bin DIR`
+starts a server of its own there with the server's own durability and stops it at the end, and `--postgres-url-file` names one that
+runs. A call is timed from its sending to its decoded answer. **A refused call is counted and never timed**: a store that refuses more
+would look faster. Every round sends the same calls, so both databases must accept and refuse the same numbers, and the run ends with
+1 when an answer is not the one its call must get. `--tombstones 0,100000` measures the same calls in stores that remember so many
+ended sandboxes. `--planted-us` holds each call in the store, which shows that the timed interval contains it.
+
+The first numbers (M-360), in microseconds at the median, are of a laptop that also ran other work, so they decide nothing about a
+server and set no budget. Each is the middle of three runs, with their lowest and highest:
+
+| Call | SQLite, 1 caller | SQLite, 16 callers | PostgreSQL, 1 caller | PostgreSQL, 16 callers |
+|---|---|---|---|---|
+| Read of an anchor | 71 (51-75) | 570 (352-616) | 448 (259-464) | 595 (489-637) |
+| Poll of a registry at rest | 65 (44-79) | 717 (358-727) | 364 (341-438) | 702 (563-707) |
+| Resume | 186 (147-219) | 3,132 (2,927-3,177) | 599 (590-908) | 1,130 (984-1,136) |
+| Confirm | 327 (244-361) | 3,193 (3,007-3,368) | 1,176 (1,136-1,844) | 2,177 (1,961-2,358) |
+| Archive | 545 (385-612) | 3,722 (3,382-3,877) | 2,089 (1,929-2,921) | 3,466 (3,383-3,565) |
+| Kill | 191 (151-218) | 3,218 (2,901-3,356) | 562 (542-875) | 1,100 (959-1,112) |
+
+One caller is served faster by SQLite, since its call crosses no second process. Of 16 callers PostgreSQL serves a resume, a confirm and
+a kill in less time, since SQLite has one writer at a time. With 100,000 tombstones in the store no call was slower
+by more than the spread between equal runs. Both databases accepted and refused the same calls in every run.
+
+`agentrun-bench-control store-load` takes the same databases and drives the store's logic in its own process, so a call is one
+transaction and nothing of HTTP. `--tombstones`, `--active`, `--archived`, `--objects`, `--templates` and `--nodes` fill the store
+first; the size to report for a cell is 1,000,000 tombstones, 200,000 active and 50,000 archived anchors, 10,000 templates and 5,000
+nodes. The report names each call with its rate, p50, p99, p999 and maximum, the fewest and the most **statements** of a transaction
+(each is a round trip, so a server further away costs a call that many of them), and the transactions that ran again. A call that
+fails makes the run unsound.
+
+| Case | What one caller repeats |
+|---|---|
+| `anchor-read` | Reads the anchor of a sandbox that runs |
+| `anchor-write` | Kills a sandbox that was never archived: one tombstone |
+| `life` | A pause's operation, its archive, a resume on another node, the confirm, the kill |
+| `archive-sizes` | The archive commit of 1, 30, 200 and 1,000 objects in turn |
+| `template-read` | Reads a template by its name |
+| `polls` | What API servers and workers ask all the time while nothing changes: the place of the policies, the node watch, the open operations |
+| `collection` | One caller: the tenure, a condemnation of `--candidates` objects (1,000), its decision after the nodes claimed half, the purge |
+| `mixed` | 4 callers of `life`, 16 readers, 10 pollers and a collector at once |
+
+On the same laptop, under load (M-361), 16 callers ended 893 (857 to 948) lives a second on PostgreSQL and 122 (61 to 131) on SQLite, where
+one caller ended 135: SQLite's one writer is the ceiling. SQLite's archive grows with the objects it names, 209 ms for 1,000 of them
+against 38 ms on PostgreSQL, and holds every other writer for that time. The view, the metrics and the stock replay have their first
+numbers in M-362 to M-364. One store took 10,200 registrations of nodes a second on PostgreSQL and 14,300 on SQLite with three followers
+(M-365): at such a rate 5,000 nodes that all come back at once take half a second, which nobody has measured with so many.
+
+## Turnover
+
+What a cell keeps for every sandbox it ever had (an entry of a map, an open stream, a row, a slot) shows after thousands of creates, not
+after the few of a drill. The acceptance scenario `r2.churn` holds a population that turns over: each slot creates a sandbox, runs one
+command, keeps it for a while and ends it. One life in 20 pauses, one in 50 archives and resumes, one in 100 forks four children, one
+caller in 200 leaves before its answer, and a replica restarts. The cell is three simulated nodes, two API servers, the admin worker and the
+store in one process, so it runs without KVM.
+
+Every gauge that counts something, the rows of every table, open descriptors, VMMs and resident memory are sampled, and a line through
+the samples after the warm-up judges each (the median of the slopes between them, so that one late sample moves nothing). Memory may
+end at most 2 % above where its line starts, and descriptors 10 %. No count may grow; one of a node may move by half the population, since the
+scheduler divides that anew all the time, and so may the VMMs, since a fork adds four and a sandbox whose caller left lives on for 15 s. A table that keeps a sandbox after its end until the
+collector prunes it is reported and not judged. Then the load ends, and within 120 s nothing may be left of it.
+
+`agentrun-bench --level churn` is the same for one node with guests that are real: `--population` slots, each guest kept 10 to 15 s, 600 s for its
+figures and `--duration-secs 3600` for what grows. It reads the sizes from the node's metrics, so memory, descriptors and network
+namespaces are read by whoever runs it on the host. Scenario `r1.churn` runs it against one node for 40 s.
+
+With real guests every life begins with a cold boot, which costs the host's time: on a nested host (6 CPUs, aarch64, M-373) bare Firecracker
+VMMs of 512 MiB end 0.34, 0.41, 0.52 and 0.50 boots a second when 1, 2, 4 and 8 start at once, and the level's creates come at the
+same rate with a median of 1.9, 3.3, 9.3 and 21.6 s. So `r2.churn` holds 6 sandboxes for 120 s there instead of 24 for 30 s, and
+both ask only that each slot turned over.
+
+A run in the tests lasts half a minute: it finds a leak of a count, and says of memory that it is too short to judge. Memory and descriptors are
+judged from 16 minutes on, since a scheduler keeps an operation for ten minutes after its end and a node its end for fifteen, and only if ten
+more follow. A soak is the same run made longer:
+
+```sh
+AGENTRUN_CHURN_SECS=3600 AGENTRUN_CHURN_POPULATION=300 AGENTRUN_CHURN_REPORT=/tmp/churn.json \
+  cargo test --release -p agentrun-bench --test acceptance -- r2.churn --exact
+```
+
+## The head of a report
+
+Every bench but the levels, the cold cell and the codecs opens its JSON report with one head: `build.commit`, the tree the binary was
+built from (`AGENTRUN_BUILD_COMMIT` at its build), the binary's hash and profile, the commit of the tree the run was started in and
+whether that differed, the command, the host, the load and the pressure at the start and at the end, other VMMs, nodes and benches
+seen, and the authority with its reasons. `metrics` names each figure once, with its unit and which way is better: the names are the
+same in every run with the same arguments, and `scripts/bench-compare.py` reads nothing else.
+
 ## Scheduling scale harness
 
-`agentrun-bench-scheduling` has five commands, each of which writes a JSON report with its arguments, commit, binary hash and host:
+`agentrun-bench-scheduling` has five commands, each of which writes a JSON report:
 
 | Command | What it runs |
 |---|---|
@@ -332,6 +486,22 @@ The workloads that count, each a set of `cell` arguments:
 | Burst: far more creates than the cell takes, for a few seconds | The view collapse | Every node stays live |
 
 Its results are diagnostic ([Simulation](#simulation)).
+
+One set is recorded as an example: 1,000 nodes of 64 vCPUs, 3 replicas, 200 tenants and creates of 1 vCPU for 30 s, of which the first 10 s are not
+counted. A start takes 10 ms and each way of the link 1 ms, so a create needs at least 12 ms. Medians of three runs, with the lowest and the highest:
+
+| Creates a second | vCPUs sold | Ready a second | p50, ms | p99, ms | Cores, engines and replicas' runtimes |
+|---|---|---|---|---|---|
+| 10,000 | 32 % | 10,000 | 16.5 (15.6 to 17.6) | 42 (24 to 84) | 1.1 and 3.9 |
+| 20,000 | 32 % | 20,000 | 24 (22 to 41) | 77 (74 to 256) | 1.6 and 7.1 |
+| 10,000 | 90 % | 10,000 | 16.4 (15.6 to 17.4) | 24 (20 to 91) | 1.2 and 4.1 |
+| 20,000 | 92 % | 20,000 (17,900 to 20,000) | 30 (21 to 40) | 97 (92 to 2,380) | 1.6 and 7.3 |
+
+No create failed or ran twice, and no node was taken for silent in any of the twelve runs. The host was a laptop of 8 cores that also ran other
+work, and the replicas, the nodes and the load share it: at 20,000 a second their threads were busy for more than 8 cores' worth of time, so that rate says
+as much of the host as of the design. One run at that rate fell behind for some seconds, went over to offers and caught up; why was not looked into. The
+spread between equal runs is larger than the difference between a cell a third full and one nine tenths full, so nothing is claimed about that. The numbers
+set no budget (M-366).
 
 ## Sentry performance comparison
 

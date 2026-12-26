@@ -1,6 +1,7 @@
 //! The command line: every command and option, and the requests the options make.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use agentrun_sdk::models::{
@@ -9,7 +10,7 @@ use agentrun_sdk::models::{
     ResumeRequest, SnapshotRequest, SnapshotRestore, StartupRestore, TemplateStartupRequest,
     UpdateNetworkPolicyRequest,
 };
-use agentrun_sdk::{IdempotencyKey, SandboxId, TemplateName};
+use agentrun_sdk::{BrowserOrigin, IdempotencyKey, SandboxId, TemplateName};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::output::Format;
@@ -71,12 +72,36 @@ pub enum Command {
     /// Network policy versions, and offline compilation of a policy document.
     #[command(subcommand)]
     Policy(PolicyCommand),
+    /// The desktop of a Windows sandbox: open, read, close, and connect an RDP client to it.
+    #[command(subcommand)]
+    Desktop(DesktopCommand),
     /// Snapshots the tenant may read.
     #[command(subcommand)]
     Snapshot(SnapshotCommand),
     /// Operations: read one, or wait for its end.
     #[command(subcommand)]
     Operation(OperationCommand),
+    /// The metrics of the process at the endpoint, as it serves them: an operator's command.
+    Metrics(MetricsArgs),
+}
+
+/// The options of `metrics`.
+#[derive(Debug, Args)]
+pub struct MetricsArgs {
+    /// Where the process serves them: an API server and the store at this default, every other
+    /// process at `/metrics` of its metrics listener.
+    #[arg(long, default_value = "/internal/v1/metrics")]
+    pub path: String,
+    /// Writes them to this new file, which only its owner can read, not to standard output.
+    #[arg(long)]
+    pub file: Option<PathBuf>,
+    /// A PEM file of the certificate to show, with its chain: a cell's listeners ask for one
+    /// over TLS.
+    #[arg(long, requires = "key_file")]
+    pub cert_file: Option<PathBuf>,
+    /// The PEM file of that certificate's private key.
+    #[arg(long, requires = "cert_file")]
+    pub key_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -703,6 +728,59 @@ pub enum SnapshotCommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum DesktopCommand {
+    /// Opens the desktop, or finds it open, and prints its user and its certificate's digest.
+    Open {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+        /// The file of the desktop's login, which this makes where there is none. Keep it: only
+        /// it reaches the desktop again.
+        #[arg(long)]
+        grant: PathBuf,
+    },
+    /// Reads the desktop of a grant without changing it.
+    Inspect {
+        /// The file `open` wrote.
+        #[arg(long)]
+        grant: PathBuf,
+    },
+    /// Signs the user off and closes the desktop; its grant opens nothing again.
+    Close {
+        /// The file `open` wrote.
+        #[arg(long)]
+        grant: PathBuf,
+    },
+    /// Opens the desktop and writes a link that shows it in a browser to a new file. Whoever has the
+    /// link has the desktop, so it is not printed.
+    Browser {
+        /// The file `open` wrote.
+        #[arg(long)]
+        grant: PathBuf,
+        /// The origin of the desktop gateway, such as `https://desktop.example.com`.
+        #[arg(long, value_parser = parse_origin)]
+        gateway: BrowserOrigin,
+        /// The file to write the link to; there is none yet.
+        #[arg(long)]
+        link: PathBuf,
+        /// How long the page may connect, 60 to 86,400 seconds.
+        #[arg(long, default_value_t = 28_800, value_parser = clap::value_parser!(u32).range(60..=86_400))]
+        ttl_secs: u32,
+    },
+    /// Serves the desktop on a loopback port for a native RDP client, until interrupted.
+    Connect {
+        /// The file `open` wrote.
+        #[arg(long)]
+        grant: PathBuf,
+        /// The loopback address to listen on; port 0 takes a free one.
+        #[arg(long, default_value = "127.0.0.1:0")]
+        listen: SocketAddr,
+        /// The RDP file to write for the client; it holds no password.
+        #[arg(long)]
+        rdp_file: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum OperationCommand {
     /// Reads an operation.
     Get { id: agentrun_sdk::Uuid },
@@ -718,6 +796,11 @@ pub enum OperationCommand {
 /// Parses a sandbox ID.
 pub fn parse_sandbox(text: &str) -> Result<SandboxId, String> {
     SandboxId::parse(text).map_err(|error| error.to_string())
+}
+
+/// Parses the origin of a desktop gateway.
+pub fn parse_origin(text: &str) -> Result<BrowserOrigin, String> {
+    BrowserOrigin::parse(text).map_err(|error| error.to_string())
 }
 
 /// Parses a template name `owner/name`.

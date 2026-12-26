@@ -14,8 +14,8 @@ use agentrun_identity::ObjectDigest;
 use agentrun_origin::sigv4::{self, AmzDate, Scope, SigningInput};
 use agentrun_origin::{
     Addressing, ClientSettings, CompleteOutcome, ConditionalCreate, Credentials, CredentialsConfig,
-    CredentialsProvider, DeleteOutcome, Fault, NoPermits, ObjectName, Origin, OriginClient,
-    PhysicalCopy, PutOutcome, ReadBounds, S3Config, S3Origin, Upload, UploadOutcome,
+    CredentialsProvider, DeleteOutcome, Fault, ListFrom, NoPermits, ObjectName, Origin,
+    OriginClient, PhysicalCopy, PutOutcome, ReadBounds, S3Config, S3Origin, Upload, UploadOutcome,
 };
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -123,7 +123,8 @@ fn handle(store: &Mutex<Store>, request: &Request) -> Response {
     if rest.is_empty() || rest == "/" {
         // ListObjectsV2.
         let prefix = request.query_value("prefix").unwrap_or_default();
-        let after = request.query_value("continuation-token");
+        let started = request.query_value("start-after");
+        let after = request.query_value("continuation-token").or(started);
         let max: usize = request
             .query_value("max-keys")
             .and_then(|m| m.parse().ok())
@@ -410,6 +411,10 @@ async fn a_listing_follows_its_continuation_tokens() {
         }
     }
     assert_eq!(seen, keys);
+    let from = Some(ListFrom::After(&keys[2]));
+    let rest = origin.list_from("objects/", from).await.unwrap();
+    let rest: Vec<_> = rest.objects.into_iter().map(|o| o.key).collect();
+    assert_eq!(rest, keys[3..]);
 }
 
 #[tokio::test]

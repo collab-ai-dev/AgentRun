@@ -17,11 +17,15 @@ use agentrun_internal_api::models::{
     SealedArtifactDescriptor, StoreTemplateStartupRecord, TemplateStartup, TemplateStartupProducer,
 };
 
+use agentrun_cp_rules::operation::version_result;
+
 use crate::context::{Context, Ports};
 use crate::error::{MalformedSnafu, Result};
 use crate::nodes::NodeApi;
-use crate::reconcile::publication::{self, Published, seal_request};
-use crate::reconcile::{Lease, call, fail_with, internal_error, milestone};
+use crate::reconcile::publication::{self, Published};
+use crate::reconcile::{
+    Lease, Outcome, call, fail_with, internal_error, milestone, told, untold_error,
+};
 use crate::registry::Registry;
 use crate::store::StoreApi;
 
@@ -96,7 +100,8 @@ pub fn startup_record(
                 adapter_profile_version: request.workload.network.adapter_profile_version,
             },
             class,
-            tools_drive_digest: None,
+            // The drive the guest booted: a version that names none boots the node's own.
+            tools_drive_digest: boot.registered.tools.as_ref().map(|t| t.digest.clone()),
             built_at: built_at_ms,
             producer: TemplateStartupProducer::Start,
         },
@@ -118,7 +123,7 @@ pub async fn pass<P: Ports>(
     registry: &Registry,
     lease: &Lease,
     view: InternalOperationView,
-) -> Result<()> {
+) -> Result<Outcome> {
     let plan = view.coordinator_plan.clone();
     let (Some(request), Some(node)) = (
         plan.as_ref()
@@ -138,7 +143,7 @@ pub async fn pass<P: Ports>(
             "the build's node is no longer admitted",
             true,
         );
-        return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
+        return end(ctx, lease, &view, error).await;
     };
     let state = view
         .artifact_progress
@@ -150,10 +155,16 @@ pub async fn pass<P: Ports>(
             Ok(d) => d,
             Err(e) if e.is(InternalErrorCode::NotFound) => {
                 lease.check()?;
-                ctx.nodes
-                    .prepare_startup(&target, &request)
-                    .await
-                    .map_err(call("prepare a startup checkpoint"))?;
+                match ctx.nodes.prepare_startup(&target, &request).await {
+                    Ok(_) => {}
+                    // The node is of another class than the one it was chosen for, or cannot boot
+                    // the version: asked again it answers the same, and the caller is to hear it.
+                    Err(e) if e.is_final() => {
+                        let error = told(&e, "the node refused the build");
+                        return end(ctx, lease, &view, error).await;
+                    }
+                    Err(e) => return Err(call("prepare a startup checkpoint")(e)),
+                }
                 if view.phase != OperationPhase::Checkpointing {
                     milestone(&ctx.store, lease, &view, |u| {
                         u.status = OperationStatus::Running;
@@ -162,21 +173,19 @@ pub async fn pass<P: Ports>(
                     })
                     .await?;
                 }
-                return Ok(());
+                return Ok(Outcome::Waiting);
             }
-            Err(_) => return Ok(()),
+            Err(_) => return Ok(Outcome::Unanswered),
         };
         match judge(&disposition) {
-            Build::Running => return Ok(()),
+            Build::Running => return Ok(Outcome::Waiting),
             Build::Failed(error) => {
-                return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
+                return end(ctx, lease, &view, error).await;
             }
             Build::Sealed(sealed) => {
                 lease.check()?;
-                if let Some(error) =
-                    publication::seal(ctx, &request.artifact_id, &seal_request(&sealed)).await?
-                {
-                    return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
+                if let Some(error) = publication::seal(ctx, &request.artifact_id, &sealed).await? {
+                    return end(ctx, lease, &view, error).await;
                 }
                 view = milestone(&ctx.store, lease, &view, |u| {
                     u.status = OperationStatus::Running;
@@ -196,10 +205,10 @@ pub async fn pass<P: Ports>(
                 })
                 .await?;
             }
-            Ok(())
+            Ok(Outcome::Waiting)
         }
         Published::Failed(reason) => {
-            let error = internal_error(InternalErrorCode::PublicationFailed, reason.clone(), false);
+            let error = untold_error(InternalErrorCode::PublicationFailed, reason.clone(), false);
             milestone(&ctx.store, lease, &view, |u| {
                 u.status = OperationStatus::Failed;
                 u.phase = OperationPhase::Finalizing;
@@ -212,7 +221,7 @@ pub async fn pass<P: Ports>(
                 u.error = Some(error);
             })
             .await
-            .map(|_| ())
+            .map(|_| Outcome::Done)
         }
         Published::Ready(record, _) => {
             let class = request.class.clone().or_else(|| {
@@ -229,16 +238,23 @@ pub async fn pass<P: Ports>(
                     "the build names no registered template or no node class",
                     false,
                 );
-                return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
+                return end(ctx, lease, &view, error).await;
             };
             lease.check()?;
-            ctx.store
-                .record_startup(&startup)
-                .await
-                .map_err(call("record a startup checkpoint"))?;
+            let version = match ctx.store.record_startup(&startup).await {
+                Ok(version) => version,
+                // The version was deleted, or holds what this checkpoint does not fit: asked again
+                // the store answers the same.
+                Err(e) if e.is_final() => {
+                    let error = told(&e, "the version did not take its startup checkpoint");
+                    return end(ctx, lease, &view, error).await;
+                }
+                Err(e) => return Err(call("record a startup checkpoint")(e)),
+            };
             milestone(&ctx.store, lease, &view, |u| {
                 u.status = OperationStatus::Completed;
                 u.phase = OperationPhase::Finalizing;
+                u.result = Some(version_result(&version, &request.artifact_id));
                 u.artifact_progress = Some(ArtifactProgress {
                     state: ArtifactProgressState::Ready,
                     manifest_digest: record.manifest_digest.clone(),
@@ -247,9 +263,20 @@ pub async fn pass<P: Ports>(
                 });
             })
             .await
-            .map(|_| ())
+            .map(|_| Outcome::Done)
         }
     }
+}
+
+/// Ends the operation as failed.
+async fn end<P: Ports>(
+    ctx: &Context<P>,
+    lease: &Lease,
+    view: &InternalOperationView,
+    error: InternalError,
+) -> Result<Outcome> {
+    let ended = fail_with(&ctx.store, lease, view, error).await;
+    ended.map(|_| Outcome::Done)
 }
 
 #[cfg(test)]

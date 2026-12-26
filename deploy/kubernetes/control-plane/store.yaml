@@ -1,11 +1,35 @@
-# The control store: two replicas over one PostgreSQL database. Its role tokens and the database
-# connection string mount as files from the Secret `agentrun-store`.
+# The control store: two replicas over one PostgreSQL database.
+#
+# Before it starts, fill the Secret `agentrun-store` with:
+#
+#   postgres-url, postgres-ca.crt   the database's connection string, and the CA of its certificate
+#   api-server.token, admin-worker.token, collector.token, scraper.token   one token a role
+#   tls.crt, tls.key, ca.crt   its certificate, which names the Service, and the CA of the cell's
+#                              processes
+#
+# A changed Secret needs a rollout: put a digest of it into the pod template's annotation
+# `agentrun.io/configuration`.
+#
+# A cell whose callers still speak cleartext moves without a gap: `--transport=permissive` serves
+# both on one port, the callers move to https URLs, and `tls` follows once
+# `agentrun_control_store_connections_total{transport="cleartext"}` stands still.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: agentrun-store
+type: Opaque
+data: {}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: agentrun-store
 spec:
   replicas: 2
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: agentrun-store
@@ -15,40 +39,89 @@ spec:
         app.kubernetes.io/name: agentrun-store
     spec:
       automountServiceAccountToken: false
+      # Longer than a whole stop: --lame-duck-secs, and 30 s for the calls that are open.
+      terminationGracePeriodSeconds: 45
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
+        fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentrun-store
+      initContainers:
+        # A mounted Secret is links that the pod's group may read, which no AgentRun process takes
+        # for a secret file. This copy, in memory, is files of the process's own account.
+        - name: secrets
+          image: agentrun/agentrun-store
+          args:
+            - --install-secrets=/run/secrets-in
+            - --into=/run/agentrun-store/secrets
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: secrets-in
+              mountPath: /run/secrets-in
+              readOnly: true
+            - name: secrets
+              mountPath: /run/agentrun-store/secrets
       containers:
         - name: store
-          image: agentrun/agentrun-store:latest
+          image: agentrun/agentrun-store
           args:
             - --listen=0.0.0.0:2671
+            - --transport=tls
+            - --tls-cert=/run/agentrun-store/secrets/tls.crt
+            - --tls-key=/run/agentrun-store/secrets/tls.key
+            - --tls-ca=/run/agentrun-store/secrets/ca.crt
+            - --health-listen=0.0.0.0:2674
             - --backend=postgres
-            - --postgres-url-file=/etc/agentrun-store/postgres-url
+            - --postgres-url-file=/run/agentrun-store/secrets/postgres-url
             - --postgres-transport=tls
-            - --postgres-ca-file=/etc/agentrun-store/postgres-ca.crt
-            - --replicas=2
-            - --api-server-token-file=/etc/agentrun-store/api-server.token
-            - --admin-worker-token-file=/etc/agentrun-store/admin-worker.token
-            - --collector-token-file=/etc/agentrun-store/collector.token
-            - --scraper-token-file=/etc/agentrun-store/scraper.token
+            - --postgres-ca-file=/run/agentrun-store/secrets/postgres-ca.crt
+            # The database must admit the calls of this many replicas at once: one more than run,
+            # since a rollout starts the new one first.
+            - --replicas=3
+            - --api-server-token-file=/run/agentrun-store/secrets/api-server.token
+            - --admin-worker-token-file=/run/agentrun-store/secrets/admin-worker.token
+            - --collector-token-file=/run/agentrun-store/secrets/collector.token
+            - --scraper-token-file=/run/agentrun-store/secrets/scraper.token
             - --log-json
           ports:
             - name: store
               containerPort: 2671
+            - name: health
+              containerPort: 2674
+          # Ready is a store whose database answered in the last seconds, until the first moment of a
+          # stop, in which it serves on for --lame-duck-secs; alive, any store.
           readinessProbe:
             httpGet:
-              path: /healthz
-              port: store
-            periodSeconds: 5
+              path: /readyz
+              port: health
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 2
           livenessProbe:
             httpGet:
               path: /healthz
-              port: store
+              port: health
             periodSeconds: 10
+            timeoutSeconds: 5
             failureThreshold: 6
           resources:
             requests:
@@ -63,13 +136,17 @@ spec:
               drop: ["ALL"]
           volumeMounts:
             - name: secrets
-              mountPath: /etc/agentrun-store
+              mountPath: /run/agentrun-store/secrets
               readOnly: true
       volumes:
-        - name: secrets
+        - name: secrets-in
           secret:
             secretName: agentrun-store
-            defaultMode: 0400
+            defaultMode: 0440
+        - name: secrets
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Mi
 ---
 apiVersion: v1
 kind: Service
@@ -82,6 +159,32 @@ spec:
     - name: store
       port: 2671
       targetPort: store
+---
+# The store's three callers and the scraper reach the store API. The health port, which serves
+# nothing else, is open for the kubelet's probes.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agentrun-store
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: agentrun-store
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [agentrun-api-server, agentrun-admin, agentrun-collector]
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - port: store
+    - ports:
+        - port: health
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

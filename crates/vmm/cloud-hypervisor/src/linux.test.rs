@@ -1,14 +1,5 @@
 use super::*;
 
-#[test]
-fn cgroup_fields_are_read_by_name() {
-    let stat = "usage_usec 1200\nuser_usec 800\nsystem_usec 400\n";
-    assert_eq!(field(stat, "usage_usec"), Some(1200));
-    assert_eq!(field(stat, "nr_periods"), None);
-    let events = "low 0\nhigh 0\nmax 3\noom 1\noom_kill 2\n";
-    assert_eq!(field(events, "oom_kill"), Some(2));
-}
-
 /// Recurses `depth` frames of 4 KiB each, so a callback needs far more than a small thread stack.
 #[inline(never)]
 fn deep(depth: usize) -> usize {
@@ -63,8 +54,10 @@ fn a_spawn_gives_no_descriptor_and_runs_jailed_in_its_leaf() {
     let ruleset = RulesetPlan {
         abi: 6,
         handled_fs: 0,
+        handled_net: 0,
         scoped: 0,
         rules: Vec::new(),
+        ports: Vec::new(),
     };
     let account = AccountConfig {
         base: 100_000,

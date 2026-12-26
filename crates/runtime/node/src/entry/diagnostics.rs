@@ -396,7 +396,7 @@ impl<D: Driver + 'static> Engine<D> {
     /// The samples the node stored for `sandbox` whose guest time is within
     /// `[from_ms, to_ms]`, and its sentry reports stored within it, oldest first, at most
     /// `limit` (clamped to [`MAX_READ_SAMPLES`]). A sandbox the node holds no row and nothing
-    /// stored of is not found.
+    /// stored of is not found, and neither is stock that no take handed over.
     pub fn read_diagnostics(
         &self,
         sandbox: SandboxId,
@@ -412,7 +412,11 @@ impl<D: Driver + 'static> Engine<D> {
             source: error,
             location: snafu::location!(),
         };
-        if core.row(&sandbox).is_none() && !store.holds(&text).map_err(stored)? {
+        let known = match core.row(&sandbox) {
+            Some(row) => !crate::entry::is_stock(&row),
+            None => store.holds(&text).map_err(stored)?,
+        };
+        if !known {
             return Err(EngineError::NotFound {
                 sandbox,
                 location: snafu::location!(),

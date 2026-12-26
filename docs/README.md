@@ -2,14 +2,14 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The entry point of the AgentRun design: who reads what, the document map and the conflict rule |
 | Owner area | product |
 | Depends on | [AGENTS.md](AGENTS.md), [glossary.md](glossary.md), [product/README.md](product/README.md) |
 
 AgentRun runs untrusted code in microVM sandboxes: a single-host node runtime and a cell control
-plane in one Rust workspace. This directory is the complete design an implementing team builds from,
-starting from an empty repository. No implementation exists yet. [AGENTS.md](AGENTS.md) is the
+plane in one Rust workspace. This directory is the complete design that the workspace implements; what it
+does not do yet is an open entry in `issues/`. [AGENTS.md](AGENTS.md) is the
 documentation standard; [glossary.md](glossary.md) defines every special term.
 
 ## Reading paths

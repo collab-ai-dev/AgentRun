@@ -9,13 +9,15 @@ use std::time::Duration;
 
 use agentrun_api::validate::Validated;
 use agentrun_error::{ErrorBody, ErrorExt, HttpStatus, OperationKind, PublicCode};
-use axum::body::{Body, Bytes};
+use agentrun_identity::SandboxId;
+use axum::body::Body;
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::error::{ApiError, Result};
+use crate::body::Received;
+use crate::error::{ApiError, Peer, Result, UnreachableSnafu};
 
 /// `Idempotency-Key`: a mutation's key.
 pub const IDEMPOTENCY_KEY: HeaderName = HeaderName::from_static("idempotency-key");
@@ -116,10 +118,8 @@ impl IntoResponse for Answer {
 
 /// The public error answer of `error` for an operation of `kind`.
 pub fn error_response(error: &ApiError, kind: OperationKind) -> Response {
+    error.note(kind);
     let answer = error.public_answer(kind);
-    if answer.code == PublicCode::Internal || error.is_unreachable() {
-        tracing::warn!(error = ?error, "a request failed");
-    }
     let wait = (answer.retryable
         && matches!(
             answer.status,
@@ -136,9 +136,14 @@ pub fn error_response(error: &ApiError, kind: OperationKind) -> Response {
         sandbox_ids: (!ids.is_empty()).then(|| ids.iter().map(ToString::to_string).collect()),
         retry_after_ms: retry_after_secs
             .map(|secs| u64::try_from(secs.saturating_mul(1000)).unwrap_or(u64::MAX)),
+        replicated_at_ms: error
+            .replicated_at()
+            .map(|at| u64::try_from(at).unwrap_or(0)),
     };
     let bytes = serde_json::to_vec(&body).unwrap_or_default();
     let mut response = Response::new(Body::from(bytes));
+    // For whoever counts the answers.
+    response.extensions_mut().insert(answer.code);
     *response.status_mut() =
         StatusCode::from_u16(answer.status.0).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let headers = response.headers_mut();
@@ -163,8 +168,10 @@ pub fn respond(result: Result<Answer>, kind: OperationKind) -> Response {
 }
 
 /// Decodes a public request body through the generated model's schema check. An empty body is
-/// the empty object, for the routes whose body is optional.
-pub fn decode_public<T: Validated + DeserializeOwned>(bytes: &Bytes) -> Result<T> {
+/// the empty object, for the routes whose body is optional. The bytes end here: a call that waits
+/// afterwards holds none of them.
+pub fn decode_public<T: Validated + DeserializeOwned>(body: Received) -> Result<T> {
+    let bytes = body.bytes();
     let value: serde_json::Value = if bytes.iter().all(u8::is_ascii_whitespace) {
         serde_json::Value::Object(serde_json::Map::new())
     } else {
@@ -191,15 +198,13 @@ pub fn decode_public_value<T: Validated + DeserializeOwned>(value: serde_json::V
 }
 
 /// Decodes an internal request body through the generated model's boundary.
-pub fn decode_internal<T>(what: &'static str, bytes: &Bytes) -> Result<T>
+pub fn decode_internal<T>(what: &'static str, body: Received) -> Result<T>
 where
     T: agentrun_internal_api::validate::Validated + DeserializeOwned,
 {
-    agentrun_internal_api::boundary::from_slice(bytes).map_err(|source| ApiError::Decode {
-        what,
-        source,
-        location: snafu::location!(),
-    })
+    // A part of the cell that another build wrote hears what is wrong with its words.
+    agentrun_internal_api::boundary::from_slice(body.bytes())
+        .map_err(|error| ApiError::refused(PublicCode::InvalidRequest, format!("{what}: {error}")))
 }
 
 /// Converts a generated model into another generated model of the same JSON shape: the public
@@ -215,6 +220,26 @@ pub fn same_shape<A: Serialize, B: DeserializeOwned>(what: &'static str, value: 
         error,
         location: snafu::location!(),
     })
+}
+
+/// A document of a sandbox as its node `peer` answered it, as the tenant's model. One that names
+/// another sandbox than the one `asked` about may be another tenant's, and is no answer.
+pub fn document_of<A: Serialize, B: DeserializeOwned>(
+    peer: Peer,
+    asked: SandboxId,
+    body: &A,
+) -> Result<B> {
+    let read: serde_json::Value = same_shape("document", body)?;
+    let named = read.get("sandbox_id").and_then(serde_json::Value::as_str);
+    if named.is_some_and(|named| named != asked.to_string()) {
+        return UnreachableSnafu {
+            peer,
+            reason: "it answered about another sandbox",
+            sent: true,
+        }
+        .fail();
+    }
+    same_shape("document", &read)
 }
 
 #[cfg(test)]

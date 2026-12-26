@@ -1,240 +1,80 @@
-//! Every route of the store API.
-//!
-//! The schema's routes carry no query parameters, so the store reads these: a page is
-//! `after` (the last key of the previous page) and `limit` (1 to 1,024, 256 by default); a
-//! reader's read names `reader`; a version read names `version`; a node watch names `after` (a
-//! stamp); a catalog catch-up names `generation`.
+//! What serves each route of the table: it reads the path, the query and the body, runs one
+//! transaction of the logic layer, and answers.
 
+use agentrun_identity::{NodeId, SandboxId};
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models;
-use agentrun_metrics::TextEncoder;
-use axum::Router;
-use axum::body::Bytes;
-use axum::extract::rejection::QueryRejection;
-use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
 use serde::Deserialize;
 
 use super::{
-    AccessRole as R, Answer, AppState, TEMPLATE_GENERATION_HEADER, admit, bad_request, decode,
-    error, json, not_found, respond, respond_empty,
+    AccessRole, Call, Reply, TEMPLATE_GENERATION_HEADER, TEMPLATE_MARK_HEADER,
+    TOOLKIT_REVISION_HEADER, bad_request, made_status,
 };
-use crate::backend::Access;
+use crate::backend::{Access, Tx};
+use crate::error::{Refusal, Result, StoreError, refuse};
+use crate::logic::policy_feed::Poll;
 use crate::logic::{
-    anchors, archives, artifacts, condemnations, copies, evacuations, handoffs, network, nodes,
-    notices, operations, page, templates, tenants, tenures, toolkits,
+    PAGE_DEFAULT, PAGE_MAX, anchors, archives, artifacts, condemnations, copies, evacuations,
+    handoffs, network, nodes, notices, operations, retention, templates, tenants, tenures,
+    toolkits,
 };
 
-const A: R = R::ApiServer;
-const W: R = R::AdminWorker;
-const C: R = R::Collector;
-
-pub(super) fn router() -> Router<AppState> {
-    Router::new()
-        .route("/healthz", get(healthz))
-        .route("/internal/v1/metrics", get(metrics))
-        // Tenants and policies.
-        .route("/internal/v1/tenants", post(post_tenant))
-        .route("/internal/v1/tenants/policies", post(post_policy))
-        .route("/internal/v1/tenants/policies/snapshot", get(get_snapshot))
-        .route(
-            "/internal/v1/tenants/{tenant_id}/warm-profiles/{profile_id}",
-            put(put_profile).delete(delete_profile),
-        )
-        .route(
-            "/internal/v1/tenants/{tenant_id}/warm-profiles/{profile_id}/failure",
-            put(put_profile_failure),
-        )
-        // Nodes and tenures.
-        .route("/internal/v1/nodes/snapshot", get(get_nodes_snapshot))
-        .route("/internal/v1/nodes/watch", get(get_nodes_watch))
-        .route("/internal/v1/nodes/contact", post(post_contact))
-        .route("/internal/v1/registry/nodes", post(post_registry_node))
-        .route(
-            "/internal/v1/registry/nodes/{node_id}/incarnations/{instance_uid}",
-            delete(delete_incarnation),
-        )
-        .route("/internal/v1/reap-leases/{cell_id}", put(put_tenure))
-        // Operations.
-        .route("/internal/v1/operations", post(post_operation))
-        .route("/internal/v1/operations/pending", get(get_pending_operations))
-        .route(
-            "/internal/v1/operations/{operation_id}",
-            get(get_operation).patch(patch_operation),
-        )
-        .route(
-            "/internal/v1/operations/{operation_id}/migration-failure",
-            post(post_migration_failure),
-        )
-        .route("/internal/v1/operations/{operation_id}/failure", post(post_operation_failure))
-        .route("/internal/v1/operations/{operation_id}/lease", post(post_operation_lease))
-        // Anchors.
-        .route("/internal/v1/anchors/pending", get(get_pending_anchors))
-        .route("/internal/v1/anchors/replicated", get(get_replicated_anchors))
-        .route("/internal/v1/anchors/archived", get(get_archived_anchors))
-        .route("/internal/v1/anchors/archived-counts", get(get_archived_counts))
-        .route("/internal/v1/anchors/states", post(post_anchor_states))
-        .route("/internal/v1/anchors/prune", post(post_anchor_prune))
-        .route(
-            "/internal/v1/anchors/{sandbox_id}",
-            get(get_anchor).put(put_anchor),
-        )
-        // Node-driven commits.
-        .route("/internal/v1/archives/commits", post(post_archive_commit))
-        .route("/internal/v1/archives/abandonments", post(post_archive_abandon))
-        .route("/internal/v1/archives/handoffs", post(post_handoff_commit))
-        .route("/internal/v1/replicas/commits", post(post_replica_commit))
-        .route("/internal/v1/replicas/releases", post(post_replica_release))
-        // Handoff recoveries.
-        .route("/internal/v1/handoffs", get(get_handoffs))
-        .route(
-            "/internal/v1/handoffs/{sandbox_id}",
-            get(get_handoff).post(post_handoff_verb),
-        )
-        // Evacuations and notices.
-        .route(
-            "/internal/v1/node-evacuations",
-            get(get_evacuations).post(post_evacuation),
-        )
-        .route(
-            "/internal/v1/node-evacuations/{node_id}",
-            get(get_evacuation).post(post_evacuation_verb),
-        )
-        .route(
-            "/internal/v1/node-notices",
-            get(get_notices).post(post_notices),
-        )
-        .route("/internal/v1/node-notices/{notice_id}", delete(delete_notice))
-        // Artifacts.
-        .route("/internal/v1/artifacts", post(post_artifact))
-        .route("/internal/v1/artifacts/query", post(post_artifact_query))
-        .route(
-            "/internal/v1/artifacts/{artifact_id}",
-            get(get_artifact)
-                .delete(delete_artifact)
-                .post(post_artifact_verb),
-        )
-        .route("/internal/v1/artifacts/{artifact_id}/objects", post(post_artifact_objects))
-        // Collection.
-        .route("/internal/v1/origins/{origin_id}/reached", post(post_reached))
-        .route(
-            "/internal/v1/origins/{origin_id}/present-copies",
-            post(post_present_copies),
-        )
-        .route(
-            "/internal/v1/origins/{origin_id}/condemnations",
-            get(get_condemnations).post(post_condemnation),
-        )
-        .route(
-            "/internal/v1/origins/{origin_id}/condemnations/{condemnation_id}/decision",
-            put(put_decision),
-        )
-        .route(
-            "/internal/v1/origins/{origin_id}/condemnations/{condemnation_id}/purge",
-            put(put_purge),
-        )
-        .route("/internal/v1/decided-condemnations", get(get_decided))
-        // Templates.
-        .route("/internal/v1/templates", get(get_templates).post(post_template))
-        .route("/internal/v1/templates:startup", post(post_template_startup))
-        .route("/internal/v1/templates/distributed", get(get_distributed))
-        .route("/internal/v1/template-catalog", get(get_catalog))
-        .route("/internal/v1/template-catalog/changes", get(get_catalog_changes))
-        .route(
-            "/internal/v1/templates/{owner}/{name}",
-            get(get_template).delete(delete_template),
-        )
-        .route("/internal/v1/templates/{owner}/{name}/versions", get(get_template_versions))
-        .route(
-            "/internal/v1/templates/{owner}/{name}/distribution",
-            put(put_template_distribution),
-        )
-        // Toolkits and tools releases.
-        .route("/internal/v1/toolkits", get(get_toolkits))
-        .route("/internal/v1/toolkits/hosts", put(put_toolkit_hosts))
-        .route("/internal/v1/toolkits/pushed", get(get_pushed_toolkits))
-        .route(
-            "/internal/v1/toolkits/{artifact_id}",
-            delete(delete_toolkit).post(post_toolkit_verb),
-        )
-        .route(
-            "/internal/v1/toolkits/{artifact_id}/distribution",
-            put(put_toolkit_distribution),
-        )
-        .route("/internal/v1/tools-releases", get(get_tools_releases))
-        .route(
-            "/internal/v1/tools-releases/{name}",
-            put(put_tools_release).post(post_tools_release_verb),
-        )
-        // Network policies.
-        .route(
-            "/internal/v1/tenants/{tenant_id}/network-policies/{policy_id}/versions/{version}",
-            put(put_policy_version)
-                .get(get_policy_version)
-                .delete(delete_policy_version),
-        )
-        .route(
-            "/internal/v1/tenants/{tenant_id}/network-policies/{policy_id}/versions/{version}/revoke",
-            post(post_policy_revoke),
-        )
-        .route("/internal/v1/network-policy-catalog:sync", post(post_policy_sync))
-        .route(
-            "/internal/v1/tenants/{tenant_id}/network-policy-objects/{digest}",
-            get(get_policy_object),
-        )
-        .fallback(fallback)
-}
-
-macro_rules! admit_or_return {
-    ($state:expr, $headers:expr, $roles:expr) => {
-        match admit(&$state, &$headers, $roles) {
-            Ok(role) => role,
-            Err(response) => return response,
-        }
-    };
-}
-
-macro_rules! decode_or_return {
-    ($ty:ty, $body:expr) => {
-        match decode::<$ty>(&$body) {
-            Ok(v) => v,
-            Err(response) => return response,
-        }
-    };
-}
-
-macro_rules! query_or_return {
-    ($query:expr) => {
-        match $query {
-            Ok(Query(q)) => q,
-            Err(rejection) => return bad_request(format!("the query does not read: {rejection}")),
-        }
-    };
-}
-
-/// Splits `{id}:{verb}`.
-fn verb(segment: &str) -> Option<(&str, &str)> {
-    segment.rsplit_once(':')
-}
-
-fn uuid_or_400(text: &str) -> Result<agentrun_identity::Uuid, Response> {
+fn uuid(text: &str) -> Result<agentrun_identity::Uuid> {
     agentrun_identity::Uuid::parse(text).map_err(|_| bad_request(format!("{text:?} is not a UUID")))
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// The page a query asks for. One outside the bounds is refused: a reader that got fewer rows than
+/// it asked for could take them for the last.
+fn page(limit: Option<i64>) -> Result<i64> {
+    let limit = limit.unwrap_or(PAGE_DEFAULT);
+    if (1..=PAGE_MAX).contains(&limit) {
+        return Ok(limit);
+    }
+    Err(bad_request(format!("limit is 1 to {PAGE_MAX}")))
+}
+
+/// One line for a change of what the cell serves or keeps: the role that asked, and of what.
+fn note(c: &Call<'_>, change: &'static str, object: impl std::fmt::Display) {
+    let id = c.headers.get(agentrun_telemetry::REQUEST_ID_HEADER);
+    let request_id = id.and_then(|id| id.to_str().ok());
+    tracing::info!(request_id, role = c.role.as_str(), %object, change);
+}
+
+/// The sandbox a page starts after. A text that is none would start it in the middle of the order,
+/// and what is before it would never be read.
+fn after_sandbox(after: Option<String>) -> Result<Option<String>> {
+    match &after {
+        Some(text) if SandboxId::parse(text).is_err() => {
+            Err(bad_request("after is the sandbox ID of a page before"))
+        }
+        _ => Ok(after),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PageQuery {
     after: Option<String>,
     limit: Option<i64>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WatchQuery {
-    after: Option<i64>,
+    epoch: Option<String>,
+    after: Option<u64>,
     limit: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetirementQuery {
+    confirm: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReplicatedQuery {
     node_id: String,
     instance_uid: String,
@@ -243,1253 +83,893 @@ struct ReplicatedQuery {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ArchivedQuery {
     tenant_id: String,
     after: Option<String>,
     limit: Option<i64>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct ReaderQuery {
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArtifactQuery {
     reader: Option<String>,
-    version: Option<i64>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct TenantQuery {
-    tenant_id: Option<String>,
+    contents: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReaderQuery {
+    reader: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TemplateQuery {
+    reader: String,
+    version: Option<i64>,
+    kind: Option<models::WarmTemplateKind>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TenantQuery {
+    tenant_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct OwnerPageQuery {
     owner: String,
     after: Option<String>,
     limit: Option<i64>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct VersionsQuery {
-    reader: Option<String>,
-    after: Option<i64>,
-    limit: Option<i64>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct ChangesQuery {
-    generation: Option<i64>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct NoticesQuery {
+    reader: String,
     after: Option<i64>,
     limit: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangesQuery {
+    epoch: Option<String>,
+    generation: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoticesQuery {
+    after: Option<i64>,
+    limit: Option<i64>,
+}
+
+/// What the notice a node answered says.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForgetQuery {
+    kind: models::NodeNoticeKind,
+    subject: String,
+    node_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct VersionQuery {
     version: i64,
 }
 
-async fn healthz() -> Response {
-    (StatusCode::OK, "ok").into_response()
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingQuery {
+    after: Option<i64>,
+    limit: Option<i64>,
+    kind: Option<String>,
 }
 
-async fn fallback() -> Response {
-    not_found()
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpiredQuery {
+    before: i64,
+    after: Option<String>,
+    limit: Option<i64>,
+    kind: Option<String>,
 }
 
-async fn metrics(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    admit_or_return!(s, headers, &[R::Scraper]);
-    let text = TextEncoder::encode_to_string(s.registry);
-    (
-        StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/plain; version=0.0.4"),
-        )],
-        text,
-    )
-        .into_response()
+/// The place in a feed a query names. A revision is of one history, so one without its epoch says
+/// nothing.
+fn mark_of(epoch: Option<String>, revision: Option<u64>) -> Result<FeedMark> {
+    let revision = revision.unwrap_or(0);
+    match epoch {
+        Some(epoch) => Ok(FeedMark { epoch, revision }),
+        None if revision == 0 => Ok(FeedMark::default()),
+        None => Err(bad_request("a revision is asked after with its epoch")),
+    }
+}
+
+/// The marks of the entity tags a conditional read sends.
+fn held_marks(headers: &HeaderMap) -> Vec<FeedMark> {
+    let lists = headers.get_all(header::IF_NONE_MATCH);
+    let tags = lists.iter().filter_map(|list| list.to_str().ok());
+    tags.flat_map(|list| list.split(','))
+        .filter_map(|tag| {
+            let tag = tag.trim().trim_start_matches("W/");
+            FeedMark::parse(tag.trim_matches('"'))
+        })
+        .collect()
+}
+
+/// The operation kinds a query names, separated by commas; none where it names none.
+fn kinds_of(text: Option<&str>) -> Result<Vec<models::OperationKind>> {
+    let Some(text) = text else {
+        return Ok(Vec::new());
+    };
+    text.split(',')
+        .map(|kind| match operations::kind_named(kind)? {
+            Some(kind) => Ok(kind),
+            None => Err(bad_request(format!("no operation kind {kind:?}"))),
+        })
+        .collect()
 }
 
 // ---- tenants and policies
 
-async fn post_tenant(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let request = decode_or_return!(models::TenantRegistration, body);
-    respond(&s, Access::Write, move |tx| {
+pub(super) fn post_tenant(c: &Call<'_>) -> Result<Reply> {
+    let request: models::TenantRegistration = c.body()?;
+    let reply = c.create(|tx| {
         let r = tenants::register(tx, &request)?;
-        Ok(Answer::created(r.record, r.created))
-    })
-    .await
-}
-
-async fn post_policy(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let request = decode_or_return!(models::TenantPolicy, body);
-    respond(&s, Access::Write, move |tx| {
-        tenants::put_policy(tx, &request).map(Answer::ok)
-    })
-    .await
-}
-
-enum Snapshot {
-    NotModified(i64),
-    Full(Box<models::TenantPolicySnapshot>),
-}
-
-async fn get_snapshot(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    // The admin worker reconciles quota against the tenants' policies.
-    admit_or_return!(s, headers, &[A, W]);
-    let held: Option<String> = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.trim().trim_matches('"').to_owned());
-    let result = s
-        .store
-        .read(move |tx| {
-            let (revision, generation) = tenants::revision(tx)?;
-            if held.as_deref() == Some(revision.to_string().as_str()) {
-                return Ok(Snapshot::NotModified(generation));
-            }
-            Ok(Snapshot::Full(Box::new(tenants::snapshot(tx)?)))
-        })
-        .await;
-    let generation_header =
-        |g: i64| HeaderValue::from_str(&g.to_string()).unwrap_or(HeaderValue::from_static("0"));
-    match result {
-        Ok(Snapshot::NotModified(generation)) => {
-            let mut r = StatusCode::NOT_MODIFIED.into_response();
-            r.headers_mut()
-                .insert(TEMPLATE_GENERATION_HEADER, generation_header(generation));
-            r
-        }
-        Ok(Snapshot::Full(snapshot)) => {
-            let mut r = json(StatusCode::OK, &snapshot);
-            let etag = format!("\"{}\"", snapshot.revision);
-            if let Ok(v) = HeaderValue::from_str(&etag) {
-                r.headers_mut().insert(header::ETAG, v);
-            }
-            r.headers_mut().insert(
-                TEMPLATE_GENERATION_HEADER,
-                generation_header(i64::try_from(snapshot.template_generation).unwrap_or(0)),
-            );
-            r
-        }
-        Err(e) => error(&e),
+        Ok((r.record, r.created))
+    })?;
+    // Each start of an API server asks for each of its tenants.
+    if reply.status == StatusCode::CREATED {
+        note(c, "a tenant is registered", &request.name);
     }
+    Ok(reply)
 }
 
-async fn put_profile(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path((tenant_id, profile_id)): Path<(String, String)>,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let request = decode_or_return!(models::StoreWarmProfileSet, body);
-    respond(&s, Access::Write, move |tx| {
-        tenants::put_profile(tx, &tenant_id, &profile_id, &request).map(Answer::ok)
-    })
-    .await
+pub(super) fn post_policy(c: &Call<'_>) -> Result<Reply> {
+    let request: models::TenantPolicy = c.body()?;
+    let reply = c.write(|tx| tenants::put_policy(tx, &request))?;
+    let (tenant, epoch, revoked) = (&request.tenant_id, request.auth_epoch, request.revoked);
+    let object = format_args!("{tenant} auth_epoch={epoch} revoked={revoked}");
+    note(c, "a tenant's policy is written", object);
+    Ok(reply)
 }
 
-async fn delete_profile(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path((tenant_id, profile_id)): Path<(String, String)>,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    respond(&s, Access::Write, move |tx| {
-        tenants::delete_profile(tx, &tenant_id, &profile_id).map(Answer::ok)
+pub(super) fn get_snapshot(c: &Call<'_>) -> Result<Reply> {
+    let held = held_marks(&c.headers);
+    let feed = c.store().policy_feed();
+    let (answer, mark, generation) = match c.transaction(Access::Read, |tx| feed.poll(tx, &held))? {
+        Poll::NotModified { mark, generation } => {
+            (Reply::empty(StatusCode::NOT_MODIFIED), mark, generation)
+        }
+        Poll::Snapshot {
+            mark,
+            generation,
+            body,
+        } => {
+            let snapshot = Reply::of(StatusCode::OK, "application/json", body);
+            (snapshot, mark, generation)
+        }
+    };
+    let answer = answer.tagged(&mark);
+    let generation = format!("{}.{generation}", mark.epoch);
+    Ok(match HeaderValue::from_str(&generation) {
+        Ok(generation) => answer.with(TEMPLATE_GENERATION_HEADER, generation),
+        Err(_) => answer,
     })
-    .await
 }
 
-async fn put_profile_failure(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path((tenant_id, profile_id)): Path<(String, String)>,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[W]);
-    let request = decode_or_return!(models::StoreWarmFailureRecord, body);
-    respond(&s, Access::Write, move |tx| {
-        tenants::put_failure(tx, &tenant_id, &profile_id, &request).map(Answer::ok)
-    })
-    .await
+pub(super) fn put_profile(c: &Call<'_>) -> Result<Reply> {
+    let tenant_id = c.param("tenant_id")?;
+    let profile_id = c.param("profile_id")?;
+    let request: models::StoreWarmProfileSet = c.body()?;
+    c.write(|tx| tenants::put_profile(tx, tenant_id, profile_id, &request))
+}
+
+pub(super) fn delete_profile(c: &Call<'_>) -> Result<Reply> {
+    let tenant_id = c.param("tenant_id")?;
+    let profile_id = c.param("profile_id")?;
+    c.write(|tx| tenants::delete_profile(tx, tenant_id, profile_id))
+}
+
+pub(super) fn put_profile_failure(c: &Call<'_>) -> Result<Reply> {
+    let tenant_id = c.param("tenant_id")?;
+    let profile_id = c.param("profile_id")?;
+    let request: models::StoreWarmFailureRecord = c.body()?;
+    c.write(|tx| tenants::put_failure(tx, tenant_id, profile_id, &request))
 }
 
 // ---- nodes and tenures
 
-async fn get_nodes_snapshot(State(s): State<AppState>, headers: HeaderMap) -> Response {
+pub(super) fn get_nodes_snapshot(c: &Call<'_>) -> Result<Reply> {
+    c.read(nodes::snapshot)
+}
+
+pub(super) fn get_nodes_watch(c: &Call<'_>) -> Result<Reply> {
     // The admin worker reaps lost nodes from it, and the collector reads the admitted
     // incarnations it delivers condemnations to.
-    admit_or_return!(s, headers, &[A, W, C]);
-    respond(&s, Access::Read, |tx| nodes::snapshot(tx).map(Answer::ok)).await
+    let q: WatchQuery = c.query()?;
+    let after = mark_of(q.epoch, q.after)?;
+    let limit = page(q.limit)?;
+    c.read(|tx| nodes::watch(tx, &after, limit))
 }
 
-async fn get_nodes_watch(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    query: Result<Query<WatchQuery>, QueryRejection>,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let q = query_or_return!(query);
-    let after = q.after.unwrap_or(0);
-    let limit = page(q.limit);
-    respond(&s, Access::Read, move |tx| {
-        nodes::watch(tx, after, limit).map(Answer::ok)
-    })
-    .await
+pub(super) fn post_contacts(c: &Call<'_>) -> Result<Reply> {
+    let request: models::NodeContacts = c.body()?;
+    c.write(|tx| nodes::contacts(tx, &request))
 }
 
-async fn post_contact(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    admit_or_return!(s, headers, &[W]);
-    let request = decode_or_return!(models::NodeContactRecord, body);
-    respond_empty(&s, Access::Write, move |tx| nodes::contact(tx, &request)).await
+pub(super) fn post_contacts_query(c: &Call<'_>) -> Result<Reply> {
+    let query: models::NodeContactQuery = c.body()?;
+    c.read(|tx| nodes::last_contacts(tx, &query))
 }
 
-async fn post_registry_node(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let request = decode_or_return!(models::NodeRecord, body);
-    respond(&s, Access::Write, move |tx| {
-        nodes::register(tx, &request).map(Answer::ok)
-    })
-    .await
+pub(super) fn post_registry_node(c: &Call<'_>) -> Result<Reply> {
+    let request: models::NodeRecord = c.body()?;
+    c.write(|tx| nodes::register(tx, &request))
 }
 
-async fn delete_incarnation(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path((node_id, instance_uid)): Path<(String, String)>,
-) -> Response {
-    admit_or_return!(s, headers, &[W]);
-    respond(&s, Access::Write, move |tx| {
-        nodes::retire(tx, &node_id, &instance_uid).map(Answer::ok)
-    })
-    .await
+pub(super) fn delete_incarnation(c: &Call<'_>) -> Result<Reply> {
+    let node_id = c.param("node_id")?;
+    let instance_uid = c.param("instance_uid")?;
+    let q: RetirementQuery = c.query()?;
+    let confirms = q.confirm.unwrap_or(false);
+    let reply = c.write(|tx| nodes::retire_for_good(tx, node_id, instance_uid, confirms))?;
+    let object = format_args!("{node_id}/{instance_uid}");
+    note(c, "a node's incarnation is retired", object);
+    Ok(reply)
 }
 
-async fn put_tenure(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(cell_id): Path<String>,
-    body: Bytes,
-) -> Response {
-    let role = admit_or_return!(s, headers, &[W, C]);
-    let collector_name = cell_id.starts_with(tenures::COLLECTOR_PREFIX);
-    if collector_name != (role == C) {
-        return error(&crate::error::refusal(
-            crate::error::Refusal::Forbidden,
+pub(super) fn settle_incarnation(c: &Call<'_>) -> Result<Reply> {
+    let node_id = c.param("node_id")?;
+    let instance_uid = c.param("instance_uid")?;
+    let request: models::RetiredRunsRequest = c.body()?;
+    c.write(|tx| nodes::settle_retired(tx, node_id, instance_uid, &request))
+}
+
+pub(super) fn get_retired_incarnations(c: &Call<'_>) -> Result<Reply> {
+    c.read(nodes::unsettled)
+}
+
+pub(super) fn put_tenure(c: &Call<'_>) -> Result<Reply> {
+    let name = c.param("cell_id")?;
+    if name.starts_with(tenures::COLLECTOR_PREFIX) != (c.role == AccessRole::Collector) {
+        return refuse(
+            Refusal::Forbidden,
             "a collector claims only an origin's tenure, the admin worker only the cell's",
-        ));
+        );
     }
-    if cell_id.is_empty() || cell_id.len() > 256 {
-        return bad_request("a tenure's name is 1 to 256 bytes");
+    if name.is_empty() || name.len() > 256 {
+        return Err(bad_request("a tenure's name is 1 to 256 bytes"));
     }
-    let request = decode_or_return!(models::ReapLeaseClaim, body);
-    respond(&s, Access::Write, move |tx| {
-        tenures::claim(tx, &cell_id, &request).map(Answer::ok)
-    })
-    .await
+    let request: models::ReapLeaseClaim = c.body()?;
+    c.write(|tx| tenures::claim(tx, name, &request))
 }
 
 // ---- operations
 
-async fn post_operation(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let request = decode_or_return!(models::OperationCreateRequest, body);
-    respond(&s, Access::Write, move |tx| {
-        let c = operations::create(tx, &request)?;
-        Ok(Answer::created(c.view, c.created))
+pub(super) fn post_operation(c: &Call<'_>) -> Result<Reply> {
+    let request: models::OperationCreateRequest = c.body()?;
+    let open = c.store().limits().max_open_operations;
+    c.create(|tx| {
+        let made = operations::create(tx, &request, open)?;
+        Ok((made.view, made.created))
     })
-    .await
 }
 
-async fn get_pending_operations(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    query: Result<Query<PageQuery>, QueryRejection>,
-) -> Response {
-    admit_or_return!(s, headers, &[W]);
-    let q = query_or_return!(query);
-    let limit = page(q.limit);
-    respond(&s, Access::Read, move |tx| {
-        operations::pending(tx, limit).map(Answer::ok)
-    })
-    .await
+pub(super) fn post_operations_query(c: &Call<'_>) -> Result<Reply> {
+    let query: models::OperationQuery = c.body()?;
+    c.read(|tx| operations::changed(tx, &query))
 }
 
-async fn get_operation(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(operation_id): Path<String>,
-) -> Response {
-    admit_or_return!(s, headers, &[A, W]);
-    let id = match uuid_or_400(&operation_id) {
-        Ok(id) => id,
-        Err(r) => return r,
-    };
-    respond(&s, Access::Read, move |tx| {
-        operations::get(tx, &id).map(Answer::ok)
+pub(super) fn get_pending_operations(c: &Call<'_>) -> Result<Reply> {
+    let q: PendingQuery = c.query()?;
+    let after = q.after.unwrap_or(0);
+    let limit = page(q.limit)?;
+    c.read(|tx| {
+        let kinds = kinds_of(q.kind.as_deref())?;
+        operations::pending(tx, &kinds, after, limit)
     })
-    .await
 }
 
-async fn patch_operation(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(operation_id): Path<String>,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[W]);
-    let id = match uuid_or_400(&operation_id) {
-        Ok(id) => id,
-        Err(r) => return r,
-    };
-    let request = decode_or_return!(models::OperationUpdateRequest, body);
-    respond(&s, Access::Write, move |tx| {
-        operations::update(tx, &id, &request).map(Answer::ok)
+pub(super) fn get_expired_operations(c: &Call<'_>) -> Result<Reply> {
+    let q: ExpiredQuery = c.query()?;
+    let limit = page(q.limit)?;
+    c.read(|tx| {
+        let kinds = kinds_of(q.kind.as_deref())?;
+        let after = q
+            .after
+            .as_deref()
+            .map(operations::ExpiredAfter::parse)
+            .transpose()?;
+        operations::expired(tx, &kinds, q.before, after.as_ref(), limit)
     })
-    .await
 }
 
-async fn post_migration_failure(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(operation_id): Path<String>,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[A, W]);
-    let id = match uuid_or_400(&operation_id) {
-        Ok(id) => id,
-        Err(r) => return r,
-    };
-    let request = decode_or_return!(models::MigrationFailureRequest, body);
-    respond(&s, Access::Write, move |tx| {
-        operations::fail_migration(tx, &id, &request).map(Answer::ok)
-    })
-    .await
+pub(super) fn get_operation(c: &Call<'_>) -> Result<Reply> {
+    let operation_id = c.param("operation_id")?;
+    let id = uuid(operation_id)?;
+    c.read(|tx| operations::get(tx, &id))
 }
 
-async fn post_operation_failure(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(operation_id): Path<String>,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[A, W]);
-    let id = match uuid_or_400(&operation_id) {
-        Ok(id) => id,
-        Err(r) => return r,
-    };
-    let request = decode_or_return!(models::OperationFailureRequest, body);
-    respond(&s, Access::Write, move |tx| {
-        operations::fail(tx, &id, &request).map(Answer::ok)
-    })
-    .await
+pub(super) fn patch_operation(c: &Call<'_>) -> Result<Reply> {
+    let operation_id = c.param("operation_id")?;
+    let id = uuid(operation_id)?;
+    let request: models::OperationUpdateRequest = c.body()?;
+    c.write(|tx| operations::update(tx, &id, &request))
 }
 
-async fn post_operation_lease(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(operation_id): Path<String>,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[W]);
-    let id = match uuid_or_400(&operation_id) {
-        Ok(id) => id,
-        Err(r) => return r,
-    };
-    let request = decode_or_return!(models::OperationLeaseRequest, body);
-    respond(&s, Access::Write, move |tx| {
-        operations::lease(tx, &id, &request).map(Answer::ok)
-    })
-    .await
+pub(super) fn post_migration_failure(c: &Call<'_>) -> Result<Reply> {
+    let operation_id = c.param("operation_id")?;
+    let id = uuid(operation_id)?;
+    let request: models::MigrationFailureRequest = c.body()?;
+    c.write(|tx| operations::fail_migration(tx, &id, &request))
+}
+
+pub(super) fn post_operation_failure(c: &Call<'_>) -> Result<Reply> {
+    let operation_id = c.param("operation_id")?;
+    let id = uuid(operation_id)?;
+    let request: models::OperationFailureRequest = c.body()?;
+    c.write(|tx| operations::fail(tx, &id, &request))
+}
+
+pub(super) fn post_operation_lease(c: &Call<'_>) -> Result<Reply> {
+    let operation_id = c.param("operation_id")?;
+    let id = uuid(operation_id)?;
+    let request: models::OperationLeaseRequest = c.body()?;
+    c.write(|tx| operations::lease(tx, &id, &request))
 }
 
 // ---- anchors
 
-async fn get_pending_anchors(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    query: Result<Query<PageQuery>, QueryRejection>,
-) -> Response {
-    admit_or_return!(s, headers, &[A, W]);
-    let q = query_or_return!(query);
-    let limit = page(q.limit);
-    respond(&s, Access::Read, move |tx| {
-        anchors::pending(tx, q.after.as_deref(), limit).map(Answer::ok)
-    })
-    .await
+pub(super) fn get_pending_anchors(c: &Call<'_>) -> Result<Reply> {
+    let q: PageQuery = c.query()?;
+    let after = after_sandbox(q.after)?;
+    let limit = page(q.limit)?;
+    c.read(|tx| anchors::pending(tx, after.as_deref(), limit))
 }
 
-async fn get_replicated_anchors(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    query: Result<Query<ReplicatedQuery>, QueryRejection>,
-) -> Response {
-    admit_or_return!(s, headers, &[W]);
-    let q = query_or_return!(query);
-    let limit = page(q.limit);
-    respond(&s, Access::Read, move |tx| {
-        anchors::replicated(tx, &q.node_id, &q.instance_uid, q.after.as_deref(), limit)
-            .map(Answer::ok)
-    })
-    .await
+pub(super) fn get_replicated_anchors(c: &Call<'_>) -> Result<Reply> {
+    let q: ReplicatedQuery = c.query()?;
+    let after = after_sandbox(q.after)?;
+    let limit = page(q.limit)?;
+    c.read(|tx| anchors::replicated(tx, &q.node_id, &q.instance_uid, after.as_deref(), limit))
 }
 
-async fn get_archived_anchors(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    query: Result<Query<ArchivedQuery>, QueryRejection>,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let q = query_or_return!(query);
-    let limit = page(q.limit);
-    respond(&s, Access::Read, move |tx| {
-        anchors::archived(tx, &q.tenant_id, q.after.as_deref(), limit).map(Answer::ok)
-    })
-    .await
+pub(super) fn get_archived_anchors(c: &Call<'_>) -> Result<Reply> {
+    let q: ArchivedQuery = c.query()?;
+    let after = after_sandbox(q.after)?;
+    let limit = page(q.limit)?;
+    c.read(|tx| anchors::archived(tx, &q.tenant_id, after.as_deref(), limit))
 }
 
-async fn get_archived_counts(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    admit_or_return!(s, headers, &[W]);
-    respond(&s, Access::Read, |tx| {
-        anchors::archived_counts(tx).map(Answer::ok)
-    })
-    .await
+pub(super) fn get_archived_counts(c: &Call<'_>) -> Result<Reply> {
+    c.read(anchors::archived_counts)
 }
 
-async fn post_anchor_states(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[A, W]);
-    let request = decode_or_return!(models::AnchorStateQuery, body);
-    respond(&s, Access::Read, move |tx| {
-        anchors::states(tx, &request).map(Answer::ok)
-    })
-    .await
+pub(super) fn post_anchor_states(c: &Call<'_>) -> Result<Reply> {
+    let request: models::AnchorStateQuery = c.body()?;
+    c.read(|tx| anchors::states(tx, &request))
 }
 
-async fn post_anchor_prune(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    admit_or_return!(s, headers, &[W]);
-    let request = decode_or_return!(models::AnchorPruneRequest, body);
-    respond(&s, Access::Write, move |tx| {
-        let answer = anchors::prune(tx, &request)?;
-        // The same pass drops the cluster operations that ended past their retention, by the
-        // same bound; an operation that has not ended is never dropped.
-        operations::prune(tx, operations::RETENTION_MS, i64::from(request.limit))?;
-        Ok(Answer::ok(answer))
-    })
-    .await
+pub(super) fn post_anchor_prune(c: &Call<'_>) -> Result<Reply> {
+    let request: models::AnchorPruneRequest = c.body()?;
+    c.write(|tx| retention::prune(tx, &request))
 }
 
-async fn get_anchor(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(sandbox_id): Path<String>,
-) -> Response {
-    admit_or_return!(s, headers, &[A, W]);
-    respond(&s, Access::Read, move |tx| {
-        anchors::get(tx, &sandbox_id).map(Answer::ok)
-    })
-    .await
+pub(super) fn get_anchor(c: &Call<'_>) -> Result<Reply> {
+    let sandbox_id = c.param("sandbox_id")?;
+    c.read(|tx| anchors::get(tx, sandbox_id))
 }
 
-async fn put_anchor(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(sandbox_id): Path<String>,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[A, W]);
-    let request = decode_or_return!(models::AnchorCommand, body);
-    respond(&s, Access::Write, move |tx| {
-        anchors::put(tx, &sandbox_id, &request).map(Answer::ok)
-    })
-    .await
+pub(super) fn put_anchor(c: &Call<'_>) -> Result<Reply> {
+    let sandbox_id = c.param("sandbox_id")?;
+    let request: models::AnchorCommand = c.body()?;
+    c.write(|tx| anchors::put(tx, sandbox_id, &request))
 }
 
 // ---- node-driven commits
 
-async fn post_archive_commit(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let request = decode_or_return!(models::StoreArchiveCommit, body);
-    respond(&s, Access::Write, move |tx| {
+fn stale_archive(objects: Vec<String>) -> models::ArchiveCommitAnswer {
+    models::ArchiveCommitAnswer {
+        outcome: models::ArchiveCommitOutcome::StaleCopies,
+        stale: Some(objects),
+    }
+}
+
+fn stale_replica(objects: Vec<String>) -> models::ReplicaCommitAnswer {
+    models::ReplicaCommitAnswer {
+        outcome: models::ReplicaCommitOutcome::StaleCopies,
+        stale: Some(objects),
+    }
+}
+
+fn stale_ready(objects: Vec<String>) -> models::ArtifactReadyAnswer {
+    models::ArtifactReadyAnswer {
+        outcome: models::ArtifactReadyOutcome::StaleCopies,
+        record: None,
+        stale: Some(objects),
+    }
+}
+
+pub(super) fn post_archive_commit(c: &Call<'_>) -> Result<Reply> {
+    let request: models::StoreArchiveCommit = c.body()?;
+    c.commit(stale_archive, |tx| {
         let outcome = archives::commit(tx, &request)?;
-        Ok(Answer::ok(models::ArchiveCommitAnswer { outcome }))
+        Ok(models::ArchiveCommitAnswer::new(outcome))
     })
-    .await
 }
 
-async fn post_archive_abandon(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let request = decode_or_return!(models::StoreArchiveAbandon, body);
-    respond(&s, Access::Write, move |tx| {
+pub(super) fn post_archive_abandon(c: &Call<'_>) -> Result<Reply> {
+    let request: models::StoreArchiveAbandon = c.body()?;
+    c.write(|tx| {
         let outcome = archives::abandon(tx, &request)?;
-        Ok(Answer::ok(models::ArchiveAbandonAnswer { outcome }))
+        Ok(models::ArchiveAbandonAnswer { outcome })
     })
-    .await
 }
 
-async fn post_handoff_commit(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let request = decode_or_return!(models::StoreHandoffCommit, body);
-    respond(&s, Access::Write, move |tx| {
-        let outcome = archives::handoff(tx, &request)?;
-        Ok(Answer::ok(models::ArchiveCommitAnswer { outcome }))
-    })
-    .await
+pub(super) fn post_handoff_commit(c: &Call<'_>) -> Result<Reply> {
+    let request: models::StoreHandoffCommit = c.body()?;
+    c.write(|tx| archives::handoff(tx, &request))
 }
 
-async fn post_replica_commit(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let request = decode_or_return!(models::StoreReplicaCommit, body);
-    respond(&s, Access::Write, move |tx| {
+pub(super) fn post_replica_commit(c: &Call<'_>) -> Result<Reply> {
+    let request: models::StoreReplicaCommit = c.body()?;
+    c.commit(stale_replica, |tx| {
         let outcome = archives::replica_commit(tx, &request)?;
-        Ok(Answer::ok(models::ReplicaCommitAnswer { outcome }))
+        Ok(models::ReplicaCommitAnswer::new(outcome))
     })
-    .await
 }
 
-async fn post_replica_release(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let request = decode_or_return!(models::StoreReplicaRelease, body);
-    respond(&s, Access::Write, move |tx| {
+pub(super) fn post_replica_release(c: &Call<'_>) -> Result<Reply> {
+    let request: models::StoreReplicaRelease = c.body()?;
+    c.write(|tx| {
         let outcome = archives::replica_release(tx, &request)?;
-        Ok(Answer::ok(models::ReplicaReleaseAnswer { outcome }))
+        Ok(models::ReplicaReleaseAnswer { outcome })
     })
-    .await
 }
 
 // ---- handoff recoveries
 
-async fn get_handoffs(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    query: Result<Query<PageQuery>, QueryRejection>,
-) -> Response {
-    admit_or_return!(s, headers, &[A, W]);
-    let q = query_or_return!(query);
-    let limit = page(q.limit);
-    respond(&s, Access::Read, move |tx| {
-        handoffs::list(tx, q.after.as_deref(), limit).map(Answer::ok)
-    })
-    .await
+pub(super) fn get_handoffs(c: &Call<'_>) -> Result<Reply> {
+    let q: PageQuery = c.query()?;
+    let after = after_sandbox(q.after)?;
+    let limit = page(q.limit)?;
+    c.read(|tx| handoffs::list(tx, after.as_deref(), limit))
 }
 
-async fn get_handoff(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(sandbox_id): Path<String>,
-) -> Response {
-    admit_or_return!(s, headers, &[A, W]);
-    respond(&s, Access::Read, move |tx| {
-        handoffs::get(tx, &sandbox_id).map(Answer::ok)
-    })
-    .await
+pub(super) fn get_handoff(c: &Call<'_>) -> Result<Reply> {
+    let sandbox_id = c.param("sandbox_id")?;
+    c.read(|tx| handoffs::get(tx, sandbox_id))
 }
 
-async fn post_handoff_verb(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(segment): Path<String>,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let Some((sandbox_id, action)) = verb(&segment) else {
-        return not_found();
-    };
-    let sandbox_id = sandbox_id.to_owned();
-    match action {
-        "assign" => {
-            let request = decode_or_return!(models::HandoffAssignRequest, body);
-            respond(&s, Access::Write, move |tx| {
-                handoffs::assign(tx, &sandbox_id, &request).map(Answer::ok)
-            })
-            .await
-        }
-        "confirm" => {
-            let request = decode_or_return!(models::HandoffConfirmRequest, body);
-            respond(&s, Access::Write, move |tx| {
-                handoffs::confirm(tx, &sandbox_id, &request).map(Answer::ok)
-            })
-            .await
-        }
-        "exhaust" => {
-            respond(&s, Access::Write, move |tx| {
-                handoffs::exhaust(tx, &sandbox_id).map(Answer::ok)
-            })
-            .await
-        }
-        _ => not_found(),
-    }
+pub(super) fn assign_handoff(c: &Call<'_>) -> Result<Reply> {
+    let sandbox_id = c.param("sandbox_id")?;
+    let request: models::HandoffAssignRequest = c.body()?;
+    c.write(|tx| handoffs::assign(tx, sandbox_id, &request))
+}
+
+pub(super) fn confirm_handoff(c: &Call<'_>) -> Result<Reply> {
+    let sandbox_id = c.param("sandbox_id")?;
+    let request: models::HandoffConfirmRequest = c.body()?;
+    c.write(|tx| handoffs::confirm(tx, sandbox_id, &request))
+}
+
+pub(super) fn exhaust_handoff(c: &Call<'_>) -> Result<Reply> {
+    let sandbox_id = c.param("sandbox_id")?;
+    c.write(|tx| handoffs::exhaust(tx, sandbox_id))
 }
 
 // ---- evacuations and notices
 
-async fn get_evacuations(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    query: Result<Query<PageQuery>, QueryRejection>,
-) -> Response {
-    admit_or_return!(s, headers, &[W, A]);
-    let q = query_or_return!(query);
-    let limit = page(q.limit);
-    respond(&s, Access::Read, move |tx| {
-        evacuations::list(tx, q.after.as_deref(), limit).map(Answer::ok)
-    })
-    .await
-}
-
-async fn post_evacuation(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let request = decode_or_return!(models::EvacuationStart, body);
-    respond(&s, Access::Write, move |tx| {
-        evacuations::start(tx, &request).map(Answer::ok)
-    })
-    .await
-}
-
-async fn get_evacuation(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(node_id): Path<String>,
-) -> Response {
-    admit_or_return!(s, headers, &[A, W]);
-    respond(&s, Access::Read, move |tx| {
-        evacuations::get(tx, &node_id).map(Answer::ok)
-    })
-    .await
-}
-
-async fn post_evacuation_verb(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(segment): Path<String>,
-    body: Bytes,
-) -> Response {
-    let role = admit_or_return!(s, headers, &[A, W]);
-    let Some((node_id, action)) = verb(&segment) else {
-        return not_found();
-    };
-    let node_id = node_id.to_owned();
-    match (action, role) {
-        ("cancel", R::ApiServer) => {
-            respond(&s, Access::Write, move |tx| {
-                evacuations::cancel(tx, &node_id).map(Answer::ok)
-            })
-            .await
-        }
-        ("progress", R::AdminWorker) => {
-            let request = decode_or_return!(models::EvacuationProgress, body);
-            respond(&s, Access::Write, move |tx| {
-                evacuations::progress(tx, &node_id, &request).map(Answer::ok)
-            })
-            .await
-        }
-        ("cancel" | "progress", _) => error(&crate::error::refusal(
-            crate::error::Refusal::Forbidden,
-            "the caller's role does not reach this route",
-        )),
-        _ => not_found(),
+pub(super) fn get_evacuations(c: &Call<'_>) -> Result<Reply> {
+    let q: PageQuery = c.query()?;
+    if q.after
+        .as_deref()
+        .is_some_and(|after| NodeId::parse(after).is_err())
+    {
+        return Err(bad_request("after is the node ID of a page before"));
     }
+    let limit = page(q.limit)?;
+    c.read(|tx| evacuations::list(tx, q.after.as_deref(), limit))
 }
 
-async fn get_notices(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    query: Result<Query<NoticesQuery>, QueryRejection>,
-) -> Response {
-    admit_or_return!(s, headers, &[W]);
-    let q = query_or_return!(query);
+pub(super) fn post_evacuation(c: &Call<'_>) -> Result<Reply> {
+    let request: models::EvacuationStart = c.body()?;
+    c.write(|tx| evacuations::start(tx, &request))
+}
+
+pub(super) fn get_evacuation(c: &Call<'_>) -> Result<Reply> {
+    let node_id = c.param("node_id")?;
+    c.read(|tx| evacuations::get(tx, node_id))
+}
+
+pub(super) fn cancel_evacuation(c: &Call<'_>) -> Result<Reply> {
+    let node_id = c.param("node_id")?;
+    c.write(|tx| evacuations::cancel(tx, node_id))
+}
+
+pub(super) fn progress_evacuation(c: &Call<'_>) -> Result<Reply> {
+    let node_id = c.param("node_id")?;
+    let request: models::EvacuationProgress = c.body()?;
+    c.write(|tx| evacuations::progress(tx, node_id, &request))
+}
+
+pub(super) fn get_notices(c: &Call<'_>) -> Result<Reply> {
+    let q: NoticesQuery = c.query()?;
     let after = q.after.unwrap_or(0);
-    let limit = page(q.limit);
-    respond(&s, Access::Read, move |tx| {
-        notices::page(tx, after, limit).map(Answer::ok)
-    })
-    .await
+    let limit = page(q.limit)?;
+    c.read(|tx| notices::page(tx, after, limit))
 }
 
-async fn post_notices(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    admit_or_return!(s, headers, &[A, W]);
-    let request = decode_or_return!(models::NodeNoticeBatch, body);
-    respond_empty(&s, Access::Write, move |tx| {
-        notices::owe_batch(tx, &request)
-    })
-    .await
+pub(super) fn post_notices(c: &Call<'_>) -> Result<Reply> {
+    let request: models::NodeNoticeBatch = c.body()?;
+    c.change(|tx| notices::owe_batch(tx, &request))
 }
 
-async fn delete_notice(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(notice_id): Path<String>,
-) -> Response {
-    admit_or_return!(s, headers, &[W]);
-    let Ok(id) = notice_id.parse::<i64>() else {
-        return bad_request("a notice ID is an integer");
-    };
-    respond_empty(&s, Access::Write, move |tx| notices::forget(tx, id)).await
+pub(super) fn delete_notice(c: &Call<'_>) -> Result<Reply> {
+    let id = c.number("notice_id", "a notice ID")?;
+    let q: ForgetQuery = c.query()?;
+    c.change(|tx| notices::forget(tx, id, q.kind, &q.subject, &q.node_id))
 }
 
 // ---- artifacts
 
-async fn post_artifact(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    admit_or_return!(s, headers, &[A, W]);
-    let request = decode_or_return!(models::ArtifactStageRequest, body);
-    respond(&s, Access::Write, move |tx| {
-        artifacts::stage(tx, &request).map(|r| Answer::created(r, true))
-    })
-    .await
+pub(super) fn post_artifact(c: &Call<'_>) -> Result<Reply> {
+    let request: models::ArtifactStageRequest = c.body()?;
+    c.create(|tx| Ok((artifacts::stage(tx, &request)?, true)))
 }
 
-async fn post_artifact_query(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let request = decode_or_return!(models::ArtifactQueryRequest, body);
-    respond(&s, Access::Read, move |tx| {
-        artifacts::query(tx, &request).map(Answer::ok)
-    })
-    .await
+pub(super) fn post_artifact_query(c: &Call<'_>) -> Result<Reply> {
+    let request: models::ArtifactQueryRequest = c.body()?;
+    c.read(|tx| artifacts::query(tx, &request))
 }
 
-async fn get_artifact(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(artifact_id): Path<String>,
-    query: Result<Query<ReaderQuery>, QueryRejection>,
-) -> Response {
-    let role = admit_or_return!(s, headers, &[A, W]);
-    let q = query_or_return!(query);
-    if role == A && q.reader.is_none() {
-        return bad_request("an API server's read names its reader");
+pub(super) fn get_artifact(c: &Call<'_>) -> Result<Reply> {
+    let artifact_id = c.param("artifact_id")?;
+    let q: ArtifactQuery = c.query()?;
+    if c.role == AccessRole::ApiServer && q.reader.is_none() {
+        return Err(bad_request("an API server's read names its reader"));
     }
-    respond(&s, Access::Read, move |tx| {
-        artifacts::read(tx, &artifact_id, q.reader.as_deref()).map(Answer::ok)
-    })
-    .await
+    let contents = q.contents.unwrap_or(true);
+    c.read(|tx| artifacts::read(tx, artifact_id, q.reader.as_deref(), contents))
 }
 
-async fn delete_artifact(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(artifact_id): Path<String>,
-    query: Result<Query<TenantQuery>, QueryRejection>,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let q = query_or_return!(query);
-    respond(&s, Access::Write, move |tx| {
-        artifacts::delete(tx, &artifact_id, q.tenant_id.as_deref()).map(Answer::ok)
-    })
-    .await
+pub(super) fn delete_artifact(c: &Call<'_>) -> Result<Reply> {
+    let artifact_id = c.param("artifact_id")?;
+    let q: TenantQuery = c.query()?;
+    c.marked(
+        TEMPLATE_MARK_HEADER,
+        |tx| artifacts::delete(tx, artifact_id, &q.tenant_id),
+        templates::marked,
+    )
 }
 
-async fn post_artifact_verb(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(segment): Path<String>,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[W, A]);
-    let Some((artifact_id, action)) = verb(&segment) else {
-        return not_found();
-    };
-    let artifact_id = artifact_id.to_owned();
-    match action {
-        "seal" => {
-            let request = decode_or_return!(models::ArtifactSealRequest, body);
-            respond(&s, Access::Write, move |tx| {
-                artifacts::seal(tx, &artifact_id, &request).map(Answer::ok)
-            })
-            .await
-        }
-        "ready" => {
-            let request = decode_or_return!(models::ArtifactReadyRequest, body);
-            respond(&s, Access::Write, move |tx| {
-                artifacts::ready(tx, &artifact_id, &request).map(Answer::ok)
-            })
-            .await
-        }
-        _ => not_found(),
-    }
+pub(super) fn seal_artifact(c: &Call<'_>) -> Result<Reply> {
+    let artifact_id = c.param("artifact_id")?;
+    let request: models::ArtifactSealRequest = c.body()?;
+    c.write(|tx| artifacts::seal(tx, artifact_id, &request))
 }
 
-async fn post_artifact_objects(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(artifact_id): Path<String>,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let request = decode_or_return!(models::StoreArtifactIndex, body);
-    respond_empty(&s, Access::Write, move |tx| {
-        archives::index(tx, &artifact_id, &request)
+pub(super) fn ready_artifact(c: &Call<'_>) -> Result<Reply> {
+    let artifact_id = c.param("artifact_id")?;
+    let request: models::ArtifactReadyRequest = c.body()?;
+    c.commit(stale_ready, |tx| {
+        let record = artifacts::ready(tx, artifact_id, &request)?;
+        let outcome = models::ArtifactReadyOutcome::Ready;
+        Ok(models::ArtifactReadyAnswer::new(outcome, Some(record)))
     })
-    .await
 }
 
 // ---- collection
 
-async fn post_reached(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(origin_id): Path<String>,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[C]);
-    let request = decode_or_return!(models::ObjectReachQuery, body);
-    respond(&s, Access::Read, move |tx| {
-        condemnations::reach(tx, &origin_id, &request).map(Answer::ok)
-    })
-    .await
+pub(super) fn post_reached(c: &Call<'_>) -> Result<Reply> {
+    let origin_id = c.param("origin_id")?;
+    let request: models::ObjectReachQuery = c.body()?;
+    c.read(|tx| condemnations::reach(tx, origin_id, &request))
 }
 
-async fn post_present_copies(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(origin_id): Path<String>,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let request = decode_or_return!(models::OriginCopiesRequest, body);
-    respond(&s, Access::Read, move |tx| {
-        copies::present(tx, &origin_id, &request).map(Answer::ok)
-    })
-    .await
+pub(super) fn post_present_copies(c: &Call<'_>) -> Result<Reply> {
+    let origin_id = c.param("origin_id")?;
+    let request: models::OriginCopiesRequest = c.body()?;
+    c.read(|tx| copies::present(tx, origin_id, &request))
 }
 
-async fn get_condemnations(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(origin_id): Path<String>,
-) -> Response {
-    admit_or_return!(s, headers, &[C]);
-    respond(&s, Access::Read, move |tx| {
-        condemnations::list(tx, &origin_id).map(Answer::ok)
-    })
-    .await
+pub(super) fn post_missing_copies(c: &Call<'_>) -> Result<Reply> {
+    let origin_id = c.param("origin_id")?;
+    let request: models::OriginMissingCopies = c.body()?;
+    c.write(|tx| copies::lose(tx, origin_id, &request))
 }
 
-async fn post_condemnation(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(origin_id): Path<String>,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[C]);
-    let request = decode_or_return!(models::CondemnationRecordRequest, body);
-    respond(&s, Access::Write, move |tx| {
-        condemnations::record(tx, &origin_id, &request).map(Answer::ok)
-    })
-    .await
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CopiesQuery {
+    after: Option<String>,
+    before: i64,
+    limit: Option<i64>,
 }
 
-async fn put_decision(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path((origin_id, condemnation_id)): Path<(String, String)>,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[C]);
-    let Ok(id) = condemnation_id.parse::<i64>() else {
-        return bad_request("a condemnation ID is an integer");
-    };
-    let request = decode_or_return!(models::CondemnationDecisionRequest, body);
-    respond(&s, Access::Write, move |tx| {
-        condemnations::decide(tx, &origin_id, id, &request).map(Answer::ok)
-    })
-    .await
+pub(super) fn get_copies(c: &Call<'_>) -> Result<Reply> {
+    let origin_id = c.param("origin_id")?;
+    let q: CopiesQuery = c.query()?;
+    let limit = page(q.limit)?;
+    c.read(|tx| copies::page(tx, origin_id, q.before, q.after.as_deref(), limit))
 }
 
-async fn put_purge(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path((origin_id, condemnation_id)): Path<(String, String)>,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[C]);
-    let Ok(id) = condemnation_id.parse::<i64>() else {
-        return bad_request("a condemnation ID is an integer");
-    };
-    let request = decode_or_return!(models::CondemnationPurgeRequest, body);
-    respond(&s, Access::Write, move |tx| {
-        condemnations::purge(tx, &origin_id, id, &request).map(Answer::ok)
-    })
-    .await
+pub(super) fn get_lost_artifacts(c: &Call<'_>) -> Result<Reply> {
+    let origin_id = c.param("origin_id")?;
+    let q: PageQuery = c.query()?;
+    let limit = page(q.limit)?;
+    c.read(|tx| copies::lost_artifacts(tx, origin_id, q.after.as_deref(), limit))
 }
 
-async fn get_decided(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    admit_or_return!(s, headers, &[A, C]);
-    respond(&s, Access::Read, |tx| {
-        condemnations::decided(tx).map(Answer::ok)
-    })
-    .await
+pub(super) fn get_condemnations(c: &Call<'_>) -> Result<Reply> {
+    let origin_id = c.param("origin_id")?;
+    c.read(|tx| condemnations::list(tx, origin_id))
+}
+
+pub(super) fn get_condemnation(c: &Call<'_>) -> Result<Reply> {
+    let origin_id = c.param("origin_id")?;
+    let id = c.number("condemnation_id", "a condemnation ID")?;
+    c.read(|tx| condemnations::read(tx, origin_id, id))
+}
+
+pub(super) fn post_condemnation(c: &Call<'_>) -> Result<Reply> {
+    let origin_id = c.param("origin_id")?;
+    let request: models::CondemnationRecordRequest = c.body()?;
+    c.write(|tx| condemnations::record(tx, origin_id, &request))
+}
+
+pub(super) fn put_decision(c: &Call<'_>) -> Result<Reply> {
+    let origin_id = c.param("origin_id")?;
+    let id = c.number("condemnation_id", "a condemnation ID")?;
+    let request: models::CondemnationDecisionRequest = c.body()?;
+    let reply = c.write(|tx| condemnations::decide(tx, origin_id, id, &request))?;
+    let claimed = request.claimed.len();
+    let object = format_args!("{origin_id}/{id} claimed={claimed}");
+    note(c, "a condemnation is decided", object);
+    Ok(reply)
+}
+
+pub(super) fn put_purge(c: &Call<'_>) -> Result<Reply> {
+    let origin_id = c.param("origin_id")?;
+    let id = c.number("condemnation_id", "a condemnation ID")?;
+    let request: models::CondemnationPurgeRequest = c.body()?;
+    c.write(|tx| condemnations::purge(tx, origin_id, id, &request))
+}
+
+pub(super) fn get_decided(c: &Call<'_>) -> Result<Reply> {
+    c.read(condemnations::decided)
 }
 
 // ---- templates
 
-async fn get_templates(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    query: Result<Query<OwnerPageQuery>, QueryRejection>,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let q = query_or_return!(query);
-    let limit = page(q.limit);
-    respond(&s, Access::Read, move |tx| {
-        templates::list(tx, &q.owner, q.after.as_deref(), limit).map(Answer::ok)
-    })
-    .await
+pub(super) fn get_templates(c: &Call<'_>) -> Result<Reply> {
+    let q: OwnerPageQuery = c.query()?;
+    let limit = page(q.limit)?;
+    c.read(|tx| templates::list(tx, &q.owner, q.after.as_deref(), limit))
 }
 
-async fn post_template(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+pub(super) fn post_template(c: &Call<'_>) -> Result<Reply> {
+    let request: models::StoreTemplateRegistration = c.body()?;
     // The admin worker registers the version a publication made.
-    admit_or_return!(s, headers, &[A, W]);
-    let request = decode_or_return!(models::StoreTemplateRegistration, body);
-    respond(&s, Access::Write, move |tx| {
+    if c.role != AccessRole::ApiServer && request.verified.is_some() {
+        return refuse(
+            Refusal::Forbidden,
+            "the API server alone states what a node verified",
+        );
+    }
+    let registered = c.transaction(Access::Write, |tx| {
         let r = templates::register(tx, &request)?;
-        Ok(Answer::created(r.record, r.created))
-    })
-    .await
+        let mark = templates::mark(tx, &request.owner, &request.name)?;
+        Ok((r, mark))
+    });
+    match registered {
+        Err(StoreError::Unproven { objects, .. }) => Reply::json(
+            StatusCode::ACCEPTED,
+            &models::StoreTemplateProofs { objects },
+        ),
+        registered => {
+            let (r, mark) = registered?;
+            let answer = Reply::json(made_status(r.created), &r.record)?;
+            Ok(answer.with_mark(TEMPLATE_MARK_HEADER, mark))
+        }
+    }
 }
 
-async fn post_template_startup(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[W]);
-    let request = decode_or_return!(models::StoreTemplateStartupRecord, body);
-    respond(&s, Access::Write, move |tx| {
-        templates::record_startup(tx, &request).map(Answer::ok)
-    })
-    .await
+pub(super) fn post_template_startup(c: &Call<'_>) -> Result<Reply> {
+    let request: models::StoreTemplateStartupRecord = c.body()?;
+    c.marked(
+        TEMPLATE_MARK_HEADER,
+        |tx| templates::record_startup(tx, &request),
+        templates::marked,
+    )
 }
 
-async fn get_distributed(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    admit_or_return!(s, headers, &[W]);
-    respond(&s, Access::Read, |tx| {
-        templates::distributed(tx).map(Answer::ok)
-    })
-    .await
+pub(super) fn get_distributed(c: &Call<'_>) -> Result<Reply> {
+    c.read(templates::distributed)
 }
 
-async fn get_catalog(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    query: Result<Query<PageQuery>, QueryRejection>,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let q = query_or_return!(query);
-    let limit = page(q.limit);
-    respond(&s, Access::Read, move |tx| {
-        templates::catalog(tx, q.after.as_deref(), limit).map(Answer::ok)
-    })
-    .await
+pub(super) fn get_catalog(c: &Call<'_>) -> Result<Reply> {
+    let q: PageQuery = c.query()?;
+    let limit = page(q.limit)?;
+    c.read(|tx| templates::catalog(tx, q.after.as_deref(), limit))
 }
 
-async fn get_catalog_changes(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    query: Result<Query<ChangesQuery>, QueryRejection>,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let q = query_or_return!(query);
-    let since = q.generation.unwrap_or(0);
-    respond(&s, Access::Read, move |tx| {
-        templates::changes(tx, since).map(Answer::ok)
-    })
-    .await
+pub(super) fn get_catalog_changes(c: &Call<'_>) -> Result<Reply> {
+    let q: ChangesQuery = c.query()?;
+    let since = mark_of(q.epoch, q.generation)?;
+    c.read(|tx| templates::changes(tx, &since))
 }
 
-async fn get_template(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path((owner, name)): Path<(String, String)>,
-    query: Result<Query<ReaderQuery>, QueryRejection>,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let q = query_or_return!(query);
-    respond(&s, Access::Read, move |tx| {
-        templates::read(tx, q.reader.as_deref(), &owner, &name, q.version).map(Answer::ok)
-    })
-    .await
+pub(super) fn get_template(c: &Call<'_>) -> Result<Reply> {
+    let owner = c.param("owner")?;
+    let name = c.param("name")?;
+    let q: TemplateQuery = c.query()?;
+    let kind = q.kind.unwrap_or(models::WarmTemplateKind::Latest);
+    c.read(|tx| templates::read(tx, Some(&q.reader), owner, name, q.version, kind))
 }
 
-async fn delete_template(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path((owner, name)): Path<(String, String)>,
-    query: Result<Query<VersionQuery>, QueryRejection>,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let q = query_or_return!(query);
-    respond(&s, Access::Write, move |tx| {
-        templates::delete(tx, &owner, &name, q.version).map(Answer::ok)
-    })
-    .await
+pub(super) fn get_template_version(c: &Call<'_>) -> Result<Reply> {
+    let artifact = c.param("artifact_id")?;
+    let q: ReaderQuery = c.query()?;
+    c.read(|tx| templates::by_artifact(tx, &q.reader, artifact))
 }
 
-async fn get_template_versions(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path((owner, name)): Path<(String, String)>,
-    query: Result<Query<VersionsQuery>, QueryRejection>,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let q = query_or_return!(query);
-    let limit = page(q.limit);
-    respond(&s, Access::Read, move |tx| {
-        templates::versions(tx, q.reader.as_deref(), &owner, &name, q.after, limit).map(Answer::ok)
-    })
-    .await
+pub(super) fn delete_template(c: &Call<'_>) -> Result<Reply> {
+    let owner = c.param("owner")?;
+    let name = c.param("name")?;
+    let q: VersionQuery = c.query()?;
+    c.marked(
+        TEMPLATE_MARK_HEADER,
+        |tx| templates::delete(tx, owner, name, q.version),
+        |tx| templates::mark(tx, owner, name),
+    )
 }
 
-async fn put_template_distribution(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path((owner, name)): Path<(String, String)>,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let request = decode_or_return!(models::StoreTemplateDistribution, body);
-    respond(&s, Access::Write, move |tx| {
-        templates::distribute(tx, &owner, &name, &request).map(Answer::ok)
-    })
-    .await
+pub(super) fn get_template_versions(c: &Call<'_>) -> Result<Reply> {
+    let owner = c.param("owner")?;
+    let name = c.param("name")?;
+    let q: VersionsQuery = c.query()?;
+    let limit = page(q.limit)?;
+    c.read(|tx| templates::versions(tx, Some(&q.reader), owner, name, q.after, limit))
+}
+
+pub(super) fn put_template_distribution(c: &Call<'_>) -> Result<Reply> {
+    let owner = c.param("owner")?;
+    let name = c.param("name")?;
+    let request: models::StoreTemplateDistribution = c.body()?;
+    c.marked(
+        TEMPLATE_MARK_HEADER,
+        |tx| templates::distribute(tx, owner, name, &request),
+        |tx| templates::mark(tx, owner, name),
+    )
 }
 
 // ---- toolkits and tools releases
 
-async fn get_toolkits(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    respond(&s, Access::Read, |tx| toolkits::catalog(tx).map(Answer::ok)).await
-}
-
-async fn put_toolkit_hosts(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    admit_or_return!(s, headers, &[W]);
-    let request = decode_or_return!(models::ToolkitHosts, body);
-    respond(&s, Access::Write, move |tx| {
-        toolkits::put_hosts(tx, &request).map(Answer::ok)
+/// Runs one write of the toolkits or their hosts; the answer names the list's revision.
+fn write_toolkits<T: serde::Serialize>(
+    c: &Call<'_>,
+    body: impl Fn(&mut dyn Tx) -> Result<T>,
+) -> Result<Reply> {
+    c.marked(TOOLKIT_REVISION_HEADER, body, |tx| {
+        toolkits::revision(tx).map(Some)
     })
-    .await
 }
 
-async fn get_pushed_toolkits(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    admit_or_return!(s, headers, &[W]);
-    respond(&s, Access::Read, |tx| toolkits::pushed(tx).map(Answer::ok)).await
-}
-
-async fn delete_toolkit(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(artifact_id): Path<String>,
-    query: Result<Query<TenantQuery>, QueryRejection>,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let q = query_or_return!(query);
-    let Some(tenant_id) = q.tenant_id else {
-        return bad_request("a toolkit's delete names its tenant");
-    };
-    respond(&s, Access::Write, move |tx| {
-        toolkits::delete(tx, &artifact_id, &tenant_id).map(Answer::ok)
-    })
-    .await
-}
-
-async fn post_toolkit_verb(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(segment): Path<String>,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[W]);
-    let Some((artifact_id, action)) = verb(&segment) else {
-        return not_found();
-    };
-    let artifact_id = artifact_id.to_owned();
-    match action {
-        "ready" => {
-            let request = decode_or_return!(models::ToolkitReadyRequest, body);
-            respond(&s, Access::Write, move |tx| {
-                toolkits::ready(tx, &artifact_id, &request).map(Answer::ok)
-            })
-            .await
+pub(super) fn get_toolkits(c: &Call<'_>) -> Result<Reply> {
+    let held = held_marks(&c.headers);
+    let catalog = c.transaction(Access::Read, |tx| {
+        if !held.is_empty() {
+            let mark = toolkits::mark(tx)?;
+            if held.contains(&mark) {
+                return Ok(Err(mark));
+            }
         }
-        "fail" => {
-            let request = decode_or_return!(models::ToolkitFailRequest, body);
-            respond(&s, Access::Write, move |tx| {
-                toolkits::fail(tx, &artifact_id, &request).map(Answer::ok)
-            })
-            .await
+        toolkits::catalog(tx).map(Ok)
+    })?;
+    match catalog {
+        Err(mark) => Ok(Reply::empty(StatusCode::NOT_MODIFIED).tagged(&mark)),
+        Ok(catalog) => {
+            let answer = Reply::json(StatusCode::OK, &catalog)?;
+            Ok(answer.tagged(&FeedMark::new(catalog.epoch, catalog.revision)))
         }
-        _ => not_found(),
     }
 }
 
-async fn put_toolkit_distribution(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(artifact_id): Path<String>,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let request = decode_or_return!(models::ToolkitPushRequest, body);
-    respond(&s, Access::Write, move |tx| {
-        toolkits::distribute(tx, &artifact_id, &request).map(Answer::ok)
-    })
-    .await
+pub(super) fn put_toolkit_hosts(c: &Call<'_>) -> Result<Reply> {
+    let request: models::ToolkitHosts = c.body()?;
+    write_toolkits(c, |tx| toolkits::put_hosts(tx, &request))
 }
 
-async fn get_tools_releases(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    admit_or_return!(s, headers, &[A, W]);
-    respond(&s, Access::Read, |tx| {
-        toolkits::releases(tx).map(Answer::ok)
-    })
-    .await
+pub(super) fn get_pushed_toolkits(c: &Call<'_>) -> Result<Reply> {
+    c.read(toolkits::pushed)
 }
 
-async fn put_tools_release(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(name): Path<String>,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[W]);
-    let request = decode_or_return!(models::ToolsReleaseStage, body);
-    respond(&s, Access::Write, move |tx| {
-        toolkits::stage(tx, &name, &request).map(Answer::ok)
-    })
-    .await
+pub(super) fn delete_toolkit(c: &Call<'_>) -> Result<Reply> {
+    let artifact_id = c.param("artifact_id")?;
+    let q: TenantQuery = c.query()?;
+    write_toolkits(c, |tx| toolkits::delete(tx, artifact_id, &q.tenant_id))
 }
 
-async fn post_tools_release_verb(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(segment): Path<String>,
-) -> Response {
-    admit_or_return!(s, headers, &[W]);
-    let Some((name, action)) = verb(&segment) else {
-        return not_found();
-    };
-    let name = name.to_owned();
-    match action {
-        "activate" => {
-            respond(&s, Access::Write, move |tx| {
-                toolkits::activate(tx, &name).map(Answer::ok)
-            })
-            .await
-        }
-        "retire" => {
-            respond(&s, Access::Write, move |tx| {
-                toolkits::retire(tx, &name).map(Answer::ok)
-            })
-            .await
-        }
-        _ => not_found(),
-    }
+pub(super) fn ready_toolkit(c: &Call<'_>) -> Result<Reply> {
+    let artifact_id = c.param("artifact_id")?;
+    let request: models::ToolkitReadyRequest = c.body()?;
+    write_toolkits(c, |tx| toolkits::ready(tx, artifact_id, &request))
+}
+
+pub(super) fn put_toolkit_distribution(c: &Call<'_>) -> Result<Reply> {
+    let artifact_id = c.param("artifact_id")?;
+    let request: models::ToolkitPushRequest = c.body()?;
+    let pushed = c.store().limits().pushed;
+    write_toolkits(c, |tx| {
+        toolkits::distribute(tx, artifact_id, &request, pushed)
+    })
+}
+
+pub(super) fn get_tools_releases(c: &Call<'_>) -> Result<Reply> {
+    c.read(toolkits::releases)
+}
+
+pub(super) fn put_tools_release(c: &Call<'_>) -> Result<Reply> {
+    let name = c.param("name")?;
+    let request: models::ToolsReleaseStage = c.body()?;
+    c.write(|tx| toolkits::stage(tx, name, &request))
+}
+
+pub(super) fn activate_tools_release(c: &Call<'_>) -> Result<Reply> {
+    let name = c.param("name")?;
+    c.write(|tx| toolkits::activate(tx, name))
+}
+
+pub(super) fn retire_tools_release(c: &Call<'_>) -> Result<Reply> {
+    let name = c.param("name")?;
+    c.write(|tx| toolkits::retire(tx, name))
 }
 
 // ---- network policies
 
-async fn put_policy_version(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path((tenant_id, policy_id, version)): Path<(String, String, String)>,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let document = decode_or_return!(models::NetworkPolicyDocument, body);
-    respond(&s, Access::Write, move |tx| {
-        network::publish(tx, &tenant_id, &policy_id, &version, &document).map(Answer::ok)
-    })
-    .await
+pub(super) fn put_policy_version(c: &Call<'_>) -> Result<Reply> {
+    let tenant_id = c.param("tenant_id")?;
+    let policy_id = c.param("policy_id")?;
+    let version = c.param("version")?;
+    let document: models::NetworkPolicyDocument = c.body()?;
+    c.write(|tx| network::publish(tx, tenant_id, policy_id, version, &document))
 }
 
-async fn get_policy_version(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path((tenant_id, policy_id, version)): Path<(String, String, String)>,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    respond(&s, Access::Read, move |tx| {
-        network::read(tx, &tenant_id, &policy_id, &version).map(Answer::ok)
-    })
-    .await
+pub(super) fn get_policy_version(c: &Call<'_>) -> Result<Reply> {
+    let tenant_id = c.param("tenant_id")?;
+    let policy_id = c.param("policy_id")?;
+    let version = c.param("version")?;
+    c.read(|tx| network::read(tx, tenant_id, policy_id, version))
 }
 
-async fn delete_policy_version(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path((tenant_id, policy_id, version)): Path<(String, String, String)>,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    respond(&s, Access::Write, move |tx| {
-        network::retire(tx, &tenant_id, &policy_id, &version).map(Answer::ok)
-    })
-    .await
+pub(super) fn delete_policy_version(c: &Call<'_>) -> Result<Reply> {
+    let tenant_id = c.param("tenant_id")?;
+    let policy_id = c.param("policy_id")?;
+    let version = c.param("version")?;
+    c.write(|tx| network::retire(tx, tenant_id, policy_id, version))
 }
 
-async fn post_policy_revoke(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path((tenant_id, policy_id, version)): Path<(String, String, String)>,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    respond(&s, Access::Write, move |tx| {
-        network::revoke(tx, &tenant_id, &policy_id, &version).map(Answer::ok)
-    })
-    .await
+pub(super) fn post_policy_revoke(c: &Call<'_>) -> Result<Reply> {
+    let tenant_id = c.param("tenant_id")?;
+    let policy_id = c.param("policy_id")?;
+    let version = c.param("version")?;
+    c.write(|tx| network::revoke(tx, tenant_id, policy_id, version))
 }
 
-async fn post_policy_sync(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let request = decode_or_return!(models::NetworkPolicySyncRequest, body);
-    respond(&s, Access::Read, move |tx| {
-        network::sync(tx, &request).map(Answer::ok)
-    })
-    .await
+pub(super) fn post_policy_sync(c: &Call<'_>) -> Result<Reply> {
+    let request: models::NetworkPolicySyncRequest = c.body()?;
+    c.read(|tx| network::sync(tx, &request))
 }
 
-async fn get_policy_object(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path((tenant_id, digest)): Path<(String, String)>,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    respond(&s, Access::Read, move |tx| {
-        network::object(tx, &tenant_id, &digest).map(Answer::ok)
-    })
-    .await
+pub(super) fn get_policy_object(c: &Call<'_>) -> Result<Reply> {
+    let tenant_id = c.param("tenant_id")?;
+    let digest = c.param("digest")?;
+    c.read(|tx| network::object(tx, tenant_id, digest))
 }

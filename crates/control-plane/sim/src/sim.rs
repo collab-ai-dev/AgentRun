@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_cp_admin::config::Settings;
-use agentrun_cp_derived::{DerivedConfig, MemoryBackend, QuotaCounter};
+use agentrun_cp_derived::{DerivedConfig, QuotaCounter};
 use agentrun_identity::{
     InstanceId, NodeId, NodeTag, OperationId, ProcessEpoch, SandboxId, SchedulerInstanceId,
     TenantId, Uuid,
@@ -22,8 +22,9 @@ use agentrun_scheduling::{
 };
 use snafu::ResultExt;
 
-use crate::admin::{AdminLoop, AdminParts, AdminProcess, KEY_PREFIX};
+use crate::admin::{AdminLoop, AdminParts, AdminProcess};
 use crate::client::CreateRecord;
+use crate::derived::SimDerived;
 use crate::error::{
     DerivedSnafu, EncodeSnafu, IdentitySnafu, Result, RuntimeSnafu, SchedulingSnafu, config,
 };
@@ -37,7 +38,7 @@ use crate::replica::Replica;
 use crate::report::{FairnessSampler, Report, Stats};
 use crate::store::{SimStore, StoreFaults};
 use crate::time::SimClock;
-use crate::workload::{Arrivals, Episodes, SimConfig, TenantPlan, Workload};
+use crate::workload::{Arrivals, Episodes, Scripted, SimConfig, TenantPlan, Workload};
 
 /// The beat every simulated node states, in seconds: that of a real one.
 pub const BEAT_SECS: u64 = agentrun_domain::NODE_BEAT.as_secs();
@@ -158,9 +159,8 @@ pub struct Simulation {
     pub(crate) clock: SimClock,
     pub(crate) runtime: tokio::runtime::Runtime,
     pub(crate) store: SimStore,
-    pub(crate) derived: Arc<MemoryBackend>,
-    derived_at: UnixMs,
-    pub(crate) quota: QuotaCounter<MemoryBackend>,
+    pub(crate) derived: Arc<SimDerived>,
+    pub(crate) quota: QuotaCounter<SimDerived>,
     pub(crate) catalog: WireCatalog,
     pub(crate) placement: PlacementSettings,
     pub(crate) admin_settings: Settings,
@@ -184,10 +184,14 @@ pub struct Simulation {
     /// TTL.
     pub(crate) unsettled_takes: BTreeSet<OperationId>,
     pub(crate) killing: BTreeSet<SandboxId>,
+    /// Sandboxes whose tenant ends them, until the kill is answered and their charge goes back.
+    pub(crate) returning: BTreeSet<SandboxId>,
     pub(crate) lives: BTreeMap<SandboxId, SandboxLife>,
     pub(crate) alive: BTreeSet<SandboxId>,
     pub(crate) unregistered: BTreeSet<usize>,
     pub(crate) faulted: BTreeMap<(usize, usize), (Fault, UnixMs)>,
+    /// Every fault of the run so far, drawn or scripted, as a script would name it.
+    pub(crate) begun: Vec<Scripted>,
     pub(crate) phase: Phase,
     pub(crate) start: UnixMs,
     pub(crate) load_end: UnixMs,
@@ -223,6 +227,7 @@ fn node_record(node: &SimNode) -> Result<NodeRecord> {
         .iter()
         .map(|(name, quantity)| (name.as_str().to_owned(), serde_json::Value::from(quantity)))
         .collect();
+    let descriptors: Vec<&String> = allocatable.keys().collect();
     let value = serde_json::json!({
         "instance": {
             "node_id": node.node_id.as_str(),
@@ -234,9 +239,8 @@ fn node_record(node: &SimNode) -> Result<NodeRecord> {
         "fact_address": format!("https://{}.sim:7003", node.node_id),
         "admitted": true,
         "beat_interval_secs": node.spec.beat_secs,
-        "last_contact_at": 0,
         "updated_at": 0,
-        "catalog": {"revision": 1, "descriptors": []},
+        "catalog": {"revision": 1, "descriptors": descriptors},
         "capabilities": ["virt.hardware"],
         "allocatable": allocatable,
         "network": {
@@ -300,14 +304,17 @@ impl Simulation {
             .enable_time()
             .build()
             .context(RuntimeSnafu)?;
-        let store = SimStore::open(clock.clone(), q.rng().fork(1))?;
-        let derived = Arc::new(MemoryBackend::new(clock.now_i64()));
-        let quota = QuotaCounter::new(Arc::clone(&derived), DerivedConfig::api_server(KEY_PREFIX))
-            .context(DerivedSnafu {
-                what: "the API servers' quota counter",
-            })?;
+        let store = config.servers.store(&clock, q.rng().fork(1))?;
+        let derived = Arc::new(config.servers.derived(&clock)?);
+        let quota = QuotaCounter::new(
+            Arc::clone(&derived),
+            DerivedConfig::api_server(derived.prefix()),
+        )
+        .context(DerivedSnafu {
+            what: "the API servers' quota counter",
+        })?;
         let catalog = WireCatalog::standard()?;
-        let placement = PlacementSettings::default();
+        let placement = config.placement;
         let admin_settings = admin_settings(config.workload);
         admin_settings.check().context(crate::error::AdminSnafu {
             what: "the admin worker's settings",
@@ -325,7 +332,6 @@ impl Simulation {
             runtime,
             store,
             derived,
-            derived_at: now,
             quota,
             catalog,
             placement,
@@ -346,10 +352,12 @@ impl Simulation {
             lost_takes: BTreeMap::new(),
             unsettled_takes: BTreeSet::new(),
             killing: BTreeSet::new(),
+            returning: BTreeSet::new(),
             lives: BTreeMap::new(),
             alive: BTreeSet::new(),
             unregistered: BTreeSet::new(),
             faulted: BTreeMap::new(),
+            begun: Vec::new(),
             phase: Phase::Load,
             start,
             load_end,
@@ -393,7 +401,7 @@ impl Simulation {
                 })?,
                 max_queued_operations: plan.max_queued,
                 max_admitted_operations: plan.max_admitted,
-                max_running_sandboxes: 10_000,
+                max_running_sandboxes: plan.max_running,
                 guaranteed_share: None,
                 max_share: Share::WHOLE,
             }
@@ -431,7 +439,7 @@ impl Simulation {
                         count: plan.warm_count,
                         frozen_count: None,
                         network: None,
-                        budget: None,
+                        budget: u64::from(u32::MAX),
                     },
                 )?;
                 let key = WarmKeyText::parse(&format!(
@@ -603,7 +611,15 @@ impl Simulation {
                 );
             }
         }
-        self.next_arrival();
+        if self.config.batches.is_empty() {
+            self.next_arrival();
+        }
+        for batch in self.config.batches.clone() {
+            for i in 0..u64::from(batch.creates) {
+                let at = now.plus(millis(batch.at) + i * millis(batch.every));
+                self.q.at(at, Event::ArriveOf(batch.tenant));
+            }
+        }
         let f = self.config.faults;
         for (fault, episodes) in [
             (Fault::Silent, f.silent),
@@ -614,6 +630,7 @@ impl Simulation {
             (Fault::AdminCrash, f.admin_crash),
             (Fault::StoreOutage, f.store_outage),
             (Fault::DerivedOutage, f.derived_outage),
+            (Fault::DerivedLoss, f.derived_loss),
         ] {
             if episodes.enabled() {
                 let wait = self.q.rng().exponential(millis(episodes.every));
@@ -685,12 +702,6 @@ impl Simulation {
 
     fn advance(&mut self, at: UnixMs) {
         self.clock.advance_to(at);
-        let delta = at.since(self.derived_at);
-        if delta > 0 {
-            self.derived
-                .advance(i64::try_from(delta).unwrap_or(i64::MAX));
-            self.derived_at = at;
-        }
     }
 
     /// Prints the order of the run's events, the calls it sends, the effects its engines answer
@@ -711,32 +722,44 @@ impl Simulation {
 
     /// Runs to the end and answers the report.
     pub fn run(mut self) -> Result<Report> {
-        while let Some(at) = self.q.peek_at() {
-            if at > self.end {
-                break;
-            }
-            let Some((at, event)) = self.q.pop() else {
-                break;
-            };
-            self.advance(at);
-            self.stats.events += 1;
-            self.q.trace().step(at, event.label());
-            self.trace_line(|| format!("event {event:?}"));
-            self.handle(event)?;
-            self.pump_admins();
-            if self.config.check_every_step {
-                self.check_step();
-            }
-        }
+        while self.step()? {}
+        self.finish();
+        Ok(self.report())
+    }
+
+    /// The checks at the run's end, once no event is left.
+    pub(crate) fn finish(&mut self) {
         self.advance(self.end);
         self.check_step();
         self.check_end();
-        Ok(self.report())
+    }
+
+    /// Carries out the next event; answers whether there was one before the run's end.
+    pub(crate) fn step(&mut self) -> Result<bool> {
+        if self.q.peek_at().is_none_or(|at| at > self.end) {
+            return Ok(false);
+        }
+        let Some((at, event)) = self.q.pop() else {
+            return Ok(false);
+        };
+        self.advance(at);
+        self.stats.events += 1;
+        self.q.trace().step(at, event.label());
+        self.trace_line(|| format!("event {event:?}"));
+        self.handle(event)?;
+        self.pump_admins();
+        if self.config.check_every_step {
+            self.check_step();
+        } else {
+            self.check_reconciles();
+        }
+        Ok(true)
     }
 
     fn handle(&mut self, event: Event) -> Result<()> {
         match event {
             Event::Arrive => self.arrive(),
+            Event::ArriveOf(tenant) => self.arrival_of(tenant),
             Event::ClientLeave(op) => self.client_leaves(op),
             Event::ClientDelete(op) => self.client_deletes(op),
             Event::ClientTimeout(op) => self.client_timeout(op),
@@ -880,13 +903,28 @@ impl Simulation {
         )
     }
 
+    /// Whether admin worker `a` hears no node.
+    pub(crate) fn admin_deaf(&self, a: usize) -> bool {
+        let kind = Self::fault_kind(Fault::AdminDeaf);
+        matches!(self.faulted.get(&(kind, a)), Some((Fault::AdminDeaf, _)))
+    }
+
+    /// Whether what nodes state of themselves does not reach replica `r`.
+    pub(crate) fn replica_misses(&self, r: usize) -> bool {
+        let kind = Self::fault_kind(Fault::ReplicaMisses);
+        matches!(
+            self.faulted.get(&(kind, r)),
+            Some((Fault::ReplicaMisses, _))
+        )
+    }
+
     fn fault_kind(fault: Fault) -> usize {
         match fault {
-            Fault::Silent | Fault::Crash | Fault::Drain | Fault::Leave => 0,
-            Fault::ReplicaCrash => 1,
-            Fault::AdminCrash => 2,
+            Fault::Silent | Fault::Crash | Fault::Drain | Fault::Leave | Fault::NodeFails(_) => 0,
+            Fault::ReplicaCrash | Fault::ReplicaMisses => 1,
+            Fault::AdminCrash | Fault::AdminDeaf => 2,
             Fault::StoreOutage => 3,
-            Fault::DerivedOutage => 4,
+            Fault::DerivedOutage | Fault::DerivedLoss => 4,
         }
     }
 
@@ -897,10 +935,13 @@ impl Simulation {
             Fault::Crash => f.crash,
             Fault::Drain => f.drain,
             Fault::Leave => f.leave,
+            // Scripted alone.
+            Fault::NodeFails(_) | Fault::AdminDeaf | Fault::ReplicaMisses => Episodes::NONE,
             Fault::ReplicaCrash => f.replica_crash,
             Fault::AdminCrash => f.admin_crash,
             Fault::StoreOutage => f.store_outage,
             Fault::DerivedOutage => f.derived_outage,
+            Fault::DerivedLoss => f.derived_loss,
         }
     }
 
@@ -933,13 +974,19 @@ impl Simulation {
         let target = free[pick];
         let length = self.episode(episodes);
         self.faulted.insert((kind, target), (fault, now));
+        self.begun.push(Scripted {
+            at: Duration::from_millis(now.since(self.start)),
+            fault,
+            target,
+            length: Duration::from_millis(length),
+        });
         self.q
             .at(now.plus(length), Event::FaultEnd { fault, target });
         self.begin_fault(fault, target);
         Ok(())
     }
 
-    fn fault_scripted(&mut self, scripted: crate::workload::Scripted) {
+    fn fault_scripted(&mut self, scripted: Scripted) {
         let kind = Self::fault_kind(scripted.fault);
         if self.phase != Phase::Load || self.faulted.contains_key(&(kind, scripted.target)) {
             return;
@@ -947,6 +994,7 @@ impl Simulation {
         let now = self.clock.now();
         self.faulted
             .insert((kind, scripted.target), (scripted.fault, now));
+        self.begun.push(scripted);
         self.q.at(
             now.plus(millis(scripted.length)),
             Event::FaultEnd {
@@ -964,14 +1012,27 @@ impl Simulation {
             Fault::Crash => self.node_crash(target),
             Fault::Drain => self.node_drain(target, true),
             Fault::Leave => self.node_leave(target),
+            Fault::NodeFails(how) => {
+                self.nodes[target].failing = Some(how);
+                self.stats.trouble.begin(target, self.clock.now());
+            }
             Fault::ReplicaCrash => self.replica_crash(target),
             Fault::AdminCrash => self.admin_crash(target),
+            Fault::ReplicaMisses => {}
+            // Its streams end, and none opens while the fault lasts.
+            Fault::AdminDeaf => {
+                for node in &self.nodes {
+                    self.admin_streams_end(&node.key(), Some(target));
+                }
+            }
             Fault::StoreOutage => {
                 let mut faults = self.store.faults();
                 faults.outage = true;
                 self.store.set_faults(faults);
             }
-            Fault::DerivedOutage => self.derived.fail_next(usize::MAX / 2),
+            Fault::DerivedOutage | Fault::DerivedLoss => {
+                self.derived.set_outage(true);
+            }
         }
     }
 
@@ -984,14 +1045,23 @@ impl Simulation {
             Fault::Silent => self.node_silent(target, false),
             Fault::Crash | Fault::Leave => self.node_boot(target),
             Fault::Drain => self.node_drain(target, false),
+            Fault::NodeFails(_) => {
+                self.nodes[target].failing = None;
+                self.stats.trouble.end(target, self.clock.now());
+            }
             Fault::ReplicaCrash => self.replica_start(target)?,
             Fault::AdminCrash => self.admin_start(target)?,
+            Fault::AdminDeaf | Fault::ReplicaMisses => {}
             Fault::StoreOutage => {
                 let mut faults = self.store.faults();
                 faults.outage = false;
                 self.store.set_faults(faults);
             }
-            Fault::DerivedOutage => self.derived.fail_next(0),
+            Fault::DerivedOutage => self.derived.set_outage(false),
+            Fault::DerivedLoss => {
+                self.derived.lose();
+                self.derived.set_outage(false);
+            }
         }
         Ok(())
     }
@@ -1001,7 +1071,9 @@ impl Simulation {
         let generation = self.replicas[r].generation;
         self.replicas[r].up = false;
         self.checks.replica_ends.insert((r, generation), now);
-        self.reporters.retain(|(_, replica), _| *replica != r);
+        for n in 0..self.nodes.len() {
+            self.channel_let_go(n, r);
+        }
         self.lose_creates(r, generation, now);
     }
 
@@ -1118,7 +1190,8 @@ pub fn admin_settings(workload: Workload) -> Settings {
     s.warm.replay_window = Duration::from_secs(20);
     s.warm.max_idle_age = Duration::from_secs(600);
     s.warm.resolve_ttl = Duration::from_secs(30);
-    s.warm.resolve_spread = Duration::from_secs(1);
+    // The worker's own timers do not follow the simulated time.
+    s.warm.resolve_spread = Duration::ZERO;
     if workload == Workload::Deadline {
         s.snapshot_interval = Duration::from_secs(10);
     }

@@ -9,10 +9,12 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use agentrun_metrics::{
     Collection, Counter, Descriptor, Gauge, Histogram, LabelSet, MetricFamily, MetricKind, Sample,
 };
-use agentrun_placement_wire::convert::NodeReply;
+use agentrun_placement_wire::convert::{NodeReply, Repair};
 use agentrun_scheduling::{
     ChargePhase, FailureClass, Pressure, RejectionCode, TicketTerminalReason,
 };
+
+use crate::error::PlacementError;
 
 /// A step of a placement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
@@ -80,7 +82,7 @@ impl AttemptResult {
                     AttemptResult::Refused
                 }
             },
-            NodeReply::Rejected(refusal) => match refusal.code {
+            NodeReply::Rejected(refusal) => match refusal.code() {
                 RejectionCode::CapacityUnavailable => AttemptResult::Capacity,
                 RejectionCode::NodeBusy
                 | RejectionCode::NodeDraining
@@ -91,6 +93,28 @@ impl AttemptResult {
                 RejectionCode::NodeFault => AttemptResult::Fault,
                 _ => AttemptResult::Refused,
             },
+        }
+    }
+}
+
+/// What a node's refusal said against itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "what")]
+pub enum WireRepair {
+    /// Busy, with no wait.
+    BusyWithoutWait,
+    /// A wait beside another code than busy.
+    WaitOfAnotherCode,
+    /// Busy with, or failing over, a fixed trait of the node.
+    FixedSubject,
+}
+
+impl WireRepair {
+    pub(crate) fn of(repair: Repair) -> Self {
+        match repair {
+            Repair::BusyWithoutWait => WireRepair::BusyWithoutWait,
+            Repair::WaitOfAnotherCode => WireRepair::WaitOfAnotherCode,
+            Repair::FixedSubject => WireRepair::FixedSubject,
         }
     }
 }
@@ -272,13 +296,38 @@ pub enum Resync {
     UnknownEntry,
 }
 
-/// How a take of warm stock ended.
+/// Why a node's placement channel ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "reason")]
+pub enum ChannelEnd {
+    /// The node, or this replica, was done with it.
+    Closed,
+    /// The connection broke.
+    Transport,
+    /// A frame broke the contract.
+    Refused,
+    /// No full report came within three beats of a gap in the state.
+    NoFullReport,
+}
+
+impl ChannelEnd {
+    pub(crate) fn of(error: &PlacementError) -> Self {
+        use agentrun_fact_wire::Error as FactError;
+        match error {
+            PlacementError::Facts {
+                source: FactError::NoFullReport { .. },
+                ..
+            } => ChannelEnd::NoFullReport,
+            _ => ChannelEnd::Refused,
+        }
+    }
+}
+
+/// What became of a take of warm stock at one node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
 pub enum Take {
     /// It got a sandbox.
     Taken,
-    /// No node this replica sees holds stock of the key.
-    NoneHeld,
     /// The node had none left, or refused.
     Refused,
     /// The node did not answer.
@@ -418,6 +467,18 @@ pub struct PlacementMetrics {
     pub attempts_passed_over_total: Counter<PassedOver, { PassedOver::CARDINALITY }>,
     /// Sandboxes nobody asked for any more, by why.
     pub strays_total: Counter<StrayReason, { StrayReason::CARDINALITY }>,
+    /// Placed sandboxes whose caller was gone before it had its answer: each is a stray.
+    pub undelivered_total: Counter,
+    /// Answers of nodes that named a sandbox they were not asked for.
+    pub foreign_answers_total: Counter,
+    /// Creates a node refused because their deadline had passed while this replica's clock left them
+    /// more than clocks may differ by: a node's clock runs ahead.
+    pub clock_skew_refusals_total: Counter,
+    /// Ticket waits asked anew because their queue of events was full.
+    pub wait_events_lost_total: Counter,
+    /// Refusals that contradicted themselves, by what was read without; zero for nodes of this
+    /// build.
+    pub wire_repaired_total: Counter<WireRepair, { WireRepair::CARDINALITY }>,
     /// The local charges held; zero in a cell at rest.
     pub charges: Gauge<Charge, { Charge::CARDINALITY }>,
     /// The operations held.
@@ -434,7 +495,11 @@ pub struct PlacementMetrics {
     pub fault_subjects: Gauge,
     /// Full reports asked for, by why.
     pub state_resyncs_total: Counter<Resync, { Resync::CARDINALITY }>,
-    /// Takes of warm stock, by how they ended.
+    /// Dials that opened no placement channel.
+    pub dials_failed_total: Counter,
+    /// Placement channels that ended, by why.
+    pub channels_ended_total: Counter<ChannelEnd, { ChannelEnd::CARDINALITY }>,
+    /// Takes of warm stock sent to a node, by what became of them there.
     pub takes_total: Counter<Take, { Take::CARDINALITY }>,
 }
 

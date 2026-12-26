@@ -34,6 +34,7 @@ fn the_claims_are_canonical_json() {
             -5,
             i64::MAX,
         ),
+        (TicketKind::Port { port: port(3389) }, "k1", 0, 28_800),
         (TicketKind::Connect, &"z".repeat(128), i64::MIN, 0),
     ] {
         let t = ticket(kind, kid, iat, exp);
@@ -102,6 +103,35 @@ fn an_ingress_ticket_covers_one_port_through_the_ingress() {
     }
     assert_eq!(
         mismatch(OTHER, Access::Ingress(8080)),
+        Some(ScopeMismatch::Sandbox)
+    );
+}
+
+/// What a browser holds opens one port and not the agent, whose commands run as the system.
+#[test]
+fn a_port_ticket_covers_a_stream_to_one_port_and_nothing_else() {
+    let t = ticket(TicketKind::Port { port: port(3389) }, "k1", 0, 300);
+    t.authorize(&sandbox(SANDBOX), Access::PortStream(3389))
+        .unwrap();
+    let mismatch = |sid: &str, access| {
+        t.authorize(&sandbox(sid), access)
+            .unwrap_err()
+            .scope_mismatch()
+    };
+    assert_eq!(
+        mismatch(SANDBOX, Access::PortStream(22)),
+        Some(ScopeMismatch::Port)
+    );
+    for access in [
+        Access::Agent,
+        Access::Screen,
+        Access::Pointer,
+        Access::Ingress(3389),
+    ] {
+        assert_eq!(mismatch(SANDBOX, access), Some(ScopeMismatch::Profile));
+    }
+    assert_eq!(
+        mismatch(OTHER, Access::PortStream(3389)),
         Some(ScopeMismatch::Sandbox)
     );
 }

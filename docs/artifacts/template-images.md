@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | What a template's root is and how it is made: root layouts, direct subtrees, building an overlay root from an OCI image, the image builder's recipes, an explicit base, encoding as a remote image, shared layers, and publishing a running sandbox's changes as a new layer |
 | Owner area | artifacts |
 | Depends on | [artifacts/formats.md](formats.md), [control-plane/templates.md](../control-plane/templates.md), [guest/boot-contract.md](../guest/boot-contract.md#boot-steps), [node/disks/roots.md](../node/disks/roots.md) |
@@ -130,17 +130,21 @@ overlay root is refused before the sweep. The node:
 
    Starts `agentrund layer-encode`, which opens the image, the deltas and the version's images, gives up its privileges, and writes every changed
 path, whole, as one tar stream, reading each block of the cut from the newest delta that owns it, or else the image. It reads the guest's
-ext4 and the version's EROFS **in user space, with no mount**, bounded by the cut's inode count and size, resolving each path as overlayfs
-does:
+ext4 and the version's EROFS **in user space, with no mount**, bounded by the cut's inode count and size, and walks `upper/` as overlayfs
+looks a path up: each directory of it goes with the directory of the version that it merges with, which is the one of its name in what its
+parent merges with, or where its redirect says, or none where it is opaque:
 
 | In `upper/` | In the layer |
 |---|---|
 | A character device 0/0 | A whiteout |
 | A directory with `trusted.overlay.opaque=y` | An opaque directory |
 | A file with `trusted.overlay.metacopy` | The file, whole, with its data from the version |
-| A directory with `trusted.overlay.redirect` | The directory, whole and opaque, from the version |
-| A copied-up file whose lower inode has other names | Each name the guest still sees, linked to the copy |
+| A directory with `trusted.overlay.redirect` | The directory, whole and opaque, and each directory under it whole: what it merges with, and the guest's changes |
 | Any other entry | The entry and its attributes, without `trusted.overlay.*` |
+
+A file of several names in the version stays one file. Once the guest changed it, overlayfs shows the change at each of its names, by the
+entry of `work/index/` that is named by the version's file, whichever name the guest wrote through and whether that name is still there. The
+layer has each name that the guest still sees, those in a directory that moved among them, linked to the one copy.
 
 4. 
 
@@ -211,24 +215,43 @@ The EROFS reader:
 
 - Refuses compressed layouts, the long xattr-name prefix and the 48-bit layout.
 
-Overlay `origin` handles: `trusted.overlay.origin` is a file handle with a 21-byte header and magic 0xfb. Supported fileid types are `INO32_GEN` 0x1 and `INO64_GEN` 0x81.
+The version: the image that the guest mounts under its overlay, which is the metadata image with the layers as its devices, or the only layer.
+Its node numbers are the ones that the guest's kernel knows a file of the version by.
+
+Overlay handles: an entry of `work/index/` is named by a file handle in hexadecimal digits, a 21-byte header with magic 0xfb and the file's
+identifier. Supported fileid types are `INO32_GEN` 0x1 and `INO64_GEN` 0x81. An entry of another name is passed over, as is a whiteout (the
+file has no name left).
 
 The encode:
 
-- **Limits:** entries ≤ the disk's inode count and data bytes ≤ the disk's size (each, for the change and the writable stream); path ≤ 4,096 bytes; name ≤ 255 bytes.
+- **Limits, of the disk:** inodes met ≤ its inode count, each block mapped by one inode, each directory under one name; and for each of the
+two streams, bytes of its files, holes included, ≤ its size. A disk past one of them is refused as damaged.
+
+- **Limits, of the streams:** entries ≤ 4 Mi and data bytes ≤ 1 TiB, what the version adds included; path ≤ 4,096 bytes; name ≤ 255 bytes.
 
 - **Sockets** are left out and counted (tar cannot state them).
+
+- **Records** of the stream (attributes, times) go by the length each one states, never by lines: an ACL, a capability or a name may hold any
+byte, a newline among them. A name that begins with `.wh.` is a file's name here: the stream states a whiteout as a device.
 
 - **Every read** is bounds-checked against the image, in pieces of at most 1 MiB.
 
 Child confinement, in order:
 
-1. If running as root: `setgroups([])`, then `setresgid(g,g,g)`, then `setresuid(u,u,u)`, where (u, g) is the passwd entry of `nobody`, else 65534/65534.
+1. It opens the cut (the deltas' headers, which the host wrote, are read here), the version's images and its two output files. No byte of the
+guest's or of an image is read yet.
 
-2. `PR_SET_NO_NEW_PRIVS`.
+2. Hard and soft limits: `RLIMIT_DATA` 1 GiB, `RLIMIT_NOFILE` 32, `RLIMIT_CORE` 0.
 
-3. Hard and soft limits: `RLIMIT_DATA` 2 GiB, `RLIMIT_NOFILE` 32 (every descriptor is opened before confining), `RLIMIT_CORE` 0.
+3. It enters the node's empty network namespace, then `setgroups([])`, `setresgid(g,g,g)` and `setresuid(u,u,u)`, where (u, g) is the passwd
+entry of `agentrun-build`, an account of the product that owns nothing and that no other program of the host runs as.
 
-4. Only then is a guest byte read.
+4. `PR_SET_NO_NEW_PRIVS`, then `RLIMIT_NPROC` 0: nothing of the child outlives it.
 
-Output goes to stdout (tar). A summary or the reason for failure goes to stderr. A non-zero exit fails the publication, whatever the reader made of the stream.
+5. Only then is a guest byte read.
+
+A step that fails ends the child. The command line names the namespace and the account, or says `--unconfined`: a child told neither refuses to
+start. Only a node of the simulated backend, which runs no guest, says `--unconfined`; any other refuses to start where the host has no
+account `agentrun-build`.
+
+The two tar streams go to the files it made; a one-line report goes to stdout and the reason for a failure to stderr. A non-zero exit fails the publication, whatever the reader made of the stream.

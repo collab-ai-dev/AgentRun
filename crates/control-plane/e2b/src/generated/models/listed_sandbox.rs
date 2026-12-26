@@ -35,6 +35,15 @@ pub struct ListedSandbox {
     /// The SDK daemon release of the tools the sandbox runs.
     #[serde(rename = "envdVersion")]
     pub envd_version: String,
+    /// Always null, which a later SDK release requires; a paused sandbox is never deleted by its age.
+    #[serde(
+        rename = "pausedRetentionSeconds",
+        deserialize_with = "Option::deserialize"
+    )]
+    pub paused_retention_seconds: Option<u64>,
+    /// Always null: no paused sandbox has a time at which it is deleted.
+    #[serde(rename = "expiresAt", deserialize_with = "Option::deserialize")]
+    pub expires_at: Option<String>,
 }
 
 impl ListedSandbox {
@@ -50,6 +59,8 @@ impl ListedSandbox {
         metadata: std::collections::HashMap<String, String>,
         state: models::SandboxState,
         envd_version: String,
+        paused_retention_seconds: Option<u64>,
+        expires_at: Option<String>,
     ) -> ListedSandbox {
         ListedSandbox {
             template_id,
@@ -63,6 +74,8 @@ impl ListedSandbox {
             metadata,
             state,
             envd_version,
+            paused_retention_seconds,
+            expires_at,
         }
     }
 }

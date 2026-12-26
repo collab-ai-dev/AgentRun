@@ -66,9 +66,6 @@ pub struct StartRecord {
     /// The checkpoint a restore started from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<ArtifactId>,
-    /// The source policy of a restore.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_policy: Option<Section>,
 }
 
 /// The lifecycle policy the row runs under.
@@ -108,6 +105,17 @@ pub struct SnapshotRecord {
     pub memory_chain: Option<Section>,
 }
 
+/// The end of a run that the control plane has yet to hear of.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndOwed {
+    /// The kill that ended the run; none where the node ended it on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<OperationId>,
+    /// When the control plane is told next, in Unix milliseconds.
+    pub due_ms: i64,
+}
+
 /// The sandbox record a row's body holds. The row's columns (its ID, operations, state, time
 /// and roster sequence) are not part of it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +129,9 @@ pub struct SandboxRecord {
     /// The tenant's metadata.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
+    /// When the sandbox was created, in Unix milliseconds: a restore on another node keeps it,
+    /// and stock is created when it is taken.
+    pub created_at_ms: i64,
     /// The run's tenancy.
     #[serde(with = "tenancy")]
     pub tenancy: Tenancy,
@@ -136,6 +147,10 @@ pub struct SandboxRecord {
     pub size: Size,
     /// The start source.
     pub start: StartRecord,
+    /// The startup checkpoint whose memory lies under the guest's own: that of the first start,
+    /// however often it was restored since. None for a guest that booted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_base: Option<ArtifactId>,
     /// The lifecycle policy.
     pub lifecycle: LifecycleRecord,
     /// The running deadline in Unix milliseconds; the largest int64 while paused.
@@ -188,6 +203,13 @@ pub struct SandboxRecord {
     /// Whether the node ended the run here; unset for an end by which the sandbox left.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_here: Option<bool>,
+    /// The control store may hold an anchor of the ended run, or may come to hold one, although
+    /// the run never moved: a commit of its archive, its handoff or a replica may have been sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub commit_may_land: bool,
+    /// The run may have an anchor, and the node has not heard yet that it ended with the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_owed: Option<EndOwed>,
     /// How the create was served.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served_from: Option<ServedFrom>,

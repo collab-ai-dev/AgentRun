@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock, Weak};
 
+use agentrun_domain::ProviderName;
 use agentrun_error::BoxError;
 use agentrun_identity::{ExecutionGeneration, MountSessionId, OperationId, SandboxId, Tenancy};
 use agentrun_mounts::{
@@ -29,11 +30,9 @@ use snafu::ResultExt;
 
 use crate::engine::{Core, Engine};
 use crate::error::{HaltedSnafu, StoreSnafu};
+use crate::metrics::{PHASES, PhaseLabel};
+use crate::subsystems::planes::DEFAULT_LIVE_FS;
 use crate::subsystems::{CaptureUnmounts, LiveMounts, MountPlane, MountRefusal, MountedLive};
-
-/// The capture policy of live filesystems a start that names none takes, and the policy of a
-/// sandbox whose mounts were read back from the ledger.
-const DEFAULT_LIVE_FS: LiveFsCapture = LiveFsCapture::DetachOnPause;
 
 fn refusal(error: MountError) -> MountRefusal {
     match error {
@@ -304,6 +303,20 @@ impl MountPlane for PlaneMounts {
             .map_err(BoxError::new)
     }
 
+    fn await_live(
+        &self,
+        sandbox: SandboxId,
+        providers: &[ProviderName],
+    ) -> Result<(), MountRefusal> {
+        (self.plane.room())
+            .await_sandbox(sandbox, providers)
+            .map_err(refusal)
+    }
+
+    fn end_awaited(&self, sandbox: SandboxId) {
+        self.plane.room().end_awaited(&sandbox);
+    }
+
     fn admit_live(
         &self,
         sandbox: SandboxId,
@@ -371,10 +384,12 @@ impl MountPlane for PlaneMounts {
         let Some(mounted) = self.mounted(&sandbox) else {
             return Ok(MountedLive::default());
         };
+        let asked = std::time::Instant::now();
         mounted
             .held()
             .and_then(|held| self.plane.prepare(sandbox, &held))
             .and_then(|()| self.plane.acquire(sandbox, operation))
+            .inspect(|()| PHASES.observe(PhaseLabel::LiveMountAcquire, asked.elapsed()))
             .and_then(|()| {
                 self.plane
                     .arm(sandbox, RemountGeneration::new(tenancy, generation))
@@ -500,7 +515,7 @@ impl MountPlane for PlaneMounts {
     }
 
     fn restore(&self, sandbox: SandboxId, mounts: &LiveMounts) {
-        let policy = mounts.live_fs.unwrap_or(DEFAULT_LIVE_FS);
+        let policy = mounts.capture();
         let mut mounted = self.mounted.lock();
         // A scratch disk the ledger holds no row of is one a restore's checkpoint carried.
         let carried = |known: Option<&MountSet>| -> Vec<Declaration> {

@@ -120,6 +120,10 @@ fn a_frame_index_opens_apart_from_its_blocks() {
     assert_eq!(index.len() as u64, 1024 + 4 * zfile.blocks());
     let apart = ZFile::from_frame_index(&index, file.len() as u64).unwrap();
     assert_eq!(apart, zfile);
+    // An object too short for the records the index says it has.
+    for encoded in [0, 511, 512, 1_023, table_at as u64] {
+        assert!(ZFile::from_frame_index(&index, encoded).is_err());
+    }
 }
 
 struct Literals;

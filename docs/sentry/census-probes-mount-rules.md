@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The census workloads `view-matrix-probe`, `view-flags-probe` and `bind-lock-probe`, the mounts the harness makes for `binds=matrix`, and the static check that holds each call of the sentry's table to a row of the matrix: they pin the rules of a mount (read-only, noexec, nodev, nosuid, the bounds of a mount, a busy mount point, a locked mount) against each way a call names a file |
 | Owner area | sentry |
 | Depends on | [sentry/census-probes.md](census-probes.md), [sentry/gates.md](gates.md#the-census), [census/workloads.tsv](census/workloads.tsv), [census/known-differences.tsv](census/known-differences.tsv) |

@@ -6,10 +6,10 @@ use super::*;
 use crate::testkit::{self, VCPU, full_report, key, tenant, tenants_digest};
 
 fn reader() -> FactReader {
-    let mut reader = FactReader::new(key("node-a", 1), 3);
+    let mut reader = FactReader::new(key("node-a", 1));
     let inventory = FactPayload::inventory(testkit::inventory("node-a", 1));
     assert!(matches!(
-        reader.read(&inventory, UnixMs(0)).unwrap(),
+        reader.read(&inventory).unwrap(),
         Read::Update(Update {
             inventory: true,
             full: false,
@@ -19,11 +19,8 @@ fn reader() -> FactReader {
     reader
 }
 
-fn read(reader: &mut FactReader, report: facts::StateReport, now: u64) -> Update {
-    match reader
-        .read(&FactPayload::state(report), UnixMs(now))
-        .unwrap()
-    {
+fn read(reader: &mut FactReader, report: facts::StateReport) -> Update {
+    match reader.read(&FactPayload::state(report)).unwrap() {
         Read::Update(update) => update,
         other => panic!("{other:?}"),
     }
@@ -41,27 +38,22 @@ fn gap(state_seq: u64) -> FactPayload {
 #[test]
 fn a_gap_asks_once_and_ends_the_channel_when_nothing_closes_it() {
     let mut reader = reader();
-    read(&mut reader, full_report(1, 1, &[], &[]), 1);
+    read(&mut reader, full_report(1, 1, &[], &[]));
     assert!(matches!(
-        reader.read(&gap(5), UnixMs(7)).unwrap(),
+        reader.read(&gap(5)).unwrap(),
         Read::Resync(Gap::Base(_))
     ));
-    // Three beats of five seconds.
-    assert!(matches!(
-        reader.read(&gap(6), UnixMs(15_006)).unwrap(),
-        Read::Waiting
-    ));
-    assert!(reader.read(&gap(7), UnixMs(15_007)).is_err());
+    for beat in [6, 7] {
+        assert!(matches!(reader.read(&gap(beat)).unwrap(), Read::Waiting));
+    }
+    assert!(reader.read(&gap(8)).is_err(), "the third beat");
 
     // A full report closes it, and the next gap is a new one.
     let mut reader = self::reader();
-    read(&mut reader, full_report(1, 1, &[], &[]), 1);
-    reader.read(&gap(5), UnixMs(7)).unwrap();
-    assert!(read(&mut reader, full_report(6, 2, &[], &[]), 9).full);
-    assert!(matches!(
-        reader.read(&gap(9), UnixMs(20_000)).unwrap(),
-        Read::Resync(_)
-    ));
+    read(&mut reader, full_report(1, 1, &[], &[]));
+    reader.read(&gap(5)).unwrap();
+    assert!(read(&mut reader, full_report(6, 2, &[], &[])).full);
+    assert!(matches!(reader.read(&gap(9)).unwrap(), Read::Resync(_)));
 }
 
 #[test]
@@ -69,7 +61,7 @@ fn a_report_whose_tenants_do_not_explain_its_totals_ends_the_channel() {
     let mut reader = reader();
     let mut report = full_report(1, 1, &[(0, tenant(0), &[(VCPU, 1_000)])], &[]);
     report.totals.as_mut().unwrap().committed = Some(testkit::occupancy(&[(VCPU, 2_000)]));
-    assert!(reader.read(&FactPayload::state(report), UnixMs(1)).is_err());
+    assert!(reader.read(&FactPayload::state(report)).is_err());
 }
 
 #[test]
@@ -82,7 +74,6 @@ fn a_slot_is_listed_once_and_holds_the_newest_facts_of_all_that_came() {
         read(
             &mut reader,
             full_report(1, 1, &[(0, tenant(0), &[(VCPU, 1_000)])], &[]),
-            1,
         ),
         UnixMs(1),
         &inbox,
@@ -99,7 +90,7 @@ fn a_slot_is_listed_once_and_holds_the_newest_facts_of_all_that_came() {
         removed: vec![0],
         digest: tenants_digest(&[]),
     });
-    slot.put(read(&mut reader, change, 5), UnixMs(5), &inbox);
+    slot.put(read(&mut reader, change), UnixMs(5), &inbox);
 
     assert!(Arc::ptr_eq(&listed.try_recv().unwrap(), &slot));
     assert!(listed.try_recv().is_err());
@@ -114,7 +105,7 @@ fn a_slot_is_listed_once_and_holds_the_newest_facts_of_all_that_came() {
 
     // Taken: the next one lists it again.
     slot.put(
-        read(&mut reader, full_report(3, 3, &[], &[]), 9),
+        read(&mut reader, full_report(3, 3, &[], &[])),
         UnixMs(9),
         &inbox,
     );
@@ -189,7 +180,7 @@ proptest! {
                     section.removed = vec![which as u32];
                 }
             }
-            let update = read(&mut reader, report, seq);
+            let update = read(&mut reader, report);
             prop_assert!(single.take(update.clone()));
             waiting = Some(match waiting.take() {
                 Some(older) => older.then(update),

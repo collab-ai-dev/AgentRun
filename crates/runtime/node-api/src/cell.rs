@@ -3,10 +3,10 @@
 //!
 //! - Registration (`nodes/register`): the node's identity, addresses, tag, catalog, what it
 //!   sells and its capabilities, nothing that changes per beat ([`NodeApi::registration`]). An
-//!   accepted answer is adopted in order: the node marks its tag accepted, clears a tag
-//!   conflict, then records every decided condemnation the answer carries, so an incarnation
-//!   admitted after a decision still honors it ([`NodeApi::adopt_registration`]). A tag bound
-//!   to another node is drawn again before acceptance ([`NodeApi::redraw_tag`]); a node ID
+//!   accepted answer is adopted in order: the node marks its tag accepted, holds every
+//!   condemnation the answer carries that is not purged (a decided one claims nothing, and the
+//!   copies it dooms are read no more), then clears a tag conflict
+//!   ([`NodeApi::adopt_registration`]). A tag bound to another node is drawn again before acceptance ([`NodeApi::redraw_tag`]); a node ID
 //!   bound to another tag closes the admission fence ([`NodeApi::tag_conflict`]).
 //! - Archives (`archives:commit`, `archives:abandon`, `archives:fail`): from the paused row, the
 //!   checkpoint's record as its seal wrote it, and its publication's status.
@@ -17,16 +17,19 @@
 
 use std::collections::HashMap;
 
-use agentrun_identity::{NodeTag, Uuid};
+use agentrun_artifact_format::ObjectName;
+use agentrun_identity::{CopyId, NodeTag, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_node::policies::PolicyCatalog;
 use agentrun_node::subsystems::ArchiveAttempt;
-use agentrun_node::{CondemnationMode, Engine, FenceReason, LaneKind, PublicationStatus};
+use agentrun_node::{
+    CondemnationMode, CondemnedObject, Engine, FenceReason, LaneKind, PublicationStatus,
+};
 use agentrun_vmm_driver::Driver;
 use snafu::ResultExt;
 
 use crate::error::{LaunchSnafu, NodeApiError, Result};
-use crate::record::{Owner, disk_mib, node_record};
+use crate::record::{Owner, beside, node_record};
 use crate::server::NodeApi;
 use crate::start::{digest_of, inline_content};
 
@@ -39,9 +42,10 @@ fn committed_expiry(handoff: Option<&agentrun_node::HandoffRecord>, row: i64) ->
 }
 
 /// The keys of a node record a restore specification carries.
-const SPEC_KEYS: [&str; 18] = [
+const SPEC_KEYS: [&str; 20] = [
     "template_ref",
     "tools_image",
+    "envd",
     "backend",
     "cpu_template",
     "resources",
@@ -57,6 +61,7 @@ const SPEC_KEYS: [&str; 18] = [
     "live_fs",
     "toolkit_mounts",
     "export_path",
+    "exports",
     "diagnostics",
 ];
 
@@ -116,7 +121,7 @@ pub(crate) fn sealed_descriptor<D: Driver + 'static>(
         cpu_template: checkpoint.cpu_template.clone(),
         restore_format: crate::facts::inventory::restore_format(engine),
         agent_wire,
-        memory_base: None,
+        memory_base: checkpoint.memory_base.map(|base| base.to_string()),
         boot_fingerprint: digest_of("a boot shape", &checkpoint.boot_shape)?.to_string(),
         origin: internal::NodeInstanceKey {
             node_id: owner.node_id.clone(),
@@ -126,14 +131,13 @@ pub(crate) fn sealed_descriptor<D: Driver + 'static>(
     })
 }
 
-/// The copies a publication's root binds, as a transition names them for the store to bind: none
-/// where the root binds none or more than one call carries (the store then binds none, and a
-/// later publication stores new copies, which is always correct).
+/// The copies a publication's root binds, as a transition names them for the store to bind; none
+/// where no origin holds the publication.
 pub(crate) fn copy_list<T>(
     copies: &[T],
     parts: impl Fn(&T) -> (String, String, bool),
 ) -> Option<Vec<internal::ObjectCopyRef>> {
-    (!copies.is_empty() && copies.len() <= COPIES_PER_CALL).then(|| {
+    (!copies.is_empty()).then(|| {
         copies
             .iter()
             .map(|copy| {
@@ -147,9 +151,6 @@ pub(crate) fn copy_list<T>(
             .collect()
     })
 }
-
-/// The most copies one transition binds.
-const COPIES_PER_CALL: usize = 4096;
 
 /// The archived checkpoint as the commit names it.
 fn archive_artifact<D: Driver + 'static>(
@@ -183,7 +184,7 @@ fn archive_artifact<D: Driver + 'static>(
         // node that reads it.
         restore_format: crate::facts::inventory::restore_format(engine),
         agent_wire,
-        memory_base: None,
+        memory_base: checkpoint.memory_base.map(|base| base.to_string()),
         boot_fingerprint: digest_of("a boot shape", &checkpoint.boot_shape)?.to_string(),
         vcpus: checkpoint.size.vcpus(),
         mem_mib: checkpoint.size.mem_mib(),
@@ -221,9 +222,6 @@ pub struct NodeAddresses {
 /// The longest beat a registration states, in seconds.
 const MAX_BEAT_SECS: u64 = 300;
 
-/// The CPU template a registration names where neither the node file nor the driver names one.
-const HOST_TEMPLATE: &str = "host";
-
 fn condemnation_mode(mode: internal::CondemnationMode) -> CondemnationMode {
     match mode {
         internal::CondemnationMode::DryRun => CondemnationMode::DryRun,
@@ -258,8 +256,7 @@ impl<D: Driver + 'static> NodeApi<D> {
             .collect();
         let wire = shared.catalog.wire();
         let (current_template, qualified_templates) =
-            crate::facts::inventory::cpu_templates(engine, settings)
-                .unwrap_or_else(|| (HOST_TEMPLATE.to_owned(), Vec::new()));
+            crate::facts::inventory::cpu_templates(engine, settings);
         let mut remote_memory = settings.memory_backends.clone();
         remote_memory.sort();
         remote_memory.dedup();
@@ -285,16 +282,13 @@ impl<D: Driver + 'static> NodeApi<D> {
                     .map(|descriptor| descriptor.name.clone())
                     .collect(),
             },
-            capabilities: crate::facts::inventory::capabilities(engine, settings),
+            // What the node's network reaches moves while the node serves: its facts state it.
+            capabilities: crate::facts::inventory::capabilities(engine, settings, &[]),
             allocatable,
             network,
             cpu: internal::NodeCpuLabel {
-                current_template: if current_template.is_empty() {
-                    HOST_TEMPLATE.to_owned()
-                } else {
-                    current_template
-                },
-                qualified_templates: qualified_templates.into_iter().take(32).collect(),
+                current_template,
+                qualified_templates,
                 ..cpu
             },
             restore_format: Some(crate::facts::inventory::restore_format(engine)),
@@ -304,42 +298,32 @@ impl<D: Driver + 'static> NodeApi<D> {
         })
     }
 
-    /// Adopts an accepted registration, in order: the tag is accepted (never drawn again), a tag
-    /// conflict clears, then every condemnation the answer carries that is not purged is held,
-    /// a decided one by the copies it dooms. Answers the condemnations held. A failure leaves
-    /// the node unregistered, and the registration is sent again.
+    /// Adopts an accepted registration, in order: the tag is accepted (never drawn again), every
+    /// condemnation the answer carries that is not purged is held, a decided one by the copies it
+    /// dooms, then a tag conflict clears, so that nothing admitted after it reads a doomed copy.
+    /// Answers the condemnations held. A failure leaves the node unregistered and its fence as it
+    /// was, and the registration is sent again.
     pub async fn adopt_registration(
         &self,
         answer: &internal::NodeRegistrationAccepted,
     ) -> Result<usize> {
-        let condemnations: Vec<(String, u64, CondemnationMode, Vec<String>)> = answer
+        let condemnations = answer
             .condemnations
             .iter()
             .filter(|held| {
                 held.state != internal::CondemnationState::Purged && held.purged_at.is_none()
             })
-            .map(|held| {
-                let candidates = if held.state == internal::CondemnationState::Decided {
-                    held.doomed.clone()
-                } else {
-                    held.candidates.clone()
-                };
-                (
-                    held.origin_id.clone(),
-                    held.condemnation_id,
-                    condemnation_mode(held.mode),
-                    candidates,
-                )
-            })
-            .collect();
+            .map(Held::of)
+            .collect::<Result<Vec<Held>>>()?;
         self.shared()
             .run(LaneKind::Mutations, move |engine| {
                 engine.identity().accept_tag(engine.store())?;
-                engine.fence().clear(FenceReason::TagConflict);
-                for (origin, id, mode, candidates) in &condemnations {
-                    engine.hold_condemnation(origin, *id, *mode, candidates.clone())?;
+                let held = condemnations.len();
+                for condemnation in condemnations {
+                    condemnation.hold(engine)?;
                 }
-                Ok(condemnations.len())
+                engine.fence().clear(FenceReason::TagConflict);
+                Ok(held)
             })
             .await
     }
@@ -374,7 +358,7 @@ impl<D: Driver + 'static> NodeApi<D> {
         let shared = self.shared();
         let engine = &shared.engine;
         let view = engine.get(attempt.sandbox)?;
-        let record = node_record(&view, &shared.owner, disk_mib(engine, &view))?;
+        let record = node_record(&view, &shared.owner, beside(engine, &view))?;
         let status = engine.publication_status(attempt.artifact)?;
         let restore_spec = restore_spec(&record)?;
         Ok(internal::ArchiveCommitRequest {
@@ -395,6 +379,62 @@ impl<D: Driver + 'static> NodeApi<D> {
             expires_at: committed_expiry(attempt.handoff.as_ref(), record.expires_at),
         })
     }
+}
+
+/// A condemnation a registration's answer carries, as the node holds it.
+struct Held {
+    origin: String,
+    id: u64,
+    mode: CondemnationMode,
+    /// It was decided without this node: what it names is being deleted, and no claim is asked.
+    decided: bool,
+    objects: Vec<CondemnedObject>,
+}
+
+impl Held {
+    fn of(held: &internal::Condemnation) -> Result<Self> {
+        let decided = held.state == internal::CondemnationState::Decided;
+        let doomed: ahash::AHashSet<&String> = held.doomed.iter().collect();
+        let taken = held
+            .candidates
+            .iter()
+            .filter(|candidate| !decided || doomed.contains(&candidate.key));
+        Ok(Held {
+            origin: held.origin_id.clone(),
+            id: held.condemnation_id,
+            mode: condemnation_mode(held.mode),
+            decided,
+            objects: condemned(taken)?,
+        })
+    }
+
+    fn hold<D: Driver + 'static>(self, engine: &Engine<D>) -> Result<()> {
+        if self.decided {
+            engine.hold_decision(&self.origin, self.id, self.mode, self.objects)?;
+        } else {
+            engine.hold_condemnation(&self.origin, self.id, self.mode, self.objects)?;
+        }
+        Ok(())
+    }
+}
+
+/// The objects of a condemnation at the copies it takes.
+pub(crate) fn condemned<'a>(
+    objects: impl IntoIterator<Item = &'a internal::CondemnedObject>,
+) -> Result<Vec<CondemnedObject>> {
+    objects
+        .into_iter()
+        .map(|object| {
+            let copies = object.copies.iter().map(|copy| {
+                CopyId::parse(copy)
+                    .map_err(|_| NodeApiError::invalid(format!("{copy:?} is no copy's ID")))
+            });
+            Ok(CondemnedObject {
+                key: object.key.clone(),
+                copies: copies.collect::<Result<_>>()?,
+            })
+        })
+        .collect()
 }
 
 /// The canonical root a handoff's peers read: the one its publication kept for them, else (a
@@ -461,7 +501,7 @@ impl<D: Driver + 'static> NodeApi<D> {
         let shared = self.shared();
         let engine = &shared.engine;
         let view = engine.get(round.sandbox)?;
-        let record = node_record(&view, &shared.owner, disk_mib(engine, &view))?;
+        let record = node_record(&view, &shared.owner, beside(engine, &view))?;
         let status = engine.publication_status(round.artifact)?;
         let attempt = ArchiveAttempt {
             sandbox: round.sandbox,
@@ -495,35 +535,33 @@ impl<D: Driver + 'static> NodeApi<D> {
     }
 }
 
-/// `archives:fail` of a handoff that did not move its sandbox: the migration is told why and
-/// where the sandbox is.
-pub fn handoff_fail(
-    attempt: &ArchiveAttempt,
-    failure: agentrun_node::HandoffFailure,
-) -> Option<internal::ArchiveFailRequest> {
-    let handoff = attempt.handoff.as_ref()?;
-    let reason = match failure.reason {
+/// `archives:fail` of `failed`: the operation is told why its archive did not commit, and a
+/// migration where its sandbox is, too.
+pub fn archive_fail(
+    failed: &agentrun_node::subsystems::FailedCommit,
+) -> internal::ArchiveFailRequest {
+    use agentrun_node::HandoffOutcome as Left;
+    let outcome = failed.outcome.map(|outcome| match outcome {
+        Left::RunningOnSource => internal::HandoffOutcome::RunningOnSource,
+        Left::PausedOnSource => internal::HandoffOutcome::PausedOnSource,
+        Left::Ended => internal::HandoffOutcome::Ended,
+    });
+    let failure = match failed.reason.as_str() {
+        "resumed" | "aborted" => internal::ArchiveFailure::Resumed,
+        "sandbox_ended" => internal::ArchiveFailure::SandboxEnded,
         "stop_timeout" => internal::ArchiveFailure::Expired,
-        "source_failed" => internal::ArchiveFailure::PublicationFailed,
         "not_converging" => internal::ArchiveFailure::NotConverging,
-        "aborted" => internal::ArchiveFailure::Resumed,
-        _ => internal::ArchiveFailure::TargetFailed,
+        "source_failed" => internal::ArchiveFailure::PublicationFailed,
+        _ if outcome.is_some() => internal::ArchiveFailure::TargetFailed,
+        _ => internal::ArchiveFailure::PublicationFailed,
     };
-    Some(internal::ArchiveFailRequest {
-        operation_id: handoff.migration,
-        sandbox_id: attempt.sandbox.to_string(),
-        failure: reason,
-        outcome: Some(match failure.outcome {
-            agentrun_node::HandoffOutcome::RunningOnSource => {
-                internal::HandoffOutcome::RunningOnSource
-            }
-            agentrun_node::HandoffOutcome::PausedOnSource => {
-                internal::HandoffOutcome::PausedOnSource
-            }
-            agentrun_node::HandoffOutcome::Ended => internal::HandoffOutcome::Ended,
-        }),
-        message: format!("the handoff did not commit: {}", failure.reason),
-    })
+    internal::ArchiveFailRequest {
+        operation_id: failed.operation.uuid(),
+        sandbox_id: failed.sandbox.to_string(),
+        failure,
+        outcome,
+        message: format!("no commit comes: {}", failed.reason),
+    }
 }
 
 /// The engine's reading of a `replicas:commit` answer.
@@ -537,6 +575,8 @@ pub fn replica_answer(
         internal::ReplicaCommitOutcome::Pending => A::Pending,
         internal::ReplicaCommitOutcome::Superseded => A::Superseded,
         internal::ReplicaCommitOutcome::Deleted => A::Deleted,
+        // The round ends without a replica, and the next one stores what this one could not name.
+        internal::ReplicaCommitOutcome::StaleCopies => A::Stale,
     }
 }
 
@@ -554,19 +594,22 @@ pub fn archive_abandon(
     }
 }
 
-/// `archives:fail` of an archive an operation owns; none for the node's own archive.
-pub fn archive_fail(
-    attempt: &ArchiveAttempt,
-    reason: &str,
-) -> Option<internal::ArchiveFailRequest> {
-    let operation = attempt.operation?;
-    Some(internal::ArchiveFailRequest {
-        operation_id: operation.uuid(),
-        sandbox_id: attempt.sandbox.to_string(),
-        failure: internal::ArchiveFailure::PublicationFailed,
-        outcome: None,
-        message: reason.to_owned(),
-    })
+/// `runs:ended` of `run`.
+pub fn ended_run(run: &agentrun_node::subsystems::EndedRun) -> internal::EndedRunReport {
+    internal::EndedRunReport {
+        sandbox_id: run.sandbox.to_string(),
+        tenancy: run.tenancy.to_string(),
+        kill_operation_id: run.kill.map(|kill| kill.uuid()),
+        commit_may_land: run.commit_may_land,
+    }
+}
+
+/// The objects `names` states; none where one is no object's name.
+pub(crate) fn object_names(names: &[String]) -> Option<Vec<ObjectName>> {
+    names
+        .iter()
+        .map(|name| ObjectName::parse(name).ok())
+        .collect()
 }
 
 /// The engine's reading of an `archives:commit` answer.
@@ -580,8 +623,11 @@ pub fn commit_answer(
         internal::ArchiveCommitOutcome::Deleted => A::Deleted,
         internal::ArchiveCommitOutcome::Abandoned => A::Abandoned,
         internal::ArchiveCommitOutcome::Expired => A::Expired,
-        // A refusal is no answer an archive moves on (the node asks again); a handoff reads
-        // it as the target's refusal to hold.
+        internal::ArchiveCommitOutcome::StaleCopies => {
+            A::StaleCopies(object_names(answer.stale.as_deref().unwrap_or_default())?)
+        }
+        // Not an answer an archive moves on (the node asks again); a handoff reads a refusal as
+        // the target's refusal to hold.
         internal::ArchiveCommitOutcome::Refused => return None,
     })
 }

@@ -80,6 +80,7 @@ impl Default for ProviderSettings {
 #[derive(Debug)]
 pub struct ServeBody {
     parts: VecDeque<Bytes>,
+    header_taken: bool,
     place: Option<ServePlace>,
 }
 
@@ -87,6 +88,7 @@ impl ServeBody {
     fn empty() -> Self {
         ServeBody {
             parts: VecDeque::new(),
+            header_taken: false,
             place: None,
         }
     }
@@ -101,7 +103,11 @@ impl ServeBody {
         if !payload.is_empty() {
             parts.push_back(payload);
         }
-        ServeBody { parts, place }
+        ServeBody {
+            parts,
+            header_taken: false,
+            place,
+        }
     }
 }
 
@@ -115,7 +121,10 @@ impl Body for ServeBody {
     ) -> Poll<Option<std::result::Result<Frame<Bytes>, Infallible>>> {
         let part = self.parts.pop_front();
         if let Some(part) = &part {
-            METRICS.peer_serve_bytes.add(part.len() as u64);
+            // The header is no byte of an object: a refusal serves none.
+            if std::mem::replace(&mut self.header_taken, true) {
+                METRICS.peer_serve_bytes.add(part.len() as u64);
+            }
             if let Some(place) = self.place.as_mut() {
                 place.release_bytes(part.len() as u64);
             }
@@ -280,6 +289,7 @@ impl PeerServer {
         let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
         builder
             .timer(TokioTimer::new())
+            .max_pending_accept_reset_streams(agentrun_tls::MAX_PENDING_RESETS)
             .keep_alive_interval(Some(self.settings.ping))
             .keep_alive_timeout(self.settings.ping * 2);
         let connection = builder.serve_connection(TokioIo::new(tls), service);

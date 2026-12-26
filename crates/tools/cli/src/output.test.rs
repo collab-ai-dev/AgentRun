@@ -40,7 +40,14 @@ fn version() -> TemplateVersion {
         version: 3,
         manifest_digest: format!("sha256:{}", "a".repeat(64)),
         origin: "local".to_string(),
-        startups: vec![StartupCheckpoint::new("artifact-s".to_string(), 2, 1024, 5)],
+        startups: vec![StartupCheckpoint {
+            artifact_id: "artifact-s".to_string(),
+            vcpus: 2,
+            mem_mib: 1024,
+            built_at_ms: 5,
+            ready: true,
+            ..StartupCheckpoint::default()
+        }],
         ..TemplateVersion::default()
     }
 }
@@ -117,7 +124,7 @@ fn a_sandbox_list_is_a_table_with_its_partial_marks() {
             },
         ],
         next_cursor: Some("cursor-2".to_string()),
-        unreached_nodes: vec!["node-b".to_string()],
+        unreached_nodes: 1,
         anchors_unread: true,
     };
     let text = output.render(Format::Text);
@@ -134,12 +141,12 @@ fn a_sandbox_list_is_a_table_with_its_partial_marks() {
     assert!(lines[2].contains("paused (archived)"), "{text}");
     assert!(lines[2].ends_with('-'), "{text}");
     assert_eq!(lines[3], "next cursor: cursor-2");
-    assert_eq!(lines[4], "partial: nodes not reached: node-b");
+    assert_eq!(lines[4], "partial: nodes not reached: 1");
     assert_eq!(lines[5], "partial: archived sandboxes could not be read");
     let value = output.json();
     assert_eq!(value["next_cursor"], "cursor-2");
     assert_eq!(value["sandboxes"].as_array().unwrap().len(), 2);
-    assert_eq!(value["unreached_nodes"], json!(["node-b"]));
+    assert_eq!(value["unreached_nodes"], 1);
 }
 
 #[test]
@@ -371,4 +378,59 @@ fn data_plane_results() {
     };
     let text = Output::Binding(Box::new(binding)).render(Format::Text);
     assert!(text.contains("phase                  applied\n"), "{text}");
+}
+
+#[test]
+fn a_desktop_shows_its_certificate_and_where_its_login_is() {
+    let descriptor = CertificateDescriptor {
+        grant_id: "0".repeat(32).parse().unwrap(),
+        username: "agentrun-d1".to_string(),
+        state: agentrun_sdk::DesktopState::Ready,
+        port: std::num::NonZeroU16::new(3389).unwrap(),
+        certificate_sha256: Some([0xab; 32].into()),
+    };
+    let output = Output::Desktop {
+        descriptor: Box::new(descriptor),
+        grant_file: "desk.json".to_string(),
+    };
+    let pin = "ab".repeat(32);
+    let text = output.render(Format::Text);
+    for part in ["ready", "agentrun-d1", "3389", &pin, "desk.json"] {
+        assert!(text.contains(part), "{text}");
+    }
+    let json: Value = serde_json::from_str(&output.render(Format::Json)).unwrap();
+    assert_eq!(json["certificate_sha256"], pin);
+    assert_eq!(json["grant_file"], "desk.json");
+
+    let link = Output::DesktopLink {
+        link_file: "link".to_string(),
+        expires_at: 1_800_028_800,
+    };
+    let text = link.render(Format::Text);
+    assert!(
+        text.contains("link") && text.contains("1800028800"),
+        "{text}"
+    );
+    let json: Value = serde_json::from_str(&link.render(Format::Json)).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"link_file": "link", "expires_at": 1_800_028_800})
+    );
+}
+
+#[test]
+fn a_finished_build_prints_the_version_it_made() {
+    let made = serde_json::json!({
+        "template": {"owner": "acme", "name": "python", "version": 4, "artifact_id": "art1-x"}
+    });
+    let build = Operation {
+        result: Some(made),
+        ..operation()
+    };
+    let text = Output::Operation(Box::new(build)).render(Format::Text);
+    let named = text.lines().find(|line| line.starts_with("template"));
+    assert!(
+        named.is_some_and(|line| line.ends_with("acme/python@4")),
+        "{text}"
+    );
 }

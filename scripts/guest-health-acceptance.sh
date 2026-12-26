@@ -9,7 +9,7 @@
 #
 # Every step is a PASS or FAIL line of <report>/summary.txt and the last line is its RESULT. A
 # failed step never stops the run; only a missing precondition does. The seven supervision steps
-# stay in place as `not yet ported` failures: no client of this tree can ask the agent for one.
+# stay in place and are counted as unported: no client of this tree can ask the agent for one.
 set -uo pipefail
 export LC_ALL=C
 cd "$(dirname "$0")/.." || exit 1
@@ -143,15 +143,8 @@ teardown() {
   acc_scratch_destroy "${firecracker}"
   acc_cgroup_tree_destroy "${report_dir}/node.log"
   acc_native_net_destroy "${report_dir}/node.log"
-  local unported
-  unported="$(acc_unported_list)"
-  [[ -n "${unported}" ]] && acc_note "RESULT not yet ported: ${unported}"
-  if (( ${ACC_FAILURES:-0} > 0 )); then
-    acc_note "RESULT ${ACC_FAILURES} step(s) failed; report in ${report_dir}"
-    exit 1
-  fi
-  acc_note "RESULT guest health acceptance passed; report in ${report_dir}"
-  exit 0
+  acc_result "guest health acceptance" "${report_dir}"
+  exit $?
 }
 
 # A run that dies before it made the scratch has nothing to tear down.
@@ -254,6 +247,8 @@ acc_wait_port "${node_port}" node 240 \
 # Listening is not serving: the first step creates at once.
 acc_wait_ready "${node_port}" node 240 \
   || acc_die "the node is not ready: $(nf_tail "${report_dir}/node.log" 3)"
+acc_wait_templates "${report_dir}/node.log" \
+  || acc_die "the node does not hold its template"
 
 cli() { # <token-file> <arguments...>
   local token="$1"; shift

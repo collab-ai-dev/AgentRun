@@ -3,17 +3,16 @@
 //! with no network hop. The facade holds no state, no limiter and no credential store of its own.
 
 use std::future::Future;
-use std::sync::Arc;
 
 use agentrun_api::models::{
     CreateSandboxRequest, CreateSource, IngressTicket, IngressTicketRequest, NetworkInput,
     Operation, PatchSandboxRequest, PauseRequest, ResumeRequest, Sandbox, SandboxList,
     SandboxState, SandboxUsage,
 };
-use agentrun_domain::{IdempotencyKey, PageLimit, TemplatePin};
+use agentrun_domain::{IdempotencyKey, MountSlots, PageLimit, TemplatePin};
 use agentrun_identity::{SandboxId, TemplateVersion, TenantId};
 
-use crate::auth::{KeyEntry, KeyRing};
+use crate::auth::E2bKey;
 use crate::error::NativeError;
 
 /// An authenticated caller: the tenant a key authorizes, under the credential epoch it was checked at.
@@ -85,6 +84,20 @@ pub struct RateHeaders {
     pub reset_secs: u64,
 }
 
+/// What a create that names a template version alone starts from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Startup {
+    /// A ready startup checkpoint of the version, which a live node restores under the network of such a
+    /// create.
+    Restorable,
+    /// The version's disk: it has no ready startup checkpoint.
+    Unprepared,
+    /// The version's disk: its ready checkpoints were built under another guest network.
+    OtherNetwork,
+    /// The version's disk: no live node the tenant may use restores its ready checkpoints.
+    NoNode,
+}
+
 /// A template version as a create resolves it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedTemplate {
@@ -96,9 +109,10 @@ pub struct ResolvedTemplate {
     pub envd: bool,
     /// The SDK daemon release the version pins.
     pub envd_version: String,
-    /// Whether a startup checkpoint of the version is ready on at least one node: the start is then a
-    /// restore, which never falls back to a boot; otherwise a boot.
-    pub startup_ready: bool,
+    /// What a create of it starts from: a restore, which never falls back to a boot, or a boot.
+    pub startup: Startup,
+    /// The mounts the version leaves for a create to bind.
+    pub mount_slots: MountSlots,
 }
 
 /// A native list query.
@@ -130,14 +144,20 @@ pub enum PauseOutcome {
 /// Each native operation is the one a native route runs, with the caller's authorization, and fails with the
 /// native route's answer ([`NativeError`]). A mutation carries the idempotency key the facade minted for it.
 pub trait FacadeBackend: Send + Sync + 'static {
-    /// The keys currently configured; the server swaps the ring whole on a reload.
-    fn key_ring(&self) -> Arc<KeyRing>;
+    /// A place among the calls that are open, given back when dropped.
+    type Place: Send;
 
-    /// Authorizes the tenant a key belongs to: a stale credential epoch or a revoked tenant is `forbidden`.
-    fn authorize(&self, key: &KeyEntry) -> Result<Caller, NativeError>;
+    /// Authorizes the tenant `key` belongs to, of the keys configured now: none where nobody has it, and
+    /// `forbidden` for a stale credential epoch or a revoked tenant. The time a lookup takes says nothing of
+    /// a configured key.
+    fn authorize(&self, key: &E2bKey) -> Result<Option<Caller>, NativeError>;
 
     /// Checks one call against the tenant's budget of its group, in the replica's own limiter.
     fn check_rate(&self, caller: &Caller, group: RateGroup) -> RateDecision;
+
+    /// Takes a place for a call whose rate was admitted; refuses where the tenant, or the replica, has as
+    /// many calls open as it may.
+    fn enter(&self, caller: &Caller, group: RateGroup) -> Result<Self::Place, NativeError>;
 
     /// The current time, in Unix milliseconds.
     fn now_unix_ms(&self) -> u64;
@@ -153,13 +173,21 @@ pub trait FacadeBackend: Send + Sync + 'static {
         template: &TemplatePin,
     ) -> impl Future<Output = Result<ResolvedTemplate, NativeError>> + Send;
 
-    /// The network a native create of `source` takes when it names none: the tenant's warm profile's, else
-    /// the deployment's default.
+    /// The network a create of `source` takes when it names none: that of the tenant's warm profile of the
+    /// same source, else the deployment's default. `source` spells the template as the SDK sent it: a
+    /// profile is written for a name, and the start pins the version the name resolved to.
     fn default_network(
         &self,
         caller: &Caller,
         source: &CreateSource,
-    ) -> impl Future<Output = Result<NetworkInput, NativeError>> + Send;
+    ) -> Result<NetworkInput, NativeError>;
+
+    /// Counts a request refused for `field`, which the qualified SDK release does not send, and names a
+    /// field seen for the first time in the log. The name is the client's own text.
+    fn refuses_field(&self, field: &str);
+
+    /// Counts a create by what it starts from.
+    fn starts_from(&self, startup: Startup);
 
     /// Creates a sandbox and answers its record once the guest is ready.
     fn create(

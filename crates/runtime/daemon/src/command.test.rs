@@ -152,19 +152,22 @@ fn the_confined_children_and_the_warm_up_parse() {
     let operation = "0190f3a27c4e7d1a9a7b2f1c3d4e5f60";
     assert_eq!(
         parse(args(&format!(
-            "toolkit-build --operation {operation} --out /t/image --work /t/work --owner 1000:1000 --user 65534:65534 --heap-mib 512"
+            "toolkit-build --operation {operation} --out /t/image --work /t/work --unpack tar_gz --owner 1000:1000 --netns /run/netns/empty --user 990:991 --heap-mib 512"
         )))
         .unwrap(),
         Command::ToolkitBuild {
             operation: operation.parse().unwrap(),
             out: path("/t/image"),
             work: path("/t/work"),
+            source: super::SourceForm::TarGz,
             owner: (1000, 1000),
             max_image_bytes: None,
             confinement: super::Confinement {
-                netns: None,
-                user: Some((65534, 65534)),
-                heap_mib: Some(512),
+                held: Some(super::Held {
+                    netns: path("/run/netns/empty"),
+                    user: (990, 991),
+                }),
+                heap_mib: 512,
             },
         }
     );
@@ -177,7 +180,7 @@ fn the_confined_children_and_the_warm_up_parse() {
     );
     assert_eq!(
         parse(args(
-            "layer-encode --plan /p.json --out /l.tar --direct-out /d.tar --netns /run/netns/empty"
+            "layer-encode --plan /p.json --out /l.tar --direct-out /d.tar --unconfined"
         ))
         .unwrap(),
         Command::LayerEncode {
@@ -185,9 +188,8 @@ fn the_confined_children_and_the_warm_up_parse() {
             out: path("/l.tar"),
             direct_out: path("/d.tar"),
             confinement: super::Confinement {
-                netns: Some(path("/run/netns/empty")),
-                user: None,
-                heap_mib: None,
+                held: None,
+                heap_mib: super::DEFAULT_HEAP_MIB,
             },
         }
     );
@@ -266,4 +268,71 @@ fn the_network_process_logs_through_the_lossy_writer_and_each_process_names_itse
         (remote.log_writer(), remote.service()),
         (LogWriter::Stderr, "agentrund-remote")
     );
+}
+
+#[test]
+fn a_child_says_where_it_goes_and_as_whom_or_that_it_goes_nowhere() {
+    let encode = |confinement: &str| {
+        parse(args(&format!(
+            "layer-encode --plan /p.json --out /l.tar --direct-out /d.tar {confinement}"
+        )))
+    };
+    for forgotten in [
+        "",
+        "--heap-mib 512",
+        "--netns /run/netns/empty",
+        "--user 990:990",
+        "--unconfined --user 990:990",
+        "--netns /run/netns/empty --user 0:990",
+        "--netns /run/netns/empty --user 990:0",
+    ] {
+        assert!(encode(forgotten).is_err(), "{forgotten:?} was taken");
+    }
+    // What the control process writes is what the child reads.
+    for held in [
+        None,
+        Some(super::Held {
+            netns: PathBuf::from("/run/netns/empty"),
+            user: (990, 991),
+        }),
+    ] {
+        let said = super::Confinement {
+            held,
+            heap_mib: 512,
+        };
+        let words: Vec<_> = said
+            .words()
+            .into_iter()
+            .map(|word| word.into_string().unwrap())
+            .collect();
+        let Command::LayerEncode { confinement, .. } = encode(&words.join(" ")).unwrap() else {
+            panic!("not an encode");
+        };
+        assert_eq!(confinement, said);
+    }
+}
+
+#[test]
+fn a_build_is_told_what_its_source_is() {
+    use super::SourceForm;
+    let operation = "0190f3a27c4e7d1a9a7b2f1c3d4e5f60";
+    let build = |source: &str| {
+        parse(args(&format!(
+            "toolkit-build --operation {operation} --out i --work w --unconfined {source}"
+        )))
+    };
+    for form in [
+        SourceForm::Tar,
+        SourceForm::TarGz,
+        SourceForm::Zip,
+        SourceForm::File("kit.zip".to_owned()),
+    ] {
+        let Command::ToolkitBuild { source, .. } = build(&form.words().join(" ")).unwrap() else {
+            panic!("not a build");
+        };
+        assert_eq!(source, form);
+    }
+    for refused in ["", "--unpack rar", "--unpack tar --file tool"] {
+        assert!(build(refused).is_err(), "{refused:?} was taken");
+    }
 }

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Nodes on hosts without hardware virtualization (a cloud VM that hides VT-x): the host kernel, the guest kernel, what a PVM node runs, its restore format family, its kind for placement, host checks, TSC rules, and what is not qualified |
 | Owner area | vmm |
 | Depends on | [vmm/README.md](README.md), [vmm/host-qualification.md](host-qualification.md), [guest/boot-contract.md](../guest/boot-contract.md#kernel), [control-plane/scheduling.md](../control-plane/scheduling.md#kinds-of-node) |

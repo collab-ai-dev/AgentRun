@@ -37,7 +37,10 @@ fn the_table_maps_tags_and_origins_both_ways() {
     assert_eq!(table.len(), 2);
     assert_eq!(table.skipped(), 2);
     let a = NodeTag::parse("tagaaaaa").unwrap();
-    assert_eq!(table.origin(a), Some("http://10.0.0.5:8443"));
+    assert_eq!(
+        table.origin(a).map(AsRef::as_ref),
+        Some("http://10.0.0.5:8443")
+    );
     assert_eq!(table.tag("http://10.0.0.5:8443"), Some(a));
     assert_eq!(table.origin(NodeTag::parse("tagzzzzz").unwrap()), None);
     assert!(!table.is_empty());
@@ -54,6 +57,11 @@ fn the_table_is_kept_in_its_file() {
     assert_eq!(file.load(), Some(table.clone()));
     let next = NodeTable::new(&wire(&[("tagbbbbb", "http://10.0.0.6:8443")]));
     file.store(&next).unwrap();
+    let mode = std::fs::metadata(dir.path().join("state/nodes.json"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o640, "the gateway of the host reads it");
     assert_eq!(file.load(), Some(next));
     assert!(file.path().ends_with("nodes.json"));
 }

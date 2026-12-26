@@ -90,12 +90,21 @@ fn marked_udp(_server: SocketAddr, _mark: u32) -> io::Result<tokio::net::UdpSock
     ))
 }
 
-/// The tasks of an admission, ended when it retires.
-struct Tasks(Vec<JoinHandle<()>>);
+/// The TCP listeners and the tasks of an admission, ended when it retires.
+struct Tasks {
+    listeners: Vec<Arc<tokio::net::TcpListener>>,
+    tasks: Vec<JoinHandle<()>>,
+}
 
 impl Drop for Tasks {
     fn drop(&mut self) {
-        for task in &self.0 {
+        for listener in &self.listeners {
+            // A task lets its listener go only once the runtime comes to it. The slot's next
+            // admission binds the same address at once: until then its bind would be refused, and
+            // its guest left without a network.
+            let _ = rustix::net::shutdown(&**listener, rustix::net::Shutdown::Both);
+        }
+        for task in &self.tasks {
             task.abort();
         }
     }
@@ -180,11 +189,16 @@ impl Binder for HubBinder {
             guard.prove(crate::live::Proof::Node, None);
             guards.push(guard);
         }
-        let mut tasks = Vec::with_capacity(listeners.tcp.len());
+        let mut serving = Tasks {
+            listeners: Vec::with_capacity(listeners.tcp.len()),
+            tasks: Vec::with_capacity(listeners.tcp.len() + listeners.udp.len()),
+        };
         let _guard = self.runtime.enter();
         for listener in listeners.tcp {
             let listener = tokio::net::TcpListener::from_std(listener)
                 .map_err(|error| format!("cannot serve a listener: {error}"))?;
+            let listener = Arc::new(listener);
+            serving.listeners.push(Arc::clone(&listener));
             let shared = Shared {
                 admission: Arc::clone(admission),
                 settings: Arc::clone(&self.settings),
@@ -192,7 +206,8 @@ impl Binder for HubBinder {
                 audit: self.audit.clone(),
                 flows: Arc::clone(&self.flows),
             };
-            tasks.push(self.runtime.spawn(accept_loop(listener, shared)));
+            let task = self.runtime.spawn(accept_loop(listener, shared));
+            serving.tasks.push(task);
         }
         for socket in listeners.udp {
             let shared = crate::udp::Shared {
@@ -204,13 +219,14 @@ impl Binder for HubBinder {
                 flows: Arc::clone(&self.flows),
                 ports: Arc::clone(&self.ports),
             };
-            tasks.push(self.runtime.spawn(crate::udp::serve(socket, shared)));
+            let task = self.runtime.spawn(crate::udp::serve(socket, shared));
+            serving.tasks.push(task);
         }
-        Ok(Box::new((Tasks(tasks), guards)))
+        Ok(Box::new((serving, guards)))
     }
 }
 
-async fn accept_loop(listener: tokio::net::TcpListener, shared: Shared) {
+async fn accept_loop(listener: Arc<tokio::net::TcpListener>, shared: Shared) {
     // The admission the listener was bound for: its cut ends the loop, and each flow is served
     // under its latest successor.
     let bound = shared.admission;
@@ -231,6 +247,8 @@ async fn accept_loop(listener: tokio::net::TcpListener, shared: Shared) {
         }
         let stream = match accepted {
             Ok((stream, _)) => stream,
+            // The retirement shut the listener down.
+            Err(_) if bound.cut.is_cancelled() => return,
             Err(error) => {
                 tracing::warn!(%error, "an accept failed");
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;

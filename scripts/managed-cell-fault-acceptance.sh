@@ -70,7 +70,7 @@ resume_process() {
   continued=1
 }
 trap resume_process EXIT
-trap 'resume_process; exit 1' TERM INT
+trap 'resume_process; exit 1' TERM INT HUP
 
 # The template the creates are of, its manifest from the encoder's report beside the objects.
 reg="${dir}/registration.json"
@@ -180,6 +180,32 @@ after_continue() { # <label>: the node serves again
   fi
 }
 
+# The first create of a node pulls the template from the origin. Each node has served one before the
+# first stop, so that what the stops show is the stop's.
+served_by_every_node() {
+  local -a served=()
+  local deadline id status k
+  deadline=$(( $(acc_now_ms) + 180000 ))
+  while (( $(acc_now_ms) < deadline )); do
+    status="$(http POST /v1/sandboxes "${body}")"
+    if [[ "${status}" == 201 ]]; then
+      id="$(field sandbox_id)"
+      k="$(holder "${id}")"
+      # Kept until every node has one: the next create then goes to the node with more room.
+      [[ -z "${k}" ]] || served[k]="${served[k]:-} ${id}"
+      (( ${#served[@]} == nodes )) && break
+    fi
+    sleep 1
+  done
+  for id in ${served[*]}; do end_sandbox "${id}"; done
+  if (( ${#served[@]} == nodes )); then
+    acc_pass "every node served a create of the template before the first stop"
+  else
+    acc_fail "only ${#served[@]} of ${nodes} node(s) served a create of the template within 180 s"
+  fi
+}
+served_by_every_node
+
 stop_for short 3
 after_continue short
 stop_for long 12
@@ -224,4 +250,4 @@ if (( nodes == 2 )); then
     acc_fail "no create in the long stop landed on ${names[other]}"
   fi
 fi
-(( ACC_FAILURES == 0 ))
+acc_verdict

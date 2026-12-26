@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative for every file under `docs/`. Proposed target design; no implementation exists. |
+| Status | Normative for every file under `docs/`. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How a page of this design is written, checked and kept true |
 | Owner area | engineering |
 | Depends on | [README.md](README.md), [glossary.md](glossary.md), [tools/check_docs.py](tools/check_docs.py) |
@@ -47,7 +47,7 @@ Every page starts with an H1 title and a two-column `| Field | Value |` table.
 
 | Field | Required on | Meaning |
 |---|---|---|
-| `Status` | Every page | Starts with `Normative`, `Informative` or `Inventory`, and contains the sentence "proposed target design; no implementation exists" |
+| `Status` | Every page | Starts with `Normative`, `Informative` or `Inventory`, and contains the sentence "Target design, implemented in this repository; known gaps are open in `issues/`" |
 | `Scope` | Every page | What the page covers, in one sentence |
 | `Owner area` | Every page | One word of the area list in section 9 |
 | `Depends on` | Every normative page | The pages whose facts this page uses, as links |

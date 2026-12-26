@@ -1,4 +1,5 @@
 # The unit tests of the carried patches, one selection a line: <package> <test filter> [cargo test option...]
+# A line that starts with an architecture in brackets runs on that architecture only.
 # Each runs on the host's GNU target, one test at a time, as root in a network namespace with
 # IPv6 off (they need /dev/kvm and /dev/net/tun).
 vmm vstate::vcpu::tests::test_failed_vcpu_creation_is_an_error
@@ -33,3 +34,4 @@ firecracker api_server::request::memory_layers::
 firecracker api_server::request::memory_read_advice::
 vmm vstate::zero_pages::
 vmm devices::virtio::vsock::csm::
+[aarch64] vmm arch::aarch64::cache_maintenance::

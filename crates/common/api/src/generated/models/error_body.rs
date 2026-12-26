@@ -23,6 +23,9 @@ pub struct ErrorBody {
     /// Present where `Retry-After` is sent.
     #[serde(rename = "retry_after_ms", skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
+    /// Only on `owner_unavailable` where the cell looked past the silent owner: when the last replica of the protected sandbox was committed. A sandbox whose host is lost restores from it.
+    #[serde(rename = "replicated_at_ms", skip_serializing_if = "Option::is_none")]
+    pub replicated_at_ms: Option<u64>,
 }
 
 impl ErrorBody {
@@ -40,6 +43,7 @@ impl ErrorBody {
             request_id,
             sandbox_ids: None,
             retry_after_ms: None,
+            replicated_at_ms: None,
         }
     }
 }

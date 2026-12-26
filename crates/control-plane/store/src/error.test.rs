@@ -36,41 +36,54 @@ fn a_backend_error_answers_500_and_is_not_retried() {
     assert!(matches!(error.status_code(), StatusCode::Public(_)));
 }
 
+/// The callers act on the status, on the code and on whether to ask again.
 #[test]
 fn refusals_answer_their_codes() {
-    let cases = [
-        (
-            Refusal::InvalidRequest,
-            400,
-            InternalErrorCode::InvalidRequest,
-        ),
-        (Refusal::Forbidden, 403, InternalErrorCode::Forbidden),
-        (Refusal::NotFound, 404, InternalErrorCode::NotFound),
-        (
-            Refusal::AnchorSuperseded,
-            409,
-            InternalErrorCode::AnchorSuperseded,
-        ),
-        (
-            Refusal::IdempotencyConflict,
-            409,
-            InternalErrorCode::IdempotencyConflict,
-        ),
-        (Refusal::Gone, 410, InternalErrorCode::Gone),
-        (
-            Refusal::QuotaExceeded,
-            429,
-            InternalErrorCode::QuotaExceeded,
-        ),
-        (Refusal::NodeTagTaken, 409, InternalErrorCode::NodeTagTaken),
+    use InternalErrorCode as Code;
+    use Refusal as R;
+    // A limit of a tenant and a conflict do not move by asking again; room in the cell comes back
+    // when somebody else lets go of some.
+    let of = |refusal| match refusal {
+        R::InvalidRequest => (400, Code::InvalidRequest, false),
+        R::Unauthenticated => (401, Code::Unauthenticated, false),
+        R::Forbidden => (403, Code::Forbidden, false),
+        R::NotFound => (404, Code::NotFound, false),
+        R::LifecycleConflict => (409, Code::LifecycleConflict, false),
+        R::IdempotencyConflict => (409, Code::IdempotencyConflict, false),
+        R::OperationSuperseded => (409, Code::OperationSuperseded, false),
+        R::AnchorSuperseded => (409, Code::AnchorSuperseded, false),
+        R::AuthEpochConflict => (409, Code::AuthEpochConflict, false),
+        R::NodeTagConflict => (409, Code::NodeTagConflict, false),
+        R::NodeTagTaken => (409, Code::NodeTagTaken, false),
+        R::RevisionGap => (409, Code::RevisionGap, false),
+        R::Gone => (410, Code::Gone, false),
+        R::QuotaExceeded => (429, Code::QuotaExceeded, false),
+        R::CapacityUnavailable => (503, Code::CapacityUnavailable, true),
+    };
+    let all = [
+        R::InvalidRequest,
+        R::Unauthenticated,
+        R::Forbidden,
+        R::NotFound,
+        R::LifecycleConflict,
+        R::IdempotencyConflict,
+        R::OperationSuperseded,
+        R::AnchorSuperseded,
+        R::AuthEpochConflict,
+        R::NodeTagConflict,
+        R::NodeTagTaken,
+        R::RevisionGap,
+        R::Gone,
+        R::QuotaExceeded,
+        R::CapacityUnavailable,
     ];
-    for (refusal, status, code) in cases {
+    for refusal in all {
         let error = refused(refusal);
-        assert_eq!(error.http_status(), status);
-        assert_eq!(error.wire_code(), code);
+        let (status, code, retryable) = of(refusal);
+        assert_eq!(error.http_status(), status, "{refusal:?}");
+        assert_eq!(error.wire_code(), code, "{refusal:?}");
+        assert_eq!(error.retryable(), retryable, "{refusal:?}");
         assert_eq!(error.refusal(), Some(refusal));
-        assert!(!error.reruns());
+        assert!(!error.reruns(), "{refusal:?}");
     }
-    assert!(refused(Refusal::QuotaExceeded).retryable());
-    assert!(!refused(Refusal::Gone).retryable());
 }

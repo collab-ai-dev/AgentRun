@@ -16,6 +16,8 @@ pub enum InternalErrorCode {
     NotFound,
     #[serde(rename = "lifecycle_conflict")]
     LifecycleConflict,
+    #[serde(rename = "not_capturable")]
+    NotCapturable,
     #[serde(rename = "node_registration_required")]
     NodeRegistrationRequired,
     #[serde(rename = "idempotency_conflict")]
@@ -24,6 +26,8 @@ pub enum InternalErrorCode {
     OperationSuperseded,
     #[serde(rename = "anchor_superseded")]
     AnchorSuperseded,
+    #[serde(rename = "auth_epoch_conflict")]
+    AuthEpochConflict,
     #[serde(rename = "explicit_resume_required")]
     ExplicitResumeRequired,
     #[serde(rename = "gone")]
@@ -81,10 +85,12 @@ impl std::fmt::Display for InternalErrorCode {
             Self::Forbidden => write!(f, "forbidden"),
             Self::NotFound => write!(f, "not_found"),
             Self::LifecycleConflict => write!(f, "lifecycle_conflict"),
+            Self::NotCapturable => write!(f, "not_capturable"),
             Self::NodeRegistrationRequired => write!(f, "node_registration_required"),
             Self::IdempotencyConflict => write!(f, "idempotency_conflict"),
             Self::OperationSuperseded => write!(f, "operation_superseded"),
             Self::AnchorSuperseded => write!(f, "anchor_superseded"),
+            Self::AuthEpochConflict => write!(f, "auth_epoch_conflict"),
             Self::ExplicitResumeRequired => write!(f, "explicit_resume_required"),
             Self::Gone => write!(f, "gone"),
             Self::QuotaExceeded => write!(f, "quota_exceeded"),

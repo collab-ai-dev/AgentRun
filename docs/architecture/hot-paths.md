@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Each hot path (create, restore, exec, guest I/O, network, teardown, placement): what it may not touch, the mechanisms that keep it fast, and the optimizations it keeps from sandbox-lab with their evidence |
 | Owner area | architecture |
 | Depends on | [AGENTS.md](../AGENTS.md), [architecture/budgets.md](budgets.md), [implementation/benchmarks.md](../implementation/benchmarks.md) |
@@ -39,7 +39,7 @@ its caller can act on. Nothing degrades by queueing without limit.
 |---|---|---|---|
 | API server | Each tenant's request rate; each tenant's create queue (`max_queued_operations`, 1,000) and running limit | Refused before any store write | `429 rate_limited`, `429 capacity_unavailable` (the tenant's own queue) or `429 quota_exceeded`, each with `Retry-After` ([contracts/errors.md](../contracts/errors.md#public-codes), [control-plane/scheduling.md](../control-plane/scheduling.md)) |
 | Control store | `store.call_threads` (16) run, `store.call_queue` (4,096) wait holding no thread | Refused | `503`, retryable, with `Retry-After` ([control-plane/store.md](../control-plane/store.md#calls-and-transactions)) |
-| Public ingress | A replica's connection permits | Refused at accept | `429 connection_limit` ([control-plane/ingress.md](../control-plane/ingress.md#settings)) |
+| Public ingress | A replica's client connections, and those of one address that showed no ticket; a replica's relays, a tenant's share of them and a sandbox's | A connection waits to be accepted, or the oldest silent one of the address ends; a relay is refused after its ticket passed, before an owner is looked for | A slower connect; `429 connection_limit` ([control-plane/ingress.md](../control-plane/ingress.md#bounds)) |
 | Node control process | One lane per kind of call; the starts lane at 32 to 256 places by CPU; the restore gate (`node.max_concurrent_restores`, 1,024) | A lane waits, holding no thread, within the request's budget; the restore gate refuses before it writes a record | A slower answer, or `budget_exhausted` at the budget; a refused restore is retryable capacity, and the API server places it elsewhere ([node/control-process.md](../node/control-process.md#threads-and-bounds), [node/admission-and-capacity.md](../node/admission-and-capacity.md#failures)) |
 | Remote process | Ring threads, the device I/O pool, cache write permits (32 for guests' runs, 16 for background) | A read or a write queues as a task holding no thread; a guest's read never queues behind a cache write | The guest sees latency. A backing that holds faults past the guest read deadline plus 30 s is ended by its keeper (`backing_lost`) ([node/remote-process.md](../node/remote-process.md#threads), [node/remote-process.md](../node/remote-process.md#the-keepers)) |
 | Network process | Waits for a route bounded by `network.ingress.handshake_timeout_ms` (5,000); a node's and a sandbox's connection bounds | The wait ends; a connection past a bound is refused | `429 connection_limit`; a route still not running at the bound answers as the sandbox's state does ([node/network/ingress.md](../node/network/ingress.md)) |

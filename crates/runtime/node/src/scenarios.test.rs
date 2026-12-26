@@ -163,6 +163,48 @@ fn a_silent_guest_fails_its_create_and_its_vm_is_killed() {
     assert!(node.host.live_of(id).is_empty());
 }
 
+/// A guest that is gone will not answer: its create ends then, and not with its budget. A guest
+/// that ended itself is the template's fault; a VMM that was killed is the host's, and another
+/// node may take the create.
+#[test]
+fn a_create_whose_vmm_exits_before_the_guest_answers_ends_at_once() {
+    for guest_ends in [true, false] {
+        let node = FakeNode::new();
+        let engine = node.engine().clone();
+        node.host.inject(FakeFault::GuestSilent);
+        let id = sandbox();
+        let mut request = node.boot_request(id);
+        request.budget = Duration::from_secs(600);
+        let creating = std::thread::spawn({
+            let engine = engine.clone();
+            move || engine.create(request)
+        });
+        let backend = loop {
+            match node.host.live_of(id).first() {
+                Some((backend, _)) => break *backend,
+                None => std::thread::sleep(Duration::from_millis(1)),
+            }
+        };
+        match guest_ends {
+            true => node.host.end_guest(backend),
+            false => node.host.crash(backend, false),
+        }
+        let error = creating.join().unwrap().unwrap_err();
+        let code = match guest_ends {
+            true => agentrun_error::InternalCode::GuestNotReady,
+            false => agentrun_error::InternalCode::VmmFailed,
+        };
+        assert_eq!(
+            agentrun_error::ErrorExt::status_code(&error),
+            agentrun_error::StatusCode::Internal(code),
+            "{error}"
+        );
+        assert_eq!(engine.get(id).unwrap().state(), NodeState::Ended);
+        engine.run_chores();
+        assert!(engine.ledger_view().committed.is_zero());
+    }
+}
+
 #[test]
 fn a_kill_cancels_a_running_create() {
     let node = FakeNode::new();
@@ -331,7 +373,7 @@ fn a_kill_that_cannot_stop_the_vm_leaves_a_healthy_run_running() {
     engine.kill(id, mutation()).unwrap();
     assert_eq!(engine.get(id).unwrap().state(), NodeState::Ended);
     let again = engine.kill(id, mutation()).unwrap_err();
-    assert!(matches!(again, EngineError::NotHeld { .. }));
+    assert!(matches!(again, EngineError::Ended { .. }));
 }
 
 #[test]
@@ -620,9 +662,15 @@ fn a_run_past_its_deadline_ends_or_pauses_by_its_policy() {
     let kept = short.sandbox_id;
     engine.create(short).unwrap();
     node.clock.advance(86_400 * 1_000 + 1);
+    let mut moves = engine.moves().subscribe();
+    let held = engine.capacity_revision();
     let report = engine.sweep();
     assert_eq!(report.expired, 1, "{report:?}");
     assert_eq!(report.own_pauses, 1);
+    // No command came, and whoever reports the node's room hears that it moved.
+    assert!(moves.has_changed().unwrap());
+    assert!(engine.capacity_revision() > held);
+    moves.mark_unchanged();
     assert_eq!(engine.get(killed).unwrap().state(), NodeState::Ended);
     assert_eq!(engine.get(paused).unwrap().state(), NodeState::Paused);
     assert_eq!(engine.get(kept).unwrap().state(), NodeState::Running);

@@ -10,7 +10,7 @@ use agentrun_cp_placement::engine::{Context, CreateKind, PlaceRequest, Placement
 use agentrun_cp_placement::takes::TakeBoard;
 use agentrun_cp_placement::view::NodeView;
 use agentrun_identity::{OperationId, SchedulerInstanceId, TenantId};
-use agentrun_scheduling::{DomainId, PlacementSettings, TenantTerms};
+use agentrun_scheduling::{DomainId, PlacementSettings, TenantTerms, UnixMs};
 use serde::Serialize;
 
 use crate::cli::PartsArgs;
@@ -76,6 +76,7 @@ impl Driven {
             tenant: self.tenant,
             arrival: NOW,
             not_after: NOW.plus(60_000),
+            queue_until: UnixMs(u64::MAX),
             request: creates.request.clone(),
             meanings: creates.meanings.clone(),
             constraints: creates.constraints.clone(),

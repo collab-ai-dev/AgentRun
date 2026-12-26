@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | What a node gives a Linux guest to boot and what the guest does with it: the guest kernel and its configuration, the kernel command line, the tools drive and its build checks, tools releases and pins, the boot steps of the init, the filesystems in the guest, entropy after a restore, and the agent disk of a Windows or macOS guest |
 | Owner area | guest |
 | Depends on | [contracts/guest-wire.md](../contracts/guest-wire.md#boot-arguments), [vmm/README.md](../vmm/README.md), [node/disks/roots.md](../node/disks/roots.md), [control-plane/templates.md](../control-plane/templates.md#tools-releases), [sentry/integration.md](../sentry/integration.md) |
@@ -30,6 +30,7 @@ The changes, and no others:
 | Change | Reason |
 |---|---|
 | EROFS and overlay built in: `EROFS_FS`, `EROFS_FS_XATTR`, `EROFS_FS_POSIX_ACL`, `EROFS_FS_SECURITY`, `EROFS_FS_ZIP`, `EROFS_FS_ZIP_LZMA`, `EROFS_FS_ZIP_DEFLATE`, `OVERLAY_FS`, `EXPORTFS` | The overlay root stands on EROFS layers |
+| Every 6.18 recipe: a patch of overlayfs, whose ACL calls ask the upper filesystem and not the lower one | EROFS cannot change an ACL, so `setfacl` failed on each file of the image that nothing had written yet |
 | NFSv3 client and virtio-fs: `NFS_FS`, `NFS_V3`, `FUSE_FS`, `VIRTIO_FS` | Live mounts, toolkits and exports; live filesystems. NFSv3's client keeps no state with its server, so a mount survives a restore against another server |
 | Cloud Hypervisor recipe: EFI, ACPI, PCI and ACPI PCI hotplug built in | The guest acknowledges a filesystem device's removal before a capture and finds the replacement at restore |
 | Android recipe (6.18 only): the ashmem-compatible memfd patch, binder and binderfs, DMA-BUF heaps, sw_sync, writes to mounted block devices, PSI on, the BPF classifier, the netd netfilter and sock_diag options, an RTC, uinput, quota | An Android userspace needs each ([guest/linux-agent.md](linux-agent.md#android-mode)) |
@@ -123,7 +124,9 @@ architecture.
 ### Tools releases and pins
 
 A **tools release** is an operator's versioned set of tools images (one per system and architecture) and **guest kernels**
-(at most one per backend and architecture, at most 8: `{architecture, backend, digest, size_bytes, release, switcher_revision?}`), staged, made active and retired as a row of the control store. Staging refuses a kernel whose switcher
+(at most one per backend and architecture, at most 8: `{architecture, backend, digest, size_bytes, release, switcher_revision?}`), staged, made active and retired as a row of the control store. Staging refuses an image that no guest of its system can use: a Linux guest
+takes a `plain` or an `envd` drive in the `tools-erofs` format, every other guest an `agent` disk in `agent-disk-fat32` with no sentry, and an image names an `envd` version
+exactly where it holds one. It refuses a kernel whose switcher
 revision differs from the sentry revision of a sentry drive of its architecture, and a drive that carries a sentry without its
 revision. **A registered template version pins one image of a release for its life, and, for a Linux guest of Firecracker or
 Cloud Hypervisor, that release's kernel for its backend and architecture**; every boot of the version takes them. A release with

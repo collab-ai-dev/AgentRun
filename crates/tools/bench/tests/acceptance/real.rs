@@ -20,7 +20,8 @@
 //! mark range, its guest /24) and its own network account, `agentrun-net-<node>`, never the
 //! shared `agentrun-net` the host's setup makes, since a node's start refuses a host where
 //! another node's claim names its account or overlaps its range. The run makes the accounts its
-//! slots lack with `systemd-sysusers` (system accounts with no login, which stay on the host), and
+//! slots lack, and the shared `agentrun-build` of the nodes' children, with `systemd-sysusers`
+//! (system accounts with no login, which stay on the host), and
 //! fails once, before any scenario, where it cannot. A node's network names (its namespaces, its
 //! uplink, its policy and claim tables) are removed when its scenario ends.
 //!
@@ -32,6 +33,9 @@
 //! - `AGENTRUN_ACCEPTANCE_TOOLS_DRIVE`: the tools drive (its attestation beside it);
 //! - `AGENTRUN_ACCEPTANCE_ROOT_MANIFEST`: the template root's manifest, as `agentrun-remote-image
 //!   encode-overlay` writes it;
+//! - `AGENTRUN_ACCEPTANCE_SDK_ROOT_MANIFEST`: the manifest of a root that the E2B SDK's commands run
+//!   in: it has `/bin/bash`, `/usr/bin/nice`, `/usr/bin/ionice` and the account `user` (default: the
+//!   template root's, for one that has them);
 //! - `AGENTRUN_ACCEPTANCE_BOOT_ARGS`: the base command line, where the backend's default does not
 //!   fit the host;
 //! - `AGENTRUN_ACCEPTANCE_DIR`: where node directories are made (default
@@ -194,6 +198,7 @@ pub struct Kit {
     pub kernel: PathBuf,
     pub tools: PathBuf,
     pub root_manifest: PathBuf,
+    pub sdk_root_manifest: PathBuf,
     pub boot_args: Option<String>,
     pub dir: PathBuf,
     pub logs: PathBuf,
@@ -257,6 +262,10 @@ fn read_kit() -> Result<Kit, String> {
         kernel: path_var("AGENTRUN_ACCEPTANCE_KERNEL")?,
         tools: path_var("AGENTRUN_ACCEPTANCE_TOOLS_DRIVE")?,
         root_manifest: path_var("AGENTRUN_ACCEPTANCE_ROOT_MANIFEST")?,
+        sdk_root_manifest: match std::env::var_os("AGENTRUN_ACCEPTANCE_SDK_ROOT_MANIFEST") {
+            Some(_) => path_var("AGENTRUN_ACCEPTANCE_SDK_ROOT_MANIFEST")?,
+            None => path_var("AGENTRUN_ACCEPTANCE_ROOT_MANIFEST")?,
+        },
         boot_args: std::env::var("AGENTRUN_ACCEPTANCE_BOOT_ARGS").ok(),
         dir,
         logs,
@@ -441,6 +450,10 @@ fn account(node: &str) -> String {
     format!("agentrun-net-{node}")
 }
 
+/// The account of the node's children that read a tenant's archive or a guest's disk, one for all
+/// the nodes of a host.
+const BUILD_ACCOUNT: &str = "agentrun-build";
+
 /// The UID of account `name` on this host, where it has one.
 fn uid_of(name: &str) -> Option<u32> {
     let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
@@ -460,31 +473,24 @@ pub fn net_uid(node: &str) -> Result<u32, String> {
     })
 }
 
-/// Makes the network accounts of the nodes of `slots` that the host lacks, with
-/// `systemd-sysusers` over an entry file in `dir`: system accounts with no login, as the host's
-/// setup makes `agentrun-net`. They stay on the host after the run.
+/// Makes the network accounts of the nodes of `slots`, and [`BUILD_ACCOUNT`], where the host
+/// lacks them, with `systemd-sysusers` over an entry file in `dir`: system accounts with no login,
+/// as the host's setup makes them. They stay on the host after the run.
 pub fn make_accounts(slots: &[u32], dir: &Path) -> Result<(), String> {
     let missing: Vec<String> = slots
         .iter()
         .flat_map(|slot| crate::slot::names(*slot))
-        .filter(|node| uid_of(&account(node)).is_none())
+        .map(|node| account(&node))
+        .chain([BUILD_ACCOUNT.to_owned()])
+        .filter(|name| uid_of(name).is_none())
         .collect();
     if missing.is_empty() {
         return Ok(());
     }
-    let named = missing
-        .iter()
-        .map(|node| account(node))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let named = missing.join(", ");
     let entries: String = missing
         .iter()
-        .map(|node| {
-            format!(
-                "u {} - \"AgentRun acceptance network process {node}\" - -\n",
-                account(node)
-            )
-        })
+        .map(|name| format!("u {name} - \"AgentRun acceptance\" - -\n"))
         .collect();
     let file = dir.join(format!("accounts-{}.conf", std::process::id()));
     std::fs::write(&file, entries).map_err(|e| format!("write {}: {e}", file.display()))?;
@@ -504,13 +510,12 @@ pub fn make_accounts(slots: &[u32], dir: &Path) -> Result<(), String> {
     };
     if let Some(why) = refused {
         return Err(format!(
-            "the run's nodes need the network accounts {named} (system accounts with no login): {why}"
+            "the run's nodes need the accounts {named} (system accounts with no login): {why}"
         ));
     }
-    match missing.iter().find(|node| uid_of(&account(node)).is_none()) {
-        Some(node) => Err(format!(
-            "systemd-sysusers made no account {}: make it as a system account with no login",
-            account(node)
+    match missing.iter().find(|name| uid_of(name).is_none()) {
+        Some(name) => Err(format!(
+            "systemd-sysusers made no account {name}: make it as a system account with no login"
         )),
         None => Ok(()),
     }
@@ -774,6 +779,17 @@ impl Proc {
     /// Its process ID.
     pub fn pid(&self) -> u32 {
         self.child.id()
+    }
+
+    /// Sends it a signal.
+    pub fn signal(&self, signal: rustix::process::Signal) -> Result<(), String> {
+        let pid = i32::try_from(self.pid()).map_err(|e| e.to_string())?;
+        rustix::process::Pid::from_raw(pid)
+            .ok_or("no process")
+            .and_then(|pid| {
+                rustix::process::kill_process(pid, signal).map_err(|_| "it takes no signal")
+            })
+            .map_err(|why| format!("signal `agentrund {}`: {why}", self.what))
     }
 
     /// Whether it still runs; else how it ended.

@@ -43,6 +43,37 @@ pub(crate) fn order(artifact: ArtifactId, operation: OperationId) -> Publication
     }
 }
 
+/// A publication encoded over the disk chain `document`, whose send failed: its artifact.
+pub(crate) fn encoded_over(node: &FakeNode, document: &[u8]) -> ArtifactId {
+    use agentrun_identity::{ChainIdentity, ObjectDigest};
+    let engine = node.engine();
+    let artifact = snapshot(node);
+    let digest = ObjectDigest::of_bytes(document);
+    let objects = engine.core.publication_dir().join("objects");
+    std::fs::create_dir_all(&objects).unwrap();
+    std::fs::write(objects.join(digest.to_string()), document).unwrap();
+    {
+        let mut state = node.publisher.state.lock();
+        state.outcomes.push(PublicationOutcome::Encoded {
+            content: agentrun_publication::EncodedContent {
+                manifest_digest: agentrun_identity::ContentDigest::of_bytes(b"m"),
+                manifest: "{}".to_owned(),
+                memory_chain: None,
+                rootfs_chain: Some(ChainIdentity::from_bytes(*digest.as_bytes())),
+                objects: 1,
+                bytes: 1,
+            },
+        });
+        state.outcomes.push(failed(FailureClass::Retryable));
+    }
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    let waiting = engine.turn_publication(artifact).unwrap();
+    assert_eq!(waiting.phase, JobPhase::Sending);
+    artifact
+}
+
 fn failed(class: FailureClass) -> PublicationOutcome {
     PublicationOutcome::Failed {
         class,
@@ -121,6 +152,117 @@ fn a_job_encodes_then_sends_and_waits_for_its_readiness() {
         JobPhase::Ready
     );
     assert!(engine.owed_publications().unwrap().is_empty());
+}
+
+/// The copies a send answers for the objects `names`, new ones.
+pub(crate) fn sent_copies(names: &[&[u8]]) -> Vec<agentrun_publication::SentCopy> {
+    names
+        .iter()
+        .map(|name| agentrun_publication::SentCopy {
+            name: agentrun_artifact_format::ObjectName::Content(
+                agentrun_identity::ObjectDigest::of_bytes(name),
+            ),
+            copy: agentrun_identity::CopyId::new_v7(),
+            size: 1,
+            new: true,
+        })
+        .collect()
+}
+
+/// A send that stored `objects` under the root named `root`.
+pub(crate) fn sent(root: &str, objects: &[agentrun_publication::SentCopy]) -> PublicationOutcome {
+    PublicationOutcome::Sent {
+        location: format!("origin://test/roots/{root}"),
+        objects: objects.to_vec(),
+        sent_bytes: 1,
+        present_bytes: 0,
+    }
+}
+
+/// The repair each send ordered so far named.
+pub(crate) fn repairs(node: &FakeNode) -> Vec<Option<agentrun_publication::CopyRepair>> {
+    let state = node.publisher.state.lock();
+    let steps = state
+        .steps
+        .iter()
+        .map(|step| serde_json::from_value(step.clone()).unwrap());
+    steps
+        .filter_map(|step| match step {
+            agentrun_publication::PublicationStep::Send(order) => Some(order.repair),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The control store refused the commit of a published root for copies a condemnation took: the
+/// job sends once more, told what was refused, and nothing is encoded again.
+#[test]
+fn a_refused_commit_owes_one_send_that_names_what_was_taken() {
+    let node = FakeNode::new();
+    let artifact = snapshot(&node);
+    let engine = node.engine();
+    let first = sent_copies(&[b"a", b"b"]);
+    let mut second = first.clone();
+    second[1].copy = agentrun_identity::CopyId::new_v7();
+    let taken = [first[1].name];
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    let encoded = PublicationOutcome::Encoded {
+        content: agentrun_publication::EncodedContent {
+            manifest_digest: agentrun_identity::ContentDigest::of_bytes(b"m"),
+            manifest: "{}".to_owned(),
+            memory_chain: None,
+            rootfs_chain: None,
+            objects: 2,
+            bytes: 2,
+        },
+    };
+    node.publisher.state.lock().outcomes = vec![encoded, sent("one", &first), sent("two", &second)];
+    let published = engine.turn_publication(artifact).unwrap();
+    assert_eq!(
+        published.location.as_deref(),
+        Some("origin://test/roots/one")
+    );
+
+    assert!(engine.publication_stale(artifact, &taken).unwrap());
+    let owed = engine.publication_status(artifact).unwrap().unwrap();
+    assert_eq!((owed.phase, owed.next_at_ms), (JobPhase::Sending, 0));
+    assert_eq!(
+        owed.location, None,
+        "the refused root is committed by no one"
+    );
+    // The same refusal, told again while the send is owed, starts no other.
+    assert!(engine.publication_stale(artifact, &taken).unwrap());
+    let repaired = engine.turn_publication(artifact).unwrap();
+    assert_eq!(repaired.phase, JobPhase::Published);
+    assert_eq!(
+        repaired.location.as_deref(),
+        Some("origin://test/roots/two")
+    );
+    assert_eq!(repaired.copies, second);
+    assert_eq!(node.publisher.ran(artifact, StepKind::Encode), 1);
+    let ordered = repairs(&node);
+    assert_eq!(ordered.len(), 2);
+    assert!(ordered[0].is_none());
+    let repair = ordered[1].as_ref().unwrap();
+    assert_eq!(repair.location, "origin://test/roots/one");
+    assert_eq!((&repair.copies, &repair.stale[..]), (&first, &taken[..]));
+
+    // The attempt repairs its root three times. A store that refuses that one too ends it, and
+    // the reason names what was taken.
+    for _ in 0..2 {
+        assert!(engine.publication_stale(artifact, &taken).unwrap());
+        let again = engine.turn_publication(artifact).unwrap();
+        assert_eq!(again.phase, JobPhase::Published);
+    }
+    assert!(!engine.publication_stale(artifact, &taken).unwrap());
+    let ended = engine.publication_status(artifact).unwrap().unwrap();
+    assert_eq!(ended.phase, JobPhase::Failed);
+    assert!(ended.reason.unwrap().contains(&taken[0].to_string()));
+    assert_eq!(repairs(&node).len(), 4);
+    // An ended publication sends nothing.
+    assert!(!engine.publication_stale(artifact, &taken).unwrap());
 }
 
 #[test]
@@ -431,20 +573,33 @@ fn a_restart_resumes_an_owed_job_and_the_schedule_turns_it() {
 
 #[test]
 fn no_more_jobs_than_turns_run_at_once() {
+    const BACKGROUND: StepClass = StepClass::Background;
     let turns = super::JobTurns::new();
     let tenant = crate::testing::tenant();
     let artifacts: Vec<ArtifactId> = (0..6).map(|_| ArtifactId::new_v7(false, tenant)).collect();
     let held: Vec<_> = artifacts
         .iter()
-        .filter_map(|artifact| turns.claim(*artifact, 4))
+        .filter_map(|artifact| turns.claim(*artifact, BACKGROUND, 4))
         .collect();
     assert_eq!(held.len(), 4);
     assert_eq!(turns.running(), 4);
     // A job turns once at a time.
-    assert!(turns.claim(artifacts[0], 8).is_none());
+    assert!(turns.claim(artifacts[0], BACKGROUND, 8).is_none());
+    assert!(turns.claim(artifacts[4], BACKGROUND, 4).is_none());
+    // A handoff's guest is stopped: its job waits for no background job.
+    let handoff = turns.claim(artifacts[5], StepClass::Handoff, 4);
+    assert!(handoff.is_some());
+    // The job that found no turn is told of the first one given back.
+    drop(handoff);
+    let woken = turns.wake.wait(Duration::ZERO).unwrap();
+    assert!(woken.by_event);
     drop(held);
     assert_eq!(turns.running(), 0);
-    assert!(turns.claim(artifacts[5], 4).is_some());
+    assert!(turns.claim(artifacts[5], BACKGROUND, 4).is_some());
+    assert!(
+        !turns.wake.wait(Duration::ZERO).unwrap().by_event,
+        "nothing waited"
+    );
 }
 
 #[test]
@@ -1178,7 +1333,7 @@ fn memory_layers_over_a_served_chain_are_published_as_one_generation_over_it() {
     let parents = &served.document().generations;
     assert_eq!(generations.len(), parents.len() + 1);
     assert_eq!(generations[..parents.len()], parents[..]);
-    assert!(agentrun_publication::memory::holds_whole(&store, chain, 0).unwrap());
+    assert!(agentrun_publication::memory::holds_whole(&store, chain).unwrap());
     let named = steps
         .iter()
         .find_map(memory_chain)
@@ -1558,4 +1713,102 @@ fn an_ended_publications_files_are_reclaimed_before_retention_drops_its_row() {
     assert_eq!(engine.sweep().ended_reclaimed, 1);
     assert!(!content_file(&node, 1).exists());
     assert_eq!(engine.sweep().ended_reclaimed, 0, "reclaimed once");
+}
+
+#[test]
+fn ended_publications_go_in_one_sweep_and_an_object_that_a_later_one_names_stays() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let half = i64::try_from(engine.store().config().terminal_retention.as_millis()).unwrap() / 2;
+    let artifacts: Vec<_> = (0..super::RECLAIM_BATCH + 1)
+        .map(|_| snapshot(&node))
+        .collect();
+    let (last, first) = artifacts.split_last().unwrap();
+    // Each names an object of its own and one that all of them name; the first two share a third.
+    for (at, artifact) in first.iter().enumerate() {
+        let own = 10 + u8::try_from(at).unwrap();
+        let shared: &[u8] = if at < 2 { &[1, 2] } else { &[1] };
+        let mut objects = vec![digest(own)];
+        objects.extend(shared.iter().map(|byte| digest(*byte)));
+        landed(&node, *artifact, digest(100 + own), &objects);
+    }
+    node.clock.advance(half);
+    landed(&node, *last, digest(250), &[digest(1)]);
+    node.clock.advance(1);
+
+    assert_eq!(engine.sweep().ended_reclaimed, first.len());
+    let left = |byte| content_file(&node, byte).exists();
+    assert!((10..10 + first.len()).all(|own| !left(u8::try_from(own).unwrap())));
+    assert!(!left(2), "nobody names it any more");
+    assert!(left(1), "the one that is not due yet names it");
+
+    node.clock.advance(half);
+    assert_eq!(engine.sweep().ended_reclaimed, 1);
+    assert!(!left(1));
+}
+
+#[test]
+fn no_ended_publication_goes_while_another_owes_work_or_an_encoder_writes() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    landed(&node, artifact, digest(7), &[digest(1)]);
+    let half = i64::try_from(engine.store().config().terminal_retention.as_millis()).unwrap() / 2;
+    node.clock.advance(half + 1);
+
+    let published = engine.core.publication_dir();
+    let store = agentrun_publication::store::PublicationStore::open(&published).unwrap();
+    let encoding = store.encoding().unwrap().unwrap();
+    assert_eq!(engine.sweep().ended_reclaimed, 0);
+    drop(encoding);
+
+    // One that owes its encode: the store is not even held, so that encode waits for nothing.
+    let owing = snapshot(&node);
+    engine
+        .ensure_publication(order(owing, OperationId::new_create()))
+        .unwrap();
+    assert!(super::owes_work(&engine.core).unwrap());
+    let held = store.reclaiming().unwrap().unwrap();
+    let error = super::StoreAlone::take(&engine.core, &Default::default())
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("owes work"), "{error}");
+    drop(held);
+    assert_eq!(engine.sweep().ended_reclaimed, 0);
+    assert!(content_file(&node, 1).exists());
+}
+
+#[test]
+fn an_ended_job_stays_as_long_as_the_settings_say() {
+    let node = FakeNode::with(crate::subsystems::TemplateHooks::default(), |settings| {
+        settings.terminal_retention = std::time::Duration::from_secs(60);
+    });
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    landed(&node, artifact, digest(7), &[digest(1)]);
+    node.clock.advance(30_001);
+    assert_eq!(engine.sweep().ended_reclaimed, 1);
+    assert!(engine.publication_status(artifact).unwrap().is_some());
+    node.clock.advance(30_000);
+    engine.sweep();
+    assert_eq!(engine.publication_status(artifact).unwrap(), None);
+}
+
+#[test]
+fn a_published_job_nobody_calls_ready_ends_by_itself() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    laid_job(&node, artifact, digest(7), &[digest(1)], true);
+    let phase = || engine.publication_status(artifact).unwrap().unwrap().phase;
+    let half = i64::try_from(engine.store().config().terminal_retention.as_millis()).unwrap() / 2;
+    node.clock.advance(half - 1);
+    engine.sweep();
+    assert_eq!(phase(), JobPhase::Published, "its commit may still name it");
+    node.clock.advance(2);
+    assert_eq!(engine.sweep().ended_reclaimed, 0, "it ended just now");
+    assert_eq!(phase(), JobPhase::Ready);
+    node.clock.advance(half + 1);
+    assert_eq!(engine.sweep().ended_reclaimed, 1);
+    assert!(!content_file(&node, 1).exists());
 }

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The hub namespace, slots and slot generations, host-wide names, building, adopting, releasing and recycling a slot, the slot stock, the TAP queue a slot holds, the sweep of retired generations, restart takeover, host requirements and measured costs |
 | Owner area | node |
 | Depends on | [node/network/README.md](README.md), [vmm/jail.md](../../vmm/jail.md), [node/network/enforcement.md](enforcement.md) |
@@ -26,7 +26,7 @@ or a route there, and the host's udev hears no uevent of a TAP in the hub.
 | TAP | `at<tag><10 hex>` in the hub, made with the virtio header, its MTU, the gateway MAC and its up state in one request, and **no address** (an address is an `rtnl` change that costs more with each link of the hub) |
 | Listener addresses | The hub's loopback holds `192.0.0.8` and `100::1` (a discard-only prefix). Every generation's listeners are on them, on the port of its zone; no packet with either address leaves the hub, so every node uses the same two; a transit pool or guest link that holds either is refused |
 | Guest protocols | After defragmentation, TCP, UDP and ICMP for IPv4 and TCP, UDP and ICMPv6 for IPv6; every other transport is dropped |
-| Translation | The hub SNATs the guest's address to its generation's transit address (`snat4`, `snat6` by generation mark); the root table masquerades the transit pools that are masquerade sources (IPv4 unless `network.native.ipv4_masquerade` is false; IPv6 in `nat66` mode, not in `routed`), with fully random ports for direct TCP and identifiers for ICMP |
+| Translation | The hub SNATs the guest's address to its generation's transit address (`snat4`, `snat6` by generation mark); the root table masquerades the transit pools that are masquerade sources (IPv4, and IPv6 as `nat66`; no key turns either off), with fully random ports for direct TCP and identifiers for ICMP |
 | Neighbours | The hub resolves no guest: the steer device keeps one entry per guest address, shared by every slot, and the uplink's two entries are permanent. A slot counts no entry against the host's neighbour limits |
 | Guest configuration | `agentrun_net_v1_*` kernel arguments on a fresh boot only, applied by the guest agent's network init ([contracts/guest-wire.md](../../contracts/guest-wire.md#boot-arguments)) |
 | Settings | Written before anything in the hub is addressed or up; every link takes them from `default`. IPv4: forwarding, `arp_ignore` 2, `arp_accept` 0, no redirects or source routes, `rp_filter` 0 (the slot chain checks the source instead), the kernel's ICMP limits off and `fwmark_reflect` on (the hub limits each generation itself). IPv4 also `send_redirects=0` and `icmp_ratemask=0`; IPv6 `accept_ra`, `accept_redirects`, `accept_source_route` and `accept_dad` 0, `router_solicitations` 0, `addr_gen_mode=1` (no link-local address on any link of the hub: without it each TAP would take an automatic address and run duplicate address detection, an `rtnl` change per TAP) and `icmp.ratemask=0`. A hub whose profile carries no IPv6 has `disable_ipv6` on `all` and `default` before any link is made |
@@ -47,7 +47,7 @@ tenancy, in the hub and in the policy table, is keyed by its generation.** The t
 for the generations that wait for the sweep and then for the reuse delay, beside the live slots, the
 stocked slots and the uplink. Both families track the same count of subnets, the smaller of what the smaller pool offers and
 `max_network_slots` + the pooled jails (the process pool's high watermark plus the jail stock's) + 1 (the uplink) +
-512 × the seconds a released subnet is held (the sweep's 10 s plus `reuse_delay_secs`), and never more than 2^20. Zones run
+512 × the seconds a released subnet is held (the sweep's 10 s plus the 30 s of `REUSE_DELAY`), and never more than 2^20. Zones run
 from 1 to 65,535 from a round-robin cursor; zone 0 is the uplink's.
 
 ### Names
@@ -123,7 +123,7 @@ would be destroyed under a guest that may run on. That run keeps its slot until 
 otherwise.
 
 8. A recycle and a destroy retire the slot's generation; IPAM gives its zone and addresses out again only
-after the sweep, and its addresses only after `network.native.reuse_delay_secs` more.
+after the sweep, and its addresses only after `REUSE_DELAY` more.
 
 A destroy removes the TAP's mark and zone and its generation's elements in one transaction, then the TAP,
 and closes the queue: one detach under `rtnl`. Every slot the stock does not keep waits in a queue that

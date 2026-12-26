@@ -42,7 +42,7 @@ use crate::control::{param, query_params, sandbox_id, split_action};
 use crate::error::{
     DomainSnafu, IdentitySnafu, NodeApiError, Result, TicketSnafu, UnknownActionSnafu,
 };
-use crate::record::{Owner, disk_mib, public_sandbox};
+use crate::record::{Owner, beside, disk_mib, public_created, public_resumed, public_sandbox};
 use crate::server::{Shared, journaled};
 use crate::start::{CREATE_WAIT, digest_of, public_start};
 
@@ -67,6 +67,10 @@ impl PublicRoutes {
             )
             .route("/v1/sandboxes/{target}/connect", post(connect::<D>))
             .route("/v1/sandboxes/{target}/ingress", post(ingress::<D>))
+            .route(
+                "/v1/sandboxes/{target}/ports/{port}/ticket",
+                post(port_ticket::<D>),
+            )
             .route(
                 "/v1/sandboxes/{target}/environment",
                 get(environment_read::<D>).put(environment_update::<D>),
@@ -204,7 +208,7 @@ fn sandbox_answer<D: Driver + 'static>(
     view: &SandboxView,
     owner: &Owner,
 ) -> Result<public::Sandbox> {
-    public_sandbox(view, owner, disk_mib(engine, view))
+    public_sandbox(view, owner, beside(engine, view))
 }
 
 /// Runs a keyed mutation in `lane` and answers the public record it leaves.
@@ -219,12 +223,54 @@ where
     D: Driver + 'static,
     F: FnOnce(&Engine<D>) -> Result<SandboxView> + Send + 'static,
 {
+    answered_verb(shared, lane, sandbox, mutation, call, sandbox_answer).await
+}
+
+/// Runs a keyed start of a sandbox that stood still, and answers its public record with the
+/// outcome of its application's start. `restarted` where the caller asked for the application
+/// replaced.
+async fn resumed_verb<D, F>(
+    shared: &Shared<D>,
+    sandbox: SandboxId,
+    mutation: Mutation,
+    restarted: bool,
+    call: F,
+) -> Result<Response>
+where
+    D: Driver + 'static,
+    F: FnOnce(&Engine<D>) -> Result<SandboxView> + Send + 'static,
+{
+    answered_verb(
+        shared,
+        LaneKind::Starts,
+        sandbox,
+        mutation,
+        call,
+        move |engine, view, owner| public_resumed(view, owner, beside(engine, view), restarted),
+    )
+    .await
+}
+
+/// Runs a keyed mutation in `lane` and answers what `shape` makes of the row it leaves.
+async fn answered_verb<D, F, S>(
+    shared: &Shared<D>,
+    lane: LaneKind,
+    sandbox: SandboxId,
+    mutation: Mutation,
+    call: F,
+    shape: S,
+) -> Result<Response>
+where
+    D: Driver + 'static,
+    F: FnOnce(&Engine<D>) -> Result<SandboxView> + Send + 'static,
+    S: FnOnce(&Engine<D>, &SandboxView, &Owner) -> Result<public::Sandbox> + Send + 'static,
+{
     let owner = shared.owner.clone();
     let (record, replayed) = shared
         .run(lane, move |engine| {
             let replayed = journaled(engine, &sandbox, &mutation.operation_id, &mutation.digest)?;
             let view = call(engine)?;
-            Ok((sandbox_answer(engine, &view, &owner)?, replayed))
+            Ok((shape(engine, &view, &owner)?, replayed))
         })
         .await?;
     Ok(replayable(StatusCode::OK, &record, replayed))
@@ -277,6 +323,7 @@ async fn create_inner<D: Driver + 'static>(
             start.sized(|reference| engine.template_size(reference))?;
             let profile = crate::profiles::cover(engine, &mut start);
             start.default_unbound();
+            let restarted = start.options.restart_application;
             let taken = match &profile {
                 Some(profile) if start.take_first => {
                     crate::profiles::take_first(engine, &start, profile, wait)
@@ -288,7 +335,8 @@ async fn create_inner<D: Driver + 'static>(
                 None => engine.create_with_options(start.create, start.options)?,
             };
             let sandbox = outcome.sandbox.sandbox_id();
-            let answer = sandbox_answer(engine, &outcome.sandbox, &owner)?;
+            let known = beside(engine, &outcome.sandbox);
+            let answer = public_created(&outcome.sandbox, &owner, known, restarted)?;
             Ok((answer, sandbox, dispatch_took, Instant::now()))
         })
         .await?;
@@ -405,12 +453,15 @@ async fn list_inner<D: Driver + 'static>(
             let mut sandboxes = Vec::with_capacity(rows.len());
             for (_, row) in rows {
                 let view = engine.get(row.sandbox_id)?;
-                sandboxes.push(sandbox_answer(engine, &view, &owner)?);
+                let mut sandbox = sandbox_answer(engine, &view, &owner)?;
+                // Only the answer of one sandbox names where its data plane is.
+                sandbox.data_plane = None;
+                sandboxes.push(sandbox);
             }
             Ok(public::SandboxList {
                 sandboxes,
                 next_cursor,
-                unreached_nodes: Vec::new(),
+                unreached_nodes: 0,
                 anchors_unread: false,
             })
         })
@@ -465,7 +516,7 @@ async fn patch<D: Driver + 'static>(
             &request,
         )?;
         if let Some(labels) = &request.labels {
-            agentrun_domain::check_labels(labels.len()).context(DomainSnafu)?;
+            crate::start::check_labels(labels)?;
         }
         let patch = PatchRequest {
             mutation,
@@ -473,7 +524,7 @@ async fn patch<D: Driver + 'static>(
             lifecycle: request
                 .lifecycle
                 .as_ref()
-                .map(crate::start::public_lifecycle),
+                .map(crate::start::public_lifecycle_patch),
         };
         record_verb(
             &shared,
@@ -511,7 +562,9 @@ async fn delete<D: Driver + 'static>(
                 Ok(KillOutcome::Ended(view)) => Ok(view),
                 Ok(KillOutcome::Unrecorded(_)) => Ok(engine.get(sandbox)?),
                 // A repeat under another key of an ended sandbox answers its final record.
-                Err(EngineError::NotHeld { .. }) => Ok(engine.get(sandbox)?),
+                Err(EngineError::NotHeld { .. } | EngineError::Ended { .. }) => {
+                    Ok(engine.get(sandbox)?)
+                }
                 Err(error) => Err(error.into()),
             },
         )
@@ -600,7 +653,8 @@ async fn action_inner<D: Driver + 'static>(
                 mem_mib: request.mem_mib,
                 restart_application: request.restart_application == Some(true),
             };
-            record_verb(shared, LaneKind::Starts, sandbox, mutation, move |engine| {
+            let restarted = resume.restart_application;
+            resumed_verb(shared, sandbox, mutation, restarted, move |engine| {
                 let resumed = engine.resume_with(sandbox, resume)?;
                 // The node is its own API server: a memory restore that names another size is
                 // resized after, once, under an operation derived from the resume's.
@@ -632,7 +686,7 @@ async fn action_inner<D: Driver + 'static>(
             )?;
             let artifact_id = agentrun_identity::ArtifactId::parse(&request.snapshot_id)
                 .context(IdentitySnafu { what: "snapshot" })?;
-            record_verb(shared, LaneKind::Starts, sandbox, mutation, move |engine| {
+            resumed_verb(shared, sandbox, mutation, false, move |engine| {
                 Ok(engine.rollback(
                     sandbox,
                     RollbackRequest {
@@ -716,7 +770,7 @@ async fn fork<D: Driver + 'static>(
         ));
     }
     if let Some(labels) = &request.labels {
-        agentrun_domain::check_labels(labels.len()).context(DomainSnafu)?;
+        crate::start::check_labels(labels)?;
     }
     let mutation = mutation_of(
         headers,
@@ -776,7 +830,7 @@ async fn fork<D: Driver + 'static>(
             let sandboxes = outcome
                 .children
                 .iter()
-                .map(|view| sandbox_answer(engine, view, &owner))
+                .map(|view| public_created(view, &owner, beside(engine, view), false))
                 .collect::<Result<Vec<_>>>()?;
             Ok((
                 public::ForkResult {
@@ -898,6 +952,43 @@ async fn ingress<D: Driver + 'static>(
                 ),
                 expires_at_ms: expires_ms(issued.expires_at()),
                 ticket: token,
+            },
+            false,
+        ))
+    })();
+    answer(result, OperationKind::Other)
+}
+
+/// The node knows every profile that it signs, so this needs no setting as a cell does.
+async fn port_ticket<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path((target, port)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let result = (|| {
+        let (_, sandbox) = sandbox_of(&shared, &headers, &target)?;
+        let port: u16 = port
+            .parse()
+            .map_err(|_| NodeApiError::invalid("port is 1 to 65,535"))?;
+        let request: public::PortTicketRequest = decode(&body, false)?;
+        let tickets = shared
+            .tickets
+            .as_ref()
+            .ok_or_else(|| NodeApiError::unsupported("tickets: the node holds no signer"))?;
+        let ttl = request
+            .ttl_secs
+            .map(|secs| u32::try_from(secs).unwrap_or(u32::MAX));
+        let issued = tickets
+            .issue_port(sandbox, port, ttl, now_secs())
+            .context(TicketSnafu)?;
+        Ok(replayable(
+            StatusCode::OK,
+            &public::PortTicket {
+                sandbox_id: sandbox.to_string(),
+                port: u32::from(port),
+                expires_at_ms: expires_ms(issued.expires_at()),
+                ticket: issued.into_token(),
             },
             false,
         ))

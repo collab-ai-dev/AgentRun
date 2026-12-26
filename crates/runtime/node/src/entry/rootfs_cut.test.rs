@@ -30,6 +30,41 @@ fn hold(node: &FakeNode, operation: OperationId) -> std::path::PathBuf {
         .join(hold_name(operation))
 }
 
+/// A captured cut whose hold stands on the chain `document`.
+pub(crate) fn captured_over(node: &FakeNode, document: &[u8]) {
+    let id = node.create();
+    let operation = mutation().operation_id;
+    let (backend, generation) = node.engine().core.live.filed(&id).unwrap();
+    let entry = node.engine().core.row(&id).unwrap();
+    fs::create_dir_all(hold(node, operation)).unwrap();
+    fs::write(hold(node, operation).join("base.json"), document).unwrap();
+    let captured = RootfsRow {
+        operation,
+        sandbox: id,
+        phase: phase::CAPTURED.to_owned(),
+        capture: RootfsCapture {
+            kind: ROOTFS_CHECKPOINT.to_owned(),
+            tenant_id: entry.record.tenant_id.to_string(),
+            execution_id: entry.record.execution_id.unwrap().to_string(),
+            backend_id: backend.to_string(),
+            generation: generation.0,
+            digest: SemanticDigest::of_bytes(b"captured").to_string(),
+            compression: "lz4".to_owned(),
+            installs_revision: 1,
+            guest_owed: false,
+            hold: Some(hold_name(operation)),
+            head: Some("head".to_owned()),
+            base: Some(super::HeldBase::Chain {
+                document: "base.json".to_owned(),
+                assembly: "sha256:0123".to_owned(),
+            }),
+            blocks: 0,
+            reason: None,
+        },
+    };
+    put_row(&node.engine().core, &captured).unwrap();
+}
+
 fn is_capacity(error: &EngineError) -> bool {
     error
         .refusal()

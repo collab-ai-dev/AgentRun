@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Inventory. Proposed target design; no implementation exists. |
+| Status | Inventory. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | What each iteration of sandbox-lab's public, lifecycle, agent and E2B contracts fixed, and the form the AgentRun API takes from the start, or why it rejects the lesson |
 | Owner area | contracts |
 

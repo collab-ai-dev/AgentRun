@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The main flows end to end, as one table of steps each, with the page that owns each step |
 | Owner area | architecture |
 | Depends on | [lifecycle/README.md](../lifecycle/README.md), [control-plane/scheduling.md](../control-plane/scheduling.md) |
@@ -32,7 +32,7 @@ anchor `Archived` in one store transaction ([lifecycle/pause-resume.md](../lifec
 
 ## Archived resume
 
-One conditional anchor write (tenancy t → t + 1, pending) → place the restore → the target restores under its lease → confirm → `200`
+One conditional anchor write (tenancy t → t + 1, pending) → place the restore → the target restores under its lease → confirm (waited for 250 ms at most) → `200`
 ([lifecycle/archive.md](../lifecycle/archive.md)).
 
 ## Migration

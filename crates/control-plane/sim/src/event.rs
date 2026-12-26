@@ -1,19 +1,20 @@
 //! What the interleaving schedules: every message, timer, tick and fault of a run.
 
 use agentrun_cp_admin::CallResult;
-use agentrun_cp_admin::facts::Probe;
+use agentrun_cp_admin::facts::{Dialled, Probe};
 use agentrun_fact_wire::FactPayload;
 use agentrun_identity::{InstanceId, OfferId, OperationId, SandboxId, TenantId, WaitTicketId};
 use agentrun_internal_api::models::{
-    TemplateTargetAck, WarmCreated, WarmResolution, WarmStockKilled, WarmStockList,
+    NodesHeard, TemplateTargetAck, WarmCreated, WarmResolution, WarmStockKilled, WarmStockList,
 };
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_scheduling::{NodeKey, TicketTerminalReason, WaitTicket, WarmKeyText};
+use serde::{Deserialize, Serialize};
 
 use crate::admin::{AdminLoop, StreamFrame};
 use crate::exec::Slot;
 use crate::net::LostTake;
-use crate::node::NodeTimer;
+use crate::node::{NodeFailure, NodeTimer};
 
 /// A message a replica sends a node over its placement channel, one-way.
 #[derive(Debug)]
@@ -33,6 +34,8 @@ pub enum NodePush {
     Settled(Box<wire::CreateReply>),
     /// Room offered for a ticket.
     Offer(Box<wire::ReadyOffer>),
+    /// A ticket queued.
+    TicketQueued(OperationId, WaitTicketId),
     /// A ticket refused.
     TicketRejected(OperationId, Box<wire::Rejection>),
     /// A ticket ended.
@@ -61,6 +64,13 @@ pub enum CallReply {
 pub enum AdminAnswer {
     /// A probe's.
     Probe(Slot<Probe>, Probe),
+    /// A dial's.
+    Dial(Slot<Dialled>, Dialled),
+    /// What each API server said of when it heard some nodes.
+    Heard(
+        Slot<Vec<CallResult<NodesHeard>>>,
+        Vec<CallResult<NodesHeard>>,
+    ),
     /// A template push's.
     Push(
         Slot<CallResult<TemplateTargetAck>>,
@@ -81,7 +91,8 @@ pub enum AdminAnswer {
 }
 
 /// A fault that starts or ends.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Fault {
     /// A node goes silent.
     Silent,
@@ -91,14 +102,22 @@ pub enum Fault {
     Drain,
     /// A node leaves for good.
     Leave,
+    /// A node runs, answers its facts, and serves no create.
+    NodeFails(NodeFailure),
     /// A replica crashes.
     ReplicaCrash,
+    /// What nodes state of themselves does not reach a replica; its channels stay open.
+    ReplicaMisses,
     /// An admin worker crashes.
     AdminCrash,
+    /// An admin worker hears nothing on any fact stream: the network, or its certificate.
+    AdminDeaf,
     /// The store is out.
     StoreOutage,
     /// The derived state is out.
     DerivedOutage,
+    /// The derived state is out and comes back empty.
+    DerivedLoss,
 }
 
 /// One scheduled happening.
@@ -106,6 +125,8 @@ pub enum Fault {
 pub enum Event {
     /// The workload's next create arrives.
     Arrive,
+    /// A create of one tenant arrives, as the run's batches say.
+    ArriveOf(usize),
     /// A caller stops waiting for its create.
     ClientLeave(OperationId),
     /// A tenant deletes its sandbox.
@@ -328,7 +349,7 @@ impl Event {
     /// The event's label, for the trace.
     pub fn label(&self) -> &'static str {
         match self {
-            Event::Arrive => "arrive",
+            Event::Arrive | Event::ArriveOf(_) => "arrive",
             Event::ClientLeave(_) => "client-leave",
             Event::ClientDelete(_) => "client-delete",
             Event::ClientTimeout(_) => "client-timeout",

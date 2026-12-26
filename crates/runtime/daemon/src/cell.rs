@@ -20,18 +20,20 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use agentrun_error::BoxError;
-use agentrun_identity::{ArchiveAttemptId, TenantId, Uuid};
+use agentrun_identity::{ArchiveAttemptId, ArtifactId, SandboxId, TenantId, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_node::PolicyReadSource;
 use agentrun_node::policies::{self, PolicyCatalog};
 use agentrun_node::subsystems::{
-    ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, ReplicaAnswer, ReplicaRound,
+    ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, FailedCommit, ReplicaAnswer, ReplicaRound,
 };
 use agentrun_node_api::cell::{
-    NodeAddresses, abandon_answer, archive_abandon, archive_fail, commit_answer, handoff_fail,
+    NodeAddresses, abandon_answer, archive_abandon, archive_fail, commit_answer, ended_run,
     replica_answer,
 };
-use agentrun_node_api::{NodeApi, NodeApiSettings, PeerKey, TemplateHoldings, WeakNodeApi};
+use agentrun_node_api::{
+    NodeApi, NodeApiSettings, PeerKey, PolicyMiss, PolicyRead, TemplateHoldings, WeakNodeApi,
+};
 use agentrun_node_config::{GuestProfile, NodeConfiguration, Origin, Transport as Listened};
 use agentrun_tls::{ConnectorSettings, HopIdentity, IdentityFiles, PooledConnector};
 use bytes::Bytes;
@@ -145,6 +147,19 @@ impl CellClient {
         self.post_bounded(path, body, MAX_ANSWER_BYTES).await
     }
 
+    /// [`CellClient::post`], bounded by `timeout` instead of the client's own.
+    pub async fn post_within<T: serde::Serialize>(
+        &self,
+        path: &str,
+        body: &T,
+        timeout: Duration,
+    ) -> std::result::Result<(StatusCode, Bytes), BoxError> {
+        let bytes = serde_json::to_vec(body).map_err(|error| unanswered(error.to_string()))?;
+        let json = Some(Bytes::from(bytes));
+        self.send_within(Method::POST, path, json, MAX_ANSWER_BYTES, timeout)
+            .await
+    }
+
     /// GETs `path`; answers the body of a success, at most [`MAX_ANSWER_BYTES`], and refuses
     /// any other status.
     pub async fn get(&self, path: &str) -> std::result::Result<Bytes, BoxError> {
@@ -177,6 +192,18 @@ impl CellClient {
         json: Option<Bytes>,
         limit: usize,
     ) -> std::result::Result<(StatusCode, Bytes), BoxError> {
+        self.send_within(method, path, json, limit, self.timeout)
+            .await
+    }
+
+    async fn send_within(
+        &self,
+        method: Method,
+        path: &str,
+        json: Option<Bytes>,
+        limit: usize,
+        timeout: Duration,
+    ) -> std::result::Result<(StatusCode, Bytes), BoxError> {
         let uri: Uri = format!("{}{path}", self.base)
             .parse()
             .map_err(|error: http::uri::InvalidUri| unanswered(error.to_string()))?;
@@ -205,9 +232,9 @@ impl CellClient {
                 .to_bytes();
             Ok((status, body))
         };
-        let (status, body) = tokio::time::timeout(self.timeout, exchange)
+        let (status, body) = tokio::time::timeout(timeout, exchange)
             .await
-            .map_err(|_| unanswered(format!("no answer within {:?}", self.timeout)))??;
+            .map_err(|_| unanswered(format!("no answer within {timeout:?}")))??;
         if let Some(registration) = &self.registration
             && registration_required(status, &body)
         {
@@ -313,7 +340,14 @@ impl<B: agentrun_vmm_driver::Driver + 'static> CellArchives<B> {
         path: &str,
         body: &T,
     ) -> std::result::Result<A, BoxError> {
-        let (status, bytes) = self.runtime.block_on(self.client.post(path, body))?;
+        self.answer(path, self.runtime.block_on(self.client.post(path, body))?)
+    }
+
+    fn answer<A: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        (status, bytes): (StatusCode, Bytes),
+    ) -> std::result::Result<A, BoxError> {
         if !status.is_success() {
             return Err(unanswered(format!(
                 "{path} answered {status}: {}",
@@ -323,6 +357,23 @@ impl<B: agentrun_vmm_driver::Driver + 'static> CellArchives<B> {
         serde_json::from_slice(&bytes)
             .map_err(|error| unanswered(format!("{path} answered an undecodable body: {error}")))
     }
+}
+
+/// Whether an answer to a commit leaves its attempt open: the attempt's name goes into the
+/// abandon, or into the next commit.
+fn undecided(answer: &ArchiveAnswer) -> bool {
+    matches!(
+        answer,
+        ArchiveAnswer::Expired | ArchiveAnswer::Refused | ArchiveAnswer::StaleCopies(_)
+    )
+}
+
+/// The least time a handoff's commit is given for its answer.
+const LEAST_COMMIT: Duration = Duration::from_secs(1);
+
+/// The time until `at_ms`, Unix milliseconds: none once it passed.
+fn until(at_ms: i64) -> Duration {
+    Duration::from_millis(u64::try_from(at_ms.saturating_sub(now_ms())).unwrap_or(0))
 }
 
 impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives<B> {
@@ -355,7 +406,7 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
             self.call("/internal/v1/archives:commit", &request)?;
         let decided = commit_answer(&answer)
             .ok_or_else(|| unanswered("the cell refused the commit for now"))?;
-        if decided != ArchiveAnswer::Expired {
+        if !undecided(&decided) {
             self.names.forget(attempt);
         }
         Ok(decided)
@@ -375,36 +426,19 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
         let api = self.interfaces()?;
         let id = self.names.name(attempt)?;
         let request = api.handoff_commit(attempt, id).map_err(BoxError::new)?;
-        let answer: internal::ArchiveCommitAnswer =
-            self.call("/internal/v1/archives:handoff", &request)?;
+        // The target imports the closure within the call: it may last as long as the attempt,
+        // where the client's own bound would cut a large import off and send it again.
+        let path = "/internal/v1/archives:handoff";
+        let within = until(attempt.commit_not_after_ms).max(LEAST_COMMIT);
+        let answered = (self.runtime).block_on(self.client.post_within(path, &request, within))?;
+        let answer: internal::ArchiveCommitAnswer = self.answer(path, answered)?;
         // A refusal of a handoff is the target's refusal to hold: the node settles it by an
         // abandon under the same attempt.
         let decided = commit_answer(&answer).unwrap_or(ArchiveAnswer::Refused);
-        if !matches!(decided, ArchiveAnswer::Expired | ArchiveAnswer::Refused) {
+        if !undecided(&decided) {
             self.names.forget(attempt);
         }
         Ok(decided)
-    }
-
-    fn fail_handoff(
-        &self,
-        attempt: &ArchiveAttempt,
-        failure: agentrun_node::HandoffFailure,
-    ) -> std::result::Result<(), BoxError> {
-        let Some(request) = handoff_fail(attempt, failure) else {
-            return Ok(());
-        };
-        let (status, bytes) = self
-            .runtime
-            .block_on(self.client.post("/internal/v1/archives:fail", &request))?;
-        if status.is_success() {
-            Ok(())
-        } else {
-            Err(unanswered(format!(
-                "archives:fail answered {status}: {}",
-                String::from_utf8_lossy(&bytes)
-            )))
-        }
     }
 
     fn handoff_round(
@@ -438,6 +472,29 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
         Ok(replica_answer(&answer))
     }
 
+    fn copy_needed(
+        &self,
+        sandbox: SandboxId,
+        artifact: ArtifactId,
+    ) -> std::result::Result<bool, BoxError> {
+        let query = internal::KeptCopyQuery {
+            sandbox_id: sandbox.to_string(),
+            artifact_id: artifact.to_string(),
+        };
+        let answer: internal::KeptCopyAnswer =
+            self.call("/internal/v1/kept-copies:check", &query)?;
+        Ok(answer.needed)
+    }
+
+    fn run_ended(
+        &self,
+        run: &agentrun_node::subsystems::EndedRun,
+    ) -> std::result::Result<bool, BoxError> {
+        let answer: internal::EndedRunAnswer =
+            self.call("/internal/v1/runs:ended", &ended_run(run))?;
+        Ok(answer.outcome == internal::EndedRunOutcome::Settled)
+    }
+
     fn replica_release(
         &self,
         sandbox: agentrun_identity::SandboxId,
@@ -453,21 +510,24 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
         Ok(answer.outcome == internal::ReplicaReleaseOutcome::Released)
     }
 
-    fn fail(&self, attempt: &ArchiveAttempt, reason: &str) -> std::result::Result<(), BoxError> {
-        let Some(request) = archive_fail(attempt, reason) else {
-            return Ok(());
-        };
-        let (status, bytes) = self
-            .runtime
-            .block_on(self.client.post("/internal/v1/archives:fail", &request))?;
+    fn fail(&self, failed: &FailedCommit) -> std::result::Result<bool, BoxError> {
+        let path = "/internal/v1/archives:fail";
+        let request = archive_fail(failed);
+        let (status, bytes) = self.runtime.block_on(self.client.post(path, &request))?;
         if status.is_success() {
-            Ok(())
-        } else {
-            Err(unanswered(format!(
-                "archives:fail answered {status}: {}",
-                String::from_utf8_lossy(&bytes)
-            )))
+            return Ok(true);
         }
+        let answer = String::from_utf8_lossy(&bytes);
+        if status.is_server_error() || registration_required(status, &bytes) {
+            return Err(unanswered(format!("{path} answered {status}: {answer}")));
+        }
+        tracing::info!(operation = %failed.operation, %status, %answer, "the cell refused the report of a failed commit");
+        // Nothing waits there for a word that is unknown, malformed or too late. Any other
+        // refusal may pass: a node that started again is not admitted yet.
+        Ok(matches!(
+            status,
+            StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST | StatusCode::CONFLICT
+        ))
     }
 }
 
@@ -738,8 +798,8 @@ pub fn peer_endpoint(
     })
 }
 
-/// How often a managed node reads its cell's range members: a node posts to discovery every
-/// 2 s, so a peer that joined the cell is admitted by the providers within seconds.
+/// How often a managed node reads its cell's range members, give or take a tenth: a node posts to
+/// discovery every 2 s, so a peer that joined the cell is admitted by the providers within seconds.
 pub const MEMBERS_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How far ahead of their earliest expiry the same members are written again: half the 120 s
@@ -845,84 +905,196 @@ pub fn hints_record(covered: &[internal::RangeDiscoveryCoverage]) -> serde_json:
     record
 }
 
+/// The longest pause between two reads while the cell answers none.
+pub const MEMBERS_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long a node waits for its next read of the members after `failed` reads in a row the cell
+/// did not answer. A cell's nodes start together, so each pause differs by up to a tenth.
+pub fn members_pause(failed: u32) -> std::time::Duration {
+    let doubled = MEMBERS_EVERY.saturating_mul(2u32.saturating_pow(failed.min(8)));
+    agentrun_fact_wire::follow::spread(doubled.min(MEMBERS_BACKOFF), 0.1)
+}
+
+/// The cell's range members as this node last read them whole.
+#[derive(Debug, Default)]
+pub struct RangeMembers {
+    /// What the cell named them; none where the pages of one read named different ones.
+    generation: Option<String>,
+    /// The endpoint and the node incarnation of each, in order.
+    keys: Vec<(String, String)>,
+    /// The members last written and when they expire.
+    written: Option<(Vec<(String, String)>, u64)>,
+}
+
+/// One read of the members: every page of them, or the word that they did not change.
+#[derive(Debug, Default)]
+pub struct MembersRead {
+    pages: usize,
+    generation: Option<String>,
+    unchanged: bool,
+    keys: Vec<(String, String)>,
+    expires_at: u64,
+}
+
+impl MembersRead {
+    /// Takes the next page of a node that holds the generation `held`.
+    pub fn page(&mut self, held: Option<&str>, page: &internal::RangeDiscoveryResponse) {
+        let generation = Some(page.members_generation.as_str());
+        let expires = page.members_expire_at_unix_seconds;
+        self.pages += 1;
+        if self.pages == 1 {
+            self.generation = generation.map(str::to_owned);
+            self.unchanged = generation == held;
+            self.expires_at = expires;
+        } else {
+            self.expires_at = self.expires_at.min(expires);
+            if self.generation.as_deref() != generation {
+                self.generation = None;
+            }
+        }
+        self.keys.extend(page.members.iter().map(|member| {
+            (
+                member.identity.endpoint_id.clone(),
+                member.identity.node_instance_key.clone(),
+            )
+        }));
+    }
+}
+
+impl RangeMembers {
+    /// The generation this node holds whole.
+    pub fn generation(&self) -> Option<&str> {
+        self.generation.as_deref()
+    }
+
+    /// Takes a whole read; answers the record to write, where the members changed or the written
+    /// ones come near their expiry.
+    pub fn take(&mut self, read: MembersRead, now_unix: u64) -> Option<serde_json::Value> {
+        if !read.unchanged {
+            self.generation = read.generation;
+            self.keys = read.keys;
+            self.keys.sort();
+        }
+        let last = self
+            .written
+            .as_ref()
+            .map(|(k, expiry)| (k.as_slice(), *expiry));
+        if !members_due(last, &self.keys, now_unix) {
+            return None;
+        }
+        self.written = Some((self.keys.clone(), read.expires_at));
+        let members: Vec<serde_json::Value> = self
+            .keys
+            .iter()
+            .map(|(endpoint, node_instance)| {
+                serde_json::json!({
+                    "endpoint": endpoint,
+                    "node_instance": node_instance,
+                    "expires_at": read.expires_at,
+                })
+            })
+            .collect();
+        Some(serde_json::json!({ "members": members }))
+    }
+
+    /// The record was not written: the next read writes it.
+    pub fn not_written(&mut self) {
+        self.written = None;
+    }
+}
+
+/// Reads the members past the generation `held`, posting `interests` with the first page. Answers
+/// the hints of the interests, once the cell answered, and the members where every page was read.
+async fn read_members(
+    client: &CellClient,
+    consumer: &str,
+    held: Option<&str>,
+    mut interests: Vec<internal::RangeDiscoveryInterest>,
+) -> (
+    Option<Vec<internal::RangeDiscoveryCoverage>>,
+    Option<MembersRead>,
+) {
+    let mut cursor: Option<String> = None;
+    let mut covered = None;
+    let mut read = MembersRead::default();
+    loop {
+        let request = internal::RangeDiscoveryRequest {
+            consumer_endpoint: consumer.to_owned(),
+            member_cursor: cursor.take(),
+            // A page after the first belongs to a whole read.
+            members_generation: held.filter(|_| covered.is_none()).map(str::to_owned),
+            interests: std::mem::take(&mut interests),
+        };
+        let answer = client
+            .post("/internal/v1/artifacts/ranges:discover", &request)
+            .await;
+        let page: internal::RangeDiscoveryResponse = match answer {
+            Ok((status, body)) if status.is_success() => match serde_json::from_slice(&body) {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::warn!(%error, "the range members do not decode");
+                    return (covered, None);
+                }
+            },
+            Ok((status, _)) => {
+                tracing::debug!(%status, "the cell answered no range members");
+                return (covered, None);
+            }
+            Err(error) => {
+                tracing::debug!(%error, "the range members were not read");
+                return (covered, None);
+            }
+        };
+        read.page(held, &page);
+        if covered.is_none() {
+            covered = Some(page.interests);
+        }
+        match page.next_member_cursor {
+            Some(next) => cursor = Some(next),
+            None => return (covered, Some(read)),
+        }
+    }
+}
+
 /// Keeps the remote process's view of the cluster's range members and of the peers that hold
-/// what it reads: every 2 s a managed node asks its cell (`artifacts/ranges:discover`) for every
-/// page of members, posting with the first the interests its remote process recorded
-/// (`remote.range-interests.json`). It writes the members, when they changed or each minute,
-/// where the remote process reloads them (`remote.range-members.json`), so a peer of the cell
-/// reads what this node holds; and the hints answered, when they changed, beside them
-/// (`remote.range-hints.json`). A node with no peer endpoint yet asks nothing.
+/// what it reads: every 2 s a managed node asks its cell (`artifacts/ranges:discover`) for the
+/// members, posting with the first page the interests its remote process recorded
+/// (`remote.range-interests.json`). It names the members it holds, so a cell where nothing moved
+/// answers none. It writes the members, when they changed or each minute, where the remote process
+/// reloads them (`remote.range-members.json`), so a peer of the cell reads what this node holds;
+/// and the hints answered, when they changed, beside them (`remote.range-hints.json`). A node with
+/// no peer endpoint yet asks nothing, and one whose cell does not answer asks less often.
 pub async fn keep_members(
     client: CellClient,
     endpoint: agentrun_node_api::PeerEndpointSource,
     members: std::path::PathBuf,
     stop: CancellationToken,
 ) {
-    let mut tick = tokio::time::interval(MEMBERS_EVERY);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut written: Option<(Vec<(String, String)>, u64)> = None;
+    let mut held = RangeMembers::default();
     let run_dir = members
         .parent()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_default();
     let hints_path = run_dir.join("remote.range-hints.json");
     let mut hints_written: Option<serde_json::Value> = None;
+    let mut failed = 0u32;
+    // The nodes of a cell that starts ask one after the other.
+    let mut pause = agentrun_fact_wire::follow::spread(MEMBERS_EVERY / 2, 1.0);
     loop {
         tokio::select! {
-            _ = tick.tick() => {}
+            () = tokio::time::sleep(pause) => {}
             () = stop.cancelled() => return,
         }
+        pause = members_pause(0);
         let Some(own) = endpoint.get() else { continue };
-        let mut cursor: Option<String> = None;
-        let mut entries = Vec::new();
-        let mut interests = {
+        let interests = {
             let run_dir = run_dir.clone();
             tokio::task::spawn_blocking(move || posted_interests(&run_dir))
                 .await
                 .unwrap_or_default()
         };
-        let mut covered: Option<Vec<internal::RangeDiscoveryCoverage>> = None;
-        let complete = loop {
-            let request = serde_json::json!({
-                "consumer_endpoint": own.endpoint_id,
-                "member_cursor": cursor,
-                "interests": std::mem::take(&mut interests),
-            });
-            let answer = client
-                .post("/internal/v1/artifacts/ranges:discover", &request)
-                .await;
-            let page: internal::RangeDiscoveryResponse = match answer {
-                Ok((status, body)) if status.is_success() => match serde_json::from_slice(&body) {
-                    Ok(page) => page,
-                    Err(error) => {
-                        tracing::warn!(%error, "the range members do not decode");
-                        break false;
-                    }
-                },
-                Ok((status, _)) => {
-                    tracing::debug!(%status, "the cell answered no range members");
-                    break false;
-                }
-                Err(error) => {
-                    tracing::debug!(%error, "the range members were not read");
-                    break false;
-                }
-            };
-            if covered.is_none() {
-                covered = Some(page.interests);
-            }
-            entries.extend(page.members.into_iter().map(|member| {
-                serde_json::json!({
-                    "endpoint": member.identity.endpoint_id,
-                    "node_instance": member.identity.node_instance_key,
-                    "expires_at": member.expires_at_unix_seconds,
-                })
-            }));
-            match page.next_member_cursor {
-                Some(next) => cursor = Some(next),
-                None => break true,
-            }
-        };
+        let (covered, read) =
+            read_members(&client, &own.endpoint_id, held.generation(), interests).await;
         // The hints of the answered interests, written when they changed.
         if let Some(covered) = covered.filter(|covered| !covered.is_empty()) {
             let record = hints_record(&covered);
@@ -933,37 +1105,20 @@ pub async fn keep_members(
                 }
             }
         }
-        if complete {
-            let mut keys: Vec<(String, String)> = entries
-                .iter()
-                .map(|entry| {
-                    (
-                        entry["endpoint"].as_str().unwrap_or_default().to_owned(),
-                        entry["node_instance"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_owned(),
-                    )
-                })
-                .collect();
-            keys.sort();
-            let now_unix = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |since| since.as_secs());
-            let earliest = entries
-                .iter()
-                .filter_map(|entry| entry["expires_at"].as_u64())
-                .min()
-                .unwrap_or(u64::MAX);
-            let last = written.as_ref().map(|(k, expiry)| (k.as_slice(), *expiry));
-            if !members_due(last, &keys, now_unix) {
-                continue;
-            }
-            let record = serde_json::json!({ "members": entries });
-            match agentrun_remote::records::store(&members, &record) {
-                Ok(()) => written = Some((keys, earliest)),
-                Err(error) => tracing::warn!(%error, "the range members were not written"),
-            }
+        let Some(read) = read else {
+            failed = failed.saturating_add(1);
+            pause = members_pause(failed);
+            continue;
+        };
+        failed = 0;
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        if let Some(record) = held.take(read, now_unix)
+            && let Err(error) = agentrun_remote::records::store(&members, &record)
+        {
+            held.not_written();
+            tracing::warn!(%error, "the range members were not written");
         }
     }
 }
@@ -1299,9 +1454,7 @@ impl agentrun_node_api::PolicySync for CellPolicySync {
         tenant: TenantId,
         required: Vec<internal::NetworkPolicyReference>,
         deadline: tokio::time::Instant,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = std::result::Result<(), String>> + Send + 'a>,
-    > {
+    ) -> PolicyRead<'a> {
         Box::pin(async move {
             tokio::time::timeout_at(
                 deadline,
@@ -1314,7 +1467,8 @@ impl agentrun_node_api::PolicySync for CellPolicySync {
                 ),
             )
             .await
-            .map_err(|_| format!("the sync of {tenant} took longer than the start's deadline"))?
+            .map_err(|_| format!("the sync of {tenant} took longer than the start's deadline"))??;
+            Ok(())
         })
     }
 
@@ -1323,20 +1477,18 @@ impl agentrun_node_api::PolicySync for CellPolicySync {
         tenant: TenantId,
         digest: &'a str,
         deadline: tokio::time::Instant,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = std::result::Result<(), String>> + Send + 'a>,
-    > {
+    ) -> PolicyRead<'a> {
         Box::pin(async move {
             let read = read_content(&self.client, &self.registration, &tenant, digest);
             let document = tokio::time::timeout_at(deadline, read)
                 .await
                 .map_err(|_| "its read took longer than the start's deadline".to_owned())??
-                .ok_or_else(|| "the cell keeps no such content".to_owned())?;
+                .ok_or_else(|| PolicyMiss::Absent("the cell keeps none".to_owned()))?;
             count_policy_read(PolicyReadSource::ControlPlane);
             self.catalog
                 .insert_document(digest, &document)
                 .map(drop)
-                .map_err(|error| error.to_string())
+                .map_err(|error| PolicyMiss::Unanswered(error.to_string()))
         })
     }
 }
@@ -1409,8 +1561,12 @@ async fn sync_held(
             }
             let answer = sync_answer(&body)?;
             let applied = catalog
-                .apply_sync(&tenant, &answer)
-                .map_err(|error| error.to_string())?;
+                .apply_sync(&tenant, &request, &answer)
+                .map_err(|error| {
+                    let refused = &agentrun_node::METRICS.network_policy_syncs_refused_total;
+                    refused.inc();
+                    error.to_string()
+                })?;
             if !applied.has_more {
                 break;
             }

@@ -26,7 +26,9 @@ pub struct BuiltToolkit {
     pub digest: String,
     /// Its size in bytes.
     pub size_bytes: u64,
-    /// The durable origin's key of the copy stored.
+    /// The durable origin that holds it.
+    pub origin_id: String,
+    /// The origin's key of the copy stored.
     pub origin: String,
 }
 
@@ -146,6 +148,7 @@ impl ToolkitBuilds {
                 status.state = internal::NodeToolkitBuildState::Ready;
                 status.digest = Some(built.digest);
                 status.size_bytes = Some(built.size_bytes);
+                status.origin_id = Some(built.origin_id);
                 status.origin = Some(built.origin);
             }
             Err(error) => {

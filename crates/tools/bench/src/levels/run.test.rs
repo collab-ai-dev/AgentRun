@@ -172,3 +172,103 @@ fn a_level_not_yet_ported_never_runs() {
             .starts_with("not yet ported: --level sandboxed-exec")
     );
 }
+
+/// A node that answers every create as `create` says, by its number from 0, and holds no warm
+/// stock. It answers `together` creates at once, when all of them came: a run sends no more
+/// creates after the first that failed. It serves as long as the test runs.
+fn node_answering(together: usize, create: fn(usize) -> (u16, String)) -> String {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let mut creates = 0;
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            let mut reader = BufReader::new(stream.unwrap());
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let line = line.trim().to_ascii_lowercase();
+                if let Some(value) = line.strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                if line.is_empty() {
+                    break;
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            let is_create = request.starts_with("POST /v1/sandboxes ");
+            let (status, body) = if is_create {
+                creates += 1;
+                create(creates - 1)
+            } else if request.starts_with("GET /v1/warm-profiles") {
+                (
+                    200,
+                    json!({"profiles": [], "next_cursor": null}).to_string(),
+                )
+            } else {
+                (204, String::new())
+            };
+            let head = format!(
+                "HTTP/1.1 {status} Answer\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            held.push((reader.into_inner(), head + &body));
+            if is_create && held.len() < together {
+                continue;
+            }
+            for (mut stream, answer) in held.drain(..) {
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+        }
+    });
+    endpoint
+}
+
+fn refusal(code: &str) -> String {
+    json!({"code": code, "message": "no", "request_id": "r-1"}).to_string()
+}
+
+#[test]
+fn a_run_that_creates_failed_says_how_many_were_refused_and_how_many_failed() {
+    let endpoint = node_answering(3, |n| match n {
+        0 => (429, refusal("rate_limited")),
+        1 => (503, refusal("overloaded")),
+        _ => (500, refusal("internal")),
+    });
+    let report = run(
+        &args(&[
+            "--endpoint",
+            &endpoint,
+            "--level",
+            "template",
+            "--concurrency",
+            "3",
+            "--samples",
+            "3",
+            "--warmup",
+            "0",
+        ]),
+        None,
+    )
+    .unwrap();
+    assert!(report.failure.is_some(), "a failed run says so");
+    assert_eq!(
+        report.creates,
+        CreateCounts {
+            answered: 0,
+            refused: 2,
+            failed: 1,
+        }
+    );
+    assert_eq!(report.authority, "not_authoritative");
+    assert_eq!(report.beside, None);
+    let written = serde_json::to_value(&report).unwrap();
+    assert_eq!(written["creates"]["refused"], 2);
+    assert_eq!(written["creates"]["failed"], 1);
+}

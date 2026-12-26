@@ -1,0 +1,53 @@
+# The desktop gateway of one host: `/etc/agentrun-desktop-gateway/gateway.toml`.
+#
+# Check it before a start: agentrun-desktop-gateway --check --config gateway.toml
+# `systemctl reload agentrun-desktop-gateway` reads the owner endpoints and `owner_ca_file` again; a
+# change of any other key needs a restart, and a reload that finds one is refused.
+
+# A loopback address: a proxy on this host ends HTTPS in front.
+listen = "127.0.0.1:2683"
+# The origin of the page as the browser writes it: no path, no default port.
+browser_origin = "https://desktop.example.net"
+# The page and its RDP client.
+assets_dir = "/usr/share/agentrun-desktop"
+
+# The nodes a browser may name. On a host that runs the public ingress, name its table instead, which
+# follows the cell: owner_table_file = "/var/lib/agentrun-ingress/nodes.json"
+owner_endpoints = [
+    "https://node-a-01.example.net:8443",
+    "https://node-a-02.example.net:8443",
+]
+# The authority of the owners' certificates; without it the host's roots count.
+owner_ca_file = "/etc/agentrun-desktop-gateway/owner-ca.pem"
+
+# `/metrics`, `/livez` and `/readyz`.
+metrics_listen = "127.0.0.1:2684"
+# A listener that other hosts reach needs the scraper's token, a secret file with one a line, or the
+# word that it is open.
+# metrics_token_file = "/etc/agentrun-desktop-gateway/metrics-scraper.token"
+# metrics_open = false
+# Whose `X-Forwarded-For` names the browser's address: the proxy in front. It must write the header
+# itself, not pass on what a browser sends.
+trusted_proxy_cidrs = ["127.0.0.0/8", "::1/128"]
+
+# Sessions of this replica, and of them those of one sandbox.
+max_connections = 128
+max_sessions_per_sandbox = 4
+# Sockets that have no accepted ticket yet; one browser address holds at most 4 of them.
+max_negotiating = 64
+
+# The owner's answer, with the wake of a paused sandbox.
+owner_timeout_secs = 60
+# Everything else before the first picture: the first frame, the guest's answers, its TLS.
+negotiation_timeout_secs = 20
+# One write to a browser or a guest.
+io_timeout_secs = 20
+# A ping goes out every `heartbeat_secs`, and a browser that says nothing for `silence_secs` is gone:
+# at least twice as long. A slow link answers late, after the pictures in front of the ping.
+heartbeat_secs = 20
+silence_secs = 90
+
+# A stop: serving on while the balancer learns of it, then taking no new session and keeping the old
+# ones, then closing them over a few seconds. The service manager must wait for the sum and 15 s.
+lame_duck_secs = 5
+session_drain_secs = 0

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How a node reads bytes it does not hold: source classes, local reads, the sparse cache, single crossing of a chunk, response pieces, miss widening and sequential streams, readahead, the request scheduler, source plans and racing, hedging one origin, stalled bodies, secondary limits, peer discovery and provider choice, holders a restore is told, a restore's files, invariants, failures and settings |
 | Owner area | artifacts |
 | Depends on | [artifacts/formats.md](formats.md#publication-chunk-and-sparse-chunk-record), [node/remote-process.md](../node/remote-process.md), [contracts/peer-transport.md](../contracts/peer-transport.md), [control-plane/facts.md](../control-plane/facts.md#peer-discovery) |
@@ -236,7 +236,7 @@ so the background fetches no faster than the disk takes runs.
 takes none. A doubled window with no room is cut to the first window; a window ahead with no room is
 cut or not asked. Nothing waits for room.
 
-11. **The startup floor follows the origin**: every `remote.floor_interval_ms` (200) it reads the p10
+11. **The startup floor follows the origin**: every 200 ms (`FLOOR_INTERVAL`) it reads the p10
 and p50 of the busiest origin's times to a first byte, and moves the floor only where it held a
 waiting startup request back while a guest read: a cut to 50 % where the p50 is past 300 % of the
 lowest p10 within 5 s, held for 2 s; otherwise a raise by 25 %. The floor stays within
@@ -339,13 +339,13 @@ length is a refusal. At most 5 redirects; the credential is dropped on a redirec
 
 The primary never waits on these; they bound optional work only.
 
-| Limit (`remote_read.limits`) | Default |
+| Limit (not built: no key sets one) | Value |
 |---|---|
-| `max_duplicate_requests` | 32 |
-| `secondary_bytes_per_second`, `secondary_burst_bytes` | 0 (unlimited) |
-| `max_discard_tasks` | 32 |
-| `max_discard_bytes` | 256 KiB |
-| `discard_deadline_ms` | 50 |
+| Duplicate requests at once | 32 |
+| Secondary bytes per second, and their burst | Unlimited |
+| Tasks that drain a losing body, at once | 32 |
+| What one of them reads at most | 256 KiB |
+| How long one of them runs at most | 50 ms |
 
 The adaptive policy samples every 5 s, needs 32 starts, suppresses after 3 low windows, cools down for
 15 s and probes twice; it changes optional concurrency only. **Losing bytes are discarded before any
@@ -401,8 +401,15 @@ latency starts neutral at 1 ms, and the bytes in flight keep two readers of one 
 every pool shares. A failed read cools the provider down for 1 s, doubling to 30 s. A provider that
 answers busy is passed over for 100 ms and counts as no failure; a busy answer to a background read
 passes it over for background reads only. A node has at most the reads in flight to one provider that
-the provider last granted it, and `remote_block.range_provider.concurrency_limit` (8) before the first
+the provider last granted it, and 8 before the first
 answer; a read past it is answered busy by the node itself, with no round trip.
+
+A background read that leads with a peer (`remote_read.background_peer_first`) is not answered busy: it waits for its place
+there, over a busy pass too, and goes to the origin once the provider served no read for 250 ms, or after 1 s in all. A restore names a whole memory at once, and
+without the wait all but its first eight reads would go to the origin. Once the provider answered a background read busy, these
+reads hold no more in flight than it had admitted then, and one more for each read it served since. A guest who comes to
+wait for such a read does not wait for the place: the read asks the origin at once. A provider that failed is not waited for. A
+fork's second node read 85 to 99 % of its 284 MB from the first so, and 9 % without the wait ([M-375](../provenance.md)).
 
 ### Holders a restore is told
 
@@ -565,9 +572,9 @@ member, whatever source a request names.
 | Every source fails | The read fails as unavailable, retryable; a restore's fetch removes its staging |
 | A write meets a full disk | A cache write counts a failure and the chunk is fetched again; a fill or a restore's fetch ends with an error |
 | A cached chunk fails its CRC32C | The record is cleared and the chunk is fetched again within the read's budget |
-| A span fails its format's own check (a frame's checksum) | The span is withdrawn (flights and records), read again from **remote sources only** under a validator, one attempt at a time with a backoff of 10 to 250 ms, within the original read's budget; only validated bytes are cached. A complete local copy of the object is then compared, and renamed aside and removed if it differs; the next fill brings it back. `remote.checksum_checked_formats` (false) adds a CRC check to formats that check themselves |
+| A span fails its format's own check (a frame's checksum) | The span is withdrawn (flights and records), read again from **remote sources only** under a validator, one attempt at a time with a backoff of 10 to 250 ms, within the original read's budget; only validated bytes are cached. A complete local copy of the object is then compared, and renamed aside and removed if it differs; the next fill brings it back. A format that checks itself gets no CRC check beside its own |
 | Discovery is unavailable | Origins and unexpired hints; members expire within 125 s |
-| A member expired, or joined and is not in the provider's view yet | The provider answers busy; the consumer passes it over for 100 ms |
+| A member expired, or joined or started again and is not in the provider's view yet | The provider answers busy; the consumer passes it over for 100 ms. A read with that one peer to ask (a handoff's round, a hold with one holder) asks again after 50 ms, doubling to 500 ms, until its deadline |
 | A root disagrees with the admitted artifact, manifest or chain | The read fails; it is never accepted from another source |
 | A guest's read fails or passes `remote_read.guest_read_deadline_secs` (30) | A served disk's block request answers an I/O error and the device serves on; a page fault (a pager, a mapped pmem device, a memory device under guest memory) cannot return an error, so the VM ends. A pause waits for a fault in progress, for up to the deadline |
 

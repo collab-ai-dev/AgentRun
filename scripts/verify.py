@@ -19,13 +19,17 @@ import importlib.util
 import json
 import os
 import re
+import resource
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SKIPPABLE = ("cargo-deny", "e2b-conformance", "doc-commands", "store-postgres")
 ENV = dict(os.environ, LC_ALL="C")
+# What the test programs may hold open, where the system lets them.
+OPEN_FILES = 65536
 
 
 class GateFailure(Exception):
@@ -239,12 +243,50 @@ def graph():
 # ---------------------------------------------------------------- gates
 
 
+def linked_modules(root):
+    """Where `node_modules` under `root` is a link: `npm ci` empties what is behind it."""
+    path = os.path.join(root, "node_modules")
+    if not os.path.islink(path):
+        return ""
+    return (
+        f"{path} is a symbolic link to {os.readlink(path)}: `npm ci` empties the directory behind "
+        "it, which belongs to another checkout. Remove the link; the gate installs the packages here"
+    )
+
+
+def installed_modules(root):
+    """Whether `node_modules` under `root` is what the lock file names. npm keeps a copy of the lock
+    in it, which it writes once an install is whole."""
+
+    def packages(*path):
+        try:
+            found = json.loads(read(os.path.join(root, *path))).get("packages", {})
+        except (OSError, ValueError):
+            return None
+        return {name: package for name, package in found.items() if name}
+
+    wanted = packages("package-lock.json")
+    return wanted is not None and wanted == packages("node_modules", ".package-lock.json")
+
+
 def gate_contracts():
     if not os.path.exists(os.path.join(ROOT, "package.json")):
         raise GateFailure("package.json is missing: the code generation toolchain is not set up")
+    with tempfile.TemporaryDirectory() as tmp:
+        os.symlink(os.path.join(tmp, "elsewhere"), os.path.join(tmp, "node_modules"))
+        prove(linked_modules, (tmp,), "linked node_modules")
+    with tempfile.TemporaryDirectory() as tmp:
+        with open(os.path.join(tmp, "package-lock.json"), "w", encoding="utf-8") as lock:
+            json.dump({"packages": {"": {}, "node_modules/a": {"version": "1.0.0"}}}, lock)
+        prove(lambda root: not installed_modules(root), (tmp,), "missing node_modules")
+    if refusal := linked_modules(ROOT):
+        raise GateFailure(refusal)
     if not have("npm"):
         raise GateFailure("npm is not installed")
-    run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+    # `npm ci` empties the directory first: one that is cut off, or that runs beside another gate,
+    # leaves none.
+    if not installed_modules(ROOT):
+        run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"])
     scripts = json.loads(read(os.path.join(ROOT, "package.json"))).get("scripts", {})
     for script in ("check:codegen", "test:codegen", "check:spec-routes", "check:generated-typescript"):
         if script in scripts:
@@ -476,7 +518,601 @@ def gate_metrics_text():
         raise GateFailure("a crate other than agentrun-metrics writes Prometheus HELP/TYPE lines: " + ", ".join(bad))
 
 
+METRIC_NAME = re.compile(r"\bagentrun_[a-z0-9_]+")
+
+
+def served_metric_names(files):
+    """The families that the code declares: a field of a collection under its prefix, and a name
+    that production code writes out."""
+    served = set()
+    for text in files:
+        served.update(re.findall(r'"(agentrun_[a-z0-9_]*[a-z0-9])"', text))
+        for m in re.finditer(r'#\[metrics\(prefix\s*=\s*"([^"]+)"\)\]', text):
+            struct = re.compile(r"\bstruct\s+\w+[^{;]*\{(.*?)^\s*\}", re.S | re.M).search(text, m.end())
+            if not struct:
+                continue
+            body = re.sub(r"//[^\n]*", "", struct.group(1))
+            field = r"((?:#\[(?:[^\[\]]|\[[^\]]*\])*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?([a-z_][a-z0-9_]*)\s*:(?!:)"
+            for attrs, name in re.findall(field, body):
+                given = re.search(r'\bname\s*=\s*"([^"]+)"', attrs)
+                served.add(m.group(1) + (given.group(1) if given else name))
+    return served
+
+
+def drill_metric_violations(scripts, served, crates):
+    """A drill that reads a metric nobody serves reads nothing, and either never passes or never fails."""
+    bad = []
+    for path, text in scripts:
+        for i, line in enumerate(text.split("\n")):
+            for name in METRIC_NAME.findall(line):
+                family = re.sub(r"_(?:bucket|sum|count)$", "", name)
+                if name in served or family in served or name in crates:
+                    continue
+                if name.endswith("_") and any(s.startswith(name) for s in served):
+                    continue
+                bad.append(f"{path}:{i + 1}: {name}")
+    return bad
+
+
+def gate_drill_metrics():
+    code = '#[metrics(prefix = "agentrun_x_")]\npub struct M {\n    /// Doc: text.\n    #[metric(name = "b_total")]\n    pub c: Counter,\n    pub d: Gauge<(), 1>,\n}\n'
+    served = served_metric_names([code])
+    if served != {"agentrun_x_b_total", "agentrun_x_d"}:
+        raise GateFailure(f"the drill metrics check reads the planted collection as {sorted(served)}")
+    prove(drill_metric_violations, ([("x.sh", "grep agentrun_x_c x.prom")], served, set()), "drill metrics")
+    files = []
+    for crate in workspace().values():
+        files += [read(p) for p in rust_files(crate.dir, include_tests=False)]
+    crates = {name.replace("-", "_") for name in workspace()}
+    scripts = [
+        (os.path.join("scripts", name), read(os.path.join(ROOT, "scripts", name)))
+        for name in sorted(os.listdir(os.path.join(ROOT, "scripts")))
+        if name.endswith((".sh", ".py")) and name != "verify.py"
+    ]
+    bad = drill_metric_violations(scripts, served_metric_names(files), crates)
+    if bad:
+        raise GateFailure("a script reads a metric that no code declares: " + ", ".join(bad))
+
+
+# What reads a process's log in a drill: a helper that takes the text after the log it reads, or a
+# grep on a line that names such a log.
+LOG_HELPERS = r"\b(?:node_lines|mc_log_has|mc_logs_have|api_log_count|api_log_names|log_count|stops_of)\b"
+LOG_ARGUMENT = r"""(?:\s+(?:"\$\([^()]*(?:\([^()]*\))?[^()]*\)"|"\$[^"]*"|\$\{?\w+\}?|\d+|-\S+))*\s+(?:"([^"$]*)"|'([^']*)')"""
+LOG_READ = re.compile(LOG_HELPERS + LOG_ARGUMENT)
+LOG_GREP = re.compile(r"\bgrep\b" + LOG_ARGUMENT)
+LOG_NAMED = re.compile(r"\bacc_log_plain\b|\b(?:node|remote|net|api)_log\b")
+
+
+def drill_log_violations(scripts, written):
+    """A drill that looks for a line which no process writes waits for nothing, and fails or, where
+    it wants the line absent, always passes. Judged are texts of two words and more; a pattern, and
+    a text with numbers in it, is judged piece by piece."""
+    bad = []
+    for path, text in scripts:
+        for i, line in enumerate(text.split("\n")):
+            if line.lstrip().startswith("#"):
+                continue
+            read_for = LOG_READ.findall(line)
+            if LOG_NAMED.search(line):
+                read_for += LOG_GREP.findall(line)
+            for double, single in read_for:
+                for piece in re.split(r"[\\^$.*+?|()\[\]{}\d]+", double or single):
+                    piece = piece.strip(" :")
+                    if len(re.findall(r"[A-Za-z]{2,}", piece)) >= 2 and "=" not in piece and piece not in written:
+                        bad.append(f"{path}:{i + 1}: {piece}")
+    return bad
+
+
+def gate_drill_logs():
+    planted = [("x.sh", 'mc_log_has "$(node_log 0)" "a line nobody writes" || x\n')]
+    prove(drill_log_violations, (planted, 'info!("a line somebody writes")'), "drill logs")
+    grepped = [("x.sh", "n=\"$(acc_log_plain \"$(api_log)\" | grep -cF 'a line nobody writes')\"\n")]
+    prove(drill_log_violations, (grepped, ""), "drill logs")
+    if drill_log_violations(planted + grepped, 'info!("a line nobody writes")'):
+        raise GateFailure("the drill logs check refuses a line that the code writes")
+    written = []
+    for crate in workspace().values():
+        written += [read(p) for p in rust_files(crate.dir, include_tests=False)]
+    # A text that goes on in the next line of its source is one text.
+    written = re.sub(r"\\\n\s*", "", "\n".join(written))
+    scripts = [
+        (os.path.join("scripts", name), read(os.path.join(ROOT, "scripts", name)))
+        for name in sorted(os.listdir(os.path.join(ROOT, "scripts")))
+        if name.endswith(".sh")
+    ]
+    bad = drill_log_violations(scripts, written)
+    if bad:
+        raise GateFailure("a drill looks in a log for a text that no code writes: " + "; ".join(bad))
+
+
+# A backticked name in a page is read as a setting when it stands under a section of a configuration
+# file, or ends in a unit.
+SETTING_SECTIONS = (
+    "node|api|tls|auth|machine|diagnostics|capacity|lifecycle|classes|warm|hydration|publication|snapshot|vmm|cpu|remote"
+    "|remote_block|remote_memory|remote_read|pool|network|mounts|artifact_storage|template|migration|replica|reclaim|store"
+    "|redis|placement|rate_limits|restore|metrics|admin|collector|e2b|tenant|local_cow"
+)
+SETTING_UNITS = "secs|seconds|second|ms|us|ns|minutes|hours|days|bytes|kib|mib|gib|percent|permille|ratio|fraction"
+SETTING_PAGES = ("artifacts", "control-plane", "guest", "inventories/settings.md", "lifecycle", "node", "operations", "security", "vmm")
+
+
+def setting_violations(pages, known):
+    """A setting on a page that no code reads: a file that sets it does not start, and an operator
+    believes in a bound that nothing keeps."""
+    name = re.compile(r"((?:[a-z][a-z0-9_]*\.)*)([a-z][a-z0-9_]*)(?:\s*=.*)?")
+    bad = []
+    for path, text in pages:
+        for i, line in enumerate(text.split("\n")):
+            for token in re.findall(r"`([^`]+)`", line):
+                m = name.fullmatch(token)
+                if not m or m.group(2) in known or m.group(2).startswith("agentrun_"):
+                    continue
+                prefix, last = m.groups()
+                setting = re.match(rf"(?:{SETTING_SECTIONS})\.", prefix) or re.search(rf"_(?:{SETTING_UNITS})$", last)
+                # A file's name has a dot too; the text says of a refused key that it is.
+                if not setting or os.path.splitext(token)[1] in SETTING_FILE_TYPES or "refused" in line:
+                    continue
+                bad.append(f"{path}:{i + 1}: {token}")
+    return bad
+
+
+FLAG = re.compile(
+    r"#\[arg\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)\]\s*(?:(?:///[^\n]*|#\[[^\n]*\])\s*)*(?:pub(?:\([a-z]+\))?\s+)?([a-z_0-9]+)\s*:",
+    re.S,
+)
+# A page that lists every flag of a program in tables, and the crate of that program.
+FLAG_PAGES = {"docs/control-plane/workers.md": "agentrun-cp-admin"}
+# The programs that an operator starts: each flag of theirs is on some page.
+FLAG_CRATES = ("crates/control-plane/", "crates/data-plane/", "crates/runtime/")
+# Programs for those who work on this repository.
+FLAG_CRATES_LEFT_OUT = ("agentrun-cp-sim",)
+
+
+def flags_of(text):
+    """The options that a program declares, each with its default where the source gives a plain one."""
+    flags = {}
+    for options, field in FLAG.findall(text):
+        long = re.search(r'\blong\b(?:\s*=\s*"([^"]+)")?', options)
+        if not long:
+            continue
+        default = re.search(r'\bdefault_value(?:_t)?\s*=\s*("[^"]*"|[0-9][0-9_.]*)(?=\s*(?:,|$))', options)
+        flags[(long.group(1) or field).replace("-", "_")] = default and default.group(1).replace("_", "").strip('"')
+    return flags
+
+
+def flag_table(text):
+    """The flags in the first column of a page's tables headed `Flag`, each with the default beside it."""
+    listed, columns = {}, None
+    for line in text.split("\n"):
+        cells = [c.strip() for c in line.strip().strip("|").split("|")] if line.startswith("|") else None
+        if cells is None:
+            columns = None
+        elif columns is None:
+            columns = cells
+        elif columns[0] == "Flag" and not set(line) <= set("|-: "):
+            names = [n.lstrip("-").replace("-", "_") for n in re.findall(r"`([^`]+)`", cells[0])]
+            defaults = re.sub(r"\([^)]*\)|`", "", cells[1]) if columns[1] == "Default" else ""
+            defaults = [d.strip() for d in re.sub(r"(?<=\d),(?=\d{3}\b)", "", defaults).split(",")]
+            for i, name in enumerate(names):
+                listed[name] = defaults[i] if len(defaults) == len(names) else None
+    return listed
+
+
+def flag_page_violations(page, flags):
+    """Where a page that lists a program's flags and the program differ, in either direction."""
+    listed = flag_table(page)
+    bad = [f"it lists `{name}`, which the program does not take" for name in sorted(set(listed) - set(flags))]
+    for name, default in sorted(flags.items()):
+        if name not in listed:
+            # One that is named beside the table with its own spelling is on the page too.
+            if not re.search(rf"(?<![\w-])--{name.replace('_', '-')}(?![\w-])", page):
+                bad.append(f"it does not name --{name.replace('_', '-')}")
+        elif default is not None and listed[name] is not None and not same_default(listed[name], default):
+            bad.append(f"it says {listed[name]} for `{name}`, and the default is {default}")
+    return bad
+
+
+def same_default(said, default):
+    try:
+        return float(said) == float(default)
+    except ValueError:
+        return said == default
+
+
+def undocumented_flags(flags, pages):
+    """The flags that no page names, neither as an option nor as a setting."""
+    text = "\n".join(pages)
+    named = set(re.findall(r"(?<![\w-])--([a-z][a-z0-9-]*[a-z0-9])", text))
+    named = {n.replace("-", "_") for n in named} | set(re.findall(r"`(?:[a-z0-9_]+\.)*([a-z][a-z0-9_]*)`", text))
+    return sorted(set(flags) - named)
+
+
+def check_flag_pages(crates):
+    code = (
+        '#[arg(long, default_value_t = 1_000)]\n/// Doc.\npub first_ms: u64,\n'
+        '#[arg(long = "second", conflicts_with_all = ["a", "b"])]\npub other: bool,\n#[arg(short)]\nx: bool,\n'
+    )
+    flags = flags_of(code)
+    page = "| Flag | Default | Meaning |\n|---|---|---|\n| `first_ms`, `second` | {} | x |\n"
+    if flags != {"first_ms": "1000", "second": None} or flag_page_violations(page.format("1,000, none"), flags):
+        raise GateFailure(f"the check of flags reads the planted program as {flags}")
+    prove(flag_page_violations, (page.format("2,000, none"), flags), "changed default")
+    renamed = flag_page_violations(page.replace("second", "third").format("1,000, none"), flags)
+    if len(renamed) != 2:
+        raise GateFailure(f"the check of flags reads a planted page that names another flag as {renamed}")
+    prove(undocumented_flags, (flags, ["`--first-ms` and seconds"]), "undocumented flag")
+    pages = [read(os.path.join(b, f)) for b, _, fs in os.walk(os.path.join(ROOT, "docs")) for f in fs if f.endswith(".md")]
+    bad = []
+    for name, crate in sorted(crates.items()):
+        where = os.path.relpath(crate.dir, ROOT) + "/"
+        if not where.startswith(FLAG_CRATES) or name in FLAG_CRATES_LEFT_OUT:
+            continue
+        flags = {}
+        for path in rust_files(crate.dir, include_tests=False):
+            flags.update(flags_of(read(path)))
+        bad += [f"no page names --{flag.replace('_', '-')} of {name}" for flag in undocumented_flags(flags, pages)]
+        for page in (page for page, of in FLAG_PAGES.items() if of == name):
+            bad += [f"{page}: {text}" for text in flag_page_violations(read(os.path.join(ROOT, page)), flags)]
+    if bad:
+        raise GateFailure("the pages and the flags of a program differ: " + "; ".join(bad))
+
+
+SETTING_FILE_TYPES = {f".{t}" for t in "rs toml json md sh py sock service socket yaml yml slice scope target sqlite log key crt pem".split()}
+
+
+def gate_documented_settings():
+    planted = [("x.md", "`made_up_secs` (5), `node.made_up` and `node.real_ms`; `node.toml`, `other.made_up`\n")]
+    found = setting_violations(planted, {"real_ms"})
+    if len(found) != 2:
+        raise GateFailure(f"the documented settings check reads the planted page as {found}")
+    known = set()
+    listed = subprocess.run(
+        ["git", "ls-files", "crates", "deploy", "specs", "sdk"], cwd=ROOT, stdout=subprocess.PIPE, text=True, check=True
+    ).stdout.splitlines()
+    for path in listed:
+        if path.endswith((".rs", ".toml", ".yaml", ".yml", ".json", ".proto", ".env")) and not (
+            path.endswith(".test.rs") or "/tests/" in path or "/benches/" in path
+        ):
+            full = os.path.join(ROOT, path)
+            if os.path.isfile(full):
+                known.update(re.findall(r"[a-z][a-z0-9_]*", read(full)))
+    pages = []
+    for place in SETTING_PAGES:
+        full = os.path.join(ROOT, "docs", place)
+        files = [full] if os.path.isfile(full) else [os.path.join(b, f) for b, _, fs in os.walk(full) for f in sorted(fs)]
+        # The page of the metrics leaves their common prefix out; the gate of the drills knows them.
+        pages += [(os.path.relpath(f, ROOT), read(f)) for f in files if f.endswith(".md") and not f.endswith("operations/metrics.md")]
+    check_flag_pages(workspace())
+    bad = setting_violations(pages, known)
+    if bad:
+        raise GateFailure(
+            "a page names a setting that no code reads (name the constant, or say that it is not built): " + ", ".join(bad)
+        )
+
+
+# The programs whose files the judge reads, and the sections a page may name a setting under.
+DEFAULT_PROGRAMS = ("node", "api-server", "collector", "admin-worker")
+SETTING_ALIASES = {"api": ("api_server", "placement")}
+SIZES = {"KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30, "TiB": 1 << 40}
+TIMES = {"ms": 1, "s": 1_000, "min": 60_000, "h": 3_600_000}
+
+
+def cell_parts(cell):
+    """A cell's parts between commas, but for the commas of a number, of a list and of code."""
+    parts, depth, code, part = [], 0, False, ""
+    for i, c in enumerate(cell):
+        code ^= c == "`"
+        depth += (c in "[({") - (c in "])}") if not code else 0
+        if c in ",;" and depth == 0 and not code and not re.match(r"\d{3}(?!\d)", cell[i + 1 :]):
+            parts.append(part.strip())
+            part = ""
+        else:
+            part += c
+    return parts + [part.strip()]
+
+
+def cell_settings(cell):
+    """The settings a cell names in full: one without a dot lies beside the one before it."""
+    names, section = [], ""
+    for code in re.findall(r"`([^`]+)`", re.sub(r"\([^)]*\)", "", cell)):
+        some = re.fullmatch(r"(.*)\{([^}]*)\}", code)
+        for name in [some.group(1) + n.strip() for n in some.group(2).split(",")] if some else [code]:
+            name = name.lstrip(".")
+            if "." in name:
+                section = name.rsplit(".", 1)[0] + "."
+            names.append(name if "." in name else section + name)
+    return names
+
+
+def toml_default(setting, text):
+    """The default a page states, as the file spells it; None for one that is a sentence."""
+    text = text.strip()
+    code = re.fullmatch(r"`([^`]*)`", text)
+    if code:
+        value = code.group(1)
+        if "<" in value or not value:
+            return None
+        literal = re.fullmatch(r'true|false|\[[\["\d].*\]|\[\]|".*"|-?\d+(?:\.\d+)?', value)
+        return value if literal else json.dumps(value)
+    # `0 = built-in`: what the file holds, and what it stands for.
+    text = re.sub(r"^(\d+) = .*", r"\1", text)
+    if text in ("true", "false"):
+        return text
+    if text in ("on", "off"):
+        return json.dumps(text)
+    number = re.fullmatch(r"(\d[\d,]*(?:\.\d+)?)(?: (KiB|MiB|GiB|TiB|ms|s|min|h))?", text)
+    if not number:
+        return None
+    value, unit = number.group(1).replace(",", ""), number.group(2)
+    if unit is None:
+        return value
+    if unit in SIZES:
+        per = next((SIZES[k] for k in SIZES if setting.endswith(f"_{k.lower()}")), 1)
+        exact = float(value) * SIZES[unit] / per
+    else:
+        ends = {"_ms": 1, "_secs": 1_000, "_hours": 3_600_000}
+        per = next((ends[k] for k in ends if setting.endswith(k)), None)
+        if per is None:
+            return None
+        exact = float(value) * TIMES[unit] / per
+    return str(int(exact)) if exact == int(exact) else str(exact)
+
+
+def stated_defaults(pages):
+    """Every setting that a table of a page states a default for: (where, setting, TOML value)."""
+    stated = []
+    for path, text in pages:
+        columns = None
+        for number, line in enumerate(text.split("\n"), 1):
+            if not line.startswith("|"):
+                columns = None
+                continue
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if columns is None:
+                columns = cells
+                continue
+            if columns[0] not in ("Key", "Setting", "Flag") or "Default" not in columns or set(line) <= set("|-: "):
+                continue
+            # The admin worker is the program that takes its settings as flags.
+            names = [f"admin.{n}" if columns[0] == "Flag" else n for n in cell_settings(cells[0])]
+            if "(start value" in cells[columns.index("Default")]:
+                continue  # Where a team starts: the program has none.
+            # What follows a colon, or stands in brackets, says more of the default.
+            said = re.sub(r"\s*\([^()]*(?:\([^()]*\)[^()]*)*\)", "", cells[columns.index("Default")])
+            said = cell_parts(said.split(": ")[0])
+            if len(said) != len(names):
+                continue
+            for name, one in zip(names, said):
+                value = toml_default(name, one)
+                if value is not None and re.fullmatch(r"[a-z0-9_]+(?:\.[a-z0-9_]+)+", name):
+                    stated.append((f"{path}:{number}", name, value))
+    return stated
+
+
+def spellings(setting):
+    """How a program's file may name a setting of a page, which may put the program before it."""
+    section, rest = setting.split(".", 1)
+    names = [setting] + ([rest] if "." in rest else [])
+    return names + [f"{other}.{rest}" for other in SETTING_ALIASES.get(section, ())]
+
+
+def default_violations(stated, judge):
+    """The settings that a program takes and that no program has the stated default of, and those that
+    the operator's pages state and no program takes: a file that sets one does not start."""
+    asked = [(program, name, value) for _, setting, value in stated for name in spellings(setting) for program in DEFAULT_PROGRAMS]
+    answers = dict(zip(asked, judge([f"{program}\t{name} = {value}" for program, name, value in asked])))
+    bad, held = [], 0
+    for where, setting, value in stated:
+        said = {answers[(program, name, value)].split(" ")[0] for name in spellings(setting) for program in DEFAULT_PROGRAMS}
+        held += "default" in said
+        if "default" not in said and "other" in said:
+            bad.append(f"{where} says {value} for `{setting}`")
+        elif where.startswith("docs/operations/") and said == {"unknown"}:
+            bad.append(f"{where} names `{setting}`, which no program's file takes")
+    return bad, held
+
+
+def gate_documented_defaults():
+    def judge(lines):
+        command = ["cargo", "run", "--locked", "--quiet", "-p", "agentrun-bench", "--example", "documented-defaults"]
+        done = subprocess.run(command, cwd=ROOT, input="".join(f"{x}\n" for x in lines), stdout=subprocess.PIPE, text=True)
+        answers = done.stdout.splitlines()
+        if done.returncode != 0 or len(answers) != len(lines):
+            raise GateFailure(f"the judge of the defaults answers {len(answers)} of {len(lines)} lines")
+        return answers
+
+    # One setting of each program at least: a file that lacks what its program needs answers nothing.
+    page = (
+        "| Key | Default |\n|---|---|\n| `placement.ticket_fanout`, `large_ticket_fanout` | 3, {} (at most 64) |\n"
+        "| `artifact_storage.origin.part_bytes` | 0 = 16 MiB |\n| `collector.interval_secs` | 600: a pass |\n\n"
+        "| Flag | Default |\n|---|---|\n| `interval_secs` | 5 |\n"
+    )
+    good, held = default_violations(stated_defaults([("x.md", page.format("8"))]), judge)
+    wrong, _ = default_violations(stated_defaults([("x.md", page.format("9"))]), judge)
+    nobody = "| Key | Default |\n|---|---|\n| `operations.made_up_secs` | 5 |\n"
+    unknown, _ = default_violations(stated_defaults([("docs/operations/x.md", nobody)]), judge)
+    if good or held != 5 or wrong != ["x.md:3 says 9 for `placement.large_ticket_fanout`"] or len(unknown) != 1:
+        raise GateFailure(f"the check of the defaults reads its planted pages as {good}, {held}, {wrong} and {unknown}")
+    docs = text_files(["docs"])
+    stated = stated_defaults([(os.path.relpath(p, ROOT), read(p)) for p in docs if p.endswith(".md")])
+    bad, held = default_violations(stated, judge)
+    print(f"  {held} of {len(stated)} stated defaults are the default of a program's file")
+    if bad:
+        raise GateFailure("a page and the programs' files differ: " + "; ".join(bad))
+
+
+# Which crate serves an operation of a contract: by the document, and by the credential it names in the
+# internal one.
+CONTRACT_SERVERS = {
+    ("public", None): "agentrun-cp-api",
+    ("e2b", None): "agentrun-cp-e2b",
+    ("internal", "internalBearer"): "agentrun-cp-store",
+    ("internal", "nodeControl"): "agentrun-node-api",
+    ("internal", None): "agentrun-cp-api",
+}
+# The crates that serve a contract's routes, and the documents they serve them from.
+ROUTE_CRATES = {
+    "agentrun-cp-api": ("public", "internal"),
+    "agentrun-cp-e2b": ("e2b",),
+    "agentrun-cp-store": ("internal",),
+    "agentrun-node-api": ("public", "internal"),
+}
+# Served and in no contract, each with its reason. A line goes when its route does.
+ROUTES_WITHOUT_CONTRACT = {
+    ("agentrun-cp-api", "GET", "/healthz"): "a probe",
+    ("agentrun-cp-api", "GET", "/readyz"): "a probe",
+    ("agentrun-cp-store", "GET", "/healthz"): "a probe",
+    ("agentrun-cp-store", "GET", "/readyz"): "a probe",
+    ("agentrun-node-api", "GET", "/livez"): "a probe",
+    ("agentrun-node-api", "GET", "/readyz"): "a probe",
+    ("agentrun-node-api", "GET", "/metrics"): "the scrape of a node, behind its control token",
+    ("agentrun-node-api", "GET", "/v1/info"): "the operator's own route of one node, behind the admin token",
+    ("agentrun-node-api", "POST", "/v1/drain"): "the operator's own route of one node, behind the admin token",
+    ("agentrun-node-api", "DELETE", "/v1/drain"): "the operator's own route of one node, behind the admin token",
+    ("agentrun-node-api", "PUT", "/v1/templates/{}"): "the operator's own route of one node, behind the admin token",
+    ("agentrun-node-api", "POST", "/v1/templates/{}/startup"): "the operator's own route of one node, behind the admin token",
+    ("agentrun-cp-e2b", "ANY", "/sandboxes/metrics"): "refused: the team metrics of the E2B client",
+}
+
+
+def contract_operations(text):
+    """The operations of a contract: (method, path with `{}` for each parameter, verb after the last
+    one, credential). The documents are written in one fixed form."""
+    found, path = [], None
+    for line in text.split("\n"):
+        if line == "components:":
+            break
+        if m := re.fullmatch(r"  (/\S*):", line):
+            path = m.group(1)
+        elif m := re.fullmatch(r"    (get|put|post|patch|delete):", line):
+            bare, _, verb = path.rpartition("}:") if "}:" in path else (path, "", "")
+            shape = re.sub(r"\{[^}]*\}", "{}", bare + ("}" if verb else ""))
+            found.append([m.group(1).upper(), shape, verb, None])
+        elif (m := re.fullmatch(r"        - \{(\w+): \[\]\}", line)) and found:
+            found[-1][3] = m.group(1)
+    return [tuple(f) for f in found]
+
+
+def served_routes(files):
+    """The routes that a crate's sources declare: (method, path with `{}`), and the verbs it names."""
+    texts = [text for _, text in files]
+    consts = dict(m for t in texts for m in re.findall(r'const (\w+): &str = "(/[^"]*)"', t))
+    served = set()
+    for text in texts:
+        for m in re.finditer(r'\b(GET|PUT|POST|PATCH|DELETE) "(/[^"]+)"', text):
+            served.add((m.group(1), m.group(2)))
+        for m in re.finditer(r"\.route\(\s*", text):
+            depth, end = 1, m.end()
+            while depth and end < len(text):
+                depth += {"(": 1, ")": -1}.get(text[end], 0)
+                end += 1
+            call = text[m.end() : end - 1]
+            if call == "path, methods" and any("routes! {" in t for t in texts):
+                continue  # The store's router walks its table, whose lines are read above.
+            if named := re.match(r"(\w+)::(\w+)\.path\(\)", call):
+                arm = re.search(rf'\b{named.group(1)}::{named.group(2)}\b[^"]*=> "(/[^"]*)"', "\n".join(texts))
+                path = arm and arm.group(1)
+            elif quoted := re.match(r'"(/[^"]*)"', call):
+                path = quoted.group(1)
+            else:
+                path = consts.get(re.match(r"\w*", call).group(0))
+            if path is None:
+                raise GateFailure(f"a route's path does not read: {call[:80]!r}")
+            for method in re.findall(r"\b(get|put|post|patch|delete|any)(?:::<[^>]*>)?\(", call.partition(",")[2]):
+                served.add((method.upper(), path))
+    return {(method, re.sub(r"\{[^*}][^}]*\}", "{}", path)) for method, path in served}
+
+
+def route_violations(contracts, crates, allowed):
+    """`contracts`: document -> operations; `crates`: crate -> (its routes, its source). An operation
+    with no handler, a verb no handler knows, and a route no contract names."""
+    bad = []
+    for document, operations in contracts.items():
+        for method, shape, verb, credential in operations:
+            crate = CONTRACT_SERVERS.get((document, credential)) or CONTRACT_SERVERS[(document, None)]
+            routes, source = crates[crate]
+            name = f"{method} {shape}{':' + verb if verb else ''}"
+            if (method, shape) not in routes:
+                bad.append(f"{crate} serves no {name} of {document}.yaml")
+            elif verb and f'"{verb}"' not in source:
+                bad.append(f"{crate} knows no verb of {name} of {document}.yaml")
+    for crate, (routes, _) in crates.items():
+        shapes = {(m, s) for document in ROUTE_CRATES[crate] for m, s, _, _ in contracts[document]}
+        for method, path in sorted(routes):
+            if (crate, method, path) in allowed:
+                continue
+            stem = path.partition("{*")[0]
+            known = any(
+                (method in ("ANY", m)) and (s == path or ("{*" in path and s.startswith(stem))) for m, s in shapes
+            )
+            if not known:
+                bad.append(f"{crate} serves {method} {path}, which no contract names")
+    for crate, method, path in allowed:
+        if crate in crates and (method, path) not in crates[crate][0]:
+            bad.append(f"{crate} serves {method} {path} no more: its line is left over")
+    return bad
+
+
+def gate_contract_routes():
+    spec = "paths:\n  /v1/a/{id}:go:\n    post:\n        - {tenantBearer: []}\n  /v1/b:\n    get:\ncomponents:\n"
+    code = 'Router::new().route("/v1/a/{target}", post(act::<D>)).route(B, get(b));\nconst B: &str = "/v1/b";\nmatch v { "go" => x }'
+    empty = {"public": [], "internal": [], "e2b": []}
+
+    def planted(spec, code):
+        crates = {c: (set(), "") for c in ROUTE_CRATES}
+        crates["agentrun-cp-api"] = (served_routes([("x.rs", code)]), code)
+        return ({**empty, "public": contract_operations(spec)}, crates, {})
+
+    if found := route_violations(*planted(spec, code)):
+        raise GateFailure(f"the contract routes check refuses a sound router: {found}")
+    prove(route_violations, planted(spec.replace("/v1/b", "/v1/c"), code), "contract routes (a path nobody serves)")
+    prove(route_violations, planted(spec.replace("get:", "put:"), code), "contract routes (a method nobody serves)")
+    prove(route_violations, planted(spec.replace(":go:", ":stop:"), code), "contract routes (a verb nobody knows)")
+    prove(route_violations, planted(spec, code + '\nr.route("/v1/z", get(z))'), "contract routes (a route in no contract)")
+    contracts = {
+        name: contract_operations(read(os.path.join(ROOT, "specs", "openapi", f"{name}.yaml"))) for name in ("public", "internal", "e2b")
+    }
+    crates = {}
+    for name in ROUTE_CRATES:
+        files = [(p, read(p)) for p in rust_files(os.path.join(workspace()[name].dir, "src"), include_tests=False)]
+        crates[name] = (served_routes(files), "\n".join(text for _, text in files))
+    bad = route_violations(contracts, crates, ROUTES_WITHOUT_CONTRACT)
+    if bad:
+        raise GateFailure("; ".join(bad))
+
+
+# The processes that call the store, the nodes and the API servers over their internal routes.
+PATH_CALLERS = ("agentrun-cp-api", "agentrun-cp-admin", "agentrun-cp-collector")
+
+
+def peer_path_violations(files):
+    """A path of an internal route written into a string that a value formats: a value that holds
+    `?` or `#` moves the caller's tenant out of the query."""
+    bad = []
+    for path, text in files:
+        for m in re.finditer(r'(?:format|write)!\s*\([^"]*"[^"]*/internal/v1[^"]*"', text):
+            if "{" in m.group(0):
+                bad.append(f"{path}:{text.count(chr(10), 0, m.start()) + 1}")
+    return bad
+
+
+def gate_peer_paths():
+    prove(peer_path_violations, ([("x.rs", 'let p = format!("/internal/v1/artifacts/{id}?reader={}", t);')],), "peer paths")
+    prove(peer_path_violations, ([("x.rs", 'let u = format!(\n    "{}/internal/v1/x", base);')],), "peer paths")
+    files = []
+    for name in PATH_CALLERS:
+        crate = workspace().get(name)
+        if crate:
+            files += [(p, read(p)) for p in rust_files(os.path.join(crate.dir, "src"), include_tests=False)]
+    bad = peer_path_violations(files)
+    if bad:
+        raise GateFailure("a peer's path is written with format! (build it with InternalPath): " + ", ".join(bad))
+
+
 TIME_HINT_ALLOWED = {"agentrun-identity"}
+# Whether a node table is new enough to prove that a sandbox has no node: it chooses between "absent"
+# and "ask again".
+TIME_HINT_READER = os.path.join("crates", "control-plane", "api", "src", "registry.rs")
 
 
 def time_hint_violations(files):
@@ -489,7 +1125,11 @@ def gate_launch_and_time_hints():
     for crate in workspace().values():
         if crate.name in TIME_HINT_ALLOWED:
             continue
-        files += [(p, read(p)) for p in rust_files(crate.dir, include_tests=False)]
+        files += [
+            (p, read(p))
+            for p in rust_files(crate.dir, include_tests=False)
+            if not p.endswith(TIME_HINT_READER)
+        ]
     bad = time_hint_violations(files)
     # The launch crate performs no I/O, reads no clock and spawns nothing.
     launch = workspace().get("agentrun-launch")
@@ -519,6 +1159,79 @@ def text_files(paths):
             dirs[:] = [d for d in dirs if d not in ("target", "node_modules", ".git")]
             for f in files:
                 yield os.path.join(base, f)
+
+
+# A number that stands in more than one place: what it bounds, the constant that says it (its file
+# and the pattern of its value), and each other place, where every match must be that value.
+RESTART_IN_CONTRACTS = r"\n    RestartApplicationRequest:\n(?:      .*\n)*? +timeout_ms: \{[^}]*maximum: (\d+)\}"
+LIFE_IN_CONTRACTS = r"\b(?:idle_timeout_secs: \{|ttl_secs: \{type: \[integer, \"null\"\],)[^}]*maximum: (\d+)\}"
+STARTUPS_IN_CONTRACTS = r"\bstartup(?:s|_artifacts):\n +type: array\n +maxItems: (\d+)"
+SHARED_NUMBERS = [
+    (
+        "the longest application restart, in milliseconds",
+        ("crates/control-plane/api/src/nodes.rs", r"\bAPPLICATION_RESTART_MAX: Duration = Duration::from_millis\(([\d_]+)\)"),
+        [
+            ("crates/control-plane/api/src/wait.rs", r"\bRESTART_MAX: Duration = Duration::from_millis\(([\d_]+)\)"),
+            ("crates/runtime/node/src/entry/environment.rs", r"\bMAX_RESTART: Duration = Duration::from_millis\(([\d_]+)\)"),
+            ("specs/openapi/public.yaml", RESTART_IN_CONTRACTS),
+            ("specs/openapi/internal.yaml", RESTART_IN_CONTRACTS),
+            ("specs/json/agent-operations.schema.json", r'"wait_ms": \{\s*"type": "integer",\s*"minimum": 100,\s*"maximum": (\d+)'),
+        ],
+    ),
+    (
+        "the longest life of a sandbox, in seconds",
+        ("crates/common/domain/src/limits.rs", r"\bTTL_SECS_MAX: u64 = ([\d_]+);"),
+        [
+            ("specs/openapi/public.yaml", LIFE_IN_CONTRACTS),
+            ("specs/openapi/internal.yaml", LIFE_IN_CONTRACTS),
+            ("specs/openapi/e2b.yaml", r"\n    NewSandbox:\n(?:      .*\n)*? +timeout:\n(?:          .*\n)*? +maximum: (\d+)"),
+        ],
+    ),
+    (
+        "the startup checkpoints of a template version",
+        ("crates/control-plane/store/src/logic/templates.rs", r"\bSTARTUPS_MAX: usize = ([\d_]+);"),
+        [
+            ("specs/openapi/public.yaml", STARTUPS_IN_CONTRACTS),
+            ("specs/openapi/internal.yaml", STARTUPS_IN_CONTRACTS),
+        ],
+    ),
+    (
+        "the shortest replica period, in seconds",
+        ("crates/runtime/node-api/src/mobility.rs", r"\bMIN_REPLICA_PERIOD_SECS: u64 = ([\d_]+);"),
+        [("specs/openapi/internal.yaml", r"\bReplicaPeriodSecs: \{type: integer, format: int64, minimum: (\d+)\}")],
+    ),
+]
+
+
+def unequal_numbers(rows, text_of):
+    bad = []
+    for what, (home, constant), places in rows:
+        said = [int(n) for n in re.findall(constant, text_of(home))]
+        if len(said) != 1:
+            bad.append(f"{home}: the constant of {what} was not found")
+            continue
+        for path, pattern in places:
+            found = {int(n) for n in re.findall(pattern, text_of(path))}
+            if found != set(said):
+                bad.append(f"{path}: {what}: {sorted(found) or 'nothing'}, and {said[0]} in {home}")
+    return bad
+
+
+def gate_contract_numbers():
+    planted = {"home": "MAX: u64 = 1_000;", "same": "maximum: 1000", "other": "maximum: 1000, maximum: 999"}
+    rows = [("x", ("home", r"MAX: u64 = ([\d_]+)"), [("same", r"maximum: (\d+)"), ("other", r"maximum: (\d+)")])]
+    prove(unequal_numbers, (rows, planted.get), "contract numbers")
+    if len(unequal_numbers(rows, planted.get)) != 1:
+        raise GateFailure("the check of the numbers refuses equal ones")
+    bad = unequal_numbers(SHARED_NUMBERS, lambda path: read(os.path.join(ROOT, path)))
+    internal = read(os.path.join(ROOT, "specs/openapi/internal.yaml"))
+    bad += [
+        f"specs/openapi/internal.yaml: a replica period of its own ({line.strip()})"
+        for line in re.findall(r"^ +replica_period_secs:.*$", internal, re.M)
+        if "ReplicaPeriodSecs" not in line
+    ]
+    if bad:
+        raise GateFailure("; ".join(bad))
 
 
 def gate_fixtures():
@@ -576,7 +1289,82 @@ def doc_reference_violations(files):
     return bad
 
 
+# A page names the test that pins a rule as (test `name`) or (tests `one`, `two`).
+PAGE_TESTS = re.compile(r"\(tests? ((?:`\w+`(?:, | and )?)+)\)")
+
+
+def missing_page_tests(pages, sources):
+    known = set(re.findall(r"\bfn (\w+)\(", "\n".join(sources)))
+    bad = []
+    for path, text in pages:
+        for i, line in enumerate(text.split("\n")):
+            for mark in PAGE_TESTS.finditer(line):
+                for name in re.findall(r"\w+", mark.group(1).replace(" and ", " ")):
+                    if name not in known:
+                        bad.append(f"{path}:{i + 1}: names a test that does not exist ({name})")
+    return bad
+
+
+# A row of the table of kill points: its name and the process killed. A row of the table of what
+# drives them: names alone.
+KILL_POINT = re.compile(r"^\| ([A-Z]+\d+) \| (?!Nothing|Crashed|As above|The |A )", re.M)
+KILL_POINTS_DRIVEN = re.compile(r"^\| ((?:[A-Z]+\d+(?:, )?)+) \| (?:Nothing|Crashed|As above|The |A )", re.M)
+
+
+def undriven_kill_points(text):
+    """Each kill point says once what drives it, or why nothing does."""
+    points = KILL_POINT.findall(text)
+    said = [name for row in KILL_POINTS_DRIVEN.findall(text) for name in row.split(", ")]
+    bad = [f"kill point {name} does not say what drives it" for name in points if name not in said]
+    bad += [f"kill point {name} is not in the table" for name in sorted(set(said) - set(points))]
+    return bad + [f"kill point {name} says twice what drives it" for name in sorted(set(said)) if said.count(name) > 1]
+
+
+def gate_page_tests():
+    planted = ([("x", "A rule (tests `it_holds`, `it_is_gone`).")], ["fn it_holds() {"])
+    prove(missing_page_tests, planted, "page tests")
+    pages = [(os.path.relpath(path, ROOT), read(path)) for path in text_files(["docs"]) if path.endswith(".md")]
+    bad = missing_page_tests(pages, [read(path) for path in text_files(["crates"]) if path.endswith(".rs")])
+    prove(undriven_kill_points, ("| CR1 | CP | Create |\n| CR2 | CP | Create |\n| CR1 | Crashed in a test |\n",), "kill points")
+    named = [text for path, text in pages if path.endswith("fault-injection.md")]
+    if not named or len(KILL_POINT.findall(named[0])) < 80:
+        raise GateFailure("the table of kill points was not found")
+    bad += undriven_kill_points(named[0])
+    if bad:
+        raise GateFailure("; ".join(bad))
+
+
+# A page names a placement setting by its key, and the ones beside it in the same cell without
+# the section: `placement.fill_low_percent`, `fill_high_percent`.
+PLACEMENT_KEYS = re.compile(r"`placement\.(\w+)`((?:, `\w+`)*)")
+
+
+def missing_placement_keys(pages, section):
+    known = set(re.findall(r"^    pub (\w+):", section, re.M))
+    bad = []
+    for path, text in pages:
+        for i, line in enumerate(text.split("\n")):
+            for first, more in PLACEMENT_KEYS.findall(line):
+                for key in [first, *re.findall(r"\w+", more)]:
+                    if key != "proto" and key not in known:
+                        bad.append(f"{path}:{i + 1}: the API server has no setting placement.{key}")
+    return bad
+
+
+def gate_placement_keys():
+    planted = ([("x", "| `placement.domain`, `gone` |")], "    pub domain: String,")
+    prove(missing_placement_keys, planted, "placement keys")
+    config = read(os.path.join(ROOT, "crates/control-plane/api/src/config.rs"))
+    section = config.split("pub struct PlacementSection {", 1)[1].split("\n}", 1)[0]
+    pages = [(os.path.relpath(path, ROOT), read(path)) for path in text_files(["docs"]) if path.endswith(".md")]
+    bad = missing_placement_keys(pages, section)
+    if bad:
+        raise GateFailure("; ".join(bad))
+
+
 def gate_doc_references():
+    gate_page_tests()
+    gate_placement_keys()
     prove(doc_reference_violations, ([("x.rs", "// see " + "docs" + "/contracts/identity." + "md")],), "doc references")
     files = []
     me = os.path.abspath(__file__)
@@ -713,8 +1501,6 @@ def sourced_env(env_file, environment):
 
 
 def env_default_problems(env_file):
-    import tempfile
-
     problems = []
     with tempfile.TemporaryDirectory() as tmp:
         kit = os.path.join(tmp, "kit")
@@ -743,8 +1529,6 @@ def env_default_problems(env_file):
 
 def planted_env_default():
     """acceptance-env.sh with a default for a running node's file: the check must report it."""
-    import tempfile
-
     text = read(ACCEPTANCE_ENV)
     anchor = "unset -f _acc_env_profile\n"
     if anchor not in text:
@@ -779,6 +1563,81 @@ def gate_shell():
     bad += [f"{os.path.relpath(ACCEPTANCE_ENV, ROOT)}: {problem}" for problem in env_default_problems(ACCEPTANCE_ENV)]
     if bad:
         raise GateFailure("; ".join(bad))
+
+
+# The drill steps that AgentRun cannot take yet: scripts/unported-steps.tsv, read by
+# scripts/drill-verdict.sh. A row names a drill, a step and the open issue that says what is missing.
+UNPORTED_CALL = re.compile(r'\bacc_unported "((?:[^"\\]|\\.)*)"')
+SHELL_VALUE = re.compile(r"\$\{(?:[^{}]|\{[^{}]*\})*\}|\$[A-Za-z0-9_@]+")
+
+
+def unported_rows(text):
+    return [line.split("\t") for line in text.splitlines() if line and not line.startswith("#")]
+
+
+def unported_problems(table, scripts, issues):
+    """What is wrong with the list: `scripts` maps a script's name to its text and `issues` an
+    issue's number to its status."""
+    bad = []
+    whole = "\n".join(scripts.values()).replace('\\"', '"')
+    listed = set()
+    for row in unported_rows(table):
+        if len(row) != 3:
+            bad.append(f"a row holds {len(row)} columns, not drill, step and issue: {row}")
+            continue
+        drill, step, issue = row
+        listed.add(step)
+        if drill != "any" and drill not in scripts:
+            bad.append(f"{step!r}: {drill} is no script")
+        if issues.get(issue) not in ("open", "in-progress"):
+            bad.append(f"{step!r}: issue {issue or '(none)'} is {issues.get(issue, 'absent')}, not open")
+        words = [part.strip() for part in step.split("*") if part.strip()]
+        if not words or any(part not in whole for part in words):
+            bad.append(f"{step!r}: no drill names this step")
+    for name, text in scripts.items():
+        for call in UNPORTED_CALL.findall(text):
+            step = SHELL_VALUE.sub("*", call.replace('\\"', '"'))
+            if re.search("[A-Za-z]", step) and step not in listed:
+                bad.append(f"{name}: {step!r} is not on the list")
+    return bad
+
+
+def issue_status():
+    status = {}
+    for path in text_files(["issues"]):
+        number = re.match(r"(\d{4})-.*\.md$", os.path.basename(path))
+        state = re.search(r"(?m)^status: *(\S+)", read(path))
+        if number and state:
+            status[number.group(1)] = state.group(1)
+    return status
+
+
+def gate_bench_compare():
+    """The comparison of benches sees a planted tenth, claims nothing within the noise, and refuses one
+    tree for two."""
+    run([sys.executable, os.path.join("scripts", "bench-compare.test.py")], capture=True)
+
+
+def gate_drill_steps():
+    script = {"drill": 'acc_unported "$1: a move is seen" "no counter"\n'}
+    row = "drill\t*: a move is seen\t0001\n"
+    if unported_problems(row, script, {"0001": "open"}):
+        raise GateFailure("the drill step check reports a sound list")
+    prove(unported_problems, (row, script, {"0001": "closed"}), "a listed step whose issue is closed")
+    prove(unported_problems, (row, script, {}), "a listed step without an issue")
+    prove(unported_problems, (row, {"drill": "true\n"}, {"0001": "open"}), "a listed step no drill names")
+    prove(unported_problems, ("", script, {"0001": "open"}), "a step missing from the list")
+    scripts = {os.path.basename(p)[:-3]: read(p) for p in text_files(["scripts"]) if p.endswith(".sh")}
+    scripts.pop("drill-verdict")
+    bad = unported_problems(read(os.path.join(ROOT, "scripts", "unported-steps.tsv")), scripts, issue_status())
+    if bad:
+        raise GateFailure("; ".join(bad))
+    run([sys.executable, os.path.join("scripts", "drill-verdict.test.py")], capture=True)
+    run([sys.executable, os.path.join("scripts", "drill-checks.test.py")], capture=True)
+    run([sys.executable, os.path.join("scripts", "replica-writer.test.py")], capture=True)
+    run([sys.executable, os.path.join("scripts", "regression.test.py")], capture=True)
+    run([sys.executable, os.path.join("scripts", "seed-sweep.test.py")], capture=True)
+    run([sys.executable, os.path.join("scripts", "e2b-candidate.test.py")], capture=True)
 
 
 # The script-side copies of the sentry's design lists: the same entries in the same order. Their
@@ -967,7 +1826,6 @@ def cached_musl(arch, cross):
     (`$XDG_CACHE_HOME/agentrun/musl`); answers its prefix, whose `bin/musl-gcc` wraps the cross
     compiler with musl's headers, start files and library."""
     import tarfile
-    import tempfile
 
     cache = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "agentrun", "musl")
     prefix = os.path.join(cache, f"{MUSL_RELEASE}-{arch}")
@@ -1110,8 +1968,6 @@ def filesystem_type(path):
 def scratch_filesystem():
     """Where the tests' scratch files go and its filesystem: a tmpfs one maps no extents, and the
     tests that need them make their scratch directories elsewhere."""
-    import tempfile
-
     scratch = tempfile.gettempdir()
     return f"TMPDIR {scratch} is on {filesystem_type(scratch)}"
 
@@ -1122,8 +1978,21 @@ def test_failures(out):
     return "\n".join([section[-8000:] for section in sections] + [out[-4000:]])
 
 
+def room_for_open_files():
+    """The tests of one program run side by side, each with stores of its own: together they hold
+    more files open than the 1,024 a Linux shell starts with. The processes under test raise their
+    own bound; a test program does not."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    wanted = OPEN_FILES if hard == resource.RLIM_INFINITY else min(OPEN_FILES, hard)
+    if soft != resource.RLIM_INFINITY and soft < wanted:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+        soft = wanted
+    return f"open files: {'unlimited' if soft == resource.RLIM_INFINITY else soft}"
+
+
 def gate_tests():
     print(f"  {scratch_filesystem()}", flush=True)
+    print(f"  {room_for_open_files()}", flush=True)
     # The acceptance scenario of the pinned E2B SDK runs the environment the conformance gate
     # runs: built once, and named to the tests.
     python = e2b_sdk_python()
@@ -1201,8 +2070,8 @@ def as_account(account, cmd):
 
 
 def store_test_binaries(output):
-    """The test executables a `cargo test --no-run --message-format=json` built."""
-    binaries = []
+    """The test executables a `cargo test --no-run --message-format=json` built, and the programs that they start."""
+    binaries, programs = [], []
     for line in output.splitlines():
         if not line.startswith("{"):
             continue
@@ -1210,9 +2079,9 @@ def store_test_binaries(output):
             message = json.loads(line)
         except ValueError:
             continue
-        if message.get("reason") == "compiler-artifact" and message.get("executable") and message.get("profile", {}).get("test"):
-            binaries.append(message["executable"])
-    return binaries
+        if message.get("reason") == "compiler-artifact" and message.get("executable"):
+            (binaries if message.get("profile", {}).get("test") else programs).append(message["executable"])
+    return binaries, programs
 
 
 def store_postgres_problems(output):
@@ -1228,12 +2097,11 @@ def store_postgres_problems(output):
 
 def gate_store_postgres():
     import shutil
-    import tempfile
 
     prove(store_postgres_problems, ("test result: ok. 0 passed; 0 failed\n",), "store on PostgreSQL")
     prove(store_postgres_problems, (f"x: not run: AGENTRUN_TEST_POSTGRES_URL {STORE_NOT_RUN}\ntest result: ok. 1 passed\n",), "store on PostgreSQL")
     built = '{"reason":"compiler-artifact","executable":"/t/routes-1","profile":{"test":true}}\n{"reason":"compiler-artifact","executable":"/t/agentrund","profile":{"test":false}}\n   Compiling x\n'
-    if store_test_binaries(built) != ["/t/routes-1"]:
+    if store_test_binaries(built) != (["/t/routes-1"], ["/t/agentrund"]):
         raise GateFailure("the store's test executables are not read from cargo's messages")
     tools = postgres_tools()
     account = postgres_account()
@@ -1259,19 +2127,22 @@ def gate_store_postgres():
             # of the cluster holds back, so a test that reads its own write must not share the
             # cluster with another test's open transaction.
             arguments = ["--nocapture", "--test-threads=1"]
+            suites = [
+                (["-p", "agentrun-cp-store", "--tests"], []),
+                # A simulated run must do on PostgreSQL what it does on SQLite.
+                (["-p", "agentrun-cp-sim", "--lib"], ["on_postgresql"]),
+            ]
+            # The bench of the store's calls starts a server of its own, which refuses to run as the
+            # superuser: the two databases must accept and refuse the same calls.
+            bench = (["-p", "agentrun-bench", "--test", "control"], ["both_databases"])
+            out = ""
             if account is None:
-                out = run(
-                    ["cargo", "test", "--locked", "-p", "agentrun-cp-store", "--tests", "--", *arguments],
-                    capture=True,
-                    env=dict(ENV, **variables),
-                )
+                for target, names in [*suites, bench]:
+                    out += run(["cargo", "test", "--locked", *target, *names, "--", *arguments], capture=True, env=dict(ENV, **variables))
             else:
                 # Built by the caller, run by the account, which reaches neither the toolchain nor
-                # the target directory: each test executable is copied where it can read it.
-                built = run(["cargo", "test", "--locked", "-p", "agentrun-cp-store", "--tests", "--no-run", "--message-format=json"], capture=True)
-                binaries = store_test_binaries(built)
-                if not binaries:
-                    raise GateFailure("cargo built no test executable of the store")
+                # the target directory: each test executable is copied where it can read it, and so
+                # is each program that a test starts, which looks for it under Cargo's name first.
                 tests = os.path.join(scratch, "tests")
                 temporary = os.path.join(scratch, "tmp")
                 os.mkdir(tests, 0o755)
@@ -1279,11 +2150,21 @@ def gate_store_postgres():
                 os.chown(temporary, account.pw_uid, account.pw_gid)
                 variables["TMPDIR"] = temporary
                 setting = [f"{name}={value}" for name, value in variables.items()]
-                out = ""
-                for binary in binaries:
-                    copy = shutil.copy(binary, tests)
-                    os.chmod(copy, 0o755)
-                    out += run(as_account(account, ["env", *setting, copy, *arguments]), cwd=scratch, capture=True)
+                for target, names in suites:
+                    built = run(["cargo", "test", "--locked", *target, "--no-run", "--message-format=json"], capture=True)
+                    binaries, programs = store_test_binaries(built)
+                    if not binaries:
+                        raise GateFailure(f"cargo built no test executable of {' '.join(target)}")
+                    for program in programs:
+                        copy = shutil.copy(program, tests)
+                        os.chmod(copy, 0o755)
+                        setting.append(f"CARGO_BIN_EXE_{os.path.basename(program)}={copy}")
+                    for binary in binaries:
+                        copy = shutil.copy(binary, tests)
+                        os.chmod(copy, 0o755)
+                        out += run(as_account(account, ["env", *setting, copy, *names, *arguments]), cwd=scratch, capture=True)
+                # It runs the bench's own program out of the target directory.
+                print("  not run as root: the bench of the store's calls on both databases")
         finally:
             subprocess.run(as_account(account, [os.path.join(tools, "pg_ctl"), "-D", data, "-m", "fast", "-w", "stop"]), env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     finally:
@@ -1299,9 +2180,13 @@ def gate_store_postgres():
 E2B_SDK_VERSION = "2.26.0"
 E2B_SDK_WHEEL = f"e2b-{E2B_SDK_VERSION}-py3-none-any.whl"
 E2B_SDK_SHA256 = "55cdb88b30d3026084fff862275815d88ffd37665814f73f09beea9c057de5bc"
-# The control-plane cases of the simulated target: 12 operations, 4 egress cases, 7 refusals.
-E2B_CASES = 23
-E2B_COUNT = re.compile(r"^e2b conformance: (\d+) of (\d+) cases passed", re.M)
+# The suite against the simulated target: the cases that run there, and those that need a guest or a volume. The
+# numbers are exact, so a case that is lost, or that a target quietly stops being able to serve, is seen.
+E2B_CASES = (55, 31)
+E2B_COUNT = re.compile(r"^e2b conformance: (\d+) of (\d+) cases passed \((\d+) skipped", re.M)
+# The JavaScript SDK takes the same cases; those that are the cell's own rather than an SDK's it leaves to the Python one.
+E2B_JS_CASES = (55, 11)
+E2B_JS_COUNT = re.compile(r"^e2b js conformance: (\d+) of (\d+) cases passed \((\d+) skipped", re.M)
 
 
 def e2b_digest_problems(name, actual, expected):
@@ -1310,15 +2195,15 @@ def e2b_digest_problems(name, actual, expected):
     return []
 
 
-def e2b_count_problems(output, minimum):
-    counts = E2B_COUNT.findall(output)
+def e2b_count_problems(output, cases, count=E2B_COUNT):
+    counts = count.findall(output)
     if not counts:
         return ["the E2B SDK suite reported no count: it did not run"]
-    passed, total = (int(n) for n in counts[-1])
-    if total < minimum:
-        return [f"the E2B SDK suite ran {total} cases, fewer than its {minimum}"]
-    if passed != total:
-        return [f"{total - passed} of {total} E2B SDK cases failed"]
+    passed, ran, skipped = (int(n) for n in counts[-1])
+    if (ran, skipped) != cases:
+        return [f"the E2B SDK suite ran {ran} cases and skipped {skipped}, not {cases[0]} and {cases[1]}"]
+    if passed != ran:
+        return [f"{ran - passed} of {ran} E2B SDK cases failed"]
     return []
 
 
@@ -1334,7 +2219,7 @@ def e2b_sdk_python():
     cache = os.path.join(base, E2B_SDK_VERSION)
     venv = os.path.join(cache, "venv")
     python = os.path.join(venv, "bin", "python")
-    requirements = os.path.join(ROOT, "tests", "e2b", "requirements.txt")
+    requirements = os.path.join(ROOT, "crates", "control-plane", "e2b", "conformance", "requirements.txt")
     stamp = os.path.join(venv, ".agentrun-installed")
     wanted = f"{E2B_SDK_SHA256}\n{read(requirements)}"
     if os.path.exists(python) and os.path.exists(stamp) and read(stamp) == wanted:
@@ -1366,6 +2251,31 @@ def e2b_sdk_python():
     return python
 
 
+def e2b_sdk_javascript():
+    """A directory outside the repository whose node_modules holds the pinned JavaScript SDK and its closure, each
+    package checked by the digest in the lock file; no package runs a script of its own."""
+    import shutil
+
+    base = os.environ.get("AGENTRUN_E2B_SDK_CACHE") or os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"), "agentrun", "e2b-sdk"
+    )
+    pins = os.path.join(ROOT, "crates", "control-plane", "e2b", "conformance", "js")
+    release = json.loads(read(os.path.join(pins, "package.json")))["dependencies"]["e2b"]
+    home = os.path.join(base, f"js-{release}")
+    stamp = os.path.join(home, ".agentrun-installed")
+    wanted = read(os.path.join(pins, "package-lock.json"))
+    if os.path.exists(stamp) and read(stamp) == wanted:
+        return home
+    shutil.rmtree(home, ignore_errors=True)
+    os.makedirs(home)
+    for name in ("package.json", "package-lock.json"):
+        shutil.copy(os.path.join(pins, name), home)
+    run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund", "--silent"], cwd=home)
+    with open(stamp, "w", encoding="utf-8") as handle:
+        handle.write(wanted)
+    return home
+
+
 def gate_e2b_conformance():
     import hashlib
 
@@ -1374,20 +2284,30 @@ def gate_e2b_conformance():
         (E2B_SDK_WHEEL, hashlib.sha256(b"planted").hexdigest(), E2B_SDK_SHA256),
         "E2B SDK digest",
     )
-    prove(e2b_count_problems, ("e2b conformance: 0 of 0 cases passed\n", E2B_CASES), "E2B SDK case count")
-    prove(e2b_count_problems, ("e2b conformance: 22 of 23 cases passed\n", E2B_CASES), "E2B SDK failed case")
+    ran, skipped = E2B_CASES
+    for label, counts in {
+        "no case": (0, 0, 0),
+        "a failed case": (ran - 1, ran, skipped),
+        "a lost case": (ran - 1, ran - 1, skipped),
+        "a case skipped": (ran - 1, ran - 1, skipped + 1),
+    }.items():
+        line = "e2b conformance: {} of {} cases passed ({} skipped; e2b==0)\n".format(*counts)
+        prove(e2b_count_problems, (line, E2B_CASES), f"E2B SDK suite, {label}")
+        prove(e2b_count_problems, (line, E2B_JS_CASES, E2B_JS_COUNT), f"E2B JavaScript SDK suite, {label}")
     python = e2b_sdk_python()
-    env = dict(ENV, AGENTRUN_E2B_SDK_PYTHON=python)
+    javascript = e2b_sdk_javascript()
+    env = dict(ENV, AGENTRUN_E2B_SDK_PYTHON=python, AGENTRUN_E2B_SDK_JS=javascript)
     printable = "cargo test --locked -p agentrun-cp-e2b --test sdk -- --nocapture"
-    print(f"  $ AGENTRUN_E2B_SDK_PYTHON={python} {printable}", flush=True)
+    print(f"  $ AGENTRUN_E2B_SDK_PYTHON={python} AGENTRUN_E2B_SDK_JS={javascript} {printable}", flush=True)
     result = subprocess.run(
         printable.split(), cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
     )
     output = result.stdout
-    print("\n".join(line for line in output.splitlines() if re.match(r"(ok   |FAIL |e2b conformance:|refused:)", line)))
+    print("\n".join(line for line in output.splitlines() if re.match(r"(ok   |skip |FAIL |e2b (js )?conformance:|refused:)", line)))
     if result.returncode != 0:
         print(output[-8000:])
     bad = e2b_count_problems(output, E2B_CASES)
+    bad += [f"JavaScript: {problem}" for problem in e2b_count_problems(output, E2B_JS_CASES, E2B_JS_COUNT)]
     if result.returncode != 0 and not bad:
         bad = [f"`{printable}` exited {result.returncode}"]
     if bad:
@@ -1429,13 +2349,34 @@ def gate_deployment_configurations():
     # names files that exist, and parse each binary's flags with that binary's own parser.
     # The node's units under deploy/systemd: the daemon's tests parse each unit, check every
     # ExecStart with the binary's own parser, and compare the host files with what setup installs.
+    # The ingress's own test reads its example, its manifest's configuration and its unit.
     out = run(["cargo", "test", "--locked", "-p", "agentrun-cp-operator", "--lib", "manifests"], capture=True)
     for filter_ in ("units", "setup"):
         out += run(["cargo", "test", "--locked", "-p", "agentrun-daemon", "--lib", filter_], capture=True)
+    for package in ("dp-ingress", "cp-api", "cp-store", "cp-admin", "cp-collector", "cp-operator"):
+        out += run(
+            ["cargo", "test", "--locked", "-p", f"agentrun-{package}", "--test", "deploy_example"], capture=True
+        )
     passed = sum(int(m) for m in re.findall(r"test result: ok\. (\d+) passed", out))
     if passed == 0:
         raise GateFailure("the deployment configuration tests ran no test")
     print(f"  {passed} deployment configuration tests passed")
+
+
+# The most times longer a check of a remembered ticket may take beside 63 others than alone, once the
+# processors are shared out. Checks that wait for one another take as many times longer as the host
+# has processors, and a hosted runner has four.
+MOST_DISTURBANCE = "2.5"
+
+
+def gate_thread_scaling():
+    """Threads that check tickets do not wait for one another. The build does not matter to the ratio:
+    it is the one the tests left."""
+    cmd = ["cargo", "run", "--locked", "--quiet", "-p", "agentrun-bench", "--bin", "agentrun-bench-ticket-verify"]
+    cases = ["--cases", "remembered,one,forgotten", "--threads", "1,64", "--cell-ms", "300", "--rounds", "5"]
+    out = run([*cmd, "--", *cases, "--most-disturbance", MOST_DISTURBANCE], capture=True)
+    for case in json.loads(out[out.index("{") : out.rindex("}") + 1])["cells"]:
+        print(f"  {case['case']}, {case['threads']} threads: {min(case['ns']):,.0f} ns")
 
 
 # The operator documentation: the area of the design that says how an operator runs AgentRun.
@@ -1581,12 +2522,21 @@ GATES = [
     ("anyhow-boundary", gate_anyhow_boundary),
     ("code-rules", gate_code_rules),
     ("metrics-text", gate_metrics_text),
+    ("drill-metrics", gate_drill_metrics),
+    ("drill-logs", gate_drill_logs),
+    ("documented-settings", gate_documented_settings),
+    ("documented-defaults", gate_documented_defaults),
+    ("contract-routes", gate_contract_routes),
+    ("peer-paths", gate_peer_paths),
     ("launch-and-time-hints", gate_launch_and_time_hints),
+    ("contract-numbers", gate_contract_numbers),
     ("fixtures", gate_fixtures),
     ("doc-references", gate_doc_references),
     ("upstream-series", gate_upstream_series),
     ("upstream-tests", gate_upstream_tests),
     ("shell", gate_shell),
+    ("drill-steps", gate_drill_steps),
+    ("bench-compare", gate_bench_compare),
     ("sentry-lists", gate_sentry_lists),
     ("view-matrix", gate_view_matrix),
     ("clippy", gate_clippy),
@@ -1597,6 +2547,7 @@ GATES = [
     ("formats-differential", gate_formats_differential),
     ("persistence-boundaries", gate_persistence_boundaries),
     ("deployment-configurations", gate_deployment_configurations),
+    ("thread-scaling", gate_thread_scaling),
     ("doc-commands", gate_doc_commands),
     ("cargo-deny", gate_cargo_deny),
 ]

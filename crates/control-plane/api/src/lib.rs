@@ -11,16 +11,25 @@
 //! - `CreateBoundary`, the synchronous create, is [`create`] over the placement step of
 //!   [`placement`] and the approximate quota of [`quota`].
 //! - `TicketIssue` is [`tickets`].
-//! - Every native operation, shared by the native routes and the E2B facade, is in [`service`];
-//!   the store-backed tenant resources in [`resources`].
-//! - The routers are [`routes`]; the facade's backend is [`facade`].
-//! - `ApiServer` (boot, tasks, readiness and `Reload`) is [`server`].
+//! - Every native operation, shared by the native routes and the E2B facade, is in [`service`],
+//!   with the pause in [`pause`]; the store-backed tenant resources in [`resources`].
+//! - The routers are [`routes`], each behind the gate of its callers, and [`body`] reads what a
+//!   request sends once its gate has let it in; the facade's backend is [`facade`].
+//! - `ApiServer` (boot, readiness and `Reload`) is [`server`] and its background tasks [`tasks`];
+//!   the file it starts from while the store is away is [`boot`], and what it owes the store of its
+//!   configuration [`push`].
 
 #![forbid(unsafe_code)]
 
+pub mod addresses;
 pub mod answer;
+pub mod audit;
 pub mod auth;
+pub mod body;
+pub mod boot;
+pub mod builds;
 pub mod catalog;
+pub mod census;
 pub mod clock;
 pub mod config;
 pub mod convert;
@@ -30,22 +39,46 @@ pub mod discovery;
 mod error;
 pub mod events;
 pub mod facade;
+pub mod facts;
+pub mod fence;
+mod handoff;
 pub mod keyring;
+pub mod kill;
+pub mod list;
+pub mod listen;
 pub mod metrics;
 pub mod migration;
 pub mod nodes;
+mod obsolete;
 pub mod owner;
+pub mod pause;
 pub mod placement;
 pub mod policy;
+pub mod policy_catalog;
+pub mod profiles;
+pub mod proofs;
+pub mod push;
 pub mod quota;
 pub mod rate;
+pub mod registry;
+pub mod releases;
+pub mod replicas;
+pub mod requests;
 pub mod resources;
+pub(crate) mod restores;
+mod resume;
 pub mod routes;
 pub mod server;
 pub mod service;
+pub mod slots;
+mod sources;
 pub mod store;
 pub mod targets;
+pub mod tasks;
+pub mod template_catalog;
 pub mod tickets;
+pub mod times;
+pub mod toolkits;
 pub mod tools;
 pub mod transport;
 

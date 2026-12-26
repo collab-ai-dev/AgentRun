@@ -1,0 +1,53 @@
+# The images that the Kubernetes manifests run: one stage for each, a static binary and what it
+# reads, and nothing else. There is no shell and no package to keep up to date, and the process is
+# no root.
+#
+# The build context is a directory with the static binaries and, for the two processes that call
+# servers of the public web's certificate authorities, the CA certificates of the build host, and for
+# the desktop gateway the page that it serves:
+#
+#   cargo build --locked --release --target x86_64-unknown-linux-musl --bin agentrun-store ...
+#   cp /etc/ssl/certs/ca-certificates.crt target/x86_64-unknown-linux-musl/release/
+#   node crates/tools/desktop-web/page/build.mjs --out target/x86_64-unknown-linux-musl/release/agentrun-desktop
+#   docker build -f deploy/container/Containerfile --target agentrun-store \
+#     -t <registry>/agentrun-store target/x86_64-unknown-linux-musl/release
+#
+# Then write the digest that the push prints into the kustomization of the process.
+
+FROM scratch AS process
+ENV PATH=/usr/bin
+USER 65532:65532
+
+# The nightly backup runs the second binary.
+FROM process AS agentrun-store
+COPY agentrun-store agentrun-store-maintenance /usr/bin/
+ENTRYPOINT ["agentrun-store"]
+
+FROM process AS agentrun-api-server
+COPY agentrun-api-server /usr/bin/
+ENTRYPOINT ["agentrun-api-server"]
+
+FROM process AS agentrun-admin
+COPY agentrun-admin /usr/bin/
+ENTRYPOINT ["agentrun-admin"]
+
+# An object store over HTTPS is trusted by the system's certificates.
+FROM process AS agentrun-collector
+COPY ca-certificates.crt /etc/ssl/certs/
+COPY agentrun-collector /usr/bin/
+ENTRYPOINT ["agentrun-collector"]
+
+# So is an API without a CA file of its own.
+FROM process AS agentrun-operator
+COPY ca-certificates.crt /etc/ssl/certs/
+COPY agentrun-operator /usr/bin/
+ENTRYPOINT ["agentrun-operator"]
+
+FROM process AS agentrun-ingress
+COPY agentrun-ingress /usr/bin/
+ENTRYPOINT ["agentrun-ingress"]
+
+FROM process AS agentrun-desktop-gateway
+COPY agentrun-desktop /usr/share/agentrun-desktop/
+COPY agentrun-desktop-gateway /usr/bin/
+ENTRYPOINT ["agentrun-desktop-gateway"]

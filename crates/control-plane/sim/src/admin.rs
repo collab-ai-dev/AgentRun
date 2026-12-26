@@ -13,36 +13,36 @@ use agentrun_cp_admin::CallResult;
 use agentrun_cp_admin::api::{MigratorApi, WarmApi};
 use agentrun_cp_admin::config::Settings;
 use agentrun_cp_admin::context::{Context, Ports};
+use agentrun_cp_admin::directory::DirectoryReader;
 use agentrun_cp_admin::facts::{
-    Drain, FactView, NodeIdentity, NodeView, Probe, RosterSandbox, WarmHolding,
+    Dialled, Drain, FactView, NodeIdentity, NodeView, Probe, RosterSandbox, WarmHolding,
 };
 use agentrun_cp_admin::metrics::METRICS;
-use agentrun_cp_admin::nodes::{NodeApi, NodeTarget};
+use agentrun_cp_admin::nodes::{EncodedPush, NodeApi, NodeTarget};
+use agentrun_cp_admin::registry::RegistryFeed;
 use agentrun_cp_admin::tenure::{Held, Tenure};
 use agentrun_cp_admin::worker::Worker;
-use agentrun_cp_derived::{DeadlineMirror, DerivedConfig, MemoryBackend, QuotaCounter};
+use agentrun_cp_derived::{DeadlineMirror, DerivedConfig, QuotaCounter};
 use agentrun_identity::ProcessEpoch;
 use agentrun_internal_api::models::{
     InternalErrorCode, MigrationRequest, MigrationView, NodeArtifactReleaseRequest,
-    NodeArtifactReleaseResult, NodeCancelCreateAnswer, NodeCancelCreateRequest,
+    NodeArtifactReleaseResult, NodeCancelCreateAnswer, NodeCancelCreateRequest, NodeContactQuery,
     NodeForkSourceRequest, NodeMaterializeRequest, NodeMaterializeResult, NodeOperationAccepted,
     NodeOperationDisposition, NodePublicationRequest, NodePublicationStatus, NodeRecord,
     NodeRestoreAttempt, NodeRestoreFence, NodeRestoreFenceAnswer, NodeRestoreStatus,
-    NodeTemplatePrepareRequest, NodeToolkitBuild, NodeToolkitBuildRequest, TemplateTargetAck,
-    TemplateTargetPush, WarmCreateRequest, WarmCreated, WarmResolution, WarmResolveRequest,
-    WarmStockKillRequest, WarmStockKilled, WarmStockList, WarmStockListRequest,
+    NodeTemplatePrepareRequest, NodeToolkitBuild, NodeToolkitBuildRequest, NodesHeard,
+    TemplateTargetAck, TemplateTargetPush, WarmCreateRequest, WarmCreated, WarmResolution,
+    WarmResolveRequest, WarmStockKillRequest, WarmStockKilled, WarmStockList, WarmStockListRequest,
 };
 use parking_lot::Mutex;
 use snafu::ResultExt;
 
+use crate::derived::SimDerived;
 use crate::error::{DerivedSnafu, Result};
 use crate::exec::{Executor, Slot};
 use crate::quota::{QuotaLog, SimQuotaSink};
 use crate::store::SimStore;
 use crate::time::SimClock;
-
-/// The key prefix of every derived key in a run.
-pub const KEY_PREFIX: &str = "sim";
 
 /// A call the admin worker made that the simulation answers.
 #[derive(Debug)]
@@ -55,6 +55,24 @@ pub enum AdminRequest {
         timeout: Duration,
         /// Its answer.
         slot: Slot<Probe>,
+    },
+    /// A dial of a node that has no stream.
+    Dial {
+        /// The incarnation.
+        node: NodeIdentity,
+        /// How long it waits.
+        within: Duration,
+        /// What it found.
+        slot: Slot<Dialled>,
+    },
+    /// The question to every API server when it heard some nodes.
+    Heard {
+        /// The incarnations.
+        query: NodeContactQuery,
+        /// How long it waits.
+        within: Duration,
+        /// Each server's answer.
+        slot: Slot<Vec<CallResult<NodesHeard>>>,
     },
     /// A template target push.
     PushTargets {
@@ -136,9 +154,21 @@ pub struct StreamFrame {
     pub beat_ms: i64,
 }
 
+/// The stream of one watched incarnation.
+#[derive(Debug)]
+struct Followed {
+    /// Where it is dialled.
+    address: String,
+    /// The beat that the node's row states, in milliseconds.
+    beat_ms: i64,
+    view: NodeView,
+}
+
 #[derive(Debug, Default)]
 struct FactsInner {
-    watched: BTreeMap<NodeIdentity, NodeView>,
+    watched: BTreeMap<NodeIdentity, Followed>,
+    /// The streams that spoke, in all.
+    streams: u64,
 }
 
 /// An admin process's fact streams: one per watched incarnation, fed by the simulation.
@@ -149,7 +179,8 @@ pub struct SimFacts {
 }
 
 impl SimFacts {
-    fn new(io: AdminIo) -> Self {
+    /// The streams of a process whose calls go to `io`.
+    pub fn new(io: AdminIo) -> Self {
         SimFacts {
             inner: Arc::new(Mutex::new(FactsInner::default())),
             io,
@@ -164,51 +195,86 @@ impl SimFacts {
     /// A frame of `node`'s stream arrived; dropped when the stream is not held.
     pub fn deliver(&self, node: &NodeIdentity, frame: StreamFrame) {
         let mut inner = self.inner.lock();
-        if let Some(view) = inner.watched.get_mut(node) {
+        let inner = &mut *inner;
+        if let Some(Followed { view, .. }) = inner.watched.get_mut(node) {
+            if !view.open {
+                inner.streams += 1;
+                view.stream = inner.streams;
+            }
             view.verified = true;
             view.open = true;
             view.last_frame_ms = Some(frame.at_ms);
             view.report_ms = Some(frame.at_ms);
             view.beat_ms = frame.beat_ms;
             view.drain = frame.drain;
-            view.roster = Some(frame.roster);
-            view.warm = frame.warm;
+            view.roster = Some(Arc::new(frame.roster));
+            view.warm = Arc::new(frame.warm);
         }
     }
 
-    /// A node's stream ended (its host went down): the view stays, with no newer frame.
+    /// A node's stream ended (its host went down): all it said is dropped, but for when it was
+    /// heard last.
     pub fn ended(&self, node: &NodeIdentity) {
-        if let Some(view) = self.inner.lock().watched.get_mut(node) {
-            view.open = false;
+        if let Some(held) = self.inner.lock().watched.get_mut(node) {
+            held.view = NodeView {
+                last_frame_ms: held.view.last_frame_ms,
+                report_ms: held.view.report_ms,
+                ..unheard(node, held.beat_ms)
+            };
         }
+    }
+}
+
+/// The view of a stream on which its node has said nothing.
+fn unheard(node: &NodeIdentity, beat_ms: i64) -> NodeView {
+    NodeView {
+        node: node.clone(),
+        verified: false,
+        open: false,
+        stream: 0,
+        last_frame_ms: None,
+        report_ms: None,
+        beat_ms,
+        drain: Drain::Open,
+        roster: None,
+        warm: Arc::default(),
     }
 }
 
 impl FactView for SimFacts {
     fn watch(&self, nodes: &[NodeRecord]) {
-        let wanted: BTreeSet<NodeIdentity> = nodes.iter().map(NodeIdentity::of).collect();
+        let admitted = nodes.iter().filter(|record| record.admitted);
+        let wanted: BTreeMap<NodeIdentity, (&str, i64)> = admitted
+            .filter_map(|record| {
+                let beat_secs = i64::try_from(record.beat_interval_secs.max(1)).unwrap_or(i64::MAX);
+                let address = record.fact_address.as_deref()?;
+                let stream = (address, beat_secs.saturating_mul(1_000));
+                Some((NodeIdentity::of(record), stream))
+            })
+            .collect();
         let mut inner = self.inner.lock();
-        inner.watched.retain(|node, _| wanted.contains(node));
-        for record in nodes {
-            let node = NodeIdentity::of(record);
-            let beat_ms =
-                i64::try_from(record.beat_interval_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
-            inner.watched.entry(node.clone()).or_insert(NodeView {
-                node,
-                verified: false,
-                open: false,
-                last_frame_ms: None,
-                report_ms: None,
+        // A node at another address is dialled again.
+        inner.watched.retain(|node, held| {
+            let address = wanted.get(node).map(|(address, _)| *address);
+            address == Some(held.address.as_str())
+        });
+        for (node, (address, beat_ms)) in wanted {
+            let view = unheard(&node, beat_ms);
+            inner.watched.entry(node).or_insert(Followed {
+                address: address.to_owned(),
                 beat_ms,
-                drain: Drain::Open,
-                roster: None,
-                warm: Vec::new(),
+                view,
             });
         }
     }
 
     fn views(&self) -> Vec<NodeView> {
-        self.inner.lock().watched.values().cloned().collect()
+        let inner = self.inner.lock();
+        inner
+            .watched
+            .values()
+            .map(|held| held.view.clone())
+            .collect()
     }
 
     async fn probe(&self, node: &NodeIdentity, timeout: Duration) -> Probe {
@@ -217,7 +283,7 @@ impl FactView for SimFacts {
             .lock()
             .watched
             .get(node)
-            .is_some_and(|view| view.verified && view.open);
+            .is_some_and(|held| held.view.verified && held.view.open);
         if !held {
             return Probe::NoStream;
         }
@@ -228,6 +294,20 @@ impl FactView for SimFacts {
             slot: slot.clone(),
         });
         slot.wait().await
+    }
+
+    async fn dial(&self, node: &NodeRecord, within: Duration) -> Dialled {
+        let slot = Slot::new();
+        self.io.push(AdminRequest::Dial {
+            node: NodeIdentity::of(node),
+            within,
+            slot: slot.clone(),
+        });
+        slot.wait().await
+    }
+
+    fn heard_at(&self, node: &NodeIdentity) -> Option<i64> {
+        self.inner.lock().watched.get(node)?.view.last_frame_ms
     }
 
     fn release(&self) {
@@ -256,12 +336,15 @@ impl NodeApi for SimNodes {
     async fn push_targets(
         &self,
         node: &NodeTarget,
-        push: &TemplateTargetPush,
+        push: &EncodedPush,
     ) -> CallResult<TemplateTargetAck> {
+        const WHAT: &str = "push template targets";
+        let push = serde_json::from_slice(&push.body);
+        let push = push.map_err(|error| CallError::transport(WHAT, error.to_string()))?;
         let slot = Slot::new();
         self.io.push(AdminRequest::PushTargets {
             node: node.clone(),
-            push: Box::new(push.clone()),
+            push: Box::new(push),
             slot: slot.clone(),
         });
         slot.wait().await
@@ -383,7 +466,7 @@ pub struct SimWarm {
 }
 
 impl WarmApi for SimWarm {
-    async fn resolve(&self, request: &WarmResolveRequest) -> CallResult<WarmResolution> {
+    async fn resolve(&self, request: &WarmResolveRequest, _pin: u64) -> CallResult<WarmResolution> {
         let slot = Slot::new();
         self.io.push(AdminRequest::WarmResolve {
             request: request.clone(),
@@ -420,10 +503,11 @@ impl WarmApi for SimWarm {
     }
 }
 
-/// The migrator's routes: a run has no migration workload, and the worker is composed without
-/// a migrator, so these are never called.
+/// The migrator's routes: when each API server heard a node. A run has no migration workload.
 #[derive(Clone, Debug)]
-pub struct SimMigrator;
+pub struct SimMigrator {
+    io: AdminIo,
+}
 
 impl MigratorApi for SimMigrator {
     async fn advance(&self, _migration_id: agentrun_identity::Uuid) -> CallResult<MigrationView> {
@@ -445,6 +529,20 @@ impl MigratorApi for SimMigrator {
     async fn recover(&self, _sandbox_id: &str) -> CallResult<()> {
         unsupported("recover a replica")
     }
+
+    async fn heard(
+        &self,
+        query: &NodeContactQuery,
+        within: Duration,
+    ) -> Vec<CallResult<NodesHeard>> {
+        let slot = Slot::new();
+        self.io.push(AdminRequest::Heard {
+            query: query.clone(),
+            within,
+            slot: slot.clone(),
+        });
+        slot.wait().await
+    }
 }
 
 /// The ports of an admin worker in a run.
@@ -458,7 +556,7 @@ impl Ports for SimPorts {
     type Migrator = SimMigrator;
     type Facts = SimFacts;
     type Quota = SimQuotaSink;
-    type Derived = MemoryBackend;
+    type Derived = SimDerived;
 }
 
 /// A loop of the worker.
@@ -468,18 +566,24 @@ pub enum AdminLoop {
     Tenure,
     /// Operation reconciliation.
     Reconcile,
-    /// The master round.
+    /// Contacts and deadlines.
+    Contacts,
+    /// The judgement of nodes and resumes.
     Master,
+    /// Replica restores, handoffs and evacuations.
+    Moves,
     /// The warm controller.
     Warm,
 }
 
 impl AdminLoop {
     /// Every loop.
-    pub const ALL: [AdminLoop; 4] = [
+    pub const ALL: [AdminLoop; 6] = [
         AdminLoop::Tenure,
         AdminLoop::Reconcile,
+        AdminLoop::Contacts,
         AdminLoop::Master,
+        AdminLoop::Moves,
         AdminLoop::Warm,
     ];
 
@@ -487,8 +591,8 @@ impl AdminLoop {
     pub fn period(self, settings: &Settings) -> Duration {
         match self {
             AdminLoop::Tenure => (settings.lease_ttl / 3).max(Duration::from_millis(100)),
-            AdminLoop::Reconcile | AdminLoop::Master => settings.interval,
             AdminLoop::Warm => settings.warm.interval,
+            _ => settings.interval,
         }
     }
 
@@ -496,8 +600,10 @@ impl AdminLoop {
         match self {
             AdminLoop::Tenure => 0,
             AdminLoop::Reconcile => 1,
-            AdminLoop::Master => 2,
-            AdminLoop::Warm => 3,
+            AdminLoop::Contacts => 2,
+            AdminLoop::Master => 3,
+            AdminLoop::Moves => 4,
+            AdminLoop::Warm => 5,
         }
     }
 }
@@ -517,7 +623,7 @@ pub struct AdminProcess {
     executor: Executor,
     io: AdminIo,
     facts: SimFacts,
-    loops: [Option<u64>; 4],
+    loops: [Option<u64>; 6],
 }
 
 impl std::fmt::Debug for AdminProcess {
@@ -539,7 +645,7 @@ pub struct AdminParts {
     /// The control store.
     pub store: SimStore,
     /// The derived state every process shares.
-    pub derived: Arc<MemoryBackend>,
+    pub derived: Arc<SimDerived>,
     /// The run's clock.
     pub clock: SimClock,
     /// Whether the warm controller has an API server to call.
@@ -558,14 +664,15 @@ impl AdminProcess {
     ) -> Result<Self> {
         let io = AdminIo::default();
         let facts = SimFacts::new(io.clone());
-        let config = DerivedConfig::admin_worker(KEY_PREFIX);
+        let config = DerivedConfig::admin_worker(parts.derived.prefix());
         let quota = QuotaCounter::new(Arc::clone(&parts.derived), config.clone()).context(
             DerivedSnafu {
                 what: "the quota counter",
             },
         )?;
         let quota = SimQuotaSink::new(quota, parts.quota_log, parts.clock.clone());
-        let deadlines = DeadlineMirror::new(Arc::clone(&parts.derived), config);
+        let deadlines = DeadlineMirror::new(Arc::clone(&parts.derived), config.clone());
+        let directory = DirectoryReader::new(Arc::clone(&parts.derived), config);
         let clock: Arc<dyn agentrun_cp_admin::clock::Clock> = Arc::new(parts.clock.clone());
         let tenure = Tenure::new(
             parts.settings.cell_id.clone(),
@@ -574,18 +681,20 @@ impl AdminProcess {
             Arc::clone(&clock),
         );
         let ctx = Arc::new(Context {
+            registry: RegistryFeed::default(),
             settings: parts.settings,
             store: parts.store,
             nodes: SimNodes { io: io.clone() },
             warm: parts.warm.then(|| SimWarm { io: io.clone() }),
-            migrator: None,
+            migrator: Some(SimMigrator { io: io.clone() }),
             facts: facts.clone(),
             quota,
             deadlines,
+            directory,
             clock,
             tenure,
             metrics: &METRICS,
-            toolkit_seal: agentrun_internal_api::seal::SealKeys::default(),
+            toolkit_seal: Arc::default(),
         });
         let worker = Arc::new(Worker::new(Arc::clone(&ctx), epoch));
         Ok(AdminProcess {
@@ -598,7 +707,7 @@ impl AdminProcess {
             executor: Executor::new(),
             io,
             facts,
-            loops: [None; 4],
+            loops: [None; 6],
         })
     }
 
@@ -636,6 +745,12 @@ impl AdminProcess {
             AdminLoop::Reconcile => self.executor.spawn("reconcile", async move {
                 worker.reconcile().await;
             }),
+            AdminLoop::Contacts => self.executor.spawn("contacts", async move {
+                worker.contacts().await;
+            }),
+            AdminLoop::Moves => self.executor.spawn("moves", async move {
+                worker.moves().await;
+            }),
             AdminLoop::Master => self.executor.spawn("master", async move {
                 worker.master().await;
             }),
@@ -662,7 +777,7 @@ impl AdminProcess {
         self.up = false;
         self.executor.abort_all();
         self.io.take();
-        self.loops = [None; 4];
+        self.loops = [None; 6];
     }
 }
 

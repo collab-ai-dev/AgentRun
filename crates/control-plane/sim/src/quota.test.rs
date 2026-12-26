@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use agentrun_cp_derived::DerivedConfig;
+use agentrun_cp_derived::{DerivedConfig, MemoryBackend};
 
 use super::*;
 use crate::exec::poll_once;
@@ -19,13 +19,13 @@ fn a_reconcile_is_written_and_recorded() {
         .build()
         .unwrap();
     let _guard = runtime.enter();
-    let applied = poll_once(sink.reconcile(&counts, 2, 60_000))
+    let applied = poll_once(sink.reconcile(&counts, 2, 60_000, 60_000))
         .unwrap()
         .unwrap();
     assert!(applied);
     assert_eq!(backend.quota("sim:quota:aaaaaaaa").unwrap().used, 3);
     // An older fence is refused, and recorded as not applied.
-    let refused = poll_once(sink.reconcile(&counts, 1, 60_000))
+    let refused = poll_once(sink.reconcile(&counts, 1, 60_000, 60_000))
         .unwrap()
         .unwrap();
     assert!(!refused);

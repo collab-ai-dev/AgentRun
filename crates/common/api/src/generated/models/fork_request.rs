@@ -9,7 +9,7 @@ pub struct ForkRequest {
     /// At most the tenant's `fork_max`.
     #[serde(rename = "count")]
     pub count: u32,
-    /// At most 128 string labels.
+    /// At most 128 string labels, and 16,384 bytes of names and values.
     #[serde(rename = "labels", skip_serializing_if = "Option::is_none")]
     pub labels: Option<std::collections::HashMap<String, String>>,
     #[serde(rename = "publish", skip_serializing_if = "Option::is_none")]

@@ -30,6 +30,7 @@ mod threads;
 use std::process::ExitCode;
 
 use agentrun_allocator as _;
+use agentrun_bench::head::{Figures, Head, Metrics};
 use clap::Parser as _;
 use serde::Serialize;
 use snafu::ResultExt;
@@ -38,7 +39,7 @@ use tokio::runtime::{Builder, Runtime};
 use crate::cell::Grounds;
 use crate::cli::{CellArgs, Cli, Command};
 use crate::error::{Error, IoSnafu, JsonSnafu, Result};
-use crate::report::{CellReport, Origin};
+use crate::report::CellReport;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -56,29 +57,26 @@ fn main() -> ExitCode {
     }
 }
 
-/// A report with where it came from.
-#[derive(Serialize)]
-struct Stored<T> {
-    origin: Origin,
-    #[serde(flatten)]
-    result: T,
-}
-
 fn run(cli: &Cli) -> Result<bool> {
-    let origin = Origin::read();
+    let head = Head::open(
+        match &cli.command {
+            Command::Cell(_) => "scheduling cell",
+            Command::Round(_) => "scheduling round",
+            Command::Placement(_) => "scheduling placement",
+            Command::Facts(_) => "scheduling facts",
+            Command::Threads(_) => "scheduling threads",
+        },
+        false,
+    );
     match &cli.command {
         Command::Cell(args) => {
             let report = run_cell(args)?;
             eprintln!("{}", report.text());
             let held = report.failed_checks().is_empty();
-            store(cli, origin, report)?;
+            store(cli, head, report)?;
             Ok(held)
         }
         Command::Round(args) => {
-            #[derive(Serialize)]
-            struct Rounds {
-                rounds: Vec<CellReport>,
-            }
             let mut rounds = Vec::new();
             for nodes in &args.nodes {
                 let report = run_cell(&args.cell(*nodes))?;
@@ -86,32 +84,46 @@ fn run(cli: &Cli) -> Result<bool> {
                 rounds.push(report);
             }
             let held = rounds.iter().all(|of| of.failed_checks().is_empty());
-            store(cli, origin, Rounds { rounds })?;
+            store(cli, head, Rounds { rounds })?;
             Ok(held)
         }
         Command::Placement(args) => {
             let report = parts::run(args)?;
             eprintln!("{}", report.text());
-            store(cli, origin, report)?;
+            store(cli, head, report)?;
             Ok(true)
         }
         Command::Facts(args) => {
             let report = facts::run(args)?;
             eprintln!("{}", report.text());
-            store(cli, origin, report)?;
+            store(cli, head, report)?;
             Ok(true)
         }
         Command::Threads(args) => {
             let report = threads::run(args)?;
             eprintln!("{}", report.text());
-            store(cli, origin, report)?;
+            store(cli, head, report)?;
             Ok(true)
         }
     }
 }
 
-fn store<T: Serialize>(cli: &Cli, origin: Origin, result: T) -> Result<()> {
-    let json = serde_json::to_vec_pretty(&Stored { origin, result }).context(JsonSnafu {
+/// One cell for each size.
+#[derive(Serialize)]
+struct Rounds {
+    rounds: Vec<CellReport>,
+}
+
+impl Figures for Rounds {
+    fn figures(&self, metrics: &mut Metrics) {
+        for round in &self.rounds {
+            round.figures(metrics);
+        }
+    }
+}
+
+fn store<T: Figures + Serialize>(cli: &Cli, head: Head, result: T) -> Result<()> {
+    let json = serde_json::to_vec_pretty(&head.report(result)).context(JsonSnafu {
         what: "encoding the report",
     })?;
     match &cli.output {

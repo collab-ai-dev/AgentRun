@@ -143,8 +143,62 @@ fn an_entry_round_trips_through_its_fields_with_padded_numbers() {
         Entry::of_fields(SANDBOX, &bad).is_err(),
         "a terminal entry does not exist"
     );
-    assert!(padded(u64::MAX).len() == 20);
-    assert!(padded(9) < padded(10), "text order is numeric order");
+}
+
+/// Replicas of two builds share the directory while a cell is updated: a field that changes its
+/// name or its form hides the entries of each from the other.
+#[test]
+fn the_stored_form_of_an_entry_is_the_one_of_every_build() {
+    let stored = [
+        ("tenancy", "00000000000000000004"),
+        ("owner", "node-a/0190f0e87c1a70008000000000000001"),
+        ("seq", "00000000000000000812"),
+        ("data_plane", "https://10.0.0.7:8443"),
+        ("state", "running"),
+        ("warm", "taken"),
+    ];
+    let texts = stored.map(|(name, value)| (name.to_owned(), value.to_owned()));
+    let read = Entry::of_fields(SANDBOX, &texts).unwrap();
+    let expected = Entry {
+        sandbox_id: SANDBOX.to_owned(),
+        data_plane_address: "https://10.0.0.7:8443".to_owned(),
+        state: HintState::Running,
+        warm: Some(Warm::Taken),
+        version: Version {
+            tenancy: 4,
+            owner: Owner {
+                node_id: "node-a".to_owned(),
+                instance: "0190f0e87c1a70008000000000000001".to_owned(),
+            },
+            seq: 812,
+        },
+    };
+    assert_eq!(read, expected);
+    let written = read.fields();
+    let written: Vec<_> = written.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    assert_eq!(written, stored);
+}
+
+/// The scripts compare text: a number of Lua holds no more than 53 bits.
+#[test]
+fn the_order_of_padded_numbers_is_the_order_of_the_numbers() {
+    let numbers = [
+        0,
+        1,
+        9,
+        10,
+        (1 << 53) - 1,
+        1 << 53,
+        (1 << 53) + 1,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    for one in numbers {
+        assert_eq!(padded(one).len(), 20);
+        for other in numbers {
+            assert_eq!(padded(one).cmp(&padded(other)), one.cmp(&other));
+        }
+    }
 }
 
 #[test]
@@ -176,4 +230,30 @@ fn the_newest_change_supersedes_and_a_removal_wins_a_tie() {
     assert!(!publish(2).supersedes(&remove(2)));
     assert!(publish(3).supersedes(&remove(2)));
     assert_eq!(remove(1).sandbox_id(), SANDBOX);
+}
+
+#[test]
+fn a_node_that_started_again_is_another_owner() {
+    let (mut before, mut since) = (version(3, "a", 10), version(3, "a", 11));
+    before.owner.instance = "first".to_owned();
+    since.owner.instance = "second".to_owned();
+    assert_eq!(order(&since, &before), Order::Conflict);
+    assert_eq!(order(&before, &since), Order::Conflict);
+    let kept = decide_publish(&since, Some(&before));
+    assert_eq!((kept.answer, kept.refresh), (Answer::Conflict, false));
+    assert_eq!(decide_remove(&since, Some(&before)), Answer::Conflict);
+}
+
+/// Neighbours that a number of 53 bits does not tell apart.
+#[test]
+fn versions_are_compared_over_all_64_bits() {
+    for low in [1 << 53, u64::MAX - 1] {
+        let high = low + 1;
+        let tenancies = (version(high, "a", 0), version(low, "b", 9));
+        let sequences = (version(1, "a", high), version(1, "a", low));
+        for (newer, older) in [tenancies, sequences] {
+            assert_eq!(order(&newer, &older), Order::Newer, "{low}");
+            assert_eq!(order(&older, &newer), Order::Older, "{low}");
+        }
+    }
 }

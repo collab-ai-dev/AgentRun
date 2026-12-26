@@ -6,7 +6,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{DomainError, Result, invalid};
+use crate::error::{DomainError, Result, invalid, invalid_member};
 use crate::text::text_serde;
 
 /// The most mount slots a template version declares.
@@ -362,23 +362,26 @@ impl MountSlot {
     /// always leaves open (subpath, credential, cache) is the caller's to carry.
     pub fn bind(&self, request: &SlotRequest) -> Result<BoundSlot> {
         const WHAT: &str = "mount of a slot";
+        let name = self.name.as_str();
         if request.name != self.name {
-            return invalid(WHAT, "names another slot");
+            return invalid_member(WHAT, name, "the mount names another slot");
         }
         if request
             .provider
             .as_ref()
             .is_some_and(|provider| *provider != self.provider)
         {
-            return invalid(WHAT, "another provider than the slot fixes");
+            return invalid_member(WHAT, name, "another provider than the slot fixes");
         }
         let guest_path = fixed_or_open(
+            &self.name,
             self.guest_path.as_ref(),
             request.guest_path.as_ref(),
             "another guest path than the slot fixes",
             "the slot leaves the guest path open and the mount names none",
         )?;
         let volume = fixed_or_open(
+            &self.name,
             self.volume.as_ref(),
             request.volume.as_ref(),
             "another volume than the slot fixes",
@@ -386,7 +389,7 @@ impl MountSlot {
         )?;
         let access = request.access.unwrap_or(self.access);
         if !self.access.admits(access) {
-            return invalid(WHAT, "more access than the slot gives");
+            return invalid_member(WHAT, name, "more access than the slot gives");
         }
         Ok(BoundSlot {
             name: self.name.clone(),
@@ -399,16 +402,19 @@ impl MountSlot {
 }
 
 fn fixed_or_open<T: Clone + PartialEq>(
+    slot: &SlotName,
     fixed: Option<&T>,
     asked: Option<&T>,
     changed: &'static str,
     missing: &'static str,
 ) -> Result<T> {
     match (fixed, asked) {
-        (Some(fixed), Some(asked)) if fixed != asked => invalid("mount of a slot", changed),
+        (Some(fixed), Some(asked)) if fixed != asked => {
+            invalid_member("mount of a slot", slot.as_str(), changed)
+        }
         (Some(fixed), _) => Ok(fixed.clone()),
         (None, Some(asked)) => Ok(asked.clone()),
-        (None, None) => invalid("mount of a slot", missing),
+        (None, None) => invalid_member("mount of a slot", slot.as_str(), missing),
     }
 }
 
@@ -532,19 +538,28 @@ impl MountSlots {
         let mut bound: Vec<BoundSlot> = Vec::with_capacity(requests.len());
         for request in requests {
             let Some(slot) = self.get(&request.name) else {
-                return invalid("mount of a slot", "names no slot of the version");
+                return invalid_member(
+                    "mount of a slot",
+                    request.name.as_str(),
+                    "the version declares no slot of this name",
+                );
             };
             if bound.iter().any(|b| b.name == request.name) {
-                return invalid("mount of a slot", "binds one slot twice");
+                return invalid_member(
+                    "mount of a slot",
+                    request.name.as_str(),
+                    "binds one slot twice",
+                );
             }
             bound.push(slot.bind(request)?);
         }
-        if self
-            .0
-            .iter()
-            .any(|slot| slot.required && !bound.iter().any(|b| b.name == slot.name))
-        {
-            return invalid("mount of a slot", "a required slot is left unbound");
+        let open = |slot: &&MountSlot| !bound.iter().any(|b| b.name == slot.name);
+        if let Some(slot) = self.0.iter().filter(|slot| slot.required).find(open) {
+            return invalid_member(
+                "mount of a slot",
+                slot.name.as_str(),
+                "a required slot is left unbound",
+            );
         }
         Ok(bound)
     }

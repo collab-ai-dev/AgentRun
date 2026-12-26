@@ -65,11 +65,19 @@ data_plane_codes! {
     Unsupported => "unsupported", 409, false;
     Gone => "gone", 410, false;
     ConnectionLimit => "connection_limit", 429, true;
+    Restoring => "restoring", 503, true;
     OwnerUnavailable => "owner_unavailable", 503, true;
     RouteClosed => "route_closed", 503, true;
+    OutcomeUnknown => "outcome_unknown", 504, false;
 }
 
 impl DataPlaneCode {
+    /// Whether the same request may succeed later, for a request whose method has no effect by
+    /// contract (`safe_method`): an unknown outcome of such a request is safe to ask for again.
+    pub const fn retryable_for(self, safe_method: bool) -> bool {
+        self.retryable() || (safe_method && matches!(self, DataPlaneCode::OutcomeUnknown))
+    }
+
     /// The `Retry-After` seconds a code always carries, where its row fixes one.
     pub const fn fixed_retry_after_secs(self) -> Option<u32> {
         match self {

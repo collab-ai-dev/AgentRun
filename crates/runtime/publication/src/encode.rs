@@ -8,6 +8,7 @@
 //! retried after a crash names the objects it named before.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use agentrun_artifact_format::{
     AgentVersion, Blob, ChainedFile, Closure, Extent, Frozen, Manifest, ObjectName, VmmIdentity,
@@ -25,7 +26,7 @@ use crate::record::{
     ArtifactRow, DiskBase, DiskPlan, EncodeOrder, EncodedContent, MemoryPlan, ToolsDrive,
 };
 use crate::stop::Stop;
-use crate::store::{PublicationStore, StoredObject};
+use crate::store::{PublicationStore, RECLAIM_WAIT, StoredObject};
 
 /// A chain the root names: its document and the objects the publication stores for it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,12 +261,23 @@ fn check_plans<'a>(order: &'a EncodeOrder, row: &'a ArtifactRow) -> Result<Chain
     Ok(Chained { memory, disk })
 }
 
-/// Runs the `encode` step of `order` in `store`, naming `producer` in the chain documents.
+/// Runs the `encode` step of `order` in `store`, naming `producer` in the chain documents. It
+/// waits up to [`RECLAIM_WAIT`] for a reclamation of the store.
 pub fn encode(
     store: &PublicationStore,
     order: &EncodeOrder,
     producer: &str,
     stop: &Stop,
+) -> Result<EncodedPublication> {
+    encode_within(store, order, producer, stop, RECLAIM_WAIT)
+}
+
+fn encode_within(
+    store: &PublicationStore,
+    order: &EncodeOrder,
+    producer: &str,
+    stop: &Stop,
+    wait: Duration,
 ) -> Result<EncodedPublication> {
     let artifact = order.artifact_id;
     if let Some(done) = EncodedPublication::read(store, &artifact)?
@@ -279,7 +291,7 @@ pub fn encode(
     };
     // The objects an encode writes are named only once its record is: reclamation waits for it.
     let _activity = store
-        .encoding()?
+        .encoding_within(wait, stop)?
         .ok_or_else(|| crate::error::ReclaimingSnafu.build())?;
     let chained = check_plans(order, row)?;
     let laid = store.lay_out(&artifact, &order.operation_id, &row.checkpoint, &row.layout)?;

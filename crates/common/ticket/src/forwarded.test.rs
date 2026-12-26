@@ -52,10 +52,13 @@ fn a_sealed_set_opens_within_the_bound_in_both_directions() {
     let m = metadata();
     let signature = m.sign(&key());
     for now in [AT - 30, AT - 1, AT, AT + 1, AT + 30] {
-        m.verify(&key(), signature.as_str(), now, 30).unwrap();
+        m.verify(&key().into(), signature.as_str(), now, 30)
+            .unwrap();
     }
     for now in [AT - 31, AT + 31, i64::MIN, i64::MAX] {
-        let refused = m.verify(&key(), signature.as_str(), now, 30).unwrap_err();
+        let refused = m
+            .verify(&key().into(), signature.as_str(), now, 30)
+            .unwrap_err();
         assert!(
             matches!(refused, ForwardedError::OutOfTime { .. }),
             "{refused:?}"
@@ -65,8 +68,11 @@ fn a_sealed_set_opens_within_the_bound_in_both_directions() {
             DataPlaneCode::InvalidIngressRequest
         );
     }
-    m.verify(&key(), signature.as_str(), AT, 0).unwrap();
-    assert!(m.verify(&key(), signature.as_str(), AT + 1, 0).is_err());
+    m.verify(&key().into(), signature.as_str(), AT, 0).unwrap();
+    assert!(
+        m.verify(&key().into(), signature.as_str(), AT + 1, 0)
+            .is_err()
+    );
 }
 
 #[test]
@@ -104,7 +110,7 @@ fn every_field_is_sealed() {
     ];
     for other in changed {
         let refused = other
-            .verify(&key(), signature.as_str(), AT, 30)
+            .verify(&key().into(), signature.as_str(), AT, 30)
             .unwrap_err();
         assert!(
             matches!(refused, ForwardedError::BadMac { .. }),
@@ -112,7 +118,10 @@ fn every_field_is_sealed() {
         );
     }
     let other_key = ForwardingKey::new(&[43; 32]);
-    assert!(m.verify(&other_key, signature.as_str(), AT, 30).is_err());
+    assert!(
+        m.verify(&other_key.clone().into(), signature.as_str(), AT, 30)
+            .is_err()
+    );
 }
 
 #[test]
@@ -153,7 +162,7 @@ fn a_signature_is_43_characters_of_unpadded_base64url() {
         if bad == text {
             continue;
         }
-        let refused = m.verify(&key(), &bad, AT, 30).unwrap_err();
+        let refused = m.verify(&key().into(), &bad, AT, 30).unwrap_err();
         assert!(
             matches!(
                 refused,
@@ -166,7 +175,7 @@ fn a_signature_is_43_characters_of_unpadded_base64url() {
     flipped[0] = if flipped[0] == b'A' { b'B' } else { b'A' };
     let flipped = String::from_utf8(flipped).unwrap();
     assert!(matches!(
-        m.verify(&key(), &flipped, AT, 30).unwrap_err(),
+        m.verify(&key().into(), &flipped, AT, 30).unwrap_err(),
         ForwardedError::BadMac { .. }
     ));
 }
@@ -221,6 +230,35 @@ fn a_key_file_is_32_bytes_of_unpadded_base64url() {
             Err(KeyError::InvalidForwardingKey { .. })
         ));
     }
+}
+
+#[test]
+fn an_owner_opens_what_either_key_of_its_file_sealed() {
+    let line = |byte: u8| String::from_utf8(encode_32(&[byte; 32]).to_vec()).unwrap();
+    let (new, old, m) = (ForwardingKey::new(&[7; 32]), key(), metadata());
+    let opened = |keys: &ForwardingKeys, key: &ForwardingKey| {
+        m.verify(keys, m.sign(key).as_str(), AT, 30).ok()
+    };
+    let both = ForwardingKeys::from_key_text(&format!("{}\n\n {}\n", line(7), line(42))).unwrap();
+    assert_eq!(opened(&both, &new), Some(SealedBy::First));
+    assert_eq!(opened(&both, &old), Some(SealedBy::Second));
+    assert_eq!(opened(&both, &ForwardingKey::new(&[8; 32])), None);
+    let one = ForwardingKeys::from_key_text(&line(7)).unwrap();
+    assert_eq!(opened(&one, &new), Some(SealedBy::First));
+    assert_eq!(opened(&one, &old), None);
+
+    let three = format!("{}\n{}\n{}", line(1), line(2), line(3));
+    let twice = format!("{}\n{}\n", line(7), line(7));
+    for (text, why) in [
+        ("\n", "empty"),
+        (&three, "more than two"),
+        (&twice, "same key"),
+    ] {
+        let refused = ForwardingKeys::from_key_text(text).unwrap_err().to_string();
+        assert!(refused.contains(why), "{refused}");
+        assert!(!refused.contains(&line(7)), "a key in an error");
+    }
+    assert!(ForwardingKeys::from_key_text(&format!("{}\nshort", line(7))).is_err());
 }
 
 #[test]

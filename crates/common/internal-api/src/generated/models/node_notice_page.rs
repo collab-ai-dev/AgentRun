@@ -8,10 +8,13 @@ use serde::{Deserialize, Serialize};
 pub struct NodeNoticePage {
     #[serde(rename = "notices")]
     pub notices: Vec<models::NodeNotice>,
+    /// The `after` of the page that follows; null where this page is the last.
+    #[serde(rename = "next", deserialize_with = "Option::deserialize")]
+    pub next: Option<u64>,
 }
 
 impl NodeNoticePage {
-    pub fn new(notices: Vec<models::NodeNotice>) -> NodeNoticePage {
-        NodeNoticePage { notices }
+    pub fn new(notices: Vec<models::NodeNotice>, next: Option<u64>) -> NodeNoticePage {
+        NodeNoticePage { notices, next }
     }
 }

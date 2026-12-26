@@ -9,7 +9,7 @@
 //! - Deletes ([`FencedDelete`]): one copy per delete, each batch behind a fresh read of the
 //!   collector's tenure, conditional on the copy's tag where the origin keeps one.
 //! - The origin's HTTP client ([`OriginClient`]): HTTP/1 over rustls, timeouts on the head and on
-//!   each body frame, stalled-body give-ups, strict ranged reads, the recent times to a first byte
+//!   each body frame, the addresses it may dial ([`AddressFilter`]), stalled-body give-ups, strict ranged reads, the recent times to a first byte
 //!   ([`FirstByteTimes`]).
 
 #![forbid(unsafe_code)]
@@ -19,6 +19,7 @@ mod credentials;
 mod delete;
 mod directory;
 mod error;
+mod filter;
 mod key;
 mod latency;
 mod metrics;
@@ -44,6 +45,7 @@ pub use delete::{
 };
 pub use directory::DirectoryOrigin;
 pub use error::{Fault, OriginError, Result};
+pub use filter::AddressFilter;
 pub use key::{
     CopyKey, DurableLocation, OBJECTS_DIR, PhysicalCopy, ROOTS_DIR, RootCopy, check_origin_id,
 };
@@ -51,8 +53,8 @@ pub use latency::FirstByteTimes;
 pub use metrics::{METRICS, OriginMetrics, RequestOutcome};
 pub use origin::{
     Addressing, CompleteOutcome, ConditionalCreate, CredentialsConfig, DEFAULT_CONCURRENT_PARTS,
-    DEFAULT_PART_BYTES, DEFAULT_REQUEST_TIMEOUT, DeleteOutcome, FilesystemConfig, ListPage,
-    ListedObject, MAX_PARTS, MIN_PART_BYTES, ObjectMeta, Origin, OriginConfig, PartInfo,
+    DEFAULT_PART_BYTES, DEFAULT_REQUEST_TIMEOUT, DeleteOutcome, FilesystemConfig, ListFrom,
+    ListPage, ListedObject, MAX_PARTS, MIN_PART_BYTES, ObjectMeta, Origin, OriginConfig, PartInfo,
     PutOutcome, RangeStream, ReadBounds, S3Config, UploadSettings,
 };
 pub use s3::{ATTEMPTS, RETRY_DELAYS, S3Origin, SigV4Authorizer, parse_http_date};

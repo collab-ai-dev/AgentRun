@@ -141,6 +141,7 @@ fn settings(url: String, transport: Transport) -> PostgresSettings {
         schema: "agentrun_tls".to_owned(),
         call_threads: 2,
         replicas: 1,
+        reserve_connections: 0,
     }
 }
 

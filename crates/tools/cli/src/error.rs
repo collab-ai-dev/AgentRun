@@ -65,6 +65,16 @@ pub enum CliError {
         location: Location,
     },
 
+    /// The tunnel's loopback port could not be opened.
+    #[snafu(display("cannot listen on {address}"))]
+    Tunnel {
+        address: std::net::SocketAddr,
+        #[snafu(source)]
+        error: std::io::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     /// The terminal could not be set up.
     #[snafu(display("cannot set up the terminal"))]
     Terminal {
@@ -92,9 +102,10 @@ impl ErrorExt for CliError {
             CliError::Usage { .. } | CliError::ParseFile { .. } => {
                 StatusCode::Public(PublicCode::InvalidRequest.answer())
             }
-            CliError::ReadFile { .. } | CliError::WriteFile { .. } | CliError::Terminal { .. } => {
-                StatusCode::Public(PublicCode::Internal.answer())
-            }
+            CliError::ReadFile { .. }
+            | CliError::WriteFile { .. }
+            | CliError::Tunnel { .. }
+            | CliError::Terminal { .. } => StatusCode::Public(PublicCode::Internal.answer()),
         }
     }
 
@@ -149,6 +160,9 @@ pub fn error_json(error: &CliError) -> serde_json::Value {
         value["request_id"] = serde_json::Value::String(body.request_id.clone());
         if let Some(ids) = &body.sandbox_ids {
             value["sandbox_ids"] = serde_json::json!(ids);
+        }
+        if let Some(at) = body.replicated_at_ms {
+            value["replicated_at_ms"] = serde_json::json!(at);
         }
     }
     serde_json::json!({"error": value})

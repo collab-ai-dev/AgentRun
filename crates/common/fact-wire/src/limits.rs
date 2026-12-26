@@ -21,11 +21,17 @@ pub const AGENT_WIRES: usize = 8;
 pub const MOUNT_PROVIDERS: usize = 32;
 /// The origins a node reads.
 pub const ORIGINS: usize = 8;
-/// The templates a node holds. A node that states its holdings is asked for no template it does
-/// not name, so the limit stands far above what a node registers.
-pub const TEMPLATES: usize = 16_384;
+/// The templates a node states that it holds. One with more states so: a template it does not
+/// name is then not known to be missing.
+pub const TEMPLATES: usize = 4_096;
 /// The checkpoints whose memory a node holds decoded.
 pub const IMAGES: usize = 4_096;
+/// The manifests, the roots, the documents and the bindings a node says it serves, of each.
+pub const PROVIDER_DIGESTS: usize = 1_024;
+/// The addresses of a node's peer endpoint.
+pub const PROVIDER_ADDRESSES: usize = 32;
+/// The longest a statement of what a node serves holds.
+pub const PROVIDER_VALID_SECS: u32 = 120;
 
 /// Refuses a list of `count` items past `limit`.
 pub(crate) fn within(what: &'static str, count: usize, limit: usize) -> Result<()> {

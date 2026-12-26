@@ -472,6 +472,58 @@ fn a_create_whose_daemon_does_not_come_up_fails() {
 }
 
 #[test]
+fn a_usage_reading_asks_a_ready_daemon_for_its_figures() {
+    let node = FakeNode::new();
+    let id = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(id), envd_start())
+        .unwrap();
+    let credential = sdk_of(&node, id).unwrap().credential.unwrap();
+    let figures = || node.engine().usage(id).unwrap().daemon;
+    // One that does not answer leaves its part out, and the rest of the reading stands.
+    assert_eq!(figures(), None);
+    assert_eq!(
+        node.guest.script.lock().envd_asked,
+        [(id, SDK_PORT, credential)]
+    );
+    let answers = |status, body: &str| {
+        let answer = (status, body.to_owned());
+        node.guest.script.lock().envd_readings.insert(id, answer);
+    };
+    answers(
+        200,
+        r#"{"ts":1,"cpu_count":2,"cpu_used_pct":12.5,"mem_total_mib":512,"mem_used_mib":100,"mem_total":536870912,"mem_used":104857600,"mem_cache":7,"disk_used":8,"disk_total":9}"#,
+    );
+    let read = figures().unwrap();
+    assert_eq!((read.cpu_count, read.cpu_used_pct), (2, 12.5));
+    assert_eq!((read.mem_total, read.mem_used), (512 << 20, 100 << 20));
+    assert_eq!(
+        (read.mem_cache, read.disk_used, read.disk_total),
+        (Some(7), Some(8), Some(9))
+    );
+    // Without the first four there are no figures; without the others there are.
+    answers(200, r#"{"cpu_count":2,"cpu_used_pct":0,"mem_total":5}"#);
+    assert_eq!(figures(), None);
+    answers(
+        200,
+        r#"{"cpu_count":2,"cpu_used_pct":0,"mem_total":5,"mem_used":4}"#,
+    );
+    assert_eq!(figures().unwrap().disk_total, None);
+    answers(401, "{}");
+    assert_eq!(figures(), None);
+
+    // A daemon that is not ready is not asked, nor is one of a template that runs none.
+    let asked = node.guest.script.lock().envd_asked.len();
+    node.engine().pause(id, pause()).unwrap();
+    node.guest.script.lock().envd_refuses.push(id);
+    node.engine().resume(id, mutation()).unwrap();
+    assert_eq!(figures(), None);
+    let plain = node.create();
+    assert_eq!(node.engine().usage(plain).unwrap().daemon, None);
+    assert_eq!(node.guest.script.lock().envd_asked.len(), asked);
+}
+
+#[test]
 fn a_restore_whose_daemon_fails_keeps_the_sandbox_with_its_route_closed() {
     let node = FakeNode::new();
     let id = sandbox();

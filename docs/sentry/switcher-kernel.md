@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How the address space switcher is built inside the guest kernel: its files and hooks, the upstream functions it repeats, the per-task state and the address-space object with their lifetimes, the mm switch, the FPU, PKRU, rseq and segment bases, the enter and exit paths, the shared page's layout, argument and result copies, the I/O, atomic and page-walk paths, the pages of numbers, the lockless reads and their rules, locking, speculation hardening, the carry rules of the patch and a move of the kernel tag, and its tests |
 | Owner area | sentry |
 | Depends on | [sentry/switcher.md](switcher.md), [guest/boot-contract.md](../guest/boot-contract.md#kernel), [sentry/gates.md](gates.md) |

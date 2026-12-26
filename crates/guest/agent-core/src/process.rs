@@ -33,6 +33,10 @@ use crate::writer::{Frame, Outbox};
 
 /// Bytes read from a stream at once.
 const READ_CHUNK: u64 = 32 * 1024;
+/// The least room of a block that another read goes into. A ring keeps slices of the blocks it was
+/// read into, so a block holds the reads that fit it: one block for each short read would hold
+/// many times what the ring counts. With this rest a block is used for three quarters at least.
+const BLOCK_REST: u64 = READ_CHUNK / 4;
 /// The most bytes of one output frame.
 const FRAME_DATA: usize = 64 * 1024;
 /// The time a stream gets to end after its leader.
@@ -547,7 +551,9 @@ pub(crate) async fn pump(
             }
         };
         let want = room.min(READ_CHUNK);
-        buffer.reserve(want as usize);
+        if (buffer.capacity() as u64) < want.min(BLOCK_REST) {
+            buffer.reserve(READ_CHUNK as usize);
+        }
         let read = (&mut output).take(want).read_buf(&mut buffer).await;
         match read {
             Ok(0) | Err(_) => {

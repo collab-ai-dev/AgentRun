@@ -113,6 +113,26 @@ fn cut_phase(node: &FakeNode, operation: agentrun_identity::OperationId) -> Stri
     RootfsRow::decode(&stored).unwrap().phase
 }
 
+/// Installs a head over the disk chain `document`, no layer of which is its own.
+pub(crate) fn install_head(node: &FakeNode, document: &[u8]) {
+    let id = node.create();
+    let record = HeadRecord {
+        operation_id: mutation().operation_id.to_string(),
+        document: String::from_utf8(document.to_vec()).unwrap(),
+        objects: Vec::new(),
+        published: None,
+    };
+    let core = &node.engine().core;
+    let execution = core.row(&id).unwrap().record.execution_id.unwrap();
+    let row = record.row(id, execution, 1).unwrap();
+    core.store
+        .node()
+        .write(agentrun_node_store::WriterUse::DiskRecords, |txn| {
+            txn.insert_rootfs_head(&row)
+        })
+        .unwrap();
+}
+
 fn head(node: &FakeNode, sandbox: SandboxId) -> (u64, HeadRecord) {
     let row = node
         .engine()
@@ -458,6 +478,32 @@ fn an_aged_entry_of_the_encode_cache_leaves_its_object_to_retirement() {
     assert!(!store.holds(&aged.name, aged.encoded_size));
     assert!(store.holds(&young.name, young.encoded_size));
     assert!(engine.held_manifests().is_empty());
+}
+
+#[test]
+fn a_retirement_with_nothing_to_take_does_not_hold_the_store() {
+    let node = guarded_node();
+    let engine = node.engine();
+    let store = engine.publication_store().unwrap();
+    let cutoff = || engine.core.now_ms() - 1_000;
+    assert!(!engine.retirement_is_due(&store, cutoff()).unwrap());
+    let loose = ObjectName::Content(ObjectDigest::from_bytes([1; 32]));
+    store.write_object(&loose, b"bytes").unwrap();
+    super::record_candidates(
+        &engine.core,
+        sandbox(),
+        mutation().operation_id,
+        std::iter::once(loose.to_string()),
+    )
+    .unwrap();
+    assert!(
+        !engine.retirement_is_due(&store, cutoff()).unwrap(),
+        "the guard keeps a young candidate"
+    );
+    node.clock.advance(5_000);
+    assert!(engine.retirement_is_due(&store, cutoff()).unwrap());
+    assert_eq!(engine.maintain(None).retired, 1);
+    assert!(!engine.retirement_is_due(&store, cutoff()).unwrap());
 }
 
 #[test]

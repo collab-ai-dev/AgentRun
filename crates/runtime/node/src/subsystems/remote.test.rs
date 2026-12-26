@@ -96,7 +96,7 @@ fn a_refusal_carries_whether_it_is_retryable_and_a_missing_process_is_down() {
     });
     let channel = RemoteChannel::new(&path);
     let error = channel
-        .fetch_files(Vec::new(), u64::MAX / 2, None)
+        .fetch_files(Vec::new(), u64::MAX / 2, None, None)
         .unwrap_err();
     assert!(
         matches!(
@@ -229,4 +229,44 @@ fn a_round_is_asked_again_while_the_remote_process_restarts_and_answers_its_chai
         order.parent.map(|p| *p.as_bytes()),
         Some(*parent.as_bytes())
     );
+}
+
+#[test]
+fn a_cancelled_fetch_is_given_up_before_its_outcome() {
+    let (dir, path) = socket();
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    // A process that takes the fetch and never ends it; it answers once its caller left.
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut header = [0u8; agentrun_node_channel::FRAME_HEADER_BYTES];
+        stream.read_exact(&mut header).unwrap();
+        let length = agentrun_node_channel::frame_length(header).unwrap();
+        stream.read_exact(&mut vec![0u8; length]).unwrap();
+        let accepted = agentrun_node_channel::encode_frame(&wire::Answer {
+            version: Some(agentrun_node_channel::ContractVersion::REMOTE.into()),
+            answer: Some(wire::answer::Answer::Accepted(wire::Accepted {})),
+        })
+        .unwrap();
+        stream.write_all(&accepted).unwrap();
+        stream.read(&mut [0u8; 1]).unwrap()
+    });
+    let cancel = crate::subsystems::CancelFlag::new();
+    let asked = std::time::Instant::now();
+    let error = std::thread::scope(|scope| {
+        let fetch = scope.spawn(|| {
+            RemoteChannel::new(&path).fetch_unless(
+                &[],
+                &dir.path().join("closure"),
+                u64::MAX / 2,
+                None,
+                &cancel,
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        cancel.cancel();
+        fetch.join().unwrap().unwrap_err()
+    });
+    assert!(error.to_string().contains("gave it up"), "{error}");
+    assert!(asked.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(server.join().unwrap(), 0, "the connection is closed");
 }

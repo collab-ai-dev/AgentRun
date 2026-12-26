@@ -1,6 +1,6 @@
 ---
 name: aspace-fuzz
-description: Run upstream syzkaller against the address space switcher of upstream/patches/linux/0002-add-the-address-space-switcher.patch on a KASAN and KCOV kernel, decide whether the run is effective, watch it, handle crashes and record the verdict. Use for each switcher revision before its recipes are published.
+description: Run upstream syzkaller against the address space switcher of upstream/patches/linux/0003-add-the-address-space-switcher.patch on a KASAN and KCOV kernel, decide whether the run is effective, watch it, handle crashes and record the verdict. Use for each switcher revision before its recipes are published.
 argument-hint: "[work-dir=DIR] [kernel-dir=DIR] [hours=2] [vms=1] [reproduce=no]"
 ---
 
@@ -40,7 +40,7 @@ W=/srv/aspace-fuzz K=/srv/linux-fuzz HOURS=2 VMS=1 REPRODUCE=false
 SYZ_PIN=5cecaf1f6fc71be2d4f1998a5356a17869ac766e
 SYZ_SRC=$W/syzkaller-src           # a git tree holding the pinned commit alone
 BUSYBOX=/bin/busybox               # a static busybox
-PATCH=$REPO/upstream/patches/linux/0002-add-the-address-space-switcher.patch
+PATCH=$REPO/upstream/patches/linux/0003-add-the-address-space-switcher.patch
 H=$K/tools/testing/selftests/aspace/syzkaller
 URL=http://127.0.0.1:56741
 ```

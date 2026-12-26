@@ -2,7 +2,8 @@
 
 use agentrun_identity::Uuid;
 
-use super::{layer_encode, toolkit_build};
+use super::{BUILD_ACCOUNT, build_account, layer_encode, open_encode, tar_of, toolkit_build};
+use crate::command::SourceForm;
 
 fn source() -> Vec<u8> {
     let mut builder = tar::Builder::new(Vec::new());
@@ -66,7 +67,8 @@ fn a_layer_encode_refuses_a_plan_it_cannot_read() {
     std::fs::write(&plan, b"{\"disk\": {}}").unwrap();
     let out = dir.path().join("layer.tar");
     let direct = dir.path().join("direct.tar");
-    assert!(layer_encode(&plan, &out, &direct).is_err());
+    assert!(open_encode(&plan, &out, &direct).is_err());
+    assert!(!out.exists());
     // A base that is no ext4 disk.
     let base = dir.path().join("base");
     std::fs::write(&base, vec![0u8; 8192]).unwrap();
@@ -74,11 +76,61 @@ fn a_layer_encode_refuses_a_plan_it_cannot_read() {
         &plan,
         serde_json::to_vec(&serde_json::json!({
             "disk": {"dir": dir.path(), "base": base},
-            "layers": []
+            "lower": base,
+            "devices": []
         }))
         .unwrap(),
     )
     .unwrap();
-    assert!(layer_encode(&plan, &out, &direct).is_err());
-    assert!(!out.exists());
+    // Every file is open before the child is confined, and the guest's bytes are read after.
+    let files = open_encode(&plan, &out, &direct).unwrap();
+    assert!(out.exists() && direct.exists());
+    assert!(layer_encode(files).is_err());
+}
+
+#[test]
+fn each_form_of_a_source_becomes_one_tar_stream() {
+    let read = |bytes: &[u8], form: SourceForm| {
+        let mut tar = Vec::new();
+        tar_of(bytes, &form)
+            .and_then(|mut stream| {
+                std::io::Read::read_to_end(&mut stream, &mut tar)
+                    .map_err(|error| crate::error::DaemonError::refused(error.to_string()))
+            })
+            .map(|_| tar)
+    };
+    let entries = |tar: Vec<u8>| -> Vec<(String, Vec<u8>)> {
+        tar::Archive::new(tar.as_slice())
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                let mut entry = entry.unwrap();
+                let name = entry.path().unwrap().display().to_string();
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+                (name, bytes)
+            })
+            .collect()
+    };
+    let tar = source();
+    assert_eq!(read(&tar, SourceForm::Tar).unwrap(), tar);
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut gz, &tar).unwrap();
+    let gz = gz.finish().unwrap();
+    assert_eq!(read(&gz, SourceForm::TarGz).unwrap(), tar);
+    // An archive that is not extracted is one file, as it came.
+    assert_eq!(
+        entries(read(&gz, SourceForm::File("kit.tar.gz".to_owned())).unwrap()),
+        [("kit.tar.gz".to_owned(), gz.clone())]
+    );
+    assert!(read(b"not gzip", SourceForm::TarGz).is_err());
+    assert!(read(b"", SourceForm::Zip).is_err(), "an empty zip archive");
+}
+
+#[test]
+fn a_host_with_no_account_for_its_builds_is_refused() {
+    let passwd = format!("root:x:0:0::/root:/bin/sh\n{BUILD_ACCOUNT}:x:990:991::/:/bin/false\n");
+    assert_eq!(build_account(&passwd).unwrap(), (990, 991));
+    let refused = build_account("root:x:0:0::/root:/bin/sh\n").unwrap_err();
+    assert!(refused.to_string().contains(BUILD_ACCOUNT), "{refused}");
 }

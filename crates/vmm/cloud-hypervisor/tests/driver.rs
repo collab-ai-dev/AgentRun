@@ -86,6 +86,7 @@ fn config(dir: &Path, key: &OwnerKey) -> CloudHypervisorConfig {
     config.ruleset.delta_roots = vec![dir.join("delta")];
     config.timeouts = Timeouts {
         control: Duration::from_millis(400),
+        boot: Duration::from_millis(400),
         snapshot_floor: Duration::from_secs(2),
         pause_resume: Duration::from_millis(400),
         api_ready: Duration::from_millis(400),

@@ -655,7 +655,7 @@ restore_raw() { # <label> <rootfs JSON array>: prints the new sandbox's ID; fail
                memory_chain: $p.memory_chain, rootfs_chain: $p.rootfs_chain}},
      restore_spec: ($r | {template_ref, backend, cpu_template, resources, class, limits, labels,
                           effective_lifecycle, effective_network, created_at}),
-     remote_memory: ["device"],
+     virt: "any", remote_memory: ["device"],
      rootfs: $rootfs,
      lease_expires_at: ($now + 3600000), expires_at: $r.expires_at,
      network_authority: {mandatory_epoch: ($r.effective_network.policy.mandatory_epoch // 0)},
@@ -972,14 +972,8 @@ teardown() {
   if (( completed == 0 && ${ACC_FAILURES:-0} == 0 )); then
     acc_fail "acceptance ended before all requested steps completed"
   fi
-  unported=$(acc_unported_list)
-  [[ -n ${unported} ]] && acc_note "not yet ported: ${unported}"
-  if (( ${ACC_FAILURES:-0} > 0 )); then
-    acc_note "RESULT ${ACC_FAILURES} step(s) failed; report in ${report_dir}"
-    exit 1
-  fi
-  acc_note "RESULT paged-checkpoint acceptance passed; report in ${report_dir}"
-  exit 0
+  acc_result "paged-checkpoint acceptance" "${report_dir}"
+  exit $?
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -1101,7 +1095,7 @@ step_3() {
 
 step_4() {
   acc_note "step 4: a larger guest keeps more runs before its pause merges them"
-  local big before after planned runs
+  local big before after planned runs merged
   big=$(create acceptance --boot --mem-mib 8192)
   if [[ -z ${big} ]]; then
     acc_fail "step 4: the 8192 MiB guest is not created"
@@ -1126,8 +1120,13 @@ step_4() {
   else
     acc_fail "step 4: the 8192 MiB guest's pause keeps ${runs:-no} runs; more than 1024 and at most 2048 were expected"
   fi
-  acc_unported "step 4: the pause merged the 3,072 runs it was handed" \
-    "the node logs the runs a seal keeps and never the runs it merged them from"
+  merged=$(acc_log_plain "${node_log}" | grep -F "a memory layer's runs planned" \
+    | sed -n "$((planned + 1))p" | grep -oE 'merged_from=[0-9]+' | cut -d= -f2)
+  if (( ${merged:-0} >= 3072 && ${merged:-0} > ${runs:-0} )); then
+    acc_pass "step 4: the pause merged the ${merged} runs it was handed into ${runs}"
+  else
+    acc_fail "step 4: the pause was handed ${merged:-no} runs; at least 3072 were expected"
+  fi
   succeeds "step 4: it resumes over that layer" tenant_settled resume "${big}"
   after=$(guest "${big}" 'md5sum /mnt/big/file' | awk '{ print $1; exit }')
   if [[ -n ${before} && ${before} == "${after}" ]]; then
@@ -1257,8 +1256,6 @@ step_8() {
   gaps=$(awk 'NF { t = $1 + 0; if (n++) { g = t - p; if (g > m) m = g; if (g > 0.05) over++ } p = t }
     END { printf "longest %.2f, gaps over 0.05: %d, ticks: %d", m, over, n }' "${report_dir}/ticks.txt")
   acc_note "step 8: ${gaps}"
-  acc_unported "step 8: no stop measured a pager journal on a device" \
-    "the node measures no pager's removal journal and logs no line of one: its memory backings are devices"
   publish online-5 || return 1
   release online-5
   copy=$(restore online-5) || return 1

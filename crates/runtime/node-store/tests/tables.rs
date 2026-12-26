@@ -7,12 +7,12 @@ mod common;
 use agentrun_error::{ErrorExt, InternalCode, StatusCode};
 use agentrun_identity::{ExecutionId, NodeId, NodeTag, Tenancy, Uuid};
 use agentrun_node_store::{
-    ArchiveRow, ArtifactRow, BodyCodec, CancelEnd, CancelRecord, CondemnationRow,
-    CustodyCheckpointRow, CustodyRow, EncodeOwner, JsonBody, KeptCopyRow, MemoryEncodeRow,
-    MountAttachmentRow, MountPinRow, MountSessionRow, NativeAdmission, NativeMarks,
-    NetworkResource, NetworkState, NodeIdentityRow, NodeState, OperationKind, PreparedRow,
-    PublicationIntentRow, ReplicaRow, RestoreRefusal, RootfsCutRow, RootfsHeadRow, RootfsObjectRow,
-    ServedFrom, StoreError, TemplateRow, WriterUse,
+    ArchiveClass, ArchiveRow, ArtifactRow, BodyCodec, CancelEnd, CancelRecord, CondemnationRow,
+    CustodyCheckpointRow, CustodyRow, EncodeOwner, FailureReportRow, JsonBody, KeptCopyRow,
+    MemoryEncodeRow, MountAttachmentRow, MountPinRow, MountSessionRow, NativeAdmission,
+    NativeMarks, NetworkResource, NetworkState, NodeIdentityRow, NodeState, OperationKind,
+    PreparedRow, PublicationIntentRow, ReplicaRow, RestoreAttempt, RestoreRefusal, RootfsCutRow,
+    RootfsHeadRow, RootfsObjectRow, ServedFrom, StoreError, TemplateRow, WriterUse,
 };
 use serde_json::json;
 
@@ -136,6 +136,13 @@ fn the_other_shard_tables_round_trip() {
         tenancy: Tenancy(3),
         keep_until_ms: 1_900_000_000_000,
     };
+    let attempt = RestoreAttempt {
+        sandbox_id: sandbox,
+        tenancy: Tenancy(4),
+        digest: agentrun_identity::SemanticDigest::of_bytes(b"a restore"),
+        keep_until_ms: 1_900_000_000_002,
+        failure: None,
+    };
     let cancel = CancelRecord {
         sandbox_id: sandbox,
         placement_operation_id: Some(placement),
@@ -161,6 +168,7 @@ fn the_other_shard_tables_round_trip() {
         shard
             .write(WriterUse::Network, |txn| {
                 txn.put_restore_refusal(&refusal)?;
+                txn.put_restore_attempt(&attempt)?;
                 txn.put_cancellation(&cancel)?;
                 txn.put_network(&network)?;
                 txn.put_admission(&admission)
@@ -194,6 +202,8 @@ fn the_other_shard_tables_round_trip() {
     shard
         .read(|view| {
             assert_eq!(view.restore_refusal(&sandbox)?, Some(refusal.clone()));
+            assert_eq!(view.restore_attempt(&sandbox)?, Some(attempt.clone()));
+            assert!(view.any_open_restore_attempt()?);
             assert_eq!(view.cancellation(&sandbox)?, Some(cancel.clone()));
             assert_eq!(
                 view.cancellation_by_placement(&placement)?,
@@ -223,6 +233,12 @@ fn the_other_shard_tables_round_trip() {
     shard
         .write(WriterUse::Network, |txn| {
             assert!(txn.delete_restore_refusal(&sandbox)?);
+            assert_eq!(txn.fail_open_restore_attempts("stopped")?, 1);
+            assert_eq!(txn.fail_open_restore_attempts("again")?, 0);
+            let failed = txn.view().restore_attempt(&sandbox)?.unwrap();
+            assert_eq!(failed.failure.as_deref(), Some("stopped"));
+            assert!(!txn.view().any_open_restore_attempt()?);
+            assert!(txn.delete_restore_attempt(&sandbox)?);
             assert!(txn.delete_cancellation(&sandbox)?);
             assert!(txn.delete_network(&sandbox)?);
             assert!(txn.delete_admission(&sandbox)?);
@@ -233,6 +249,7 @@ fn the_other_shard_tables_round_trip() {
     shard
         .read(|view| {
             assert!(view.restore_refusal(&sandbox)?.is_none());
+            assert!(view.restore_attempt(&sandbox)?.is_none());
             assert!(view.cancellation(&sandbox)?.is_none());
             assert!(view.networks()?.is_empty());
             assert!(view.admissions()?.is_empty());
@@ -275,6 +292,7 @@ fn every_node_table_round_trips() {
         attempt: 2,
         next_at_ms: 100,
         body: body(json!({"attempt_id": "a"})),
+        class: ArchiveClass::Archive,
     };
     let encode = MemoryEncodeRow {
         artifact_id: checkpoint,
@@ -285,7 +303,13 @@ fn every_node_table_round_trips() {
     let kept = KeptCopyRow {
         artifact_id: checkpoint,
         kept_at_ms: 12,
+        ask_at_ms: None,
         body: body(json!({})),
+    };
+    let failure = FailureReportRow {
+        operation_id: operation,
+        due_at_ms: 15,
+        body: body(json!({"reason": "expired"})),
     };
     let intent = PublicationIntentRow {
         artifact_id: other,
@@ -372,6 +396,7 @@ fn every_node_table_round_trips() {
                 txn.put_archive(&archive)?;
                 txn.put_memory_encode(&encode)?;
                 txn.put_kept_copy(&kept)?;
+                txn.put_failure_report(&failure)?;
                 txn.insert_publication_intent(&intent)?;
                 txn.put_rootfs_cut(&cut)?;
                 assert!(txn.insert_rootfs_head(&head)?);
@@ -399,8 +424,12 @@ fn every_node_table_round_trips() {
             assert_eq!(view.identity(&node_id)?, Some(node_identity.clone()));
             assert_eq!(view.identities()?, vec![node_identity.clone()]);
             assert_eq!(view.archive(&sandbox)?, Some(archive.clone()));
-            assert_eq!(view.archives_due(100, 10)?, vec![archive.clone()]);
-            assert!(view.archives_due(99, 10)?.is_empty());
+            let due = |class, now| view.archives_due(class, now, 10);
+            assert_eq!(due(ArchiveClass::Archive, 100)?, vec![archive.clone()]);
+            assert!(due(ArchiveClass::Archive, 99)?.is_empty());
+            assert!(due(ArchiveClass::Handoff, 100)?.is_empty(), "its class");
+            assert_eq!(view.next_archive_due(99)?, Some(100));
+            assert_eq!(view.next_archive_due(100)?, None);
             assert_eq!(
                 view.archives_of_artifact(&checkpoint)?,
                 vec![archive.clone()]
@@ -410,11 +439,22 @@ fn every_node_table_round_trips() {
             assert_eq!(view.memory_encodes()?, vec![encode.clone()]);
             assert_eq!(view.kept_copy(&checkpoint)?, Some(kept.clone()));
             assert_eq!(view.kept_copies_before(13, 10)?, vec![kept.clone()]);
+            assert!(view.kept_copies_to_ask(i64::MAX, 10)?.is_empty());
+            assert_eq!(view.failure_report(&operation)?, Some(failure.clone()));
+            assert_eq!(view.failure_reports_due(15, 10)?, vec![failure.clone()]);
+            assert!(view.failure_reports_due(14, 10)?.is_empty());
+            assert_eq!(view.next_failure_report()?, Some(15));
             assert_eq!(view.publication_intent(&other)?, Some(intent.clone()));
             assert_eq!(
                 view.publication_intents_in("cutting")?,
                 vec![intent.clone()]
             );
+            let mut each = Vec::new();
+            view.each_publication_intent("cutting", |row| {
+                each.push(row);
+                true
+            })?;
+            assert_eq!(each, vec![intent.clone()]);
             assert_eq!(view.rootfs_cut(&operation)?, Some(cut.clone()));
             assert_eq!(view.rootfs_cuts_in("exporting")?, vec![cut.clone()]);
             assert_eq!(view.rootfs_cuts_of(&sandbox)?, vec![cut.clone()]);
@@ -460,6 +500,22 @@ fn every_node_table_round_trips() {
                 vec![custody_checkpoint.clone()]
             );
             assert_eq!(view.operator_drain()?.as_deref(), Some("maintenance"));
+            Ok(())
+        })
+        .unwrap();
+    // One that other nodes were told to read is taken by no age, and is asked about in time.
+    let read = KeptCopyRow {
+        ask_at_ms: Some(40),
+        ..kept.clone()
+    };
+    store
+        .node()
+        .write(WriterUse::StepRecords, |txn| {
+            txn.put_kept_copy(&read)?;
+            assert!(txn.kept_copies_before(i64::MAX, 10)?.is_empty());
+            assert!(txn.kept_copies_to_ask(39, 10)?.is_empty());
+            assert_eq!(txn.kept_copies_to_ask(40, 10)?, vec![read.clone()]);
+            assert_eq!(txn.kept_for_others()?, 1);
             Ok(())
         })
         .unwrap();
@@ -551,6 +607,8 @@ fn every_node_table_round_trips() {
             assert!(txn.delete_template("base")?);
             assert!(txn.delete_archive(&sandbox)?);
             assert!(txn.delete_memory_encode(&checkpoint)?);
+            assert!(txn.delete_failure_report(&operation)?);
+            assert_eq!(txn.next_failure_report()?, None);
             assert!(txn.delete_publication_intent(&other)?);
             assert!(txn.delete_rootfs_cut(&operation)?);
             assert!(txn.delete_rootfs_head(&sandbox)?);
@@ -608,6 +666,7 @@ fn a_host_reboot_forgets_every_sandbox_record_and_keeps_what_the_node_owns() {
                     attempt: 0,
                     next_at_ms: 0,
                     body: JsonBody::empty(),
+                    class: ArchiveClass::Archive,
                 })?;
                 txn.put_memory_encode(&MemoryEncodeRow {
                     artifact_id: checkpoint,

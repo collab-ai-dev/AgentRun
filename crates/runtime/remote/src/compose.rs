@@ -21,7 +21,7 @@ use agentrun_publication::journal::StepJournal;
 use agentrun_publication::runner::Publisher;
 use agentrun_publication::store::PublicationStore;
 use agentrun_publication::target::OriginTarget;
-use agentrun_remote_reads::{Engine, OriginSource, RemoteSource};
+use agentrun_remote_reads::{Engine, MissingReport, OriginSource, RemoteSource};
 use snafu::ResultExt;
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
@@ -35,6 +35,7 @@ use crate::driver::{DeviceDriver, DevicePlane};
 use crate::durable::{DurableOrigin, PublishPermits};
 use crate::error::{IoSnafu, OriginSnafu, PublicationSnafu, Result};
 use crate::fill::{FillSettings, FillSources, Fills, StoreDirs};
+use crate::missing::MissingCopies;
 use crate::peer::{
     Authorization, ClientSettings, LocalHeld, MemberView, PeerClient, PeerImports, PeerServer,
     ProviderAdmission, RangeIdentity,
@@ -210,9 +211,20 @@ pub async fn compose<P: DevicePlane + 'static>(
         settings.refuse_above_percent,
     ));
     let origin = composition.origin.as_ref().map(open_origin).transpose()?;
+    // The cell of a managed node learns which copies its origin does not hold.
+    let report = origin
+        .as_ref()
+        .zip(composition.cell.clone())
+        .map(|(origin, cell)| {
+            let report = MissingCopies::new(cell, origin.id(), runtime.clone());
+            Arc::new(report) as Arc<dyn MissingReport>
+        });
     let sources: Vec<Arc<dyn RemoteSource>> = origin
         .iter()
-        .map(|origin| Arc::new(OriginSource::new(origin.clone())) as Arc<dyn RemoteSource>)
+        .map(|origin| {
+            let source = OriginSource::new(origin.clone()).reporting(report.clone());
+            Arc::new(source) as Arc<dyn RemoteSource>
+        })
         .collect();
     // The startup floor follows the first-byte times of an origin that keeps them, where the
     // node file says so, on the background runtime.
@@ -250,12 +262,13 @@ pub async fn compose<P: DevicePlane + 'static>(
         runtime.clone(),
     );
     let durable = origin.as_ref().map(|origin| {
-        Arc::new(DurableOrigin::new(
+        let durable = DurableOrigin::new(
             origin.clone(),
             engine.scheduler().clone(),
             DocumentFetches::default(),
             Arc::clone(&fills),
-        ))
+        );
+        Arc::new(durable.reporting(report.clone()))
     });
     let publications: Option<Arc<dyn PublicationSteps>> = match &origin {
         Some(origin) => {

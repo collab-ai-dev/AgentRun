@@ -57,9 +57,9 @@ fn a_conditional_native_status_does_not_move_the_e2b_status() {
     let prepared = PublicCode::SnapshotNotReady.answer_when(Condition::BeingPrepared);
     assert_eq!(prepared.status, HttpStatus::SERVICE_UNAVAILABLE);
     assert_eq!(e2b_status(prepared), 409);
-    // A retryable internal fault is 503 natively and 500 in E2B.
-    let retryable = PublicCode::Internal.answer_when(Condition::RetryableDependency);
-    assert_eq!(e2b_status(retryable), 500);
+    // What the cell needs and does not answer is 503 in both, and a defect is 500 in both.
+    assert_eq!(e2b_status(PublicAnswer::DEPENDENCY_AWAY), 503);
+    assert_eq!(e2b_status(PublicCode::Internal.answer()), 500);
     // A busy holder makes `not_capturable` retryable; a pause must still raise in the SDK.
     let busy = PublicCode::NotCapturable.answer_when(Condition::BusyHolder);
     assert_eq!(e2b_status(busy), 400);

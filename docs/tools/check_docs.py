@@ -9,7 +9,7 @@ Usage:
 Checks on every Markdown page:
   - links: every relative link names an existing file, and every #anchor exists in its target;
   - headers: an H1, then a `| Field | Value |` table with Status, Scope and Owner area; a normative
-    page also has Depends on; Status carries "proposed target design; no implementation exists";
+    page also has Depends on; Status says that the design is implemented here (STATUS_SENTENCE);
   - size: a page above 1,500 lines fails; above 1,200 warns;
   - language: no letters outside the Latin script;
   - machine paths: no absolute path of one machine;
@@ -32,7 +32,7 @@ import unicodedata
 
 WARN_LINES = 1200
 MAX_LINES = 1500
-STATUS_SENTENCE = "proposed target design; no implementation exists"
+STATUS_SENTENCE = "target design, implemented in this repository; known gaps are open in `issues/`"
 
 # Directories and files where sandbox-lab references are allowed.
 PROVENANCE_ALLOWED = ("inventories/", "decisions/", "provenance.md")
@@ -200,7 +200,7 @@ def check_headers(pages, report):
                 report.error(rel, f"header field {name} is missing")
         status = fields.get("Status", "")
         if STATUS_SENTENCE not in status.lower():
-            report.error(rel, "Status does not say 'proposed target design; no implementation exists'")
+            report.error(rel, f"Status does not say '{STATUS_SENTENCE}'")
         if status.startswith("Normative") and "Depends on" not in fields:
             report.error(rel, "a normative page has no Depends on field")
 
@@ -361,6 +361,30 @@ def check_source(pages, source, report):
 FORBIDDEN_IN_SCHEMAS = re.compile(r"sandbox-lab|sandboxlet|\b(?:CP-)?DR-\d+\b|crates/|specs/")
 
 
+def check_gateway_tables(docs, report):
+    """The desktop gateway's page names every close code with its reason and every refusal that the
+    code beside these pages has."""
+    root = os.path.dirname(docs)
+    close = os.path.join(root, "crates/common/desktop-protocol/src/close.rs")
+    refusal = os.path.join(root, "crates/data-plane/desktop-gateway/src/refusal.rs")
+    if not (os.path.exists(close) and os.path.exists(refusal)):
+        return
+    page = os.path.join(docs, "control-plane/desktop-gateway.md")
+    with open(page) as f, open(close) as c, open(refusal) as r:
+        text, close, refusal = f.read(), c.read(), r.read()
+    codes = dict(re.findall(r"GatewayClose::(\w+) => (\d+)", close))
+    words = dict(re.findall(r'GatewayClose::(\w+) => "([^"]+)"', close))
+    reconnects = close.split("fn reconnectable")[1].split("\n    }\n")[0]
+    for name, code in codes.items():
+        rows = [row for row in text.splitlines() if row.startswith(f"| {code} | `{words[name]}` |")]
+        says = "Yes" if re.search(rf"GatewayClose::{name}\b", reconnects) else "No"
+        if len(rows) != 1 or not rows[0].endswith(f"| {says} |"):
+            report.error("control-plane/desktop-gateway.md", f"no row of the close code {code} `{words[name]}`, reconnect {says}")
+    for reason in re.findall(r'Refusal::\w+ => "(\w+)"', refusal):
+        if not any(row.startswith("| `") and f"`{reason}`" in row.split("|")[1] for row in text.splitlines()):
+            report.error("control-plane/desktop-gateway.md", f"no row of the refusal `{reason}`")
+
+
 def check_schemas(docs, report):
     """The executable contracts: JSON Schemas parse and every $ref resolves; protobuf files have unique message names,
     unique field numbers within a message and imports that exist; no file names the source's records or paths."""
@@ -421,6 +445,7 @@ def main():
     check_mandatory(pages, report)
     check_glossary(pages, report)
     check_schemas(args.docs, report)
+    check_gateway_tables(args.docs, report)
     if args.source:
         check_source(pages, args.source, report)
     report.print()

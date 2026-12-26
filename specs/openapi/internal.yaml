@@ -4,9 +4,10 @@ info:
   version: 1.0.0
   description: |
     The node control routes a node serves to the cell, the calls a node makes to the cell, and the control store API.
-    Each route names its credential scheme, its request body and its success answers; every other answer is an
-    internal error body. JSON: every request object refuses unknown fields, numbers are integers, and times are
-    Unix milliseconds unless the name ends in `_secs`.
+    Each route names its credential scheme, the roles that may call it (`x-agentrun-callers`, of the roles that the
+    scheme's tokens stand for), its request body and its success answers; every other answer is an internal error body.
+    JSON: every request object refuses unknown fields, numbers are integers, and times are Unix milliseconds unless the
+    name ends in `_secs`.
 paths:
   /internal/v1/sandboxes/{sandbox_id}/application:
     get:
@@ -14,6 +15,7 @@ paths:
       summary: Read application generation and its last restart outcome
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -36,6 +38,7 @@ paths:
       summary: Restart the fixed application with the acknowledged environment
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -59,6 +62,7 @@ paths:
       summary: Read environment delivery status without secret values
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -80,6 +84,7 @@ paths:
       summary: Replace or patch a running sandbox's environment
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -108,6 +113,7 @@ paths:
       summary: Export node-local runtime metrics
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       responses:
         "200":
           description: The metrics in the Prometheus text format.
@@ -121,6 +127,7 @@ paths:
       summary: Export a control-plane process's metrics
       security:
         - {metricsScraper: []}
+      x-agentrun-callers: [scraper]
       responses:
         "200":
           description: The metrics in the Prometheus text format.
@@ -134,6 +141,7 @@ paths:
       summary: Read scoped ephemeral range-provider hints from this replica
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       requestBody:
         required: true
         content:
@@ -152,6 +160,7 @@ paths:
       summary: Register one node incarnation and publish a full roster
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       requestBody:
         required: true
         content:
@@ -170,6 +179,7 @@ paths:
       summary: Read the authoritative admitted-node snapshot
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       responses:
         "200":
           description: Success.
@@ -183,6 +193,7 @@ paths:
       summary: Persist an API-server-verified node incarnation
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       requestBody:
         required: true
         content:
@@ -201,6 +212,7 @@ paths:
       summary: Persistently retire one exact node incarnation
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: node_id
           in: path
@@ -210,26 +222,101 @@ paths:
           in: path
           required: true
           schema: {$ref: "#/components/schemas/InstanceUid"}
+        - name: confirm
+          in: query
+          required: false
+          description: The caller knows that sandboxes end with the incarnation. Without it a retirement that ends any is refused.
+          schema: {type: boolean, default: false}
       responses:
         "200":
           description: Success.
           content:
             application/json:
-              schema: {$ref: "#/components/schemas/NodeRecord"}
+              schema: {$ref: "#/components/schemas/NodeRetirement"}
         default: {$ref: "#/components/responses/Error"}
-  /internal/v1/nodes/contact:
+  /internal/v1/registry/nodes/{node_id}/incarnations/{instance_uid}:settle:
     post:
-      operationId: postInternalNodesContact
-      summary: Record that evidence was taken from this node, under a reap tenure
+      operationId: postInternalRegistryNodesNodeIdIncarnationsInstanceUidSettle
+      summary: >-
+        End the sandboxes that a retired incarnation took along, a page of its anchors at a time,
+        under the cell's tenure
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
+      parameters:
+        - name: node_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/NodeId"}
+        - name: instance_uid
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/InstanceUid"}
       requestBody:
         required: true
         content:
           application/json:
-            schema: {$ref: "#/components/schemas/NodeContactRecord"}
+            schema: {$ref: "#/components/schemas/RetiredRunsRequest"}
       responses:
-        "204": {description: Done; no body.}
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RetiredRunsSettled"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/registry/retired:
+    get:
+      operationId: getInternalRegistryRetired
+      summary: Read the retired incarnations that may still have an active anchor
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RetiredIncarnations"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/nodes/contacts:
+    post:
+      operationId: postInternalNodesContacts
+      summary: >-
+        Record that evidence was taken from these nodes, under a reap tenure. A contact moves no
+        node in the node watch
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/NodeContacts"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/NodeContactsRecorded"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/nodes/contacts:query:
+    post:
+      operationId: postInternalNodesContactsQuery
+      summary: Read when these node incarnations were last heard of
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/NodeContactQuery"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/NodeContactStates"}
         default: {$ref: "#/components/responses/Error"}
   /internal/v1/reap-leases/{cell_id}:
     put:
@@ -237,6 +324,7 @@ paths:
       summary: Win or renew a cell reap tenure
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker, collector]
       parameters:
         - name: cell_id
           in: path
@@ -260,6 +348,7 @@ paths:
       summary: Read the node rows written after a revision, in revision order
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server, admin_worker, collector]
       responses:
         "200":
           description: Success.
@@ -273,6 +362,7 @@ paths:
       summary: Take one idle warm sandbox of a key
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       requestBody:
         required: true
         content:
@@ -291,6 +381,7 @@ paths:
       summary: Kill one idle warm sandbox, only while it is idle stock nobody has a claim on
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       requestBody:
         required: true
         content:
@@ -309,6 +400,7 @@ paths:
       summary: List the idle warm sandboxes of one tenant's key
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       requestBody:
         required: true
         content:
@@ -327,6 +419,7 @@ paths:
       summary: Tell one node the complete set of registered templates it should hold
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       requestBody:
         required: true
         content:
@@ -345,6 +438,7 @@ paths:
       summary: Register a template's next version, or answer the version already holding its content
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server, admin_worker]
       requestBody:
         required: true
         content:
@@ -361,12 +455,18 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/StoreTemplateRecord"}
+        "202":
+          description: Nothing was written. The API server has a node read the named objects' copies and sends the registration again with those that hold their bytes in `verified`.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/StoreTemplateProofs"}
         default: {$ref: "#/components/responses/Error"}
     get:
       operationId: getInternalTemplates
       summary: One page of an owner's templates, by name, each at its latest version
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       responses:
         "200":
           description: Success.
@@ -380,6 +480,7 @@ paths:
       summary: One page of the template catalog every API server holds
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       responses:
         "200":
           description: Success.
@@ -393,6 +494,7 @@ paths:
       summary: The catalog entries that changed after a template generation
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       responses:
         "200":
           description: Success.
@@ -406,6 +508,7 @@ paths:
       summary: Every template nodes are asked to hold
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       responses:
         "200":
           description: Success.
@@ -419,6 +522,7 @@ paths:
       summary: One version of a template, as a reader may see it
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: owner
           in: path
@@ -440,6 +544,7 @@ paths:
       summary: Delete one version of an owner's template
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: owner
           in: path
@@ -462,6 +567,7 @@ paths:
       summary: One page of a template's versions a reader may read, oldest first
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: owner
           in: path
@@ -478,12 +584,32 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/StoreTemplatePage"}
         default: {$ref: "#/components/responses/Error"}
+  /internal/v1/template-versions/{artifact_id}:
+    get:
+      operationId: getInternalTemplateVersionsArtifactId
+      summary: The template version that an artifact is, as a reader may read it
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [api_server]
+      parameters:
+        - name: artifact_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/ArtifactId"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/StoreTemplateRecord"}
+        default: {$ref: "#/components/responses/Error"}
   /internal/v1/templates:startup:
     post:
       operationId: postInternalTemplatesStartup
       summary: Record a template's startup snapshot
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       requestBody:
         required: true
         content:
@@ -502,6 +628,7 @@ paths:
       summary: Build a template's startup snapshot on this node
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       requestBody:
         required: true
         content:
@@ -520,6 +647,7 @@ paths:
       summary: Ask nodes to hold a name's latest version, or stop asking
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: owner
           in: path
@@ -547,6 +675,7 @@ paths:
       summary: Execute a synchronous node-local create without cluster allocation
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       requestBody:
         required: true
         content:
@@ -565,6 +694,7 @@ paths:
       summary: Read one bounded tenant roster page
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       requestBody:
         required: true
         content:
@@ -583,6 +713,7 @@ paths:
       summary: Materialize one fork or batch child from an authorized artifact
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       requestBody:
         required: true
         content:
@@ -601,6 +732,7 @@ paths:
       summary: Read one owner-authoritative sandbox
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -622,6 +754,7 @@ paths:
       summary: Apply an operation-fenced mutable patch
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -644,6 +777,7 @@ paths:
       summary: Remove a sandbox's row, or only the exact run the fence names
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -668,6 +802,7 @@ paths:
       summary: End a create attempt, or refuse it before it arrives
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -691,6 +826,7 @@ paths:
       summary: Read the live owner's network binding observation
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -712,6 +848,7 @@ paths:
       summary: Activate a replacement policy under a run and revision fence
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -735,6 +872,7 @@ paths:
       summary: Export a toolkit into a running sandbox on its owner node
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -757,6 +895,7 @@ paths:
       summary: Read a sandbox's export path and exports on its owner node
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -779,6 +918,7 @@ paths:
       summary: Read a running sandbox's counters on its owner node
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -801,6 +941,7 @@ paths:
       summary: Read the samples this node stored for a sandbox, also one that has ended
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -837,6 +978,7 @@ paths:
       summary: Read the stacks of every sentry of a sandbox's guest that runs on this node
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -864,6 +1006,7 @@ paths:
       summary: Reset the local idle timer
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -887,6 +1030,7 @@ paths:
       summary: Change a running sandbox's vCPUs or memory
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -910,6 +1054,7 @@ paths:
       summary: Commit owner-local terminal state
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -933,6 +1078,7 @@ paths:
       summary: Pause a sandbox into a checkpoint on this node, and archive it when asked
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -961,6 +1107,7 @@ paths:
       summary: Publish a running sandbox's disk as a template version's images
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -984,6 +1131,7 @@ paths:
       summary: Cut the rootfs of a running sandbox without stopping its guest
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -1007,6 +1155,7 @@ paths:
       summary: Resume a paused-local sandbox on the same owner
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -1030,6 +1179,7 @@ paths:
       summary: Replace the current lifecycle from one authorized ready snapshot
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -1053,6 +1203,7 @@ paths:
       summary: Checkpoint one parent exactly once and seal the fork source
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -1076,6 +1227,7 @@ paths:
       summary: Hold room for a running sandbox a migration brings to this node
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -1099,6 +1251,7 @@ paths:
       summary: Give back the room a migration held for a sandbox on this node
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -1122,6 +1275,7 @@ paths:
       summary: Restore an archived sandbox at the tenancy its anchor's resume assigned this node
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -1145,6 +1299,7 @@ paths:
       summary: Read what this node holds of one restore attempt, writing nothing
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -1168,6 +1323,7 @@ paths:
       summary: Settle one restore attempt on this node, refusing it if it has not begun
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -1191,6 +1347,7 @@ paths:
       summary: End one exact run whose tenancy the anchor has moved past
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -1214,6 +1371,7 @@ paths:
       summary: Build a toolkit's image from its source on this node
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       requestBody:
         required: true
         content:
@@ -1232,6 +1390,7 @@ paths:
       summary: Read a toolkit build's outcome on the node that runs it
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: operation_id
           in: path
@@ -1250,6 +1409,7 @@ paths:
       summary: Read one durable node execution disposition
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: operation_id
           in: path
@@ -1268,6 +1428,7 @@ paths:
       summary: Commit a node's published archive of a paused sandbox
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       requestBody:
         required: true
         content:
@@ -1286,6 +1447,7 @@ paths:
       summary: Commit the checkpoint a node keeps of a sandbox it hands to another node
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       requestBody:
         required: true
         content:
@@ -1304,6 +1466,7 @@ paths:
       summary: Have a running handoff's target fetch a round of its guest's memory before the stop
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       requestBody:
         required: true
         content:
@@ -1322,6 +1485,7 @@ paths:
       summary: Start one migration of a sandbox to another node
       security:
         - {migrator: []}
+      x-agentrun-callers: [migrator]
       requestBody:
         required: true
         content:
@@ -1340,6 +1504,8 @@ paths:
       summary: Read one migration
       security:
         - {migrator: []}
+        - {operator: []}
+      x-agentrun-callers: [migrator, operator]
       parameters:
         - name: migration_id
           in: path
@@ -1358,6 +1524,8 @@ paths:
       summary: End a migration that has not committed and leave the sandbox where it is
       security:
         - {migrator: []}
+        - {operator: []}
+      x-agentrun-callers: [migrator, operator]
       parameters:
         - name: migration_id
           in: path
@@ -1376,6 +1544,8 @@ paths:
       summary: Do the next step of a committed handoff now
       security:
         - {migrator: []}
+        - {operator: []}
+      x-agentrun-callers: [migrator, operator]
       parameters:
         - name: migration_id
           in: path
@@ -1394,6 +1564,7 @@ paths:
       summary: Restore a sandbox from its replica after its owner's incarnation was withdrawn
       security:
         - {migrator: []}
+      x-agentrun-callers: [migrator]
       parameters:
         - name: sandbox_id
           in: path
@@ -1402,12 +1573,34 @@ paths:
       responses:
         "204": {description: Done; no body.}
         default: {$ref: "#/components/responses/Error"}
+  /internal/v1/nodes:heard:
+    post:
+      operationId: postInternalNodesHeard
+      summary: How long ago this API server heard each of some nodes on their placement channels
+      description: Answered from memory. The admin worker asks every API server before it takes a node it cannot reach for lost.
+      security:
+        - {migrator: []}
+      x-agentrun-callers: [migrator]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/NodeContactQuery"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/NodesHeard"}
+        default: {$ref: "#/components/responses/Error"}
   /internal/v1/evacuations:
     post:
       operationId: postInternalEvacuations
       summary: Start moving every running sandbox off a node
       security:
         - {migrator: []}
+        - {operator: []}
+      x-agentrun-callers: [migrator, operator]
       requestBody:
         required: true
         content:
@@ -1426,6 +1619,8 @@ paths:
       summary: Read a node's evacuation
       security:
         - {migrator: []}
+        - {operator: []}
+      x-agentrun-callers: [migrator, operator]
       parameters:
         - name: node_id
           in: path
@@ -1444,6 +1639,8 @@ paths:
       summary: Stop starting migrations for a node
       security:
         - {migrator: []}
+        - {operator: []}
+      x-agentrun-callers: [migrator, operator]
       parameters:
         - name: node_id
           in: path
@@ -1462,6 +1659,7 @@ paths:
       summary: Record a node's published replica of a sandbox it runs
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       requestBody:
         required: true
         content:
@@ -1480,6 +1678,7 @@ paths:
       summary: Drop the replica of a run its node ended on its own
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       requestBody:
         required: true
         content:
@@ -1492,12 +1691,58 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/ReplicaReleaseAnswer"}
         default: {$ref: "#/components/responses/Error"}
+  /internal/v1/runs:ended:
+    post:
+      operationId: postInternalRunsEnded
+      summary: See the anchor of an ended run ended
+      description: >-
+        A node tells of a run that ended there and that may have an anchor. The anchor that names
+        the run, or its archive where a kill ended the run, becomes a tombstone. One of a later
+        run, or of another node, stays.
+      security:
+        - {nodeIdentity: []}
+      x-agentrun-callers: [node]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/EndedRunReport"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/EndedRunAnswer"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/kept-copies:check:
+    post:
+      operationId: postInternalKeptCopiesCheck
+      summary: Learn whether the store still names a checkpoint a node keeps for others
+      description: >-
+        A node that handed a sandbox to another node keeps its checkpoint until the sandbox runs
+        there. It asks after a while in which it heard nothing. No answer is not a no.
+      security:
+        - {nodeIdentity: []}
+      x-agentrun-callers: [node]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/KeptCopyQuery"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/KeptCopyAnswer"}
+        default: {$ref: "#/components/responses/Error"}
   /internal/v1/archives:abandon:
     post:
       operationId: postInternalArchivesAbandon
       summary: Settle an archive attempt whose commit is in doubt, before a local resume
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       requestBody:
         required: true
         content:
@@ -1516,30 +1761,12 @@ paths:
       summary: End an archived pause's operation with the reason its archive did not commit
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       requestBody:
         required: true
         content:
           application/json:
             schema: {$ref: "#/components/schemas/ArchiveFailRequest"}
-      responses:
-        "204": {description: Done; no body.}
-        default: {$ref: "#/components/responses/Error"}
-  /internal/v1/artifacts/{artifact_id}:index:
-    post:
-      operationId: postInternalArtifactsArtifactIdIndex
-      summary: Index a batch of an uncommitted archive's objects ahead of its commit
-      security:
-        - {nodeIdentity: []}
-      parameters:
-        - name: artifact_id
-          in: path
-          required: true
-          schema: {$ref: "#/components/schemas/ArtifactId"}
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: "#/components/schemas/ArtifactIndexRequest"}
       responses:
         "204": {description: Done; no body.}
         default: {$ref: "#/components/responses/Error"}
@@ -1549,6 +1776,7 @@ paths:
       summary: Apply one node's archive commit in one transaction
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       requestBody:
         required: true
         content:
@@ -1567,6 +1795,7 @@ paths:
       summary: Apply one node's replica commit in one transaction
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       requestBody:
         required: true
         content:
@@ -1585,6 +1814,7 @@ paths:
       summary: Apply one node's replica release in one transaction
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       requestBody:
         required: true
         content:
@@ -1603,6 +1833,7 @@ paths:
       summary: Apply one node's handoff commit in one transaction
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       requestBody:
         required: true
         content:
@@ -1613,7 +1844,7 @@ paths:
           description: Success.
           content:
             application/json:
-              schema: {$ref: "#/components/schemas/ArchiveCommitAnswer"}
+              schema: {$ref: "#/components/schemas/StoreHandoffAnswer"}
         default: {$ref: "#/components/responses/Error"}
   /internal/v1/handoffs:
     get:
@@ -1621,6 +1852,7 @@ paths:
       summary: Read the handoffs whose recovery is unfinished, and no others
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       responses:
         "200":
           description: Success.
@@ -1634,6 +1866,7 @@ paths:
       summary: Read one sandbox's unfinished handoff recovery with the anchor it was read with
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: sandbox_id
           in: path
@@ -1652,6 +1885,7 @@ paths:
       summary: Give an archived handoff its next target, consuming one attempt
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: sandbox_id
           in: path
@@ -1675,6 +1909,7 @@ paths:
       summary: Settle a handoff on the run its target proved
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: sandbox_id
           in: path
@@ -1698,6 +1933,7 @@ paths:
       summary: End a handoff whose attempts or window are spent, leaving its checkpoint archived
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: sandbox_id
           in: path
@@ -1716,6 +1952,7 @@ paths:
       summary: Read the evacuations that are still running, in node ID order
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       responses:
         "200":
           description: Success.
@@ -1728,6 +1965,7 @@ paths:
       summary: Start an evacuation, or take over the running one of the same incarnation
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       requestBody:
         required: true
         content:
@@ -1746,6 +1984,7 @@ paths:
       summary: Read one node's evacuation
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: node_id
           in: path
@@ -1764,6 +2003,7 @@ paths:
       summary: End a running evacuation as cancelled
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: node_id
           in: path
@@ -1782,6 +2022,7 @@ paths:
       summary: Record what a sweep did, and end the evacuation when the sweep says so
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: node_id
           in: path
@@ -1802,9 +2043,20 @@ paths:
   /internal/v1/node-notices:
     get:
       operationId: getInternalNodeNotices
-      summary: Read the notices still owed to nodes, oldest first
+      summary: Read the notices still owed to nodes, in the order of their numbers
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
+      parameters:
+        - name: after
+          in: query
+          required: false
+          description: The number of the last notice the caller has read.
+          schema: {type: integer, format: int64}
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, format: int64}
       responses:
         "200":
           description: Success.
@@ -1817,6 +2069,7 @@ paths:
       summary: Owe nodes notices
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       requestBody:
         required: true
         content:
@@ -1831,9 +2084,23 @@ paths:
       summary: Record that a node answered a notice
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: notice_id
           in: path
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 256}
+        - name: kind
+          in: query
+          required: true
+          description: What the delivered notice says. A notice that differs in any of these is kept.
+          schema: {$ref: "#/components/schemas/NodeNoticeKind"}
+        - name: subject
+          in: query
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 256}
+        - name: node_id
+          in: query
           required: true
           schema: {type: string, minLength: 1, maxLength: 256}
       responses:
@@ -1845,6 +2112,7 @@ paths:
       summary: Settle one archive attempt, exclusive with its commit
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       requestBody:
         required: true
         content:
@@ -1857,31 +2125,13 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/ArchiveAbandonAnswer"}
         default: {$ref: "#/components/responses/Error"}
-  /internal/v1/artifacts/{artifact_id}/objects:
-    post:
-      operationId: postInternalArtifactsArtifactIdObjects
-      summary: Record a batch of an uncommitted archive's objects
-      security:
-        - {internalBearer: []}
-      parameters:
-        - name: artifact_id
-          in: path
-          required: true
-          schema: {$ref: "#/components/schemas/ArtifactId"}
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: "#/components/schemas/StoreArtifactIndex"}
-      responses:
-        "204": {description: Done; no body.}
-        default: {$ref: "#/components/responses/Error"}
   /internal/v1/tenants:
     post:
       operationId: postInternalTenants
       summary: Register a tenant by name, or answer the tenant the name already has
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       requestBody:
         required: true
         content:
@@ -1905,6 +2155,7 @@ paths:
       summary: Upsert an authoritative tenant policy and bump the tenant revision
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       requestBody:
         required: true
         content:
@@ -1923,6 +2174,7 @@ paths:
       summary: Read all tenant policies and their revision
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server, admin_worker]
       responses:
         "200":
           description: Success.
@@ -1937,6 +2189,7 @@ paths:
       summary: Set one of a tenant's warm profiles
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: tenant_id
           in: path
@@ -1963,6 +2216,7 @@ paths:
       summary: Remove one of a tenant's warm profiles
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: tenant_id
           in: path
@@ -1985,6 +2239,7 @@ paths:
       summary: Record why the controller could not add to a profile's stock, or clear it
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: tenant_id
           in: path
@@ -2012,6 +2267,7 @@ paths:
       summary: Create or replay a canonical durable operation
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       requestBody:
         required: true
         content:
@@ -2029,12 +2285,32 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/InternalOperationView"}
         default: {$ref: "#/components/responses/Error"}
+  /internal/v1/operations:query:
+    post:
+      operationId: postInternalOperationsQuery
+      summary: Read the operations that have changed since the revisions a reader holds
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [api_server]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/OperationQuery"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OperationChanges"}
+        default: {$ref: "#/components/responses/Error"}
   /internal/v1/operations/{operation_id}:
     get:
       operationId: getInternalOperationsOperationId
       summary: Read one operation without actor filtering
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server, admin_worker]
       parameters:
         - name: operation_id
           in: path
@@ -2052,6 +2328,7 @@ paths:
       summary: Apply a generation- and lease-fenced operation milestone
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: operation_id
           in: path
@@ -2075,6 +2352,7 @@ paths:
       summary: End a migration that did not move its sandbox, with why and where the sandbox is
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: operation_id
           in: path
@@ -2098,6 +2376,7 @@ paths:
       summary: End an operation nothing coordinates, with the error it ended on
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server, admin_worker]
       parameters:
         - name: operation_id
           in: path
@@ -2121,6 +2400,7 @@ paths:
       summary: Acquire or renew a fenced coordinator lease
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: operation_id
           in: path
@@ -2141,9 +2421,25 @@ paths:
   /internal/v1/operations/pending:
     get:
       operationId: getInternalOperationsPending
-      summary: Read a bounded current snapshot of non-terminal operations for stateless coordinators
+      summary: Read a page of the non-terminal operations, oldest last write first, for stateless coordinators
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
+      parameters:
+        - name: after
+          in: query
+          required: false
+          description: The `next` of the page before; a sweep starts at 0.
+          schema: {type: integer, format: int64, minimum: 0}
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, format: int32, minimum: 1, maximum: 1024}
+        - name: kind
+          in: query
+          required: false
+          description: The kinds to answer, separated by commas; every kind where absent.
+          schema: {type: string}
       responses:
         "200":
           description: Success.
@@ -2151,12 +2447,47 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/OperationEventBatch"}
         default: {$ref: "#/components/responses/Error"}
+  /internal/v1/operations/expired:
+    get:
+      operationId: getInternalOperationsExpired
+      summary: Read a page of the non-terminal operations whose deadline is before a time, earliest deadline first
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
+      parameters:
+        - name: before
+          in: query
+          required: true
+          description: Operations whose deadline is before this time, in Unix milliseconds.
+          schema: {type: integer, format: int64, minimum: 0}
+        - name: after
+          in: query
+          required: false
+          description: The `next` of the page before.
+          schema: {type: string, pattern: "^[0-9]{1,19},[0-9a-f]{32}$"}
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, format: int32, minimum: 1, maximum: 1024}
+        - name: kind
+          in: query
+          required: false
+          description: The kinds to answer, separated by commas; every kind where absent.
+          schema: {type: string}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ExpiredOperationPage"}
+        default: {$ref: "#/components/responses/Error"}
   /internal/v1/anchors/{sandbox_id}:
     get:
       operationId: getInternalAnchorsSandboxId
       summary: Read one authoritative sandbox anchor or tombstone
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server, admin_worker]
       parameters:
         - name: sandbox_id
           in: path
@@ -2174,6 +2505,7 @@ paths:
       summary: Apply one anchor command, conditional on the anchor it expects
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server, admin_worker]
       parameters:
         - name: sandbox_id
           in: path
@@ -2197,6 +2529,7 @@ paths:
       summary: Read the anchors whose archived resume is still pending, and no others
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       responses:
         "200":
           description: Success.
@@ -2210,6 +2543,7 @@ paths:
       summary: Read the anchors that hold a replica of one incarnation's runs
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       responses:
         "200":
           description: Success.
@@ -2223,6 +2557,7 @@ paths:
       summary: Read one tenant's archived anchors, in sandbox ID order
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       responses:
         "200":
           description: Success.
@@ -2236,6 +2571,7 @@ paths:
       summary: Count each tenant's archived anchors
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       responses:
         "200":
           description: Success.
@@ -2249,6 +2585,7 @@ paths:
       summary: Say which of the named sandboxes are archived and which have ended
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       requestBody:
         required: true
         content:
@@ -2264,9 +2601,10 @@ paths:
   /internal/v1/anchors/prune:
     post:
       operationId: postInternalAnchorsPrune
-      summary: Drop the tombstones written longer ago than a retention
+      summary: Drop the rows kept longer than their retention, one bounded step of each kind
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       requestBody:
         required: true
         content:
@@ -2285,6 +2623,7 @@ paths:
       summary: Create one operation-scoped staging artifact
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       requestBody:
         required: true
         content:
@@ -2303,6 +2642,7 @@ paths:
       summary: Read one artifact with actor authorization
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server, admin_worker]
       parameters:
         - name: artifact_id
           in: path
@@ -2320,6 +2660,7 @@ paths:
       summary: Mark an unreferenced artifact deleting
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: artifact_id
           in: path
@@ -2335,9 +2676,10 @@ paths:
   /internal/v1/toolkits:
     get:
       operationId: getInternalToolkits
-      summary: Read every toolkit and the hosts a publication may fetch from
+      summary: Read every toolkit and the hosts a publication may fetch from; 304 where If-None-Match names its revision
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       responses:
         "200":
           description: Success.
@@ -2351,6 +2693,7 @@ paths:
       summary: Read every tools release
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server, admin_worker]
       responses:
         "200":
           description: Success.
@@ -2364,6 +2707,7 @@ paths:
       summary: Stage a tools release
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: name
           in: path
@@ -2387,6 +2731,7 @@ paths:
       summary: Make a tools release the latest active one
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: name
           in: path
@@ -2405,6 +2750,7 @@ paths:
       summary: Retire a tools release
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: name
           in: path
@@ -2423,6 +2769,7 @@ paths:
       summary: Replace the hosts a toolkit publication may fetch from
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       requestBody:
         required: true
         content:
@@ -2441,6 +2788,7 @@ paths:
       summary: Read the images every node of the cell holds
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       responses:
         "200":
           description: Success.
@@ -2454,6 +2802,7 @@ paths:
       summary: Delete a tenant's ready or failed toolkit
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: artifact_id
           in: path
@@ -2469,9 +2818,10 @@ paths:
   /internal/v1/toolkits/{artifact_id}:ready:
     post:
       operationId: postInternalToolkitsArtifactIdReady
-      summary: Settle a toolkit's build with its image
+      summary: Settle a toolkit's build with its image and complete its operation, in one write
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: artifact_id
           in: path
@@ -2489,35 +2839,13 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/StoreToolkit"}
         default: {$ref: "#/components/responses/Error"}
-  /internal/v1/toolkits/{artifact_id}:fail:
-    post:
-      operationId: postInternalToolkitsArtifactIdFail
-      summary: Settle a toolkit's build as failed; the toolkit leaves its tenant's count
-      security:
-        - {internalBearer: []}
-      parameters:
-        - name: artifact_id
-          in: path
-          required: true
-          schema: {$ref: "#/components/schemas/ArtifactId"}
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: "#/components/schemas/ToolkitFailRequest"}
-      responses:
-        "200":
-          description: Success.
-          content:
-            application/json:
-              schema: {$ref: "#/components/schemas/StoreToolkit"}
-        default: {$ref: "#/components/responses/Error"}
   /internal/v1/toolkits/{artifact_id}/distribution:
     put:
       operationId: putInternalToolkitsArtifactIdDistribution
       summary: Set whether every node holds a toolkit's image, within the cell's budget
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: artifact_id
           in: path
@@ -2541,6 +2869,7 @@ paths:
       summary: Ensure this node is publishing a sealed artifact into the durable object store
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: artifact_id
           in: path
@@ -2563,6 +2892,7 @@ paths:
       summary: Read a publication this node is carrying, without asking for one
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: artifact_id
           in: path
@@ -2580,6 +2910,7 @@ paths:
       summary: Stop a publication this node has not finished
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: artifact_id
           in: path
@@ -2603,6 +2934,7 @@ paths:
       summary: CAS staging to operation-scoped sealed
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: artifact_id
           in: path
@@ -2623,9 +2955,10 @@ paths:
   /internal/v1/artifacts/{artifact_id}:ready:
     post:
       operationId: postInternalArtifactsArtifactIdReady
-      summary: CAS sealed to durable ready after full object verification
+      summary: Move a sealed artifact to ready once its origin holds every object
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: artifact_id
           in: path
@@ -2641,7 +2974,7 @@ paths:
           description: Success.
           content:
             application/json:
-              schema: {$ref: "#/components/schemas/InternalArtifactRecord"}
+              schema: {$ref: "#/components/schemas/ArtifactReadyAnswer"}
         default: {$ref: "#/components/responses/Error"}
   /internal/v1/artifacts/{artifact_id}:release:
     post:
@@ -2649,6 +2982,7 @@ paths:
       summary: Drop this node's local copy of an artifact nothing will consume here again
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: artifact_id
           in: path
@@ -2672,6 +3006,7 @@ paths:
       summary: Hold a peer-held checkpoint on this node before its handoff commits
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: artifact_id
           in: path
@@ -2695,6 +3030,7 @@ paths:
       summary: Fetch the rounds of a running handoff's memory before its stop
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: artifact_id
           in: path
@@ -2718,6 +3054,7 @@ paths:
       summary: List authorized artifacts
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       requestBody:
         required: true
         content:
@@ -2736,6 +3073,7 @@ paths:
       summary: Say which of these origin objects a record still reaches
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [collector]
       parameters:
         - name: origin_id
           in: path
@@ -2759,6 +3097,7 @@ paths:
       summary: Answer, for each object name, its present copy on the origin, or none (the API server's read for a publishing node)
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       x-agentrun-extension: true
       parameters:
         - name: origin_id
@@ -2777,12 +3116,83 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/OriginCopiesAnswer"}
         default: {$ref: "#/components/responses/Error"}
+  /internal/v1/origins/{origin_id}/missing-copies:
+    post:
+      operationId: postInternalOriginsOriginIdMissingCopies
+      summary: Record that the origin was found without these copies; no lookup answers them again
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [api_server, collector]
+      x-agentrun-extension: true
+      parameters:
+        - name: origin_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/OriginId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/OriginMissingCopies"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OriginMissingAnswer"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/origins/{origin_id}/copies:
+    get:
+      operationId: getInternalOriginsOriginIdCopies
+      summary: Read the copies the origin must hold, in key order (the collector's comparison with its listing)
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [collector]
+      x-agentrun-extension: true
+      parameters:
+        - name: origin_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/OriginId"}
+        - {name: after, in: query, required: false, schema: {$ref: "#/components/schemas/OriginCopyKey"}}
+        - {name: before, in: query, required: true, description: "Only copies a record named before this time, in Unix milliseconds", schema: {type: integer, minimum: 0}}
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 1024}}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OriginCopyPage"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/origins/{origin_id}/lost-artifacts:
+    get:
+      operationId: getInternalOriginsOriginIdLostArtifacts
+      summary: Read the ready artifacts that name an object of which a copy is lost and none is present
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [collector, admin_worker]
+      x-agentrun-extension: true
+      parameters:
+        - name: origin_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/OriginId"}
+        - {name: after, in: query, required: false, schema: {$ref: "#/components/schemas/ArtifactId"}}
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 1024}}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/LostArtifactPage"}
+        default: {$ref: "#/components/responses/Error"}
   /internal/v1/origins/{origin_id}/condemnations:
     get:
       operationId: getInternalOriginsOriginIdCondemnations
       summary: Read an origin's unfinished condemnations and its latest purged one
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [collector]
       parameters:
         - name: origin_id
           in: path
@@ -2800,6 +3210,7 @@ paths:
       summary: Record a condemnation under the origin's collection tenure
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [collector]
       parameters:
         - name: origin_id
           in: path
@@ -2817,12 +3228,39 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Condemnation"}
         default: {$ref: "#/components/responses/Error"}
+  /internal/v1/origins/{origin_id}/condemnations/{condemnation_id}:
+    get:
+      operationId: getInternalOriginsOriginIdCondemnationsCondemnationId
+      summary: Read a condemnation with all it took, the list of a dry run too
+      description: >-
+        What an operator reads of a dry run. A round that found the same as an earlier one of its
+        origin answers that one's lists, while the store keeps it.
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [collector]
+      parameters:
+        - name: origin_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/OriginId"}
+        - name: condemnation_id
+          in: path
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 256}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Condemnation"}
+        default: {$ref: "#/components/responses/Error"}
   /internal/v1/origins/{origin_id}/condemnations/{condemnation_id}/decision:
     put:
       operationId: putInternalOriginsOriginIdCondemnationsCondemnationIdDecision
       summary: Decide what a condemnation deletes, from every admitted node's acknowledgement
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [collector]
       parameters:
         - name: origin_id
           in: path
@@ -2850,6 +3288,7 @@ paths:
       summary: Finish a condemnation
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [collector]
       parameters:
         - name: origin_id
           in: path
@@ -2877,6 +3316,7 @@ paths:
       summary: Read every decided, unpurged condemnation a node must hold
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       responses:
         "200":
           description: Success.
@@ -2890,6 +3330,7 @@ paths:
       summary: Hold a condemnation, and acknowledge it with what this node claims of it
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: origin_id
           in: path
@@ -2916,6 +3357,7 @@ paths:
       summary: Drop a purged condemnation and every earlier one of its origin
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: origin_id
           in: path
@@ -2934,6 +3376,7 @@ paths:
       summary: Read the node route table the data plane forwards by
       security:
         - {dataPlaneService: []}
+      x-agentrun-callers: [data_plane]
       responses:
         "200":
           description: Success.
@@ -2947,11 +3390,25 @@ paths:
       summary: Resolve the node that owns a sandbox, read-only
       security:
         - {dataPlaneService: []}
+      x-agentrun-callers: [data_plane]
       parameters:
         - name: sandbox_id
           in: path
           required: true
           schema: {$ref: "#/components/schemas/SandboxId"}
+        - name: not_here
+          in: query
+          required: false
+          style: form
+          explode: true
+          description: >-
+            A node whose network process answered that it does not hold the sandbox; repeated. A hint: it
+            moves no owner and makes no sandbox absent. When the node resolved is among them the answer is
+            `owner_unavailable`.
+          schema:
+            type: array
+            maxItems: 8
+            items: {$ref: "#/components/schemas/NodeTag"}
       responses:
         "200":
           description: Success.
@@ -2965,6 +3422,7 @@ paths:
       summary: Resolve a warm profile's source to the key its stock is built for
       security:
         - {warmController: []}
+      x-agentrun-callers: [warm_controller]
       requestBody:
         required: true
         content:
@@ -2983,6 +3441,7 @@ paths:
       summary: Create one warm sandbox of a tenant's key
       security:
         - {warmController: []}
+      x-agentrun-callers: [warm_controller]
       requestBody:
         required: true
         content:
@@ -3001,6 +3460,7 @@ paths:
       summary: List a tenant's idle warm sandboxes of a key, across the nodes that hold them
       security:
         - {warmController: []}
+      x-agentrun-callers: [warm_controller]
       requestBody:
         required: true
         content:
@@ -3019,6 +3479,7 @@ paths:
       summary: Kill named idle warm sandboxes of a tenant
       security:
         - {warmController: []}
+      x-agentrun-callers: [warm_controller]
       requestBody:
         required: true
         content:
@@ -3037,6 +3498,7 @@ paths:
       summary: Revoke a version and close or replace every affected binding
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: tenant_id
           in: path
@@ -3059,6 +3521,7 @@ paths:
       summary: Publish an immutable tenant policy version
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: tenant_id
           in: path
@@ -3080,6 +3543,7 @@ paths:
       summary: Read an exact tenant policy version
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: tenant_id
           in: path
@@ -3101,6 +3565,7 @@ paths:
       summary: Retire a version without changing existing bindings
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: tenant_id
           in: path
@@ -3123,6 +3588,7 @@ paths:
       summary: Synchronize one tenant scope and retrieve required exact versions
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       requestBody:
         required: true
         content:
@@ -3141,6 +3607,7 @@ paths:
       summary: Fetch tenant-scoped immutable content needed by a published binding
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       requestBody:
         required: true
         content:
@@ -3160,6 +3627,7 @@ paths:
       summary: Read immutable policy content retained by a tenant publication
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: tenant_id
           in: path
@@ -3172,12 +3640,32 @@ paths:
       responses:
         "200": {description: Success.}
         default: {$ref: "#/components/responses/Error"}
+  /internal/v1/objects:verify:
+    post:
+      operationId: postInternalObjectsVerify
+      summary: Read copies at the node's durable origin whole and answer which hold the bytes their names state
+      security:
+        - {nodeControl: []}
+      x-agentrun-callers: [control]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/NodeObjectVerification"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/NodeObjectsVerified"}
+        default: {$ref: "#/components/responses/Error"}
   /internal/v1/network-policies:prepare:
     post:
       operationId: postInternalNetworkPoliciesPrepare
       summary: Queue bounded node policy preparation without granting any binding
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       requestBody:
         required: true
         content:
@@ -3193,6 +3681,7 @@ paths:
       summary: Prepare policy versions for a node's tenant scopes
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       requestBody:
         required: true
         content:
@@ -3205,12 +3694,38 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/NodeNetworkPolicySyncResponse"}
         default: {$ref: "#/components/responses/Error"}
+  /internal/v1/origins/{origin_id}/copies:missing:
+    post:
+      operationId: postInternalOriginsOriginIdCopiesMissing
+      summary: Say that the origin answered "not there" for these copies, asked by their exact keys
+      security:
+        - {nodeIdentity: []}
+      x-agentrun-callers: [node]
+      x-agentrun-extension: true
+      parameters:
+        - name: origin_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/OriginId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/OriginMissingCopies"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OriginMissingAnswer"}
+        default: {$ref: "#/components/responses/Error"}
   /internal/v1/origins/{origin_id}/copies:present:
     post:
       operationId: postInternalOriginsOriginIdCopiesPresent
       summary: Answer, for each object name, the present copy of it on the origin, or none
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       x-agentrun-extension: true
       parameters:
         - name: origin_id
@@ -3231,13 +3746,22 @@ paths:
         default: {$ref: "#/components/responses/Error"}
 components:
   securitySchemes:
-    dataPlaneService: {type: http, scheme: bearer, description: The data plane role's token.}
-    internalBearer: {type: http, scheme: bearer, description: A service token whose role the control store checks.}
-    metricsScraper: {type: http, scheme: bearer, description: The metrics scraper role's token.}
-    migrator: {type: http, scheme: bearer, description: The migrator role's token.}
-    nodeControl: {type: http, scheme: bearer, description: The cell's control token for this node.}
-    nodeIdentity: {type: http, scheme: bearer, description: "A node's identity token, which proves its node ID."}
-    warmController: {type: http, scheme: bearer, description: The warm controller role's token.}
+    dataPlaneService: {type: http, scheme: bearer, description: The data plane role's token., x-agentrun-roles: [data_plane]}
+    internalBearer:
+      type: http
+      scheme: bearer
+      description: A service token whose role the control store checks.
+      x-agentrun-roles: [api_server, admin_worker, collector, scraper]
+    metricsScraper: {type: http, scheme: bearer, description: The metrics scraper role's token., x-agentrun-roles: [scraper]}
+    migrator: {type: http, scheme: bearer, description: The migrator role's token., x-agentrun-roles: [migrator]}
+    nodeControl: {type: http, scheme: bearer, description: The cell's control token for this node., x-agentrun-roles: [control]}
+    nodeIdentity:
+      type: http
+      scheme: bearer
+      description: "A node's identity token, which proves its node ID."
+      x-agentrun-roles: [node]
+    operator: {type: http, scheme: bearer, description: An operator's token., x-agentrun-roles: [operator]}
+    warmController: {type: http, scheme: bearer, description: The warm controller role's token., x-agentrun-roles: [warm_controller]}
   responses:
     Error:
       description: "A refusal or a failure: an internal error code, with `Retry-After` in whole seconds on a retryable one."
@@ -3307,9 +3831,10 @@ components:
     AnchorPruneAnswer:
       type: object
       additionalProperties: false
-      required: [pruned]
+      required: [pruned, more]
       properties:
-        pruned: {type: integer, format: int64, minimum: 0}
+        pruned: {type: integer, format: int64, minimum: 0, description: "The tombstones dropped"}
+        more: {type: boolean, description: "Whether the pass stopped at its limit for some kind of row"}
     AnchorPruneRequest:
       type: object
       additionalProperties: false
@@ -3438,21 +3963,30 @@ components:
         copies:
           type: array
           maxItems: 4096
-          description: The copy of each object the publication stored or reused, as its root binds it; the store binds each, inserting a `present` row for a new one and refusing a reused one that is not `present`. Absent binds no copy.
+          description: The copy of each object the publication stored or reused, as its root binds it, exactly the objects of `object_digests`. The store binds each; a new one gets its row, and one that is not `present` refuses the transition. Absent only where peers hold the checkpoint.
           items: {$ref: "#/components/schemas/ObjectCopyRef"}
         object_digests:
           type: array
           maxItems: 4096
           uniqueItems: true
           items: {$ref: "#/components/schemas/OriginObjectName"}
-        object_count: {type: integer, format: int64, minimum: 0}
+        object_count:
+          description: The objects the publication encoded; a list that names another number is refused. Where peers hold the checkpoint, the number they hold.
+          type: integer
+          format: int64
+          minimum: 0
     ArchiveCommitAnswer:
       type: object
       additionalProperties: false
       required: [outcome]
       properties:
         outcome: {$ref: "#/components/schemas/ArchiveCommitOutcome"}
-    ArchiveCommitOutcome: {type: string, enum: [committed, superseded, deleted, abandoned, expired, refused]}
+        stale:
+          type: array
+          maxItems: 4096
+          description: With `stale_copies` only, the objects whose named copy a condemnation took. Nothing was written; the publication stores a new copy of each and of its root, and commits again. Empty where only the root's copy was taken.
+          items: {$ref: "#/components/schemas/OriginObjectName"}
+    ArchiveCommitOutcome: {type: string, enum: [committed, superseded, deleted, abandoned, expired, refused, stale_copies]}
     ArchiveCommitRequest:
       type: object
       additionalProperties: false
@@ -3484,7 +4018,7 @@ components:
             - {$ref: "#/components/schemas/HandoffOutcome"}
             - {type: "null"}
         message: {type: string, maxLength: 4096}
-    ArchiveFailure: {type: string, enum: [publication_failed, resumed, expired, not_converging, target_failed]}
+    ArchiveFailure: {type: string, enum: [publication_failed, resumed, sandbox_ended, expired, not_converging, target_failed]}
     ArchiveTarget: {type: string, enum: [object_storage, none]}
     ArchivedAnchor:
       type: object
@@ -3506,6 +4040,8 @@ components:
         restore_spec: {$ref: "#/components/schemas/SandboxRestoreSpec"}
         expires_at: {type: integer, format: int64}
         updated_at: {type: integer, format: int64}
+        # Nobody paused it: a restore of its replica after a lost host was taken back, and is owed.
+        resume_wanted: {type: boolean, default: false}
     ArchivedAnchorCounts:
       type: object
       additionalProperties: false
@@ -3532,18 +4068,6 @@ components:
         size: {type: integer, format: int64, minimum: 0}
         media_type: {type: string, minLength: 1, maxLength: 256}
     ArtifactId: {type: string, pattern: "^art1-(pub-)?[a-z0-9]{8}-[0-9a-f]{32}$"}
-    ArtifactIndexRequest:
-      type: object
-      additionalProperties: false
-      required: [sandbox_id, object_digests]
-      properties:
-        sandbox_id: {$ref: "#/components/schemas/SandboxId"}
-        object_digests:
-          type: array
-          minItems: 1
-          maxItems: 4096
-          uniqueItems: true
-          items: {$ref: "#/components/schemas/OriginObjectName"}
     ArtifactKind: {type: string, enum: [rootfs, snapshot, toolkit]}
     ArtifactManifest:
       type: object
@@ -3580,28 +4104,42 @@ components:
       properties:
         node_instance_key: {type: string, minLength: 1, maxLength: 256}
         endpoint_id: {type: string, minLength: 1, maxLength: 256}
-    ArtifactPurge:
-      type: object
-      additionalProperties: false
-      required: [origin_id, condemnation_id, purged]
-      properties:
-        origin_id: {$ref: "#/components/schemas/OriginId"}
-        condemnation_id: {type: integer, format: int64, minimum: 1}
-        purged: {type: boolean}
     ArtifactQueryRequest:
       type: object
       additionalProperties: false
-      required: [tenant_id, kind]
+      required: [tenant_id, kind, limit]
       properties:
         tenant_id: {$ref: "#/components/schemas/TenantId"}
         kind:
           oneOf:
             - {$ref: "#/components/schemas/ArtifactKind"}
             - {type: "null"}
+        after:
+          description: The artifact after which the page starts, in the order of the IDs.
+          type: string
+          maxLength: 128
+        limit: {type: integer, format: int32, minimum: 1, maximum: 1024}
+    ArtifactReadyAnswer:
+      type: object
+      additionalProperties: false
+      required: [outcome, record]
+      properties:
+        outcome: {$ref: "#/components/schemas/ArtifactReadyOutcome"}
+        record:
+          description: The ready record; null with `stale_copies`.
+          oneOf:
+            - {$ref: "#/components/schemas/InternalArtifactRecord"}
+            - {type: "null"}
+        stale:
+          type: array
+          maxItems: 4096
+          description: With `stale_copies` only, the objects whose named copy a condemnation took. Nothing was written; the publication stores a new copy of each and of its root, and commits again. Empty where only the root's copy was taken.
+          items: {$ref: "#/components/schemas/OriginObjectName"}
+    ArtifactReadyOutcome: {type: string, enum: [ready, stale_copies]}
     ArtifactReadyRequest:
       type: object
       additionalProperties: false
-      required: [operation_id, manifest, manifest_digest, durable_locations, memory_chain, rootfs_chain, object_digests, vcpus, mem_mib, disk_mib]
+      required: [operation_id, manifest, manifest_digest, durable_locations, memory_chain, rootfs_chain, copies, object_digests, object_count, vcpus, mem_mib, disk_mib]
       properties:
         operation_id: {$ref: "#/components/schemas/OperationId"}
         manifest: {$ref: "#/components/schemas/ArtifactManifest"}
@@ -3622,12 +4160,18 @@ components:
         copies:
           type: array
           maxItems: 4096
-          description: The copy of each object the publication stored or reused, as its root binds it; the store binds each, inserting a `present` row for a new one and refusing a reused one that is not `present`. Absent binds no copy.
+          description: The copy of each object the publication stored or reused, as its root binds it, exactly the objects of `object_digests`. The store binds each; a new one gets its row, and one that is not `present` refuses the transition.
           items: {$ref: "#/components/schemas/ObjectCopyRef"}
         object_digests:
           type: array
+          maxItems: 4096
           uniqueItems: true
           items: {$ref: "#/components/schemas/OriginObjectName"}
+        object_count:
+          description: The objects the publication encoded; a list that names another number is refused.
+          type: integer
+          format: int64
+          minimum: 1
         vcpus: {type: [integer, "null"], format: int32, minimum: 1}
         mem_mib: {type: [integer, "null"], format: int64, minimum: 1}
         disk_mib: {type: [integer, "null"], format: int64, minimum: 1}
@@ -3718,7 +4262,7 @@ components:
     Condemnation:
       type: object
       additionalProperties: false
-      required: [origin_id, condemnation_id, fence, holder, mode, state, listed_at, candidates, doomed, acknowledged, artifacts, deleted, created_at, decided_at, purged_at]
+      required: [origin_id, condemnation_id, fence, holder, mode, state, listed_at, deleted_before, candidates, candidate_count, doomed, doomed_count, acknowledged, artifacts, deleted, created_at, decided_at, purged_at]
       properties:
         origin_id: {$ref: "#/components/schemas/OriginId"}
         condemnation_id: {type: integer, format: int64, minimum: 1}
@@ -3727,14 +4271,20 @@ components:
         mode: {$ref: "#/components/schemas/CondemnationMode"}
         state: {$ref: "#/components/schemas/CondemnationState"}
         listed_at: {type: integer, format: int64}
+        deleted_before:
+          description: A record released at or after this time still reaches its objects, on the store's clock.
+          type: integer
+          format: int64
         candidates:
           type: array
-          uniqueItems: true
-          items: {$ref: "#/components/schemas/OriginObjectKey"}
+          description: What the condemnation takes, in the order of its keys. One that ended with nothing deleted may name none; its count stays.
+          items: {$ref: "#/components/schemas/CondemnedObject"}
+        candidate_count: {type: integer, format: int64, minimum: 0}
         doomed:
           type: array
           uniqueItems: true
           items: {$ref: "#/components/schemas/OriginObjectKey"}
+        doomed_count: {type: integer, format: int64, minimum: 0}
         acknowledged:
           type: array
           items: {$ref: "#/components/schemas/NodeInstanceKey"}
@@ -3763,11 +4313,30 @@ components:
     CondemnationList:
       type: object
       additionalProperties: false
-      required: [condemnations]
+      required: [condemnations, released]
       properties:
         condemnations:
           type: array
           items: {$ref: "#/components/schemas/Condemnation"}
+        released:
+          description: The released records of the origin that a condemnation recorded now would take, counted up to the most one takes.
+          type: integer
+          format: int64
+          minimum: 0
+    CondemnedObject:
+      type: object
+      additionalProperties: false
+      description: An object and the physical copies of it that a listing took. A delete takes no other copy.
+      required: [key, copies]
+      properties:
+        key: {$ref: "#/components/schemas/OriginObjectKey"}
+        copies:
+          type: array
+          minItems: 1
+          maxItems: 256
+          uniqueItems: true
+          items: {$ref: "#/components/schemas/CopyId"}
+    CopyId: {type: string, pattern: "^[0-9a-f]{32}$", description: "One upload of an object: the suffix of its key on the origin."}
     CondemnationMode: {type: string, enum: [dry_run, observe, enforce]}
     CondemnationPurgeRequest:
       type: object
@@ -3780,18 +4349,17 @@ components:
     CondemnationRecordRequest:
       type: object
       additionalProperties: false
-      required: [holder, fence, mode, listed_at, deleted_before, candidates]
+      required: [holder, fence, mode, listed_at, candidates]
       properties:
         holder: {type: string}
         fence: {type: integer, format: int64, minimum: 1}
         mode: {$ref: "#/components/schemas/CondemnationMode"}
         listed_at: {type: integer, format: int64}
-        deleted_before: {type: integer, format: int64}
         candidates:
           type: array
-          uniqueItems: true
           maxItems: 50000
-          items: {$ref: "#/components/schemas/OriginObjectKey"}
+          description: Each object once, in the order of its key.
+          items: {$ref: "#/components/schemas/CondemnedObject"}
     CondemnationState: {type: string, enum: [recorded, decided, purged]}
     ConfirmAnchorCommand:
       type: object
@@ -3821,6 +4389,9 @@ components:
             - {type: "null"}
         accepted_at: {type: integer, format: int64, minimum: 0}
         fork_network_authority: {$ref: "#/components/schemas/NodeNetworkAuthority"}
+        fork_virt:
+          $ref: "#/components/schemas/TenantVirt"
+          description: "The kind of node that the policy of a fork's tenant requires, which each child's start names."
         template_prepare_request: {$ref: "#/components/schemas/NodeTemplatePrepareRequest"}
         template_publish: {$ref: "#/components/schemas/TemplatePublishPlan"}
         migration_on_timeout: {$ref: "#/components/schemas/HandoffOnTimeout"}
@@ -3901,7 +4472,10 @@ components:
             - {type: "null"}
         expires_at: {type: integer, format: int64}
         updated_at: {type: integer, format: int64}
-    DeletedReason: {type: string, enum: [killed, expired]}
+    DeletedReason:
+      type: string
+      enum: [killed, expired, host_lost]
+      description: "host_lost: an operator retired the incarnation that ran the sandbox, and nothing of it was left elsewhere."
     DiskAtime: {type: string, enum: [noatime, relatime]}
     Disposition: {type: string, enum: [applied, not_applied, gone, indeterminate]}
     DistributionLevel: {type: string, enum: [head, hot, disk, full]}
@@ -3924,6 +4498,50 @@ components:
         operation_id: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
         failure: {type: string, maxLength: 4096}
         reader_gid: {type: integer, format: int64, minimum: 0, maximum: 4294967294}
+    EndedRunAnswer:
+      type: object
+      additionalProperties: false
+      required: [outcome]
+      properties:
+        outcome: {$ref: "#/components/schemas/EndedRunOutcome"}
+    EndedRunOutcome:
+      type: string
+      enum: [settled, pending]
+      description: >-
+        `settled`: no anchor names the run any more. `pending`: a restore of the sandbox is
+        assigned and decides first; the node asks again.
+    KeptCopyQuery:
+      type: object
+      additionalProperties: false
+      required: [sandbox_id, artifact_id]
+      properties:
+        sandbox_id: {$ref: "#/components/schemas/SandboxId"}
+        artifact_id: {$ref: "#/components/schemas/ArtifactId"}
+    KeptCopyAnswer:
+      type: object
+      additionalProperties: false
+      required: [needed]
+      properties:
+        needed:
+          type: boolean
+          description: The sandbox's anchor names the checkpoint, so a restore may still read it.
+    EndedRunReport:
+      type: object
+      additionalProperties: false
+      required: [sandbox_id, tenancy, kill_operation_id, commit_may_land]
+      properties:
+        sandbox_id: {$ref: "#/components/schemas/SandboxId"}
+        tenancy: {$ref: "#/components/schemas/Tenancy"}
+        kill_operation_id:
+          description: The kill that ended the run; null where the node ended it on its own.
+          oneOf:
+            - {$ref: "#/components/schemas/OperationId"}
+            - {type: "null"}
+        commit_may_land:
+          type: boolean
+          description: >-
+            A commit of the run's archive, its handoff or a replica may have been sent although
+            the run never moved.
     EnvironmentUpdateMode: {type: string, enum: [replace, patch]}
     Evacuation:
       type: object
@@ -3935,6 +4553,7 @@ components:
         state: {$ref: "#/components/schemas/EvacuationState"}
         started_at: {type: integer, format: int64}
         deadline_at: {type: integer, format: int64}
+        on_timeout: {$ref: "#/components/schemas/HandoffOnTimeout"}
         updated_at: {type: integer, format: int64}
         started: {type: integer, format: int64, minimum: 0}
         remaining:
@@ -4015,6 +4634,7 @@ components:
       properties:
         node_id: {$ref: "#/components/schemas/NodeId"}
         deadline_secs: {type: integer, format: int64, minimum: 1, maximum: 604800}
+        on_timeout: {$ref: "#/components/schemas/HandoffOnTimeout"}
     EvacuationStart:
       type: object
       additionalProperties: false
@@ -4023,6 +4643,7 @@ components:
         node_id: {$ref: "#/components/schemas/NodeId"}
         instance_uid: {$ref: "#/components/schemas/InstanceUid"}
         deadline_at: {type: integer, format: int64}
+        on_timeout: {$ref: "#/components/schemas/HandoffOnTimeout"}
     EvacuationState: {type: string, enum: [running, completed, incomplete, cancelled]}
     ExecReadiness:
       type: object
@@ -4036,7 +4657,24 @@ components:
           maxItems: 256
           items: {type: string, minLength: 1, maxLength: 4096}
     ExecutionId: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
+    ExpiredOperationPage:
+      type: object
+      additionalProperties: false
+      required: [operations, next]
+      properties:
+        operations:
+          type: array
+          items: {$ref: "#/components/schemas/InternalOperationView"}
+        next:
+          description: The `after` of the page that follows; null where this page is the last.
+          type: [string, "null"]
     ExpiryAction: {type: string, enum: [kill, pause]}
+    FeedEpoch:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: "^[0-9a-f-]+$"
+      description: One history of the store's database. The revisions of two epochs do not compare. A database that was loaded from a backup, and one that went on after a failover, have another epoch than before.
     GuestDiagnosticCpu:
       type: object
       additionalProperties: false
@@ -4205,6 +4843,11 @@ components:
         target: {$ref: "#/components/schemas/NodeInstanceKey"}
         operation_id: {$ref: "#/components/schemas/OperationId"}
         lease_until: {type: integer, format: int64}
+        source_closed:
+          type: boolean
+          description: >-
+            The handoff's source takes no attempt: it drains, or answers no peer. Another node may then have the last
+            attempt, which is the source's otherwise.
     HandoffAttempt:
       type: object
       additionalProperties: false
@@ -4317,7 +4960,7 @@ components:
         remote_memory: {$ref: "#/components/schemas/RemoteMemoryBackends"}
         rootfs: {$ref: "#/components/schemas/RootfsRealizations"}
         network_authority: {$ref: "#/components/schemas/NodeNetworkAuthority"}
-        archive_after_secs: {type: integer, format: int64, minimum: 1}
+        archive_after_secs: {type: integer, format: int64, minimum: 0, description: "How long after a pause of its own the node archives the sandbox: 0 at once, absent never."}
         archive_target: {$ref: "#/components/schemas/ArchiveTarget"}
         replica_period_secs: {$ref: "#/components/schemas/ReplicaPeriodSecs"}
         diagnostics: {$ref: "#/components/schemas/SandboxDiagnosticsRequest"}
@@ -4399,15 +5042,18 @@ components:
     InternalArtifactListResponse:
       type: object
       additionalProperties: false
-      required: [artifacts]
+      required: [artifacts, next]
       properties:
+        next:
+          description: The `after` of the page that follows; null where this page is the last.
+          type: [string, "null"]
         artifacts:
           type: array
           items: {$ref: "#/components/schemas/InternalArtifactRecord"}
     InternalArtifactRecord:
       type: object
       additionalProperties: false
-      required: [artifact_id, tenant_id, created_by, kind, state, manifest, manifest_digest, compatibility_fingerprint, cpu_template, restore_format, agent_wire, memory_base, boot_fingerprint, vcpus, mem_mib, disk_mib, parent_id, refcount, durable_locations, memory_chain, rootfs_chain, object_digests, grants, operation_id, origin, recovery, ready_revision, deleted_at, purges, created_at, updated_at]
+      required: [artifact_id, tenant_id, created_by, kind, state, manifest, manifest_digest, compatibility_fingerprint, cpu_template, restore_format, agent_wire, memory_base, boot_fingerprint, vcpus, mem_mib, disk_mib, parent_id, refcount, durable_locations, memory_chain, rootfs_chain, object_digests, grants, operation_id, origin, recovery, ready_revision, deleted_at, created_at, updated_at]
       properties:
         artifact_id: {$ref: "#/components/schemas/ArtifactId"}
         tenant_id: {$ref: "#/components/schemas/TenantId"}
@@ -4485,9 +5131,6 @@ components:
             - {type: "null"}
         ready_revision: {type: [integer, "null"], format: int64, minimum: 1}
         deleted_at: {type: [integer, "null"], format: int64}
-        purges:
-          type: array
-          items: {$ref: "#/components/schemas/ArtifactPurge"}
         created_at: {type: integer, format: int64}
         updated_at: {type: integer, format: int64}
     InternalError:
@@ -4497,12 +5140,18 @@ components:
       properties:
         code: {$ref: "#/components/schemas/InternalErrorCode"}
         message: {type: string}
+        public_detail:
+          type: string
+          maxLength: 512
+          description: >-
+            What the peer says to the tenant whose request it refused. It names no node, address, path of a host or
+            other tenant. The message is for the operator and goes to the log only.
         retryable: {type: boolean}
         request_id: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
     InternalErrorCode:
       type: string
-      enum: [invalid_request, unsupported_combination, unauthenticated, forbidden, not_found, lifecycle_conflict, node_registration_required, idempotency_conflict, operation_superseded, anchor_superseded, explicit_resume_required, gone, quota_exceeded, capacity_unavailable, owner_unavailable, create_outcome_ambiguous, operation_outcome_ambiguous, artifact_unavailable, publication_failed, restoring, revision_gap, node_tag_conflict, node_tag_taken, not_here, attempt_cancelled, attempt_expired, snapshot_not_ready, snapshot_not_restorable, no_warm, stock_held, warm_ceiling, warm_not_ready, internal]
-      x-internal-only: [node_registration_required, anchor_superseded, node_tag_conflict, node_tag_taken, not_here, attempt_cancelled, attempt_expired, no_warm, stock_held, warm_ceiling, warm_not_ready]
+      enum: [invalid_request, unsupported_combination, unauthenticated, forbidden, not_found, lifecycle_conflict, not_capturable, node_registration_required, idempotency_conflict, operation_superseded, anchor_superseded, auth_epoch_conflict, explicit_resume_required, gone, quota_exceeded, capacity_unavailable, owner_unavailable, create_outcome_ambiguous, operation_outcome_ambiguous, artifact_unavailable, publication_failed, restoring, revision_gap, node_tag_conflict, node_tag_taken, not_here, attempt_cancelled, attempt_expired, snapshot_not_ready, snapshot_not_restorable, no_warm, stock_held, warm_ceiling, warm_not_ready, internal]
+      x-internal-only: [node_registration_required, anchor_superseded, auth_epoch_conflict, node_tag_conflict, node_tag_taken, not_here, attempt_cancelled, attempt_expired, no_warm, stock_held, warm_ceiling, warm_not_ready]
     InternalOperationChild:
       type: object
       additionalProperties: false
@@ -4532,6 +5181,7 @@ components:
             - {$ref: "#/components/schemas/InternalError"}
             - {type: "null"}
         archive_target: {$ref: "#/components/schemas/ArchiveTarget"}
+        archive_after_secs: {type: integer, format: int64, minimum: 0, description: "How long after a pause of its own the node archives the sandbox: 0 at once, absent never."}
         replica_period_secs: {$ref: "#/components/schemas/ReplicaPeriodSecs"}
     InternalOperationView:
       type: object
@@ -4578,6 +5228,9 @@ components:
         deadline: {type: [integer, "null"], format: int64}
         created_at: {type: integer, format: int64}
         updated_at: {type: integer, format: int64}
+        template_write:
+          description: Of a completed build, the name whose version it made startable, as the store has it at this answer.
+          $ref: "#/components/schemas/StoreTemplateWrite"
     LifecyclePolicy:
       type: object
       additionalProperties: false
@@ -4587,12 +5240,6 @@ components:
         auto_resume: {type: boolean, default: true}
         expiry_pause_kind: {$ref: "#/components/schemas/PauseKind"}
         idle_timeout_secs: {type: integer, format: int64, minimum: 0, maximum: 604800}
-    LocalOnlySourcePolicy:
-      type: object
-      additionalProperties: false
-      required: [kind]
-      properties:
-        kind: {type: string, enum: [local_only]}
     ManifestDigest: {type: string, pattern: "^sha256:[0-9a-f]{64}$"}
     MemResize:
       type: object
@@ -4625,6 +5272,11 @@ components:
       additionalProperties: false
       required: [reason, outcome, message]
       properties:
+        caller:
+          $ref: "#/components/schemas/NodeInstanceKey"
+          description: >-
+            The node that says so: the one that holds the sandbox, or the target the migration
+            accepted. Absent where the cell itself ends the migration.
         reason: {$ref: "#/components/schemas/MigrationReason"}
         outcome:
           oneOf:
@@ -5067,9 +5719,8 @@ components:
         mode: {$ref: "#/components/schemas/CondemnationMode"}
         candidates:
           type: array
-          uniqueItems: true
           maxItems: 50000
-          items: {$ref: "#/components/schemas/OriginObjectKey"}
+          items: {$ref: "#/components/schemas/CondemnedObject"}
     NodeCondemnationAck:
       type: object
       additionalProperties: false
@@ -5080,15 +5731,79 @@ components:
           type: array
           uniqueItems: true
           items: {$ref: "#/components/schemas/OriginObjectKey"}
-    NodeContactRecord:
+    NodeContact:
       type: object
       additionalProperties: false
-      required: [instance, cell_id, fence, observed_at]
+      required: [instance, observed_at]
       properties:
         instance: {$ref: "#/components/schemas/NodeInstanceKey"}
+        observed_at: {type: integer, format: int64}
+    NodeContactQuery:
+      type: object
+      additionalProperties: false
+      required: [instances]
+      properties:
+        instances:
+          type: array
+          maxItems: 1024
+          items: {$ref: "#/components/schemas/NodeInstanceKey"}
+    NodeContactState:
+      type: object
+      additionalProperties: false
+      required: [instance, admitted, last_contact_at]
+      properties:
+        instance: {$ref: "#/components/schemas/NodeInstanceKey"}
+        admitted: {type: boolean}
+        last_contact_at: {type: integer, format: int64}
+    NodeContactStates:
+      type: object
+      additionalProperties: false
+      required: [contacts]
+      properties:
+        contacts:
+          type: array
+          description: One entry for each incarnation asked for that is in the registry.
+          items: {$ref: "#/components/schemas/NodeContactState"}
+    NodeHeard:
+      type: object
+      additionalProperties: false
+      required: [instance, silent_ms]
+      properties:
+        instance: {$ref: "#/components/schemas/NodeInstanceKey"}
+        silent_ms:
+          description: Since the last frame of this incarnation on its placement channel, also where the channel ended since; null where this server never had one.
+          oneOf:
+            - {type: integer, format: int64, minimum: 0}
+            - {type: "null"}
+    NodesHeard:
+      type: object
+      additionalProperties: false
+      required: [nodes]
+      properties:
+        nodes:
+          type: array
+          description: One entry for each incarnation asked for.
+          items: {$ref: "#/components/schemas/NodeHeard"}
+    NodeContacts:
+      type: object
+      additionalProperties: false
+      required: [cell_id, fence, contacts]
+      properties:
         cell_id: {type: string}
         fence: {type: integer, format: int64, minimum: 1}
-        observed_at: {type: integer, format: int64}
+        contacts:
+          type: array
+          maxItems: 1024
+          items: {$ref: "#/components/schemas/NodeContact"}
+    NodeContactsRecorded:
+      type: object
+      additionalProperties: false
+      required: [not_admitted]
+      properties:
+        not_admitted:
+          type: array
+          description: The incarnations whose contact was not recorded, since the registry does not admit them.
+          items: {$ref: "#/components/schemas/NodeInstanceKey"}
     NodeCpuLabel:
       type: object
       additionalProperties: false
@@ -5198,6 +5913,7 @@ components:
         digest: {$ref: "#/components/schemas/NodeImageDigest"}
         size_bytes: {type: integer, format: int64, minimum: 1}
         index: {type: integer, format: int32, minimum: 0, maximum: 23}
+        copy: {type: string, pattern: "^[0-9a-f]{32}$", description: "The physical copy of the toolkit's image at the cell's durable origin (`objects/<digest>.<copy>`): a node that restores the sandbox and does not hold the image fetches it there before the start's admission. A sandbox record and a restore specification state it; the list of a sandbox's exports does not."}
     NodeExportRequest:
       type: object
       additionalProperties: false
@@ -5307,7 +6023,7 @@ components:
     NodeMaterializeRequest:
       type: object
       additionalProperties: false
-      required: [request_id, expected_instance, operation_id, operation_digest, slot, sandbox_id, tenant_id, source, resources, class, limits, effective_lifecycle, network, labels, remote_memory, rootfs, archive_target]
+      required: [request_id, expected_instance, operation_id, operation_digest, slot, sandbox_id, tenant_id, source, virt, resources, class, limits, effective_lifecycle, network, labels, remote_memory, rootfs, archive_target]
       properties:
         request_id: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
         expected_instance: {$ref: "#/components/schemas/NodeInstanceKey"}
@@ -5317,6 +6033,9 @@ components:
         sandbox_id: {$ref: "#/components/schemas/SandboxId"}
         tenant_id: {$ref: "#/components/schemas/TenantId"}
         source: {$ref: "#/components/schemas/AuthorizedArtifactDescriptor"}
+        virt:
+          $ref: "#/components/schemas/TenantVirt"
+          description: "The kind of node that the policy of the sandbox's tenant requires. A node of another kind refuses before it writes anything."
         resources: {$ref: "#/components/schemas/ResourceRequest"}
         class: {$ref: "#/components/schemas/SandboxClass"}
         limits: {$ref: "#/components/schemas/SandboxLimits"}
@@ -5328,6 +6047,7 @@ components:
         remote_memory: {$ref: "#/components/schemas/RemoteMemoryBackends"}
         rootfs: {$ref: "#/components/schemas/RootfsRealizations"}
         archive_target: {$ref: "#/components/schemas/ArchiveTarget"}
+        archive_after_secs: {type: integer, format: int64, minimum: 0, description: "How long after a pause of its own the node archives the sandbox: 0 at once, absent never."}
         replica_period_secs: {$ref: "#/components/schemas/ReplicaPeriodSecs"}
     NodeMaterializeResult:
       type: object
@@ -5412,7 +6132,7 @@ components:
         mode: {type: integer, format: int64, minimum: 0, maximum: 4095}
         access: {$ref: "#/components/schemas/NodeMountAccess"}
         subpath: {type: string, minLength: 1, maxLength: 512}
-        secret_ref: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"}
+        secret_ref: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", x-agentrun-secret: false}
     NodeMountSourceKind: {type: string, enum: [host_directory, external_socket, ephemeral, in_band, provider]}
     NodeMutationRequest:
       type: object
@@ -5473,11 +6193,16 @@ components:
     NodeNoticePage:
       type: object
       additionalProperties: false
-      required: [notices]
+      required: [notices, next]
       properties:
         notices:
           type: array
           items: {$ref: "#/components/schemas/NodeNotice"}
+        next:
+          description: The `after` of the page that follows; null where this page is the last.
+          type: [integer, "null"]
+          format: int64
+          minimum: 0
     NodeNoticeRequest:
       type: object
       additionalProperties: false
@@ -5491,6 +6216,36 @@ components:
             - {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
             - {type: "null"}
         tenant_id: {$ref: "#/components/schemas/TenantId"}
+    NodeObjectCopy:
+      type: object
+      additionalProperties: false
+      required: [name, copy, size_bytes]
+      properties:
+        name: {$ref: "#/components/schemas/NodeImageDigest"}
+        copy: {$ref: "#/components/schemas/CopyId"}
+        size_bytes: {type: integer, format: int64, minimum: 1}
+    NodeObjectVerification:
+      type: object
+      additionalProperties: false
+      required: [origin, objects, deadline_at]
+      properties:
+        origin: {$ref: "#/components/schemas/OriginId"}
+        objects:
+          type: array
+          minItems: 1
+          maxItems: 64
+          items: {$ref: "#/components/schemas/NodeObjectCopy"}
+        deadline_at: {type: integer, format: int64, description: "When the reads are given up, in Unix milliseconds."}
+    NodeObjectsVerified:
+      type: object
+      additionalProperties: false
+      required: [verified]
+      properties:
+        verified:
+          type: array
+          maxItems: 64
+          description: The names whose copy holds their bytes. A copy that is not there, or holds others, is left out.
+          items: {$ref: "#/components/schemas/NodeImageDigest"}
     NodeOperationAccepted:
       type: object
       additionalProperties: false
@@ -5589,10 +6344,18 @@ components:
       properties:
         operation_id: {$ref: "#/components/schemas/OperationId"}
         fence: {type: integer, format: int64, minimum: 0}
+        stale:
+          type: array
+          maxItems: 4096
+          description: Objects of the published artifact whose copy the store refused as condemned; the node stores a new copy of each and publishes the artifact again.
+          items: {$ref: "#/components/schemas/OriginObjectName"}
+        ready:
+          type: boolean
+          description: The store holds the artifact as ready. A published job ends; what the node still keeps of it is a cache, given up under disk pressure or with the job's row. A node that has no such job answers 404.
     NodePublicationStatus:
       type: object
       additionalProperties: false
-      required: [artifact_id, operation_id, manifest, manifest_digest, fence, phase, vcpus, mem_mib, disk_mib, durable_location, memory_chain, rootfs_chain, object_digests, failure]
+      required: [artifact_id, operation_id, manifest, manifest_digest, fence, phase, vcpus, mem_mib, disk_mib, durable_location, memory_chain, rootfs_chain, object_digests, object_count, failure]
       properties:
         artifact_id: {$ref: "#/components/schemas/ArtifactId"}
         operation_id: {$ref: "#/components/schemas/OperationId"}
@@ -5621,12 +6384,17 @@ components:
         copies:
           type: array
           maxItems: 4096
-          description: The copy of each object the publication stored or reused, as its root binds it; the store binds each, inserting a `present` row for a new one and refusing a reused one that is not `present`. Absent binds no copy.
+          description: The copy of each object the publication stored or reused, as its root binds it. Absent where the root is not stored yet.
           items: {$ref: "#/components/schemas/ObjectCopyRef"}
         object_digests:
           type: array
           uniqueItems: true
           items: {$ref: "#/components/schemas/OriginObjectName"}
+        object_count:
+          description: The objects the publication encoded; null until it has.
+          type: [integer, "null"]
+          format: int64
+          minimum: 1
         failure:
           oneOf:
             - {$ref: "#/components/schemas/NodePublicationFailure"}
@@ -5656,7 +6424,7 @@ components:
     NodeRecord:
       type: object
       additionalProperties: false
-      required: [instance, node_tag, control_address, data_plane_address, fact_address, admitted, beat_interval_secs, last_contact_at, updated_at, catalog, capabilities, allocatable, network, cpu, restore_format, remote_memory, rootfs]
+      required: [instance, node_tag, control_address, data_plane_address, fact_address, admitted, beat_interval_secs, updated_at, catalog, capabilities, allocatable, network, cpu, restore_format, remote_memory, rootfs]
       properties:
         instance: {$ref: "#/components/schemas/NodeInstanceKey"}
         node_tag: {$ref: "#/components/schemas/NodeTag"}
@@ -5673,12 +6441,15 @@ components:
           minimum: 1
           maximum: 300
           description: Declared by the admitted node and validated against the cell placement freshness policy.
-        last_contact_at: {type: integer, format: int64}
-        updated_at: {type: integer, format: int64}
+        updated_at:
+          type: integer
+          format: int64
+          description: When the row last changed. A contact does not change it (see NodeContactState).
         catalog: {$ref: "#/components/schemas/NodeResourceCatalog"}
         capabilities:
           type: array
           uniqueItems: true
+          description: "What the node states that it can do, by name: `backend.<vmm>`, `virt.<kind>`, `guest.<system>` and `guest.<system>.<architecture>` for the guests that it boots, `capture.disk` where it takes the disk of a guest that runs on apart from its memory, and each of NodeNetworkRequirement that its network reaches. A sender that needs one asks no node that does not state it."
           items: {type: string}
         allocatable: {$ref: "#/components/schemas/NodeResourceAmounts"}
         network: {$ref: "#/components/schemas/NetworkCapability"}
@@ -5726,6 +6497,7 @@ components:
         capabilities:
           type: array
           uniqueItems: true
+          description: "What the node states that it can do, by name: `backend.<vmm>`, `virt.<kind>`, `guest.<system>` and `guest.<system>.<architecture>` for the guests that it boots, `capture.disk` where it takes the disk of a guest that runs on apart from its memory, and each of NodeNetworkRequirement that its network reaches. A sender that needs one asks no node that does not state it."
           items: {type: string}
         allocatable: {$ref: "#/components/schemas/NodeResourceAmounts"}
         network: {$ref: "#/components/schemas/NetworkCapability"}
@@ -5742,8 +6514,9 @@ components:
     NodeRegistrySnapshot:
       type: object
       additionalProperties: false
-      required: [revision, nodes]
+      required: [epoch, revision, nodes]
       properties:
+        epoch: {$ref: "#/components/schemas/FeedEpoch"}
         revision: {type: integer, format: int64, minimum: 0}
         nodes:
           type: array
@@ -5808,7 +6581,7 @@ components:
     NodeRestoreRequest:
       type: object
       additionalProperties: false
-      required: [request_id, operation_id, operation_digest, tenant_id, tenancy, instance_uid, execution_id, resume_mode, source, restore_spec, remote_memory, rootfs, lease_expires_at, expires_at, network_authority, archive_target]
+      required: [request_id, operation_id, operation_digest, tenant_id, tenancy, instance_uid, execution_id, resume_mode, source, restore_spec, virt, remote_memory, rootfs, lease_expires_at, expires_at, network_authority, archive_target]
       properties:
         restart_application: {type: boolean, default: false}
         request_id: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
@@ -5821,17 +6594,23 @@ components:
         resume_mode: {$ref: "#/components/schemas/ResumeMode"}
         source: {$ref: "#/components/schemas/AuthorizedArtifactDescriptor"}
         restore_spec: {$ref: "#/components/schemas/SandboxRestoreSpec"}
+        virt:
+          $ref: "#/components/schemas/TenantVirt"
+          description: "The kind of node that the policy of the sandbox's tenant requires. A node of another kind refuses before it writes anything."
         remote_memory: {$ref: "#/components/schemas/RemoteMemoryBackends"}
         rootfs: {$ref: "#/components/schemas/RootfsRealizations"}
         lease_expires_at: {type: integer, format: int64}
         expires_at: {type: integer, format: int64}
-        archive_after_secs: {type: integer, format: int64, minimum: 1}
+        archive_after_secs: {type: integer, format: int64, minimum: 0, description: "How long after a pause of its own the node archives the sandbox: 0 at once, absent never."}
         network_authority: {$ref: "#/components/schemas/NodeNetworkAuthority"}
         archive_target: {$ref: "#/components/schemas/ArchiveTarget"}
         replica_period_secs: {$ref: "#/components/schemas/ReplicaPeriodSecs"}
         diagnostics: {$ref: "#/components/schemas/SandboxDiagnosticsRequest"}
         expiry: {$ref: "#/components/schemas/RestoreExpiry"}
         activation: {$ref: "#/components/schemas/RestoreActivation"}
+        inbound_hold:
+          $ref: "#/components/schemas/OperationId"
+          description: "The migration that the node holds room for the sandbox under. The restore is admitted into that room, in one step: no other start finds it free in between."
     NodeRestoreSnapshotConfigured:
       type: object
       additionalProperties: false
@@ -5913,19 +6692,12 @@ components:
     NodeResumeReady:
       type: object
       additionalProperties: false
-      required: [sandbox_id, execution_id, tenancy, seq, resume_mode, effective_lifecycle, effective_network, data_plane, expires_at, application_start]
+      description: The sandbox as its node runs it again, so that who asked needs no record of its own. `resume_mode` is how it was brought back; the record of a guest that runs has none.
+      required: [sandbox, resume_mode, data_plane]
       properties:
-        sandbox_id: {$ref: "#/components/schemas/SandboxId"}
-        execution_id: {$ref: "#/components/schemas/ExecutionId"}
-        tenancy: {$ref: "#/components/schemas/Tenancy"}
-        seq: {$ref: "#/components/schemas/NodeSequence"}
+        sandbox: {$ref: "#/components/schemas/NodeSandboxRecord"}
         resume_mode: {$ref: "#/components/schemas/ResumeMode"}
-        effective_lifecycle: {$ref: "#/components/schemas/LifecyclePolicy"}
-        effective_network: {$ref: "#/components/schemas/NodeEffectiveNetwork"}
         data_plane: {$ref: "#/components/schemas/DataPlaneEndpoint"}
-        expires_at: {type: integer, format: int64}
-        application_start: {$ref: "#/components/schemas/ApplicationStart"}
-        resources: {$ref: "#/components/schemas/ResourceRequest"}
     NodeResumeRequest:
       type: object
       additionalProperties: false
@@ -5966,6 +6738,28 @@ components:
       required: [mutation]
       properties:
         mutation: {$ref: "#/components/schemas/NodeMutationRequest"}
+    NodeRetirement:
+      type: object
+      additionalProperties: false
+      required: [node, ends, restores, pending]
+      description: What a retirement does to the sandboxes that the store holds at the incarnation, as it was written. An archived sandbox is at no node and stays as it is.
+      properties:
+        node: {$ref: "#/components/schemas/NodeRecord"}
+        ends:
+          description: Sandboxes that nothing is left of. The admin worker ends them.
+          type: integer
+          format: int64
+          minimum: 0
+        restores:
+          description: Sandboxes with a replica, which is restored on another node.
+          type: integer
+          format: int64
+          minimum: 0
+        pending:
+          description: Sandboxes whose restore on this incarnation had not been confirmed. It is taken back, and they are archived again.
+          type: integer
+          format: int64
+          minimum: 0
     NodeRunFence:
       type: object
       additionalProperties: false
@@ -5989,13 +6783,14 @@ components:
     NodeSandboxPatchRequest:
       type: object
       additionalProperties: false
+      description: labels replaces every label. lifecycle holds the members that change, which the node lays over the row's under its lock; a member that is absent stays as it is.
       required: [mutation]
       properties:
         mutation: {$ref: "#/components/schemas/NodeMutationRequest"}
         labels:
           type: object
           additionalProperties: {type: string}
-        effective_lifecycle: {$ref: "#/components/schemas/LifecyclePolicy"}
+        lifecycle: {$ref: "#/components/schemas/LifecyclePolicy"}
     NodeSandboxQueryRequest:
       type: object
       additionalProperties: false
@@ -6034,6 +6829,7 @@ components:
         tenant_id: {$ref: "#/components/schemas/TenantId"}
         template_ref: {type: string}
         tools_image: {$ref: "#/components/schemas/NodeImageDigest"}
+        envd: {$ref: "#/components/schemas/SandboxSdkDaemon"}
         backend: {$ref: "#/components/schemas/NodeBackend"}
         cpu_template: {type: string, minLength: 1}
         state: {$ref: "#/components/schemas/NodeSandboxLifecycle"}
@@ -6069,7 +6865,12 @@ components:
         warm_key: {$ref: "#/components/schemas/WarmKey"}
         end_reason: {$ref: "#/components/schemas/SandboxEndReason"}
         ended_here: {type: boolean}
-        archive_in_flight: {type: boolean}
+        archive_in_flight:
+          type: boolean
+          description: >-
+            The run ended, and the control store may hold an anchor of it, or may come to hold one,
+            although its tenancy is 0: a commit of its archive, its handoff or a replica may have
+            been sent.
         mounts:
           type: array
           maxItems: 64
@@ -6085,6 +6886,10 @@ components:
           maxItems: 16
           items: {$ref: "#/components/schemas/NodeExport"}
         replica_period_secs: {$ref: "#/components/schemas/ReplicaPeriodSecs"}
+        replicated_at:
+          type: integer
+          format: int64
+          description: "When the last replica of this tenancy was committed, by the node's clock; absent before it, and where the anchor moved on without this run."
         created_at: {type: integer, format: int64}
         updated_at: {type: integer, format: int64}
         expires_at: {type: integer, format: int64}
@@ -6117,6 +6922,7 @@ components:
         restart_application: {type: boolean, default: false}
         env:
           type: object
+          x-agentrun-secret: true
           maxProperties: 128
           additionalProperties: {type: string, maxLength: 32768}
         budget_ms: {type: integer, format: int64, minimum: 1}
@@ -6133,10 +6939,6 @@ components:
         labels:
           type: object
           additionalProperties: {type: string}
-        source_policy:
-          oneOf:
-            - {$ref: "#/components/schemas/SourcePolicy"}
-            - {type: "null"}
         replica_period_secs: {$ref: "#/components/schemas/ReplicaPeriodSecs"}
         diagnostics: {$ref: "#/components/schemas/SandboxDiagnosticsRequest"}
         memory_guard: {$ref: "#/components/schemas/SandboxMemoryGuardRequest"}
@@ -6229,7 +7031,12 @@ components:
         state: {$ref: "#/components/schemas/NodeToolkitBuildState"}
         digest: {$ref: "#/components/schemas/NodeImageDigest"}
         size_bytes: {type: integer, format: int64, minimum: 1}
-        origin: {type: string, minLength: 1, maxLength: 256}
+        origin_id: {$ref: "#/components/schemas/OriginId"}
+        origin:
+          description: The key of the copy the build stored (`objects/<digest>.<copy>`), beside the origin that holds it.
+          type: string
+          minLength: 1
+          maxLength: 256
         error: {type: string, maxLength: 4096}
     NodeToolkitBuildRequest:
       type: object
@@ -6280,8 +7087,8 @@ components:
         endpoint: {type: string, minLength: 8, maxLength: 1024}
         region: {type: string, minLength: 1, maxLength: 64}
         access_key_id: {type: string, minLength: 1, maxLength: 256}
-        secret_access_key: {type: string, minLength: 1, maxLength: 1024}
-        session_token: {type: string, minLength: 1, maxLength: 4096}
+        secret_access_key: {type: string, minLength: 1, maxLength: 1024, x-agentrun-secret: true}
+        session_token: {type: string, minLength: 1, maxLength: 4096, x-agentrun-secret: true}
     NodeUpdateEnvironmentRequest:
       type: object
       additionalProperties: false
@@ -6356,8 +7163,15 @@ components:
     NodeWatchBatch:
       type: object
       additionalProperties: false
-      required: [requested_after, current_revision, events]
+      required: [epoch, reset, requested_after, current_revision, more, events]
       properties:
+        epoch: {$ref: "#/components/schemas/FeedEpoch"}
+        reset:
+          description: The revision asked after is of another history of the database than `epoch`. The answer holds no row, and the feed is read again from its beginning.
+          type: boolean
+        more:
+          description: The page was cut at its limit. The next one starts after `current_revision`.
+          type: boolean
         requested_after: {type: integer, format: int64, minimum: 0}
         current_revision: {type: integer, format: int64, minimum: 0}
         events:
@@ -6397,10 +7211,11 @@ components:
           items: {$ref: "#/components/schemas/RemoteMemoryBackend"}
         rootfs: {$ref: "#/components/schemas/RootfsRealizations"}
         archive_target: {$ref: "#/components/schemas/ArchiveTarget"}
-        archive_after_secs: {type: integer, format: int64, minimum: 1}
+        archive_after_secs: {type: integer, format: int64, minimum: 0, description: "How long after a pause of its own the node archives the sandbox: 0 at once, absent never."}
         replica_period_secs: {$ref: "#/components/schemas/ReplicaPeriodSecs"}
         env:
           type: object
+          x-agentrun-secret: true
           maxProperties: 128
           additionalProperties: {type: string, maxLength: 32768}
     ObjectCompression:
@@ -6450,7 +7265,10 @@ components:
         children:
           type: array
           items: {$ref: "#/components/schemas/InternalOperationChild"}
-        deadline: {type: [integer, "null"], format: int64}
+        deadline:
+          description: When the operation ends if nothing ended it before, in Unix milliseconds. Every operation has one.
+          type: integer
+          format: int64
     OperationEvent:
       type: object
       additionalProperties: false
@@ -6458,29 +7276,59 @@ components:
       properties:
         global_revision: {type: integer, format: int64, minimum: 1}
         operation: {$ref: "#/components/schemas/InternalOperationView"}
+    OperationChanges:
+      type: object
+      additionalProperties: false
+      required: [operations]
+      properties:
+        operations:
+          description: The asked operations whose revision is above the one held; one that is unchanged or unknown is left out.
+          type: array
+          items: {$ref: "#/components/schemas/InternalOperationView"}
     OperationEventBatch:
       type: object
       additionalProperties: false
-      required: [current_revision, events]
+      required: [current_revision, events, next]
       properties:
         current_revision: {type: integer, format: int64, minimum: 0}
         events:
           type: array
           items: {$ref: "#/components/schemas/OperationEvent"}
+        next:
+          description: The `after` of the page that follows; null where this page is the last of the sweep.
+          type: [integer, "null"]
+          format: int64
     OperationFailureRequest:
       type: object
       additionalProperties: false
       required: [error]
       properties:
         error: {$ref: "#/components/schemas/InternalError"}
+        caller:
+          $ref: "#/components/schemas/NodeInstanceKey"
+          description: >-
+            The node that says so, which must hold the operation's sandbox. Absent where the cell
+            itself ends the operation.
     OperationId: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
     OperationKind: {type: string, enum: [pause, fork, template_prepare, template_publish, migrate, toolkit_build]}
+    OperationKnown:
+      type: object
+      additionalProperties: false
+      required: [operation_id, revision]
+      properties:
+        operation_id: {$ref: "#/components/schemas/OperationId"}
+        revision:
+          description: The newest revision the reader holds.
+          type: integer
+          format: int64
+          minimum: 0
     OperationLease:
       type: object
       additionalProperties: false
-      required: [operation_id, holder, fence, lease_until]
+      required: [operation_id, granted, holder, fence, lease_until]
       properties:
         operation_id: {$ref: "#/components/schemas/OperationId"}
+        granted: {type: boolean, description: Whether the lease is the caller's. The rest of the answer is of whoever holds it.}
         holder: {type: string}
         fence: {type: integer, format: int64, minimum: 1}
         lease_until: {type: integer, format: int64}
@@ -6493,6 +7341,15 @@ components:
         ttl_secs: {type: integer, format: int64, minimum: 1, maximum: 3600}
     OperationPhase: {type: string, enum: [validating, checkpointing, distributing, finalizing]}
     OperationStatus: {type: string, enum: [accepted, running, completed, failed, reconciling]}
+    OperationQuery:
+      type: object
+      additionalProperties: false
+      required: [operations]
+      properties:
+        operations:
+          type: array
+          maxItems: 512
+          items: {$ref: "#/components/schemas/OperationKnown"}
     OperationUpdateRequest:
       type: object
       additionalProperties: false
@@ -6531,7 +7388,7 @@ components:
       required: [name, copy]
       properties:
         name: {$ref: "#/components/schemas/OriginObjectName"}
-        copy: {type: string, pattern: "^[0-9a-f]{32}$"}
+        copy: {$ref: "#/components/schemas/CopyId"}
         new: {type: boolean}
     ParentContinuation: {type: string, enum: [continued, replaced]}
     PauseKind: {type: string, enum: [memory, filesystem_only]}
@@ -6580,6 +7437,7 @@ components:
         operation_id: {$ref: "#/components/schemas/OperationId"}
         lease_until: {type: integer, format: int64}
         assigned_at: {type: integer, format: int64}
+        resume_wanted: {type: boolean, default: false}
     PublishedImage:
       type: object
       additionalProperties: false
@@ -6676,6 +7534,10 @@ components:
       properties:
         consumer_endpoint: {type: string, minLength: 1, maxLength: 256}
         member_cursor: {type: [string, "null"], maxLength: 256}
+        members_generation:
+          description: The generation of the members that the node holds whole. While it is the cell's, the answer lists no member.
+          type: [string, "null"]
+          maxLength: 64
         interests:
           type: array
           maxItems: 64
@@ -6683,8 +7545,18 @@ components:
     RangeDiscoveryResponse:
       type: object
       additionalProperties: false
-      required: [interests, members, next_member_cursor]
+      required: [interests, members, members_generation, members_expire_at_unix_seconds, next_member_cursor]
       properties:
+        members_generation:
+          description: What names the cell's members. Every API server that holds the same members names them alike.
+          type: string
+          minLength: 1
+          maxLength: 64
+        members_expire_at_unix_seconds:
+          description: Until when the members of this generation hold, those of an earlier answer as well.
+          type: integer
+          format: int64
+          minimum: 0
         members:
           type: array
           maxItems: 256
@@ -6767,9 +7639,10 @@ components:
     ReapLease:
       type: object
       additionalProperties: false
-      required: [cell_id, holder, fence, lease_until, observer_resumed_at]
+      required: [cell_id, granted, holder, fence, lease_until, observer_resumed_at]
       properties:
         cell_id: {type: string}
+        granted: {type: boolean, description: Whether the tenure is the caller's. The rest of the answer is of whoever holds it.}
         holder: {type: string}
         fence: {type: integer, format: int64, minimum: 1}
         lease_until: {type: integer, format: int64}
@@ -6781,6 +7654,7 @@ components:
       properties:
         holder: {type: string}
         lease_ttl_secs: {type: integer, format: int64, minimum: 1, maximum: 300}
+        release: {type: boolean, description: "The holder gives the tenure back: its lease ends now, and the next claim starts a tenure. The answer grants nothing; of a tenure that another one holds, nothing changes."}
     RecoveryBinding:
       type: object
       additionalProperties: false
@@ -6818,9 +7692,9 @@ components:
     RegisteredTemplateRef:
       type: object
       additionalProperties: false
-      required: [artifact_id, manifest_digest, origin, backend, startups, level, flat_disk, flat_memory, runtime]
+      required: [artifact_id, manifest_digest, origin, backend, startups, level, flat_disk, flat_memory]
       properties:
-        runtime: {type: object, additionalProperties: true}
+        runtime: {$ref: "#/components/schemas/TemplateRuntime"}
         artifact_id: {$ref: "#/components/schemas/ArtifactId"}
         manifest_digest: {$ref: "#/components/schemas/ManifestDigest"}
         origin: {type: string, minLength: 1, maxLength: 128}
@@ -6845,6 +7719,12 @@ components:
         flat_memory: {type: boolean}
         tools: {$ref: "#/components/schemas/ToolsImage"}
         kernel: {$ref: "#/components/schemas/ToolsKernel"}
+        mount_slots:
+          type: array
+          maxItems: 16
+          description: The version's mount slots. A boot of the version holds a read-only placeholder at each fixed guest path; the create's own mounts arrive bound. Absent is none.
+          items: {$ref: "#/components/schemas/TemplateMountSlot"}
+        start_vm: {$ref: "#/components/schemas/TemplateStartVm"}
     RemoteMemoryBackend: {type: string, enum: [device]}
     RemoteMemoryBackends:
       type: array
@@ -6852,24 +7732,18 @@ components:
       maxItems: 1
       uniqueItems: true
       items: {$ref: "#/components/schemas/RemoteMemoryBackend"}
-    RemoteSourcePolicy:
-      type: object
-      additionalProperties: false
-      required: [kind, allowed]
-      properties:
-        kind: {type: string, enum: [remote]}
-        allowed:
-          type: array
-          minItems: 1
-          maxItems: 5
-          items: {$ref: "#/components/schemas/SourceClass"}
     ReplicaCommitAnswer:
       type: object
       additionalProperties: false
       required: [outcome]
       properties:
         outcome: {$ref: "#/components/schemas/ReplicaCommitOutcome"}
-    ReplicaCommitOutcome: {type: string, enum: [committed, stale, pending, superseded, deleted]}
+        stale:
+          type: array
+          maxItems: 4096
+          description: With `stale_copies` only, the objects whose named copy a condemnation took. Nothing was written; the publication stores a new copy of each and of its root, and commits again. Empty where only the root's copy was taken.
+          items: {$ref: "#/components/schemas/OriginObjectName"}
+    ReplicaCommitOutcome: {type: string, enum: [committed, stale, pending, superseded, deleted, stale_copies]}
     ReplicaCommitRequest:
       type: object
       additionalProperties: false
@@ -6941,6 +7815,46 @@ components:
         operation_id: {$ref: "#/components/schemas/OperationId"}
         lease_until: {type: integer, format: int64}
         replica_of: {$ref: "#/components/schemas/NodeInstanceKey"}
+    RetiredIncarnations:
+      type: object
+      additionalProperties: false
+      required: [incarnations]
+      properties:
+        incarnations:
+          type: array
+          maxItems: 256
+          items: {$ref: "#/components/schemas/NodeInstanceKey"}
+    RetiredRunsRequest:
+      type: object
+      additionalProperties: false
+      required: [cell_id, fence]
+      properties:
+        cell_id: {type: string}
+        fence: {type: integer, format: int64, minimum: 1}
+        after: {$ref: "#/components/schemas/SandboxId"}
+    RetiredRunsSettled:
+      type: object
+      additionalProperties: false
+      required: [ended, waiting, next, settled]
+      properties:
+        ended:
+          description: How many sandboxes of the page ended.
+          type: integer
+          format: int64
+          minimum: 0
+        waiting:
+          description: How many of the page wait for the restore of their replica, or for the end of a restore on this incarnation.
+          type: integer
+          format: int64
+          minimum: 0
+        next:
+          description: The `after` of the page that follows; null where this page is the last.
+          oneOf:
+            - {$ref: "#/components/schemas/SandboxId"}
+            - {type: "null"}
+        settled:
+          description: No anchor is active at the incarnation any more, and it is not read again.
+          type: boolean
     ResumeMode: {type: string, enum: [memory_restore, cold_boot]}
     RevertAnchorCommand:
       type: object
@@ -6986,11 +7900,16 @@ components:
     SandboxAnchorSnapshot:
       type: object
       additionalProperties: false
-      required: [anchors]
+      required: [anchors, next]
       properties:
         anchors:
           type: array
           items: {$ref: "#/components/schemas/SandboxAnchor"}
+        next:
+          description: The `after` of the page that follows; null where this page is the last.
+          oneOf:
+            - {$ref: "#/components/schemas/SandboxId"}
+            - {type: "null"}
     SandboxClass: {type: string, enum: [latency_sensitive, best_effort]}
     SandboxDiagnostics:
       type: object
@@ -7129,6 +8048,7 @@ components:
       properties:
         template_ref: {type: string, minLength: 1, maxLength: 256}
         tools_image: {$ref: "#/components/schemas/NodeImageDigest"}
+        envd: {$ref: "#/components/schemas/SandboxSdkDaemon"}
         backend: {$ref: "#/components/schemas/NodeBackend"}
         cpu_template: {type: string, minLength: 1}
         resources: {$ref: "#/components/schemas/ResourceRequest"}
@@ -7145,6 +8065,7 @@ components:
         application: {$ref: "#/components/schemas/TemplateStart"}
         env:
           type: object
+          x-agentrun-secret: true
           maxProperties: 256
           additionalProperties: {type: string, maxLength: 32768}
         vcpus_max: {type: integer, format: int32, minimum: 1, maximum: 32}
@@ -7164,6 +8085,13 @@ components:
           maxItems: 16
           items: {$ref: "#/components/schemas/NodeExport"}
         diagnostics: {$ref: "#/components/schemas/SandboxDiagnosticsRequest"}
+    SandboxSdkDaemon:
+      type: object
+      additionalProperties: false
+      description: "The sandbox runs the SDK daemon (its template's start says `envd: true`), whose defaults are the user and the directory that the start names. A node that restores the sandbox runs the daemon by it."
+      properties:
+        user: {type: string, minLength: 1, maxLength: 256}
+        cwd: {type: string, minLength: 1, maxLength: 4096}
     SandboxSentryDump:
       type: object
       additionalProperties: false
@@ -7299,14 +8227,6 @@ components:
       enum: [once, many]
       description: |
         How often the caller intends to restore the snapshot this request produces. The node cannot know: it can watch a source be cloned and price it, but only after the restores it should have been ready for have started, which is where the cost of getting ready then lands. `many` lets it lay the snapshot's private contiguous copy out ahead of the first restore. A hint and never a promise -- the node still prices one clone and copies only if that clone was slow.
-    SourceClass: {type: string, enum: [local_complete, local_sparse, peer, oci_registry, object_store]}
-    SourcePolicy:
-      oneOf:
-        - {$ref: "#/components/schemas/LocalOnlySourcePolicy"}
-        - {$ref: "#/components/schemas/RemoteSourcePolicy"}
-      discriminator:
-        propertyName: kind
-        mapping: {local_only: "#/components/schemas/LocalOnlySourcePolicy", remote: "#/components/schemas/RemoteSourcePolicy"}
     StartupSnapshotOf: {type: string, enum: [source, version]}
     StoreArchiveAbandon:
       type: object
@@ -7322,22 +8242,25 @@ components:
       properties:
         caller: {$ref: "#/components/schemas/NodeInstanceKey"}
         commit: {$ref: "#/components/schemas/ArchiveCommitRequest"}
-    StoreArtifactIndex:
-      type: object
-      additionalProperties: false
-      required: [caller, index]
-      properties:
-        caller: {$ref: "#/components/schemas/NodeInstanceKey"}
-        index: {$ref: "#/components/schemas/ArtifactIndexRequest"}
     StoreDistributedTemplates:
       type: object
       additionalProperties: false
-      required: [templates]
+      required: [templates, left_out]
       properties:
         templates:
           type: array
           maxItems: 1024
           items: {$ref: "#/components/schemas/RegisteredTemplateRef"}
+        left_out: {type: integer, format: int32, minimum: 0, description: Versions beside the latest of their names that the list had no room for; a start that restores one of them finds nothing ahead on its node.}
+    StoreHandoffAnswer:
+      type: object
+      additionalProperties: false
+      required: [outcome]
+      properties:
+        outcome: {$ref: "#/components/schemas/ArchiveCommitOutcome"}
+        recovery:
+          $ref: "#/components/schemas/HandoffRecovery"
+          description: "What this very commit assigned: whoever sent it may send the target its restore at once. Absent for a commit that is told again, whose restore somebody may have sent, and for one that did not apply."
     StoreHandoffCommit:
       type: object
       additionalProperties: false
@@ -7383,12 +8306,23 @@ components:
           oneOf:
             - {type: string}
             - {type: "null"}
+    StoreTemplateProofs:
+      type: object
+      additionalProperties: false
+      required: [objects]
+      properties:
+        objects:
+          type: array
+          minItems: 1
+          maxItems: 64
+          description: Objects the registration must be shown to hold.
+          items: {$ref: "#/components/schemas/OriginObjectName"}
     StoreTemplateRecord:
       type: object
       additionalProperties: false
-      required: [artifact_id, owner, name, version, backend, manifest_digest, origin, virtual_size, distribution, flat_disk, flat_memory, created_at, created, start, startups, startup_artifacts, runtime]
+      required: [artifact_id, owner, name, version, backend, manifest_digest, origin, virtual_size, distribution, flat_disk, flat_memory, created_at, created, start, startups, startup_artifacts]
       properties:
-        runtime: {type: object, additionalProperties: true}
+        runtime: {$ref: "#/components/schemas/TemplateRuntime"}
         artifact_id: {$ref: "#/components/schemas/ArtifactId"}
         owner: {$ref: "#/components/schemas/TenantId"}
         name: {type: string, pattern: "^[a-z0-9][a-z0-9._-]{0,127}$"}
@@ -7436,9 +8370,10 @@ components:
     StoreTemplateRegistration:
       type: object
       additionalProperties: false
-      required: [artifact_id, owner, name, created_by, backend, manifest_digest, origin, durable_location, object_digests, virtual_size, runtime]
+      description: A version to register. source_artifact_id names the version that the sandbox booted which became this one, and where that is another tenant's, the readers of the new version must be among its readers.
+      required: [artifact_id, owner, name, created_by, backend, manifest_digest, origin, durable_location, object_digests, copies, virtual_size]
       properties:
-        runtime: {type: object, additionalProperties: true}
+        runtime: {$ref: "#/components/schemas/TemplateRuntime"}
         artifact_id: {$ref: "#/components/schemas/ArtifactId"}
         owner: {$ref: "#/components/schemas/TenantId"}
         name: {type: string, pattern: "^[a-z0-9][a-z0-9._-]{0,127}$"}
@@ -7455,7 +8390,7 @@ components:
         copies:
           type: array
           maxItems: 4096
-          description: The copy of each object the manifests name, as the operator's tool uploaded it; the store binds each, inserting a `present` row for a new one and refusing a reused one that is not `present`. Absent binds no copy.
+          description: The copy of each object the manifests name, as the operator's tool uploaded it, exactly the objects of `object_digests`. The store binds each; a new one gets its row, and one that is not `present` refuses the registration.
           items: {$ref: "#/components/schemas/ObjectCopyRef"}
         lower_manifests:
           type: array
@@ -7474,6 +8409,13 @@ components:
           type: array
           maxItems: 16
           items: {$ref: "#/components/schemas/TemplateMountSlot"}
+        verified:
+          type: array
+          maxItems: 64
+          uniqueItems: true
+          description: The objects whose copy, new with this registration, a node read whole and found to hold the bytes the name states. The API server alone sends it.
+          items: {$ref: "#/components/schemas/OriginObjectName"}
+        source_artifact_id: {$ref: "#/components/schemas/ArtifactId"}
         tools_release: {$ref: "#/components/schemas/ToolsReleaseName"}
     StoreTemplateStartupRecord:
       type: object
@@ -7483,6 +8425,15 @@ components:
         owner: {$ref: "#/components/schemas/TenantId"}
         template: {$ref: "#/components/schemas/ArtifactId"}
         startup: {$ref: "#/components/schemas/TemplateStartup"}
+    StoreTemplateWrite:
+      description: The last write of a template's name. What was read of the name at a lower template generation than its mark may be of before the write.
+      type: object
+      additionalProperties: false
+      required: [owner, name, mark]
+      properties:
+        owner: {$ref: "#/components/schemas/TenantId"}
+        name: {type: string}
+        mark: {type: integer, format: int64, minimum: 1}
     StoreToolkit:
       type: object
       additionalProperties: false
@@ -7515,8 +8466,10 @@ components:
     StoreToolkitCatalog:
       type: object
       additionalProperties: false
-      required: [toolkits, hosts]
+      required: [epoch, revision, toolkits, hosts]
       properties:
+        epoch: {$ref: "#/components/schemas/FeedEpoch"}
+        revision: {type: integer, format: int64, minimum: 0, description: "Grows with every write of a toolkit or of the hosts. The read's entity tag, and what the answer of such a write names in the header `agentrun-toolkit-revision`: a list of at least that revision carries the write."}
         toolkits:
           type: array
           items: {$ref: "#/components/schemas/StoreToolkit"}
@@ -7560,7 +8513,11 @@ components:
         count: {type: integer, format: int32, minimum: 1}
         frozen_count: {type: integer, format: int32, minimum: 0, default: 0}
         network: {$ref: "#/components/schemas/NetworkInput"}
-        budget: {type: [integer, "null"], format: int64, minimum: 0}
+        budget:
+          type: integer
+          format: int64
+          minimum: 0
+          description: The most the counts of all the tenant's profiles may add up to. A write that lowers a count is taken whatever the sum is.
     TcpReadiness:
       type: object
       additionalProperties: false
@@ -7571,8 +8528,12 @@ components:
     TemplateCatalogChanges:
       type: object
       additionalProperties: false
-      required: [generation, entries, complete]
+      required: [epoch, reset, generation, entries, complete]
       properties:
+        epoch: {$ref: "#/components/schemas/FeedEpoch"}
+        reset:
+          description: The generation asked after is of another history of the database than `epoch`. The answer holds no entry, and the catalog is read again.
+          type: boolean
         generation: {type: integer, format: int64, minimum: 0}
         entries:
           type: array
@@ -7593,8 +8554,9 @@ components:
     TemplateCatalogPage:
       type: object
       additionalProperties: false
-      required: [generation, entries, next]
+      required: [epoch, generation, entries, next]
       properties:
+        epoch: {$ref: "#/components/schemas/FeedEpoch"}
         generation: {type: integer, format: int64, minimum: 0}
         entries:
           type: array
@@ -7615,8 +8577,32 @@ components:
           maxItems: 1024
           items: {$ref: "#/components/schemas/TenantId"}
         ready: {type: boolean}
+    TemplateDiskSectors:
+      type: object
+      additionalProperties: false
+      required: [logical_sector_bytes, physical_sector_bytes]
+      properties:
+        logical_sector_bytes: {type: integer, format: int32, minimum: 1}
+        physical_sector_bytes: {type: integer, format: int32, minimum: 1}
     TemplateExpiryHookAbort: {type: string, enum: [kill, filesystem_only]}
     TemplateFilesystem: {type: string, enum: [ext4, erofs, whole_disk]}
+    TemplateFirmware:
+      type: object
+      additionalProperties: false
+      required: [sha256, size_bytes]
+      properties:
+        sha256: {type: string, pattern: "^[0-9a-f]{64}$"}
+        size_bytes: {type: integer, format: int64, minimum: 1}
+    TemplateFirmwareBoot:
+      type: object
+      additionalProperties: false
+      required: [kind, firmware, firmware_state, disk]
+      properties:
+        kind: {type: string, enum: [uefi]}
+        firmware: {$ref: "#/components/schemas/TemplateFirmware"}
+        firmware_state: {type: string, enum: [volatile]}
+        disk: {$ref: "#/components/schemas/TemplateDiskSectors"}
+        vm_shape: {$ref: "#/components/schemas/TemplateVmShape"}
     TemplateHook:
       type: object
       additionalProperties: false
@@ -7642,6 +8628,12 @@ components:
       properties:
         before_checkpoint: {$ref: "#/components/schemas/TemplateHook"}
         after_restore: {$ref: "#/components/schemas/TemplateHook"}
+    TemplateKernelBoot:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      properties:
+        kind: {type: string, enum: [linux_kernel]}
     TemplateLiveness:
       type: object
       additionalProperties: false
@@ -7670,6 +8662,13 @@ components:
         volume: {type: string, minLength: 1, maxLength: 256}
         access: {$ref: "#/components/schemas/SandboxMountAccess"}
         required: {type: boolean}
+    TemplatePlatform:
+      type: object
+      additionalProperties: false
+      required: [os, architecture]
+      properties:
+        os: {type: string, enum: [linux, android, windows, macos]}
+        architecture: {type: string, enum: [x86_64, aarch64]}
     TemplatePublishPlan:
       type: object
       additionalProperties: false
@@ -7695,6 +8694,22 @@ components:
         period_ms: {type: integer, format: int32, minimum: 100, maximum: 60000}
         timeout_secs: {type: integer, format: int32, minimum: 1, maximum: 1800}
     TemplateRestart: {type: string, enum: [never, on_failure, always]}
+    TemplateRuntime:
+      type: object
+      additionalProperties: false
+      description: The runtime that the root's disk chain document names, in the document's own form. Absent where it names none, which is a Linux guest of an architecture not stated.
+      required: [platform, boot]
+      properties:
+        platform: {$ref: "#/components/schemas/TemplatePlatform"}
+        boot:
+          oneOf:
+            - {$ref: "#/components/schemas/TemplateKernelBoot"}
+            - {$ref: "#/components/schemas/TemplateFirmwareBoot"}
+          discriminator:
+            propertyName: kind
+            mapping:
+              linux_kernel: "#/components/schemas/TemplateKernelBoot"
+              uefi: "#/components/schemas/TemplateFirmwareBoot"
     TemplateSentryOptions:
       type: object
       additionalProperties: false
@@ -7725,6 +8740,7 @@ components:
           items: {type: string, minLength: 1, maxLength: 4096}
         env:
           type: object
+          x-agentrun-secret: true
           maxProperties: 128
           additionalProperties: {type: string, maxLength: 32768}
         cwd:
@@ -7744,6 +8760,17 @@ components:
         disk_atime: {$ref: "#/components/schemas/DiskAtime"}
         dev_shm_mib: {type: integer, format: int32, minimum: 1, maximum: 1048576}
         hooks: {$ref: "#/components/schemas/TemplateHooks"}
+    TemplateStartVm:
+      type: object
+      additionalProperties: false
+      description: "What the version's start makes of its VM, which a node that holds the version keeps with it: `sentry` only where the start asks for the sentry. The start itself comes with each boot alone, since its environment is a secret. Absent where the start asks nothing of the VM."
+      required: [before_checkpoint, after_restore]
+      properties:
+        sentry: {$ref: "#/components/schemas/TemplateSentryOptions"}
+        disk_atime: {$ref: "#/components/schemas/DiskAtime"}
+        dev_shm_mib: {type: integer, format: int32, minimum: 1, maximum: 1048576}
+        before_checkpoint: {type: boolean, description: Whether the start declares this hook.}
+        after_restore: {type: boolean, description: Whether the start declares this hook.}
     TemplateStartup:
       type: object
       additionalProperties: false
@@ -7807,6 +8834,13 @@ components:
         release: {$ref: "#/components/schemas/ToolsReleaseName"}
         image: {$ref: "#/components/schemas/ToolsImage"}
         kernel: {$ref: "#/components/schemas/ToolsKernel"}
+    TemplateVmShape:
+      type: object
+      additionalProperties: false
+      required: [vcpus, memory_mib]
+      properties:
+        vcpus: {type: integer, format: int32, minimum: 1}
+        memory_mib: {type: integer, format: int64, minimum: 1}
     Tenancy: {type: string, pattern: "^(0|[1-9][0-9]{0,19})$"}
     TenantArchivedCount:
       type: object
@@ -7844,6 +8878,11 @@ components:
         rootfs: {$ref: "#/components/schemas/RootfsRealizations"}
         virt: {$ref: "#/components/schemas/TenantVirt"}
         replica_period_secs: {$ref: "#/components/schemas/ReplicaPeriodSecs"}
+        config_revision:
+          description: The operator's version of the tenant's settings. The store refuses a lower one, and other settings under the same one. Absent, the last write wins within one `auth_epoch`.
+          type: integer
+          format: int64
+          minimum: 1
         updated_at: {type: integer, format: int64}
     TenantRecord:
       type: object
@@ -7880,13 +8919,6 @@ components:
         sealed_source:
           description: The whole source, sealed; absent where the API server holds no toolkit seal key. The store erases it when the operation ends.
           $ref: "#/components/schemas/SealedToolkitSource"
-    ToolkitFailRequest:
-      type: object
-      additionalProperties: false
-      required: [operation_id, error]
-      properties:
-        operation_id: {$ref: "#/components/schemas/OperationId"}
-        error: {type: string, maxLength: 4096}
     ToolkitHost: {type: string, minLength: 1, maxLength: 253, pattern: "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"}
     ToolkitHosts:
       type: object
@@ -7908,12 +8940,19 @@ components:
     ToolkitReadyRequest:
       type: object
       additionalProperties: false
-      required: [operation_id, digest, size_bytes, origin]
+      required: [operation_id, holder, lease_fence, digest, size_bytes, origin_id, origin]
       properties:
         operation_id: {$ref: "#/components/schemas/OperationId"}
+        holder: {type: string, description: Who holds the operation's lease}
+        lease_fence: {type: integer, format: int64, minimum: 1}
         digest: {$ref: "#/components/schemas/NodeImageDigest"}
         size_bytes: {type: integer, format: int64, minimum: 1}
-        origin: {type: string, minLength: 1, maxLength: 256}
+        origin_id: {$ref: "#/components/schemas/OriginId"}
+        origin:
+          description: The key of the copy the build stored (`objects/<digest>.<copy>`).
+          type: string
+          minLength: 1
+          maxLength: 256
     ToolkitStage:
       type: object
       additionalProperties: false
@@ -7974,6 +9013,7 @@ components:
       additionalProperties: false
       required: [images]
       properties:
+        origin_id: {$ref: "#/components/schemas/OriginId"}
         images:
           type: array
           minItems: 1
@@ -8005,6 +9045,7 @@ components:
         mode: {$ref: "#/components/schemas/EnvironmentUpdateMode"}
         env:
           type: object
+          x-agentrun-secret: true
           maxProperties: 128
           additionalProperties: {type: string, maxLength: 32768}
         remove:
@@ -8145,6 +9186,62 @@ components:
           maxItems: 4096
           uniqueItems: true
           items: {type: string, minLength: 1}
+    OriginCopyKey:
+      type: string
+      minLength: 1
+      maxLength: 256
+      pattern: "^(objects|roots)/"
+      description: The key of a physical copy on the origin, `objects/<name>.<copy>` or `roots/sha256:<hex>.<copy>`
+    OriginMissingCopies:
+      type: object
+      additionalProperties: false
+      required: [keys]
+      properties:
+        keys:
+          type: array
+          minItems: 1
+          maxItems: 256
+          uniqueItems: true
+          items: {$ref: "#/components/schemas/OriginCopyKey"}
+    OriginMissingAnswer:
+      type: object
+      additionalProperties: false
+      required: [lost]
+      properties:
+        lost: {type: integer, format: int64, minimum: 0, description: How many of the copies were present until this call}
+    OriginCopyPage:
+      type: object
+      additionalProperties: false
+      required: [keys, next]
+      properties:
+        keys:
+          type: array
+          items: {$ref: "#/components/schemas/OriginCopyKey"}
+        next:
+          description: The key the next page starts after; none at the end
+          oneOf:
+            - {$ref: "#/components/schemas/OriginCopyKey"}
+            - {type: "null"}
+    LostArtifact:
+      type: object
+      additionalProperties: false
+      required: [artifact_id, tenant_id, objects]
+      properties:
+        artifact_id: {$ref: "#/components/schemas/ArtifactId"}
+        tenant_id: {$ref: "#/components/schemas/TenantId"}
+        objects: {type: integer, format: int64, minimum: 1, description: How many of its objects are lost}
+    LostArtifactPage:
+      type: object
+      additionalProperties: false
+      required: [artifacts, next]
+      properties:
+        artifacts:
+          type: array
+          items: {$ref: "#/components/schemas/LostArtifact"}
+        next:
+          oneOf:
+            - {$ref: "#/components/schemas/ArtifactId"}
+            - {type: "null"}
     OriginCopiesAnswer:
       type: object
       additionalProperties: false
@@ -8161,6 +9258,17 @@ components:
               copy: {type: [string, "null"], description: "The present copy's key suffix, or null for none"}
     NetworkPolicySyncMode: {type: string, enum: [baseline, changes]}
     NetworkPolicyVersionState: {type: string, enum: [active, retired, revoked]}
+    NetworkPolicyMissingReason:
+      type: string
+      enum: [unknown, revoked]
+      description: "`unknown`: the tenant has no such version. `revoked`: it had it, and nothing may use it any more."
+    NetworkPolicyMissing:
+      type: object
+      additionalProperties: false
+      required: [reference, reason]
+      properties:
+        reference: {$ref: "#/components/schemas/NetworkPolicyReference"}
+        reason: {$ref: "#/components/schemas/NetworkPolicyMissingReason"}
     NetworkPolicyCursor:
       type: object
       additionalProperties: false
@@ -8205,7 +9313,7 @@ components:
     NetworkPolicySyncResponse:
       type: object
       additionalProperties: false
-      required: [cursor, has_more, reset, changes, required]
+      required: [cursor, has_more, reset, changes, required, missing]
       properties:
         cursor: {$ref: "#/components/schemas/NetworkPolicyCursor"}
         has_more: {type: boolean}
@@ -8221,6 +9329,11 @@ components:
           maxItems: 16
           items: {$ref: "#/components/schemas/NetworkPolicyRecord"}
           description: Every required version, even one older than the cursor or newer than the round's fixed watermark.
+        missing:
+          type: array
+          maxItems: 16
+          items: {$ref: "#/components/schemas/NetworkPolicyMissing"}
+          description: "Every version asked for that `required` does not have. The cursor moves all the same: what it passes is in the answer."
     NodeNetworkPolicySyncResponse:
       type: object
       additionalProperties: false
@@ -8266,8 +9379,9 @@ components:
     TenantPolicySnapshot:
       type: object
       additionalProperties: false
-      required: [revision, template_generation, policies, warm_profiles, warm_templates]
+      required: [epoch, revision, template_generation, policies, warm_profiles, warm_templates]
       properties:
+        epoch: {$ref: "#/components/schemas/FeedEpoch"}
         revision: {type: integer, minimum: 0}
         template_generation: {type: integer, minimum: 0}
         policies:
@@ -8279,4 +9393,4 @@ components:
         warm_templates:
           type: array
           items: {$ref: "#/components/schemas/WarmTemplateView"}
-      description: Answered with ETag "<revision>"; a matching If-None-Match answers 304 with no body. The revision moves when a policy or a warm profile changes and when a template record a profile needs changes.
+      description: Answered with ETag "<epoch>.<revision>"; a matching If-None-Match answers 304 with no body. The revision moves when a policy or a warm profile changes and when a template record a profile needs changes.

@@ -117,12 +117,24 @@ template_reads() { # <catalog|store>: the template versions the API server's cre
   acc_metric "${api}/internal/v1/metrics" "${CELL_METRICS_TOKEN_FILE}" \
     "agentrun_template_reads_total{source=\"$1\"}" 2>> "${dir}/curl.log" || echo '?'
 }
-generation_lack="the API server announces no template generation through Redis and subscribes to none"
+generation_key="${CELL_REDIS_KEY_PREFIX}:template-generation" # `<epoch>.<generation>`, and the channel it is announced on
+announced_generation() { # the generation Redis holds, 0 for none
+  local value
+  value="$(redis-cli -p "${CELL_REDIS_PORT}" GET "${generation_key}" 2>> "${dir}/redis.log")"
+  value="${value##*.}"
+  [[ "${value}" =~ ^[0-9]+$ ]] && echo "$(( 10#${value} ))" || echo 0
+}
+announcements() { # <announced|lost|heard>: how many the API server counted
+  acc_metric "${api}/internal/v1/metrics" "${CELL_METRICS_TOKEN_FILE}" \
+    "agentrun_template_announcements_total{event=\"$1\"}" 2>> "${dir}/curl.log" || echo '?'
+}
 
 generation() { # the store's template generation
   local out="${dir}/policies.json"
   [[ "$(curl -sS -o "${out}" -w '%{http_code}' --max-time 30 \
     -H "Authorization: Bearer $(cat "${CELL_STORE_TOKEN_FILE}")" \
+    ${CELL_CA_FILE:+--cacert "${CELL_CA_FILE}"} \
+    ${CELL_CLIENT_CERT_FILE:+--cert "${CELL_CLIENT_CERT_FILE}" --key "${CELL_CLIENT_KEY_FILE}"} \
     "${CELL_STORE_URL%/}/internal/v1/tenants/policies/snapshot" 2>> "${dir}/curl.log")" == 200 ]] || return 1
   acc_json "${out}" template_generation
 }
@@ -211,7 +223,7 @@ on_signal() {
 }
 
 trap cleanup EXIT
-trap on_signal TERM INT
+trap on_signal TERM INT HUP
 
 # ---------------------------------------------------------------------------------------------
 # The cell as the SDK sees it
@@ -280,7 +292,21 @@ PY
 generation_before="$(generation)" || generation_before=""
 [[ "${generation_before}" =~ ^[0-9]+$ ]] \
   || acc_die "the store's policy snapshot names no template generation: $(head -c 300 "${dir}/policies.json" 2>/dev/null)"
-acc_unported "the API server follows the generation announced through Redis" "${generation_lack}"
+# A generation that another API server announces is heard: the store is asked for it at once.
+heard_before="$(announcements heard)"
+announced_before="$(announcements announced)"
+redis-cli -p "${CELL_REDIS_PORT}" SUBSCRIBE "${generation_key}" > "${dir}/generations.txt" 2>> "${dir}/redis.log" &
+subscriber=$!
+for _ in $(seq 50); do
+  grep -q '^subscribe$' "${dir}/generations.txt" && break
+  sleep 0.1
+done
+if [[ "${heard_before}" =~ ^[0-9]+$ ]] \
+  && (( $(redis-cli -p "${CELL_REDIS_PORT}" PUBSUB NUMSUB "${generation_key}" 2>> "${dir}/redis.log" | tail -1) >= 2 )); then
+  acc_pass "the API server follows the generation announced through Redis"
+else
+  acc_fail "no API server subscribes to ${generation_key} (heard: ${heard_before})"
+fi
 registered=1
 # `base` is the template the SDK creates when it names none.
 register e2b "$(start_of true)" || registered=0
@@ -301,8 +327,23 @@ if [[ "${generation_after}" =~ ^[0-9]+$ ]] && (( generation_after > generation_b
 else
   acc_fail "the store's template generation did not rise within 10 s (${generation_before}, then ${generation_after:-unread})"
 fi
-acc_unported "the API server announced the store's generation through Redis" "${generation_lack}"
-acc_unported "and a subscriber heard it announced" "${generation_lack}"
+for _ in $(seq 20); do
+  (( $(announced_generation) >= ${generation_after:-0} )) && break
+  sleep 0.5
+done
+if [[ "$(announcements announced)" =~ ^[0-9]+$ && "${announced_before}" =~ ^[0-9]+$ ]] \
+  && (( $(announcements announced) > announced_before && $(announced_generation) >= ${generation_after:-0} )); then
+  acc_pass "the API server announced the store's generation through Redis ($(announced_generation))"
+else
+  acc_fail "Redis holds generation $(announced_generation), the store ${generation_after:-none} (announced: ${announced_before}, then $(announcements announced))"
+fi
+kill "${subscriber}" 2>/dev/null
+wait "${subscriber}" 2>/dev/null
+if (( $(sed -nE 's/^.*\.0*([0-9]+)$/\1/p' "${dir}/generations.txt" | sort -n | tail -1) >= ${generation_after:-1} )); then
+  acc_pass "and a subscriber heard it announced"
+else
+  acc_fail "a subscriber heard no announcement of generation ${generation_after:-none}: $(tail -c 200 "${dir}/generations.txt" | tr '\n' ' ')"
+fi
 
 # Each start is ready only on its own drive: one create of each must be.
 for name in e2b e2b-start; do
@@ -386,17 +427,17 @@ for family in 4 6; do
   target="${address}:80"
   [[ "${family}" == 6 ]] && target="[${address}]:80"
   if [[ -z "${address}" ]]; then
-    acc_note "SKIP egress over IPv${family}: ${reach_name} has no IPv${family} address"
+    acc_skip "egress over IPv${family}: ${reach_name} has no IPv${family} address"
   elif ! acc_reachable "${target}" 5; then
     # A family this host cannot reach is not the guest's to reach either.
-    acc_note "SKIP egress over IPv${family}: this host reaches no ${target} itself"
+    acc_skip "egress over IPv${family}: this host reaches no ${target} itself"
   elif [[ "${family}" == 4 ]]; then
     reach_v4="${target}"
   else
     reach_v6="${target}"
   fi
 done
-[[ -n "${CELL_E2B_VOLUME:-}" ]] || acc_note "SKIP a mounted volume: CELL_E2B_VOLUME names no provider volume"
+[[ -n "${CELL_E2B_VOLUME:-}" ]] || acc_skip "a mounted volume: CELL_E2B_VOLUME names no provider volume"
 
 directory_before="$(directory_count)" || directory_before=""
 errors_before="$(server_errors)"
@@ -414,7 +455,7 @@ if [[ -s "${dir}/conformance.tsv" ]]; then
     rows=$(( rows + 1 ))
     case "${verdict}" in
       ok) acc_pass "e2b ${case_name}${detail:+ (${detail})}" ;;
-      skip) acc_note "SKIP e2b ${case_name}: ${detail}" ;;
+      skip) acc_skip "e2b ${case_name}: ${detail}" ;;
       *) acc_fail "e2b ${case_name}: ${detail:-${verdict}}"; failed_rows=$(( failed_rows + 1 )) ;;
     esac
   done < "${dir}/conformance.tsv"
@@ -726,8 +767,4 @@ measured "${dir}/inline" "an inline policy's cost through the facade" \
 
 left="$(live "${drill_run}")"
 [[ "${left}" == 0 ]] || acc_note "the drill's measures left ${left} sandboxes; they are ended"
-if unported="$(acc_unported_list)"; then
-  acc_note "not yet ported: ${unported}"
-fi
-(( ACC_FAILURES == 0 )) && exit 0
-exit 1
+acc_verdict

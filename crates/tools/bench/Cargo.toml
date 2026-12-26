@@ -36,6 +36,47 @@ path = "src/crc.rs"
 name = "agentrun-bench-scheduling"
 path = "src/scheduling/main.rs"
 
+# What the control plane's own parts cost: the control store, a replica's view, the stock rule, a
+# metric.
+[[bin]]
+name = "agentrun-bench-control"
+path = "src/control/main.rs"
+
+# What the public ingress pays to find a sandbox's owner, without a network.
+[[bin]]
+name = "agentrun-bench-owner-lookup"
+path = "src/public_path/owner_lookup.rs"
+
+# What one check of a data-plane ticket costs, by threads.
+[[bin]]
+name = "agentrun-bench-ticket-verify"
+path = "src/public_path/ticket_verify.rs"
+
+# What an API server spends to find who a token names, by how many it holds.
+[[bin]]
+name = "agentrun-bench-credential-lookup"
+path = "src/public_path/credential_lookup.rs"
+
+# What a relay's place in a replica costs, by threads.
+[[bin]]
+name = "agentrun-bench-admission"
+path = "src/public_path/admission.rs"
+
+# What the HTTP/1.1 parser's limit on the number of headers costs a request.
+[[bin]]
+name = "agentrun-bench-head-limit"
+path = "src/public_path/head_limit.rs"
+
+# What the public ingress and owner ingress cost, for a request, a tunnel and a dial.
+[[bin]]
+name = "agentrun-bench-hop"
+path = "src/public_path/hop.rs"
+
+# What a desktop session costs its gateway: screen data, one event of a mouse, its memory.
+[[bin]]
+name = "agentrun-bench-desktop"
+path = "src/public_path/desktop.rs"
+
 [features]
 # The scheduling bench's `--virtual-time`: a paused clock, which only tokio's test utilities have.
 virtual-time = ["tokio/test-util"]
@@ -44,11 +85,25 @@ virtual-time = ["tokio/test-util"]
 # The scheduling bench's maps of a mock node, on the path of every create.
 ahash.workspace = true
 agentrun-allocator.workspace = true
+# The control bench plays patterns of takes against the warm controller's rule.
+agentrun-cp-admin.workspace = true
+# The control bench calls the production control store with the API server's own client.
+agentrun-cp-api.workspace = true
+# The control bench's view: a replica's hints of where sandboxes run.
+agentrun-cp-derived.workspace = true
+agentrun-cp-store.workspace = true
 # The scheduling bench runs the production placement worker.
 agentrun-cp-placement.workspace = true
+# The desktop bench runs the production gateway between stubs that speak its protocol.
+agentrun-desktop-protocol.workspace = true
+agentrun-dp-desktop-gateway.workspace = true
+# The public path's benches run the production ingress's lookup and proxy.
+agentrun-dp-ingress.workspace = true
 agentrun-error.workspace = true
 # The cold-cell bench's placed creates ask their resources as a scheduler replica does.
 agentrun-fact-wire.workspace = true
+# The desktop bench serves the gateway as its process does.
+agentrun-http-server.workspace = true
 # The cold-cell bench names checkpoints, sandboxes and digests as the node does.
 agentrun-identity.workspace = true
 # The cold-cell bench shapes its control requests by the node's internal models.
@@ -59,31 +114,58 @@ agentrun-launch.workspace = true
 agentrun-metrics.workspace = true
 agentrun-node.workspace = true
 agentrun-node-api.workspace = true
+# The public path's bench: the node's owner ingress, fed as its control process feeds it.
+agentrun-node-channel.workspace = true
+agentrun-node-config.workspace = true
+agentrun-placement-actor.workspace = true
+agentrun-owner-ingress.workspace = true
 # The cold-cell bench's placed creates: the node's placement service's generated client.
 agentrun-placement-wire.workspace = true
 agentrun-scheduling.workspace = true
 # The levels bench drives a node's public API.
 agentrun-sdk.workspace = true
+# The public path's benches issue and check the tickets of their requests, and give both hops an
+# identity.
+agentrun-ticket.workspace = true
+agentrun-tls.workspace = true
+# The public path's client, guest and owner speak HTTP themselves.
+# The control bench's planted cost: a layer over the store's router.
+axum.workspace = true
+bytes.workspace = true
 clap.workspace = true
 crc32c.workspace = true
+futures-util.workspace = true
 hex.workspace = true
 # The placed creates' channel in clear over loopback: one pooled HTTP/2 client; the scheduling
 # bench's link carries the frames of a gRPC body.
 http.workspace = true
-hyper = { workspace = true, features = ["client", "http2"] }
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1", "http2"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http2", "tokio"] }
 jiff.workspace = true
 lz4_flex.workspace = true
 parking_lot.workspace = true
 # The scheduling bench's mock nodes derive the class of a ticket from its encoded resources.
 prost.workspace = true
+# The certificate authority of the public path's bench.
+rcgen.workspace = true
+# The processor time of each hop's threads.
+rustix = { workspace = true, features = ["time"] }
+# The desktop bench's guest: the RDP listener's TLS.
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 snafu.workspace = true
+# The control bench's databases.
+tempfile.workspace = true
 # The levels bench's runtime and its bare metrics exchange; the cold cell's commands.
 tokio = { workspace = true, features = ["process"] }
+tokio-rustls.workspace = true
 tokio-stream.workspace = true
+# The desktop bench's browsers.
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
 # The placed creates' gRPC client and the service its channel implements.
 tonic.workspace = true
 tower.workspace = true
@@ -96,16 +178,13 @@ path = "tests/acceptance/main.rs"
 harness = false
 
 [dev-dependencies]
+http-body-util = { workspace = true, features = ["channel"] }
 agentrun-agent-core.workspace = true
-agentrun-artifact-format.workspace = true
+agentrun-artifact-format = { workspace = true, features = ["test-support"] }
 agentrun-image-builder.workspace = true
 agentrun-agent-state.workspace = true
-agentrun-cp-admin.workspace = true
-agentrun-cp-api.workspace = true
 agentrun-cp-collector.workspace = true
-agentrun-cp-derived.workspace = true
 agentrun-cp-placement.workspace = true
-agentrun-cp-store.workspace = true
 # v05's engine cases run the copy-on-write engine in a child the harness kills.
 agentrun-cow.workspace = true
 agentrun-daemon.workspace = true
@@ -118,26 +197,20 @@ agentrun-metrics.workspace = true
 agentrun-mount-server = { workspace = true, features = ["test-support"] }
 agentrun-net.workspace = true
 agentrun-node.workspace = true
-agentrun-node-config.workspace = true
 agentrun-node-store = { workspace = true, features = ["test-support"] }
 agentrun-origin.workspace = true
 agentrun-placement-wire.workspace = true
 agentrun-publication.workspace = true
 agentrun-scheduling.workspace = true
-agentrun-ticket.workspace = true
-agentrun-tls.workspace = true
+agentrun-secret-file.workspace = true
 agentrun-vmm-ir = { workspace = true, features = ["test-support"] }
 agentrun-vmm-driver.workspace = true
 agentrun-vmm-simulated.workspace = true
-axum.workspace = true
 # The burst's calls of a guest's services: one HTTP/1.1 request through a port stream, framed by
 # its length and bounded, never read to the guest's close.
-bytes.workspace = true
-http-body-util.workspace = true
-hyper = { workspace = true, features = ["client", "http1"] }
+hyper = { workspace = true, features = ["client", "server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 parking_lot.workspace = true
-rcgen.workspace = true
 # `fs`: the burst evicts the node's files from the page cache; `thread`: the isolation witness's
 # servers enter its network namespace.
 rustix = { workspace = true, features = ["fs", "process", "pty", "termios", "thread"] }
@@ -145,10 +218,8 @@ rustix = { workspace = true, features = ["fs", "process", "pty", "termios", "thr
 socket2.workspace = true
 # The OCI scenarios' derived image layers.
 tar.workspace = true
-tempfile.workspace = true
 # `test-util`: the scheduling bench's cells in virtual time.
 tokio = { workspace = true, features = ["process", "fs", "test-util"] }
-tokio-util.workspace = true
 # Scenario node-file lines merge over the harness's own tables.
 toml.workspace = true
 tonic.workspace = true

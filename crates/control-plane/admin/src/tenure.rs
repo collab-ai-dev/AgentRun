@@ -15,11 +15,13 @@
 //! answer took: a store that answers late is slow, and its tenure is kept. The held lease counts
 //! from the send by the monotonic clock, so it always ends before the store's.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_internal_api::models::ReapLeaseClaim;
 use parking_lot::Mutex;
+use tokio::sync::watch;
 
 use crate::clock::Clock;
 use crate::store::StoreApi;
@@ -67,6 +69,10 @@ pub struct Tenure {
     ttl: Duration,
     clock: Arc<dyn Clock>,
     held: Mutex<Option<Held>>,
+    /// When the store last answered a claim, by this process's monotonic clock.
+    answered: Mutex<Option<Duration>>,
+    /// The fence of the held tenure, 0 while none is held, for who waits for its end.
+    fence: watch::Sender<u64>,
 }
 
 impl std::fmt::Debug for Tenure {
@@ -88,7 +94,18 @@ impl Tenure {
             ttl,
             clock,
             held: Mutex::new(None),
+            answered: Mutex::new(None),
+            fence: watch::Sender::new(0),
         }
+    }
+
+    /// Changes what is held, and tells who waits for it, before anybody else can read it.
+    fn keep(&self, held: &mut Option<Held>, next: Option<Held>) {
+        *held = next;
+        self.fence.send_if_modified(|fence| {
+            let now = next.map_or(0, |held| held.fence);
+            std::mem::replace(fence, now) != now
+        });
     }
 
     /// The cell.
@@ -101,6 +118,12 @@ impl Tenure {
         &self.holder
     }
 
+    /// Whether the store answered a claim within the last lease, whoever holds the tenure.
+    pub fn hears_the_store(&self) -> bool {
+        let answered = *self.answered.lock();
+        answered.is_some_and(|at| self.clock.monotonic().saturating_sub(at) <= self.ttl)
+    }
+
     /// Claims or renews the tenure; its only call is the claim.
     pub async fn claim<S: StoreApi>(&self, store: &S) -> Claim {
         let sent = self.clock.monotonic();
@@ -108,6 +131,7 @@ impl Tenure {
         let request = ReapLeaseClaim {
             holder: self.holder.clone(),
             lease_ttl_secs: self.ttl.as_secs(),
+            release: None,
         };
         let lease = match store.claim_tenure(&self.cell_id, &request).await {
             Ok(lease) => lease,
@@ -116,12 +140,13 @@ impl Tenure {
                 return Claim::Unanswered;
             }
         };
+        let answered = self.clock.monotonic();
+        *self.answered.lock() = Some(answered);
         let mut held = self.held.lock();
-        if lease.holder != self.holder {
-            *held = None;
+        if !lease.granted {
+            self.keep(&mut held, None);
             return Claim::Elsewhere;
         }
-        let answered = self.clock.monotonic();
         let waited = i64::try_from(answered.saturating_sub(sent).as_millis()).unwrap_or(i64::MAX);
         let remaining = lease
             .lease_until
@@ -135,7 +160,7 @@ impl Tenure {
                 waited_ms = waited,
                 "the tenure's lease disagrees with its TTL: the clocks differ; not held"
             );
-            *held = None;
+            self.keep(&mut held, None);
             return Claim::Refused;
         }
         let kept = u64::try_from(remaining.clamp(0, ttl_ms)).unwrap_or(0);
@@ -148,7 +173,8 @@ impl Tenure {
         if next.until <= answered {
             return Claim::Unanswered;
         }
-        let before = held.replace(next);
+        let before = *held;
+        self.keep(&mut held, Some(next));
         match before {
             Some(b) if b.fence == next.fence => Claim::Renewed,
             _ => Claim::Acquired { fence: next.fence },
@@ -162,7 +188,7 @@ impl Tenure {
         match *held {
             Some(h) if h.until > now => Some(h),
             Some(_) => {
-                *held = None;
+                self.keep(&mut held, None);
                 None
             }
             None => None,
@@ -185,9 +211,81 @@ impl Tenure {
         self.current().map(|h| h.until.saturating_sub(now))
     }
 
-    /// Gives the tenure up locally (the process stops).
-    pub fn drop_held(&self) {
-        *self.held.lock() = None;
+    /// Runs `work` while this replica holds the tenure at `fence`. Once the tenure is lost the
+    /// work is dropped where it waits, and `None` is answered.
+    pub async fn while_held<F: Future>(&self, fence: u64, work: F) -> Option<F::Output> {
+        let mut now = self.fence.subscribe();
+        let lost = async move {
+            while *now.borrow_and_update() == fence {
+                if now.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            () = lost => None,
+            done = work => Some(done),
+        }
+    }
+
+    /// Runs `work` as [`Tenure::while_held`] does, and drops it `margin` before the lease ends as
+    /// it was renewed last: for work whose calls carry no fence, so none is sent that may arrive
+    /// under the next holder.
+    pub async fn while_sure<F: Future>(
+        &self,
+        fence: u64,
+        margin: Duration,
+        work: F,
+    ) -> Option<F::Output> {
+        let ends = async {
+            while let Some(held) = self.current() {
+                let left = (held.until).saturating_sub(self.clock.monotonic() + margin);
+                if held.fence != fence || left.is_zero() {
+                    return;
+                }
+                // The lease may be renewed meanwhile: it is looked at again then.
+                tokio::time::sleep(left).await;
+            }
+        };
+        let sure = async {
+            tokio::select! {
+                biased;
+                () = ends => None,
+                done = work => Some(done),
+            }
+        };
+        self.while_held(fence, sure).await.flatten()
+    }
+
+    /// Does `act` if this replica holds the tenure at `fence`, with no moment in between in which
+    /// the tenure could be lost: what `act` opens is there to be closed when the loss is seen.
+    pub fn if_held<T>(&self, fence: u64, act: impl FnOnce() -> T) -> Option<T> {
+        let now = self.clock.monotonic();
+        let held = self.held.lock();
+        let is_held = held.is_some_and(|h| h.fence == fence && h.until > now);
+        is_held.then(act)
+    }
+
+    /// Gives the tenure up locally (the process stops). Answers whether it was held.
+    pub fn drop_held(&self) -> bool {
+        let was_held = self.holds();
+        self.keep(&mut self.held.lock(), None);
+        was_held
+    }
+
+    /// Gives the tenure back to the store, so that the next holder need not wait until the lease
+    /// runs out. Nothing follows from the answer: without one the lease runs out.
+    pub async fn give_back<S: StoreApi>(&self, store: &S) {
+        let request = ReapLeaseClaim {
+            holder: self.holder.clone(),
+            lease_ttl_secs: 1,
+            release: Some(true),
+        };
+        match store.claim_tenure(&self.cell_id, &request).await {
+            Ok(_) => tracing::info!("the cell tenure was given back"),
+            Err(error) => tracing::info!(%error, "the cell tenure was not given back"),
+        }
     }
 }
 

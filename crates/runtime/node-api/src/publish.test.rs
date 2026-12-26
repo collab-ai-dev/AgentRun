@@ -95,3 +95,71 @@ fn the_startup_descriptor_names_the_publication_s_operation_not_the_capture_s() 
     assert_eq!(sealed.operation_id, publication.operation_id.uuid());
     assert_eq!(sealed.artifact_id, captured.artifact_id);
 }
+
+/// A version's start whose application may take `timeout_secs` to be ready.
+fn start(timeout_secs: u32) -> internal::TemplateStart {
+    serde_json::from_value(serde_json::json!({
+        "argv": ["/srv/app"],
+        "env": {},
+        "readiness": {"probe": {"kind": "tcp", "port": 8080}, "period_ms": 1_000,
+            "timeout_secs": timeout_secs},
+    }))
+    .unwrap()
+}
+
+#[test]
+fn the_build_of_a_version_starts_its_application_as_a_build() {
+    let options = super::build_options(Some(&start(30))).unwrap();
+    let carried = options.start.unwrap();
+    assert_eq!(carried["argv"], serde_json::json!(["/srv/app"]));
+    assert_eq!(carried["readiness"]["timeout_secs"], 30);
+    assert_eq!(options.role, Some(agentrun_node_store::SandboxRole::Build));
+    assert!(super::build_options(None).unwrap().start.is_none());
+}
+
+/// The source ran under the sentry with a hook; the version made of it asks for neither.
+#[test]
+fn a_version_s_vm_is_shaped_by_its_own_start_and_not_by_its_source_s() {
+    let mut source: internal::RegisteredTemplateRef = serde_json::from_value(serde_json::json!({
+        "artifact_id": format!("art1-t0a1b2c3-{}", "0123456789abcdef".repeat(2)),
+        "manifest_digest": format!("sha256:{}", "ab".repeat(32)),
+        "origin": "o1",
+        "backend": "firecracker",
+        "startups": [],
+        "level": "head",
+        "flat_disk": false,
+        "flat_memory": false,
+        "start_vm": {"sentry": {}, "before_checkpoint": true, "after_restore": false},
+    }))
+    .unwrap();
+    let mut own = start(30);
+    own.dev_shm_mib = Some(200);
+    let mut startup = internal::NodePublishStartup::new(
+        "art1-snapshot".to_owned(),
+        "art1-version".to_owned(),
+        internal::StartupSnapshotOf::Version,
+    );
+    startup.start = Some(own);
+    super::own_parts(&mut source, &startup);
+    let vm = source.start_vm.as_ref().unwrap();
+    assert!(vm.sentry.is_none() && !vm.before_checkpoint);
+    assert_eq!(vm.dev_shm_mib, Some(200));
+    startup.start = None;
+    super::own_parts(&mut source, &startup);
+    assert!(source.start_vm.is_none());
+}
+
+#[test]
+fn a_build_has_the_time_its_application_declares_and_no_more_than_its_publication() {
+    let hour = Duration::from_secs(3_600);
+    let boot = super::BUILD_BUDGET;
+    assert_eq!(super::build_budget(None, hour), boot);
+    assert_eq!(
+        super::build_budget(Some(&start(1_800)), hour),
+        boot + Duration::from_secs(1_800)
+    );
+    assert_eq!(
+        super::build_budget(Some(&start(1_800)), Duration::from_secs(90)),
+        Duration::from_secs(90)
+    );
+}

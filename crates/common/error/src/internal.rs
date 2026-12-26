@@ -6,7 +6,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use crate::public::{Condition, PublicAnswer, PublicCode, UnknownCode};
+use crate::public::{PublicAnswer, PublicCode, UnknownCode};
 
 /// The operation an internal code met, which decides its public answer where the table says
 /// "a create: ...; another operation: ...".
@@ -88,6 +88,7 @@ internal_codes! {
     NodeRegistrationRequired => "node_registration_required";
     NodeTagConflict => "node_tag_conflict";
     NodeTagTaken => "node_tag_taken";
+    AuthEpochConflict => "auth_epoch_conflict";
     InvalidRequest => "invalid_request";
     Unsupported => "unsupported";
     NodeInfeasible => "node_infeasible";
@@ -139,15 +140,16 @@ impl InternalCode {
             // A hint: owner resolution runs, and an owner that stays unreachable answers this.
             I::NotHere | I::ArchiveSettling => P::OwnerUnavailable.answer(),
             I::WarmNotReady | I::GuestNotReady => P::SandboxNotReady.answer(),
-            I::NodeRegistrationRequired | I::NodeTagConflict | I::NodeTagTaken => {
-                P::Internal.answer()
-            }
+            I::NodeRegistrationRequired
+            | I::NodeTagConflict
+            | I::NodeTagTaken
+            | I::AuthEpochConflict => P::Internal.answer(),
             // The application's own failure: a create fails and is never retried.
             I::InvalidRequest | I::StartFailed => P::InvalidRequest.answer(),
             I::Unsupported | I::WireMismatch => P::UnsupportedCombination.answer(),
             I::ArtifactUnavailable => P::ArtifactUnavailable.answer(),
             // A host fault with a known outcome: a create is retried on another node, then
-            // answers capacity_unavailable; another operation answers a retryable internal.
+            // answers capacity_unavailable; another operation answers the same at once.
             I::RemoteUnavailable
             | I::NetworkUnavailable
             | I::BackingFailed
@@ -156,7 +158,7 @@ impl InternalCode {
             | I::BudgetExhausted => match kind {
                 OperationKind::Create => P::CapacityUnavailable.answer(),
                 OperationKind::ReadOfAttempt | OperationKind::Other => {
-                    P::Internal.answer_when(Condition::RetryableDependency)
+                    PublicAnswer::DEPENDENCY_AWAY
                 }
             },
             I::Cancelled => P::NotFound.answer(),

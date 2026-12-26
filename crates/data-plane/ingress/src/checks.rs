@@ -1,16 +1,16 @@
-//! The first step of every request: headers of at most 64 KiB, exactly one `Host`, unambiguous
-//! framing, at most one `Authorization`, and an upgrade only as a complete WebSocket handshake.
+//! The first step of every request: at most 64 KiB and 256 headers, exactly one `Host`, unambiguous
+//! framing, at most one `Authorization`, and a WebSocket only as a complete handshake; an upgrade
+//! to another protocol is not taken up.
 
+use agentrun_tls::{HEAD_BYTES, HEAD_HEADERS, header_bytes};
 use http::header::{
-    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, HOST, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION,
+    AUTHORIZATION, CONTENT_LENGTH, HOST, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION,
     TRANSFER_ENCODING, UPGRADE,
 };
 use http::{HeaderMap, Method, Version, request};
 
 use crate::error::RequestError;
-
-/// The largest request head: the request line and every header.
-pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+use crate::headers::connection_tokens;
 
 /// What the checks found of a request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,26 +25,14 @@ fn malformed(reason: &'static str) -> RequestError {
     RequestError::malformed(reason)
 }
 
-/// The tokens of every `Connection` header, lower case.
-pub fn connection_tokens(headers: &HeaderMap) -> Vec<String> {
-    headers
-        .get_all(CONNECTION)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(|t| t.trim().to_ascii_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect()
-}
-
 fn head_bytes(parts: &request::Parts) -> usize {
-    let line = parts.method.as_str().len() + parts.uri.to_string().len() + 12;
-    parts
-        .headers
-        .iter()
-        .map(|(name, value)| name.as_str().len() + value.len() + 4)
-        .sum::<usize>()
-        + line
+    let uri = &parts.uri;
+    let target = uri.scheme_str().map_or(0, |scheme| scheme.len() + 3)
+        + uri
+            .authority()
+            .map_or(0, |authority| authority.as_str().len())
+        + uri.path_and_query().map_or(0, |path| path.as_str().len());
+    parts.method.as_str().len() + target + 12 + header_bytes(&parts.headers)
 }
 
 fn one<'a>(headers: &'a HeaderMap, name: &http::HeaderName) -> Result<Option<&'a str>, ()> {
@@ -111,6 +99,16 @@ fn check_upgrade(parts: &request::Parts) -> Result<Option<String>, RequestError>
     if !asks {
         return Ok(None);
     }
+    let websocket = parts.headers.get_all(UPGRADE).iter().any(|protocols| {
+        let protocols = protocols.to_str().unwrap_or("websocket");
+        let mut protocols = protocols.split(',').map(str::trim);
+        protocols.any(|protocol| protocol.eq_ignore_ascii_case("websocket"))
+    });
+    if !websocket && !parts.headers.contains_key(SEC_WEBSOCKET_KEY) {
+        // Another protocol, such as `h2c`: a server may answer as if it had not been asked
+        // (RFC 9110, 7.8). The question goes no further than this hop.
+        return Ok(None);
+    }
     let incomplete = || malformed("an upgrade is not a complete WebSocket handshake");
     if parts.version != Version::HTTP_11 || parts.method != Method::GET {
         return Err(incomplete());
@@ -141,7 +139,10 @@ fn check_upgrade(parts: &request::Parts) -> Result<Option<String>, RequestError>
 
 /// Checks a request's head.
 pub fn check(parts: &request::Parts) -> Result<Shape, RequestError> {
-    if head_bytes(parts) > MAX_HEADER_BYTES {
+    if parts.headers.len() > HEAD_HEADERS {
+        return Err(malformed("the request has more than 256 headers"));
+    }
+    if head_bytes(parts) > HEAD_BYTES {
         return Err(malformed("the request's headers are larger than 64 KiB"));
     }
     let host = one(&parts.headers, &HOST)

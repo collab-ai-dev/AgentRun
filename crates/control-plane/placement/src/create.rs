@@ -47,7 +47,8 @@ impl Create {
             .normalize()
             .map_err(|error| Reason::rejected(format!("the placement constraints: {error}")))?;
         let constraints = &request.constraints;
-        let subjects = subjects_of(constraints);
+        let mut subjects = subjects_of(constraints);
+        subjects.push(Subject::NetworkPolicy(request.tenant.to_string()));
         Ok(Create {
             shape: shape_digest(&request.request, &request.meanings, constraints),
             workload: workload_digest(&request.workload),
@@ -82,6 +83,7 @@ impl Create {
                 tenant: self.request.tenant,
                 arrival: self.request.arrival,
                 not_after: self.request.not_after,
+                queue_until: self.request.queue_until,
                 request: self.request.request.clone(),
                 meanings: Vec::new(),
                 constraints: PlacementConstraints::default(),

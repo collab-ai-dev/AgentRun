@@ -41,13 +41,12 @@
 # doctor report first.
 #
 # It measures latency, so it refuses to start beside another node and warns when one appeared
-# before it ended. Steps the tree keeps but cannot take yet fail by name (not yet ported): the
+# before it ended. Steps the tree keeps but cannot take yet are counted apart, as unported: the
 # address-space switcher's self-tests, the guest confinement, exec and transfer benches, and the
 # sandboxed-exec level, which is tried and counts as unported only when the bench refuses it.
 #
-# The last line is `RESULT  linux-kvm acceptance passed; report in <dir>` or
-# `RESULT  <n> step(s) failed; report in <dir>`, after `RESULT not yet ported: <steps>` when a
-# step could not be taken; exit 0 or 1, 2 on a usage error.
+# The last line is `RESULT passed: <counts>; linux-kvm acceptance; report in <dir>`, or the same
+# with `failed`; exit 0 or 1, 2 on a usage error.
 # Deliberately no `set -e`: a failed step never stops the run, only a missing precondition does.
 set -uo pipefail
 export LC_ALL=C
@@ -129,16 +128,8 @@ acc_report_init "${report_dir}"
 
 # The verdict; with a node of its own, after its teardown.
 finish() {
-  local unported
-  if (( ACC_FAILURES > 0 )); then
-    if unported="$(acc_unported_list)"; then
-      acc_note "RESULT not yet ported: ${unported}"
-    fi
-    acc_note "RESULT  ${ACC_FAILURES} step(s) failed; report in ${report_dir}"
-    exit 1
-  fi
-  acc_note "RESULT  ${drill} acceptance passed; report in ${report_dir}"
-  exit 0
+  acc_result "${drill} acceptance" "${report_dir}"
+  exit $?
 }
 # Every exit prints the verdict; once the scratch exists, the teardown takes this trap's place.
 trap finish EXIT
@@ -478,7 +469,7 @@ done
 # The address-space switcher's self-tests, on the runtime's own kernel. A PVM host runs the PVM
 # recipe's guest kernel, which carries no switcher.
 if [[ -d /sys/module/kvm_pvm ]]; then
-  acc_note "SKIP the address-space switcher's self-tests: the PVM guest kernel carries no switcher"
+  acc_skip "the address-space switcher's self-tests: the PVM guest kernel carries no switcher"
 elif [[ -x scripts/aspace-selftests.sh ]]; then
   ported_step "the address-space switcher's self-tests" "${report_dir}/aspace-selftests.log" \
     scripts/aspace-selftests.sh --firecracker "${firecracker}" --kernel "${kernel}"

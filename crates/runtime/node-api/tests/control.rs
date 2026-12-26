@@ -5,7 +5,7 @@
 
 mod support;
 
-use agentrun_identity::{OperationId, SemanticDigest, Uuid};
+use agentrun_identity::{OperationId, SandboxId, SemanticDigest, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_internal_api::validate::Validated;
 use agentrun_node::SnapshotRequest;
@@ -424,11 +424,8 @@ async fn kill_ends_the_run_its_replay_answers_the_end_and_a_stale_fence_is_refus
         Some(fresh),
     )
     .await;
-    assert_eq!(
-        ended.status,
-        StatusCode::NOT_FOUND,
-        "a kill of an ended row holds no run"
-    );
+    assert_eq!(ended.status, StatusCode::GONE, "{:#}", ended.body);
+    assert_eq!(ended.body["code"], "gone");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -509,7 +506,8 @@ async fn pause_then_resume_answers_ready_and_replays() {
     .await;
     assert_eq!(ready.status, StatusCode::OK, "{:#}", ready.body);
     valid::<internal::NodeResumeReady>(&ready.body);
-    assert_eq!(ready.body["sandbox_id"], id);
+    assert_eq!(ready.body["sandbox"]["sandbox_id"], id);
+    assert_eq!(ready.body["sandbox"]["state"], "running");
     assert_eq!(ready.body["resume_mode"], "memory_restore");
     assert_eq!(
         ready.body["data_plane"]["endpoint"],
@@ -526,9 +524,8 @@ async fn pause_then_resume_answers_ready_and_replays() {
     .await;
     assert_eq!(replay.status, StatusCode::OK, "{:#}", replay.body);
     assert!(replay.replayed());
-    assert_eq!(replay.body["execution_id"], ready.body["execution_id"]);
-    assert_eq!(ready.body["application_start"], "restored");
-    assert_eq!(replay.body["application_start"], "restored");
+    assert_eq!(replay.body["sandbox"], ready.body["sandbox"]);
+    assert_eq!(ready.body["sandbox"]["application_start"], "restored");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -571,7 +568,7 @@ async fn a_resume_that_restarts_the_application_answers_it_started_and_replays_s
     assert_eq!(ready.status, StatusCode::OK, "{:#}", ready.body);
     valid::<internal::NodeResumeReady>(&ready.body);
     assert_eq!(ready.body["resume_mode"], "memory_restore");
-    assert_eq!(ready.body["application_start"], "started");
+    assert_eq!(ready.body["sandbox"]["application_start"], "started");
     assert_eq!(
         node.guest.script.lock().applications.get(&sandbox),
         Some(&2)
@@ -587,33 +584,36 @@ async fn a_resume_that_restarts_the_application_answers_it_started_and_replays_s
     .await;
     assert_eq!(replay.status, StatusCode::OK, "{:#}", replay.body);
     assert!(replay.replayed());
-    assert_eq!(replay.body["application_start"], "started");
+    assert_eq!(replay.body["sandbox"]["application_start"], "started");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn resume_of_a_running_sandbox_and_an_archived_pause_are_refused() {
+async fn a_resume_of_a_running_sandbox_answers_it_and_an_archived_pause_is_refused() {
     let node = TestNode::new();
     let sandbox = node.create();
     let router = node.router();
     let id = sandbox.to_string();
-    let resume = json!({
-        "request_id": agentrun_identity::Uuid::now_v7(),
-        "operation_id": agentrun_identity::Uuid::now_v7(),
-        "operation_digest": SemanticDigest::of_bytes(b"resume").to_string(),
-        "tenant_id": tenant().as_str(),
-        "remote_memory": ["device"],
-        "rootfs": ["assembled"],
-        "network_authority": {"mandatory_epoch": 0},
-    });
-    let answer = call(
-        &router,
-        "POST",
-        &verb(&id, "resume"),
-        Some(CONTROL),
-        &[],
-        Some(resume),
-    )
-    .await;
+    let resume = |restart: bool| {
+        let body = json!({
+            "request_id": agentrun_identity::Uuid::now_v7(),
+            "operation_id": agentrun_identity::Uuid::now_v7(),
+            "operation_digest": SemanticDigest::of_bytes(b"resume").to_string(),
+            "tenant_id": tenant().as_str(),
+            "remote_memory": ["device"],
+            "rootfs": ["assembled"],
+            "network_authority": {"mandatory_epoch": 0},
+            "restart_application": restart,
+        });
+        let path = verb(&id, "resume");
+        let router = &router;
+        async move { call(router, "POST", &path, Some(CONTROL), &[], Some(body)).await }
+    };
+    let runs = node.engine().get(sandbox).unwrap().execution_id();
+    let answer = resume(false).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:#}", answer.body);
+    let answered = &answer.body["sandbox"]["execution_id"];
+    assert_eq!(*answered, runs.unwrap().to_string());
+    let answer = resume(true).await;
     assert_eq!(answer.status, StatusCode::CONFLICT, "{:#}", answer.body);
     assert_eq!(answer.code(), "lifecycle_conflict");
     let archived =
@@ -712,7 +712,56 @@ async fn rollback_restores_the_sandbox_s_snapshot() {
     .await;
     assert_eq!(answer.status, StatusCode::OK, "{:#}", answer.body);
     valid::<internal::NodeResumeReady>(&answer.body);
-    assert_ne!(answer.body["execution_id"], json!(execution));
+    assert_ne!(answer.body["sandbox"]["execution_id"], json!(execution));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_of_an_inbound_move_judges_the_mounts_before_the_guest_stops() {
+    let node = TestNode::build(
+        |engine, _| {
+            engine.max_network_slots = 1;
+            engine.ceiling = agentrun_launch::Charge::new(8, 8_192, 65_536, 65_536, 1);
+        },
+        true,
+    );
+    let router = node.router();
+    let id = SandboxId::standalone_create(tenant(), node.tag()).to_string();
+    let hold = json!({
+        "migration_id": Uuid::now_v7(),
+        "template_ref": "python",
+        "resources": {"vcpus": 1, "mem_mib": 256, "disk_mib": 1_024},
+        "egress_mode": "native",
+        "ceiling_secs": 60,
+    });
+    let post = async |what: &str, body: &Value| {
+        let path = verb(&id, what);
+        call(
+            &router,
+            "POST",
+            &path,
+            Some(CONTROL),
+            &[],
+            Some(body.clone()),
+        )
+        .await
+    };
+    // This node runs no server for live mounts.
+    let mut mounted = hold.clone();
+    mounted["mounts"] = json!({"s3": 1});
+    let refused = post("hold-inbound", &mounted).await;
+    assert_eq!(
+        refused.body["code"], "unsupported_combination",
+        "{:#}",
+        refused.body
+    );
+    for held_before in [false, true] {
+        let held = post("hold-inbound", &hold).await;
+        assert_eq!(held.status, StatusCode::OK, "{:#}", held.body);
+        assert_eq!(held.body["held_before"], held_before);
+    }
+    let migration = json!({"migration_id": hold["migration_id"]});
+    let released = post("release-inbound", &migration).await;
+    assert_eq!(released.status, StatusCode::OK, "{:#}", released.body);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1081,8 +1130,14 @@ async fn a_condemnation_is_recorded_answered_with_its_claims_and_forgotten() {
     let body = json!({
         "mode": "enforce",
         "candidates": [
-            format!("blobs/sha256:{}", "ab".repeat(32)),
-            format!("roots/sha256:{}", "00".repeat(32)),
+            {
+                "key": format!("blobs/sha256:{}", "ab".repeat(32)),
+                "copies": ["0190f000aaaa7bbb8ccc000000000001"],
+            },
+            {
+                "key": format!("roots/sha256:{}", "00".repeat(32)),
+                "copies": ["0190f000aaaa7bbb8ccc000000000002"],
+            },
         ],
     });
     let held = call(&router, "PUT", path, Some(CONTROL), &[], Some(body.clone())).await;
@@ -1243,7 +1298,6 @@ async fn a_start_of_a_published_snapshot_the_node_does_not_hold_asks_its_resolve
     body["workload"]["start"] = json!({
         "kind": "restore_snapshot_registered",
         "registered": {
-            "runtime": {},
             "artifact_id": "art1-t0a1b2c3-fedcba9876543210fedcba9876543210",
             "manifest_digest": format!("sha256:{}", "c".repeat(64)),
             "origin": "o",
@@ -1329,7 +1383,7 @@ async fn a_patch_relabels_a_live_row_and_replays() {
     let body = json!({
         "mutation": mutation(tenant()),
         "labels": {"team": "a"},
-        "effective_lifecycle": {"ttl_secs": 900, "on_expiry": "pause", "auto_resume": false},
+        "lifecycle": {"ttl_secs": 900, "on_expiry": "pause"},
     });
     let path = format!("/internal/v1/sandboxes/{sandbox}");
     let patched = call(
@@ -1344,7 +1398,9 @@ async fn a_patch_relabels_a_live_row_and_replays() {
     assert_eq!(patched.status, StatusCode::OK, "{:#}", patched.body);
     valid::<internal::NodeSandboxRecord>(&patched.body);
     assert_eq!(patched.body["labels"]["team"], "a");
-    assert_eq!(patched.body["effective_lifecycle"]["ttl_secs"], 900);
+    let lifecycle = &patched.body["effective_lifecycle"];
+    assert_eq!(lifecycle["ttl_secs"], 900);
+    assert_eq!(lifecycle["on_expiry"], "pause");
     let again = call(&router, "PATCH", &path, Some(CONTROL), &[], Some(body)).await;
     assert!(again.replayed());
     let other = call(
@@ -1869,7 +1925,6 @@ async fn a_registered_startup_restore_with_a_warm_spec_fetches_and_builds_stock(
         json!({
             "kind": "restore_startup_registered",
             "registered": {
-                "runtime": {},
                 "artifact_id": "art1-t0a1b2c3-fedcba9876543210fedcba9876543210",
                 "manifest_digest": format!("sha256:{}", "c".repeat(64)),
                 "origin": "o",

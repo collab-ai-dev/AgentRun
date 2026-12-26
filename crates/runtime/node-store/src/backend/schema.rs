@@ -4,8 +4,8 @@
 /// The shard schema. Every shard holds every table; only shard 0 holds the mark epoch's row.
 ///
 /// A sandbox row is indexed only by its key, its creating and its taking operation, and an
-/// ended row by age (a partial index), so a step of a live row writes its row's page and no
-/// index page.
+/// ended row by age and by the time its end is reported (partial indexes), so a step of a live
+/// row writes its row's page and no index page.
 pub(crate) const SHARD_SCHEMA: &str = "
 CREATE TABLE sandboxes (
     sandbox_id TEXT PRIMARY KEY NOT NULL,
@@ -14,9 +14,11 @@ CREATE TABLE sandboxes (
     state TEXT NOT NULL,
     updated_at INTEGER NOT NULL,
     seq TEXT NOT NULL,
+    owed_at INTEGER,
     body BLOB NOT NULL
 );
 CREATE INDEX sandboxes_ended ON sandboxes (updated_at) WHERE state = 'terminal_local';
+CREATE INDEX sandboxes_owed ON sandboxes (owed_at) WHERE owed_at IS NOT NULL;
 
 CREATE TABLE operations (
     operation_id TEXT PRIMARY KEY NOT NULL,
@@ -35,6 +37,15 @@ CREATE TABLE restore_refusals (
     keep_until INTEGER NOT NULL
 );
 CREATE INDEX restore_refusals_keep_until ON restore_refusals (keep_until);
+
+CREATE TABLE restore_attempts (
+    sandbox_id TEXT PRIMARY KEY NOT NULL,
+    tenancy INTEGER NOT NULL,
+    digest TEXT NOT NULL,
+    keep_until INTEGER NOT NULL,
+    failure TEXT
+);
+CREATE INDEX restore_attempts_keep_until ON restore_attempts (keep_until);
 
 CREATE TABLE create_cancellations (
     sandbox_id TEXT PRIMARY KEY NOT NULL,
@@ -107,9 +118,10 @@ CREATE TABLE archives (
     stage TEXT NOT NULL,
     attempt INTEGER NOT NULL,
     next_at INTEGER NOT NULL,
-    body BLOB NOT NULL
+    body BLOB NOT NULL,
+    class INTEGER NOT NULL
 );
-CREATE INDEX archives_next_at ON archives (next_at);
+CREATE INDEX archives_class_next_at ON archives (class, next_at);
 CREATE INDEX archives_artifact ON archives (artifact_id);
 
 CREATE TABLE memory_encodes (
@@ -124,9 +136,18 @@ CREATE TABLE kept_copies (
     artifact_id TEXT PRIMARY KEY NOT NULL
         REFERENCES artifacts (artifact_id) ON DELETE CASCADE,
     kept_at INTEGER NOT NULL,
+    ask_at INTEGER,
     body BLOB NOT NULL
 );
-CREATE INDEX kept_copies_kept_at ON kept_copies (kept_at);
+CREATE INDEX kept_copies_kept_at ON kept_copies (kept_at) WHERE ask_at IS NULL;
+CREATE INDEX kept_copies_ask_at ON kept_copies (ask_at) WHERE ask_at IS NOT NULL;
+
+CREATE TABLE failure_reports (
+    operation_id TEXT PRIMARY KEY NOT NULL,
+    due_at INTEGER NOT NULL,
+    body BLOB NOT NULL
+);
+CREATE INDEX failure_reports_due_at ON failure_reports (due_at);
 
 CREATE TABLE publication_intents (
     artifact_id TEXT PRIMARY KEY NOT NULL,
@@ -229,6 +250,7 @@ CREATE INDEX custody_checkpoints_attempt ON custody_checkpoints (attempt_id);
 /// record.
 pub(crate) const FORGET_SANDBOXES: &str = "
 DELETE FROM archives;
+DELETE FROM failure_reports;
 DELETE FROM memory_encodes WHERE owner = 'pause';
 DELETE FROM mount_pins;
 DELETE FROM mount_attachments;

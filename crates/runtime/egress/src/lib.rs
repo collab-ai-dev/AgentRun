@@ -65,5 +65,8 @@ pub use settings::{WorkerSettings, version_digest};
 pub use worker::{Binder, Bound, Worker, WorkerIdentity};
 
 #[cfg(test)]
+#[path = "fuzz.test.rs"]
+mod fuzz;
+#[cfg(test)]
 #[path = "support.test.rs"]
 mod support;

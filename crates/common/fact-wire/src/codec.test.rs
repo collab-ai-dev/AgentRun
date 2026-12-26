@@ -109,3 +109,41 @@ fn a_large_payload_is_compressed_and_a_small_one_is_not() {
     assert!(compressed.data.len() < compressed.uncompressed_bytes as usize);
     assert_eq!(inflate(&compressed).unwrap(), large);
 }
+
+#[test]
+fn a_payload_at_the_limit_or_that_does_not_shrink_travels_as_it_is() {
+    // A report of exactly the limit, and one byte more, both of bytes that shrink well.
+    let of = |bytes: usize| {
+        let mut report = report();
+        let entry = |tenant_id: String| crate::node::v1::TenantDictEntry {
+            ordinal: 0,
+            tenant_id,
+        };
+        report.tenant_dict = vec![entry(String::new())];
+        let mut text = bytes;
+        loop {
+            report.tenant_dict[0].tenant_id = "a".repeat(text);
+            let len = report.encoded_len();
+            if len <= bytes {
+                assert_eq!(len, bytes, "the lengths' own bytes stand still here");
+                return FactPayload::state(report);
+            }
+            text -= len - bytes;
+        }
+    };
+    assert_eq!(compress(&of(COMPRESS_OVER_BYTES)).unwrap(), None);
+    assert!(compress(&of(COMPRESS_OVER_BYTES + 1)).unwrap().is_some());
+    // Bytes with no pattern grow under deflate.
+    let mut draw = 0x9e37_79b9_7f4a_7c15_u64;
+    let noise = std::iter::repeat_with(|| {
+        draw ^= draw << 13;
+        draw ^= draw >> 7;
+        draw ^= draw << 17;
+        draw.to_le_bytes()[3]
+    });
+    let noise = FactPayload::roster(crate::node::v1::RosterDelta {
+        digest: noise.take(4 * COMPRESS_OVER_BYTES).collect(),
+        ..crate::node::v1::RosterDelta::default()
+    });
+    assert_eq!(compress(&noise).unwrap(), None);
+}

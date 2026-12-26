@@ -34,6 +34,8 @@ pub enum Level {
     /// Restores of one snapshot up to the sample count, none torn down until all are built.
     #[value(alias = "snapshot-fanout")]
     Fanout,
+    /// A held population that turns over: its creates, and what the node keeps of those that ended.
+    Churn,
     /// An exec at the sandbox level of confinement.
     SandboxedExec,
     /// An exec round trip through the data plane's ingress.
@@ -66,6 +68,7 @@ impl Level {
             Level::Density => "density",
             Level::Arrival => "arrival",
             Level::Fanout => "fanout",
+            Level::Churn => "churn",
             Level::SandboxedExec => "sandboxed-exec",
             Level::DataPlaneExecRtt => "data-plane-exec-rtt",
             Level::ManagedCellWarm => "managed-cell-warm",
@@ -88,7 +91,8 @@ impl Level {
             | Level::Supply
             | Level::Density
             | Level::Arrival
-            | Level::Fanout => None,
+            | Level::Fanout
+            | Level::Churn => None,
             Level::SandboxedExec => {
                 Some("the node's exec request names no confinement level to run the command at")
             }
@@ -291,6 +295,23 @@ pub struct LevelArgs {
     /// How long the fs levels hold a filesystem busy.
     #[arg(long, default_value_t = 60)]
     pub fs_busy_hold_secs: u64,
+    /// The churn level's guests at once.
+    #[arg(long, default_value_t = 100)]
+    pub population: u32,
+    /// How long the churn level keeps each guest, and what may come on top.
+    #[arg(long, default_value_t = 10_000)]
+    pub dwell_ms: u64,
+    #[arg(long, default_value_t = 5_000)]
+    pub dwell_spread_ms: u64,
+    /// How long the churn level lasts: 600 s for its figures, 3,600 s for what grows.
+    #[arg(long, default_value_t = 600)]
+    pub duration_secs: u64,
+    /// The first part of the churn that is not judged.
+    #[arg(long, default_value_t = 120)]
+    pub warmup_secs: u64,
+    /// The churn level's slots begin one after the other over this time.
+    #[arg(long, default_value_t = 30)]
+    pub ramp_secs: u64,
     /// The p50 the level aims at, in milliseconds, in place of its design goal.
     #[arg(long)]
     pub target_ms: Option<f64>,
@@ -377,6 +398,20 @@ impl LevelArgs {
                 if self.control_token.is_none() && self.control_token_file.is_none() {
                     return Err(
                         "--level arrival reads each rate's takes from the node's metrics: name --control-token or --control-token-file"
+                            .to_owned(),
+                    );
+                }
+            }
+            Level::Churn => {
+                if self.population == 0 || self.warmup_secs >= self.duration_secs {
+                    return Err(
+                        "--level churn holds a --population above zero and lasts longer than its --warmup-secs"
+                            .to_owned(),
+                    );
+                }
+                if self.control_token.is_none() && self.control_token_file.is_none() {
+                    return Err(
+                        "--level churn reads what the node keeps from its metrics: name --control-token or --control-token-file"
                             .to_owned(),
                     );
                 }

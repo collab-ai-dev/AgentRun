@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The node fact stream as a contract: the service, opening and versions, frame kinds, the inventory, state report sections and their change encoding, the roster entry, its canonical bytes and set digest, deltas and resets, dictionaries, compression and frame bounds |
 | Owner area | contracts |
 | Depends on | [contracts/README.md](README.md#versioning), [control-plane/facts.md](../control-plane/facts.md), [contracts/placement.md](placement.md) |
@@ -26,7 +26,7 @@ before it sends any fact; past its stream limit it refuses `resource_exhausted` 
 
 | Direction | Message | Meaning |
 |---|---|---|
-| Node → consumer | `inventory` | Catalog, allocatable, capabilities (including `virt.*`), CPU templates, origins, restore formats, the memory backends and root realizations served now and those withdrawn while the remote process is down, the agent wires it restores, live mount providers and their limits, the peer endpoint key |
+| Node → consumer | `inventory` | Catalog, allocatable, [capabilities](#capabilities), CPU templates, origins, restore formats, the memory backends and root realizations served now and those withdrawn while the remote process is down, the agent wires it restores, live mount providers and their limits, the peer endpoint key |
 | Node → consumer | `state` | A state report: full, or the changes since the last one on the stream |
 | Node → consumer | `roster` | A roster delta or reset |
 | Node → consumer | `compressed` | One of the three above, deflated |
@@ -36,6 +36,21 @@ before it sends any fact; past its stream limit it refuses `resource_exhausted` 
 
 `sequence` rises strictly on each stream; a frame that does not advance it is refused. Dictionary additions ride in the report or delta that first
 uses them.
+
+## Capabilities
+
+What a node can do beside what the other fields of its inventory say, by name. The registration carries the same list. A sender that needs one
+asks no node that does not state it, and its refusal names what is missing.
+
+| Name | The node | Asked by |
+|---|---|---|
+| `backend.<vmm>` | Runs this VMM (`firecracker`, `cloud-hypervisor`, `simulated`) | A boot of a registered template, a startup build |
+| `guest.<system>`, `guest.<system>.<architecture>` | Boots guests of this system (`linux`, `android`, `windows`, `macos`) and architecture. A node boots one, that of its guest base | The same. A template whose root names no runtime is a Linux guest, and asks for `guest.linux` alone |
+| `capture.disk` | Takes the disk of a guest that runs on, apart from its memory ([node/disks/chains.md](../node/disks/chains.md#frozen-cuts)) | A publication of a template from a sandbox: the sandbox's own node states it, or no operation is written |
+| `virt.hardware`, `virt.pvm` | Is of this kind | Every start, by the tenant's policy or the memory it restores |
+| `egress_connect_v4` and the other network requirements | Reaches this on its network | A sandbox whose effective network needs it |
+
+A restore asks for no guest: the restore format and the CPU template say which nodes read its memory.
 
 ## State report sections
 
@@ -48,7 +63,7 @@ uses them.
 | `holdings` | Template holdings and their revision | Upserts and removals, with a digest |
 | `images` | The memory images the node holds decoded | Whole |
 | `warm` | Idle and creating warm stock per tenant and key, running and frozen | Upserts and removals, with a digest |
-| `disk`, `network` | Free disk; the latest network probe | Whole |
+| `disk` | Free disk | Whole |
 | `range_provider` | The node's provider inventory | Whole; an empty section withdraws the node's hints |
 | `mounts` | Live mounts held per provider, running or paused | Whole |
 
@@ -59,7 +74,7 @@ bytes framed). A reader applies a report only to the state named by `base_seq`:
 | Report | Outcome |
 |---|---|
 | Full | Replaces the state |
-| `base_seq` is not the state held; a digest differs after a section applies; a removal of an entry not held | Gap: the state is dropped and the reader sends `resync` |
+| `base_seq` is not the state held; a digest differs after a section applies; a removal of an entry not held | Gap: the reader sends `resync` once and keeps the state it applied last. It ignores every report before a full one, and ends a stream that brings none within three beats |
 | Malformed, or an unknown ordinal | The stream ends |
 | Otherwise | Applied in place |
 
@@ -76,14 +91,14 @@ those it holds no bytes of, and of too many checkpoints the oldest.
 | Capabilities | 64 |
 | Qualified CPU templates; restore formats; mount providers | 32 each |
 | Agent wires; origins | 8 each |
-| Templates in `holdings` (a node is asked for no template its holdings leave out, so the limit is far above what a node registers) | 16,384 |
+| Templates in `holdings`. A node with more states those it holds bytes of first and sets `cut`: one the list leaves out is then not known to be missing, and no create is kept from the node for it | 4,096 |
 | Checkpoints in `images` | 4,096 |
 
 ## Roster
 
 A **roster entry** has eight fields: the 128-bit sandbox key, the tenant ordinal, the execution UUID, the lifecycle state, the expiry rounded up to
-600 s, the birth node tag (empty when it is the reporting node's own), the tenancy, and the node's roster sequence at the change. Ended entries are not
-sent.
+600 s, the birth node tag (empty when it is the reporting node's own), the tenancy, and the node's roster sequence at the entry's last
+change. Ended entries are not sent.
 
 **Canonical bytes**: 73 fixed bytes, the same for every consumer (never the per-connection ordinals):
 
@@ -94,7 +109,7 @@ sent.
 | 24..40 | Execution | UUID bytes; zero where the entry has none (a paused sandbox) |
 | 40..48 | Tenancy | u64 little-endian |
 | 48..56 | Roster sequence | u64 little-endian |
-| 56 | State | u8: `creating` 1, `restoring` 2, `running` 3, `snapshotting` 4, `pausing` 5, `paused` 6, `resuming` 7, `forking` 8, `rolling_back` 9, `killing` 10, `archiving` 11, `quarantined` 13, `warm` 14 |
+| 56 | State | u8: `creating` 1, `restoring` 2, `running` 3, `snapshotting` 4, `pausing` 5, `paused` 6, `resuming` 7, `forking` 8, `rolling_back` 9, `killing` 10, `archiving` 11, `quarantined` 13, `warm` 14. Warm stock no take has handed to a caller is 14 from the end of its build, frozen stock too: a reader never takes it for a sandbox its tenant paused |
 | 57..65 | Expiry bucket | i64 little-endian, Unix seconds: `ceil(expires_at / 600) * 600` by Euclidean division; 0 for no expiry, and 0 also for a sandbox its node may pause with no caller (its lifecycle names `on_expiry: pause`, or a nonzero `idle_timeout_secs`) ([D-52](../decisions/register.md#deviations-from-sandbox-lab)) |
 | 65..73 | Birth node tag | 8 ASCII bytes, **always stated** (the wire form elides the reporting node's own tag; the canonical form never does) |
 
@@ -113,19 +128,35 @@ A `RosterDelta` states `from_seq`, `to_seq`, `reset`, upserts, removed keys, and
 | Otherwise | Applied |
 
 The node's journal coalesces changes by sandbox and holds at most 5,000; a cursor below its low-water mark is served a reset. A consumer that needs a resync
-drops the stream and dials again at cursor 0. **The expiry bucket** (seconds) can delay a reap and never brings one forward; a touch
-inside one bucket sends nothing.
+drops the stream and dials again at cursor 0. **The expiry bucket** (seconds) can delay a reap and never brings one forward.
+
+**A write the roster does not show sends nothing.** A touch inside one bucket, like every write of a row that changes none of the other
+fields, leaves the entry with its sequence, the digest and `to_seq` as they are, and wakes no stream: `to_seq` is the sequence of the roster's
+last change, not of the node's last write. An answer of the node to a verb states the row's own sequence, which may be above its
+entry's: the entry is then the older statement of the same facts, and the answer stands. A touch that crosses a bucket is one entry.
 
 ## Dictionaries
 
 | Dictionary | Capacity | Introduced by | Cleared | Exhausted |
 |---|---|---|---|---|
-| Tenant | 1,024 ordinals | The report or delta that first uses a tenant | A roster reset, or `tenants_reset` on a full report, on both ends | The node reseeds: a delta that finds none left goes as a reset, a report as a full report; a fresh dictionary that cannot hold every live tenant ends the stream |
-| Warm key | 4,096 ordinals | The report that first uses a key | `warm_keys_reset` on a full report | The node reseeds with a full report; more keys than a fresh dictionary holds ends the stream |
+| Tenant | 65,536 ordinals: far above the sandboxes a host holds, so that every tenant of a dense node is named at one time | The report or delta that first uses a tenant | A roster reset, or `tenants_reset` on a full report, on both ends | The node reseeds: a delta that finds none left goes as a reset, a report as a full report; a fresh dictionary that cannot hold every live tenant ends the stream |
+| Warm key | 65,536 ordinals | The report that first uses a key | `warm_keys_reset` on a full report | The node reseeds with a full report; more keys than a fresh dictionary holds ends the stream |
 
 Tenants and keys that came and went keep their ordinals until a dictionary is cleared, so a long connection runs out of them however few are live: that
-costs one full report, never the connection. Ordinals are per connection and never rebound between two clears; a consumer refuses an ordinal it was not told about, an ordinal bound to two tenants, and one at
+costs one full report, never the connection (`agentrun_stream_dictionary_restarts_total{plane}` counts them). Ordinals are per connection and never rebound between two clears; a consumer refuses an ordinal it was not told about, an ordinal bound to two tenants, and one at
 or past the capacity.
+
+## Refusals
+
+A reader refuses these whole and ends the stream, so that a node on which nothing would ever be placed is a node with an error:
+
+| Statement | Refused when |
+|---|---|
+| Inventory | It has no CPU part or no current CPU template; a memory backend or a root realization is both served and withdrawn; a member of an enumeration is unspecified or unknown; the node tag is empty; two mount providers have one name; it sells a resource its catalog does not name; a list is past its bound |
+| Provider inventory | A digest is not 32 bytes, or is named twice in one list; more than 1,024 manifests, roots, documents or bindings; more than 32 addresses; a validity that is not 1 to 120 seconds |
+
+A provider inventory holds while its sample is at most 5 seconds ahead of the reader's clock and its validity has not run out. The node, the scheduler and
+the API server judge it by one function (test `a_statement_from_a_clock_that_runs_ahead_does_not_hold`).
 
 ## Compression and bounds
 

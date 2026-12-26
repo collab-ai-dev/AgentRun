@@ -42,7 +42,6 @@ background = 8
 
 [node.placement]
 worker_queue_capacity = 256
-mailbox_capacity = 256
 event_capacity = 1024
 tickets = 256
 tickets_per_scheduler = 128
@@ -364,6 +363,7 @@ max_sandbox_connections = 1024
 handshake_timeout_ms = 5000
 response_header_timeout_ms = 30000
 stream_idle_timeout_secs = 610
+port_stream_idle_max_secs = 86400
 agent_silence_secs = 45
 forwarded_metadata_key_file = "/etc/agentrun/ingress-forwarding.key"
 forwarded_metadata_max_age_secs = 30

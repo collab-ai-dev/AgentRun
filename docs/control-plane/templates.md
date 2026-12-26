@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The control plane's side of templates: names, registration, versions and holds, mount slots, startup checkpoints per node class, which version and checkpoint a start uses, distribution levels, tools releases and pins, the template catalog and its read chain, read-back of a write, warm profiles, building and retiring warm stock, and the take-first create path |
 | Owner area | control-plane |
 | Depends on | [contracts/api/templates.md](../contracts/api/templates.md), [control-plane/store.md](store.md), [node/warm-stock.md](../node/warm-stock.md), [guest/boot-contract.md](../guest/boot-contract.md#tools-drive) |
@@ -22,9 +22,12 @@ A bare name has no version, no access rule and no warm stock.
 
 1. Refuse an `owner` that is not the caller (`403`); check the name (1 to 128 of `[a-z0-9._-]`, starting with a letter or digit).
 
-2. Refuse a backend the guest runtime's profile does not run, and `published` together with `grants`.
+2. Refuse a backend that does not boot the guest's runtime (Firecracker boots no firmware), and `published` together with `grants`.
 
-3. Check the inline manifest against `manifest_digest`, and for an overlay root the manifest of every layer and metadata image it names.
+3. Check the images together: the inline manifest against `manifest_digest`, the disk chain document against the blob the manifest names,
+the root's role (an overlay's upper or a whole disk), the 4,096-byte blocks of an overlay's filesystem, which are those of its drive, the manifest of every layer and metadata image the document names and no other, and
+one copy of every object those manifests name and of no other. The guest runtime and the size of the root disk are read from the
+document, never taken from the caller: a version never changes, so what is wrong here would fail every create of it.
 
 4. Check the `start`: argv; readiness period 100 to 60,000 ms, timeout 1 to 1,800 s, probe target; `dev_shm_mib` 1 to 1,048,576;
 a liveness needs a restart of `on_failure` or `always`, a period of 1,000 to 600,000 ms, a timeout of 100 ms to the period, 1 to
@@ -35,7 +38,8 @@ a liveness needs a restart of `on_failure` or `always`, a period of 1,000 to 600
 against `tenant_root`: the guest's agent refuses an execution of root in a tenant with no root
 ([sentry/integration.md](../sentry/integration.md#the-tenant-with-no-root)).
 
-5. Check the mount slots: unique by name and by fixed guest path, each fixed path absolute and below the root.
+5. Check the mount slots together: at most 16, unique by name, each fixed path absolute, clean, below the root, under no reserved path, and none equal
+to or nested in another (`invalid_request`). The store checks them again: a version made from a sandbox keeps the slots of the version it started from.
 
 6. Mint a root artifact ID for the owner, public when `published`.
 
@@ -43,12 +47,13 @@ against `tenant_root`: the guest's agent refuses an execution of root in a tenan
 release, its one image for the runtime's system, architecture and flavor, and, for a Linux guest of Firecracker or Cloud Hypervisor,
 its kernel for that backend and architecture: a release with no such kernel answers `409`, and so does a sentry start whose
 kernel's switcher revision is not the drive's sentry revision), register the content as the name's next
-version, or answer the version that already holds the same manifest, backend, origin, start, slots, audience and pin; refuse a
-manifest that names objects the owner may not read, and an audience the owner's sharing policy does not allow. It binds the
+version, or answer the version that already holds the same manifest, backend, origin, start, slots, audience and pin; refuse an
+audience the owner's sharing policy does not allow, and a manifest that names an object which only artifacts the owner may not read
+hold, unless the owner [showed its bytes](#an-object-another-tenant-holds). It binds the
 content's copies as a ready transition does ([artifacts/publication.md](../artifacts/publication.md#readiness)): the list must name a
 copy for every blob the manifests name; it inserts a `present` row for each new copy, refuses a copy whose row is `condemned` or
-`deleted`, and records the durable location `origin://<origin>/<root key>`. An operator's tool registers within
-`collector.min_object_age_secs` of its uploads; a later registration whose copies were condemned is refused, and the tool uploads
+`deleted`, and records the durable location `origin://<origin>/<root key>`, which is one of the copies. An operator's tool registers within
+`collector.min_object_age_secs` of its uploads; a later registration whose copies were condemned is refused `409`, names the objects, and the tool uploads
 them again under new copies.
 
 8. Read the change back before answering ([Read-back](#read-back-of-a-write)).
@@ -57,14 +62,50 @@ them again under new copies.
 slots and the tools pin belong to the version, so the same image with another start, other slots, or registered after another release
 became active is another version.
 
+### A version that holds another tenant's bytes
+
+A version made from a sandbox keeps the layers of the version that the sandbox booted. Where another tenant owns that one and not
+everybody may read it, the new version's readers must be among its readers: a tenant that was given a template gives it to nobody
+else.
+
+| The sandbox booted | What it makes may be |
+|---|---|
+| A published version, or one of the caller's own | Anything its sharing policy allows |
+| A version granted to the caller | Private, or granted to tenants that may read that version, its owner included; never published |
+| The caller's own version that was made from one granted to it | The same: the rule follows the bytes, not the name |
+
+The API server's operation and the registration are both refused `forbidden` otherwise: a grant may be revoked while the version is
+built. A caller whose grant was revoked meanwhile keeps, for itself, what it had made before.
+
+### An object another tenant holds
+
+Two tenants that convert one public image make the same files under the same names, and neither may learn from a digest alone what
+the other holds. So who names an object shows its bytes: the registration brings a copy of its own for it. The store
+answers such a registration `202` with the names to show and writes nothing; the API server asks a node of the origin to read
+those copies whole (`POST /internal/v1/objects:verify`, at most 64 objects, two such checks at once on a node), and sends the
+registration again with the names in `verified`, which the store takes from an API server only. A copy that another artifact binds
+shows nothing. Bytes that do not hash to their name are `403`, with a message that does not say whether anybody holds the object; no
+node that answers within 120 s is `503`, and the repeat works. After it the tenant holds the object like any other of its own: its
+next version of it reads nothing, and what another tenant deletes takes none of its copies.
+
+The read costs the image's size once for each tenant that converts it. An operator who publishes common base images once, with
+an audience, saves that and the second copy.
+
 ### Mount slots
 
 A version's slots are the live mounts each create of it binds (for example one subpath of a bucket per end user). A slot names a
 provider and an access, and fixes the guest path and the volume where it names them. A create's mount of a slot's name binds what the
 slot leaves open (subpath, credential, cache), may repeat what it fixes, and may ask the slot's access or `read_only`; another value for
-a fixed field, or more access, is refused. A required slot left unbound refuses the create; an unbound optional slot keeps its
-placeholder. Every boot of the version places a read-only placeholder at each fixed slot path, so startup checkpoints and stock hold the
-placeholders.
+a fixed field, or more access, is refused. A required slot left unbound refuses the create, and so does a provider's mount that names no slot of a version
+that declares some; an unbound optional slot keeps its placeholder. Every boot of the version places a read-only placeholder at each fixed slot path, so
+startup checkpoints and stock hold the placeholders.
+
+The API server binds, once it knows the version and before it charges quota or places anything: a boot of the version and a restore of its startup
+checkpoint alike (test `a_create_of_a_version_binds_its_mount_slots_before_anything_is_placed`). A mount may leave out what its slot fixes, its
+`guest_path` too; a mount that binds no slot names all of itself. The refusal names the slot. The node gets complete mounts, and the slots in the version's
+reference for the placeholders alone. Placement counts the providers of the bound mounts; stock is built with no mount, on a node that serves the providers
+of the required slots. A create from a snapshot binds none: it carries the mounts its sandbox had. A template a node's own file configures has its slots
+there, and that node binds them by the same rule.
 
 ### Versions and holds
 
@@ -73,11 +114,11 @@ placeholders.
 | `GET /v1/templates/{owner}/{name}[?version=N]` | One version the caller may read, else the latest, with coverage computed from the replica's node view |
 | `GET .../versions` | The versions the caller may read, oldest first |
 | `GET /v1/templates` | The caller's own names, each at its latest version |
-| `DELETE .../{name}?version=N` | The owner deletes a superseded version's artifact; the latest version and the version a startup restore resolves to are `409`; the row stays, so `N` is never reused |
+| `DELETE .../{name}?version=N` | The owner deletes a superseded version's artifact; the latest version and the version a startup restore resolves to are `409`; `N` is never reused, and the same content registered again makes a new version |
 
 The name holds its latest version's artifact and each startup checkpoint a restore of the name resolves to; the store's reference rule
 refuses an owner's delete of a held artifact. Nothing deletes a version on its own. A version whose artifact is being deleted is gone to
-its readers at once: it reads `404` and no list names it, while its row keeps the number. A name holds the startup checkpoints of the one
+its readers at once: it reads `404`, no list names it, and nothing starts from its checkpoints. A name holds the startup checkpoints of the one
 version a restore of the name resolves to, so a superseded version's checkpoint can be deleted once a later version has its own.
 
 ## Startup checkpoints
@@ -87,7 +128,8 @@ restore format and a CPU template); a version holds at most 8 classes. `POST /v1
 
 1. 
 
-   Only the owner asks; the request names the version (else the latest), a shape, a class, a memory compression and whether the build
+   Only the owner asks. A repeat of the key is answered by the operation it made, before anything else is looked at: a full cell refuses
+no repeat. The request names the version (else the latest), a shape, a service class, a node class, a memory compression and whether the build
 node fills what the build reads into its hydration store (`hydrate`, else `true`), all optional. Each is part of the request's identity;
 `hydrate` counts only where the request names it.
 
@@ -97,12 +139,16 @@ node fills what the build reads into its hydration store (`hydrate`, else `true`
 
 3. 
 
-   A class no live node is of, and a ninth class, are refused.
+   A node class that no node which takes work is of, and a ninth class, are refused, and leave no operation. A node's class is the restore
+format it saves in and its current CPU template: a node that qualified a second template restores checkpoints of it, and builds none.
 
 4. 
 
-   The API server picks one live placeable node of the class and runtime that reads the template's origin and has room: nearest the
-template's bytes, then most free memory.
+   The API server picks one live placeable node of the class that meets every constraint of a create that boots the version (its VMM
+backend, the guest system and architecture that its runtime names, the origin, the agent's wire, the tenant's kind of node and roots) and has the room now, by every resource a create takes:
+nearest the template's bytes, then most free memory. Where no node meets the constraints the request is refused with what they lack
+(`409`); where those that do have no room, `503`. The node is told the class and refuses the build where its own is another by then
+(it started again under another VMM or CPU template); the operation then fails with that answer.
 
 5. 
 
@@ -194,11 +240,21 @@ A prepare supersedes only its own class's checkpoint. Nothing prepares a checkpo
 an upgrade or a new tools release: **a new release reaches a template only through a new version.** A node restores a startup checkpoint
 when it presents its CPU template and reads its restore format by the placement rule (same family, same or newer revision): a VMM minor
 upgrade keeps checkpoints restorable; a new family fails `snapshot_not_restorable` until the owner prepares the new class. A template read
-states, for each checkpoint, whether it is ready and how many live placeable nodes restore it (nodes of its class that speak its agent's
-wire major); coverage is computed on each read, never stored.
+states, for each checkpoint, its class, whether it is ready and how many live placeable nodes restore it, and for each node class of the
+cell whether some ready checkpoint restores on a node of it. Both are asked of the constraints a restore of the checkpoint is placed by,
+so the read and the placement cannot disagree. They count the nodes the caller's creates may run on, are computed on each read and never
+stored, and are absent while the replica hears no node.
+
+A publication is refused before its operation (`unsupported_combination`) where the sandbox's node does not state `capture.disk`
+([contracts/fact-plane.md](../contracts/fact-plane.md#capabilities)), and where the sandbox booted a whole disk, which has no layers to publish a change over.
+
+What a node published is checked before the version is registered: every manifest parses, the root's has the digest that the node names, there
+is a copy of exactly the objects the manifests name, and the version is found by a copy of the root's disk chain document. Anything else ends
+the operation with `publication_failed`, and the name keeps its newest version. A publication always makes a version of its own, for its
+checkpoint is of no other: one that publishes unchanged content every night adds a version every night, which its owner deletes.
 
 A publication registers its version with a startup checkpoint for the publishing node's class: `memory: none` boots the version on the
-publishing node and cuts it once its start is ready; `memory: source` captures the source with its disk in one pause. A version whose
+publishing node with its start and cuts it once the application is ready (600 s for the boot, and the readiness timeout the start declares); `memory: source` captures the source with its disk in one pause. A version whose
 checkpoint carries its source's memory has no other; a prepare of it, a `boot` of it and warm stock of it are refused.
 
 ### Which version and checkpoint a start uses
@@ -210,55 +266,94 @@ checkpoint carries its source's memory has no other; a prepare of it, a `boot` o
 | `restore` `startup` of `owner/name` | The highest version with a ready startup checkpoint the caller may read | `snapshot_not_ready` (`409`) |
 | `restore` `startup` of `owner/name@N` | N | `snapshot_not_ready` |
 
-Of the version's ready checkpoints under the guest network shape the create asks, a startup restore takes the one whose class has the most
-live placeable nodes (of the kind the tenant's policy names), the newest among equals. No class with a live node fails
-`snapshot_not_restorable` (`503`, retryable). **A source never becomes another source**: a missing checkpoint never boots the template.
+A startup restore takes one of the version's ready checkpoints under the guest network shape the create asks and of the kind of node the
+tenant's policy names. One alone is taken as it is; of several, the one that the most nodes that take creates now restore, the newest among
+equals. The hardware class that the tenant's warm stock was built of is kept while at least three quarters as many nodes restore it as the
+first one: one node more or less in a cell of two kinds would otherwise have all stock of every restore profile built again. Every API
+server judges by the stock the nodes report, for a create, a take and a build alike. A node counts by the same constraints the placement then uses, so what is chosen is what can be placed. Where nodes take creates and
+none restores the checkpoint, a restore fails `snapshot_not_restorable` (`503`, retryable) before anything is charged; where no node takes
+creates, it waits for one like a boot. A version whose ready checkpoints were built under another guest network alone is refused with
+`unsupported_combination`, which names both networks: another preparation would help nobody. **A source never becomes another source**: a
+missing checkpoint never boots the template.
 
 ## Distribution
 
 `PUT /v1/templates/{owner}/{name}/distribution` asks every node that reads the template's origin to hold the name's latest version ahead of
 starts, at a level: `head` (the manifests and documents), `hot` (also the data a start reads first, within a budget), `disk` (the disk whole)
 or `full` (disk and memory whole). A first registration gives the name `hot` while the cell holds fewer than 512 entries; the cell holds at
-most 1,024 (a full set answers `503`). Beyond its level, a request may ask settled forms of the startup checkpoints: `flat_disk` (at `disk`
+most 1,024 (a full set answers `503`). While the latest version has no startup checkpoint yet, the set also has the older one that starts restore. The set
+stands in this order: the latest version of each name, by owner and name, then those older ones; what does not fit is cut from the end, so a name never
+loses its latest version to another, and `agentrun_admin_templates_not_pushed` counts the older ones without room. Beyond its level, a request may ask settled forms of the startup checkpoints: `flat_disk` (at `disk`
 and `full`, asked there by default) and `flat_memory` (at `full`). A form asked at another level is refused (`invalid_request`): that
 level holds no whole disk, or no whole memory, to settle it from. The admin worker pushes the set to every node whose last accepted set
-differs, when the template generation moves and at least every 30 s. `GET .../distribution` counts the nodes holding each level and form, from
-the holdings they last reported. **A start never waits for distribution.**
+differs, when the template generation moves and at least every 30 s. A node keeps the set in the memory of its control process, which may start
+again within one incarnation: a node that is heard on a new fact stream is told again, and answers a set that it still holds as it did the first time. `GET .../distribution` answers the owner alone how many nodes the
+distribution asks and how many hold each level and form, from the holdings they last reported; it names no node. **A start never waits for distribution.**
+
+A version's reference, in a push and in a start alike, says what the version's start makes of its VM (`start_vm`: the sentry and its options, the
+disks' access times, the size of `/dev/shm`, which hooks there are). A node keeps it with the template, so a boot of a version that a push
+brought is the boot of one that the create itself brought. The start is not in the push: its environment is a secret, and only a node that boots the version is
+told it.
 
 ## Tools releases
 
-A **tools release** is a row of the control store: `staged` → `active` → `retired`, with one image per system, architecture and flavor (plain,
-SDK), their digests, the agent wire and the SDK daemon version, and at most one guest kernel per backend and architecture
+A **tools release** is a row of the control store: `staged` → `active` → `retired`, with one image per system, architecture and flavor (`plain`,
+`envd` for the SDK, `agent` for a guest that is not Linux), their digests, the agent wire and the SDK daemon version, and at most one guest kernel per backend and architecture
 ([guest/boot-contract.md](../guest/boot-contract.md#tools-releases-and-pins)). Staging is idempotent only when both images and kernels are equal,
-refuses two kernels of one backend and architecture, and refuses a kernel whose switcher revision is not the sentry revision of each sentry drive
+refuses two images of one key and two kernels of one backend and architecture, and refuses a kernel whose switcher revision is not the sentry revision of each sentry drive
 of its architecture. The operator stages a release, activates it once the cell's nodes boot it, and
 retires it once nothing runs it. A template version pins one image of a release for its life; every boot of the version takes it, and the
-collector's roots include every image and kernel of every release, retired ones too. A publication pins the kernel of the release whose image
-the captured guest booted. Placement keeps a boot of a pinned version to nodes of its image's
+collector's roots include every image and kernel of every release, retired ones too.
+
+The pin follows from the root and the start, and a registration no release serves is refused with `409`:
+
+| Part of the pin | Taken from |
+|---|---|
+| Release | The one the registration names, staged or active; else the one last activated. A cell with no active release registers no template |
+| Image | The system and architecture of the root's runtime; `envd` where the start runs the SDK daemon, `plain` where it does not, `agent` for a guest that is not Linux. A root that names no runtime takes the release's only architecture |
+| Kernel | The release's kernel for the backend and the image's architecture, for a guest that boots one |
+| Guest sentry | A start under the sentry needs an image that holds one; a release's kernels are checked against its sentries when it is staged |
+| A version of a running guest | The release that holds the drive the guest booted: its memory holds that drive's root. An older active release is found by the drive's digest |
+
+A startup checkpoint of a guest that booted another drive than the version's is refused. Placement keeps a boot of a pinned version to nodes of its image's
 wire major; a node that does not boot the image's layout or qualify its SDK daemon refuses the start, and placement tries another node.
 
 ## The template catalog
 
-Each API server holds, for every registered name, the latest version and the highest version with a ready startup checkpoint, with what decides
-who may read each (no manifests and no object lists).
+Each API server holds in memory, for every registered name, the latest version and the highest version with a ready startup checkpoint,
+with what decides who may read each (no manifests and no object lists). It holds at most 200,000 names and 256 MiB; a name past a bound
+is left out and logged, and its creates use the tiers after the catalog.
 
 | Step | What happens |
 |---|---|
-| First read | The catalog page by page (256 a page) under the generation of the first page |
+| First read | The catalog page by page (256 a page) under the generation of the first page; the replica serves meanwhile |
 | Catch-up | On a higher generation, the changes since the one held (1,024 at most); an incomplete answer reads the whole catalog again |
-| Wake | The policy poll, a template write this replica made, or an announcement through Redis; a 5 s recheck covers a lost wake; a failed read backs off up to 30 s |
-| Announce | A replica that learns a higher generation from the store publishes it, only where higher |
+| Wake | A store answer that names a higher generation: the policy poll names it every 5 s, whether the policies changed or not, and a template write names its own mark. A generation of the same epoch that another replica announced through Redis wakes it too. A failed read backs off up to 30 s |
+| Kept file | The catalog is written to `<boot_snapshot_file>.templates` with the boot snapshot, where it changed; a replica that starts while the store is away starts from it. A file that was cut or changed is logged and left aside |
 
-The store marks a name with its new generation in the same transaction as every write that can change its entry. A create resolves a registered
-template from the catalog where it can answer the store's way; then from this replica's kept reads under its generation (two halves of 2,048);
-then from shared reads in Redis under the same generation (kept an hour); then from the store, with one call for concurrent reads of one key. A read
-that finds nothing is not kept, so a template registered a moment ago is found at once. Redis is a cache: a replica without it reads the store.
+The store marks a name with its new generation in the same transaction as every write that can change its entry; a delete of a checkpoint marks
+each name one of whose versions started from it. A create resolves a registered
+template from three tiers, and each answers as the store would or not at all:
+
+1. The catalog: the version the create means is one of the two held, and the reader may read the latest.
+2. This replica's kept reads (two halves of 2,048): what the store answered under the generation the replica knows. A version its reader
+pinned is asked for again after 15 minutes, because an older version can be deleted.
+3. The store, with one call for concurrent reads of one question.
+
+**No time ends what a replica holds, only a higher generation.** So creates of registered templates go on through an outage of the store and of
+Redis, however long it lasts. That there is no such template only the store says, and that answer is not kept, so a template registered a
+moment ago is found at once.
 
 ### Read-back of a write
 
-A replica that registers or deletes a version, sets distribution, or deletes a checkpoint reads the catalog's changes since its generation and
-makes one conditional policy poll before it answers, so **its next create sees its own write**. A store that does not answer leaves the write
-answered and the catalog to its own loop.
+The store answers a write that changed a template (a registration, a delete, a distribution, the delete of a checkpoint) with the mark it left.
+The replica does not answer the names it changed from memory until its catalog has reached that mark, and asks the store meanwhile. So **its
+next create sees its own write**, also while an older transaction still holds the store's generation back. Other replicas follow by its
+announcement through Redis, or by their policy poll.
+
+A build changes its name in a write of the admin worker, which no replica makes. So the store's answer of a completed build
+(`template_write`) states the name and the mark of its last write, and a replica takes both as those of a write of its own before it tells
+the caller that the build succeeded, by a read or by the operation's stream. **Whoever reads the success restores what was built.**
 
 ## Warm profiles
 
@@ -268,14 +363,18 @@ A tenant declares its own warm stock: `PUT /v1/warm-profiles/{profile_id}` sets 
 | Rule | Value |
 |---|---|
 | Source | `boot` (template, optional `vcpus`, `mem_mib`) or `restore` (template only: the version's startup checkpoint) |
-| Template | A registered template the tenant may read; a bare name is refused |
+| Template | A registered template the tenant may read (else `404`); a bare name is refused. A restore profile may come before its checkpoint is built |
+| Size | A boot's size, or the defaults where it names none, within the tenant's plan; a resizable boot is refused, since no create takes resizable stock |
 | Profiles per tenant | At most 8, one per source text |
-| Budget | The sum of counts at most the tenant's quota limit (or its running limit with quota off), checked in the API server and again in the store transaction |
-| Network | A network input with its DNS servers, resolved under the tenant's authority; the stock runs under it, and a create of the profile's source that names no network gets it |
+| Budget | The sum of counts at most the tenant's quota limit (or its running limit with quota off). The API server names the budget in every write, and the store's transaction checks it |
+| Network | A network input with its DNS servers, resolved under the tenant's authority, with the default network's egress mode and adapter profile; the stock runs under it, and a create whose source is written as the profile's is gets it where it names none ([contracts/api/sandboxes.md](../contracts/api/sandboxes.md#create)) |
+
+The API server checks each rule before it asks the store, and a refusal names the field.
 
 A tenant over a lowered budget may still lower a count. The policy snapshot delivers profiles and warm views to every replica, so a create
 finds them with no store read. `GET /v1/warm-profiles` answers each profile with `ready`, `creating`, `frozen_ready`, `frozen_creating` (as the
-replica last heard the nodes) and `last_failure`.
+replica last heard the nodes) and `last_failure`, with the time it was first told: the same reason and message again
+change nothing, so a profile that fails in every round moves the policies' revision once.
 
 ### Building and retiring stock
 
@@ -288,32 +387,42 @@ A stock create acquires quota as any create does, is placed best effort (one dir
 [calm](scheduling.md#acquisition)), ranked so that a node at its warm ceiling comes last and the least stock of the key first (counting this replica's own picks and takes that no
 report shows yet), and a node past its ceiling refuses `warm_ceiling`. Under pressure a stock create answers `capacity_unavailable` (stock waits for a calm
 cell). The controller retires surplus by ID only, from a fresh listing (at most 1,024 a listing, 64 IDs a kill), and a node ends a sandbox only
-while it is unclaimed idle stock ([node/warm-stock.md](../node/warm-stock.md#warm-kill)).
+while it is unclaimed idle stock ([node/warm-stock.md](../node/warm-stock.md#warm-kill)). A listing asks the nodes that drain as well: no take is sent to them, so only the controller ends what they hold.
+
+**A stock create is one build per operation on one replica.** The controller asks again under the same operation when it did not get the
+answer. A repeat joins the build that runs, or for 120 s is given the end of the build that ran, so it places nothing and charges nothing;
+the build outlives the call that asked for it. A repeat at another replica may build one more, which the controller retires in its next
+round. A create or a resolve of a source that no profile of the replica's snapshot has is refused as a conflict: a key computed without the
+profile's network would name stock the profile does not keep.
 
 ## The take-first create path
 
 The create route asks for a take before it acquires quota or queues a placement operation; a take calls no Redis and calls the store only for
-network-policy references the catalog does not hold yet.
+network-policy references the replica does not hold yet.
 
-1. Skip the take when `delivery.warm` is `never`, the source restores a named checkpoint, no profile of the tenant names the template, the create
-asks to be resizable, or no node reports idle stock of the tenant. A create that names no network gets the network of the profile whose source
-it is, else the deployment's default.
+1. Skip the take when `delivery.warm` is `never`, the source restores a named checkpoint, the create names a bare template or asks to be
+resizable, no profile of the tenant covers the create, or no node reports idle stock of the tenant.
 
 2. Authorize the tenant's epoch and validate the request as a create; skip when it sets `env` without `restart_application`.
 
-3. Resolve the source from the warm views; bind the request's live mounts to the version's slots (a failure skips the take).
+3. Resolve the source, once for the take and the start; bind the request's live mounts to the version's slots (a failure skips the take).
+**A profile covers a create that resolves to the same start**: the same version of the template and, for a boot, the same size, whatever text
+either was written with. The one written as the create is comes first.
 
-4. Derive the warm key under the covering profile's network, class and limits: a take matches stock of the create's own class and limits only.
+4. Derive the warm key from that start, under the covering profile's network, class and limits: a take matches stock of the create's own class
+and limits only, and never stock of another version.
 
 5. Try running stock, then frozen stock, on nodes not draining that report idle stock of the key and have room for each live mount's provider.
 
-6. Both tiers share one deadline: a quarter of the caller's remaining time, at most 3 s, plus a declared synchronous after-restore hook (an explicit
-application restart uses the caller's remaining budget).
+6. Bound the take by what it does. A plain take has a quarter of the caller's remaining time, at most 3 s. A take that runs a synchronous
+after-restore hook (of stock restored from a checkpoint, and of all frozen stock, which its take restores) has the hook's timeout and 10 s
+more. An explicit application restart has all the time left: the caller asked for the work. After a node accepted such a take no second node
+is asked, and with less than 1 s left the create ends `capacity_unavailable`, retryable.
 
 7. Send `TakeWarm` with the create's operation ID to the best node that reported within its freshness (traffic served first, fewest recent faults,
 lowest pressure; a key many nodes hold is sampled); on `no_warm` or a refusal ask the next, twice at most.
 
-8. On success, check the handover (tenant, node tag, served from warm, running), publish the directory entry `taken`, seed a refill, and answer
+8. On success, pass the handover through the [fence](../lifecycle/create.md#the-fence-between-a-nodes-answer-and-the-caller), publish the directory entry, seed a refill, and answer
 `served_from: warm`. Where no node took a sandbox, go on as an ordinary create under the same operation.
 
 A take a node refuses as `forbidden` ends the create with that answer: nothing is placed. A take sent and not answered ends there: no other node and no other tier is asked. The create goes on under **an operation of its own**, and the

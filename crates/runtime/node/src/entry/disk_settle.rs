@@ -338,10 +338,14 @@ impl<D: Driver + 'static> Engine<D> {
             if !whole {
                 return Ok(Settled::Waiting);
             }
+            let asked = crate::entry::remote::FetchFor {
+                operation: OperationId::new_create(),
+                budget: SETTLE_FETCH_BUDGET,
+                reader: crate::node_tenant()?,
+                cancel: &crate::subsystems::CancelFlag::new(),
+            };
             let sealing = self.fetch_closure_as(
-                OperationId::new_create(),
-                SETTLE_FETCH_BUDGET,
-                crate::node_tenant()?,
+                asked,
                 &pushed.remote,
                 &pushed.disks,
                 crate::entry::RootSet {

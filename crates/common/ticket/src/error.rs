@@ -224,6 +224,15 @@ pub enum KeyError {
         location: Location,
     },
 
+    #[snafu(display(
+        "a forwarded metadata key file holds one key, or the new one and below it the old one: {found}"
+    ))]
+    ForwardingKeys {
+        found: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("two ticket keys have the key ID {kid}"))]
     DuplicateKeyId {
         kid: KeyId,
@@ -262,15 +271,22 @@ impl ErrorExt for KeyError {
 #[derive(Snafu)]
 #[snafu(visibility(pub(crate)))]
 pub enum IssueError {
-    #[snafu(display("a ticket lifetime is 1 to 86400 seconds, not {ttl_secs}"))]
+    #[snafu(display("a ticket of this kind lives {min_secs} to 86400 seconds, not {ttl_secs}"))]
     Lifetime {
         ttl_secs: u32,
+        min_secs: u32,
         #[snafu(implicit)]
         location: Location,
     },
 
-    #[snafu(display("an ingress ticket names a port from 1 to 65535"))]
-    IngressPort {
+    #[snafu(display("a ticket names a port from 1 to 65535"))]
+    Port {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("port 49983 is the SDK daemon's: an ingress ticket opens it"))]
+    DaemonPort {
         #[snafu(implicit)]
         location: Location,
     },

@@ -9,12 +9,17 @@ publish.workspace = true
 
 [dependencies]
 agentrun-error.workspace = true
+agentrun-metrics.workspace = true
+agentrun-secret-file.workspace = true
+ahash.workspace = true
 arc-swap.workspace = true
+parking_lot.workspace = true
 axum.workspace = true
+h2.workspace = true
 http.workspace = true
 hyper = { workspace = true, features = ["client", "http2"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http2", "tokio"] }
-libc.workspace = true
+ipnet.workspace = true
 rustls.workspace = true
 snafu.workspace = true
 tokio.workspace = true
@@ -30,6 +35,7 @@ hyper = { workspace = true, features = ["server", "http1", "http2"] }
 hyper-util = { workspace = true, features = ["server", "server-auto", "http1", "http2", "tokio"] }
 rcgen.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

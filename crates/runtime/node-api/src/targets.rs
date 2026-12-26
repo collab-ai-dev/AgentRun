@@ -2,8 +2,9 @@
 //! complete set of registered templates, toolkits and tools images the node should hold.
 //!
 //! A push is invalid with a fence or revision of 0 or more than 1,024 templates. It is accepted
-//! when its fence is above the accepted one, or equal with a higher revision; otherwise it is a
-//! conflict and nothing changes. Each template may be refused on its own, checked in order:
+//! when its fence is above the accepted one, or equal with a higher revision. The accepted push
+//! itself, sent again because its answer was lost, is answered as it was the first time; any
+//! other is a conflict and nothing changes. Each template may be refused on its own, checked in order:
 //! `duplicate`, `backend_not_linked`, `origin_not_read`; a refused entry never blocks the others.
 //! A template leaving the set is not evicted for it, and a node that hears nothing keeps its last
 //! set. A start of a template the set names pulls it as any registered start does: no wait is
@@ -12,6 +13,7 @@
 
 use agentrun_error::InternalCode;
 use agentrun_internal_api::models as internal;
+use sha2::{Digest, Sha256};
 
 use crate::error::{NodeApiError, Result};
 
@@ -24,6 +26,15 @@ pub struct Targets {
     fence: u64,
     revision: u64,
     accepted: Vec<internal::RegisteredTemplateRef>,
+    /// The digest of the accepted push, and what was refused of it.
+    digest: [u8; 32],
+    refused: Vec<internal::TemplateTargetRefusal>,
+}
+
+/// What tells two pushes of one fence and revision apart.
+fn digest(push: &internal::TemplateTargetPush) -> Result<[u8; 32]> {
+    let bytes = serde_json::to_vec(push).map_err(|e| NodeApiError::invalid(e.to_string()))?;
+    Ok(Sha256::digest(bytes).into())
 }
 
 impl Targets {
@@ -44,6 +55,11 @@ impl Targets {
             return Err(NodeApiError::invalid(format!(
                 "a push names at most {MAX_TEMPLATES} templates"
             )));
+        }
+        let digest = digest(&push)?;
+        let is_same = push.fence == self.fence && push.revision == self.revision;
+        if is_same && digest == self.digest {
+            return Ok(self.acknowledged());
         }
         let advances =
             push.fence > self.fence || (push.fence == self.fence && push.revision > self.revision);
@@ -82,11 +98,16 @@ impl Targets {
         self.fence = push.fence;
         self.revision = push.revision;
         self.accepted = accepted;
-        Ok(internal::TemplateTargetAck {
+        (self.digest, self.refused) = (digest, refused);
+        Ok(self.acknowledged())
+    }
+
+    fn acknowledged(&self) -> internal::TemplateTargetAck {
+        internal::TemplateTargetAck {
             accepted_fence: self.fence,
             accepted_revision: self.revision,
-            refused,
-        })
+            refused: self.refused.clone(),
+        }
     }
 
     /// The templates the accepted set names.

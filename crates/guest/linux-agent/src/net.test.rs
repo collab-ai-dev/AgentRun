@@ -95,7 +95,7 @@ fn link_changes_become_their_requests() {
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn the_network_init_is_refused_off_linux() {
-    assert!(run(&plan(None)).is_err());
+    assert!(run(&plan(None), ResolverFile::default()).is_err());
 }
 
 #[test]
@@ -319,4 +319,73 @@ fn the_resolver_file_replaces_a_link() {
         b"old",
         "the link's target is kept"
     );
+}
+
+/// The resolver file of the guest that `cmdline` boots.
+fn resolver_of(cmdline: &str) -> ResolverFile {
+    let boot = format!(
+        "init=/agentrun/init agentrun_root=block:/dev/vdb agentrun_lower=/dev/vdc {cmdline}"
+    );
+    ResolverFile::of(&BootArguments::parse(&boot).unwrap())
+}
+
+/// A sentry guest's own root is read-only and has no `/etc`: a file written there would fail its
+/// boot, and its workload would not see it.
+#[test]
+fn a_sentry_guest_s_resolver_file_is_in_the_tenant_s_tree() {
+    assert_eq!(resolver_of(""), ResolverFile::default());
+    let tree = |owner| ResolverFile {
+        root: "/run/agentrun-tenant".to_owned(),
+        owner,
+    };
+    assert_eq!(resolver_of("aspace=on"), tree(None));
+    assert_eq!(
+        resolver_of("aspace=on agentrun_sentry_userns=on"),
+        tree(Some(100_000))
+    );
+}
+
+#[test]
+fn the_tree_s_resolver_file_is_written_within_the_tree() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    let dir = tempfile::tempdir().unwrap();
+    let at = |path: &str| dir.path().join(path);
+    // As the tests' own user, who may give a file to itself.
+    let me = std::fs::metadata(dir.path()).unwrap().uid();
+    let tree = |name: &str| ResolverFile {
+        root: at(name).to_str().unwrap().to_owned(),
+        owner: None,
+    };
+    for name in ["bare", "shipped", "linked", "outward"] {
+        std::fs::create_dir(at(name)).unwrap();
+    }
+
+    // An image with no /etc gets one.
+    tree("bare").write("one").unwrap();
+    assert_eq!(std::fs::read(at("bare/etc/resolv.conf")).unwrap(), b"one");
+    assert_eq!(std::fs::metadata(at("bare/etc")).unwrap().uid(), me);
+    tree("bare").write("two").unwrap();
+    assert_eq!(std::fs::read(at("bare/etc/resolv.conf")).unwrap(), b"two");
+
+    // The file of an image is written, a link in its place is replaced.
+    std::fs::create_dir(at("shipped/etc")).unwrap();
+    std::fs::write(at("shipped/etc/resolv.conf"), "longer than the new text").unwrap();
+    tree("shipped").write("new").unwrap();
+    assert_eq!(
+        std::fs::read(at("shipped/etc/resolv.conf")).unwrap(),
+        b"new"
+    );
+    std::fs::create_dir(at("linked/etc")).unwrap();
+    std::fs::write(at("secret"), "kept").unwrap();
+    symlink(at("secret"), at("linked/etc/resolv.conf")).unwrap();
+    tree("linked").write("new").unwrap();
+    assert_eq!(std::fs::read(at("linked/etc/resolv.conf")).unwrap(), b"new");
+    assert_eq!(std::fs::read(at("secret")).unwrap(), b"kept");
+
+    // An /etc that is a link could lead out of the tree: nothing is written.
+    std::fs::create_dir(at("host-etc")).unwrap();
+    symlink(at("host-etc"), at("outward/etc")).unwrap();
+    tree("outward").write("new").unwrap();
+    assert!(!at("host-etc/resolv.conf").exists());
 }

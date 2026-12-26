@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The six census workloads `kernel-rules-probe`, `kernel-rules2-probe`, `cred-probe`, `race-probe`, `ptrace-fault-probe` and `cputime-probe`: each check, its call and the guest kernel's answer, for rules of Linux that a user-space kernel must keep in its own code |
 | Owner area | sentry |
 | Depends on | [sentry/census-probes.md](census-probes.md), [sentry/gates.md](gates.md#the-census), [census/workloads.tsv](census/workloads.tsv), [census/known-differences.tsv](census/known-differences.tsv) |

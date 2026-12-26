@@ -445,7 +445,14 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<StartupCheckpoint> {
         let core = &self.core;
         core.check_alive()?;
+        // Read before the template is looked for: a registration that ends between the two is seen.
+        let registering = core.registering.lock().contains(template);
         if core.assembly.resolve_template(template).is_err() {
+            if registering {
+                return Err(EngineError::recovering(format!(
+                    "template {template} of the node file is being registered: retry once it is held"
+                )));
+            }
             return Err(EngineError::TemplateNotFound {
                 template: template.to_owned(),
                 location: snafu::location!(),

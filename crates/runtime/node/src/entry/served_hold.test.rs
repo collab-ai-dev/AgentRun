@@ -162,7 +162,7 @@ fn a_served_closure_s_chains_are_fetched_whole_by_their_grants_and_held_after() 
         *chain.as_bytes(),
         *closure.memory.as_ref().unwrap().document.as_bytes()
     );
-    assert!(agentrun_publication::memory::holds_whole(&store, chain, 0).unwrap());
+    assert!(agentrun_publication::memory::holds_whole(&store, chain).unwrap());
     // The disk's document is in the store, and the layer it names beside it.
     let document = held.disk(1).unwrap();
     let decoded = DiskChainDocument::decode(&std::fs::read(document).unwrap()).unwrap();
@@ -257,7 +257,7 @@ fn a_closure_imported_from_a_peer_is_held_from_the_node_s_own_stores_and_asks_no
     }
     assert!(node.remote.objects.lock().is_empty());
     let held = hold_served(core, &closure, tenant(), u64::MAX).unwrap();
-    assert!(agentrun_publication::memory::holds_whole(&store, held.memory.unwrap(), 0).unwrap());
+    assert!(agentrun_publication::memory::holds_whole(&store, held.memory.unwrap()).unwrap());
     assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 0);
     // What the store holds stands without the store it was linked from.
     std::fs::remove_dir_all(&installed).unwrap();

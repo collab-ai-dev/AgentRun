@@ -63,13 +63,29 @@ fn mock_binary(listens: bool) -> &'static Path {
                 std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
                 std::fs::rename(&staged, &path).unwrap();
             }
-            let _ = Command::new(&path)
-                .arg("--warm")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .unwrap();
+            // A test beside this one may have forked while the script was open for writing: until
+            // its child runs a program of its own, the script runs nowhere.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let warm = Command::new(&path)
+                    .arg("--warm")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                match warm {
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    ran => {
+                        ran.unwrap();
+                        break;
+                    }
+                }
+            }
             path
         };
         (write("listening", LISTENING), write("silent", SILENT))

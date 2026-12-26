@@ -14,6 +14,7 @@ info:
     answer 404.
 security:
   - {e2bApiKey: []}
+x-agentrun-callers: [tenant]
 paths:
   /sandboxes:
     post:
@@ -96,6 +97,36 @@ paths:
         "400": {$ref: "#/components/responses/BadRequest"}
         "401": {$ref: "#/components/responses/Unauthenticated"}
         "403": {$ref: "#/components/responses/Forbidden"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+    post:
+      operationId: createSandboxV2
+      summary: Create a sandbox, as a later SDK release asks for it
+      description: |
+        `createSandbox` under the path that the SDK sends its creates to from a release between 2.46.4 and 2.53.1 on. A
+        timeout that is absent is 300 s. An `Idempotency-Key` is not read: a retry creates another sandbox.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/NewSandbox"}
+      responses:
+        "201":
+          description: Ready.
+          headers:
+            RateLimit-Limit: {$ref: "#/components/headers/RateLimitLimit"}
+            RateLimit-Remaining: {$ref: "#/components/headers/RateLimitRemaining"}
+            RateLimit-Reset: {$ref: "#/components/headers/RateLimitReset"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Sandbox"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
         "429": {$ref: "#/components/responses/TooManyRequests"}
         "500": {$ref: "#/components/responses/ServerError"}
         "503": {$ref: "#/components/responses/Unavailable"}
@@ -214,6 +245,48 @@ paths:
         "429": {$ref: "#/components/responses/TooManyRequests"}
         "500": {$ref: "#/components/responses/ServerError"}
         "503": {$ref: "#/components/responses/Unavailable"}
+  /v2/sandboxes/{sandboxID}/connect:
+    post:
+      operationId: connectSandboxV2
+      summary: Connect to a sandbox, as a later SDK release asks for it
+      description: |
+        `connectSandbox` under the path that the SDK connects by from a release between 2.46.4 and 2.53.1 on. A timeout
+        that is absent is 300 s.
+      parameters:
+        - {$ref: "#/components/parameters/SandboxId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ConnectSandboxV2"}
+      responses:
+        "200":
+          description: The sandbox was running.
+          headers:
+            RateLimit-Limit: {$ref: "#/components/headers/RateLimitLimit"}
+            RateLimit-Remaining: {$ref: "#/components/headers/RateLimitRemaining"}
+            RateLimit-Reset: {$ref: "#/components/headers/RateLimitReset"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Sandbox"}
+        "201":
+          description: The sandbox was resumed.
+          headers:
+            RateLimit-Limit: {$ref: "#/components/headers/RateLimitLimit"}
+            RateLimit-Remaining: {$ref: "#/components/headers/RateLimitRemaining"}
+            RateLimit-Reset: {$ref: "#/components/headers/RateLimitReset"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Sandbox"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
   /sandboxes/{sandboxID}/timeout:
     post:
       operationId: setSandboxTimeout
@@ -284,6 +357,7 @@ components:
       type: apiKey
       in: header
       name: X-API-Key
+      x-agentrun-roles: [tenant]
       description: |
         `e2b_` followed by 64 lower-case hexadecimal digits: one key per tenant, which authorizes exactly what the
         tenant's bearer token authorizes, under the same credential epoch. A missing or unknown key answers 401; a
@@ -375,6 +449,16 @@ components:
           minimum: 0
           maximum: 4294967295
           description: Seconds from now; 0 changes nothing. At most 604,800 where it extends.
+    ConnectSandboxV2:
+      type: object
+      additionalProperties: false
+      properties:
+        timeout:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+          default: 300
+          description: Seconds from now; 0 changes nothing. At most 604,800 where it extends.
     EnvVars:
       type: object
       maxProperties: 128
@@ -391,7 +475,7 @@ components:
         message: {type: string}
     ListedSandbox:
       type: object
-      required: [templateID, sandboxID, clientID, startedAt, endAt, cpuCount, memoryMB, diskSizeMB, metadata, state, envdVersion]
+      required: [templateID, sandboxID, clientID, startedAt, endAt, cpuCount, memoryMB, diskSizeMB, metadata, state, envdVersion, pausedRetentionSeconds, expiresAt]
       properties:
         templateID: {type: string, description: The template version's artifact ID.}
         sandboxID: {type: string}
@@ -406,6 +490,11 @@ components:
         metadata: {$ref: "#/components/schemas/SandboxMetadata"}
         state: {$ref: "#/components/schemas/SandboxState"}
         envdVersion: {type: string, description: The SDK daemon release of the tools the sandbox runs.}
+        pausedRetentionSeconds:
+          type: [integer, "null"]
+          minimum: 1
+          description: Always null, which a later SDK release requires; a paused sandbox is never deleted by its age.
+        expiresAt: {type: [string, "null"], description: "Always null: no paused sandbox has a time at which it is deleted."}
     ListedSandboxes:
       type: array
       items: {$ref: "#/components/schemas/ListedSandbox"}
@@ -437,7 +526,7 @@ components:
         allow_internet_access: {type: boolean, description: False closes egress as a deny of `0.0.0.0/0` does.}
         network: {$ref: "#/components/schemas/SandboxNetworkConfig"}
         metadata: {$ref: "#/components/schemas/SandboxMetadata"}
-        envVars: {$ref: "#/components/schemas/EnvVars"}
+        envVars: {$ref: "#/components/schemas/EnvVars", x-agentrun-secret: true}
         mcp: {type: object, description: Not served; refused.}
         volumeMounts:
           type: array
@@ -458,7 +547,7 @@ components:
         alias: {type: string, description: The `templateID` as the create sent it.}
         clientID: {type: string, description: Always empty.}
         envdVersion: {type: string, description: The SDK daemon release.}
-        envdAccessToken: {type: string, description: A data-plane ticket for port 49983; it expires after 24 h.}
+        envdAccessToken: {type: string, description: A data-plane ticket for port 49983; it expires after 24 h., x-agentrun-secret: true}
         domain: {type: string, description: The SDK domain.}
     SandboxAutoResumeConfig:
       type: object
@@ -468,7 +557,7 @@ components:
         enabled: {type: boolean, description: Whether traffic resumes the paused sandbox.}
     SandboxDetail:
       type: object
-      required: [templateID, sandboxID, clientID, startedAt, endAt, cpuCount, memoryMB, diskSizeMB, metadata, state, envdVersion, envdAccessToken, domain, lifecycle]
+      required: [templateID, sandboxID, clientID, startedAt, endAt, cpuCount, memoryMB, diskSizeMB, metadata, state, envdVersion, envdAccessToken, domain, lifecycle, pausedRetentionSeconds, expiresAt]
       properties:
         templateID: {type: string, description: The template version's artifact ID.}
         sandboxID: {type: string}
@@ -481,9 +570,14 @@ components:
         metadata: {$ref: "#/components/schemas/SandboxMetadata"}
         state: {$ref: "#/components/schemas/SandboxState"}
         envdVersion: {type: string}
-        envdAccessToken: {type: string, description: A fresh data-plane ticket for port 49983.}
+        envdAccessToken: {type: string, description: A fresh data-plane ticket for port 49983., x-agentrun-secret: true}
         domain: {type: string}
         lifecycle: {$ref: "#/components/schemas/SandboxLifecycle"}
+        pausedRetentionSeconds:
+          type: [integer, "null"]
+          minimum: 1
+          description: Always null, which a later SDK release requires; a paused sandbox is never deleted by its age.
+        expiresAt: {type: [string, "null"], description: "Always null: no paused sandbox has a time at which it is deleted."}
     SandboxLifecycle:
       type: object
       required: [autoResume, onTimeout]

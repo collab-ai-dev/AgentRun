@@ -14,19 +14,63 @@ trusted_proxy_cidrs = []
 ticket_keys = [{ kid = "cell-a-1", public_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }]
 # The key the ingress signs forwarded metadata with, which each node checks.
 metadata_key_file = "/etc/agentrun-ingress/forwarding.key"
+# Requests and tunnels in hand at once whose ticket passed. Once half of them are open a tenant has at
+# most a quarter: `tenant_share_from_percent` and `tenant_share_percent`, 100 for a cell of one
+# tenant. One sandbox has at most `max_connections_per_sandbox`.
 max_connections = 16384
-handshake_timeout_ms = 5000
-owner_connect_timeout_ms = 1000
+tenant_share_percent = 25
+tenant_share_from_percent = 50
+max_connections_per_sandbox = 1024
+# Connections of clients, idle ones included; the next ones wait. The process may need as many open
+# files, one more for each of `max_connections` and 1,024 besides, or it refuses to start.
+max_client_connections = 32768
+# Those of one client address that carried no request with a valid ticket.
+max_client_connections_per_address = 256
+# A connection to an owner, its TLS handshake included. Past it nothing was sent, and the next
+# candidate is tried.
+owner_connect_timeout_ms = 300
+# The time between two pieces of an upload. Above the nodes' `stream_idle_timeout_secs`.
+request_idle_timeout_ms = 620000
+# The time from the end of a request to the head of its answer. Above the sum of a node's own waits,
+# so that the node's answer reaches the client: four times its `handshake_timeout_ms` (the route
+# before and after a wake, the dial of the guest, its forwarder's answer), 60 s for the wake, and
+# its `response_header_timeout_ms`. That is 110 s with the values nodes ship with.
+response_header_timeout_ms = 120000
+# Where browsers reach a sandbox: `<port>-<sandbox_id>.<browser_domain>`, a site of its own for each
+# port. Needs a wildcard DNS name and certificate, and a domain that serves nothing else. Without it
+# a browser takes the pages of all sandboxes for one site, and one reads what another shows.
+# browser_domain = "apps.cell-a.example.net"
+# How long a client's connection stays open between two requests. A balancer or proxy in front keeps
+# its idle connections to the ingress for less, or it sends requests into closed ones.
+client_idle_timeout_secs = 75
+# How long an answer or a WebSocket stays open without a byte either way; 0 waits for ever. Above the
+# nodes' `stream_idle_timeout_secs`. An event stream has to send something in this time.
+relay_idle_timeout_secs = 620
+# A stop: the replica answers `/readyz` with 503 and serves on for `lame_duck_secs`, longer than the
+# balancer takes to notice; then it takes no request and lets relays finish for `drain_secs`. The
+# whole stop lasts up to 3 s more than both together.
+lame_duck_secs = 5
 drain_secs = 10
 clock_skew_secs = 30
 
 [control_plane]
 endpoints = ["https://api-0.cell-a.example.net:8443", "https://api-1.cell-a.example.net:8443"]
 service_token_file = "/etc/agentrun-ingress/service.token"
-node_table_refresh_secs = 10
+# The last node table: a replica that restarts while no API server answers routes by it. Required.
+node_table_file = "/var/lib/agentrun-ingress/nodes.json"
+node_table_refresh_secs = 30
 unknown_tag_refresh_ms = 1000
 route_cache_entries = 65536
-lookup_timeout_ms = 1000
+# One question to the API servers, however many of them it asks.
+lookup_timeout_ms = 2000
+
+# Where the owners may be: each states its address itself, and the requests of tenants with their
+# tickets go there. By default TLS is needed where every one of `endpoints` is `https`, and loopback,
+# link-local and multicast addresses are refused; `allowed_cidrs` names the networks of the nodes in
+# their place.
+[node_addresses]
+require_tls = true
+# allowed_cidrs = ["10.0.0.0/8"]
 
 # Where the ingress writes its metrics beside serving them on `--metrics-listen`: once when it
 # stops, to `exit_file`, whose last text is kept with `.last` added to its name; and, where

@@ -206,10 +206,10 @@ fn the_remote_process_s_threads_peer_limits_and_identity_have_their_defaults_and
     let r = RemoteSettings::default();
     assert_eq!((r.serving_threads, r.background_threads), (16, 2));
     for threads in [0, REMOTE_THREADS_MAX + 1] {
-        let mut v = r;
+        let mut v = r.clone();
         v.serving_threads = threads;
         assert_eq!(keys(|c| v.check(c)), vec!["remote.serving_threads"]);
-        let mut v = r;
+        let mut v = r.clone();
         v.background_threads = threads;
         assert_eq!(keys(|c| v.check(c)), vec!["remote.background_threads"]);
     }
@@ -283,4 +283,31 @@ fn the_metrics_listener_is_an_ip_address_and_port() {
     let r: RemoteSettings = toml::from_str("metrics_listen = \"[::1]:9100\"").unwrap();
     assert_eq!(r.metrics_listen.to_string(), "[::1]:9100");
     assert!(toml::from_str::<RemoteSettings>("metrics_listen = \"localhost:9100\"").is_err());
+}
+
+#[test]
+fn a_metrics_listener_that_other_hosts_reach_has_a_token_or_is_said_to_be_open() {
+    let refused = |text: &str| {
+        let r: RemoteSettings = toml::from_str(text).unwrap();
+        let n: crate::NetworkSettings = toml::from_str(text).unwrap();
+        let (remote, network) = (keys(|c| r.check(c)), keys(|c| n.check(c)));
+        let sections = [("remote", &remote), ("network", &network)];
+        for (section, keys) in sections {
+            let key = format!("{section}.metrics_token_file");
+            assert!(keys.iter().all(|k| *k == key), "{text}: {keys:?}");
+        }
+        assert_eq!(remote.len(), network.len(), "{text}");
+        remote.len()
+    };
+    let exposed = "metrics_listen = \"10.0.0.7:9100\"\n";
+    let token = "metrics_token_file = \"/etc/agentrun/scraper.token\"\n";
+    let open = "metrics_open = true\n";
+    for held in ["", token, open] {
+        assert_eq!(refused(held), 0, "{held}");
+    }
+    assert_eq!(refused(exposed), 1);
+    assert_eq!(refused(&format!("{exposed}{token}")), 0);
+    assert_eq!(refused(&format!("{exposed}{open}")), 0);
+    assert_eq!(refused(&format!("{exposed}{token}{open}")), 1);
+    assert_eq!(refused("metrics_token_file = \"scraper.token\""), 1);
 }

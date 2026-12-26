@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Register. Proposed target design; no implementation exists. |
+| Status | Register. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The gaps the VMM backends, the runs on real KVM, the VMM process pool and the guest agent met, with the reading each took |
 | Owner area | decisions |
 | Depends on | [decisions/open-questions.md](open-questions.md), [decisions/register.md](register.md) |
@@ -57,6 +57,13 @@ nothing either). Firecracker's virtio-mmio devices take wired SPIs and lose none
 **Reading taken**: a limit of the nested host, below the node and the VMM; Cloud Hypervisor on aarch64 stays not
 qualified ([vmm/host-qualification.md](../vmm/host-qualification.md#supported-hosts)), and the node's Cloud Hypervisor
 scenarios wait for an x86_64 or bare-metal aarch64 host.
+
+**A guest above 1 GiB is slow there** (2026-12-25, the same host): a cold start takes 1.8 s with 512 MiB, 2.2 s with 1,024,
+22 s with 1,536 and 25 s with 2,048. A plain Firecracker with the same kernel, no drive and no node shows the same: the kernel
+reaches its end in 1.6 s of its own clock with 1,024 MiB and in 11.1 s with 2,048, slower by as much at every step, with few
+exits. Neither DAMON reclaim nor the order of free page reports changes it. **Reading taken**: a cost of the outer hypervisor.
+Measure starts on that host with guests of at most 1 GiB (`AGENTRUN_ACCEPTANCE_LEVELS_MEM_MIB`), and none of its times is
+authoritative.
 
 ## Found while running the acceptance scenarios on real KVM
 
@@ -452,7 +459,8 @@ a proof that only booted a VM with a read-only pmem device over a 2 MiB loop dev
 Apple M3, Linux 7.0 as the guest's hypervisor), where a guest that runs a program from a read-only pmem device mounted with DAX ends
 its VMM: `KVM_RUN` fails with `ENOSYS` ("KVM failed to emulate an instruction") at the first exec from the device. The same image runs
 without DAX, and with DAX over a writable pmem device. A lower image is shared by every guest over it, so it is never attached
-writable. **Reading taken**: the proof boots a guest from the tools drive attached as a read-only pmem device over a loop device,
+writable. The access is the guest kernel's `IC IVAU` on a page no stage 2 entry maps, which the VMM now skips
+([vmm/firecracker.md](../vmm/firecracker.md#cache-maintenance-on-read-only-memory)). **Reading taken**: the proof boots a guest from the tools drive attached as a read-only pmem device over a loop device,
 mounted with DAX; the guest's init, run from the device, runs one more program from it and exits, the kernel reboots, and the VMM
 must exit cleanly within 30 s. Both capabilities take that answer, since a served image as pmem is mapped the same way; a node with
 no tools drive runs no such proof and attaches no pmem. Its answer is kept under a name of its own, so an answer an earlier proof kept

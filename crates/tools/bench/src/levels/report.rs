@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::host::{Pressure, StallPpm};
 use crate::levels::args::Level;
 use crate::levels::baseline::Comparison;
+use crate::levels::churn::ChurnFigures;
 use crate::levels::metrics::PhaseDelta;
 
 /// The report's schema.
@@ -81,6 +82,17 @@ pub struct BurstFigures {
     pub rate_per_sec: Option<f64>,
     /// The process pool's ready processes before the burst, where the metrics were read.
     pub pool_available_at_start: Option<f64>,
+}
+
+/// What a run's creates came to, warm-up and builds included.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateCounts {
+    /// Creates that answered a sandbox.
+    pub answered: u64,
+    /// Creates the service refused: it answered that it would not serve them, now or at all.
+    pub refused: u64,
+    /// Creates with any other end: no answer, or an answer that says something broke.
+    pub failed: u64,
 }
 
 /// The density level's figures: the host's available memory each idle sandbox gave up.
@@ -153,6 +165,13 @@ pub struct LevelReport {
     pub stocks_at_start: BTreeMap<String, f64>,
     /// How the measured creates were served: `warm`, `snapshot`, `template`.
     pub served_from: BTreeMap<String, u64>,
+    /// What the level's own creates came to.
+    pub creates: CreateCounts,
+    /// What the creates of `--origin-template` beside the level came to, where any ran.
+    pub beside: Option<CreateCounts>,
+    /// The error that ended the run before it measured what it was asked: no figure of such a
+    /// report counts.
+    pub failure: Option<String>,
     /// The snapshot the snapshot or fanout level built and restored.
     pub snapshot: Option<String>,
     /// The p50 the level aims at, in milliseconds, and whether the run's met it.
@@ -160,6 +179,8 @@ pub struct LevelReport {
     pub target_met: Option<bool>,
     /// The density level's figures.
     pub density: Option<DensityFigures>,
+    /// The churn level's figures.
+    pub churn: Option<ChurnFigures>,
     /// The arrival level's figures, by offered rate.
     pub rates: BTreeMap<String, RateFigures>,
     /// The judgement of `--baselines`, where named.
@@ -273,6 +294,13 @@ pub fn text(report: &LevelReport) -> String {
                 .join(", ")
         ));
     }
+    lines.push(counts_line("creates", &report.creates));
+    if let Some(beside) = &report.beside {
+        lines.push(counts_line("creates beside the level", beside));
+    }
+    if let Some(failure) = &report.failure {
+        lines.push(format!("  the run failed: {failure}"));
+    }
     if let Some(density) = &report.density {
         lines.push(format!(
             "  density: {:.1} MiB a sandbox (p50 of {} batch(es) of {}){}",
@@ -319,6 +347,13 @@ pub fn text(report: &LevelReport) -> String {
         lines.push(format!("  note: {note}"));
     }
     lines.join("\n")
+}
+
+fn counts_line(what: &str, counts: &CreateCounts) -> String {
+    format!(
+        "  {what}: {} answered, {} refused, {} failed",
+        counts.answered, counts.refused, counts.failed
+    )
 }
 
 #[cfg(test)]

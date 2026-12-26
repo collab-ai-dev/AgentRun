@@ -2,7 +2,10 @@
 //! It is kept in a file with no durability barrier, so a restart routes by it before the first
 //! refresh; a file that cannot be read is passed over.
 
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use agentrun_identity::NodeTag;
 use agentrun_internal_api::boundary;
@@ -21,8 +24,8 @@ pub fn normalize_origin(url: &str) -> Option<String> {
 /// The table: tag to origin, and origin to tag.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NodeTable {
-    by_tag: ahash::AHashMap<NodeTag, String>,
-    by_origin: ahash::AHashMap<String, NodeTag>,
+    by_tag: ahash::AHashMap<NodeTag, Arc<str>>,
+    by_origin: ahash::AHashMap<Arc<str>, NodeTag>,
     nodes: Vec<DataPlaneNode>,
     skipped: usize,
 }
@@ -40,16 +43,28 @@ impl NodeTable {
                 out.skipped += 1;
                 continue;
             };
-            out.by_tag.insert(tag, origin.clone());
-            out.by_origin.insert(origin.clone(), tag);
+            let shared: Arc<str> = Arc::from(origin.as_str());
+            out.by_tag.insert(tag, Arc::clone(&shared));
+            out.by_origin.insert(shared, tag);
             out.nodes.push(DataPlaneNode::new(tag.to_string(), origin));
         }
+        out.nodes.sort_by(|a, b| a.node_tag.cmp(&b.node_tag));
         out
     }
 
+    /// Whether `other` names the same nodes at the same origins, in whatever order it was read.
+    pub fn same_nodes(&self, other: &NodeTable) -> bool {
+        self.nodes == other.nodes
+    }
+
+    /// The nodes' origins.
+    pub fn origins(&self) -> impl Iterator<Item = &Arc<str>> {
+        self.by_origin.keys()
+    }
+
     /// The origin of the node with `tag`.
-    pub fn origin(&self, tag: NodeTag) -> Option<&str> {
-        self.by_tag.get(&tag).map(String::as_str)
+    pub fn origin(&self, tag: NodeTag) -> Option<&Arc<str>> {
+        self.by_tag.get(&tag)
     }
 
     /// The tag of the node at `origin`.
@@ -127,6 +142,8 @@ impl NodeTableFile {
         staging.push(".next");
         let staging = PathBuf::from(staging);
         std::fs::write(&staging, bytes)?;
+        // Addresses are no secret, and the desktop gateway of the host takes them from here.
+        std::fs::set_permissions(&staging, Permissions::from_mode(0o640))?;
         std::fs::rename(&staging, &self.path)
     }
 }

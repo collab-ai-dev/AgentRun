@@ -1,12 +1,34 @@
 # The collector: two replicas, one holding each origin's tenure. Shipped in `dry_run`; an operator
 # moves each origin through `observe` to `enforce` as its rollout completes.
+#
+# Before it starts, set the origin in the ConfigMap `agentrun-collector`, and fill the Secret
+# `agentrun-collector` with:
+#
+#   store.token          the token of the store's collector role
+#   nodes.tokens         each node's control token, a `node_id=token` line for each
+#   metrics-scraper.token   the token that a scraper of the metrics shows
+#   origin-credentials   the origin's credentials, as `credentials` below names them
+#   tls.crt, tls.key, ca.crt   the identity for calls to the store and the nodes
+#
+# A changed Secret or ConfigMap needs a rollout: put a digest of both into the pod template's
+# annotation `agentrun.io/configuration`.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: agentrun-collector
+type: Opaque
+data: {}
+---
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: agentrun-collector
 data:
   collector.toml: |
-    store_url = "http://agentrun-store:2671"
+    # Every setting and its reason: collector.example.toml.
+    store_url = "https://agentrun-store:2671"
+    store_token_file = "/run/agentrun-collector/secrets/store.token"
+    node_control_token_file = "/run/agentrun-collector/secrets/nodes.tokens"
 
     [collector]
     mode = "dry_run"
@@ -17,7 +39,15 @@ data:
     endpoint = "https://s3.example.internal"
     region = "us-east-1"
     bucket = "agentrun-artifacts"
-    credentials = { kind = "file", path = "/etc/agentrun-cp/secrets/origin-credentials" }
+    credentials = { kind = "file", path = "/run/agentrun-collector/secrets/origin-credentials" }
+
+    [metrics]
+    token_file = "/run/agentrun-collector/secrets/metrics-scraper.token"
+
+    [tls]
+    certificate = "/run/agentrun-collector/secrets/tls.crt"
+    key = "/run/agentrun-collector/secrets/tls.key"
+    ca = "/run/agentrun-collector/secrets/ca.crt"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -25,6 +55,10 @@ metadata:
   name: agentrun-collector
 spec:
   replicas: 2
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: agentrun-collector
@@ -34,17 +68,52 @@ spec:
         app.kubernetes.io/name: agentrun-collector
     spec:
       automountServiceAccountToken: false
+      # Longer than a whole stop, which leaves a round where it waits: the next holder takes it up.
+      terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
+        fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentrun-collector
+      initContainers:
+        # A mounted Secret is links that the pod's group may read, which no AgentRun process takes
+        # for a secret file. This copy, in memory, is files of the process's own account.
+        - name: secrets
+          image: agentrun/agentrun-collector
+          args:
+            - --install-secrets=/run/secrets-in
+            - --into=/run/agentrun-collector/secrets
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: secrets-in
+              mountPath: /run/secrets-in
+              readOnly: true
+            - name: secrets
+              mountPath: /run/agentrun-collector/secrets
       containers:
         - name: collector
-          image: agentrun/agentrun-collector:latest
+          image: agentrun/agentrun-collector
           args:
-            - --config=/etc/agentrun-cp/collector.toml
+            - --config=/etc/agentrun-collector/collector.toml
             - --worker-id=$(POD_NAME)
             - --metrics-listen=0.0.0.0:2673
           env:
@@ -52,12 +121,25 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-          envFrom:
-            - secretRef:
-                name: agentrun-collector-tokens
           ports:
             - name: metrics
               containerPort: 2673
+          # Ready while the store answers its claims of the tenure, whoever holds it: a rollout with
+          # a token that the store refuses stops at the first pod.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: metrics
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
           resources:
             requests:
               cpu: 250m
@@ -71,17 +153,49 @@ spec:
               drop: ["ALL"]
           volumeMounts:
             - name: config
-              mountPath: /etc/agentrun-cp/collector.toml
-              subPath: collector.toml
+              mountPath: /etc/agentrun-collector
               readOnly: true
             - name: secrets
-              mountPath: /etc/agentrun-cp/secrets
+              mountPath: /run/agentrun-collector/secrets
               readOnly: true
       volumes:
         - name: config
           configMap:
             name: agentrun-collector
-        - name: secrets
+        - name: secrets-in
           secret:
             secretName: agentrun-collector
-            defaultMode: 0400
+            defaultMode: 0440
+        - name: secrets
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Mi
+---
+# The metrics for the scraper alone, which shows its token too. The kubelet's probes come from
+# the pod's own node, which no policy keeps out.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agentrun-collector
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: agentrun-collector
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - port: metrics
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: agentrun-collector
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agentrun-collector

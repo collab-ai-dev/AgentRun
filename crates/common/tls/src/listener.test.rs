@@ -56,7 +56,10 @@ fn each_mode_is_refused_at_start_where_it_cannot_serve() {
 fn the_standard_bounds_hold() {
     let settings = ListenerSettings::new(ListenerMode::Tls, PeerCertificates::WherePresented);
     assert_eq!(settings.handshakes, 256);
-    assert_eq!(settings.handshake_timeout, Duration::from_secs(10));
+    assert_eq!(settings.waiting, 4_096);
+    assert_eq!(settings.waiting_per_address, 64);
+    assert_eq!(settings.hello_timeout, Duration::from_secs(5));
+    assert_eq!(settings.handshake_timeout, Duration::from_secs(3));
     assert_eq!(settings.queue, 1_024);
     assert_eq!(settings.accept_backoff, Duration::from_millis(50));
     assert_eq!(

@@ -108,6 +108,31 @@ async fn a_wait_dials_again_until_the_port_listens() {
     );
 }
 
+/// A server with a short queue that stands still for a moment: the kernel drops the first SYN of a
+/// connection that found the queue full, and sends another a second later.
+#[tokio::test]
+async fn a_port_whose_queue_was_full_for_a_moment_is_reached() {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(1).unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut queued = Vec::new();
+    while let Ok(stream) = timeout(Duration::from_millis(200), TcpStream::connect(address)).await {
+        queued.push(stream.unwrap());
+        assert!(queued.len() < 1_000, "the queue never fills");
+    }
+    let dialed = tokio::spawn(dial(address.port(), None, ForwardTimings::default()));
+    sleep(Duration::from_millis(300)).await;
+    let accepting = tokio::spawn(async move {
+        let mut accepted = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            accepted.push(stream);
+        }
+    });
+    dialed.await.unwrap().expect("the port is reached");
+    accepting.abort();
+}
+
 #[tokio::test]
 async fn an_invalid_prelude_is_refused() {
     let (mut host, agent_side) = tokio::io::duplex(4096);

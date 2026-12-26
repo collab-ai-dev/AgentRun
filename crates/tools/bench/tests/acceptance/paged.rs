@@ -147,37 +147,44 @@ fn is_device(path: &std::path::Path) -> bool {
 /// The restored guest's memory stands on a device of the remote process.
 fn paged(node: &Node, id: &SandboxId) -> Outcome {
     let vmm = vmm_of(node, id)?;
-    let held = match &vmm.manifest.memory {
-        MemoryState::Layered { base, devices, .. } => {
-            is_device(base.as_path()) || devices.iter().any(|device| is_device(device.as_path()))
-        }
-        MemoryState::Booted {
-            base: Some(base), ..
-        } => is_device(base.as_path()),
-        _ => false,
-    };
     ensure!(
-        held,
+        stands_on_device(&vmm.manifest.memory),
         "the restore's memory stands on no device: {:?}",
         vmm.manifest.memory
     );
     Ok(())
 }
 
-/// After a pause of a paged guest: its base is a device and its top a layer smaller than half
-/// the guest.
+/// Whether a guest's memory stands on a device of the remote process: the whole of it, or the
+/// parts over the template's image, where the node holds that image as a file. The newest part is
+/// the restore's top layer until the guest's first pause seals another.
+pub(crate) fn stands_on_device(memory: &MemoryState) -> bool {
+    match memory {
+        MemoryState::Layered { base, top, devices } => std::iter::once(base)
+            .chain(top)
+            .chain(devices)
+            .any(|layer| is_device(layer.as_path())),
+        MemoryState::Booted {
+            base: Some(base), ..
+        } => is_device(base.as_path()),
+        _ => false,
+    }
+}
+
+/// After a pause of a paged guest: it still stands on a device, and its top is a layer smaller
+/// than half the guest.
 fn layer_over_device(node: &Node, id: &SandboxId) -> Outcome {
     let vmm = vmm_of(node, id)?;
-    let MemoryState::Layered { base, top, .. } = &vmm.manifest.memory else {
+    let MemoryState::Layered { top, .. } = &vmm.manifest.memory else {
         return Err(format!(
             "the resumed guest's memory is no layer: {:?}",
             vmm.manifest.memory
         ));
     };
     ensure!(
-        is_device(base.as_path()),
-        "the layer's base {} is no device",
-        base.as_path().display()
+        stands_on_device(&vmm.manifest.memory),
+        "the layer stands on no device: {:?}",
+        vmm.manifest.memory
     );
     let top = top.as_ref().ok_or("the layer has no top")?;
     let meta = std::fs::metadata(top.as_path())

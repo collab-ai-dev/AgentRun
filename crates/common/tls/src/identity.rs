@@ -1,9 +1,10 @@
 //! A process's transport identity: its certificate, its key, and the CA its peers chain to.
 
 use std::fmt;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 
+use agentrun_secret_file::{FileMarks, read_public_file};
 use arc_swap::ArcSwap;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
@@ -13,10 +14,11 @@ use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use snafu::{OptionExt, ResultExt, ensure};
 
 use crate::error::{
-    CaCertificateSnafu, ConfigSnafu, Error, NoCertificateSnafu, NotReloadableSnafu, PemSnafu,
-    VerifierSnafu,
+    CaCertificateSnafu, ConfigSnafu, Error, FileSnafu, NoCertificateSnafu, NotInDateSnafu,
+    NotReloadableSnafu, PemSnafu, VerifierSnafu,
 };
-use crate::secret::{read_public_file, read_secret_file};
+use crate::renew;
+use crate::validity::Validity;
 
 /// The ALPN protocols a listener offers, in order.
 pub const SERVER_ALPN: [&[u8]; 2] = [b"h2", b"http/1.1"];
@@ -54,6 +56,40 @@ struct Configs {
     /// The leaf certificate, to compare what a peer saw.
     leaf: CertificateDer<'static>,
     roots: usize,
+    /// The keys of the session tickets. A resumed session shows no certificate again, so tickets
+    /// live as long as the CA that their holders' certificates chained to, and no longer.
+    ticketer: Arc<dyn ProducesTickets>,
+    /// Which installation of this identity this is, from 0.
+    installs: u64,
+    /// The bytes of the certificate and the CA file, to tell a new one.
+    certificate: Vec<u8>,
+    ca: Vec<u8>,
+}
+
+/// An identity that the process may have dropped.
+#[derive(Clone, Debug)]
+pub(crate) struct WeakIdentity {
+    configs: Weak<ArcSwap<Configs>>,
+    files: Option<IdentityFiles>,
+}
+
+impl WeakIdentity {
+    /// The identity, if a listener or a connector still holds it.
+    pub(crate) fn upgrade(&self) -> Option<HopIdentity> {
+        Some(HopIdentity {
+            configs: self.configs.upgrade()?,
+            files: self.files.clone(),
+        })
+    }
+}
+
+/// What a reload found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Reloaded {
+    /// The certificate and the CA in use: nothing was installed.
+    Same,
+    /// Another certificate or CA, which the next handshakes take.
+    New,
 }
 
 /// One process's transport identity. Every listener and connector of the process shares it, and
@@ -68,46 +104,85 @@ struct Configs {
 pub struct HopIdentity {
     configs: Arc<ArcSwap<Configs>>,
     files: Option<IdentityFiles>,
-    /// One ticket key schedule for every configuration, so a reload does not void tickets.
-    ticketer: Arc<dyn ProducesTickets>,
 }
 
 impl HopIdentity {
     /// Loads the identity from its files. The key is read under the secret-file rules.
     pub fn load(files: &IdentityFiles) -> Result<Self, Error> {
-        let ticketer = new_ticketer()?;
-        let configs = load_configs(files, &ticketer)?;
-        Ok(Self {
+        let configs = load_configs(files, None)?;
+        let identity = Self {
             configs: Arc::new(ArcSwap::from_pointee(configs)),
             files: Some(files.clone()),
-            ticketer,
-        })
+        };
+        renew::enroll(identity.downgrade());
+        Ok(identity)
+    }
+
+    pub(crate) fn downgrade(&self) -> WeakIdentity {
+        WeakIdentity {
+            configs: Arc::downgrade(&self.configs),
+            files: self.files.clone(),
+        }
     }
 
     /// The identity of PEM text: a certificate chain, its key and the CA certificates. It has no
     /// files, so it does not reload.
     pub fn from_pem(certificate: &[u8], key: &[u8], ca: &[u8]) -> Result<Self, Error> {
-        let ticketer = new_ticketer()?;
         let configs = build(
+            Material { certificate, ca },
             parse_chain(certificate, "the certificate")?,
             parse_key(key, "the key")?,
             parse_roots(ca, "the CA")?,
-            &ticketer,
+            new_ticketer()?,
         )?;
         Ok(Self {
             configs: Arc::new(ArcSwap::from_pointee(configs)),
             files: None,
-            ticketer,
         })
     }
 
     /// Reads the identity's files again and installs the new configurations whole. Refused, and
-    /// the old configurations kept, when any file does not load.
-    pub fn reload(&self) -> Result<(), Error> {
+    /// the old configurations kept, when any file does not load, when the key is not the
+    /// certificate's (one of the two is not written yet), or when the certificate is not valid now.
+    pub fn reload(&self) -> Result<Reloaded, Error> {
         let files = self.files.as_ref().context(NotReloadableSnafu)?;
-        let configs = load_configs(files, &self.ticketer)?;
-        self.configs.store(Arc::new(configs));
-        Ok(())
+        let held = self.configs.load();
+        let mut next = load_configs(files, Some(&held))?;
+        next.installs = held.installs + 1;
+        if next.certificate == held.certificate && next.ca == held.ca {
+            return Ok(Reloaded::Same);
+        }
+        let now = now_secs();
+        if let Some(times) = Validity::of(&next.leaf)
+            && !times.includes(now)
+        {
+            return NotInDateSnafu {
+                path: &files.certificate,
+                not_before: times.not_before,
+                not_after: times.not_after,
+                now,
+            }
+            .fail();
+        }
+        self.configs.store(Arc::new(next));
+        Ok(Reloaded::New)
+    }
+
+    /// How often another certificate or CA was installed. An open connection keeps the one it began
+    /// with; a holder of a pool learns here that it is an old one.
+    pub fn installs(&self) -> u64 {
+        self.configs.load().installs
+    }
+
+    /// The marks of the identity's files now; none for one of PEM text.
+    pub fn marks(&self) -> FileMarks {
+        let files = self.files.iter();
+        FileMarks::of(files.flat_map(|files| [&files.certificate, &files.key, &files.ca]))
+    }
+
+    /// From when until when the certificate this identity presents now is valid.
+    pub fn validity(&self) -> Option<Validity> {
+        Validity::of(&self.configs.load().leaf)
     }
 
     /// The configuration a listener serves with.
@@ -156,16 +231,37 @@ fn new_ticketer() -> Result<Arc<dyn ProducesTickets>, Error> {
     })
 }
 
-fn load_configs(
-    files: &IdentityFiles,
-    ticketer: &Arc<dyn ProducesTickets>,
-) -> Result<Configs, Error> {
-    let certificate = read_public_file(&files.certificate)?;
+/// Now, in Unix seconds.
+pub(crate) fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+        })
+}
+
+/// Reads a secret file under the rule every process shares.
+pub fn read_secret_file(path: &Path) -> Result<Vec<u8>, Error> {
+    agentrun_secret_file::read_secret_file(path).context(FileSnafu)
+}
+
+/// Loads the files. With the CA of `held` its session tickets stay good; with another one they end,
+/// or a client of the old CA would go on by resuming.
+fn load_configs(files: &IdentityFiles, held: Option<&Configs>) -> Result<Configs, Error> {
+    let certificate = read_public_file(&files.certificate).context(FileSnafu)?;
     let mut key = read_secret_file(&files.key)?;
-    let ca = read_public_file(&files.ca)?;
+    let ca = read_public_file(&files.ca).context(FileSnafu)?;
     let parsed_key = parse_key(&key, &files.key.display().to_string());
     key.fill(0);
+    let ticketer = match held {
+        Some(held) if held.ca == ca => Arc::clone(&held.ticketer),
+        _ => new_ticketer()?,
+    };
     build(
+        Material {
+            certificate: &certificate,
+            ca: &ca,
+        },
         parse_chain(&certificate, &files.certificate.display().to_string())?,
         parsed_key?,
         parse_roots(&ca, &files.ca.display().to_string())?,
@@ -202,11 +298,18 @@ fn parse_roots(pem: &[u8], what: &str) -> Result<RootCertStore, Error> {
     Ok(roots)
 }
 
+/// The bytes the public part of an identity was read from.
+struct Material<'a> {
+    certificate: &'a [u8],
+    ca: &'a [u8],
+}
+
 fn build(
+    material: Material<'_>,
     chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
     roots: RootCertStore,
-    ticketer: &Arc<dyn ProducesTickets>,
+    ticketer: Arc<dyn ProducesTickets>,
 ) -> Result<Configs, Error> {
     let provider = provider();
     let root_count = roots.len();
@@ -231,7 +334,7 @@ fn build(
             .map(|protocol| protocol.to_vec())
             .collect();
         config.session_storage = Arc::new(NoServerSessionStorage {});
-        config.ticketer = Arc::clone(ticketer);
+        config.ticketer = Arc::clone(&ticketer);
         Ok(Arc::new(config))
     };
     let required =
@@ -264,6 +367,10 @@ fn build(
         client: Arc::new(client),
         leaf,
         roots: root_count,
+        ticketer: Arc::clone(&ticketer),
+        installs: 0,
+        certificate: material.certificate.to_vec(),
+        ca: material.ca.to_vec(),
     })
 }
 

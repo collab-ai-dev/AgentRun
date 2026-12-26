@@ -2,7 +2,7 @@
 //! with a type that does nothing for a node that runs no such plane.
 
 use agentrun_error::BoxError;
-use agentrun_identity::{ArtifactId, BackendId, OperationId, SandboxId};
+use agentrun_identity::{ArtifactId, BackendId, OperationId, SandboxId, Tenancy};
 use agentrun_mounts::live::GuestLiveMount;
 use agentrun_mounts::{Declaration, LiveFsCapture};
 
@@ -399,6 +399,10 @@ impl NetworkPlane for NoNetwork {
     }
 }
 
+/// The capture policy of the live mounts of a start that names none, and of a sandbox whose mounts
+/// were read back from the ledger.
+pub(crate) const DEFAULT_LIVE_FS: LiveFsCapture = LiveFsCapture::DetachOnPause;
+
 /// The live mounts a start or a take binds: the request's declarations and the capture policy of
 /// its live filesystems.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -415,6 +419,11 @@ pub struct LiveMounts {
 }
 
 impl LiveMounts {
+    /// The capture policy: the one named, else the plane's default.
+    pub fn capture(&self) -> LiveFsCapture {
+        self.live_fs.unwrap_or(DEFAULT_LIVE_FS)
+    }
+
     /// Whether the start binds no live mount.
     pub fn is_empty(&self) -> bool {
         self.mounts.is_empty()
@@ -515,6 +524,25 @@ pub trait MountPlane: Send + Sync {
     fn rebind_filesystems(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
         Ok(())
     }
+
+    /// Takes a place at the server of each of `providers`, one for each live mount of a sandbox
+    /// that is to move here: every place or none. The admission of its restore takes them over.
+    fn await_live(
+        &self,
+        _sandbox: SandboxId,
+        providers: &[agentrun_domain::ProviderName],
+    ) -> Result<(), MountRefusal> {
+        if providers.is_empty() {
+            Ok(())
+        } else {
+            Err(MountRefusal::Infeasible {
+                reason: "this node runs no mount plane".to_owned(),
+            })
+        }
+    }
+
+    /// Gives back the places of a sandbox that did not move here. One that did keeps its own.
+    fn end_awaited(&self, _sandbox: SandboxId) {}
 
     /// Admits a start's or a take's mounts before anything is written, as what `start` may
     /// carry: each provider is registered and has room, which the sandbox holds until its
@@ -871,7 +899,7 @@ pub struct ArchiveAttempt {
 }
 
 /// A decoded answer of the control store to an archive's commit or abandon.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ArchiveAnswer {
     /// The archive committed: the sandbox is archived.
     Committed,
@@ -887,6 +915,36 @@ pub enum ArchiveAnswer {
     /// hold the closure): settled through an abandon, since an earlier copy of the commit may
     /// have applied.
     Refused,
+    /// A condemnation took the copies the commit names of these objects, or the root's own where
+    /// none is named. Nothing was written: the publication stores new ones, and the same attempt
+    /// commits again.
+    StaleCopies(Vec<agentrun_artifact_format::ObjectName>),
+}
+
+/// An archive or a handoff that did not commit, as the operation that waits for it is told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailedCommit {
+    /// The archived pause, or the migration.
+    pub operation: OperationId,
+    /// The sandbox.
+    pub sandbox: SandboxId,
+    /// Why it did not commit.
+    pub reason: String,
+    /// Where a handoff left the sandbox; none for an archive, whose sandbox stays where it is.
+    pub outcome: Option<crate::entry::HandoffOutcome>,
+}
+
+/// A run that ended at its node and may have an anchor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndedRun {
+    /// The sandbox.
+    pub sandbox: SandboxId,
+    /// The run's tenancy.
+    pub tenancy: Tenancy,
+    /// The kill that ended it; none where the node ended it on its own.
+    pub kill: Option<OperationId>,
+    /// A commit of the run may have been sent although it never moved.
+    pub commit_may_land: bool,
 }
 
 /// A replica round's commit, as the owner node sends it.
@@ -935,8 +993,10 @@ pub trait ArchiveAuthority: Send + Sync {
     fn commit(&self, attempt: &ArchiveAttempt) -> Result<ArchiveAnswer, BoxError>;
     /// `archives:abandon`.
     fn abandon(&self, attempt: &ArchiveAttempt) -> Result<ArchiveAnswer, BoxError>;
-    /// `archives:fail`, best effort: tells the archive's operation why it ended.
-    fn fail(&self, attempt: &ArchiveAttempt, reason: &str) -> Result<(), BoxError>;
+    /// `archives:fail`: tells the operation of an archive, or the migration of a handoff, that no
+    /// commit comes. Answers whether the cell is done with it: it has taken the word, or it
+    /// knows of nothing that waits for it.
+    fn fail(&self, failed: &FailedCommit) -> Result<bool, BoxError>;
     /// Whether a handoff's closure reaches its target over the peer transport alone: the node
     /// states a peer endpoint, which the target's hold imports from. Else the handoff's
     /// publication goes to the origin, which the target reads.
@@ -948,16 +1008,6 @@ pub trait ArchiveAuthority: Send + Sync {
         let _ = attempt;
         Err(no_archives())
     }
-    /// `archives:fail` of a handoff, best effort: tells the migration why the sandbox did not
-    /// move and where it is.
-    fn fail_handoff(
-        &self,
-        attempt: &ArchiveAttempt,
-        failure: crate::entry::HandoffFailure,
-    ) -> Result<(), BoxError> {
-        let _ = (attempt, failure);
-        Ok(())
-    }
     /// `archives:handoff-round`: the cell asks the plan's target to fetch a round of a running
     /// handoff from this node. An error is a round the target did not take.
     fn handoff_round(&self, round: &HandoffRound) -> Result<RoundFetched, BoxError> {
@@ -967,6 +1017,18 @@ pub trait ArchiveAuthority: Send + Sync {
     /// `replicas:commit`: the round's replica on the anchor.
     fn replica_commit(&self, round: &ReplicaRound) -> Result<ReplicaAnswer, BoxError> {
         let _ = round;
+        Err(no_archives())
+    }
+    /// `runs:ended`: the run is over at its node; answers whether no anchor names it any more
+    /// (`false`: a restore of the sandbox is pending, and decides first).
+    fn run_ended(&self, run: &EndedRun) -> Result<bool, BoxError> {
+        let _ = run;
+        Err(no_archives())
+    }
+    /// `kept-copies:check`: whether the store still names `artifact` as what `sandbox` starts
+    /// from.
+    fn copy_needed(&self, sandbox: SandboxId, artifact: ArtifactId) -> Result<bool, BoxError> {
+        let _ = (sandbox, artifact);
         Err(no_archives())
     }
     /// `replicas:release`: the owner ended the run on its own; answers whether the anchor let
@@ -994,8 +1056,8 @@ impl ArchiveAuthority for NoArchives {
         Err(no_archives())
     }
 
-    fn fail(&self, _attempt: &ArchiveAttempt, _reason: &str) -> Result<(), BoxError> {
-        Ok(())
+    fn fail(&self, _failed: &FailedCommit) -> Result<bool, BoxError> {
+        Ok(true)
     }
 }
 

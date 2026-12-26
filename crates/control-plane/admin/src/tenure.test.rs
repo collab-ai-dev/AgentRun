@@ -121,3 +121,46 @@ async fn a_wall_clock_jump_does_not_extend_the_lease() {
     clock.advance(15_001);
     assert!(!t.holds());
 }
+
+#[tokio::test(start_paused = true)]
+async fn work_under_a_tenure_ends_with_it() {
+    let rig = crate::testkit::Rig::live(crate::config::Settings::default());
+    let held = rig.hold().await;
+    let tenure = &rig.ctx.tenure;
+    assert_eq!(tenure.while_held(held.fence, async { 7 }).await, Some(7));
+    assert_eq!(tenure.while_held(held.fence + 1, async { 7 }).await, None);
+    let forever = std::future::pending::<()>();
+    let lose = async {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        // A renewal changes nothing.
+        rig.hold().await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        tenure.drop_held();
+    };
+    let start = tokio::time::Instant::now();
+    let (ended, ()) = tokio::join!(tenure.while_held(held.fence, forever), lose);
+    assert_eq!((ended, start.elapsed()), (None, Duration::from_secs(6)));
+}
+
+/// Work whose calls carry no fence ends before the lease does, and a renewal moves that end.
+#[tokio::test(start_paused = true)]
+async fn work_that_must_be_sure_ends_before_the_lease() {
+    let rig = crate::testkit::Rig::live(crate::config::Settings::default());
+    let held = rig.hold().await;
+    let tenure = &rig.ctx.tenure;
+    let margin = Duration::from_secs(2);
+    let done = tenure.while_sure(held.fence, margin, async { 7 }).await;
+    assert_eq!(done, Some(7));
+    let forever = std::future::pending::<()>();
+    let renew = async {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        rig.hold().await;
+    };
+    let start = tokio::time::Instant::now();
+    let work = tenure.while_sure(held.fence, margin, forever);
+    let (ended, ()) = tokio::join!(work, renew);
+    assert_eq!((ended, start.elapsed()), (None, Duration::from_secs(23)));
+    // Nothing starts in the last seconds.
+    let none = tenure.while_sure(held.fence, margin, async { 7 }).await;
+    assert_eq!(none, None);
+}

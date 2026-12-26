@@ -41,10 +41,12 @@ use crate::entry::warm::WarmSpec;
 use crate::entry::{
     CreateOutcome, CreateRequest, StartOptions, StartSource, ended_draft, running_deadline,
 };
-use crate::error::{AmbiguousSnafu, EngineError, Result, StaleInstanceSnafu, StoreSnafu};
+use crate::error::{
+    AmbiguousSnafu, EndedSnafu, EngineError, Result, StaleInstanceSnafu, StoreSnafu,
+};
 use crate::kp;
 use crate::metrics::{OperationLabel, PhaseLabel, Timeline, record_ready, record_steps};
-use crate::restore::{RestoreFailure, RestoreInput, guest_failure, restore_vm};
+use crate::restore::{RestoreFailure, RestoreInput, guest_failure, restore_vm, wait_failure};
 use crate::subsystems::{GuestTarget, MountRefusal, MountedLive, ResolvedTemplate};
 
 /// What the admitting transaction found.
@@ -115,6 +117,26 @@ impl<D: Driver + 'static> Engine<D> {
         warm: Option<&WarmSpec>,
         options: &StartOptions,
     ) -> Result<CreateOutcome> {
+        self.create_in(request, warm, options, None)
+    }
+
+    /// A create whose caller entered the registry of attempts for it already.
+    pub(crate) fn create_entered(
+        &self,
+        request: &CreateRequest,
+        options: &StartOptions,
+        attempt: &AttemptGuard,
+    ) -> Result<CreateOutcome> {
+        self.create_in(request, None, options, Some(attempt))
+    }
+
+    fn create_in(
+        &self,
+        request: &CreateRequest,
+        warm: Option<&WarmSpec>,
+        options: &StartOptions,
+        held: Option<&AttemptGuard>,
+    ) -> Result<CreateOutcome> {
         let core = &self.core;
         core.check_alive()?;
         // The timeline starts before every refusal: refusals, replays and failures are
@@ -143,6 +165,17 @@ impl<D: Driver + 'static> Engine<D> {
                 "the budget is above 0 and at most the node's longest create budget",
             ));
         }
+        // A boot starts its application once, with this create's environment: what a restart is
+        // asked for. A template that declares none has nothing to start again.
+        if options.restart_application
+            && let StartSource::Template { reference } = &request.source
+            && options.start.is_none()
+            && self.template_start(reference).is_none()
+        {
+            return Err(EngineError::invalid(
+                "restart_application: the template declares no application",
+            ));
+        }
         if let Some(not_after) = request.not_after_ms
             && core.now_ms() > not_after
         {
@@ -156,17 +189,24 @@ impl<D: Driver + 'static> Engine<D> {
         }
         let sandbox = request.sandbox_id;
         let deadline = received + request.budget;
-        let attempt = match core.attempts.enter(sandbox, deadline) {
-            Entered::Mine(attempt) => attempt,
-            Entered::Joined(join) => {
-                join.wait(deadline);
-                return match self.dedup(request, options)? {
-                    Some(outcome) => Ok(outcome),
-                    None => Err(EngineError::recovering(format!(
-                        "the attempt of {sandbox} still runs"
-                    ))),
-                };
-            }
+        let entered;
+        let attempt = match held {
+            Some(attempt) => attempt,
+            None => match core.attempts.enter(sandbox, deadline) {
+                Entered::Mine(attempt) => {
+                    entered = attempt;
+                    &entered
+                }
+                Entered::Joined(join) => {
+                    join.wait(deadline);
+                    return match self.dedup(request, options)? {
+                        Some(outcome) => Ok(outcome),
+                        None => Err(EngineError::recovering(format!(
+                            "the attempt of {sandbox} still runs"
+                        ))),
+                    };
+                }
+            },
         };
         let _lock = core.lock(sandbox, Access::Mutate)?;
         // While a create runs, hydration passes gather the sandboxes that start.
@@ -180,7 +220,7 @@ impl<D: Driver + 'static> Engine<D> {
         }
         let _activity = core.store.activity().begin();
         let started = Started {
-            attempt: &attempt,
+            attempt,
             received,
             warm,
             options,
@@ -245,7 +285,16 @@ impl<D: Driver + 'static> Engine<D> {
         self.core
             .mounts
             .admit_live(sandbox, start, &options.mounts)
-            .map_err(|refusal| mount_refusal(&options.mounts, refusal))
+            .map_err(|refusal| {
+                let mounts = options.mounts.mounts.iter();
+                let provider = mounts
+                    .clone()
+                    .find_map(|declaration| match declaration.source() {
+                        agentrun_mounts::Source::Provider(live) => Some(live.provider.to_string()),
+                        _ => None,
+                    });
+                mount_refusal(provider, refusal)
+            })
     }
 
     /// Step 6, for toolkits: the mounts checked again (no warm stock build names one, and the
@@ -403,18 +452,18 @@ impl<D: Driver + 'static> Engine<D> {
         let mounts_at = Instant::now();
         // A boot of a template with mount slots places a placeholder at each slot's path,
         // before the live mounts that bind some of them.
-        let placeholders: Vec<String> = (admitted.entry.record.start.kind
-            == agentrun_node_store::StartKind::Boot)
-            .then(|| admitted.entry.record.start.template_version.as_deref())
-            .flatten()
-            .map(|reference| {
-                self.template_slots(reference)
-                    .as_slice()
-                    .iter()
-                    .filter_map(|slot| slot.guest_path().map(|path| path.as_str().to_owned()))
+        let started = &admitted.entry.record.start;
+        let placeholders: Vec<String> = match started.template_version.as_deref() {
+            Some(reference) if started.kind == agentrun_node_store::StartKind::Boot => {
+                let configured = self.template_slots(reference);
+                configured
+                    .placeholders()
+                    .chain(admitted.options.slots.placeholders())
+                    .map(ToString::to_string)
                     .collect()
-            })
-            .unwrap_or_default();
+            }
+            _ => Vec::new(),
+        };
         if !placeholders.is_empty() {
             let Some(target) = target_of(core, &admitted.entry, &live) else {
                 return Err(self.end_failed(
@@ -707,8 +756,9 @@ impl<D: Driver + 'static> Engine<D> {
         Ok(live)
     }
 
-    /// Records in `record` the SDK daemon's run a start asks for: its own start where it
-    /// carries one, else the start of the node-configured template it names.
+    /// Records in `record` the SDK daemon's run a start asks for: the one that the sandbox ran
+    /// where it was saved, else by its own start where it carries one, else by the start of the
+    /// node-configured template it names.
     fn envd_of(
         &self,
         sandbox: agentrun_identity::SandboxId,
@@ -716,19 +766,26 @@ impl<D: Driver + 'static> Engine<D> {
         template: Option<&str>,
         record: &mut SandboxRecord,
     ) -> Result<()> {
-        let start = options
-            .start
-            .clone()
-            .or_else(|| template.and_then(|reference| self.template_start(reference)));
-        if let Some(run) = crate::envd::EnvdRun::for_start(sandbox, start.as_ref())? {
+        let run = if let Some(saved) = &options.envd {
+            Some(crate::envd::EnvdRun::fresh(sandbox, saved.clone())?)
+        } else {
+            let start = options
+                .start
+                .clone()
+                .or_else(|| template.and_then(|reference| self.template_start(reference)));
+            crate::envd::EnvdRun::for_start(sandbox, start.as_ref())?
+        };
+        if let Some(run) = run {
             run.write(record)?;
         }
         Ok(())
     }
 
     /// A row for this ID answers from the row: a `running` or `warm` row of the same create is
-    /// a replay; a row in any other state is a conflict.
-    fn dedup(
+    /// a replay; a row in any other state is a conflict. A fork's child that ran is a replay
+    /// whatever it does by then, an archive or a move that took it from here included; one whose
+    /// row ended here is over, since no delivery of a create starts an ended row again.
+    pub(crate) fn dedup(
         &self,
         request: &CreateRequest,
         options: &StartOptions,
@@ -743,7 +800,22 @@ impl<D: Driver + 'static> Engine<D> {
         let same = entry.record.create_digest == Some(request.digest)
             || (request.placement_operation_id.is_some()
                 && entry.placement_operation_id == request.placement_operation_id);
-        if (matches!(entry.state, NodeState::Running | NodeState::Warm)
+        // A finished restore answers its delivery again whatever its run does by then.
+        let finished = entry.state.shows_finished_restore();
+        let restored = options
+            .archived
+            .is_some_and(|lease| lease.tenancy == entry.record.tenancy && finished);
+        let ended = options.fork_child && entry.state == NodeState::Ended;
+        if ended && same && entry.record.ended_here == Some(true) {
+            return Err(EndedSnafu {
+                sandbox: entry.sandbox_id,
+            }
+            .build());
+        }
+        if (restored
+            || ended
+            || options.fork_child && finished
+            || matches!(entry.state, NodeState::Running | NodeState::Warm)
             || crate::entry::warm::is_frozen_stock(&entry))
             && same
         {
@@ -848,9 +920,12 @@ impl<D: Driver + 'static> Engine<D> {
             None => agentrun_mounts::StartKind::Boot,
         };
         // A node-configured template's slots bind the create's live mounts; stock binds none.
-        let slots = self.template_slots(reference);
+        let mut slots = self.template_slots(reference);
         if warm.is_none() {
             super::slots::bind_slots(&slots, &options.mounts.mounts)?;
+        }
+        if slots.as_slice().is_empty() {
+            slots.clone_from(&options.slots);
         }
         self.admit_mounts(sandbox, start, options)?;
         self.admit_toolkits(options, warm.is_some(), &slots, request.budget)?;
@@ -866,7 +941,6 @@ impl<D: Driver + 'static> Engine<D> {
                 kind: StartKind::Boot,
                 template_version: Some(template.reference.clone()),
                 checkpoint: None,
-                source_policy: None,
             },
             &template_facts(&template),
             now,
@@ -897,7 +971,7 @@ impl<D: Driver + 'static> Engine<D> {
                 .map_err(EngineError::refused)?,
         );
         guard.hold_reservation(
-            core.start_memory(&operation, request.class, size.mem_mib())
+            core.start_memory(&operation, None, request.class, size.mem_mib())
                 .map_err(EngineError::refused)?,
         );
         kp::kp_cr1(&operation);
@@ -1172,6 +1246,7 @@ impl<D: Driver + 'static> Engine<D> {
             .or(fetched);
         // The part an inbound running handoff's rounds filled is sealed before the plan.
         if let Some(chain) = chain {
+            core.checkpoint_chains.note(artifact_id, chain);
             crate::entry::round_part::finish(core, artifact_id, chain);
         }
         // A served closure may map its chain's newest generations from a part device of the
@@ -1284,7 +1359,7 @@ impl<D: Driver + 'static> Engine<D> {
             before_checkpoint: checkpoint.before_checkpoint,
             after_restore: checkpoint.after_restore,
             agent_wire: checkpoint.agent_wire,
-            tools_image: None,
+            tools_image: Some(saved.spec().tools.image.digest.to_string()),
         };
         let mut record = new_record(
             core,
@@ -1296,12 +1371,13 @@ impl<D: Driver + 'static> Engine<D> {
                 kind: StartKind::Restore,
                 template_version: checkpoint.template.clone(),
                 checkpoint: Some(artifact_id),
-                source_policy: None,
             },
             &facts,
             now,
             received,
         )?;
+        record.created_at_ms = options.created_at_ms.unwrap_or(now);
+        record.memory_base = checkpoint.memory_base;
         record.cpu_template = checkpoint.cpu_template.clone();
         record.archive_target = options.archive_target.clone();
         record.archive_after_secs = options.archive_after_secs;
@@ -1348,9 +1424,15 @@ impl<D: Driver + 'static> Engine<D> {
             )
             .map_err(EngineError::refused)?,
         );
+        let held = options.inbound_hold.map(OperationId::from_uuid);
         guard.hold_reservation(
-            core.start_memory(&operation, request.class, checkpoint.size.mem_mib())
-                .map_err(EngineError::refused)?,
+            core.start_memory(
+                &operation,
+                held.as_ref(),
+                request.class,
+                checkpoint.size.mem_mib(),
+            )
+            .map_err(EngineError::refused)?,
         );
         kp::kp_cr1(&operation);
         let draft = RowDraft {
@@ -1485,12 +1567,12 @@ impl<D: Driver + 'static> Engine<D> {
             return Ok(None);
         };
         let core = &self.core;
-        if core.pressure.lock().level() >= agentrun_launch::PressureLevel::Elevated {
+        let charge = core.with_book(|book| book.charge_in(record, ChargeClass::Full));
+        if core.pressure_beside_own(&charge) >= agentrun_launch::PressureLevel::Elevated {
             return Err(EngineError::refused(Refusal::capacity(
                 "the host's pressure builds no warm stock",
             )));
         }
-        let charge = core.with_book(|book| book.charge_in(record, ChargeClass::Full));
         core.stock
             .reserve_build(
                 request.sandbox_id,
@@ -1616,6 +1698,9 @@ impl<D: Driver + 'static> Engine<D> {
                 let admit = |book: &mut crate::engine::EngineBook| {
                     if book.holds_accepted(&operation) {
                         book.admit_accepted(&operation, sandbox, charge)
+                    } else if let Some(migration) = options.inbound_hold {
+                        let offer = OperationId::from_uuid(migration);
+                        book.admit_held(&offer, sandbox, charge, conditions)
                     } else {
                         book.admit_start(sandbox, charge, conditions)
                     }
@@ -1633,8 +1718,15 @@ impl<D: Driver + 'static> Engine<D> {
                 if clear {
                     txn.delete_row(&sandbox)?;
                 }
+                if archived.is_some() {
+                    // From here on the row says what became of the restore.
+                    txn.delete_restore_attempt(&sandbox)?;
+                }
                 Ok(Admit::Admitted(txn.put_row(prepared)?))
             });
+        if admitted && let Some(migration) = options.inbound_hold {
+            self.take_inbound(migration);
+        }
         let found = match written {
             Ok(found) => found,
             Err(error) => {
@@ -1700,20 +1792,19 @@ impl<D: Driver + 'static> Engine<D> {
             ));
         };
         timeline.lap(PhaseLabel::CreateResume);
-        let ready = core.guest.wait_ready_timed(
-            &target,
-            seed,
-            expected,
-            attempt.deadline(),
-            attempt.cancel_flag(),
-        );
+        let waiting = attempt
+            .cancel_flag()
+            .or_exit(core.driver.when_ended(&live.vm));
+        let ready =
+            core.guest
+                .wait_ready_timed(&target, seed, expected, attempt.deadline(), &waiting);
         let waited = timeline.lap(PhaseLabel::Readiness);
         match ready {
             Ok((_, parts)) => record_ready(timeline, waited, &parts),
             Err(error) => {
                 let error = match (attempt.check(), error) {
                     (Err(attempt_error), _) => attempt_error,
-                    (Ok(()), error) => guest_failure(sandbox, error),
+                    (Ok(()), error) => wait_failure(sandbox, error, &waiting),
                 };
                 return Err(self.end_failed(admitted, live, error));
             }
@@ -1762,6 +1853,13 @@ impl<D: Driver + 'static> Engine<D> {
         match failure {
             StartFailed::NotStarted(error) => {
                 self.end_start(admitted, &error)?;
+                tracing::info!(
+                    sandbox = %admitted.entry.sandbox_id,
+                    operation = %admitted.operation,
+                    template = admitted.entry.record.start.template_version.as_deref(),
+                    %error,
+                    "a started guest is ended: its start failed"
+                );
                 Ok(error)
             }
             StartFailed::InDoubt { vm, error } => {
@@ -2075,7 +2173,8 @@ struct TemplateFacts {
     before_checkpoint: bool,
     after_restore: bool,
     agent_wire: u32,
-    /// The tools image a boot runs, by digest: a sandbox runs one for its life.
+    /// The tools image the guest runs, by digest: a guest runs one for its life, and a restored
+    /// one runs that of the guest it was saved from.
     tools_image: Option<String>,
 }
 
@@ -2133,23 +2232,26 @@ pub(crate) fn capped_limits(
             .map(Some)
             .map_err(|error| format!("limits.{what}: {error}"))
     };
+    let cap = |per_vcpu: Option<u64>, unit: u64| {
+        per_vcpu
+            .map(|rate| {
+                rate.checked_mul(unit)
+                    .and_then(|rate| rate.checked_mul(per))
+            })
+            .map(|cap| cap.ok_or_else(|| format!("the class's rates overflow at {vcpus} vCPUs")))
+            .transpose()
+    };
     let disk = rate(
         "disk",
         asked.disk(),
-        ceiling
-            .disk_mib_per_sec
-            .map(|mib| mib.saturating_mul(MIB).saturating_mul(per)),
-        ceiling.disk_iops.map(|iops| iops.saturating_mul(per)),
+        cap(ceiling.disk_mib_per_sec, MIB)?,
+        cap(ceiling.disk_iops, 1)?,
     )?;
     let egress = rate(
         "egress",
         asked.egress(),
-        ceiling
-            .egress_mbit_per_sec
-            .map(|mbit| mbit.saturating_mul(MBIT).saturating_mul(per)),
-        ceiling
-            .egress_packets_per_sec
-            .map(|packets| packets.saturating_mul(per)),
+        cap(ceiling.egress_mbit_per_sec, MBIT)?,
+        cap(ceiling.egress_packets_per_sec, 1)?,
     )?;
     Ok(SandboxLimits::new(disk, egress))
 }
@@ -2206,12 +2308,14 @@ fn new_record<D: Driver + 'static>(
         tenant_id: request.sandbox_id.tenant(),
         labels: request.labels.clone(),
         metadata: request.metadata.clone(),
+        created_at_ms: now_ms,
         tenancy: Tenancy::BIRTH,
         execution_id: Some(ExecutionId::new_v7()),
         execution_generation: ExecutionGeneration::FIRST,
         boot_shape: boot,
         size,
         start,
+        memory_base: None,
         lifecycle: LifecycleRecord {
             ttl_secs,
             on_expiry: request.lifecycle.on_expiry,
@@ -2236,6 +2340,8 @@ fn new_record<D: Driver + 'static>(
         backend_id: None,
         end_reason: None,
         ended_here: None,
+        commit_may_land: false,
+        end_owed: None,
         served_from: None,
         timing: None,
         template_identity: facts.identity.clone().and_then(Section::new),
@@ -2302,15 +2408,8 @@ pub(crate) fn target_of<D: Driver + 'static>(
     core.target(entry, live.backend_id, live.generation)
 }
 
-/// The typed refusal of a start's live mounts.
-fn mount_refusal(mounts: &crate::subsystems::LiveMounts, refusal: MountRefusal) -> EngineError {
-    let provider = mounts
-        .mounts
-        .iter()
-        .find_map(|declaration| match declaration.source() {
-            agentrun_mounts::Source::Provider(live) => Some(live.provider.to_string()),
-            _ => None,
-        });
+/// The typed refusal of live mounts, the first of them of `provider`.
+pub(crate) fn mount_refusal(provider: Option<String>, refusal: MountRefusal) -> EngineError {
     match refusal {
         MountRefusal::NoRoom { provider, reason } => EngineError::refused(
             Refusal::capacity(format!("a live mount's provider has no room: {reason}"))

@@ -7,6 +7,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
+use agentrun_bench::head::{Figures, Metrics};
 use agentrun_cp_placement::slot::{FactReader, Read};
 use agentrun_cp_placement::view::{NodeView, Pulse};
 use agentrun_fact_wire::digest::{holding_entry_hash, readiness_byte};
@@ -18,10 +19,9 @@ use prost::Message as _;
 use serde::Serialize;
 
 use crate::cli::FactsArgs;
-use crate::error::{IoSnafu, Result, refuse};
+use crate::error::{Result, refuse};
 use crate::parts::{NOW, Source, failed};
-use crate::report::Quantiles;
-use snafu::ResultExt;
+use crate::report::{Quantiles, times};
 
 /// What each tenant holds: some of everything a node sells.
 const HELD: Charge = Charge::new(1, 100, 1_024, 1_024, 1);
@@ -43,16 +43,8 @@ pub(crate) struct Shaped {
 
 /// The resident memory of this process, in KiB.
 fn resident_kib() -> Result<f64> {
-    let shown = std::process::Command::new("ps")
-        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
-        .output()
-        .context(IoSnafu {
-            what: "asking for the process's memory",
-        })?;
-    let text = String::from_utf8_lossy(&shown.stdout);
-    text.trim()
-        .parse()
-        .or_else(|_| refuse("the process's memory", format!("ps answered {text:?}")))
+    agentrun_bench::host::resident_kib()
+        .map_or_else(|| refuse("the process's memory", "ps does not say"), Ok)
 }
 
 /// The bytes of a payload on the wire, before it is compressed.
@@ -88,6 +80,7 @@ fn holdings(count: usize) -> facts::HoldingsSection {
         upserts,
         removed: Vec::new(),
         digest,
+        cut: false,
     }
 }
 
@@ -102,7 +95,7 @@ impl Channel {
     fn feed(&mut self, view: &mut NodeView, payload: &FactPayload) -> Result<()> {
         let read = self
             .reader
-            .read(payload, NOW)
+            .read(payload)
             .map_err(failed("reading a report"))?;
         if let Read::Update(update) = read
             && view.put(&self.key, &self.pulse, update, NOW)
@@ -144,7 +137,7 @@ fn shape(nodes: usize, rounds: usize, tenants: usize, templates: usize) -> Resul
         let (mut source, opening) = opened(index, tenants, templates)?;
         let mut channel = Channel {
             key: source.key.clone(),
-            reader: FactReader::new(source.key.clone(), 3),
+            reader: FactReader::new(source.key.clone()),
             pulse: view.attach(source.key.clone(), NOW),
         };
         channel.feed(&mut view, &opening[0])?;
@@ -188,6 +181,20 @@ pub(crate) struct FactsReport {
     pub(crate) nodes: usize,
     pub(crate) fact_plane: u32,
     pub(crate) shapes: Vec<Shaped>,
+}
+
+impl Figures for FactsReport {
+    fn figures(&self, metrics: &mut Metrics) {
+        for of in &self.shapes {
+            let shape = format!("{} tenants, {} templates", of.tenants, of.templates);
+            let name = |figure: &str| format!("{shape}/{figure}");
+            metrics.lower(name("a node"), Some(of.kib_a_node), "KiB");
+            metrics.lower(name("full report"), Some(of.full_bytes as f64), "bytes");
+            metrics.lower(name("change"), Some(of.change_bytes as f64), "bytes");
+            times(metrics, &name("take a full report"), &of.full_us, "us");
+            times(metrics, &name("take a change"), &of.change_us, "us");
+        }
+    }
 }
 
 impl FactsReport {

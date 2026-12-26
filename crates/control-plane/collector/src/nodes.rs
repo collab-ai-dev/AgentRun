@@ -6,11 +6,12 @@ use std::future::Future;
 use std::sync::Arc;
 
 use agentrun_internal_api::models::{NodeCondemnation, NodeCondemnationAck};
+use agentrun_internal_api::path::{InternalPath, InternalUrl};
+use agentrun_secret_file::NodeTokens;
 use http::Method;
 
 use crate::error::{CallError, NoTokenSnafu};
 use crate::http::HttpCaller;
-use crate::keyring::NodeTokens;
 use crate::store::AdmittedNode;
 
 /// The nodes of the cell, as the collector calls them.
@@ -68,8 +69,11 @@ impl HttpNodes {
         HttpNodes { caller, tokens }
     }
 
-    /// The token of `node`: nothing is sent to a node without its own.
+    /// The token of `node`, which is expected where it said that it is: nothing is sent to a node
+    /// without its own.
     fn token(&self, what: &'static str, node: &AdmittedNode) -> Result<Arc<str>, CallError> {
+        self.caller
+            .expect(&node.control_address, &node.instance.node_id);
         self.tokens.of(&node.instance.node_id).ok_or_else(|| {
             NoTokenSnafu {
                 what,
@@ -79,11 +83,11 @@ impl HttpNodes {
         })
     }
 
-    fn url(node: &AdmittedNode, origin: &str, condemnation: u64) -> String {
-        format!(
-            "{}/internal/v1/condemnations/{origin}/{condemnation}",
-            node.control_address.trim_end_matches('/')
-        )
+    fn url(node: &AdmittedNode, origin: &str, condemnation: u64) -> InternalUrl {
+        InternalPath::new("/internal/v1/condemnations")
+            .segment(origin)
+            .segment(condemnation)
+            .at(&node.control_address)
     }
 }
 

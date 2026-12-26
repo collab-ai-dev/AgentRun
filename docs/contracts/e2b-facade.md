@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The E2B-compatible REST facade that an API server mounts, the envd surface the guest serves to the E2B SDK, the data-plane path of an SDK call, the supported method and error matrix, and how a release of the SDK is qualified |
 | Owner area | contracts |
 | Depends on | [contracts/api/README.md](api/README.md), [contracts/api/sandboxes.md](api/sandboxes.md), [contracts/errors.md](errors.md), [contracts/tickets.md](tickets.md), [node/network/ingress.md](../node/network/ingress.md), [guest/linux-agent.md](../guest/linux-agent.md#the-sdk-daemon) |
@@ -11,13 +11,13 @@
 
 The facade is compatible with the public E2B Python SDK release **`e2b==2.26.0`** (PyPI, uploaded
 2026-06-06; wheel `e2b-2.26.0-py3-none-any.whl`, SHA-256
-`55cdb88b30d3026084fff862275815d88ffd37665814f73f09beea9c057de5bc`). It is compatible with the
+`55cdb88b30d3026084fff862275815d88ffd37665814f73f09beea9c057de5bc`) and with the JavaScript SDK release
+**`e2b@2.28.0`** (npm, of the same day). It is compatible with the
 public E2B SDK, not with any other product's API. Other SDK releases are candidates until the
-qualification suite below passes against them. The JavaScript SDK is not qualified.
+qualification suite below passes against them in both targets.
 
 Evidence (sandbox-lab): observed code and a recorded live run of the same suite against 2.26.0,
-33 of 33 cases on a dual-stack cell. The current guest daemon release has no recorded live run;
-see [Qualification](#qualification).
+33 of 33 cases on a dual-stack cell. The runs against this facade are in [Qualification](#qualification).
 
 ## Shape
 
@@ -45,7 +45,7 @@ per-tenant rate limit, on served routes only.
 |---|---|
 | Header | `X-API-Key` (the SDK sends `X-API-KEY`; header names are case insensitive) |
 | Key format | `e2b_` followed by 64 lower-case hexadecimal digits |
-| Key to tenant | One key per tenant, from the tenant's `e2b_key_file`. The facade compares the presented key against every configured key in constant time. A key authorizes exactly what the tenant's bearer token authorizes, under the same credential epoch. |
+| Key to tenant | 1 to 4 keys per tenant, one a line of the tenant's `e2b_key_file`, so that a new key works before the old one is withdrawn ([the steps](../operations/runbooks.md#rotate-a-credential)). A key is looked up by its SHA-256 digest beside every other credential of the process, whatever their number. It authorizes what the tenant's bearer token does, under the same credential epoch, on the facade's routes alone: a bearer opens none of them, and a key none of `/v1`. |
 | Reload | Keys load at start and on `SIGHUP`. A duplicate key, or a key equal to any other identity's token, refuses the load. |
 | Stale epoch or revoked tenant | `403` |
 
@@ -58,11 +58,13 @@ mutation it makes.
 | Method and path | Request | Response | Native operations | Retry behavior |
 |---|---|---|---|---|
 | `POST /sandboxes` | `NewSandbox` ([fields](#create-fields)) | `201 Sandbox` | Template lookup; `sandboxes.create` (waits for ready); `tickets.issue` for port 49983, TTL 86400 s | A retry creates another sandbox. A refusal names every `sandbox_ids` attempt it may have left. If the ticket issue fails, the facade kills the sandbox and answers the error. |
+| `POST /v2/sandboxes` | `NewSandbox` | As `POST /sandboxes` | The same create, for a release from 2.51.0 on, which sends it here. An absent `timeout` is 300. Its `Idempotency-Key` is not read | As `POST /sandboxes` |
 | `GET /v2/sandboxes` | Query `metadata`, `state` (repeated or comma-separated: `running`, `paused`), `limit` 1 to 100 (default 100), `nextToken`; any other parameter `400` | `200 [ListedSandbox]`, header `X-Next-Token` | `sandboxes.list` with `consistent=false`, label filter, state filter | Read |
 | `GET /sandboxes/{id}` | — | `200 SandboxDetail` | `sandboxes.get`; `tickets.issue` | Read; a fresh ticket on every call |
 | `DELETE /sandboxes/{id}` | — | `204` | `sandboxes.kill` | A second kill answers `404` |
 | `POST /sandboxes/{id}/pause` | Empty, or `{"memory": bool}` | `204` | `sandboxes.pause` with `memory` false mapped to a filesystem-only pause. An archived pause that answers `202` is polled up to 50 s, then `503`. | Each pause is its own. A second pause of a sandbox its node holds paused answers `204` (the native pause answers the record); of an archived sandbox, the native `explicit_resume_required` answers `409`, which the SDK reads as success. |
-| `POST /sandboxes/{id}/connect` | `{"timeout": u32}`, required | `200` if it was running, `201` if it was resumed; `Sandbox` with a fresh ticket | `sandboxes.get`. If pausing or archiving: poll with a backoff from 50 ms to 1 s for up to 50 s, then `503 owner_unavailable`. If paused: `sandboxes.resume`. If restoring: join it with `sandboxes.resume`. Then [extend](#connect-extend). | Safe to repeat: extend never shortens |
+| `POST /sandboxes/{id}/connect` | `{"timeout": u32}`, required | `200` if it was running, `201` if it was resumed; `Sandbox` with a fresh ticket | `sandboxes.get`. If pausing or archiving: poll with a backoff from 50 ms to 1 s for up to 50 s, then `503 owner_unavailable`. If paused: `sandboxes.resume`. If restoring: join it with `sandboxes.resume`. A resume that outlasts the same 50 s answers `503 owner_unavailable` and goes on; the next connect joins it. Then [extend](#connect-extend). | Safe to repeat: extend never shortens |
+| `POST /v2/sandboxes/{id}/connect` | `{"timeout": u32}`, default 300 | As `POST /sandboxes/{id}/connect` | The same connect, for a release from 2.51.0 on. Its `memory`, `memoryMB` and `cpuCount` (a resume that boots, or resizes) are refused by name | Safe |
 | `POST /sandboxes/{id}/timeout` | `{"timeout": u32}`, 0 refused | `204` | `sandboxes.get` (a paused sandbox answers `404` "is paused"); `sandboxes.patch` of the lifecycle `ttl_secs` where it differs; `sandboxes.touch` | Moves the deadline to now plus `timeout`, sooner or later |
 | `GET /sandboxes/{id}/metrics` | Query `start`, `end` (must parse as integers; ignored); any other parameter `400` | `200 [SandboxMetric]`, always one element | `sandboxes.usage`, which the owner node reads from the guest daemon's metrics | Read |
 
@@ -87,11 +89,16 @@ list, `GET /sandboxes/metrics`, logs, refreshes, `POST /sandboxes/{id}/resume`, 
 | `network.allowPublicTraffic`, `secure` | Accepted and ignored: the daemon always requires its credential |
 | `network.maskRequestHost`, `network.rules`, `mcp` | `400`, naming the field |
 | `volumeMounts` | At most 16. Each `name` is `<provider>://<volume>[/<subpath>][?secret=&access=read_only\|exclusive\|shared_write&cache=&cache_secs=&cache_lookups=all\|positive&hold_budget_ms=]`, each option at most once, mounted as a live mount `vol<i>` over NFS that remounts on resume ([node/mounts.md](../node/mounts.md)). `cache_secs` and `cache_lookups` are the mount's `cache_secs` and `cache_lookups`; `hold_budget_ms` is the sandbox's `live_fs.hold_budget_ms`, one value: two mounts that name two are `400` naming the second and "one value". The ranges, and whether the mount is cached, are the native create's rules |
-| any unknown field | `400` |
+| any unknown field | `400`, whose message names the field and the qualified release; the replica counts it (`agentrun_e2b_unknown_fields_total`) and logs its name once: the first sign of a client with a later release |
 
 The template version must run the SDK daemon (`start.envd: true`); otherwise `400` naming envd.
-The start is a restore where any startup checkpoint of the version is ready on at least one node,
-otherwise a boot. A failed restore never falls back to a boot.
+The start is a restore where a startup checkpoint of the version is ready under the cell's default guest network and a node that takes
+creates restores it, else a boot; `agentrun_e2b_starts_total{from}` counts each and why it was a boot. A failed restore never falls back to
+a boot.
+
+The SDK's commands and its files run in the template's image, not in the tools. For the SDK's commands the image holds `/bin/bash`,
+`/usr/bin/nice` and `/usr/bin/ionice`, and the account that they run as: the one that the call names, else the start's `user`, else the
+daemon's default. A sandbox of an image without them starts, and its commands end with exit code 127 or name an unknown user.
 
 `Sandbox` answer: `templateID` (the template version's artifact ID), `sandboxID`, `alias` (the
 `templateID` as sent), `clientID` `""`, `envdVersion` (the daemon release the version pins),
@@ -102,13 +109,15 @@ otherwise a boot. A failed restore never falls back to a boot.
 
 | Field | Value |
 |---|---|
-| `templateID`, `sandboxID`, `clientID` | As above; `clientID` is `""` |
+| `templateID` | The template that the sandbox's record names, `owner/name:N`. A read, a list and a connect look nothing up, so they need no control store. |
+| `sandboxID`, `clientID` | As above; `clientID` is `""` |
 | `startedAt` | The sandbox's creation time |
 | `endAt` | The running deadline; the last change time when paused; "never" is `9999-12-31T23:59:59Z` |
 | `cpuCount`, `memoryMB`, `diskSizeMB` | The size and the writable disk |
 | `metadata` | Every label |
+| `pausedRetentionSeconds`, `expiresAt` | Always null: a paused sandbox is never deleted by its age. A later release does not read an answer without them |
 | `state` | `running` or `paused` ([State mapping](#state-mapping)) |
-| `envdVersion` | From the tools release the sandbox runs, read from the replica's in-memory tools catalog (refreshed every 5 s). An unknown release answers `503` with `Retry-After: 1`. |
+| `envdVersion` | From the tools release the sandbox runs, read from the replica's in-memory tools catalog (refreshed every 5 s). For a read and a connect, an unknown release answers `503` with `Retry-After: 1`. A list shows `0.0.0` for a sandbox whose release is not known or that runs no SDK daemon, and leaves none out. |
 | Detail only | `envdAccessToken`, `domain`, `lifecycle{autoResume (absent reads true), onTimeout}` |
 
 ### State mapping
@@ -142,7 +151,7 @@ first restarts the TTL the sandbox holds.
 
 ### Metrics sample
 
-One sample taken at the call, by the owner node's `GET /metrics` on the guest daemon (with its access token, only once the daemon is ready), timed by
+One sample taken at the call, by the owner node's `GET /metrics` on the guest daemon (with its access token, only once the daemon is ready, within 2 s), timed by
 the node's clock: `timestamp` (RFC 3339 in UTC with `Z`, whole seconds), `timestampUnix` (the same second), `cpuCount`, `cpuUsedPct`, `memUsed`,
 `memTotal`; `memCache`, `diskUsed` and `diskTotal` are 0 where the daemon did not report them. Missing any of `cpuCount`, `cpuUsedPct`, `memTotal`
 and `memUsed` is no daemon figures, which answer `503` with `Retry-After: 1` (the native `sandbox_not_ready` as retryable; the source answered
@@ -196,6 +205,11 @@ What the 2.26.0 SDK raises (evidence: the SDK's `handle_api_exception` and its s
 | `create` `404` (unknown template) | `SandboxException("404: ...")` |
 | `create` with `envdVersion` below 0.1.0 | The SDK kills the sandbox and raises `TemplateException` |
 | Any other status ≥ 300 | `SandboxException("<status>: <message>")` |
+
+The JavaScript SDK reads the same answers, under its own class names (`AuthenticationError`, `RateLimitError`, `SandboxNotFoundError`,
+`SandboxError`) and with timeouts in milliseconds. Two of its calls tell more: `pause` answers `false` for a `409`, and an upload or a command
+goes through an HTTP client that speaks HTTP/2 where the front offers it. It finds a `404` by the member `code` of the body, so every
+error of the facade carries its status there.
 
 ## The guest daemon (envd)
 
@@ -269,7 +283,7 @@ The facade shares the native rate groups ([control-plane/api-servers.md](../cont
 |---|---|
 | `e2b.path_prefix` | `/` plus lower-case segments; not under `v1`, `internal`, `healthz` or `readyz` |
 | `e2b.sdk_domain` | A lower-case DNS name; also set on the public ingress |
-| `[[tenants]] e2b_key_file` | Only where `[e2b]` is configured |
+| `[[tenants]] e2b_key_file` | Only where `[e2b]` is configured; 1 to 4 keys, one a line |
 
 ## Limits
 
@@ -282,7 +296,7 @@ The facade shares the native rate groups ([control-plane/api-servers.md](../cont
 | Filesystem-only pause | `memory: false` and `autoPauseMemory: false` take a filesystem-only pause; its resume boots, so processes are lost |
 | Daemon credential | The ticket in `envdAccessToken` expires after 24 h; the SDK calls `connect` again for a fresh one |
 | Metadata | Cannot change after create: no route serves it |
-| Browsers | Every port on the SDK origin needs a ticket in `X-Access-Token`; a browser uses the path origin's `?cap=` URL from the native ingress route instead |
+| Browsers | Every port on the SDK origin needs a ticket in `X-Access-Token`; a browser uses the path origin's `?cap=` URL from the native ingress route instead. A page of another origin cannot call the SDK origin: the check that its browser sends first carries no ticket, and is refused |
 | Resize, MCP, volumes API, snapshots, network update | Not served |
 
 ## Qualification
@@ -292,10 +306,33 @@ cell (the facade over an in-process simulated backend with templates `base`, `sn
 and a live managed cell with a guest running the pinned daemon. The suite refuses an unqualified
 installed release unless it is run as a candidate, and refuses to run with `E2B_SANDBOX_URL` set.
 
+Both targets run the same files, those of `agentrun-cp-e2b`, so a case cannot be in one and missing from the other. The
+target names what it can do beside the facade: a guest behind each sandbox (a cell), or a clock that the run moves, native creates
+that it reads, other tenants' keys and a rate verdict that it sets (the simulated cell). A case names what it needs; without it the
+case is reported as skipped with the reason, never as passed, and a need that nobody knows ends the run.
+
+The JavaScript suite is one file, `js/suite.mjs`, with the cases of the Python one under the same names. It leaves the 20 cases that ask
+the cell rather than an SDK (guest ports, egress, the metadata address, mounted volumes) to the Python suite by name, and refuses to run
+where the two lists differ otherwise.
+
 | Group | Cases |
 |---|---|
-| Control plane (both targets) | create; create with no template; create from a snapshot; `set_timeout`; connect extends and resumes; a second pause; kill twice; pause at timeout; metrics; list by metadata, by state and by page; 4 egress cases; 7 refusals |
+| Control plane (both targets) | create; create with no template; create from a snapshot; `set_timeout`; connect extends and resumes; a second pause; kill twice; kill and pause at timeout; metrics; list by metadata, by state and by page; 3 egress shapes; 12 refusals; the refusals of a volume name |
+| Translation (simulated only) | the native create behind a request; a restore of a ready startup snapshot; a deadline to the second; the metrics' exact figures; 3 egress documents; a refused create makes no native one; a revoked tenant; another tenant's sandbox; a spent rate budget |
 | Data plane (live only) | commands; environment variables; files; resume keeps processes; reconnect; the metadata document's ID; port 80; a restored credential; the default template; 4 egress-reach cases |
 | Owed in the live target | a directory watch; a daemon replacement; traffic that triggers auto-resume; ticket expiry; the live refusals of `network.rules` and `mcp`; a live `volumeMounts` mount; a list of archived sandboxes; `is_running()` |
 
-A change of the pinned daemon release or of the SDK release runs the live target before it lands.
+A change of the pinned daemon release or of the SDK release runs the live target before it lands. The acceptance scenario
+`r2.e2b.conformance`, or `r2.e2b.conformance-js` for the JavaScript SDK, is that target on one host: a cell whose node boots real guests, the public ingress behind a TLS front, and a
+root image with what the SDK's commands need. It mounts no provider volume and its guests have no IPv6, so it skips the cases of both.
+
+Who installs the SDK gets its newest release, so candidates run against the simulated cell: `scripts/e2b-candidate.py [release]...`
+runs the suite with each release that is named (`js@` before one of the JavaScript SDK), else with the newest of both, and a job does that once a week. A release from 2.51.0 on sends a
+create and a connect to paths of their own, and one before 2.68.1 began to require two members that no answer had.
+
+| Release | Simulated cell | Live cell |
+|---|---|---|
+| 2.26.0, qualified | 55 of 55 cases, 2026-12-25 | 64 of 64 cases on Firecracker, aarch64, daemon 0.5.28, 2026-12-25; 22 skipped: 14 need the simulated cell, 3 IPv6, 5 a provider volume |
+| 2.38.0, 2.46.4, 2.51.0, 2.53.1, 2.60.0, 2.68.1 (the newest of that day) | 55 of 55 cases each, 2026-12-25 | not run |
+| JavaScript 2.28.0, qualified | 55 of 55 cases, 2026-12-25 | 52 of 52 cases on Firecracker, aarch64, daemon 0.5.28, Node 22.22, 2026-12-25; 14 skipped, which need the simulated cell |
+| JavaScript 2.38.3, 2.46.1, 2.51.0, 2.55.0, 2.62.2, 2.68.0 (the newest of that day) | 55 of 55 cases each, 2026-12-25 | not run |

@@ -56,6 +56,46 @@ impl Default for LaneBounds {
     }
 }
 
+/// The rounds that protect running sandboxes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplicaRounds {
+    /// Rounds at once: each writes its guest's memory, and holds its place until that is encoded.
+    pub at_once: usize,
+    /// Thousandths of one CPU over one period below which a guest takes no round.
+    pub busy_cpu_permille: u64,
+    /// How long after it was due a round waits at most while starts run.
+    pub start_deferral: Duration,
+}
+
+impl Default for ReplicaRounds {
+    fn default() -> Self {
+        ReplicaRounds {
+            at_once: 2,
+            busy_cpu_permille: 10,
+            start_deferral: Duration::from_secs(30),
+        }
+    }
+}
+
+impl ReplicaRounds {
+    /// The rounds of a node's `[replica]` section. A node that names none runs its rounds by the
+    /// design's values: a start that asks for protection never goes without it unsaid.
+    pub fn of(section: &agentrun_node_config::ReplicaSettings) -> Self {
+        let design = ReplicaRounds::default();
+        ReplicaRounds {
+            at_once: section.rounds_at_once.map_or(design.at_once, |rounds| {
+                usize::try_from(rounds).unwrap_or(usize::MAX).max(1)
+            }),
+            busy_cpu_permille: section
+                .busy_cpu_permille
+                .map_or(design.busy_cpu_permille, u64::from),
+            start_deferral: section
+                .start_deferral_secs
+                .map_or(design.start_deferral, Duration::from_secs),
+        }
+    }
+}
+
 /// The engine's settings. [`EngineSettings::new`] gives the defaults for a system directory;
 /// [`EngineSettings::from_control`] reads the node file.
 #[derive(Clone, Debug)]
@@ -170,6 +210,8 @@ pub struct EngineSettings {
     pub take_hook_bound: Duration,
     /// `publication.concurrent_jobs`: publication jobs that run at once.
     pub publication_jobs: usize,
+    /// The replica rounds.
+    pub replicas: ReplicaRounds,
     /// `publication.retry_after_secs`: the wait, jittered, before a failed step is tried again.
     pub publication_retry_after: Duration,
     /// `publication.reprobe_after_secs`: how often a job blocked for an operator is asked
@@ -335,6 +377,7 @@ impl EngineSettings {
             warm_probe_bound: Duration::from_secs(5),
             take_hook_bound: Duration::from_secs(60),
             publication_jobs: 4,
+            replicas: ReplicaRounds::default(),
             publication_retry_after: Duration::from_secs(15),
             publication_reprobe_after: Duration::from_secs(300),
             template_pulls: 8,
@@ -424,6 +467,7 @@ impl EngineSettings {
         settings.warm_max_fraction = control.warm.max_fraction;
         settings.warm_probe_period = Duration::from_secs(control.warm.probe_period_secs.max(1));
         settings.publication_jobs = count(control.publication.concurrent_jobs);
+        settings.replicas = ReplicaRounds::of(control.replica);
         settings.publication_retry_after =
             Duration::from_secs(control.publication.retry_after_secs.max(1));
         let compression = |compression| match compression {

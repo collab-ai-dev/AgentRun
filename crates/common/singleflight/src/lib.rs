@@ -15,6 +15,8 @@
 //!   followers leads the next flight.
 //! - A follower waits as a future or on its thread; a follower that is dropped while waiting
 //!   leaves the flight and holds nothing of it.
+//! - Work that must go on without its callers is joined with [`FlightGroup::attend`]: each caller
+//!   follows, and the first one hands the leader to the task that does the work.
 //!
 //! The crate knows nothing of what the question is.
 //!

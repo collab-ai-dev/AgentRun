@@ -37,6 +37,12 @@ fn stage(node: &FakeNode, id: SandboxId) -> Option<ReplicaStage> {
     row(node, id).map(|row| super::record_of(&row).unwrap().stage)
 }
 
+/// When the last replica was committed, as the node says it of the run.
+fn replicated(node: &FakeNode, id: SandboxId) -> Option<i64> {
+    let engine = node.engine();
+    engine.replicated_at_ms(&engine.get(id).unwrap())
+}
+
 /// Turns the replica rounds and their publications until nothing moves.
 fn turn(node: &FakeNode) {
     for _ in 0..6 {
@@ -110,6 +116,43 @@ fn a_protected_run_commits_a_round_each_busy_period() {
 }
 
 #[test]
+fn a_protected_run_says_when_its_last_replica_was_committed() {
+    let mut node = FakeNode::new();
+    let id = protected(&node);
+    node.engine().run_replicas();
+    assert_eq!(replicated(&node, id), None, "no replica yet");
+    node.clock.advance(30_000);
+    turn(&node);
+    let first = row(&node, id).unwrap().committed_at_ms;
+    assert!(first.is_some());
+    assert_eq!(replicated(&node, id), first);
+    // A guest that does nothing keeps its replica, and the time of it.
+    node.clock.advance(30_000);
+    turn(&node);
+    assert_eq!(replicated(&node, id), first);
+    node.restart();
+    assert_eq!(replicated(&node, id), first, "after a restart");
+    // One that the cell refuses is no replica, and the anchor went on without this run.
+    let refused = Some(ReplicaAnswer::Superseded);
+    node.archives.replica_answers.lock().push(refused);
+    node.host.burn_cpu(1_000_000);
+    node.clock.advance(30_000);
+    turn(&node);
+    assert_eq!(stage(&node, id), Some(ReplicaStage::Stopped));
+    assert_eq!(replicated(&node, id), None);
+}
+
+#[test]
+fn a_run_without_protection_has_no_replica_to_tell_of() {
+    let node = FakeNode::new();
+    let id = crate::testing::sandbox();
+    node.engine().create(node.boot_request(id)).unwrap();
+    node.clock.advance(30_000);
+    turn(&node);
+    assert_eq!(replicated(&node, id), None);
+}
+
+#[test]
 fn an_ended_run_releases_its_replica_after_its_sent_commit_is_settled() {
     let node = FakeNode::new();
     let id = protected(&node);
@@ -136,6 +179,15 @@ fn an_ended_run_releases_its_replica_after_its_sent_commit_is_settled() {
         engine.kill(id, mutation()).unwrap(),
         KillOutcome::Ended(_)
     ));
+    // The control store may start the sandbox again from the replica: the kill says so.
+    assert!(
+        node.engine()
+            .get(id)
+            .unwrap()
+            .entry()
+            .record
+            .commit_may_land
+    );
     for _ in 0..6 {
         node.clock.advance(5_000);
         engine.run_replicas();

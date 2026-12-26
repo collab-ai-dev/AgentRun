@@ -78,6 +78,16 @@ impl DerivedConfig {
         format!("{}:quota:{tenant}", self.key_prefix)
     }
 
+    /// When each API server replica last said that it lives.
+    pub fn replicas_key(&self) -> String {
+        format!("{}:api-replicas", self.key_prefix)
+    }
+
+    /// The highest template generation a replica announced; also the channel it is announced on.
+    pub fn generation_key(&self) -> String {
+        format!("{}:template-generation", self.key_prefix)
+    }
+
     /// The deadline hash of one node incarnation.
     pub fn deadline_key(&self, node_id: &str, instance: &str) -> String {
         format!("{}:ttl:{node_id}:{instance}", self.key_prefix)

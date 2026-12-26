@@ -3,7 +3,7 @@
 use std::os::unix::net::UnixDatagram;
 use std::time::Duration;
 
-use super::{Progress, Step, not_composed, position, step};
+use super::{LANDLOCK, Progress, Step, not_composed, position, step};
 use crate::systemd::{Manager, Notifier, NotifyAddress};
 
 const ORDER: &[Step] = &[step("first"), not_composed("second"), step("third")];
@@ -73,6 +73,17 @@ fn entered(source: &'static str) -> Vec<&'static str> {
         .skip(1)
         .filter_map(|rest| rest.split_once("\")").map(|(does, _)| does))
         .collect()
+}
+
+#[test]
+fn no_order_leaves_out_the_step_that_restricts_its_process() {
+    for order in [
+        crate::net::START_ORDER,
+        crate::egress::START_ORDER,
+        crate::remote::START_ORDER,
+    ] {
+        assert!(order[position(order, LANDLOCK).unwrap()].composed);
+    }
 }
 
 #[test]

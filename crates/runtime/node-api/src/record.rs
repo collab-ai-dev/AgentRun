@@ -237,6 +237,23 @@ pub(crate) fn disk_mib<D: Driver + 'static>(engine: &Engine<D>, view: &SandboxVi
         .max(1)
 }
 
+/// What the engine knows of a run beside its row.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Beside {
+    /// The disk its row is charged.
+    pub(crate) disk_mib: u64,
+    /// When its last replica was committed.
+    pub(crate) replicated_at: Option<i64>,
+}
+
+/// What `engine` knows of the run of `view` beside its row; it reads no store.
+pub(crate) fn beside<D: Driver + 'static>(engine: &Engine<D>, view: &SandboxView) -> Beside {
+    Beside {
+        disk_mib: disk_mib(engine, view),
+        replicated_at: engine.replicated_at_ms(view),
+    }
+}
+
 /// Whether the row stands on a checkpoint of its disks alone, which resumes by a cold boot.
 pub(crate) fn disks_alone(view: &SandboxView) -> bool {
     view.entry()
@@ -265,7 +282,7 @@ fn pause_shape(view: &SandboxView) -> (internal::PauseKind, internal::ResumeMode
 pub(crate) fn node_record(
     view: &SandboxView,
     owner: &Owner,
-    disk_mib: u64,
+    known: Beside,
 ) -> Result<internal::NodeSandboxRecord> {
     let entry = view.entry();
     let record = &entry.record;
@@ -280,12 +297,26 @@ pub(crate) fn node_record(
             )
         })
         .transpose()?;
+    let (mounts, live_fs) = agentrun_node::row_live_mounts(entry)
+        .map(|kept| crate::start::kept_mounts(&kept))
+        .transpose()?
+        .unzip();
+    let toolkits = agentrun_node::row_toolkits(entry)
+        .map(|kept| crate::start::kept_toolkits(&kept))
+        .unwrap_or_default();
     Ok(internal::NodeSandboxRecord {
         sandbox_id: entry.sandbox_id.to_string(),
         execution_id: view.execution_id().map(|id| id.uuid()),
         tenant_id: record.tenant_id.to_string(),
         template_ref: record.start.template_version.clone().unwrap_or_default(),
         tools_image: record.tools_image.clone(),
+        envd: agentrun_node::EnvdRun::of(record).map(|run| {
+            let defaults = run.defaults();
+            internal::SandboxSdkDaemon {
+                user: defaults.user,
+                cwd: defaults.workdir,
+            }
+        }),
         backend: owner.backend,
         cpu_template: if record.cpu_template.is_empty() {
             "default".to_owned()
@@ -299,7 +330,7 @@ pub(crate) fn node_record(
         resources: internal::ResourceRequest {
             vcpus: size.vcpus(),
             mem_mib: size.mem_mib(),
-            disk_mib,
+            disk_mib: known.disk_mib,
         },
         vcpus_max: record.vcpus_max,
         mem_resize,
@@ -318,19 +349,20 @@ pub(crate) fn node_record(
         pause_kind: paused.then_some(pause_shape(view).0),
         resume_mode: paused.then_some(pause_shape(view).1),
         checkpoint_artifact_id: view.checkpoint().map(|id| id.to_string()),
-        memory_base: None,
+        memory_base: record.memory_base.map(|base| base.to_string()),
         application_start: None,
         warm_key: view.warm_key(),
         end_reason: record.end_reason.as_deref().and_then(spelled),
         ended_here: record.ended_here,
-        archive_in_flight: None,
-        mounts: None,
-        live_fs: None,
-        toolkit_mounts: None,
-        export_path: None,
-        exports: None,
+        archive_in_flight: record.commit_may_land.then_some(true),
+        mounts,
+        live_fs,
+        toolkit_mounts: toolkits.mounts,
+        export_path: toolkits.export_path,
+        exports: toolkits.exports,
         replica_period_secs: record.replica_period_secs,
-        created_at: entry.updated_at_ms,
+        replicated_at: known.replicated_at,
+        created_at: record.created_at_ms,
         updated_at: entry.updated_at_ms,
         expires_at: expires_at(view),
     })
@@ -366,61 +398,100 @@ fn start_outcome(
 pub(crate) fn created_record(
     view: &SandboxView,
     owner: &Owner,
-    disk_mib: u64,
+    known: Beside,
     restarted: bool,
 ) -> Result<internal::NodeSandboxRecord> {
-    let mut record = node_record(view, owner, disk_mib)?;
+    let mut record = node_record(view, owner, known)?;
+    record.application_start = Some(created_start(view, restarted));
+    Ok(record)
+}
+
+/// The outcome of the application's start on the create or the take that made `view`.
+fn created_start(view: &SandboxView, restarted: bool) -> internal::ApplicationStart {
     let row = &view.entry().record;
-    record.application_start = Some(start_outcome(
+    start_outcome(
         row.served_from,
         row.start.kind,
         view.boots_application(),
         restarted,
-    ));
-    Ok(record)
+    )
 }
 
-/// The ready answer of a resume or a rollback.
+/// The outcome of the application's start on a resume or a rollback of `view`: a cold boot starts
+/// the application as a boot does.
+fn resumed_start(view: &SandboxView, restarted: bool) -> internal::ApplicationStart {
+    if restarted || disks_alone(view) {
+        internal::ApplicationStart::Started
+    } else {
+        internal::ApplicationStart::Restored
+    }
+}
+
+/// The ready answer of a resume, a rollback or an archived restore: the row as it stands.
+/// `restarted` where the caller asked for the application replaced, which the ready guest then
+/// started anew.
 pub(crate) fn resume_ready(
     view: &SandboxView,
     owner: &Owner,
-    disk_mib: u64,
+    known: Beside,
+    restarted: bool,
 ) -> Result<internal::NodeResumeReady> {
-    let record = node_record(view, owner, disk_mib)?;
-    let execution_id = record
-        .execution_id
-        .ok_or_else(|| NodeApiError::invalid("the resumed row holds no run"))?;
+    let mut sandbox = node_record(view, owner, known)?;
+    sandbox.application_start = Some(resumed_start(view, restarted));
     Ok(internal::NodeResumeReady {
-        sandbox_id: record.sandbox_id,
-        execution_id,
-        tenancy: record.tenancy,
-        seq: record.seq,
+        sandbox,
         resume_mode: pause_shape(view).1,
-        effective_lifecycle: record.effective_lifecycle,
-        effective_network: record.effective_network,
         data_plane: internal::DataPlaneEndpoint {
             mode: internal::data_plane_endpoint::Mode::Redirect,
             endpoint: owner.data_plane.clone(),
             protocol: internal::data_plane_endpoint::Protocol::SandboxVsockHttpUpgradeV1,
         },
-        expires_at: record.expires_at,
-        // A cold boot starts the application as a boot does.
-        application_start: if disks_alone(view) {
-            internal::ApplicationStart::Started
-        } else {
-            internal::ApplicationStart::Restored
-        },
-        resources: Some(record.resources),
     })
+}
+
+/// The public record a standalone node's create answers, a fork's child among them: the row, with
+/// what served it and the outcome of its application's start, which no other answer has.
+/// `restarted` where the caller asked for the application replaced.
+pub(crate) fn public_created(
+    view: &SandboxView,
+    owner: &Owner,
+    known: Beside,
+    restarted: bool,
+) -> Result<public::Sandbox> {
+    let mut sandbox = public_sandbox(view, owner, known)?;
+    sandbox.served_from = served_from_of(view)
+        .map(|served| same_shape("a source", &served))
+        .transpose()?;
+    sandbox.application_start = Some(same_shape(
+        "an application's start",
+        &created_start(view, restarted),
+    )?);
+    Ok(sandbox)
+}
+
+/// The public record a standalone node's resume or rollback answers: the row, with the outcome of
+/// its application's start.
+pub(crate) fn public_resumed(
+    view: &SandboxView,
+    owner: &Owner,
+    known: Beside,
+    restarted: bool,
+) -> Result<public::Sandbox> {
+    let mut sandbox = public_sandbox(view, owner, known)?;
+    sandbox.application_start = Some(same_shape(
+        "an application's start",
+        &resumed_start(view, restarted),
+    )?);
+    Ok(sandbox)
 }
 
 /// The public record of a row on a standalone node.
 pub(crate) fn public_sandbox(
     view: &SandboxView,
     owner: &Owner,
-    disk_mib: u64,
+    known: Beside,
 ) -> Result<public::Sandbox> {
-    let node = node_record(view, owner, disk_mib)?;
+    let node = node_record(view, owner, known)?;
     let entry = view.entry();
     let deadline = view.deadline_ms();
     Ok(public::Sandbox {
@@ -476,9 +547,8 @@ pub(crate) fn public_sandbox(
             .transpose()?,
         checkpoint_artifact_id: node.checkpoint_artifact_id,
         survives_node_failure: false,
-        served_from: served_from_of(view)
-            .map(|served| same_shape("a source", &served))
-            .transpose()?,
+        replicated_at_ms: None,
+        served_from: None,
         connect_ticket: None,
         ticket_expires_at: None,
         application_start: None,
@@ -489,7 +559,7 @@ pub(crate) fn public_sandbox(
                 protocol: public::data_plane::Protocol::SandboxVsockHttpUpgradeV1,
             },
         ),
-        created_at_ms: u64::try_from(entry.updated_at_ms).unwrap_or(0),
+        created_at_ms: u64::try_from(entry.record.created_at_ms).unwrap_or(0),
         updated_at_ms: u64::try_from(entry.updated_at_ms).unwrap_or(0),
         expires_at_ms: (deadline != i64::MAX && entry.state.has_deadline())
             .then(|| u64::try_from(deadline).unwrap_or(0)),

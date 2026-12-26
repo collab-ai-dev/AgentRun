@@ -6,7 +6,9 @@
 use std::any::Any;
 use std::path::PathBuf;
 
-use agentrun_error::{Condition, ErrorExt, PublicCode, StatusCode, stack_trace_debug};
+use agentrun_error::{
+    ErrorExt, PUBLIC_DETAIL_MAX, PublicAnswer, PublicCode, StatusCode, bounded, stack_trace_debug,
+};
 use agentrun_internal_api::models::InternalErrorCode;
 use snafu::{Location, Snafu};
 
@@ -21,8 +23,11 @@ pub enum Refusal {
     IdempotencyConflict,
     OperationSuperseded,
     AnchorSuperseded,
+    AuthEpochConflict,
     Gone,
     QuotaExceeded,
+    /// A bound of the whole cell is reached, whoever asks.
+    CapacityUnavailable,
     NodeTagConflict,
     NodeTagTaken,
     RevisionGap,
@@ -40,8 +45,10 @@ impl Refusal {
             Refusal::IdempotencyConflict => InternalErrorCode::IdempotencyConflict,
             Refusal::OperationSuperseded => InternalErrorCode::OperationSuperseded,
             Refusal::AnchorSuperseded => InternalErrorCode::AnchorSuperseded,
+            Refusal::AuthEpochConflict => InternalErrorCode::AuthEpochConflict,
             Refusal::Gone => InternalErrorCode::Gone,
             Refusal::QuotaExceeded => InternalErrorCode::QuotaExceeded,
+            Refusal::CapacityUnavailable => InternalErrorCode::CapacityUnavailable,
             Refusal::NodeTagConflict => InternalErrorCode::NodeTagConflict,
             Refusal::NodeTagTaken => InternalErrorCode::NodeTagTaken,
             Refusal::RevisionGap => InternalErrorCode::RevisionGap,
@@ -59,11 +66,13 @@ impl Refusal {
             | Refusal::IdempotencyConflict
             | Refusal::OperationSuperseded
             | Refusal::AnchorSuperseded
+            | Refusal::AuthEpochConflict
             | Refusal::NodeTagConflict
             | Refusal::NodeTagTaken
             | Refusal::RevisionGap => 409,
             Refusal::Gone => 410,
             Refusal::QuotaExceeded => 429,
+            Refusal::CapacityUnavailable => 503,
         }
     }
 
@@ -75,12 +84,14 @@ impl Refusal {
             Refusal::NotFound => PublicCode::NotFound,
             Refusal::LifecycleConflict
             | Refusal::AnchorSuperseded
+            | Refusal::AuthEpochConflict
             | Refusal::NodeTagConflict
             | Refusal::NodeTagTaken => PublicCode::LifecycleConflict,
             Refusal::IdempotencyConflict => PublicCode::IdempotencyConflict,
             Refusal::OperationSuperseded => PublicCode::OperationSuperseded,
             Refusal::Gone => PublicCode::Gone,
             Refusal::QuotaExceeded => PublicCode::QuotaExceeded,
+            Refusal::CapacityUnavailable => PublicCode::CapacityUnavailable,
             Refusal::RevisionGap => PublicCode::RevisionGap,
         }
     }
@@ -150,6 +161,26 @@ pub enum StoreError {
     Refused {
         refusal: Refusal,
         message: String,
+        /// Whether the message is written for the tenant whose request it refuses.
+        told: bool,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// A transition names copies a condemnation took: it wrote nothing. The caller stores a new
+    /// copy of each object and asks again; asking the same again never succeeds.
+    #[snafu(display("a collection took the named copy of {}", listed(objects)))]
+    StaleCopies {
+        objects: Vec<String>,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// A registration names objects its owner has to be shown to hold: it wrote nothing. The API
+    /// server has the named copies read and sends the registration again.
+    #[snafu(display("the registration has to be shown to hold {}", listed(objects)))]
+    Unproven {
+        objects: Vec<String>,
         #[snafu(implicit)]
         location: Location,
     },
@@ -194,13 +225,33 @@ pub enum StoreError {
 
     /// The database cannot serve the configured replicas.
     #[snafu(display(
-        "the database admits {available} connections, the store needs {needed} ({replicas} replicas of {threads} call threads)"
+        "the database admits {available} connections, the store needs {needed} ({replicas} replicas of {threads} call threads and one connection more, and {reserved} kept for others)"
     ))]
     TooFewConnections {
         available: i64,
         needed: i64,
         replicas: i64,
         threads: i64,
+        reserved: i64,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// The rows are of another history than the database's counter.
+    #[snafu(display(
+        "the rows hold stamps up to {stored} and the database is at {reached}: it was loaded from a copy, and no feed would answer its rows. Run `agentrun-store-maintenance new-epoch`"
+    ))]
+    StampsAhead {
+        stored: i64,
+        reached: i64,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// A database that must hold a store is empty, or one that must be empty is not.
+    #[snafu(display("{what}"))]
+    WrongDatabase {
+        what: String,
         #[snafu(implicit)]
         location: Location,
     },
@@ -223,10 +274,27 @@ pub enum StoreError {
         location: Location,
     },
 
+    /// A secret file is not one the store takes.
+    #[snafu(display("a secret file: {source}"))]
+    SecretFile {
+        source: agentrun_secret_file::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     /// The configuration is invalid.
     #[snafu(display("invalid configuration: {reason}"))]
     Config {
         reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// A listener's transport or the files of its identity are refused.
+    #[snafu(display("{what}: {source}"))]
+    Transport {
+        what: &'static str,
+        source: agentrun_tls::Error,
         #[snafu(implicit)]
         location: Location,
     },
@@ -251,6 +319,16 @@ pub enum StoreError {
     },
 }
 
+/// The first of a list of names, and how many more there are.
+fn listed(names: &[String]) -> String {
+    const SHOWN: usize = 64;
+    let shown = names.get(..SHOWN).unwrap_or(names).join(", ");
+    match names.len().saturating_sub(SHOWN) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
+}
+
 /// The result of a store call.
 pub type Result<T, E = StoreError> = std::result::Result<T, E>;
 
@@ -267,6 +345,8 @@ impl StoreError {
     pub fn refusal(&self) -> Option<Refusal> {
         match self {
             StoreError::Refused { refusal, .. } => Some(*refusal),
+            StoreError::StaleCopies { .. } => Some(Refusal::LifecycleConflict),
+            StoreError::Unproven { .. } => Some(Refusal::Forbidden),
             StoreError::Decode { .. } => Some(Refusal::InvalidRequest),
             _ => None,
         }
@@ -280,8 +360,12 @@ impl StoreError {
             | StoreError::TimedOut { .. }
             | StoreError::CommitUnknown { .. }
             | StoreError::Overloaded { .. }
-            | StoreError::Panicked { .. } => true,
-            StoreError::Refused { refusal, .. } => matches!(refusal, Refusal::QuotaExceeded),
+            | StoreError::Panicked { .. }
+            | StoreError::Refused {
+                refusal: Refusal::CapacityUnavailable,
+                ..
+            } => true,
+            // Another refusal stands until something else changes, a limit of a tenant included.
             _ => false,
         }
     }
@@ -307,9 +391,20 @@ impl ErrorExt for StoreError {
             return StatusCode::Public(refusal.public_code().answer());
         }
         if self.retryable() {
-            StatusCode::Public(PublicCode::Internal.answer_when(Condition::RetryableDependency))
+            StatusCode::Public(PublicAnswer::DEPENDENCY_AWAY)
         } else {
             StatusCode::Public(PublicCode::Internal.answer())
+        }
+    }
+
+    fn public_detail(&self) -> Option<String> {
+        match self {
+            StoreError::Refused {
+                message,
+                told: true,
+                ..
+            } => Some(bounded(message, PUBLIC_DETAIL_MAX).to_owned()),
+            _ => None,
         }
     }
 
@@ -320,11 +415,7 @@ impl ErrorExt for StoreError {
 
 /// A refusal with its message.
 pub(crate) fn refuse<T>(refusal: Refusal, message: impl Into<String>) -> Result<T> {
-    RefusedSnafu {
-        refusal,
-        message: message.into(),
-    }
-    .fail()
+    Err(self::refusal(refusal, message))
 }
 
 /// A refusal as an error value.
@@ -332,6 +423,23 @@ pub(crate) fn refusal(refusal: Refusal, message: impl Into<String>) -> StoreErro
     RefusedSnafu {
         refusal,
         message: message.into(),
+        told: false,
+    }
+    .build()
+}
+
+/// A refusal whose words the tenant reads too: they name nothing but what is the tenant's own or
+/// what it asked for.
+pub(crate) fn tell<T>(refusal: Refusal, message: impl Into<String>) -> Result<T> {
+    Err(telling(refusal, message))
+}
+
+/// A refusal written for the tenant, as an error value.
+pub(crate) fn telling(refusal: Refusal, message: impl Into<String>) -> StoreError {
+    RefusedSnafu {
+        refusal,
+        message: message.into(),
+        told: true,
     }
     .build()
 }

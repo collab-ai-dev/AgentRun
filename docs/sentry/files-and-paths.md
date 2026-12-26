@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How the sentry keeps descriptors and open files, the room it takes in its real descriptor table, who decides each right, mount namespaces as views and the guest kernel mount of each view mount (mounts, binds, remounts, propagation, the descriptor mount API, unmounts, pivots, chroot), path resolution, opens, path calls and metadata calls, names that are not UTF-8, and namespace files |
 | Owner area | sentry |
 | Depends on | [sentry/architecture.md](architecture.md), [sentry/platform.md](platform.md), [sentry/system-calls.md](system-calls.md), [sentry/io-and-pseudo-files.md](io-and-pseudo-files.md), [sentry/confinement.md](confinement.md), [sentry/switcher.md](switcher.md) |

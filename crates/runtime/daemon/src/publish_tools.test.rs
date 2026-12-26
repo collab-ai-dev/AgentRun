@@ -16,7 +16,8 @@ fn plan() -> LayerPlan {
             head: Some("cut-x.d0.cow".to_owned()),
             base: PathBuf::from("/srv/d0/deltas/pins/publish-x/drive-0.base"),
         },
-        layers: vec![PathBuf::from("/srv/d0/decoded/top.img")],
+        lower: PathBuf::from("/srv/d0/decoded/metadata.img"),
+        devices: vec![PathBuf::from("/srv/d0/decoded/base.img")],
         max_entries: None,
     }
 }
@@ -26,7 +27,7 @@ fn the_engines_plan_is_what_the_child_reads() {
     let text = serde_json::to_vec(&plan()).unwrap();
     let read: EncodePlan = serde_json::from_slice(&text).unwrap();
     assert_eq!(read.disk.head.as_deref(), Some("cut-x.d0.cow"));
-    assert_eq!(read.layers.len(), 1);
+    assert_eq!((read.lower, read.devices), (plan().lower, plan().devices));
     assert_eq!(read.max_entries, None);
 }
 
@@ -36,7 +37,10 @@ fn a_child_that_fails_fails_the_encode_and_a_node_with_no_remote_stores_nothing(
     let tools = DaemonPublishTools {
         child: ChildCommand {
             program: PathBuf::from("/usr/bin/false"),
-            confinement: Vec::new(),
+            confinement: crate::command::Confinement {
+                held: None,
+                heap_mib: 512,
+            },
         },
         remote: None,
     };

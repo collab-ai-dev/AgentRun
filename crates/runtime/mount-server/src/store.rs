@@ -30,6 +30,9 @@ pub const MAX_SINGLE_PUT: u64 = 64 << 20;
 /// The part size of a multipart upload.
 pub const PART_BYTES: u64 = 16 << 20;
 
+/// The largest file the store takes: an upload has at most 10,000 parts.
+pub const MAX_FILE_BYTES: u64 = PART_BYTES * 10_000;
+
 /// The most bytes one ranged read asks for.
 pub const READ_CHUNK: u64 = 16 << 20;
 

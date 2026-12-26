@@ -3,7 +3,8 @@ use super::*;
 fn api_error(status: u16, code: &str, retryable: bool) -> CliError {
     let body = serde_json::json!({
         "code": code, "message": "the server's words", "retryable": retryable,
-        "request_id": "0190a5b2c3d47e8f9a0b1c2d3e4f5a6b", "sandbox_ids": ["ar1-x"]
+        "request_id": "0190a5b2c3d47e8f9a0b1c2d3e4f5a6b", "sandbox_ids": ["ar1-x"],
+        "replicated_at_ms": 1_700_000_000_000_u64
     });
     let body: agentrun_sdk::ErrorBody = serde_json::from_value(body).unwrap();
     agentrun_sdk::Error::Api {
@@ -33,6 +34,7 @@ fn an_api_error_reports_its_code_and_request() {
         "0190a5b2c3d47e8f9a0b1c2d3e4f5a6b"
     );
     assert_eq!(value["error"]["sandbox_ids"], serde_json::json!(["ar1-x"]));
+    assert_eq!(value["error"]["replicated_at_ms"], 1_700_000_000_000_u64);
 }
 
 #[test]

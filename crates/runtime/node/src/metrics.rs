@@ -14,6 +14,7 @@ use agentrun_telemetry::{PhaseMetrics, PhaseTimer};
 use agentrun_vmm_driver::{StartStep, StartSteps};
 
 use crate::subsystems::ReadyParts;
+use crate::usage_series::{SandboxUsage, UsageSeries};
 
 /// A lane of the engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
@@ -79,6 +80,64 @@ pub enum TemplateTargetState {
     Held,
     /// Its last pull failed; it waits for its retry.
     Failed,
+}
+
+/// A stream of the node's facts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "plane")]
+pub enum FactPlane {
+    /// An admin worker's or an API server's fact stream.
+    Facts,
+    /// A scheduler's placement channel.
+    Placement,
+}
+
+/// What a state report holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "kind")]
+pub enum ReportKind {
+    /// The whole state.
+    Full,
+    /// What changed since the report before.
+    Change,
+}
+
+/// Whether a write of a sandbox's row changed what the roster shows of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "visible")]
+pub enum RosterWrite {
+    /// Its entry changed: every stream is sent it.
+    True,
+    /// Nothing the roster shows changed: nothing is sent.
+    False,
+}
+
+/// What on the node names an object it may still read. Every kind has its case in the tests of a
+/// condemnation's claims.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "holder")]
+pub enum Holder {
+    /// A publication's record.
+    Publication,
+    /// A root-disk cut that is not finished.
+    Cut,
+    /// A rootfs head.
+    Head,
+    /// A VM that stands on devices of the remote process.
+    Run,
+    /// A checkpoint whose closure the remote process serves.
+    Checkpoint,
+    /// A decoded image.
+    Image,
+    /// An import in custody.
+    Custody,
+    /// An import's kept entry.
+    Import,
+    /// A read of an origin that ran while the answer was gathered: a fetch, a fill, a decode, or
+    /// the whole closure of a start.
+    Read,
+    /// A file of the node's own stores.
+    File,
 }
 
 /// How one round of a sandbox's replica ended.
@@ -237,6 +296,52 @@ pub enum PolicyReadSource {
     Catalog,
 }
 
+/// What woke the archives' loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "by")]
+pub enum ArchiveWake {
+    /// A seal, the end of a publication, of a step or of a sandbox, or an archive brought
+    /// forward.
+    Event,
+    /// The time an archive was due, or the end of the loop's longest sleep.
+    Timer,
+    /// An archive found at its own look that its publication had ended: the event that tells it
+    /// was missed, or the process restarted meanwhile.
+    Missed,
+}
+
+/// A phase of a handoff at its source, while the guest is stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "phase")]
+pub enum HandoffPhase {
+    /// From the guest's stop to the order of its publication.
+    Seal,
+    /// The encode of what the last round left.
+    Encode,
+    /// The closure laid out for the target, or sent to the origin.
+    Layout,
+    /// The commit's call, the target's import within it.
+    Commit,
+}
+
+/// 12 edges from 1 ms to 60 s.
+pub const HANDOFF_PHASE_EDGES: [f64; 12] = [
+    0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0, 20.0, 60.0,
+];
+
+/// 9 edges from 256 bytes to the frame bound of 4 MiB.
+pub const REPORT_BYTES_EDGES: [f64; 9] = [
+    256.0,
+    1_024.0,
+    4_096.0,
+    16_384.0,
+    65_536.0,
+    262_144.0,
+    1_048_576.0,
+    2_097_152.0,
+    4_194_304.0,
+];
+
 /// 14 edges from 10 µs to 10 s.
 pub const LANE_WAIT_EDGES: [f64; 14] = [
     0.000_01, 0.000_025, 0.000_05, 0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.01, 0.05, 0.25,
@@ -258,6 +363,14 @@ pub struct EngineMetrics {
     pub lane_wait_seconds: Histogram<14, LaneLabel, { LaneLabel::CARDINALITY }>,
     /// The rows the node holds, by state; ended rows are not counted.
     pub sandboxes: Gauge<RowState, { RowState::CARDINALITY }>,
+    /// Writes of sandbox rows, by whether the roster shows them.
+    pub node_roster_writes_total: Counter<RosterWrite, { RosterWrite::CARDINALITY }>,
+    /// Times a stream had given every tenant or warm key number it has and began its
+    /// dictionaries again with a full message.
+    pub stream_dictionary_restarts_total: Counter<FactPlane, { FactPlane::CARDINALITY }>,
+    /// The size of each state report before it is deflated.
+    #[metric(buckets = REPORT_BYTES_EDGES)]
+    pub stream_report_bytes: Histogram<9, ReportKind, { ReportKind::CARDINALITY }>,
     /// Creates the node refused, by code: placed ones, and those of its own routes.
     pub create_refusals_total: Counter<CreateRefusal, { CreateRefusal::CARDINALITY }>,
     /// The restore gate's bound.
@@ -283,8 +396,20 @@ pub struct EngineMetrics {
     pub own_pause_failures_total: Counter,
     /// Own pauses waiting for their retry.
     pub own_pause_waiting: Gauge,
+    /// Wakes of the archives' loop, by what woke it.
+    pub archive_wakes_total: Counter<ArchiveWake, { ArchiveWake::CARDINALITY }>,
+    /// Commits of a published root refused for copies a condemnation took.
+    pub publication_stale_copies_total: Counter,
+    /// The phases of a handoff at its source, each while the guest is stopped.
+    #[metric(buckets = HANDOFF_PHASE_EDGES)]
+    pub handoff_phase_seconds: Histogram<12, HandoffPhase, { HandoffPhase::CARDINALITY }>,
     /// Replica rounds, by how each ended.
     pub replica_rounds_total: Counter<ReplicaOutcome, { ReplicaOutcome::CARDINALITY }>,
+    /// Replica rounds that began more than one period after they were due.
+    pub replica_rounds_late_total: Counter,
+    /// The age of the oldest replica of a guest that did something since: 0 where every busy
+    /// guest's replica is current.
+    pub replica_age_seconds: Gauge,
     /// Launches waiting for their VMM's exit before they are released.
     pub launch_release_waiting: Gauge,
     /// Launches admitted on the launch ledger.
@@ -299,6 +424,14 @@ pub struct EngineMetrics {
     /// Documents of network policies the node did not hold and read, by where from.
     pub network_policy_content_reads_total:
         Counter<PolicyReadSource, { PolicyReadSource::CARDINALITY }>,
+    /// Answers of a policy sync that were refused as a whole: they contradict themselves or what
+    /// the node holds. The node keeps its catalog and asks again.
+    pub network_policy_syncs_refused_total: Counter,
+    /// 1 while the node cannot answer a condemnation, since a record of what it holds does not
+    /// read: the collector waits for it, and the log names the record.
+    pub condemnation_holders_unreadable: Gauge,
+    /// The candidates the node claimed, each by the first holder that names it.
+    pub condemnation_claims_total: Counter<Holder, { Holder::CARDINALITY }>,
     /// Collector condemnations the node holds.
     pub condemnations_held: Gauge,
     /// Reads of a copy an enforced condemnation took that the node refused itself.
@@ -316,6 +449,8 @@ pub struct EngineMetrics {
     pub disk_pressure: Gauge,
     /// The disk's reading, in millionths used.
     pub disk_used_ppm: Gauge,
+    /// The checkpoints of moved sandboxes that this node keeps until the sandbox runs elsewhere.
+    pub handoff_exports_held: Gauge,
     /// The bytes the disk guard evicted, of every kind.
     pub disk_evicted_bytes_total: Counter,
     /// Delayed archives the disk's relief brought forward.
@@ -396,6 +531,33 @@ pub struct EngineMetrics {
     pub warm_vmm_exits_total: Counter,
     /// Takes that found no warm stock to serve them, by reason.
     pub warm_no_warm_total: Counter<NoWarmReason, { NoWarmReason::CARDINALITY }>,
+    /// The CPU time of a sandbox's VMM since it started.
+    #[metric(scale = 1_000_000)]
+    pub sandbox_cpu_seconds_total: UsageSeries<true>,
+    /// The memory a sandbox's VMM uses.
+    pub sandbox_memory_bytes: UsageSeries<false>,
+    /// The most memory a sandbox's VMM used since it started.
+    pub sandbox_memory_peak_bytes: UsageSeries<false>,
+    /// The bytes a sandbox's VMM read from its devices since it started.
+    pub sandbox_io_read_bytes_total: UsageSeries<true>,
+    /// The bytes a sandbox's VMM wrote to its devices since it started.
+    pub sandbox_io_write_bytes_total: UsageSeries<true>,
+}
+
+impl EngineMetrics {
+    /// These are the VMMs' readings from now on.
+    pub(crate) fn show_usage(&self, readings: &[SandboxUsage]) {
+        self.sandbox_cpu_seconds_total
+            .replace(readings, |usage| Some(usage.cpu_usec));
+        self.sandbox_memory_bytes
+            .replace(readings, |usage| Some(usage.memory_bytes));
+        self.sandbox_memory_peak_bytes
+            .replace(readings, |usage| usage.memory_peak_bytes);
+        self.sandbox_io_read_bytes_total
+            .replace(readings, |usage| Some(usage.io?.read_bytes));
+        self.sandbox_io_write_bytes_total
+            .replace(readings, |usage| Some(usage.io?.write_bytes));
+    }
 }
 
 impl std::fmt::Debug for EngineMetrics {
@@ -455,6 +617,16 @@ pub enum PhaseLabel {
     CreateScratchMount,
     /// The live, placeholder and toolkit mounts, within the guest's setup.
     CreateLiveMounts,
+    /// The servers of a run's live mounts, acquired: at a start, a take, or after a capture.
+    LiveMountAcquire,
+    /// A guest's mount of its live mounts.
+    LiveMountGuest,
+    /// A guest's mount of its toolkits.
+    ToolkitMountGuest,
+    /// A guest's unmounts of its scratch disks before a capture that drops them.
+    ScratchUnmount,
+    /// A guest's mounts of its scratch disks again, after such a capture or a restore.
+    ScratchMount,
     /// The start's environment delivered with its memory guard, within the guest's setup.
     CreateEnvironment,
     /// The disks laid out in their order.

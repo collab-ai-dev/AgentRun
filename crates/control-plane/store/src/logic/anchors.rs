@@ -2,19 +2,19 @@
 //! transition owes (references, releases, notices, the handoff recovery), and the anchor reads.
 
 use agentrun_internal_api::models::{
-    AnchorCommand, AnchorPruneAnswer, AnchorPruneRequest, AnchorStateQuery, AnchorStates,
-    AnchorWrite, ArchivedAnchorCounts, NodeAnchorFence, NodeInstanceKey, SandboxAnchor,
-    SandboxAnchorSnapshot, TenantArchivedCount,
+    ActiveAnchorExpectation, AnchorCommand, AnchorExpectation, AnchorStateQuery, AnchorStates,
+    AnchorWrite, ArchivedAnchorCounts, DeleteAnchorCommand, DeletedReason, NodeAnchorFence,
+    NodeInstanceKey, SandboxAnchor, SandboxAnchorSnapshot, TenantArchivedCount,
 };
 
 use super::{
-    admitted, artifacts, bears_tag, from_json, handoffs, instance_text, node_key, notices,
+    admitted, artifacts, bears_tag, from_json, handoffs, instance_text, node_key, nodes, notices,
     sandbox_parts, tenancy, tenures, to_json,
 };
 use crate::anchor::{self, Command, Context, Decision, Refused};
 
 use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
-use crate::error::{Refusal, Result, refuse};
+use crate::error::{Refusal, Result, invariant, refuse};
 use crate::schema::Table;
 
 /// How fresh a probe a lost-node reap carries must be at the transaction's read.
@@ -34,8 +34,63 @@ pub struct Executed {
 /// One anchor, locked as asked.
 pub fn load(tx: &mut dyn Tx, sandbox_id: &str, lock: Lock) -> Result<Option<SandboxAnchor>> {
     tx.get(Table::Anchors, &[Value::text(sandbox_id)], lock)?
-        .map(|row| row.text("body").and_then(|b| from_json("anchor", b)))
+        .map(|row| of_row(&row))
         .transpose()
+}
+
+/// Whether `node` holds the sandbox: the anchor names its instance as the owner, or there is no
+/// anchor and the sandbox's ID bears its tag. An archived sandbox is on no node.
+pub fn holds(tx: &mut dyn Tx, sandbox_id: &str, node: &NodeInstanceKey) -> Result<bool> {
+    let held = match load(tx, sandbox_id, Lock::Share)? {
+        Some(SandboxAnchor::ActiveAnchor(a)) => a.owner == *node,
+        Some(_) => false,
+        None => {
+            let (_, tag) = sandbox_parts(sandbox_id)?;
+            bears_tag(tx, &node.node_id, &tag)?
+        }
+    };
+    Ok(held && admitted(tx, node)?)
+}
+
+/// The anchor a row holds. One that no transition writes is a defect, and is used for nothing: its
+/// owner or its archive could be another sandbox's.
+pub fn of_row(row: &Row) -> Result<SandboxAnchor> {
+    let anchor: SandboxAnchor = from_json("anchor", row.text("body")?)?;
+    let sandbox_id = row.text("sandbox_id")?;
+    let written = row_of(sandbox_id, row.text("tenant_id")?, &anchor, 0)?;
+    for column in [
+        "state",
+        "tenancy",
+        "owner_node",
+        "owner_instance",
+        "pending",
+        "replicated",
+    ] {
+        if written.at(column)? != row.at(column)? {
+            return invariant(
+                "anchor",
+                format!("{sandbox_id}: its {column} is not its document's"),
+            );
+        }
+    }
+    let (sandbox, tenant) = match &anchor {
+        SandboxAnchor::ActiveAnchor(a) => (&a.sandbox_id, &a.tenant_id),
+        SandboxAnchor::ArchivedAnchor(a) => (&a.sandbox_id, &a.tenant_id),
+        SandboxAnchor::DeletedAnchor(a) => (&a.sandbox_id, &a.tenant_id),
+    };
+    if sandbox != sandbox_id || tenant != row.text("tenant_id")? {
+        return invariant("anchor", format!("{sandbox_id}: it is of another sandbox"));
+    }
+    if let SandboxAnchor::ActiveAnchor(a) = &anchor
+        && a.pending.is_some()
+        && a.replica.is_some()
+    {
+        return invariant(
+            "anchor",
+            format!("{sandbox_id}: it restores and holds a replica"),
+        );
+    }
+    Ok(anchor)
 }
 
 fn row_of(sandbox_id: &str, tenant_id: &str, anchor: &SandboxAnchor, now: i64) -> Result<Row> {
@@ -47,6 +102,10 @@ fn row_of(sandbox_id: &str, tenant_id: &str, anchor: &SandboxAnchor, now: i64) -
             a.replica.is_some(),
             None,
         ),
+        // An archive whose restore is owed stands with the replicas of its lost owner.
+        SandboxAnchor::ArchivedAnchor(a) if a.resume_wanted == Some(true) => {
+            ("archived", Some(&a.source), false, true, None)
+        }
         SandboxAnchor::ArchivedAnchor(_) => ("archived", None, false, false, None),
         SandboxAnchor::DeletedAnchor(_) => ("deleted", None, false, false, Some(now)),
     };
@@ -62,6 +121,7 @@ fn row_of(sandbox_id: &str, tenant_id: &str, anchor: &SandboxAnchor, now: i64) -
             Value::from(pending),
             Value::from(replicated),
             Value::opt_int(written_at),
+            Value::opt_text(anchor::inline_policy(anchor)),
             Value::Int(now),
             Value::text(to_json("anchor", anchor)?),
         ],
@@ -178,8 +238,8 @@ pub fn commit(
     })
 }
 
-/// Writes the next anchor and what the change owes: the references the anchor holds move with
-/// it, and every recovery checkpoint it lets go is released, its release owed as a node notice
+/// Writes the next anchor and what the change owes: an anchor comes to hold only a ready
+/// checkpoint of its own sandbox, the references it holds move with it, and every recovery checkpoint it lets go is released, its release owed as a node notice
 /// to every node that keeps a copy of it except the new owner.
 pub fn write(
     tx: &mut dyn Tx,
@@ -208,6 +268,7 @@ pub fn write(
     let holder = artifacts::anchor_holder(sandbox_id);
     for id in &after {
         if !before.contains(id) {
+            require_recovery(tx, id, sandbox_id, tenant_id, next)?;
             artifacts::add_ref(tx, id, &holder, artifacts::refs::ANCHOR)?;
         }
     }
@@ -218,7 +279,11 @@ pub fn write(
         }
         artifacts::drop_ref(tx, id, &holder)?;
         let mut keepers: Vec<String> = Vec::new();
+        // An artifact that is no recovery checkpoint of this sandbox is somebody's, and stays.
+        let mut own = false;
         if let Some(a) = artifacts::load(tx, id, Lock::None, false)? {
+            let recovery = a.record.recovery.as_ref();
+            own = recovery.is_some_and(|r| r.sandbox_id == sandbox_id);
             if let Some(origin) = &a.record.origin {
                 keepers.push(origin.node_id.clone());
             }
@@ -241,25 +306,130 @@ pub fn write(
         keepers.sort();
         keepers.dedup();
         for node in keepers {
-            if Some(&node) == new_owner.as_ref() {
+            // A node that was retired keeps nothing and answers nobody.
+            if Some(&node) == new_owner.as_ref() || !nodes::admitted(tx, &node)? {
                 continue;
             }
             notices::owe_release(tx, id, &node, tenant_id)?;
         }
-        artifacts::release_if_unreferenced(tx, id)?;
+        if own {
+            artifacts::release_if_unreferenced(tx, id)?;
+        }
     }
     Ok(())
 }
 
+/// Checks that the artifact an anchor comes to hold is what a resume of this sandbox restores: a
+/// ready checkpoint of its own, of the anchor's run or one before it.
+fn require_recovery(
+    tx: &mut dyn Tx,
+    artifact_id: &str,
+    sandbox_id: &str,
+    tenant_id: &str,
+    next: Option<&SandboxAnchor>,
+) -> Result<()> {
+    let wrong = |what: &str| {
+        tracing::error!(
+            sandbox = sandbox_id,
+            artifact = artifact_id,
+            what,
+            "an anchor would hold an artifact that is not its checkpoint"
+        );
+        refuse(
+            Refusal::LifecycleConflict,
+            format!("the anchor's artifact {artifact_id} {what}"),
+        )
+    };
+    let Some(artifact) = artifacts::load(tx, artifact_id, Lock::Update, false)? else {
+        return wrong("is not registered");
+    };
+    let record = &artifact.record;
+    if !matches!(artifact.state.as_str(), "ready" | artifacts::HELD) {
+        return wrong("is not ready");
+    }
+    if record.tenant_id != tenant_id {
+        return wrong("is another tenant's");
+    }
+    let Some(recovery) = &record.recovery else {
+        return wrong("is no recovery checkpoint");
+    };
+    if recovery.sandbox_id != sandbox_id {
+        return wrong("is another sandbox's");
+    }
+    if next
+        .is_some_and(|next| tenancy(&recovery.tenancy).is_ok_and(|t| t > anchor::tenancy_of(next)))
+    {
+        return wrong("is of a later run");
+    }
+    match next {
+        Some(SandboxAnchor::ArchivedAnchor(a))
+            if a.artifact_id == artifact_id
+                && record.manifest_digest.as_ref() != Some(&a.manifest_digest) =>
+        {
+            wrong("has another manifest")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether what a probe found at `probed_at` still says something of its node at `now`.
+pub fn is_fresh(probed_at: i64, now: i64) -> bool {
+    (now - PROBE_FRESH_MS..=now + PROBE_FRESH_MS).contains(&probed_at)
+}
+
 /// Checks the evidence a lost-node reap's Delete carries, in the transaction: the tenure is
 /// current, the probe at most 5 s old at the transaction's read, the incarnation still admitted,
-/// and `last_contact_at` the value the decision saw.
-fn check_reap_fence(tx: &mut dyn Tx, fence: &NodeAnchorFence) -> Result<()> {
+/// and `last_contact_at` the value the decision saw. The evidence is about one node and about time,
+/// so the sandbox is that node's and its deadline has passed.
+fn check_reap(
+    tx: &mut dyn Tx,
+    sandbox_id: &str,
+    current: Option<&SandboxAnchor>,
+    command: &DeleteAnchorCommand,
+    fence: &NodeAnchorFence,
+) -> Result<()> {
+    if command.reason != DeletedReason::Expired {
+        return refuse(
+            Refusal::InvalidRequest,
+            "a lost node's evidence deletes an expired sandbox alone",
+        );
+    }
     tenures::check_fence(tx, &fence.cell_id, fence.reap_fence, None)?;
     let row = tx.get(Table::Nodes, &node_key(&fence.instance), Lock::Share)?;
     let now = tx.now_ms()?;
-    if fence.probe.probed_at < now - PROBE_FRESH_MS || fence.probe.probed_at > now + PROBE_FRESH_MS
-    {
+    let (on_node, expires_at) = match current {
+        Some(SandboxAnchor::ActiveAnchor(a)) => (
+            a.owner == fence.instance,
+            command.expires_at.max(a.expires_at),
+        ),
+        Some(SandboxAnchor::ArchivedAnchor(_)) => {
+            return refuse(
+                Refusal::LifecycleConflict,
+                "an archived sandbox is on no node",
+            );
+        }
+        // What is deleted already the command itself refuses.
+        Some(SandboxAnchor::DeletedAnchor(_)) => return Ok(()),
+        // A sandbox that never moved has no anchor: its ID names its node.
+        None => {
+            let (_, tag) = sandbox_parts(sandbox_id)?;
+            let own = bears_tag(tx, &fence.instance.node_id, &tag)?;
+            (own, command.expires_at)
+        }
+    };
+    if !on_node {
+        return refuse(
+            Refusal::LifecycleConflict,
+            "the evidence is about another node than the sandbox's",
+        );
+    }
+    if expires_at > now {
+        return refuse(
+            Refusal::LifecycleConflict,
+            "the sandbox's deadline has not passed",
+        );
+    }
+    if !is_fresh(fence.probe.probed_at, now) {
         return refuse(
             Refusal::LifecycleConflict,
             "the probe is not fresh at the transaction's time",
@@ -343,7 +513,7 @@ pub fn put(tx: &mut dyn Tx, sandbox_id: &str, command: &AnchorCommand) -> Result
             (Some(SandboxAnchor::DeletedAnchor(d)), Some(op)) if d.operation_id == Some(op)
         );
         if let (Some(fence), false) = (&c.node_fence, replay) {
-            check_reap_fence(tx, fence)?;
+            check_reap(tx, sandbox_id, current.as_ref(), c, fence)?;
         }
     }
     // A Revert while a handoff recovery exists is the recovery's: it keeps the recovery row.
@@ -372,12 +542,23 @@ pub fn get(tx: &mut dyn Tx, sandbox_id: &str) -> Result<SandboxAnchor> {
     }
 }
 
-fn snapshot_of(rows: &[Row]) -> Result<SandboxAnchorSnapshot> {
+/// The page of the anchors `rows` holds, which were read with `limit`.
+fn page_of(rows: &[Row], limit: i64) -> Result<SandboxAnchorSnapshot> {
+    let full = rows.len() as i64 >= limit;
+    let last = rows.last().filter(|_| full);
+    let mut anchors = Vec::with_capacity(rows.len());
+    for row in rows {
+        anchors.extend(super::readable(
+            "anchor",
+            row.text("sandbox_id")?,
+            of_row(row),
+        )?);
+    }
     Ok(SandboxAnchorSnapshot {
-        anchors: rows
-            .iter()
-            .map(|r| r.text("body").and_then(|b| from_json("anchor", b)))
-            .collect::<Result<_>>()?,
+        anchors,
+        next: last
+            .map(|r| r.text("sandbox_id").map(str::to_owned))
+            .transpose()?,
     })
 }
 
@@ -390,10 +571,11 @@ pub fn pending(tx: &mut dyn Tx, after: Option<&str>, limit: i64) -> Result<Sandb
     if let Some(after) = after {
         select = select.when(Cond::Gt("sandbox_id", Value::text(after)));
     }
-    snapshot_of(&tx.select(&select)?)
+    page_of(&tx.select(&select)?, limit)
 }
 
-/// The anchors that hold a replica of one incarnation's runs.
+/// The anchors that hold a replica of one incarnation's runs, and the archives that such a
+/// replica became when its restore was taken back.
 pub fn replicated(
     tx: &mut dyn Tx,
     node_id: &str,
@@ -414,7 +596,141 @@ pub fn replicated(
     if let Some(after) = after {
         select = select.when(Cond::Gt("sandbox_id", Value::text(after)));
     }
-    snapshot_of(&tx.select(&select)?)
+    page_of(&tx.select(&select)?, limit)
+}
+
+/// The rows of the anchors at `node`: those active there, and the archives whose restore after its
+/// loss is owed.
+fn of_owner(node: &NodeInstanceKey) -> Select {
+    Select::from(Table::Anchors)
+        .when(Cond::Eq("owner_node", Value::text(&node.node_id)))
+        .when(Cond::Eq(
+            "owner_instance",
+            Value::text(instance_text(&node.instance_uid)),
+        ))
+}
+
+/// Whether an anchor is active at `node`.
+pub fn is_at(tx: &mut dyn Tx, node: &NodeInstanceKey) -> Result<bool> {
+    let one = (of_owner(node).when(Cond::Eq("state", Value::text("active")))).limit(1);
+    Ok(!tx.pluck(&one, "sandbox_id")?.is_empty())
+}
+
+/// How many sandboxes are active at an incarnation, by what its loss does to them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AtIncarnation {
+    /// Nothing is left of them.
+    pub ends: u64,
+    /// Their replica is restored.
+    pub restores: u64,
+    /// Their restore there was not confirmed: they go back to their archive.
+    pub pending: u64,
+}
+
+/// Counts the sandboxes active at `node`.
+pub fn at_incarnation(tx: &mut dyn Tx, node: &NodeInstanceKey) -> Result<AtIncarnation> {
+    let mut count = |pending: i64, replicated: i64| -> Result<u64> {
+        let mut filter = of_owner(node).filter;
+        filter.push(Cond::Eq("state", Value::text("active")));
+        filter.push(Cond::Eq("pending", Value::Int(pending)));
+        filter.push(Cond::Eq("replicated", Value::Int(replicated)));
+        Ok(u64::try_from(tx.count(Table::Anchors, &filter)?).unwrap_or(0))
+    };
+    Ok(AtIncarnation {
+        ends: count(0, 0)?,
+        restores: count(0, 1)?,
+        pending: count(1, 0)?,
+    })
+}
+
+/// What a page of the anchors of a lost incarnation came to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LostPage {
+    /// The sandboxes that ended.
+    pub ended: u64,
+    /// Those that wait for a restore, or for the end of one there.
+    pub waiting: u64,
+    /// Where the page that follows starts; none where this is the last.
+    pub next: Option<String>,
+}
+
+/// How many anchors of a lost incarnation one transaction settles.
+const LOST_PAGE: i64 = 64;
+
+/// Ends the sandboxes of a page of the anchors active at `node`, which was retired: those that no
+/// restore brings back. A sandbox with a replica waits for its restore, and one whose restore on
+/// `node` was not confirmed goes back to its archive.
+pub fn end_lost(tx: &mut dyn Tx, node: &NodeInstanceKey, after: Option<&str>) -> Result<LostPage> {
+    let mut select = (of_owner(node).when(Cond::Eq("state", Value::text("active"))))
+        .asc("sandbox_id")
+        .limit(LOST_PAGE)
+        .lock(Lock::UpdateSkipLocked);
+    if let Some(after) = after {
+        select = select.when(Cond::Gt("sandbox_id", Value::text(after)));
+    }
+    let rows = tx.select(&select)?;
+    let mut page = LostPage::default();
+    if rows.len() as i64 >= LOST_PAGE {
+        let last = rows.last().map(|row| row.text("sandbox_id"));
+        page.next = last.transpose()?.map(str::to_owned);
+    }
+    for row in &rows {
+        let sandbox_id = row.text("sandbox_id")?;
+        let read = super::readable("anchor", sandbox_id, of_row(row))?;
+        let Some(SandboxAnchor::ActiveAnchor(active)) = read else {
+            page.waiting += 1;
+            continue;
+        };
+        let waits = match &active.replica {
+            Some(replica) => can_be_restored(tx, &replica.artifact_id)?,
+            None => active.pending.is_some(),
+        };
+        if waits {
+            page.waiting += 1;
+            continue;
+        }
+        let end = Command::Delete(anchor::Delete {
+            expect: AnchorExpectation::ActiveAnchorExpectation(ActiveAnchorExpectation {
+                kind: Default::default(),
+                owner: active.owner.clone(),
+                tenancy: active.tenancy.clone(),
+            }),
+            reason: DeletedReason::HostLost,
+            operation_id: None,
+            source: None,
+            restore_spec: None,
+            expires_at: active.expires_at,
+        });
+        let current = Some(SandboxAnchor::ActiveAnchor(active));
+        match execute_on(tx, sandbox_id, current, &end, Caller::default())? {
+            Ok(_) => {
+                page.ended += 1;
+                tracing::info!(sandbox_id, node = %node.node_id, "a sandbox ended with its host");
+            }
+            Err(refused) => {
+                let (refusal, message) = refusal_of(refused);
+                return refuse(refusal, message);
+            }
+        }
+    }
+    Ok(page)
+}
+
+/// Whether a restore of `artifact_id` may still come: its objects are at an origin, or a node that
+/// keeps a copy of them has not left.
+fn can_be_restored(tx: &mut dyn Tx, artifact_id: &str) -> Result<bool> {
+    let Some(artifact) = artifacts::load(tx, artifact_id, Lock::None, false)? else {
+        return Ok(false);
+    };
+    if artifact.state != artifacts::HELD {
+        return Ok(artifact.state == "ready");
+    }
+    for holder in artifact.record.held.iter().flat_map(|held| &held.holders) {
+        if nodes::admitted(tx, &holder.node_id)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// One tenant's archived anchors, in sandbox ID order.
@@ -432,7 +748,7 @@ pub fn archived(
     if let Some(after) = after {
         select = select.when(Cond::Gt("sandbox_id", Value::text(after)));
     }
-    snapshot_of(&tx.select(&select)?)
+    page_of(&tx.select(&select)?, limit)
 }
 
 /// Each tenant's count of archived anchors.
@@ -479,11 +795,8 @@ pub fn states(tx: &mut dyn Tx, query: &AnchorStateQuery) -> Result<AnchorStates>
 }
 
 /// Drops tombstones written longer ago than the retention, in bounded steps.
-pub fn prune(tx: &mut dyn Tx, request: &AnchorPruneRequest) -> Result<AnchorPruneAnswer> {
+pub fn prune(tx: &mut dyn Tx, retention_ms: i64, limit: i64) -> Result<u64> {
     let now = tx.now_ms()?;
-    let retention_ms = i64::try_from(request.retention_secs)
-        .unwrap_or(i64::MAX)
-        .saturating_mul(1000);
     let rows = tx.select(
         &Select::from(Table::Anchors)
             .when(Cond::NotNull("written_at"))
@@ -492,7 +805,7 @@ pub fn prune(tx: &mut dyn Tx, request: &AnchorPruneRequest) -> Result<AnchorPrun
                 Value::Int(now.saturating_sub(retention_ms)),
             ))
             .asc("written_at")
-            .limit(i64::from(request.limit))
+            .limit(limit)
             .lock(Lock::UpdateSkipLocked),
     )?;
     let mut pruned = 0u64;
@@ -501,5 +814,5 @@ pub fn prune(tx: &mut dyn Tx, request: &AnchorPruneRequest) -> Result<AnchorPrun
             pruned += 1;
         }
     }
-    Ok(AnchorPruneAnswer { pruned })
+    Ok(pruned)
 }

@@ -249,3 +249,27 @@ fn keys_hash_and_order_by_text() {
         .collect();
     assert_eq!(ordered, vec![a, b]);
 }
+
+#[test]
+fn a_profile_id_is_one_short_lowercase_name() {
+    for good in ["a", "0", "web-1", "python3.12", "a_b-c.d", &"a".repeat(63)] {
+        assert_eq!(WarmProfileId::parse(good).unwrap().as_str(), good);
+    }
+    for bad in [
+        "",
+        "-a",
+        ".a",
+        "_a",
+        "A",
+        "\u{e9}a",
+        "a\u{e9}",
+        "a/failure",
+        "a?x=1",
+        "a%2Fb",
+        "a b",
+        &"a".repeat(64),
+        &"a".repeat(300),
+    ] {
+        assert!(is_invalid(WarmProfileId::parse(bad)), "{bad:?}");
+    }
+}

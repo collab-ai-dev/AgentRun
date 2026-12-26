@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The two channels between a node's own processes: the remote channel (control ↔ remote) and the network channel (control ↔ network and egress workers): transport, framing, peer checks, versions, every message, the records each side writes, and their fixtures |
 | Owner area | contracts |
 | Depends on | [contracts/README.md](README.md#versioning), [node/remote-process.md](../node/remote-process.md), [node/network/README.md](../node/network/README.md) |
@@ -42,7 +42,7 @@ control process waits on; the connection closing is the first sign the backing e
 | `Forget` | Withdraw ranges a hot fill brought into the sparse cache |
 | `Flatten`, `CancelFlatten` | Decode one memory chain into a new file, or place the pages of later generations onto a file (`onto`), or into an empty layer the node made (`into`); `keep_writable` leaves the file writable |
 | `Publish`, `CancelPublication`, `AcknowledgePublication` | Carry out, stop or forget one publication step under the job's fence |
-| `Store`, `FetchFiles`, `FetchDocument`, `ReadRoot`, `AbortUploads` | Move bytes to or from the durable origin; the fetches carry the caller's deadline, and at it the remote process stops, removes what it began, and refuses as retryable (a deadline already past is refused without asking the origin) |
+| `Store`, `FetchFiles`, `FetchDocument`, `VerifyObjects`, `ReadRoot`, `AbortUploads` | Move bytes to or from the durable origin (`VerifyObjects` reads each object whole, keeps nothing, and answers whether it holds the bytes its digest names); the fetches carry the caller's deadline, and at it the remote process stops, removes what it began, and refuses as retryable (a deadline already past is refused without asking the origin) |
 | `HeldManifests` | State the index of manifests this node holds, for the range provider |
 | `ImportPeer`, `CancelPeerImport`, `FetchPeerDocument`, `FetchPeerObjects` | Import a closure from one named peer, fence an import, or read a document or objects from one named peer |
 | `SeedPeers` | Name the nodes that hold what a restore is about to read, until the seed expires |
@@ -134,9 +134,10 @@ most 24 hours ahead. An accept error sleeps 50 ms and goes on; a peer that fails
 The control process dials `<run_dir>/net/net.sock` for ingress, and one private socket per egress worker group. A newer connection
 replaces the older one; messages buffered on the older one are dropped. **Routes never wait behind egress**: the network
 process applies `Route`, `Unroute`, `Usage` and `Resumed` as it reads them; every other message (admissions, retirements,
-policy changes) goes into one ordered queue per connection, at most 4,096 deep, because an admission can wait seconds for a
-predecessor in its jail and a route held behind it would answer an exec of a started sandbox as not here. A later `Admit` on
-the same slot first retires its predecessor and waits up to 5 s for it to release its sockets.
+policy changes) goes into one ordered queue per connection, at most 4,096 deep, because an admission enters
+the hub to bind its sockets, and a route held behind it would answer an exec of a started sandbox as not here. A retirement
+shuts the admission's listeners down before it is answered, so the slot's next `Admit` binds the same addresses at once: a bind
+that is refused would leave its guest without a network.
 
 | Direction | Message | Meaning |
 |---|---|---|

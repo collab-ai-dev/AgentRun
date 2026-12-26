@@ -8,7 +8,9 @@
 //!   (zeros where the backend has no reading of a VM the node holds), and the guest's (uptime, memory, processes, its kernel's OOM kills, supervised commands, hooks)
 //!   where its agent answers within the bound. A guest that does not answer leaves its part out.
 //!   What crossed the guest's network interface is there where the run's admission is open and
-//!   its egress worker answers within the bound.
+//!   its egress worker answers within the bound. A sandbox whose SDK daemon is ready has the
+//!   daemon's own figures too, asked of it for the reading; they are left out where it reports
+//!   none.
 //! - **Exports** are the row's export path and exports as the row keeps them.
 //! - **Snapshots** are the node's checkpoints of kind `snapshot` whose artifact is the tenant's.
 
@@ -27,6 +29,7 @@ use snafu::ResultExt;
 
 use crate::engine::{CheckpointRecord, Core, Engine, SNAPSHOT_KIND, decode};
 use crate::entry::live_row;
+use crate::envd::EnvdRun;
 use crate::error::{EngineError, Result, StoreSnafu};
 use crate::subsystems::NetworkTraffic;
 
@@ -34,6 +37,8 @@ use crate::subsystems::NetworkTraffic;
 const USAGE_NETWORK_BOUND: Duration = Duration::from_secs(1);
 /// The bound of the guest's part of a usage reading.
 const USAGE_GUEST_BOUND: Duration = Duration::from_secs(5);
+/// The bound of the SDK daemon's part of a usage reading.
+const USAGE_DAEMON_BOUND: Duration = Duration::from_secs(2);
 /// The bound of a read of the guest's sentry dumps.
 const SENTRY_DUMP_BOUND: Duration = Duration::from_secs(30);
 
@@ -80,6 +85,26 @@ pub struct BindingView {
     pub failure: Option<String>,
 }
 
+/// What the SDK daemon says its sandbox uses, by the names it answers. One that leaves out any of
+/// the first four reports no figures.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+pub struct DaemonFigures {
+    /// The guest's CPUs.
+    pub cpu_count: u32,
+    /// How much of them is used, in percent.
+    pub cpu_used_pct: f32,
+    /// The guest's memory, in bytes.
+    pub mem_total: u64,
+    /// The memory in use, in bytes.
+    pub mem_used: u64,
+    /// The page cache, in bytes.
+    pub mem_cache: Option<u64>,
+    /// The root's bytes in use.
+    pub disk_used: Option<u64>,
+    /// The root's size, in bytes.
+    pub disk_total: Option<u64>,
+}
+
 /// One usage reading of a running sandbox.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UsageView {
@@ -93,10 +118,16 @@ pub struct UsageView {
     pub cpu_usec: u64,
     /// The VMM's resident memory, in bytes.
     pub memory_bytes: u64,
+    /// The most memory the VMM had, where the host keeps it.
+    pub memory_peak_bytes: Option<u64>,
+    /// The bytes the VMM read from its devices and wrote to them, where the host counts them.
+    pub io: Option<agentrun_vmm_driver::VmIo>,
     /// What crossed the guest's network interface, where the network plane counts it.
     pub network: Option<NetworkTraffic>,
     /// The guest's counters, where its agent answered.
     pub guest: Option<GuestMetrics>,
+    /// The SDK daemon's figures, where one is ready and reported them.
+    pub daemon: Option<DaemonFigures>,
     /// Since when the node's periodic check finds the agent not answering, Unix ms; none while
     /// it answers.
     pub agent_unresponsive_since_ms: Option<i64>,
@@ -191,18 +222,16 @@ impl<D: Driver + 'static> Engine<D> {
         let execution_id = running_run(&entry, "a usage read")?;
         // A VM the node holds whose backend has no reading (its leaf unreadable) answers
         // zeros rather than refusing the guest's part.
-        let host = core
-            .live
-            .with(&sandbox, |vm| core.driver.vm_usage(&vm.vm))
+        let host = self
+            .vm_usage(&sandbox)
             .ok_or_else(|| {
                 EngineError::recovering(format!("sandbox {sandbox}: the node does not hold its VM"))
             })?
-            .unwrap_or(agentrun_vmm_driver::VmUsage {
-                cpu_usec: 0,
-                memory_bytes: 0,
-            });
+            .unwrap_or_default();
         let network = network_traffic(core, sandbox);
         let guest = guest_metrics(core, &entry);
+        // The daemon is reached through the agent: one that did not answer reaches none.
+        let daemon = guest.as_ref().and_then(|_| daemon_figures(core, &entry));
         let agent_unresponsive_since_ms = core
             .probes
             .lock()
@@ -214,10 +243,41 @@ impl<D: Driver + 'static> Engine<D> {
             sampled_at_ms: core.now_ms(),
             cpu_usec: host.cpu_usec,
             memory_bytes: host.memory_bytes,
+            memory_peak_bytes: host.memory_peak_bytes,
+            io: host.io,
             network,
             guest,
+            daemon,
             agent_unresponsive_since_ms,
         })
+    }
+
+    /// What the VMM of `sandbox` uses now: none where the node holds no VM of it, and none within
+    /// where its backend has no reading. The registry is not locked while the host is read.
+    pub(crate) fn vm_usage(
+        &self,
+        sandbox: &SandboxId,
+    ) -> Option<Option<agentrun_vmm_driver::VmUsage>> {
+        let core = &self.core;
+        let reading = core
+            .live
+            .with(sandbox, |live| core.driver.vm_usage(&live.vm))?;
+        Some(reading.and_then(agentrun_vmm_driver::UsageRead::read))
+    }
+
+    /// States what each VMM uses now, for the scrape that follows. It reads the host once for
+    /// each, so it belongs on a thread that may block, and to a scrape alone.
+    pub fn note_usage(&self) {
+        let core = &self.core;
+        let read = core.live.sandboxes().into_iter().filter_map(|(id, ..)| {
+            Some(crate::usage_series::SandboxUsage {
+                usage: self.vm_usage(&id)??,
+                sandbox: id.to_string().into(),
+                tenant: core.row(&id)?.record.tenant_id.as_str().into(),
+            })
+        });
+        let readings: Vec<_> = read.collect();
+        crate::METRICS.show_usage(&readings);
     }
 
     /// A dump of each sentry of a running sandbox's guest: only those of `containers` where
@@ -319,6 +379,30 @@ fn guest_metrics<D: Driver + 'static>(
             None
         }
     }
+}
+
+/// The figures of the SDK daemon of `entry`'s guest; none without a ready daemon, and none from
+/// one that does not report them.
+fn daemon_figures<D: Driver + 'static>(
+    core: &Core<D>,
+    entry: &SandboxEntry,
+) -> Option<DaemonFigures> {
+    let run = EnvdRun::of(&entry.record).filter(EnvdRun::is_ready)?;
+    let (backend, generation) = core.live.filed(&entry.sandbox_id)?;
+    let target = core.target(entry, backend, generation)?;
+    let answer =
+        core.guest
+            .envd_metrics(&target, run.port, run.credential.text(), USAGE_DAEMON_BOUND);
+    let refused = match answer {
+        Ok(answer) if answer.status == 200 => match serde_json::from_str(&answer.excerpt) {
+            Ok(figures) => return Some(figures),
+            Err(error) => format!("its answer does not read: {error}"),
+        },
+        Ok(answer) => format!("it answered {}", answer.status),
+        Err(error) => error.to_string(),
+    };
+    tracing::debug!(sandbox = %entry.sandbox_id, reason = %refused, "the SDK daemon's figures are left out");
+    None
 }
 
 #[cfg(test)]

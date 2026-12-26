@@ -91,7 +91,7 @@ pub fn judge(
     asked: SystemTime,
     now: SystemTime,
 ) -> Claimed {
-    if lease.holder != holder {
+    if !lease.granted {
         return Claimed::Other {
             holder: lease.holder.clone(),
             fence: lease.fence,

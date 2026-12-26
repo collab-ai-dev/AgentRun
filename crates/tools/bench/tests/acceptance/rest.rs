@@ -57,12 +57,26 @@ fn r3() -> Vec<Scenario> {
             evacuation,
         ),
         Scenario::run(
+            "r3.evacuation.full-targets",
+            "R3",
+            "A drained node empties into nodes that sold 95 % of their memory; no guest is stopped for a node that then refuses it",
+            crate::fullmoves::full_targets,
+        )
+        .within(Duration::from_secs(480)),
+        Scenario::run(
             "r3.host-loss",
             "R3",
             "A withdrawn host's replicated sandboxes restore elsewhere; nothing restores for a silent node",
             host_loss,
         )
         .within(Duration::from_secs(300)),
+        Scenario::run(
+            "r3.protected-guests",
+            "R3",
+            "A node full of busy guests that are protected keeps the replica of each within its period",
+            crate::protection::busy_guests,
+        )
+        .within(crate::protection::bound()),
         Scenario::after(
             "r3.cloud-hypervisor-pvm",
             "R3",
@@ -446,6 +460,19 @@ fn further() -> Vec<Scenario> {
             "A port stream ends as soon as the guest's service answers and closes, and a client that half-closes after its request still reads the answer",
             crate::ports::a_port_stream_ends_when_the_guest_service_closes,
         ),
+        Scenario::run(
+            "further.18-silent-port-stream",
+            "R2",
+            "A port stream whose caller vouches for it outlives the node's bound of a silent one (15 minutes against 610 s only with AGENTRUN_ACCEPTANCE_LONG)",
+            crate::ports::a_silent_port_stream_lives_while_its_caller_vouches,
+        )
+        .within(Duration::from_secs(1_200)),
+        Scenario::run(
+            "further.19-port-stream-over-a-pause",
+            "R2",
+            "A pause ends an open port stream at its client, and the next stream wakes the sandbox and reaches the same program",
+            crate::ports::a_port_stream_after_a_pause_finds_the_same_program,
+        ),
     ]
 }
 
@@ -517,7 +544,7 @@ pub(crate) fn busy_node(cell: &Cell) -> Option<usize> {
 /// The node of the cell whose engine holds `id`'s row and has not ended it, by index. Over a
 /// real backend, whose engines run in the nodes' own processes, the node whose control API
 /// answers the sandbox's record in a state other than `ended`.
-fn owner_node(cell: &Cell, id: &agentrun_sdk::SandboxId) -> Option<usize> {
+pub(crate) fn owner_node(cell: &Cell, id: &agentrun_sdk::SandboxId) -> Option<usize> {
     if crate::real::is_real() {
         let text = id.to_string();
         let path = format!(
@@ -577,10 +604,9 @@ fn migration_paused() -> Outcome {
     let client = cell.client(0)?;
     let id = cell.block_on(async {
         let id = id_of(&create_running(&client).await?)?;
-        client
-            .pause_sandbox(&id, &PauseRequest::default())
-            .await
-            .ctx("pause")?;
+        // One that is archived is on no node, and there is nothing to move.
+        let stays = model::<PauseRequest>(json!({"retention": "node_local"}))?;
+        client.pause_sandbox(&id, &stays).await.ctx("pause")?;
         Ok::<_, String>(id)
     })?;
     let source = owner_node(&cell, &id).ok_or("no node holds the paused sandbox")?;
@@ -1112,11 +1138,33 @@ fn host_loss() -> Outcome {
     );
     let id = id_of(&created)?;
     let source = busy_node(&cell).ok_or("no node runs the sandbox")?;
+    // What its tenant reads of the sandbox.
+    let api = cell.replicas[0].address;
+    let path = format!("/v1/sandboxes/{id}");
+    let read = || crate::raw::call(api, "GET", &path, crate::cell::ACME_TOKEN, &[], None);
+    let before = read()?;
+    ensure!(
+        before.status == 200 && before.body["replicated_at_ms"].is_null(),
+        "the record before the first replica: {} {}",
+        before.status,
+        before.body
+    );
     // A round commits the sandbox's replica before the host is lost.
     let replicated = Duration::from_secs(75);
     crate::node::until("a replica round commits", replicated, || {
         cell.block_on(replica_of(&cell, &id)).is_some()
     })?;
+    let at = cell.block_on(committed_at(&cell, &id))?;
+    // The node takes the time as the store's answer comes, a moment after the commit.
+    let shown = || {
+        let record = read().ok()?;
+        record.body["replicated_at_ms"].as_i64()
+    };
+    crate::node::until(
+        "the record says when the replica was committed",
+        Duration::from_secs(5),
+        || shown().is_some_and(|shown| (at..at + 5_000).contains(&shown)),
+    )?;
     cell.nodes[source].stop();
     for backend in cell.nodes[source].host.live() {
         cell.nodes[source].host.crash(backend);
@@ -1126,6 +1174,17 @@ fn host_loss() -> Outcome {
     ensure!(
         cell.live_vmms() == 0,
         "a replica restored for a node that is only silent"
+    );
+    // Its tenant hears from what time the sandbox can be had again.
+    let at = cell.block_on(committed_at(&cell, &id))?;
+    let silent = crate::raw::call(api, "GET", &path, crate::cell::ACME_TOKEN, &[], None)?;
+    ensure!(
+        silent.status == 503
+            && silent.code() == "owner_unavailable"
+            && silent.body["replicated_at_ms"] == at,
+        "the record of a silent node, whose replica is of {at}: {} {}",
+        silent.status,
+        silent.body
     );
     // The operator retires the incarnation: the replica restores elsewhere.
     cell.retire(source)?;
@@ -1139,6 +1198,13 @@ fn host_loss() -> Outcome {
         cell.live_vmms()
     );
     Ok(())
+}
+
+/// When the replica that the anchor of `id` holds was committed.
+async fn committed_at(cell: &Cell, id: &agentrun_sdk::SandboxId) -> Result<i64, String> {
+    let replica = replica_of(cell, id).await.ok_or("the replica is gone")?;
+    let at = replica["committed_at"].as_i64();
+    at.ok_or_else(|| format!("a replica without its time: {replica}"))
 }
 
 /// The replica the anchor of `id` holds, as the store answers it.
@@ -1284,6 +1350,46 @@ impl agentrun_cp_collector::ControlStore for StalledStore {
         self.inner.reached(origin, query)
     }
 
+    fn copies(
+        &self,
+        origin: &str,
+        before: i64,
+        after: Option<&str>,
+    ) -> impl std::future::Future<
+        Output = Result<
+            agentrun_internal_api::models::OriginCopyPage,
+            agentrun_cp_collector::CallError,
+        >,
+    > + Send {
+        self.inner.copies(origin, before, after)
+    }
+
+    fn missing(
+        &self,
+        origin: &str,
+        request: agentrun_internal_api::models::OriginMissingCopies,
+    ) -> impl std::future::Future<
+        Output = Result<
+            agentrun_internal_api::models::OriginMissingAnswer,
+            agentrun_cp_collector::CallError,
+        >,
+    > + Send {
+        self.inner.missing(origin, request)
+    }
+
+    fn lost_artifacts(
+        &self,
+        origin: &str,
+        after: Option<&str>,
+    ) -> impl std::future::Future<
+        Output = Result<
+            agentrun_internal_api::models::LostArtifactPage,
+            agentrun_cp_collector::CallError,
+        >,
+    > + Send {
+        self.inner.lost_artifacts(origin, after)
+    }
+
     fn record(
         &self,
         origin: &str,
@@ -1393,12 +1499,18 @@ pub(crate) async fn published_snapshot(
 
 fn delayed_collector_delete() -> Outcome {
     use agentrun_cp_collector::{
-        CollectionSettings, Collector, HttpCaller, HttpNodes, HttpStore, Mode, NodeTokens,
-        RoundOutcome, SystemClock,
+        CollectionSettings, Collector, HttpCaller, HttpNodes, HttpStore, Mode, RoundOutcome,
+        SystemClock,
     };
+    use agentrun_secret_file::{NodeTokens, Token};
     use std::sync::Arc;
 
-    let cell = cell(1, 1)?;
+    // The node keeps what it published for half a minute, not half a day.
+    let cell = Cell::new(&CellSetup {
+        node: "\n[lifecycle]\nsweep_interval_secs = 1\nterminal_retention_secs = 60\ncreate_operation_lifetime_secs = 60\npublication_deadline_secs = 60\n"
+            .to_owned(),
+        ..CellSetup::default()
+    })?;
     let client = cell.client(0)?;
     let settings = CollectionSettings {
         mode: Mode::Enforce,
@@ -1415,7 +1527,8 @@ fn delayed_collector_delete() -> Outcome {
         settings.call_timeout(),
     ));
     let store_url = format!("http://{}", cell.store.address);
-    let store_token = "store-collector-token-0123456789".to_owned();
+    let store_token =
+        Token::parse("store-collector-token-0123456789").map_err(|e| e.to_string())?;
     let tokens = cell
         .nodes
         .iter()
@@ -1451,6 +1564,25 @@ fn delayed_collector_delete() -> Outcome {
     );
     cell.block_on(client.delete_snapshot(&first))
         .ctx("delete the snapshot")?;
+    // An API server may still answer a start from a record released a moment ago.
+    cell.store.age_releases(Duration::from_secs(2 * 3_600))?;
+    // A node claims what its own stores hold, and with it the copies of that object. It keeps
+    // what the running sandbox stands on, and lets the rest of the ended publication go.
+    let store = cell.nodes[0].root.clone();
+    let let_go = || -> Vec<String> {
+        let held: std::collections::BTreeSet<String> = files_ending(&store, "")
+            .iter()
+            .filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
+            .collect();
+        let gone = released
+            .iter()
+            .filter(|key| !held.contains(&object_of(key)));
+        gone.cloned().collect()
+    };
+    crate::node::until("the node lets the publication's files go", SETTLE, || {
+        let_go().len() >= 2
+    })?;
+    let released = let_go();
 
     // C1 condemns and deletes one copy a batch; it stalls before its second batch.
     let stalled = Arc::new(StalledStore {
@@ -1468,14 +1600,18 @@ fn delayed_collector_delete() -> Outcome {
         nodes()?,
         Arc::new(SystemClock),
     ));
-    let running = {
+    let mut running = {
         let c1 = Arc::clone(&c1);
         cell.runtime.spawn(async move { c1.round().await })
     };
     cell.block_on(async {
-        tokio::time::timeout(SETTLE, stalled.stalled.notified())
-            .await
-            .map_err(|_| "C1 never reached its second batch".to_owned())
+        tokio::select! {
+            () = stalled.stalled.notified() => Ok(()),
+            ended = &mut running => Err(format!("C1's round ended before it stalled: {ended:?}")),
+            () = tokio::time::sleep(SETTLE) => {
+                Err("C1 never reached its second batch".to_owned())
+            }
+        }
     })?;
     let now = origin_copies(&cell);
     let gone: Vec<&String> = released.iter().filter(|k| !now.contains(*k)).collect();
@@ -2133,15 +2269,18 @@ fn v03_take() -> Outcome {
         ..CellSetup::default()
     })?;
     let client = cell.client(0)?;
+    let base = cell.registered_base()?;
     cell.block_on(async {
-        let profile = model(json!({"source": {"kind": "boot", "template": crate::node::TEMPLATE}, "count": 1, "frozen_count": 1}))?;
+        let profile = model(
+            json!({"source": {"kind": "boot", "template": base}, "count": 1, "frozen_count": 1}),
+        )?;
         client
             .set_warm_profile("take-pool", &profile)
             .await
             .ctx("set a frozen warm profile")
     })?;
     let take: agentrun_sdk::models::CreateSandboxRequest = model(json!({
-        "source": {"kind": "boot", "template": crate::node::TEMPLATE},
+        "source": {"kind": "boot", "template": base},
         "delivery": {"warm": "prefer"}
     }))?;
     let controls = std::sync::Arc::clone(&cell.nodes[0].workload.controls);
@@ -3344,6 +3483,7 @@ fn v12() -> Outcome {
         uploads: Default::default(),
         peers_only: false,
         granted: Vec::new(),
+        repair: None,
     });
     let answered = order_step(&cell, encoded.0, 1_000_000, &other)?;
     ensure!(
@@ -3993,6 +4133,9 @@ fn replica_stage(cell: &Cell, index: usize, id: &agentrun_sdk::SandboxId) -> Opt
     body["stage"].as_str().map(str::to_owned)
 }
 
+/// Where a node commits a replica's round.
+const REPLICA_COMMIT_PATH: &str = "/internal/v1/replicas:commit";
+
 fn v16() -> Outcome {
     crate::real::needs_sim("the scenario reads the node's engine in process")?;
     let cell = Cell::new(&CellSetup {
@@ -4003,6 +4146,8 @@ fn v16() -> Outcome {
         ..CellSetup::default()
     })?;
     let client = cell.client(0)?;
+    let link = &cell.links[0].to_cell;
+    link.hold(REPLICA_COMMIT_PATH);
     let created = cell.block_on(create_running(&client))?;
     ensure!(
         created.survives_node_failure,
@@ -4010,10 +4155,10 @@ fn v16() -> Outcome {
     );
     let id = id_of(&created)?;
     // A round's commit is held on the node's path to the cell: the round is published, and the
-    // commit the next pass sends waits on the link. (The simulated guest reads no CPU time, so
+    // commit the next pass sends waits on the link. (The simulated guest uses no CPU time, so
     // only its first round is busy: that round is the one delayed.)
     let started = std::time::Instant::now();
-    while replica_stage(&cell, 0, &id).as_deref() != Some("committing") {
+    while replica_stage(&cell, 0, &id).as_deref() != Some("committing") || link.holds() == 0 {
         ensure!(
             started.elapsed() < Duration::from_secs(120),
             "no round reaches its commit"
@@ -4021,7 +4166,7 @@ fn v16() -> Outcome {
         std::thread::sleep(Duration::from_millis(10));
     }
     let delay = Duration::from_secs(45);
-    cell.links[0].to_cell.delay(delay);
+    link.delay(delay);
     let delayed_at = std::time::Instant::now();
     cell.block_on(async {
         client.delete_sandbox(&id).await.ctx("the kill")?;
@@ -4268,9 +4413,11 @@ fn node_state(cell: &Cell, id: &agentrun_sdk::SandboxId) -> String {
 }
 
 /// Creates a sandbox and pauses it archived; answers once the node holds its archive at the
-/// commit (`archiving`), before the next archive pass sends it.
+/// commit (`archiving`), whose request the link holds until the caller cuts or changes the link.
 fn archive_until_committing(cell: &Cell) -> Result<agentrun_sdk::SandboxId, String> {
     let client = cell.client(0)?;
+    let link = &cell.links[0].to_cell;
+    link.hold(COMMIT_PATH);
     let id = cell.block_on(async {
         let id = id_of(&create_running(&client).await?)?;
         client
@@ -4285,7 +4432,7 @@ fn archive_until_committing(cell: &Cell) -> Result<agentrun_sdk::SandboxId, Stri
     let deadline = std::time::Instant::now() + SETTLE;
     loop {
         let state = node_state(cell, &id);
-        if state == "archiving" {
+        if state == "archiving" && link.holds() > 0 {
             return Ok(id);
         }
         if std::time::Instant::now() > deadline {
@@ -4566,18 +4713,25 @@ fn tracing_note(line: &str) {
 fn template_registration() -> Outcome {
     let cell = cell(2, 1)?;
     let client = cell.client(0)?;
-    // The manifest's digest is SHA-256 over its canonical JSON, `{"kind":"acceptance"}`; the
-    // root is the copy of an object the tool uploaded, each copy a UUIDv7.
-    let manifest_digest = "sha256:f18908d9247d01a71c0f42aee6c7fddbfbdac607ccb23c219169a1bd9f11e011";
-    let root = format!("sha256:{}", "ab".repeat(32));
-    let copy = "0190f000aaaa7bbb8ccc000000000001";
+    cell.activate_stand_in_tools("python")?;
+    // Documents that decode, over objects that nobody stored: the control plane reads no origin.
+    let version = agentrun_artifact_format::test_support::overlay("python");
+    let mut copies = std::collections::BTreeMap::new();
+    for blob in version.root.blobs.iter().chain(&version.layer.blobs) {
+        let copy = format!("0190f000aaaa7bbb8ccc0000000000{:02x}", copies.len() + 1);
+        copies.entry(blob.digest.to_string()).or_insert(copy);
+    }
+    let chain = agentrun_identity::ObjectDigest::of_bytes(version.chain.bytes()).to_string();
+    let copy = |name: &str| json!({"name": name, "copy": copies.get(name)});
     let registration: agentrun_sdk::models::TemplateRegistration = model(json!({
         "backend": "simulated",
-        "manifest_digest": manifest_digest,
-        "manifest": {"kind": "acceptance"},
+        "manifest_digest": version.root.digest().to_string(),
+        "manifest": agentrun_artifact_format::test_support::json(&version.root),
+        "chain": String::from_utf8_lossy(version.chain.bytes()),
+        "lower_manifests": [agentrun_artifact_format::test_support::json(&version.layer)],
         "origin": "origin-a",
-        "root": {"name": root, "copy": copy},
-        "copies": [{"name": root, "copy": copy}]
+        "root": copy(&chain),
+        "copies": copies.keys().map(|name| copy(name)).collect::<Vec<_>>()
     }))?;
     let tenant = cell.tenant.ok_or("the cell names no tenant `acme`")?;
     let name = agentrun_sdk::TemplateName::new(tenant, "python").ctx("template name")?;

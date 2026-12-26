@@ -6,9 +6,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use agentrun_cp_admin::quota::QuotaSink;
-use agentrun_cp_derived::{MemoryBackend, QuotaCounter};
+use agentrun_cp_derived::{DerivedBackend, QuotaCounter};
 use parking_lot::Mutex;
 
+use crate::derived::SimDerived;
 use crate::time::SimClock;
 
 /// One reconcile the reap master sent.
@@ -36,6 +37,12 @@ impl QuotaLog {
         self.entries.lock().clone()
     }
 
+    /// The reconciles after the first `known`.
+    pub fn since(&self, known: usize) -> Vec<Reconcile> {
+        let entries = self.entries.lock();
+        entries.get(known..).unwrap_or_default().to_vec()
+    }
+
     /// The last reconcile that applied.
     pub fn last_applied(&self) -> Option<Reconcile> {
         self.entries
@@ -46,22 +53,22 @@ impl QuotaLog {
             .cloned()
     }
 
-    fn record(&self, reconcile: Reconcile) {
+    pub(crate) fn record(&self, reconcile: Reconcile) {
         self.entries.lock().push(reconcile);
     }
 }
 
 /// The quota sink of an admin process in a run.
 #[derive(Debug)]
-pub struct SimQuotaSink {
-    counter: QuotaCounter<MemoryBackend>,
+pub struct SimQuotaSink<B: DerivedBackend = SimDerived> {
+    counter: QuotaCounter<B>,
     log: QuotaLog,
     clock: SimClock,
 }
 
-impl SimQuotaSink {
+impl<B: DerivedBackend> SimQuotaSink<B> {
     /// The sink over `counter`, recording into `log`.
-    pub fn new(counter: QuotaCounter<MemoryBackend>, log: QuotaLog, clock: SimClock) -> Self {
+    pub fn new(counter: QuotaCounter<B>, log: QuotaLog, clock: SimClock) -> Self {
         SimQuotaSink {
             counter,
             log,
@@ -70,14 +77,18 @@ impl SimQuotaSink {
     }
 }
 
-impl QuotaSink for SimQuotaSink {
+impl<B: DerivedBackend> QuotaSink for SimQuotaSink<B> {
     async fn reconcile(
         &self,
         counts: &BTreeMap<String, u64>,
         fence: u64,
         lease_until_ms: i64,
+        trusted_ms: i64,
     ) -> agentrun_cp_derived::Result<bool> {
-        let answer = self.counter.reconcile(counts, fence, lease_until_ms).await;
+        let answer = self
+            .counter
+            .reconcile(counts, fence, lease_until_ms, trusted_ms)
+            .await;
         self.log.record(Reconcile {
             at_ms: self.clock.now_i64(),
             fence,

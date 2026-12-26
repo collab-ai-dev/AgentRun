@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Register. Proposed target design; no implementation exists. |
+| Status | Register. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The gaps publication, toolkits, the standalone catalogs, remote reads, the portable formats and the encode of layered memory met, with the reading each took |
 | Owner area | decisions |
 | Depends on | [decisions/open-questions.md](open-questions.md), [decisions/register.md](register.md) |
@@ -62,20 +62,19 @@ data, no extra devices), deterministic from the operation's UUIDv5 (OID namespac
 builds on. The filter also refuses a name a layer would read as a whiteout (`.wh.`), and keeps FIFOs. The pages name the children
 `agentrund toolkit-build` and `agentrund layer-encode` but not their flags: `toolkit-build --operation UUID --out FILE --work DIR
 [--owner UID:GID] [--max-image-bytes N]` reads the source's tar on standard input; `layer-encode --plan FILE --out FILE --direct-out FILE`
-reads a JSON plan (the cut's chain directory, its newest sealed delta, the base image, the version's layers top first); both take
+reads a JSON plan (the cut's chain directory, its newest sealed delta, the base image, the image the guest mounts, and the layers that are its devices); both take
 `--netns PATH --user UID:GID --heap-mib N` and print one JSON line.
 
 ### A layer from a sandbox: a copied-up file's other names
 
-[artifacts/template-images.md](../artifacts/template-images.md#layers-from-a-sandbox) resolves "a copied-up file whose lower inode has
-other names" to each name the guest still sees, linked to the copy, without saying how the encoder knows a file was copied up.
-**Reading taken**: an upper file is a copy-up where it carries `trusted.overlay.origin` (overlayfs writes it at a copy-up) or is a
-metadata copy; one written anew over a removed name carries neither, and links nothing. After the walk of `upper/`, the encoder walks the
-version's merged view once (bounded by the encode's entry bound) for the other names of each such version inode, and writes each name the
-merged view still shows (no upper entry at it; every upper ancestor a plain directory, neither opaque nor redirected) as a hard link to
-the copy, first writing each parent the layer does not name with the version's attributes. The encoder keeps the links among the upper's
-own names (a second name of one disk inode is a hard link to the first). A file's redirect is honored only beside a metadata copy or a
-copy-up's origin.
+[artifacts/template-images.md](../artifacts/template-images.md#layers-from-a-sandbox) gives the copy of a file of several names each name
+that the guest still sees. **Reading taken**: the copies are the entries of `work/index/`, which is what the guest's kernel itself goes by
+(`index=on`); `trusted.overlay.origin` on an upper file is not read, since a copy whose own name is gone has no upper file. After the walk
+of `upper/`, the encoder walks the version's mounted image once (bounded by the encode's entry bound; not at all where the index is empty
+and no such file is in a directory that moved) for the names of each such file, and writes each name the merged view still shows (no upper
+entry at it; every upper ancestor a plain directory, neither opaque nor moved) as a hard link to the copy, first writing each parent the
+layer does not name with the version's attributes. A copy with no upper name is written whole at the first of them. The encoder keeps the
+links among the upper's own names (a second name of one disk inode is a hard link to the first), of links and FIFOs too.
 
 ### The warm-up's two forms
 
@@ -157,8 +156,8 @@ its row. The encoder is the caller's: no capture of this build writes a pending 
 [control-plane/facts.md](../control-plane/facts.md#peer-discovery) builds members from each node's provider inventory in its facts.
 **Reading taken**: a node states its peer endpoint (ID and the address its provider is bound at, the advertised data-plane host where
 it is bound to every address) in its registration, as the remote process records it in `remote.peer-endpoint.json`; the API servers
-answer `ranges:discover` with members drawn from the admitted incarnations that stated one (128 a page, valid 120 s) and no hints; a
-managed node reads every page each minute into `remote.range-members.json`. A handoff's holder is named by the endpoint its incarnation
+answer `ranges:discover` with members drawn from the admitted incarnations that stated one (128 a page, valid 120 s); a managed node
+keeps them in `remote.range-members.json`. A handoff's holder is named by the endpoint its incarnation
 registered, and the target's hold imports the closure from it into the publication store, falling back to the origin where no holder
 states one or every import fails. **Meanwhile**: an endpoint bound after the node registered is stated at its next registration.
 

@@ -3,6 +3,7 @@
 
 pub(crate) mod admit;
 pub(crate) mod archive;
+pub(crate) mod archive_tasks;
 mod cancel;
 pub(crate) mod capture;
 pub(crate) mod capture_mounts;
@@ -15,9 +16,11 @@ pub(crate) mod diagnostics;
 pub(crate) mod disk_pause;
 pub(crate) mod disk_settle;
 pub(crate) mod encode;
+pub(crate) mod ended;
 pub(crate) mod environment;
 pub(crate) mod epoch;
 mod exports;
+pub(crate) mod failures;
 pub(crate) mod flat_build;
 pub(crate) mod fork;
 pub(crate) mod handoff;
@@ -46,6 +49,7 @@ pub(crate) mod registered;
 pub(crate) mod relief;
 pub(crate) mod remote;
 pub(crate) mod replica;
+pub(crate) mod replica_tasks;
 mod resize;
 pub(crate) mod resume;
 mod rollback;
@@ -80,7 +84,7 @@ pub use admit::{
 };
 pub use archive::{ArchiveOwner, ArchivePlan, ArchiveReport, ArchiveStage};
 pub use cancel::CancelOutcome;
-pub use condemn::{CondemnationMode, HeldCondemnation};
+pub use condemn::{CondemnationMode, CondemnedObject, HeldCondemnation};
 pub use custody::{CUSTODY_PAGE, CustodyPhase, CustodyReport, STALE_IMPORT, Settlement, UNADOPTED};
 pub use diagnostics::{DiagnosticsAsk, DrainReport, row_diagnostics};
 pub use disk_settle::DiskSettleReport;
@@ -91,13 +95,13 @@ pub use environment::{
 pub use exports::ExportRequest;
 pub use flat_build::{FLAT_BUILD_TICK, FlatBuildReport};
 pub use fork::{ForkOutcome, ForkRequest};
-pub use handoff::{HandoffFailure, HandoffOutcome};
+pub use handoff::{HandoffFailure, HandoffOutcome, InboundNeeds};
 pub use held::{HELD_FIRST_RETRY, HELD_MOST_RETRY};
 pub use holding::{RootHolding, RootImage, RootShape, StartupHolding};
 pub use hydration::{DistributionLevel, FlatAsk, HYDRATION_TICK, HeldStartup, HydrationReport};
 pub use kill::KillOutcome;
 pub use maintenance::{HeadStore, MaintenanceReport};
-pub use patch::PatchRequest;
+pub use patch::{LifecyclePatch, PatchRequest};
 pub use policy_update::{MAX_BUDGET as MAX_POLICY_BUDGET, MAX_PREPARATIONS, PolicyUpdate};
 pub use prefetch::{RoundPrefetch, RoundPrefetched};
 pub use prepare::{BUILD_GRACE, build_lifecycle};
@@ -108,7 +112,7 @@ pub use publish_template::{
 };
 pub use pull::{TemplateDisk, TemplatePull, hold_registered_files};
 pub use reads::{
-    BindingPhase, BindingView, ExportEntry, ExportsView, GuestMetrics, GuestSentry,
+    BindingPhase, BindingView, DaemonFigures, ExportEntry, ExportsView, GuestMetrics, GuestSentry,
     GuestSentryLauncher, SnapshotView, UsageView,
 };
 pub use register::{
@@ -124,9 +128,10 @@ pub use remote::{ARTIFACT_PLACEHOLDER, CarriedFile, RemoteCheckpoint, RemoteDisk
 pub use replica::{ReplicaReport, ReplicaStage};
 pub use resume::{ResumeRequest, resume_size};
 pub use rootfs_cut::{RootfsAccepted, RootfsDisposition, RootfsSettings};
+pub use slots::row_live_mounts;
 pub use startup::{BuildImages, ImageFacts, StartupBuildSettings, StartupCheckpoint, node_tenant};
 pub use sweep::SweepReport;
-pub use toolkits::{ToolkitImageRef, ToolkitMode, ToolkitMount, ToolkitStart};
+pub use toolkits::{ToolkitImageRef, ToolkitMode, ToolkitMount, ToolkitStart, row_toolkits};
 pub use unarchive::{DiscardOutcome, FenceOutcome, RestoreStatus};
 pub use warm::{
     StockBuild, TakeRequest, WarmBuildRequest, WarmFailure, WarmKillOutcome, WarmProbeReport,
@@ -211,7 +216,8 @@ pub fn accepts(state: NodeState, command: Command) -> bool {
         C::Kill => !matches!(state, S::Ended),
         C::DeleteRow => matches!(state, S::Ended),
         C::Pause | C::Patch => matches!(state, S::Running | S::Paused),
-        C::Resume => matches!(state, S::Paused | S::Archiving),
+        // A resume of a running sandbox answers what runs.
+        C::Resume => matches!(state, S::Running | S::Paused | S::Archiving),
         C::Snapshot | C::Rollback | C::Resize | C::Touch => matches!(state, S::Running),
     }
 }
@@ -354,8 +360,13 @@ pub struct StartOptions {
     /// An archived restore installs the checkpoint and keeps the sandbox paused (a paused
     /// handoff's target).
     pub activation_pause: bool,
+    /// The migration whose inbound hold keeps the room of this restore.
+    pub inbound_hold: Option<agentrun_identity::Uuid>,
     /// The running deadline a moved run keeps, Unix milliseconds; none starts the run's TTL now.
     pub deadline_ms: Option<i64>,
+    /// When the sandbox that a restore starts again was created, Unix milliseconds; none for a
+    /// sandbox that this start creates.
+    pub created_at_ms: Option<i64>,
     /// The recording of the guest's diagnostics the create asks for; none records nothing.
     pub diagnostics: Option<DiagnosticsAsk>,
     /// The start's toolkit mounts and export path, served over the native network.
@@ -364,9 +375,13 @@ pub struct StartOptions {
     /// boot launches its application and hands its hooks over. None takes the start of the
     /// template the node's configuration registered.
     pub start: Option<serde_json::Value>,
-    /// The source policy a take names (`local_only`, or the remote sources it allows): its
-    /// row records it. Stock is built from what the node holds, so every policy admits it.
-    pub source_policy: Option<serde_json::Value>,
+    /// The SDK daemon that a restored sandbox ran where it was saved: the restored one runs it
+    /// too, whether or not this node holds the start of its template.
+    pub envd: Option<crate::envd::EnvdDefaults>,
+    /// The mount slots a registered template's version declares: a boot holds a placeholder at
+    /// each fixed path. The create's mounts arrive bound to them. A template the node's
+    /// configuration registered has its own.
+    pub slots: agentrun_domain::MountSlots,
     /// The root realizations the start allows.
     pub roots: RootSet,
     /// What the sandbox is to the node, which its row records: a startup build's sandbox is a
@@ -433,7 +448,6 @@ impl StartOptions {
             && self.diagnostics.is_none()
             && self.toolkits.is_empty()
             && self.start.is_none()
-            && self.source_policy.is_none()
             && self.roots == RootSet::default()
     }
 }

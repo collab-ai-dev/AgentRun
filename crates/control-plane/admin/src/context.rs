@@ -5,14 +5,17 @@ use std::sync::Arc;
 
 use agentrun_cp_derived::{DeadlineMirror, DerivedBackend};
 use agentrun_internal_api::seal::SealKeys;
+use arc_swap::ArcSwap;
 
 use crate::api::{MigratorApi, WarmApi};
 use crate::clock::Clock;
 use crate::config::Settings;
+use crate::directory::DirectoryReader;
 use crate::facts::FactView;
 use crate::metrics::AdminMetrics;
 use crate::nodes::NodeApi;
 use crate::quota::QuotaSink;
+use crate::registry::RegistryFeed;
 use crate::store::StoreApi;
 use crate::tenure::Tenure;
 
@@ -40,6 +43,8 @@ pub struct Context<P: Ports> {
     pub settings: Settings,
     /// The control store.
     pub store: P::Store,
+    /// The node registry, followed through the store's feed.
+    pub registry: RegistryFeed,
     /// The nodes.
     pub nodes: P::Nodes,
     /// The warm controller's routes; none without an API server URL and its token.
@@ -52,6 +57,8 @@ pub struct Context<P: Ports> {
     pub quota: P::Quota,
     /// The deadline mirror.
     pub deadlines: DeadlineMirror<P::Derived>,
+    /// The directory that the API servers write.
+    pub directory: DirectoryReader<P::Derived>,
     /// The clocks.
     pub clock: Arc<dyn Clock>,
     /// The cell tenure.
@@ -59,7 +66,7 @@ pub struct Context<P: Ports> {
     /// The metric families.
     pub metrics: &'static AdminMetrics,
     /// The keys a toolkit build's sealed source opens under; empty, no build is sent again.
-    pub toolkit_seal: SealKeys,
+    pub toolkit_seal: Arc<ArcSwap<SealKeys>>,
 }
 
 impl<P: Ports> std::fmt::Debug for Context<P> {

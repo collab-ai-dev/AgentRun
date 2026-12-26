@@ -11,21 +11,22 @@ pub struct TemplateRegistration {
     pub backend: models::Backend,
     #[serde(rename = "manifest_digest")]
     pub manifest_digest: String,
-    /// The image manifest whose digest is `manifest_digest`.
+    /// The manifest of the root image; its digest is `manifest_digest`.
     #[serde(rename = "manifest")]
     pub manifest: serde_json::Value,
+    /// The disk chain document that `manifest` names, byte for byte as it is stored. The version's layers, its runtime and the size of its root disk are read from it.
+    #[serde(rename = "chain")]
+    pub chain: String,
+    /// The manifests of the images that `chain` names (its layers and its image of metadata), each once and no other.
     #[serde(rename = "lower_manifests", skip_serializing_if = "Option::is_none")]
     pub lower_manifests: Option<Vec<serde_json::Value>>,
     #[serde(rename = "origin")]
     pub origin: String,
     #[serde(rename = "root")]
     pub root: models::ObjectCopy,
-    /// The copy of every object the manifests name; a longer list is indexed first.
+    /// The copy of every object the manifests name.
     #[serde(rename = "copies")]
     pub copies: Vec<models::ObjectCopy>,
-    /// The root disk's size in bytes, as its disk chain document states it: what each start of the version is charged at least. The publishing tool reports it.
-    #[serde(rename = "virtual_size", skip_serializing_if = "Option::is_none")]
-    pub virtual_size: Option<u64>,
     #[serde(rename = "start", skip_serializing_if = "Option::is_none")]
     pub start: Option<models::TemplateStart>,
     #[serde(rename = "mount_slots", skip_serializing_if = "Option::is_none")]
@@ -44,6 +45,7 @@ impl TemplateRegistration {
         backend: models::Backend,
         manifest_digest: String,
         manifest: serde_json::Value,
+        chain: String,
         origin: String,
         root: models::ObjectCopy,
         copies: Vec<models::ObjectCopy>,
@@ -52,11 +54,11 @@ impl TemplateRegistration {
             backend,
             manifest_digest,
             manifest,
+            chain,
             lower_manifests: None,
             origin,
             root,
             copies,
-            virtual_size: None,
             start: None,
             mount_slots: None,
             published: None,

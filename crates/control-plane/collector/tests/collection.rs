@@ -1,5 +1,5 @@
 //! The collection model: condemn, deliver, decide, delete and republish, with delayed collectors,
-//! against a model of the store's collection logic, model nodes and a real directory origin. No
+//! against the store's own collection logic, model nodes and a real directory origin. No
 //! round may ever delete a copy that a live record names or that a node claimed.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -8,9 +8,10 @@ mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use agentrun_cp_collector::{AdmittedNode, Mode, RoundOutcome};
+use agentrun_cp_collector::{AdmittedNode, ControlStore, Mode, RoundOutcome};
 use agentrun_internal_api::models::{CondemnationMode, CondemnationState, NodeInstanceKey};
 use agentrun_origin::{CopyKey, DeleteOutcome};
 use support::*;
@@ -69,13 +70,20 @@ async fn a_live_object_is_never_a_candidate() {
     assert_eq!(live, same, "a publication reuses the present copy");
     cell.store.release(second);
     let collector = cell.collector("c1", settings(Mode::Enforce));
+    // The first round has only the released record to end: it takes no copy and asks no node.
+    let report = cell.round(&collector).await;
+    assert_eq!(report.outcome, RoundOutcome::Purged { deleted: 0 });
+    assert_eq!(cell.store.record_state(second), "purged");
+    let ended = cell.store.condemnation(1).unwrap();
+    assert!(ended.candidates.is_empty() && ended.acknowledged.is_empty());
     for _ in 0..3 {
         let report = cell.round(&collector).await;
         assert_eq!(report.outcome, RoundOutcome::Idle);
         assert_eq!(report.candidates, 0);
     }
     assert!(cell.exists(&live));
-    assert!(cell.store.condemnations_all().is_empty());
+    assert_eq!(cell.store.copy_state(&live), Some(CopyState::Present));
+    assert_eq!(cell.store.condemnations_all().len(), 1);
 }
 
 #[tokio::test]
@@ -146,7 +154,7 @@ async fn a_silent_node_delays_its_origin_and_nothing_else() {
         cell.clock.advance(DAY);
     }
     assert_eq!(cell.store.decisions(), 0);
-    assert_eq!(cell.store.copy_state(&orphan), None);
+    assert_eq!(cell.store.copy_state(&orphan), Some(CopyState::Condemned));
     assert_eq!(cell.nodes.held(&a), vec![("o1".to_owned(), 1)]);
     cell.nodes.set_answering(&b, Answering::Yes);
     let report = cell.round(&collector).await;
@@ -188,7 +196,8 @@ async fn a_dry_run_records_a_ledger_and_touches_nothing() {
         .condemnation(report.condemnation.unwrap())
         .unwrap();
     assert_eq!(c.mode, CondemnationMode::DryRun);
-    assert_eq!(c.candidates, vec![blob(1)]);
+    assert_eq!(c.candidates.len(), 1);
+    assert_eq!(c.candidates[0].key, blob(1));
     assert_eq!(c.state, CondemnationState::Purged);
     assert!(!c.deleted);
     assert!(cell.exists(&orphan));
@@ -287,8 +296,181 @@ async fn a_moved_admitted_set_refuses_the_decision_until_every_node_answers() {
     assert_eq!(cell.nodes.forgotten(&late), vec![("o1".to_owned(), 1)]);
 }
 
+/// A node that is admitted just after the next decision.
+fn joins_after_the_decision(cell: &Cell) -> NodeInstanceKey {
+    let late = NodeInstanceKey::new("node-c".to_owned(), agentrun_identity::Uuid::now_v7());
+    cell.nodes.add(&late);
+    cell.store.admit_after_decide(AdmittedNode {
+        instance: late.clone(),
+        control_address: "http://node-c.cell:7001".to_owned(),
+    });
+    late
+}
+
 #[tokio::test]
-async fn a_round_condemns_at_most_max_candidates_oldest_first() {
+async fn what_a_node_admitted_since_the_decision_claims_is_not_deleted() {
+    let cell = Cell::new();
+    cell.add_node("node-a");
+    let read = cell.upload(name(1), DAY * 2).await;
+    let orphan = cell.upload(name(2), DAY * 2).await;
+    let late = joins_after_the_decision(&cell);
+    assert!(cell.nodes.claim(&late, &blob(1)));
+    let collector = cell.collector("c1", settings(Mode::Enforce));
+    let report = cell.round(&collector).await;
+    assert_eq!(report.outcome, RoundOutcome::Purged { deleted: 1 });
+    assert_eq!(report.doomed, 2, "both were doomed before the node came");
+    assert!(cell.exists(&read), "the node reads it");
+    assert!(!cell.exists(&orphan));
+    // No later record takes the copy back, and it goes once the node lets go.
+    assert_eq!(cell.store.copy_state(&read), Some(CopyState::Deleted));
+    assert_eq!(
+        cell.round(&collector).await.outcome,
+        RoundOutcome::Purged { deleted: 0 }
+    );
+    assert!(cell.exists(&read));
+    cell.nodes.unclaim(&late, &blob(1));
+    assert_eq!(
+        cell.round(&collector).await.outcome,
+        RoundOutcome::Purged { deleted: 1 }
+    );
+    assert!(!cell.exists(&read));
+}
+
+#[tokio::test]
+async fn nothing_is_deleted_while_a_node_admitted_since_the_decision_is_silent() {
+    let cell = Cell::new();
+    cell.add_node("node-a");
+    let orphan = cell.upload(name(1), DAY * 2).await;
+    let late = joins_after_the_decision(&cell);
+    cell.nodes.set_answering(&late, Answering::Silent);
+    let collector = cell.collector("c1", settings(Mode::Enforce));
+    for _ in 0..3 {
+        let report = cell.round(&collector).await;
+        assert_eq!(
+            report.outcome,
+            RoundOutcome::AwaitingNodes {
+                unanswered: vec![late.clone()]
+            }
+        );
+        assert!(cell.exists(&orphan));
+        cell.clock.advance(DAY);
+    }
+    // Retired, it reads nothing: the delete goes on without it.
+    cell.store.withdraw(&late);
+    assert_eq!(
+        cell.round(&collector).await.outcome,
+        RoundOutcome::Purged { deleted: 1 }
+    );
+    assert!(!cell.exists(&orphan));
+}
+
+/// A collector that dies with its condemnation on record and half of the nodes asked.
+#[tokio::test]
+async fn the_next_collector_finishes_a_condemnation_that_was_half_delivered() {
+    let cell = Cell::new();
+    cell.add_node("node-a");
+    let b = cell.add_node("node-b");
+    let held = cell.upload(name(1), DAY * 2).await;
+    let orphan = cell.upload(name(2), DAY * 2).await;
+    assert!(cell.nodes.claim(&b, &blob(1)));
+    cell.nodes.set_answering(&b, Answering::Silent);
+    let first = cell.collector("c1", settings(Mode::Enforce));
+    let left = cell.round(&first).await;
+    let waiting = RoundOutcome::AwaitingNodes {
+        unanswered: vec![b.clone()],
+    };
+    assert_eq!((left.fence, left.outcome), (Some(1), waiting));
+    drop(first);
+    cell.nodes.set_answering(&b, Answering::Yes);
+    let next = cell.collector("c2", settings(Mode::Enforce));
+    assert!(matches!(
+        cell.round(&next).await.outcome,
+        RoundOutcome::NotHeld { fence: 1, .. }
+    ));
+    assert_eq!(cell.store.decisions(), 0);
+    cell.clock.advance(Duration::from_secs(61));
+    let report = cell.round(&next).await;
+    assert_eq!((report.fence, report.condemnation), (Some(2), Some(1)));
+    assert_eq!(report.outcome, RoundOutcome::Purged { deleted: 1 });
+    assert!(cell.exists(&held), "a node of the second half claims it");
+    assert!(!cell.exists(&orphan));
+}
+
+#[tokio::test]
+async fn an_answer_is_kept_while_another_node_is_awaited() {
+    let cell = Cell::new();
+    let a = cell.add_node("node-a");
+    let b = cell.add_node("node-b");
+    let held = cell.upload(name(1), DAY * 2).await;
+    let orphan = cell.upload(name(2), DAY * 2).await;
+    assert!(cell.nodes.claim(&a, &blob(1)));
+    cell.nodes.set_answering(&b, Answering::Silent);
+    let collector = cell.collector("c1", settings(Mode::Enforce));
+    let waiting = |unanswered: &NodeInstanceKey| RoundOutcome::AwaitingNodes {
+        unanswered: vec![unanswered.clone()],
+    };
+    assert_eq!(cell.round(&collector).await.outcome, waiting(&b));
+    // The two never answer in the same round, and the round after ends all the same.
+    cell.nodes.set_answering(&a, Answering::Silent);
+    cell.nodes.set_answering(&b, Answering::Yes);
+    assert_eq!(
+        cell.round(&collector).await.outcome,
+        RoundOutcome::Purged { deleted: 1 }
+    );
+    assert!(cell.exists(&held), "the claim of the earlier answer counts");
+    assert!(!cell.exists(&orphan));
+
+    // A new incarnation of a node has answered nothing yet.
+    cell.nodes.set_answering(&b, Answering::Silent);
+    cell.nodes.set_answering(&a, Answering::Yes);
+    assert_eq!(cell.round(&collector).await.outcome, waiting(&b));
+    cell.store.withdraw(&a);
+    let again = cell.add_node("node-a");
+    cell.nodes.set_answering(&again, Answering::Silent);
+    cell.nodes.set_answering(&b, Answering::Yes);
+    assert_eq!(cell.round(&collector).await.outcome, waiting(&again));
+    assert!(cell.exists(&held));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_delete_that_fails_ends_the_condemnation_and_is_sent_again_by_the_next() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let cell = Cell::new();
+    cell.add_node("node-a");
+    let orphan = cell.upload(name(1), DAY * 2).await;
+    let (record, copy) = cell.publish(name(2), DAY * 2).await;
+    cell.store.release(record);
+    let objects = cell.path_of(&orphan).parent().unwrap().to_owned();
+    let mode = |bits| std::fs::Permissions::from_mode(bits);
+    std::fs::set_permissions(&objects, mode(0o555)).unwrap();
+    if std::fs::write(objects.join("probe"), b"").is_ok() {
+        // A superuser writes anywhere: the origin refuses it nothing.
+        std::fs::set_permissions(&objects, mode(0o755)).unwrap();
+        return;
+    }
+    let collector = cell.collector("c1", settings(Mode::Enforce));
+    let failed = cell.round(&collector).await;
+    std::fs::set_permissions(&objects, mode(0o755)).unwrap();
+    assert_eq!(failed.outcome, RoundOutcome::DeleteIncomplete { left: 2 });
+    assert_eq!(failed.deleted, 0);
+    let c = cell.store.condemnation(1).unwrap();
+    assert_eq!(c.state, CondemnationState::Purged, "no node waits for it");
+    // The decision stands: the store hands neither copy out again.
+    for copy in [&orphan, &copy] {
+        assert!(cell.exists(copy));
+        assert_eq!(cell.store.copy_state(copy), Some(CopyState::Deleted));
+    }
+    assert_eq!(cell.store.record_state(record), "purged");
+    let next = cell.round(&collector).await;
+    assert_eq!(next.condemnation, Some(2));
+    assert_eq!(next.outcome, RoundOutcome::Purged { deleted: 2 });
+    assert!(cell.stored().is_empty());
+}
+
+#[tokio::test]
+async fn a_round_condemns_at_most_max_candidates_and_the_next_goes_on_from_there() {
     let cell = Cell::new();
     cell.add_node("node-a");
     let mut copies = Vec::new();
@@ -304,6 +486,43 @@ async fn a_round_condemns_at_most_max_candidates_oldest_first() {
     assert!(cell.exists(&copies[2]));
     cell.round(&collector).await;
     cell.round(&collector).await;
+    assert!(cell.stored().is_empty());
+}
+
+#[tokio::test]
+async fn objects_that_stay_claimed_keep_no_other_out() {
+    let cell = Cell::new();
+    let node = cell.add_node("node-a");
+    let mut claimed = Vec::new();
+    for n in 0..6u32 {
+        claimed.push(cell.upload(name(n), DAY * 9).await);
+        assert!(cell.nodes.claim(&node, &blob(n)));
+    }
+    let free = cell.upload(name(6), DAY * 2).await;
+    let mut capped = settings(Mode::Enforce);
+    capped.max_candidates = 2;
+    let collector = cell.collector("c1", capped);
+    // Three rounds take only what the node claims; the fourth comes to the free one.
+    for _ in 0..3 {
+        let report = cell.round(&collector).await;
+        assert_eq!(report.outcome, RoundOutcome::Purged { deleted: 0 });
+        assert!(cell.exists(&free));
+    }
+    let report = cell.round(&collector).await;
+    assert_eq!(report.outcome, RoundOutcome::Purged { deleted: 1 });
+    assert!(!cell.exists(&free));
+    // It came to the end: the next round starts again at the first key, whose claims have gone.
+    for (n, _) in (0u32..).zip(&claimed) {
+        cell.nodes.unclaim(&node, &blob(n));
+    }
+    let report = cell.round(&collector).await;
+    assert_eq!(report.outcome, RoundOutcome::Purged { deleted: 2 });
+    assert!(!cell.exists(&claimed[0]) && !cell.exists(&claimed[1]));
+    // A collector that starts anew knows of no walk and leaves nothing out either.
+    cell.clock.advance(MINUTE * 2);
+    let restarted = cell.collector("c2", capped);
+    cell.round(&restarted).await;
+    cell.round(&restarted).await;
     assert!(cell.stored().is_empty());
 }
 
@@ -407,7 +626,8 @@ async fn the_delayed_old_collector_deletes_nothing_it_should_not() {
     stalled.notified().await;
     assert!(!cell.exists(&order[0]), "C1's first batch landed");
     assert!(cell.exists(&k1));
-    assert_eq!(cell.store.copy_state(&k1), Some(CopyState::Condemned));
+    // The decision is committed: whoever deletes the bytes and when, the copy is gone.
+    assert_eq!(cell.store.copy_state(&k1), Some(CopyState::Deleted));
 
     // Step 3: past C1's lease, C2 takes the tenure with a higher fence, deletes, purges and
     // tells the nodes.
@@ -420,7 +640,8 @@ async fn the_delayed_old_collector_deletes_nothing_it_should_not() {
         Some(1),
         "C2 finishes C1's condemnation"
     );
-    assert_eq!(report.outcome, RoundOutcome::Purged { deleted: 2 });
+    // All three are sent again: which of them C1 deleted, nothing says.
+    assert_eq!(report.outcome, RoundOutcome::Purged { deleted: 3 });
     assert!(!cell.exists(&k1));
     assert_eq!(cell.store.copy_state(&k1), Some(CopyState::Deleted));
     assert!(cell.nodes.held(&a).is_empty());
@@ -602,4 +823,99 @@ async fn random_walks_never_delete_a_live_or_claimed_copy() {
         deleted > 0,
         "the walks deleted copies while records and claims came and went"
     );
+}
+
+#[tokio::test]
+async fn what_the_origin_lost_is_uploaded_again_by_the_next_publication() {
+    let cell = Cell::new();
+    cell.add_node("node-a");
+    let mut copies = Vec::new();
+    for n in 1..=7 {
+        copies.push(cell.publish(name(n), DAY * 2).await.1);
+    }
+    cell.upload_roots().await;
+    // Every copy was committed long before the listing.
+    cell.clock.advance(DAY);
+    for lost in [&copies[1], &copies[5]] {
+        std::fs::remove_file(cell.path_of(lost)).unwrap();
+    }
+    let collector = cell.collector("c1", settings(Mode::Enforce));
+    let report = cell.round(&collector).await;
+    assert_eq!((report.lost, report.deleted), (Some(2), 0));
+    for (n, copy) in copies.iter().enumerate() {
+        let state = if [1, 5].contains(&n) {
+            CopyState::Lost
+        } else {
+            CopyState::Present
+        };
+        assert_eq!(cell.store.copy_state(copy), Some(state));
+    }
+    let broken = |after: Option<String>| {
+        let store = Arc::clone(&cell.store);
+        async move { store.lost_artifacts("o1", after.as_deref()).await.unwrap() }
+    };
+    let page = broken(None).await;
+    assert_eq!(page.artifacts.len(), 2);
+    assert_eq!(page.artifacts[0].objects, 1);
+    assert_eq!(page.next, None);
+
+    // The next record of the object has a copy that is there; an earlier one still lacks its own.
+    let (_, again) = cell.publish(name(2), Duration::ZERO).await;
+    assert_ne!(again, copies[1]);
+    assert!(cell.exists(&again));
+    assert_eq!(cell.store.present_copy(&name(2)), Some(again));
+    assert_eq!(broken(None).await.artifacts.len(), 2);
+
+    // It is compared once a day.
+    cell.upload_roots().await;
+    std::fs::remove_file(cell.path_of(&copies[0])).unwrap();
+    assert_eq!(cell.round(&collector).await.lost, None);
+    cell.clock.advance(DAY);
+    assert_eq!(cell.round(&collector).await.lost, Some(1));
+}
+
+#[tokio::test]
+async fn a_copy_committed_while_the_origin_is_listed_is_not_lost() {
+    let cell = Cell::new();
+    cell.add_node("node-a");
+    let (_, young) = cell.publish(name(1), Duration::ZERO).await;
+    cell.publish(name(2), Duration::ZERO).await;
+    // As a listing begun before the upload ended finds it.
+    std::fs::remove_file(cell.path_of(&young)).unwrap();
+    let collector = cell.collector("c1", settings(Mode::DryRun));
+    assert_eq!(cell.round(&collector).await.lost, Some(0));
+    assert_eq!(cell.store.copy_state(&young), Some(CopyState::Present));
+}
+
+#[tokio::test]
+async fn an_origin_that_lists_nothing_is_not_taken_for_one_that_lost_everything() {
+    let cell = Cell::new();
+    cell.add_node("node-a");
+    let (_, copy) = cell.publish(name(1), DAY * 2).await;
+    cell.clock.advance(DAY);
+    std::fs::remove_file(cell.path_of(&copy)).unwrap();
+    let collector = cell.collector("c1", settings(Mode::DryRun));
+    assert_eq!(cell.round(&collector).await.lost, None);
+    assert_eq!(cell.store.copy_state(&copy), Some(CopyState::Present));
+}
+
+#[tokio::test]
+async fn a_comparison_that_fails_on_the_way_marks_nothing_and_is_done_again() {
+    let cell = Cell::new();
+    cell.add_node("node-a");
+    let mut copies = Vec::new();
+    for n in 1..=7 {
+        copies.push(cell.publish(name(n), DAY * 2).await.1);
+    }
+    cell.upload_roots().await;
+    cell.clock.advance(DAY);
+    std::fs::remove_file(cell.path_of(&copies[0])).unwrap();
+    let collector = cell.collector("c1", settings(Mode::DryRun));
+    // The lost copy is on the first of five pages, and the last is not answered.
+    cell.store.copy_pages.store(4, Ordering::SeqCst);
+    assert_eq!(cell.round(&collector).await.lost, None);
+    assert_eq!(cell.store.copy_state(&copies[0]), Some(CopyState::Present));
+    cell.store.copy_pages.store(usize::MAX, Ordering::SeqCst);
+    assert_eq!(cell.round(&collector).await.lost, Some(1));
+    assert_eq!(cell.store.copy_state(&copies[0]), Some(CopyState::Lost));
 }

@@ -21,7 +21,7 @@ import { runGenerator, typeMappings } from './lib/generate.mjs';
 import { placeJar } from './lib/jar.mjs';
 import { MANIFEST, listFiles, manifestText, sha256, signatureProblems, unchangedSinceBase } from './lib/manifest.mjs';
 import { postPass, rustfmt } from './lib/postpass.mjs';
-import { hoistInlineStructs, projectTo30, structModels } from './lib/project.mjs';
+import { hoistInlineStructs, projectTo30, secretMembers, structModels } from './lib/project.mjs';
 import { emitValidator } from './lib/validator.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -68,7 +68,7 @@ async function generate({ target, doc }, base, config, scratch, outDir) {
   await runGenerator({ repo: REPO, openapitools: path.join(REPO, base.generator.openapitools), input, output: raw, mappings: typeMappings(target) });
 
   const modelsDir = path.join(raw, 'src', 'models');
-  const models = postPass({ modelsDir, structs: structModels(projected), specLabel: target.spec });
+  const models = postPass({ modelsDir, structs: structModels(projected), secrets: secretMembers(named), specLabel: target.spec });
   const generated = path.join(outDir, GENERATED);
   fs.mkdirSync(generated, { recursive: true });
   fs.cpSync(modelsDir, path.join(generated, 'models'), { recursive: true });

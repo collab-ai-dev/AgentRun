@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How the sentry serves sockets (creation, Unix addresses and peer identity, sender identity and descriptor passing, the collection of files in flight, control messages, flags, the option table that the sentry's filter takes, connect, accept, send and receive, a write to a socket, socket ioctls), route netlink and device-event sockets, network namespaces with the broker and its helpers, their wire and the broker's mount requests, and System V IPC and POSIX message queues with their checks in order and their bounds |
 | Owner area | sentry |
 | Depends on | [sentry/architecture.md](architecture.md), [sentry/platform.md](platform.md), [sentry/confinement.md](confinement.md), [sentry/files-and-paths.md](files-and-paths.md) |

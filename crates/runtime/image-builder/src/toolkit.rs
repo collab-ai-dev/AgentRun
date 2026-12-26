@@ -26,6 +26,7 @@ use crate::apply::{LayerCompression, apply_layer};
 use crate::content::ContentStore;
 use crate::erofs::{BLOCK_BITS, BLOCK_SIZE, ErofsImage, ErofsOptions, FileSource, write_image};
 use crate::error::{IoSnafu, LimitSnafu, Result, TarSnafu, refuse};
+use crate::pax::{Attributes, PaxReader};
 use crate::recipe::LABEL_NOINLINE;
 use crate::tree::{Metadata, StagingTree, join_path, split_path};
 
@@ -126,7 +127,9 @@ pub fn filter_toolkit(
         left: bounds.source_bytes,
         limit: bounds.source_bytes,
     };
-    let mut archive = tar::Archive::new(bounded);
+    // A toolkit keeps no extended attribute.
+    let stream = PaxReader::new(bounded, Attributes::default());
+    let mut archive = tar::Archive::new(stream);
     let mut out = tar::Builder::new(sink);
     out.mode(tar::HeaderMode::Deterministic);
     let mut seen: BTreeMap<Vec<u8>, Seen> = BTreeMap::new();

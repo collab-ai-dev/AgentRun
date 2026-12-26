@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Warm stock as a node holds it: the warm key, building stock, its network, the probe, the take and its fixed order, frozen stock and its take, the warm ceiling, warm kill, restart, and what a node reports |
 | Owner area | node |
 | Depends on | [control-plane/templates.md](../control-plane/templates.md#warm-profiles), [node/admission-and-capacity.md](admission-and-capacity.md), [node/network/enforcement.md](network/enforcement.md#open-and-close), [node/mounts.md](mounts.md#live-mounts) |
@@ -61,7 +61,7 @@ A take (`TakeWarm` on the placement channel) has this fixed order:
 2. Mark the take's operation running in the warm index. A second delivery in flight gets a retryable refusal; a take
 already committed answers the sandbox it took.
 
-3. Validate the request: tenant and key, shape, policy, source policy, the effective network against the node's
+3. Validate the request: tenant and key, shape, policy, the effective network against the node's
 current probe, its DNS servers against the node's boundary, and its live mounts against each provider's room. A
 request no stock satisfies answers `no_warm` and costs nothing.
 
@@ -81,7 +81,8 @@ guest and the SDK daemon over the start's own that booted stock was launched und
 the same create), and restart the fixed application with readiness. Recovery discards stock with an unfinished
 intent.
 
-7. Commit `running` and the take's operation in one write. A repeated delivery must carry the same restart flag and
+7. Check the take's budget once more: a take that is ready after it is destroyed, because whoever asked has stopped
+looking for the sandbox. Commit `running` and the take's operation in one write. A repeated delivery must carry the same restart flag and
 environment, and returns the completed result without restarting again.
 
 Stock that a probe, a kill or an exit has claimed is not idle: a take passes it over. Where every idle stock of the key

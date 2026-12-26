@@ -24,16 +24,16 @@ use agentrun_launch::{Refusal, RefusalCode, RefusalSubject};
 use agentrun_node_channel::records::backing::Grant;
 use agentrun_vmm_driver::Driver;
 
+use crate::engine::ObjectRead;
 use crate::engine::{CheckpointRecord, Core, Engine, SNAPSHOT_KIND};
 use crate::entry::capture::{place, prepare_staging, record_checkpoint, remove_checkpoint};
-use crate::entry::condemn::{object_name_of, untrusted};
 use crate::entry::create::load_checkpoint;
 use crate::entry::{CreateOutcome, CreateRequest, RootSet, StartOptions, StartSource};
 use crate::error::{EngineError, Result};
 use crate::kp;
 use crate::restore::describe;
 use crate::subsystems::{
-    PublishedDisk, RemoteFile, SERVED_CLOSURE, ServedChain, ServedClosure, ServedDisk,
+    CancelFlag, PublishedDisk, RemoteFile, SERVED_CLOSURE, ServedChain, ServedClosure, ServedDisk,
 };
 
 /// A served memory chain a node that serves no memory device decodes into the closure's file.
@@ -70,6 +70,8 @@ pub struct RemoteCheckpoint {
     pub agent_wire: u32,
     /// The CPU template the captured run started as.
     pub cpu_template: String,
+    /// The startup checkpoint whose memory lies under this one's, as its descriptor names it.
+    pub memory_base: Option<ArtifactId>,
     /// The closure's files whose bytes the start already holds (what a publication root
     /// carries): written in place, never fetched.
     pub carried: Vec<CarriedFile>,
@@ -356,6 +358,19 @@ pub(crate) fn decoded_image(data_dir: &Path, digest: &str) -> PathBuf {
     data_dir.join("decoded").join(format!("{name}.img"))
 }
 
+/// Who a closure is fetched for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FetchFor<'a> {
+    /// The operation the closure's record names.
+    pub(crate) operation: OperationId,
+    /// How long the fetch may take.
+    pub(crate) budget: Duration,
+    /// The tenant its objects are read for.
+    pub(crate) reader: TenantId,
+    /// The start's cancel: set, the fetch is given up.
+    pub(crate) cancel: &'a CancelFlag,
+}
+
 impl<D: Driver + 'static> Engine<D> {
     /// Creates a sandbox by a restore of a checkpoint the node may not hold: its closure is
     /// fetched through the remote process first, within the create's budget.
@@ -417,7 +432,8 @@ impl<D: Driver + 'static> Engine<D> {
             self.core.disk_settling.recall(&remote, &disks);
             return self.create_with(&request, warm, &options);
         }
-        let sealing = self.fetch_unheld(&request, &remote, &disks, options.roots)?;
+        let cancel = CancelFlag::new();
+        let sealing = self.fetch_unheld(&request, &remote, &disks, options.roots, &cancel)?;
         let created = self.create_with(&request, warm, &options);
         drop(sealing);
         created
@@ -426,13 +442,15 @@ impl<D: Driver + 'static> Engine<D> {
     /// Fetches the closure of `remote`'s checkpoint where the node does not hold it, under the
     /// closure's lock, which a create waits for within its budget: a settle that fetches the
     /// closure meanwhile leaves it held, and nothing is fetched again. The closure stays while
-    /// the answered guard does, which the caller keeps until its create ran.
+    /// the answered guard does, which the caller keeps until its create ran. The fetch is given
+    /// up once `cancel` is set.
     pub fn fetch_unheld(
         &self,
         request: &CreateRequest,
         remote: &RemoteCheckpoint,
         disks: &[RemoteDisk],
         roots: RootSet,
+        cancel: &CancelFlag,
     ) -> Result<Option<agentrun_node_store::SealGuard>> {
         let core = &self.core;
         let Some(_closure) = core
@@ -449,44 +467,46 @@ impl<D: Driver + 'static> Engine<D> {
         if self.holds_checkpoint(&remote.artifact_id) {
             return Ok(None);
         }
-        self.fetch_closure(request, remote, disks, roots).map(Some)
-    }
-
-    /// Fetches the closure of a checkpoint the node does not hold, within the create's budget:
-    /// placed under `snapshots/`, each chained disk laid out under it, and recorded. Answers the
-    /// guard of the record, which the create holds while it restores.
-    pub(crate) fn fetch_closure(
-        &self,
-        request: &CreateRequest,
-        remote: &RemoteCheckpoint,
-        disks: &[RemoteDisk],
-        roots: RootSet,
-    ) -> Result<agentrun_node_store::SealGuard> {
-        self.fetch_closure_as(
-            request
+        let asked = FetchFor {
+            operation: request
                 .placement_operation_id
                 .unwrap_or_else(OperationId::new_create),
-            request.budget,
-            request.sandbox_id.tenant(),
-            remote,
-            disks,
-            roots,
-        )
+            budget: request.budget,
+            reader: request.sandbox_id.tenant(),
+            cancel,
+        };
+        self.fetch_closure_as(asked, remote, disks, roots).map(Some)
     }
 
-    /// [`Engine::fetch_closure`] under the operation `operation`, within `budget`, its objects
-    /// read for `reader`.
+    /// Fetches the closure of a checkpoint the node does not hold, within the budget of `asked`:
+    /// placed under `snapshots/`, each chained disk laid out under it, and recorded. Answers the
+    /// guard of the record, which a create holds while it restores.
     pub(crate) fn fetch_closure_as(
         &self,
-        operation: OperationId,
-        budget: Duration,
-        reader: TenantId,
+        asked: FetchFor<'_>,
         remote: &RemoteCheckpoint,
         disks: &[RemoteDisk],
         roots: RootSet,
     ) -> Result<agentrun_node_store::SealGuard> {
         let core = &self.core;
+        let FetchFor {
+            operation,
+            budget,
+            reader,
+            cancel,
+        } = asked;
         let artifact_id = &remote.artifact_id;
+        let still_wanted = || {
+            if cancel.is_cancelled() {
+                return Err(EngineError::RemoteRefused {
+                    what: format!("the closure of {artifact_id}"),
+                    reason: "its start was cancelled".to_owned(),
+                    retryable: false,
+                    location: snafu::location!(),
+                });
+            }
+            Ok(())
+        };
         if core.gate.in_inventory() {
             return Err(EngineError::recovering("its inventory"));
         }
@@ -542,29 +562,20 @@ impl<D: Driver + 'static> Engine<D> {
                 });
             }
         };
-        // A copy an enforced condemnation took is never read: the start asks again and is
-        // handed the artifact's current copies.
-        let keys = remote
-            .files
-            .iter()
-            .map(|file| file.digest.as_str())
-            .chain(
-                disks
-                    .iter()
-                    .filter_map(|disk| disk.base.as_ref().map(|(_, image)| image.digest.as_str())),
-            )
-            .map(object_name_of);
-        let condemned = untrusted(core, keys)?;
-        if let Some(name) = condemned.first() {
-            return Err(EngineError::RemoteRefused {
-                what: "a fetch".to_owned(),
-                reason: format!(
-                    "the copy of {name} the start names is condemned: ask again for the artifact's current copies"
-                ),
-                retryable: true,
-                location: snafu::location!(),
-            });
+        // Everything the start may read, on record until its closure's row is: a copy an enforced
+        // condemnation took is never read (the start asks again and is handed the artifact's
+        // current copies), and one the start reads is claimed by the node's answer.
+        let bases = disks.iter().filter_map(|disk| disk.base.as_ref());
+        let files = remote.files.iter().chain(bases.map(|(_, image)| image));
+        let mut objects: Vec<ObjectRead> =
+            files.map(|file| ObjectRead::of_key(&file.digest)).collect();
+        if let Some(served) = &remote.served {
+            objects.extend(ObjectRead::of_closure(served));
         }
+        if let Some((_, key)) = &remote.image_reads {
+            objects.push(ObjectRead::of_key(key));
+        }
+        let _reading = core.reads.admit(objects)?;
         let documents = disks
             .iter()
             .map(|disk| {
@@ -608,7 +619,7 @@ impl<D: Driver + 'static> Engine<D> {
         let data = core.settings.data_dir.as_path();
         let mut wanted = Vec::with_capacity(remote.files.len());
         for file in &remote.files {
-            let held = held_object(data, object_name_of(&file.digest), file.size);
+            let held = held_object(data, &ObjectRead::of_key(&file.digest).name, file.size);
             let linked = held.is_some_and(|object| {
                 let path = staging.join(&file.name);
                 path.parent()
@@ -624,11 +635,12 @@ impl<D: Driver + 'static> Engine<D> {
             }
         }
         if !wanted.is_empty() {
-            let fetched = core.remote.fetch(
+            let fetched = core.remote.fetch_unless(
                 &wanted,
                 &staging,
                 u64::try_from(deadline_ms).unwrap_or(0),
                 Some(reader),
+                cancel,
             );
             if let Err(error) = fetched {
                 let _ = std::fs::remove_dir_all(&staging);
@@ -646,12 +658,14 @@ impl<D: Driver + 'static> Engine<D> {
             return Err(error);
         }
         if let Some(memory) = &laid_memory
-            && let Err(error) = self.lay_out_remote_memory(
-                &staging,
-                memory,
-                u64::try_from(deadline_ms).unwrap_or(0),
-                reader,
-            )
+            && let Err(error) = still_wanted().and_then(|()| {
+                self.lay_out_remote_memory(
+                    &staging,
+                    memory,
+                    u64::try_from(deadline_ms).unwrap_or(0),
+                    reader,
+                )
+            })
         {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(error);
@@ -721,14 +735,16 @@ impl<D: Driver + 'static> Engine<D> {
             .as_ref()
             .map_or(&[][..], |served| served.grants.as_slice());
         for (disk, document) in laid_disks {
-            let laid = self.lay_out_remote_disk(
-                &directory,
-                disk,
-                document,
-                grants,
-                u64::try_from(deadline_ms).unwrap_or(0),
-                reader,
-            );
+            let laid = still_wanted().and_then(|()| {
+                self.lay_out_remote_disk(
+                    &directory,
+                    disk,
+                    document,
+                    grants,
+                    u64::try_from(deadline_ms).unwrap_or(0),
+                    reader,
+                )
+            });
             if let Err(error) = laid {
                 let _ = remove_checkpoint(core, operation, &directory);
                 return Err(error);
@@ -756,6 +772,7 @@ impl<D: Driver + 'static> Engine<D> {
             after_restore: remote.after_restore,
             agent_wire: remote.agent_wire,
             cpu_template: remote.cpu_template.clone(),
+            memory_base: remote.memory_base,
             tenancy: 0,
             generation: 0,
             disk_chain: None,

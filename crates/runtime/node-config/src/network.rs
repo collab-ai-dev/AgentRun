@@ -28,6 +28,11 @@ pub struct NetworkSettings {
     /// The network process's metrics.
     #[serde(deserialize_with = "socket_address")]
     pub metrics_listen: SocketAddr,
+    /// The secret file of the scraper's bearer tokens for them, one a line. A listener that other
+    /// hosts reach needs one, or `metrics_open`.
+    pub metrics_token_file: Option<PathBuf>,
+    /// Whether they are for whoever reaches the listener, where other hosts do.
+    pub metrics_open: bool,
     /// Owner ingress.
     pub ingress: IngressSettings,
     /// The egress audit.
@@ -45,6 +50,8 @@ impl Default for NetworkSettings {
             internal_allow_file: None,
             serving_threads: 16,
             metrics_listen: SocketAddr::from(([127, 0, 0, 1], 2_676)),
+            metrics_token_file: None,
+            metrics_open: false,
             ingress: IngressSettings::default(),
             audit: AuditSettings::default(),
             probes: ProbeSettings::default(),
@@ -378,6 +385,8 @@ pub struct IngressSettings {
     pub response_header_timeout_ms: u64,
     /// An idle stream's bound, in seconds.
     pub stream_idle_timeout_secs: u64,
+    /// The most that the caller of a port stream may ask for instead, in seconds.
+    pub port_stream_idle_max_secs: u64,
     /// How long a silent agent is trusted, in seconds; at least twice the keepalive.
     pub agent_silence_secs: u64,
     /// The key of forwarded metadata.
@@ -401,6 +410,7 @@ impl Default for IngressSettings {
             handshake_timeout_ms: 5_000,
             response_header_timeout_ms: 30_000,
             stream_idle_timeout_secs: 610,
+            port_stream_idle_max_secs: 86_400,
             agent_silence_secs: 45,
             forwarded_metadata_key_file: PathBuf::from("/etc/agentrun/ingress-forwarding.key"),
             forwarded_metadata_max_age_secs: 30,
@@ -463,6 +473,11 @@ impl IngressSettings {
             1,
         );
         check.at_least(
+            "network.ingress.port_stream_idle_max_secs",
+            self.port_stream_idle_max_secs,
+            self.stream_idle_timeout_secs,
+        );
+        check.at_least(
             "network.ingress.agent_silence_secs",
             self.agent_silence_secs,
             2 * AGENT_KEEPALIVE_SECS,
@@ -511,7 +526,8 @@ impl AuditSettings {
     }
 }
 
-/// `[network.probes]`: controlled TCP endpoints the probes dial.
+/// `[network.probes]`: the TCP endpoints whose answer says that an address family is reached. A
+/// family with none is reached while the host has a route out over it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProbeSettings {
@@ -521,9 +537,6 @@ pub struct ProbeSettings {
     /// The IPv6 endpoint.
     #[serde(deserialize_with = "crate::values::optional_socket_address")]
     pub ipv6_endpoint: Option<SocketAddr>,
-    /// The NAT64 endpoint.
-    #[serde(deserialize_with = "crate::values::optional_socket_address")]
-    pub nat64_endpoint: Option<SocketAddr>,
 }
 
 impl NetworkSettings {
@@ -531,6 +544,13 @@ impl NetworkSettings {
         self.native.check(check);
         self.ingress.check(check);
         self.audit.check(check);
+        crate::metrics::check_listener(
+            check,
+            "network",
+            self.metrics_listen,
+            self.metrics_token_file.as_deref(),
+            self.metrics_open,
+        );
         check.at_least("network.serving_threads", self.serving_threads, 1);
         for (key, path) in [
             ("network.deny_always_file", &self.deny_always_file),

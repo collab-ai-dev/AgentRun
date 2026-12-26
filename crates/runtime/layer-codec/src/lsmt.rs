@@ -3,7 +3,7 @@
 use std::fmt;
 use std::io::Write;
 
-use agentrun_artifact_format::Extent;
+use agentrun_artifact_format::{Extent, MAX_INDEX_ENTRIES};
 use snafu::ResultExt;
 
 use crate::error::{Refusal, Result, SinkFullSnafu, SinkSnafu, bad_input, refuse};
@@ -264,6 +264,13 @@ impl LsmtLayer {
             .index_entries
             .checked_mul(MAPPING_BYTES)
             .and_then(|n| n.checked_add(t.index_offset));
+        if t.index_entries > MAX_INDEX_ENTRIES {
+            return refuse(
+                "an LSMT layer",
+                Refusal::Index,
+                format!("{} mappings, above {MAX_INDEX_ENTRIES}", t.index_entries),
+            );
+        }
         if t.index_offset < LSMT_SLOT
             || file_len < 2 * LSMT_SLOT
             || index_end.is_none_or(|end| end > file_len - LSMT_SLOT)

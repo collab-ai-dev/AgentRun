@@ -1,7 +1,6 @@
-use agentrun_domain::{SandboxClass, SandboxLimits, Size, WarmScope};
 use agentrun_internal_api::models as internal;
 
-use super::{frozen_of, local_key, set_warm, stock_carries, stock_held};
+use super::{set_warm, stock_carries, stock_held};
 
 fn spec(key: &str) -> internal::NodeWarmSpec {
     internal::NodeWarmSpec {
@@ -9,35 +8,6 @@ fn spec(key: &str) -> internal::NodeWarmSpec {
         frozen: Some(false),
         network_open: Some(false),
     }
-}
-
-#[test]
-fn a_bare_template_is_keyed_as_a_standalone_node_keys_its_own_stock() {
-    let scope = WarmScope::of_limits(&SandboxLimits::default());
-    let key = local_key(
-        "base",
-        Size::new(2, 1024).unwrap(),
-        SandboxClass::LatencySensitive,
-        scope,
-    );
-    assert_eq!(key, format!("local:base:2x1024:latency_sensitive:{scope}"));
-    assert_eq!(frozen_of(&key), format!("{key}:frozen"));
-}
-
-#[test]
-fn a_domain_key_freezes_in_its_own_form() {
-    let key = agentrun_domain::WarmKey::boot(
-        agentrun_identity::ArtifactId::parse("art1-t0a1b2c3-0190f000aaaa7bbb8ccc000000000001")
-            .unwrap(),
-        None,
-        Size::new(1, 512).unwrap(),
-        agentrun_domain::GuestNetworkShape::parse("native.1").unwrap(),
-        SandboxClass::BestEffort,
-        WarmScope::of_limits(&SandboxLimits::default()),
-    );
-    let frozen = frozen_of(key.as_str());
-    assert!(frozen.starts_with("frozen:"), "{frozen}");
-    assert_eq!(frozen, key.frozen().unwrap().as_str());
 }
 
 #[test]
@@ -91,39 +61,6 @@ fn a_registered_startup_restore_builds_stock() {
 }
 
 #[test]
-fn a_take_of_restored_stock_waits_for_its_synchronous_after_restore_hook() {
-    use std::time::Duration;
-
-    use super::hook_allowance;
-    let restore = |mode| {
-        internal::NodeStart::NodeRestoreStartupRegistered(internal::NodeRestoreStartupRegistered {
-            application: Some(internal::TemplateStart {
-                hooks: Some(internal::TemplateHooks {
-                    before_checkpoint: None,
-                    after_restore: Some(internal::TemplateHook {
-                        mode,
-                        timeout_ms: 2_000,
-                        ..internal::TemplateHook::default()
-                    }),
-                }),
-                ..internal::TemplateStart::default()
-            }),
-            ..internal::NodeRestoreStartupRegistered::default()
-        })
-    };
-    assert_eq!(
-        hook_allowance(&restore(internal::TemplateHookMode::Sync)),
-        Duration::from_secs(2)
-    );
-    assert_eq!(
-        hook_allowance(&restore(internal::TemplateHookMode::Async)),
-        Duration::ZERO
-    );
-    let boot = internal::NodeStart::NodeBootRegistered(internal::NodeBootRegistered::default());
-    assert_eq!(hook_allowance(&boot), Duration::ZERO);
-}
-
-#[test]
 fn only_a_no_warm_naming_stock_held_is_asked_again() {
     let answer = |outcome, code: Option<internal::InternalErrorCode>| internal::NodeTakeResponse {
         outcome,
@@ -131,6 +68,7 @@ fn only_a_no_warm_naming_stock_held_is_asked_again() {
         error: code.map(|code| internal::InternalError {
             code,
             message: "held".to_owned(),
+            public_detail: None,
             retryable: true,
             request_id: agentrun_identity::Uuid::now_v7(),
         }),
@@ -197,29 +135,6 @@ fn a_take_s_node_answers_before_its_caller_stops_listening() {
     }
 }
 
-#[test]
-fn a_take_waits_no_longer_than_its_create() {
-    use std::time::Duration;
-
-    use super::take_wait;
-    let ms = Duration::from_millis;
-    for (wait, hook, take) in [
-        (120_000, 0, 3_000),
-        (8_000, 0, 2_000),
-        (0, 0, 0),
-        (120_000, 2_000, 5_000),
-        (8_000, 2_000, 4_000),
-        (2_000, 5_000, 2_000),
-        (0, 5_000, 0),
-    ] {
-        assert_eq!(
-            take_wait(ms(wait), ms(hook)),
-            ms(take),
-            "{wait} ms and a hook of {hook} ms"
-        );
-    }
-}
-
 mod lost {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -236,7 +151,7 @@ mod lost {
 
     use super::super::{Ask, Handed, LostTake, handed_over, lost_looks, settle_lost_take};
     use crate::nodes::{NodeAdmissions, NodeClient, NodeEntry, NodeTable};
-    use crate::testkit::Scripted;
+    use crate::testkit::{Killed, Scripted};
 
     const ORIGIN: &str = "https://node-a.test:8443";
     const LOOKS: [Duration; 3] = [
@@ -257,8 +172,11 @@ mod lost {
             Arc::from("control-token-a-0123456789"),
         );
         let table = Arc::new(NodeTable::new());
+        let admissions = std::sync::Arc::new(admissions);
+        table.set_admissions(std::sync::Arc::clone(&admissions));
         table.install(
-            &agentrun_internal_api::models::NodeRegistrySnapshot {
+            agentrun_internal_api::models::NodeRegistrySnapshot {
+                epoch: "e".to_owned(),
                 revision: 1,
                 nodes: vec![crate::testkit::node_record(
                     "nodea",
@@ -267,7 +185,7 @@ mod lost {
                     "node-a.test:8443",
                 )],
             },
-            &admissions,
+            crate::testkit::read_at(1),
         );
         let client = Arc::new(NodeClient::new(
             Arc::clone(transport) as Arc<dyn crate::transport::PeerTransport>,
@@ -281,9 +199,13 @@ mod lost {
         (table, client, entry)
     }
 
+    fn tenant() -> TenantId {
+        TenantId::parse(crate::testkit::TENANT).unwrap()
+    }
+
     fn taken(operation: OperationId) -> SandboxId {
         SandboxId::create_attempt(
-            TenantId::parse(crate::testkit::TENANT).unwrap(),
+            tenant(),
             operation,
             InstanceId::from_uuid(instance()),
             NodeTag::parse("node0001").unwrap(),
@@ -367,9 +289,12 @@ mod lost {
             disposition(operation, "applied", Some(sandbox)),
         );
         let kill = format!("/internal/v1/sandboxes/{sandbox}:kill");
-        transport.answer(ORIGIN, "POST", &kill, 200, serde_json::json!({}));
+        let mut ended = crate::testkit::record(&sandbox.to_string(), "nodea", instance());
+        ended.state = internal::NodeSandboxLifecycle::TerminalLocal;
+        let ended = serde_json::to_value(ended).unwrap();
+        transport.answer(ORIGIN, "POST", &kill, 200, ended);
 
-        let found = settle_lost_take(&table, &client, &entry, operation, LOOKS).await;
+        let found = settle_lost_take(&table, &client, &entry, tenant(), operation, LOOKS).await;
         assert_eq!(found, LostTake::Killed(sandbox));
         assert_eq!(transport.count(ORIGIN, "GET", &path), 1);
         assert_eq!(
@@ -392,7 +317,7 @@ mod lost {
             200,
             disposition(operation, "not_applied", None),
         );
-        let found = settle_lost_take(&table, &client, &entry, operation, LOOKS).await;
+        let found = settle_lost_take(&table, &client, &entry, tenant(), operation, LOOKS).await;
         assert_eq!(found, LostTake::NotTaken);
         assert_eq!(
             transport.count(ORIGIN, "GET", &path),
@@ -413,7 +338,9 @@ mod lost {
                 nodes: Arc::clone(&table),
                 client: Arc::clone(&client),
                 placer: Arc::new(crate::placement::NoPlacement),
+                strays: Arc::new(Killed::default()),
                 node: Arc::clone(&entry),
+                tenant: tenant(),
                 operation,
                 reserved: reserved(operation),
                 take: internal::NodeTakeRequest::default(),
@@ -431,6 +358,117 @@ mod lost {
     }
 
     #[tokio::test]
+    async fn a_lost_take_of_a_sandbox_that_is_not_the_node_s_kills_nothing() {
+        let transport = Arc::new(Scripted::default());
+        let (table, client, entry) = node(&transport);
+        let operation = OperationId::new_create();
+        let other = SandboxId::new(
+            TenantId::parse("tenant02").unwrap(),
+            1,
+            NodeTag::parse("node0001").unwrap(),
+        );
+        let path = disposition_path(operation);
+        transport.answer(
+            ORIGIN,
+            "GET",
+            &path,
+            200,
+            disposition(operation, "applied", Some(other)),
+        );
+        let kill = format!("/internal/v1/sandboxes/{other}:kill");
+        let found = settle_lost_take(&table, &client, &entry, tenant(), operation, LOOKS).await;
+        assert_eq!(found, LostTake::NotTaken);
+        assert_eq!(transport.count(ORIGIN, "POST", &kill), 0);
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_a_take_was_given_is_killed_unless_its_caller_accepts_it() {
+        const TAKE: &str = "/internal/v1/warm:take";
+        let transport = Arc::new(Scripted::default());
+        let (table, client, entry) = node(&transport);
+        let sandbox = taken(OperationId::new_create());
+        let record = crate::testkit::record(&sandbox.to_string(), "nodea", instance());
+        let body = serde_json::json!({"outcome": "taken", "sandbox": record, "error": null});
+        transport.answer(ORIGIN, "POST", TAKE, 200, body);
+        let killed = Arc::new(Killed::default());
+        let ask = || {
+            let operation = OperationId::new_create();
+            handed_over(Ask {
+                nodes: Arc::clone(&table),
+                client: Arc::clone(&client),
+                placer: Arc::new(crate::placement::NoPlacement),
+                strays: killed.clone(),
+                node: Arc::clone(&entry),
+                tenant: tenant(),
+                operation,
+                reserved: reserved(operation),
+                take: internal::NodeTakeRequest::default(),
+                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            })
+        };
+        // Accepted, it is the caller's.
+        let Handed::Taken(delivered, _) = ask().await else {
+            panic!("taken");
+        };
+        delivered.accept();
+        assert!(killed.sandboxes().is_empty());
+        // Read and not accepted.
+        drop(ask().await);
+        assert_eq!(killed.sandboxes(), [sandbox]);
+        // Its caller left at any point, before the answer or after it and before it was read.
+        transport.delay(Duration::from_millis(3));
+        for wait in 0..8 {
+            let caller = tokio::spawn(ask());
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            let read = caller.is_finished();
+            caller.abort();
+            if let Ok(handed) = caller.await {
+                assert!(read || matches!(handed, Handed::Taken(..)));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let asked = transport.count(ORIGIN, "POST", TAKE);
+        assert_eq!(killed.sandboxes().len(), asked - 1, "all but the accepted");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sandbox_of_another_is_left_alone_though_the_caller_of_the_take_is_gone() {
+        const TAKE: &str = "/internal/v1/warm:take";
+        let transport = Arc::new(Scripted::default());
+        let (table, client, entry) = node(&transport);
+        let foreign = SandboxId::new(
+            TenantId::parse("tenant02").unwrap(),
+            1,
+            NodeTag::parse("node0001").unwrap(),
+        );
+        // Its record says it is the caller's.
+        let record = crate::testkit::record(&foreign.to_string(), "nodea", instance());
+        let body = serde_json::json!({"outcome": "taken", "sandbox": record, "error": null});
+        transport.answer(ORIGIN, "POST", TAKE, 200, body);
+        transport.delay(Duration::from_secs(1));
+        let killed = Arc::new(Killed::default());
+        let operation = OperationId::new_create();
+        let caller = tokio::spawn(handed_over(Ask {
+            nodes: Arc::clone(&table),
+            client: Arc::clone(&client),
+            placer: Arc::new(crate::placement::NoPlacement),
+            strays: killed.clone(),
+            node: Arc::clone(&entry),
+            tenant: tenant(),
+            operation,
+            reserved: reserved(operation),
+            take: internal::NodeTakeRequest::default(),
+            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        }));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(transport.count(ORIGIN, "POST", TAKE), 1);
+        caller.abort();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(killed.sandboxes().is_empty());
+        assert_eq!(transport.calls_to(ORIGIN), 1, "no kill of its own either");
+    }
+
+    #[tokio::test]
     async fn a_lost_take_not_found_yet_is_asked_again_and_a_refused_one_not_at_all() {
         let transport = Arc::new(Scripted::default());
         let (table, client, entry) = node(&transport);
@@ -438,7 +476,7 @@ mod lost {
         let operation = OperationId::new_create();
         let path = disposition_path(operation);
         transport.refuse(ORIGIN, "GET", &path, 404, "not_found", false);
-        let found = settle_lost_take(&table, &client, &entry, operation, LOOKS).await;
+        let found = settle_lost_take(&table, &client, &entry, tenant(), operation, LOOKS).await;
         assert_eq!(found, LostTake::Unsettled);
         assert_eq!(transport.count(ORIGIN, "GET", &path), 3);
 
@@ -456,7 +494,9 @@ mod lost {
             nodes: Arc::clone(&table),
             client: Arc::clone(&client),
             placer: Arc::new(crate::placement::NoPlacement),
+            strays: Arc::new(Killed::default()),
             node: Arc::clone(&entry),
+            tenant: tenant(),
             operation: refused,
             reserved: reserved(refused),
             take: internal::NodeTakeRequest::default(),
@@ -475,18 +515,19 @@ mod lost {
 mod restore {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::time::Duration;
 
     use agentrun_api::models as public;
     use agentrun_cp_derived::{DerivedConfig, MemoryBackend, QuotaCounter};
     use agentrun_cp_placement::board::FaultBoard;
-    use agentrun_cp_placement::engine::{Outcome, PlaceRequest, Placed};
+    use agentrun_cp_placement::delivered::{Delivered, Delivery};
+    use agentrun_cp_placement::engine::{Born, PlaceRequest, Placed, Reason};
+    use agentrun_cp_placement::nodes::NodeList;
     use agentrun_cp_placement::takes::{Reservation, StockCount, TakeAnswer, TakeBoard};
     use agentrun_cp_placement::view::Pulse;
     use agentrun_domain::{
-        GuestNetworkShape, ReturnMargin, SandboxClass, SandboxLimits, TokenRate, WarmKey, WarmScope,
+        GuestNetworkShape, SandboxClass, SandboxLimits, TokenRate, WarmKey, WarmScope,
     };
     use agentrun_error::{OperationKind, PublicCode};
     use agentrun_identity::{
@@ -494,33 +535,36 @@ mod restore {
     };
     use agentrun_internal_api::models as internal;
     use agentrun_scheduling::{
-        AdmissionGeneration, NodeKey, StockKey, TenantTerms, UnixMs, WarmKeyText,
+        AdmissionGeneration, NodeKey, NodeKind, StockKey, TenantTerms, UnixMs, VirtRequirement,
+        WarmKeyText,
     };
     use parking_lot::Mutex;
     use serde_json::json;
 
-    use super::super::{Refills, StockCounts, WarmParts, frozen_of, wanted_stock};
+    use super::super::{Refills, StockCounts, WarmParts, wanted_stock};
+    use crate::ApiError;
+    use crate::auth::{Auth, Tables};
     use crate::catalog::Catalog;
     use crate::clock::ManualClock;
-    use crate::config::ClassLimits;
-    use crate::create::{CreateBoundary, CreateSettings, default_network};
+    use crate::create::{CreateBoundary, default_network};
     use crate::derived::{AnyBackend, Derived};
     use crate::nodes::{NodeAdmissions, NodeClient, NodeTable};
     use crate::owner::OwnerResolution;
     use crate::placement::Placer;
     use crate::policy::{PolicyHolder, TenantCaller};
+    use crate::profiles::ResolvedProfile;
     use crate::quota::QuotaGate;
+    use crate::rate::TenantRate;
     use crate::store::StoreClient;
-    use crate::testkit::{Scripted, TENANT, node_record, policy, record, snapshot};
+    use crate::testkit::{Killed, Scripted, TENANT, node_record, policy, record, snapshot};
     use crate::tickets::TicketIssue;
     use crate::transport::BoxFuture;
 
     const STORE: &str = "http://store";
     const NODE: &str = "https://node-a.test:8443";
     const TEMPLATE: &str = "tenant01/python";
-    const LATEST: &str = "/internal/v1/templates/tenant01/python?reader=tenant01";
-    const VERSIONS: &str =
-        "/internal/v1/templates/tenant01/python/versions?reader=tenant01&limit=100";
+    const PREPARED: &str =
+        "/internal/v1/templates/tenant01/python?reader=tenant01&kind=ready_snapshot";
     const TAKE: &str = "/internal/v1/warm:take";
     const MIB: u64 = 1 << 20;
     /// A 32-byte seed as unpadded base64url.
@@ -561,10 +605,18 @@ mod restore {
         takes: TakeBoard,
         faults: FaultBoard,
         placed: Mutex<Vec<PlaceRequest>>,
+        /// Until when each placement was waited for.
+        waited_until: Mutex<Vec<tokio::time::Instant>>,
         /// The idle sandbox an offer of stock answers the next caller's create with.
         offered: Mutex<Option<SandboxId>>,
         /// What the nodes answered the takes, each with how many placements came before it.
         answers: Mutex<Vec<(NodeKey, TakeAnswer, usize)>>,
+        /// The sandboxes nobody accepted.
+        killed: Arc<Killed>,
+        /// The nodes it sees; none in most tests, where nothing is decided by them.
+        facts: Mutex<NodeList>,
+        /// Why it would let no create in.
+        full: Mutex<Option<Reason>>,
     }
 
     impl Recorder {
@@ -596,11 +648,21 @@ mod restore {
     }
 
     impl Placer for Recorder {
+        fn node_facts(&self) -> NodeList {
+            self.facts.lock().clone()
+        }
+
+        fn admits(&self, _tenant: TenantId) -> Result<(), Reason> {
+            self.full.lock().clone().map_or(Ok(()), Err)
+        }
+
         fn place(
             &self,
             request: PlaceRequest,
-            _wait: std::time::Duration,
-        ) -> BoxFuture<'_, Outcome> {
+            wait: std::time::Duration,
+        ) -> BoxFuture<'_, Delivery> {
+            let until = tokio::time::Instant::now() + wait;
+            self.waited_until.lock().push(until);
             Box::pin(async move {
                 self.placed.lock().push(request.clone());
                 let node = node_key();
@@ -608,28 +670,35 @@ mod restore {
                     && let Some(sandbox) = self.offered.lock().take()
                 {
                     let record = record(&sandbox.to_string(), "nodea", instance());
-                    return Ok(Placed {
+                    let placed = Placed {
                         operation: request.operation,
                         node,
                         sandbox,
                         record: serde_json::to_vec(&record).unwrap(),
                         generation: AdmissionGeneration::FIRST,
-                        from_stock: true,
-                    });
+                        born: Born::Stock,
+                    };
+                    return Ok(Delivered::new(placed, Some(self.killed.clone())));
                 }
-                Ok(Placed {
+                let sandbox = SandboxId::create_attempt(
+                    request.tenant,
+                    request.operation,
+                    node.incarnation,
+                    NodeTag::parse("node0001").unwrap(),
+                );
+                let record = record(&sandbox.to_string(), "nodea", instance());
+                let placed = Placed {
                     operation: request.operation,
-                    sandbox: SandboxId::create_attempt(
-                        request.tenant,
-                        request.operation,
-                        node.incarnation,
-                        NodeTag::parse("node0001").unwrap(),
-                    ),
+                    sandbox,
                     node,
-                    record: Vec::new(),
+                    record: serde_json::to_vec(&record).unwrap(),
                     generation: AdmissionGeneration::FIRST,
-                    from_stock: false,
-                })
+                    born: match request.build_key() {
+                        Some(_) => Born::Build,
+                        None => Born::Attempt,
+                    },
+                };
+                Ok(Delivered::new(placed, Some(self.killed.clone())))
             })
         }
 
@@ -637,7 +706,11 @@ mod restore {
             true
         }
 
-        fn set_terms(&self, _tenant: TenantId, _terms: TenantTerms) -> crate::error::Result<()> {
+        fn turns(&self) -> bool {
+            true
+        }
+
+        fn set_terms(&self, _terms: &[(TenantId, TenantTerms)]) -> crate::error::Result<()> {
             Ok(())
         }
 
@@ -673,7 +746,9 @@ mod restore {
         boundary: Arc<CreateBoundary>,
         transport: Arc<Scripted>,
         placer: Arc<Recorder>,
+        auth: Arc<Auth>,
         caller: TenantCaller,
+        clock: ManualClock,
     }
 
     /// A boundary over one node of class `fc` 1 on CPU template `t2`, a store and the node
@@ -713,12 +788,15 @@ mod restore {
             })
             .collect();
         let nodes = Arc::new(NodeTable::new());
+        let admissions = std::sync::Arc::new(admissions);
+        nodes.set_admissions(std::sync::Arc::clone(&admissions));
         nodes.install(
-            &internal::NodeRegistrySnapshot {
+            internal::NodeRegistrySnapshot {
+                epoch: "e".to_owned(),
                 revision: 1,
                 nodes: records,
             },
-            &admissions,
+            crate::testkit::read_at(1),
         );
         let client = Arc::new(NodeClient::new(
             transport.clone() as Arc<dyn crate::transport::PeerTransport>,
@@ -728,10 +806,16 @@ mod restore {
         let derived =
             Arc::new(Derived::new(backend.clone(), DerivedConfig::api_server("test")).unwrap());
         let owner = Arc::new(OwnerResolution::new(
-            Arc::clone(&nodes),
+            Arc::new(crate::registry::NodeRegistry::new(
+                Arc::clone(&nodes),
+                Arc::clone(&store),
+                Arc::new(clock.clone()),
+                Duration::from_millis(500),
+            )),
             Arc::clone(&client),
             Arc::clone(&store),
             derived,
+            Arc::new(clock.clone()),
             Duration::from_millis(200),
         ));
         let quota = Arc::new(QuotaGate::new(
@@ -750,27 +834,16 @@ mod restore {
         );
         let catalog = Arc::new(Catalog::new(store, Arc::new(clock.clone())));
         let placer = Arc::new(Recorder::default());
-        let settings = CreateSettings {
-            wait_ceiling_secs: 30,
-            margin: ReturnMargin::new(1_000, 3_000).unwrap(),
-            default_vcpus: 1,
-            default_mem_mib: 512,
-            default_disk_mib: 1_024,
-            default_ttl_secs: 300,
-            resizable_vcpus_max: 8,
-            classes: BTreeMap::from([(
-                "latency_sensitive".to_owned(),
-                ClassLimits {
-                    disk_mib_per_sec: Some(10),
-                    burst_secs: 30,
-                    ..ClassLimits::default()
-                },
-            )]),
-        };
+        let settings = crate::testkit::create_settings();
         let policies = Arc::new(PolicyHolder::new());
         let mut held = snapshot(1, vec![policy(TENANT, 1, false)]);
         held.warm_profiles = profiles;
         policies.install(held);
+        let auth = Arc::new(Auth::new(
+            Tables::default(),
+            Arc::clone(&policies),
+            Arc::new(TenantRate::new(Arc::new(clock.clone()))),
+        ));
         let boundary = CreateBoundary::new(
             settings,
             placer.clone() as Arc<dyn Placer>,
@@ -779,23 +852,28 @@ mod restore {
             nodes,
             owner,
             tickets,
-            Arc::new(clock),
+            Arc::new(clock.clone()),
         )
         .unwrap()
+        .with_auth(Arc::clone(&auth))
         .with_warm(WarmParts {
             policies,
             client,
             refills: Arc::default(),
+            builds: Arc::default(),
+            strays: placer.killed.clone(),
         });
         Fixture {
             boundary: Arc::new(boundary),
             transport,
             placer,
+            auth,
             caller: TenantCaller {
                 tenant: TenantId::parse(TENANT).unwrap(),
                 epoch: 1,
                 policy: Arc::new(policy(TENANT, 1, false)),
             },
+            clock,
         }
     }
 
@@ -867,6 +945,27 @@ mod restore {
         serde_json::to_value(&record).unwrap()
     }
 
+    /// `version`, with an application ready within `ready` seconds and, where `hook_ms` is given,
+    /// a synchronous `after_restore` hook of that long.
+    fn with_start(
+        mut version: serde_json::Value,
+        ready: u32,
+        hook_ms: Option<u32>,
+    ) -> serde_json::Value {
+        version["start"] = json!({
+            "argv": ["/bin/app"],
+            "env": {},
+            "readiness": {"probe": {"kind": "exec", "argv": ["/bin/ready"]}, "period_ms": 1_000,
+                "timeout_secs": ready},
+        });
+        if let Some(timeout_ms) = hook_ms {
+            version["start"]["hooks"] = json!({"after_restore": {
+                "action": {"kind": "exec", "argv": ["/bin/hook"]}, "mode": "sync",
+                "on_failure": "abort", "timeout_ms": timeout_ms}});
+        }
+        version
+    }
+
     fn network(adapter: u32) -> public::NetworkInput {
         let mut network = default_network();
         network.adapter_profile_version = adapter;
@@ -922,6 +1021,34 @@ mod restore {
         .to_owned()
     }
 
+    /// The frozen key beside a running one.
+    fn frozen_of(running: &str) -> String {
+        let running = WarmKey::parse(running).unwrap();
+        running.frozen().unwrap().as_str().to_owned()
+    }
+
+    fn unread(profile: &internal::StoreWarmProfile) -> ResolvedProfile {
+        ResolvedProfile::of(profile, None)
+    }
+
+    /// The start of a create of version 3 of the template, or of another, at 1 vCPU and 512 MiB.
+    fn started(template: &str) -> crate::create::Start {
+        let mut record: internal::StoreTemplateRecord =
+            serde_json::from_value(version(&[])).unwrap();
+        if template != TEMPLATE {
+            record.artifact_id = checkpoint(0xbb);
+        }
+        crate::create::Start {
+            start: internal::NodeStart::NodeBootRegistered(internal::NodeBootRegistered::default()),
+            vcpus: 1,
+            mem_mib: 512,
+            disk_mib: 1_024,
+            served_from: public::ServedFrom::Template,
+            needs: crate::targets::Needs::default(),
+            template: Some(Arc::new(record)),
+        }
+    }
+
     fn create(request: serde_json::Value) -> public::CreateSandboxRequest {
         serde_json::from_value(request).unwrap()
     }
@@ -940,13 +1067,13 @@ mod restore {
             .map(|n| refills.taken(tenant, "k", 3, 3, n).expect("a refill"))
             .collect();
         // A report that shows two of the refills already leaves the fourth take one short.
-        assert!(refills.taken(tenant, "k", 2, 3, SECOND).is_some());
+        assert!(refills.taken(tenant, "k", 2, 3, SECOND).is_ok());
         // Stock above the count by a duplicate is not replaced; another key counts alone.
-        assert!(refills.taken(tenant, "k", 9, 3, SECOND).is_none());
-        assert!(refills.taken(tenant, "other", 1, 1, SECOND).is_some());
+        assert!(refills.taken(tenant, "k", 9, 3, SECOND).is_err());
+        assert!(refills.taken(tenant, "other", 1, 1, SECOND).is_ok());
         // Past the window the reports alone say what the stock is.
-        assert!(refills.taken(tenant, "k", 4, 3, 7 * SECOND).is_none());
-        assert!(refills.taken(tenant, "k", 3, 3, 13 * SECOND).is_some());
+        assert!(refills.taken(tenant, "k", 4, 3, 7 * SECOND).is_err());
+        assert!(refills.taken(tenant, "k", 3, 3, 13 * SECOND).is_ok());
         drop(places);
     }
 
@@ -955,11 +1082,11 @@ mod restore {
         let tenant = TenantId::parse(TENANT).unwrap();
         let refills = Refills::default();
         let places: Vec<_> = (0..80)
-            .filter_map(|_| refills.taken(tenant, "k", 0, 100, 0))
+            .filter_map(|_| refills.taken(tenant, "k", 0, 100, 0).ok())
             .collect();
         assert_eq!(places.len(), super::super::REFILLS_AT_ONCE);
         drop(places);
-        assert!(refills.taken(tenant, "k", 0, 100, 0).is_some());
+        assert!(refills.taken(tenant, "k", 0, 100, 0).is_ok());
     }
 
     #[test]
@@ -990,7 +1117,7 @@ mod restore {
         fixture.transport.answer(
             STORE,
             "GET",
-            LATEST,
+            PREPARED,
             200,
             version(&[(1, 1, class("t2"), true), (2, 2, class("t2"), true)]),
         );
@@ -998,7 +1125,7 @@ mod restore {
         // The checkpoint under the default network, at its own size's limits.
         let keys = fixture
             .boundary
-            .profile_keys(&fixture.caller, &plain)
+            .profile_keys(&fixture.caller, &unread(&plain))
             .await
             .unwrap();
         assert_eq!(keys.running, restore_key(&checkpoint(1), 1, None));
@@ -1006,7 +1133,7 @@ mod restore {
         // Under the profile's network: its shape's checkpoint, scoped by the network.
         let keys = fixture
             .boundary
-            .profile_keys(&fixture.caller, &restore_profile(Some(&wide)))
+            .profile_keys(&fixture.caller, &unread(&restore_profile(Some(&wide))))
             .await
             .unwrap();
         assert_eq!(keys.running, restore_key(&checkpoint(2), 2, Some(&wide)));
@@ -1034,7 +1161,7 @@ mod restore {
         );
         let counts = fixture
             .boundary
-            .profile_counts(&fixture.caller, &plain)
+            .profile_counts(&fixture.caller, &unread(&plain))
             .await;
         assert_eq!(
             counts,
@@ -1046,26 +1173,25 @@ mod restore {
             }
         );
         // One catalog read served every resolution.
-        assert_eq!(fixture.transport.count(STORE, "GET", LATEST), 1);
+        assert_eq!(fixture.transport.count(STORE, "GET", PREPARED), 1);
     }
 
     /// How a restore profile of `template` resolves over the latest version `latest`.
+    ///
+    /// The cell's one node reads `fc` under `t2`.
     async fn resolved(
         template: &str,
         latest: Option<serde_json::Value>,
     ) -> (internal::WarmResolution, StockCounts) {
         let source = profile(json!({"kind": "restore", "template": template}), None);
         let fixture = fixture(vec![source.clone()]);
+        *fixture.placer.facts.lock() =
+            crate::testkit::cell(&[(NodeKind::Hardware, ("fc", 1), &["t2"], true)]);
         if let Some(latest) = latest {
-            fixture.transport.answer(STORE, "GET", LATEST, 200, latest);
+            fixture
+                .transport
+                .answer(STORE, "GET", PREPARED, 200, latest);
         }
-        fixture.transport.answer(
-            STORE,
-            "GET",
-            VERSIONS,
-            200,
-            json!({"templates": [], "next": null}),
-        );
         let resolution = fixture
             .boundary
             .resolve_stock(&fixture.caller, &source.source)
@@ -1073,14 +1199,14 @@ mod restore {
             .unwrap();
         let counts = fixture
             .boundary
-            .profile_counts(&fixture.caller, &source)
+            .profile_counts(&fixture.caller, &unread(&source))
             .await;
         (resolution, counts)
     }
 
     #[tokio::test]
     async fn a_restore_profile_without_a_ready_startup_checkpoint_resolves_snapshot_not_ready() {
-        // None ready, and no earlier version with one.
+        // None ready.
         let (resolution, counts) =
             resolved(TEMPLATE, Some(version(&[(1, 1, class("t2"), false)]))).await;
         assert_eq!(
@@ -1090,18 +1216,28 @@ mod restore {
         assert!(resolution.key.is_none());
         assert!(!resolution.message.is_empty());
         assert_eq!(counts, StockCounts::default());
-        // Ready only under another network than the profile's.
+        // Ready only under another network than the profile's, which no preparation changes.
         let (resolution, _) = resolved(TEMPLATE, Some(version(&[(1, 2, class("t2"), true)]))).await;
         assert_eq!(
             resolution.state,
-            internal::WarmResolutionState::SnapshotNotReady
+            internal::WarmResolutionState::TemplateUnavailable
         );
+        assert!(resolution.message.contains("guest network"));
         // Ready, but no node of the cell restores its class.
         let (resolution, _) = resolved(TEMPLATE, Some(version(&[(1, 1, class("t9"), true)]))).await;
         assert_eq!(
             resolution.state,
             internal::WarmResolutionState::SnapshotNotRestorable
         );
+        // Its owner is told which version, and nothing of the cell's machines.
+        assert!(resolution.message.contains("tenant01/python@3"));
+        for detail in ["fc", "revision", "t9", "t2", "node-0"] {
+            assert!(
+                !resolution.message.contains(detail),
+                "{}",
+                resolution.message
+            );
+        }
         // A version whose checkpoint carries its source's memory keeps no stock.
         let mut source = version(&[(1, 1, class("t2"), true)]);
         source["startups"][0]["producer"] = json!("source");
@@ -1127,10 +1263,11 @@ mod restore {
         let fixture = fixture(vec![restore.clone(), boot.clone()]);
         let tenant = fixture.caller.tenant;
         let covered = |request: serde_json::Value| {
+            let start = started(request["source"]["template"].as_str().unwrap());
             fixture
                 .boundary
-                .covering_profile(tenant, &create(request))
-                .map(|profile| profile.id)
+                .covering_profile(tenant, &create(request), &start)
+                .map(|profile| profile.profile.id.clone())
         };
 
         assert_eq!(covered(startup_restore()), Some(restore.id.clone()));
@@ -1175,6 +1312,101 @@ mod restore {
     }
 
     #[tokio::test]
+    async fn a_create_of_a_version_binds_its_mount_slots_before_anything_is_placed() {
+        let fixture = fixture(Vec::new());
+        let mut slotted = version(&[]);
+        slotted["mount_slots"] = json!([
+            {"name": "data", "provider": "nas", "access": "shared_write", "guest_path": "/data"},
+            {"name": "models", "provider": "s3", "access": "read_only", "guest_path": "/models",
+                "required": false},
+        ]);
+        fixture.has_latest(BOOT_LATEST, slotted);
+        let boot = |mounts: serde_json::Value| {
+            let mut request = json!({"source": {"kind": "boot", "template": BOOT_TEMPLATE},
+                "live_fs": {"delivery": "nfs", "capture": "detach_on_pause"}});
+            if mounts == json!([]) {
+                request.as_object_mut().unwrap().remove("live_fs");
+            } else {
+                request["mounts"] = mounts;
+            }
+            fixture.boundary.create(&fixture.caller, create(request))
+        };
+        let error = boot(json!([])).await.unwrap_err();
+        assert!(matches!(&error, ApiError::Refused { answer, message, .. }
+            if answer.code == PublicCode::InvalidRequest && message.contains("data")));
+        assert!(fixture.placer.placed.lock().is_empty(), "nothing is placed");
+
+        let _ = boot(
+            json!([{"name": "data", "source": {"kind": "provider", "volume": "v1"},
+            "snapshot_policy": "excluded"}]),
+        )
+        .await;
+        let placed = fixture.placer.placed.lock().clone();
+        assert_eq!(placed.len(), 1);
+        // The node is one that serves the slot's provider, which the create never named.
+        let demand: Vec<_> = placed[0]
+            .constraints
+            .mounts
+            .iter()
+            .map(|asked| (asked.provider.as_str(), asked.count))
+            .collect();
+        assert_eq!(demand, [("nas", 1)]);
+        let workload: internal::NodeWorkload = serde_json::from_slice(&placed[0].workload).unwrap();
+        let internal::NodeStart::NodeBootRegistered(start) = workload.start else {
+            panic!("not a boot of the version");
+        };
+        let mounts = start.mounts.unwrap();
+        assert_eq!(mounts[0].guest_path, "/data");
+        assert_eq!(mounts[0].source.provider.as_deref(), Some("nas"));
+        assert_eq!(
+            mounts[0].source.access,
+            Some(internal::NodeMountAccess::SharedWrite)
+        );
+        // The node is told of both slots: it holds a directory at the one left open.
+        assert_eq!(start.registered.mount_slots.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_create_asks_for_a_node_that_reaches_the_family_of_each_dns_server() {
+        let fixture = fixture(Vec::new());
+        fixture.has_latest(BOOT_LATEST, version(&[]));
+        for (servers, needs) in [
+            (json!(null), vec![]),
+            (
+                json!(["8.8.8.8", "::ffff:9.9.9.9"]),
+                vec!["egress_connect_v4"],
+            ),
+            (
+                json!(["2001:4860:4860::8888", "8.8.8.8"]),
+                vec!["egress_connect_v4", "egress_connect_v6"],
+            ),
+        ] {
+            let mut request = json!({"source": {"kind": "boot", "template": BOOT_TEMPLATE},
+                "network": {"egress_mode": "native", "adapter_profile_version": 1,
+                    "inspection": "packet", "policy": {"restrictions": []}}});
+            if let Some(servers) = servers.as_array() {
+                let servers: Vec<_> = servers.iter().map(|of| json!({"address": of})).collect();
+                request["network"]["dns"] = json!({"servers": servers});
+            }
+            let _ = fixture
+                .boundary
+                .create(&fixture.caller, create(request))
+                .await;
+            let placed = fixture.placer.placed.lock().pop().unwrap();
+            let asked = placed.constraints.required_capabilities.iter();
+            let (reached, own): (Vec<&String>, Vec<&String>) =
+                asked.partition(|name| name.starts_with("egress_connect"));
+            assert_eq!(own, ["backend.firecracker", "guest.linux"], "the version's");
+            assert_eq!(reached, needs);
+            // The node keeps them with the sandbox: its restores ask the same.
+            let workload: internal::NodeWorkload =
+                serde_json::from_slice(&placed.workload).unwrap();
+            let kept = workload.network.required_capabilities.iter();
+            assert_eq!(kept.map(ToString::to_string).collect::<Vec<_>>(), needs);
+        }
+    }
+
+    #[tokio::test]
     async fn a_restore_profile_s_stock_is_built_by_a_startup_restore_under_its_key() {
         let wide = network(2);
         let source = restore_profile(Some(&wide));
@@ -1182,13 +1414,13 @@ mod restore {
         fixture.transport.answer(
             STORE,
             "GET",
-            LATEST,
+            PREPARED,
             200,
             version(&[(1, 1, class("t2"), true), (2, 2, class("t2"), true)]),
         );
         let keys = fixture
             .boundary
-            .profile_keys(&fixture.caller, &source)
+            .profile_keys(&fixture.caller, &unread(&source))
             .await
             .unwrap();
         let operation = OperationId::new_create();
@@ -1259,15 +1491,14 @@ mod restore {
             frozen: Some(false),
             network_open: Some(false),
         };
-        let request = create(startup_restore());
         let check = |key: String| {
             fixture.boundary.check_restored_stock(
                 &start,
                 &spec(key),
                 &class,
                 &limits,
-                Some(&source),
-                &request,
+                Some(&unread(&source)),
+                &default_network(),
             )
         };
         let own = restore_key(&checkpoint(1), 1, None);
@@ -1287,7 +1518,7 @@ mod restore {
         fixture.transport.answer(
             STORE,
             "GET",
-            LATEST,
+            PREPARED,
             200,
             version(&[(1, 1, class("t2"), true)]),
         );
@@ -1370,7 +1601,7 @@ mod restore {
         fixture.transport.answer(
             STORE,
             "GET",
-            LATEST,
+            PREPARED,
             200,
             version(&[(1, 1, class("t2"), true)]),
         );
@@ -1406,7 +1637,7 @@ mod restore {
         fixture.transport.answer(
             STORE,
             "GET",
-            LATEST,
+            PREPARED,
             200,
             version(&[(1, 1, class("t2"), true)]),
         );
@@ -1428,7 +1659,7 @@ mod restore {
         fixture.transport.answer(
             STORE,
             "GET",
-            LATEST,
+            PREPARED,
             200,
             version(&[(1, 1, class("t2"), true)]),
         );
@@ -1463,8 +1694,20 @@ mod restore {
                 InstanceId::from_uuid(instance_of(n)),
                 NodeTag::parse(&format!("node{:04}", n + 1)).unwrap(),
             );
+            self.hands_over_a(n, taken, |_| {});
+            taken
+        }
+
+        /// The node `n` hands over `taken` to every take, in a record that `change` changed.
+        fn hands_over_a(
+            &self,
+            n: usize,
+            taken: SandboxId,
+            change: impl FnOnce(&mut internal::NodeSandboxRecord),
+        ) {
             let node = node_key_of(n);
-            let record = record(&taken.to_string(), node.node_id.as_str(), instance_of(n));
+            let mut record = record(&taken.to_string(), node.node_id.as_str(), instance_of(n));
+            change(&mut record);
             self.transport.answer(
                 &origin_of(n),
                 "POST",
@@ -1472,7 +1715,6 @@ mod restore {
                 200,
                 json!({"outcome": "taken", "sandbox": record, "error": null}),
             );
-            taken
         }
 
         fn has_none(&self, n: usize) {
@@ -1483,6 +1725,91 @@ mod restore {
                 200,
                 json!({"outcome": "no_warm", "sandbox": null, "error": null}),
             );
+        }
+    }
+
+    /// The create went on as one of its own after a take whose answer it did not use: one node
+    /// was asked for stock, once, and no replacement is built.
+    async fn goes_on_alone(fixture: &Fixture) -> SandboxId {
+        let served = fixture.create().await.unwrap();
+        assert_eq!(served.served_from, Some(public::ServedFrom::Snapshot));
+        let take = fixture.transport.last_body(NODE, "POST", TAKE).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let placed = fixture.placer.placed.lock().clone();
+        assert_eq!(placed.len(), 1, "the create alone");
+        assert_ne!(
+            take["operation_id"],
+            json!(placed[0].operation.uuid()),
+            "an operation of its own"
+        );
+        assert_eq!(fixture.transport.count(NODE, "POST", TAKE), 1);
+        SandboxId::parse(&served.sandbox_id).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_take_answered_with_a_sandbox_of_another_leaves_it_alone() {
+        let tag = |tag: &str| NodeTag::parse(tag).unwrap();
+        let other = TenantId::parse("tenant02").unwrap();
+        for foreign in [
+            SandboxId::new(other, 1, tag("node0001")),
+            SandboxId::new(TenantId::parse(TENANT).unwrap(), 1, tag("node0002")),
+        ] {
+            let fixture = stocked();
+            // Its record claims to be the caller's.
+            fixture.hands_over_a(0, foreign, |_| {});
+            let created = goes_on_alone(&fixture).await;
+            assert_ne!(created, foreign);
+            assert_eq!(fixture.placer.killed.sandboxes(), []);
+        }
+        // Nor does a text that names no sandbox.
+        let fixture = stocked();
+        let taken = idle_sandbox(&fixture);
+        fixture.hands_over_a(0, taken, |r| r.sandbox_id = "a-sandbox".to_owned());
+        assert_ne!(goes_on_alone(&fixture).await, taken);
+        assert_eq!(fixture.placer.killed.sandboxes(), []);
+    }
+
+    #[tokio::test]
+    async fn a_taken_sandbox_whose_record_is_of_no_use_is_killed_and_the_create_goes_on() {
+        type Change = fn(&mut internal::NodeSandboxRecord);
+        let changes: [Change; 4] = [
+            |r| r.state = internal::NodeSandboxLifecycle::PausedLocalReady,
+            |r| r.warm_key = Some("k1".to_owned()),
+            |r| r.tenant_id = "tenant02".to_owned(),
+            |r| r.execution_id = None,
+        ];
+        for change in changes {
+            let fixture = stocked();
+            let taken = idle_sandbox(&fixture);
+            fixture.hands_over_a(0, taken, change);
+            let created = goes_on_alone(&fixture).await;
+            assert_ne!(created, taken);
+            assert_eq!(fixture.placer.killed.sandboxes(), [taken], "killed once");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tenant_revoked_while_its_create_ran_gets_no_ticket() {
+        // Of a take, and of a placed create.
+        for stock in [true, false] {
+            let fixture = stocked();
+            let taken = stock.then(|| fixture.hands_over(0));
+            if !stock {
+                fixture
+                    .transport
+                    .refuse(NODE, "POST", TAKE, 409, "no_warm", false);
+            }
+            let mut tables = Tables::default();
+            tables.revoked.insert(fixture.caller.tenant);
+            fixture.auth.install(tables);
+            let error = fixture.create().await.unwrap_err();
+            assert_eq!(
+                error.public_code(OperationKind::Create),
+                PublicCode::Forbidden
+            );
+            let killed = fixture.placer.killed.sandboxes();
+            assert_eq!(killed.len(), 1);
+            assert!(taken.is_none_or(|taken| killed == [taken]));
         }
     }
 
@@ -1608,14 +1935,150 @@ mod restore {
     }
 
     #[tokio::test]
+    async fn a_create_of_a_full_tenant_is_refused_before_it_is_charged() {
+        let mut fixture = fixture(Vec::new());
+        fixture.has_latest(BOOT_LATEST, version(&[]));
+        // The counter would refuse this tenant too, so the text tells who was asked first.
+        let counted = Arc::make_mut(&mut fixture.caller.policy);
+        counted.quota_mode = internal::QuotaMode::Approx;
+        (counted.quota_limit, counted.quota_margin) = (0, 0);
+        let boot = || json!({"source": {"kind": "boot", "template": BOOT_TEMPLATE}});
+
+        *fixture.placer.full.lock() = Some(Reason::QuotaExceeded);
+        let refused = fixture.create_of(boot()).await.unwrap_err();
+        assert!(refused.to_string().contains("running limit"), "{refused}");
+        *fixture.placer.full.lock() = None;
+        let refused = fixture.create_of(boot()).await.unwrap_err();
+        assert!(refused.to_string().contains("its quota"), "{refused}");
+        assert!(fixture.placer.placed.lock().is_empty());
+    }
+
+    const LIST: &str = "/internal/v1/warm:list";
+    const KILL: &str = "/internal/v1/warm:kill";
+
+    /// A sandbox of `tenant` on the node `n`.
+    fn sandbox_on(n: usize, tenant: &str) -> SandboxId {
+        SandboxId::create_attempt(
+            TenantId::parse(tenant).unwrap(),
+            OperationId::new_create(),
+            InstanceId::from_uuid(instance_of(n)),
+            NodeTag::parse(&format!("node{:04}", n + 1)).unwrap(),
+        )
+    }
+
+    /// The node `n` lists `count` idle sandboxes.
+    fn lists(fixture: &Fixture, n: usize, count: usize) {
+        let sandboxes: Vec<_> = (0..count)
+            .map(|_| {
+                json!({"sandbox_id": sandbox_on(n, TENANT), "ready_age_secs": 9,
+                       "held_for_offer": false})
+            })
+            .collect();
+        fixture.transport.answer(
+            &origin_of(n),
+            "POST",
+            LIST,
+            200,
+            json!({"sandboxes": sandboxes, "truncated": false}),
+        );
+    }
+
+    async fn listed(fixture: &Fixture) -> internal::WarmStockList {
+        fixture
+            .boundary
+            .list_stock(&fixture.caller, &restore_key(&checkpoint(1), 1, None))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_list_of_stock_waits_two_seconds_for_a_silent_node_and_says_it_misses_some() {
+        let fixture = stocked_cell(10, 1);
+        for n in 0..10 {
+            lists(&fixture, n, 1);
+        }
+        assert!(!listed(&fixture).await.truncated);
+
+        fixture
+            .transport
+            .slow(&origin_of(3), Duration::from_secs(60));
+        let began = tokio::time::Instant::now();
+        let list = listed(&fixture).await;
+        assert_eq!(began.elapsed(), Duration::from_secs(2));
+        assert!(list.truncated);
+        let mut nodes: Vec<&str> = list.sandboxes.iter().map(|s| s.node.as_str()).collect();
+        nodes.sort_unstable();
+        let answered: Vec<String> = (0..10)
+            .filter(|n| *n != 3)
+            .map(|n| node_key_of(n).node_id.to_string())
+            .collect();
+        assert_eq!(nodes, answered);
+    }
+
+    #[tokio::test]
+    async fn a_list_of_more_stock_than_it_names_says_so() {
+        let fixture = stocked_cell(2, 700);
+        lists(&fixture, 0, 512);
+        lists(&fixture, 1, 512);
+        let list = listed(&fixture).await;
+        assert_eq!((list.sandboxes.len(), list.truncated), (1_024, false));
+        lists(&fixture, 1, 513);
+        let list = listed(&fixture).await;
+        assert_eq!((list.sandboxes.len(), list.truncated), (1_024, true));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn kills_run_side_by_side_and_answer_in_the_order_asked() {
+        let fixture = stocked_cell(16, 1);
+        let outcome = |n| match n {
+            1 => "taken",
+            _ => "killed",
+        };
+        for n in 0..16 {
+            fixture.transport.answer(
+                &origin_of(n),
+                "POST",
+                KILL,
+                200,
+                json!({"outcome": outcome(n), "sandbox": null}),
+            );
+        }
+        fixture.transport.lose(&origin_of(2), "POST", KILL);
+        fixture.transport.delay(Duration::from_millis(20));
+        let mut ids: Vec<String> = (0..16).map(|n| sandbox_on(n, TENANT).to_string()).collect();
+        // Another tenant's: no node is asked.
+        ids.push(sandbox_on(0, "tenant02").to_string());
+
+        let began = tokio::time::Instant::now();
+        let killed = fixture
+            .boundary
+            .kill_stock(&fixture.caller, &ids)
+            .await
+            .unwrap();
+        assert_eq!(began.elapsed(), Duration::from_millis(40));
+        let named: Vec<&String> = killed.results.iter().map(|r| &r.sandbox_id).collect();
+        assert_eq!(named, ids.iter().collect::<Vec<_>>());
+        for (n, result) in killed.results.iter().enumerate() {
+            let expected = match n {
+                1 => internal::WarmStockKillOutcome::Taken,
+                2 => internal::WarmStockKillOutcome::Unavailable,
+                16 => internal::WarmStockKillOutcome::NotFound,
+                _ => internal::WarmStockKillOutcome::Killed,
+            };
+            assert_eq!(result.outcome, expected, "{n}");
+        }
+        assert_eq!(fixture.transport.count(&origin_of(0), "POST", KILL), 1);
+    }
+
+    #[tokio::test]
     async fn a_create_with_no_stock_in_view_is_served_by_an_offer_of_it() {
         let fixture = fixture(vec![restore_profile(None)]);
         fixture.transport.answer(
             STORE,
             "GET",
-            LATEST,
+            PREPARED,
             200,
-            version(&[(1, 1, class("t2"), true)]),
+            with_start(version(&[(1, 1, class("t2"), true)]), 30, None),
         );
         let running = restore_key(&checkpoint(1), 1, None);
         let idle = idle_sandbox(&fixture);
@@ -1724,9 +2187,11 @@ mod restore {
         );
         let kill = |sandbox: &str| format!("/internal/v1/sandboxes/{sandbox}:kill");
         let killed = kill(&taken.to_string());
+        let mut ended = record(&taken.to_string(), "nodea", instance());
+        ended.state = internal::NodeSandboxLifecycle::TerminalLocal;
         fixture
             .transport
-            .answer(NODE, "POST", &killed, 200, json!({}));
+            .answer(NODE, "POST", &killed, 200, json!(ended));
         for _ in 0..400 {
             if fixture.transport.count(NODE, "POST", &killed) > 0 {
                 break;
@@ -1734,14 +2199,8 @@ mod restore {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(fixture.transport.count(NODE, "POST", &killed), 1);
-        if let Ok(sandbox) = sandbox {
-            assert_eq!(
-                fixture
-                    .transport
-                    .count(NODE, "POST", &kill(&sandbox.sandbox_id)),
-                0
-            );
-        }
+        let own = kill(&sandbox.unwrap().sandbox_id);
+        assert_eq!(fixture.transport.count(NODE, "POST", &own), 0);
     }
 
     #[tokio::test]
@@ -1770,5 +2229,950 @@ mod restore {
             0,
             "nothing to look for"
         );
+    }
+
+    const BOOT_TEMPLATE: &str = "tenant01/other";
+    const BOOT_LATEST: &str = "/internal/v1/templates/tenant01/other?reader=tenant01";
+
+    fn boot_of(template: &str) -> serde_json::Value {
+        json!({"source": {"kind": "boot", "template": template}})
+    }
+
+    impl Fixture {
+        /// The workload of the `n`th create given to the placement step.
+        fn workload(&self, n: usize) -> internal::NodeWorkload {
+            let placed = self.placer.placed.lock()[n].clone();
+            serde_json::from_slice(&placed.workload).unwrap()
+        }
+
+        fn has_latest(&self, path: &str, version: serde_json::Value) {
+            self.transport.answer(STORE, "GET", path, 200, version);
+        }
+
+        async fn create_of(
+            &self,
+            request: serde_json::Value,
+        ) -> crate::error::Result<public::Sandbox> {
+            self.boundary.create(&self.caller, create(request)).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_create_that_names_no_network_runs_under_its_profile_s_however_it_is_delivered() {
+        let mut packet = default_network();
+        packet.inspection = public::NetworkInspectionProfile::Packet;
+        let profile = profile(
+            json!({"kind": "boot", "template": BOOT_TEMPLATE}),
+            Some(&packet),
+        );
+        let fixture = fixture(vec![profile]);
+        fixture.has_latest(BOOT_LATEST, version(&[]));
+        let mut never = boot_of(BOOT_TEMPLATE);
+        never["delivery"] = json!({"warm": "never"});
+        let mut env = boot_of(BOOT_TEMPLATE);
+        env["env"] = json!({"A": "1"});
+        let mut scratch = boot_of(BOOT_TEMPLATE);
+        scratch["mounts"] = json!([{"name": "data", "guest_path": "/data",
+            "source": {"kind": "ephemeral", "size_bytes": 67_108_864, "fs": "ext4"},
+            "snapshot_policy": "excluded"}]);
+        let mut limits = boot_of(BOOT_TEMPLATE);
+        limits["limits"] = json!({"disk": {"bytes_per_sec": 1_048_576}});
+        let mut resizable = boot_of(BOOT_TEMPLATE);
+        resizable["source"]["vcpus_resize"] = json!({"max_vcpus": 2});
+        let same = [
+            boot_of(BOOT_TEMPLATE),
+            never,
+            env,
+            scratch,
+            limits,
+            resizable,
+        ];
+        for (n, request) in same.into_iter().enumerate() {
+            fixture.create_of(request.clone()).await.unwrap();
+            assert_eq!(
+                fixture.workload(n).network.inspection,
+                internal::NetworkInspectionProfile::Packet,
+                "{request}"
+            );
+        }
+        // Its own network is the create's, and a source written another way is another source.
+        let mut own = boot_of(BOOT_TEMPLATE);
+        own["network"] = serde_json::to_value(default_network()).unwrap();
+        let mut sized = boot_of(BOOT_TEMPLATE);
+        sized["source"]["vcpus"] = json!(1);
+        for (n, request) in [own, sized].into_iter().enumerate() {
+            fixture.create_of(request.clone()).await.unwrap();
+            assert_eq!(
+                fixture.workload(6 + n).network.inspection,
+                internal::NetworkInspectionProfile::HttpTlsSni,
+                "{request}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_create_is_covered_by_the_profile_that_starts_the_same() {
+        let boot = |id: &str, source: serde_json::Value| {
+            let mut kept = profile(source, None);
+            kept.id = id.to_owned();
+            kept
+        };
+        let tenant = TenantId::parse(TENANT).unwrap();
+        let pinned = boot(
+            "pinned",
+            json!({"kind": "boot", "template": "tenant01/python@3"}),
+        );
+        let sized = boot(
+            "sized",
+            json!({"kind": "boot", "template": TEMPLATE, "vcpus": 1, "mem_mib": 512}),
+        );
+        let covered = |profiles: Vec<internal::StoreWarmProfile>, request: &serde_json::Value| {
+            let mut held = snapshot(2, vec![policy(TENANT, 1, false)]);
+            held.warm_templates = profiles
+                .iter()
+                .map(|profile| internal::WarmTemplateView {
+                    tenant_id: TENANT.to_owned(),
+                    template: match &profile.source {
+                        internal::WarmSource::BootStart(boot) => boot.template.clone(),
+                        internal::WarmSource::WarmRestoreStart(restore) => restore.template.clone(),
+                    },
+                    kind: internal::WarmTemplateKind::Latest,
+                    record: serde_json::from_value(version(&[])).unwrap(),
+                })
+                .collect();
+            held.warm_profiles = profiles;
+            let fixture = fixture(Vec::new());
+            fixture
+                .boundary
+                .warm
+                .as_ref()
+                .unwrap()
+                .policies
+                .install(held);
+            let start = started(TEMPLATE);
+            fixture
+                .boundary
+                .covering_profile(tenant, &create(request.clone()), &start)
+                .map(|profile| profile.profile.id.clone())
+        };
+        let latest = boot_of(TEMPLATE);
+        // One written another way that starts the same version at the same size.
+        assert_eq!(
+            covered(vec![pinned.clone()], &latest).as_deref(),
+            Some("pinned")
+        );
+        assert_eq!(
+            covered(vec![sized.clone()], &latest).as_deref(),
+            Some("sized")
+        );
+        // The one written the same before it.
+        let same = boot("same", json!({"kind": "boot", "template": TEMPLATE}));
+        assert_eq!(
+            covered(vec![pinned, sized, same], &latest).as_deref(),
+            Some("same")
+        );
+        // Another size is another start.
+        let larger = boot(
+            "large",
+            json!({"kind": "boot", "template": TEMPLATE, "vcpus": 2}),
+        );
+        assert_eq!(covered(vec![larger], &latest), None);
+    }
+
+    #[tokio::test]
+    async fn a_take_that_restarts_its_application_has_all_the_time_left_and_a_plain_one_a_share() {
+        let budget = |fixture: &Fixture| {
+            let take = fixture.transport.last_body(NODE, "POST", TAKE).unwrap();
+            take["budget_ms"].as_u64().unwrap()
+        };
+        let fixture = stocked();
+        fixture.has_latest(
+            PREPARED,
+            with_start(version(&[(1, 1, class("t2"), true)]), 120, None),
+        );
+        fixture.hands_over(0);
+        fixture.create().await.unwrap();
+        assert!(budget(&fixture) <= 2_250, "{}", budget(&fixture));
+
+        // The cell's 30 s, the readiness and the grace of a restart.
+        let fixture = stocked();
+        fixture.has_latest(
+            PREPARED,
+            with_start(version(&[(1, 1, class("t2"), true)]), 120, None),
+        );
+        fixture.hands_over(0);
+        let mut request = startup_restore();
+        request["env"] = json!({"A": "1"});
+        request["restart_application"] = json!(true);
+        fixture.create_of(request).await.unwrap();
+        let asked = budget(&fixture);
+        assert!((160_000..=169_000).contains(&asked), "{asked}");
+    }
+
+    #[tokio::test]
+    async fn the_kind_of_node_of_a_tenant_with_no_policy_here_is_not_guessed() {
+        let boundary = stocked().boundary;
+        let known = TenantId::parse(TENANT).unwrap();
+        assert_eq!(boundary.tenant_virt(known).unwrap(), VirtRequirement::Any);
+        let unknown = TenantId::parse("t0b1c2d3").unwrap();
+        let refused = boundary.tenant_virt(unknown).unwrap_err();
+        assert!(
+            agentrun_error::ErrorExt::is_retryable(&refused),
+            "{refused}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_create_whose_take_took_time_waits_no_longer_than_its_caller() {
+        let fixture = stocked();
+        fixture.has_none(0);
+        fixture
+            .transport
+            .delay(std::time::Duration::from_millis(1_500));
+        let mut request = startup_restore();
+        request["timeout_secs"] = json!(12);
+        let began = tokio::time::Instant::now();
+        fixture.create_of(request).await.unwrap();
+        assert!(fixture.transport.count(NODE, "POST", TAKE) > 0);
+        let until = fixture.placer.waited_until.lock().clone();
+        assert_eq!(until, [began + std::time::Duration::from_secs(12)]);
+        // The node starts nothing that only the caller's lost time would have paid for.
+        let place = fixture.placer.placed.lock()[0].clone();
+        let left = place.not_after.0 - place.arrival.0;
+        assert!(left <= 12_000, "{left} ms from its arrival");
+    }
+
+    #[tokio::test]
+    async fn frozen_stock_has_the_time_of_the_hook_its_restore_runs() {
+        // Stock a boot built, frozen: the take restores it, and so runs the hook.
+        let mut kept = profile(json!({"kind": "boot", "template": BOOT_TEMPLATE}), None);
+        kept.count = 1;
+        kept.frozen_count = Some(1);
+        let fixture = fixture(vec![kept.clone()]);
+        fixture.has_latest(BOOT_LATEST, with_start(version(&[]), 1, Some(5_000)));
+        let keys = fixture
+            .boundary
+            .profile_keys(&fixture.caller, &unread(&kept))
+            .await
+            .unwrap();
+        fixture
+            .placer
+            .holds(node_key(), &[(&keys.running, 1, 0), (&keys.frozen, 1, 0)]);
+        fixture.has_none(0);
+        let _ = fixture.create_of(boot_of(BOOT_TEMPLATE)).await;
+        let takes = fixture.transport.bodies(NODE, "POST", TAKE);
+        let asked: Vec<(bool, u64)> = takes
+            .iter()
+            .map(|take| {
+                (
+                    take["key"] == json!(keys.frozen),
+                    take["budget_ms"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(!asked[0].0 && asked[0].1 <= 2_250, "{asked:?}");
+        assert!(asked[1].0 && asked[1].1 > 10_000, "{asked:?}");
+    }
+
+    #[tokio::test]
+    async fn a_restart_that_fails_at_a_node_is_not_tried_at_another() {
+        let fixture = stocked_cell(3, 1);
+        fixture.has_latest(
+            PREPARED,
+            with_start(version(&[(1, 1, class("t2"), true)]), 30, None),
+        );
+        for n in 0..3 {
+            fixture.transport.answer(
+                &origin_of(n),
+                "POST",
+                TAKE,
+                200,
+                json!({"outcome": "rejected", "sandbox": null, "error": null}),
+            );
+        }
+        let mut request = startup_restore();
+        request["restart_application"] = json!(true);
+        fixture.create_of(request).await.unwrap();
+        assert_eq!(fixture.asked(3).iter().sum::<usize>(), 1);
+        // A plain take goes on to the next.
+        fixture.create().await.unwrap();
+        assert!(fixture.asked(3).iter().sum::<usize>() > 2);
+    }
+
+    #[tokio::test]
+    async fn a_restart_of_a_template_without_an_application_is_refused_before_any_node() {
+        let fixture = fixture(Vec::new());
+        fixture.has_latest(BOOT_LATEST, version(&[]));
+        let mut request = boot_of(BOOT_TEMPLATE);
+        request["restart_application"] = json!(true);
+        let error = fixture.create_of(request.clone()).await.unwrap_err();
+        assert_eq!(
+            error.public_code(OperationKind::Create),
+            PublicCode::InvalidRequest
+        );
+        assert!(fixture.placer.placed.lock().is_empty());
+        // With one it is a boot like any other.
+        let fixture = self::fixture(Vec::new());
+        fixture.has_latest(BOOT_LATEST, with_start(version(&[]), 30, None));
+        fixture.create_of(request).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_create_waits_the_cell_s_time_and_what_its_start_needs() {
+        let fixture = fixture(Vec::new());
+        fixture.has_latest(BOOT_LATEST, with_start(version(&[]), 120, None));
+        for (asked, budget) in [
+            // The cell's 30 s and the readiness, less the return margin.
+            (None, 149_000),
+            // Cut to the same.
+            (Some(600), 149_000),
+            (Some(40), 39_000),
+        ] {
+            let mut request = boot_of(BOOT_TEMPLATE);
+            request["timeout_secs"] = json!(asked);
+            if asked.is_none() {
+                request.as_object_mut().unwrap().remove("timeout_secs");
+            }
+            fixture.create_of(request).await.unwrap();
+            let n = fixture.placer.placed.lock().len() - 1;
+            let given = fixture.workload(n).budget_ms;
+            assert!(
+                (budget - 1_000..=budget).contains(&given),
+                "{asked:?}: {given}"
+            );
+            let placed = fixture.placer.placed.lock()[n].clone();
+            // The cell looks for a node no longer than its own time.
+            assert_eq!(placed.queue_until.since(placed.arrival), 30_000);
+        }
+        let mut none = boot_of(BOOT_TEMPLATE);
+        none["timeout_secs"] = json!(0);
+        assert!(serde_json::from_value::<public::CreateSandboxRequest>(none.clone()).is_ok());
+        let error = fixture.create_of(none).await.unwrap_err();
+        assert_eq!(
+            error.public_code(OperationKind::Create),
+            PublicCode::InvalidRequest
+        );
+    }
+
+    #[tokio::test]
+    async fn stock_is_built_for_a_profile_of_this_replica_alone() {
+        let source = restore_profile(None);
+        let fixture = fixture(vec![source.clone()]);
+        fixture.has_latest(PREPARED, version(&[(1, 1, class("t2"), true)]));
+        let running = restore_key(&checkpoint(1), 1, None);
+        let other: internal::WarmSource =
+            serde_json::from_value(json!({"kind": "boot", "template": BOOT_TEMPLATE})).unwrap();
+        let operation = OperationId::new_create();
+        let refused = [
+            fixture
+                .boundary
+                .create_stock(&fixture.caller, operation, &other, &running)
+                .await
+                .map(drop),
+            fixture
+                .boundary
+                .resolve_stock(&fixture.caller, &other)
+                .await
+                .map(drop),
+        ];
+        for refused in refused {
+            assert_eq!(
+                refused.unwrap_err().public_code(OperationKind::Other),
+                PublicCode::LifecycleConflict
+            );
+        }
+        assert!(fixture.placer.placed.lock().is_empty());
+
+        // A repeat of a build places nothing more and names the same sandbox.
+        let operation = OperationId::new_create();
+        let build = || {
+            fixture
+                .boundary
+                .create_stock(&fixture.caller, operation, &source.source, &running)
+        };
+        let (first, second) = tokio::join!(build(), build());
+        let first = first.unwrap();
+        assert_eq!(second.unwrap(), first);
+        assert_eq!(build().await.unwrap(), first);
+        assert_eq!(fixture.placer.placed.lock().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_profile_no_build_could_serve_is_refused() {
+        let mut fixture = fixture(Vec::new());
+        let mut plan = policy(TENANT, 1, false);
+        plan.sandbox_vcpus_max = 8;
+        fixture.caller.policy = Arc::new(plan);
+        fixture.has_latest(BOOT_LATEST, version(&[]));
+        let check = |request: serde_json::Value| {
+            let request: public::WarmProfileRequest = serde_json::from_value(request).unwrap();
+            let fixture = &fixture;
+            async move {
+                fixture
+                    .boundary
+                    .check_profile(&fixture.caller, &request)
+                    .await
+            }
+        };
+        let boot = |more: serde_json::Value| {
+            let mut source = json!({"kind": "boot", "template": BOOT_TEMPLATE});
+            for (name, value) in more.as_object().unwrap() {
+                source[name] = value.clone();
+            }
+            json!({"source": source, "count": 1})
+        };
+        let with_network = |change: fn(&mut public::NetworkInput)| {
+            let mut network = default_network();
+            change(&mut network);
+            let mut request = boot(json!({}));
+            request["network"] = serde_json::to_value(network).unwrap();
+            request
+        };
+        check(boot(json!({}))).await.unwrap();
+        check(boot(json!({"vcpus": 8}))).await.unwrap();
+        check(with_network(|n| {
+            n.inspection = public::NetworkInspectionProfile::Packet
+        }))
+        .await
+        .unwrap();
+        let mut frozen = boot(json!({}));
+        frozen["frozen_count"] = json!(2);
+        for (request, names) in [
+            (boot(json!({"template": "base"})), "registered"),
+            (boot(json!({"vcpus": 9})), "at most 8 vCPUs"),
+            (boot(json!({"mem_mib": 1_u64 << 40})), "MiB"),
+            (boot(json!({"vcpus_resize": {"max_vcpus": 4}})), "resizable"),
+            (
+                boot(json!({"mem_resize": {"mode": "grow", "max_mib": 4_096}})),
+                "resizable",
+            ),
+            (frozen, "frozen_count"),
+            (with_network(|n| n.adapter_profile_version = 9), "network"),
+            (with_network(|n| n.adapter_profile_version = 2), "network"),
+            (
+                with_network(|n| {
+                    n.dns = serde_json::from_value(json!({"servers": [{"address": "127.0.0.53"}]}))
+                        .unwrap();
+                }),
+                "dns",
+            ),
+        ] {
+            let error = check(request.clone()).await.unwrap_err();
+            assert_eq!(
+                error.public_code(OperationKind::Other),
+                PublicCode::InvalidRequest,
+                "{request}"
+            );
+            let message = error.public_message(OperationKind::Other);
+            assert!(message.contains(names), "{request}: {message}");
+        }
+        // A template the tenant cannot read is none.
+        fixture.transport.refuse(
+            STORE,
+            "GET",
+            "/internal/v1/templates/tenant02/private?reader=tenant01",
+            404,
+            "not_found",
+            false,
+        );
+        let error = check(boot(json!({"template": "tenant02/private"})))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.public_code(OperationKind::Other),
+            PublicCode::NotFound
+        );
+        // With no quota the tenant's running sandboxes bound its stock.
+        assert_eq!(
+            fixture.boundary.stock_budget(&fixture.caller),
+            u64::from(TenantTerms::default().max_running_sandboxes)
+        );
+    }
+
+    /// The caller's tenant may run `limit` sandboxes.
+    fn held_to(fixture: &mut Fixture, limit: u64) {
+        let policy = Arc::make_mut(&mut fixture.caller.policy);
+        policy.quota_mode = internal::QuotaMode::Approx;
+        (policy.quota_limit, policy.quota_margin) = (limit, 0);
+    }
+
+    impl Fixture {
+        /// How many of `most` more sandboxes the tenant's quota admits; those stay charged.
+        async fn admits(&self, most: usize) -> usize {
+            let mut admitted = 0;
+            for _ in 0..most {
+                let (tenant, policy) = (self.caller.tenant, &self.caller.policy);
+                let charge = self.boundary.quota.acquire(tenant, policy, 1).await;
+                admitted += usize::from(charge.is_ok());
+            }
+            admitted
+        }
+
+        fn policies(&self) -> &PolicyHolder {
+            &self.boundary.warm.as_ref().unwrap().policies
+        }
+
+        /// The keys of the takes the node `n` was asked for.
+        fn keys_asked(&self, n: usize) -> Vec<String> {
+            (self.transport.bodies(&origin_of(n), "POST", TAKE).iter())
+                .map(|take| take["key"].as_str().unwrap().to_owned())
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_covered_create_has_the_idle_sandbox_and_is_charged_nothing() {
+        let mut fixture = stocked_cell(1, 1);
+        held_to(&mut fixture, 1);
+        let idle = sandbox_on(0, TENANT);
+        fixture.hands_over_a(0, idle, |record| {
+            record.application_start = Some(internal::ApplicationStart::Restored);
+        });
+        let served = fixture.create().await.unwrap();
+        assert_eq!(served.sandbox_id, idle.to_string());
+        assert_eq!(served.served_from, Some(public::ServedFrom::Warm));
+        let started = served.application_start;
+        assert_eq!(started, Some(public::ApplicationStart::Restored));
+        assert!(
+            served
+                .connect_ticket
+                .is_some_and(|ticket| !ticket.is_empty())
+        );
+
+        assert_eq!(fixture.asked(1), [1]);
+        let take = fixture.transport.last_body(NODE, "POST", TAKE).unwrap();
+        assert_eq!(take["tenant_id"], TENANT);
+        assert_eq!(take["key"], json!(restore_key(&checkpoint(1), 1, None)));
+        let size = json!({"vcpus": 2, "mem_mib": 1_024, "disk_mib": 1_024});
+        assert_eq!(take["resources"], size, "the version's own size");
+        assert!(fixture.placer.placed.lock().is_empty());
+        // The next request about it turns to its node.
+        let owner = &fixture.boundary.owner;
+        let hinted = owner.hinted(fixture.caller.tenant, &idle).await.unwrap();
+        assert_eq!(hinted.unwrap().node.node_id, node_key().node_id);
+        // The sandbox holds the charge of its build.
+        assert_eq!(fixture.admits(2).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_take_that_finds_nothing_costs_the_create_nothing_but_its_time() {
+        for answered in [true, false] {
+            let mut fixture = stocked_cell(1, 1);
+            held_to(&mut fixture, 2);
+            match answered {
+                true => fixture.has_none(0),
+                false => fixture.transport.lose(NODE, "POST", TAKE),
+            }
+            let served = fixture.create().await.unwrap();
+            assert_eq!(served.served_from, Some(public::ServedFrom::Snapshot));
+            let placed = fixture.placer.placed.lock().clone();
+            assert_eq!(placed.len(), 1);
+            let take = fixture.transport.last_body(NODE, "POST", TAKE).unwrap();
+            // Where the take may have a sandbox, the create is another operation.
+            let same = take["operation_id"] == json!(placed[0].operation.uuid());
+            assert_eq!(same, answered);
+            assert_eq!(fixture.transport.count(STORE, "GET", PREPARED), 1);
+            assert_eq!(fixture.admits(2).await, 1);
+        }
+    }
+
+    /// Policy, names and inspection are bound to the sandbox as it is taken, so one stock serves
+    /// them all; what the guest sees of its network is in its memory.
+    #[tokio::test]
+    async fn a_take_is_sent_for_any_policy_and_for_the_source_of_the_stock_alone() {
+        let fixture = fixture(vec![restore_profile(None)]);
+        let both = version(&[(1, 1, class("t2"), true), (2, 2, class("t2"), true)]);
+        fixture.has_latest(PREPARED, both);
+        fixture.has_latest(BOOT_LATEST, version(&[]));
+        // No node reports any.
+        fixture.create().await.unwrap();
+        assert_eq!(fixture.asked(1), [0]);
+
+        let running = restore_key(&checkpoint(1), 1, None);
+        fixture.placer.holds(node_key(), &[(&running, 9, 9)]);
+        fixture.hands_over(0);
+        let under = |change: fn(&mut public::NetworkInput)| {
+            let mut network = default_network();
+            change(&mut network);
+            let mut request = startup_restore();
+            request["network"] = serde_json::to_value(network).unwrap();
+            request
+        };
+        let closed = under(|network| {
+            network.inspection = public::NetworkInspectionProfile::Packet;
+            network.dns =
+                serde_json::from_value(json!({"servers": [{"address": "192.0.2.53"}]})).unwrap();
+            network.policy = serde_json::from_value(json!({
+                "restrictions": [], "inline": {"allow": {"mode": "none"}, "deny": []}
+            }))
+            .unwrap();
+        });
+        let served = fixture.create_of(closed).await.unwrap();
+        assert_eq!(served.served_from, Some(public::ServedFrom::Warm));
+        assert_eq!(fixture.keys_asked(0), [running]);
+
+        let mut never = startup_restore();
+        never["delivery"] = json!({"warm": "never"});
+        for (request, from) in [
+            (boot_of(BOOT_TEMPLATE), public::ServedFrom::Template),
+            (boot_of("base"), public::ServedFrom::Template),
+            (never, public::ServedFrom::Snapshot),
+        ] {
+            let served = fixture.create_of(request.clone()).await.unwrap();
+            assert_eq!(served.served_from, Some(from), "{request}");
+        }
+        assert_eq!(fixture.asked(1), [1]);
+    }
+
+    /// A guest keeps the network it was made with, so its shape is a part of what stock serves.
+    #[tokio::test]
+    async fn stock_of_another_guest_network_serves_no_create() {
+        for (adapter, from, takes) in [
+            (2, public::ServedFrom::Snapshot, 0),
+            (1, public::ServedFrom::Warm, 1),
+        ] {
+            let fixture = fixture(vec![restore_profile(None)]);
+            fixture.has_latest(PREPARED, version(&[(1, 1, class("t2"), true)]));
+            let held = restore_key(&checkpoint(1), adapter, None);
+            fixture.placer.holds(node_key(), &[(&held, 9, 9)]);
+            fixture.hands_over(0);
+            let served = fixture.create().await.unwrap();
+            assert_eq!(served.served_from, Some(from), "{adapter}");
+            assert_eq!(fixture.asked(1), [takes], "{adapter}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_miss_of_running_stock_asks_for_the_frozen_under_the_same_operation() {
+        let fixture = stocked();
+        let none = json!({"outcome": "no_warm", "sandbox": null, "error": null});
+        fixture.transport.answer_once(NODE, "POST", TAKE, 200, none);
+        let idle = fixture.hands_over(0);
+        let served = fixture.create().await.unwrap();
+        assert_eq!(served.sandbox_id, idle.to_string());
+        let running = restore_key(&checkpoint(1), 1, None);
+        let frozen = frozen_of(&running);
+        assert_eq!(fixture.keys_asked(0), [running, frozen]);
+        let takes = fixture.transport.bodies(NODE, "POST", TAKE);
+        assert_eq!(takes[0]["operation_id"], takes[1]["operation_id"]);
+        let budget = |at: usize| takes[at]["budget_ms"].as_u64().unwrap();
+        assert!(budget(1) <= budget(0), "no more than was left");
+    }
+
+    /// A node of the cell that restores the checkpoint and holds `held` of 4 mounts of each of
+    /// `providers`.
+    fn serving(n: usize, providers: &[&str], held: u32) -> Arc<agentrun_scheduling::NodeSnapshot> {
+        use agentrun_scheduling::{MountProvider, NodeSnapshot, NodeTraits, ResourceVector};
+        let traits = NodeTraits {
+            cpu_templates: vec!["t2".to_owned()],
+            restore_formats: vec![agentrun_scheduling::RestoreFormat {
+                family: "fc".to_owned(),
+                revision: 1,
+            }],
+            agent_wire_majors: vec![1],
+            mounts: (providers.iter())
+                .map(|name| MountProvider {
+                    name: (*name).to_owned(),
+                    max_mounts: 4,
+                    withdrawn: false,
+                })
+                .collect(),
+            ..NodeTraits::default()
+        };
+        let tag = NodeTag::parse(&format!("node{:04}", n + 1)).unwrap();
+        let room = ResourceVector::default();
+        Arc::new(NodeSnapshot {
+            mounts_held: vec![held; providers.len()],
+            ..NodeSnapshot::open(node_key_of(n), tag, Arc::new(traits), room)
+        })
+    }
+
+    #[tokio::test]
+    async fn a_take_with_volumes_passes_the_nodes_that_cannot_mount_them() {
+        let fixture = stocked_cell(4, 9);
+        let facts = [
+            serving(0, &[], 0),
+            serving(1, &["fs"], 4),
+            serving(2, &["fs", "nas"], 0),
+            serving(3, &["nas"], 0),
+        ];
+        *fixture.placer.facts.lock() = facts.into_iter().collect();
+        for n in 0..4 {
+            fixture.hands_over(n);
+        }
+        let mut request = startup_restore();
+        request["mounts"] = json!([{"name": "vol", "guest_path": "/vol",
+            "source": {"kind": "provider", "provider": "fs", "volume": "v1", "subpath": "a/b",
+                "access": "read_only"},
+            "snapshot_policy": "excluded"}]);
+        request["live_fs"] = json!({"delivery": "nfs", "capture": "detach_on_pause"});
+        for _ in 0..4 {
+            let served = fixture.create_of(request.clone()).await.unwrap();
+            assert_eq!(served.served_from, Some(public::ServedFrom::Warm));
+        }
+        assert_eq!(fixture.asked(4), [0, 0, 4, 0]);
+        let take = fixture.transport.last_body(&origin_of(2), "POST", TAKE);
+        let take = take.unwrap();
+        let mount = &take["mounts"][0];
+        assert_eq!(mount["guest_path"], "/vol");
+        assert_eq!(mount["source"]["subpath"], "a/b");
+        assert_eq!(mount["source"]["access"], "read_only");
+        assert_eq!(take["live_fs"]["capture"], "detach_on_pause");
+    }
+
+    /// The checkpoint a create restores, the one its take asks for and the one stock is built of
+    /// are one decision: when the cell's nodes change, all three move.
+    #[tokio::test]
+    async fn a_take_a_create_and_a_build_name_the_checkpoint_the_most_nodes_restore() {
+        let profile = restore_profile(None);
+        let fixture = fixture(vec![profile.clone()]);
+        let two = version(&[(1, 1, class("t2"), true), (2, 1, class("t9"), true)]);
+        fixture.has_latest(PREPARED, two);
+        let seen = |templates: &[&'static [&'static str]]| {
+            let nodes: Vec<_> = (templates.iter())
+                .map(|templates| (NodeKind::Hardware, ("fc", 1), *templates, true))
+                .collect();
+            crate::testkit::cell(&nodes)
+        };
+        let cells: [&[&'static [&'static str]]; 2] = [&[&["t2"], &["t2"], &["t9"]], &[&["t9"]]];
+        for (round, (n, template)) in [(1_u8, "t2"), (2, "t9")].into_iter().enumerate() {
+            *fixture.placer.facts.lock() = seen(cells[round]);
+            fixture.has_none(0);
+            let key = restore_key(&checkpoint(n), 1, None);
+            fixture.placer.holds(node_key(), &[(&key, 1, 9)]);
+            let resolved = fixture
+                .boundary
+                .resolve_stock(&fixture.caller, &profile.source)
+                .await
+                .unwrap();
+            assert_eq!(resolved.key.as_deref(), Some(key.as_str()));
+            fixture.create().await.unwrap();
+            assert_eq!(fixture.keys_asked(0).last(), Some(&key));
+            let placed = fixture.placer.placed.lock().last().unwrap().clone();
+            let asked = placed.constraints.cpu_template.as_deref();
+            assert_eq!(asked, Some(template));
+            assert_eq!(placed.request.get(agentrun_scheduling::VCPU), 2_000);
+            let workload: internal::NodeWorkload =
+                serde_json::from_slice(&placed.workload).unwrap();
+            let internal::NodeStart::NodeRestoreStartupRegistered(start) = workload.start else {
+                panic!("not a startup restore");
+            };
+            assert_eq!(start.source.ready.unwrap().artifact_id, checkpoint(n));
+        }
+    }
+
+    /// The stock a tenant has is worth more than one node: a create, its take and a build stay
+    /// with the checkpoint it was restored from while nearly as many nodes restore it.
+    #[tokio::test]
+    async fn a_profile_keeps_the_checkpoint_of_its_stock_when_a_node_joins() {
+        let profile = restore_profile(None);
+        let fixture = fixture(vec![profile.clone()]);
+        let two = version(&[(1, 1, class("t2"), true), (2, 1, class("t9"), true)]);
+        fixture.has_latest(PREPARED, two);
+        let cell = |t2: usize, t9: usize| {
+            let node = |templates: &'static [&'static str]| {
+                (NodeKind::Hardware, ("fc", 1), templates, true)
+            };
+            let nodes = [vec![node(&["t2"]); t2], vec![node(&["t9"]); t9]].concat();
+            *fixture.placer.facts.lock() = crate::testkit::cell(&nodes);
+        };
+        let key = |n: u8| restore_key(&checkpoint(n), 1, None);
+        let resolved = async || {
+            let boundary = &fixture.boundary;
+            let answer = boundary.resolve_stock(&fixture.caller, &profile.source);
+            answer.await.unwrap().key.unwrap()
+        };
+        fixture.has_none(0);
+        fixture.placer.holds(node_key(), &[(&key(1), 1, 9)]);
+        cell(3, 4);
+        assert_eq!(resolved().await, key(1));
+        fixture.create().await.unwrap();
+        assert_eq!(fixture.keys_asked(0).last(), Some(&key(1)));
+        cell(3, 5);
+        assert_eq!(resolved().await, key(2));
+    }
+
+    #[tokio::test]
+    async fn stock_of_a_checkpoint_no_node_restores_is_still_taken_and_no_create_restores_it() {
+        let fixture = stocked_cell(1, 1);
+        *fixture.placer.facts.lock() =
+            crate::testkit::cell(&[(NodeKind::Hardware, ("fc", 1), &["t9"], true)]);
+        fixture.hands_over(0);
+        let served = fixture.create().await.unwrap();
+        assert_eq!(served.served_from, Some(public::ServedFrom::Warm));
+        let refused = fixture.create().await.unwrap_err();
+        let code = refused.public_code(OperationKind::Create);
+        assert_eq!(code, PublicCode::SnapshotNotRestorable);
+        assert!(fixture.placer.placed.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_replacement_of_a_taken_sandbox_is_charged_and_one_refused_costs_the_take_nothing()
+    {
+        let failed = || {
+            let refills = &crate::times::CREATE_METRICS.warm_refills_total;
+            refills.get(crate::times::Refill::Failed)
+        };
+        for (limit, built) in [(1, 1), (0, 0)] {
+            let mut fixture = stocked();
+            held_to(&mut fixture, limit);
+            fixture.hands_over(0);
+            let before = failed();
+            let served = fixture.create().await.unwrap();
+            assert_eq!(served.served_from, Some(public::ServedFrom::Warm));
+            for _ in 0..400 {
+                if failed() > before || !fixture.placer.placed.lock().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(fixture.placer.placed.lock().len(), built, "of {limit}");
+            assert!(built == 1 || failed() > before);
+            assert_eq!(fixture.admits(1).await, 0, "of {limit}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_profile_that_is_gone_has_nothing_taken_and_nothing_replaced() {
+        let mut fixture = stocked();
+        held_to(&mut fixture, 1);
+        fixture.hands_over(0);
+        let source = restore_profile(None).source;
+        let key = restore_key(&checkpoint(1), 1, None);
+        let warm = fixture.boundary.warm.as_ref().unwrap();
+        let place = warm.refills.taken(fixture.caller.tenant, &key, 1, 2, 0);
+        // It goes between a take and its replacement.
+        let policies = vec![policy(TENANT, 1, false)];
+        assert!(fixture.policies().install(snapshot(2, policies)));
+        Arc::clone(&fixture.boundary)
+            .refill(
+                fixture.caller.clone(),
+                OperationId::new_create(),
+                source,
+                key,
+                place.unwrap(),
+            )
+            .await;
+        assert!(fixture.placer.placed.lock().is_empty());
+        let served = fixture.create().await.unwrap();
+        assert_eq!(served.served_from, Some(public::ServedFrom::Snapshot));
+        assert_eq!(fixture.asked(1), [0]);
+        // The one the quota admits is the create, so the refill took none of it.
+        assert_eq!(fixture.admits(1).await, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_store_that_is_away_costs_a_covered_create_nothing_however_long() {
+        let fixture = stocked_cell(1, 9);
+        fixture.hands_over(0);
+        fixture.create().await.unwrap();
+        let origin_reads = fixture.transport.calls_to(STORE);
+        fixture.transport.slow(STORE, Duration::from_secs(3_600));
+        for hours in [1, 47] {
+            fixture.clock.advance_ms(hours * 3_600_000);
+            let began = tokio::time::Instant::now();
+            let served = fixture.create().await.unwrap();
+            assert_eq!(served.served_from, Some(public::ServedFrom::Warm));
+            assert_eq!(began.elapsed(), Duration::ZERO);
+        }
+        assert_eq!(fixture.transport.calls_to(STORE), origin_reads);
+
+        // What must be read has half of the caller's time, and says that a retry may do better.
+        fixture.has_latest(BOOT_LATEST, version(&[]));
+        let mut request = boot_of(BOOT_TEMPLATE);
+        request["timeout_secs"] = json!(4);
+        let began = tokio::time::Instant::now();
+        let refused = fixture.create_of(request).await.unwrap_err();
+        assert_eq!(began.elapsed(), Duration::from_secs(2));
+        assert!(
+            agentrun_error::ErrorExt::is_retryable(&refused),
+            "{refused}"
+        );
+        let status = refused.public_code(OperationKind::Create);
+        assert_eq!(status, PublicCode::CapacityUnavailable);
+    }
+
+    #[tokio::test]
+    async fn a_list_asks_the_holders_alone_and_names_the_stock_of_its_tenant() {
+        let fixture = fixture_of(vec![restore_profile(None)], 3);
+        let running = restore_key(&checkpoint(1), 1, None);
+        for n in 0..2 {
+            fixture.placer.holds(node_key_of(n), &[(&running, 2, 0)]);
+        }
+        let lists = |n: usize, listed: &[(SandboxId, bool)], truncated: bool| {
+            let sandboxes: Vec<_> = (listed.iter())
+                .map(|(sandbox, held)| {
+                    json!({"sandbox_id": sandbox, "ready_age_secs": 7, "held_for_offer": held})
+                })
+                .collect();
+            let body = json!({"sandboxes": sandboxes, "truncated": truncated});
+            (fixture.transport).answer(&origin_of(n), "POST", LIST, 200, body);
+        };
+        let (idle, offered) = (sandbox_on(0, TENANT), sandbox_on(1, TENANT));
+        lists(
+            0,
+            &[(idle, false), (sandbox_on(0, "tenant02"), false)],
+            false,
+        );
+        lists(1, &[(offered, true)], false);
+        let list = listed(&fixture).await;
+        assert!(!list.truncated);
+        let mut named: Vec<_> = (list.sandboxes.iter())
+            .map(|s| {
+                (
+                    s.node.as_str(),
+                    s.sandbox_id.clone(),
+                    s.held_for_offer,
+                    s.ready_age_secs,
+                )
+            })
+            .collect();
+        named.sort_unstable();
+        assert_eq!(
+            named,
+            [
+                ("nodea", idle.to_string(), false, 7),
+                ("nodeb", offered.to_string(), true, 7)
+            ]
+        );
+        assert_eq!(fixture.transport.count(&origin_of(2), "POST", LIST), 0);
+        // One node says it holds more than it named.
+        lists(1, &[(offered, true)], true);
+        assert!(listed(&fixture).await.truncated);
+    }
+
+    #[tokio::test]
+    async fn a_kill_of_stock_says_what_became_of_each_and_frees_the_quota_of_what_it_ended() {
+        let mut fixture = stocked_cell(4, 1);
+        held_to(&mut fixture, 3);
+        assert_eq!(fixture.admits(3).await, 3);
+        let words = ["killed", "held_for_offer", "busy", "taken"];
+        for (n, word) in words.into_iter().enumerate() {
+            let body = json!({"outcome": word, "sandbox": null});
+            (fixture.transport).answer(&origin_of(n), "POST", KILL, 200, body);
+        }
+        let mut ids: Vec<String> = (0..4).map(|n| sandbox_on(n, TENANT).to_string()).collect();
+        // No node of the table made it.
+        ids.push(sandbox_on(8, TENANT).to_string());
+        let kill = async || {
+            let killed = fixture.boundary.kill_stock(&fixture.caller, &ids).await;
+            let outcomes = killed.unwrap().results.into_iter().map(|r| r.outcome);
+            outcomes.collect::<Vec<_>>()
+        };
+        use internal::WarmStockKillOutcome as Outcome;
+        let expected = [
+            Outcome::Killed,
+            Outcome::HeldForOffer,
+            Outcome::Busy,
+            Outcome::Taken,
+            Outcome::Unavailable,
+        ];
+        assert_eq!(kill().await, expected);
+        assert_eq!(fixture.admits(3).await, 1);
+        let gone = json!({"outcome": "not_found", "sandbox": null});
+        fixture.transport.answer(NODE, "POST", KILL, 200, gone);
+        assert_eq!(kill().await[0], Outcome::NotFound);
+        assert_eq!(fixture.admits(1).await, 0);
     }
 }

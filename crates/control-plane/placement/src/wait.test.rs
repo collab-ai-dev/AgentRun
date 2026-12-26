@@ -80,14 +80,11 @@ fn rejected(at: u8, ticket: Option<&WaitTicket>) -> WaitEvent {
     WaitEvent::Rejected {
         node: node(at),
         ticket: ticket.map(|ticket| ticket.parts().ticket_id),
-        rejection: NodeRejection {
-            code: RejectionCode::CapacityUnavailable,
-            phase: RejectionPhase::TicketAdmission,
-            detail: String::new(),
-            subject: None,
-            holdings_revision: 0,
-            retry_after_ms: 0,
-        },
+        rejection: NodeRejection::new(
+            RejectionCode::CapacityUnavailable,
+            RejectionPhase::TicketAdmission,
+            "",
+        ),
     }
 }
 
@@ -99,7 +96,7 @@ fn redeems(step: &WaitStep, at: u8) -> bool {
 fn the_end_of_an_earlier_ticket_does_not_end_the_wait_of_the_next() {
     let (old, new) = (ticket(1, 1), ticket(1, 2));
     // The old ticket's end can come at any time of the new wait.
-    let mut wait = OfferWait::new(std::slice::from_ref(&new));
+    let mut wait = OfferWait::new(std::slice::from_ref(&new), &[]);
     let step = wait.on(terminated(&old, TicketTerminalReason::Cancelled), NOW);
     assert!(matches!(step, WaitStep::Wait), "{step:?}");
     let step = wait.on(rejected(1, Some(&old)), NOW);
@@ -115,7 +112,7 @@ fn the_end_of_an_earlier_ticket_does_not_end_the_wait_of_the_next() {
 #[test]
 fn a_wait_ends_when_no_ticket_is_left_and_tells_the_refusals() {
     let tickets = [ticket(1, 1), ticket(2, 1)];
-    let mut wait = OfferWait::new(&tickets);
+    let mut wait = OfferWait::new(&tickets, &[]);
     // A node that does not name the ticket means its only one.
     assert!(matches!(wait.on(rejected(1, None), NOW), WaitStep::Wait));
     let step = wait.on(
@@ -134,9 +131,44 @@ fn a_wait_ends_when_no_ticket_is_left_and_tells_the_refusals() {
 }
 
 #[test]
+fn a_node_s_answer_to_its_ticket_ends_its_trial_and_no_other_s() {
+    let tickets = [ticket(1, 1), ticket(2, 1), ticket(3, 1)];
+    let trial = |at| Trial {
+        node: node(at),
+        taken_at: NOW,
+    };
+    let queued = |ticket: &WaitTicket| WaitEvent::Queued {
+        ticket: ticket.parts().ticket_id,
+    };
+    let waits = || OfferWait::new(&tickets, &[trial(1), trial(2)]);
+    // Any answer tells that the node answers; the ticket itself goes on waiting for room.
+    for answers in [
+        queued(&tickets[0]),
+        rejected(1, None),
+        terminated(&tickets[0], TicketTerminalReason::NodeDraining),
+        offer(1, 1, 1_000),
+    ] {
+        let mut wait = waits();
+        assert_eq!(wait.trial_ended(&answers), Some(trial(1)), "{answers:?}");
+        assert_eq!(wait.trial_ended(&answers), None, "it ends once");
+        assert_eq!(wait.trial_ended(&queued(&tickets[1])), Some(trial(2)));
+    }
+    let mut wait = waits();
+    for tells_nothing in [
+        queued(&tickets[2]),
+        queued(&ticket(1, 2)),
+        WaitEvent::ChannelEnded { node: node(1) },
+    ] {
+        assert_eq!(wait.trial_ended(&tells_nothing), None, "{tells_nothing:?}");
+    }
+    assert!(matches!(wait.on(queued(&tickets[0]), NOW), WaitStep::Wait));
+    assert_eq!(wait.waits_at().count(), 3);
+}
+
+#[test]
 fn a_superseded_ticket_is_the_newer_holder_s() {
     let tickets = [ticket(1, 1)];
-    let mut wait = OfferWait::new(&tickets);
+    let mut wait = OfferWait::new(&tickets, &[]);
     let step = wait.on(
         terminated(&tickets[0], TicketTerminalReason::GenerationSuperseded),
         NOW,
@@ -147,7 +179,7 @@ fn a_superseded_ticket_is_the_newer_holder_s() {
 #[test]
 fn a_channel_s_end_ends_a_wait_with_no_ticket_elsewhere() {
     let ended = |at| WaitEvent::ChannelEnded { node: node(at) };
-    let mut alone = OfferWait::new(&[ticket(1, 1)]);
+    let mut alone = OfferWait::new(&[ticket(1, 1)], &[]);
     assert!(matches!(
         alone.on(ended(1), NOW),
         WaitStep::End(ended) if matches!(*ended, TicketsOutcome::Dropped { .. })
@@ -155,7 +187,7 @@ fn a_channel_s_end_ends_a_wait_with_no_ticket_elsewhere() {
     // The node may still hold the ticket: it is cancelled where the channel is back.
     assert_eq!(alone.close().len(), 1);
 
-    let mut both = OfferWait::new(&[ticket(1, 1), ticket(2, 1)]);
+    let mut both = OfferWait::new(&[ticket(1, 1), ticket(2, 1)], &[]);
     assert!(matches!(both.on(ended(1), NOW), WaitStep::Wait));
     // The channel is back and the node offers for the ticket it kept.
     let mut back = both.clone();
@@ -166,7 +198,7 @@ fn a_channel_s_end_ends_a_wait_with_no_ticket_elsewhere() {
 
 #[test]
 fn an_offer_past_its_time_is_skipped_and_the_next_one_taken() {
-    let mut wait = OfferWait::new(&[ticket(1, 1), ticket(2, 1)]);
+    let mut wait = OfferWait::new(&[ticket(1, 1), ticket(2, 1)], &[]);
     let late = UnixMs(NOW.0 + 100);
     assert!(matches!(wait.on(offer(1, 1, 100), late), WaitStep::Wait));
     assert!(redeems(&wait.on(offer(2, 1, 101), late), 2));
@@ -175,7 +207,7 @@ fn an_offer_past_its_time_is_skipped_and_the_next_one_taken() {
 
 #[test]
 fn a_ticket_that_could_not_be_sent_is_not_waited_for() {
-    let mut wait = OfferWait::new(&[ticket(1, 1), ticket(2, 1)]);
+    let mut wait = OfferWait::new(&[ticket(1, 1), ticket(2, 1)], &[]);
     wait.unsent(&node(1));
     assert_eq!(wait.waits_at().collect::<Vec<_>>(), [&node(2)]);
     assert!(matches!(
@@ -204,12 +236,12 @@ fn an_offer_of_stock_is_for_a_ticket_that_names_a_key_alone() {
         parts.warm_key = Some(agentrun_scheduling::WarmKeyText::parse("k1").unwrap());
         WaitTicket::new(parts).unwrap()
     };
-    let mut wait = OfferWait::new(&[keyed(1), keyed(2)]);
+    let mut wait = OfferWait::new(&[keyed(1), keyed(2)], &[]);
     assert!(redeems(&wait.on(stock(1), NOW), 1));
 
     // The declined offer ends its ticket at the node: the wait goes on with the others, and ends
     // with the last.
-    let mut wait = OfferWait::new(&[ticket(1, 1), ticket(2, 1)]);
+    let mut wait = OfferWait::new(&[ticket(1, 1), ticket(2, 1)], &[]);
     assert!(matches!(
         wait.on(stock(1), NOW),
         WaitStep::Decline { end: None, .. }

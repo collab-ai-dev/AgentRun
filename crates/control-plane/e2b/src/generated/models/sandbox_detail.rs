@@ -3,7 +3,7 @@
 use crate::models;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SandboxDetail {
     /// The template version's artifact ID.
     #[serde(rename = "templateID")]
@@ -39,6 +39,38 @@ pub struct SandboxDetail {
     pub domain: String,
     #[serde(rename = "lifecycle")]
     pub lifecycle: models::SandboxLifecycle,
+    /// Always null, which a later SDK release requires; a paused sandbox is never deleted by its age.
+    #[serde(
+        rename = "pausedRetentionSeconds",
+        deserialize_with = "Option::deserialize"
+    )]
+    pub paused_retention_seconds: Option<u64>,
+    /// Always null: no paused sandbox has a time at which it is deleted.
+    #[serde(rename = "expiresAt", deserialize_with = "Option::deserialize")]
+    pub expires_at: Option<String>,
+}
+
+impl std::fmt::Debug for SandboxDetail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxDetail")
+            .field("template_id", &self.template_id)
+            .field("sandbox_id", &self.sandbox_id)
+            .field("client_id", &self.client_id)
+            .field("started_at", &self.started_at)
+            .field("end_at", &self.end_at)
+            .field("cpu_count", &self.cpu_count)
+            .field("memory_mb", &self.memory_mb)
+            .field("disk_size_mb", &self.disk_size_mb)
+            .field("metadata", &self.metadata)
+            .field("state", &self.state)
+            .field("envd_version", &self.envd_version)
+            .field("envd_access_token", &"(secret)")
+            .field("domain", &self.domain)
+            .field("lifecycle", &self.lifecycle)
+            .field("paused_retention_seconds", &self.paused_retention_seconds)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 impl SandboxDetail {
@@ -57,6 +89,8 @@ impl SandboxDetail {
         envd_access_token: String,
         domain: String,
         lifecycle: models::SandboxLifecycle,
+        paused_retention_seconds: Option<u64>,
+        expires_at: Option<String>,
     ) -> SandboxDetail {
         SandboxDetail {
             template_id,
@@ -73,6 +107,8 @@ impl SandboxDetail {
             envd_access_token,
             domain,
             lifecycle,
+            paused_retention_seconds,
+            expires_at,
         }
     }
 }

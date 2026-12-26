@@ -18,17 +18,27 @@ path = "src/bin/agentrun-store-maintenance.rs"
 [dependencies]
 agentrun-allocator.workspace = true
 agentrun-artifact-format.workspace = true
+agentrun-cp-rules.workspace = true
+agentrun-domain.workspace = true
 agentrun-error.workspace = true
+agentrun-http-server.workspace = true
 agentrun-identity.workspace = true
 agentrun-internal-api.workspace = true
 agentrun-metrics.workspace = true
 agentrun-network-policy.workspace = true
+agentrun-secret-file.workspace = true
 agentrun-telemetry.workspace = true
+agentrun-tls.workspace = true
 ahash.workspace = true
+arc-swap.workspace = true
 axum.workspace = true
 bytes.workspace = true
 clap.workspace = true
 hex.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["server"] }
+hyper-util = { workspace = true, features = ["server-auto", "service", "tokio"] }
+jiff.workspace = true
 parking_lot.workspace = true
 postgres.workspace = true
 rusqlite.workspace = true
@@ -39,14 +49,19 @@ sha2.workspace = true
 snafu.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
-http-body-util.workspace = true
+agentrun-secret-file = { workspace = true, features = ["test-support"] }
+futures-util.workspace = true
 rcgen.workspace = true
+serde-saphyr.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["process", "test-util"] }
 tower.workspace = true
 
 [lints]

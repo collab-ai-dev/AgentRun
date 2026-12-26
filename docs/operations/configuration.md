@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Every configuration file, its sections, how it is checked and reloaded, and the operator's view of the settings of each area, with the page that owns each |
 | Owner area | operations |
 | Depends on | [inventories/settings.md](../inventories/settings.md), [operations/units-and-manifests.md](units-and-manifests.md) |
@@ -11,12 +11,15 @@
 
 | File | Process | Check | Reload |
 |---|---|---|---|
-| `/etc/agentrun/config.toml` | The node's control, remote and network processes (one file) | `agentrund --check` | Restart; ticket keys on `SIGHUP` to the network unit |
-| `/etc/agentrun-cp/api-server.toml` | API servers | `agentrun-api-server --check` | `SIGHUP` for tenants, credentials, nodes and rate limits; anything else refuses the reload |
-| Flags and environment | The admin worker ([control-plane/workers.md](../control-plane/workers.md#settings)) | none | Restart |
-| `/etc/agentrun-cp/collector.toml` | The collector | `--check` | Restart |
-| Flags and environment | The control store | `--check` | Restart |
-| `/etc/agentrun-ingress/ingress.toml` | The public ingress | `--check` (reads no secret) | Restart |
+| `/etc/agentrun/config.toml` | The node's control, remote and network processes (one file) | `agentrund --check` | Restart; ticket keys and forwarded metadata keys on `SIGHUP` to the network unit |
+| `/etc/agentrun-api-server/api-server.toml` | API servers | `agentrun-api-server --check`; `--check=full` reads its secret files too | `SIGHUP` for tenants, credentials, nodes, rate limits, the ticket key and the number of replicas; anything else refuses the reload, named |
+| Flags; for the unit `/etc/agentrun-admin/admin.env` | The admin worker ([control-plane/workers.md](../control-plane/workers.md#settings)) | `agentrun-admin --check`; `--check=full` reads its secret files too | Its secret files on `SIGHUP`, or within 5 s of a change; a flag at a restart |
+| `/etc/agentrun-collector/collector.toml` | The collector | `--check`; `--check=full` reads its secret files too | Its token files on `SIGHUP`, or within 5 s of a change; the rest at a restart |
+| Flags and environment | The control store | `--check` | Restart; its certificate, key and CA on `SIGHUP` or within 60 s of a change, its role tokens on `SIGHUP` |
+| `/etc/agentrun-ingress/ingress.toml` | The public ingress | `--check` (reads no secret) | `SIGHUP` for all but its sockets, its counted bounds and its names ([control-plane/ingress.md](../control-plane/ingress.md#reload)); another key refuses the reload |
+| `/etc/agentrun-desktop-gateway/gateway.toml` | The desktop gateway | `--check` (loads the page and the owners' CA too) | Within 10 s of a change, or on `SIGHUP`, for the nodes and their CA ([control-plane/desktop-gateway.md](../control-plane/desktop-gateway.md#owner-endpoints)); another key refuses the reload |
+
+A renewed certificate, key or CA of any process needs none of these: each looks at its files every minute ([security/keys-and-credentials.md](../security/keys-and-credentials.md#transport)).
 
 Every process refuses an unknown key, a value out of range and an incompatible combination at start: **nothing degrades silently**.
 The node's combination rules: overcommit factors in [1, 32] for CPU and [1, 16] for memory and disk; a memory factor above 1
@@ -33,7 +36,7 @@ directory, every per-VM socket path under the system directory within the `sun_p
 `snapshot.encode_threads` 1 to 64; `vmm.cloud_hv.guest_boot_timeout_secs` 1 to 3,600 (30); Cloud Hypervisor refused on a managed
 node unless its runtime profile accepts it, and only with `snapshot.mode` `full` or `anon`;
 `lifecycle.max_create_budget_secs`, `lifecycle.create_operation_lifetime_secs` and `lifecycle.publication_deadline_secs` 1 to
-86,400; `reclaim.steps` naming neither `fstrim` nor `stop_reclaim`, the startup steps not `fstrim`; `reclaim.trim_budget_ms` 1 to
+86,400, the last two at most `lifecycle.terminal_retention_secs`, since a caller repeats an operation under its key for that long; `reclaim.steps` naming neither `fstrim` nor `stop_reclaim`, the startup steps not `fstrim`; `reclaim.trim_budget_ms` 1 to
 2,000 (1,000); `cpu.templates` at most 32 distinct absolute files, refused on the simulated backend and, on
 Firecracker, without `vmm.firecracker.cpu_template_helper`; and the `[machine]` bounds. A check validates every shipped configuration
 against its binary ([operations/units-and-manifests.md](units-and-manifests.md)).
@@ -42,7 +45,7 @@ against its binary ([operations/units-and-manifests.md](units-and-manifests.md))
 
 | Section | Owns | Page |
 |---|---|---|
-| `node` | ID, the system directory, the data directories, the run directory, `max_sandboxes`, `max_concurrent_restores`, `stop_drain_secs` (10, 1 to 300: how long a stopping control process drains its runtime and serving, and a stopping network process its connections), heartbeat, fact listener and `fact_advertise` (the listener by default) and `fact_transport`, `placement_domain` (`default`) and bounds, consumer replicas, `landlock`, `control_request_timeout_secs` (5, 1 to 60: the whole of one exchange with an API server, its bounded body included; data-plane activation fails closed at it) | [node/README.md](../node/README.md), [node/admission-and-capacity.md](../node/admission-and-capacity.md#settings) |
+| `node` | ID, the system directory, the data directories, the run directory, `max_sandboxes`, `max_concurrent_restores`, `stop_drain_secs` (10, 1 to 300: how long a stopping control process drains its runtime and serving, and a stopping network process its connections), heartbeat, fact listener and `fact_advertise` (the listener by default) and `fact_transport`, `placement_domain` (`default`) and bounds, consumer replicas, `landlock` (`off`, `auto` or `on`: the rulesets of the network, remote and egress processes, [security/isolation.md](../security/isolation.md#the-rulesets-of-the-node-processes)), `control_request_timeout_secs` (5, 1 to 60: the whole of one exchange with an API server, its bounded body included; data-plane activation fails closed at it) | [node/README.md](../node/README.md), [node/admission-and-capacity.md](../node/admission-and-capacity.md#settings) |
 | `api`, `tls`, `auth` | The control listener and its transport; the node's identity; tokens; ticket keys and seed; `auth.ticket_ttl_secs` (300, at most 86,400) and `auth.ticket_clock_skew_secs` (30). A managed node lists `auth.ticket_keys` and no `auth.tenants`; a tenant name is 8 lowercase letters and digits with exactly one token source; an https `control_plane_url` needs `[tls]` | [contracts/node-control.md](../contracts/node-control.md), [security/keys-and-credentials.md](../security/keys-and-credentials.md) |
 | `machine` | A sandbox's default and bounds: `default_vcpus` 2, `default_mem_mib` 2,048, `min_vcpus` 1, `max_vcpus` 16, `min_mem_mib` 128, `max_mem_mib` 32,768 (the paged-memory ceiling of one sandbox), `balloon_free_page_reporting` `true` (which memory overcommit above 1 and Cloud Hypervisor's startup reclaim need). `0 < min ≤ default ≤ max ≤ 1024` vCPUs and `128 ≤ min ≤ default ≤ max ≤` the disk format's largest file in MiB; the maxima must fit the sellable capacity, and `max_vcpus` bounds the shapes of the disk device stock | [node/admission-and-capacity.md](../node/admission-and-capacity.md) |
 | `diagnostics` | The diagnostics store: `retention_hours` 72 (1 to 8,760), `max_mib` 1,024 (at least 16, held to a quarter of `capacity.disk.node_reserve_mib`), `keep_samples` 60 and `keep_events` 8 (1 to 10,000), `drain_period_secs` 30 (1 to 60), `drain_threads` 4 (1 to 64), `period_secs` 5 (1 to 60), `top_n` 10 (1 to 32), `watermark_percent` 75 (at most 100) | [guest/linux-agent.md](../guest/linux-agent.md#diagnostics) |
@@ -80,13 +83,13 @@ Keys whose owning page gives the behavior but not the key, with their defaults:
 | `network.native.policy_directory` | `/etc/<node>/egress-policies` | Directory of compiled policy objects the node restores from | [node/network/enforcement.md](../node/network/enforcement.md) |
 | `network.native.mtu` | 1,500 | Guest link and TAP MTU | [node/network/README.md](../node/network/README.md) |
 | `network.default_policy` | unset | The inline policy document of the network a standalone create that names none runs under (native egress, adapter profile 1, `http_tls_sni`); the startup build boots under it too. Absent: an empty selection. A table that is no policy document refuses the start | [contracts/api/sandboxes.md](../contracts/api/sandboxes.md) |
-| `network.probes.{ipv4_endpoint,ipv6_endpoint,nat64_endpoint}` | unset | Controlled TCP endpoints the probes dial; `nat64_endpoint` required when `[[network.nat64]]` is present | [node/network/README.md](../node/network/README.md) |
-| `classes.<class>.limits.{disk_mib_per_sec,disk_iops,egress_mbit_per_sec,egress_packets_per_sec,burst_secs}` | rates unset (unlimited), `burst_secs` 30 | Standalone per-vCPU ceilings (n vCPUs get n×); buckets start full; a managed node refuses rates here; Cloud Hypervisor applies none and refuses them | [vmm/jail.md](../vmm/jail.md) |
+| `network.probes.{ipv4_endpoint,ipv6_endpoint}` | unset | A TCP endpoint per address family: the family is reached while a connection to it opens. Unset, it is reached while the host has a route out over it | [node/network/README.md](../node/network/README.md) |
+| `classes.<class>.limits.{disk_mib_per_sec,disk_iops,egress_mbit_per_sec,egress_packets_per_sec,burst_secs}` | rates unset (unlimited), `burst_secs` 30 | Standalone per-vCPU ceilings (n vCPUs get n×), each at least 1 and with a bucket (rate × 1,024 vCPUs × burst) that fits 64 bits; buckets start full; a managed node refuses rates here; Cloud Hypervisor applies none and refuses them | [vmm/jail.md](../vmm/jail.md) |
 | `remote_block.sparse_cache_dir` | `<system_dir>/sparse-chunks` | Sparse chunk cache; `remote_memory.sparse_cache_dir` shares it | [artifacts/remote-reads.md](../artifacts/remote-reads.md) |
 | `remote_block.playback_budget_mib` | 0 = built-in | Disk playback budget per restore | [node/disks/README.md](../node/disks/README.md) |
 | `remote_block.realizations` | `["served","assembled"]` | Standalone default realization set; served where both are allowed and the node serves; never empty | [node/disks/roots.md](../node/disks/roots.md) |
 | `remote_block.serve_overlay_startup_builds` | false | Off: a startup build over a DAX-mapped lower boots a flat copy of its writable disk; on: serve it so its reads are recorded | [node/disks/roots.md](../node/disks/roots.md) |
-| `remote.startup_floor`, `fill_floor`, `publish_floor` | 0 = 8, 1, 1 | The scheduler's class floors | [artifacts/remote-reads.md](../artifacts/remote-reads.md) |
+| `remote.startup_floor`, `fill_floor`, `publish_floor` | 0 = 8, 0 = 1, 0 = 1 | The scheduler's class floors | [artifacts/remote-reads.md](../artifacts/remote-reads.md) |
 | `remote.startup_floor_follows`, `floor_window_ms`, `floor_hold_ms`, `floor_raise_percent`, `floor_queue_percent`, `floor_cut_percent` | true, 5,000, 2,000, 125, 300, 50 | The floors' adaptation (raise, hold and cut) | same |
 | `hydration.dirs` | `hydrated/` in each data directory | Store directories, one per filesystem | [node/remote-process.md](../node/remote-process.md) |
 | `hydration.max_bytes` | 0 = min(fs/4, 1 TiB) | Bytes the hydration store may hold, beyond objects a running guest reads | same |
@@ -107,9 +110,9 @@ Keys whose owning page gives the behavior but not the key, with their defaults:
 | `capacity.disk.volumes` | One `mixed` volume, the filesystem of the first data directory | [node/admission-and-capacity.md](../node/admission-and-capacity.md#what-a-node-sells) |
 | `capacity.disk.evict_above`, `evict_to`, `high_above`, `refuse_above` | 0.85, 0.75, 0.90, 0.95 | [node/disks/roots.md](../node/disks/roots.md#accounting-by-filesystem) |
 | `capacity.disk.node_reserve_mib` | 0 (a twentieth, at most 16 GiB) | The same |
-| `store.call_threads`, `store.call_queue`, `store.txn_attempts`, `store.txn_first_pause_ms` (the control store's, not the node's) | 16, 4,096, 4, 5 | [control-plane/store.md](../control-plane/store.md) |
+| `--call-threads`, `--call-queue` (the control store's flags, not the node's); built in: a call's deadline, a transaction's reruns and the first pause | 16, 4,096; 10 s, 4, 5 ms | [control-plane/store.md](../control-plane/store.md) |
 | `remote_block.max_pending_cuts`, `remote_block.max_pending_cut_bytes` | 4, 8 GiB | [node/disks/chains.md](../node/disks/chains.md#the-persistent-root-disk-checkpoint) |
-| `origin.s3.part_bytes`, `max_concurrent_parts`, `request_timeout_secs` | 16 MiB, 4, 60 | [artifacts/publication.md](../artifacts/publication.md#uploads) |
+| `artifact_storage.origin.part_bytes`, `max_concurrent_parts`, `request_timeout_secs` (an `s3` origin) | 0 = 16 MiB, 0 = 4, 0 = 60 | [artifacts/publication.md](../artifacts/publication.md#uploads) |
 
 ### Network
 
@@ -132,9 +135,11 @@ Keys whose owning page gives the behavior but not the key, with their defaults:
 | `lifecycle.terminal_retention_secs` | Node | 86,400: an ended row, a finished node operation and its key | [node/store.md](../node/store.md) |
 | `lifecycle.max_create_budget_secs` | Node | 3,600: the longest budget a create may ask for | [lifecycle/create.md](../lifecycle/create.md) |
 | `lifecycle.create_operation_lifetime_secs` | Node | 3,600: bounds a create's `not_after` and how long a cancel record is kept | [lifecycle/create.md](../lifecycle/create.md) |
-| `operations.retention_secs` | API server | 604,800: a finished cluster operation and its key (design goal, not measured) | [control-plane/workers.md](../control-plane/workers.md#master-round) |
-| `placement.create_wait_timeout_secs` | API server | 60: the default and ceiling of a create's `timeout_secs` | [contracts/api/sandboxes.md](../contracts/api/sandboxes.md) |
+| `placement.create_wait_timeout_secs` | API server | 60, 1 to 1,800: how long a create may wait for a node and a guest. What its start is known to need comes on top, and both are the default and ceiling of `timeout_secs` | [contracts/api/sandboxes.md](../contracts/api/sandboxes.md) |
+| `api_server.default_network` | API server | Absent: `native` egress, adapter profile 1, inspection `http_tls_sni`, an empty policy. A table with a create's `network` fields, checked at start; it names no policy version, since one belongs to one tenant. **Every API server of a cell must hold the same value**: the log states it at the start, and `agentrun_create_defaults_fingerprint` differs between replicas that do not. Its egress mode and adapter profile are part of every warm key: a change makes the stock of each profile stale, and the warm controller replaces it | [contracts/api/sandboxes.md](../contracts/api/sandboxes.md#create) |
 | `placement.create_return_margin_ms`, `placement.create_return_margin_from_ms` | API server | 1,000, 3,000 | [lifecycle/create.md](../lifecycle/create.md) |
+
+A finished cluster operation and its key are kept for 7 days, which is no setting ([control-plane/store.md](../control-plane/store.md#retention)).
 
 ### Migration
 
@@ -146,9 +151,9 @@ Migration settings have **no code defaults**: a node or an API server that enabl
 | `migration.stop_timeout_secs` | 120 | The source's stop |
 | `migration.restore_lease_secs` | 120 | The target's restore lease |
 | `migration.retry_attempts`, `retry_window_secs` | 3, 600 | Retries of a failed move |
-| `migration.rounds`, `round_residual_mib`, `round_residual_ms`, `rounds_secs` | 8, 32, 200, 30 | Memory rounds of a running move |
-| `migration.hold_margin_secs` | 180 | The target's hold of room beyond the deadline |
-| `replica.rounds_at_once`, `busy_cpu_permille`, `start_deferral_secs` | 2, 10, 30 | Protection rounds |
+| `migration.rounds`, `round_residual_mib`, `round_residual_ms`, `rounds_secs` | 8, 32, 200, 30 | Memory rounds of a running move: at most 32 rounds; with one or more, 1 to 65,536 MiB, 1 to 60,000 ms and 1 to 600 s |
+| `migration.hold_margin_secs` | 180 | The target's hold of room beyond the deadline; the two together at most 86,400 |
+| `replica.rounds_at_once`, `busy_cpu_permille`, `start_deferral_secs` | 2, 10, 30 | Protection rounds, of the guest's CPU use and not the node's. A node names all three or none; with none its rounds run by these values |
 
 [lifecycle/migration.md](../lifecycle/migration.md) owns their semantics.
 
@@ -177,7 +182,9 @@ the value at its next restart.
 | File | Sections | Page |
 |---|---|---|
 | API server | `api`, `tls`, `classes`, `api_server`, `placement`, `store`, `redis`, `ticket`, service tokens, `metrics` (`exit_snapshot`, `exit_file`, `periodic`), `e2b`, `tenants`, `nodes` | [control-plane/api-servers.md](../control-plane/api-servers.md#configuration), [control-plane/scheduling.md](../control-plane/scheduling.md#settings) |
-| Admin worker | `lease_ttl_secs`, `interval_secs`, `warm_interval_secs`, `call_timeout_secs`, `start_timeout_secs`, fork child concurrency and deadline, tombstone pruning, API server URL and tokens | [control-plane/workers.md](../control-plane/workers.md) |
-| Collector | `store_url`, `mode` (`dry_run`), `interval_secs` (600), `lease_ttl_secs` (60; 3 to 300 and above the call timeout), `min_object_age_secs` (86,400), `max_candidates` (10,000; at most 50,000), `call_timeout_secs` (10), `delete_concurrency` (16), `node_concurrency` (16), `[origin]`, `[metrics]`, `[tls]` (needed for an https store); flags `--config`, `--check`, `--worker-id` (required to run), `--once`, `--metrics-listen` (`127.0.0.1:2673`); tokens from the environment | [artifacts/collection.md](../artifacts/collection.md) |
-| Control store (flags) | The database, `--replicas`, `--call-threads`, `--call-queue`, the four role token files, `--metrics-exit-file` (none), `--metrics-file` (none) every `--metrics-file-interval-secs` (60, at least 10), `--log-json`, `--check` | [control-plane/store.md](../control-plane/store.md) |
+| Admin worker | `lease_ttl_secs`, `interval_secs`, `warm_interval_secs`, `call_timeout_secs`, `start_timeout_secs`, fork child concurrency and deadline, tombstone pruning, API server URLs, where the nodes may be, token files | [control-plane/workers.md](../control-plane/workers.md) |
+| Collector | `store_url`, `store_token_file` and `node_control_token_file` (required), `store_transport` (by the URL's scheme; `trusted-proxy` for cleartext off the host), `mode` (`dry_run`), `interval_secs` (600), `lease_ttl_secs` (60; 3 to 300 and above the call timeout), `min_object_age_secs` (86,400), `max_candidates` (10,000; at most 50,000), `call_timeout_secs` (20), `delete_concurrency` (16), `node_concurrency` (16), `[node_addresses]` (`require_tls`, by the transport of the store; `allowed_cidrs`, none; `require_name`, `false`), `[origin]`, `[metrics]`, `[tls]` (needed for an https store); flags `--config`, `--check`, `--worker-id` (required to run), `--once`, `--metrics-listen` (`127.0.0.1:2673`; `[metrics]` has `listen`, `token_file` and `open`), `--install-secrets` with `--into` | [artifacts/collection.md](../artifacts/collection.md) |
+| Operator (flags) | `--api-url` and `--token-file` (required), `--api-transport` (by the URL's scheme; `trusted-proxy` for cleartext off the host), `--api-ca-file` (none: the host's roots), `--namespace` (`POD_NAMESPACE`, else `default`), `--call-timeout-secs` (120; 1 to 3,600: the longest create), `--metrics-listen` (`127.0.0.1:2675`), `--metrics-token-file` or `--metrics-open` (needed off the loopback), `--print-crds`, `--check` (`--check=full` reads the files too), `--install-secrets` with `--into` | [control-plane/operator.md](../control-plane/operator.md#the-process) |
+| Control store (flags) | `--listen` (`127.0.0.1:2671`), `--transport` (`loopback-cleartext`), `--tls-cert`, `--tls-key`, `--tls-ca`, `--health-listen` (none), `--lame-duck-secs` (5), `--install-secrets` with `--into`; the database (`--backend`, `--sqlite-path`, `--postgres-url-file`, `--postgres-transport`, `--postgres-ca-file`, `--postgres-schema` (`agentrun`), `--reserve-connections` (0: what others need of the server); a flag of the other backend is refused), `--replicas` (required with PostgreSQL), `--call-threads` (16), `--call-queue` (4,096), `--max-connections` (4,096; the next one waits to be accepted), `--max-open-operations` (256 for each tenant, 1 to 1,024), the toolkits that every node holds (`--max-pushed-toolkits-per-tenant` 8, `--max-pushed-toolkits` 64, `--max-pushed-toolkits-mib` 16,384), the role token files `--api-server-token-file`, `--admin-worker-token-file`, `--collector-token-file` and `--scraper-token-file` (the last two only where the role has a caller; one token to a line), `--metrics-exit-file` (none), `--metrics-file` (none) every `--metrics-file-interval-secs` (60, at least 10), `--log-json`, `--check` | [control-plane/store.md](../control-plane/store.md) |
+| Desktop gateway | Listeners, the page and its origin, owner endpoints or the cell's node table, the owners' CA, trusted proxies, bounds, times. It holds no secret | [control-plane/desktop-gateway.md](../control-plane/desktop-gateway.md#settings) |
 | Public ingress | Listener, ticket keys, metadata key, bounds, SDK domain, API server endpoints, node table, `metrics` (`exit_snapshot`, `exit_file`, `periodic`) | [control-plane/ingress.md](../control-plane/ingress.md#settings) |

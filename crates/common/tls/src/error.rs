@@ -14,27 +14,9 @@ use snafu::{Location, Snafu};
 #[derive(Snafu)]
 #[snafu(visibility(pub(crate)))]
 pub enum Error {
-    #[snafu(display("cannot read {}", path.display()))]
-    ReadFile {
-        path: PathBuf,
-        #[snafu(source)]
-        error: std::io::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("the secret file {} is refused: {reason}", path.display()))]
-    SecretFile {
-        path: PathBuf,
-        reason: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("{} is larger than {limit} bytes", path.display()))]
-    FileTooLarge {
-        path: PathBuf,
-        limit: u64,
+    #[snafu(display("{source}"))]
+    File {
+        source: agentrun_secret_file::Error,
         #[snafu(implicit)]
         location: Location,
     },
@@ -83,6 +65,19 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display(
+        "the certificate {} is valid from {not_before} to {not_after} (Unix seconds), and now is {now}",
+        path.display()
+    ))]
+    NotInDate {
+        path: PathBuf,
+        not_before: i64,
+        not_after: i64,
+        now: i64,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("an identity loaded from PEM text has no files to reload"))]
     NotReloadable {
         #[snafu(implicit)]
@@ -94,6 +89,57 @@ pub enum Error {
     ))]
     InvalidMode {
         value: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "the transport to a peer is tls, loopback-cleartext or trusted-proxy, not {value:?}"
+    ))]
+    InvalidDial {
+        value: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the peer URL {url:?} is refused: {reason}"))]
+    PeerUrl {
+        url: String,
+        reason: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "{url:?} would carry a token in cleartext off this host: use an https URL, or say that the \
+         transport is trusted-proxy"
+    ))]
+    CleartextPeer {
+        url: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the address {origin:?} is refused: {reason}"))]
+    PeerOrigin {
+        origin: String,
+        reason: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("{host:?} has no address that this process may dial"))]
+    AddressDenied {
+        host: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the certificate of {host}:{port} does not carry the name {name:?}"))]
+    PeerName {
+        host: String,
+        port: u16,
+        name: String,
         #[snafu(implicit)]
         location: Location,
     },
@@ -184,15 +230,19 @@ pub enum Error {
 impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         match self {
-            Error::SecretFile { .. }
-            | Error::FileTooLarge { .. }
-            | Error::Pem { .. }
+            Error::File { source, .. } => source.status_code(),
+            Error::Pem { .. }
             | Error::NoCertificate { .. }
             | Error::CaCertificate { .. }
             | Error::Config { .. }
             | Error::Verifier { .. }
+            | Error::NotInDate { .. }
             | Error::NotReloadable { .. }
             | Error::InvalidMode { .. }
+            | Error::InvalidDial { .. }
+            | Error::PeerUrl { .. }
+            | Error::CleartextPeer { .. }
+            | Error::PeerOrigin { .. }
             | Error::InvalidRole { .. }
             | Error::NotLoopback { .. }
             | Error::NoIdentity { .. }
@@ -201,12 +251,12 @@ impl ErrorExt for Error {
             | Error::InvalidOrigin { .. } => {
                 StatusCode::Public(PublicCode::InvalidRequest.answer())
             }
-            Error::ReadFile { .. } | Error::Bind { .. } => {
-                StatusCode::Public(PublicCode::Internal.answer())
-            }
-            Error::Connect { .. } | Error::TimedOut { .. } | Error::Handshake { .. } => {
-                StatusCode::Public(PublicCode::OwnerUnavailable.answer())
-            }
+            Error::Bind { .. } => StatusCode::Public(PublicCode::Internal.answer()),
+            Error::Connect { .. }
+            | Error::TimedOut { .. }
+            | Error::Handshake { .. }
+            | Error::AddressDenied { .. }
+            | Error::PeerName { .. } => StatusCode::Public(PublicCode::OwnerUnavailable.answer()),
         }
     }
 

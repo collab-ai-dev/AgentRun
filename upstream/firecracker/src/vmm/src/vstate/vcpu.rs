@@ -433,6 +433,10 @@ impl Vcpu {
 
                 Ok(VcpuEmulation::Paused)
             }
+            #[cfg(target_arch = "aarch64")]
+            Ok(VcpuExit::Unsupported(crate::arch::aarch64::cache_maintenance::EXIT)) => {
+                crate::arch::aarch64::cache_maintenance::skip(&mut self.kvm_vcpu.fd)
+            }
             emulation_result => handle_kvm_exit(&mut self.kvm_vcpu.peripherals, emulation_result),
         }
     }

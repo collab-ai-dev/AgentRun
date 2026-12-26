@@ -13,6 +13,7 @@ use agentrun_fact_wire::node::v1 as facts;
 use agentrun_fact_wire::{FactConsumer, FactEvent, FactPayload, inflate};
 use agentrun_identity::{NodeId, OperationId, SchedulerInstanceId, Uuid, canon};
 use agentrun_internal_api::models as internal;
+use agentrun_node::LaneKind;
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_placement_wire::placement::v1::node_placement_client::NodePlacementClient;
 use agentrun_scheduling::NodeKey;
@@ -129,7 +130,7 @@ impl Channel {
             _ => None,
         };
         if let Some(fact) = fact
-            && let FactEvent::Gap(why) = self.consumer.apply(&fact).unwrap()
+            && let FactEvent::Gap { why, .. } = self.consumer.apply(&fact).unwrap()
         {
             panic!("a gap: {why:?}");
         }
@@ -1160,6 +1161,82 @@ async fn what_the_node_is_not_refuses_a_create_and_a_ticket_with_its_subject() {
     assert!(node.engine().ledger_view().used().unwrap().is_zero());
 }
 
+/// A ticket is judged as a create is, whole, before it holds a place in the queue: each that no
+/// create with its offer could keep is refused with its code.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ticket_that_contradicts_the_node_is_refused_and_holds_nothing() {
+    let node = TestNode::new();
+    let replica = scheduler();
+    let mut channel = Channel::open(&node, hello(&node, &replica, 1))
+        .await
+        .unwrap();
+    let good = || ticket(&node, &replica, &operation());
+    let unread = wire::PlacementConstraints {
+        origin: "elsewhere".to_owned(),
+        ..wire::PlacementConstraints::default()
+    };
+    let mut unit = good();
+    for meaning in &mut unit.meanings {
+        if meaning.name == "memory" {
+            meaning.descriptor_digest = vec![7; 32];
+        }
+    }
+    use wire::RejectionCode as Code;
+    let cases = [
+        (
+            "no generation",
+            wire::WaitTicket {
+                generation: 0,
+                ..good()
+            },
+            Code::InvalidRequest,
+        ),
+        (
+            "another domain",
+            wire::WaitTicket {
+                domain_id: "elsewhere".to_owned(),
+                ..good()
+            },
+            Code::SenderMismatch,
+        ),
+        (
+            "an origin the node does not read",
+            wire::WaitTicket {
+                constraints: Some(unread),
+                ..good()
+            },
+            Code::NodeInfeasible,
+        ),
+        ("another unit of memory", unit, Code::CatalogIncompatible),
+        (
+            "no resources",
+            wire::WaitTicket {
+                resource_request: None,
+                ..good()
+            },
+            Code::InvalidRequest,
+        ),
+    ];
+    for (what, ticket, code) in cases {
+        let id = ticket.ticket_id.clone();
+        channel
+            .send(wire::scheduler_frame::Payload::EnqueueTicket(ticket))
+            .await;
+        let wire::node_frame::Payload::TicketRejected(refused) = channel.event().await else {
+            panic!("{what} is refused");
+        };
+        assert_eq!(refused.code(), code, "{what}: {}", refused.detail);
+        assert_eq!(refused.ticket_id, id);
+        assert_eq!(node.api.placement_actor().held(), (0, 0), "{what}");
+    }
+    // The same ticket without a fault waits and is offered.
+    channel
+        .send(wire::scheduler_frame::Payload::EnqueueTicket(good()))
+        .await;
+    let next = channel.event().await;
+    assert!(matches!(next, wire::node_frame::Payload::TicketAck(_)));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_later_delivery_must_ask_the_same_and_a_ready_record_ends_with_its_sandbox() {
     let node = TestNode::new();
@@ -1311,22 +1388,40 @@ fn redeeming(offer: &wire::ReadyOffer, replica: &str) -> wire::CreateWithOfferRe
     }
 }
 
-type Answered<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>;
-
-/// A policy source that never answers.
+/// The cell's side of a node's policy reads: every read waits to be let go, then ends as told.
 #[derive(Debug)]
-struct Blocked(tokio::sync::watch::Sender<bool>);
+struct Source {
+    end: tokio::sync::watch::Sender<Option<Result<(), agentrun_node_api::PolicyMiss>>>,
+    reads: std::sync::atomic::AtomicUsize,
+}
 
-impl agentrun_node_api::PolicySync for Blocked {
+impl Source {
+    fn blocked() -> std::sync::Arc<Source> {
+        std::sync::Arc::new(Source {
+            end: tokio::sync::watch::channel(None).0,
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn read(&self) -> agentrun_node_api::PolicyRead<'_> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {
+            let mut end = self.end.subscribe();
+            let ended = end.wait_for(Option::is_some).await.unwrap();
+            ended.clone().unwrap()
+        })
+    }
+}
+
+impl agentrun_node_api::PolicySync for Source {
     fn sync<'a>(
         &'a self,
         _place: &'a agentrun_node::policies::SyncPlace,
         _tenant: agentrun_identity::TenantId,
         _required: Vec<internal::NetworkPolicyReference>,
         _deadline: tokio::time::Instant,
-    ) -> Answered<'a> {
-        Box::pin(std::future::pending())
+    ) -> agentrun_node_api::PolicyRead<'a> {
+        self.read()
     }
 
     fn content<'a>(
@@ -1334,49 +1429,149 @@ impl agentrun_node_api::PolicySync for Blocked {
         _tenant: agentrun_identity::TenantId,
         _digest: &'a str,
         _deadline: tokio::time::Instant,
-    ) -> Answered<'a> {
-        self.0.send_replace(true);
-        Box::pin(std::future::pending())
+    ) -> agentrun_node_api::PolicyRead<'a> {
+        self.read()
+    }
+}
+
+/// A node of one placement worker that reads policies of `source`.
+fn node_of(source: &std::sync::Arc<Source>) -> TestNode {
+    let source = std::sync::Arc::clone(source);
+    TestNode::build(
+        |engine, api| {
+            engine.max_network_slots = 64;
+            engine.ceiling = agentrun_launch::Charge::new(64, 64_000, 1_000_000, 10_000_000, 64);
+            api.native_network = true;
+            api.policies = Some(agentrun_node::policies::PolicyCatalog::in_memory());
+            api.policy_sync = Some(source);
+            api.placement.workers = 1;
+            api.placement.worker_queue_capacity = 63;
+        },
+        true,
+    )
+}
+
+/// `workload` under an inline policy the node does not hold.
+fn unread(workload: &[u8]) -> Vec<u8> {
+    let mut workload: serde_json::Value = serde_json::from_slice(workload).unwrap();
+    workload["network"]["policy"]["inline_digest"] = json!(format!("sha256:{}", "ab".repeat(32)));
+    canon(&workload).unwrap()
+}
+
+async fn settled(channel: &mut Channel) -> wire::CreateReply {
+    match channel.event().await {
+        wire::node_frame::Payload::CreateSettled(settled) => settled,
+        other => panic!("settled, not {other:?}"),
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_caller_that_leaves_before_its_create_was_judged_takes_nothing_with_it() {
-    let (called, mut waits) = tokio::sync::watch::channel(false);
-    let blocked = std::sync::Arc::new(Blocked(called));
-    let node = TestNode::build(
-        |_, api| {
-            api.native_network = true;
-            api.policies = Some(agentrun_node::policies::PolicyCatalog::in_memory());
-            api.policy_sync = Some(blocked);
-        },
-        true,
-    );
+async fn a_create_whose_policies_the_node_must_read_is_answered_at_once_and_holds_no_worker() {
+    let source = Source::blocked();
+    let node = node_of(&source);
     let replica = scheduler();
     let mut channel = Channel::open(&node, hello(&node, &replica, 1))
         .await
         .unwrap();
-    let operation = operation();
-    let offer = offered(&node, &mut channel, &replica, &operation).await;
-    let mut request = redeeming(&offer, &replica);
-    let mut workload: serde_json::Value = serde_json::from_slice(&request.workload).unwrap();
-    workload["network"]["policy"]["inline_digest"] = json!(format!("sha256:{}", "ab".repeat(32)));
-    request.workload = canon(&workload).unwrap();
-    let mut client = client(&node);
-    let call = tokio::spawn(async move { client.create_with_offer(authorized(request)).await });
-    waits.wait_for(|called| *called).await.unwrap();
-    call.abort();
-    assert!(call.await.unwrap_err().is_cancelled());
-    // The offer is as it was: it ends by its own life.
-    let wire::node_frame::Payload::TicketTerminated(ended) = channel.event().await else {
-        panic!("the offer lapses");
-    };
-    assert_eq!(
-        ended.reason,
-        wire::TicketTerminalReason::TicketExpired as i32
-    );
+    // A create with an offer, and a direct one: each is under way before anything was read.
+    let redeemed = operation();
+    let offer = offered(&node, &mut channel, &replica, &redeemed).await;
+    let mut with_offer = redeeming(&offer, &replica);
+    with_offer.workload = unread(&with_offer.workload);
+    let reply = client(&node)
+        .create_with_offer(authorized(with_offer))
+        .await
+        .unwrap()
+        .into_inner();
+    accepted(&reply);
+    let direct = operation();
+    let mut request = try_create(&node, &direct, &replica);
+    request.workload = unread(&request.workload);
+    accepted(&create(&node, request).await);
     assert_eq!(node.api.placement_actor().held(), (0, 0));
-    assert!(node.engine().ledger_view().used().unwrap().is_zero());
+
+    // The one worker serves a start that lacks nothing meanwhile.
+    let held = operation();
+    accepted(&create(&node, try_create(&node, &held, &replica)).await);
+    let first = settled(&mut channel).await;
+    assert_eq!(first.operation_id, held.to_string());
+    assert!(matches!(
+        first.outcome,
+        Some(wire::create_reply::Outcome::Ready(_))
+    ));
+
+    // A source that does not answer is a fault of the tenant's policies, not of the node's.
+    let fault = agentrun_node_api::PolicyMiss::Unanswered("the cell is away".to_owned());
+    source.end.send_replace(Some(Err(fault)));
+    for _ in 0..2 {
+        let end = settled(&mut channel).await;
+        assert!(
+            [redeemed, direct]
+                .map(|o| o.to_string())
+                .contains(&end.operation_id)
+        );
+        let Some(wire::create_reply::Outcome::Rejected(refused)) = &end.outcome else {
+            panic!("refused, not {end:?}");
+        };
+        assert_eq!(refused.code, wire::RejectionCode::NodeFault as i32);
+        assert_eq!(
+            refused
+                .subject
+                .as_ref()
+                .and_then(|subject| subject.kind.clone()),
+            Some(wire::rejection_subject::Kind::NetworkPolicy(
+                tenant().to_string()
+            ))
+        );
+    }
+    let view = node.engine().ledger_view();
+    assert_eq!((view.accepts, view.committed.sandboxes()), (0, 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_that_waits_for_its_policies_ends_with_its_budget_or_its_cancel() {
+    let source = Source::blocked();
+    let node = node_of(&source);
+    let replica = scheduler();
+    let mut channel = Channel::open(&node, hello(&node, &replica, 1))
+        .await
+        .unwrap();
+    let mut request = try_create(&node, &operation(), &replica);
+    request.workload = unread(&request.workload);
+    request.budget_ms = 200;
+    accepted(&create(&node, request).await);
+    let end = settled(&mut channel).await;
+    assert_eq!(rejection(&end).0, wire::RejectionCode::NodeFault, "{end:?}");
+
+    let cancelled = operation();
+    let mut request = try_create(&node, &cancelled, &replica);
+    request.workload = unread(&request.workload);
+    accepted(&create(&node, request).await);
+    let cancel = wire::CancelCreateRequest {
+        version: Some(V1),
+        operation_id: cancelled.to_string(),
+        node_id: "node1".to_owned(),
+        instance_uid: node.instance().to_string(),
+        tenant_id: tenant().to_string(),
+    };
+    let answer = client(&node).cancel_create(authorized(cancel)).await;
+    let outcome = answer.unwrap().into_inner().outcome;
+    assert_eq!(outcome, wire::CancelOutcome::Ended as i32);
+    let end = settled(&mut channel).await;
+    assert_eq!(rejection(&end).0, wire::RejectionCode::CreateCancelled);
+    // A policy no cell keeps is refused: another node may not have it either, and none is sick.
+    let absent = agentrun_node_api::PolicyMiss::Absent("the cell keeps none".to_owned());
+    source.end.send_replace(Some(Err(absent)));
+    let mut request = try_create(&node, &operation(), &replica);
+    request.workload = unread(&request.workload);
+    accepted(&create(&node, request).await);
+    let end = settled(&mut channel).await;
+    let Some(wire::create_reply::Outcome::Failed(failed)) = &end.outcome else {
+        panic!("failed, not {end:?}");
+    };
+    assert_eq!(failed.class, wire::FailureClass::Refused as i32);
+    let view = node.engine().ledger_view();
+    assert_eq!((view.accepts, view.committed.sandboxes()), (0, 0));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1499,12 +1694,15 @@ async fn a_create_that_waited_its_budget_for_a_worker_starts_nothing() {
     let mut request = try_create(&node, &late, &replica);
     request.budget_ms = 50;
     accepted(&create(&node, request).await);
-    for expected in [&slow, &late] {
+    // The slow one gives its worker back before it is settled: either may be told first.
+    let mut unsettled = vec![slow.to_string(), late.to_string()];
+    while !unsettled.is_empty() {
         let wire::node_frame::Payload::CreateSettled(settled) = channel.event().await else {
             panic!("settled");
         };
-        assert_eq!(settled.operation_id, expected.to_string());
-        if *expected == late {
+        let of = unsettled.iter().position(|id| *id == settled.operation_id);
+        let settled_id = unsettled.remove(of.expect("each is settled once"));
+        if settled_id == late.to_string() {
             // It never had a worker: its deadline passed, and the node is not at fault.
             let expired = wire::RejectionCode::RequestDeadlineExceeded;
             assert_eq!(rejection(&settled).0, expired);
@@ -1586,7 +1784,6 @@ fn registered(node: &TestNode, operation: &OperationId, scheduler: &str) -> wire
     workload["start"] = json!({
         "kind": "boot_registered",
         "registered": {
-            "runtime": {},
             "artifact_id": "art1-t0a1b2c3-0123456789abcdef0123456789abcdef",
             "manifest_digest": format!("sha256:{}", "f".repeat(64)),
             "origin": "slow",
@@ -2136,6 +2333,68 @@ async fn a_fault_is_kept_for_a_later_delivery_and_a_busy_refusal_is_not() {
     accepted(&create(&node, second).await);
 }
 
+/// The node knows its creates by heart: one it answered for is answered again, and one that runs is
+/// told of, while every place for reads of its rows is taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_the_node_knows_is_answered_without_a_read_of_its_rows() {
+    let node = TestNode::new();
+    let replica = scheduler();
+    let mut channel = Channel::open(&node, hello(&node, &replica, 1))
+        .await
+        .unwrap();
+    node.host.inject(FakeFault::GuestSilent);
+    let ended = operation();
+    let mut request = try_create(&node, &ended, &replica);
+    request.budget_ms = 200;
+    accepted(&create(&node, request.clone()).await);
+    let wire::node_frame::Payload::CreateSettled(settled) = channel.event().await else {
+        panic!("settled");
+    };
+    node.host.inject(FakeFault::GuestSilent);
+    let runs = operation();
+    let running = try_create(&node, &runs, &replica);
+    let answer = create(&node, running.clone()).await;
+    accepted(&answer);
+
+    let reads = node.engine().lanes().lane(LaneKind::Reads);
+    let over = std::sync::Arc::new(std::sync::Barrier::new(reads.bound() + 1));
+    let busy: Vec<_> = (0..reads.bound())
+        .map(|_| {
+            let (engine, over) = (node.engine().clone(), std::sync::Arc::clone(&over));
+            tokio::spawn(async move {
+                let read = engine.lanes().run(LaneKind::Reads, move || over.wait());
+                read.await.unwrap();
+            })
+        })
+        .collect();
+    while reads.available() > 0 {
+        tokio::task::yield_now().await;
+    }
+    let known = async {
+        assert_eq!(create(&node, request).await, settled);
+        assert_eq!(query(&node, &ended).await.unwrap(), settled);
+        assert_eq!(create(&node, running).await, answer);
+        assert_eq!(query(&node, &runs).await.unwrap(), answer);
+    };
+    let known = tokio::time::timeout(Duration::from_secs(5), known).await;
+    tokio::task::block_in_place(|| over.wait());
+    for read in busy {
+        read.await.unwrap();
+    }
+    assert!(known.is_ok(), "it waited for a place to read its rows");
+    let cancel = wire::CancelCreateRequest {
+        version: Some(V1),
+        operation_id: runs.to_string(),
+        node_id: "node1".to_owned(),
+        instance_uid: node.instance().to_string(),
+        tenant_id: tenant().to_string(),
+    };
+    client(&node)
+        .cancel_create(authorized(cancel))
+        .await
+        .unwrap();
+}
+
 /// A create whose guest is slow holds nobody: its node answers a query of it, a ticket and another
 /// create meanwhile.
 #[tokio::test(flavor = "multi_thread")]
@@ -2148,14 +2407,21 @@ async fn a_slow_start_holds_no_other_question_of_the_channel() {
     node.host.inject(FakeFault::GuestSilent);
     let slow = operation();
     let mut request = try_create(&node, &slow, &replica);
-    request.budget_ms = 3_000;
-    let started = std::time::Instant::now();
+    // Its guest is silent until this test lets it speak, however long the rest takes.
+    request.budget_ms = 60_000;
     accepted(&create(&node, request).await);
-    let reply = query(&node, &slow).await.unwrap();
-    assert!(matches!(
-        reply.outcome,
-        Some(wire::create_reply::Outcome::Creating(_))
-    ));
+    let guest = loop {
+        if let [guest] = node.host.live()[..] {
+            break guest;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    };
+    let is_creating = async || {
+        let reply = query(&node, &slow).await.unwrap();
+        let outcome = reply.outcome;
+        matches!(outcome, Some(wire::create_reply::Outcome::Creating(_)))
+    };
+    assert!(is_creating().await);
     let waiting = operation();
     channel
         .send(wire::scheduler_frame::Payload::EnqueueTicket(ticket(
@@ -2174,7 +2440,14 @@ async fn a_slow_start_holds_no_other_question_of_the_channel() {
             break;
         }
     }
-    assert!(started.elapsed() < Duration::from_secs(2), "it held them");
+    assert!(is_creating().await);
+    node.host.set_silent(guest, false);
+    loop {
+        if let wire::node_frame::Payload::CreateSettled(settled) = channel.event().await {
+            assert_eq!(settled.operation_id, slow.to_string());
+            break;
+        }
+    }
 }
 
 /// How long the answers to 1,000 creates at once take, with few sandboxes on the node and with

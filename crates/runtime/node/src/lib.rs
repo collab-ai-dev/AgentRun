@@ -46,6 +46,7 @@ mod recovery;
 mod restore;
 mod settings;
 pub mod subsystems;
+mod usage_series;
 
 pub use agentrun_node_store::{DiagnosticsRange, StoredSample, StoredSentry};
 pub use background::{Background, MEMORY_SAMPLE_PERIOD, parse_meminfo};
@@ -64,30 +65,31 @@ pub use entry::encode::{EncodeRecord, SelectedObject, SelectedRecord};
 pub use entry::pushed_tools;
 pub use entry::{
     ARTIFACT_PLACEHOLDER, ArchiveOwner, ArchivePlan, ArchiveReport, ArchiveStage, ArchivedLease,
-    CancelOutcome, CarriedFile, Command, CondemnationMode, CreateOutcome, CreateRequest,
-    DiagnosticsAsk, DiscardOutcome, DiskSettleReport, DrainReport, FenceOutcome, ForkOutcome,
-    ForkRequest, FreeDisk, GuestKit, HandoffFailure, HandoffOutcome, HeldCondemnation, JobPhase,
-    KillOutcome, LifecyclePolicy, MAX_POLICY_BUDGET, MAX_PREPARATIONS, Mutation, NetworkBinding,
-    PatchRequest, PauseRequest, PolicyUpdate, ProbeReport, PublicationKind, PublicationOrder,
-    PublicationStatus, RegisterOutcome, ReliefReport, RemoteCheckpoint, RemoteDisk, ReplicaReport,
-    ReplicaStage, ResizeOutcome, ResizeRequest, RestoreStatus, RollbackRequest, RootSet,
-    RoundPrefetch, RoundPrefetched, RowNetwork, SandboxView, SnapshotOutcome, SnapshotRequest,
-    StandingBinding, StandingSlot, StartOptions, StartSource, StatedNetwork, StockBuild,
-    SweepReport, TakeRequest, TemplateDisk, TemplateIdentity, TemplatePull, TemplateRegistration,
-    WarmBuildRequest, WarmFailure, WarmKillOutcome, WarmProbeReport, WarmProfile, accepts,
-    check_template_name, configured_registrations, hold_registered_files, is_stock,
-    row_diagnostics, row_network, standing_bindings, standing_slots,
+    CancelOutcome, CarriedFile, Command, CondemnationMode, CondemnedObject, CreateOutcome,
+    CreateRequest, DiagnosticsAsk, DiscardOutcome, DiskSettleReport, DrainReport, FenceOutcome,
+    ForkOutcome, ForkRequest, FreeDisk, GuestKit, HandoffFailure, HandoffOutcome, HeldCondemnation,
+    JobPhase, KillOutcome, LifecyclePatch, LifecyclePolicy, MAX_POLICY_BUDGET, MAX_PREPARATIONS,
+    Mutation, NetworkBinding, PatchRequest, PauseRequest, PolicyUpdate, ProbeReport,
+    PublicationKind, PublicationOrder, PublicationStatus, RegisterOutcome, ReliefReport,
+    RemoteCheckpoint, RemoteDisk, ReplicaReport, ReplicaStage, ResizeOutcome, ResizeRequest,
+    RestoreStatus, RollbackRequest, RootSet, RoundPrefetch, RoundPrefetched, RowNetwork,
+    SandboxView, SnapshotOutcome, SnapshotRequest, StandingBinding, StandingSlot, StartOptions,
+    StartSource, StatedNetwork, StockBuild, SweepReport, TakeRequest, TemplateDisk,
+    TemplateIdentity, TemplatePull, TemplateRegistration, WarmBuildRequest, WarmFailure,
+    WarmKillOutcome, WarmProbeReport, WarmProfile, accepts, check_template_name,
+    configured_registrations, hold_registered_files, is_stock, row_diagnostics, row_live_mounts,
+    row_network, row_toolkits, standing_bindings, standing_slots,
 };
 pub use entry::{
     ApplicationRestartRequest, ApplicationView, BindingPhase, BindingView, BuildImages,
-    ConfiguredDrive, CutDisk, EnvironmentChange, EnvironmentUpdate, EnvironmentView, ExportEntry,
-    ExportRequest, ExportsView, GuestBase, GuestMetrics, GuestSentry, GuestSentryLauncher,
-    ImageFacts, LayerPlan, LayerReport, PUBLICATIONS_AT_ONCE, PinnedTools, PoolPin, PublishTools,
-    RegisteredRoot, RegisteredTemplate, ResumeRequest, SnapshotView, StartupBuildSettings,
-    StartupCheckpoint, TemplateOrder, ToolkitImageRef, ToolkitMode, ToolkitMount, ToolkitStart,
-    UsageView, check_environment, check_firmware, kernel_switcher, node_runtime, node_tenant,
-    read_reference, read_registered, read_tools_drive, resume_size, sentry_boot_line, sentry_of,
-    toolkits,
+    ConfiguredDrive, CutDisk, DaemonFigures, EnvironmentChange, EnvironmentUpdate, EnvironmentView,
+    ExportEntry, ExportRequest, ExportsView, GuestBase, GuestMetrics, GuestSentry,
+    GuestSentryLauncher, ImageFacts, InboundNeeds, LayerPlan, LayerReport, PUBLICATIONS_AT_ONCE,
+    PinnedTools, PoolPin, PublishTools, RegisteredRoot, RegisteredTemplate, ResumeRequest,
+    SnapshotView, StartupBuildSettings, StartupCheckpoint, TemplateOrder, ToolkitImageRef,
+    ToolkitMode, ToolkitMount, ToolkitStart, UsageView, check_environment, check_firmware,
+    kernel_switcher, node_runtime, node_tenant, read_reference, read_registered, read_tools_drive,
+    resume_size, sentry_boot_line, sentry_of, toolkits,
 };
 pub use entry::{BUILD_GRACE, build_lifecycle};
 pub use entry::{CUSTODY_PAGE, CustodyPhase, CustodyReport, STALE_IMPORT, Settlement, UNADOPTED};
@@ -95,17 +97,15 @@ pub use entry::{DistributionLevel, FlatAsk, HYDRATION_TICK, HeldStartup, Hydrati
 pub use entry::{HELD_FIRST_RETRY, HELD_MOST_RETRY};
 pub use entry::{HeadStore, MaintenanceReport, RootfsAccepted, RootfsDisposition, RootfsSettings};
 pub use entry::{RootHolding, RootImage, RootShape, StartupHolding};
+pub use envd::{EnvdDefaults, EnvdRun};
 pub use error::{EngineError, RECOVERING_RETRY_AFTER, Result, refusal_code};
 pub use kp::{Crash, Point};
 pub use metrics::{
-    CreateRefusal, EngineMetrics, METRICS, NodePhases, OperationLabel, PHASES, PhaseLabel,
-    PolicyReadSource, ReplicaOutcome, RowState, StartupFillState, TemplateTargetState, Timeline,
-    timeline,
+    CreateRefusal, EngineMetrics, FactPlane, METRICS, NodePhases, OperationLabel, PHASES,
+    PhaseLabel, PolicyReadSource, ReplicaOutcome, ReportKind, RosterWrite, RowState,
+    StartupFillState, TemplateTargetState, Timeline, timeline,
 };
-pub use placement::{
-    ActorEvent, ActorSettings, OfferClaim, OfferView, PlacementActor, PlacementRoom, TicketEnd,
-    TicketRequest,
-};
+pub use placement::TicketRequest;
 pub use recovery::{InventoryReport, SettleReport};
 pub use settings::{DiagnosticsSettings, EngineSettings, LaneBounds};
 

@@ -302,13 +302,15 @@ impl Inventory {
         check_limits(wire)?;
         let capabilities = sorted_unique(wire.capabilities.iter().cloned());
         let kind = NodeKind::of_capabilities(capabilities.iter().map(String::as_str));
-        let mut cpu_templates = Vec::new();
-        if let Some(cpu) = &wire.cpu {
-            if !cpu.current_template.is_empty() {
-                cpu_templates.push(cpu.current_template.clone());
-            }
-            cpu_templates.extend(cpu.qualified_templates.iter().cloned());
+        // Without either, no restore is ever sent to the node, and nothing says why.
+        let Some(cpu) = &wire.cpu else {
+            return malformed("inventory", "no CPU part");
+        };
+        if cpu.current_template.is_empty() {
+            return malformed("inventory", "a CPU part with no current template");
         }
+        let mut cpu_templates = vec![cpu.current_template.clone()];
+        cpu_templates.extend(cpu.qualified_templates.iter().cloned());
         let mut agent_wire_majors = wire
             .agent_wires
             .iter()
@@ -364,6 +366,24 @@ impl Inventory {
                 "a resource it sells that its catalog does not name",
             );
         }
+        let memory_backends = names(&wire.memory_backends, memory_backend_name)?;
+        let withdrawn_memory_backends =
+            names(&wire.withdrawn_memory_backends, memory_backend_name)?;
+        if memory_backends
+            .iter()
+            .any(|name| withdrawn_memory_backends.contains(name))
+        {
+            return malformed("inventory", "a memory backend both served and withdrawn");
+        }
+        let root_realizations = names(&wire.root_realizations, root_realization_name)?;
+        let withdrawn_root_realizations =
+            names(&wire.withdrawn_root_realizations, root_realization_name)?;
+        if root_realizations
+            .iter()
+            .any(|name| withdrawn_root_realizations.contains(name))
+        {
+            return malformed("inventory", "a root realization both served and withdrawn");
+        }
         let traits = NodeTraits {
             domain,
             kind,
@@ -371,13 +391,10 @@ impl Inventory {
             cpu_templates: sorted_unique(cpu_templates),
             restore_formats,
             origins: sorted_unique(wire.origins.iter().cloned()),
-            memory_backends: names(&wire.memory_backends, memory_backend_name)?,
-            withdrawn_memory_backends: names(&wire.withdrawn_memory_backends, memory_backend_name)?,
-            root_realizations: names(&wire.root_realizations, root_realization_name)?,
-            withdrawn_root_realizations: names(
-                &wire.withdrawn_root_realizations,
-                root_realization_name,
-            )?,
+            memory_backends,
+            withdrawn_memory_backends,
+            root_realizations,
+            withdrawn_root_realizations,
             agent_wire_majors,
             mounts,
             catalog: meanings,

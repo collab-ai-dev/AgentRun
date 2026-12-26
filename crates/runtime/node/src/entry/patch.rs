@@ -1,31 +1,68 @@
-//! Patch: a running or paused sandbox's labels and lifecycle policy, replaced in one write with
-//! the operation. A lifecycle patch restarts nothing: the running deadline stands where it is,
-//! and the new policy rules from the next start, touch or resume on.
+//! Patch: a running or paused sandbox's labels, replaced, and the named members of its lifecycle
+//! policy, in one write with the operation. The members are laid over the row under its lock, so
+//! two patches at once both hold. A lifecycle patch restarts nothing: the running deadline stands
+//! where it is, and the new policy rules from the next start, touch or resume on.
 
 use std::collections::BTreeMap;
 
 use agentrun_identity::SandboxId;
-use agentrun_node_store::{LifecycleRecord, WriterUse};
+use agentrun_node_store::{ExpiryAction, LifecycleRecord, WriterUse};
 use agentrun_vmm_driver::Driver;
 
 use crate::engine::{Access, Engine, OperationRequest, applied, begin, replay};
-use crate::entry::{
-    Command, LifecyclePolicy, Mutation, SandboxView, check_accepts, check_run, live_row,
-};
+use crate::entry::{Command, Mutation, SandboxView, check_accepts, check_run, live_row};
 use crate::error::{EngineError, Result};
 
 /// The most labels a sandbox carries.
 const MAX_LABELS: usize = 128;
 
-/// A patch of a sandbox's labels and lifecycle: each named part replaces the row's.
+/// The members of a lifecycle policy that change; one that is none stays as the row has it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LifecyclePatch {
+    /// The running time.
+    pub ttl_secs: Option<u64>,
+    /// What the deadline does.
+    pub on_expiry: Option<ExpiryAction>,
+    /// The pause kind an expiry's pause takes.
+    pub expiry_pause_kind: Option<String>,
+    /// Whether a connection resumes a paused sandbox.
+    pub auto_resume: Option<bool>,
+    /// The idle time after which the node pauses the sandbox; 0 disables it.
+    pub idle_timeout_secs: Option<u64>,
+}
+
+impl LifecyclePatch {
+    /// The patch over `row`. A pause kind is an expiry's that pauses: with one that kills it is
+    /// refused where the patch names it, and dropped where the row had it.
+    fn over(self, row: &LifecycleRecord) -> Result<LifecycleRecord> {
+        let on_expiry = self.on_expiry.unwrap_or(row.on_expiry);
+        let pauses = on_expiry == ExpiryAction::Pause;
+        if self.expiry_pause_kind.is_some() && !pauses {
+            return Err(EngineError::Unsupported {
+                what: "expiry_pause_kind without an expiry that pauses".to_owned(),
+                location: snafu::location!(),
+            });
+        }
+        let kept = row.expiry_pause_kind.clone().filter(|_| pauses);
+        Ok(LifecycleRecord {
+            ttl_secs: self.ttl_secs.or(row.ttl_secs),
+            on_expiry,
+            expiry_pause_kind: self.expiry_pause_kind.or(kept),
+            auto_resume: self.auto_resume.unwrap_or(row.auto_resume),
+            idle_timeout_secs: self.idle_timeout_secs.or(row.idle_timeout_secs),
+        })
+    }
+}
+
+/// A patch of a sandbox's labels and lifecycle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PatchRequest {
     /// The mutation.
     pub mutation: Mutation,
     /// The labels that replace the row's; none keeps them.
     pub labels: Option<BTreeMap<String, String>>,
-    /// The lifecycle policy that replaces the row's; none keeps it.
-    pub lifecycle: Option<LifecyclePolicy>,
+    /// What changes of the lifecycle policy; none keeps it.
+    pub lifecycle: Option<LifecyclePatch>,
 }
 
 impl<D: Driver + 'static> Engine<D> {
@@ -64,17 +101,7 @@ impl<D: Driver + 'static> Engine<D> {
             patched.record.labels = labels;
         }
         if let Some(lifecycle) = request.lifecycle {
-            // A standalone node's default TTL stands where the policy names none, as at create.
-            let ttl_secs = lifecycle
-                .ttl_secs
-                .or((!core.settings.managed).then_some(core.settings.default_ttl_secs));
-            patched.record.lifecycle = LifecycleRecord {
-                ttl_secs,
-                on_expiry: lifecycle.on_expiry,
-                expiry_pause_kind: lifecycle.expiry_pause_kind,
-                auto_resume: lifecycle.auto_resume,
-                idle_timeout_secs: lifecycle.idle_timeout_secs,
-            };
+            patched.record.lifecycle = lifecycle.over(&entry.record.lifecycle)?;
         }
         let operation = begin(
             mutation.operation_id,

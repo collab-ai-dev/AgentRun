@@ -3,58 +3,29 @@
 use crate::models;
 use serde::{Deserialize, Serialize};
 
+/// NodeResumeReady : The sandbox as its node runs it again, so that who asked needs no record of its own. `resume_mode` is how it was brought back; the record of a guest that runs has none.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeResumeReady {
-    #[serde(rename = "sandbox_id")]
-    pub sandbox_id: String,
-    #[serde(rename = "execution_id")]
-    pub execution_id: agentrun_identity::Uuid,
-    #[serde(rename = "tenancy")]
-    pub tenancy: String,
-    #[serde(rename = "seq")]
-    pub seq: String,
+    #[serde(rename = "sandbox")]
+    pub sandbox: models::NodeSandboxRecord,
     #[serde(rename = "resume_mode")]
     pub resume_mode: models::ResumeMode,
-    #[serde(rename = "effective_lifecycle")]
-    pub effective_lifecycle: models::LifecyclePolicy,
-    #[serde(rename = "effective_network")]
-    pub effective_network: models::NodeEffectiveNetwork,
     #[serde(rename = "data_plane")]
     pub data_plane: models::DataPlaneEndpoint,
-    #[serde(rename = "expires_at")]
-    pub expires_at: i64,
-    #[serde(rename = "application_start")]
-    pub application_start: models::ApplicationStart,
-    #[serde(rename = "resources", skip_serializing_if = "Option::is_none")]
-    pub resources: Option<models::ResourceRequest>,
 }
 
 impl NodeResumeReady {
+    /// The sandbox as its node runs it again, so that who asked needs no record of its own. `resume_mode` is how it was brought back; the record of a guest that runs has none.
     pub fn new(
-        sandbox_id: String,
-        execution_id: agentrun_identity::Uuid,
-        tenancy: String,
-        seq: String,
+        sandbox: models::NodeSandboxRecord,
         resume_mode: models::ResumeMode,
-        effective_lifecycle: models::LifecyclePolicy,
-        effective_network: models::NodeEffectiveNetwork,
         data_plane: models::DataPlaneEndpoint,
-        expires_at: i64,
-        application_start: models::ApplicationStart,
     ) -> NodeResumeReady {
         NodeResumeReady {
-            sandbox_id,
-            execution_id,
-            tenancy,
-            seq,
+            sandbox,
             resume_mode,
-            effective_lifecycle,
-            effective_network,
             data_plane,
-            expires_at,
-            application_start,
-            resources: None,
         }
     }
 }

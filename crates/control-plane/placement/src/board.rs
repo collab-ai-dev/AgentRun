@@ -64,6 +64,15 @@ fn evidence(answer: &Answer<'_>) -> Option<Evidence> {
     }
 }
 
+/// The trial of a tripped node: the one create or ticket it is given until that is answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trial {
+    /// The node.
+    pub node: NodeKey,
+    /// When it was taken: a node's trials are a second apart, so this tells them apart.
+    pub taken_at: UnixMs,
+}
+
 type Shard = CachePadded<Mutex<BTreeMap<NodeId, FaultEntry>>>;
 
 /// The fault board.
@@ -179,20 +188,26 @@ impl FaultBoard {
         }
     }
 
-    /// Takes the node's trial where its gate is a trial; answers whether it was taken.
-    pub fn take_trial(&self, node: &NodeKey, now: UnixMs) -> bool {
+    /// Takes the node's trial where its gate is a trial.
+    pub fn take_trial(&self, node: &NodeKey, now: UnixMs) -> Option<Trial> {
         if self.is_empty() {
-            return false;
+            return None;
         }
         let mut shard = self.shard(&node.node_id).lock();
         shard
             .get_mut(&node.node_id)
             .filter(|entry| entry.incarnation() == node.incarnation)
             .is_some_and(|entry| entry.take_trial(now))
+            .then(|| Trial {
+                node: node.clone(),
+                taken_at: now,
+            })
     }
 
-    /// Ends the node's trial once its create's answer is weighed; answers whether one was out.
-    pub fn end_trial(&self, node: &NodeKey, now: UnixMs) -> bool {
+    /// Ends `trial` once what it asked is answered; answers whether it was out. The node's next
+    /// trial is another one, which this leaves out.
+    pub fn end_trial(&self, trial: &Trial, now: UnixMs) -> bool {
+        let node = &trial.node;
         if self.is_empty() {
             return false;
         }
@@ -203,8 +218,7 @@ impl FaultBoard {
         else {
             return false;
         };
-        let was_out = entry.trial_out();
-        entry.end_trial();
+        let was_out = entry.end_trial(trial.taken_at);
         if entry.is_clear(now) {
             shard.remove(&node.node_id);
             self.entries.fetch_sub(1, Ordering::AcqRel);

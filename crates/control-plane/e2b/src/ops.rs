@@ -7,8 +7,8 @@ use agentrun_api::models::{
     self as native, ExpiryAction, IngressTicketRequest, LifecycleRequest, OperationState,
     PatchSandboxRequest, PauseKind, PauseRequest, ResumeRequest, SandboxState as NativeState,
 };
-use agentrun_domain::{IdempotencyKey, TTL_SECS_MAX, TemplatePin};
-use agentrun_error::{BoxError, OperationKind, PublicCode};
+use agentrun_domain::{IdempotencyKey, TTL_SECS_MAX};
+use agentrun_error::{BoxError, OperationKind};
 use agentrun_identity::{SandboxId, Uuid};
 use axum::http::HeaderMap;
 use snafu::IntoError;
@@ -28,9 +28,12 @@ use crate::list::{ListRequest, encode_next_token};
 use crate::state::{self, Shown};
 use crate::time::{NEVER, rfc3339_millis, rfc3339_seconds};
 use crate::wire::models::{
-    ConnectSandbox, ListedSandbox, NewSandbox, PauseSandbox, Sandbox, SandboxDetail,
-    SandboxLifecycle, SandboxMetric, SandboxOnTimeout, SandboxState, SandboxTimeout,
+    ListedSandbox, NewSandbox, PauseSandbox, Sandbox, SandboxDetail, SandboxLifecycle,
+    SandboxMetric, SandboxOnTimeout, SandboxState, SandboxTimeout,
 };
+
+/// The release a list gives for a sandbox whose own is not known, or that runs no SDK daemon.
+const NO_RELEASE: &str = "0.0.0";
 
 /// The most bytes of a sandbox ID an answer echoes.
 const ECHOED_ID_MAX_BYTES: usize = 64;
@@ -57,20 +60,23 @@ impl<B: FacadeBackend> Facade<B> {
         Facade { backend, config }
     }
 
-    /// Authenticates a request by its key: the key's form, a constant-time lookup in the current ring,
-    /// then the backend's check of the tenant's credential epoch.
+    pub(crate) fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// Authenticates a request by its key: the key's form, then whose it is and whether that tenant's
+    /// credentials stand, which the backend answers.
     pub(crate) fn authenticate(&self, headers: &HeaderMap) -> Result<Caller> {
         let presented = auth::presented_key(headers)?;
-        let ring = self.backend.key_ring();
-        let Some(entry) = ring.find(presented) else {
-            return UnauthenticatedSnafu {
-                reason: "the X-API-Key header names no configured key",
-            }
-            .fail();
-        };
         self.backend
-            .authorize(&entry)
-            .map_err(|e| FacadeError::native("authorization", OperationKind::Other, e))
+            .authorize(&presented)
+            .map_err(|e| FacadeError::native("authorization", OperationKind::Other, e))?
+            .ok_or_else(|| {
+                UnauthenticatedSnafu {
+                    reason: "the X-API-Key header names no configured key",
+                }
+                .build()
+            })
     }
 
     /// The sandbox a path names, which must be the caller's: an ID that does not parse and another
@@ -96,22 +102,22 @@ impl<B: FacadeBackend> Facade<B> {
             }
             .fail();
         }
-        let source = create::source(&template);
+        self.backend.starts_from(template.startup);
+        let default = self
+            .backend
+            .default_network(
+                caller,
+                &create::source(&template, plan.template.to_string()),
+            )
+            .map_err(|e| FacadeError::native("network lookup", OperationKind::Other, e))?;
         let network = match &plan.egress {
-            Egress::Default => None,
-            Egress::Inline(policy) => {
-                let default = self
-                    .backend
-                    .default_network(caller, &source)
-                    .await
-                    .map_err(|e| FacadeError::native("network lookup", OperationKind::Other, e))?;
-                Some(egress::network_input(default, policy)?)
-            }
+            Egress::Default => default,
+            Egress::Inline(policy) => egress::network_input(default, policy)?,
         };
         let alias = plan.alias.clone();
         let record = self
             .backend
-            .create(caller, plan.request(source, network))
+            .create(caller, plan.request(&template, network)?)
             .await
             .map_err(|e| FacadeError::native("create", OperationKind::Create, e))?;
         let id = SandboxId::parse(&record.sandbox_id).map_err(|e| {
@@ -166,27 +172,20 @@ impl<B: FacadeBackend> Facade<B> {
             .list(caller, query)
             .await
             .map_err(|e| FacadeError::native("list", OperationKind::Other, e))?;
-        // Each template of the page is resolved once.
-        let mut templates: Vec<(String, String)> = Vec::new();
         let mut listed = Vec::with_capacity(page.sandboxes.len());
         for record in page.sandboxes {
-            let Some(state) = Shown::of(record.state).listed() else {
+            let Some(state) = Shown::of_record(&record).listed() else {
                 continue;
             };
             if !request.states.is_empty() && !request.states.contains(&state) {
                 continue;
             }
-            let envd_version = self.envd_version(&record)?;
-            let template_id = match templates.iter().find(|(t, _)| *t == record.template) {
-                Some((_, id)) => id.clone(),
-                None => {
-                    let id = self.template_id(caller, &record.template).await?;
-                    templates.push((record.template.clone(), id.clone()));
-                    id
-                }
-            };
+            // One sandbox whose release is not known hides no other of the page.
+            let envd_version = self
+                .envd_version(&record)
+                .unwrap_or_else(|_| NO_RELEASE.to_owned());
             listed.push(ListedSandbox::new(
-                template_id,
+                template_id(&record.template),
                 record.sandbox_id.clone(),
                 String::new(),
                 rfc3339_millis(record.created_at_ms),
@@ -197,6 +196,9 @@ impl<B: FacadeBackend> Facade<B> {
                 record.labels,
                 state,
                 envd_version,
+                // No paused sandbox is deleted by its age.
+                None,
+                None,
             ));
         }
         Ok((listed, page.next_cursor.as_deref().map(encode_next_token)))
@@ -206,11 +208,10 @@ impl<B: FacadeBackend> Facade<B> {
     pub(crate) async fn get(&self, caller: &Caller, raw: &str) -> Result<SandboxDetail> {
         let id = self.sandbox_id(caller, raw)?;
         let record = self.read(caller, id).await?;
-        let Some(state) = Shown::of(record.state).read() else {
+        let Some(state) = Shown::of_record(&record).read() else {
             return SandboxNotFoundSnafu { id: echoed(raw) }.fail();
         };
         let envd_version = self.envd_version(&record)?;
-        let template_id = self.template_id(caller, &record.template).await?;
         let token = self.ticket(caller, id).await?;
         let lifecycle = SandboxLifecycle::new(
             record.effective_lifecycle.auto_resume.unwrap_or(true),
@@ -220,7 +221,7 @@ impl<B: FacadeBackend> Facade<B> {
             },
         );
         Ok(SandboxDetail::new(
-            template_id,
+            template_id(&record.template),
             record.sandbox_id.clone(),
             String::new(),
             rfc3339_millis(record.created_at_ms),
@@ -234,6 +235,8 @@ impl<B: FacadeBackend> Facade<B> {
             token,
             self.config.sdk_domain.as_str().to_owned(),
             lifecycle,
+            None,
+            None,
         ))
     }
 
@@ -322,12 +325,13 @@ impl<B: FacadeBackend> Facade<B> {
 
     /// `POST /sandboxes/{sandboxID}/connect`: waits out a pause or an archive, resumes a paused sandbox
     /// (whatever its auto-resume setting) or joins a restore in flight, extends the deadline where the
-    /// timeout reaches past it, and answers a fresh ticket.
+    /// timeout reaches past it, and answers a fresh ticket. All of the waiting ends before the SDK gives
+    /// its request up; a restore goes on after it, and the next connect joins it.
     pub(crate) async fn connect(
         &self,
         caller: &Caller,
         raw: &str,
-        body: ConnectSandbox,
+        timeout: u64,
     ) -> Result<(Connected, Sandbox)> {
         let id = self.sandbox_id(caller, raw)?;
         let mut wait = Wait::new(&self.config);
@@ -339,10 +343,18 @@ impl<B: FacadeBackend> Facade<B> {
                 | NativeState::Forking
                 | NativeState::RollingBack => break (Connected::Running, record),
                 NativeState::Paused | NativeState::Restoring | NativeState::Resuming => {
-                    let resumed = self
+                    let resume = self
                         .backend
-                        .resume(caller, id, ResumeRequest::new(), mint_key()?)
-                        .await
+                        .resume(caller, id, ResumeRequest::new(), mint_key()?);
+                    let Ok(resumed) = tokio::time::timeout_at(wait.deadline, resume).await else {
+                        return StillTransitioningSnafu {
+                            id: id.to_string(),
+                            what: "restoring",
+                            waited_secs: wait.waited_secs(),
+                        }
+                        .fail();
+                    };
+                    let resumed = resumed
                         .map_err(|e| FacadeError::native("resume", OperationKind::Other, e))?;
                     break (Connected::Resumed, resumed);
                 }
@@ -362,14 +374,13 @@ impl<B: FacadeBackend> Facade<B> {
                 }
             }
         };
-        let record = self.extend(caller, id, record, body.timeout).await?;
+        let record = self.extend(caller, id, record, timeout).await?;
         let envd_version = self.envd_version(&record)?;
-        let template_id = self.template_id(caller, &record.template).await?;
         let token = self.ticket(caller, id).await?;
         Ok((
             connected,
             Sandbox {
-                template_id,
+                template_id: template_id(&record.template),
                 sandbox_id: record.sandbox_id,
                 alias: None,
                 client_id: String::new(),
@@ -421,7 +432,7 @@ impl<B: FacadeBackend> Facade<B> {
             return invalid("timeout: 0 is refused");
         }
         let record = self.read(caller, id).await?;
-        match Shown::of(record.state).read() {
+        match Shown::of_record(&record).read() {
             Some(SandboxState::Running) => {}
             Some(SandboxState::Paused) => return SandboxPausedSnafu { id: id.to_string() }.fail(),
             None => return SandboxNotFoundSnafu { id: id.to_string() }.fail(),
@@ -526,30 +537,14 @@ impl<B: FacadeBackend> Facade<B> {
                 .build()
             })
     }
+}
 
-    /// The `templateID` of a sandbox: its template version's artifact ID. A reference that names no exact
-    /// version, or a version the catalog no longer holds, answers as the record spells it.
-    async fn template_id(&self, caller: &Caller, template: &str) -> Result<String> {
-        let pin = match TemplatePin::parse(template) {
-            Ok(pin @ TemplatePin::Version(_)) => pin,
-            _ => return Ok(template.to_owned()),
-        };
-        match self.backend.resolve_template(caller, &pin).await {
-            Ok(resolved) => Ok(resolved.artifact_id),
-            Err(error)
-                if matches!(
-                    error.answer(OperationKind::Other).code,
-                    PublicCode::NotFound | PublicCode::Gone
-                ) =>
-            {
-                Ok(template.to_owned())
-            }
-            Err(error) => Err(FacadeError::native(
-                "template lookup",
-                OperationKind::Other,
-                error,
-            )),
-        }
+/// The `templateID` of a sandbox: the version its record names, as the SDK spells one. It asks nobody,
+/// so a sandbox that runs is read while the store is away.
+fn template_id(template: &str) -> String {
+    match template.rsplit_once('@') {
+        Some((name, version)) => format!("{name}:{version}"),
+        None => template.to_owned(),
     }
 }
 

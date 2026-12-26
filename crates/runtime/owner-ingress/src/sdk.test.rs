@@ -3,6 +3,7 @@ use std::sync::Arc;
 use agentrun_node_channel::net::v1 as wire;
 use http::{HeaderMap, HeaderValue, Method};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::route::SdkRoute;
@@ -91,7 +92,7 @@ fn a_closed_route_is_acknowledged_once_drained() {
     let link = Arc::new(ControlLink::new());
     let (sender, mut receiver) = mpsc::channel(16);
     link.attach(1, sender);
-    let sessions = Arc::new(SandboxSessions::new(None));
+    let sessions = Arc::new(SandboxSessions::new(None, &CancellationToken::new()));
     let route = Arc::new(closed_route(3));
 
     let flight = SdkFlight::start(Arc::clone(&sessions), Arc::clone(&route), Arc::clone(&link));

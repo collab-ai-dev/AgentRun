@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use agentrun_identity::ObjectDigest;
 use agentrun_origin::{DirectoryOrigin, Origin, PhysicalCopy};
 use agentrun_remote_reads::{Engine, EngineSettings, OriginSource, RemoteSource};
 use bytes::Bytes;
@@ -180,6 +181,28 @@ async fn a_document_is_fetched_whole_and_bounded_by_its_kind() {
     );
 }
 
+#[tokio::test]
+async fn an_object_is_read_whole_before_it_counts_as_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let durable = durable(dir.path());
+    let bytes = Bytes::from(vec![7u8; 300_000]);
+    let digest = ObjectDigest::of_bytes(&bytes);
+    let mut other = bytes.to_vec();
+    other[299_999] = 8;
+    for (key, data) in [("objects/a.1", bytes), ("objects/a.2", Bytes::from(other))] {
+        let source = StoreSource::Bytes {
+            data,
+            digest: String::new(),
+        };
+        durable.store(vec![(key.to_owned(), source)]).await.unwrap();
+    }
+    let holds = async |key: &str, size: u64| durable.holds(key, &digest, size, soon()).await;
+    assert!(holds("objects/a.1", 300_000).await.unwrap());
+    assert!(!holds("objects/a.1", 299_999).await.unwrap());
+    assert!(!holds("objects/a.2", 300_000).await.unwrap());
+    assert!(!holds("objects/a.3", 300_000).await.unwrap());
+}
+
 #[test]
 fn a_root_is_checked_against_its_name_before_it_is_read() {
     let agentrun_artifact_format::ObjectName::Content(name) = content(b"not a root") else {
@@ -265,4 +288,42 @@ async fn a_root_or_a_document_no_holder_is_hinted_for_notes_an_interest_of_its_k
     assert_eq!(noted[1].kind, InterestKind::Root);
     assert_eq!(noted[1].artifact, Some(artifact()));
     assert_eq!(noted[1].tenant, Some(tenant));
+}
+
+/// Keeps what it is told.
+#[derive(Debug, Default)]
+struct Missed(parking_lot::Mutex<Vec<String>>);
+
+impl agentrun_remote_reads::MissingReport for Missed {
+    fn missing(&self, key: &str) {
+        self.0.lock().push(key.to_owned());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_the_origin_does_not_hold_is_told_and_one_that_cannot_be_asked_for_is_not() {
+    use agentrun_remote_reads::{FetchRequest, ObjectRef, Priority};
+
+    let dir = tempfile::tempdir().unwrap();
+    let missed = Arc::new(Missed::default());
+    let report: Arc<dyn agentrun_remote_reads::MissingReport> = missed.clone();
+    let durable = durable(dir.path()).reporting(Some(report.clone()));
+    let gone = PhysicalCopy::new(content(b"gone"), copy());
+    let read = durable.fetch_document(&gone.key(), soon()).await;
+    assert!(read.is_err());
+    assert_eq!(*missed.0.lock(), [gone.key()]);
+
+    let source = OriginSource::new(durable.origin().clone()).reporting(Some(report));
+    let ask = |object: ObjectRef| FetchRequest {
+        object,
+        offset: 0,
+        length: 4,
+        deadline: soon(),
+        priority: Priority::Foreground,
+    };
+    let name = ObjectRef::new(gone.name, 4);
+    assert!(source.fetch(ask(name)).await.is_err(), "it names no copy");
+    assert_eq!(missed.0.lock().len(), 1);
+    assert!(source.fetch(ask(name.with_copy(gone.copy))).await.is_err());
+    assert_eq!(*missed.0.lock(), [gone.key(), gone.key()]);
 }

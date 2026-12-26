@@ -14,6 +14,10 @@ fn inventory(catalog: &CatalogIndex, revision: u64) -> facts::NodeInventory {
             .to_string(),
         inventory_revision: revision,
         catalog: Some(catalog.wire().clone()),
+        cpu: Some(facts::NodeCpu {
+            current_template: "t2".to_owned(),
+            qualified_templates: Vec::new(),
+        }),
         ..facts::NodeInventory::default()
     }
 }

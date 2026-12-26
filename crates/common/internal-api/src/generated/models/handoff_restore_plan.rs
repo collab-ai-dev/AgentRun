@@ -14,6 +14,7 @@ pub struct HandoffRestorePlan {
     pub rootfs: Vec<models::RootfsRealization>,
     #[serde(rename = "network_authority")]
     pub network_authority: models::NodeNetworkAuthority,
+    /// How long after a pause of its own the node archives the sandbox: 0 at once, absent never.
     #[serde(rename = "archive_after_secs", skip_serializing_if = "Option::is_none")]
     pub archive_after_secs: Option<u64>,
     #[serde(rename = "archive_target")]

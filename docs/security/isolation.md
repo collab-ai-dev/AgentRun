@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The layers that confine a guest, the boundary inside a guest, what keeps a guest from its own node, credentials kept out of the guest, the confinement of every node process, safe path resolution, transport between processes, and what the control plane never carries |
 | Owner area | security |
 | Depends on | [vmm/jail.md](../vmm/jail.md), [node/network/enforcement.md](../node/network/enforcement.md), [guest/linux-agent.md](../guest/linux-agent.md#identity-and-confinement), [security/keys-and-credentials.md](keys-and-credentials.md) |
@@ -57,6 +57,16 @@ neighbour discovery).
 3. The deny set always holds the unspecified, loopback and link-local ranges (the metadata address among them), and the private ranges unless the operator opens a part by name
 ([node/network/enforcement.md](../node/network/enforcement.md#the-deny-set)).
 
+## How long a sandbox keeps a network ceiling
+
+An operator tightens a tenant's `network_ceiling` with a higher `auth_epoch`
+([contracts/api/admin.md](../contracts/api/admin.md#tenants)). Every later start takes the new ceiling: a create, a resume, a
+restore, a migration and each child of a fork. A node refuses a start that names an older epoch than the one it knows.
+
+A sandbox that runs already keeps the ceiling it started under until it is paused and resumed, or until a live policy update.
+Without either it keeps the old one to its TTL, or for as long as its caller extends it. Two actions close the gap at once:
+revoke the old ceiling's policy version, which closes every running binding of it, or end the tenant's running sandboxes.
+
 ## Credentials kept out of the guest
 
 | Credential | How |
@@ -72,13 +82,36 @@ neighbour discovery).
 | Process | Account | Privilege |
 |---|---|---|
 | Control | root | Builds slots and the policy table; spawns VMMs; `NoNewPrivileges` and a `CapabilityBoundingSet` of what it uses (every VMM inherits that bound); no Landlock (it mounts slot namespaces and reaches VMMs an earlier process started) |
-| Remote | root | `NoNewPrivileges`, a bounding set; a Landlock ruleset where `node.landlock` allows (not where it serves pagers through `userfaultfd` or an origin runs a credential process) |
-| Network | `agentrun-net` | `CAP_NET_BIND_SERVICE`, `CAP_DAC_OVERRIDE`; `NoNewPrivileges`; `@system-service` system-call filter, with the three Landlock calls named beside it ([operations/units-and-manifests.md](../operations/units-and-manifests.md#node-units)); no namespace creation; a Landlock ruleset |
-| Egress workers | `agentrun-net`, transient units | `CAP_NET_RAW`, `CAP_SYS_ADMIN`, `CAP_NET_BIND_SERVICE`; `NoNewPrivileges`; network namespaces only; a Landlock ruleset |
+| Remote | root | `NoNewPrivileges`, a bounding set; [a Landlock ruleset of its own](#the-rulesets-of-the-node-processes) |
+| Network | `agentrun-net` | `CAP_NET_BIND_SERVICE`, `CAP_DAC_OVERRIDE`; `NoNewPrivileges`; `@system-service` system-call filter, with the three Landlock calls named beside it ([operations/units-and-manifests.md](../operations/units-and-manifests.md#node-units)); no namespace creation; [a Landlock ruleset of its own](#the-rulesets-of-the-node-processes) |
+| Egress workers | `agentrun-net`, transient units | `CAP_NET_RAW`, `CAP_SYS_ADMIN`, `CAP_NET_BIND_SERVICE`; `NoNewPrivileges`; network namespaces only; [a Landlock ruleset each](#the-rulesets-of-the-node-processes) |
 | Public ingress | `agentrun-ingress` | No capability; `NoNewPrivileges`; read-only configuration |
 
-A process restricts itself with Landlock while it has one thread, so every later thread is held; a rule names a file's directory where a rotation replaces the file. Each drill
-starts the control and remote processes under exactly their unit's bounding set, so a capability a process uses and its unit drops fails a drill.
+Each drill starts the control and remote processes under exactly their unit's bounding set, so a capability a process uses and its unit drops fails a drill.
+
+### The rulesets of the node processes
+
+The network process, each egress worker and the remote process hold themselves to a Landlock ruleset while they have one thread, so every
+thread they start later is held too. What no rule grants is denied, whatever the account and its capabilities would allow. All three scope signals and abstract Unix
+sockets (ABI 6), but the sockets where the service manager's own is abstract.
+
+| Process | Reads | Writes | Runs | TCP |
+|---|---|---|---|---|
+| Network | The directories of the node file, of the ticket keys, of the forwarding key and of its own TLS files; the run directory (a desktop's framebuffer); `/proc` and the system's memory and CPU facts | `<run_dir>/net` | Its own executable's directory, for a hot upgrade | Binds the data and metrics ports; dials nothing (it reaches a guest over that guest's Unix socket) |
+| Egress worker | `/proc` and the system's facts; it read its settings and the address denials before | Its own directory and the audit file's | Nothing | Open: it dials what its guests dial |
+| Remote | The directories of its keys, credentials and TLS files; the resolver's files; the host's trust store | The system, data and run directories, the sparse cache, the device marks, a filesystem origin; `/dev` and `/sys` | Nothing | Open |
+
+A rule names the directory of a file that is read again, never the file: a rotation replaces the file, and a rule holds the one that was there. So a secret of
+another process that lies beneath such a directory stays in reach, unless the unit hides it (`InaccessiblePaths=`). The shipped drop-in hides each secret the example node file names.
+
+| `node.landlock` | Effect |
+|---|---|
+| `off` (default) | No ruleset; the log says so at every start |
+| `auto` | A ruleset where the kernel has Landlock ABI 4 or later. The log names each secret of another process that stays in reach, and why a process runs without a ruleset |
+| `on` | A process that no ruleset can hold refuses to start: an older kernel, a secret of another process in reach, or a remote process whose origin credentials come from a program (`kind = "process"`: the program would run under the ruleset) |
+
+A ruleset is for the life of its process and passes to the programs that it starts. The candidate of a hot upgrade is held by its predecessor's ruleset and adds its own, so a node file that names
+a new directory or port takes a restart of the network unit, not a hot upgrade. The kernel stacks 16 at most: a later candidate runs under those before it.
 
 ## Safe path resolution
 
@@ -107,17 +140,45 @@ Every listener that carries a bearer token, a ticket or forwarded metadata names
 |---|---|
 | Node control API, node fact and placement listener, the control store | Required |
 | Node data plane (network process, its own identity), API servers | Checked where presented (tenants reach them) |
+| An API server's `api.internal_listen` | Required |
+
+**A platform token needs a certificate.** On an API server the token of a node, the public ingress, the warm controller, the migrator, an operator or the metrics scraper is
+refused (`403 forbidden`) where the TLS connection showed no certificate of the cell, so a token that leaked opens nothing from the outside. A tenant needs none. This is the
+default where the transport is `tls`; `api.platform_certificates = "optional"` serves such a call, and `agentrun_api_platform_calls_without_certificate_total{role}` counts it in both
+cases: move a cell by watching that count stand still. With `trusted-proxy` the server sees no certificate, so `required` refuses the start. `api.internal_listen` gives the
+internal routes a listener of their own: the public one answers `404` for them, and a network rule can then separate the two.
+
+**A node cannot send the cell elsewhere.** A node states its addresses at its registration, and its control token and the environment of its creates
+follow them. An API server therefore refuses (`403 forbidden`) an `http://` address where its own hops are TLS, and an address that is loopback, link-local, multicast,
+broadcast or unspecified; `node_addresses.allowed_cidrs` replaces those ranges by the networks of the cell. Nodes on the host of a server that listens on a loopback address
+may be there too. What is more than a scheme, a host and a port is refused (`400`), by the control store as well. The API server asks again at each dial, of the address the name resolved to,
+so a name that changes its answer gains nothing. With `node_addresses.require_name` the certificate of a node must also carry the URI name `agentrun-node:<node_id>`: a
+certificate that another node lost then opens nothing in its place. Turn it on once each node's certificate has the name.
+
+The admin worker, the collector and the public ingress hear those addresses from the control plane and dial them with what is as good as a token: the node's control token, and
+the tickets and requests of tenants. Each asks the same rule at each of its dials, by a `[node_addresses]` section of its own, the admin worker by its `--node-` flags. Its defaults follow how the process reaches the control
+plane: over `https://` to every store or API server, `http://` nodes are refused; at a loopback address, nodes may be on the host too. The ingress has no `require_name`:
+the table it routes by holds the nodes' tags and not their IDs.
+
+**A token leaves its host over TLS only.** A process that dials the control store or an API server takes the transport from the URL's scheme: `https://` needs the process's
+identity, and `http://` to an address that is not loopback is refused at the start and by `--check`. An operator whose network encrypts the path says so by `trusted-proxy`
+(`store.transport` of an API server, `store_transport` of the collector, `--store-transport` and `--api-server-transport` of the admin worker).
 
 Every connection is TLS 1.3; a peer's certificate must chain to the CA, and the bearer token, ticket or metadata still names its role. **No request waits for a handshake**:
-clients keep HTTP/2 connections, ping them idle every 20 s, close them after 600 s unused, and resume sessions from tickets.
-When a node attaches, each API server opens its pooled connection to the node's control API at once (a `GET /livez`), so
-the first pause, kill or restore it sends waits for no handshake. Peer reads use raw Ed25519 keys instead of
+clients keep HTTP/2 connections, ping them idle every 20 s, close them after 600 s unused (an API server its connections to nodes and stores after 3,600 s), and
+resume sessions from tickets. A connection holds what its peer showed at its handshake, so it takes no new request once it is an hour old, give or take a tenth: a
+certificate and an authority that were replaced end with it, but for a stream that stays open. One request an hour to a peer waits for a resumed handshake. When a node answers an API server's fact stream, the server opens its kept connection to the node's control API at once
+(a `GET /livez`, 2 s at most, 32 at a time), so the first pause, kill or restore it sends waits for no handshake. Peer reads use raw Ed25519 keys instead of
 certificates ([contracts/peer-transport.md](../contracts/peer-transport.md)).
 
-**Listener and client bounds.** A TLS listener runs each handshake in a task of its own, at most 256 at once, with 10 s to
-finish (the same 10 s bounds the first byte of a `permissive` listener), and queues at most 1,024 handshaken connections; an
-accept error backs off 50 ms. It offers ALPN `h2` then `http/1.1` and issues stateless session tickets, keeping no session
-state. A client keeps at most 32 idle connections to a peer, pings every 20 s with a 10 s timeout (idle connections too; an API server's placement connections every 10 s with a 5 s
+**Listener and client bounds.** A TLS listener does the work of at most 256 handshakes at once, and a connection takes one of those
+places only when its first message is whole: a peer that sends nothing keeps no other from its handshake. Up to 4,096 connections wait for that
+message (or for the first byte at a `permissive` listener), each 5 s at most; the handshake then has 3 s. An address has at most 64
+connections that are not handshaken, 1,024 at a node's data plane, whose peers each stand for many clients; one more is closed. At most 1,024
+handshaken connections are queued, and an accept error backs off 50 ms. The certificate is chosen after the first message, so a renewed one is
+used at once. The listener offers ALPN `h2` then `http/1.1` and issues stateless session tickets, keeping no session
+state. A client bounds a dial as a whole, TCP connect and TLS handshake
+together (10 s, with at most 1 s for the connect; the public ingress takes its own connect bound for both), keeps at most 32 idle connections to a peer, pings every 20 s with a 10 s timeout (idle connections too; an API server's placement connections every 10 s with a 5 s
 timeout), and speaks TLS 1.3 only.
 
 **No Nagle on a relay.** Every accepted connection of the owner ingress, the public ingress and every internal TLS listener,
@@ -139,4 +200,5 @@ route, and a ticket never on a control route.
 | The two hardware threads of a core are shared between VMs | The host's SMT setting is the operator's |
 | A hardened or sandboxed process has no Landlock ruleset in the guest; a workspace view is reachable to a guest user who knows its ID | Known |
 | The nodes of a cluster trust each other for artifact reads | Known ([contracts/peer-transport.md](../contracts/peer-transport.md#provider-authorization)) |
+| Sandboxes that one person opens by path URLs share a browser origin: a page of one reads what another answers, and uses its ticket | `browser_domain` gives each port of each sandbox an origin of its own ([control-plane/ingress.md](../control-plane/ingress.md#origins)) |
 | No security review of the sentry or its kernel patch | The VM remains the boundary |

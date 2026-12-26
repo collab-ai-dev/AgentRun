@@ -12,13 +12,16 @@ pub struct TemplateDistribution {
     pub flat_disk: bool,
     #[serde(rename = "flat_memory")]
     pub flat_memory: bool,
-    /// The nodes that hold each level.
+    /// The nodes the distribution asks; 0 once withdrawn.
+    #[serde(rename = "wanted_nodes")]
+    pub wanted_nodes: u32,
+    /// How many nodes hold each level.
     #[serde(rename = "holders")]
     pub holders: Vec<models::DistributionHolders>,
     #[serde(rename = "flat_disk_nodes")]
-    pub flat_disk_nodes: Vec<String>,
+    pub flat_disk_nodes: u32,
     #[serde(rename = "flat_memory_nodes")]
-    pub flat_memory_nodes: Vec<String>,
+    pub flat_memory_nodes: u32,
 }
 
 impl TemplateDistribution {
@@ -26,14 +29,16 @@ impl TemplateDistribution {
         level: Option<models::DistributionLevel>,
         flat_disk: bool,
         flat_memory: bool,
+        wanted_nodes: u32,
         holders: Vec<models::DistributionHolders>,
-        flat_disk_nodes: Vec<String>,
-        flat_memory_nodes: Vec<String>,
+        flat_disk_nodes: u32,
+        flat_memory_nodes: u32,
     ) -> TemplateDistribution {
         TemplateDistribution {
             level,
             flat_disk,
             flat_memory,
+            wanted_nodes,
             holders,
             flat_disk_nodes,
             flat_memory_nodes,

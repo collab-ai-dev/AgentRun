@@ -1675,7 +1675,20 @@ impl LocalAssembly {
                 mode: image_mode,
             });
         }
-        let image = checkpoint.join(&self.settings.memory_file);
+        let own = checkpoint.join(&self.settings.memory_file);
+        // A closure fetched without a served record holds its whole memory in the file its chain
+        // stands for, which is the base's where the checkpoint was taken as layers. The base of
+        // any other checkpoint is not its memory without the layers its hold keeps.
+        let base = checkpoint.join(MEMORY_BASE);
+        let image = if served.is_none()
+            && crate::entry::remote::is_fetched_closure(checkpoint)
+            && !own.is_file()
+            && base.is_file()
+        {
+            base
+        } else {
+            own
+        };
         // A chain over a template pushed here: the part's device presents the template's
         // generations as the device below it.
         if let Some(part) = part {
@@ -2793,16 +2806,15 @@ impl LocalAssembly {
             .parent()
             .ok_or_else(|| invalid("a memory writer has no directory"))?;
         let base_data = self.memory_base_data(dir, writer)?;
-        if fs::symlink_metadata(hold.dir().join(&head)).is_err() {
+        let held = capture.form == agentrun_vmm_driver::CaptureForm::Held;
+        let sealed_now = fs::symlink_metadata(hold.dir().join(&head)).is_err();
+        let mut planned = None;
+        if sealed_now {
             if !is_sealed(writer).map_err(chain_error("read a memory writer"))? {
                 // A fold made while the guest ran takes the place of the layers it folds, then
                 // the plan keeps the chain's runs within the cap.
                 self.place_memory_fold(dir)?;
-                let join = if capture.form == agentrun_vmm_driver::CaptureForm::Held {
-                    0
-                } else {
-                    runs::JOIN_PAGES
-                };
+                let join = if held { 0 } else { runs::JOIN_PAGES };
                 // The pages the guest gave back are marked owned zero, or go back to the
                 // base where the chain is above its cap.
                 let block = agentrun_cow::delta::BLOCK;
@@ -2812,7 +2824,7 @@ impl LocalAssembly {
                     .map(|range| range.start.div_ceil(block)..range.end / block)
                     .filter(|range| !range.is_empty())
                     .collect();
-                self.plan_memory(dir, writer, &base_data, join, &given_back)?;
+                planned = self.plan_memory(dir, writer, &base_data, join, &given_back)?;
             }
             let mut updater = NodeUpdater {
                 writer: writer.to_path_buf(),
@@ -2823,8 +2835,28 @@ impl LocalAssembly {
             hold.link_paused(dir, MEMORY_WRITER, &head)
                 .map_err(chain_error("hold a memory chain"))?;
         }
-        self.fold_memory_at_the_limit(hold, &head)
+        let folds = self
+            .fold_memory_at_the_limit(hold, &head)
             .map_err(chain_error("fold a memory chain"))?;
+        if held && sealed_now {
+            // What the guest's stop has left to send.
+            let layer = hold.dir().join(&head);
+            let sealed_bytes = fs::metadata(&layer).map_or(0, |meta| {
+                std::os::unix::fs::MetadataExt::blocks(&meta) * 512
+            });
+            let generations = hold.chain(&head).map_or(0, |chain| chain.sealed().len());
+            tracing::info!(
+                artifact = %name,
+                sealed_bytes,
+                join_pages = planned.as_ref().map_or(0, runs::RunPlan::joined_pages),
+                runs = planned.as_ref().map(|plan| plan.runs),
+                // Above the cap the seal copies pages to come down to it, whatever the join.
+                runs_unmerged = planned.as_ref().map(|plan| plan.merged_from),
+                generations,
+                folds,
+                "a handoff's memory is sealed"
+            );
+        }
         let (table, _, _) = runs::of_chain(hold.dir(), &head, Some(base_data.as_slice()))
             .map_err(chain_error("derive a run table"))?;
         let bytes = table.encode().map_err(|error| invalid(error.to_string()))?;
@@ -2848,11 +2880,13 @@ impl LocalAssembly {
     /// Folds a hold's memory chain once it is `MAX_LAYERS` deep, so the next restore's writer
     /// stands on it: the local layers above the newest remote part (or filled part), folded by
     /// the hold's tiers. Nothing a VMM maps changes: the folds replace names in the hold only.
-    fn fold_memory_at_the_limit(&self, hold: &Hold, head: &str) -> agentrun_chains::Result<()> {
+    /// Answers how many folds it made.
+    fn fold_memory_at_the_limit(&self, hold: &Hold, head: &str) -> agentrun_chains::Result<usize> {
         let mut chain = hold.chain(head)?;
         if chain.sealed().len() < MAX_LAYERS {
-            return Ok(());
+            return Ok(0);
         }
+        let mut folds = 0;
         let local = local_layers(&chain);
         let levels: Vec<u8> = chain.sealed()[..local].iter().map(|s| s.level()).collect();
         for window in self.settings.fold.plan(&levels) {
@@ -2862,9 +2896,10 @@ impl LocalAssembly {
                 &chain,
                 window,
             )?;
+            folds += 1;
             chain = hold.chain(head)?;
         }
-        Ok(())
+        Ok(folds)
     }
 
     /// The data blocks of the memory base a writer in `dir` stands on; a device base is all
@@ -2923,12 +2958,12 @@ impl LocalAssembly {
         base: &[std::ops::Range<u64>],
         join: u64,
         given_back: &[std::ops::Range<u64>],
-    ) -> Result<(), BoxError> {
+    ) -> Result<Option<runs::RunPlan>, BoxError> {
         // A served memory device ends with the VMM: the pages only it holds are read from the
         // closure again, never copied into the layer.
         if memory_on_device(dir) {
             tracing::debug!(dir = %dir.display(), "a memory chain over a served device is sealed unplanned");
-            return Ok(());
+            return Ok(None);
         }
         let chain = DiskChain::from_writer(dir, MEMORY_WRITER)
             .map_err(chain_error("read a memory chain"))?;
@@ -2943,7 +2978,7 @@ impl LocalAssembly {
             fs::symlink_metadata(dir.join(agentrun_cow::part_device_name(part))).is_err()
         }) {
             tracing::debug!(dir = %dir.display(), "a memory chain over a part with no device is sealed unplanned");
-            return Ok(());
+            return Ok(None);
         }
         let below =
             agentrun_chains::index::maps(&chain).map_err(chain_error("read a chain's maps"))?;
@@ -3006,10 +3041,11 @@ impl LocalAssembly {
         tracing::debug!(
             dir = %dir.display(),
             runs = planned.runs,
-            copied = planned.copy.iter().map(|range| range.end - range.start).sum::<u64>(),
+            merged_from = planned.merged_from,
+            copied = planned.joined_pages(),
             "a memory layer's runs planned"
         );
-        Ok(())
+        Ok(Some(planned))
     }
 
     /// Lays out a published disk under its closure's directory: the image, one sealed delta of
@@ -3690,6 +3726,45 @@ impl StartAssembly for LocalAssembly {
             .as_ref()
             .map(|served| served.running_closures())
             .unwrap_or_default()
+    }
+
+    fn standing_closures(&self) -> Result<Vec<(String, ServedClosure)>, BoxError> {
+        let mut seen = std::collections::HashSet::new();
+        let mut closures = Vec::new();
+        for root in self.shards.roots() {
+            let vms = root.vms();
+            let entries = match fs::read_dir(&vms) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(io_error("read the VM directories", &vms)(error)),
+            };
+            for entry in entries {
+                let entry = entry.map_err(io_error("read the VM directories", &vms))?;
+                // A run's name is a link to the directory of the process it took.
+                if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                    continue;
+                }
+                let path = entry.path().join(SERVED_CLOSURE);
+                let bytes = match fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(io_error("read a VM's served record", &path)(error)),
+                };
+                // The runs of one checkpoint stand on one closure.
+                if !seen.insert(agentrun_identity::ObjectDigest::of_bytes(&bytes)) {
+                    continue;
+                }
+                let closure = serde_json::from_slice(&bytes).map_err(|error| {
+                    boxed(EngineError::HolderUnreadable {
+                        who: format!("the served record {}", path.display()),
+                        reason: error.to_string(),
+                        location: snafu::location!(),
+                    })
+                })?;
+                closures.push((entry.file_name().to_string_lossy().into_owned(), closure));
+            }
+        }
+        Ok(closures)
     }
 
     fn record_over(&self, sandbox: SandboxId, closure: Option<ServedClosure>) {

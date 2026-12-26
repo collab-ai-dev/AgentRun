@@ -1,13 +1,18 @@
 //! An ext4 filesystem read in user space through a byte source, with no mount: the superblock,
-//! the group descriptors, inodes, extent trees, directories (linear and hashed alike: a hashed
-//! directory's index blocks read as empty entries), extended attributes in the inode and in
-//! their block, and symbolic links.
+//! the group descriptors, inodes, extent trees and the older map of indirect blocks, directories
+//! (linear and hashed alike: a hashed directory's index blocks read as empty entries), extended
+//! attributes in the inode and in their block, and symbolic links.
 //!
 //! It reads the one profile a template's writable disk has (4,096-byte blocks, `FILETYPE`,
-//! extents, and the features of [`crate::EXT4_ACCEPTED_INCOMPAT`]); an inode of inline data, an
-//! attribute value in an inode of its own, and a file mapped by indirect blocks are refused.
-//! Every read is bounded by the filesystem's own counts: an inode number past the inode count,
-//! a block past the block count, an extent tree deeper than 5 levels.
+//! and the features of [`crate::EXT4_ACCEPTED_INCOMPAT`]); an inode of inline data and an
+//! attribute value in an inode of its own are refused. An ACL is answered as the kernel's calls
+//! show it, and not in the shorter form ext4 stores.
+//!
+//! **A guest writes its disk as it likes**, so nothing the disk says is taken for granted: an
+//! inode number past the inode count, a block past the block count, a tree deeper than 5 levels,
+//! extents out of their order, a name no path can hold. A tree whose nodes name one block many
+//! times would stand for more blocks than any disk has: what an inode maps, its tree's own blocks
+//! included, is counted against the blocks of the disk.
 
 use std::collections::BTreeMap;
 
@@ -34,6 +39,14 @@ const FLAG_INLINE_DATA: u32 = 0x1000_0000;
 const MAX_LINK: u64 = 4096;
 /// The most attribute bytes an inode holds.
 const MAX_XATTR_BYTES: u64 = 64 << 10;
+/// The most bytes of one directory.
+const MAX_DIR_BYTES: u64 = 256 << 20;
+/// The smallest and the largest group descriptor.
+const DESC_BYTES: std::ops::RangeInclusive<u32> = 32..=1024;
+/// The inode's direct blocks in the map of indirect blocks.
+const DIRECT_BLOCKS: usize = 12;
+/// The most entries of an ACL.
+const MAX_ACL_ENTRIES: usize = 4096;
 
 fn le16(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([bytes[at], bytes[at + 1]])
@@ -158,8 +171,20 @@ impl<S: ByteSource> Ext4Reader<S> {
         } else {
             32
         };
-        if inodes_per_group == 0 || blocks_per_group == 0 || inode_size < 128 {
+        if inodes_per_group == 0 || blocks_per_group == 0 {
             return refuse("an ext4 disk", "a superblock of no group");
+        }
+        if !inode_size.is_power_of_two() || !(128..=sb.block_size).contains(&inode_size) {
+            return refuse("an ext4 disk", format!("inodes of {inode_size} bytes"));
+        }
+        if !DESC_BYTES.contains(&desc_size) {
+            return refuse("an ext4 disk", format!("descriptors of {desc_size} bytes"));
+        }
+        if sb.blocks > source.len() / u64::from(sb.block_size) {
+            return refuse(
+                "an ext4 disk",
+                format!("{} blocks in {} bytes", sb.blocks, source.len()),
+            );
         }
         let first_data_block = le32(&raw, 0x14);
         let groups = sb
@@ -182,7 +207,8 @@ impl<S: ByteSource> Ext4Reader<S> {
         &self.sb
     }
 
-    fn block_size(&self) -> u64 {
+    /// The bytes of a block.
+    pub fn block_size(&self) -> u64 {
         u64::from(self.sb.block_size)
     }
 
@@ -210,6 +236,9 @@ impl<S: ByteSource> Ext4Reader<S> {
         let mut table = u64::from(le32(&desc, 0x8));
         if self.desc_size >= 64 {
             table |= u64::from(le32(&desc, 0x28)) << 32;
+        }
+        if table >= self.sb.blocks {
+            return refuse("an ext4 disk", "an inode table past the disk's end");
         }
         let at = table * self.block_size()
             + u64::from(index % self.inodes_per_group) * u64::from(self.inode_size);
@@ -259,24 +288,32 @@ impl<S: ByteSource> Ext4Reader<S> {
         self.inode(ROOT_INO)
     }
 
-    /// Every extent of an inode's data, by logical block.
+    /// Every extent of an inode's data, by logical block, none over another.
     pub fn extents(&self, inode: &Ext4Inode) -> Result<Vec<Extent>> {
+        let mut left = self.sb.blocks;
+        self.extents_within(inode, &mut left)
+    }
+
+    /// [`Ext4Reader::extents`], each block that the inode maps or its tree is made of taken from
+    /// `left`.
+    pub(crate) fn extents_within(&self, inode: &Ext4Inode, left: &mut u64) -> Result<Vec<Extent>> {
         if inode.flags & FLAG_INLINE_DATA != 0 {
             return refuse("an ext4 inode", "inline data");
         }
+        let mut map = Map {
+            extents: Vec::new(),
+            left,
+            blocks: self.sb.blocks,
+        };
         if inode.flags & FLAG_EXTENTS == 0 {
-            if inode.block.iter().all(|&b| b == 0) {
-                return Ok(Vec::new());
-            }
-            return refuse("an ext4 inode", "a file mapped by indirect blocks");
+            self.walk_indirect(inode, &mut map)?;
+        } else {
+            self.walk_extents(&inode.block, MAX_DEPTH + 1, &mut map)?;
         }
-        let mut out = Vec::new();
-        self.walk_extents(&inode.block, MAX_DEPTH + 1, &mut out)?;
-        out.sort_by_key(|extent| extent.logical);
-        Ok(out)
+        Ok(map.extents)
     }
 
-    fn walk_extents(&self, node: &[u8], depth_left: u16, out: &mut Vec<Extent>) -> Result<()> {
+    fn walk_extents(&self, node: &[u8], depth_left: u16, map: &mut Map<'_>) -> Result<()> {
         if node.len() < 12 || le16(node, 0) != EXTENT_MAGIC {
             return refuse("an ext4 inode", "an extent node without its magic");
         }
@@ -288,27 +325,69 @@ impl<S: ByteSource> Ext4Reader<S> {
         for i in 0..entries {
             let at = 12 + 12 * i;
             if depth == 0 {
-                let logical = u64::from(le32(node, at));
                 let raw_len = le16(node, at + 4);
                 let (len, unwritten) = if raw_len > 32_768 {
                     (raw_len - 32_768, true)
                 } else {
                     (raw_len, false)
                 };
-                let physical =
-                    (u64::from(le16(node, at + 6)) << 32) | u64::from(le32(node, at + 8));
-                out.push(Extent {
-                    logical,
+                map.add(Extent {
+                    logical: u64::from(le32(node, at)),
                     len: u64::from(len),
-                    physical,
+                    physical: (u64::from(le16(node, at + 6)) << 32) | u64::from(le32(node, at + 8)),
                     unwritten,
-                });
+                })?;
             } else {
                 let child = u64::from(le32(node, at + 4)) | (u64::from(le16(node, at + 8)) << 32);
+                map.take(1)?;
                 let mut block = vec![0u8; self.block_size() as usize];
                 self.read_block(child, &mut block)?;
-                self.walk_extents(&block, depth, out)?;
+                self.walk_extents(&block, depth, map)?;
             }
+        }
+        Ok(())
+    }
+
+    /// The map of a file made without extents: 12 blocks named in the inode, then a block of
+    /// names, one of blocks of names, and one of those.
+    fn walk_indirect(&self, inode: &Ext4Inode, map: &mut Map<'_>) -> Result<()> {
+        let mut logical = 0u64;
+        for i in 0..DIRECT_BLOCKS + 3 {
+            let block = u64::from(le32(&inode.block, 4 * i));
+            let level = (i + 1).saturating_sub(DIRECT_BLOCKS) as u32;
+            self.walk_names(block, level, &mut logical, map)?;
+        }
+        Ok(())
+    }
+
+    /// Maps what `block` names at `level` blocks of names above the data, from `logical` on.
+    fn walk_names(
+        &self,
+        block: u64,
+        level: u32,
+        logical: &mut u64,
+        map: &mut Map<'_>,
+    ) -> Result<()> {
+        let names = self.block_size() / 4;
+        if block == 0 {
+            *logical += names.pow(level);
+            return Ok(());
+        }
+        if level == 0 {
+            map.add(Extent {
+                logical: *logical,
+                len: 1,
+                physical: block,
+                unwritten: false,
+            })?;
+            *logical += 1;
+            return Ok(());
+        }
+        map.take(1)?;
+        let mut named = vec![0u8; self.block_size() as usize];
+        self.read_block(block, &mut named)?;
+        for i in 0..names as usize {
+            self.walk_names(u64::from(le32(&named, 4 * i)), level - 1, logical, map)?;
         }
         Ok(())
     }
@@ -324,45 +403,41 @@ impl<S: ByteSource> Ext4Reader<S> {
     ) -> Result<()> {
         let block_size = self.block_size();
         buf.fill(0);
-        let mut done = 0usize;
-        while done < buf.len() {
-            let at = offset + done as u64;
-            if at >= inode.size {
+        let end = inode.size.min(offset.saturating_add(buf.len() as u64));
+        let mut at = offset;
+        // The first extent that ends past the offset; those after it follow in their order.
+        let first = extents.partition_point(|e| (e.logical + e.len) * block_size <= offset);
+        for extent in &extents[first..] {
+            let starts = extent.logical * block_size;
+            at = at.max(starts);
+            if at >= end {
                 break;
             }
-            let logical = at / block_size;
-            let within = at % block_size;
-            let want = (block_size - within)
-                .min((buf.len() - done) as u64)
-                .min(inode.size - at) as usize;
-            let mapped = extents
-                .iter()
-                .find(|extent| logical >= extent.logical && logical < extent.logical + extent.len);
-            if let Some(extent) = mapped.filter(|extent| !extent.unwritten) {
-                let physical = extent.physical + (logical - extent.logical);
-                if physical >= self.sb.blocks {
-                    return refuse("an ext4 inode", "an extent past the disk's end");
-                }
-                read(
-                    &self.source,
-                    physical * block_size + within,
-                    &mut buf[done..done + want],
-                )?;
+            let upto = end.min(starts + extent.len * block_size);
+            if !extent.unwritten {
+                let from = extent.physical * block_size + (at - starts);
+                let piece = (at - offset) as usize..(upto - offset) as usize;
+                read(&self.source, from, &mut buf[piece])?;
             }
-            done += want;
+            at = upto;
         }
         Ok(())
     }
 
     /// The whole data of an inode, at most `limit` bytes.
     pub fn read_all(&self, inode: &Ext4Inode, limit: u64) -> Result<Vec<u8>> {
+        let mut left = self.sb.blocks;
+        self.read_all_within(inode, limit, &mut left)
+    }
+
+    fn read_all_within(&self, inode: &Ext4Inode, limit: u64, left: &mut u64) -> Result<Vec<u8>> {
         if inode.size > limit {
             return refuse(
                 "an ext4 inode",
                 format!("data past its bound of {limit} bytes"),
             );
         }
-        let extents = self.extents(inode)?;
+        let extents = self.extents_within(inode, left)?;
         let mut out = vec![0u8; inode.size as usize];
         self.read_at(inode, &extents, 0, &mut out)?;
         Ok(out)
@@ -370,10 +445,26 @@ impl<S: ByteSource> Ext4Reader<S> {
 
     /// A directory's entries, without `.` and `..`, by name.
     pub fn read_dir(&self, inode: &Ext4Inode) -> Result<Vec<Ext4DirEntry>> {
+        let mut left = self.sb.blocks;
+        self.read_dir_within(inode, &mut left)
+    }
+
+    /// [`Ext4Reader::read_dir`], the directory's blocks taken from `left`.
+    pub(crate) fn read_dir_within(
+        &self,
+        inode: &Ext4Inode,
+        left: &mut u64,
+    ) -> Result<Vec<Ext4DirEntry>> {
         if !inode.is_dir() {
             return refuse("an ext4 inode", "a listing of no directory");
         }
-        let extents = self.extents(inode)?;
+        if inode.size > MAX_DIR_BYTES {
+            return refuse(
+                "an ext4 directory",
+                format!("{} bytes, more than {MAX_DIR_BYTES}", inode.size),
+            );
+        }
+        let extents = self.extents_within(inode, left)?;
         let block_size = self.block_size();
         let blocks = inode.size.div_ceil(block_size);
         let mut out = BTreeMap::new();
@@ -390,6 +481,9 @@ impl<S: ByteSource> Ext4Reader<S> {
                 }
                 if ino != 0 {
                     let name = block[at + 8..at + 8 + name_len].to_vec();
+                    if name.is_empty() || name.iter().any(|&b| b == b'/' || b == 0) {
+                        return refuse("an ext4 directory", "a name that no path can hold");
+                    }
                     if name != b"." && name != b".." {
                         if ino > self.sb.inodes {
                             return refuse("an ext4 directory", "an entry past the inode count");
@@ -408,13 +502,19 @@ impl<S: ByteSource> Ext4Reader<S> {
 
     /// A symbolic link's target.
     pub fn read_link(&self, inode: &Ext4Inode) -> Result<Vec<u8>> {
+        let mut left = self.sb.blocks;
+        self.read_link_within(inode, &mut left)
+    }
+
+    /// [`Ext4Reader::read_link`], the target's block taken from `left`.
+    pub(crate) fn read_link_within(&self, inode: &Ext4Inode, left: &mut u64) -> Result<Vec<u8>> {
         if inode.size > MAX_LINK {
             return refuse("an ext4 symbolic link", "a target past 4,096 bytes");
         }
         if inode.flags & FLAG_EXTENTS == 0 && inode.size < 60 {
             return Ok(inode.block[..inode.size as usize].to_vec());
         }
-        self.read_all(inode, MAX_LINK)
+        self.read_all_within(inode, MAX_LINK, left)
     }
 
     /// The inode's extended attributes by full name: those in its body, then its block's.
@@ -433,6 +533,80 @@ impl<S: ByteSource> Ext4Reader<S> {
         }
         Ok(out)
     }
+}
+
+/// What an inode maps as its tree is walked.
+struct Map<'a> {
+    extents: Vec<Extent>,
+    /// The blocks that may still be found.
+    left: &'a mut u64,
+    /// The blocks of the disk.
+    blocks: u64,
+}
+
+impl Map<'_> {
+    /// Takes `blocks` from those that are left.
+    fn take(&mut self, blocks: u64) -> Result<()> {
+        match self.left.checked_sub(blocks) {
+            Some(left) => *self.left = left,
+            None => return refuse("an ext4 disk", "inodes of more blocks than the disk has"),
+        }
+        Ok(())
+    }
+
+    /// Adds the next extent, joined to the last where it goes on from it.
+    fn add(&mut self, extent: Extent) -> Result<()> {
+        let next = self.extents.last().map_or(0, |e| e.logical + e.len);
+        if extent.len == 0 || extent.logical < next {
+            return refuse("an ext4 inode", "extents out of their order");
+        }
+        if extent.physical + extent.len > self.blocks {
+            return refuse("an ext4 inode", "an extent past the disk's end");
+        }
+        self.take(extent.len)?;
+        if let Some(last) = self.extents.last_mut()
+            && extent.logical == next
+            && extent.physical == last.physical + last.len
+            && extent.unwritten == last.unwritten
+        {
+            last.len += extent.len;
+        } else {
+            self.extents.push(extent);
+        }
+        Ok(())
+    }
+}
+
+/// An ACL as ext4 stores it (version 1, an ID only where an entry names one) in the form that the
+/// kernel's calls show and other filesystems store (version 2, 8 bytes for each entry).
+fn acl_of_disk(stored: &[u8]) -> Result<Vec<u8>> {
+    /// The tags of an entry that names a user or a group.
+    const NAMED: [u16; 2] = [0x02, 0x08];
+    /// The tags of the owner, the owning group, the mask and the others.
+    const UNNAMED: [u16; 4] = [0x01, 0x04, 0x10, 0x20];
+    let malformed = || refuse("an ext4 attribute", "a malformed ACL");
+    if stored.len() < 4 || le32(stored, 0) != 1 {
+        return malformed();
+    }
+    let mut out = 2u32.to_le_bytes().to_vec();
+    let mut at = 4;
+    while at < stored.len() {
+        if stored.len() - at < 4 || out.len() >= 4 + 8 * MAX_ACL_ENTRIES {
+            return malformed();
+        }
+        let tag = le16(stored, at);
+        out.extend_from_slice(&stored[at..at + 4]);
+        at += 4;
+        if NAMED.contains(&tag) && stored.len() - at >= 4 {
+            out.extend_from_slice(&stored[at..at + 4]);
+            at += 4;
+        } else if UNNAMED.contains(&tag) {
+            out.extend_from_slice(&u32::MAX.to_le_bytes());
+        } else {
+            return malformed();
+        }
+    }
+    Ok(out)
 }
 
 /// Parses attribute entries from `entries`; each value's offset counts from `values`' start.
@@ -469,7 +643,12 @@ fn parse_xattrs(entries: &[u8], values: &[u8], out: &mut BTreeMap<Vec<u8>, Vec<u
         if total > MAX_XATTR_BYTES {
             return refuse("an ext4 attribute", "attributes past their bound");
         }
-        if !prefix.is_empty() {
+        if matches!(index, 2 | 3) {
+            if !suffix.is_empty() {
+                return refuse("an ext4 attribute", "an ACL with a name of its own");
+            }
+            out.insert(prefix.to_vec(), acl_of_disk(value)?);
+        } else if !prefix.is_empty() {
             let mut name = prefix.to_vec();
             name.extend_from_slice(suffix);
             out.insert(name, value.to_vec());

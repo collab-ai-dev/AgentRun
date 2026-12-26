@@ -174,7 +174,10 @@ fn a_trial_is_one_at_a_time_and_spaced() {
     assert!(entry.trial_out());
     assert_eq!(entry.gate(at(10)), Gate::Shut);
     assert!(!entry.take_trial(at(10)));
-    entry.end_trial();
+    // The end of an earlier trial is not this one's.
+    assert!(!entry.end_trial(at(5)));
+    assert!(entry.trial_out());
+    assert!(entry.end_trial(at(0)));
     // A second has not passed since the last trial.
     assert!(!entry.take_trial(at(500)));
     assert!(entry.take_trial(at(1_000)));

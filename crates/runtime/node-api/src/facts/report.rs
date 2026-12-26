@@ -24,9 +24,10 @@ use agentrun_fact_wire::{TENANT_ORDINALS, WARM_KEY_ORDINALS};
 use agentrun_identity::TenantId;
 use agentrun_launch::{Charge, PressureLevel};
 use agentrun_node::{
-    CHECKPOINT_KIND, DrainProgress, Engine, HostStanding, PlacementActor, RoomStanding,
+    CHECKPOINT_KIND, DrainProgress, Engine, HostStanding, METRICS, ReportKind, RoomStanding,
     SNAPSHOT_KIND,
 };
+use agentrun_placement_actor::PlacementActor;
 use agentrun_scheduling::{SharedMap, standard_catalog};
 use agentrun_vmm_driver::Driver;
 use ahash::AHashMap;
@@ -521,29 +522,44 @@ fn warm_counts<D: Driver + 'static>(engine: &Engine<D>) -> BTreeMap<(TenantId, S
         .collect()
 }
 
-/// The checkpoints whose memory the node holds decoded: those it sealed, each under its own
-/// directory.
+/// The checkpoints whose memory the node holds decoded, by ID, and whether an execution maps it:
+/// those with a flat image, the one restored last first, then those the node sealed, each under
+/// its own directory. Of more than a node may state, the first.
 fn held_images<D: Driver + 'static>(engine: &Engine<D>) -> Result<Vec<(String, bool)>> {
     let rows = engine
         .store()
         .node()
         .read(|view| view.artifacts())
         .context(StoreSnafu)?;
-    let mut held: Vec<_> = rows
+    let mut sealed: Vec<_> = rows
         .into_iter()
         .filter(|row| row.kind == CHECKPOINT_KIND || row.kind == SNAPSHOT_KIND)
         .map(|row| (Reverse(row.created_at_ms), row.artifact_id))
         .collect();
-    // Of more than a node may state, the newest.
-    held.sort_unstable();
-    held.truncate(IMAGES);
-    let mut images: Vec<(String, bool)> = held
-        .into_iter()
-        .map(|(_, artifact)| (artifact.to_string(), false))
-        .collect();
-    images.sort();
-    images.dedup();
-    Ok(images)
+    sealed.sort_unstable();
+    let decoded = engine.decoded_checkpoints();
+    Ok(first_images(
+        decoded
+            .into_iter()
+            .map(|(artifact, mapped)| (artifact.to_string(), mapped))
+            .chain(
+                sealed
+                    .into_iter()
+                    .map(|(_, artifact)| (artifact.to_string(), false)),
+            ),
+    ))
+}
+
+/// The first [`IMAGES`] checkpoints of `held`, each once, by ID.
+fn first_images(held: impl IntoIterator<Item = (String, bool)>) -> Vec<(String, bool)> {
+    let mut images = std::collections::BTreeMap::new();
+    for (artifact, mapped) in held {
+        if images.len() == IMAGES {
+            break;
+        }
+        images.entry(artifact).or_insert(mapped);
+    }
+    images.into_iter().collect()
 }
 
 fn pressure(level: PressureLevel) -> facts::Pressure {
@@ -673,13 +689,26 @@ impl StateEncoder {
         full: bool,
         ordinals: &mut TenantOrdinals,
     ) -> Result<facts::StateReport> {
-        if let Ok(report) = self.encode(published, full, ordinals) {
-            return Ok(report);
-        }
-        ordinals.clear();
-        self.warm_keys.clear();
-        let mut report = self.encode(published, true, ordinals)?;
-        report.tenants_reset = true;
+        let report = match self.encode(published, full, ordinals) {
+            Ok(report) => report,
+            Err(_) => {
+                ordinals.clear();
+                self.warm_keys.clear();
+                facts::StateReport {
+                    tenants_reset: true,
+                    ..self.encode(published, true, ordinals)?
+                }
+            }
+        };
+        let kind = if report.base_seq == 0 {
+            ReportKind::Full
+        } else {
+            ReportKind::Change
+        };
+        METRICS
+            .stream_report_bytes
+            .with(kind)
+            .observe(prost::Message::encoded_len(&report) as u64);
         Ok(report)
     }
 
@@ -860,6 +889,7 @@ fn holdings_section(old: Option<&Vitals>, vitals: &Vitals) -> Option<facts::Hold
     let mut section = facts::HoldingsSection {
         revision: now.revision,
         digest: vitals.holdings_digest,
+        cut: now.cut,
         ..facts::HoldingsSection::default()
     };
     for (template, holding) in &now.templates {

@@ -22,8 +22,8 @@ use snafu::ResultExt;
 use crate::error::{IoSnafu, Result, StatusSnafu, TaskSnafu, config};
 use crate::key::check_origin_id;
 use crate::origin::{
-    CompleteOutcome, DeleteOutcome, ListPage, ListedObject, ObjectMeta, PartInfo, PutOutcome,
-    RangeStream, ReadBounds, UploadSettings,
+    CompleteOutcome, DeleteOutcome, ListFrom, ListPage, ListedObject, ObjectMeta, PartInfo,
+    PutOutcome, RangeStream, ReadBounds, UploadSettings,
 };
 
 /// The directory of open uploads.
@@ -370,9 +370,10 @@ impl DirectoryOrigin {
     }
 
     /// One page of the keys under `prefix`, after `token` (the last key of the page before).
-    pub async fn list(&self, prefix: &str, token: Option<&str>) -> Result<ListPage> {
+    pub async fn list(&self, prefix: &str, from: Option<ListFrom<'_>>) -> Result<ListPage> {
         let prefix = prefix.to_owned();
-        let token = token.map(str::to_owned);
+        // A page's token is the last key of the one before.
+        let token = from.map(|(ListFrom::Page(key) | ListFrom::After(key))| key.to_owned());
         self.blocking(move |inner| {
             let mut keys = Vec::new();
             collect_keys(&inner.root, "", &mut keys)?;

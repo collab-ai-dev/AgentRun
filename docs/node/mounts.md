@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Directories whose data lives outside a guest's root: declarations, snapshot policy, delivery by data semantics, backend support, providers and sessions, the mount ledger, the create flow, which start may carry mounts, capture eligibility, checkpoints with live filesystems, scratch disks, live mounts and their remount generations, teardown, reconciliation at start, invariants, failures and settings |
 | Owner area | node |
 | Depends on | [node/store.md](store.md), [node/network/egress-workers.md](network/egress-workers.md#forwards), [guest/linux-agent.md](../guest/linux-agent.md), [node/disks/README.md](disks/README.md) |
@@ -176,7 +176,7 @@ mounts each live mount.
 | Restore of a startup checkpoint or a checkpoint | Yes | Live mounts alone; a device mount is `unsupported_combination` |
 | Warm stock build | Yes | Refused: stock is built with none |
 | Take of warm stock | As built | Live mounts alone, which the take mounts |
-| Cross-node or archived restore | Yes | The record's live mounts alone; a checkpoint whose device mounts differ fails the compatibility check |
+| Cross-node or archived restore | Yes | The record's live mounts alone, as the sandbox's record and its restore specification state them: each declaration, the capture policy and the hold budget (the scratch disks go with the checkpoint); a checkpoint whose device mounts differ fails the compatibility check |
 
 The compatibility fingerprint pins each virtio-fs device's tag, export identity, read-only flag, DAX setting and
 queue shape.
@@ -270,7 +270,7 @@ of every checkpoint.
 | Take | Before it moves stock, the node admits the create's live mounts and checks each provider's room (`no_warm` without room); after the move it takes the count, acquires the servers, opens the admission with their forwards, has the guest mount them, and commits; a failure destroys the stock |
 | Provider | An `exclusive` mount's session names its holder, so two sandboxes never share its server. A `read_only` or `shared_write` volume is served once per node to every sandbox that names it |
 | Credential | `secret_ref` names `credentials_dir/<tenant>/<ref>`: a plain file of the node's user with no group or world bits, passed in the call that starts the server over a control socket only the node's account reaches. No command line, environment, copy, log or guest holds it; an error answer is scrubbed of every credential value. The endpoint is the operator's, never the tenant's |
-| Server | A verification provider serves drills against an S3-compatible store: one daemon under `<system_dir>/mount-server` serves every live mount of the node, one NFS server per session on a loopback port, with a cache of at most `cache_max_bytes` per server. Manifests let a restart adopt both. **It is not a production provider**: it holds every credential, runs in the node's cgroup and has no fence |
+| Server | A verification provider serves drills against an S3-compatible store: one daemon under `<system_dir>/mount-server` serves every live mount of the node, one NFS server per session on a loopback port, with a cache of at most `cache_max_bytes` per server. A file is at most 10,000 upload parts of 16 MiB: a write or truncate past that answers `NFS3ERR_FBIG`, since the store would never take it and its write-back would hold up every other file's. Manifests let a restart adopt both. **It is not a production provider**: it holds every credential, runs in the node's cgroup and has no fence |
 | Limit | At most `max_mounts` live mounts per provider. A sandbox holds its count from admission to its end, paused or running, so its resume here finds room. A create past a limit is `infeasible` naming the provider, which placement remembers |
 | Transport | The guest reaches its `i`-th mount's server, in name order, at its gateway's port `2049 + i`; the egress worker forwards it ([node/network/egress-workers.md](network/egress-workers.md#forwards)) |
 | Guest | After readiness and scratch disks, the agent mounts an empty read-only `tmpfs` where none is, then the export over it: `vers=3`, `hard`, `nolock`, `noacl`, `nosharecache`, `nodev`, `nosuid`, synchronous (and read-only for a `read_only` mount). Uncached: `noac`, `lookupcache=none`. Cached: `acregmin=3,acregmax=60,acdirmin=30,acdirmax=60`, every lookup cached, `nocto`, so it may see another writer's change up to 60 s late. A cached mount that names `cache_secs` *s* (1 to 3,600) keeps an attribute up to *s*: `acregmin=min(3,s),acregmax=s,acdirmin=min(30,s),acdirmax=s`; one that names `cache_lookups: positive` caches only the names that exist (`lookupcache=positive`), so it asks the server again for a name that was not there. The node sends a bound only where the declaration names one, so an agent that knows none still mounts a mount that names none. The agent mounts as the request says, and refuses a bound of an uncached mount; which mount is cached is the node's rule |

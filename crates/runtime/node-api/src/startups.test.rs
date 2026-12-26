@@ -45,7 +45,6 @@ fn template(
     startups: Vec<internal::RegisteredStartupRef>,
 ) -> internal::RegisteredTemplateRef {
     serde_json::from_value(json!({
-        "runtime": {},
         "artifact_id": artifact_text(9),
         "manifest_digest": format!("sha256:{}", "f".repeat(64)),
         "origin": "o",

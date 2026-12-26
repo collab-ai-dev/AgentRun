@@ -9,7 +9,7 @@
 #
 # Every step is a PASS or FAIL line of <report>/summary.txt and the last line is its RESULT. A
 # failed step never stops the run; only a missing precondition does. Three steps about a template
-# that declares the disk stay in place as `not yet ported` failures, and a fourth when the node's
+# that declares the disk stay in place and are counted as unported, and a fourth when the node's
 # perf lines time no scratch phase. Timings go to timings.txt, the node's perf lines to perf.log.
 set -uo pipefail
 export LC_ALL=C
@@ -132,15 +132,8 @@ teardown() {
   acc_scratch_destroy "${firecracker}"
   acc_cgroup_tree_destroy "${report_dir}/node.log"
   acc_native_net_destroy "${report_dir}/node.log"
-  local unported
-  unported="$(acc_unported_list)"
-  [[ -n "${unported}" ]] && acc_note "RESULT not yet ported: ${unported}"
-  if (( ${ACC_FAILURES:-0} > 0 )); then
-    acc_note "RESULT ${ACC_FAILURES} step(s) failed; report in ${report_dir}"
-    exit 1
-  fi
-  acc_note "RESULT scratch disk acceptance passed; report in ${report_dir}"
-  exit 0
+  acc_result "scratch disk acceptance" "${report_dir}"
+  exit $?
 }
 
 # A run that dies before it made the scratch has nothing to tear down.
@@ -510,14 +503,16 @@ acc_note "timings: $(tr '\n' ';' < "${report_dir}/timings.txt" 2>/dev/null)"
 acc_log_plain "${report_dir}/node.log" \
   | grep -E 'perf.*(vmm_checkpoint|sandbox_restore|vmm_create|scratch_mount|scratch_unmount)' \
   > "${report_dir}/perf.log"
-# The create phase create_scratch_mount times the scratch mount on the create path alone, and the
-# live mounts are timed around it: it is reported, never read as a scratch phase.
+# The create phase create_scratch_mount times the scratch mount on the create path alone; a capture
+# and a restore time the guest's unmounts and mounts as phases of their own.
 create_phase="$(grep -oE 'create_scratch_mount=[0-9]+us' "${report_dir}/perf.log" | tr '\n' ' ')"
 [[ -n "${create_phase}" ]] && acc_note "the node's create phases: ${create_phase}"
-phases="$(grep -oE '(^|[ =])scratch_(mount|unmount)=[0-9]+us' "${report_dir}/perf.log" \
-  | sed -E 's/^[ =]//' | tr '\n' ' ')"
-if [[ -n "${phases}" ]]; then
-  acc_note "the node's scratch phases: ${phases}"
-else
-  acc_unported "the scratch phases of the node's perf lines" "the node times no scratch_mount or scratch_unmount phase"
-fi
+for phase in scratch_mount scratch_unmount; do
+  timed="$(acc_metric "$(acc_metrics_url "${node_toml}" control)/metrics" "${secrets}/control-token" \
+    "agentrun_phase_duration_seconds_count{phase=\"${phase}\"}")"
+  if (( ${timed:-0} > 0 )); then
+    acc_pass "the node timed ${timed} ${phase} phases"
+  else
+    acc_fail "the node timed no ${phase} phase"
+  fi
+done

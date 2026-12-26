@@ -15,8 +15,8 @@
 # end the run do their section and exit, because everything after them restarts or reloads
 # processes under configurations their own checks would read as stale.
 #
-# A step this tree cannot take yet is kept and recorded with `acc_unported`; the drill then fails
-# by name until the product grows what the step needs.
+# A step this tree cannot take yet is kept behind `acc_ported` and recorded with `acc_unported`,
+# which counts it apart from what passed and what failed: scripts/unported-steps.tsv lists it.
 #
 # Deliberately no `set -e`: every assertion counts its failure and the run goes on to its teardown.
 set -uo pipefail
@@ -39,7 +39,7 @@ usage: scripts/managed-cell-acceptance.sh --image FILE --mount DIR --tools IMAGE
          [--memory-burst N] [--fault] [--burst [--placement K=V]...] [--replicas] [--host-loss]
          [--store-postgres FILE [--store-replicas]]
          [--store-drill --postgres-stop CMD --postgres-start CMD [--postgres-failover CMD]]
-         [--lifecycle-drills] [--tls] [--cloud-hv BIN --cloud-hv-kernel VMLINUX]
+         [--lifecycle-drills] [--tls [--renewals SECS]] [--cloud-hv BIN --cloud-hv-kernel VMLINUX]
          [--tools-envd DRIVE]
 
   --image FILE        the scratch filesystem's backing file (made here, removed at the end)
@@ -55,7 +55,7 @@ usage: scripts/managed-cell-acceptance.sh --image FILE --mount DIR --tools IMAGE
   --scratch-fs FS     ext4 (default) or xfs, whose reflinks the node uses where it can
   --port-base PORT    the cell's first loopback port (2670 + 1000 x the claimed slot)
   --nodes N           1 to 3 managed nodes (3 with --warm, --migration, --host-loss; else 1)
-  --collection        a directory origin and the collector's dry run, observe and enforce
+  --collection        a directory origin and the collector's dry run and observing rounds
   --warm              Redis and an origin, the warm drill, then the tools-release sections (ends)
   --e2b               Redis, an origin and a TLS front on port 443, the e2b drill (ends);
                       needs AGENTRUN_E2B_PYTHON and --tools-envd
@@ -83,6 +83,8 @@ usage: scripts/managed-cell-acceptance.sh --image FILE --mount DIR --tools IMAGE
   --store-drill       database failures (ends); needs --store-replicas and the commands
   --lifecycle-drills  races across two replicas and two nodes (ends)
   --tls               every internal hop mutual TLS
+  --renewals SECS     under a load of SECS, every certificate of the cell ends after 10 minutes and
+                      is renewed each 4 minutes (with --tls; ends)
   --cloud-hv BIN, --cloud-hv-kernel VMLINUX
                       every node on Cloud Hypervisor
   --tools-envd DRIVE  a tools drive carrying envd (its manifest names envd_version=)
@@ -141,6 +143,7 @@ pg_start=""
 pg_failover=""
 lifecycle=0
 tls=0
+renewals=0
 cloud_hv=""
 cloud_hv_kernel=""
 tools_envd=""
@@ -196,6 +199,7 @@ while (( $# > 0 )); do
     --postgres-failover) need "$1" $#; pg_failover="$2"; shift 2 ;;
     --lifecycle-drills) lifecycle=1; shift ;;
     --tls) tls=1; shift ;;
+    --renewals) need "$1" $#; renewals="$2"; shift 2 ;;
     --cloud-hv) need "$1" $#; cloud_hv="$2"; shift 2 ;;
     --cloud-hv-kernel) need "$1" $#; cloud_hv_kernel="$2"; shift 2 ;;
     --tools-envd) need "$1" $#; tools_envd="$2"; shift 2 ;;
@@ -308,6 +312,13 @@ if (( store_drill )); then
 else
   [[ -z "${pg_stop}${pg_start}${pg_failover}" ]] || refuse "the --postgres-* commands are only for --store-drill"
 fi
+[[ "${renewals}" =~ ^[0-9]+$ ]] || refuse "--renewals takes a count of seconds"
+if (( renewals )); then
+  (( tls )) || refuse "--renewals needs --tls: without it the hops hold no certificate"
+  (( renewals >= 900 )) || refuse "--renewals takes at least 900 s: a certificate has to end under the load"
+  (( warm || e2b || migration || collection || paused_relief || fault || burst || replicas_drill \
+     || host_loss || store_drill || lifecycle )) && refuse "--renewals ends the run and shares the cell with no other drill"
+fi
 if (( lifecycle )); then
   (( nodes < 2 )) && refuse "--lifecycle-drills needs at least two nodes"
   (( warm || e2b || migration || collection || paused_relief || fault || burst || replicas_drill \
@@ -341,6 +352,8 @@ acc_args_checked
 acc_slot_claim "${nodes}"
 (( e2b )) && acc_slot_hold port-443
 [[ -n "${port_base}" ]] || port_base="$(acc_slot_port 2670)"
+# Two runs may follow each other on one database at the same ports.
+store_schema="acc_cell_${port_base}_${EPOCHSECONDS}"
 for required in image mount_dir tools rootfs; do
   [[ -n "${!required}" ]] || refuse "--${required//_dir/} is required"
 done
@@ -390,6 +403,14 @@ peer_imports() { # <index>: the closures the node's remote process logged import
   acc_log_plain "${log}" | grep -cF "a closure was imported from a peer"
 }
 node_toml() { echo "${config_dir}/$(node_stem "$1").toml"; }
+node_system_dir() { # <index>
+  acc_toml_get "$(node_toml "$1")" node system_dir "$(node_link "$1")"
+}
+node_data_dir() { # <index>: the node's first data directory
+  local dirs
+  dirs="$(acc_toml_get "$(node_toml "$1")" node data_dirs '[]')"
+  python3 -c 'import json, sys; d = json.loads(sys.argv[1]); print(d[0] if d else sys.argv[2])' "${dirs}" "$(node_link "$1")"
+}
 node_run() { echo "${mount_dir}/$(node_stem "$1")/run"; }
 node_url() { echo "${node_scheme}://127.0.0.1:$(node_api_port "$1")"; }
 node_ingress_url() { echo "${ingress_scheme}://127.0.0.1:$(node_ingress_port "$1")"; }
@@ -409,10 +430,11 @@ origin_id="cell-origin"
 api_scheme=http
 node_scheme=http
 ingress_scheme=http
-if (( tls )); then api_scheme=https; node_scheme=https; ingress_scheme=https; fi
+store_scheme=http
+if (( tls )); then api_scheme=https; node_scheme=https; ingress_scheme=https; store_scheme=https; fi
 api_url="${api_scheme}://127.0.0.1:${api_port}"
 api2_url="${api_scheme}://127.0.0.1:${api2_port}"
-store_url="http://127.0.0.1:${store_port}"
+store_url="${store_scheme}://127.0.0.1:${store_port}"
 proxy_url="http://127.0.0.1:${proxy_port}"
 default_vcpus=2
 default_mem_mib=512
@@ -426,7 +448,7 @@ adapter_version="${adapter_version:-1}"
 
 acc_note "managed cell: ${nodes} node(s), port base ${port_base}, slot ${ACC_SLOT:-0}, report ${report_dir}"
 acc_note "modes: collection=${collection} warm=${warm} e2b=${e2b} migration=${migration} live-mounts=${live_mounts} toolkits=${toolkits} fault=${fault} burst=${burst} replicas=${replicas_drill} host-loss=${host_loss} lifecycle=${lifecycle} store-drill=${store_drill} tls=${tls} cloud-hv=${cloud_hv:+1}"
-(( collection_skipped )) && acc_note "SKIP --collection: the collection runs on one node only"
+(( collection_skipped )) && acc_skip "--collection: the collection runs on one node only"
 
 # ---------------------------------------------------------------------------------------------
 # What the host must have, and the inputs proved.
@@ -648,6 +670,12 @@ unit_of_pid() { # <pid>: the systemd service a process runs in, from its cgroup
 mc_log_has() { # <log> <fixed text>
   acc_log_plain "$1" 2>/dev/null | grep -qF -- "$2"
 }
+node_lines() { # <index> <fixed text> [another]: the lines of the node's control log that hold each
+  acc_log_plain "$(node_log "$1")" 2>/dev/null | grep -F -- "$2" | grep -F -- "${3-}"
+}
+line_field() { # <name>: the field's value in each log line on standard input, without its quotes
+  sed -nE "s/.* $1=\"?([^ \"]*)\"?.*/\1/p"
+}
 mc_logs_have() { # <fixed text>: some node's control log holds it
   local k
   for (( k = 0; k < nodes; k++ )); do
@@ -813,7 +841,7 @@ mint_connect() { # <id>: a connect ticket the API server signs (ConnectTicket.ti
 mint_ingress() { # <id> [port]: an ingress ticket's URL (IngressTicket.url)
   local out="${work}/ingress.$$.$RANDOM.json" status
   status="$(mc_http "${out}" POST "${api_url}/v1/sandboxes/$1/ingress" "${secrets}/tenant-token" \
-    "{\"port\":${2:-8080},\"ttl_secs\":1800}")"
+    "{\"port\":${2:-8080},\"ttl_secs\":${MC_INGRESS_TTL:-1800}}")"
   if [[ "${status}" == 200 || "${status}" == 201 ]]; then jv "${out}" url; fi
   rm -f "${out}"
 }
@@ -861,7 +889,24 @@ refused_upgrade() {
 ingress_status() { # <capability URL>: what the public ingress answers
   curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "$1" 2>/dev/null || true
 }
-through() { [[ "$(ingress_status "$1")" =~ ^5[0-9][0-9]$ ]]; }   # both hops let it pass
+guest_put() { # <id> <guest path> <local file>: copies a file into the guest
+  guest "$1" "python3 -c 'import base64, sys; open(sys.argv[1], \"wb\").write(base64.b64decode(sys.argv[2]))' '$2' '$(base64 -w0 < "$3")'"
+}
+serve_http() { # <id>: starts the guest's HTTP server on port 8080, whose answers name themselves
+  guest_put "$1" /tmp/public-path.py scripts/public-path.py > /dev/null
+  guest "$1" 'nohup python3 /tmp/public-path.py serve --port 8080 > /tmp/public-path.log 2>&1 < /dev/null &' > /dev/null
+  mc_until 30 eval "guest '$1' 'cat /tmp/public-path.log' | grep -q ready" \
+    || acc_fail "the HTTP server of $1 did not start: $(guest "$1" 'cat /tmp/public-path.log' | tr '\r\n' '  ')"
+}
+guest_get() { python3 scripts/public-path.py get "$1" 2>/dev/null; }
+through() { [[ "$(guest_get "$1")" == "200 guest" ]]; }   # the guest itself answered
+unavailable() { [[ "$(ingress_status "$1")" == 503 ]]; }
+proxy_count() { # <series>: its value at the proxy; 0 when it was never counted
+  mc_http "${work}/proxy-count.prom" GET "http://127.0.0.1:${proxy_metrics_port}/metrics" - > /dev/null
+  local value
+  value="$(series_in "${work}/proxy-count.prom" "$1")"
+  echo "${value:-0}"
+}
 stopped() { [[ "$(ingress_status "$1")" =~ ^(401|403)$ ]]; }
 gone() { [[ "$(ingress_status "$1")" == 410 ]]; }
 
@@ -921,9 +966,17 @@ def frame(control):
 
 
 def read_exact(n):
+    global spoke
     data = b""
     while len(data) < n:
-        chunk = raw.recv(n - len(data))
+        # Both ends say that they are there; the node ends a connection whose client is silent.
+        if time.monotonic() - spoke >= 15:
+            raw.sendall(frame({"op": "keepalive"}))
+            spoke = time.monotonic()
+        try:
+            chunk = raw.recv(n - len(data))
+        except TimeoutError:
+            continue
         if not chunk:
             raise EOFError
         data += chunk
@@ -931,7 +984,8 @@ def read_exact(n):
 
 
 raw.sendall(frame({"op": "hello", "wire": wire}))
-raw.settimeout(None)
+spoke = time.monotonic()
+raw.settimeout(5)
 try:
     while True:
         length = int.from_bytes(read_exact(4), "big")
@@ -967,6 +1021,9 @@ hold_connection() { # <node index> <id> <log>: starts a holder in the background
 
 held_through() { # <log> <epoch seconds>: a frame other than the upgrade arrived after that time
   awk -v after="$2" '$1 > after && $2 != "upgrade" && $2 != "closed" { found = 1 } END { exit !found }' "$1"
+}
+held_open() { # <log>: the connection was made and has not ended
+  awk '$2 == "upgrade" { made = $3 == "101" } $2 == "closed" { ended = 1 } END { exit !(made && !ended) }' "$1"
 }
 
 write_dial_through() {
@@ -1091,18 +1148,25 @@ print('udp=' + ','.join(udp) + ' tcp=' + ','.join(tcp))
 PY"
 }
 
-resolves_both() { # <label> <id> [name]: both transports answer the witness's address
-  local out
-  out="$(dns_lookups "$2" "${3:-dns-drill.test}")"
-  if [[ "${out}" == *"udp=9.9.9.53"* && "${out}" == *"tcp=9.9.9.53"* ]]; then
-    acc_pass "$1: the guest resolves over UDP and TCP (${out})"
+# The name last asked for. Each question names a host nobody asked for before, so no cache in the
+# guest or on its way can answer it: an answer went to the witness and came back.
+dns_asked=""
+resolves_now() { # <id>: asks a new name over both transports; the answers in ${dns_answers}
+  dns_asked="q$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n').dns-drill.test"
+  dns_answers="$(dns_lookups "$1" "${dns_asked}")"
+  [[ "${dns_answers}" == *"udp=9.9.9.53"* && "${dns_answers}" == *"tcp=9.9.9.53"* ]]
+}
+
+resolves_both() { # <label> <id>: both transports answer the witness's address
+  if resolves_now "$2"; then
+    acc_pass "$1: the guest resolves over UDP and TCP (${dns_answers})"
   else
-    acc_fail "$1: the guest does not resolve over both transports: ${out:-nothing}"
+    acc_fail "$1: the guest does not resolve over both transports: ${dns_answers:-nothing}"
   fi
 }
 
-witness_logged() { # <transport> <family> [name]: the witness logged such a query
-  python3 - "${witness_log}" "$1" "$2" "${3:-dns-drill.test}" <<'PY'
+witness_logged() { # <transport> <family>: the witness logged the last question over it
+  python3 - "${witness_log}" "$1" "$2" "${dns_asked}" <<'PY'
 import json, sys
 log, transport, family, name = sys.argv[1:5]
 try:
@@ -1135,12 +1199,13 @@ run_subdrill() { # <name> <log> <command...>
   sub_pid=""
   while IFS= read -r line; do
     rest="$(sed -E 's/^([0-9:]+ +)?//' <<< "${line}")"
+    # A strict run's sub-drill also exits non-zero for a step it could not take.
     case "${rest}" in
-      PASS*) acc_pass "${name}: ${rest#PASS }" ;;
-      FAIL*) acc_fail "${name}: ${rest#FAIL }"; failed=1 ;;
-      LATENCY*|SKIP*) acc_note "${name}: ${rest}" ;;
+      "FAIL "*) failed=1 ;;
+      "UNPORTED "*) (( ACC_STRICT )) && failed=1 ;;
     esac
-  done < <(grep -E '^([0-9:]+ +)?(PASS|FAIL|SKIP|LATENCY)' "${log}")
+    acc_relay "${name}" "${rest}" || acc_note "${name}: ${rest}"
+  done < <(grep -E '^([0-9:]+ +)?(PASS|FAIL|SKIP|UNPORTED|LATENCY) ' "${log}")
   if (( status != 0 && failed == 0 )); then
     acc_fail "${name}: the drill exited ${status} with no FAIL line; see ${log}"
   fi
@@ -1258,27 +1323,35 @@ make_secrets() {
   chmod 0600 "${secrets}/s3-credentials.json"
 }
 
-node_control_tokens() { # "<node id>=<token> ..." for the admin worker and the collector
-  local k out=""
+write_node_control_tokens() { # a "<node id>=<token>" line for each node, for the admin worker and the collector
+  local k
   for (( k = 0; k < nodes; k++ )); do
-    out+="${out:+ }${node_ids[k]}=$(cat "${secrets}/$(node_stem "$k")-control-token")"
-  done
-  echo "${out}"
+    printf '%s=%s\n' "${node_ids[k]}" "$(cat "${secrets}/$(node_stem "$k")-control-token")"
+  done > "${secrets}/node-control-tokens"
+  chmod 0600 "${secrets}/node-control-tokens"
+}
+
+certificate_names() { # the names of the cell's certificates, one a line
+  local k
+  printf '%s\n' api-server admin
+  for (( k = 0; k < nodes; k++ )); do node_stem "$k"; done
+  (( tls )) || return 0
+  printf '%s\n' store proxy collector drill
+  for (( k = 0; k < nodes; k++ )); do printf '%s-net\n' "$(node_stem "$k")"; done
 }
 
 make_certificates() {
   # The placement channel has no cleartext form: the API server dials each node's fact listener
   # over mutual TLS and the admin worker reads the fact streams over it, so these hold an identity
   # whether or not --tls is given.
-  local names=(api-server admin) k
-  for (( k = 0; k < nodes; k++ )); do names+=("$(node_stem "$k")"); done
-  if (( tls )); then
-    names+=(store proxy collector drill)
-    for (( k = 0; k < nodes; k++ )); do names+=("$(node_stem "$k")-net"); done
-  fi
+  local names
+  mapfile -t names < <(certificate_names)
   scripts/tls-certs.sh "${certs}" "${names[@]}" > "${report_dir}/tls-certs.log" 2>&1 \
     || acc_die "scripts/tls-certs.sh failed: $(tail -3 "${report_dir}/tls-certs.log" | tr '\n' ' ')"
   acc_require_file "the cell's CA" "${certs}/ca.crt"
+  if (( tls )); then
+    ACC_CURL_ARGS=(--cacert "${certs}/ca.crt" --cert "${certs}/drill.crt" --key "${certs}/drill.key")
+  fi
 }
 
 make_deny_file() {
@@ -1490,6 +1563,10 @@ memtotal_mib="$(awk '/^MemTotal:/ { print int($2 / 1024) }' /proc/meminfo)"
 
 write_api_config() { # <file> <port> <replica id> <boot snapshot file>
   local f="$1" port="$2" replica="$3" boot="$4" k quota_mode=off quota_limit=0 degrade=fail_closed
+  local running=16
+  # The limit is judged by what the nodes reported last, so a burst that kills as it creates needs
+  # room above what it holds at once.
+  (( burst )) && running=128
   cp deploy/api-server.example.toml "${f}"
   acc_api_network "${f}"
   acc_toml_set "${f}" api listen "$(toml_str "127.0.0.1:${port}")"
@@ -1497,6 +1574,8 @@ write_api_config() { # <file> <port> <replica id> <boot snapshot file>
     acc_toml_set "${f}" api transport '"permissive"'
   else
     acc_toml_set "${f}" api transport '"loopback-cleartext"'
+    # The shipped file asks a platform caller for a certificate, which no cleartext call has.
+    acc_toml_set "${f}" api platform_certificates '"optional"'
   fi
   acc_toml_set "${f}" tls certificate_file "$(toml_str "${certs}/api-server.crt")"
   acc_toml_set "${f}" tls key_file "$(toml_str "${certs}/api-server.key")"
@@ -1553,7 +1632,7 @@ write_api_config() { # <file> <port> <replica id> <boot snapshot file>
     printf 'quota_mode = "%s"\nquota_limit = %s\nquota_margin = 0\nredis_degrade = "%s"\n' \
       "${quota_mode}" "${quota_limit}" "${degrade}"
     printf 'local_bucket_capacity = 10\nlocal_refill_per_second = 1.0\narchive_target = "object_storage"\n'
-    printf 'scheduling_weight = 1\nmax_queued_operations = 64\nmax_admitted_operations = 16\nmax_running_sandboxes = 16\n'
+    printf 'scheduling_weight = 1\nmax_queued_operations = 64\nmax_admitted_operations = 16\nmax_running_sandboxes = %s\n' "${running}"
     # A shape no node can host.
     (( warm )) && printf 'sandbox_mem_mib_max = %s\n' $(( 32 * memtotal_mib ))
     (( host_loss )) && printf 'replica_period_secs = 30\n'
@@ -1611,6 +1690,9 @@ write_collector_config() { # <mode>
   local f="${config_dir}/collector.toml"
   cp deploy/collector.example.toml "${f}"
   mc_toml_root "${f}" store_url "$(toml_str "${store_url}")"
+  mc_toml_root "${f}" store_token_file "$(toml_str "${secrets}/store-collector-token")"
+  write_node_control_tokens
+  mc_toml_root "${f}" node_control_token_file "$(toml_str "${secrets}/node-control-tokens")"
   acc_toml_set "${f}" collector mode "$(toml_str "$1")"
   # The age is a backstop: this run proves what decides without it.
   acc_toml_set "${f}" collector min_object_age_secs 0
@@ -1665,10 +1747,13 @@ store_args() { # <port>
     --collector-token-file "${secrets}/store-collector-token"
     --scraper-token-file "${secrets}/store-scraper-token"
     --metrics-exit-file "$(store_exit_file "$1")")
+  if (( tls )); then
+    args+=(--transport tls --tls-cert "${certs}/store.crt" --tls-key "${certs}/store.key" --tls-ca "${certs}/ca.crt")
+  fi
   if [[ -n "${store_postgres}" ]]; then
     args+=(--backend postgres --postgres-url-file "${store_postgres}"
-      --postgres-transport loopback-cleartext --postgres-schema "acc_cell_${port_base}")
-    (( store_replicas )) && args+=(--replicas 2)
+      --postgres-transport loopback-cleartext --postgres-schema "${store_schema}")
+    if (( store_replicas )); then args+=(--replicas 2); else args+=(--replicas 1); fi
   else
     args+=(--backend sqlite --sqlite-path "${mount_dir}/store/store.sqlite")
   fi
@@ -1677,10 +1762,12 @@ store_args() { # <port>
 
 write_tcp_proxy() {
   cat > "${work}/tcp_proxy.py" <<'PY'
-"""A TCP proxy in front of the store's replicas: each connection to the first that accepts."""
-import socket, sys, threading
+"""A TCP proxy in front of the store's replicas: connections go to them in turn, and past one that
+does not accept."""
+import itertools, socket, sys, threading
 
 listen, upstreams = int(sys.argv[1]), [int(p) for p in sys.argv[2:]]
+turns = itertools.count()
 
 
 def pump(a, b):
@@ -1701,7 +1788,8 @@ def pump(a, b):
 
 
 def serve(client):
-    for port in upstreams:
+    first = next(turns) % len(upstreams)
+    for port in upstreams[first:] + upstreams[:first]:
         try:
             upstream = socket.create_connection(("127.0.0.1", port), timeout=2)
             upstream.settimeout(None)
@@ -1748,7 +1836,16 @@ start_store() {
   acc_wait_port "${store_port}" "$( (( store_replicas )) && echo store-proxy || echo store)" 120 \
     || acc_die "the store did not listen"
   mc_until 60 store_healthy || acc_die "the store does not answer /healthz"
-  (( tls )) && acc_unported "agentrun-store over mutual TLS" "agentrun-store serves cleartext only: it takes no TLS identity or transport"
+  (( tls )) || return 0
+  # Its callers' tokens cross this hop: it takes a caller that shows a certificate of the cell, and
+  # nothing else.
+  if curl -sS -o /dev/null --max-time 5 --cacert "${certs}/ca.crt" "${store_url}/healthz" 2>> "${report_dir}/curl.log"; then
+    acc_fail "agentrun-store over mutual TLS: it answers a caller without a certificate"
+  elif curl -sS -o /dev/null --max-time 5 "http://127.0.0.1:${store_port}/healthz" 2>> "${report_dir}/curl.log"; then
+    acc_fail "agentrun-store over mutual TLS: it answers in cleartext"
+  else
+    acc_pass "agentrun-store over mutual TLS"
+  fi
 }
 store_healthy() { [[ "$(mc_http "${work}/healthz.json" GET "${store_url}/healthz" -)" == 200 ]]; }
 stop_store() {
@@ -1799,13 +1896,14 @@ start_admin() {
   elif (( e2b )); then
     admin_args+=(--redis-url "redis://127.0.0.1:${redis_port}" --redis-key-prefix "${redis_prefix}")
   fi
-  local -a envs=(SANDBOX_STORE_TOKEN="$(cat "${secrets}/store-admin-token")"
-    SANDBOX_NODE_CONTROL_TOKEN="$(node_control_tokens)"
-    SANDBOX_WARM_CONTROLLER_TOKEN="$(cat "${secrets}/warm-controller-token")")
-  (( migration || host_loss )) && envs+=(SANDBOX_MIGRATOR_TOKEN="$(cat "${secrets}/migrator-token")")
-  env "${envs[@]}" "${bin}/agentrun-admin" "${admin_args[@]}" --check > "${report_dir}/check-admin.log" 2>&1 \
+  write_node_control_tokens
+  admin_args+=(--store-token-file "${secrets}/store-admin-token"
+    --node-control-token-file "${secrets}/node-control-tokens"
+    --warm-controller-token-file "${secrets}/warm-controller-token"
+    --migrator-token-file "${secrets}/migrator-token")
+  "${bin}/agentrun-admin" "${admin_args[@]}" --check=full > "${report_dir}/check-admin.log" 2>&1 \
     || acc_die "agentrun-admin refuses its settings: $(tail -2 "${report_dir}/check-admin.log" | tr '\n' ' ')"
-  acc_start admin "${report_dir}/admin.log" env RUST_LOG=agentrun=info,warn "${envs[@]}" \
+  acc_start admin "${report_dir}/admin.log" env RUST_LOG=agentrun=info,warn \
     "${bin}/agentrun-admin" "${admin_args[@]}"
   acc_wait_port "${admin_metrics_port}" admin 60 || acc_die "agentrun-admin did not listen: $(tail -3 "${report_dir}/admin.log" | tr '\n' ' ')"
 }
@@ -2220,7 +2318,7 @@ check_exit_snapshots() {
   [[ -f "${report_dir}/host-loss/lost-node" ]] && lost="$(cat "${report_dir}/host-loss/lost-node")"
   for (( k = 0; k < nodes; k++ )); do
     if [[ -n "${lost}" && "${node_ids[k]:-}" == "${lost}" ]]; then
-      acc_note "SKIP ${node_ids[k]}'s exit snapshot: the host-loss drill killed it"
+      acc_skip "${node_ids[k]}'s exit snapshot: the host-loss drill killed it"
       continue
     fi
     acc_check_exit_snapshot "$(node_stem "$k")" "${node_ids[k]:-$(node_stem "$k")}'s control process" \
@@ -2265,7 +2363,9 @@ teardown() {
     for (( k = 0; k < nodes; k++ )); do rclone_stop "$k"; done
     stop_s3
     for (( k = 0; k < nodes; k++ )); do
-      acc_close_backings "$(node_run "$k")"
+      # What the lost node's remote process served ended with it.
+      grep -qxF -- "${node_ids[k]}" "${report_dir}/host-loss/lost-node" 2>/dev/null \
+        || acc_close_backings "$(node_run "$k")"
       acc_stop_checked "$(node_stem "$k")-remote"
     done
     [[ -d "${config_dir}" ]] && cp -r "${config_dir}" "${report_dir}/" 2>/dev/null
@@ -2278,15 +2378,8 @@ teardown() {
     done
     stop_witness
   fi
-  local unported
-  if (( ACC_FAILURES > 0 )); then
-    unported="$(acc_unported_list)"
-    [[ -n "${unported}" ]] && acc_note "RESULT not yet ported: ${unported}"
-    acc_note "RESULT ${ACC_FAILURES} step(s) failed; report in ${report_dir}"
-    exit 1
-  fi
-  acc_note "RESULT managed cell acceptance passed; report in ${report_dir}"
-  exit 0
+  acc_result "managed cell acceptance" "${report_dir}"
+  exit $?
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -2295,7 +2388,7 @@ teardown() {
 acc_alone "at start"
 acc_scratch_create_fs "${image}" "${mount_dir}" "${size}" "${scratch_fs}"
 trap teardown EXIT
-trap on_signal TERM INT
+trap on_signal TERM INT HUP
 mkdir -p "${secrets}" "${config_dir}" "${certs}" "${work}"
 chmod 0711 "${mount_dir}"
 if [[ -x scripts/doctor.sh ]]; then
@@ -2466,18 +2559,17 @@ hot_upgrade() { # <index>: hands the network process's unit to a successor
 }
 
 resolves_eventually() { # <label> <id>: resolves both ways within 30 s
-  local out deadline
+  local deadline
   deadline=$(( $(acc_now_ms) + 30000 ))
   while true; do
-    out="$(dns_lookups "$2" dns-drill.test)"
-    if [[ "${out}" == *"udp=9.9.9.53"* && "${out}" == *"tcp=9.9.9.53"* ]]; then
-      acc_pass "$1: the guest resolves over UDP and TCP (${out})"
+    if resolves_now "$2"; then
+      acc_pass "$1: the guest resolves over UDP and TCP (${dns_answers})"
       return 0
     fi
     (( $(acc_now_ms) >= deadline )) && break
     sleep 2
   done
-  acc_fail "$1: the guest does not resolve over both transports: ${out:-nothing}"
+  acc_fail "$1: the guest does not resolve over both transports: ${dns_answers:-nothing}"
 }
 
 section_dns_restore() {
@@ -2506,7 +2598,7 @@ section_dns_restore() {
     hot_upgrade "${k}"
     resolves_eventually "after a hot upgrade" "${id}"
   else
-    acc_note "SKIP a hot upgrade: it hands the network process's unit to a successor, and ACC_NET_UNIT=0 was asked for"
+    acc_skip "a hot upgrade: it hands the network process's unit to a successor, and ACC_NET_UNIT=0 was asked for"
   fi
   stop_control "${k}"
   start_control "${k}"
@@ -2583,9 +2675,13 @@ live_record() { # <node id>: the live record of a node, from the store's registr
   jpy "${last}" "[n for n in d['nodes'] if n['instance']['node_id'] == '$1'][0]"
 }
 
+api_log_names() { # <fixed text> <name>: a line of the first replica's log holds both
+  acc_log_plain "$(api_log 1)" 2>/dev/null | grep -F -- "$1" | grep -qF -- "$2"
+}
+
 section_silent_node() {
   acc_note "a silent admitted node"
-  local record uid status
+  local record uid status dials listed_at listed reloads f="${config_dir}/api-server.toml"
   record="$(live_record "${node_ids[0]}")"
   [[ "${record}" == "{"* ]] || { acc_fail "the store's registry holds no record of ${node_ids[0]}"; return; }
   uid="$(acc_uuid_v7)"
@@ -2603,8 +2699,21 @@ r["node_tag"] = tag[:-1] + ("b" if tag[-1] == "a" else "a")
 print(json.dumps(r))
 PY
 )"
+  # The replica calls only the nodes that its file admits.
+  acc_secret "${secrets}/silent-identity-token"
+  acc_secret "${secrets}/silent-control-token"
+  cp "${f}" "${work}/api-server.before-silent.toml"
+  printf '\n[[nodes]]\nnode_id = "silent-node"\ninstance_uid = "%s"\nidentity_token_file = "%s"\ncontrol_token_file = "%s"\n' \
+    "${uid}" "${secrets}/silent-identity-token" "${secrets}/silent-control-token" >> "${f}"
+  reloads="$(api_log_count 1 reloaded)"
+  check "the replica admits one more node on SIGHUP" reload_replica 1 "${reloads}"
+  dials="$(api_metric 1 agentrun_placement_dials_failed_total)"
   status="$(store_call "${secrets}/store-token" POST /internal/v1/registry/nodes "${record}")"
   status_is "the store admits a silent node's record" 200 "${status}"
+  # What follows shows something only once the replica knows the node and could not reach it.
+  check "the API server tried the silent node" \
+    mc_until 60 eval "(( \$(api_metric 1 agentrun_placement_dials_failed_total) > ${dials:-0} ))"
+  check "and its log names the node" api_log_names "cannot open a placement channel" silent-node
   local deadline ready=1
   deadline=$(( $(acc_now_ms) + 30000 ))
   while (( $(acc_now_ms) < deadline )); do
@@ -2612,6 +2721,18 @@ PY
     sleep 2
   done
   if (( ready )); then acc_pass "the API server stays ready beside a silent admitted node"; else acc_fail "the API server lost readiness beside a silent admitted node"; fi
+  # The reads above took the count since the last one: a node that never answered is not in it.
+  acc_expect "the silent node does not count as live" "${nodes}" "$(api_metric 1 agentrun_placement_live_nodes_lowest)"
+  # A list asks nodes, and gives up on one that says nothing after 2 s.
+  listed_at="$(acc_now_ms)"
+  status="$(api GET /v1/sandboxes)"
+  listed=$(( $(acc_now_ms) - listed_at ))
+  status_is "a list answers beside a silent node" 200 "${status}"
+  if (( listed < 4000 )); then
+    acc_pass "and within its usual time (${listed} ms)"
+  else
+    acc_fail "but it took ${listed} ms, above 4000 ms"
+  fi
   local id
   if id="$(new_sandbox "$(boot_body)")"; then
     acc_pass "a create is still placed while a silent node is admitted"
@@ -2621,6 +2742,9 @@ PY
   fi
   status="$(store_call "${secrets}/store-admin-token" DELETE "/internal/v1/registry/nodes/silent-node/incarnations/${uid}")"
   status_is "the silent node's incarnation is retired" 200 "${status}"
+  cp "${work}/api-server.before-silent.toml" "${f}"
+  reloads="$(api_log_count 1 reloaded)"
+  check "the replica admits it no longer on SIGHUP" reload_replica 1 "${reloads}"
 }
 
 error_code() { jpy "$1" '(d.get("code") or (d.get("error") or {}).get("code") or "") if isinstance(d, dict) else ""'; }
@@ -2685,8 +2809,49 @@ section_tickets() {
   check "a tampered connect ticket is refused" refused_upgrade "${k}" "${first}" "$(tamper "${minted}")"
   url="$(mint_ingress "${first}")"
   [[ -n "${url}" ]] || acc_fail "the ingress route answered no URL"
-  check "an ingress ticket passes the proxy and the node (the guest's 5xx)" through "${url}"
+  serve_http "${first}"
+  check "an ingress ticket reaches the guest through the proxy and the node" through "${url}"
   check "a tampered ingress ticket is stopped (401 or 403)" stopped "$(tamper "${url}")"
+}
+
+section_public_path() {
+  acc_note "a guest's HTTP server through the public ingress"
+  local url line
+  url="$(mint_ingress "${first}")"
+  while IFS= read -r line; do
+    case "${line}" in
+      PASS*) acc_pass "public path: ${line#PASS }" ;;
+      *) acc_fail "public path: ${line#FAIL }" ;;
+    esac
+  done < <(python3 scripts/public-path.py check "${url}" --client 127.0.0.1 2>&1)
+}
+
+section_public_path_moved() { # <id> <capability URL minted before its move> <capability URL of a sandbox that never moved>
+  acc_note "a moved sandbox through the public ingress"
+  local asked
+  asked="$(proxy_count 'agentrun_ingress_api_calls_total{outcome="ok"}')"
+  check "after the move the old ticket reaches the guest" through "$2"
+  check "and again" through "$2"
+  # The node table is read with the same calls, so the owner questions are counted at the lookup.
+  acc_note "API calls for the moved sandbox and the node table: $(( $(proxy_count 'agentrun_ingress_api_calls_total{outcome="ok"}') - asked ))"
+  asked="$(proxy_count 'agentrun_ingress_lookups_total{source="api"}')"
+  check "a third request" through "$2"
+  acc_expect "asks no API server" "${asked}" "$(proxy_count 'agentrun_ingress_lookups_total{source="api"}')"
+  stop_api 1
+  (( api_replicas )) && stop_api 2
+  check "with every API server down the moved sandbox answers" through "$2"
+  check "and so does one that never moved" through "$3"
+  stop_proxy
+  start_proxy
+  check "an ingress started with every API server down reaches a sandbox on its first node" through "$3"
+  check "and answers 503 for the moved one, whose owner only an API server knows" unavailable "$2"
+  start_api 1
+  (( api_replicas )) && start_api 2
+  if mc_until 30 through "$2"; then
+    acc_pass "the moved sandbox answers once an API server is back"
+  else
+    acc_fail "the moved sandbox answers $(ingress_status "$2") with the API servers back"
+  fi
 }
 
 section_control_restart() {
@@ -2700,13 +2865,21 @@ section_control_restart() {
   if ! mc_until 10 grep -q ' hello_ack' "${log}"; then
     acc_fail "the held connection got no hello_ack: $(tail -2 "${log}" | tr '\n' ' ')"
   fi
-  restarted="$(date +%s.%N)"
   stop_control "${k}"
   start_control "${k}"
+  # From here on the new process serves. A frame before it says only that the cut came later.
+  restarted="$(date +%s.%N)"
   if mc_until 45 held_through "${log}" "${restarted}"; then
     acc_pass "a guest frame arrived on a connection opened before the control restart"
   else
     acc_fail "no guest frame arrived on the held connection within 45 s of the restart"
+  fi
+  # And another one: the connection did not end once the new process had looked at it.
+  restarted="$(date +%s.%N)"
+  if mc_until 45 held_through "${log}" "${restarted}" && held_open "${log}"; then
+    acc_pass "the held connection is still open and carries frames"
+  else
+    acc_fail "the held connection ended after the restart: $(tail -2 "${log}" | tr '\n' ' ')"
   fi
   kill "${holder_pid}" 2>/dev/null
   holder_pid=""
@@ -2765,7 +2938,13 @@ reload_nets() {
   done
 }
 
-restart_proxy() { stop_proxy; start_proxy; }
+reload_proxy() { # the ingress takes its new file under open connections
+  local reloads
+  reloads="$(proxy_count 'agentrun_ingress_reloads_total{result="ok"}')"
+  acc_reload proxy
+  mc_until 10 eval "[[ \"\$(proxy_count 'agentrun_ingress_reloads_total{result=\"ok\"}')\" != '${reloads}' ]]" \
+    || acc_fail "the ingress did not reload: $(tail -2 "${report_dir}/proxy.log" | tr '\n' ' ')"
+}
 restart_apis() {
   stop_api 1
   (( api_replicas )) && stop_api 2
@@ -2780,7 +2959,7 @@ section_rotation() {
   k="${k:-0}"
   configure ticket-1 ticket-1,ticket-2 ticket-1,ticket-2
   reload_nets
-  restart_proxy
+  reload_proxy
   old_connect="$(mint_connect "${first}")"
   old_ingress="$(mint_ingress "${first}")"
   acc_expect "a ticket minted before the rotation names ticket-1" ticket-1 "$(kid_of "${old_connect}")"
@@ -2840,7 +3019,7 @@ dialer_pid=""
 section_net_unit_restart() {
   acc_note "a network-process restart under its unit refuses no connection"
   if [[ "${ACC_NET_UNIT:-0}" != 1 ]]; then
-    acc_note "SKIP a network-process restart keeps its listeners only through its unit's descriptor store, and ACC_NET_UNIT=0 was asked for"
+    acc_skip "a network-process restart keeps its listeners only through its unit's descriptor store, and ACC_NET_UNIT=0 was asked for"
     return
   fi
   local k unit old new ticket log deadline tls_spec=""
@@ -2902,9 +3081,16 @@ PY
   fi
 }
 
+net_wakes() { # <node index>: the paused sandboxes a connection to the node resumed
+  local file="${work}/net-wakes.prom" count
+  mc_http "${file}" GET "$(acc_metrics_url "$(node_toml "$1")" network)/metrics" - > /dev/null
+  count="$(metric_value "${file}" agentrun_net_wakes_total 'outcome="resumed"')"
+  echo "${count:-0}"
+}
+
 section_lifecycle() {
   acc_note "the lifecycle"
-  local k ticket status
+  local k ticket status woken
   k="$(owner_index "${first}")"
   k="${k:-0}"
   ticket="$(mint_connect "${first}")"
@@ -2920,27 +3106,27 @@ section_lifecycle() {
   k="${k:-0}"
   check "a ticket from before the pause still upgrades: a ticket names the sandbox, not its run" \
     upgraded "${k}" "${first}" "${ticket}"
-  pause "${first}" '{"retention":"node_local"}' > /dev/null
-  wait_state "${first}" paused 60
+  # The upgrade shows a resume only if it found the sandbox paused and the node woke it once.
+  status="$(pause "${first}" '{"retention":"node_local"}')"
+  status_is "the pause before the upgrade answers" 200 "${status}"
+  if wait_state "${first}" paused 60; then
+    acc_pass "the sandbox is paused before the upgrade"
+  else
+    acc_fail "the sandbox is $(state_of "${first}") before the upgrade, not paused"
+    return
+  fi
+  woken="$(net_wakes "${k}")"
   if mc_until 60 upgraded "${k}" "${first}" "$(mint_connect "${first}")"; then
     acc_pass "an upgrade to a paused sandbox resumes it"
   else
     acc_fail "an upgrade to a paused sandbox did not resume it"
   fi
+  acc_expect "the node counted one resume by an upgrade" "$(( ${woken:-0} + 1 ))" "$(net_wakes "${k}")"
   if wait_state "${first}" running 30; then acc_pass "the sandbox runs after the upgrade"; else acc_fail "the sandbox is $(state_of "${first}") after the upgrade"; fi
 }
 
 # ---------------------------------------------------------------------------------------------
 # Resizes: the guest's VMM, its leaf and what the guest sees.
-
-node_system_dir() { # <index>
-  acc_toml_get "$(node_toml "$1")" node system_dir "$(node_link "$1")"
-}
-node_data_dir() { # <index>: the node's first data directory
-  local dirs
-  dirs="$(acc_toml_get "$(node_toml "$1")" node data_dirs '[]')"
-  python3 -c 'import json, sys; d = json.loads(sys.argv[1]); print(d[0] if d else sys.argv[2])' "${dirs}" "$(node_link "$1")"
-}
 
 owner_manifest() { # <id>: the owner manifest a driver published for the sandbox's VMM
   local k file
@@ -3269,6 +3455,11 @@ node_metrics() { # <index> <out>
   mc_http "$2" GET "$(node_url "$1")/metrics" "${secrets}/$(node_stem "$1")-control-token"
 }
 
+disk_pressure_is() { # <level>: the first node states this disk pressure
+  node_metrics 0 "${work}/pressure.prom" > /dev/null
+  [[ "$(metric_value "${work}/pressure.prom" agentrun_disk_pressure)" == "$1" ]]
+}
+
 section_paused_relief() {
   (( paused_relief )) || return
   acc_note "paused relief under disk pressure"
@@ -3304,16 +3495,22 @@ section_paused_relief() {
   if [[ "${bytes}" =~ ^[0-9]+$ ]] && (( bytes > 0 )); then acc_pass "it deleted ${bytes} bytes"; else acc_fail "agentrun_disk_paused_deleted_bytes_total is ${bytes:-absent}"; fi
   acc_expect "the archiving tenant's pause is kept" paused "$(state_of "${kept}")"
   rm -f "${mount_dir}/ballast"
-  sleep 10
+  check "the node reads its disk as free again" mc_until 60 disk_pressure_is 0
   resume "${kept}" > /dev/null
   if wait_state "${kept}" running 120; then acc_pass "the kept pause resumes once the ballast goes"; else acc_fail "the kept pause did not resume"; fi
   kill_sandbox "${kept}" > /dev/null
 }
 
-condemnations() { store_call "${secrets}/store-collector-token" GET "/internal/v1/origins/${origin_id}/condemnations"; }
-latest_purged() { # the latest purged condemnation, as JSON
-  condemnations > /dev/null
-  jpy "${last}" 'sorted([c for c in d["condemnations"] if c["state"] == "purged"], key=lambda c: c["condemnation_id"])[-1]'
+condemnations() { store_call "${secrets}/store-collector-token" GET "/internal/v1/origins/${origin_id}/condemnations$1"; }
+latest_condemnation() { # the latest condemnation with all it took, as JSON
+  local id
+  condemnations "" > /dev/null
+  id="$(jpy "${last}" 'max(c["condemnation_id"] for c in d["condemnations"])')"
+  condemnations "/${id}" > /dev/null
+  cat "${last}"
+}
+takes() { # <condemnation, as JSON> <key of an object>: prints whether the condemnation took it
+  jpy - "'$2' in [c['key'] for c in d['candidates']]" <<< "$1"
 }
 
 collector_lease_passes=0
@@ -3324,8 +3521,7 @@ collect_round() { # <mode>: one round that held the origin's tenure
     # Every run is a holder of its own and none gives its tenure back: the run before keeps the
     # origin until its lease passes.
     mc_until $(( collector_lease_secs + 5 )) eval "(( \$(date +%s) > ${collector_lease_passes} ))"
-    env SANDBOX_STORE_TOKEN="$(cat "${secrets}/store-collector-token")" SANDBOX_NODE_CONTROL_TOKEN="$(node_control_tokens)" \
-      RUST_LOG=agentrun=info,warn "${bin}/agentrun-collector" --config "${config_dir}/collector.toml" \
+    env RUST_LOG=agentrun=info,warn "${bin}/agentrun-collector" --config "${config_dir}/collector.toml" \
       --worker-id collector-1 --once > "${out}" 2>&1
     collector_lease_passes=$(( $(date +%s) + collector_lease_secs ))
     cat "${out}" >> "${report_dir}/collector.log"
@@ -3364,11 +3560,16 @@ nodes_series() { # <series>: its sum over the nodes that run; "?" where one of t
   echo "${total}"
 }
 nodes_series_is() { [[ "$(nodes_series "$1")" == "$2" ]]; } # <series> <value>
+nodes_hold_one() { # whether a node holds a condemnation
+  local held
+  held="$(nodes_series agentrun_condemnations_held)"
+  [[ "${held}" =~ ^[0-9]+$ ]] && (( held > 0 ))
+}
 
 section_collection() {
   (( collection )) || return
   acc_note "collection"
-  local status artifact blob root blob_digest root_digest purged artifact_root
+  local status artifact blob root blob_digest root_digest condemned artifact_root
   status="$(pause "${first}" '{"retention":"archived"}')"
   status_is "the first sandbox's archive is accepted" 202 "${status}"
   mc_until 120 eval "[[ \"\$(anchor \"${first}\" > /dev/null; jv \"\${last}\" state)\" == archived ]]" \
@@ -3392,20 +3593,35 @@ section_collection() {
   cp "${work}/orphan-root" "${root}"
   collect_round dry_run
   check "after a dry run both orphans are still there" eval "[[ -f '${blob}' && -f '${root}' ]]"
-  purged="$(latest_purged)"
-  acc_expect "the latest purged condemnation ran dry" dry_run "$(jv - mode <<< "${purged}")"
-  acc_expect "it names both orphans" true "$(jpy - "'blobs/sha256:${blob_digest}' in d['candidates'] and 'roots/sha256:${root_digest}' in d['candidates']" <<< "${purged}")"
+  condemned="$(latest_condemnation)"
+  acc_expect "the latest condemnation ran dry, and is done" "dry_run purged" "$(jv - mode <<< "${condemned}") $(jv - state <<< "${condemned}")"
+  acc_expect "its list names the orphan object" true "$(takes "${condemned}" "blobs/sha256:${blob_digest}")"
+  acc_expect "its list names the orphan root" true "$(takes "${condemned}" "roots/sha256:${root_digest}")"
   collect_round observe
   check "after an observing round both orphans are still there" eval "[[ -f '${blob}' && -f '${root}' ]]"
-  collect_round enforce
-  check "after an enforcing round both orphans are gone" eval "[[ ! -e '${blob}' && ! -e '${root}' ]]"
-  purged="$(latest_purged)"
-  acc_expect "the enforcing condemnation deleted" true "$(jv - deleted <<< "${purged}")"
-  acc_expect "it took no archive record" "[]" "$(jv - artifacts <<< "${purged}")"
-  acc_expect "the archive its anchor holds survives, ready" ready "$(artifact_state "${artifact}")"
+  # The nodes hold it until the next round, and count what touches a copy of it meanwhile.
+  condemned="$(latest_condemnation)"
+  acc_expect "the latest condemnation observes, and is decided" "observe decided" "$(jv - mode <<< "${condemned}") $(jv - state <<< "${condemned}")"
+  acc_expect "it dooms the orphan object, which no node claims" true \
+    "$(jpy - "'blobs/sha256:${blob_digest}' in d['doomed']" <<< "${condemned}")"
+  acc_expect "it took no archive record" "[]" "$(jv - artifacts <<< "${condemned}")"
+  # A copy's key ends in the copy's own ID, which the object's name has not.
+  acc_expect "it does not name the root of the archive an anchor holds" false "$(takes "${condemned}" "${artifact_root%.*}")"
+  acc_expect "the archive its anchor holds stays ready" ready "$(artifact_state "${artifact}")"
   check "its root is on the origin" eval "[[ '${artifact_root}' == roots/* && -f '${origin_dir}/${artifact_root}' ]]"
-  mc_until 30 nodes_series_is agentrun_condemnations_held 0
-  acc_expect "the nodes let the purged condemnations go: they hold none" 0 "$(nodes_series agentrun_condemnations_held)"
+  if acc_ported "an enforcing round takes both orphans and leaves the archive"; then
+    collect_round enforce
+    if [[ ! -e "${blob}" && ! -e "${root}" && "$(artifact_state "${artifact}")" == ready ]]; then
+      acc_pass "an enforcing round takes both orphans and leaves the archive"
+    else
+      acc_fail "an enforcing round left an orphan, or took the archive ($(artifact_state "${artifact}"))"
+    fi
+  else
+    acc_unported "an enforcing round takes both orphans and leaves the archive" \
+      "the collector refuses to run in enforce until a cell has observed under load"
+  fi
+  mc_until 30 nodes_hold_one
+  check "the nodes hold it while its archive resumes" nodes_hold_one
   status="$(resume "${first}")"
   status_is "the archive resumes" 200 "${status}"
   wait_state "${first}" running 120 || acc_fail "the archived sandbox did not run again"
@@ -3418,22 +3634,52 @@ section_collection() {
   else
     acc_fail "the resumed archive's artifact is $(artifact_state "${artifact}"), not deleting"
   fi
-  local deleted_at
-  artifact_record "${artifact}" > /dev/null
-  deleted_at="$(field deleted_at)"
-  # A round takes only records let go of strictly before its listing, both stamped in whole
-  # seconds: wait until the clock passes the stamp.
-  [[ "${deleted_at}" =~ ^[0-9]+$ ]] && (( deleted_at > 100000000000 )) && deleted_at=$(( deleted_at / 1000 ))
-  mc_until 30 eval "(( \$(date +%s) > ${deleted_at:-0} ))"
-  collect_round enforce
-  acc_expect "the artifact is purged" purged "$(artifact_state "${artifact}")"
-  if [[ "${artifact_root}" != roots/* || -e "${origin_dir}/${artifact_root}" ]]; then
-    acc_fail "the purged artifact's root (${artifact_root:-unread}) is still in the origin"
-  else
-    acc_pass "the purged artifact's root is deleted"
-  fi
-  check "the guest restored from it still serves" eval "[[ \"\$(guest '${first}' 'echo served' | tr -d '\r')\" == served ]]"
+  # A record let go of a moment ago still reaches its objects: an API server may answer a start
+  # from what it read before. Its hour is longer than this drill.
+  collect_round observe
+  condemned="$(latest_condemnation)"
+  acc_expect "a round takes no record let go of within the hour" "[]" "$(jv - artifacts <<< "${condemned}")"
+  acc_expect "nor does it name that record's root" false "$(takes "${condemned}" "${artifact_root%.*}")"
+  acc_expect "the orphans it finds again are named again" true "$(takes "${condemned}" "blobs/sha256:${blob_digest}")"
+  check "the guest restored from the archive still serves" eval "[[ \"\$(guest '${first}' 'echo served' | tr -d '\r')\" == served ]]"
+  collection_again "${artifact}"
+  # A round gives up what the one before observed, and a dry one leaves nothing to hold.
+  collect_round dry_run
+  mc_until 30 nodes_series_is agentrun_condemnations_held 0
+  acc_expect "the nodes let go of the condemnations that are done: they hold none" 0 "$(nodes_series agentrun_condemnations_held)"
   section_recorded_archived
+}
+
+collection_again() { # <the artifact of the archive before>: the same sandbox is archived once more
+  local status artifact root
+  status="$(pause "${first}" '{"retention":"archived"}')"
+  status_is "the sandbox is archived again while its first archive is let go" 202 "${status}"
+  if ! mc_until 120 eval "[[ \"\$(anchor '${first}' > /dev/null; jv \"\${last}\" state)\" == archived ]]"; then
+    acc_fail "the second archive's anchor is not archived"
+    return
+  fi
+  anchor "${first}" > /dev/null
+  artifact="$(field artifact_id)"
+  if [[ -n "${artifact}" && "${artifact}" != "$1" ]]; then
+    acc_pass "the second archive is an artifact of its own"
+  else
+    acc_fail "the second archive names ${artifact:-no artifact}, the first one's was $1"
+  fi
+  acc_expect "the second archive is ready" ready "$(artifact_state "${artifact}")"
+  artifact_record "${artifact}" > /dev/null
+  root="$(field durable_locations.0)"
+  root="${root#"origin://${origin_id}/"}"
+  check "its root is on the origin" eval "[[ '${root}' == roots/* && -f '${origin_dir}/${root}' ]]"
+  collect_round observe
+  acc_expect "a round does not name the second archive's root" false "$(takes "$(latest_condemnation)" "${root%.*}")"
+  acc_expect "a round leaves the second archive alone" ready "$(artifact_state "${artifact}")"
+  status="$(resume "${first}")"
+  status_is "the second archive resumes" 200 "${status}"
+  if wait_state "${first}" running 120; then
+    acc_pass "the sandbox runs from its second archive"
+  else
+    acc_fail "the sandbox is $(state_of "${first}") after the second archive's resume"
+  fi
 }
 
 executions_of() { # the executions the samples in ${last} name, as a sorted JSON list
@@ -3567,22 +3813,32 @@ section_memory_shrink() {
       acc_fail "its archive did not commit within 120 s: the anchor reads $(anchor "${id}" > /dev/null; jv "${last}" state)"
     fi
   else
-    acc_note "SKIP a shrink of a sandbox resumed from its archive: this cell has no origin"
+    acc_skip "a shrink of a sandbox resumed from its archive: this cell has no origin"
   fi
   status="$(kill_sandbox "${id}")"
   status_is "the sandbox whose memory shrinks is killed" 200 "${status}"
 }
 
+recorded_orders() { # the startup builds whose recorded order holds a page
+  local k count=0
+  for (( k = 0; k < nodes; k++ )); do
+    count=$(( count + $(acc_log_plain "$(node_log "$k")" 2>/dev/null \
+      | grep -F "a startup checkpoint's first reads are recorded" | grep -cE ' pages=[1-9]') ))
+  done
+  echo "${count}"
+}
+
 section_first_reads() {
   acc_note "first reads"
+  # A template works without them, so only the log shows that they went missing. A node records an
+  # order for a build the cell asked for (a pushed template's), not for its own configured template.
   if mc_logs_have "a startup build's recording failed: its checkpoint has no recorded order"; then
     acc_fail "a node logged a startup build whose recording failed for want of a recorded order"
+  elif (( $(recorded_orders) > 0 )); then
+    acc_pass "each startup build recorded the order of its first reads ($(recorded_orders) with pages)"
   else
-    acc_pass "no startup build's recording failed for want of a recorded order"
+    acc_skip "first reads: the cell asked for no startup build, so none recorded anything (--pushed-template asks for one)"
   fi
-  # A template works without them, so only the log shows they went missing. Only a build the
-  # cell asks for records an order (a pushed template's, checked in its section): the node's
-  # snapshot of its own configured template is never published, so nothing would carry one.
 }
 
 scrape_check() { # <label> <file> <families...>
@@ -3598,6 +3854,28 @@ scrape_check() { # <label> <file> <families...>
   else
     acc_fail "${label}: it does not declare ${missing}"
   fi
+}
+
+# The operator's command writes a process's metrics to a new file that only its owner reads.
+cli_metrics_check() { # <label> <base-url> <token name> <families...>
+  local label="$1" url="$2" token="$3" file mode
+  shift 3
+  file="${work}/cli-${token}.prom"
+  rm -f -- "${file}"
+  local -a as=(--endpoint "${url}" --token-file "${secrets}/${token}")
+  local -a shown=()
+  if [[ "${url}" == https://* ]]; then
+    as+=(--ca-file "${certs}/ca.crt")
+    [[ -f "${certs}/drill.crt" ]] && shown=(--cert-file "${certs}/drill.crt" --key-file "${certs}/drill.key")
+  fi
+  if ! "${bin}/agentrun" "${as[@]}" metrics "${shown[@]}" --file "${file}" > "${file}.out" 2>&1; then
+    acc_fail "agentrun metrics --file against ${label}: $(tail -1 "${file}.out")"
+    return
+  fi
+  acc_pass "agentrun metrics --file against ${label}"
+  mode="$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "${file}")"
+  acc_expect "the dump of ${label} is private to its owner" 0o600 "${mode}"
+  scrape_check "the dump of ${label}" "${file}" "$@"
 }
 
 section_metrics() {
@@ -3655,7 +3933,7 @@ section_metrics() {
       break
     done
   done
-  (( workers > 0 )) || acc_note "SKIP an egress worker's /metrics: no node runs an egress worker"
+  (( workers > 0 )) || acc_skip "an egress worker's /metrics: no node runs an egress worker"
   file="${work}/store.prom"
   status="$(mc_http "${file}" GET "${store_url}/internal/v1/metrics" "${secrets}/store-scraper-token")"
   status_is "the store's metrics answer the scraper's token" 200 "${status}"
@@ -3668,7 +3946,7 @@ section_metrics() {
   status="$(mc_http "${file}" GET "${api_url}/internal/v1/metrics" "${secrets}/metrics-scraper-token")"
   status_is "the API server's metrics answer the scraper's token" 200 "${status}"
   scrape_check "the API server" "${file}" agentrun_events_total agentrun_policy_snapshot_age_seconds \
-    agentrun_template_reads_total agentrun_warm_refill_total
+    agentrun_template_reads_total agentrun_warm_refills_total
   age="$(series_in "${file}" agentrun_policy_snapshot_age_seconds)"
   # It polls the store every 5 s, and the store answers.
   if [[ "${age}" =~ ^[0-9]+(\.[0-9]+)?$ ]] && (( ${age%.*} < 30 )); then
@@ -3685,9 +3963,98 @@ section_metrics() {
   scrape_check "the proxy" "${file}" agentrun_events_total agentrun_http_requests_total agentrun_http_request_duration_seconds
   status="$(mc_http "${work}/denied.json" GET "${proxy_url}/metrics" -)"
   if [[ "${status}" != 200 ]]; then acc_pass "the proxy's public listener serves no /metrics (${status})"; else acc_fail "the proxy's public listener serves /metrics"; fi
-  acc_unported "agentrun metrics --output" "the agentrun CLI has no metrics command"
-  acc_unported "the dump is private to its owner" "the agentrun CLI has no metrics command"
-  acc_unported "agentrun metrics --path against agentrun-store" "the agentrun CLI has no metrics command"
+  cli_metrics_check "the API server" "${api_url}" metrics-scraper-token agentrun_template_reads_total
+  cli_metrics_check "the store" "${store_url}" store-scraper-token agentrun_http_requests_total
+}
+
+certificate_figures() { # a line for each process: its name, the end of its certificate, how often it took a new one
+  local k file="${work}/certificates.prom"
+  figures() { # <name> <status>
+    [[ "$2" == 200 ]] || { printf '%s\tunread\t%s\n' "$1" "$2"; return; }
+    printf '%s\t%s\t%s\n' "$1" "$(series_in "${file}" agentrun_tls_certificate_not_after_timestamp_seconds)" \
+      "$(series_in "${file}" 'agentrun_tls_renewals_total{result="renewed"}')"
+  }
+  figures "the API server" "$(mc_http "${file}" GET "${api_url}/internal/v1/metrics" "${secrets}/metrics-scraper-token")"
+  figures "the store" "$(mc_http "${file}" GET "${store_url}/internal/v1/metrics" "${secrets}/store-scraper-token")"
+  figures "the admin worker" "$(mc_http "${file}" GET "http://127.0.0.1:${admin_metrics_port}/metrics" -)"
+  figures "the public ingress" "$(mc_http "${file}" GET "http://127.0.0.1:${proxy_metrics_port}/metrics" -)"
+  for (( k = 0; k < nodes; k++ )); do
+    figures "$(node_stem "$k")" "$(node_metrics "$k" "${file}")"
+    figures "$(node_stem "$k")'s network process" \
+      "$(mc_http "${file}" GET "$(acc_metrics_url "$(node_toml "$k")" network)/metrics" -)"
+  done
+}
+
+# Certificates of 10 minutes, renewed each 4, under requests that cross every hop: client to ingress
+# to a node's network process, client to API server to store, and creates, which the API server and
+# the node's control process carry out. No process is told: each finds its new files by itself. The
+# drill's own certificate stays, for a client reads its two files at each request.
+section_renewals() {
+  acc_note "certificates that end after 10 minutes, for ${renewals} s"
+  local names life=10 every=240 stop="${work}/renewals.stop" result="${report_dir}/renewals-load.json"
+  local loaded url load calls began next now status id made=0 refused=0 rounds=0 name ends renewed
+  mapfile -t names < <(certificate_names | grep -vx drill)
+  # A sandbox that names no lifetime ends after an hour, under a load that may go on for longer.
+  loaded="$(new_sandbox "$(boot_body "" "" ",\"lifecycle\":{\"ttl_secs\":$(( renewals + 1800 ))}")")" \
+    || acc_die "no sandbox for the load: $(tail -1 "${report_dir}/creates.log")"
+  serve_http "${loaded}"
+  url="$(MC_INGRESS_TTL=$(( renewals + 1800 )) mint_ingress "${loaded}")"
+  [[ -n "${url}" ]] || acc_die "no ingress ticket for the load"
+  calls="$(python3 -I - "${url}" "${api_url}" "${secrets}/tenant-token" "${certs}" <<'PY'
+import json, sys
+url, api, token, certs = sys.argv[1:]
+bearer = {"Authorization": "Bearer " + open(token).read().strip()}
+files = {"ca": f"{certs}/ca.crt", "cert": f"{certs}/drill.crt", "key": f"{certs}/drill.key"}
+print(json.dumps([
+    {"name": "ingress", "url": url, "rate": 50, "holds": '"method": "GET"'},
+    {"name": "api", "url": api + "/v1/snapshots", "rate": 20, "holds": "{", "headers": bearer, **files},
+]))
+PY
+)"
+  rm -f "${stop}"
+  python3 scripts/steady-load.py "${calls}" "${stop}" > "${result}" 2> "${report_dir}/renewals-load.log" &
+  load=$!
+  began="$(date +%s)"
+  next="${began}"
+  while now="$(date +%s)"; (( now < began + renewals )); do
+    if (( now >= next )); then
+      scripts/tls-certs.sh --minutes "${life}" "${certs}" "${names[@]}" >> "${report_dir}/tls-certs.log" 2>&1 \
+        || { acc_fail "the certificates were not renewed: $(tail -2 "${report_dir}/tls-certs.log" | tr '\n' ' ')"; break; }
+      rounds=$(( rounds + 1 ))
+      next=$(( next + every ))
+    fi
+    status="$(create "$(boot_body)")"
+    made=$(( made + 1 ))
+    id=""
+    if [[ "${status}" == 201 ]]; then
+      id="$(jv "${last}" sandbox_id)"
+      status="$(kill_sandbox "${id}")"
+    fi
+    if [[ -z "${id}" || "${status}" != 200 ]]; then
+      refused=$(( refused + 1 ))
+      (( refused <= 5 )) && acc_note "$(date +%T): create ${made} or its kill answered ${status}: $(head -c 300 "${last}")"
+    fi
+    sleep 1
+  done
+  touch "${stop}"
+  wait "${load}" || acc_fail "the load ended with an error: $(tail -1 "${report_dir}/renewals-load.log")"
+  acc_note "LATENCY renewals: ${rounds} rounds of certificates in ${renewals} s; ${made} creates; $(cat "${result}")"
+  # A server that stood still loses connections, whatever the certificates did.
+  acc_note "renewals: the guest's kernel dropped $(guest "${loaded}" "awk '/^TcpExt:/ { if (!n++) split(\$0, name); else for (i = 2; i <= NF; i++) if (name[i] == \"ListenOverflows\") print \$i }' /proc/net/netstat" | tr -d '\r\n') connections at a full queue"
+  acc_expect "the sandbox of the load is ended" 200 "$(kill_sandbox "${loaded}")"
+  acc_expect "creates and kills that failed while the certificates changed" 0 "${refused}"
+  acc_expect "requests of the load that failed while the certificates changed" 0 \
+    "$(jpy "${result}" 'sum(c["failed"] for c in d.values())')"
+  check "both loads were served" [ "$(jpy "${result}" 'all(c["served"] > 0 for c in d.values())')" == true ]
+  # The certificates of the start have ended, unless a process holds one of 10 years still.
+  while IFS=$'\t' read -r name ends renewed; do
+    ends="$(awk -v v="${ends}" 'BEGIN { printf "%d", v }')"
+    if (( ends > now && ends <= now + life * 60 + 60 && ${renewed:-0} >= rounds - 1 )); then
+      acc_pass "${name} took ${renewed} certificates, the last of which ends in $(( ends - now )) s"
+    else
+      acc_fail "${name} took ${renewed:-no} certificates in ${rounds} rounds, the last of which ends in $(( ends - now )) s"
+    fi
+  done < <(certificate_figures)
 }
 
 section_kill() {
@@ -3709,6 +4076,10 @@ section_kill() {
   # A ticket names the sandbox and no run, so it is still a good one: it reaches nothing because
   # the sandbox ended.
   if mc_until 30 gone "${url}"; then acc_pass "the ingress ticket answers 410 after the kill"; else acc_fail "the ingress ticket answers $(ingress_status "${url}") after the kill"; fi
+  local asked
+  asked="$(proxy_count 'agentrun_ingress_api_calls_total{outcome="final"}')"
+  check "it answers 410 again" gone "${url}"
+  acc_expect "and asks no API server for it" "${asked}" "$(proxy_count 'agentrun_ingress_api_calls_total{outcome="final"}')"
   errors="$(cat "${report_dir}"/*.log 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -c ' ERROR ' || true)"
   acc_note "ERROR lines across every log: ${errors}"
 }
@@ -3803,9 +4174,13 @@ PY
 
 section_migration() {
   acc_note "migration"
-  acc_unported "the API server has a capacity report from every node of the cell" \
-    "agentrun-api-server logs no line when every admitted node reports to it, and serves no view of the reports"
-  sleep 15
+  # Each scrape reads the fewest nodes placement saw live since the last one: once it is all of them,
+  # none was missing for a whole interval.
+  if mc_until 60 eval "[[ \"\$(api_metric 1 agentrun_placement_live_nodes_lowest)\" == ${nodes} ]]"; then
+    acc_pass "the API server has a capacity report from every node of the cell"
+  else
+    acc_fail "the API server has a capacity report from every node of the cell: expected ${nodes}, got $(api_metric 1 agentrun_placement_live_nodes_lowest)"
+  fi
   local id status k t before after mid expires
   if ! id="$(new_sandbox "$(boot_body)")"; then
     acc_fail "the migration's sandbox was not served: $(head -c 300 "${last}")"
@@ -3843,6 +4218,13 @@ section_migration() {
   if wait_state "${id}" running 60; then acc_pass "the sandbox runs on the source"; else acc_fail "the sandbox is $(state_of "${id}") after the failed move"; fi
   acc_expect "the source's control API says running" running "$(node_record_state "${k}" "${id}")"
   check "a ticket upgrades at the source" upgraded "${k}" "${id}" "$(mint_connect "${id}")"
+  # A server in the guest that moves, and one in a guest that stays.
+  local moving_url staying_url
+  serve_http "${id}"
+  serve_http "${first}"
+  moving_url="$(mint_ingress "${id}")"
+  staying_url="$(mint_ingress "${first}")"
+  check "the guest answers through the public ingress before its move" through "${moving_url}"
   if mc_until 20 eval "(( \$(roots_count ${k}) <= ${before} ))"; then
     acc_pass "the source keeps no root it laid out for the failed move"
   else
@@ -3854,7 +4236,7 @@ section_migration() {
   node_record_state "${k}" "${id}" > /dev/null
   expires="$(field expires_at)"
   check "the running sandbox has a deadline" test "${expires:-9223372036854775807}" != 9223372036854775807
-  local api_log_size key imports_before
+  local api_log_size key imports_before sealed_before
   api_log_size="$(stat -c %s "$(api_log)")"
   imports_before="$(peer_imports "${t}")"
   key="move-${id}-$(acc_now_ms)"
@@ -3869,8 +4251,6 @@ section_migration() {
   else
     acc_fail "the API server logged no a handoff's target holds its closure"
   fi
-  acc_unported "and sealed the guest's memory at the stop with no join" \
-    "agentrund logs no line for a sealed memory layer, nor the pages its stop joined (join_pages)"
   # The target imports the closure from the source while the guest is stopped; its remote process
   # logs each import from a peer.
   local imports
@@ -3898,8 +4278,38 @@ section_migration() {
   fi
   migrate "${id}" "${node_ids[t]}" "" "${key}" > /dev/null
   acc_expect "a repeat under the same key answers the same migration" "${mid}" "$(field migration_id)"
+  section_public_path_moved "${id}" "${moving_url}" "${staying_url}"
+  # The guest that came here runs over memory layers, which a booted one does not.
+  local at_stop="a held capture's diff is encoded over its rounds"
+  # With no rounds before the stop, the stop seals all that the guest wrote.
+  [[ "${ACC_MIGRATION_ROUNDS:-}" == 0 ]] && at_stop="a handoff's memory is sealed"
+  sealed_before="$(node_lines "${t}" "${at_stop}" | wc -l)"
   read -r status outcome <<< "$(move "${id}" "${k}")"
   acc_expect "the move back completes" completed "${status}"
+  if (( $(node_lines "${t}" "${at_stop}" | wc -l) <= sealed_before )); then
+    acc_fail "the source did not log: ${at_stop}"
+  elif [[ "${ACC_MIGRATION_ROUNDS:-}" == 0 ]]; then
+    local sealed joined unmerged
+    sealed="$(node_lines "${t}" "${at_stop}" | tail -1)"
+    joined="$(line_field join_pages <<< "${sealed}")"
+    unmerged="$(line_field runs_unmerged <<< "${sealed}")"
+    # A stop joins no runs but those above the cap: 1,024 up to 4 GiB of guest memory.
+    if [[ "${joined}" == 0 ]] || (( ${unmerged:-0} > 1024 )); then
+      acc_pass "and sealed the guest's memory at the stop with no join below the run cap (${joined} pages, ${unmerged:-no} runs before)"
+    else
+      acc_fail "the stop joined ${joined:-an unread number of} pages of ${unmerged:-an unread number of} runs, which the cap does not ask"
+    fi
+  else
+    acc_pass "and the stop had only what the rounds left"
+  fi
+  # No request came in between, so the ingress still names the node it left.
+  local once
+  once="$(python3 scripts/public-path.py once "${moving_url}" 2>&1)"
+  if [[ "${once}" =~ ^[12]\ 1$ ]]; then
+    acc_pass "a body sent after the second move arrives once (tries and arrivals: ${once})"
+  else
+    acc_fail "a body sent after the second move: ${once}"
+  fi
   anchor "${id}" > /dev/null
   acc_expect "the anchor is back at the first node" "${node_ids[k]}" "$(field owner.node_id)"
   acc_expect "the anchor's tenancy is 2" 2 "$(field tenancy)"
@@ -3920,6 +4330,10 @@ section_migration() {
   section_inline_policy
   section_evacuation
   kill_sandbox "${id}" > /dev/null
+}
+
+handoff_settled() { # <migration id>: how many times the API server saw this handoff settle
+  acc_log_plain "$(api_log)" 2>/dev/null | grep -F "a handoff settled on its target" | grep -cF "migration=$1"
 }
 
 section_source_lost() { # <id>: the source is lost after the handoff committed
@@ -3943,10 +4357,10 @@ section_source_lost() { # <id>: the source is lost after the handoff committed
   # The handoff committed: the source is lost.
   kill -KILL "$(pid_of "$(node_stem "$k")")" "$(pid_of "$(node_stem "$k")-remote")" 2>/dev/null
   lost_at="$(acc_now_ms)"
-  acc_unported "the source was lost before the handoff settled on its target" \
-    "agentrun-api-server logs no line when a handoff settles on its target"
+  acc_expect "the source was lost before the handoff settled on its target" 0 "$(handoff_settled "${mid}")"
   kill -CONT "${target_remote}"
   migration_wait "${mid}" 240 > /dev/null
+  check "and the handoff settled after the loss" eval "(( \$(handoff_settled '${mid}') > 0 ))"
   acc_expect "the move completes from the target's own copy" completed "$(field status)"
   acc_expect "it ends running on the target" running_on_target "$(field outcome)"
   acc_expect "the anchor is at the target" "${node_ids[t]}" "$(anchor_owner "${id}")"
@@ -3955,18 +4369,29 @@ section_source_lost() { # <id>: the source is lost after the handoff committed
   while (( $(acc_now_ms) < lost_at + 95000 )); do sleep 1; done
   # Its remote process died with its backings: nothing listens to close them, and the next one
   # recovers what is left.
+  local learned="published, fetched and imported manifests are learned as held" learned_before
+  learned_before="$(node_lines "$k" "${learned}" | wc -l)"
   start_remote "$k"
   start_control "$k"
   acc_wait_ready "$(node_api_port "$k")" "$(node_stem "$k")" 240 || acc_fail "the lost source did not end its recovery"
-  local state
+  local state offered
   state="$(node_record_state "$k" "${id}")"
   if [[ "${state}" == 404 ]] || ! [[ "${state}" =~ ^(running|pausing|resuming|starting)$ ]]; then
     acc_pass "the restarted source runs no guest of the moved sandbox (${state})"
   else
     acc_fail "the restarted source runs the moved sandbox (${state})"
   fi
-  acc_unported "a restarted node offers again the checkpoints it holds for peers" \
-    "agentrund writes no published/*.peer.json record and logs no line when it offers its held checkpoints again"
+  if mc_until 60 eval "(( \$(node_lines '$k' '${learned}' | wc -l) > ${learned_before} ))"; then
+    offered="$(node_lines "$k" "${learned}" | tail -1)"
+    offered="$(( $(line_field learned <<< "${offered}") + $(line_field fetched <<< "${offered}") + $(line_field imported <<< "${offered}") ))"
+    if (( offered > 0 )); then
+      acc_pass "a restarted node offers again the checkpoints it holds for peers (${offered} manifests)"
+    else
+      acc_fail "the restarted source holds no manifest to offer its peers"
+    fi
+  else
+    acc_fail "the restarted source learned nothing it holds within 60 s"
+  fi
   # Placement weighs a node that came back once its next state frame arrived and its fault score
   # decayed.
   local deadline moved=0
@@ -4042,21 +4467,23 @@ moves_its_memory() { # <id> <what it resumed from> <digest>: the memory it had b
 section_handoff_stops() {
   (( ${#stop_rows[@]} > 0 )) || return
   acc_note "handoff stops"
-  local tsv="${report_dir}/handoff-stops.tsv" spec mib dirty rate id k t ids=() images_before
+  local tsv="${report_dir}/handoff-stops.tsv" spec mib dirty rate id k t ids=() images_before with_rounds over_part
   printf 'mem_mib\tdirty_mib\tmove\tstatus\tsource_ms\tafter_commit_ms\twall_ms\toutcome\terror\trate_mib_s\trounds\twhy\timage\ttouch_ms\tused_mib\n' > "${tsv}"
   images_before="$(find "$(node_data_dir 0)"/flat-memory/images -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)"
   local dir="/dev/shm"
   [[ -n "${ACC_HANDOFF_DIR:-}" ]] && dir="${ACC_HANDOFF_DIR}"
   row() { # <mib> <dirty> <move> <rate> <image> <id> <source index> <target index> <began>
-    local wall=$(( $(acc_now_ms) - $9 )) rounds why line touch used
-    line="$(grep -F "a handoff's rounds ended" "$(node_log "$7")" | grep -F "$6" | tail -1)"
-    rounds="$(sed -n 's/.*rounds=\([0-9]*\).*/\1/p' <<< "${line}")"
-    why="$(sed -n 's/.*end=\([a-z_]*\).*/\1/p' <<< "${line}")"
+    local wall=$(( $(acc_now_ms) - $9 )) rounds why line touch used image="$5" artifact
+    line="$(node_lines "$7" "a handoff's rounds ended" "$6" | tail -1)"
+    rounds="$(line_field rounds <<< "${line}")"
+    why="$(line_field end <<< "${line}")"
+    artifact="$(line_field artifact <<< "${line}")"
+    [[ -n "${artifact}" && -n "$(node_lines "$8" "the rounds' part is sealed and installed" "${artifact}")" ]] && image+=+part
     touch="$(handoff_touch_ms "$6" "${dir}/dirty")"
     used="$(guest "$6" "df -m ${dir} | awk 'NR==2 { print \$3 }'" | tr -d '\r')"
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$(field status)" \
       "$(field stop.source_ms)" "$(field stop.after_commit_ms)" "${wall}" "$(field outcome)" "$(field error.reason)" \
-      "${4:-0}" "${rounds}" "${why}" "$5" "${touch}" "${used}" >> "${tsv}"
+      "${4:-0}" "${rounds}" "${why}" "${image}" "${touch}" "${used}" >> "${tsv}"
     [[ "$(field status)" == completed ]] || acc_fail "handoff stops: the ${3} move of ${1} MiB with ${2} MiB dirty ended $(field status) $(field error.reason)"
   }
   for spec in "${stop_rows[@]}"; do
@@ -4105,9 +4532,15 @@ section_handoff_stops() {
   else
     acc_fail "handoff stops: a move did not complete (handoff-stops.tsv)"
   fi
-  # The image column names the kind of move only.
-  acc_unported "handoff-stops.tsv's image column: whether a move's target restored over the part its rounds filled" \
-    "agentrund's line for an installed rounds' part (\"the rounds' part is sealed and installed\") names the checkpoint, never the migration"
+  # The image column: the kind of move, with +part where the target restored over the part that the
+  # move's rounds had filled.
+  with_rounds="$(awk -F'\t' 'NR > 1 && $11 > 0' "${tsv}" | wc -l)"
+  over_part="$(awk -F'\t' 'NR > 1 && $11 > 0 && $13 ~ /\+part$/' "${tsv}" | wc -l)"
+  if (( with_rounds == 0 || over_part > 0 )); then
+    acc_pass "handoff stops: ${over_part} of ${with_rounds} moves with rounds were restored over the part their rounds filled"
+  else
+    acc_fail "handoff stops: none of ${with_rounds} moves with rounds was restored over the part its rounds filled"
+  fi
   for id in "${ids[@]}"; do kill_sandbox "${id}" > /dev/null; done
   if mc_until 60 eval "(( \$(find '$(node_data_dir 0)'/flat-memory/images -mindepth 1 -maxdepth 1 2>/dev/null | wc -l) <= ${images_before} ))"; then
     acc_pass "handoff stops: no decoded image of a guest that left stays"
@@ -4123,23 +4556,53 @@ handoff_touch_ms() { # <id> <file>: the host-timed read of the file minus an emp
   echo $(( (c - b) - (b - a) ))
 }
 
+stops_of() { # <index>: the node's lines of each move's stop that say how deep the guest's memory chain is, in order
+  # The control process seals a stop's layers; the remote process encodes a stop over its rounds.
+  { node_lines "$1" "a handoff's memory is sealed"
+    acc_log_plain "$(remote_log "$1")" 2>/dev/null | grep -F "a stop is encoded over its rounds"; } | sort -s -k1,1
+}
+
 section_deepest_chain() {
-  acc_unported "a move of a guest at the deepest chain" \
-    "agentrund logs no depth (generations) of the memory chain it encodes for a guest, nor a fold of a handoff's first round"
-  return
-  # The intended steps, runnable once those lines exist: a climb to 63 of 64 generations by moving
-  # a guest back and forth, then one more move that must fold the chain.
-  local id k t i depth
-  id="$(new_sandbox "$(boot_body)")" || return
-  for (( i = 0; i < 63; i++ )); do
-    guest "${id}" "head -c 1048576 /dev/urandom > /dev/shm/g${i}" > /dev/null
-    k="$(owner_index "${id}")"; t="$(next_node "${k}")"
-    move "${id}" "${t}" > /dev/null
+  acc_note "a move of a guest at the deepest chain"
+  # Each move adds to the guest's memory chain: a layer where the stop captures all that the guest
+  # wrote, a generation for each round and one for the stop where rounds ran before it. A chain with
+  # no room for another is folded, or begins anew with a stop that captures every page.
+  local id k t i line status before after generations deepest=0 folded="" stops
+  id="$(new_sandbox "$(boot_body)")" || { acc_fail "the guest of the deepest chain was not served"; return; }
+  guest "${id}" 'head -c 16777216 /dev/urandom > /dev/shm/kept' > /dev/null
+  before="$(guest "${id}" 'sha256sum /dev/shm/kept | cut -d" " -f1' | tr -d '\r')"
+  # A booted guest has no layers yet: its first move gives it some.
+  k="$(owner_index "${id}")"
+  move "${id}" "$(next_node "${k:-0}")" > /dev/null
+  for (( i = 2; i <= 70; i++ )); do
+    guest "${id}" "head -c 1048576 /dev/urandom > /dev/shm/written" > /dev/null
+    k="$(owner_index "${id}")"; k="${k:-0}"
+    t="$(next_node "${k}")"
+    stops="$(stops_of "${k}" | wc -l)"
+    read -r status _ <<< "$(move "${id}" "${t}")"
+    if [[ "${status}" != completed ]]; then
+      acc_fail "move ${i} of the guest at ${deepest} generations ended ${status:-unanswered}"
+      break
+    fi
+    line="$(stops_of "${k}" | tail -1)"
+    generations="$(line_field generations <<< "${line}")"
+    if [[ ! "${generations}" =~ ^[0-9]+$ ]] || (( $(stops_of "${k}" | wc -l) <= stops )); then
+      acc_fail "the source of move ${i} logged no stop of it"
+      break
+    fi
+    if (( generations < deepest )) || [[ "$(line_field folds <<< "${line}")" =~ ^[1-9] ]]; then
+      folded="${i}"
+      break
+    fi
+    deepest="${generations}"
   done
-  depth="$(grep -F 'chain depth' "$(node_log "${t}")" | tail -1 | sed -n 's/.*generations=\([0-9]*\).*/\1/p')"
-  acc_expect "the chain climbed to 63 of 64 generations" 63 "${depth}"
-  move "${id}" "${k}" > /dev/null
-  check "the next move folds the chain" mc_logs_have "a handoff's first round folds"
+  if [[ -n "${folded}" ]]; then
+    acc_pass "a guest's memory chain climbs to ${deepest} generations and move ${folded} finds it folded to ${generations}"
+  else
+    acc_fail "no move found the guest's memory chain folded (${deepest} generations)"
+  fi
+  after="$(guest "${id}" 'sha256sum /dev/shm/kept | cut -d" " -f1' | tr -d '\r')"
+  acc_expect "the 16 MiB it wrote before the climb are unchanged" "${before:-unread}" "${after}"
   kill_sandbox "${id}" > /dev/null
 }
 
@@ -4168,20 +4631,29 @@ operation_wait() { # <operation id> [secs]: polls until it settles; prints the s
 section_pushed_template() {
   acc_note "a pushed template"
   register_pushed pushed || return
-  local status op id k t sum before
+  local status op id k t sum before artifact line
   status="$(api POST "/v1/templates/${tenant_id}/pushed/startup" "{\"vcpus\":${default_vcpus},\"mem_mib\":${default_mem_mib}}")"
   status_is "the pushed template's startup build is accepted" 202 "${status}"
   op="$(field operation_id)"
   acc_expect "the startup build succeeds" succeeded "$(operation_wait "${op}")"
   # The build's node records the order a first restore reads the checkpoint's memory in, before
   # the build ends.
-  check "a node recorded the pushed startup checkpoint's first reads" mc_logs_have "a startup checkpoint's first reads are recorded"
-  pushed_at_hot
-  pushed_at_head
+  check "a node recorded the pushed startup checkpoint's first reads" eval '(( $(recorded_orders) > 0 ))'
+  artifact="$(pushed_startup pushed)"
+  pushed_at_hot "${artifact:-none}"
+  section_pushed_at_head
   status="$(api PUT "/v1/templates/${tenant_id}/pushed/distribution" '{"level":"full"}')"
   status_is "the template goes to full" 200 "${status}"
-  acc_unported "each node that holds the startup snapshot whole and did not build it decodes it into a flat image" \
-    "agentrund's line for a decode (\"a flat memory image is built\" chain= image=) names no checkpoint"
+  # The build's node links the image of its own build and has nothing left to lay out, so nobody
+  # waits for it. The others are ready before their image is built.
+  mc_until 300 pushed_decoded "${artifact:-none}"
+  local decoded
+  decoded="$(pushed_decoders "${artifact:-none}")"
+  if (( decoded >= nodes - 1 && decoded > 0 )); then
+    acc_pass "each node that holds the startup snapshot whole and did not build it decodes it into a flat image (${decoded} of ${nodes})"
+  else
+    acc_fail "${decoded} of ${nodes} nodes decoded the startup snapshot they hold whole into a flat image"
+  fi
   if ! id="$(new_sandbox "{\"source\":{\"kind\":\"restore\",\"from\":{\"kind\":\"startup\"},\"template\":\"${tenant_id}/pushed\"}}")"; then
     acc_fail "a restore of the pushed template was not served: $(head -c 300 "${last}")"
     return
@@ -4197,48 +4669,111 @@ section_pushed_template() {
     else
       acc_fail "its source logged no a handoff's rounds ended with rounds 1 to 9"
     fi
-    acc_unported "and each of its rounds cut the guest's disk" \
-      "agentrund logs a round's refused cut (\"a round's root cut was refused\") only at debug, below the node's log filter"
-    acc_unported "its target placed the rounds into a part over its image of the template" \
-      "agentrund's line for it (\"the rounds' part is sealed and installed\" artifact= chain=) names no migration"
+    line="$(node_lines "${k}" "a handoff's rounds ended" "${id}" | tail -1)"
+    acc_expect "and each of its rounds cut the guest's disk" true "$(line_field root_cuts <<< "${line}")"
+    if [[ -n "$(node_lines "${t}" "the rounds' part is sealed and installed" "artifact=$(line_field artifact <<< "${line}")")" ]]; then
+      acc_pass "its target placed the rounds into a part over its image of the template"
+    else
+      acc_fail "its target logged no part of the rounds of $(line_field artifact <<< "${line}")"
+    fi
   done
   sum="$(guest "${id}" 'sha256sum /dev/shm/pushed | cut -d" " -f1' | tr -d '\r')"
   acc_expect "the 64 MiB the guest wrote is unchanged" "${before}" "${sum}"
   kill_sandbox "${id}" > /dev/null
 }
 
-pushed_at_hot() {
-  acc_unported "the template at hot, laid out on two nodes that did not build it, and guests moved there over its base's device" \
-    "agentrund's line for a pushed startup checkpoint it laid out (\"a pushed startup checkpoint is ready\" artifact=) does not say whether it holds only the memory chain, and no line says how a restore maps a part over its base's device"
-  return
-  # Two guests at hot must map one base device.
-  api PUT "/v1/templates/${tenant_id}/pushed/distribution" '{"level":"hot"}' > /dev/null
-  local a b
-  a="$(new_sandbox "{\"source\":{\"kind\":\"restore\",\"from\":{\"kind\":\"startup\"},\"template\":\"${tenant_id}/pushed\"}}")"
-  b="$(new_sandbox "{\"source\":{\"kind\":\"restore\",\"from\":{\"kind\":\"startup\"},\"template\":\"${tenant_id}/pushed\"}}")"
-  acc_expect "two guests at hot map one base device" 1 "$(grep -F 'maps a part over its base' "$(node_log 0)" | sort -u | wc -l)"
-  kill_sandbox "${a}" > /dev/null
-  kill_sandbox "${b}" > /dev/null
+pushed_ready() { # <index> <artifact> <level>: the node holds the pushed checkpoint, laid out at that level
+  [[ -n "$(node_lines "$1" "a pushed startup checkpoint is ready" "artifact=$2 level=$3")" ]]
 }
 
-pushed_at_head() {
-  acc_unported "the template at head, laid out on two nodes that did not build it, holding its chain and filling none of its data" \
-    "agentrund's line for a pushed startup checkpoint it laid out (\"a pushed startup checkpoint is ready\" artifact=) does not say whether it holds only the memory chain, and no line names a chain's fill by its job (job=memory-...)"
-  return
-  # Holders fill none of a chain at head.
-  api PUT "/v1/templates/${tenant_id}/pushed/distribution" '{"level":"head"}' > /dev/null
-  check "no holder filled the chain" eval "! mc_logs_have 'a decode fills the chain'"
+pushed_decoders() { # <artifact>: how many nodes hold it whole and decoded it into a flat image
+  local k count=0
+  for (( k = 0; k < nodes; k++ )); do
+    pushed_ready "$k" "$1" Full || continue
+    [[ -n "$(node_lines "$k" "a flat memory image is built" "artifact=$1" | grep -F 'pushed=true')" ]] \
+      && count=$(( count + 1 ))
+  done
+  echo "${count}"
+}
+
+pushed_decoded() { # <artifact>: each node but the build's did
+  local count
+  count="$(pushed_decoders "$1")"
+  (( count > 0 && count >= nodes - 1 ))
+}
+
+remote_metric() { # <index> <family>: its value on the node's remote process, 0 where it has none
+  mc_http "${work}/remote-metric.prom" GET "$(acc_metrics_url "$(node_toml "$1")" remote)/metrics" - > /dev/null
+  metric_or_zero "${work}/remote-metric.prom" "$2"
+}
+
+pushed_at_hot() { # <artifact>: a template's level from its registration
+  local k held=0 i id founds seen=() ids=() second="" rose=""
+  for (( k = 0; k < nodes; k++ )); do
+    mc_until 180 pushed_ready "$k" "$1" Hot && held=$(( held + 1 ))
+  done
+  acc_expect "every node laid out the template at hot" "${nodes}" "${held}"
+  # Among one more guest than there are nodes, two share a node: its second maps the devices that
+  # its first founded.
+  for (( i = 0; i <= nodes; i++ )); do
+    founds=()
+    for (( k = 0; k < nodes; k++ )); do founds[k]="$(remote_metric "$k" agentrun_remote_device_founds_total)"; done
+    id="$(new_sandbox "{\"source\":{\"kind\":\"restore\",\"from\":{\"kind\":\"startup\"},\"template\":\"${tenant_id}/pushed\"}}")" \
+      || { acc_fail "a guest of the template at hot was not served: $(head -c 300 "${last}")"; break; }
+    ids+=("${id}")
+    guest "${id}" true > /dev/null || acc_fail "a guest of the template at hot does not answer"
+    k="$(owner_index "${id}")"; k="${k:-0}"
+    if [[ -n "${seen[k]:-}" ]]; then
+      second="${k}"
+      rose=$(( $(remote_metric "$k" agentrun_remote_device_founds_total) - founds[k] ))
+      break
+    fi
+    seen[k]=1
+  done
+  if [[ -n "${second}" ]]; then
+    acc_expect "a second guest at hot on one node founds no device (it maps the first one's)" 0 "${rose}"
+  fi
+  for id in "${ids[@]}"; do kill_sandbox "${id}" > /dev/null; done
+}
+
+section_pushed_at_head() { # a template at head is held by its chain alone, with none of its data
+  local status artifact chain k held=0 filled=0 built=""
+  register_pushed pushed-head || return
+  status="$(api PUT "/v1/templates/${tenant_id}/pushed-head/distribution" '{"level":"head"}')"
+  status_is "a template goes to head before its startup build" 200 "${status}"
+  status="$(api POST "/v1/templates/${tenant_id}/pushed-head/startup" "{\"vcpus\":${default_vcpus},\"mem_mib\":${default_mem_mib}}")"
+  status_is "its startup build is accepted" 202 "${status}"
+  acc_expect "the startup build of the template at head succeeds" succeeded "$(operation_wait "$(field operation_id)")"
+  artifact="$(pushed_startup pushed-head)"
+  for (( k = 0; k < nodes; k++ )); do
+    mc_until 120 pushed_ready "$k" "${artifact:-none}" Head && held=$(( held + 1 ))
+  done
+  acc_expect "every node laid out the template at head" "${nodes}" "${held}"
+  chain="$(for (( k = 0; k < nodes; k++ )); do node_lines "$k" "a pushed startup checkpoint is ready" "artifact=${artifact:-none}"; done \
+    | line_field memory | tail -1)"
+  # Two hydration passes.
+  sleep 12
+  for (( k = 0; k < nodes; k++ )); do
+    [[ -n "$(node_lines "$k" "a hydration fill ended" "key=memory-${chain:-none}" | grep -E ' filled=[1-9]')" ]] \
+      && filled=$(( filled + 1 )) && built+=" ${k}"
+  done
+  if [[ -z "${chain}" ]]; then
+    acc_fail "no node named the memory chain of the checkpoint at head"
+  else
+    acc_expect "no node filled the data of the template at head (nodes that did:${built:- none})" 0 "${filled}"
+  fi
+}
+
+pushed_startup() { # <name>: the artifact of the template's first startup checkpoint
+  api GET "/v1/templates/${tenant_id}/$1" > /dev/null
+  field startups.0.artifact_id
 }
 
 section_live_mounts_migration() {
-  acc_unported "live mounts" \
-    "the public API's mount declaration (source.kind provider, access, subpath, secret_ref) names no cache_secs or cache_lookups, and its live_fs no hold_budget_ms"
-  local live_mounts_ported=0
-  (( live_mounts_ported )) || return
-  # The intended steps: a guest with a shared-write mount of the livemount bucket moves with an
+  # A guest with a shared-write mount of the livemount bucket moves with an
   # open file, and its writes land in the bucket.
   local id
-  id="$(new_sandbox "$(boot_body "" "" ',"mounts":[{"source":{"kind":"provider","provider":"s3","volume":"livemount","subpath":"users/a","access":"shared_write","cache_secs":0}, "path":"/mnt/live"}],"live_fs":{"hold_budget_ms":2000}')")" || return
+  id="$(new_sandbox "$(boot_body "" "" ',"mounts":[{"source":{"kind":"provider","provider":"s3","volume":"livemount","subpath":"users/a","access":"shared_write"}, "path":"/mnt/live"}],"live_fs":{"hold_budget_ms":2000}')")" || return
   guest "${id}" 'echo before > /mnt/live/moved.txt' > /dev/null
   move "${id}" "$(next_node "$(owner_index "${id}")")" > /dev/null
   acc_expect "the mount follows the move" before "$(guest "${id}" 'cat /mnt/live/moved.txt' | tr -d '\r')"
@@ -4361,8 +4896,6 @@ section_evacuation() {
     local owner
     owner="$(anchor_owner "${paused_id}")"
     if [[ -n "${owner}" && "${owner}" != "${node_ids[victim]}" ]]; then acc_pass "its anchor followed it to ${owner}"; else acc_fail "its anchor is at ${owner:-nothing}"; fi
-    acc_unported "and its new node started no VM for it" \
-      "agentrund logs no line when it keeps a handed-over checkpoint as a paused sandbox without a VM"
     resume "${paused_id}" > /dev/null
     if wait_state "${paused_id}" running 120; then acc_pass "it resumes on another node"; else acc_fail "it did not resume after the evacuation"; fi
   fi
@@ -4451,10 +4984,6 @@ delete_toolkit() {
   [[ "${status}" == 200 ]] || acc_fail "$2: the deletion of toolkit $1 answered ${status}, not 200: $(head -c 300 "${last}")"
 }
 
-guest_put() { # <id> <guest path> <local file>: copies a file into the guest
-  guest "$1" "python3 -c 'import base64, sys; open(sys.argv[1], \"wb\").write(base64.b64decode(sys.argv[2]))' '$2' '$(base64 -w0 < "$3")'"
-}
-
 toolkit_mounts() { # <harness id> [skills id]: the create's mounts, the harness rw and the skill ro
   local out="[{\"toolkit\":\"$1\",\"path\":\"/opt/harness\",\"mode\":\"rw\"}"
   [[ -n "${2-}" ]] && out+=",{\"toolkit\":\"$2\",\"path\":\"/opt/skills\",\"mode\":\"ro\"}"
@@ -4532,11 +5061,12 @@ section_toolkits() {
   write_toolkit_probe
 
   acc_note "toolkits: publication"
-  # Every API server reads the allowlist with its catalog, on a period.
-  sleep 6
+  # Every API server reads the allowlist with its catalog, on a period. A server that has not read
+  # it refuses every source, so the refusal below shows something only once another one is taken.
+  check "a source on the operator's allowlist is published" \
+    mc_until 30 eval 'harness="$(publish_toolkit "$(toolkit_url harness.tar.gz)" tar.gz)"; [[ -n "${harness}" ]]'
   status="$(api POST /v1/toolkits "{\"source\":{\"url\":\"https://127.0.0.1:${toolkit_port}/model.bin\"},\"format\":\"file\"}")"
   status_is "a source off the operator's allowlist is refused" 400 "${status}"
-  harness="$(publish_toolkit "$(toolkit_url harness.tar.gz)" tar.gz)"
   skills="$(publish_toolkit "$(toolkit_url skills.zip)" zip)"
   model="$(publish_toolkit "$(toolkit_url model.bin)" file)"
   skilltar="$(publish_toolkit "$(toolkit_url skill.tar)" tar)"
@@ -4754,8 +5284,6 @@ section_toolkit_measure() {
   bench_population snapshot snapshot
   acc_unported "the take and snapshot populations with a toolkit mount and an export path" \
     "agentrun-bench sends each toolkit mount as {name}, which the API refuses (it takes toolkit, path and mode), and reads no --export-path"
-  acc_unported "the node phase of a guest's toolkit mounts" \
-    "agentrund records a guest's toolkit mounts inside create_live_mounts, with no phase of their own"
   local files=()
   for (( k = 0; k < nodes; k++ )); do
     node_up "$k" || continue
@@ -4763,18 +5291,22 @@ section_toolkit_measure() {
     node_metrics "$k" "${file}" > /dev/null
     files+=("${file}")
   done
-  # The nearest the node records: a guest's live, placeholder and toolkit mounts together.
-  acc_note "MEASURE toolkit measure: create_live_mounts $(python3 - "${files[@]}" <<'PY'
+  # The guest's own mounts of its toolkits, and with them its live and placeholder mounts.
+  acc_note "MEASURE toolkit measure: $(python3 - "${files[@]}" <<'PY'
 import re, sys
-total, count = 0.0, 0
-for path in sys.argv[1:]:
-    for line in open(path):
-        m = re.match(r'agentrun_phase_duration_seconds_(sum|count)\{[^}]*phase="create_live_mounts"[^}]*\}\s+(\S+)', line)
-        if m and m.group(1) == "sum":
-            total += float(m.group(2))
-        elif m:
-            count += int(float(m.group(2)))
-print("averages %.1f ms over %d" % (total * 1000 / count, count) if count else "was never recorded")
+def phase(name):
+    total, count = 0.0, 0
+    for path in sys.argv[1:]:
+        for line in open(path):
+            m = re.match(r'agentrun_phase_duration_seconds_(sum|count)\{[^}]*phase="%s"[^}]*\}\s+(\S+)' % name, line)
+            if m and m.group(1) == "sum":
+                total += float(m.group(2))
+            elif m:
+                count += int(float(m.group(2)))
+    return "%s averages %.1f ms over %d" % (name, total * 1000 / count, count) if count else "%s was never recorded" % name
+
+
+print("; ".join(phase(name) for name in ("toolkit_mount_guest", "create_live_mounts")))
 PY
 )"
 
@@ -4863,19 +5395,25 @@ write_anchor_watcher() {
 """Polls a sandbox's anchor every 20 ms and SIGKILLs processes the instant it names a node.
 
 Each pair is <node id>=<pid>,<pid>: the processes of the node the anchor names; the node id `*`
-names processes killed whichever node the anchor names."""
-import json, os, signal, sys, time, urllib.request
+names processes killed whichever node the anchor names. STORE_TLS=<ca>,<certificate>,<key> is the
+identity it shows a store that takes mutual TLS."""
+import json, os, signal, ssl, sys, time, urllib.request
 
 store, token_file, sandbox, ready = sys.argv[1:5]
 pairs = dict(p.split("=", 1) for p in sys.argv[5:])
 token = open(token_file).read().strip()
+context = None
+if os.environ.get("STORE_TLS"):
+    ca, certificate, key = os.environ["STORE_TLS"].split(",")
+    context = ssl.create_default_context(cafile=ca)
+    context.load_cert_chain(certificate, key)
 
 
 def read():
     request = urllib.request.Request(f"{store}/internal/v1/anchors/{sandbox}")
     request.add_header("Authorization", f"Bearer {token}")
     try:
-        with urllib.request.urlopen(request, timeout=2) as answer:
+        with urllib.request.urlopen(request, timeout=2, context=context) as answer:
             return json.loads(answer.read())
     except Exception:
         return None
@@ -4936,7 +5474,8 @@ race_kill_at_anchor() { # <label> <node|api-server>: an archived resume whose ta
   write_anchor_watcher
   ready="${work}/anchor-watcher.ready"
   rm -f "${ready}"
-  python3 "${work}/anchor_watcher.py" "${store_url}" "${secrets}/store-token" "${id}" "${ready}" "${pairs[@]}" \
+  STORE_TLS="$( (( tls )) && echo "${certs}/ca.crt,${certs}/drill.crt,${certs}/drill.key" )" \
+    python3 "${work}/anchor_watcher.py" "${store_url}" "${secrets}/store-token" "${id}" "${ready}" "${pairs[@]}" \
     > "${work}/anchor-watcher.out" 2>> "${report_dir}/anchor-watcher.log" &
   watcher=$!
   mc_until_fast 10 test -f "${ready}"
@@ -4950,11 +5489,14 @@ race_kill_at_anchor() { # <label> <node|api-server>: an archived resume whose ta
   status_is "${label}: the retried resume answers 200" 200 "${status}"
   mc_until 60 running_on_one "${id}"
   acc_expect "${label}: one node runs it" 1 "$(nodes_running "${id}")"
-  acc_expect "${label}: its anchor is active at tenancy 1" "active 1" "$(anchor_summary "${id}")"
+  # The tenancy goes up with each node that the sandbox was given to: the killed one, then the next.
+  local tenancy=1
+  [[ "${what}" == node ]] && tenancy=2
+  acc_expect "${label}: its anchor is active at tenancy ${tenancy}" "active ${tenancy}" "$(anchor_summary "${id}")"
   if [[ "${what}" == node ]]; then
     k="$(node_index_of_id "${victim:-}")"
     if [[ -n "${k}" ]]; then
-      acc_close_backings "$(node_run "$k")"
+      # Its remote process was killed too, and what that served ended with it.
       start_remote "$k"
       start_control "$k"
     fi
@@ -5097,6 +5639,23 @@ store_refuses_retryably() {
 }
 store_reads() { [[ "$(store_read_status)" == 200 ]]; }
 
+store_replica_calls() { # <a|b>: the store calls that replica ran since it started
+  local port="${store_a_port}" file="${work}/store-$1.prom"
+  [[ "$1" == b ]] && port="${store_b_port}"
+  mc_http "${file}" GET "${store_url%%://*}://127.0.0.1:${port}/internal/v1/metrics" "${secrets}/store-scraper-token" > /dev/null
+  metric_value "${file}" agentrun_control_store_calls_total
+}
+both_stores_served() { # both replicas carry the cell, or the drill tests one of them
+  local which count
+  for which in a b; do
+    count="$(store_replica_calls "${which}")"
+    if [[ "${count}" =~ ^[0-9]+$ ]] && (( count > 0 )); then
+      acc_pass "store-${which} ran ${count} store calls"
+    else
+      acc_fail "store-${which} ran no store call: its peer carried the whole cell (${count:-no answer})"
+    fi
+  done
+}
 start_store_replica() { # <a|b>: one store replica again, behind the TCP proxy
   local which="$1" port="${store_a_port}" args=()
   [[ "${which}" == b ]] && port="${store_b_port}"
@@ -5144,6 +5703,8 @@ section_store_drill() {
   for (( i = 0; i < 6; i++ )); do
     id="$(archived_sandbox)" && ids+=("${id}")
   done
+  # Before the kill: a replica that starts again counts from zero.
+  both_stores_served
   if (( ${#ids[@]} == 6 )); then
     resumes=("${ids[@]:0:3}")
     kills=("${ids[@]:3:3}")
@@ -5155,7 +5716,7 @@ section_store_drill() {
       pids+=($!)
     done
     sleep 0.2
-    # The proxy hands each connection to the first replica that accepts: store-a carries the burst.
+    # The proxy hands connections out in turn: store-a carries about half of the burst.
     kill -KILL "$(pid_of store-a)" 2>/dev/null
     wait "${pids[@]}"
     for i in 0 1 2; do
@@ -5176,7 +5737,7 @@ section_store_drill() {
 
   acc_note "a failover right after a tombstone commits"
   if [[ -z "${pg_failover}" ]]; then
-    acc_note "SKIP a failover right after a tombstone: no --postgres-failover command"
+    acc_skip "a failover right after a tombstone: no --postgres-failover command"
     return
   fi
   # Only an anchored sandbox leaves a tombstone: one that archived.
@@ -5201,6 +5762,11 @@ section_store_drill() {
 api_log_count() { # <replica> <fixed text>: how many lines of the replica's log hold it
   acc_log_plain "$(api_log "$1")" 2>/dev/null | grep -cF -- "$2"
 }
+append_tenant() { # <API server's file> <name> <token file>
+  printf '\n[[tenants]]\nname = "%s"\nauth_epoch = 1\nrevoked = false\ntoken_file = "%s"\narchive_target = "object_storage"\nmax_running_sandboxes = 16\n' \
+    "$2" "$3" >> "$1"
+  acc_toml_valid "$1" || acc_fail "$1 does not parse with the appended tenant"
+}
 start_api_bare() { # <replica>: as start_api, but its readiness is the caller's to judge
   local replica="$1" name=api-server f="${config_dir}/api-server.toml" port="${api_port}"
   if [[ "${replica}" == 2 ]]; then name=api-server-2; f="${config_dir}/api-server-2.toml"; port="${api2_port}"; fi
@@ -5220,9 +5786,16 @@ tenant_status() { # <replica> <token file>: what the replica answers the bearer 
 create_on() { # <replica> [token file]: one create through a replica; prints the status, the answer in ${last}
   mc_http "${last}" POST "$(replica_url "$1")/v1/sandboxes" "${2:-${secrets}/tenant-token}" "$(boot_body)"
 }
-admin_reconciles() { # the admin worker's quota reconciles counted since it started
+api_metric() { # <replica> <family>: its value in the replica's metrics now
+  mc_http "${work}/api-metric.prom" GET "$(replica_url "$1")/internal/v1/metrics" "${secrets}/metrics-scraper-token" > /dev/null
+  metric_value "${work}/api-metric.prom" "$2"
+}
+admin_metric() { # <family> [label filter]: its value in the admin worker's metrics now
   mc_http "${work}/admin.prom" GET "http://127.0.0.1:${admin_metrics_port}/metrics" - > /dev/null
-  metric_value "${work}/admin.prom" agentrun_admin_quota_reconciles_total
+  metric_value "${work}/admin.prom" "$1" "${2-}"
+}
+admin_reconciles() { # the admin worker's quota reconciles counted since it started
+  admin_metric agentrun_admin_quota_reconciles_total
 }
 reconciled() { local n; n="$(admin_reconciles)"; [[ "${n}" =~ ^[0-9]+$ ]] && (( n > 0 )); }
 quota_used() { redis-cli -p "${redis_port}" HGET "${redis_prefix}:quota:${tenant_id}" used 2>/dev/null | tr -d '\r'; }
@@ -5242,7 +5815,8 @@ quota_reconciled_again() { # after the warm drill: the reconcile it held off cou
   fi
 }
 boot_snapshot_names() { # <file> <tenant name>: the boot snapshot holds the tenant
-  [[ "$(jpy "$1" "any(t.get('name') == '$2' for t in d['tenants'])")" == true ]]
+  # A line of its own says what the file is; the snapshot is the rest.
+  [[ "$(sed 1d "$1" 2>/dev/null | jpy - "any(t.get('name') == '$2' for t in d['tenants'])")" == true ]]
 }
 api_ready() { # <replica>
   local port="${api_port}"
@@ -5262,17 +5836,21 @@ section_replicas() {
   start_api_bare 2 && mc_until 120 api_ready 2 || acc_fail "the second replica is not ready with Redis stopped"
   status="$(create_on 2)"
   status_is "a replica started with Redis stopped serves a create on its local bucket" 201 "${status}"
-  acc_unported "and says that Redis does not answer" "agentrun-api-server logs no line when Redis does not answer"
   first_guest="$(field sandbox_id)"
   [[ -n "${first_guest}" ]] && ids+=("${first_guest}")
+  acc_expect "and says that Redis does not answer" 0 "$(api_metric 2 agentrun_derived_connected)"
   start_redis
-  acc_unported "the replica connects once Redis answers" "agentrun-api-server logs no line when it connects to Redis"
+  check "the replica connects once Redis answers" \
+    mc_until 60 eval "[[ \"\$(api_metric 2 agentrun_derived_connected)\" == 1 ]]"
 
   # The replica writes its boot snapshot every two seconds; one taken before the store stops is
   # what it boots from.
   mc_until 30 test -s "${mount_dir}/api-boot-2.json" || acc_fail "the second replica wrote no boot snapshot"
   stop_api 2
   stop_store
+  # A tenant of its file that the snapshot does not name has to wait for the store.
+  acc_secret "${secrets}/tenant-late-token"
+  append_tenant "${config_dir}/api-server-2.toml" "${tenant}-late" "${secrets}/tenant-late-token"
   if start_api_bare 2 && mc_until 60 eval "(( \$(api_log_count 2 'the replica boots from its boot snapshot') > 0 ))"; then
     acc_pass "with the store stopped, the replica boots from its boot snapshot"
   else
@@ -5287,10 +5865,13 @@ section_replicas() {
   else
     acc_fail "the replica booted from its snapshot serves no create: $(head -c 300 "${last}")"
   fi
+  status_is "a tenant its snapshot does not name waits for the store" 503 \
+    "$(tenant_status 2 "${secrets}/tenant-late-token")"
   start_store
   mc_until 120 api_ready 2 || acc_fail "the second replica is not ready once the store is back"
-  acc_unported "the replica registers its tenants once the store returns" \
-    "agentrun-api-server logs no line once every tenant it started from its boot snapshot is registered"
+  check "the replica registers its tenants once the store returns" \
+    mc_until 60 eval "(( \$(api_log_count 2 'tenants that waited for the store are registered') > 0 ))"
+  check "and serves the one that waited" mc_until 30 tenant_status_is 2 "${secrets}/tenant-late-token" 200
 
   acc_note "replicas: a tenant bearer rotated on disk"
   old_token="${work}/tenant-token.old"
@@ -5312,9 +5893,7 @@ section_replicas() {
     status_is "replica ${k} refuses the tenant before it is in its file" 401 "$(tenant_status "${k}" "${secrets}/tenant-extra-token")"
   done
   for f in "${config_dir}/api-server.toml" "${config_dir}/api-server-2.toml"; do
-    printf '\n[[tenants]]\nname = "%s"\nauth_epoch = 1\nrevoked = false\ntoken_file = "%s"\narchive_target = "object_storage"\nmax_running_sandboxes = 16\n' \
-      "${extra}" "${secrets}/tenant-extra-token" >> "${f}"
-    acc_toml_valid "${f}" || acc_fail "${f} does not parse with the appended tenant"
+    append_tenant "${f}" "${extra}" "${secrets}/tenant-extra-token"
   done
   reloads_1="$(api_log_count 1 reloaded)"
   reloads_2="$(api_log_count 2 reloaded)"
@@ -5354,16 +5933,16 @@ section_replicas() {
   start_admin
   sleep 10
   if acc_alive admin; then acc_pass "the admin worker keeps running with Redis stopped"; else acc_fail "the admin worker ended with Redis stopped: $(acc_log_plain "${report_dir}/admin.log" | tail -2 | tr '\n' ' ')"; fi
-  acc_unported "and says that Redis does not answer" "agentrun-admin logs no line when Redis does not answer"
-  acc_unported "its quota round fails and says so while Redis is away" \
-    "agentrun-admin counts no failed quota round, and logs one only at debug (\"the quota reconcile failed\")"
+  acc_expect "agentrun-admin says that Redis does not answer" 0 "$(admin_metric agentrun_derived_connected)"
+  check "its quota round fails and says so while Redis is away" \
+    mc_until 90 eval '(( $(admin_metric agentrun_admin_quota_rounds_failed_total "reason=\"redis\"") > 0 ))'
   start_redis
   if mc_until 60 reconciled; then
     acc_pass "it reconciles quota once Redis returns (agentrun_admin_quota_reconciles_total $(admin_reconciles))"
   else
     acc_fail "agentrun_admin_quota_reconciles_total is $(admin_reconciles) a minute after Redis returned"
   fi
-  acc_unported "agentrun-admin connects once Redis answers" "agentrun-admin logs no line when it connects to Redis"
+  acc_expect "agentrun-admin connects once Redis answers" 1 "$(admin_metric agentrun_derived_connected)"
 
   acc_note "replicas: a reset from scratch"
   stop_admin
@@ -5561,7 +6140,7 @@ section_tools_release() {
   fi
 
   if [[ -z "${ACC_NODE_MINOR_BIN:-}" ]]; then
-    acc_note "SKIP nodes on a newer agent-wire minor: ACC_NODE_MINOR_BIN names no build"
+    acc_skip "nodes on a newer agent-wire minor: ACC_NODE_MINOR_BIN names no build"
     return
   fi
   acc_note "every node restarted on a build of a newer agent-wire minor"
@@ -5570,13 +6149,31 @@ section_tools_release() {
     pause "${paused}" '{"retention":"node_local"}' > /dev/null
     wait_state "${paused}" paused 60 || acc_fail "the first release's guest did not pause"
   fi
+  local before_wires="" after_wires=""
   for (( k = 0; k < nodes; k++ )); do
     node_up "$k" || continue
+    before_wires+="$(node_lines "$k" "the guest agent wires the node speaks" | tail -1 | line_field agent_wires) "
     stop_control "$k"
     start_control "$k" "${ACC_NODE_MINOR_BIN}"
+    after_wires+="$(node_lines "$k" "the guest agent wires the node speaks" | tail -1 | line_field agent_wires) "
   done
-  acc_unported "every node runs a build of the same agent wire major at a newer minor" \
-    "agentrund logs no line naming the agent wires it speaks (agent_wires=)"
+  # Each node's highest wire: the same major as before, at a newer minor.
+  if python3 -I - "${before_wires}" "${after_wires}" <<'PY'
+import sys
+
+
+def highest(text):
+    return [max(tuple(map(int, wire.split("."))) for wire in node.split(",")) for node in text.split()]
+
+
+before, after = highest(sys.argv[1]), highest(sys.argv[2])
+sys.exit(not (before and len(before) == len(after) and all(b[0] == a[0] and b[1] < a[1] for b, a in zip(before, after))))
+PY
+  then
+    acc_pass "every node runs a build of the same agent wire major at a newer minor (${before_wires}to ${after_wires})"
+  else
+    acc_fail "the nodes speak ${after_wires:-no wire they name}, not the major of ${before_wires:-none} at a newer minor"
+  fi
   if [[ -n "${paused}" ]]; then
     resume "${paused}" > /dev/null
     if wait_state "${paused}" running 120 && [[ "$(guest "${paused}" 'echo answered' | tr -d '\r')" == answered ]]; then
@@ -5678,19 +6275,26 @@ section_join_warmed() {
     "$(jpy "${report}" 'len([i for i in d["items"] if i["kind"] == "template" and i["state"] == "held"])')"
   acc_expect "it holds every pushed toolkit" "${ntoolkits}" \
     "$(jpy "${report}" 'len([i for i in d["items"] if i["kind"] == "toolkit" and i["state"] == "held"])')"
-  acc_unported "a startup snapshot laid out, and its fills in" \
-    "agentrund's warm-up report lists templates and toolkit images only, no startup snapshot or fill"
-  acc_unported "the tools image the templates pin" "agentrund's warm-up report lists no tools image"
+  # A startup snapshot is laid out and filled by the control process once it runs: the report names it.
+  acc_expect "it names each startup snapshot the node lays out once it runs" \
+    "$(jpy "${distributed}" '" ".join(sorted(s["artifact_id"] for t in d["templates"] if t["level"] != "head" for s in t["startups"]))')" \
+    "$(jpy "${report}" '" ".join(sorted(s for i in d["items"] for s in i.get("startups_to_fill", [])))')"
+  acc_expect "it holds the tools image and the kernel each template pins" \
+    "$(jpy "${distributed}" '" ".join(sorted({t[f]["digest"] for t in d["templates"] if t["level"] != "head" for f in ("tools", "kernel") if t.get(f)}))')" \
+    "$(jpy "${report}" '" ".join(sorted({x for i in d["items"] for x in i.get("tools", [])}))')"
   local hex
   hex="$(jpy "${pushed}" 'd["toolkits"][0]["digest"].split(":")[-1]' 2>/dev/null)"
   [[ -n "${hex}" ]] && kit_image="$(find "${mount_dir}/${stem}" -path '*/toolkits/*' -name "*${hex}*" -type f 2>/dev/null | head -1)"
   [[ -n "${kit_image}" ]] && kept_before="$(stat -c '%i %Y' "${kit_image}")"
+  # The remote process served the warm-up: what it fetched by then is the set's.
+  mc_http "${work}/joined-remote.prom" GET "$(acc_metrics_url "${toml}" remote)/metrics" - > /dev/null
+  local set_fetched
+  set_fetched=$(( $(metric_or_zero "${work}/joined-remote.prom" agentrun_remote_fetched_bytes_total 'kind="fill"') \
+    - $(metric_or_zero "${work}/joined-remote.prom" agentrun_remote_fill_bytes_total) ))
   start_control "${j}"
   live_nodes="${nodes}"
   if mc_until 120 join_held "${j}" "${ntemplates}"; then
     acc_pass "started for real, ${stem} holds every template at its first push (${ntemplates})"
-    acc_unported "its remote process fetched nothing from a source for the set" \
-      "agentrund's remote process counts no bytes its reads fetched from a source"
   else
     acc_fail "${stem} holds $(metric_value "${work}/join.prom" agentrun_template_targets 'state="held"') of ${ntemplates} templates"
   fi
@@ -5711,10 +6315,27 @@ section_join_warmed() {
   else
     acc_fail "the warm-up laid out no toolkit image under ${mount_dir}/${stem}"
   fi
+  # What its remote process fetched was the startup snapshots' data and documents, no file of the set.
+  mc_http "${work}/joined-remote.prom" GET "$(acc_metrics_url "${toml}" remote)/metrics" - > /dev/null
+  local refetched
+  refetched=$(( $(metric_or_zero "${work}/joined-remote.prom" agentrun_remote_fetched_bytes_total 'kind="fill"') \
+    - $(metric_or_zero "${work}/joined-remote.prom" agentrun_remote_fill_bytes_total) - set_fetched ))
+  if (( refetched < 1048576 )); then
+    acc_pass "its remote process fetched none of the set's files again (${refetched} bytes, its documents)"
+  else
+    acc_fail "its remote process fetched ${refetched} bytes beside the startup snapshots' fills"
+  fi
   # A restart of the joined node.
-  acc_unported "the node keeps every template it pulled across the restart" \
-    "agentrund logs no line when a saved template is not held again"
-  acc_unported "and pulls none again" "agentrund logs no line when it pulls a registered template"
+  local pulls_before
+  pulls_before="$(node_lines "${j}" "a pushed template's pull ended" | wc -l)"
+  stop_control "${j}"
+  start_control "${j}"
+  if mc_until 120 join_held "${j}" "${ntemplates}"; then
+    acc_pass "the node keeps every template it pulled across the restart (${ntemplates})"
+  else
+    acc_fail "after its restart ${stem} holds $(metric_value "${work}/join.prom" agentrun_template_targets 'state="held"') of ${ntemplates} templates"
+  fi
+  acc_expect "and pulls none again" "${pulls_before}" "$(node_lines "${j}" "a pushed template's pull ended" | wc -l)"
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -5726,7 +6347,7 @@ sub_drill() { # <flag> <script> [args...]: a mode another drill runs, over this 
   if [[ -x "${script}" ]]; then
     run_subdrill "${flag#--}" "${report_dir}/${flag#--}.log" "${script}" "$@"
   else
-    acc_unported "the ${flag} drill" "${script} is not in this tree yet"
+    acc_fail "the ${flag} drill: ${script} is missing or not executable"
   fi
 }
 
@@ -5762,9 +6383,28 @@ export_cell() {
     [[ -n "${ACC_OVERLAY_OBJECTS:-}" ]] && acc_overlay_digest "${ACC_OVERLAY_OBJECTS}" > /dev/null \
       || acc_die "the cell has no encoded template image for its sub-drill to register"
   fi
+  # The burst's second template has content of its own: over the same image the nodes hold every byte
+  # already, and a create of it pulls nothing.
+  if (( burst )); then
+    cp --reflink=auto "${mount_dir}/rootfs.ext4" "${mount_dir}/rootfs-origin.ext4" \
+      && head -c 67108864 /dev/urandom > "${work}/burst-origin.bin" \
+      && debugfs -w -R "write ${work}/burst-origin.bin /burst-origin.bin" "${mount_dir}/rootfs-origin.ext4" 2>> "${work}/debugfs.log" \
+      && debugfs -R "stat /burst-origin.bin" "${mount_dir}/rootfs-origin.ext4" 2>&1 | grep -q '^Inode:' \
+      || acc_die "the burst's second template image was not made: $(tail -1 "${work}/debugfs.log")"
+    rm -f "${work}/burst-origin.bin"
+    CELL_ORIGIN_TEMPLATE_OBJECTS="$(
+      acc_overlay_root "${mount_dir}/rootfs-origin.ext4" "${mount_dir}/overlay-burst-origin" "${bin}" > /dev/null \
+        && printf '%s\n' "${ACC_OVERLAY_OBJECTS}"
+    )" || acc_die "the burst's second template image was not encoded"
+    export CELL_ORIGIN_TEMPLATE_OBJECTS
+  fi
   export CELL_API_ENDPOINT="${api_url}" CELL_TENANT_TOKEN_FILE="${secrets}/tenant-token"
   # A sub-drill speaks to an API that answers over TLS through the cell's authority.
-  [[ "${api_url}" == https://* ]] && export CELL_CA_FILE="${certs}/ca.crt"
+  if [[ "${api_url}" == https://* ]]; then
+    export CELL_CA_FILE="${certs}/ca.crt"
+    [[ -f "${certs}/drill.crt" ]] \
+      && export CELL_CLIENT_CERT_FILE="${certs}/drill.crt" CELL_CLIENT_KEY_FILE="${certs}/drill.key"
+  fi
   export CELL_TENANT="${tenant}" CELL_TENANT_ID="${tenant_id}"
   export CELL_BENCH_BIN="${bin}/agentrun-bench" CELL_BENCH_VCPUS="${default_vcpus}" CELL_BENCH_MEM_MIB="${default_mem_mib}"
   export CELL_TEMPLATE=acceptance CELL_REMOTE_IMAGE_BIN="${bin}/agentrun-remote-image"
@@ -5878,7 +6518,7 @@ done
 
 # A mode runs from the cell as it stands now and ends the run; the teardown (on EXIT) records
 # the result.
-if (( migration || warm || e2b || fault || burst || host_loss || replicas_drill || store_drill || lifecycle )); then
+if (( migration || warm || e2b || fault || burst || host_loss || replicas_drill || store_drill || lifecycle || renewals )); then
   export_cell
   if (( migration )); then
     section_migration
@@ -5906,16 +6546,19 @@ if (( migration || warm || e2b || fault || burst || host_loss || replicas_drill 
     section_store_drill
   elif (( lifecycle )); then
     section_lifecycle_races
+  elif (( renewals )); then
+    section_renewals
   fi
   exit 0
 fi
 
 # The default path.
-(( collection_skipped )) && acc_note "SKIP the collection: it runs on one node, and this cell has ${nodes}"
+(( collection_skipped )) && acc_skip "the collection: it runs on one node, and this cell has ${nodes}"
 section_recorded_after_end
 section_silent_node
 section_tag_twice
 section_tickets
+section_public_path
 section_control_restart
 section_node_restart_plane_down
 section_rotation

@@ -27,15 +27,15 @@ use snafu::IntoError as _;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{DaemonError, Result};
-use crate::start::{Progress, RunMode, Step, not_composed, step};
+use crate::start::{LANDLOCK, Progress, RunMode, Step, step};
 use crate::systemd::{Manager, without_inherited};
 
 /// An egress worker's start order.
 pub const START_ORDER: &[Step] = &[
     step("read the version's settings"),
     step("read the address denials"),
+    step(LANDLOCK),
     step("open the audit file"),
-    not_composed("restrict the process with Landlock"),
     step("bind the management socket"),
     step("send READY=1"),
     step("serve the management connection"),
@@ -134,18 +134,11 @@ async fn serve_metrics(path: &Path) -> Option<(CancellationToken, tokio::task::J
     REGISTRY.register_collection(&agentrun_egress::METRICS);
     REGISTRY.register(&agentrun_telemetry::LOG_EVENTS_DROPPED);
     let address = agentrun_telemetry::MetricsAddress::Unix(path.to_path_buf());
-    match agentrun_telemetry::MetricsListener::bind(address, &REGISTRY).await {
+    let access = agentrun_telemetry::MetricsAccess::default();
+    match agentrun_telemetry::MetricsListener::bind(address, &access, &REGISTRY).await {
         Ok(listener) => {
             let stop = CancellationToken::new();
-            let cancelled = stop.clone();
-            let served = tokio::spawn(async move {
-                if let Err(error) = listener
-                    .serve(async move { cancelled.cancelled().await })
-                    .await
-                {
-                    tracing::warn!(%error, "the metrics socket ended");
-                }
-            });
+            let served = tokio::spawn(listener.serve(stop.clone().cancelled_owned()));
             Some((stop, served))
         }
         Err(error) => {
@@ -186,6 +179,21 @@ pub fn run(
     progress.enter("read the address denials");
     let denials = Denials::read(&settings)
         .map_err(|reason| DaemonError::refused(format!("the address denials: {reason}")))?;
+
+    if mode.qualify_host {
+        progress.enter(LANDLOCK);
+        if let Some(dir) = socket.parent() {
+            std::fs::create_dir_all(dir).map_err(|error| DaemonError::io("create", dir, error))?;
+        }
+        crate::restrict::restrict("egress worker", settings.landlock, |abi| {
+            Ok(crate::restrict::egress(
+                abi,
+                socket,
+                settings.audit_file.as_deref(),
+            ))
+        })?;
+    }
+    agentrun_telemetry::start_log_writer().map_err(crate::error::boxed("start the log writer"))?;
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .max_blocking_threads(BLOCKING_THREADS)
@@ -641,7 +649,10 @@ pub fn retain(
     }
     let _ = std::fs::remove_file(&staged);
 
-    let settings = WorkerSettings::from_network(&configuration.network);
+    let settings = WorkerSettings {
+        landlock: configuration.node.landlock,
+        ..WorkerSettings::from_network(&configuration.network)
+    };
     let json = settings.to_json().map_err(|error| {
         DaemonError::refused(format!("the worker's settings do not encode: {error}"))
     })?;

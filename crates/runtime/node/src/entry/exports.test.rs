@@ -121,6 +121,45 @@ fn a_start_holds_its_images_admits_their_table_and_has_the_guest_mount_them() {
 }
 
 #[test]
+fn a_boot_holds_a_placeholder_at_each_path_its_version_s_slots_fix() {
+    let node = FakeNode::new();
+    let slots: agentrun_domain::MountSlots = serde_json::from_value(serde_json::json!([
+        {"name": "data", "provider": "nas", "access": "read_only", "guest_path": "/data",
+            "required": false},
+        {"name": "cache", "provider": "nas", "access": "read_only", "required": false},
+    ]))
+    .unwrap();
+    let id = sandbox();
+    let mut options = networked(DIGEST);
+    options.slots = slots.clone();
+    let booted = node
+        .engine()
+        .create_with_options(node.boot_request(id), options);
+    booted.unwrap();
+    let held: Vec<_> = {
+        let script = node.guest.script.lock();
+        let of = script.placeholders.iter().filter(|(owner, _)| *owner == id);
+        of.map(|(_, path)| path.clone()).collect()
+    };
+    assert_eq!(held, ["/data"]);
+    // A toolkit has no place where a slot has one.
+    let id = sandbox();
+    let mut options = networked(DIGEST);
+    options.toolkits = toolkit_start(&node);
+    options.toolkits.mounts[0].path = "/data/tools".to_owned();
+    options.slots = slots;
+    let error = node
+        .engine()
+        .create_with_options(node.boot_request(id), options)
+        .unwrap_err();
+    assert_eq!(
+        status(&error),
+        StatusCode::Internal(InternalCode::InvalidRequest),
+        "{error}"
+    );
+}
+
+#[test]
 fn a_start_with_toolkits_is_refused_before_any_side_effect_where_it_cannot_serve_them() {
     let node = FakeNode::new();
     let mut start = toolkit_start(&node);

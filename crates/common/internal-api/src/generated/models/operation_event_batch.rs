@@ -10,13 +10,21 @@ pub struct OperationEventBatch {
     pub current_revision: u64,
     #[serde(rename = "events")]
     pub events: Vec<models::OperationEvent>,
+    /// The `after` of the page that follows; null where this page is the last of the sweep.
+    #[serde(rename = "next", deserialize_with = "Option::deserialize")]
+    pub next: Option<i64>,
 }
 
 impl OperationEventBatch {
-    pub fn new(current_revision: u64, events: Vec<models::OperationEvent>) -> OperationEventBatch {
+    pub fn new(
+        current_revision: u64,
+        events: Vec<models::OperationEvent>,
+        next: Option<i64>,
+    ) -> OperationEventBatch {
         OperationEventBatch {
             current_revision,
             events,
+            next,
         }
     }
 }

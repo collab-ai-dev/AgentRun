@@ -23,25 +23,28 @@
 //!
 //! **The target.** `:hold-inbound` charges the guest's room to the ledger as an offer under
 //! the migration, for its ceiling on the monotonic clock, never renewed; a drain gives every
-//! hold back, the sweep ends one past its ceiling, and a restore of the migration frees it
-//! first under the ledger's lock.
+//! hold back, the sweep ends one past its ceiling, and a restore that names the migration takes
+//! its room under the ledger's lock: nobody comes in between.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use agentrun_domain::ProviderName;
 use agentrun_error::Disposition;
 use agentrun_identity::{OperationId, SandboxId, SemanticDigest, Uuid};
 use agentrun_launch::{ChargedState, Refusal, RefusalCode, SandboxDemand};
-use agentrun_node_store::{NodeState, OperationDraft, SandboxEntry, WriterUse};
+use agentrun_node_store::{NodeState, OperationDraft, SandboxEntry, SealingStep, WriterUse};
 use agentrun_vmm_driver::{Capture, CaptureRequest, Driver};
 use ahash::AHashMap;
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
 use crate::engine::{Core, Engine, HandoffRecord, LiveVm};
 use crate::entry::capture::{Captured, place};
+use crate::entry::create::mount_refusal;
 use crate::entry::pause::{PauseRun, capture_failed, seal_failed, seal_pause};
-use crate::entry::{Mutation, SandboxView, live_row};
+use crate::entry::{Mutation, SandboxView, ToolkitImageRef, live_row};
 use crate::error::{EngineError, Result, StoreSnafu};
 use crate::kp;
 
@@ -53,9 +56,23 @@ pub(crate) struct HeldVm<V> {
     pub running_deadline_ms: i64,
 }
 
+/// What a sandbox that is to move here needs of the node.
+#[derive(Clone, Debug)]
+pub struct InboundNeeds {
+    /// The sandbox.
+    pub sandbox: SandboxId,
+    /// Its size.
+    pub size: SandboxDemand,
+    /// The provider of each of its live mounts.
+    pub mounts: Vec<ProviderName>,
+    /// The images of its toolkit mounts.
+    pub toolkits: Vec<ToolkitImageRef>,
+}
+
 /// Room held for an inbound move.
 #[derive(Clone, Copy, Debug)]
 struct InboundHold {
+    sandbox: SandboxId,
     until: Instant,
 }
 
@@ -99,7 +116,8 @@ pub struct HandoffFailure {
 }
 
 /// Where a handoff that did not move its sandbox left it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HandoffOutcome {
     /// The guest runs again on this node.
     RunningOnSource,
@@ -162,8 +180,15 @@ pub(crate) fn hold_at_stop<D: Driver + 'static>(
     kp::kp_p3(&operation);
     // The held capture is the rest of the rounds, which the VMM's journal keeps until the
     // commit is decided: its memory is owed as one more generation of their chain. Then their
-    // directory has served its purpose.
-    let owed = crate::entry::rounds::owe_stop(core, run, sandbox);
+    // directory has served its purpose. The row names the checkpoint only once the seal is done:
+    // until then the step says that it will, or a reconcile takes the encode away.
+    let sealing = core.store.begin_sealing(SealingStep {
+        sandbox_id: sandbox,
+        artifact_id: run.artifact_id,
+        directory: run.directory.display().to_string(),
+    });
+    let owed = crate::entry::rounds::owe_stop(core, run, sandbox, &sealing);
+    kp::after_commit(&operation);
     crate::entry::rounds::remove_rounds(&run.directory);
     if let Err(error) = owed {
         // Nothing names the capture yet: the VM ends, and the seal's failure ends the run.
@@ -226,26 +251,15 @@ pub(crate) fn tell_rounds_failure<D: Driver + 'static>(
     run: &PauseRun,
     reason: &'static str,
 ) {
-    let attempt = crate::subsystems::ArchiveAttempt {
-        sandbox: entry.sandbox_id,
-        artifact: run.artifact_id,
-        tenancy: entry.record.tenancy.0,
-        attempt: 0,
-        operation: Some(run.operation.operation_id),
-        commit_not_after_ms: 0,
-        location: None,
-        copies: Vec::new(),
-        held_root: None,
-        manifest_digest: None,
-        handoff: run.handoff.as_deref().cloned(),
+    let Some(handoff) = run.handoff.as_deref() else {
+        return;
     };
     let failure = HandoffFailure {
         reason,
         outcome: HandoffOutcome::RunningOnSource,
     };
-    if let Err(error) = core.archives.fail_handoff(&attempt, failure) {
-        tracing::info!(sandbox = %entry.sandbox_id, %error, "a handoff's failure was not told");
-    }
+    let migration = OperationId::from_uuid(handoff.migration);
+    crate::entry::failures::owe_handoff(core, migration, entry.sandbox_id, failure);
 }
 
 impl<D: Driver + 'static> Engine<D> {
@@ -273,8 +287,10 @@ impl<D: Driver + 'static> Engine<D> {
         if handoff.running {
             let entry = live_row(core, sandbox)?;
             if entry.state == NodeState::Paused || entry.state == NodeState::Archiving {
-                if self.handoff_of(&sandbox)?.is_some() {
-                    // A redelivery of the pause after its seal answers the paused row.
+                let held = self.handoff_of(&sandbox)?;
+                if held.is_some_and(|held| held.migration == handoff.migration) {
+                    // A redelivery of the pause after its seal answers the paused row. Another
+                    // migration's plan was not taken, and is told so.
                     return Ok(self.view(entry));
                 }
                 return Err(EngineError::conflict(sandbox, entry.state, "handoff"));
@@ -321,6 +337,7 @@ impl<D: Driver + 'static> Engine<D> {
             .write(WriterUse::StepRecords, |txn| txn.put_archive(&row))
             .context(StoreSnafu)?;
         kp::after_commit(&mutation.operation_id);
+        core.archive_tasks.sealed(&row, core.now_ms());
         Ok(self.view(entry))
     }
 
@@ -552,12 +569,13 @@ impl<D: Driver + 'static> Engine<D> {
     // ---- the target
 
     /// Holds the room of an inbound move under its migration until `ceiling` passes: the
-    /// guest's full charge as an offer of the ledger. Answers whether the hold was there
-    /// already. A draining node, or one where the guest does not fit, refuses as unavailable.
+    /// guest's full charge as an offer of the ledger, and a place at the server of each of its
+    /// live mounts. Answers whether the hold was there already. A draining node, one where the
+    /// guest does not fit and one that cannot serve its mounts refuse.
     pub fn hold_inbound(
         &self,
         migration: Uuid,
-        demand: SandboxDemand,
+        needs: &InboundNeeds,
         ceiling: Duration,
     ) -> Result<bool> {
         let core = &self.core;
@@ -571,16 +589,33 @@ impl<D: Driver + 'static> Engine<D> {
         if inbound.contains_key(&migration) {
             return Ok(true);
         }
+        let sandbox = needs.sandbox;
+        if !needs.toolkits.is_empty() && core.network.gateway().is_none() {
+            return Err(EngineError::refused(Refusal::new(
+                RefusalCode::NodeInfeasible,
+                "the node has no open native network, which a toolkit mount needs",
+            )));
+        }
+        core.mounts
+            .await_live(sandbox, &needs.mounts)
+            .map_err(|refusal| {
+                let provider = needs.mounts.first().map(ToString::to_string);
+                mount_refusal(provider, refusal)
+            })?;
         let conditions = core.conditions();
         let operation = OperationId::from_uuid(migration);
-        core.with_book(|book| {
-            let room = book.charge_demand(&demand, ChargedState::Running);
+        let reserved = core.with_book(|book| {
+            let room = book.charge_demand(&needs.size, ChargedState::Running);
             book.reserve_offer(operation, room, conditions)
-        })
-        .map_err(EngineError::refused)?;
+        });
+        if let Err(refusal) = reserved {
+            core.mounts.end_awaited(sandbox);
+            return Err(EngineError::refused(refusal));
+        }
         inbound.insert(
             migration,
             InboundHold {
+                sandbox,
                 until: Instant::now() + ceiling,
             },
         );
@@ -592,11 +627,36 @@ impl<D: Driver + 'static> Engine<D> {
     /// Gives back the room of an inbound move; answers whether a hold was there.
     pub fn release_inbound(&self, migration: Uuid) -> bool {
         let core = &self.core;
-        let held = core.mobility.inbound.lock().remove(&migration);
-        if held.is_some() {
-            core.with_book(|book| book.release_offer(&OperationId::from_uuid(migration)));
+        let mut inbound = core.mobility.inbound.lock();
+        let held = inbound.remove(&migration);
+        if let Some(hold) = held {
+            self.end_inbound(&inbound, migration, hold);
         }
         held.is_some()
+    }
+
+    /// Gives back what `hold` kept, which is out of `inbound` by now.
+    fn end_inbound(
+        &self,
+        inbound: &AHashMap<Uuid, InboundHold>,
+        migration: Uuid,
+        hold: InboundHold,
+    ) {
+        let core = &self.core;
+        core.with_book(|book| book.release_offer(&OperationId::from_uuid(migration)));
+        // A later move of the sandbox holds its places as its own.
+        if !inbound.values().any(|other| other.sandbox == hold.sandbox) {
+            core.mounts.end_awaited(hold.sandbox);
+        }
+    }
+
+    /// The restore of the migration's guest took the held room for its own.
+    pub(super) fn take_inbound(&self, migration: Uuid) {
+        let held = self.core.mobility.inbound.lock().remove(&migration);
+        if let Some(hold) = held {
+            // Those of its mounts are its own since it was admitted; none is left behind.
+            self.core.mounts.end_awaited(hold.sandbox);
+        }
     }
 
     /// Whether the node holds room for the migration.
@@ -610,19 +670,15 @@ impl<D: Driver + 'static> Engine<D> {
         let core = &self.core;
         let draining = core.fence.has(crate::engine::FenceReason::Drain);
         let now = Instant::now();
-        let ended: Vec<Uuid> = {
-            let mut inbound = core.mobility.inbound.lock();
-            let gone: Vec<Uuid> = inbound
-                .iter()
-                .filter(|(_, hold)| draining || hold.until <= now)
-                .map(|(id, _)| *id)
-                .collect();
-            gone.into_iter()
-                .filter(|id| inbound.remove(id).is_some())
-                .collect()
-        };
-        for migration in &ended {
-            core.with_book(|book| book.release_offer(&OperationId::from_uuid(*migration)));
+        let mut inbound = core.mobility.inbound.lock();
+        let ended: Vec<(Uuid, InboundHold)> = inbound
+            .iter()
+            .filter(|(_, hold)| draining || hold.until <= now)
+            .map(|(id, hold)| (*id, *hold))
+            .collect();
+        for (migration, hold) in &ended {
+            inbound.remove(migration);
+            self.end_inbound(&inbound, *migration, *hold);
         }
         ended.len()
     }

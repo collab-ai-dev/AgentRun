@@ -18,13 +18,17 @@ agentrun-artifact-format.workspace = true
 agentrun-cp-derived = { workspace = true, features = ["redis"] }
 agentrun-cp-e2b.workspace = true
 agentrun-cp-placement.workspace = true
+agentrun-cp-rules.workspace = true
 agentrun-domain.workspace = true
 agentrun-error.workspace = true
+agentrun-fact-wire.workspace = true
+agentrun-http-server.workspace = true
 agentrun-identity.workspace = true
 agentrun-internal-api.workspace = true
 agentrun-metrics.workspace = true
 agentrun-network-policy.workspace = true
 agentrun-scheduling.workspace = true
+agentrun-secret-file.workspace = true
 agentrun-singleflight.workspace = true
 agentrun-telemetry.workspace = true
 agentrun-ticket.workspace = true
@@ -35,26 +39,37 @@ axum.workspace = true
 base64.workspace = true
 clap.workspace = true
 crossbeam-utils.workspace = true
+futures-util.workspace = true
 http.workspace = true
 http-body-util.workspace = true
-hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
+hyper = { workspace = true, features = ["http1", "http2", "server"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "server-auto", "tokio"] }
+ipnet.workspace = true
 parking_lot.workspace = true
+rustix = { workspace = true, features = ["process"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 snafu.workspace = true
 tokio.workspace = true
-tokio-stream.workspace = true
+# The token that tells a task of the stop, and the tracker of the connections.
+tokio-util = { workspace = true, features = ["rt"] }
 tonic.workspace = true
 toml.workspace = true
-tower.workspace = true
+tower = { workspace = true, features = ["util"] }
 tracing.workspace = true
 
 [dev-dependencies]
+agentrun-artifact-format = { workspace = true, features = ["test-support"] }
 agentrun-cp-store.workspace = true
+agentrun-fact-wire = { workspace = true, features = ["test-support"] }
+agentrun-secret-file = { workspace = true, features = ["test-support"] }
+proptest.workspace = true
+rcgen.workspace = true
+serde-saphyr.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-tower = { workspace = true, features = ["util"] }
+tokio-stream.workspace = true
 
 [lints]
 workspace = true

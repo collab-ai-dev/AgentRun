@@ -976,10 +976,14 @@ fn a_seal_that_died_after_its_plan_was_written_plans_and_seals_the_same_again() 
     }
     // The plan written, then the process died before the seal; then the seal again.
     let data = fixture.assembly.memory_base_data(&vm, &writer).unwrap();
-    fixture
+    let plan = fixture
         .assembly
         .plan_memory(&vm, &writer, &data, super::runs::JOIN_PAGES, &[])
+        .unwrap()
         .unwrap();
+    // The gap is a hole of the base: it joins the runs and copies nothing.
+    assert_eq!((plan.merged_from, plan.runs), (3, 2));
+    assert_eq!(plan.joined_pages(), 0);
     assert!(!is_sealed(&writer).unwrap());
     let (hold, head, _) = seal_layered(&fixture, &spec, "replan");
     let runs: Vec<(u64, u64)> = run_table(&hold, &head)

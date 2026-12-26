@@ -1,5 +1,5 @@
 //! The control store of a run: the production store's logic layer on an in-memory SQLite
-//! database whose clock is the run's, called in process with the admin worker's routes
+//! database, or on a schema of a PostgreSQL, whose clock is the run's, called in process with the admin worker's routes
 //! ([`StoreApi`]). Each call is one transaction of the route the admin worker would have called,
 //! with the same answer, and a refusal is the error body the route would have answered.
 //!
@@ -7,31 +7,41 @@
 //! written); a lost reply commits the transaction and answers no reply (the caller cannot tell
 //! whether it happened).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use agentrun_cp_admin::CallError;
 use agentrun_cp_admin::CallResult;
 use agentrun_cp_admin::store::{PolicyRead, StoreApi};
+use agentrun_cp_store::backend::postgres::{
+    PostgresDatabase, PostgresSettings, SCRATCH_PREFIX, Transport,
+};
 use agentrun_cp_store::backend::sqlite::SqliteDatabase;
 use agentrun_cp_store::backend::{Access, Database, Lock, Row, Tx, Value};
 use agentrun_cp_store::logic::{
-    anchors, archives, artifacts, evacuations, handoffs, nodes, notices, operations, page,
+    anchors, artifacts, evacuations, handoffs, nodes, notices, operations, page, retention,
     templates, tenants, tenures, toolkits,
 };
 use agentrun_cp_store::schema::Table;
 use agentrun_cp_store::{CallBounds, Store, StoreError};
 use agentrun_identity::TenantId;
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
     AnchorCommand, AnchorPruneAnswer, AnchorPruneRequest, AnchorStateQuery, AnchorStates,
-    AnchorWrite, ArchivedAnchorCounts, ArtifactReadyRequest, ArtifactSealRequest, Evacuation,
-    EvacuationPage, EvacuationProgress, HandoffRecoveryPage, InternalArtifactRecord,
-    InternalOperationView, NodeContactRecord, NodeNoticeBatch, NodeNoticePage, NodeRecord,
-    NodeRegistrySnapshot, OperationEventBatch, OperationFailureRequest, OperationLease,
+    AnchorWrite, ArchivedAnchorCounts, ArtifactReadyAnswer, ArtifactReadyOutcome,
+    ArtifactReadyRequest, ArtifactSealRequest, Evacuation, EvacuationPage, EvacuationProgress,
+    ExpiredOperationPage, HandoffRecoveryPage, InternalArtifactRecord, InternalErrorCode,
+    InternalOperationView, NodeContactQuery, NodeContactStates, NodeContacts, NodeContactsRecorded,
+    NodeInstanceKey, NodeNotice, NodeNoticeBatch, NodeNoticePage, NodeRecord, NodeRegistrySnapshot,
+    NodeWatchBatch, OperationEventBatch, OperationFailureRequest, OperationKind, OperationLease,
     OperationLeaseRequest, OperationUpdateRequest, PushedToolkits, ReapLease, ReapLeaseClaim,
-    SandboxAnchor, SandboxAnchorSnapshot, StoreArtifactIndex, StoreDistributedTemplates,
-    StoreTemplateRecord, StoreTemplateStartupRecord, StoreToolkit, StoreWarmFailureRecord,
+    RetiredIncarnations, RetiredRunsRequest, RetiredRunsSettled, SandboxAnchor,
+    SandboxAnchorSnapshot, StoreDistributedTemplates, StoreTemplateRecord,
+    StoreTemplateRegistration, StoreTemplateStartupRecord, StoreToolkit, StoreWarmFailureRecord,
     StoreWarmProfile, StoreWarmProfileSet, TenantPolicy, TenantPolicySnapshot, TenantRecord,
-    ToolkitFailRequest, ToolkitReadyRequest, ToolsReleases,
+    ToolkitReadyRequest, ToolsReleases,
 };
 use agentrun_scheduling::NodeKey;
 use parking_lot::Mutex;
@@ -78,6 +88,8 @@ pub struct StoreLog {
     pub refused: u64,
     /// Calls whose reply was lost.
     pub lost: u64,
+    /// Calls that the store's own rules refused, by the call and the code of the refusal.
+    pub refusals: BTreeMap<(&'static str, InternalErrorCode), u64>,
     /// Tombstones written.
     pub tombstones: Vec<Tombstone>,
     /// Tenure leases answered, by fence: the holder each fence named.
@@ -89,6 +101,19 @@ struct Inner {
     clock: SimClock,
     faults: Mutex<(StoreFaults, SimRng)>,
     log: Mutex<StoreLog>,
+    /// The PostgreSQL schema the run made, which goes with it.
+    scratch: Option<PostgresSettings>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Some(settings) = self.scratch.take() {
+            let schema = settings.schema.clone();
+            if let Err(error) = PostgresDatabase::drop_scratch(settings) {
+                eprintln!("the schema {schema} is left in the database: {error}");
+            }
+        }
+    }
 }
 
 /// The control store of a run. Cloning shares it.
@@ -103,6 +128,18 @@ impl std::fmt::Debug for SimStore {
             .field("faults", &self.inner.faults.lock().0)
             .finish_non_exhaustive()
     }
+}
+
+/// A name no other run on any machine that shares a server is likely to have: this process, the
+/// moment, and how many names it drew before.
+pub(crate) fn run_name(between: &str) -> String {
+    static DRAWN: AtomicU64 = AtomicU64::new(0);
+    let moment = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let process = std::process::id();
+    let drawn = DRAWN.fetch_add(1, Ordering::Relaxed);
+    format!("{process}{between}{moment}{between}{drawn}")
 }
 
 /// The error body a route answers for a store error.
@@ -121,14 +158,39 @@ impl SimStore {
         let db = SqliteDatabase::open_in_memory(Arc::new(clock.clone())).context(StoreSnafu {
             what: "an in-memory database",
         })?;
-        Ok(SimStore {
+        Ok(Self::over(Database::Sqlite(db), None, clock, rng))
+    }
+
+    /// An empty store in a schema of its own in the PostgreSQL database at `url`, read by `clock`
+    /// too. The schema is dropped with the store.
+    pub fn open_on(url: &str, clock: SimClock, rng: SimRng) -> Result<Self> {
+        let bounds = CallBounds::default();
+        let settings = PostgresSettings {
+            url: url.to_owned(),
+            transport: Transport::TrustedProxy,
+            schema: format!("{SCRATCH_PREFIX}{}", run_name("_")),
+            call_threads: bounds.call_threads,
+            replicas: 1,
+            reserve_connections: 0,
+        };
+        let db = PostgresDatabase::open(settings.clone()).context(StoreSnafu {
+            what: "a PostgreSQL database",
+        })?;
+        let db = db.with_clock(Arc::new(clock.clone()));
+        let db = Database::Postgres(Box::new(db));
+        Ok(Self::over(db, Some(settings), clock, rng))
+    }
+
+    fn over(db: Database, scratch: Option<PostgresSettings>, clock: SimClock, rng: SimRng) -> Self {
+        SimStore {
             inner: Arc::new(Inner {
-                store: Store::new(Database::Sqlite(db), CallBounds::default()),
+                store: Store::new(db, CallBounds::default()),
                 clock,
                 faults: Mutex::new((StoreFaults::default(), rng)),
                 log: Mutex::new(StoreLog::default()),
+                scratch,
             }),
-        })
+        }
     }
 
     /// Sets the faults calls meet from now.
@@ -177,7 +239,7 @@ impl SimStore {
             return Err(CallError::refused(
                 what,
                 503,
-                agentrun_internal_api::models::InternalErrorCode::Internal,
+                InternalErrorCode::Internal,
                 "the database is unavailable",
             ));
         }
@@ -187,7 +249,11 @@ impl SimStore {
             self.inner.log.lock().lost += 1;
             return Err(CallError::transport(what, "the reply was lost"));
         }
-        result.map_err(|e| refusal_of(what, &e))
+        result.map_err(|e| {
+            let mut log = self.inner.log.lock();
+            *log.refusals.entry((what, e.wire_code())).or_default() += 1;
+            refusal_of(what, &e)
+        })
     }
 
     /// Registers a tenant under an ID the run drew. The store's registration draws a tenant
@@ -286,6 +352,12 @@ impl SimStore {
             .ok()
     }
 
+    /// Adds a tombstone that no reap wrote.
+    #[cfg(test)]
+    pub(crate) fn plant_tombstone(&self, tombstone: Tombstone) {
+        self.inner.log.lock().tombstones.push(tombstone);
+    }
+
     /// The clock the store reads.
     pub fn clock(&self) -> &SimClock {
         &self.inner.clock
@@ -307,20 +379,46 @@ impl StoreApi for SimStore {
         lease
     }
 
-    async fn node_snapshot(&self) -> CallResult<NodeRegistrySnapshot> {
-        self.call("read the node registry", Access::Read, &nodes::snapshot)
-    }
-
-    async fn record_contact(&self, contact: &NodeContactRecord) -> CallResult<()> {
-        self.call("record a node's contact", Access::Write, &|tx| {
-            nodes::contact(tx, contact)
+    async fn node_changes(&self, after: &FeedMark, limit: u32) -> CallResult<NodeWatchBatch> {
+        self.call("read the node registry", Access::Read, &|tx| {
+            nodes::watch(tx, after, i64::from(limit))
         })
     }
 
-    async fn pending_operations(&self, limit: u32) -> CallResult<OperationEventBatch> {
+    async fn record_contacts(&self, contacts: &NodeContacts) -> CallResult<NodeContactsRecorded> {
+        self.call("record contacts", Access::Write, &|tx| {
+            nodes::contacts(tx, contacts)
+        })
+    }
+
+    async fn last_contacts(&self, query: &NodeContactQuery) -> CallResult<NodeContactStates> {
+        self.call("read the last contacts", Access::Read, &|tx| {
+            nodes::last_contacts(tx, query)
+        })
+    }
+
+    async fn pending_operations(
+        &self,
+        kinds: &[OperationKind],
+        after: i64,
+        limit: u32,
+    ) -> CallResult<OperationEventBatch> {
         let limit = page(Some(i64::from(limit)));
         self.call("read pending operations", Access::Read, &|tx| {
-            operations::pending(tx, limit)
+            operations::pending(tx, kinds, after, limit)
+        })
+    }
+
+    async fn expired_operations(
+        &self,
+        before: i64,
+        after: Option<&str>,
+        limit: u32,
+    ) -> CallResult<ExpiredOperationPage> {
+        let limit = page(Some(i64::from(limit)));
+        self.call("read expired operations", Access::Read, &|tx| {
+            let after = after.map(operations::ExpiredAfter::parse).transpose()?;
+            operations::expired(tx, &[], before, after.as_ref(), limit)
         })
     }
 
@@ -371,6 +469,32 @@ impl StoreApi for SimStore {
         let limit = page(Some(i64::from(limit)));
         self.call("read pending anchors", Access::Read, &|tx| {
             anchors::pending(tx, after, limit)
+        })
+    }
+
+    async fn retired_incarnations(&self) -> CallResult<RetiredIncarnations> {
+        self.call(
+            "read the retired incarnations",
+            Access::Read,
+            &nodes::unsettled,
+        )
+    }
+
+    async fn settle_retired(
+        &self,
+        node: &NodeInstanceKey,
+        cell: &str,
+        fence: u64,
+        after: Option<&str>,
+    ) -> CallResult<RetiredRunsSettled> {
+        let request = RetiredRunsRequest {
+            cell_id: cell.to_owned(),
+            fence,
+            after: after.map(str::to_owned),
+        };
+        let instance = node.instance_uid.to_string();
+        self.call("settle a retired incarnation", Access::Write, &|tx| {
+            nodes::settle_retired(tx, &node.node_id, &instance, &request)
         })
     }
 
@@ -434,9 +558,7 @@ impl StoreApi for SimStore {
 
     async fn prune(&self, request: &AnchorPruneRequest) -> CallResult<AnchorPruneAnswer> {
         self.call("prune tombstones", Access::Write, &|tx| {
-            let answer = anchors::prune(tx, request)?;
-            operations::prune(tx, operations::RETENTION_MS, i64::from(request.limit))?;
-            Ok(answer)
+            retention::prune(tx, request)
         })
     }
 
@@ -478,16 +600,17 @@ impl StoreApi for SimStore {
         })
     }
 
-    async fn forget_notice(&self, notice_id: u64) -> CallResult<()> {
-        let id = i64::try_from(notice_id).unwrap_or(i64::MAX);
+    async fn forget_notice(&self, notice: &NodeNotice) -> CallResult<()> {
+        let id = i64::try_from(notice.notice_id).unwrap_or(i64::MAX);
+        let said = &notice.notice;
         self.call("forget a node notice", Access::Write, &|tx| {
-            notices::forget(tx, id)
+            notices::forget(tx, id, said.kind, &said.subject, &said.node_id)
         })
     }
 
     async fn artifact(&self, artifact_id: &str) -> CallResult<InternalArtifactRecord> {
         self.call("read an artifact", Access::Read, &|tx| {
-            artifacts::read(tx, artifact_id, None)
+            artifacts::read(tx, artifact_id, None, true)
         })
     }
 
@@ -501,23 +624,17 @@ impl StoreApi for SimStore {
         })
     }
 
-    async fn index_objects(
-        &self,
-        artifact_id: &str,
-        request: &StoreArtifactIndex,
-    ) -> CallResult<()> {
-        self.call("index an artifact's objects", Access::Write, &|tx| {
-            archives::index(tx, artifact_id, request)
-        })
-    }
-
     async fn ready_artifact(
         &self,
         artifact_id: &str,
         request: &ArtifactReadyRequest,
-    ) -> CallResult<InternalArtifactRecord> {
+    ) -> CallResult<ArtifactReadyAnswer> {
         self.call("ready an artifact", Access::Write, &|tx| {
-            artifacts::ready(tx, artifact_id, request)
+            let record = artifacts::ready(tx, artifact_id, request)?;
+            Ok(ArtifactReadyAnswer::new(
+                ArtifactReadyOutcome::Ready,
+                Some(record),
+            ))
         })
     }
 
@@ -538,6 +655,15 @@ impl StoreApi for SimStore {
         })
     }
 
+    async fn register_template(
+        &self,
+        registration: &StoreTemplateRegistration,
+    ) -> CallResult<StoreTemplateRecord> {
+        self.call("register a template", Access::Write, &|tx| {
+            templates::register(tx, registration).map(|registered| registered.record)
+        })
+    }
+
     async fn pushed_toolkits(&self) -> CallResult<PushedToolkits> {
         self.call("read the pushed toolkits", Access::Read, &toolkits::pushed)
     }
@@ -552,28 +678,18 @@ impl StoreApi for SimStore {
         })
     }
 
-    async fn toolkit_fail(
-        &self,
-        artifact_id: &str,
-        request: &ToolkitFailRequest,
-    ) -> CallResult<StoreToolkit> {
-        self.call("settle a toolkit failed", Access::Write, &|tx| {
-            toolkits::fail(tx, artifact_id, request)
-        })
-    }
-
     async fn tools_releases(&self) -> CallResult<ToolsReleases> {
         self.call("read the tools releases", Access::Read, &toolkits::releases)
     }
 
-    async fn policy_snapshot(&self, held: Option<u64>) -> CallResult<PolicyRead> {
+    async fn policy_snapshot(&self, held: Option<&FeedMark>) -> CallResult<PolicyRead> {
         enum Snapshot {
             Unchanged(i64),
             Full(Box<TenantPolicySnapshot>),
         }
         let read = self.call("read the policy snapshot", Access::Read, &|tx| {
-            let (revision, generation) = tenants::revision(tx)?;
-            if held.is_some_and(|h| i64::try_from(h).is_ok_and(|h| h == revision)) {
+            let (at, generation) = tenants::revision(tx)?;
+            if held == Some(&at) {
                 return Ok(Snapshot::Unchanged(generation));
             }
             Ok(Snapshot::Full(Box::new(tenants::snapshot(tx)?)))

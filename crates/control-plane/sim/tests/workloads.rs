@@ -10,7 +10,7 @@
 
 use std::time::Duration;
 
-use agentrun_cp_sim::workload::{Episodes, Fault, Faults, Scripted};
+use agentrun_cp_sim::workload::{Episodes, Fault, Faults, Scripted, TenantPlan};
 use agentrun_cp_sim::{Report, SimConfig, Simulation, Workload};
 
 fn run(config: SimConfig) -> Report {
@@ -34,7 +34,9 @@ fn holds(workload: Workload, seed: u64) -> Report {
     let answered: u64 = report.stats.outcomes.values().sum();
     assert!(answered > 0, "{report}");
     assert!(report.stats.admin_rounds > 0, "{report}");
-    assert!(report.stats.reconciles > 0, "{report}");
+    // The reap master counts for the tenants with an approximate quota, where there are any.
+    let counted = report.stats.quota_granted + report.stats.quota_full > 0;
+    assert!(!counted || report.stats.reconciles > 0, "{report}");
     report
 }
 
@@ -53,8 +55,9 @@ fn the_node_workload_holds_every_invariant() {
 
 #[test]
 fn the_churn_workload_holds_every_invariant() {
-    let report = holds(Workload::Churn, 5);
-    assert!(report.stats.leaves > 0, "{report}");
+    // About a run in four has a node that leaves; which one moves with every change of a loop.
+    let leaves = |seed| holds(Workload::Churn, seed).stats.leaves > 0;
+    assert!((1..=16).any(leaves), "no run had a node that leaves");
 }
 
 #[test]
@@ -82,6 +85,25 @@ fn the_scheduling_workload_holds_every_invariant() {
 fn the_warm_workload_holds_every_invariant() {
     let report = holds(Workload::Warm, 1);
     assert!(report.stats.stock_builds > 0, "{report}");
+}
+
+/// A node dies while its tenants press their quota, and a reconcile comes between a charge and its
+/// sandbox: whether a run looks after every step or once a second, what the reconcile could not
+/// count is excused, also once the next one counts it.
+#[test]
+fn what_a_reconcile_came_too_early_for_is_no_excess() {
+    for check_every_step in [true, false] {
+        let report = run(SimConfig {
+            nodes: 12,
+            rate_per_sec: 20,
+            load: Duration::from_secs(62),
+            settle: Duration::from_secs(20),
+            check_every_step,
+            ..SimConfig::of(Workload::Warm, 5_001)
+        });
+        assert!(report.passed(), "{report}");
+        assert!(report.stats.quota_full > 0, "{report}");
+    }
 }
 
 #[test]
@@ -233,6 +255,108 @@ fn warm_stock_is_kept_to_its_profiles_and_taken_first() {
         vec![3, 6],
         "the controller refilled each profile: {report}"
     );
+}
+
+/// A tenant whose profile keeps `count` and who creates nothing, beside one that creates: what
+/// changes the stock is the warm controller alone.
+fn kept_stock(count: u32, load: Duration, seed: u64) -> SimConfig {
+    let base = SimConfig::of(Workload::Warm, seed);
+    SimConfig {
+        tenants: vec![
+            TenantPlan {
+                warm_count: count,
+                arrivals: 0,
+                ..TenantPlan::plain()
+            },
+            TenantPlan::plain(),
+        ],
+        rate_per_sec: 1,
+        load,
+        settle: Duration::from_secs(60),
+        faults: Faults::NONE,
+        ..base
+    }
+}
+
+fn idle(report: &Report) -> u64 {
+    report.warm_idle.values().sum()
+}
+
+/// One answer in five says that the template is not ready, and the holder changes in between.
+#[test]
+fn a_source_that_is_refused_now_and_then_costs_no_stock() {
+    let mut config = kept_stock(6, Duration::from_secs(500), 1);
+    config.admins = 2;
+    config.faults.source_refused_ppm = 200_000;
+    config.scripted = (0..2)
+        .map(|target| Scripted {
+            at: Duration::from_secs(200 + 60 * target),
+            fault: Fault::AdminCrash,
+            target: target as usize,
+            length: Duration::from_secs(40),
+        })
+        .collect();
+    let report = run(config);
+    assert!(report.passed(), "{report}");
+    let stats = &report.stats;
+    assert_eq!((stats.stock_builds, stats.stock_killed), (6, 0), "{report}");
+    assert_eq!(idle(&report), 6, "{report}");
+}
+
+/// The worker hears no node for ten minutes: every stock looks empty, and it builds none again.
+#[test]
+fn a_worker_that_hears_no_node_builds_no_stock() {
+    let mut config = kept_stock(6, Duration::from_secs(700), 2);
+    config.scripted = vec![Scripted {
+        at: Duration::from_secs(60),
+        fault: Fault::AdminDeaf,
+        target: 0,
+        length: Duration::from_secs(600),
+    }];
+    let report = run(config);
+    assert!(report.passed(), "{report}");
+    let stats = &report.stats;
+    // Stock past the renewal age is renewed once the worker hears the nodes again.
+    let renewed = stats.stock_killed;
+    assert_eq!(stats.stock_builds, 6 + renewed, "{report}");
+    assert!(renewed <= 6, "{report}");
+    assert_eq!(idle(&report), 6, "{report}");
+}
+
+/// Stock is renewed once an age, not once a round.
+#[test]
+fn an_hour_renews_each_sandbox_once_in_its_age() {
+    let config = SimConfig {
+        check_every_step: false,
+        ..kept_stock(5, Duration::from_secs(3_600), 3)
+    };
+    let report = run(config);
+    assert!(report.passed(), "{report}");
+    // The renewal age of a run is 600 s.
+    let ages = 3_660_u64.div_ceil(600);
+    let builds = report.stats.stock_builds;
+    assert!(builds > 5 * 4 && builds <= 5 * ages + 1, "{report}");
+    // A renewal builds the new one before it ends the old one, so the run may end between them.
+    assert!((5..=6).contains(&idle(&report)), "{report}");
+}
+
+/// A node that drains holds stock nobody can take: it is built elsewhere within a minute.
+#[test]
+fn the_stock_of_a_draining_node_is_built_elsewhere() {
+    let mut config = kept_stock(12, Duration::from_secs(200), 4);
+    config.nodes = 3;
+    config.scripted = vec![Scripted {
+        at: Duration::from_secs(60),
+        fault: Fault::Drain,
+        target: 1,
+        length: Duration::from_secs(120),
+    }];
+    let report = run(config);
+    assert!(report.passed(), "{report}");
+    let stats = &report.stats;
+    assert!(stats.stock_builds > 12, "{report}");
+    assert_eq!(stats.stock_builds - stats.stock_killed, 12, "{report}");
+    assert_eq!(idle(&report), 12, "{report}");
 }
 
 /// After a channel ends and is redialled, the engine asks about every create with no end, a

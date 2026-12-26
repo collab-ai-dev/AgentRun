@@ -5,7 +5,7 @@ use agentrun_identity::{SandboxId, TenantId};
 
 use super::*;
 use crate::clock::ManualClock;
-use crate::config::{PauseBudget, RateBudget, RateLimits, RateMode};
+use crate::config::{MaxInFlight, PauseBudget, RateBudget, RateLimits, RateMode};
 
 fn tenant() -> TenantId {
     TenantId::parse("tenant01").unwrap()
@@ -378,6 +378,14 @@ fn a_refused_pause_says_when_the_next_one_fits() {
     );
     clock.advance_ms(30_000);
     assert!(admitted(&rate, pause));
+    assert!(!admitted(&rate, pause), "half a period gives one back");
+}
+
+/// How many sandboxes the tenant's pause map holds, and when it is looked through.
+fn held(rate: &TenantRate) -> (usize, usize) {
+    let table = rate.table.load();
+    let tats = table.tenants[&tenant()].pause.as_ref().unwrap().tats.lock();
+    (tats.of.len(), tats.prune_at)
 }
 
 /// A map by sandbox would grow with every sandbox that was ever paused; and one that holds only
@@ -385,11 +393,6 @@ fn a_refused_pause_says_when_the_next_one_fits() {
 #[test]
 fn a_full_pause_map_drops_the_sandboxes_whose_budget_is_full_again() {
     let (rate, clock) = limiter(pauses(60), 1);
-    let held = |rate: &TenantRate| {
-        let table = rate.table.load();
-        let tats = table.tenants[&tenant()].pause.as_ref().unwrap().tats.lock();
-        (tats.of.len(), tats.prune_at)
-    };
     for n in 0..PAUSE_PRUNE_AT + 1 {
         assert!(admitted(&rate, RateGroup::Pause(sandbox(n))));
     }
@@ -398,6 +401,102 @@ fn a_full_pause_map_drops_the_sandboxes_whose_budget_is_full_again() {
         assert!(admitted(&rate, RateGroup::Pause(sandbox(n))));
     }
     clock.advance_ms(9_000);
-    assert!(admitted(&rate, RateGroup::Pause(sandbox(0))));
+    assert!(admitted(
+        &rate,
+        RateGroup::Pause(sandbox(2 * PAUSE_PRUNE_AT))
+    ));
     assert_eq!(held(&rate), (1, PAUSE_PRUNE_AT));
+}
+
+/// An ID is read from the path before anybody looks whether there is such a sandbox.
+#[test]
+fn ids_that_a_client_makes_up_fill_no_memory() {
+    let limits = RateLimits {
+        mutate: Some(budget(1, Some(3))),
+        ..pauses(3_600)
+    };
+    let (rate, clock) = limiter(limits, 1);
+    for n in 0..PAUSES_MAX {
+        assert!(admitted(&rate, RateGroup::Pause(sandbox(n))), "{n}");
+    }
+    // Past the bound a pause draws on the budget of the tenant's other changes.
+    let more = |n| admitted(&rate, RateGroup::Pause(sandbox(PAUSES_MAX + n)));
+    let passed = (0..1_000).filter(|n| more(*n)).count();
+    assert_eq!(passed, 3);
+    assert_eq!(held(&rate).0, PAUSES_MAX);
+    // A sandbox that has an entry keeps its own budget.
+    assert!(admitted(&rate, RateGroup::Pause(sandbox(7))));
+    assert!(!admitted(&rate, RateGroup::Mutate));
+    // The next look comes a second after the last, and drops what is as good as new.
+    clock.advance_ms(3_600_000);
+    assert!(more(0));
+    assert_eq!(held(&rate).0, 1);
+}
+
+#[test]
+fn a_pause_of_another_tenant_s_sandbox_makes_no_entry() {
+    let (rate, _) = limiter(pauses(1), 1);
+    let foreign = "ar1-tenant02-0000000000000000000000001-node0001";
+    let foreign = RateGroup::Pause(SandboxId::parse(foreign).unwrap());
+    for _ in 0..3 {
+        assert!(admitted(&rate, foreign));
+    }
+    assert_eq!(held(&rate).0, 0);
+}
+
+fn at_most(create: u32, other: u32) -> RateLimits {
+    RateLimits {
+        max_in_flight: MaxInFlight { create, other },
+        ..RateLimits::default()
+    }
+}
+
+#[test]
+fn a_tenant_has_as_many_requests_open_as_it_may_and_creates_apart() {
+    let (rate, _) = limiter(at_most(2, 1), 4);
+    let enter = |group| rate.enter(tenant(), group);
+    // The bound is each replica's own: it is not divided.
+    let first = enter(RateGroup::Create).unwrap();
+    let _second = enter(RateGroup::Create).unwrap();
+    for _ in 0..3 {
+        assert_eq!(enter(RateGroup::Create).unwrap_err(), Crowded::Tenant);
+    }
+    // Creates that all wait leave the others their room.
+    let read = enter(RateGroup::Read).unwrap();
+    assert_eq!(enter(RateGroup::Delete).unwrap_err(), Crowded::Tenant);
+    drop(read);
+    drop(first);
+    let _third = enter(RateGroup::Create).unwrap();
+    let _delete = enter(RateGroup::Delete).unwrap();
+    assert_eq!(enter(RateGroup::Create).unwrap_err(), Crowded::Tenant);
+}
+
+#[test]
+fn a_reload_changes_the_bound_and_keeps_what_is_open() {
+    let (rate, _) = limiter(at_most(2, 2), 1);
+    let enter = || rate.enter(tenant(), RateGroup::Create);
+    let first = enter().unwrap();
+    let second = enter().unwrap();
+    rate.install(1, [(tenant(), at_most(1, 2))]);
+    assert_eq!(enter().unwrap_err(), Crowded::Tenant);
+    drop(first);
+    assert_eq!(enter().unwrap_err(), Crowded::Tenant);
+    drop(second);
+    let _third = enter().unwrap();
+    rate.install(1, [(tenant(), at_most(2, 2))]);
+    let _fourth = enter().unwrap();
+    assert_eq!(enter().unwrap_err(), Crowded::Tenant);
+}
+
+#[test]
+fn a_replica_has_a_bound_for_all_its_tenants() {
+    let rate = TenantRate::new(Arc::new(ManualClock::new(1_000))).with_open_max(2);
+    rate.install(1, [(tenant(), at_most(8, 8))]);
+    let other = TenantId::parse("tenant02").unwrap();
+    let first = rate.enter(tenant(), RateGroup::Create).unwrap();
+    let _second = rate.enter(other, RateGroup::Read).unwrap();
+    let refused = rate.enter(tenant(), RateGroup::Read).unwrap_err();
+    assert_eq!(refused, Crowded::Replica);
+    drop(first);
+    assert!(rate.enter(tenant(), RateGroup::Read).is_ok());
 }

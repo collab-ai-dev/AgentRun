@@ -223,6 +223,7 @@ fn a_report_past_a_limit_is_refused_and_changes_nothing() {
         removed: Vec::new(),
         revision: 1,
         digest: (from..to).fold(digest, |digest, n| digest.wrapping_add(hash(n))),
+        cut: false,
     };
     // At the limit, then one more.
     let mut full = change(2, 1);
@@ -296,6 +297,7 @@ fn holdings_and_warm_stock_move_by_their_digests() {
         upserts: vec![holding],
         removed: Vec::new(),
         digest: holding_hash,
+        cut: false,
     });
     report.tenant_dict = vec![facts::TenantDictEntry {
         ordinal: 0,
@@ -336,6 +338,7 @@ fn holdings_and_warm_stock_move_by_their_digests() {
         upserts: Vec::new(),
         removed: vec!["aaaaaaaa/base@1".to_owned()],
         digest: 0,
+        cut: false,
     });
     report.warm = Some(facts::WarmSection {
         upserts: Vec::new(),
@@ -345,6 +348,20 @@ fn holdings_and_warm_stock_move_by_their_digests() {
         }],
         digest: 0,
     });
+    // A digest that is not that of what is left applies nothing, and says which section it is.
+    let before = state.clone();
+    let mut wrong = [report.clone(), report.clone()];
+    wrong[0].holdings.as_mut().unwrap().digest = 1;
+    wrong[1].warm.as_mut().unwrap().digest = 1;
+    for (report, section) in wrong.iter().zip(["holdings", "warm stock"]) {
+        let ReportOutcome::Gap(Gap::Digest(why)) =
+            state.apply(report, &catalog, &mut dictionaries).unwrap()
+        else {
+            panic!("a wrong digest of the {section} was taken")
+        };
+        assert_eq!(why, format!("the {section} digest differs"));
+        assert_eq!(state, before);
+    }
     applied(state.apply(&report, &catalog, &mut dictionaries).unwrap());
     assert!(state.holdings().unwrap().templates.is_empty());
     assert_eq!(state.holdings().unwrap().revision, 4);
@@ -481,6 +498,7 @@ fn a_section_left_out_is_not_an_empty_one() {
         }],
         removed: Vec::new(),
         digest: crate::digest::holding_entry_hash("aaaaaaaa/base@1", "sha256:ab", readiness),
+        cut: false,
     });
     report.warm = Some(facts::WarmSection {
         upserts: vec![facts::WarmStockEntry {

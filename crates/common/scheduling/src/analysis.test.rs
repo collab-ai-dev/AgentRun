@@ -191,7 +191,19 @@ fn each_static_check_takes_a_node_out() {
     let context = Context::new();
     let cases: Vec<(Change, Infeasibility)> = vec![
         (
+            Box::new(|node, _| (node.live, node.placeable) = (false, false)),
+            Infeasibility::NotPlaceable,
+        ),
+        // One that drains takes creates again, and only those it could take.
+        (
             Box::new(|node, _| node.placeable = false),
+            Infeasibility::Draining,
+        ),
+        (
+            Box::new(|node, demand| {
+                node.placeable = false;
+                demand.request = vector(&[("vcpu", 200_000)]);
+            }),
             Infeasibility::NotPlaceable,
         ),
         (
@@ -300,6 +312,10 @@ fn a_named_template_filters_only_a_node_that_published_holdings() {
         why(&assess_with(&node, &Context::new(), &demand)),
         Some(Infeasibility::Constraint)
     );
+    // One that holds more than it may name: the template may be among the rest.
+    node.holdings_cut = true;
+    assert!(standing(&assess_with(&node, &Context::new(), &demand)).is_some());
+    node.holdings_cut = false;
     node.holdings.as_mut().unwrap().insert(
         "aaaaaaaa/base@1".into(),
         Holding {
@@ -682,16 +698,18 @@ fn a_walk_with_no_candidate_decides_what_the_create_does() {
         ),
         Selection::Unsupported
     );
-    assert_eq!(
-        finish(
-            vec![
-                Assessment::Infeasible(Infeasibility::Constraint),
-                Assessment::Infeasible(Infeasibility::WithdrawnBackend)
-            ],
-            AttemptSummary::default()
-        ),
-        Selection::Requeue
-    );
+    for returns in [Infeasibility::WithdrawnBackend, Infeasibility::Draining] {
+        assert_eq!(
+            finish(
+                vec![
+                    Assessment::Infeasible(Infeasibility::Constraint),
+                    Assessment::Infeasible(returns)
+                ],
+                AttemptSummary::default()
+            ),
+            Selection::Requeue
+        );
+    }
     assert_eq!(
         finish(
             vec![
@@ -742,10 +760,9 @@ fn digests_tell_shapes_and_workloads_apart() {
 
 #[test]
 fn the_whole_list_is_ranked_when_small_or_special() {
-    assert!(ranks_whole_list(16, false, false));
-    assert!(!ranks_whole_list(17, false, false));
-    assert!(ranks_whole_list(1_000, true, false));
-    assert!(ranks_whole_list(1_000, false, true));
+    assert!(ranks_whole_list(16, false));
+    assert!(!ranks_whole_list(17, false));
+    assert!(ranks_whole_list(1_000, true));
 }
 
 #[test]
@@ -964,10 +981,25 @@ fn a_withdrawn_provider_serves_no_mount() {
     }];
     assert!(standing(&assess_with(&node, &Context::new(), &demand)).is_some());
     traits(&mut node).mounts[0].withdrawn = true;
+    // Its server comes back; one the node has none of, or too little of, does not.
     assert_eq!(
         why(&assess_with(&node, &Context::new(), &demand)),
-        Some(Infeasibility::Constraint)
+        Some(Infeasibility::WithdrawnBackend)
     );
+    let mounts = demand.constraints.mounts.clone();
+    let room = traits(&mut node).mounts[0].max_mounts;
+    for (provider, count) in [("fuse", room + 1), ("nfs", 1)] {
+        demand.constraints.mounts = mounts.clone();
+        demand.constraints.mounts.push(MountDemand {
+            provider: provider.to_owned(),
+            count,
+        });
+        assert_eq!(
+            why(&assess_with(&node, &Context::new(), &demand)),
+            Some(Infeasibility::Constraint),
+            "{provider}"
+        );
+    }
 }
 
 /// The base of a checkpoint is near its memory and is not its memory: the rest still needs a

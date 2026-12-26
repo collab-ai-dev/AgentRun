@@ -48,8 +48,8 @@ fn answers_are_counted_by_outcome_and_latency() {
         answer: agentrun_error::PublicCode::QuotaExceeded.answer(),
         sandboxes: Vec::new(),
     };
-    stats.answered(&refused, 3);
-    stats.answered(&refused, 3);
+    stats.answered(&refused, 3, 1_000);
+    stats.answered(&refused, 3, 1_000);
     assert_eq!(stats.outcomes["refused:quota_exceeded"], 2);
     assert!(stats.placed_latency_ms.is_empty());
 }

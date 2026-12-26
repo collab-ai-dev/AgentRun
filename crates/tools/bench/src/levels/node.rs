@@ -11,6 +11,8 @@
 //! error, never a number that hides its retries.
 
 use std::net::{SocketAddr, ToSocketAddrs as _};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use agentrun_sdk::data_plane::{ExecRequest, RunAs};
@@ -21,6 +23,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::levels::error::{NodeSnafu, Result, TimeoutSnafu, UsageSnafu};
 use crate::levels::metrics::{self, Scrape};
+use crate::levels::report::CreateCounts;
 
 /// The longest answer the bench reads from a metrics route.
 const MAX_ANSWER: usize = 64 << 20;
@@ -39,9 +42,24 @@ pub struct Created {
     pub served_from: String,
 }
 
+/// Counts creates by how they ended. The clones of a [`Node`] share one.
+#[derive(Debug, Default)]
+struct Tally {
+    answered: AtomicU64,
+    refused: AtomicU64,
+    failed: AtomicU64,
+}
+
+/// Whether an answer of `status` refuses a create, so that nothing broke: the request, the
+/// tenant's limits or the room there is did not allow it.
+pub fn refuses(status: Option<u16>) -> bool {
+    status.is_some_and(|status| (400..500).contains(&status) || status == 503)
+}
+
 /// The node under measurement.
 #[derive(Clone, Debug)]
 pub struct Node {
+    tally: Arc<Tally>,
     client: Client,
     control: Option<(SocketAddr, String)>,
     remote: Option<SocketAddr>,
@@ -97,6 +115,7 @@ impl Node {
         };
         let remote = remote_metrics.map(http_address).transpose()?;
         Ok(Node {
+            tally: Arc::default(),
             client,
             control,
             remote,
@@ -109,6 +128,23 @@ impl Node {
         &self.client
     }
 
+    /// The same node, whose creates are counted apart from this one's.
+    pub fn counted_apart(&self) -> Node {
+        Node {
+            tally: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    /// What the creates so far came to.
+    pub fn creates(&self) -> CreateCounts {
+        CreateCounts {
+            answered: self.tally.answered.load(Ordering::Relaxed),
+            refused: self.tally.refused.load(Ordering::Relaxed),
+            failed: self.tally.failed.load(Ordering::Relaxed),
+        }
+    }
+
     /// Whether the run reads the node's metrics: it names the control bearer.
     pub fn reads_metrics(&self) -> bool {
         self.control.is_some()
@@ -117,8 +153,16 @@ impl Node {
     /// Creates by `request`; the span is the request's alone.
     pub async fn create(&self, request: &CreateSandboxRequest) -> Result<Created> {
         let start = Instant::now();
-        let answer = tokio::time::timeout(self.create_timeout, self.client.create_sandbox(request))
-            .await
+        let answer =
+            tokio::time::timeout(self.create_timeout, self.client.create_sandbox(request)).await;
+        let span = start.elapsed();
+        let end = match &answer {
+            Ok(Ok(_)) => &self.tally.answered,
+            Ok(Err(error)) if refuses(error.status()) => &self.tally.refused,
+            Ok(Err(_)) | Err(_) => &self.tally.failed,
+        };
+        end.fetch_add(1, Ordering::Relaxed);
+        let answer = answer
             .map_err(|_| {
                 TimeoutSnafu {
                     what: "a create",
@@ -127,7 +171,6 @@ impl Node {
                 .build()
             })?
             .map_err(|error| node_error("a create", &error))?;
-        let span = start.elapsed();
         let id = SandboxId::parse(&answer.sandbox_id).map_err(|error| {
             NodeSnafu {
                 what: "a create's answer",

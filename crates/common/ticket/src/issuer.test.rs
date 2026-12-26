@@ -116,7 +116,34 @@ fn an_ingress_ticket_lives_its_request_s_lifetime_up_to_a_day() {
     }
     assert!(matches!(
         i.issue_ingress(sid(), 0, None, NOW),
-        Err(IssueError::IngressPort { .. })
+        Err(IssueError::Port { .. })
+    ));
+}
+
+#[test]
+fn a_port_ticket_lives_a_working_day_or_its_request_s_lifetime() {
+    let issuer = issuer();
+    let life = |ttl| {
+        let ticket = issuer.issue_port(sid(), 3389, ttl, 1_000);
+        ticket.map(|ticket| ticket.expires_at() - 1_000)
+    };
+    assert_eq!(life(None).unwrap(), 28_800);
+    assert_eq!(life(Some(60)).unwrap(), 60);
+    assert_eq!(life(Some(86_400)).unwrap(), 86_400);
+    for wrong in [0, 59, 86_401] {
+        assert!(matches!(
+            life(Some(wrong)),
+            Err(IssueError::Lifetime { .. })
+        ));
+    }
+    assert!(matches!(
+        issuer.issue_port(sid(), 0, None, 0),
+        Err(IssueError::Port { .. })
+    ));
+    // The daemon is reached through its own origin, which checks each request.
+    assert!(matches!(
+        issuer.issue_port(sid(), SDK_DAEMON_PORT, None, 0),
+        Err(IssueError::DaemonPort { .. })
     ));
 }
 

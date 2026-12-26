@@ -4,17 +4,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
+use agentrun_api::models as public;
 use agentrun_cp_placement::planner::PlannerSettings;
+use agentrun_http_server::TrustedProxies;
 use agentrun_internal_api::models::{
     ArchiveTarget, ArtifactSharing, NetworkPolicyReference, QuotaMode, RedisDegradeMode,
     RemoteMemoryBackend, RootfsRealization, SandboxClass, TenantVirt,
 };
+use agentrun_scheduling::PlacementSettings;
 use agentrun_telemetry::ExportSection;
-use agentrun_tls::{ConnectorSettings, ListenerMode};
-use serde::Deserialize;
+use agentrun_ticket::{IssuerKey, KeySet};
+use agentrun_tls::{AddressRule, ConnectorSettings, DialMode, ListenerMode};
+use ipnet::IpNet;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
+use crate::addresses::NodeAddresses;
 use crate::error::{ApiError, Result};
 
 /// The largest replica count a budget is divided by.
@@ -24,7 +32,7 @@ pub const REPLICAS_MAX: u32 = 1_024;
 pub const RATE_PERIOD_MAX_SECS: u64 = 3_600;
 
 /// The whole configuration of one replica.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     /// The listener.
@@ -76,20 +84,132 @@ pub struct ServerConfig {
     pub tenants: Vec<TenantSection>,
     /// The admitted node incarnations.
     pub nodes: Vec<NodeSection>,
+    /// Which addresses those nodes may state.
+    #[serde(default)]
+    pub node_addresses: NodeAddressesSection,
+    /// The audit file.
+    #[serde(default)]
+    pub audit: AuditSection,
+}
+
+/// `[audit]`: who changed what.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuditSection {
+    /// The file of this process alone; absent, nothing is audited. One that cannot be opened
+    /// refuses the start.
+    pub file: Option<PathBuf>,
+    /// The networks of the proxies in front, whose `X-Forwarded-For` names the client.
+    pub trusted_proxies: Vec<String>,
+}
+
+/// `[node_addresses]`: what is asked of the addresses that nodes state at their registration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct NodeAddressesSection {
+    /// Whether an `http://` address off this host is refused. Absent, it is where this server's
+    /// own internal routes are served over TLS alone.
+    pub require_tls: Option<bool>,
+    /// The networks the nodes are in; without any, every address but loopback, link-local,
+    /// multicast and unspecified ones.
+    pub allowed_cidrs: Vec<String>,
+    /// Whether the certificate of a node must carry the URI name `agentrun-node:<node_id>`.
+    pub require_name: bool,
 }
 
 /// `[api]`: the listener.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApiSection {
-    /// The address the one listener binds.
+    /// The address the listener binds.
     pub listen: SocketAddr,
     /// `loopback-cleartext`, `trusted-proxy`, `permissive` or `tls`.
     pub transport: String,
+    /// The address of a listener of its own for the routes of nodes and platform services. The
+    /// public one serves none of them then.
+    #[serde(default)]
+    pub internal_listen: Option<SocketAddr>,
+    /// The transport of that listener; `transport` where unset.
+    #[serde(default)]
+    pub internal_transport: Option<String>,
+    /// Whether a platform caller on a TLS connection needs a certificate of the cell; `required`
+    /// where the transport of its routes is `tls` and nothing is said.
+    #[serde(default)]
+    pub platform_certificates: Option<PlatformCertificates>,
+    /// The memory request bodies are read into, all of them together; one tenant has at most a
+    /// quarter of it, and so have the nodes together.
+    #[serde(default = "d_body_memory_mib")]
+    pub body_memory_mib: usize,
+    /// How long a replica that stops answers `/readyz` with 503 and serves on, before it accepts no
+    /// more connections: longer than its balancer takes to see it.
+    #[serde(default = "d_lame_duck_secs")]
+    pub lame_duck_secs: u64,
+    /// How long a replica that stops then waits for the requests that are open, before it drops
+    /// them: a create may wait for `placement.create_wait_timeout_secs`.
+    #[serde(default = "d_stop_drain_secs")]
+    pub stop_drain_secs: u64,
+    /// Connections open at once; the next ones wait in the listener's backlog.
+    #[serde(default = "d_max_connections")]
+    pub max_connections: usize,
+    /// Connections of one client address open at once, 0 for no bound. A peer with a certificate
+    /// of the cell, and every peer behind a trusted proxy, is no client address.
+    #[serde(default = "d_max_connections_per_address")]
+    pub max_connections_per_address: usize,
+    /// Requests of all tenants open at once.
+    #[serde(default = "d_max_in_flight")]
+    pub max_in_flight: usize,
+}
+
+/// What a platform caller on a TLS connection shows beside its token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlatformCertificates {
+    /// A certificate of the cell: without one its token is refused.
+    Required,
+    /// Its token is enough; a metric counts the calls without a certificate.
+    Optional,
+}
+
+/// A listener that serves the routes of nodes and platform services apart from the public ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InternalListener {
+    /// Its address.
+    pub listen: SocketAddr,
+    /// Its transport.
+    pub transport: ListenerMode,
+}
+
+fn mode_of(what: &str, text: &str) -> Result<ListenerMode> {
+    text.parse()
+        .map_err(|_| ApiError::config(format!("{what} {text:?} is not a transport")))
+}
+
+fn d_stop_drain_secs() -> u64 {
+    75
+}
+
+fn d_max_connections() -> usize {
+    8_192
+}
+
+fn d_max_connections_per_address() -> usize {
+    2_048
+}
+
+fn d_max_in_flight() -> usize {
+    16_384
+}
+
+fn d_lame_duck_secs() -> u64 {
+    5
+}
+
+fn d_body_memory_mib() -> usize {
+    256
 }
 
 /// `[tls]`: the replica's certificate, key and CA.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsSection {
     /// The certificate chain, PEM.
@@ -101,7 +221,7 @@ pub struct TlsSection {
 }
 
 /// `[classes.<class>]`.
-#[derive(Clone, Debug, PartialEq, Eq, Default, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClassSection {
     /// The class's limits, each per vCPU; absent is unlimited.
@@ -110,7 +230,7 @@ pub struct ClassSection {
 }
 
 /// A class's limits, each per vCPU.
-#[derive(Clone, Debug, PartialEq, Eq, Default, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClassLimits {
     /// Disk bandwidth.
@@ -130,8 +250,126 @@ fn default_burst_secs() -> u32 {
     30
 }
 
+/// One of a class's rates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClassRate {
+    /// `disk_mib_per_sec`, in bytes.
+    DiskBytes,
+    /// `disk_iops`.
+    DiskOperations,
+    /// `egress_mbit_per_sec`, in bytes.
+    EgressBytes,
+    /// `egress_packets_per_sec`.
+    EgressPackets,
+}
+
+impl ClassLimits {
+    /// The class's ceiling of `rate` for a sandbox of `vcpus`, a second; `None` where it does not
+    /// fit 64 bits.
+    #[allow(clippy::option_option)]
+    pub fn for_vcpus(&self, rate: ClassRate, vcpus: u32) -> Option<Option<u64>> {
+        let (per_vcpu, unit) = match rate {
+            ClassRate::DiskBytes => (self.disk_mib_per_sec, 1 << 20),
+            ClassRate::DiskOperations => (self.disk_iops, 1),
+            // Bytes a second of one Mbit/s.
+            ClassRate::EgressBytes => (self.egress_mbit_per_sec, 125_000),
+            ClassRate::EgressPackets => (self.egress_packets_per_sec, 1),
+        };
+        match per_vcpu {
+            None => Some(None),
+            Some(rate) => rate
+                .checked_mul(unit)?
+                .checked_mul(u64::from(vcpus))
+                .map(Some),
+        }
+    }
+
+    /// Refuses a ceiling of nothing, and one whose bucket does not fit 64 bits for the largest
+    /// sandbox: saturated it would read as no limit.
+    fn check(&self, class: &str, vcpus_max: u32) -> Result<()> {
+        if !(1..=3_600).contains(&self.burst_secs) {
+            return Err(ApiError::config(format!(
+                "classes.{class}.limits.burst_secs is not 1 to 3600"
+            )));
+        }
+        for (name, given, rate) in [
+            (
+                "disk_mib_per_sec",
+                self.disk_mib_per_sec,
+                ClassRate::DiskBytes,
+            ),
+            ("disk_iops", self.disk_iops, ClassRate::DiskOperations),
+            (
+                "egress_mbit_per_sec",
+                self.egress_mbit_per_sec,
+                ClassRate::EgressBytes,
+            ),
+            (
+                "egress_packets_per_sec",
+                self.egress_packets_per_sec,
+                ClassRate::EgressPackets,
+            ),
+        ] {
+            if given == Some(0) {
+                return Err(ApiError::config(format!(
+                    "classes.{class}.limits.{name} is 0; leave it out for no limit"
+                )));
+            }
+            let bucket = self
+                .for_vcpus(rate, vcpus_max)
+                .and_then(|ceiling| ceiling.unwrap_or(0).checked_mul(u64::from(self.burst_secs)));
+            if bucket.is_none() {
+                return Err(ApiError::config(format!(
+                    "classes.{class}.limits.{name} is too large for {vcpus_max} vCPUs and its burst"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The bounds of archived pauses and resumes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArchiveSettings {
+    /// How long the operation of an archived pause stays open.
+    pub pause_operation_ttl: Duration,
+    /// How long a caller waits for an archived resume, which goes on without it.
+    pub resume_timeout: Duration,
+    /// How long the target of an archived resume may still start it.
+    pub restore_lease: Duration,
+    /// How old a restore is that its target must refuse, where it never heard of it.
+    pub fence_after: Duration,
+    /// How long a target that nobody hears from may leave every question unanswered.
+    pub silent_target_after: Duration,
+}
+
+impl Default for ArchiveSettings {
+    fn default() -> Self {
+        ArchiveSettings {
+            pause_operation_ttl: Duration::from_secs(d_pause_operation_ttl_secs()),
+            resume_timeout: Duration::from_secs(d_archived_resume_timeout_secs()),
+            restore_lease: Duration::from_secs(d_restore_lease_secs()),
+            fence_after: Duration::from_millis(d_restore_fence_after_ms()),
+            silent_target_after: Duration::from_millis(d_silent_target_after_ms()),
+        }
+    }
+}
+
+impl ApiServerSection {
+    /// The bounds of archived pauses and resumes.
+    pub fn archive(&self) -> ArchiveSettings {
+        ArchiveSettings {
+            pause_operation_ttl: Duration::from_secs(self.pause_operation_ttl_secs),
+            resume_timeout: Duration::from_secs(self.archived_resume_timeout_secs),
+            restore_lease: Duration::from_secs(self.restore_lease_secs),
+            fence_after: Duration::from_millis(self.restore_fence_after_ms),
+            silent_target_after: Duration::from_millis(self.silent_target_after_ms),
+        }
+    }
+}
+
 /// `[api_server]`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApiServerSection {
     /// The replica's ID; `AGENTRUN_API_SERVER_REPLICA_ID` overrides it.
@@ -140,6 +378,10 @@ pub struct ApiServerSection {
     pub public_endpoint: String,
     /// The origin of the public ingress.
     pub ingress_endpoint: String,
+    /// The public ingress's `browser_domain`: an ingress URL then names a host below it, one for
+    /// each port of each sandbox. Without it the URL is a path of `ingress_endpoint`.
+    #[serde(default)]
+    pub browser_domain: Option<String>,
     /// A create's vCPUs when it names none.
     #[serde(default = "d_default_vcpus")]
     pub default_vcpus: u32,
@@ -155,10 +397,14 @@ pub struct ApiServerSection {
     /// A create's TTL when it names none.
     #[serde(default = "d_default_ttl_secs")]
     pub default_ttl_secs: u64,
+    /// The network of a create that names none, and that no warm profile of its tenant gives one:
+    /// a create's own `network`, without policy versions, which belong to one tenant.
+    #[serde(default)]
+    pub default_network: Option<public::NetworkInput>,
     /// Nodes a list asks at once.
     #[serde(default = "d_list_concurrency")]
     pub list_concurrency: usize,
-    /// How long a list waits for a node.
+    /// How long a page of a list may take.
     #[serde(default = "d_list_deadline_ms")]
     pub list_deadline_ms: u64,
     /// The boot snapshot.
@@ -169,9 +415,32 @@ pub struct ApiServerSection {
     /// How long a boot waits for the store before it reads the boot snapshot.
     #[serde(default = "d_boot_store_deadline_ms")]
     pub boot_store_deadline_ms: u64,
+    /// How old a boot snapshot file may be for the replica to create sandboxes and sign tickets
+    /// by it. From an older one it answers reads and kills until the store answers.
+    #[serde(default = "d_boot_snapshot_max_age_secs")]
+    pub boot_snapshot_max_age_secs: u64,
     /// How long owner resolution waits for the node a tag names.
     #[serde(default = "d_tag_question_timeout_ms")]
     pub tag_question_timeout_ms: u64,
+    /// How long the operation of an archived pause stays open: past it nothing says whether its
+    /// node archived.
+    #[serde(default = "d_pause_operation_ttl_secs")]
+    pub pause_operation_ttl_secs: u64,
+    /// How long the caller of an archived resume waits: past it the resume goes on, and the
+    /// caller hears that the sandbox is on its way.
+    #[serde(default = "d_archived_resume_timeout_secs")]
+    pub archived_resume_timeout_secs: u64,
+    /// How long after its assignment the target of an archived resume may start it.
+    #[serde(default = "d_restore_lease_secs")]
+    pub restore_lease_secs: u64,
+    /// How old a pending restore is that a resume has its target refuse, where the target never
+    /// heard of it: whoever wrote it sends it within milliseconds.
+    #[serde(default = "d_restore_fence_after_ms")]
+    pub restore_fence_after_ms: u64,
+    /// How long a target from which this replica has no frame may leave every question about its
+    /// restore unanswered before the sandbox goes to another node.
+    #[serde(default = "d_silent_target_after_ms")]
+    pub silent_target_after_ms: u64,
     /// The lifetime of a `connect` ticket.
     #[serde(default = "d_ticket_ttl_secs")]
     pub ticket_ttl_secs: u32,
@@ -187,6 +456,12 @@ pub struct ApiServerSection {
     /// Directory changes waiting for Redis at most.
     #[serde(default = "d_directory_pending_max")]
     pub directory_pending_max: usize,
+    /// Event streams of operations one tenant holds open here at most.
+    #[serde(default = "d_event_streams_per_tenant")]
+    pub event_streams_per_tenant: usize,
+    /// Event streams of operations open here at most.
+    #[serde(default = "d_event_streams_max")]
+    pub event_streams_max: usize,
     /// The largest resizable vCPU count a create may declare.
     #[serde(default = "d_resizable_vcpus_max")]
     pub resizable_vcpus_max: u32,
@@ -223,11 +498,29 @@ fn d_list_deadline_ms() -> u64 {
 fn d_boot_snapshot_interval_secs() -> u64 {
     60
 }
+fn d_boot_snapshot_max_age_secs() -> u64 {
+    86_400
+}
 fn d_boot_store_deadline_ms() -> u64 {
     10_000
 }
 fn d_tag_question_timeout_ms() -> u64 {
     200
+}
+fn d_pause_operation_ttl_secs() -> u64 {
+    3_600
+}
+fn d_archived_resume_timeout_secs() -> u64 {
+    180
+}
+fn d_restore_lease_secs() -> u64 {
+    900
+}
+fn d_restore_fence_after_ms() -> u64 {
+    2_000
+}
+fn d_silent_target_after_ms() -> u64 {
+    10_000
 }
 fn d_ticket_ttl_secs() -> u32 {
     300
@@ -247,6 +540,14 @@ fn d_directory_pending_max() -> usize {
 fn d_resizable_vcpus_max() -> u32 {
     32
 }
+fn d_event_streams_per_tenant() -> usize {
+    64
+}
+
+fn d_event_streams_max() -> usize {
+    4_096
+}
+
 fn d_max_starting_per_node() -> u32 {
     PlannerSettings::default().max_starting_per_node
 }
@@ -255,7 +556,7 @@ fn d_min_free_disk_mib() -> u64 {
 }
 
 /// `[placement]`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlacementSection {
     /// The placement domain.
@@ -293,13 +594,41 @@ pub struct PlacementSection {
     /// How long past its deadline an unknown attempt waits for its node.
     #[serde(default = "d_clock_skew_allowance_ms")]
     pub clock_skew_allowance_ms: u64,
+    /// Below this use of a node, in percent, creates spread; equal to the other level they
+    /// spread at any use.
+    #[serde(default = "d_fill_low_percent")]
+    pub fill_low_percent: u8,
+    /// Between the two levels creates fill the fuller node first; above this one they spread.
+    #[serde(default = "d_fill_high_percent")]
+    pub fill_high_percent: u8,
+    /// Wait tickets a create sends where the cell has little room.
+    #[serde(default = "d_ticket_fanout")]
+    pub ticket_fanout: u32,
+    /// Wait tickets a large create sends.
+    #[serde(default = "d_large_ticket_fanout")]
+    pub large_ticket_fanout: u32,
+    /// A create above this many vCPUs is large.
+    #[serde(default = "d_large_above_vcpus")]
+    pub large_above_vcpus: u32,
+    /// A create above this much memory is large.
+    #[serde(default = "d_large_above_memory_mib")]
+    pub large_above_memory_mib: u64,
+    /// How long tickets may bring no offer before their create is placed again.
+    #[serde(default = "d_ticket_reprobe_ms")]
+    pub ticket_reprobe_ms: u64,
+    /// Whether creates wait at nodes with tickets, and nodes offer them room.
+    #[serde(default = "d_offers_enabled")]
+    pub offers_enabled: bool,
+    /// How many beats a node may be silent before its attempts go elsewhere.
+    #[serde(default = "d_node_silent_beats")]
+    pub node_silent_beats: u32,
 }
 
 fn d_replicas() -> u32 {
     1
 }
 fn d_create_wait_timeout_secs() -> u64 {
-    60
+    PlacementSettings::default().create_wait_timeout_secs
 }
 fn d_create_return_margin_ms() -> u64 {
     1_000
@@ -308,7 +637,7 @@ fn d_create_return_margin_from_ms() -> u64 {
     3_000
 }
 fn d_round_interval_ms() -> u64 {
-    100
+    PlacementSettings::default().round_interval_ms
 }
 fn d_node_timeout_ms() -> u64 {
     5_000
@@ -320,13 +649,63 @@ fn d_node_keep_alive_timeout_ms() -> u64 {
     5_000
 }
 fn d_create_retries() -> u32 {
-    1
+    PlacementSettings::default().create_retries
 }
 fn d_clock_skew_allowance_ms() -> u64 {
-    1_000
+    PlacementSettings::default().clock_skew_allowance_ms
+}
+fn d_fill_low_percent() -> u8 {
+    PlacementSettings::default().fill_low_percent
+}
+fn d_fill_high_percent() -> u8 {
+    PlacementSettings::default().fill_high_percent
+}
+fn d_ticket_fanout() -> u32 {
+    PlacementSettings::default().ticket_fanout
+}
+fn d_large_ticket_fanout() -> u32 {
+    PlacementSettings::default().large_ticket_fanout
+}
+fn d_large_above_vcpus() -> u32 {
+    PlacementSettings::default().large_above_vcpus
+}
+fn d_large_above_memory_mib() -> u64 {
+    PlacementSettings::default().large_above_memory_mib
+}
+fn d_ticket_reprobe_ms() -> u64 {
+    PlacementSettings::default().ticket_reprobe_ms
+}
+fn d_offers_enabled() -> bool {
+    PlacementSettings::default().offers_enabled
+}
+fn d_node_silent_beats() -> u32 {
+    PlacementSettings::default().node_silent_beats
 }
 
 impl PlacementSection {
+    /// What the scheduler decides by, within its bounds. Each field is named: a setting the
+    /// scheduler gains is one the section states.
+    pub fn settings(&self) -> agentrun_scheduling::Result<PlacementSettings> {
+        PlacementSettings {
+            fill_low_percent: self.fill_low_percent,
+            fill_high_percent: self.fill_high_percent,
+            ticket_fanout: self.ticket_fanout,
+            large_ticket_fanout: self.large_ticket_fanout,
+            large_above_vcpus: self.large_above_vcpus,
+            large_above_memory_mib: self.large_above_memory_mib,
+            ticket_reprobe_ms: self.ticket_reprobe_ms,
+            offers_enabled: self.offers_enabled,
+            clock_skew_allowance_ms: self.clock_skew_allowance_ms,
+            create_retries: self.create_retries,
+            node_silent_beats: self.node_silent_beats,
+            round_interval_ms: self.round_interval_ms,
+            node_connect_timeout_ms: self.node_connect_timeout_ms,
+            node_request_timeout_ms: self.node_request_timeout_ms,
+            create_wait_timeout_secs: self.create_wait_timeout_secs,
+        }
+        .validate()
+    }
+
     /// The bounds of the connections to the nodes' placement service: a node whose network was
     /// cut is noticed sooner than a peer of an ordinary call is.
     pub fn connector(&self) -> ConnectorSettings {
@@ -339,17 +718,21 @@ impl PlacementSection {
 }
 
 /// `[store]`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoreSection {
     /// The store API's origin, `http://` or `https://`.
     pub url: String,
+    /// `tls`, `loopback-cleartext` or `trusted-proxy`; the URL's scheme says which where this is
+    /// absent, and cleartext off the host needs `trusted-proxy`.
+    #[serde(default)]
+    pub transport: Option<String>,
     /// The API server role's token.
     pub token_file: PathBuf,
 }
 
 /// `[redis]`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RedisSection {
     /// The Redis URL.
@@ -372,17 +755,55 @@ fn d_directory_ttl_secs() -> u64 {
 }
 
 /// `[ticket]`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TicketSection {
     /// The signing key's ID.
     pub signing_key_id: String,
     /// The 32-byte seed as unpadded base64url: a secret file.
     pub signing_seed_file: PathBuf,
+    /// The public halves every verifier holds, as the public ingress lists them. Where there are
+    /// any, a signing key that is not among them is refused.
+    #[serde(default)]
+    pub verifier_keys: Vec<VerifierKey>,
+    /// Whether the cell issues tickets for one port. A node whose build does not know them refuses
+    /// each: true once every node of the cell does.
+    #[serde(default)]
+    pub port_tickets: bool,
+}
+
+/// The public half of one ticket key.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifierKey {
+    /// The key ID.
+    pub kid: String,
+    /// The Ed25519 public key, 32 bytes as unpadded base64url.
+    pub public_key: String,
+}
+
+impl TicketSection {
+    /// The keys the verifiers hold; none where the configuration does not say.
+    pub fn verifiers(&self) -> Result<Option<KeySet>> {
+        if self.verifier_keys.is_empty() {
+            return Ok(None);
+        }
+        let keys: std::result::Result<Vec<IssuerKey>, _> = self
+            .verifier_keys
+            .iter()
+            .map(|key| IssuerKey::parse(&key.kid, &key.public_key))
+            .collect();
+        keys.and_then(KeySet::new)
+            .map(Some)
+            .map_err(|source| ApiError::TicketKey {
+                source,
+                location: snafu::location!(),
+            })
+    }
 }
 
 /// `[toolkits]`: the cell's toolkit seal keys, which the admin worker holds too.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolkitsSection {
     /// The seal keys, each 32 bytes as unpadded base64url, separated by whitespace, the sealing
@@ -392,7 +813,7 @@ pub struct ToolkitsSection {
 }
 
 /// A service role's tokens: one per line of the file.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceSection {
     /// The token file.
@@ -402,7 +823,7 @@ pub struct ServiceSection {
 /// `[migration]`: the migrator's tokens and the cell's migration settings. None of the
 /// settings has a built-in default: a cell that states none admits the migrator's calls and
 /// refuses every move, and one that states some states them all.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MigrationSection {
     /// The token file.
@@ -454,6 +875,9 @@ pub struct MigrationSettings {
     pub hold_margin_secs: u64,
 }
 
+/// The longest a target holds room for a guest that does not come.
+const MOST_HELD_SECS: u64 = 86_400;
+
 impl MigrationSection {
     /// The section's service tokens.
     pub fn service(&self) -> ServiceSection {
@@ -497,7 +921,10 @@ impl MigrationSection {
         if settings.rounds > 32 {
             return refuse("rounds is at most 32");
         }
-        if settings.rounds_secs + settings.stop_timeout_secs >= settings.deadline_secs {
+        let stopped = settings
+            .rounds_secs
+            .saturating_add(settings.stop_timeout_secs);
+        if stopped >= settings.deadline_secs {
             return refuse("rounds_secs + stop_timeout_secs is below deadline_secs");
         }
         if settings.hold_margin_secs < settings.restore_lease_secs {
@@ -515,12 +942,34 @@ impl MigrationSection {
         if !(1..=86_400).contains(&settings.retry_window_secs) {
             return refuse("retry_window_secs is 1 to 86,400");
         }
+        if settings.retry_window_secs <= settings.restore_lease_secs {
+            return refuse("retry_window_secs is above restore_lease_secs");
+        }
+        if settings.rounds > 0 {
+            // A round is the last once it copied this little in this little time: with 0 none is,
+            // and a guest that writes next to nothing "does not converge".
+            if !(1..=65_536).contains(&settings.round_residual_mib) {
+                return refuse("round_residual_mib is 1 to 65,536");
+            }
+            if !(1..=60_000).contains(&settings.round_residual_ms) {
+                return refuse("round_residual_ms is 1 to 60,000");
+            }
+            if !(1..=600).contains(&settings.rounds_secs) {
+                return refuse("rounds_secs is 1 to 600");
+            }
+        }
+        let held = settings
+            .deadline_secs
+            .saturating_add(settings.hold_margin_secs);
+        if held > MOST_HELD_SECS {
+            return refuse("deadline_secs + hold_margin_secs is at most 86,400");
+        }
         Ok(Some(settings))
     }
 }
 
 /// `[e2b]`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct E2bSection {
     /// The path the facade is mounted under.
@@ -531,7 +980,7 @@ pub struct E2bSection {
 }
 
 /// Whether a tenant's limiter refuses or only counts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RateMode {
     /// A request past its budget answers `429`.
@@ -542,7 +991,7 @@ pub enum RateMode {
 }
 
 /// A group's budget.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RateBudget {
     /// Requests a period.
@@ -560,7 +1009,7 @@ fn d_period_secs() -> u64 {
 }
 
 /// The budget of pauses of one sandbox.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PauseBudget {
     /// Pauses a period, which is also the burst.
@@ -571,7 +1020,7 @@ pub struct PauseBudget {
 
 /// A tenant's rate limits: each group it names has a budget; a group it does not name is
 /// unlimited.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RateLimits {
     /// Enforced or shadow.
@@ -591,10 +1040,32 @@ pub struct RateLimits {
     pub mutate: Option<RateBudget>,
     /// `:pause`, a budget per sandbox.
     pub pause_per_sandbox: Option<PauseBudget>,
+    /// The requests that may be open at once. Enforced in shadow mode too.
+    #[serde(default)]
+    pub max_in_flight: MaxInFlight,
+}
+
+/// The requests of a tenant that one replica holds open at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MaxInFlight {
+    /// Creates and forks, which wait for a node and a guest.
+    pub create: u32,
+    /// Every other request.
+    pub other: u32,
+}
+
+impl Default for MaxInFlight {
+    fn default() -> Self {
+        MaxInFlight {
+            create: 1_024,
+            other: 1_024,
+        }
+    }
 }
 
 /// `[[tenants]]`.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TenantSection {
     /// The tenant's unique name; the store draws its ID.
@@ -603,6 +1074,10 @@ pub struct TenantSection {
     pub token_file: PathBuf,
     /// The credential epoch the tokens belong to; above 0.
     pub auth_epoch: u64,
+    /// The operator's version of the tenant's settings: the store refuses a lower one, and other
+    /// settings under the same one. Absent, the last write wins within one epoch.
+    #[serde(default)]
+    pub config_revision: Option<u64>,
     /// A revoked tenant is refused at once.
     #[serde(default)]
     pub revoked: bool,
@@ -702,7 +1177,7 @@ fn d_rootfs() -> Vec<RootfsRealization> {
 macro_rules! setting {
     ($(#[$doc:meta])* $name:ident => $model:ty, $default:expr) => {
         $(#[$doc])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
         #[serde(transparent)]
         pub struct $name(pub $model);
 
@@ -740,7 +1215,7 @@ setting!(
 );
 
 /// A network policy version the configuration names.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyReferenceSetting {
     pub policy_id: String,
@@ -758,7 +1233,7 @@ impl PolicyReferenceSetting {
 }
 
 /// `[[nodes]]`: one admitted incarnation.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeSection {
     /// The node's ID.
@@ -800,30 +1275,110 @@ impl ServerConfig {
 
     /// The listener's transport.
     pub fn transport(&self) -> Result<ListenerMode> {
-        self.api.transport.parse().map_err(|_| {
-            ApiError::config(format!(
-                "api.transport {:?} is not a transport",
-                self.api.transport
-            ))
+        mode_of("api.transport", &self.api.transport)
+    }
+
+    /// The listener of the internal routes, where they have one of their own.
+    pub fn internal_listener(&self) -> Result<Option<InternalListener>> {
+        let Some(listen) = self.api.internal_listen else {
+            return match self.api.internal_transport {
+                Some(_) => Err(ApiError::config(
+                    "api.internal_transport needs api.internal_listen",
+                )),
+                None => Ok(None),
+            };
+        };
+        let transport = match &self.api.internal_transport {
+            Some(text) => mode_of("api.internal_transport", text)?,
+            None => self.transport()?,
+        };
+        Ok(Some(InternalListener { listen, transport }))
+    }
+
+    /// What is asked of the addresses that nodes state.
+    pub fn node_addresses(&self) -> Result<NodeAddresses> {
+        let (listen, transport) = match self.internal_listener()? {
+            Some(internal) => (internal.listen, internal.transport),
+            None => (self.api.listen, self.transport()?),
+        };
+        let section = &self.node_addresses;
+        let allowed = networks("node_addresses.allowed_cidrs", &section.allowed_cidrs)?;
+        Ok(NodeAddresses {
+            rule: Arc::new(AddressRule {
+                require_tls: section
+                    .require_tls
+                    .unwrap_or(transport == ListenerMode::Tls),
+                allowed,
+                // Nodes that reach this server on its own host are there too.
+                own_host: listen.ip().is_loopback(),
+            }),
+            names: section.require_name,
         })
+    }
+
+    /// Whether a platform caller on a TLS connection needs a certificate of the cell.
+    pub fn platform_certificates(&self) -> Result<bool> {
+        let transport = match self.internal_listener()? {
+            Some(internal) => internal.transport,
+            None => self.transport()?,
+        };
+        match self.api.platform_certificates {
+            Some(PlatformCertificates::Optional) => Ok(false),
+            // Behind a proxy the server sees no certificate of its callers.
+            Some(PlatformCertificates::Required) if !transport.serves_tls() => {
+                Err(ApiError::config(format!(
+                    "api.platform_certificates required needs a transport with TLS, and the \
+                     internal routes have {transport}"
+                )))
+            }
+            Some(PlatformCertificates::Required) => Ok(true),
+            None => Ok(transport == ListenerMode::Tls),
+        }
+    }
+
+    /// Refuses a listener whose transport its address or this configuration does not suit.
+    fn check_listener(&self, key: &str, listen: SocketAddr, transport: ListenerMode) -> Result<()> {
+        if transport == ListenerMode::LoopbackCleartext && !listen.ip().is_loopback() {
+            return Err(ApiError::config(format!(
+                "{key} is not a loopback address, which the transport loopback-cleartext needs"
+            )));
+        }
+        if transport.serves_tls() && self.tls.is_none() {
+            return Err(ApiError::config(format!(
+                "the transport {transport} of {key} needs [tls]"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The descriptors a replica of this configuration may need: one for each connection it
+    /// accepts, its connections to each node, and what else it opens.
+    pub fn descriptors(&self) -> u64 {
+        const OF_A_NODE: usize = 4;
+        const BESIDE: usize = 1_024;
+        let listeners = 1 + usize::from(self.api.internal_listen.is_some());
+        let need = self.api.max_connections * listeners + self.nodes.len() * OF_A_NODE + BESIDE;
+        u64::try_from(need).unwrap_or(u64::MAX)
     }
 
     /// Checks every rule a start refuses.
     pub fn check(&self) -> Result<()> {
         let refuse = |reason: String| Err(ApiError::config(reason));
-        let transport = self.transport()?;
-        if transport == ListenerMode::LoopbackCleartext && !self.api.listen.ip().is_loopback() {
-            return refuse("api.transport loopback-cleartext needs a loopback api.listen".into());
+        self.check_listener("api.listen", self.api.listen, self.transport()?)?;
+        if let Some(internal) = self.internal_listener()? {
+            self.check_listener("api.internal_listen", internal.listen, internal.transport)?;
+            if internal.listen == self.api.listen {
+                return refuse("api.internal_listen is api.listen".into());
+            }
         }
-        if transport.serves_tls() && self.tls.is_none() {
-            return refuse(format!("api.transport {transport} needs [tls]"));
-        }
-        if self.store.url.starts_with("https://") && self.tls.is_none() {
-            return refuse("an https store needs [tls]".into());
-        }
-        if !(self.store.url.starts_with("http://") || self.store.url.starts_with("https://")) {
-            return refuse("store.url is not an http or https origin".into());
-        }
+        self.platform_certificates()?;
+        self.node_addresses()?;
+        self.trusted_proxies()?;
+        let dial = self.store.transport.as_deref();
+        dial.map(str::parse)
+            .transpose()
+            .and_then(|stated| DialMode::of(&self.store.url, stated, self.tls.is_some()))
+            .map_err(|error| ApiError::config(format!("[store]: {error}")))?;
         if let Some(migration) = &self.migration {
             migration.settings()?;
         }
@@ -838,6 +1393,11 @@ impl ServerConfig {
             if !(origin.starts_with("http://") || origin.starts_with("https://")) {
                 return refuse(format!("api_server.{what} is not an HTTP origin"));
             }
+        }
+        if let Some(domain) = &s.browser_domain
+            && agentrun_cp_e2b::SdkDomain::parse(domain).is_err()
+        {
+            return refuse("api_server.browser_domain is not a DNS name".into());
         }
         let bounded = |what: &str, value: u64, low: u64, high: u64| -> Result<()> {
             if (low..=high).contains(&value) {
@@ -854,6 +1414,26 @@ impl ServerConfig {
             1,
             1_024,
         )?;
+        // A quarter of it holds the largest commit of a node.
+        bounded(
+            "api.body_memory_mib",
+            self.api.body_memory_mib as u64,
+            32,
+            65_536,
+        )?;
+        bounded("api.lame_duck_secs", self.api.lame_duck_secs, 0, 60)?;
+        bounded("api.stop_drain_secs", self.api.stop_drain_secs, 0, 3_600)?;
+        for (name, value, least) in [
+            ("api.max_connections", self.api.max_connections, 16),
+            (
+                "api.max_connections_per_address",
+                self.api.max_connections_per_address,
+                0,
+            ),
+            ("api.max_in_flight", self.api.max_in_flight, 1),
+        ] {
+            bounded(name, value as u64, least, 1_048_576)?;
+        }
         bounded("api_server.list_deadline_ms", s.list_deadline_ms, 1, 60_000)?;
         bounded(
             "api_server.boot_snapshot_interval_secs",
@@ -868,10 +1448,47 @@ impl ServerConfig {
             600_000,
         )?;
         bounded(
+            "api_server.boot_snapshot_max_age_secs",
+            s.boot_snapshot_max_age_secs,
+            60,
+            31_536_000,
+        )?;
+        bounded(
             "api_server.tag_question_timeout_ms",
             s.tag_question_timeout_ms,
             1,
             14_999,
+        )?;
+        bounded(
+            "api_server.pause_operation_ttl_secs",
+            s.pause_operation_ttl_secs,
+            1,
+            86_400,
+        )?;
+        bounded(
+            "api_server.archived_resume_timeout_secs",
+            s.archived_resume_timeout_secs,
+            1,
+            3_600,
+        )?;
+        // A node takes no restore whose lease is longer than this.
+        bounded(
+            "api_server.restore_lease_secs",
+            s.restore_lease_secs,
+            1,
+            3_600,
+        )?;
+        bounded(
+            "api_server.restore_fence_after_ms",
+            s.restore_fence_after_ms,
+            500,
+            (s.restore_lease_secs * 1_000 - 1).min(60_000),
+        )?;
+        bounded(
+            "api_server.silent_target_after_ms",
+            s.silent_target_after_ms,
+            1_000,
+            600_000,
         )?;
         bounded(
             "api_server.ticket_ttl_secs",
@@ -890,6 +1507,18 @@ impl ServerConfig {
             s.directory_pending_max as u64,
             1,
             1_048_576,
+        )?;
+        bounded(
+            "api_server.event_streams_per_tenant",
+            s.event_streams_per_tenant as u64,
+            1,
+            65_536,
+        )?;
+        bounded(
+            "api_server.event_streams_max",
+            s.event_streams_max as u64,
+            1,
+            65_536,
         )?;
         bounded(
             "api_server.resizable_vcpus_max",
@@ -915,18 +1544,27 @@ impl ServerConfig {
             1,
             604_800,
         )?;
+        if let Some(network) = &s.default_network {
+            crate::create::check_default_network(network)?;
+        }
         if s.default_vcpus == 0 || s.default_mem_mib == 0 || s.default_disk_mib == 0 {
             return refuse("a create's default shape is zero".into());
         }
-        if s.evict_after_secs < s.lost_declare_after_secs || s.evict_after_secs < 600 {
-            return refuse(
-                "api_server.evict_after_secs must be at least lost_declare_after_secs and 600"
-                    .into(),
-            );
+        let least = s
+            .lost_declare_after_secs
+            .max(agentrun_domain::DEADLINE_BUCKET_SECS);
+        if s.evict_after_secs < least {
+            return refuse(format!(
+                "api_server.evict_after_secs must be at least lost_declare_after_secs and {}",
+                agentrun_domain::DEADLINE_BUCKET_SECS
+            ));
         }
         let p = &self.placement;
         if p.domain.is_empty() {
             return refuse("placement.domain is empty".into());
+        }
+        if let Err(error) = p.settings() {
+            return refuse(format!("[placement]: {error}"));
         }
         bounded(
             "placement.replicas",
@@ -941,6 +1579,13 @@ impl ServerConfig {
         {
             return refuse("a placement interval or timeout is zero".into());
         }
+        // With the longest readiness a template declares it stays within what a node takes.
+        bounded(
+            "placement.create_wait_timeout_secs",
+            p.create_wait_timeout_secs,
+            1,
+            1_800,
+        )?;
         if p.create_return_margin_ms >= p.create_return_margin_from_ms {
             return refuse(
                 "placement.create_return_margin_ms must be below create_return_margin_from_ms"
@@ -969,6 +1614,7 @@ impl ServerConfig {
         if self.ticket.signing_key_id.is_empty() {
             return refuse("ticket.signing_key_id is empty".into());
         }
+        self.ticket.verifiers()?;
         if let Some(e2b) = &self.e2b {
             agentrun_cp_e2b::PathPrefix::parse(&e2b.path_prefix)
                 .map_err(|error| ApiError::config(error.to_string()))?;
@@ -980,10 +1626,16 @@ impl ServerConfig {
         self.metrics
             .settings()
             .map_err(|error| ApiError::config(format!("[metrics]: {error:?}")))?;
-        for class in self.classes.keys() {
+        let vcpus_max = self
+            .tenants
+            .iter()
+            .map(|tenant| tenant.sandbox_vcpus_max)
+            .fold(s.resizable_vcpus_max, u32::max);
+        for (class, section) in &self.classes {
             if class != "latency_sensitive" && class != "best_effort" {
                 return refuse(format!("classes.{class} names no class"));
             }
+            section.limits.check(class, vcpus_max)?;
         }
         self.check_tenants()?;
         self.check_nodes()
@@ -1003,6 +1655,9 @@ impl ServerConfig {
             }
             if t.auth_epoch == 0 {
                 return Err(ApiError::config(format!("{what}: auth_epoch is 0")));
+            }
+            if t.config_revision == Some(0) {
+                return Err(ApiError::config(format!("{what}: config_revision is 0")));
             }
             if t.quota_mode.0 == QuotaMode::Approx && (t.quota_limit == 0 || self.redis.is_none()) {
                 return Err(ApiError::config(format!(
@@ -1074,69 +1729,98 @@ impl ServerConfig {
         Ok(())
     }
 
-    /// What a reload may change: tenants (added, with new policies, credentials and limits), nodes,
-    /// and the secrets of every section. Every other setting must be unchanged.
-    pub fn reloadable_from(&self, running: &ServerConfig) -> Result<()> {
-        let fixed = |a: &ServerConfig| {
-            (
-                a.api.clone(),
-                a.tls.clone(),
-                a.classes.clone(),
-                a.api_server.clone(),
-                a.placement.clone(),
-                a.store.url.clone(),
-                a.redis.clone(),
-                a.ticket.clone(),
-                a.e2b.clone(),
-                a.metrics.clone(),
-            )
+    /// The proxies whose word on a client's address is taken.
+    pub fn trusted_proxies(&self) -> Result<TrustedProxies> {
+        let nets = networks("audit.trusted_proxies", &self.audit.trusted_proxies)?;
+        Ok(TrustedProxies::new(nets))
+    }
+
+    /// The top-level sections that differ from those of `running`.
+    pub fn changed_from(&self, running: &ServerConfig) -> Vec<String> {
+        let sections = |config: &ServerConfig| match serde_json::to_value(config) {
+            Ok(Value::Object(sections)) => sections,
+            _ => serde_json::Map::new(),
         };
-        if fixed(self) != fixed(running) {
-            return Err(ApiError::config(
-                "a reload changes a setting other than tenants, nodes and secrets",
-            ));
-        }
-        let names: BTreeSet<&str> = self.tenants.iter().map(|t| t.name.as_str()).collect();
-        if let Some(gone) = running
-            .tenants
-            .iter()
-            .find(|t| !names.contains(t.name.as_str()))
-        {
+        let running = sections(running);
+        let changed = sections(self)
+            .into_iter()
+            .filter(|(name, section)| running.get(name) != Some(section));
+        changed.map(|(name, _)| name).collect()
+    }
+
+    /// Refuses a reload that changes what only a start applies, and names it. [`RELOADED`] lists
+    /// what a reload applies; everything else, a setting added later included, is fixed. No tenant
+    /// is removed: `revoked` ends one.
+    pub fn reloadable_from(&self, running: &ServerConfig) -> Result<()> {
+        let values = |config: &ServerConfig| {
+            serde_json::to_value(config)
+                .map_err(|error| ApiError::config(format!("the settings do not compare: {error}")))
+        };
+        if let Some(changed) = first_change(&values(running)?, &values(self)?, "") {
             return Err(ApiError::config(format!(
-                "a reload removes tenant {}",
-                gone.name
+                "a reload changes {changed}, which only a restart applies"
             )));
         }
-        for (what, now, before) in [
-            ("data_plane", &self.data_plane, &running.data_plane),
-            (
-                "warm_controller",
-                &self.warm_controller,
-                &running.warm_controller,
-            ),
-            (
-                "migration",
-                &self.migration.as_ref().map(MigrationSection::service),
-                &running.migration.as_ref().map(MigrationSection::service),
-            ),
-            (
-                "metrics_scraper",
-                &self.metrics_scraper,
-                &running.metrics_scraper,
-            ),
-            ("operator", &self.operator, &running.operator),
-        ] {
-            if now.is_some() != before.is_some() {
-                return Err(ApiError::config(format!(
-                    "a reload adds or removes [{what}]"
-                )));
-            }
+        let names: BTreeSet<&str> = self.tenants.iter().map(|t| t.name.as_str()).collect();
+        match running
+            .tenants
+            .iter()
+            .find(|tenant| !names.contains(tenant.name.as_str()))
+        {
+            Some(gone) => Err(ApiError::config(format!(
+                "a reload removes tenant {}",
+                gone.name
+            ))),
+            None => Ok(()),
         }
-        if self.toolkits.is_some() != running.toolkits.is_some() {
-            return Err(ApiError::config("a reload adds or removes [toolkits]"));
-        }
-        Ok(())
     }
+}
+
+/// The networks a setting names.
+fn networks(setting: &str, texts: &[String]) -> Result<Vec<IpNet>> {
+    let read = texts.iter().map(|text| {
+        text.parse::<IpNet>().map_err(|_| {
+            ApiError::config(format!(
+                "{setting}: {text:?} is no network (address/prefix)"
+            ))
+        })
+    });
+    read.collect()
+}
+
+/// The settings a reload applies.
+const RELOADED: [&str; 11] = [
+    "tenants",
+    "nodes",
+    "ticket",
+    "placement.replicas",
+    "store.token_file",
+    "data_plane.token_file",
+    "warm_controller.token_file",
+    "migration.token_file",
+    "metrics_scraper.token_file",
+    "operator.token_file",
+    "toolkits.seal_key_file",
+];
+
+/// The first setting under `at` that differs between two configurations and that no reload applies.
+fn first_change(running: &Value, next: &Value, at: &str) -> Option<String> {
+    if RELOADED.contains(&at) || running == next {
+        return None;
+    }
+    let (Value::Object(running), Value::Object(next)) = (running, next) else {
+        return Some(at.to_owned());
+    };
+    // A map holds the keys its file states: a class, for one, is there in one of the two alone.
+    let keys: BTreeSet<&String> = running.keys().chain(next.keys()).collect();
+    keys.into_iter().find_map(|key| {
+        let of = |map: &serde_json::Map<String, Value>| map.get(key).cloned().unwrap_or_default();
+        let path = match at {
+            "" => key.clone(),
+            at => format!("{at}.{key}"),
+        };
+        first_change(&of(running), &of(next), &path)
+    })
 }
 
 /// A class's rank: `best_effort` below `latency_sensitive`.
@@ -1165,6 +1849,12 @@ fn check_limits(what: &str, limits: &RateLimits) -> Result<()> {
                 "{what}: rate_limits.{group} needs a rate and burst above 0 and a period of 1 to 3600 s"
             )));
         }
+    }
+    let MaxInFlight { create, other } = limits.max_in_flight;
+    if create == 0 || other == 0 {
+        return Err(ApiError::config(format!(
+            "{what}: rate_limits.max_in_flight needs create and other above 0"
+        )));
     }
     if let Some(pause) = limits.pause_per_sandbox
         && (pause.limit == 0 || !(1..=RATE_PERIOD_MAX_SECS).contains(&pause.period_secs))

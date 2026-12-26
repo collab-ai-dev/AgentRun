@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use agentrun_error::{
-    Condition, ErrorExt, InternalCode, PublicAnswer, PublicCode, StatusCode, stack_trace_debug,
+    ErrorExt, InternalCode, PublicAnswer, PublicCode, StatusCode, stack_trace_debug,
 };
 use agentrun_internal_api::boundary::DecodeError;
 use snafu::{Location, Snafu};
@@ -158,9 +158,7 @@ impl ErrorExt for CallError {
                         ..code.answer()
                     })
                 } else if *retryable {
-                    StatusCode::Public(
-                        PublicCode::Internal.answer_when(Condition::RetryableDependency),
-                    )
+                    StatusCode::Public(PublicAnswer::DEPENDENCY_AWAY)
                 } else {
                     StatusCode::Public(PublicCode::Internal.answer())
                 }
@@ -168,9 +166,7 @@ impl ErrorExt for CallError {
             CallError::Send { .. }
             | CallError::TimedOut { .. }
             | CallError::ReadBody { .. }
-            | CallError::Status { .. } => {
-                StatusCode::Public(PublicCode::Internal.answer_when(Condition::RetryableDependency))
-            }
+            | CallError::Status { .. } => StatusCode::Public(PublicAnswer::DEPENDENCY_AWAY),
             CallError::Url { .. }
             | CallError::NoIdentity { .. }
             | CallError::NoToken { .. }
@@ -229,6 +225,23 @@ pub enum CollectorError {
         location: Location,
     },
 
+    #[snafu(display(
+        "the origin listed {key} behind the key before it: a listing out of order says nothing of what is not there"
+    ))]
+    OutOfOrder {
+        key: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "the origin lists no copy and the store knows of some: this is another bucket or prefix, or all of it is gone"
+    ))]
+    EmptyOrigin {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("the store call {step} failed"))]
     Store {
         step: &'static str,
@@ -254,6 +267,9 @@ impl ErrorExt for CollectorError {
             CollectorError::Origin { source, .. } => source.status_code(),
             CollectorError::Store { source, .. } => source.status_code(),
             CollectorError::TenureLost { .. } => StatusCode::Internal(InternalCode::Conflict),
+            CollectorError::OutOfOrder { .. } | CollectorError::EmptyOrigin { .. } => {
+                StatusCode::Internal(InternalCode::RemoteUnavailable)
+            }
             CollectorError::ReadConfig { .. }
             | CollectorError::ParseConfig { .. }
             | CollectorError::InvalidConfig { .. } => {

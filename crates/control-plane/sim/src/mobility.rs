@@ -23,7 +23,7 @@
 //!   a restore of a silent owner's replica is refused, and one after its retirement applies.
 
 use agentrun_cp_store::backend::Access;
-use agentrun_cp_store::logic::{anchors, archives, handoffs, nodes, operations};
+use agentrun_cp_store::logic::{Limits, anchors, archives, handoffs, nodes, operations};
 use agentrun_identity::{ArtifactId, NodeTag, OperationId, SandboxId, TenantId, Uuid};
 use agentrun_internal_api::models::{
     AnchorCommand, ArchiveAbandonOutcome, ArchiveCommitOutcome, HandoffAssignRequest,
@@ -38,6 +38,7 @@ use crate::error::{Result, SimError};
 use crate::rng::SimRng;
 use crate::store::SimStore;
 use crate::time::SimClock;
+use crate::workload::Servers;
 use agentrun_scheduling::UnixMs;
 
 /// The tenant of every sandbox of a run.
@@ -139,6 +140,22 @@ pub(crate) fn digest(seed: &str) -> String {
     format!("sha256:{}", hash(seed))
 }
 
+/// The copy of the origin object `name`: one ID a name, so that two runs of one seed bind the same.
+pub(crate) fn copy_of(name: &str) -> String {
+    let hash = hash(name);
+    format!("{}7{}8{}", &hash[..12], &hash[12..15], &hash[15..30])
+}
+
+/// The new copy of `name` as a transition names it.
+pub(crate) fn new_copy(name: &str) -> Value {
+    json!({"name": name, "copy": copy_of(name), "new": true})
+}
+
+/// The location of a new copy of the root `name` on `origin`.
+pub(crate) fn root_location(origin: &str, name: &str) -> String {
+    format!("origin://{origin}/roots/{name}.{}", copy_of(name))
+}
+
 pub(crate) fn key_json(key: &NodeInstanceKey) -> Value {
     json!({"node_id": key.node_id, "instance_uid": key.instance_uid.to_string()})
 }
@@ -164,9 +181,8 @@ pub(crate) fn node_record(key: &NodeInstanceKey, tag: &str) -> Value {
         "fact_address": null,
         "admitted": true,
         "beat_interval_secs": 5,
-        "last_contact_at": 0,
         "updated_at": 0,
-        "catalog": {"revision": 1, "descriptors": []},
+        "catalog": {"revision": 1, "descriptors": ["cpu_millis"]},
         "capabilities": [],
         "allocatable": {"cpu_millis": 8000},
         "network": {
@@ -243,12 +259,21 @@ pub(crate) fn artifact(artifact_id: &str, pause: Uuid, seed: &str) -> Result<Val
         "vcpus": 1,
         "mem_mib": 512,
         "disk_mib": 1024,
-        "durable_locations": [format!("origin://o1/roots/{}", digest(&format!("root-{seed}")))],
+        "durable_locations": [root_location("o1", &digest(&format!("root-{seed}")))],
         "memory_chain": null,
         "rootfs_chain": null,
-        "object_digests": [digest(&format!("object-{seed}"))],
+        "copies": [new_copy(&digest(seed))],
+        "object_digests": [digest(seed)],
         "object_count": 1
     }))
+}
+
+/// What each side of a handoff sends to decide it.
+struct HandoffRequests {
+    migration: Uuid,
+    commit: StoreHandoffCommit,
+    abandon: StoreArchiveAbandon,
+    fail: MigrationFailureRequest,
 }
 
 /// One run of the mobility workload.
@@ -274,6 +299,17 @@ impl Run {
     fn fresh(&mut self) -> Uuid {
         self.next += 1;
         uuid(self.next)
+    }
+
+    /// The ID of a new sandbox of node `source`.
+    fn born(&mut self, source: usize) -> Result<String> {
+        let refused = |reason: String| SimError::Config {
+            reason,
+            location: snafu::location!(),
+        };
+        let tag = NodeTag::parse(&self.tags[source]).map_err(|e| refused(e.to_string()))?;
+        let tenant = TenantId::parse(TENANT).map_err(|e| refused(e.to_string()))?;
+        Ok(SandboxId::from_uuid(tenant, self.fresh(), tag).to_string())
     }
 
     fn violate(&mut self, what: String) {
@@ -397,15 +433,15 @@ impl Run {
         Ok(())
     }
 
-    /// A handoff of `sandbox` from `source` at `tenancy`, its commit racing an abandon, a lost
-    /// answer or an abort. Answers the decision: `Some(target)` where the commit applied.
-    fn handoff(
+    /// Opens a migration of `sandbox` from `source` to `target`, and answers what each side sends
+    /// to decide it.
+    fn handoff_requests(
         &mut self,
         sandbox: &str,
         source: usize,
+        target: usize,
         tenancy: u64,
-    ) -> Result<Option<(usize, Uuid)>> {
-        let target = (source + 1 + usize::try_from(self.rng.below(2)).unwrap_or(0)) % 3;
+    ) -> Result<HandoffRequests> {
         let migration = self.fresh();
         let create: OperationCreateRequest = decode(json!({
             "operation_id": migration.to_string(),
@@ -415,20 +451,31 @@ impl Run {
             "sandbox_id": sandbox,
             "kind": "migrate",
             "requested_completion": "migration_settled",
-            "coordinator_plan": null,
+            "coordinator_plan": {
+                "source_node": key_json(&self.nodes[source]),
+                "target_node": key_json(&self.nodes[target]),
+                "fork_source_request": null,
+                "accepted_at": self.now()
+            },
             "artifact_stage": null,
             "children": [],
             "deadline": self.now() + 600_000
         }))?;
         self.store
-            .direct(Access::Write, &|tx| operations::create(tx, &create))
+            .direct(Access::Write, &|tx| {
+                operations::create(tx, &create, Limits::default().max_open_operations)
+            })
             .map_err(|error| SimError::Config {
                 reason: format!("a migration: {error}"),
                 location: snafu::location!(),
             })?;
         let pause = self.fresh();
         let attempt = self.fresh();
-        let commit = self.commit_body(sandbox, tenancy, pause, attempt)?;
+        let mut commit = self.commit_body(sandbox, tenancy, pause, attempt)?;
+        // The source holds the checkpoint for its target: no origin has any of it.
+        commit["artifact"]["durable_locations"] = json!([]);
+        commit["artifact"]["object_digests"] = json!([]);
+        commit["artifact"]["copies"] = json!([]);
         let restore_operation = self.fresh();
         let body: StoreHandoffCommit = decode(json!({
             "caller": key_json(&self.nodes[source]),
@@ -464,14 +511,39 @@ impl Run {
                 "commit_not_after": body.request.commit.commit_not_after
             }
         }))?;
-        let fail = MigrationFailureRequest {
-            reason: agentrun_internal_api::models::MigrationReason::Aborted,
-            outcome: None,
-            message: "aborted".to_owned(),
-        };
+        Ok(HandoffRequests {
+            migration,
+            commit: body,
+            abandon,
+            fail: MigrationFailureRequest {
+                caller: None,
+                reason: agentrun_internal_api::models::MigrationReason::Aborted,
+                outcome: None,
+                message: "aborted".to_owned(),
+            },
+        })
+    }
+
+    /// A handoff of `sandbox` from `source` at `tenancy`, its commit racing an abandon, a lost
+    /// answer or an abort. Answers the decision: `Some(target)` where the commit applied.
+    fn handoff(
+        &mut self,
+        sandbox: &str,
+        source: usize,
+        tenancy: u64,
+    ) -> Result<Option<(usize, Uuid)>> {
+        let target = (source + 1 + usize::try_from(self.rng.below(2)).unwrap_or(0)) % 3;
+        let HandoffRequests {
+            migration,
+            commit: body,
+            abandon,
+            fail,
+            ..
+        } = self.handoff_requests(sandbox, source, target, tenancy)?;
         let commit_once = |run: &Self| {
             run.store
                 .direct(Access::Write, &|tx| archives::handoff(tx, &body))
+                .map(|answer| answer.outcome)
         };
         let abandon_once = |run: &Self| {
             run.store
@@ -806,12 +878,12 @@ impl Run {
     }
 }
 
-/// Runs the mobility workload of `sandboxes` sandboxes under `seed`.
-pub fn run(seed: u64, sandboxes: usize) -> Result<MobilityReport> {
+/// A cell of three nodes and one tenant, with no sandbox.
+fn open(seed: u64, servers: &Servers) -> Result<Run> {
     let clock = SimClock::new();
     clock.advance_to(UnixMs(START_MS));
     let mut rng = SimRng::new(seed);
-    let store = SimStore::open(clock.clone(), rng.fork(1))?;
+    let store = servers.store(&clock, rng.fork(1))?;
     let tenant = TenantId::parse(TENANT).map_err(|error| SimError::Config {
         reason: error.to_string(),
         location: snafu::location!(),
@@ -848,7 +920,7 @@ pub fn run(seed: u64, sandboxes: usize) -> Result<MobilityReport> {
                 location: snafu::location!(),
             })?;
     }
-    let mut run = Run {
+    Ok(Run {
         store,
         clock,
         rng,
@@ -859,15 +931,17 @@ pub fn run(seed: u64, sandboxes: usize) -> Result<MobilityReport> {
             ..MobilityReport::default()
         },
         next: 0,
-    };
+    })
+}
+
+/// Runs the mobility workload of `sandboxes` sandboxes under `seed`, its store on the one of
+/// `servers`.
+pub fn run(seed: u64, sandboxes: usize, servers: &Servers) -> Result<MobilityReport> {
+    let mut run = open(seed, servers)?;
     let mut protected: Vec<(String, u64, usize)> = Vec::new();
     for s in 0..sandboxes {
         let source = s % 3;
-        let tag = NodeTag::parse(&run.tags[source]).map_err(|error| SimError::Config {
-            reason: error.to_string(),
-            location: snafu::location!(),
-        })?;
-        let sandbox = SandboxId::from_uuid(tenant, run.fresh(), tag).to_string();
+        let sandbox = run.born(source)?;
         let rounds = 1 + run.rng.below(4);
         let source_key = run.nodes[source].clone();
         run.replica_rounds(&sandbox, &source_key, 0, rounds)?;

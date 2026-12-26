@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use agentrun_fact_wire::Inventory;
 use agentrun_fact_wire::node::v1 as facts;
-use agentrun_node::{Engine, LaneKind, PlacementActor};
+use agentrun_node::{Engine, LaneKind};
+use agentrun_placement_actor::PlacementActor;
 use agentrun_scheduling::{Holding, HoldingFlags, NodeSnapshot};
 use agentrun_vmm_driver::Driver;
 use parking_lot::Mutex;
@@ -197,6 +198,10 @@ fn traits(inventory: &facts::NodeInventory, vitals: &Vitals) -> Result<NodeSnaps
                 })
                 .collect()
         }),
+        holdings_cut: vitals
+            .holdings
+            .as_ref()
+            .is_some_and(|holdings| holdings.cut),
         holdings_revision: vitals
             .holdings
             .as_ref()

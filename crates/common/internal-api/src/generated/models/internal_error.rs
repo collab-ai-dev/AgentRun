@@ -10,6 +10,9 @@ pub struct InternalError {
     pub code: models::InternalErrorCode,
     #[serde(rename = "message")]
     pub message: String,
+    /// What the peer says to the tenant whose request it refused. It names no node, address, path of a host or other tenant. The message is for the operator and goes to the log only.
+    #[serde(rename = "public_detail", skip_serializing_if = "Option::is_none")]
+    pub public_detail: Option<String>,
     #[serde(rename = "retryable")]
     pub retryable: bool,
     #[serde(rename = "request_id")]
@@ -26,6 +29,7 @@ impl InternalError {
         InternalError {
             code,
             message,
+            public_detail: None,
             retryable,
             request_id,
         }

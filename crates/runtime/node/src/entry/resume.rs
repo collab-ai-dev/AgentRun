@@ -71,8 +71,10 @@ impl ResumeRequest {
 /// nothing: answers the size the caller resizes to after the restore, where it differs from the
 /// paused one. A vCPU change needs a resizable boot and a count in `1..=vcpus_max`, a memory
 /// change a memory resize and at most its maximum (each `409` otherwise); a memory shrink needs
-/// `grow_and_shrink` (`409`: a filesystem-only pause resizes down); a grow of one and a shrink of
-/// the other is `400`.
+/// `grow_and_shrink` (`409`: a filesystem-only pause resizes down). A grow of one and a shrink of
+/// the other is `400`, and so is a size the boot cannot run at (a memory below the one it booted
+/// with, or between two steps): the resize after the restore would refuse it with the sandbox
+/// running.
 pub fn resume_size(
     entry: &SandboxEntry,
     vcpus: Option<u32>,
@@ -117,9 +119,10 @@ pub fn resume_size(
             "a resume grows one resource and shrinks the other: send them apart",
         ));
     }
-    Size::new(target_vcpus, target_mem)
-        .map(Some)
-        .map_err(|error| EngineError::invalid(error.to_string()))
+    let size = Size::new(target_vcpus, target_mem)
+        .and_then(|size| boot.check(size).map(|()| size))
+        .map_err(|error| EngineError::invalid(error.to_string()))?;
+    Ok(Some(size))
 }
 
 impl<D: Driver + 'static> Engine<D> {
@@ -162,8 +165,7 @@ impl<D: Driver + 'static> Engine<D> {
         } else {
             false
         };
-        let resumed =
-            self.resume_sized(sandbox, request.mutation, request.vcpus, request.mem_mib)?;
+        let resumed = self.resume_sized(sandbox, request)?;
         if !request.restart_application || cold || resumed.state() != NodeState::Running {
             return Ok(resumed);
         }
@@ -197,19 +199,20 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// Resumes a paused sandbox from its checkpoint.
     pub fn resume(&self, sandbox: SandboxId, mutation: Mutation) -> Result<SandboxView> {
-        self.resume_sized(sandbox, mutation, None, None)
+        self.resume_sized(sandbox, ResumeRequest::plain(mutation))
     }
 
     /// Resumes a paused sandbox from its checkpoint; a cold boot of a checkpoint of the disks
-    /// alone boots at the size `vcpus` and `mem_mib` name.
-    fn resume_sized(
-        &self,
-        sandbox: SandboxId,
-        mutation: Mutation,
-        vcpus: Option<u32>,
-        mem_mib: Option<u64>,
-    ) -> Result<SandboxView> {
+    /// alone boots at the size the request names. A sandbox that runs already is answered as it
+    /// is.
+    fn resume_sized(&self, sandbox: SandboxId, request: ResumeRequest) -> Result<SandboxView> {
         let core = &self.core;
+        let ResumeRequest {
+            mutation,
+            vcpus,
+            mem_mib,
+            restart_application,
+        } = request;
         core.check_alive()?;
         let _lock = core.lock(sandbox, Access::Mutate)?;
         if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {
@@ -225,6 +228,16 @@ impl<D: Driver + 'static> Engine<D> {
         }
         let entry = live_row(core, sandbox)?;
         check_accepts(&entry, Command::Resume)?;
+        if entry.state == NodeState::Running {
+            // Another's resume was faster, or nobody paused it. Who asked for a new application
+            // did not get one.
+            check_run(&entry, mutation.run)?;
+            if restart_application {
+                let what = "a resume that restarts the application";
+                return Err(EngineError::conflict(sandbox, entry.state, what));
+            }
+            return Ok(self.view(entry));
+        }
         // A resume is hot work the pool's refill yields to.
         let _hot = crate::entry::HotWork::begin(&core.driver);
         // The archive is settled first, on the node.

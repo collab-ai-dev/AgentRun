@@ -1,0 +1,54 @@
+name: e2b candidates
+
+# Whoever installs the SDK today gets its newest release, not the one that the facade is qualified with. Red means
+# that a case fails under a later release: the run's summary names the case.
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      releases:
+        description: Releases of the SDK, with spaces, js@ before one of the JavaScript SDK (else the newest of both)
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2b-candidates
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  simulated:
+    name: the suite against the simulated cell
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      # The newest JavaScript releases need the newest Node 22.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-e2b-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: ${{ runner.os }}-e2b-
+      - name: The newest releases, or those asked for
+        env:
+          RELEASES: ${{ inputs.releases }}
+        run: |
+          status=0
+          # shellcheck disable=SC2086
+          python3 scripts/e2b-candidate.py $RELEASES | tee "$RUNNER_TEMP/candidates.txt" || status=${PIPESTATUS[0]}
+          { echo '```'; cat "$RUNNER_TEMP/candidates.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+        shell: bash

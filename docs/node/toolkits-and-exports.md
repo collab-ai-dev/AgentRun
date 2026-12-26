@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | A tenant's read-only file trees on a node: the build of a toolkit image, distribution and eviction of images, toolkit mounts at a start, exports into a running sandbox, the export server, captures, restores and moves, invariants and bounds |
 | Owner area | node |
 | Depends on | [node/network/egress-workers.md](network/egress-workers.md#forwards), [contracts/api/toolkits.md](../contracts/api/toolkits.md), [artifacts/formats.md](../artifacts/formats.md#publication-root), [guest/linux-agent.md](../guest/linux-agent.md) |
@@ -40,12 +40,16 @@ which the store erases when the operation ends), sends the build with the key to
 the plan keeps the sealed source, a send that gets no answer or a retryable refusal is answered `202` too: the
 settlement worker sends the build again.
 
-2. The node's control process fetches the source into a sealed memory file, at most 64 MiB, resolving the host
+2. The node's control process finds the source's one host by the function the API used, refuses it unless the build's allow list names it, and writes the source to the build's directory as it arrives, at most 64 MiB, holding none of it in memory. It resolves the host
 through a resolver that answers no denied address, refusing a denied address literal, following no redirect,
-and signing an S3 request with SigV4. An S3 prefix is listed and written as a tar stream, each object mode 0644.
+and signing an S3 request with SigV4. Denied is what the node's guests never reach ([enforcement.md](network/enforcement.md#the-deny-set)): the node itself, the instance's
+metadata, and each private range that `network.internal_allow_file` does not open. The connector asks the resolver once, so the address that was checked is the
+address that is dialled. An S3 prefix is listed and written as a tar stream, each object mode 0644 and read once the one before it is written.
 
-3. It starts `agentrund toolkit-build` with the memory file as standard input and no key. The child enters the
-node's empty network namespace, gives up root, new privileges and all but a bounded heap, and filters the
+3. It starts `agentrund toolkit-build` with the bytes as they were fetched as standard input and no key, in a work
+directory it gives to the account `agentrun-build`. The child confines itself as a layer's encoder does
+([artifacts/template-images.md](../artifacts/template-images.md#the-layer-encoder)), with a heap of 512 MiB, before it reads
+its input; then it unpacks the archive (the control process opens none) and filters the
 entries into one tar stream: it refuses an absolute path, a `..` component, a device node, a hard link to a
 name not written before it, a path two entries name, and an entry below a name that is no directory; it makes
 each unnamed parent 0755, clears setuid and setgid, writes the publication's owner, and stops at the bounds.
@@ -57,7 +61,7 @@ inline data, no extra devices, which is the plain layout the export server's use
 exits non-zero fails the build whatever the image is.
 
 5. The control process refuses an image past the bound, stores it in the durable origin under its digest, and
-keeps it; until the result goes, it claims the object at each condemnation.
+keeps it. The result goes after an hour, long before the object is old enough for a collector to take.
 
 6. The settlement worker reads the result from the node and settles the toolkit `ready` or `failed`. A node that
 keeps no result of a build whose sealed source the worker opens is sent the build again, as recorded and with the
@@ -150,7 +154,7 @@ holds until the guest acknowledges the one before, and a guest delays that ackno
 | Event | What happens |
 |---|---|
 | Pause, snapshot, fork | The checkpoint's row keeps the toolkit mounts, export path and exports; a publication names each image in its objects and in the root, and the checkpoint's store row indexes each image |
-| Resume, restore elsewhere, fork child, create from a checkpoint | The start takes the checkpoint's toolkit mounts and exports, holds each image before its guest runs, and serves the same indexes |
+| Resume, restore elsewhere, fork child, create from a checkpoint | The start takes the checkpoint's toolkit mounts and exports, holds each image before its guest runs, and serves the same indexes. A sandbox's record and its restore specification state them too, each with the copy of its image, and a restore of a specification takes those |
 | Template publication | Refused for a sandbox with a toolkit mount or an export path |
 | Collection | The node claims each image a local sandbox or checkpoint names, so a running sandbox keeps a deleted toolkit's image in the origin |
 

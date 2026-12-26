@@ -5,12 +5,16 @@
 //! An `http://` URL goes over a plain HTTP/1.1 pool (the loopback store); an `https://` URL over
 //! the process's mutual-TLS pool, which needs the process's identity.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_internal_api::boundary;
 use agentrun_internal_api::models::InternalError;
+use agentrun_internal_api::path::InternalUrl;
 use agentrun_internal_api::validate::Validated;
-use agentrun_tls::{ConnectorSettings, HopIdentity, PooledConnector};
+use agentrun_tls::{
+    ConnectorSettings, GuardedConnector, HopIdentity, PeerGuard, PooledConnector, StatedNodes,
+};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue, RETRY_AFTER};
 use http::{HeaderMap, Method, Request};
@@ -39,28 +43,56 @@ pub struct Raw {
 
 /// One call.
 #[derive(Clone, Debug)]
-pub struct Call<'a> {
+pub struct Call {
     /// What the call is, for errors and logs.
     pub what: &'static str,
     /// The method.
     pub method: Method,
     /// The whole URL.
-    pub url: String,
+    pub url: InternalUrl,
     /// The bearer token.
-    pub token: &'a str,
+    pub token: Arc<str>,
     /// The JSON body, if any.
-    pub body: Option<Vec<u8>>,
+    pub body: Option<Bytes>,
     /// Further headers.
     pub headers: Vec<(HeaderName, String)>,
     /// The call's deadline.
     pub timeout: Duration,
 }
 
-/// The process's HTTP client: one plain pool and, with an identity, one mutual-TLS pool.
+/// The process's HTTP client: one plain pool and, with an identity, one mutual-TLS pool. Its peers
+/// are those that its operator named, or nodes, which said themselves where they are.
 #[derive(Clone, Debug)]
 pub struct HttpClient {
-    plain: Client<HttpConnector, Full<Bytes>>,
+    plain: Plain,
     tls: Option<PooledConnector<Full<Bytes>>>,
+    nodes: Option<Arc<StatedNodes>>,
+}
+
+#[derive(Clone, Debug)]
+enum Plain {
+    Named(Client<HttpConnector, Full<Bytes>>),
+    Stated(Client<GuardedConnector, Full<Bytes>>),
+}
+
+fn pool<C>(connector: C) -> Client<C, Full<Bytes>>
+where
+    C: hyper_util::client::legacy::connect::Connect + Clone,
+{
+    Client::builder(TokioExecutor::new())
+        .pool_idle_timeout(Duration::from_secs(90))
+        .build(connector)
+}
+
+fn options<R>(connector: &mut HttpConnector<R>) {
+    connector.set_nodelay(true);
+    connector.set_connect_timeout(Some(Duration::from_secs(1)));
+}
+
+/// An error with each of its causes: the outer one alone does not say which address was refused.
+fn whole(error: &dyn std::error::Error) -> String {
+    let causes = std::iter::successors(error.source(), |cause| cause.source());
+    causes.fold(error.to_string(), |text, cause| format!("{text}: {cause}"))
 }
 
 impl HttpClient {
@@ -68,13 +100,34 @@ impl HttpClient {
     /// runtime.
     pub fn new(identity: Option<HopIdentity>) -> Self {
         let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        connector.set_connect_timeout(Some(Duration::from_secs(1)));
-        let plain = Client::builder(TokioExecutor::new())
-            .pool_idle_timeout(Duration::from_secs(90))
-            .build(connector);
-        let tls = identity.map(|id| PooledConnector::new(id, ConnectorSettings::default()));
-        HttpClient { plain, tls }
+        options(&mut connector);
+        HttpClient {
+            plain: Plain::Named(pool(connector)),
+            tls: identity.map(|id| PooledConnector::new(id, ConnectorSettings::default())),
+            nodes: None,
+        }
+    }
+
+    /// The same for calls to nodes alone: a connection opens only where `nodes` admits it.
+    pub fn to_nodes(identity: Option<HopIdentity>, nodes: Arc<StatedNodes>) -> Self {
+        let connector = GuardedConnector::new(Arc::clone(nodes.addresses()), options);
+        let tls = identity.map(|identity| {
+            let guard: Arc<dyn PeerGuard> = Arc::clone(&nodes) as _;
+            PooledConnector::guarded(identity, ConnectorSettings::default(), Some(guard))
+        });
+        HttpClient {
+            plain: Plain::Stated(pool(connector)),
+            tls,
+            nodes: Some(nodes),
+        }
+    }
+
+    /// The node `node_id` said that it is at `url`: the peer of a call there shows its name, where
+    /// certificates are asked for one.
+    pub fn expect(&self, url: &InternalUrl, node_id: &str) {
+        if let Some(nodes) = &self.nodes {
+            nodes.expect(url.as_str(), node_id);
+        }
     }
 
     /// Whether `https://` URLs can be called.
@@ -84,7 +137,7 @@ impl HttpClient {
 
     /// Sends one call and reads its whole answer. A `2xx` or `304` answer is returned; anything
     /// else is a refusal read from its internal error body.
-    pub async fn call(&self, call: Call<'_>) -> CallResult<Raw> {
+    pub async fn call(&self, call: Call) -> CallResult<Raw> {
         let what = call.what;
         let timeout = call.timeout;
         let run = self.exchange(call);
@@ -104,10 +157,10 @@ impl HttpClient {
         Err(refusal(what, &raw))
     }
 
-    async fn exchange(&self, call: Call<'_>) -> CallResult<Raw> {
+    async fn exchange(&self, call: Call) -> CallResult<Raw> {
         let what = call.what;
         let request = build(&call)?;
-        let response = if call.url.starts_with("https://") {
+        let response = if call.url.as_str().starts_with("https://") {
             let Some(tls) = &self.tls else {
                 return Err(CallError::transport(
                     what,
@@ -116,9 +169,12 @@ impl HttpClient {
             };
             tls.request(request).await
         } else {
-            self.plain.request(request).await
+            match &self.plain {
+                Plain::Named(pool) => pool.request(request).await,
+                Plain::Stated(pool) => pool.request(request).await,
+            }
         }
-        .map_err(|e| CallError::transport(what, e.to_string()))?;
+        .map_err(|e| CallError::transport(what, whole(&e)))?;
         let status = response.status().as_u16();
         let headers = response.headers().clone();
         let body = Limited::new(response.into_body(), MAX_ANSWER_BYTES)
@@ -134,7 +190,7 @@ impl HttpClient {
     }
 }
 
-fn build(call: &Call<'_>) -> CallResult<Request<Full<Bytes>>> {
+fn build(call: &Call) -> CallResult<Request<Full<Bytes>>> {
     let bad = |reason: String| DecodeSnafu {
         what: call.what,
         reason,
@@ -153,7 +209,7 @@ fn build(call: &Call<'_>) -> CallResult<Request<Full<Bytes>>> {
     let body = match &call.body {
         Some(bytes) => {
             builder = builder.header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            Full::new(Bytes::from(bytes.clone()))
+            Full::new(bytes.clone())
         }
         None => Full::new(Bytes::new()),
     };
@@ -186,8 +242,8 @@ pub fn refusal(what: &'static str, raw: &Raw) -> CallError {
 }
 
 /// Encodes a request body.
-pub fn encode<T: Serialize>(what: &'static str, value: &T) -> CallResult<Vec<u8>> {
-    serde_json::to_vec(value).map_err(|e| {
+pub fn encode<T: Serialize>(what: &'static str, value: &T) -> CallResult<Bytes> {
+    serde_json::to_vec(value).map(Bytes::from).map_err(|e| {
         DecodeSnafu {
             what,
             reason: format!("the request does not encode: {e}"),
@@ -205,19 +261,6 @@ pub fn decode<T: Validated + DeserializeOwned>(what: &'static str, raw: &Raw) ->
         }
         .build()
     })
-}
-
-/// Escapes a path segment or a query value.
-pub fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }
 
 #[cfg(test)]

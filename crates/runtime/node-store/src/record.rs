@@ -14,21 +14,21 @@ mod state;
 pub(crate) mod text;
 
 pub use node_rows::{
-    ArchiveRow, ArtifactRow, CondemnationRow, CustodyCheckpointRow, CustodyRow, EncodeOwner,
-    KeptCopyRow, MemoryEncodeRow, MountAttachmentRow, MountPinRow, MountSessionRow,
-    NodeIdentityRow, PublicationIntentRow, ReplicaRow, RootfsCutRow, RootfsHeadRow,
-    RootfsObjectRow, TemplateRow,
+    ArchiveClass, ArchiveRow, ArtifactRow, CondemnationRow, CustodyCheckpointRow, CustodyRow,
+    EncodeOwner, FailureReportRow, KeptCopyRow, MemoryEncodeRow, MountAttachmentRow, MountPinRow,
+    MountSessionRow, NodeIdentityRow, PublicationIntentRow, ReplicaRow, RootfsCutRow,
+    RootfsHeadRow, RootfsObjectRow, TemplateRow,
 };
 pub use operation::{
     OperationDraft, OperationEntry, OperationKind, OperationPhase, OperationRecord, QuiesceRecord,
 };
 pub use sandbox::{
-    ExpiryAction, LifecycleRecord, RowDraft, SandboxEntry, SandboxRecord, SandboxRole, ServedFrom,
-    SnapshotRecord, StartKind, StartRecord,
+    EndOwed, ExpiryAction, LifecycleRecord, RowDraft, SandboxEntry, SandboxRecord, SandboxRole,
+    ServedFrom, SnapshotRecord, StartKind, StartRecord,
 };
 pub use section::{SecretSection, Section};
 pub use shard_rows::{
     CancelEnd, CancelRecord, NativeAdmission, NativeMarks, NetworkResource, NetworkState,
-    RestoreRefusal,
+    RestoreAttempt, RestoreRefusal,
 };
 pub use state::{ChargeClass, NodeState};

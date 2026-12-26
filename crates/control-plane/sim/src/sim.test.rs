@@ -78,6 +78,38 @@ fn a_scripted_fault_hits_its_target_and_heals() {
     assert!(report.passed(), "{report}");
 }
 
+/// The derived state restarts without its data, and later a node goes silent: the reap ends the
+/// node's sandboxes as it does where nothing was lost, although most of them never changed since.
+#[test]
+fn the_reap_knows_every_deadline_of_a_node_after_the_derived_state_lost_them() {
+    let run = |loses: bool| {
+        let mut config = small(Workload::Deadline, 4);
+        config.faults = crate::workload::Faults::NONE;
+        // The reap owner asks every five minutes whether the store still holds what it wrote.
+        config.load = Duration::from_secs(510);
+        config.scripted = vec![Scripted {
+            at: Duration::from_secs(340),
+            fault: Fault::Silent,
+            target: 0,
+            length: Duration::from_secs(150),
+        }];
+        if loses {
+            config.scripted.push(Scripted {
+                at: Duration::from_secs(30),
+                fault: Fault::DerivedLoss,
+                target: 0,
+                length: Duration::from_secs(1),
+            });
+        }
+        let report = Simulation::new(config).unwrap().run().unwrap();
+        assert!(report.passed(), "{report}");
+        report.stats.tombstones
+    };
+    let kept = run(false);
+    assert!(kept > 1, "{kept} tombstones");
+    assert_eq!(run(true), kept);
+}
+
 #[test]
 fn an_invalid_configuration_is_refused_before_the_run() {
     let mut config = small(Workload::Scheduling, 1);
