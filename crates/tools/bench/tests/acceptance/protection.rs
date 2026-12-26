@@ -15,7 +15,7 @@
 //! |---|---|
 //! | `AGENTRUN_PROTECTION_SECS` | How long the guests are watched (120) |
 //! | `AGENTRUN_PROTECTION_PERIOD_SECS` | The period that their tenant is promised (30) |
-//! | `AGENTRUN_PROTECTION_GUESTS` | How many there are (100), as far as the host's CPUs let the node sell them |
+//! | `AGENTRUN_PROTECTION_GUESTS` | How many there are (16 for each CPU of the host, at most 100) |
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -34,6 +34,8 @@ use crate::steps::{Ctx, id_of, model, state};
 const WORK_PERMILLE: u64 = 500;
 /// How often each anchor is read.
 const EVERY: Duration = Duration::from_secs(5);
+/// The most guests there are, unless the environment asks for more.
+const GUESTS_MAX: usize = 100;
 
 fn number(name: &str, otherwise: u64) -> u64 {
     std::env::var(format!("AGENTRUN_PROTECTION_{name}"))
@@ -65,9 +67,15 @@ pub fn busy_guests() -> Outcome {
     crate::real::needs_sim("the host says how much CPU its guests use")?;
     let period = Duration::from_secs(number("PERIOD_SECS", 30));
     let watched = Duration::from_secs(number("SECS", 120));
-    // Each guest takes one vCPU, and a create past what the node sells would wait for ever.
-    let count = usize::try_from(number("GUESTS", 100)).unwrap_or(100);
-    let count = count.min(crate::node::sim_vcpus());
+    // Each guest takes one vCPU. A small host gets fewer: half of what its node sells.
+    let sells = crate::node::sim_vcpus();
+    let count = number("GUESTS", (sells / 2).min(GUESTS_MAX) as u64);
+    let count = usize::try_from(count).ctx("the number of guests")?;
+    // A create past what the node sells would only wait until the scenario's time is over.
+    ensure!(
+        (1..=sells).contains(&count),
+        "{count} guests are asked for, and the node of this host sells {sells} vCPUs"
+    );
     // A tenth of the period for the round itself, and the time between two looks at the anchors.
     let allowed = period + (period / 10).max(Duration::from_secs(5)) + EVERY;
     let cell = Cell::new(&CellSetup {
