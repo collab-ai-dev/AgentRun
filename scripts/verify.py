@@ -2182,10 +2182,10 @@ E2B_SDK_WHEEL = f"e2b-{E2B_SDK_VERSION}-py3-none-any.whl"
 E2B_SDK_SHA256 = "55cdb88b30d3026084fff862275815d88ffd37665814f73f09beea9c057de5bc"
 # The suite against the simulated target: the cases that run there, and those that need a guest or a volume. The
 # numbers are exact, so a case that is lost, or that a target quietly stops being able to serve, is seen.
-E2B_CASES = (55, 31)
+E2B_CASES = (56, 31)
 E2B_COUNT = re.compile(r"^e2b conformance: (\d+) of (\d+) cases passed \((\d+) skipped", re.M)
 # The JavaScript SDK takes the same cases; those that are the cell's own rather than an SDK's it leaves to the Python one.
-E2B_JS_CASES = (55, 11)
+E2B_JS_CASES = (56, 11)
 E2B_JS_COUNT = re.compile(r"^e2b js conformance: (\d+) of (\d+) cases passed \((\d+) skipped", re.M)
 
 

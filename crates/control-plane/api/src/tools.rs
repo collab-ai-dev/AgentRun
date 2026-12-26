@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use agentrun_cp_e2b::ImageDaemon;
 use agentrun_internal_api::models::ToolsReleases;
 use agentrun_internal_api::path::InternalPath;
 use ahash::AHashMap;
@@ -17,7 +18,8 @@ use crate::store::StoreClient;
 /// The tools images the replica knows, by digest.
 #[derive(Debug, Default)]
 pub struct ToolsCatalog {
-    envd: ArcSwap<AHashMap<String, String>>,
+    /// The SDK daemon release of each image; none for one that holds no daemon.
+    envd: ArcSwap<AHashMap<String, Option<String>>>,
     /// The releases installed last, and how often they changed.
     held: Mutex<(u64, Option<ToolsReleases>)>,
 }
@@ -38,7 +40,7 @@ impl ToolsCatalog {
             .releases
             .iter()
             .flat_map(|release| release.images.iter())
-            .filter_map(|image| Some((image.digest.clone(), image.envd_version.clone()?)))
+            .map(|image| (image.digest.clone(), image.envd_version.clone()))
             .collect();
         self.envd.store(Arc::new(envd));
         *held = (held.0 + 1, Some(releases.clone()));
@@ -72,9 +74,13 @@ impl ToolsCatalog {
         Ok(())
     }
 
-    /// The SDK daemon release of a tools image, if the catalog knows it.
-    pub fn envd_release(&self, image: &str) -> Option<String> {
-        self.envd.load().get(image).cloned()
+    /// The SDK daemon of a tools image.
+    pub fn daemon_of(&self, image: &str) -> ImageDaemon {
+        match self.envd.load().get(image) {
+            Some(Some(release)) => ImageDaemon::Release(release.clone()),
+            Some(None) => ImageDaemon::Absent,
+            None => ImageDaemon::Unknown,
+        }
     }
 }
 

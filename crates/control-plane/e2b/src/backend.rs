@@ -98,6 +98,17 @@ pub enum Startup {
     NoNode,
 }
 
+/// The SDK daemon of a tools image, as far as the replica's catalog tells.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImageDaemon {
+    /// The image holds this release of it.
+    Release(String),
+    /// The image holds none.
+    Absent,
+    /// The catalog does not know the image: it may be in the next read.
+    Unknown,
+}
+
 /// A template version as a create resolves it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedTemplate {
@@ -107,8 +118,8 @@ pub struct ResolvedTemplate {
     pub artifact_id: String,
     /// Whether the version's start runs the SDK daemon (`start.envd`).
     pub envd: bool,
-    /// The SDK daemon release the version pins.
-    pub envd_version: String,
+    /// The SDK daemon release the version pins; `None` where its pin names none.
+    pub envd_version: Option<String>,
     /// What a create of it starts from: a restore, which never falls back to a boot, or a boot.
     pub startup: Startup,
     /// The mounts the version leaves for a create to bind.
@@ -162,9 +173,8 @@ pub trait FacadeBackend: Send + Sync + 'static {
     /// The current time, in Unix milliseconds.
     fn now_unix_ms(&self) -> u64;
 
-    /// The SDK daemon release of a tools image, from the replica's in-memory tools catalog; `None` while the
-    /// catalog does not know it.
-    fn envd_release(&self, tools_image: &str) -> Option<String>;
+    /// The SDK daemon of a tools image, from the replica's in-memory tools catalog.
+    fn image_daemon(&self, tools_image: &str) -> ImageDaemon;
 
     /// Resolves a template reference the caller may read: its latest version, or the version it names.
     fn resolve_template(

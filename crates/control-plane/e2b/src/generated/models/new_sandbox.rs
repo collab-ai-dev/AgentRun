@@ -37,7 +37,7 @@ pub struct NewSandbox {
     /// The sandbox environment: names of `[A-Za-z_][A-Za-z0-9_]*` and at most 256 bytes, values of at most 32,768 bytes, 131,072 bytes in all. Reserved names are refused. An empty map is absent, so the template's defaults apply.
     #[serde(rename = "envVars", skip_serializing_if = "Option::is_none")]
     pub env_vars: Option<std::collections::HashMap<String, String>>,
-    /// Not served; refused.
+    /// Not served; refused unless it is empty.
     #[serde(rename = "mcp", skip_serializing_if = "Option::is_none")]
     pub mcp: Option<serde_json::Value>,
     #[serde(rename = "volumeMounts", skip_serializing_if = "Option::is_none")]

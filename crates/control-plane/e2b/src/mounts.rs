@@ -64,14 +64,18 @@ impl VolumeUrl {
             None => (rest, None),
         };
         let (volume, subpath) = match location.split_once('/') {
-            Some((volume, subpath)) => (volume, Some(subpath)),
+            // A slash at the end is a way to write a directory; the volume's own root has no subpath.
+            Some((volume, subpath)) => {
+                let subpath = subpath.trim_end_matches('/');
+                (volume, (!subpath.is_empty()).then_some(subpath))
+            }
             None => (location, None),
         };
         let volume = Volume::parse(volume).context(InvalidFieldSnafu { field: FIELD })?;
         let subpath = match subpath {
             None => None,
             Some(subpath) => {
-                if subpath.is_empty() || subpath.len() > SUBPATH_MAX_BYTES {
+                if subpath.len() > SUBPATH_MAX_BYTES {
                     return invalid(format!("{FIELD}: a subpath is 1 to 512 bytes"));
                 }
                 if subpath

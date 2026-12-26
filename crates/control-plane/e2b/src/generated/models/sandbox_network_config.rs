@@ -17,7 +17,7 @@ pub struct SandboxNetworkConfig {
     /// Not served; refused.
     #[serde(rename = "maskRequestHost", skip_serializing_if = "Option::is_none")]
     pub mask_request_host: Option<String>,
-    /// Not served; refused.
+    /// Not served; refused unless it is empty.
     #[serde(rename = "rules", skip_serializing_if = "Option::is_none")]
     pub rules: Option<serde_json::Value>,
 }

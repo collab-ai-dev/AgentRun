@@ -14,7 +14,8 @@ use agentrun_api::models::{
     PauseKind, RestoreFrom, SandboxState,
 };
 use agentrun_cp_e2b::{
-    NEXT_TOKEN_HEADER, NativeError, RateDecision, RateGroup, RateHeaders, RateVerdict, Startup,
+    NEXT_TOKEN_HEADER, NativeError, RateDecision, RateGroup, RateHeaders, RateVerdict,
+    SHOULD_RETRY_HEADER, Startup,
 };
 use agentrun_domain::PageLimit;
 use agentrun_error::{Condition, PublicCode};
@@ -23,8 +24,8 @@ use axum::body::Body;
 use axum::http::Request;
 use serde_json::json;
 use support::{
-    BASE_ARTIFACT, ENVD_RELEASE, Harness, SDK_DOMAIN, SNAP_ARTIFACT, START_MS, alice, alice_next,
-    bob, key, operation, revoked, stale,
+    BASE_ARTIFACT, ENVD_RELEASE, Harness, PLAIN_IMAGE, SDK_DOMAIN, SNAP_ARTIFACT, START_MS,
+    TOOLS_IMAGE, alice, alice_next, bob, key, operation, revoked, stale,
 };
 
 /// A sandbox ID of `tenant01` that no backend holds.
@@ -480,7 +481,7 @@ async fn create_refusals_answer_before_any_native_create() {
         ),
         (json!({"templateID": "base", "mcp": {"x": {}}}), 400, "mcp"),
         (
-            json!({"templateID": "base", "network": {"rules": {}}}),
+            json!({"templateID": "base", "network": {"rules": {"a.example": []}}}),
             400,
             "network.rules",
         ),
@@ -621,6 +622,71 @@ async fn create_capacity_answers_by_the_tenant_queue() {
         (reply.status, reply.header("retry-after")),
         (503, Some("1"))
     );
+}
+
+/// The SDK reads the release from the answer of a create, when the sandbox runs already.
+#[tokio::test]
+async fn a_create_from_a_version_that_pins_no_release_makes_nothing() {
+    let h = Harness::new();
+    for path in ["/sandboxes", "/v2/sandboxes"] {
+        let reply = h.call("POST", path, Some(sdk_create("unnamed"))).await;
+        assert_eq!(reply.status, 400, "{reply:?}");
+        assert!(reply.error_message().contains("tenant01/unnamed@2"));
+        assert_eq!(reply.header(SHOULD_RETRY_HEADER), Some("false"));
+    }
+    assert!(h.backend.creates().is_empty());
+    assert_eq!(h.backend.ops(), ["resolve_template", "resolve_template"]);
+}
+
+/// A create sent again by the SDK would leave a second sandbox beside the first.
+#[tokio::test]
+async fn a_sandbox_that_can_be_neither_reached_nor_ended_is_named_and_not_made_twice() {
+    let h = Harness::new();
+    let away = || NativeError::code(PublicCode::OwnerUnavailable, "the signer is away");
+    h.backend.fail("issue_ticket", away());
+    let ended = h.call("POST", "/sandboxes", Some(sdk_create("base"))).await;
+    assert_eq!(ended.header(SHOULD_RETRY_HEADER), Some("true"));
+    // It ended by itself before the kill.
+    h.backend.fail("issue_ticket", away());
+    h.backend.overtake("kill", None);
+    let ended = h.call("POST", "/sandboxes", Some(sdk_create("base"))).await;
+    assert_eq!(ended.header(SHOULD_RETRY_HEADER), Some("true"));
+    assert_eq!(ended.error_message(), "the signer is away");
+    h.backend.fail("issue_ticket", away());
+    h.backend.fail("kill", away());
+    let left = h.call("POST", "/sandboxes", Some(sdk_create("base"))).await;
+    assert_eq!(left.status, 503, "{left:?}");
+    assert_eq!(left.header(SHOULD_RETRY_HEADER), Some("false"));
+    let id = h.backend.calls().last().unwrap().sandbox.clone().unwrap();
+    assert!(!h.backend.is_ended(&id));
+    let message = left.error_message();
+    assert!(message.contains("the signer is away") && message.contains(&id));
+}
+
+#[tokio::test]
+async fn an_unserved_field_that_asks_for_nothing_is_no_refusal() {
+    let h = Harness::new();
+    let with = |member: serde_json::Value| {
+        let mut create = sdk_create("base");
+        let fields = create.as_object_mut().unwrap();
+        fields.extend(member.as_object().unwrap().clone());
+        create
+    };
+    for member in [json!({"network": {"rules": {}}}), json!({"mcp": {}})] {
+        let reply = h.call("POST", "/sandboxes", Some(with(member))).await;
+        assert_eq!(reply.status, 201, "{reply:?}");
+    }
+    for (member, field) in [
+        (
+            json!({"network": {"rules": {"a.example": []}}}),
+            "network.rules",
+        ),
+        (json!({"mcp": {"server": {}}}), "mcp"),
+    ] {
+        let reply = h.call("POST", "/sandboxes", Some(with(member))).await;
+        assert_eq!(reply.status, 400, "{reply:?}");
+        assert!(reply.error_message().contains(field));
+    }
 }
 
 #[tokio::test]
@@ -804,18 +870,45 @@ async fn list_refusals() {
     assert!(h.backend.lists().is_empty());
 }
 
+/// The SDK parses the release in the answer of a connect alone, so only that one needs it: a sandbox is read
+/// whatever it runs.
 #[tokio::test]
-async fn an_unknown_tools_release_answers_503_retry_after_1() {
+async fn a_daemon_that_cannot_be_named_is_shown_and_not_connected_to() {
     let h = Harness::new();
-    let id = h.backend.insert(SandboxState::Running);
     h.backend.forget_release();
-    let connect = format!("/sandboxes/{id}/connect");
-    for reply in [
-        h.call("GET", &format!("/sandboxes/{id}"), None).await,
-        h.call("POST", &connect, Some(json!({"timeout": 0}))).await,
+    for (image, status, retry) in [
+        (Some(TOOLS_IMAGE), 503, ("true", Some("1"))),
+        (None, 503, ("true", Some("1"))),
+        (Some(PLAIN_IMAGE), 400, ("false", None)),
     ] {
-        assert_eq!(reply.status, 503, "{reply:?}");
-        assert_eq!(reply.header("retry-after"), Some("1"));
+        for state in [
+            SandboxState::Paused,
+            SandboxState::Running,
+            SandboxState::Pausing,
+        ] {
+            let id = h.backend.insert(state);
+            h.backend
+                .update(&id, |r| r.tools_image = image.map(str::to_owned));
+            let read = h.call("GET", &format!("/sandboxes/{id}"), None).await;
+            assert_eq!(read.status, 200, "{read:?}");
+            assert_eq!(read.body["envdVersion"], "0.0.0");
+
+            let before = (h.backend.ops().len(), h.backend.sandbox(&id));
+            for path in ["/sandboxes", "/v2/sandboxes"] {
+                let path = format!("{path}/{id}/connect");
+                let reply = h.call("POST", &path, Some(json!({"timeout": 900}))).await;
+                assert_eq!(reply.status, status, "{reply:?}");
+                assert!(reply.error_message().contains(&id), "{reply:?}");
+                let headers = (
+                    reply.header(SHOULD_RETRY_HEADER).unwrap(),
+                    reply.header("retry-after"),
+                );
+                assert_eq!(headers, retry);
+            }
+            // It is neither resumed nor extended.
+            assert_eq!(h.backend.ops()[before.0..], ["get", "get"]);
+            assert_eq!(h.backend.sandbox(&id), before.1);
+        }
     }
 }
 
@@ -1007,6 +1100,135 @@ async fn a_second_pause_of_an_archived_sandbox_answers_409() {
     assert_eq!(reply.status, 409);
 }
 
+/// The SDK reads a 409 on a pause as "it is paused": its caller would count on a sandbox that runs on, costs
+/// money and ends at its deadline.
+#[tokio::test]
+async fn a_refused_pause_answers_409_only_for_a_sandbox_that_is_paused() {
+    let hook = || {
+        NativeError::code(
+            PublicCode::LifecycleConflict,
+            "the guest's before_checkpoint hook aborted: busy",
+        )
+    };
+    let handoff = || {
+        NativeError::code_when(
+            PublicCode::LifecycleConflict,
+            Condition::TransientState,
+            "the sandbox moves to another node",
+        )
+    };
+    let superseded = || NativeError::code(PublicCode::OperationSuperseded, "a newer verb runs");
+    let resume_first = || NativeError::code(PublicCode::ExplicitResumeRequired, "it is archived");
+    for (refused, state, status, should_retry) in [
+        (hook(), SandboxState::Running, 503, "false"),
+        (handoff(), SandboxState::Running, 503, "true"),
+        (superseded(), SandboxState::Snapshotting, 503, "false"),
+        (hook(), SandboxState::Forking, 503, "false"),
+        (hook(), SandboxState::RollingBack, 503, "false"),
+        (hook(), SandboxState::Resuming, 503, "false"),
+        (hook(), SandboxState::Creating, 503, "false"),
+        (hook(), SandboxState::Restoring, 503, "false"),
+        (superseded(), SandboxState::Paused, 409, "false"),
+        (resume_first(), SandboxState::Paused, 409, "false"),
+        (hook(), SandboxState::Killing, 404, "false"),
+        (hook(), SandboxState::Quarantined, 404, "false"),
+    ] {
+        let h = Harness::new();
+        let id = h.backend.insert(state);
+        let message = refused.message();
+        h.backend.fail("pause", refused);
+        let path = format!("/sandboxes/{id}/pause");
+        let reply = h.call("POST", &path, None).await;
+        assert_eq!(reply.status, status, "{state:?} {reply:?}");
+        assert_eq!(reply.header(SHOULD_RETRY_HEADER), Some(should_retry));
+        assert_eq!(reply.header("retry-after").is_some(), status == 503);
+        if status == 503 {
+            let text = reply.error_message();
+            assert!(text.contains(&message) && text.contains(&id), "{text}");
+        }
+        assert_eq!(h.backend.ops(), ["pause", "get"]);
+    }
+
+    // The archive holds it and brings it back for somebody else.
+    let h = Harness::new();
+    let id = h.backend.insert(SandboxState::Restoring);
+    h.backend.update(&id, |r| r.archived = true);
+    h.backend.fail("pause", resume_first());
+    let path = format!("/sandboxes/{id}/pause");
+    assert_eq!(h.call("POST", &path, None).await.status, 409);
+
+    // It ended meanwhile.
+    let id = h.backend.insert(SandboxState::Running);
+    h.backend.fail("pause", hook());
+    h.backend.overtake("get", None);
+    let path = format!("/sandboxes/{id}/pause");
+    assert_eq!(h.call("POST", &path, None).await.status, 404);
+
+    // Every other refusal answers as it is, and reads nothing.
+    let id = h.backend.insert(SandboxState::Running);
+    h.backend.fail(
+        "pause",
+        NativeError::code(PublicCode::OwnerUnavailable, "the owner is away"),
+    );
+    let count = h.backend.ops().len();
+    let path = format!("/sandboxes/{id}/pause");
+    let reply = h.call("POST", &path, None).await;
+    assert_eq!(
+        (reply.status, reply.error_message()),
+        (503, "the owner is away")
+    );
+    assert_eq!(h.backend.ops()[count..], ["pause"]);
+}
+
+/// Another caller's pause is on its way: what it comes to is the answer.
+#[tokio::test(start_paused = true)]
+async fn a_pause_that_meets_another_waits_for_it() {
+    use SandboxState::{Archiving, Paused, Pausing, Running};
+    for (states, status) in [
+        (vec![Pausing, Pausing, Paused], 409),
+        (vec![Archiving, Pausing, Running], 503),
+    ] {
+        let h = Harness::new();
+        let id = h.backend.insert(Pausing);
+        h.backend.transitions(&id, states);
+        let path = format!("/sandboxes/{id}/pause");
+        let reply = h.call("POST", &path, None).await;
+        assert_eq!(reply.status, status, "{reply:?}");
+        assert_eq!(h.backend.ops(), ["pause", "get", "get", "get"]);
+    }
+
+    // One that never ends: the answer comes before the SDK gives the call up.
+    let h = Harness::new();
+    let id = h.backend.insert(Pausing);
+    let began = tokio::time::Instant::now();
+    let path = format!("/sandboxes/{id}/pause");
+    let reply = h.call("POST", &path, None).await;
+    assert_eq!(began.elapsed(), Duration::from_secs(50));
+    assert_eq!(reply.status, 503, "{reply:?}");
+    assert!(reply.error_message().contains("pausing"));
+    assert_eq!(reply.header("retry-after"), Some("15"));
+    assert_eq!(reply.header(SHOULD_RETRY_HEADER), Some("true"));
+}
+
+/// The look at an archived pause's operation meets a conflict: that is no word on the sandbox either.
+#[tokio::test(start_paused = true)]
+async fn a_conflict_on_the_way_of_an_archived_pause_is_read_from_the_sandbox() {
+    for (state, status) in [(SandboxState::Running, 503), (SandboxState::Paused, 409)] {
+        let h = Harness::new();
+        let id = h.backend.insert(SandboxState::Running);
+        h.backend
+            .archive_with(vec![operation(OperationState::Running, None)]);
+        h.backend.fail(
+            "operation",
+            NativeError::code(PublicCode::RevisionGap, "the revision is gone"),
+        );
+        h.backend.overtake("get", Some(state));
+        let path = format!("/sandboxes/{id}/pause");
+        let reply = h.call("POST", &path, None).await;
+        assert_eq!(reply.status, status, "{reply:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_pause_the_mounts_do_not_allow_raises_in_the_sdk() {
     let h = Harness::new();
@@ -1114,7 +1336,7 @@ async fn an_archive_still_running_after_50_s_answers_503() {
         .call("POST", &format!("/sandboxes/{id}/pause"), None)
         .await;
     assert_eq!(reply.status, 503);
-    assert_eq!(reply.header("retry-after"), Some("1"));
+    assert_eq!(reply.header("retry-after"), Some("15"));
     let waited = started.elapsed();
     assert!(
         waited >= Duration::from_secs(50) && waited < Duration::from_secs(52),
@@ -1304,7 +1526,7 @@ async fn connect_to_a_sandbox_still_pausing_after_50_s_answers_503() {
         )
         .await;
     assert_eq!(reply.status, 503);
-    assert_eq!(reply.header("retry-after"), Some("1"));
+    assert_eq!(reply.header("retry-after"), Some("15"));
     assert!(reply.error_message().contains("archiving"));
     assert!(!h.backend.ops().contains(&"resume"));
 }
@@ -1336,6 +1558,67 @@ async fn connect_joins_a_restore_and_gives_up_before_the_sdk_does() {
     assert_eq!(reply.status, 503, "{reply:?}");
     assert_eq!(began.elapsed(), Duration::from_secs(50));
     assert!(reply.error_message().contains("restoring"));
+}
+
+/// A sandbox at its deadline pauses or ends between the read of a call and its change.
+#[tokio::test(start_paused = true)]
+async fn a_connect_that_the_deadline_overtakes_resumes_the_sandbox() {
+    for op in ["patch", "touch"] {
+        let h = Harness::new();
+        let id = h.backend.insert(SandboxState::Running);
+        h.backend.overtake(op, Some(SandboxState::Paused));
+        if op == "patch" {
+            // The native change of a paused sandbox may be refused as well.
+            h.backend.fail(
+                op,
+                NativeError::code(PublicCode::ExplicitResumeRequired, "it is paused"),
+            );
+        }
+        let path = format!("/sandboxes/{id}/connect");
+        let reply = h.call("POST", &path, Some(json!({"timeout": 900}))).await;
+        assert_eq!(reply.status, 201, "{op} {reply:?}");
+        let record = h.backend.sandbox(&id).unwrap();
+        assert_eq!(record.state, SandboxState::Running);
+        assert_eq!(record.expires_at_ms, Some(h.backend.now() + 900_000));
+
+        let id = h.backend.insert(SandboxState::Running);
+        h.backend.overtake(op, None);
+        let path = format!("/sandboxes/{id}/connect");
+        let reply = h.call("POST", &path, Some(json!({"timeout": 900}))).await;
+        assert_eq!(reply.status, 404, "{op} {reply:?}");
+    }
+}
+
+/// A conflict that stays is answered soon; one that passes by itself is waited out.
+#[tokio::test(start_paused = true)]
+async fn a_connect_does_not_try_a_conflict_for_ever() {
+    let h = Harness::new();
+    let id = h.backend.insert(SandboxState::Paused);
+    let path = format!("/sandboxes/{id}/connect");
+    for _ in 0..4 {
+        h.backend.fail(
+            "resume",
+            NativeError::code(PublicCode::LifecycleConflict, "it cannot be resumed"),
+        );
+    }
+    let began = tokio::time::Instant::now();
+    let reply = h.call("POST", &path, Some(json!({"timeout": 60}))).await;
+    assert_eq!(reply.status, 409, "{reply:?}");
+    assert_eq!(reply.header(SHOULD_RETRY_HEADER), Some("false"));
+    assert!(began.elapsed() < Duration::from_secs(1));
+
+    let moving = || {
+        NativeError::code_when(
+            PublicCode::LifecycleConflict,
+            Condition::TransientState,
+            "it moves to another node",
+        )
+    };
+    for _ in 0..8 {
+        h.backend.fail("resume", moving());
+    }
+    let reply = h.call("POST", &path, Some(json!({"timeout": 60}))).await;
+    assert_eq!(reply.status, 201, "{reply:?}");
 }
 
 #[tokio::test]
@@ -1425,6 +1708,36 @@ async fn timeout_of_a_paused_sandbox_answers_404() {
     let archived = h.call("POST", &path, Some(json!({"timeout": 30}))).await;
     assert_eq!(archived.status, 404, "an archived one is a paused one");
     assert!(h.backend.patches().is_empty());
+}
+
+#[tokio::test]
+async fn a_timeout_that_the_deadline_overtakes_says_what_became_of_the_sandbox() {
+    for op in ["patch", "touch"] {
+        for (state, status, message) in [
+            (Some(SandboxState::Paused), 404, "is paused"),
+            (None, 404, "ended"),
+        ] {
+            let h = Harness::new();
+            let id = h.backend.insert(SandboxState::Running);
+            h.backend.overtake(op, state);
+            let path = format!("/sandboxes/{id}/timeout");
+            let reply = h.call("POST", &path, Some(json!({"timeout": 30}))).await;
+            assert_eq!(reply.status, status, "{op} {reply:?}");
+            assert!(reply.error_message().contains(message), "{op} {reply:?}");
+        }
+        // It runs: the change is made once more, and no further.
+        let refused = || NativeError::code(PublicCode::OperationSuperseded, "a newer change");
+        let h = Harness::new();
+        let id = h.backend.insert(SandboxState::Running);
+        let path = format!("/sandboxes/{id}/timeout");
+        h.backend.fail(op, refused());
+        let reply = h.call("POST", &path, Some(json!({"timeout": 30}))).await;
+        assert_eq!(reply.status, 204, "{op} {reply:?}");
+        h.backend.fail("touch", refused());
+        h.backend.fail("touch", refused());
+        let reply = h.call("POST", &path, Some(json!({"timeout": 40}))).await;
+        assert_eq!(reply.status, 409, "{op} {reply:?}");
+    }
 }
 
 #[tokio::test]
@@ -1525,7 +1838,23 @@ async fn every_native_code_answers_its_e2b_status_on_a_read() {
             matches!(expected, 429 | 503),
             "{code}: {retry:?}"
         );
+        let should_retry = if code.answer().retryable {
+            "true"
+        } else {
+            "false"
+        };
+        assert_eq!(
+            reply.header(SHOULD_RETRY_HEADER),
+            Some(should_retry),
+            "{code}"
+        );
     }
+    // An answer that is no error says nothing of it.
+    let reply = h.call("GET", &format!("/sandboxes/{id}"), None).await;
+    assert_eq!(
+        (reply.status, reply.header(SHOULD_RETRY_HEADER)),
+        (200, None)
+    );
 }
 
 #[tokio::test]
@@ -1541,13 +1870,14 @@ async fn the_sdk_reads_the_statuses_it_branches_on() {
             .status,
         404
     );
-    // pause 409 → the SDK treats it as success.
+    // pause 409 → the SDK treats it as success, so it is one: the archive holds the sandbox.
+    let archived = h.backend.insert(SandboxState::Paused);
     h.backend.fail(
         "pause",
         NativeError::code(PublicCode::ExplicitResumeRequired, "archived"),
     );
     assert_eq!(
-        h.call("POST", &format!("/sandboxes/{id}/pause"), None)
+        h.call("POST", &format!("/sandboxes/{archived}/pause"), None)
             .await
             .status,
         409

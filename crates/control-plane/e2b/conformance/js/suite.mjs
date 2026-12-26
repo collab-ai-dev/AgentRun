@@ -52,11 +52,11 @@ const PLAIN_TEMPLATE = env('E2B_COMPAT_PLAIN_TEMPLATE')
 const SNAPSHOT_TEMPLATE = env('E2B_COMPAT_SNAPSHOT_TEMPLATE')
 const USER = env('E2B_COMPAT_USER')
 const RUN = { 'e2b-conformance': env('E2B_COMPAT_RUN') ?? 'unnamed' }
-const CAPABILITIES = ['guest', 'clock', 'native', 'tenants', 'rate']
+const CAPABILITIES = ['guest', 'clock', 'native', 'tenants', 'rate', 'refusals']
 const HAS = new Set((env('E2B_COMPAT_CAPABILITIES') ?? 'guest').split(','))
 
 const required = ['E2B_API_URL', 'E2B_API_KEY', 'E2B_DOMAIN', 'E2B_COMPAT_TEMPLATE', 'E2B_COMPAT_PLAIN_TEMPLATE']
-if (['clock', 'native', 'rate'].some((name) => HAS.has(name))) required.push('AGENTRUN_E2B_SIM_URL')
+if (['clock', 'native', 'rate', 'refusals'].some((name) => HAS.has(name))) required.push('AGENTRUN_E2B_SIM_URL')
 if (HAS.has('tenants')) required.push('AGENTRUN_E2B_OTHER_KEY', 'AGENTRUN_E2B_REVOKED_KEY')
 const missing = required.filter((name) => !env(name))
 if (missing.length) refuse(`the target is not named: ${missing.join(', ')} unset`)
@@ -557,6 +557,21 @@ define('translation', ['tenants'], {
     await raises('SandboxNotFoundError', () => Sandbox.getInfo(sbx.sandboxId, { apiKey }))
     equal(await Sandbox.kill(sbx.sandboxId, { apiKey }), false, 'a kill by another tenant')
     equal(await stateOf(sbx), 'running', 'the state after it')
+  },
+})
+
+define('translation', ['refusals'], {
+  async a_refused_pause_raises() {
+    const sbx = await create()
+    const message = 'the hook before a checkpoint said no'
+    await sim('POST', '/_sim/refuse-pause', { code: 'lifecycle_conflict', message })
+    // One pause alone is refused: an SDK that sent it again would raise nothing.
+    const busy = 'ServiceBusyError' in sdk ? 'ServiceBusyError' : 'SandboxError'
+    const error = await raises(busy, () => sbx.pause(), '503:', true)
+    check(error.message.includes(message), `the refusal does not say why: ${error.message}`)
+    equal(await stateOf(sbx), 'running', 'the state after a refused pause')
+    await sbx.pause()
+    equal(await stateOf(sbx), 'paused', 'the state after the next pause')
   },
 })
 
