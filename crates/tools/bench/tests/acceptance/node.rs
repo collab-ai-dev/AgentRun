@@ -446,8 +446,40 @@ impl Host {
 
 /// A node's control process: in this process over the simulated backend, else the daemon's.
 enum Control {
-    Sim(Box<ControlProcess<SimBackend>>),
+    Sim(InProcess),
     Real(Proc),
+}
+
+/// A control process within this one, on a runtime of its own. The runtime ends with it: every
+/// connection it held closes then, as the kernel closes a dead process's. A connection left open
+/// would stay up and say nothing, and a scheduler holds on to the silent channel of a node.
+struct InProcess {
+    process: Box<ControlProcess<SimBackend>>,
+    runtime: Runtime,
+}
+
+impl InProcess {
+    fn start(name: &str, configuration: NodeConfiguration) -> Result<InProcess, String> {
+        let runtime = Runtime::new(&format!("control-{name}"), 2)?;
+        let process = runtime
+            .block_on(async move {
+                ControlProcess::<SimBackend>::start(configuration, Arc::new(Manager::none())).await
+            })
+            .map_err(|e| format!("the control process did not start: {e}"))?;
+        Ok(InProcess {
+            process: Box::new(process),
+            runtime,
+        })
+    }
+
+    /// Stops the process, for at most ten seconds, and closes what connections it has left.
+    fn stop(self) {
+        let InProcess { process, runtime } = self;
+        // On a task: what holds a thread at a breakpoint stays held, and nothing waits for it.
+        let stopping = runtime.spawn(process.stop());
+        let _ = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(10), stopping).await });
+    }
 }
 
 /// A node's network or remote process: a thread of this process, or the daemon's.
@@ -1079,18 +1111,14 @@ impl Node {
             return served.map_err(|e| format!("the control process did not serve: {e}"));
         }
         let configuration = self.configuration.clone();
-        let mut process = self
-            .runtime
-            .block_on(async move {
-                ControlProcess::<SimBackend>::start(configuration, Arc::new(Manager::none())).await
-            })
-            .map_err(|e| format!("the control process did not start: {e}"))?;
-        self.runtime
+        let mut control = InProcess::start(&self.setup.name, configuration)?;
+        let InProcess { process, runtime } = &mut control;
+        runtime
             .block_on(async {
                 tokio::time::timeout(Duration::from_secs(60), process.recovered()).await
             })
             .map_err(|_| "the control process's recovery did not end within 60 s".to_owned())?;
-        self.control = Some(Control::Sim(Box::new(process)));
+        self.control = Some(Control::Sim(control));
         Ok(())
     }
 
@@ -1114,18 +1142,13 @@ impl Node {
             };
         }
         let configuration = self.configuration.clone();
-        let process = self
-            .runtime
-            .block_on(async move {
-                ControlProcess::<SimBackend>::start(configuration, Arc::new(Manager::none())).await
-            })
-            .map_err(|e| format!("the control process did not start: {e}"))?;
+        let InProcess { process, runtime } = InProcess::start(&self.setup.name, configuration)?;
         let held = point.wait_held(Duration::from_secs(30));
         process.engine().halt();
         let api = process.control_addr();
         // The stop closes the listeners, then waits for the start, which a held breakpoint
         // never lets end: the listeners' close is what is waited for.
-        let stopping = self.runtime.spawn(process.stop());
+        let stopping = runtime.spawn(process.stop());
         until(
             "the dead control process's listener closes",
             Duration::from_secs(10),
@@ -1172,7 +1195,7 @@ impl Node {
     /// The running control process, in this process.
     pub fn control(&self) -> Result<&ControlProcess<SimBackend>, String> {
         match &self.control {
-            Some(Control::Sim(process)) => Ok(process),
+            Some(Control::Sim(control)) => Ok(&control.process),
             Some(Control::Real(_)) => Err(format!(
                 "{SIM_ONLY}the scenario reaches into the control process's engine in process"
             )),
@@ -1190,13 +1213,9 @@ impl Node {
                     host.control.store(0, std::sync::atomic::Ordering::SeqCst);
                 }
             }
-            Some(Control::Sim(process)) => {
-                process.engine().halt();
-                // The listeners stop accepting; what holds a thread at a breakpoint stays held.
-                let stopping = self.runtime.spawn(process.stop());
-                let _ = self.runtime.block_on(async {
-                    tokio::time::timeout(Duration::from_secs(10), stopping).await
-                });
+            Some(Control::Sim(control)) => {
+                control.process.engine().halt();
+                control.stop();
             }
             None => {}
         }
@@ -1213,11 +1232,7 @@ impl Node {
     /// to restate, which a graceful stop records first.
     pub fn restart_gracefully(&mut self) -> Outcome {
         match self.control.take() {
-            Some(Control::Sim(process)) => {
-                let _ = self.runtime.block_on(async {
-                    tokio::time::timeout(Duration::from_secs(10), process.stop()).await
-                });
-            }
+            Some(Control::Sim(control)) => control.stop(),
             Some(Control::Real(process)) => process.stop(Duration::from_secs(15)),
             None => {}
         }
@@ -1234,11 +1249,7 @@ impl Node {
     /// Stops the control process, leaving the network and remote processes up.
     fn stop_control(&mut self) {
         match self.control.take() {
-            Some(Control::Sim(process)) => {
-                let _ = self.runtime.block_on(async {
-                    tokio::time::timeout(Duration::from_secs(10), process.stop()).await
-                });
-            }
+            Some(Control::Sim(control)) => control.stop(),
             Some(Control::Real(process)) => process.stop(Duration::from_secs(15)),
             None => {}
         }
