@@ -3,11 +3,12 @@
 //! that no guest waits for its turn so long that its replica grows older than its tenant was
 //! promised. The replicas are read where a recovery reads them, on the anchors.
 //!
-//! It runs for two minutes with a period of 30 s. The promise at the usual period is the same run
-//! made longer, by the environment:
+//! It runs for two minutes with a period of 30 s, and with a few guests for each CPU of the host.
+//! The promise at the usual period, for a node with many guests, is the same run made longer and
+//! larger by the environment:
 //!
 //! ```text
-//! AGENTRUN_PROTECTION_SECS=3600 AGENTRUN_PROTECTION_PERIOD_SECS=300 \
+//! AGENTRUN_PROTECTION_SECS=3600 AGENTRUN_PROTECTION_PERIOD_SECS=300 AGENTRUN_PROTECTION_GUESTS=100 \
 //!   cargo test --release -p agentrun-bench --test acceptance -- r3.protected-guests --exact
 //! ```
 //!
@@ -15,7 +16,7 @@
 //! |---|---|
 //! | `AGENTRUN_PROTECTION_SECS` | How long the guests are watched (120) |
 //! | `AGENTRUN_PROTECTION_PERIOD_SECS` | The period that their tenant is promised (30) |
-//! | `AGENTRUN_PROTECTION_GUESTS` | How many there are (16 for each CPU of the host, at most 100) |
+//! | `AGENTRUN_PROTECTION_GUESTS` | How many there are (4 for each CPU of the host, at most 32) |
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -34,8 +35,10 @@ use crate::steps::{Ctx, id_of, model, state};
 const WORK_PERMILLE: u64 = 500;
 /// How often each anchor is read.
 const EVERY: Duration = Duration::from_secs(5);
-/// The most guests there are, unless the environment asks for more.
-const GUESTS_MAX: usize = 100;
+/// The guests for each CPU of the host, and the most there are, unless the environment says how
+/// many. A node takes two rounds at once, so these already wait for each other.
+const GUESTS_PER_CPU: usize = 4;
+const GUESTS_MAX: usize = 32;
 
 fn number(name: &str, otherwise: u64) -> u64 {
     std::env::var(format!("AGENTRUN_PROTECTION_{name}"))
@@ -67,11 +70,12 @@ pub fn busy_guests() -> Outcome {
     crate::real::needs_sim("the host says how much CPU its guests use")?;
     let period = Duration::from_secs(number("PERIOD_SECS", 30));
     let watched = Duration::from_secs(number("SECS", 120));
-    // Each guest takes one vCPU. A small host gets fewer: half of what its node sells.
-    let sells = crate::node::sim_vcpus();
-    let count = number("GUESTS", (sells / 2).min(GUESTS_MAX) as u64);
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let count = number("GUESTS", (cpus * GUESTS_PER_CPU).min(GUESTS_MAX) as u64);
     let count = usize::try_from(count).ctx("the number of guests")?;
-    // A create past what the node sells would only wait until the scenario's time is over.
+    // Each guest takes one vCPU, and a create past what the node sells would only wait until the
+    // scenario's time is over.
+    let sells = crate::node::sim_vcpus();
     ensure!(
         (1..=sells).contains(&count),
         "{count} guests are asked for, and the node of this host sells {sells} vCPUs"

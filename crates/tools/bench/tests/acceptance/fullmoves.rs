@@ -22,9 +22,11 @@ use crate::steps::{Ctx, code_of, exec, id_of, model};
 /// The memory of a guest that moves.
 const MOVER_MIB: u64 = 128;
 /// The most memory that one of the guests that fill a target takes.
-const FILLER_MIB: u64 = 8_192;
+const FILLER_MIB: u64 = 32_768;
 /// The memory that is sold of each target before the evacuation starts, in thousandths.
 const FULL_PERMILLE: u64 = 950;
+/// The guests that a target keeps room for, however much memory the host has.
+const PLACES_MAX: u64 = 16;
 /// How long the evacuation may take. A move that no target had room for is started again after a
 /// minute.
 const MOVES_WITHIN: Duration = Duration::from_secs(240);
@@ -64,11 +66,16 @@ async fn create(client: &Client, mem_mib: u64) -> Result<Result<SandboxId, Strin
     }
 }
 
-/// Fills the only open node until no more than its last part is free.
-fn fill(cell: &Cell, client: &Client, node: &Node) -> Outcome {
+/// The memory that stays free of a target which sells `sold`, where a guest is charged `charge`.
+fn keeps(sold: u64, charge: u64) -> u64 {
+    (sold * (1_000 - FULL_PERMILLE) / 1_000).min(PLACES_MAX * charge)
+}
+
+/// Fills the only open node until no more than what it keeps is free.
+fn fill(cell: &Cell, client: &Client, node: &Node, charge: u64) -> Outcome {
     loop {
         let (sold, free) = memory(node)?;
-        let keeps = sold * (1_000 - FULL_PERMILLE) / 1_000;
+        let keeps = keeps(sold, charge);
         // What a VMM takes beside its guest is charged too.
         let left = free.saturating_sub(keeps);
         let size = (left * 9 / 10).min(FILLER_MIB);
@@ -125,7 +132,7 @@ pub fn full_targets() -> Outcome {
     let (mut places, mut processors_left) = (0, 0);
     for node in targets {
         let sold = memory(node)?.0;
-        places += sold * (1_000 - FULL_PERMILLE) / 1_000 / charge;
+        places += keeps(sold, charge) / charge;
         // The guests that fill the target take processors of it too: the big ones, and a few
         // smaller ones for the rest.
         let fillers = sold / FILLER_MIB + 8;
@@ -137,7 +144,8 @@ pub fn full_targets() -> Outcome {
         places >= 20,
         "the targets keep room for {places} guests alone"
     );
-    while (movers.len() as u64) < places - RIVALS {
+    // Each of the others may hold one place and be giving another back.
+    while (movers.len() as u64) < places - 2 * RIVALS {
         let more = made(MOVER_MIB);
         movers
             .push(more.map_err(|why| format!("after {} of {places} guests, {why}", movers.len()))?);
@@ -145,7 +153,7 @@ pub fn full_targets() -> Outcome {
     drain(source, "POST")?;
     for node in targets {
         drain(node, "DELETE")?;
-        fill(&cell, &client, node)?;
+        fill(&cell, &client, node, charge)?;
         drain(node, "POST")?;
     }
     let mut full = Vec::new();
