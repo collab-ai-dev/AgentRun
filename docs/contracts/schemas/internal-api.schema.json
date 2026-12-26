@@ -4196,6 +4196,9 @@
     "envd_applied": {
      "type": "boolean"
     },
+    "envd_pending": {
+     "type": "boolean"
+    },
     "operation_id": {
      "type": "string",
      "format": "uuid",
