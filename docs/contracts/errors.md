@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The public error body and code table, the internal codes and their public mapping, the node's side-effect dispositions, the data-plane errors, and the rules that keep them consistent |
 | Owner area | contracts |
 | Depends on | [contracts/README.md](README.md), [contracts/api/README.md](api/README.md), [contracts/e2b-facade.md](e2b-facade.md) |

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How an operator runs AgentRun: the pages of this area, the command line of each binary, and the operator's standing rules |
 | Owner area | operations |
 | Depends on | [node/README.md](../node/README.md), [control-plane/README.md](../control-plane/README.md) |

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Each hot path (create, restore, exec, guest I/O, network, teardown, placement): what it may not touch, the mechanisms that keep it fast, and the optimizations it keeps from sandbox-lab with their evidence |
 | Owner area | architecture |
 | Depends on | [AGENTS.md](../AGENTS.md), [architecture/budgets.md](budgets.md), [implementation/benchmarks.md](../implementation/benchmarks.md) |

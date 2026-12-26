@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The identity vectors and how to read them |
 | Owner area | contracts |
 | Depends on | [contracts/identity.md](../../contracts/identity.md), [vectors/README.md](../README.md) |

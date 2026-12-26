@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Every configuration file, its sections, how it is checked and reloaded, and the operator's view of the settings of each area, with the page that owns each |
 | Owner area | operations |
 | Depends on | [inventories/settings.md](../inventories/settings.md), [operations/units-and-manifests.md](units-and-manifests.md) |

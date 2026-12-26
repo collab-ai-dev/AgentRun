@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Informative. Proposed target design; no implementation exists. |
+| Status | Informative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The architecture-defining decisions of the cell's control plane (API servers, the control store, identity and ownership, tickets, the fact plane, placement and the store-side lifecycle rules), each with its problem, baseline, rejected alternatives, cost, failure behavior, evidence, qualification and reversal condition; and the analysis of the problems that were hardest to get right |
 | Owner area | decisions |
 | Depends on | [decisions/README.md](README.md#how-to-read-a-record), [control-plane/README.md](../control-plane/README.md), [provenance.md](../provenance.md#measurements) |

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Everything a developer needs to set the repository up and build every artifact from an empty clone: the toolchain and targets, the dependency catalog, build profiles, the allocator, lints and the third-party policy, code generation, the VMM binaries, the guest images, the control-plane images and the verification gates in order |
 | Owner area | engineering |
 | Depends on | [architecture/workspace.md](../architecture/workspace.md), [architecture/crates.md](../architecture/crates.md), [vmm/host-qualification.md](../vmm/host-qualification.md#pinned-upstream-releases), [guest/boot-contract.md](../guest/boot-contract.md), [implementation/milestones.md](milestones.md) |

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How a capture finds and writes a guest's pages: the paused capture step by step, first and later captures (pagemap and the dirty log), the device dirty record, memory rounds while the vCPUs run, the cut that sets the next boundary, consistency of disk, device and memory, the page cache policy, the run cap and joins, the seal of a memory layer, and what a failed capture leaves |
 | Owner area | memory |
 | Depends on | [node/memory/README.md](README.md), [node/memory/layers.md](layers.md), [node/disks/chains.md](../disks/chains.md#cut), [vmm/firecracker.md](../../vmm/firecracker.md#dirty-page-rounds), [lifecycle/snapshot-fork.md](../../lifecycle/snapshot-fork.md#capture-failure) |

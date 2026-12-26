@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How `agentrun-sentry` starts and confines itself: its command line, the start order, its binds, namespaces, mount copies, empty root, the three forms of its identity, its waiter, its Landlock rules, its own seccomp filter rule by rule, and what its broker mounts; the control channel byte for byte, the server and its descriptor rules; metrics, the log, the watchdog, dumps, symbols and the index the OCI runtime keeps |
 | Owner area | sentry |
 | Depends on | [sentry/README.md](README.md), [sentry/architecture.md](architecture.md), [sentry/platform.md](platform.md), [sentry/switcher.md](switcher.md), [sentry/files-and-paths.md](files-and-paths.md), [sentry/memory-and-processes.md](memory-and-processes.md), [sentry/network-and-ipc.md](network-and-ipc.md), [sentry/oci.md](oci.md) |

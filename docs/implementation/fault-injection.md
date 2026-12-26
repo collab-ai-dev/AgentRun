@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Where faults are injected in tests and drills, how, and what each injection proves |
 | Owner area | engineering |
 | Depends on | [implementation/test-strategy.md](test-strategy.md), [lifecycle/failure-matrix.md](../lifecycle/failure-matrix.md) |

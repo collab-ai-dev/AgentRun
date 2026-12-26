@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The files of a layered guest, remote and filled parts, the run table format, how a restore maps its memory in pieces, the base-file lock, memory chain folds, flat memory images and their catalog, filled parts, the memory device as a source, the pager, settled forms and a local resume |
 | Owner area | memory |
 | Depends on | [node/memory/README.md](README.md), [node/disks/format.md](../disks/format.md), [node/disks/chains.md](../disks/chains.md), [node/ublk-devices.md](../ublk-devices.md), [vmm/firecracker.md](../../vmm/firecracker.md#memory-layers) |

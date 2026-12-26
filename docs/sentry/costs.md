@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | What the sentry costs on its hot paths and what it may cost: the cost rules, the call path's measured state at switcher revision 30, the rules of a measurement, density, every tuned parameter of the sentry with the measurement that chose it, and what was measured and not taken, so a rebuild starts from the same numbers and re-measures only what no measurement chose |
 | Owner area | sentry |
 | Depends on | [sentry/README.md](README.md), [sentry/platform.md](platform.md), [sentry/switcher.md](switcher.md), [sentry/architecture.md](architecture.md), [sentry/bench-cases.toml](bench-cases.toml), [implementation/benchmarks.md](../implementation/benchmarks.md#sentry-performance-comparison), [provenance.md](../provenance.md#measurements) |

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The network process's data-plane listener: its transports, the routes it serves, the order of its checks, the route table and how a session meets a sandbox's state, sessions bound to a run, wake of a paused sandbox, the SDK route, desktop routes, the hot upgrade, logging and settings |
 | Owner area | node |
 | Depends on | [node/network/README.md](README.md), [contracts/tickets.md](../../contracts/tickets.md), [control-plane/ingress.md](../../control-plane/ingress.md), [guest/linux-agent.md](../../guest/linux-agent.md#vsock-ports) |

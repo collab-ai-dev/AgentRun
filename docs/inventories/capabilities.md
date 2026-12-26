@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Inventory. Proposed target design; no implementation exists. |
+| Status | Inventory. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Every workspace package, unit, manifest, SDK, image recipe, contract, architecture page and open feature issue of sandbox-lab at the source checkpoint, with its place in the AgentRun final target and first release, any exclusion with its reason, and its owning anchor |
 | Owner area | product |
 

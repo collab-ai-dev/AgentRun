@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Register. Proposed target design; no implementation exists. |
+| Status | Register. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | AgentRun's own decisions: every deviation from sandbox-lab with its evidence, kind, cost and approval state; the API forms that absorb sandbox-lab's lessons; the conflicts between the brief and the source and how each was resolved |
 | Owner area | decisions |
 | Depends on | [inventories/decisions.md](../inventories/decisions.md), [inventories/api-lessons.md](../inventories/api-lessons.md), [decisions/open-questions.md](open-questions.md) |

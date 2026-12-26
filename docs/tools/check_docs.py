@@ -9,7 +9,7 @@ Usage:
 Checks on every Markdown page:
   - links: every relative link names an existing file, and every #anchor exists in its target;
   - headers: an H1, then a `| Field | Value |` table with Status, Scope and Owner area; a normative
-    page also has Depends on; Status carries "proposed target design; no implementation exists";
+    page also has Depends on; Status says that the design is implemented here (STATUS_SENTENCE);
   - size: a page above 1,500 lines fails; above 1,200 warns;
   - language: no letters outside the Latin script;
   - machine paths: no absolute path of one machine;
@@ -32,7 +32,7 @@ import unicodedata
 
 WARN_LINES = 1200
 MAX_LINES = 1500
-STATUS_SENTENCE = "proposed target design; no implementation exists"
+STATUS_SENTENCE = "target design, implemented in this repository; known gaps are open in `issues/`"
 
 # Directories and files where sandbox-lab references are allowed.
 PROVENANCE_ALLOWED = ("inventories/", "decisions/", "provenance.md")
@@ -200,7 +200,7 @@ def check_headers(pages, report):
                 report.error(rel, f"header field {name} is missing")
         status = fields.get("Status", "")
         if STATUS_SENTENCE not in status.lower():
-            report.error(rel, "Status does not say 'proposed target design; no implementation exists'")
+            report.error(rel, f"Status does not say '{STATUS_SENTENCE}'")
         if status.startswith("Normative") and "Depends on" not in fields:
             report.error(rel, "a normative page has no Depends on field")
 

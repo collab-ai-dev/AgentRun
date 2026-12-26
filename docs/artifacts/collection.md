@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How durable origin objects are deleted: the collector and its tenure, roots and claims from every referrer, the condemnation protocol, node acknowledgments, deletion authority, the fenced delete by physical copy, the delayed old collector, modes and the rollout of destructive collection, and node-side collection |
 | Owner area | artifacts |
 | Depends on | [artifacts/README.md](README.md), [artifacts/publication.md](publication.md), [control-plane/store.md](../control-plane/store.md#artifacts), [contracts/node-control.md](../contracts/node-control.md) |

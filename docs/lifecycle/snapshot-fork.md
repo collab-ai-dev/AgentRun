@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The state machines of a snapshot, a fork source and its children, a rollback, and what a failed capture leaves |
 | Owner area | lifecycle |
 | Depends on | [lifecycle/README.md](README.md), [node/memory/capture.md](../node/memory/capture.md), [control-plane/workers.md](../control-plane/workers.md#fork-coordinator) |

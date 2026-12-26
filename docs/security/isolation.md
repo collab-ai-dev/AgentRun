@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The layers that confine a guest, the boundary inside a guest, what keeps a guest from its own node, credentials kept out of the guest, the confinement of every node process, safe path resolution, transport between processes, and what the control plane never carries |
 | Owner area | security |
 | Depends on | [vmm/jail.md](../vmm/jail.md), [node/network/enforcement.md](../node/network/enforcement.md), [guest/linux-agent.md](../guest/linux-agent.md#identity-and-confinement), [security/keys-and-credentials.md](keys-and-credentials.md) |

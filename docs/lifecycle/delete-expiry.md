@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The state machines of a kill (node and cluster), a delete of a row, TTL expiry on the node and on a lost node, quarantine, a VMM that exits, and an agent that stops answering |
 | Owner area | lifecycle |
 | Depends on | [lifecycle/README.md](README.md), [control-plane/anchors.md](../control-plane/anchors.md), [control-plane/workers.md](../control-plane/workers.md#lost-node-reap) |

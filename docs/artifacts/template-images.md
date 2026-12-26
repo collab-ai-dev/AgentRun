@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | What a template's root is and how it is made: root layouts, direct subtrees, building an overlay root from an OCI image, the image builder's recipes, an explicit base, encoding as a remote image, shared layers, and publishing a running sandbox's changes as a new layer |
 | Owner area | artifacts |
 | Depends on | [artifacts/formats.md](formats.md), [control-plane/templates.md](../control-plane/templates.md), [guest/boot-contract.md](../guest/boot-contract.md#boot-steps), [node/disks/roots.md](../node/disks/roots.md) |

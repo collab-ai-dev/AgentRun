@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Every deployable, the state it holds, its failure domain, and what keeps working when it is lost |
 | Owner area | architecture |
 | Depends on | [architecture/README.md](README.md), [node/README.md](../node/README.md), [control-plane/README.md](../control-plane/README.md) |

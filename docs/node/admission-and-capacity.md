@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The node as the final authority on its capacity: what it sells, the capacity ledger and how every start, step, offer and hold passes it, host memory admission, the restore gate, planning a start, host pressure, the placement actor, typed refusals, invariants, failures and settings |
 | Owner area | node |
 | Depends on | [node/store.md](store.md), [contracts/placement.md](../contracts/placement.md), [control-plane/facts.md](../control-plane/facts.md), [node/control-process.md](control-process.md#admission-fence) |

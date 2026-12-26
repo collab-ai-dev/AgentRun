@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | What an artifact is, its kinds and identities, the manifest and content identity, a sealed checkpoint and its digest, what a restore trusts, registry states, restore descriptor kinds, ownership and grants, the recovery binding, and what a node holds |
 | Owner area | artifacts |
 | Depends on | [contracts/identity.md](../contracts/identity.md#artifact-id), [artifacts/formats.md](formats.md), [artifacts/encode.md](encode.md), [artifacts/publication.md](publication.md), [artifacts/collection.md](collection.md), [artifacts/remote-reads.md](remote-reads.md) |

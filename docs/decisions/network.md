@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Informative. Proposed target design; no implementation exists. |
+| Status | Informative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The architecture-defining decisions of sandbox networking and of credentials (one native egress mode, one hub namespace, one static policy table, admissions and kernel gates, three processes with egress workers, the built-in deny set, DNS judged by its answers, TLS judged by its SNI, owner ingress, offline tickets, a credential for each direction), and the analysis of the problems that cost most to get right |
 | Owner area | decisions |
 | Depends on | [decisions/README.md](README.md#how-to-read-a-record), [node/network/README.md](../node/network/README.md), [security/README.md](../security/README.md), [contracts/tickets.md](../contracts/tickets.md) |

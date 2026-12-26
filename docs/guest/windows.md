@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Windows guests on Cloud Hypervisor: disk and boot, the agent service and its transport, bootstrap and readiness, operations, memory pause, restore and fork, capability limits, image preparation and qualification |
 | Owner area | guest |
 | Depends on | [guest/README.md](README.md), [guest/boot-contract.md](boot-contract.md#agent-disk), [contracts/guest-wire.md](../contracts/guest-wire.md), [vmm/cloud-hypervisor.md](../vmm/cloud-hypervisor.md) |

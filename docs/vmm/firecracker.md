@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Every change AgentRun carries on upstream Firecracker, each specified by its API shape, state transition, descriptor ownership, queue barrier, seccomp needs, failure response, parameters and start-up proof |
 | Owner area | vmm |
 | Depends on | [vmm/README.md](README.md), [vmm/host-qualification.md](host-qualification.md#pinned-upstream-releases), [node/disks/operations.md](../node/disks/operations.md), [node/memory/capture.md](../node/memory/capture.md), [node/memory/layers.md](../node/memory/layers.md) |

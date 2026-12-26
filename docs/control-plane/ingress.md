@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | `agentrun-ingress`, the stateless public proxy that lets a client reach a port of a sandbox without knowing its node: origins and ticket carriers, the request flow, retry rules, owner resolution and its caches, forwarded metadata, errors, stop and drain, what it never does, invariants, failures and settings |
 | Owner area | control-plane |
 | Depends on | [contracts/tickets.md](../contracts/tickets.md), [node/network/ingress.md](../node/network/ingress.md), [control-plane/anchors.md](anchors.md) |

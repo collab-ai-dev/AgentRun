@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The driver interface every backend implements, side-effect dispositions, borrowed endpoints, the capability matrix, the backend-neutral VM description, device layout, restore compatibility and the format key, the process pool, discovery and adoption, the simulated backend, timeouts and the VMM log |
 | Owner area | vmm |
 | Depends on | [vmm/firecracker.md](firecracker.md), [vmm/cloud-hypervisor.md](cloud-hypervisor.md), [vmm/jail.md](jail.md), [vmm/host-qualification.md](host-qualification.md), [node/restart-and-adoption.md](../node/restart-and-adoption.md) |

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The threat model, the trust boundaries, and the pages of this area |
 | Owner area | security |
 | Depends on | [product/README.md](../product/README.md), [architecture/invariants.md](../architecture/invariants.md) |

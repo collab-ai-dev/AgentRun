@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | What a host must provide, each feature as required, optional or automatic with its proof and its refusal; kernel versions; KVM, ublk, `userfaultfd`, `io_uring`, `openat2`, filesystem and CPU features; hosts without hardware virtualization (PVM); the pinned upstream releases |
 | Owner area | vmm |
 | Depends on | [vmm/README.md](README.md), [vmm/firecracker.md](firecracker.md), [vmm/cloud-hypervisor.md](cloud-hypervisor.md), [node/ublk-devices.md](../node/ublk-devices.md), [node/network/topology.md](../node/network/topology.md) |

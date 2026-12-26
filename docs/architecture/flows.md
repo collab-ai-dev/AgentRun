@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The main flows end to end, as one table of steps each, with the page that owns each step |
 | Owner area | architecture |
 | Depends on | [lifecycle/README.md](../lifecycle/README.md), [control-plane/scheduling.md](../control-plane/scheduling.md) |

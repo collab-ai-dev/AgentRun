@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | A node's native networking as a whole: what each process and the kernel hold, the pages of this area, the network probes and capability, restarts, invariants, failures and the network settings |
 | Owner area | node |
 | Depends on | [node/README.md](../README.md), [vmm/jail.md](../../vmm/jail.md), [contracts/node-channels.md](../../contracts/node-channels.md#the-network-channel) |

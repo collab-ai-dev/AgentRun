@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How a guest's disks are built on a node: one local writer over an immutable base, the two root modes a start chooses from, the page map of the disk area, its invariants and its settings |
 | Owner area | storage |
 | Depends on | [node/disks/format.md](format.md), [node/disks/operations.md](operations.md), [node/disks/chains.md](chains.md), [node/disks/roots.md](roots.md), [node/admission-and-capacity.md](../admission-and-capacity.md) |

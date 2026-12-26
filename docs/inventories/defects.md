@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Inventory. Proposed target design; no implementation exists. |
+| Status | Inventory. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Every known sandbox-lab defect at the source checkpoint: the defects of `review.md` section 11, every open bug issue, and every defect found during this design, with its state and its disposition in AgentRun |
 | Owner area | decisions |
 

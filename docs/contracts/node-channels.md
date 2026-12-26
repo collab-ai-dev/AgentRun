@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The two channels between a node's own processes: the remote channel (control ↔ remote) and the network channel (control ↔ network and egress workers): transport, framing, peer checks, versions, every message, the records each side writes, and their fixtures |
 | Owner area | contracts |
 | Depends on | [contracts/README.md](README.md#versioning), [node/remote-process.md](../node/remote-process.md), [node/network/README.md](../node/network/README.md) |

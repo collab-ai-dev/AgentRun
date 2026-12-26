@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | What a node gives a Linux guest to boot and what the guest does with it: the guest kernel and its configuration, the kernel command line, the tools drive and its build checks, tools releases and pins, the boot steps of the init, the filesystems in the guest, entropy after a restore, and the agent disk of a Windows or macOS guest |
 | Owner area | guest |
 | Depends on | [contracts/guest-wire.md](../contracts/guest-wire.md#boot-arguments), [vmm/README.md](../vmm/README.md), [node/disks/roots.md](../node/disks/roots.md), [control-plane/templates.md](../control-plane/templates.md#tools-releases), [sentry/integration.md](../sentry/integration.md) |

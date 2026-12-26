@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Every credential of the system: who presents it, to whom, who checks it and what it grants; the one-secret-one-identity rule; secret files; rotation; the ticket keys; the owner lease key; node identities; transport identities |
 | Owner area | security |
 | Depends on | [security/isolation.md](isolation.md), [contracts/tickets.md](../contracts/tickets.md), [contracts/api/admin.md](../contracts/api/admin.md#roles) |

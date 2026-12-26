@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Where each process serves its metrics, the families each area owns, the memory gauges, the perf log lines, and the logging rules |
 | Owner area | operations |
 | Depends on | [operations/README.md](README.md) |

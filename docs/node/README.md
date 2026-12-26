@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The node as a whole: its three processes, their units, what each owns, what a restart of each interrupts, standalone and managed mode, files and directories, host capabilities, and how a node boots from an empty data directory |
 | Owner area | node |
 | Depends on | [architecture/deployables.md](../architecture/deployables.md), [node/control-process.md](control-process.md), [node/remote-process.md](remote-process.md), [node/network/README.md](network/README.md), [vmm/host-qualification.md](../vmm/host-qualification.md) |

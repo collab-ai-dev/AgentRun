@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The census workloads `nas-probe`, `nas-rw` and `overlay-probe` and the two harness services that serve them: what a tenant reads and writes on NFS, FUSE and overlay mounts bound into the sentry's view, also while a server does not answer |
 | Owner area | sentry |
 | Depends on | [sentry/census-probes.md](census-probes.md), [sentry/gates.md](gates.md#the-census), [census/workloads.tsv](census/workloads.tsv), [census/known-differences.tsv](census/known-differences.tsv) |

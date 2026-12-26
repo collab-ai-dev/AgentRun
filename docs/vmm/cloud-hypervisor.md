@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Every change AgentRun carries on upstream Cloud Hypervisor, each specified by its API shape, state, descriptors, queue barrier, seccomp needs, failure response and parameters; the macOS devices; how the node qualifies a binary |
 | Owner area | vmm |
 | Depends on | [vmm/README.md](README.md), [vmm/firecracker.md](firecracker.md), [node/disks/operations.md](../node/disks/operations.md), [node/memory/capture.md](../node/memory/capture.md), [guest/macos.md](../guest/macos.md) |

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How the sentry serves memory, exec, processes and threads, exit and wait, credentials, namespaces, scheduling, NUMA, keys, resource limits and tenant seccomp filters: the record of each mapping and its placement, the memory calls in order, the memory watch that ends a tenant process before the guest kernel's OOM killer, fork, the ELF loader and the order of an exec, clone flags, PID and user namespaces, `prctl` and the capability rules |
 | Owner area | sentry |
 | Depends on | [sentry/architecture.md](architecture.md), [sentry/platform.md](platform.md), [sentry/switcher.md](switcher.md), [sentry/signals-and-time.md](signals-and-time.md), [sentry/confinement.md](confinement.md), [sentry/integration.md](integration.md) |

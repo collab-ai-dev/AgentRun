@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Directories whose data lives outside a guest's root: declarations, snapshot policy, delivery by data semantics, backend support, providers and sessions, the mount ledger, the create flow, which start may carry mounts, capture eligibility, checkpoints with live filesystems, scratch disks, live mounts and their remount generations, teardown, reconciliation at start, invariants, failures and settings |
 | Owner area | node |
 | Depends on | [node/store.md](store.md), [node/network/egress-workers.md](network/egress-workers.md#forwards), [guest/linux-agent.md](../guest/linux-agent.md), [node/disks/README.md](disks/README.md) |

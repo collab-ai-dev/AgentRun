@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | `agentrun-desktop-gateway`, which lets a browser reach a desktop guest's RDP session over the data plane: what it is, the browser client, the first frame, its checks, its bounds and what it never holds |
 | Owner area | control-plane |
 | Depends on | [guest/desktop-services.md](../guest/desktop-services.md), [contracts/tickets.md](../contracts/tickets.md), [node/network/ingress.md](../node/network/ingress.md) |

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The sentry's side of the switcher and of the guest kernel: the address space and host interfaces and their Linux implementation, the spare space and the vDSO place, the room of the descriptor table, the enter as numbered steps, argument copies, results and FPU work that land at the enter, carried calls, held descriptor numbers, published answers, the pages of numbers, the futex waiter count, guarded enters and kicks, the end in a thread's place, an exec's old address space and its sweep, I/O that moves once, thread reuse, the asynchronous event watcher, wearing a file identity, close and flush, and the copy routines |
 | Owner area | sentry |
 | Depends on | [sentry/switcher.md](switcher.md), [sentry/architecture.md](architecture.md), [sentry/signals-and-time.md](signals-and-time.md), [sentry/files-and-paths.md](files-and-paths.md), [sentry/confinement.md](confinement.md) |

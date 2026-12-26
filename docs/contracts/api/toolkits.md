@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The public routes on toolkits: publish, read, list, delete and distribution |
 | Owner area | contracts |
 | Depends on | [contracts/api/README.md](README.md), [node/toolkits-and-exports.md](../../node/toolkits-and-exports.md) |

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | What a change of the sentry, its switcher or its shared crates must pass before it lands: the parts of the final regression and their order, gVisor's syscall tests, the differential census with its run of a tenant with no root and its soak, the two fuzzers, the five runtime suites, the agent's drills, the lock order, the gate's inputs and acceptance rules, the driver, the saved baseline, and the procedure |
 | Owner area | sentry |
 | Depends on | [sentry/README.md](README.md), [sentry/switcher.md](switcher.md), [implementation/test-strategy.md](../implementation/test-strategy.md) |

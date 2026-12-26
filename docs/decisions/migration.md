@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Informative. Proposed target design; no implementation exists. |
+| Status | Informative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The architecture-defining decisions of moving a sandbox between nodes (pre-copy rounds while the guest runs, a held source and one store transaction, peers only, abandonment as the store's word, replicas restored only on positive evidence), and the analysis of the problems that cost most to get right |
 | Owner area | decisions |
 | Depends on | [decisions/README.md](README.md#how-to-read-a-record), [lifecycle/migration.md](../lifecycle/migration.md), [lifecycle/protection-and-host-loss.md](../lifecycle/protection-and-host-loss.md) |

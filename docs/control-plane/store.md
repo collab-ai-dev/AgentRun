@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The control store (`agentrun-store`): what it holds, its two backends, its schema table by table, transactions and lock order, unknown commits and exact replay, stamps, the horizon and feeds, access roles, and the derived state with its degradation |
 | Owner area | control-plane |
 | Depends on | [control-plane/README.md](README.md), [control-plane/anchors.md](anchors.md), [artifacts/README.md](../artifacts/README.md), [contracts/identity.md](../contracts/identity.md) |

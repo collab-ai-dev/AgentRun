@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Periodic protection of a running sandbox by replicas; the evidence that permits recovery after a host loss; the recovery round; recovery-point and recovery-time assumptions |
 | Owner area | lifecycle |
 | Depends on | [lifecycle/snapshot-fork.md](snapshot-fork.md), [control-plane/anchors.md](../control-plane/anchors.md#replica-transitions), [control-plane/workers.md](../control-plane/workers.md#replica-restores) |

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Every public route on a sandbox: the record and its state, create, get, list, patch, kill and delete, pause, resume, snapshot, fork, rollback, resize, touch, template publication, environment, application, network policy, usage and diagnostics, exports, tickets, and snapshots |
 | Owner area | contracts |
 | Depends on | [contracts/api/README.md](README.md), [lifecycle/README.md](../../lifecycle/README.md), [contracts/errors.md](../errors.md), [contracts/identity.md](../identity.md) |

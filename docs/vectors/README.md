@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The golden vectors of every format and contract: each file, the page that defines it, its expected decode or refusal, and which vectors this design produces and which an implementation owes at milestone M0 |
 | Owner area | contracts |
 | Depends on | [contracts/README.md](../contracts/README.md#vectors), [implementation/milestones.md](../implementation/milestones.md) |

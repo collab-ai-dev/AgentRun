@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The state machines of an archived pause, the archive commit, the kept copy, an archived resume, the settling of a pending restore, the cleanup of obsolete runs, and the exact replay of an archived resume |
 | Owner area | lifecycle |
 | Depends on | [lifecycle/README.md](README.md), [lifecycle/pause-resume.md](pause-resume.md), [control-plane/anchors.md](../control-plane/anchors.md), [control-plane/store.md](../control-plane/store.md), [artifacts/publication.md](../artifacts/publication.md) |

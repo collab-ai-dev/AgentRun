@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | What one sandbox costs a host, what bounds the node's own processes, and what one sandbox and one node cost a cell |
 | Owner area | architecture |
 | Depends on | [node/admission-and-capacity.md](../node/admission-and-capacity.md), [node/remote-process.md](../node/remote-process.md#memory-bound) |

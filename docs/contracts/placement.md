@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The gRPC service between a scheduler replica and a node: the placement channel and its frames, the unary calls, wait tickets, ready offers, create requests and replies, failure classes, node error codes, rejections and their phases, constraints, and versions |
 | Owner area | contracts |
 | Depends on | [contracts/fact-plane.md](fact-plane.md), [node/admission-and-capacity.md](../node/admission-and-capacity.md#the-placement-actor), [control-plane/scheduling.md](../control-plane/scheduling.md) |

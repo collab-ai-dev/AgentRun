@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The public meaning of an outcome, a retry, a synchronous answer and an operation, a TTL and a deadline, completion and release, restart, reboot and loss, and recovery-point freshness |
 | Owner area | product |
 | Depends on | [contracts/errors.md](../contracts/errors.md), [contracts/api/README.md](../contracts/api/README.md), [lifecycle/README.md](../lifecycle/README.md), [lifecycle/protection-and-host-loss.md](../lifecycle/protection-and-host-loss.md) |

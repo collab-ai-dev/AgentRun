@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | What each failure class does to a sandbox in each state, and the rule that keeps it safe |
 | Owner area | lifecycle |
 | Depends on | [lifecycle/README.md](README.md), [node/restart-and-adoption.md](../node/restart-and-adoption.md), [architecture/deployables.md](../architecture/deployables.md), [architecture/invariants.md](../architecture/invariants.md) |

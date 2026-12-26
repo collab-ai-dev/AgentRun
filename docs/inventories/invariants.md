@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Inventory. Proposed target design; no implementation exists. |
+| Status | Inventory. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Every row of sandbox-lab's safety invariants at the source checkpoint, with the AgentRun rule that keeps it, its enforcement, the test that fails when it breaks, and its anchor |
 | Owner area | architecture |
 

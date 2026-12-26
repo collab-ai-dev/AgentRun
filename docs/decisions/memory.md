@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Informative. Proposed target design; no implementation exists. |
+| Status | Informative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The architecture-defining decisions of guest memory (layers over a shared base, the run cap and joins, written pages from pagemap then the dirty log, direct-I/O captures, a pause that answers after its write, restores from local files or a memory device with the pager off, the page cache policy), and the analysis of the problems that cost most to get right |
 | Owner area | decisions |
 | Depends on | [decisions/README.md](README.md#how-to-read-a-record), [node/memory/README.md](../node/memory/README.md), [provenance.md](../provenance.md#measurements) |

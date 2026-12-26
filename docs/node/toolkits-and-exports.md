@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | A tenant's read-only file trees on a node: the build of a toolkit image, distribution and eviction of images, toolkit mounts at a start, exports into a running sandbox, the export server, captures, restores and moves, invariants and bounds |
 | Owner area | node |
 | Depends on | [node/network/egress-workers.md](network/egress-workers.md#forwards), [contracts/api/toolkits.md](../contracts/api/toolkits.md), [artifacts/formats.md](../artifacts/formats.md#publication-root), [guest/linux-agent.md](../guest/linux-agent.md) |

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The public routes on templates, their versions, startup checkpoints, distribution, and warm profiles: request fields, answers and errors |
 | Owner area | contracts |
 | Depends on | [contracts/api/README.md](README.md), [control-plane/templates.md](../../control-plane/templates.md), [artifacts/template-images.md](../../artifacts/template-images.md) |

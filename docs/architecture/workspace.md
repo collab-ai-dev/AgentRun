@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The AgentRun repository: its layout and crate boundaries, the contracts directory, code generation, the error model, tests, unsafe code, dependencies, locks and hashing, platforms, upstream sources, and the checks that enforce each rule |
 | Owner area | architecture |
 | Depends on | [contracts/README.md](../contracts/README.md), [implementation/test-strategy.md](../implementation/test-strategy.md) |

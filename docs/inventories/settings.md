@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Inventory. Proposed target design; no implementation exists. |
+| Status | Inventory. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Every setting whose value is a performance, availability or density choice: AgentRun's key and default, sandbox-lab's symbol and value, whether the value was measured, where it is enforced, what happens at saturation, and the page that owns it |
 | Owner area | operations |
 

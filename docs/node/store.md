@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The node's SQLite databases: their files, pragmas and durability, the schema table by table, the write path and its writers, the in-memory row cache, retention, and what survives each failure class |
 | Owner area | node |
 | Depends on | [node/control-process.md](control-process.md), [lifecycle/README.md](../lifecycle/README.md), [contracts/identity.md](../contracts/identity.md) |

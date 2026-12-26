@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The byte layout of a local copy-on-write delta, its ownership map, its chain index, the read-only device descriptor and device record, their bounds and validation, and worked byte examples |
 | Owner area | storage |
 | Depends on | [node/disks/README.md](README.md), [node/disks/operations.md](operations.md), [node/disks/chains.md](chains.md), [contracts/README.md](../../contracts/README.md#shared-encodings) |

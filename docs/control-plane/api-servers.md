@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | One API server replica: its routers and credentials, its tasks, its boot from the store or a boot snapshot, its reload, hot-path concurrency rules, rate limits, health and configuration |
 | Owner area | control-plane |
 | Depends on | [control-plane/README.md](README.md), [contracts/api/README.md](../contracts/api/README.md), [control-plane/scheduling.md](scheduling.md), [control-plane/facts.md](facts.md) |

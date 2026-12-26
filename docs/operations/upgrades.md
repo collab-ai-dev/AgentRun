@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How each part is upgraded without losing sandboxes: node processes, VMM binaries and restore formats, guest kernels and tools releases, the control plane, the stores' schemas, and contracts |
 | Owner area | operations |
 | Depends on | [contracts/README.md](../contracts/README.md#versioning), [node/restart-and-adoption.md](../node/restart-and-adoption.md), [vmm/README.md](../vmm/README.md#restore-compatibility) |

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Warm stock as a node holds it: the warm key, building stock, its network, the probe, the take and its fixed order, frozen stock and its take, the warm ceiling, warm kill, restart, and what a node reports |
 | Owner area | node |
 | Depends on | [control-plane/templates.md](../control-plane/templates.md#warm-profiles), [node/admission-and-capacity.md](admission-and-capacity.md), [node/network/enforcement.md](network/enforcement.md#open-and-close), [node/mounts.md](mounts.md#live-mounts) |

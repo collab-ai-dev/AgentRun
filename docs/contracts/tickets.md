@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The one offline-verifiable data-plane credential: its format, claims, profiles, verification order, the verifier's cache, issuers and keys, rotation, lifetimes and what a ticket survives |
 | Owner area | contracts |
 | Depends on | [contracts/identity.md](identity.md#sandbox-id), [security/keys-and-credentials.md](../security/keys-and-credentials.md), [node/network/ingress.md](../node/network/ingress.md) |

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The control plane's side of templates: names, registration, versions and holds, mount slots, startup checkpoints per node class, which version and checkpoint a start uses, distribution levels, tools releases and pins, the template catalog and its read chain, read-back of a write, warm profiles, building and retiring warm stock, and the take-first create path |
 | Owner area | control-plane |
 | Depends on | [contracts/api/templates.md](../contracts/api/templates.md), [control-plane/store.md](store.md), [node/warm-stock.md](../node/warm-stock.md), [guest/boot-contract.md](../guest/boot-contract.md#tools-drive) |

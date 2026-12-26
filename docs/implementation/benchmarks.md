@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How a number is measured and when it counts (authority, baselines, A/B in turns, noise floors, quiet hosts, sample counts, population design), the benches and what each decided, the runs still owed, the control store bench, the admin worker's rounds, the scheduling harness and the sentry's performance comparison |
 | Owner area | engineering |
 | Depends on | [architecture/hot-paths.md](../architecture/hot-paths.md), [provenance.md](../provenance.md#measurements), [implementation/test-strategy.md](test-strategy.md#reporting) |

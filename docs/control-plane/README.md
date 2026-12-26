@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | What the cell control plane is and is not: its deployables, its state layers, the pages of this area, its invariants, its failure behavior and its scale envelope |
 | Owner area | control-plane |
 | Depends on | [architecture/invariants.md](../architecture/invariants.md), [control-plane/store.md](store.md), [node/README.md](../node/README.md) |

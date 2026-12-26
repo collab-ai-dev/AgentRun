@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Inventory. Proposed target design; no implementation exists. |
+| Status | Inventory. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Every patch of sandbox-lab's carried series at the source checkpoint (Firecracker, Cloud Hypervisor, Linux), what it changes, which capability needs it, whether AgentRun needs an equivalent, and the specification that defines that equivalent |
 | Owner area | vmm |
 

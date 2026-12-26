@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Index. Proposed target design; no implementation exists. |
+| Status | Index. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The inventories of sandbox-lab this design was checked against, how each was made, and how to regenerate it |
 | Owner area | decisions |
 | Depends on | [provenance.md](../provenance.md#source-checkpoints) |

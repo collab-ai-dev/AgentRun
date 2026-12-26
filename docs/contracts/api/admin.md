@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Tenants and their policies, and the routes operators and platform services call on API servers: nodes, evacuations, migrations, tools releases, toolkit hosts, warm stock for the warm controller, the data plane's reads, and metrics; each with its credential role |
 | Owner area | contracts |
 | Depends on | [contracts/api/README.md](README.md), [security/keys-and-credentials.md](../../security/keys-and-credentials.md), [control-plane/store.md](../../control-plane/store.md), [lifecycle/migration.md](../../lifecycle/migration.md) |

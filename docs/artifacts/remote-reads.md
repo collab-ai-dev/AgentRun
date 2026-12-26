@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How a node reads bytes it does not hold: source classes, local reads, the sparse cache, single crossing of a chunk, response pieces, miss widening and sequential streams, readahead, the request scheduler, source plans and racing, hedging one origin, stalled bodies, secondary limits, peer discovery and provider choice, holders a restore is told, a restore's files, invariants, failures and settings |
 | Owner area | artifacts |
 | Depends on | [artifacts/formats.md](formats.md#publication-chunk-and-sparse-chunk-record), [node/remote-process.md](../node/remote-process.md), [contracts/peer-transport.md](../contracts/peer-transport.md), [control-plane/facts.md](../control-plane/facts.md#peer-discovery) |

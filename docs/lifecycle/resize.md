@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The state machine of a resize of a running sandbox's vCPUs and memory; the boot shape and the size; what a resize does to the cgroup, the VMM and the guest; disk resize |
 | Owner area | lifecycle |
 | Depends on | [lifecycle/README.md](README.md), [vmm/jail.md](../vmm/jail.md#per-vcpu-cgroups), [vmm/firecracker.md](../vmm/firecracker.md#vcpu-threads-in-a-prepared-cgroup), [contracts/api/sandboxes.md](../contracts/api/sandboxes.md#resize-and-touch) |

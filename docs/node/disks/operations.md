@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The engine that a VMM runs over a local delta: reads, full and partial writes, zero and discard, flush, range concurrency, the `io_uring` threading model, buffer ownership, short I/O, ENOSPC, cancellation and shutdown, multi-queue drives, allocate-ahead, and a partial write over a remote inherited block |
 | Owner area | storage |
 | Depends on | [node/disks/format.md](format.md), [node/disks/chains.md](chains.md), [vmm/firecracker.md](../../vmm/firecracker.md#local-cow-engine), [vmm/cloud-hypervisor.md](../../vmm/cloud-hypervisor.md#local-cow-engine) |

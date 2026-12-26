@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Register. Proposed target design; no implementation exists. |
+| Status | Register. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The gaps the node's lifecycle verbs, disks, memory folds, mounts, network policy updates, startup builds and acceptance harnesses met, with the reading each took |
 | Owner area | decisions |
 | Depends on | [decisions/open-questions.md](open-questions.md), [decisions/register.md](register.md) |

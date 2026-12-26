@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The hub namespace, slots and slot generations, host-wide names, building, adopting, releasing and recycling a slot, the slot stock, the TAP queue a slot holds, the sweep of retired generations, restart takeover, host requirements and measured costs |
 | Owner area | node |
 | Depends on | [node/network/README.md](README.md), [vmm/jail.md](../../vmm/jail.md), [node/network/enforcement.md](enforcement.md) |

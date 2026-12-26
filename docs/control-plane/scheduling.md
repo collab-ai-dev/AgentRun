@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How a cell places creates: kinds of node, where placement runs, the placement channel, the create flow, the engine's turn and round, fairness, admission grants, candidate analysis, the sample, ranking, refusal memory, fault scores and trials, acquisition pressure, Direct and Queued paths, attempts and retries, approximate quota, what each replica keeps, invariants, failures and settings |
 | Owner area | control-plane |
 | Depends on | [node/admission-and-capacity.md](../node/admission-and-capacity.md), [contracts/placement.md](../contracts/placement.md), [control-plane/facts.md](facts.md), [lifecycle/create.md](../lifecycle/create.md) |

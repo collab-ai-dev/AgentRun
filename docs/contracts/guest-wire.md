@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Every contract between a node and the agent in its guest: the kernel arguments a guest reads, the vsock transport and ports, the port-forward line protocol, the agent wire's framing, handshake, restore seed, request classes, idempotency, keepalive, the wire's version rules, the tools image attestation and the operation schemas |
 | Owner area | contracts |
 | Depends on | [contracts/README.md](README.md#versioning), [guest/boot-contract.md](../guest/boot-contract.md), [guest/linux-agent.md](../guest/linux-agent.md) |

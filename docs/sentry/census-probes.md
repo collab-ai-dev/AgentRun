@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How a census workload is written so that a rebuilt one compares as the original does: what a workload asks of the harness, the census of a tenant with no root, the notation, the exact lines of the workloads that this page holds, and the index of the pages that describe the other probes check by check |
 | Owner area | sentry |
 | Depends on | [sentry/gates.md](gates.md#the-census), [census/known-differences.tsv](census/known-differences.tsv), [census/workloads.tsv](census/workloads.tsv), [sentry/confinement.md](confinement.md#the-command-line), [census-probes-call-arguments.md](census-probes-call-arguments.md), [census-probes-subsystem-arguments.md](census-probes-subsystem-arguments.md), [census-probes-kernel-rules.md](census-probes-kernel-rules.md), [census-probes-files.md](census-probes-files.md), [census-probes-remote-files.md](census-probes-remote-files.md), [census-probes-mount-rules.md](census-probes-mount-rules.md), [census-probes-outside.md](census-probes-outside.md) |

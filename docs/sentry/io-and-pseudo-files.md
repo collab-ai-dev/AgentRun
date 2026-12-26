@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | What each kind of open file does for each call; how reads and writes move data; `poll`, `select` and `epoll`; `splice`, `tee`, `sendfile` and `copy_file_range`; Linux AIO; record locks and `flock`; inotify and `O_ASYNC`; `ioctl` and `fcntl`; the descriptor makers; the flush at the end of a descriptor; `/proc`, `/sys` and `/dev`; terminals and devpts |
 | Owner area | sentry |
 | Depends on | [sentry/platform.md](platform.md), [sentry/architecture.md](architecture.md), [sentry/files-and-paths.md](files-and-paths.md), [sentry/signals-and-time.md](signals-and-time.md) |

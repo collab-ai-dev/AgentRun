@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The node fact stream as a contract: the service, opening and versions, frame kinds, the inventory, state report sections and their change encoding, the roster entry, its canonical bytes and set digest, deltas and resets, dictionaries, compression and frame bounds |
 | Owner area | contracts |
 | Depends on | [contracts/README.md](README.md#versioning), [control-plane/facts.md](../control-plane/facts.md), [contracts/placement.md](placement.md) |

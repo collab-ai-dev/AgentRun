@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | What confines one VMM: how it is spawned, its account, its filesystem ruleset, its descriptors, its run directory, its cgroup leaf and vCPU child, its priority and limits, its seccomp filters, its network namespace, and the CPU template it runs under |
 | Owner area | vmm |
 | Depends on | [vmm/README.md](README.md), [security/isolation.md](../security/isolation.md), [node/network/topology.md](../node/network/topology.md), [lifecycle/resize.md](../lifecycle/resize.md) |

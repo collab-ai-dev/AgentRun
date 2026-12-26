@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | `agentrun-operator`: a cold-path intent adapter from Kubernetes resources to the public API: its resources, identity, creates and repairs, pause, immutability, requeue, conditions, process, permissions, and the Kubernetes manifests of the control plane and the data plane |
 | Owner area | control-plane |
 | Depends on | [contracts/api/README.md](../contracts/api/README.md), [operations/units-and-manifests.md](../operations/units-and-manifests.md) |

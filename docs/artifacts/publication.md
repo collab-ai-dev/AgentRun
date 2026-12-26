@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How a checkpoint becomes durable: the publication job and its steps, input holds, object keys and physical copies, multipart uploads, root-last order, registry readiness separate from bytes, lost commit replies, peer exports, and the release of inputs |
 | Owner area | artifacts |
 | Depends on | [artifacts/README.md](README.md), [artifacts/formats.md](formats.md#publication-root), [artifacts/encode.md](encode.md), [artifacts/collection.md](collection.md), [node/remote-process.md](../node/remote-process.md#publication-steps) |

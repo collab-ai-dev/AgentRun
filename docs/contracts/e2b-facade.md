@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The E2B-compatible REST facade that an API server mounts, the envd surface the guest serves to the E2B SDK, the data-plane path of an SDK call, the supported method and error matrix, and how a release of the SDK is qualified |
 | Owner area | contracts |
 | Depends on | [contracts/api/README.md](api/README.md), [contracts/api/sandboxes.md](api/sandboxes.md), [contracts/errors.md](errors.md), [contracts/tickets.md](tickets.md), [node/network/ingress.md](../node/network/ingress.md), [guest/linux-agent.md](../guest/linux-agent.md#the-sdk-daemon) |

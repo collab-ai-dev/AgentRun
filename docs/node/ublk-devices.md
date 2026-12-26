@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Every ublk device of the remote process: the device stock, device marks and the sweep, the host's room, the driver's capabilities, control commands, a device's start, a queue's end, batch queues, a device's stop, a paused guest's device, disk devices kept started, devices started ahead, and queue counts |
 | Owner area | node |
 | Depends on | [node/remote-process.md](remote-process.md), [vmm/host-qualification.md](../vmm/host-qualification.md) |

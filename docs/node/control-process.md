@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The node's control process: its start order, its APIs, the engine and its primitives, the lanes and thread bounds, background work, health, node identity, credentials and the control-plane link |
 | Owner area | node |
 | Depends on | [node/README.md](README.md), [node/store.md](store.md), [node/restart-and-adoption.md](restart-and-adoption.md), [lifecycle/README.md](../lifecycle/README.md), [contracts/node-control.md](../contracts/node-control.md) |

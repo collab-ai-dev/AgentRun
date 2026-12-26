@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How the sentry serves signals (state, queues, sending, permission, delivery, restarts, the x86_64 frame, `rt_sigreturn`, siginfo, defaults, faults, job control, the `SIGKILL` of a thread in a killable sleep, the signal calls), ptrace (requests, stops, events, register access), time (clocks, sleeps, POSIX timers, itimers, the CPU tick, usage) and futexes (keys, the table, every operation, PI, robust lists) |
 | Owner area | sentry |
 | Depends on | [sentry/architecture.md](architecture.md), [sentry/platform.md](platform.md), [sentry/switcher.md](switcher.md), [sentry/memory-and-processes.md](memory-and-processes.md) |

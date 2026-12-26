@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Informative. Proposed target design; no implementation exists. |
+| Status | Informative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The architecture-defining decisions of the workspace's crate decomposition: layering by crate rather than by directory, the crates merged and split from sandbox-lab's packages, and the closures the checks hold fixed |
 | Owner area | decisions |
 | Depends on | [decisions/README.md](README.md#how-to-read-a-record), [architecture/workspace.md](../architecture/workspace.md), [architecture/crates.md](../architecture/crates.md) |

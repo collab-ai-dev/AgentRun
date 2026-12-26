@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Every crate of the workspace: what it owns and must not own, what it depends on, its core types and the milestone that builds it; the layering rules between crates, the checks CI runs over them, and the interfaces that keep the layers apart |
 | Owner area | architecture |
 | Depends on | [workspace.md](workspace.md), [implementation/milestones.md](../implementation/milestones.md) |

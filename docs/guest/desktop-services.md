@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How clients drive a desktop guest: the shared protocol, screen and pointer, Windows desktops (grants, accounts, RDP, states), macOS accessibility (requests, bounds, grants), and the limits |
 | Owner area | guest |
 | Depends on | [node/network/ingress.md](../node/network/ingress.md#desktop-routes), [control-plane/desktop-gateway.md](../control-plane/desktop-gateway.md), [guest/windows.md](windows.md), [guest/macos.md](macos.md) |

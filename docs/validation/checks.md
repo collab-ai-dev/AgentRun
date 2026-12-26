@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Record. Proposed target design; no implementation exists. |
+| Status | Record. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Every check run on this directory: the command, the result, and what the check does not prove |
 | Owner area | validation |
 | Depends on | [AGENTS.md](../AGENTS.md#10-checks), [provenance.md](../provenance.md#source-checkpoints) |

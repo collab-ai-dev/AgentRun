@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How control-plane processes learn about nodes: facts by lifetime, who dials whom, stream limits, state reports and liveness, the roster and the directory, peer discovery served by API servers, incarnation fencing, retirement, liveness evidence and quota reconciliation |
 | Owner area | control-plane |
 | Depends on | [contracts/fact-plane.md](../contracts/fact-plane.md), [control-plane/store.md](store.md), [node/admission-and-capacity.md](../node/admission-and-capacity.md) |

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | One definition for each term that the design uses with a special meaning |
 | Owner area | architecture |
 | Depends on | [AGENTS.md](AGENTS.md) |

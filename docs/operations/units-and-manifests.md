@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How each process is run: the node's systemd units, host setup and the host files it installs, the control plane's units, the Kubernetes manifests, and the checks that keep them in step with the binaries |
 | Owner area | operations |
 | Depends on | [node/README.md](../node/README.md), [security/isolation.md](../security/isolation.md#node-processes), [control-plane/operator.md](../control-plane/operator.md#manifests) |

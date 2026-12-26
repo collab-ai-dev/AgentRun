@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Test levels and where each runs, the rules every test keeps, the models that check state machines, interoperability tests of formats, the simulator, and how results are reported |
 | Owner area | engineering |
 | Depends on | [architecture/workspace.md](../architecture/workspace.md#tests), [implementation/acceptance.md](acceptance.md), [implementation/fault-injection.md](fault-injection.md) |

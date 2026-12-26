@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The HTTP API a node serves to the cell (the node control routes) and to an operator (the node admin routes): transport and credentials, the rules every verb keeps, each verb, and how the standalone node's public API relates to it |
 | Owner area | contracts |
 | Depends on | [contracts/README.md](README.md), [contracts/errors.md](errors.md#internal-codes), [contracts/identity.md](identity.md#operations), [node/control-process.md](../node/control-process.md) |

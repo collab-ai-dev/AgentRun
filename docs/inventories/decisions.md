@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Inventory. Proposed target design; no implementation exists. |
+| Status | Inventory. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Every sandbox-lab decision record at the source checkpoint, with its disposition in AgentRun and the anchor that owns it |
 | Owner area | decisions |
 

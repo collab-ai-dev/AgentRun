@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The anchor and its state machine, the tombstone, the handoff recovery, the replica transitions, the directory of hints and its ordering rule, and the order in which an API server or the public ingress finds a sandbox's owner |
 | Owner area | control-plane |
 | Depends on | [contracts/identity.md](../contracts/identity.md), [control-plane/store.md](store.md), [lifecycle/archive.md](../lifecycle/archive.md), [lifecycle/migration.md](../lifecycle/migration.md), [control-plane/facts.md](facts.md) |

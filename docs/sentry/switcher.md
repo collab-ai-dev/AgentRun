@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The interface of the guest kernel patch the sentry stands on: requirements, the device and its handshake, every request with its number, structure and errors, exit reasons, the register file, the shared pages, the enter through the page, carried calls and the placeholder, argument and result copies, answered calls, the waiter table, the pages of numbers, the answer counts, the thread-state request, requests through the page, memory and FPU rules, the known differences from Linux, and the revision rule |
 | Owner area | sentry |
 | Depends on | [sentry/README.md](README.md), [sentry/switcher-kernel.md](switcher-kernel.md), [guest/boot-contract.md](../guest/boot-contract.md#kernel), [sentry/gates.md](gates.md) |

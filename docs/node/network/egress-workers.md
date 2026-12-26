@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The processes that carry a guest's intercepted TCP and UDP: groups, assignment and versions, interception by flow kind, HTTP and TLS checks, UDP sessions, DNS judged by answers, a network's DNS servers, the resolver cache, egress audit, mount and export forwards, recovery, resource limits and settings |
 | Owner area | node |
 | Depends on | [node/network/enforcement.md](enforcement.md), [contracts/node-channels.md](../../contracts/node-channels.md#the-network-channel), [node/mounts.md](../mounts.md) |

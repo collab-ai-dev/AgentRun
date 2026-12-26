@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The native public API: its surfaces and resources, the rules every route keeps, authentication, headers, idempotency, synchronous answers and operations, events, pagination, units, rate limits, versioning, and how it relates to the standalone node and the E2B facade |
 | Owner area | contracts |
 | Depends on | [contracts/README.md](../README.md), [contracts/errors.md](../errors.md), [contracts/identity.md](../identity.md), [inventories/api-lessons.md](../../inventories/api-lessons.md) |

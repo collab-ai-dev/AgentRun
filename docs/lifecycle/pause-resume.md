@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The state machines of a local pause, a node's own pause (expiry and idle), a local resume, a traffic resume, touch and idle pause; the pause plan; what a pause's answer promises |
 | Owner area | lifecycle |
 | Depends on | [lifecycle/README.md](README.md), [node/memory/capture.md](../node/memory/capture.md), [node/disks/chains.md](../node/disks/chains.md), [lifecycle/archive.md](archive.md) |

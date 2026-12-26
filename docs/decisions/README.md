@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Index. Proposed target design; no implementation exists. |
+| Status | Index. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Where AgentRun's decisions live, how to read a decision record and a difficulty row, and how a decision changes |
 | Owner area | decisions |
 | Depends on | [AGENTS.md](../AGENTS.md) |

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The node states of a sandbox, the run, the rules every transition keeps, the transition template, and the map of the state machines |
 | Owner area | lifecycle |
 | Depends on | [contracts/identity.md](../contracts/identity.md), [node/control-process.md](../node/control-process.md), [node/store.md](../node/store.md), [control-plane/anchors.md](../control-plane/anchors.md) |

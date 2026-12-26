@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Informative. Proposed target design; no implementation exists. |
+| Status | Informative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The architecture-defining decisions of the VMM layer and the guest boot (one driver contract over two VMMs, an in-tree subtree with a patch series, typed restore compatibility, host capabilities decided once, PVM nodes, stocks for bursts, the spawn, VMM confinement without a jailer, devices, Cloud Hypervisor parity, guest kernel features, the tools drive, the agent wire, the agent's runtime and reseeding), and the analysis of the problems that cost most to get right |
 | Owner area | decisions |
 | Depends on | [decisions/README.md](README.md#how-to-read-a-record), [vmm/README.md](../vmm/README.md), [vmm/jail.md](../vmm/jail.md), [guest/boot-contract.md](../guest/boot-contract.md) |

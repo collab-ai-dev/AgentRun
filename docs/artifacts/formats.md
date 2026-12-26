@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Every portable object format: disk layers (OverlayBD Native v1 with ZFile), the disk chain document and its assembly digest, filesystem profiles and root roles, memory chains and generations, the image-reads document, the publication root, the publication chunk and the sparse chunk record, integrity, chain identity, and their vectors |
 | Owner area | artifacts |
 | Depends on | [artifacts/README.md](README.md), [contracts/identity.md](../contracts/identity.md), [contracts/README.md](../contracts/README.md#shared-encodings) |

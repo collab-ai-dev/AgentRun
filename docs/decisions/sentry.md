@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Informative. Proposed target design; no implementation exists. |
+| Status | Informative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The architecture-defining decisions of the sentry, the address space switcher and the sentry's OCI runtime, with their problems, rejected alternatives, costs, failures, evidence, qualifications and reversal conditions; the switcher's revisions; the ideas that were tried and not kept; the analysis of the problems that cost most to get right; what a re-implementation would most likely get wrong; and effort indicators |
 | Owner area | decisions |
 | Depends on | [decisions/README.md](README.md#how-to-read-a-record), [sentry/README.md](../sentry/README.md), [provenance.md](../provenance.md#measurements) |

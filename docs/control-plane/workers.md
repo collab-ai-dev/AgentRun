@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | `agentrun-admin`: its loops, the cell tenure, operation reconciliation and the coordinators (the fork coordinator among them), the holder's rounds (contacts and deadlines; the lost-node reap, the pending-resume settler, template targets, quota, tombstone pruning, node notices; replica restores, the handoff round, the evacuation sweep), the warm controller, invariants, failures and settings |
 | Owner area | control-plane |
 | Depends on | [control-plane/store.md](store.md), [control-plane/facts.md](facts.md), [lifecycle/protection-and-host-loss.md](../lifecycle/protection-and-host-loss.md), [lifecycle/migration.md](../lifecycle/migration.md) |

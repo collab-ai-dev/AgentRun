@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Informative. Proposed target design; no implementation exists. |
+| Status | Informative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | One connected trace of a sandbox from template to deletion with concrete IDs, records, holds, authority, waits and background work; three failure variants; one ownership transfer |
 | Owner area | validation |
 | Depends on | [contracts/identity.md](../contracts/identity.md), [lifecycle/README.md](../lifecycle/README.md), [node/store.md](../node/store.md), [artifacts/publication.md](../artifacts/publication.md), [artifacts/collection.md](../artifacts/collection.md), [control-plane/anchors.md](../control-plane/anchors.md) |

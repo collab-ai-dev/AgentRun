@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Record. Proposed target design; no implementation exists. |
+| Status | Record. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How this design was checked, and the records of each check |
 | Owner area | validation |
 | Depends on | [AGENTS.md](../AGENTS.md#10-checks) |

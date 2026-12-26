@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The nine census workloads that pin an answer the switcher or the sentry gives for a file or a descriptor on a path of its own (`answer-probe`, `async-probe`, `fd-reuse-probe`, `inflight-probe`, `longlink-probe`, `create-order-probe`, `mknod-order-probe`, `splitcount-probe`, `sockwrite-probe`): every line each one prints, the call behind the line and its answer |
 | Owner area | sentry |
 | Depends on | [sentry/census-probes.md](census-probes.md), [sentry/gates.md](gates.md#the-census), [census/workloads.tsv](census/workloads.tsv), [census/known-differences.tsv](census/known-differences.tsv) |

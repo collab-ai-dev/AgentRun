@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The ordered milestones of each release: what each builds and freezes, its host, its vertical slice, its tests, faults and measurements, and the exit that ends it |
 | Owner area | engineering |
 | Depends on | [product/releases.md](../product/releases.md), [architecture/workspace.md](../architecture/workspace.md), [vmm/host-qualification.md](../vmm/host-qualification.md), [implementation/test-strategy.md](test-strategy.md), [implementation/fault-injection.md](fault-injection.md), [implementation/acceptance.md](acceptance.md), [implementation/benchmarks.md](benchmarks.md) |

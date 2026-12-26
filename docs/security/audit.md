@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | What the system records about who changed what and about tenants' flows: the API server's audit file, egress audit, operation records, request logs, and their limits |
 | Owner area | security |
 | Depends on | [node/network/egress-workers.md](../node/network/egress-workers.md#egress-audit), [operations/metrics.md](../operations/metrics.md#logs) |

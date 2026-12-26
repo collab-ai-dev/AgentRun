@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The state machines of a create by boot, a create by restore, a warm stock build, a take, a cancel of a create, and dedup across a restart, on the API server and on the node |
 | Owner area | lifecycle |
 | Depends on | [lifecycle/README.md](README.md), [contracts/identity.md](../contracts/identity.md), [control-plane/scheduling.md](../control-plane/scheduling.md), [node/admission-and-capacity.md](../node/admission-and-capacity.md), [node/warm-stock.md](../node/warm-stock.md) |

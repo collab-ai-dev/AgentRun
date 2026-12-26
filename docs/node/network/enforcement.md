@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The kernel rulesets that judge a guest's traffic: the hub's elements and packet path, the node's policy table, the deny set, how a policy is represented on a node, admissions and marks, the claim and the mark ledger, open and close, the release behind a pause, epoch retirement, live policy updates, and trusted direct routes |
 | Owner area | node |
 | Depends on | [node/network/topology.md](topology.md), [contracts/api/network-policies.md](../../contracts/api/network-policies.md), [node/store.md](../store.md) |

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | `agentrun-agent`, PID 1 of every Linux guest: its start, threads and caps, processes and sessions, identity and confinement, the environment file, the application and its replacement, supervision, the memory guard, diagnostics, hooks, files, watches and forwards, workspaces, lifecycle work, resize, readiness as the node sees it, the SDK daemon, Android mode, invariants and failures |
 | Owner area | guest |
 | Depends on | [contracts/guest-wire.md](../contracts/guest-wire.md), [guest/boot-contract.md](boot-contract.md), [node/mounts.md](../node/mounts.md), [contracts/e2b-facade.md](../contracts/e2b-facade.md), [sentry/integration.md](../sentry/integration.md), [sentry/memory-and-processes.md](../sentry/memory-and-processes.md#the-memory-watch) |

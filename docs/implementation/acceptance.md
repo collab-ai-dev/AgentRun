@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The scenarios each release must pass on a Linux/KVM host, each with its steps and pass condition |
 | Owner area | engineering |
 | Depends on | [implementation/milestones.md](milestones.md), [implementation/test-strategy.md](test-strategy.md) |

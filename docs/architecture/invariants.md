@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The safety rules that more than one component must keep, each with the failure it prevents, how AgentRun enforces it, and the test that fails when it breaks |
 | Owner area | architecture |
 | Depends on | [lifecycle/README.md](../lifecycle/README.md), [control-plane/anchors.md](../control-plane/anchors.md), [node/store.md](../node/store.md), [implementation/test-strategy.md](../implementation/test-strategy.md) |

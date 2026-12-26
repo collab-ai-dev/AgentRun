@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The three ways a sandbox's state leaves a node (archive drain, paused transfer, running migration), the handoff protocol end to end, and the evacuation of a node |
 | Owner area | lifecycle |
 | Depends on | [lifecycle/archive.md](archive.md), [node/memory/capture.md](../node/memory/capture.md#rounds), [node/disks/chains.md](../node/disks/chains.md#cut), [artifacts/remote-reads.md](../artifacts/remote-reads.md#peer-discovery), [control-plane/workers.md](../control-plane/workers.md) |

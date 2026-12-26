@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Provenance. Proposed target design; no implementation exists. |
+| Status | Provenance. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Where every fact of this design comes from: the sandbox-lab checkpoints read, the evidence categories, every historical measurement a normative page quotes with its revision, host and workload, the defects found in sandbox-lab's own documents, and the work this design does not cover |
 | Owner area | decisions |
 | Depends on | [inventories/README.md](inventories/README.md), [decisions/register.md](decisions/register.md) |

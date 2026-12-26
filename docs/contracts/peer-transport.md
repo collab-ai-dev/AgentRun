@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | How one node's remote process reads artifact bytes from another's: the endpoint, TLS 1.3 with raw Ed25519 keys, kept HTTP/2 connections, addresses, the three requests and their messages, provider authorization, admission and fair-share grants, priorities, limits, and what a provider must prove before it serves |
 | Owner area | contracts |
 | Depends on | [artifacts/remote-reads.md](../artifacts/remote-reads.md#peer-discovery), [contracts/README.md](README.md#versioning), [security/keys-and-credentials.md](../security/keys-and-credentials.md) |

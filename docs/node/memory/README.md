@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Proposed target design; no implementation exists. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | The coordinates of guest memory, the model of a base and layers over it, the memory forms of a checkpoint, the memory chain of a publication, the sources a restore maps, guest reclaim and host memory, and the page map of the memory area |
 | Owner area | memory |
 | Depends on | [node/memory/layers.md](layers.md), [node/memory/capture.md](capture.md), [node/disks/format.md](../disks/format.md), [artifacts/formats.md](../../artifacts/formats.md#memory-chain-document) |
