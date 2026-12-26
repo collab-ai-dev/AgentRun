@@ -119,7 +119,7 @@ happens without it.
 | `pausedRetentionSeconds`, `expiresAt` | Always null: a paused sandbox is never deleted by its age. A later release does not read an answer without them |
 | `state` | `running` or `paused` ([State mapping](#state-mapping)) |
 | `envdVersion` | From the tools release the sandbox runs, read from the replica's in-memory tools catalog (refreshed every 5 s). A read and a list show `0.0.0` for a sandbox whose release is not known or that runs no SDK daemon: the SDK does not parse it there, and a list leaves none out. A connect is [refused](#connect). |
-| Detail only | `envdAccessToken`, `domain`, `lifecycle{autoResume (absent reads true), onTimeout}` |
+| Detail only | `envdAccessToken`, `domain`, `lifecycle{autoResume (absent reads true), onTimeout}`. It names no `volumeMounts`, so the `volume_mounts` that the SDK shows is empty also for a sandbox that has some: the native record does not carry them |
 
 ### State mapping
 
@@ -392,21 +392,25 @@ cell (the facade over an in-process simulated backend with templates `base`, `sn
 and a live managed cell with a guest running the pinned daemon. The suite refuses an unqualified
 installed release unless it is run as a candidate, and refuses to run with `E2B_SANDBOX_URL` set.
 
-Both targets run the same files, those of `agentrun-cp-e2b`, so a case cannot be in one and missing from the other. The
-target names what it can do beside the facade: a guest behind each sandbox (a cell), or a clock that the run moves, native creates
-that it reads, other tenants' keys, a rate verdict and native refusals that it sets (the simulated cell). A case names what it needs; without it the
-case is reported as skipped with the reason, never as passed, and a need that nobody knows ends the run.
+Both targets run the same files, those of `agentrun-cp-e2b`, so a case cannot be in one and missing from the other. A target
+states what it can do beside the facade, by name: `guest`, `clock` (the run moves it), `native` (the run reads the native creates), `tenants` (other
+tenants' keys), `rate`, `refusals`, `snapshot`, `ipv4` and `ipv6` (an address its guests reach), `volume` and `volume-write`, `native-api`, `archive`. A
+case names what it needs, and a need that the target does not state is the one way to skip a case: the run says how many each absent capability cost, never
+calls a skipped case passed, and refuses a capability that comes without its variables. The number of cases is recorded, so a case that is lost ends the run
+too. A run of a part of the suite says so and qualifies nothing.
 
-The JavaScript suite is one file, `js/suite.mjs`, with the cases of the Python one under the same names. It leaves the 20 cases that ask
-the cell rather than an SDK (guest ports, egress, the metadata address, mounted volumes) to the Python suite by name, and refuses to run
+The JavaScript suite is one file, `js/suite.mjs`, with the cases of the Python one under the same names. It leaves the 25 cases that ask
+the cell rather than an SDK (guest ports, egress, the metadata address, mounted volumes, the daemon's life) to the Python suite by name, and refuses to run
 where the two lists differ otherwise.
 
 | Group | Cases |
 |---|---|
-| Control plane (both targets) | create; create with no template; create from a snapshot; `set_timeout`; connect extends and resumes; a second pause; kill twice; kill and pause at timeout; metrics; list by metadata, by state and by page; 3 egress shapes; 12 refusals; the refusals of a volume name |
+| Control plane (both targets) | create; create with no template; create from a snapshot; `set_timeout`; connect extends and resumes; a second pause; an archived sandbox in lists and its connect; kill twice; kill and pause at timeout; metrics; list by metadata, by state and by page; 3 egress shapes; an unknown sandbox; 11 refusals; the refusals of a volume name |
 | Translation (simulated only) | the native create behind a request; a restore of a ready startup snapshot; a deadline to the second; the metrics' exact figures; 3 egress documents; a refused create makes no native one; a revoked tenant; another tenant's sandbox; a refused pause; a spent rate budget |
-| Data plane (live only) | commands; environment variables; files; resume keeps processes; reconnect; the metadata document's ID; port 80; a restored credential; the default template; 4 egress-reach cases |
-| Owed in the live target | a directory watch; a daemon replacement; traffic that triggers auto-resume; ticket expiry; the live refusals of `network.rules` and `mcp`; a live `volumeMounts` mount; a list of archived sandboxes; `is_running()` |
+| Data plane (live only) | commands; environment variables; files and their metadata; a directory watch; a pause keeps files, environment and processes; reconnect; `is_running()`; a call that resumes a paused sandbox, and one that may not; the metadata document's ID; port 80; a restored credential; the tickets of ports; the default template; egress reach for each family |
+| Daemon (live only) | a daemon that ends, hangs, or ends at rest is replaced; one that nobody talks to rests and answers the next call; a ticket ends at its time |
+| Volumes (live only, with a provider volume) | a volume is mounted; it takes its access; it is mounted again after a resume; a cached one keeps its bounds and its mapped stores through a pause |
+| Owed in the live target | the cases of volumes: no cell of the acceptance serves a provider volume |
 
 A change of the pinned daemon release or of the SDK release runs the live target before it lands. The acceptance scenario
 `r2.e2b.conformance`, or `r2.e2b.conformance-js` for the JavaScript SDK, is that target on one host: a cell whose node boots real guests, the public ingress behind a TLS front, and a
@@ -419,8 +423,8 @@ create and a connect to paths of their own, and one before 2.68.1 began to requi
 
 | Release | Simulated cell | Live cell |
 |---|---|---|
-| 2.26.0, qualified | 56 of 56 cases, 2026-12-26 | 64 of 64 cases on Firecracker, daemon 0.5.28: x86_64 on 2026-12-26, aarch64 on 2026-12-25; 23 skipped: 15 need the simulated cell, 3 IPv6, 5 a provider volume |
+| 2.26.0, qualified | 56 of 56 cases, 2026-12-27 | 75 of 75 cases on Firecracker, daemon 0.8.0, x86_64, 2026-12-27; 22 skipped: 15 need the simulated cell, 3 IPv6, 4 a provider volume. aarch64 last ran with daemon 0.5.28, 2026-12-25 |
 | 2.60.0, 2.68.1 (the newest of 2026-12-25) | 56 of 56 cases each, 2026-12-26 | not run |
 | 2.38.0, 2.46.4, 2.51.0, 2.53.1 | 55 of 55 cases each, 2026-12-25, before the case of a refused pause | not run |
-| JavaScript 2.28.0, qualified | 56 of 56 cases, 2026-12-26 | 52 of 52 cases on Firecracker, daemon 0.5.28: x86_64 with Node 24.18 on 2026-12-26, aarch64 with Node 22.22 on 2026-12-25; 15 skipped, which need the simulated cell |
+| JavaScript 2.28.0, qualified | 56 of 56 cases, 2026-12-27 | 57 of 57 cases on Firecracker, daemon 0.8.0, x86_64 with Node 24.18, 2026-12-27; 15 skipped, which need the simulated cell. aarch64 last ran with daemon 0.5.28, 2026-12-25 |
 | JavaScript 2.38.3, 2.46.1, 2.51.0, 2.55.0, 2.62.2, 2.68.0 (the newest of that day) | 55 of 55 cases each, 2026-12-25, before the case of a refused pause | not run |
