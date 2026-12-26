@@ -789,12 +789,18 @@ fn diff_over(
     artifact: agentrun_identity::ArtifactId,
     parent: agentrun_identity::ChainIdentity,
 ) {
-    crate::entry::encode::owe_encode_over(&node.engine().core, artifact, id, parent).unwrap();
+    let core = &node.engine().core;
+    let checkpoint = crate::entry::create::load_checkpoint(core, &artifact).unwrap();
+    let sealing = core.store.begin_sealing(agentrun_node_store::SealingStep {
+        sandbox_id: id,
+        artifact_id: artifact,
+        directory: checkpoint.directory.clone(),
+    });
+    crate::entry::encode::owe_encode_over(core, artifact, id, parent, &sealing).unwrap();
     assert_eq!(
         node.engine().pending_parent(artifact).unwrap(),
         Some(parent)
     );
-    let checkpoint = crate::entry::create::load_checkpoint(&node.engine().core, &artifact).unwrap();
     crate::testing::FakeDriver::mark_diff(std::path::Path::new(&checkpoint.directory));
 }
 

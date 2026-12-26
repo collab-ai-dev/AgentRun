@@ -33,7 +33,7 @@ use agentrun_domain::ProviderName;
 use agentrun_error::Disposition;
 use agentrun_identity::{OperationId, SandboxId, SemanticDigest, Uuid};
 use agentrun_launch::{ChargedState, Refusal, RefusalCode, SandboxDemand};
-use agentrun_node_store::{NodeState, OperationDraft, SandboxEntry, WriterUse};
+use agentrun_node_store::{NodeState, OperationDraft, SandboxEntry, SealingStep, WriterUse};
 use agentrun_vmm_driver::{Capture, CaptureRequest, Driver};
 use ahash::AHashMap;
 use parking_lot::Mutex;
@@ -180,8 +180,15 @@ pub(crate) fn hold_at_stop<D: Driver + 'static>(
     kp::kp_p3(&operation);
     // The held capture is the rest of the rounds, which the VMM's journal keeps until the
     // commit is decided: its memory is owed as one more generation of their chain. Then their
-    // directory has served its purpose.
-    let owed = crate::entry::rounds::owe_stop(core, run, sandbox);
+    // directory has served its purpose. The row names the checkpoint only once the seal is done:
+    // until then the step says that it will, or a reconcile takes the encode away.
+    let sealing = core.store.begin_sealing(SealingStep {
+        sandbox_id: sandbox,
+        artifact_id: run.artifact_id,
+        directory: run.directory.display().to_string(),
+    });
+    let owed = crate::entry::rounds::owe_stop(core, run, sandbox, &sealing);
+    kp::after_commit(&operation);
     crate::entry::rounds::remove_rounds(&run.directory);
     if let Err(error) = owed {
         // Nothing names the capture yet: the VM ends, and the seal's failure ends the run.

@@ -25,7 +25,7 @@ use agentrun_artifact_format::{MemoryChainDocument, ObjectName};
 use agentrun_error::BoxError;
 use agentrun_identity::{ArtifactId, ChainIdentity, OperationId, SandboxId};
 use agentrun_node_store::{
-    BodyCodec, EncodeOwner as RowOwner, MemoryEncodeRow, NodeState, Section, WriterUse,
+    BodyCodec, EncodeOwner as RowOwner, MemoryEncodeRow, NodeState, SealGuard, Section, WriterUse,
 };
 use agentrun_publication::selected::{
     EncodeOwner, EncodeState, EncodeStores, PendingEncode, Projection, SelectedResult, Selection,
@@ -429,12 +429,14 @@ pub(crate) fn end_pause_encode<D: Driver + 'static>(core: &Core<D>, sandbox: San
 
 /// Owes the encode of the memory of `artifact`, a running handoff's held capture taken after
 /// rounds, as one more generation of the rounds' chain `parent`: a pending row the pause owns,
-/// written once.
+/// written once. A reconcile takes a row away that neither the sandbox's row nor a sealing step
+/// stands on, so the caller's step is `_sealing` before the row is written.
 pub(crate) fn owe_encode_over<D: Driver + 'static>(
     core: &Core<D>,
     artifact: ArtifactId,
     sandbox: SandboxId,
     parent: ChainIdentity,
+    _sealing: &SealGuard,
 ) -> Result<()> {
     let record = EncodeRecord {
         parent: Some(parent.to_string()),

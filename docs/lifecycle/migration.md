@@ -173,6 +173,10 @@ the move before the stop.
 5. The publication takes one of `handoff_publications` (16) turns of its own, ahead of every
 background job, and the remote process encodes it in its own class on its serving runtime.
 
+6. After rounds, the capture's own file is no memory: it holds the last pages alone, and is whole only as the
+last generation of the rounds' chain. The source never publishes such a file for itself. Where the encode
+over the chain is not to be had, the publication is refused before the commit, and the handoff rolls back.
+
 ### 6. The commit
 
 1. The source calls `archives:handoff` with `source_ms`, the time from the VMM pause to the commit
@@ -252,6 +256,7 @@ resume and a waking request get `409`; every mutation but a kill is refused whil
 | The held VM's resume is not answered and its VMM is still there | The guest may have written the disks its checkpoint shares: the node ends the VM and quarantines the sandbox |
 | The target did not take the last round before the stop | The source gives the rounds back before any stop; `target_failed`, `running_on_source` |
 | The export plans a file the source no longer holds | The publication is terminal and the handoff rolls back at once |
+| The encode of the stop's last pages over the rounds' chain is lost or fails | The publication is refused; `source_failed`, `running_on_source` |
 | The migrator aborts before the commit | `aborted`; the commit answers `superseded`; the source runs its guest again |
 | A tenant kills the sandbox | The anchor is deleted; the operation ends `ended` |
 | A control process of the source restarts with a VM held | It ends the held VM; the handoff goes on, or rolls back by a restore of the checkpoint |

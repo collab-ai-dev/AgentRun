@@ -1205,6 +1205,23 @@ impl<D: Driver + 'static> Engine<D> {
                 order.encode.memory = Some(plan);
             }
         }
+        // A diff alone is no memory: whoever took it could restore nothing from it, and a move
+        // would have ended its guest for that.
+        if order.encode.memory.is_none()
+            && crate::entry::rounds::is_diff_over_rounds(
+                core,
+                std::path::Path::new(&checkpoint.directory),
+            )
+        {
+            return Err(EngineError::ArtifactUnavailable {
+                what: format!(
+                    "the memory of {} is a diff over its rounds, and no encode over their chain \
+                     is owed",
+                    order.artifact_id
+                ),
+                location: snafu::location!(),
+            });
+        }
         // Memory over a served chain that no plan extends would be sent without the pages the
         // guest wrote over it.
         if served.as_ref().is_some_and(|held| held.memory.is_some())

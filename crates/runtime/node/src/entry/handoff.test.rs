@@ -8,7 +8,7 @@ use agentrun_domain::ProviderName;
 use agentrun_error::Disposition;
 use agentrun_identity::{ArtifactId, SandboxId, Uuid};
 use agentrun_launch::{RefusalCode, SandboxDemand};
-use agentrun_node_store::NodeState;
+use agentrun_node_store::{NodeState, WriterUse};
 
 use crate::engine::HandoffRecord;
 use crate::kp::{Crash, Point, hook};
@@ -748,6 +748,53 @@ fn a_guest_moves_again_before_the_record_of_its_last_stop_is_gone() {
     assert_eq!(second.state(), NodeState::Paused);
     assert!(owed(second.checkpoint().unwrap()));
     assert!(!owed(first), "a sandbox has one pause at a time");
+}
+
+/// The reconcile runs beside every step. It falls on any point of a stop, and the encode that the
+/// stop owes is there all the same: without it only the last pages of the guest would be sent.
+#[test]
+fn a_reconcile_at_any_point_of_a_stop_leaves_the_encode_it_owes() {
+    let node = rounds_node(&[50_000, 20]);
+    let id = node.create();
+    let core = std::sync::Arc::clone(&node.engine().core);
+    hook::arm(move |_, _| {
+        core.store.reconcile().unwrap();
+        false
+    });
+    let paused = node
+        .engine()
+        .handoff_pause(id, mutation(), rounds_record(8, "abort"));
+    hook::disarm();
+    let artifact = paused.unwrap().checkpoint().unwrap();
+    node.engine().store().reconcile().unwrap();
+    assert!(node.engine().pending_parent(artifact).unwrap().is_some());
+    settle(&node);
+    assert_eq!(state(&node, id), NodeState::Ended, "the sandbox moved");
+}
+
+/// A target can restore nothing from the last pages alone, so they are not sent: the guest, whose
+/// VM is still held, runs on here.
+#[test]
+fn a_stop_whose_encode_is_lost_is_not_sent_and_the_guest_runs_on() {
+    let node = rounds_node(&[50_000, 20]);
+    let id = node.create();
+    let engine = node.engine();
+    let paused = engine.handoff_pause(id, mutation(), rounds_record(8, "abort"));
+    let artifact = paused.unwrap().checkpoint().unwrap();
+    engine
+        .store()
+        .node()
+        .write(WriterUse::StepRecords, |txn| {
+            txn.delete_memory_encode(&artifact)
+        })
+        .unwrap();
+    settle(&node);
+    assert_eq!(state(&node, id), NodeState::Running);
+    let told = told(&node);
+    assert_eq!(told.len(), 1, "the migration hears of it");
+    assert_eq!(told[0].1.reason, "source_failed");
+    assert_eq!(told[0].1.outcome, HandoffOutcome::RunningOnSource);
+    assert!(node.archives.commits.lock().is_empty());
 }
 
 #[test]

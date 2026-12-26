@@ -105,6 +105,8 @@ commit decides the step. What a paused row stands on commits in the node databas
 that writer alone; the step then takes its shard's writer for the row. Between the two commits
 the step is **sealing**: it names its sandbox and the checkpoint path its row will name, so a
 reconcile passes over it and the release of unclaimed checkpoints counts its path as named.
+A running handoff's stop is sealing from before it owes the encode of its last pages, which it does
+ahead of the seal.
 
 6. A failure between the two commits leaves a record that no row stands on. The reconcile drops it
 at every open and before every pass of history retention.
