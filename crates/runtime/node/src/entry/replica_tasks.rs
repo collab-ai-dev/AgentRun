@@ -425,8 +425,8 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// The age of the oldest replica of a guest that did something since: 0 where every busy
-    /// guest's replica is current.
-    fn oldest_replica_secs(&self, now: i64) -> i64 {
+    /// guest's replica is current. `agentrun_replica_age_seconds` is this at each pass.
+    pub fn oldest_replica_secs(&self, now: i64) -> i64 {
         let state = self.core.replica_tasks.state.lock();
         let oldest = state.behind.values().min();
         oldest.map_or(0, |since| now.saturating_sub(*since).max(0) / 1_000)

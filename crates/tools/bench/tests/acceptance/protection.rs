@@ -112,7 +112,8 @@ pub fn busy_guests() -> Outcome {
     })?;
 
     let began = Instant::now();
-    let mut said_oldest = 0.0_f64;
+    let engine = node.control()?.engine().clone();
+    let mut said_oldest = 0;
     while began.elapsed() < watched {
         let turn = Instant::now();
         for guest in &mut guests {
@@ -127,19 +128,21 @@ pub fn busy_guests() -> Outcome {
             }
             guest.oldest_ms = guest.oldest_ms.max(now - guest.since_ms);
         }
-        let metrics = node.metrics()?;
-        said_oldest = said_oldest.max(metrics.sum("agentrun_replica_age_seconds"));
-        std::thread::sleep(EVERY.saturating_sub(turn.elapsed()));
+        // Asked of the node itself: its metrics are those of every node of this process, and
+        // another scenario's may hold a commit back. It names a replica only while a round of its
+        // guest is due, a few seconds of each period, so it is asked all along.
+        while turn.elapsed() < EVERY {
+            said_oldest = said_oldest.max(engine.oldest_replica_secs(unix_ms()));
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
-    let metrics = node.metrics()?;
-    let late = metrics.sum("agentrun_replica_rounds_late_total");
     let ages: Vec<f64> = guests.iter().map(|g| g.oldest_ms as f64 / 1e3).collect();
     let ages = Summary::of(&ages).ok_or("no guest was seen")?;
     let commits: u64 = guests.iter().map(|guest| guest.commits).sum();
     println!(
         "{count} busy guests, a period of {} s, {} s: {commits} replicas; the oldest that \
-         each guest had: {:.1} s in the middle, {:.1} s at most; the node said {said_oldest} s at most, and {late} rounds began a period late",
+         each guest had: {:.1} s in the middle, {:.1} s at most; the node said {said_oldest} s at most",
         period.as_secs(),
         watched.as_secs(),
         ages.p50,
@@ -165,9 +168,11 @@ pub fn busy_guests() -> Outcome {
         commits >= owed,
         "{commits} replicas were committed, where at least {owed} were due"
     );
+    let said = Duration::from_secs(u64::try_from(said_oldest).unwrap_or(0));
     ensure!(
-        late == 0.0 && said_oldest <= allowed.as_secs_f64(),
-        "the node said that {late} rounds began a period late and that a replica was {said_oldest} s old"
+        said >= period && said <= allowed,
+        "the node said that the oldest replica was {said_oldest} s old, with rounds every {} s",
+        period.as_secs()
     );
     Ok(())
 }
