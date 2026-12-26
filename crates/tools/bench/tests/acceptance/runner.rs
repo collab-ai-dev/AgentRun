@@ -15,6 +15,9 @@
 //! starts no process again. Where a node does not stop, the worker leaves the slot to it and goes
 //! on in another free one, or stops.
 //!
+//! A scenario that judges the whole process ([`Scenario::apart`]) runs after the workers' others,
+//! alone: the simulated cells and nodes of a run share one process and its metrics.
+//!
 //! A host that sleeps during a run (a Mac, or the VM a Mac runs) pauses the run and moves its wall
 //! clock on at the wake, so every wall-clock deadline passes at once and every timing is void. A
 //! watcher compares the wall clock with the monotonic clock (which a sleep does not move) every
@@ -23,6 +26,7 @@
 //! for each scenario. On macOS the runner holds `caffeinate` for its own life, so the host stays
 //! awake while it runs (a closed lid on battery still sleeps).
 
+use std::collections::VecDeque;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -89,6 +93,8 @@ pub struct Scenario {
     pub kind: Kind,
     /// Its time bound.
     pub bound: Duration,
+    /// Whether it runs with no other scenario beside it, after all of those.
+    pub apart: bool,
 }
 
 impl Scenario {
@@ -105,6 +111,7 @@ impl Scenario {
             title,
             kind: Kind::Run(body),
             bound: Duration::from_secs(180),
+            apart: false,
         }
     }
 
@@ -121,6 +128,7 @@ impl Scenario {
             title,
             kind: Kind::After(body),
             bound: Duration::ZERO,
+            apart: false,
         }
     }
 
@@ -137,6 +145,7 @@ impl Scenario {
             title,
             kind: Kind::NeedsLinux(reason),
             bound: Duration::ZERO,
+            apart: false,
         }
     }
 
@@ -154,12 +163,20 @@ impl Scenario {
             title,
             kind: Kind::Unbuilt(reason),
             bound: Duration::ZERO,
+            apart: false,
         }
     }
 
     /// The same scenario under another time bound.
     pub const fn within(mut self, bound: Duration) -> Scenario {
         self.bound = bound;
+        self
+    }
+
+    /// The same scenario with no other beside it: it judges what belongs to the whole process,
+    /// the gauges of every simulated cell and node among it.
+    pub const fn apart(mut self) -> Scenario {
+        self.apart = true;
         self
     }
 }
@@ -446,6 +463,88 @@ fn write_scoreboard(path: &PathBuf, verdicts: &[Verdict], clock_gap: f64) -> std
     std::fs::write(path, text)
 }
 
+/// Runs the scenarios of `queue` in `slot`, one after another, and gives the slot back when none
+/// is left; none where the slot is left to a scenario that never answered, and no other is free.
+fn work(
+    mut slot: crate::slot::Slot,
+    queue: &Mutex<VecDeque<Scenario>>,
+    verdicts: &Mutex<Vec<Verdict>>,
+) -> Option<crate::slot::Slot> {
+    loop {
+        let Some(scenario) = queue.lock().pop_front() else {
+            return Some(slot);
+        };
+        let mut hung = false;
+        let verdict = match scenario.kind {
+            // Over a real backend a scenario of a Linux/KVM host is one no body runs
+            // yet, not one the run's host lacks.
+            Kind::NeedsLinux(reason) if crate::real::is_real() => Verdict {
+                id: scenario.id,
+                release: scenario.release,
+                title: scenario.title,
+                status: "unbuilt",
+                reason: format!("no body runs it on a real backend yet; {reason}"),
+                seconds: 0.0,
+                clock_gap: 0.0,
+            },
+            Kind::NeedsLinux(reason) => Verdict {
+                id: scenario.id,
+                release: scenario.release,
+                title: scenario.title,
+                status: "needs-linux",
+                reason: reason.to_owned(),
+                seconds: 0.0,
+                clock_gap: 0.0,
+            },
+            Kind::Unbuilt(reason) => Verdict {
+                id: scenario.id,
+                release: scenario.release,
+                title: scenario.title,
+                status: "unbuilt",
+                reason: reason.to_owned(),
+                seconds: 0.0,
+                clock_gap: 0.0,
+            },
+            Kind::Run(body) => {
+                let (verdict, never_answered) = run_one(&scenario, body, slot.index);
+                hung = never_answered;
+                verdict
+            }
+            // Roll-ups were partitioned out before the workers.
+            Kind::After(_) => continue,
+        };
+        print_verdict(&verdict);
+        verdicts.lock().push(verdict);
+        // A scenario that never answered still holds its nodes, under its slot's
+        // names: over a real backend they are stopped, so it cannot load the host
+        // under the scenarios after it, and the worker keeps the slot. Where a node
+        // does not stop, the worker goes on in another slot, or stops.
+        if hung && crate::real::is_real() {
+            let index = slot.index;
+            crate::slot::abandon(scenario.id);
+            match crate::node::stop_slot_nodes(&crate::slot::names(index)) {
+                Ok(stopped) => println!(
+                    "slot {index}: stopped {stopped} nodes of {}, which never answered",
+                    scenario.id
+                ),
+                Err(left) => {
+                    println!("slot {index}: {left}");
+                    slot.leave();
+                    match crate::slot::claim(1, false) {
+                        Ok(mut more) if !more.is_empty() => slot = more.remove(0),
+                        Ok(_) | Err(_) => {
+                            println!(
+                                "a worker stops: slot {index} is left to a scenario that never answered, and no other is free"
+                            );
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Runs the catalog as the arguments select and exits.
 pub fn main(catalog: Vec<Scenario>) -> ! {
     let args = parse_args();
@@ -499,93 +598,25 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
     watch_clocks();
     println!("\nrunning {} tests", chosen.len() + rollups.len());
     let verdicts: Arc<Mutex<Vec<Verdict>>> = Arc::default();
-    let queue: Arc<Mutex<std::collections::VecDeque<Scenario>>> =
-        Arc::new(Mutex::new(chosen.into_iter().collect()));
+    let (apart, beside): (Vec<Scenario>, Vec<Scenario>) =
+        chosen.into_iter().partition(|scenario| scenario.apart);
+    let queue: Arc<Mutex<VecDeque<Scenario>>> = Arc::new(Mutex::new(beside.into_iter().collect()));
     let workers: Vec<_> = slots
         .into_iter()
         .map(|slot| {
             let queue = Arc::clone(&queue);
             let verdicts = Arc::clone(&verdicts);
-            std::thread::spawn(move || {
-                let mut slot = slot;
-                loop {
-                    let Some(scenario) = queue.lock().pop_front() else {
-                        break;
-                    };
-                    let mut hung = false;
-                    let verdict = match scenario.kind {
-                        // Over a real backend a scenario of a Linux/KVM host is one no body runs
-                        // yet, not one the run's host lacks.
-                        Kind::NeedsLinux(reason) if crate::real::is_real() => Verdict {
-                            id: scenario.id,
-                            release: scenario.release,
-                            title: scenario.title,
-                            status: "unbuilt",
-                            reason: format!("no body runs it on a real backend yet; {reason}"),
-                            seconds: 0.0,
-                            clock_gap: 0.0,
-                        },
-                        Kind::NeedsLinux(reason) => Verdict {
-                            id: scenario.id,
-                            release: scenario.release,
-                            title: scenario.title,
-                            status: "needs-linux",
-                            reason: reason.to_owned(),
-                            seconds: 0.0,
-                            clock_gap: 0.0,
-                        },
-                        Kind::Unbuilt(reason) => Verdict {
-                            id: scenario.id,
-                            release: scenario.release,
-                            title: scenario.title,
-                            status: "unbuilt",
-                            reason: reason.to_owned(),
-                            seconds: 0.0,
-                            clock_gap: 0.0,
-                        },
-                        Kind::Run(body) => {
-                            let (verdict, never_answered) = run_one(&scenario, body, slot.index);
-                            hung = never_answered;
-                            verdict
-                        }
-                        // Roll-ups were partitioned out before the workers.
-                        Kind::After(_) => continue,
-                    };
-                    print_verdict(&verdict);
-                    verdicts.lock().push(verdict);
-                    // A scenario that never answered still holds its nodes, under its slot's
-                    // names: over a real backend they are stopped, so it cannot load the host
-                    // under the scenarios after it, and the worker keeps the slot. Where a node
-                    // does not stop, the worker goes on in another slot, or stops.
-                    if hung && crate::real::is_real() {
-                        let index = slot.index;
-                        crate::slot::abandon(scenario.id);
-                        match crate::node::stop_slot_nodes(&crate::slot::names(index)) {
-                            Ok(stopped) => println!(
-                                "slot {index}: stopped {stopped} nodes of {}, which never answered",
-                                scenario.id
-                            ),
-                            Err(left) => {
-                                println!("slot {index}: {left}");
-                                slot.leave();
-                                match crate::slot::claim(1, false) {
-                                    Ok(mut more) if !more.is_empty() => slot = more.remove(0),
-                                    Ok(_) | Err(_) => {
-                                        println!(
-                                            "a worker stops: slot {index} is left to a scenario that never answered, and no other is free"
-                                        );
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            })
+            std::thread::spawn(move || work(slot, &queue, &verdicts))
         })
         .collect();
-    for worker in workers {
-        let _ = worker.join();
+    let mut free: Vec<_> = workers
+        .into_iter()
+        .filter_map(|worker| worker.join().ok().flatten())
+        .collect();
+    // Then the scenarios that stand alone, one after another.
+    queue.lock().extend(apart);
+    if let Some(slot) = free.pop() {
+        work(slot, &queue, &verdicts);
     }
     // Scenarios no worker could run: every worker's slot was left to a scenario that never
     // answered.

@@ -179,7 +179,8 @@ pub fn catalog() -> Vec<Scenario> {
             "A node holds a population that turns over: nothing it counts grows, and it ends as it began",
             crate::churn::one_node,
         )
-        .within(Duration::from_secs(300)),
+        .within(Duration::from_secs(300))
+        .apart(),
         Scenario::run(
             "r1.restart.unreached-kill-point",
             "R1",

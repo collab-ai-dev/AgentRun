@@ -28,7 +28,8 @@
 //! run with them holds fewer sandboxes for longer, and is judged by whether each slot turned over.
 //!
 //! The whole cell and its load are one process here, so the memory is that of all of them. It is
-//! judged from 16 minutes on, so a run under 27 says nothing of it.
+//! judged from 16 minutes on, so a run under 27 says nothing of it. The gauges are the process's
+//! too: another scenario's cell beside this one would count as growth, so none runs beside it.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
