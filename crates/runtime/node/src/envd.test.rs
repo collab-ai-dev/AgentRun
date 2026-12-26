@@ -304,18 +304,10 @@ fn the_daemon_s_start_is_named_supervised_and_never_restarted() {
         ]
     );
     assert_eq!(request.name.as_deref(), Some("e2b-envd"));
-    assert_eq!(
-        request
-            .env
-            .as_ref()
-            .and_then(|env| env.get("PATH"))
-            .map(String::as_str),
-        Some("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
-    );
-    assert_eq!(
-        request.env.as_ref().map(std::collections::BTreeMap::len),
-        Some(1)
-    );
+    let path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    let env = [("GOMAXPROCS", "2"), ("PATH", path)];
+    let env = env.map(|(name, value)| (name.to_owned(), value.to_owned()));
+    assert_eq!(request.env, Some(env.into()));
     assert_eq!(request.oom_score_adj, Some(-900));
     let supervision = request.supervision.clone().unwrap();
     assert_eq!(supervision.restart, Some(RestartPolicy::Never));

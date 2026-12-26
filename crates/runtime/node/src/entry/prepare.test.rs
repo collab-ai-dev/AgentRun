@@ -116,12 +116,21 @@ fn a_build_with_the_sdk_daemon_runs_one_command_through_it_before_it_settles() {
         .capture_startup(id, operation, None, false)
         .unwrap();
     let script = node.guest.script.lock();
-    let [(sandbox, port, credential, argv)] = script.sdk_commands.as_slice() else {
-        panic!("{:?}", script.sdk_commands);
+    let [(sandbox, port, credential, argv), compared @ ..] = script.sdk_commands.as_slice() else {
+        panic!("no command of the SDK");
     };
     assert_eq!((*sandbox, *port), (id, crate::envd::SDK_PORT));
     assert_eq!(credential.len(), 64);
     assert_eq!(argv, &["/bin/bash", "-l", "-c", "true"]);
+    // What the login profile costs: the same command five times with it and five times without.
+    let (login, plain) = compared.split_at(compared.len() / 2);
+    assert_eq!((login.len(), plain.len()), (5, 5));
+    assert!(login.iter().all(|(.., again)| again == argv));
+    assert!(
+        plain
+            .iter()
+            .all(|(.., plain)| plain == &["/bin/bash", "-c", "true"])
+    );
     // The settle's command alone ran as root: nothing was looked for.
     assert_eq!(script.commands.len(), 1);
 }

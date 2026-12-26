@@ -288,8 +288,8 @@ pub fn metadata_document(instance_id: &str, env_id: &str, credential: &EnvdCrede
     .to_string()
 }
 
-/// The daemon's start: by name, through the tools' shell, its output dropped, with the base
-/// `PATH`, a low OOM score, an HTTP liveness and no restart (the node replaces it).
+/// The daemon's start: by name, through the tools' shell, its output dropped, on two threads with
+/// the base `PATH`, a low OOM score, an HTTP liveness and no restart (the node replaces it).
 pub fn launch_request() -> ExecRequest {
     ExecRequest {
         argv: vec![
@@ -305,7 +305,12 @@ pub fn launch_request() -> ExecRequest {
             ),
         ],
         cwd: None,
-        env: Some(BTreeMap::from([("PATH".to_owned(), BASE_PATH.to_owned())])),
+        // Its commands get none of these but the path. Two threads run it: an idle daemon is
+        // smaller by a quarter, and with one a large file would keep its liveness waiting.
+        env: Some(BTreeMap::from([
+            ("GOMAXPROCS".to_owned(), "2".to_owned()),
+            ("PATH".to_owned(), BASE_PATH.to_owned()),
+        ])),
         run_as: None,
         confinement: None,
         name: Some(ENVD_NAME.to_owned()),

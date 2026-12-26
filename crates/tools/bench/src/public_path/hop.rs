@@ -4,6 +4,7 @@
 //!
 //! - `request`: a 2 KiB request with a browser's headers and a 1 KiB answer on kept client connections, by concurrency:
 //!   microseconds to the whole answer, and the processor time of each hop for a request.
+//! - `sdk`: the same as a file read of the E2B SDK, on the route of the sandbox's daemon, which owner ingress watches.
 //! - `up`, `down`: a WebSocket that moves bulk data one way, by the number of tunnels: MiB/s
 //!   together, and the processor time of each hop for a GiB.
 //! - `dial`: a connection to the owner and one small answer, in clear, over TLS with a session
@@ -21,7 +22,7 @@ use agentrun_bench::head::{Figures, Head, Metrics};
 use agentrun_bench::stats::{Summary, median};
 use agentrun_dp_ingress::{BodySlot, LentBody, OwnerClients, Sent};
 use bytes::Bytes;
-use cell::{Failure, Pki, PublicPath, on_this_host, placed, sandbox, target};
+use cell::{Failure, Pki, PublicPath, on_this_host, placed, sandbox, sdk_call, target};
 use clap::Parser;
 use futures_util::FutureExt;
 use http_body_util::{BodyExt, Empty, Full};
@@ -75,8 +76,8 @@ const CHUNK_BYTES: usize = 8 * 1024;
 #[derive(Debug, Parser)]
 #[command(name = "agentrun-bench-hop", version)]
 struct Flags {
-    /// The cases: `request`, `up`, `down`, `dial`.
-    #[arg(long, value_delimiter = ',', default_values_t = ["request", "up", "down", "dial"].map(str::to_owned))]
+    /// The cases: `request`, `sdk`, `up`, `down`, `dial`.
+    #[arg(long, value_delimiter = ',', default_values_t = ["request", "sdk", "up", "down", "dial"].map(str::to_owned))]
     cases: Vec<String>,
     /// The rounds; the cells of one round run one after the other.
     #[arg(long, default_value_t = 3)]
@@ -126,7 +127,7 @@ impl Figures for Cell {
         let name = |figure: &str| format!("{} {}/{}/{figure}", self.case, self.hop, self.at_once);
         let middle =
             |figure: fn(&Round) -> Option<f64>| median(self.rounds.iter().filter_map(figure));
-        let cpu = if matches!(self.case.as_str(), "request" | "dial") {
+        let cpu = if matches!(self.case.as_str(), "request" | "sdk" | "dial") {
             "us"
         } else {
             "ms/GiB"
@@ -280,25 +281,66 @@ async fn tunnel(
     Ok(())
 }
 
+/// What one request of a case is.
+#[derive(Clone)]
+struct Call {
+    method: &'static str,
+    path: String,
+    host: String,
+    headers: Vec<(&'static str, String)>,
+    body: Bytes,
+}
+
+impl Call {
+    fn of(case: &str) -> Result<Self, Failure> {
+        if case == "sdk" {
+            let (host, ticket) = sdk_call()?;
+            return Ok(Self {
+                method: "GET",
+                path: "/files?path=%2Fetc%2Fhosts&username=user".to_owned(),
+                host,
+                headers: vec![
+                    ("x-access-token", ticket),
+                    ("user-agent", "e2b-python-sdk/2.26.0".to_owned()),
+                    ("accept-encoding", "gzip, deflate".to_owned()),
+                    ("accept", "*/*".to_owned()),
+                ],
+                body: Bytes::new(),
+            });
+        }
+        Ok(Self {
+            method: "POST",
+            path: target("/")?,
+            host: "app".to_owned(),
+            headers: BROWSER_HEADERS
+                .map(|(name, value)| (name, value.to_owned()))
+                .into(),
+            body: Bytes::from(vec![b'b'; REQUEST_BYTES]),
+        })
+    }
+}
+
 /// `requests` requests one after the other on one kept connection; the microseconds of each.
-async fn requests(address: std::net::SocketAddr, requests: usize) -> Result<Vec<f64>, Failure> {
+async fn requests(
+    address: std::net::SocketAddr,
+    call: Call,
+    requests: usize,
+) -> Result<Vec<f64>, Failure> {
     let stream = TcpStream::connect(address).await?;
     stream.set_nodelay(true)?;
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake::<_, Full<Bytes>>(TokioIo::new(stream)).await?;
     tokio::spawn(connection);
-    let path = target("/")?;
-    let body = Bytes::from(vec![b'b'; REQUEST_BYTES]);
     let mut took = Vec::with_capacity(requests);
     for _ in 0..requests {
         let mut request = Request::builder()
-            .method("POST")
-            .uri(&path)
-            .header("host", "app");
-        for (name, value) in BROWSER_HEADERS {
-            request = request.header(name, value);
+            .method(call.method)
+            .uri(&call.path)
+            .header("host", &call.host);
+        for (name, value) in &call.headers {
+            request = request.header(*name, value);
         }
-        let request = request.body(Full::new(body.clone()))?;
+        let request = request.body(Full::new(call.body.clone()))?;
         let started = Instant::now();
         sender.ready().await?;
         let answer = sender.send_request(request).await?;
@@ -351,11 +393,12 @@ impl Bench {
 
     async fn round(&self, cell: &Cell, path: &PublicPath) -> Result<Round, Failure> {
         let at_once = cell.at_once.max(1);
-        if cell.case == "request" {
+        if matches!(cell.case.as_str(), "request" | "sdk") {
             let each = self.flags.requests.div_ceil(at_once);
+            let call = Call::of(&cell.case)?;
             let all = async {
                 let tasks: Vec<_> = (0..at_once)
-                    .map(|_| tokio::spawn(requests(path.address, each)))
+                    .map(|_| tokio::spawn(requests(path.address, call.clone(), each)))
                     .collect();
                 let mut took = Vec::with_capacity(each * at_once);
                 for task in tasks {
@@ -421,7 +464,7 @@ impl Bench {
         let mut cells = Vec::new();
         for case in &self.flags.cases {
             let hops: &[&'static str] = match case.as_str() {
-                "request" | "up" | "down" => &["cleartext", "tls"],
+                "request" | "sdk" | "up" | "down" => &["cleartext", "tls"],
                 "dial" => &["cleartext", "tls resumed", "tls full"],
                 other => return Err(format!("no case {other}").into()),
             };
@@ -445,7 +488,7 @@ impl Bench {
         let tls = placed(guest, Some(&pki), owner, ingress).await?;
         for path in [&clear, &tls] {
             // The connections are open and the code is warm before the first round.
-            requests(path.address, 200).await?;
+            requests(path.address, Call::of("request")?, 200).await?;
         }
         for _ in 0..self.flags.rounds.max(1) {
             for cell in &mut cells {
