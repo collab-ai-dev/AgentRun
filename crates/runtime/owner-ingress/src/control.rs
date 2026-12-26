@@ -3,6 +3,8 @@
 //! A newer management connection replaces the older one; what was queued on the older one is
 //! dropped with it. A message sent while no connection is open is not sent.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use agentrun_node_channel::ContractVersion;
 use agentrun_node_channel::net::v1 as wire;
 use parking_lot::Mutex;
@@ -17,6 +19,7 @@ pub const OUTBOUND_QUEUE: usize = 4_096;
 #[derive(Debug, Default)]
 pub struct ControlLink {
     current: Mutex<Option<(u64, mpsc::Sender<wire::FromNet>)>>,
+    withholds_drains: AtomicBool,
 }
 
 impl ControlLink {
@@ -42,6 +45,16 @@ impl ControlLink {
             return true;
         }
         false
+    }
+
+    /// While a predecessor still serves its last requests, this process does not say that a
+    /// sandbox's SDK route is drained: it cannot know.
+    pub(crate) fn withhold_drains(&self, withhold: bool) {
+        self.withholds_drains.store(withhold, Ordering::Release);
+    }
+
+    pub(crate) fn withholds_drains(&self) -> bool {
+        self.withholds_drains.load(Ordering::Acquire)
     }
 
     /// Whether a management connection is open.

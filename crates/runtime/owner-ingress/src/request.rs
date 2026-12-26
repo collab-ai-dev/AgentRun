@@ -76,6 +76,18 @@ pub struct Parsed {
     pub method: Method,
 }
 
+impl Parsed {
+    /// The path of a request to a guest's port, without its query; empty for another target.
+    pub(crate) fn guest_path(&self) -> &str {
+        match &self.target {
+            Target::Internal { path_and_query, .. } => {
+                path_and_query.split('?').next().unwrap_or_default()
+            }
+            _ => "",
+        }
+    }
+}
+
 /// The upgrade a request asks for: an HTTP/1.1 `GET` with `Connection: upgrade` and
 /// `Upgrade`, or an HTTP/2 extended CONNECT's `:protocol`.
 pub fn upgrade_of<B>(request: &Request<B>) -> Option<String> {

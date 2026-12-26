@@ -43,6 +43,7 @@ mod refresh;
 mod reload;
 mod request_log;
 pub mod route;
+mod sdk;
 mod server;
 mod streams;
 

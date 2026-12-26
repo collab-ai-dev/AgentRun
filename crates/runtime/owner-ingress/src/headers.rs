@@ -4,8 +4,8 @@
 //! metadata are stripped, hop-by-hop headers go, every header a client may claim its origin in
 //! goes, and `X-Forwarded-For`, `-Proto`, `-Host`, `X-Real-IP` and `Forwarded` are written anew.
 //! From the guest: hop-by-hop headers go with every header `Connection` names
-//! (except `Upgrade` on an upgrade), `Set-Cookie` and the owner's own marks go (a guest cannot
-//! speak for the node that serves it), and `Referrer-Policy: no-referrer` is added.
+//! (except `Upgrade` on an upgrade), `Set-Cookie` and every name of the platform go (a guest
+//! cannot speak for the node that serves it), and `Referrer-Policy: no-referrer` is added.
 
 use std::net::IpAddr;
 
@@ -24,6 +24,9 @@ pub const CAPABILITY_HEADER: &str = "x-agentrun-capability";
 
 /// The SDK daemon's credential header.
 pub const ACCESS_TOKEN_HEADER: &str = "x-access-token";
+
+/// The names that are the platform's own.
+const PLATFORM_PREFIX: &str = "x-agentrun-";
 
 const X_FORWARDED_FOR: &str = "x-forwarded-for";
 const X_FORWARDED_PROTO: &str = "x-forwarded-proto";
@@ -182,8 +185,14 @@ const ORIGIN_WIDE: [&str; 10] = [
 pub fn from_guest(headers: &mut HeaderMap, upgrade: bool, sdk: bool) {
     remove_hop_by_hop(headers, upgrade);
     headers.remove(SET_COOKIE);
-    headers.remove(NOT_HERE_HEADER);
-    headers.remove(NOT_SWITCHED_HEADER);
+    let platforms: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| name.as_str().starts_with(PLATFORM_PREFIX))
+        .cloned()
+        .collect();
+    for name in platforms {
+        headers.remove(name);
+    }
     for name in ORIGIN_WIDE {
         headers.remove(name);
     }

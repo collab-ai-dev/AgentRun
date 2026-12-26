@@ -202,6 +202,9 @@ answers `503 owner_unavailable`; it never reaches a client.
 | 503 | `route_closed` | yes | The SDK route is closed while the daemon starts; `Retry-After: 1` |
 | 504 | `outcome_unknown` | yes for `GET`, `HEAD`, `OPTIONS` and `TRACE`, with `Retry-After: 1`; no for every other method | The request went to the owner, or from the owner to the guest, and no answer head came: it may have run |
 
+On the SDK origin the public ingress says these errors in the SDK's words, with the native code beside
+([contracts/e2b-facade.md](e2b-facade.md#errors-on-the-sdk-origin)).
+
 **`owner_unavailable` says that nothing of the request reached a guest**, so every method may be sent again; a request that may have
 run is never answered with it. The SDK maps `outcome_unknown` to `operation_outcome_ambiguous`.
 

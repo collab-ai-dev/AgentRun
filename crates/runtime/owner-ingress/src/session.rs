@@ -13,6 +13,7 @@ use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::metrics::METRICS;
+use crate::sdk::SdkGate;
 
 /// The run a sandbox's sessions are bound to, and the token that ends them.
 #[derive(Debug)]
@@ -22,10 +23,12 @@ struct Binding {
 }
 
 /// The sessions of one sandbox: their count, the run they are bound to, their activity and the
-/// SDK route's requests in flight.
+/// SDK route's gate.
 #[derive(Debug)]
 pub(crate) struct SandboxSessions {
     open: AtomicU32,
+    /// The open ones that keep the sandbox busy.
+    busy: AtomicU32,
     /// Ends the sessions of every sandbox; each binding's token is a child of it.
     stop: CancellationToken,
     binding: Mutex<Binding>,
@@ -33,10 +36,8 @@ pub(crate) struct SandboxSessions {
     had_session: AtomicBool,
     /// When the last session closed, Unix seconds.
     last_closed: AtomicI64,
-    /// Requests forwarded on the SDK route and not yet answered whole.
-    pub(crate) sdk_in_flight: AtomicU32,
-    /// The epoch of a closed SDK route whose drained close is not yet acknowledged.
-    pub(crate) sdk_close_pending: Mutex<Option<u64>>,
+    /// The way to the sandbox's SDK daemon.
+    pub(crate) sdk: Arc<SdkGate>,
 }
 
 impl SandboxSessions {
@@ -44,6 +45,7 @@ impl SandboxSessions {
     pub(crate) fn new(run: Option<Run>, stop: &CancellationToken) -> Self {
         SandboxSessions {
             open: AtomicU32::new(0),
+            busy: AtomicU32::new(0),
             stop: stop.clone(),
             binding: Mutex::new(Binding {
                 run,
@@ -51,8 +53,7 @@ impl SandboxSessions {
             }),
             had_session: AtomicBool::new(false),
             last_closed: AtomicI64::new(0),
-            sdk_in_flight: AtomicU32::new(0),
-            sdk_close_pending: Mutex::new(None),
+            sdk: Arc::default(),
         }
     }
 
@@ -73,9 +74,12 @@ impl SandboxSessions {
 
     /// Ends every session: the route went.
     pub(crate) fn end(&self) {
-        let mut binding = self.binding.lock();
-        binding.ended.cancel();
-        binding.ended = self.stop.child_token();
+        {
+            let mut binding = self.binding.lock();
+            binding.ended.cancel();
+            binding.ended = self.stop.child_token();
+        }
+        self.sdk.state(None);
     }
 
     /// The token of `run`'s sessions. A binding of another run is drained first: the next
@@ -93,17 +97,18 @@ impl SandboxSessions {
     }
 
     /// The sessions open now.
+    #[cfg(test)]
     pub(crate) fn open(&self) -> u32 {
         self.open.load(Ordering::Acquire)
     }
 
-    /// The sandbox's activity: `None` if no session opened since the process started, else
-    /// busy (`Ok`) or idle since a Unix time (`Err`).
+    /// The sandbox's activity: `None` if no session that counts as one opened since the process
+    /// started, else busy (`Ok`) or idle since a Unix time (`Err`).
     pub(crate) fn activity(&self) -> Option<Result<(), i64>> {
         if !self.had_session.load(Ordering::Acquire) {
             return None;
         }
-        if self.open() > 0 {
+        if self.busy.load(Ordering::Acquire) > 0 {
             return Some(Ok(()));
         }
         Some(Err(self.last_closed.load(Ordering::Acquire)))
@@ -116,6 +121,15 @@ pub struct SessionLimits {
     node_open: AtomicU32,
     max_node: u32,
     max_sandbox: u32,
+}
+
+/// What a session says of its sandbox, beside the place it takes in both bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Counts {
+    /// The sandbox is in use.
+    Activity,
+    /// Nothing: a question about the sandbox does not keep it running.
+    Nothing,
 }
 
 /// Which bound refused a session.
@@ -147,6 +161,7 @@ impl SessionLimits {
         self: &Arc<Self>,
         sandbox: &Arc<SandboxSessions>,
         now_secs: i64,
+        counts: Counts,
     ) -> Result<SessionPermit, LimitHit> {
         if !take(&self.node_open, self.max_node) {
             return Err(LimitHit::Node);
@@ -155,13 +170,17 @@ impl SessionLimits {
             self.node_open.fetch_sub(1, Ordering::AcqRel);
             return Err(LimitHit::Sandbox);
         }
-        sandbox.had_session.store(true, Ordering::Release);
+        if counts == Counts::Activity {
+            sandbox.busy.fetch_add(1, Ordering::AcqRel);
+            sandbox.had_session.store(true, Ordering::Release);
+        }
         METRICS.sessions_open.inc();
         Ok(SessionPermit {
             limits: Arc::clone(self),
             sandbox: Arc::clone(sandbox),
             ended: None,
             opened_at: now_secs,
+            counts,
         })
     }
 }
@@ -183,6 +202,7 @@ pub struct SessionPermit {
     sandbox: Arc<SandboxSessions>,
     ended: Option<CancellationToken>,
     opened_at: i64,
+    counts: Counts,
 }
 
 impl SessionPermit {
@@ -205,10 +225,13 @@ impl SessionPermit {
 
 impl Drop for SessionPermit {
     fn drop(&mut self) {
-        self.sandbox.last_closed.store(
-            crate::clock::unix_secs().max(self.opened_at),
-            Ordering::Release,
-        );
+        if self.counts == Counts::Activity {
+            self.sandbox.last_closed.store(
+                crate::clock::unix_secs().max(self.opened_at),
+                Ordering::Release,
+            );
+            self.sandbox.busy.fetch_sub(1, Ordering::AcqRel);
+        }
         self.sandbox.open.fetch_sub(1, Ordering::AcqRel);
         self.limits.node_open.fetch_sub(1, Ordering::AcqRel);
         METRICS.sessions_open.dec();

@@ -371,20 +371,32 @@ fn the_route_row_of_an_envd_sandbox_carries_its_sdk_route() {
 #[test]
 fn a_closed_sdk_route_is_drained_once_the_owner_acknowledges_its_epoch() {
     let node = FakeNode::new();
-    let plane = NetPlane::new(node.dir.path(), Arc::new(KeptLink::default()));
-    let id = crate::testing::sandbox();
+    let plane = Arc::new(NetPlane::new(
+        node.dir.path(),
+        Arc::new(KeptLink::default()),
+    ));
+    node.engine()
+        .store()
+        .observe(Arc::clone(&plane) as Arc<dyn RowObserver>);
+    let id = node.create();
     let deadline = || Instant::now() + Duration::from_millis(50);
     assert!(!plane.sdk_drained(id, 2, deadline()));
-    plane.sdk_closed(&wire::SdkClosed {
+    let closed = wire::SdkClosed {
         sandbox_id: id.to_string(),
         epoch: 2,
-    });
+    };
+    plane.sdk_closed(&closed);
     assert!(plane.sdk_drained(id, 2, deadline()));
     assert!(
         plane.sdk_drained(id, 1, deadline()),
         "an earlier epoch drained before"
     );
     assert!(!plane.sdk_drained(id, 3, deadline()));
+
+    // The sandbox goes while its route drains: what the owner says after that is not kept.
+    node.engine().kill(id, crate::testing::mutation()).unwrap();
+    plane.sdk_closed(&closed);
+    assert!(plane.sdk_drained.lock().is_empty());
 }
 
 #[test]

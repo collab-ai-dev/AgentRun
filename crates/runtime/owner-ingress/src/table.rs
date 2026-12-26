@@ -16,6 +16,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::control::ControlLink;
 use crate::metrics::{METRICS, WaitOutcome};
 use crate::route::{Meets, Route};
 use crate::session::SandboxSessions;
@@ -179,6 +180,8 @@ impl RouteTable {
                     Arc::new(SandboxSessions::new(route.run, &self.stop))
                 }
             };
+            // Before the slot is there to be read: whoever finds this route finds its gate.
+            sessions.sdk.state(Some(&route));
             slots.insert(
                 route.sandbox_id,
                 Slot {
@@ -234,6 +237,7 @@ impl RouteTable {
                         }
                         None => Arc::new(SandboxSessions::new(route.run, &self.stop)),
                     };
+                    sessions.sdk.state(Some(&route));
                     let route = Arc::new(route);
                     stated.push((Arc::clone(&route), Arc::clone(&sessions)));
                     next.insert(route.sandbox_id, Slot { route, sessions });
@@ -272,6 +276,20 @@ impl RouteTable {
             routes.extend(slots.values().map(|slot| Arc::clone(&slot.route)));
         }
         routes
+    }
+
+    /// Acknowledges each closed SDK route that is drained and whose control process does not
+    /// know it yet.
+    pub(crate) fn acknowledge_drained(&self, link: &ControlLink) {
+        for shard in self.shards.iter() {
+            let slots = shard
+                .slots
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (sandbox, slot) in slots.iter() {
+                slot.sessions.sdk.acknowledge(*sandbox, link);
+            }
+        }
     }
 
     /// The activity of every routed sandbox that had a session since the process started:

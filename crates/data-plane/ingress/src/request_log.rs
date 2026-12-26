@@ -46,6 +46,11 @@ impl RequestLine {
     pub(crate) fn routed(&mut self, route: &Route) {
         self.route = Some((route.origin, route.sandbox, route.port));
     }
+
+    /// The port the request named, once it was read.
+    pub(crate) fn port(&self) -> Option<u16> {
+        self.route.map(|(_, _, port)| port)
+    }
 }
 
 /// The fields of a request's line, at the level of the macro.

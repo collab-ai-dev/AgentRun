@@ -8,6 +8,7 @@ mod answers;
 #[path = "../../src/public_path/cell.rs"]
 mod cell;
 mod drill;
+mod sdk;
 
 use cell::{Guest, Pki, PublicPath, ingress_example, placed};
 use futures_util::{FutureExt, SinkExt, StreamExt};

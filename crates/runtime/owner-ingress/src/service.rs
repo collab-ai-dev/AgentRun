@@ -4,9 +4,11 @@
 //! 2. `not_here` for a sandbox the table does not hold, before the body is read, the sandbox
 //!    woken or a session reserved.
 //! 3. A route on its way to running is waited for, then checked again.
-//! 4. Forwarded metadata is opened and stripped.
+//! 4. Forwarded metadata is opened and stripped, and a call on the SDK route is checked as
+//!    such: a request that is refused anyway wakes nothing.
 //! 5. A session is reserved within the sandbox's and the node's bounds.
-//! 6. A paused sandbox is woken.
+//! 6. A paused sandbox is woken, a closed SDK route waited for. The route of the run that is
+//!    reached then decides, and a call on the SDK route takes its pass there.
 //! 7. The session is bound to its run and the guest dialled.
 //! 8. Bytes are relayed.
 
@@ -14,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_error::DataPlaneCode;
+use agentrun_guest_wire::ForwardRefusal;
 use agentrun_identity::SandboxId;
 use agentrun_relay::{STREAM_IDLE_HEADER, STREAM_IDLE_SECS, StallBounds, StallTable};
 use agentrun_telemetry::{InboundId, REQUEST_ID_HEADER, request_id_from_header};
@@ -37,7 +40,7 @@ use crate::refusal::{Refusal, RefusalReason};
 use crate::relay::{Ends, Liveness};
 use crate::request::{Parsed, Target};
 use crate::route::{Meets, Route};
-use crate::session::{LimitHit, SessionLimits, SessionPermit};
+use crate::session::{Counts, LimitHit, SessionLimits, SessionPermit};
 use crate::table::{Lookup, RouteTable, Slot};
 use crate::wake::Wakes;
 use crate::{forward as forwarding, request, sdk};
@@ -203,7 +206,6 @@ impl<D: GuestDial> Ingress<D> {
         // 2 and 3. The route, waited for while it is on its way to running.
         let deadline = Instant::now() + self.config.handshake_timeout;
         let slot = self.settle(&parsed, deadline).await?;
-        let wake = admit_state(&slot.route, &parsed.target)?;
 
         // 4. Forwarded metadata, and the SDK route's own checks.
         let forwarded = match &parsed.target {
@@ -223,39 +225,16 @@ impl<D: GuestDial> Ingress<D> {
             )?),
             _ => None,
         };
-        let sdk_route = match (&parsed.target, &slot.route.sdk) {
-            (
-                Target::Internal {
-                    port,
-                    path_and_query,
-                },
-                Some(sdk),
-            ) if sdk.port == *port => {
-                if sdk.is_closed() {
-                    return Err(Refusal::code(
-                        DataPlaneCode::RouteClosed,
-                        RefusalReason::Guest,
-                        "the SDK route is closed while its daemon starts",
-                    ));
-                }
-                let path = path_and_query.split('?').next().unwrap_or_default();
-                sdk::check(
-                    &parsed.method,
-                    path,
-                    request.headers(),
-                    parsed.upgrade.is_some(),
-                )?;
-                Some(sdk.clone())
-            }
-            (Target::Port(port), Some(sdk)) if sdk.port == *port => {
-                return Err(Refusal::code(
-                    DataPlaneCode::CapabilityScopeDenied,
-                    RefusalReason::Request,
-                    "the SDK daemon's port is reached through the SDK route only",
-                ));
-            }
-            _ => None,
-        };
+        let sdk_call = is_sdk_call(&parsed, &slot.route, request.headers())?;
+        let asks_health = sdk_call && sdk::asks_health(&parsed.method, parsed.guest_path());
+        let paused = admit_state(&slot.route, &parsed.target)?.is_some();
+        if paused && asks_health {
+            return Err(Refusal::code(
+                DataPlaneCode::ExplicitResumeRequired,
+                RefusalReason::State,
+                "the sandbox is paused, and a question about its health does not wake it",
+            ));
+        }
 
         let port_idle = match parsed.target {
             Target::Port(_) => self.port_idle(request.headers())?,
@@ -268,32 +247,31 @@ impl<D: GuestDial> Ingress<D> {
         }
 
         // 5. A session.
-        let mut permit = self.limits.reserve(&slot.sessions, now).map_err(|hit| {
-            Refusal::code(
-                DataPlaneCode::ConnectionLimit,
-                RefusalReason::Limit,
-                match hit {
-                    LimitHit::Node => "the node's connection bound is reached",
-                    LimitHit::Sandbox => "the sandbox's connection bound is reached",
-                },
-            )
-        })?;
+        let counts = if asks_health {
+            Counts::Nothing
+        } else {
+            Counts::Activity
+        };
+        let mut permit = self
+            .limits
+            .reserve(&slot.sessions, now, counts)
+            .map_err(|hit| {
+                Refusal::code(
+                    DataPlaneCode::ConnectionLimit,
+                    RefusalReason::Limit,
+                    match hit {
+                        LimitHit::Node => "the node's connection bound is reached",
+                        LimitHit::Sandbox => "the sandbox's connection bound is reached",
+                    },
+                )
+            })?;
 
-        // 6. Wake.
-        let slot = match wake {
-            None => slot,
-            Some(run) => {
-                self.wakes.wake(&self.link, parsed.sandbox_id, run).await?;
-                let deadline = Instant::now() + self.config.handshake_timeout;
-                let slot = self.settle(&parsed, deadline).await?;
-                if admit_state(&slot.route, &parsed.target)?.is_some() {
-                    return Err(Refusal::unavailable(
-                        RefusalReason::State,
-                        "the sandbox is still paused after its resume",
-                    ));
-                }
-                slot
-            }
+        // 6. The guest, awake and with its SDK route open. What was read before is old from here.
+        let (slot, pass) = if paused || sdk_call {
+            self.reach(&parsed, request.headers(), slot, sdk_call)
+                .await?
+        } else {
+            (slot, None)
         };
 
         // 7. Bind and dial; 8. relay.
@@ -342,14 +320,12 @@ impl<D: GuestDial> Ingress<D> {
                 port,
                 path_and_query,
             } => {
-                let guest = self.dial_forward(&route, port).await?;
-                let flight = sdk_route.as_ref().map(|_| {
-                    sdk::SdkFlight::start(
-                        Arc::clone(&slot.sessions),
-                        Arc::clone(&route),
-                        Arc::clone(&self.link),
-                    )
-                });
+                let closed = pass.as_ref().map(sdk::SdkPass::closed);
+                let guest = tokio::select! {
+                    biased;
+                    () = ended(closed.as_ref()) => return Err(sdk::route_closed()),
+                    guest = self.dial_forward(&route, port) => guest?,
+                };
                 crate::exchange::exchange(
                     self,
                     request,
@@ -360,8 +336,7 @@ impl<D: GuestDial> Ingress<D> {
                         port,
                         path_and_query: &path_and_query,
                         forwarded: forwarded.as_ref(),
-                        sdk: sdk_route.as_ref(),
-                        flight,
+                        pass,
                     },
                 )
                 .await
@@ -369,6 +344,60 @@ impl<D: GuestDial> Ingress<D> {
             Target::Screen | Target::Pointer => {
                 Err(Refusal::invalid("a desktop route takes no session"))
             }
+        }
+    }
+
+    /// Step 6: the slot of the run that is reached, a paused sandbox woken once, and on the SDK
+    /// route the pass to the daemon of that run, a closed route waited for. Each turn looks at the
+    /// route again: while a request waits, its sandbox may pause, end or start another daemon.
+    async fn reach(
+        &self,
+        parsed: &Parsed,
+        headers: &HeaderMap,
+        mut slot: Slot,
+        sdk_call: bool,
+    ) -> Result<(Slot, Option<sdk::SdkPass>), Refusal> {
+        let mut woken = false;
+        let mut waiting: Option<sdk::Waiting> = None;
+        loop {
+            let gate = Arc::clone(&slot.sessions.sdk);
+            let mut changed = std::pin::pin!(gate.changed());
+            changed.as_mut().enable();
+            let deadline = Instant::now() + self.config.handshake_timeout;
+            slot = self.settle(parsed, deadline).await?;
+            if !Arc::ptr_eq(&gate, &slot.sessions.sdk) {
+                continue;
+            }
+            if let Some(run) = admit_state(&slot.route, &parsed.target)? {
+                if woken {
+                    return Err(Refusal::unavailable(
+                        RefusalReason::State,
+                        "the sandbox is still paused after its resume",
+                    ));
+                }
+                woken = true;
+                self.wakes.wake(&self.link, parsed.sandbox_id, run).await?;
+                continue;
+            }
+            if !is_sdk_call(parsed, &slot.route, headers)? {
+                // The run that woke has no daemon there: whatever listens is not the SDK's.
+                return if sdk_call {
+                    Err(sdk::route_closed())
+                } else {
+                    Ok((slot, None))
+                };
+            }
+            if let Some(pass) = gate.enter(&slot.route, &self.link) {
+                return Ok((slot, Some(pass)));
+            }
+            let place = match waiting.take() {
+                Some(place) => place,
+                None => gate.wait().ok_or_else(sdk::route_closed)?,
+            };
+            if tokio::time::timeout_at(place.until, changed).await.is_err() {
+                return Err(sdk::route_closed());
+            }
+            waiting = Some(place);
         }
     }
 
@@ -431,15 +460,52 @@ impl<D: GuestDial> Ingress<D> {
             tokio::time::timeout(self.config.handshake_timeout, forward(&mut stream, port)).await;
         match answer {
             Ok(Ok(Forwarded::Ok)) => Ok(stream),
-            Ok(Ok(Forwarded::Refused(code))) => Err(Refusal::unavailable(
-                RefusalReason::Guest,
-                format!("the guest port refused the forward: {code}"),
-            )),
+            Ok(Ok(Forwarded::Refused(code))) => {
+                let message = format!("the guest port refused the forward: {code}");
+                Err(if code == ForwardRefusal::GuestPortRefused.as_str() {
+                    Refusal::port_closed(message)
+                } else {
+                    Refusal::unavailable(RefusalReason::Guest, message)
+                })
+            }
             Ok(Err(_)) | Err(_) => Err(Refusal::unavailable(
                 RefusalReason::Guest,
                 "the guest's forwarder did not answer",
             )),
         }
+    }
+}
+
+/// Whether the request is a call on the SDK route of `route`: then it is one the route admits by
+/// its method, path and headers. The daemon's port has no other way in.
+fn is_sdk_call(parsed: &Parsed, route: &Route, headers: &HeaderMap) -> Result<bool, Refusal> {
+    let Some(sdk) = &route.sdk else {
+        return Ok(false);
+    };
+    match &parsed.target {
+        Target::Internal { port, .. } if *port == sdk.port => {
+            sdk::check(
+                &parsed.method,
+                parsed.guest_path(),
+                headers,
+                parsed.upgrade.is_some(),
+            )?;
+            Ok(true)
+        }
+        Target::Port(port) if *port == sdk.port => Err(Refusal::code(
+            DataPlaneCode::CapabilityScopeDenied,
+            RefusalReason::Request,
+            "the SDK daemon's port is reached through the SDK route only",
+        )),
+        _ => Ok(false),
+    }
+}
+
+/// The end of `token`; for ever without one.
+pub(crate) async fn ended(token: Option<&CancellationToken>) {
+    match token {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending().await,
     }
 }
 

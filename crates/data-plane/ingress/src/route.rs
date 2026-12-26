@@ -342,9 +342,14 @@ pub fn ticket(route: &Route, headers: &HeaderMap) -> Result<String, RequestError
         },
         IngressOrigin::Sdk => {
             let mut tokens = headers.get_all(ACCESS_TOKEN_HEADER).iter();
-            let token = tokens
-                .next()
-                .ok_or_else(|| crate::error::NoTicketSnafu.build())?;
+            let Some(token) = tokens.next() else {
+                return if is_signed_file(&route.guest_path) {
+                    // The SDK signs with the token it holds, which is no daemon's credential.
+                    crate::error::SignedUrlSnafu.fail()
+                } else {
+                    crate::error::NoTicketSnafu.fail()
+                };
+            };
             if tokens.next().is_some() {
                 return Err(malformed("X-Access-Token is given more than once"));
             }
@@ -354,6 +359,13 @@ pub fn ticket(route: &Route, headers: &HeaderMap) -> Result<String, RequestError
                 .map_err(|_| malformed("X-Access-Token is not text"))
         }
     }
+}
+
+/// Whether a guest's path is a file URL the SDK signed for a caller without its token.
+fn is_signed_file(guest_path: &str) -> bool {
+    guest_path
+        .strip_prefix("/files?")
+        .is_some_and(|query| query.split('&').any(|pair| pair.starts_with("signature=")))
 }
 
 /// The `Set-Cookie` value that keeps a `cap` query's ticket for its route.

@@ -127,6 +127,7 @@ fn forwarded_quotes_ipv6_and_non_tokens() {
 fn from_the_guest_cookies_markers_and_hop_by_hop_go_and_referrer_policy_comes() {
     let mut headers = map(&[
         ("set-cookie", "a=b"),
+        ("x-agentrun-refused", "gone"),
         ("x-agentrun-owner-not-here", "1"),
         ("connection", "close, x-internal"),
         ("x-internal", "1"),
@@ -139,6 +140,7 @@ fn from_the_guest_cookies_markers_and_hop_by_hop_go_and_referrer_policy_comes() 
     for gone in [
         "set-cookie",
         "x-agentrun-owner-not-here",
+        "x-agentrun-refused",
         "connection",
         "x-internal",
         "transfer-encoding",

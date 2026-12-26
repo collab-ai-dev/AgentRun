@@ -8,7 +8,7 @@ use std::fmt;
 
 use agentrun_error::{BodyCode, DataPlaneCode, ErrorBody};
 use agentrun_identity::RequestId;
-use agentrun_relay::NOT_HERE_HEADER;
+use agentrun_relay::{NOT_HERE_HEADER, PORT_CLOSED, REFUSED_HEADER};
 use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HeaderValue, RETRY_AFTER};
 use http::{Method, Response, StatusCode};
@@ -49,6 +49,7 @@ pub struct Refusal {
     retry_after_secs: Option<u32>,
     reason: RefusalReason,
     safe_method: bool,
+    port_closed: bool,
 }
 
 impl Refusal {
@@ -64,6 +65,7 @@ impl Refusal {
             retry_after_secs: code.fixed_retry_after_secs(),
             reason,
             safe_method: false,
+            port_closed: false,
         }
     }
 
@@ -75,6 +77,7 @@ impl Refusal {
             retry_after_secs: None,
             reason: RefusalReason::Route,
             safe_method: false,
+            port_closed: false,
         }
     }
 
@@ -90,6 +93,14 @@ impl Refusal {
     /// `503 owner_unavailable`, `Retry-After: 1`.
     pub fn unavailable(reason: RefusalReason, message: impl Into<Cow<'static, str>>) -> Self {
         Refusal::code(DataPlaneCode::OwnerUnavailable, reason, message)
+    }
+
+    /// `503 owner_unavailable` of a guest that runs with nothing listening on the port.
+    pub fn port_closed(message: impl Into<Cow<'static, str>>) -> Self {
+        Refusal {
+            port_closed: true,
+            ..Refusal::unavailable(RefusalReason::Guest, message)
+        }
     }
 
     /// `504 outcome_unknown`: the request went to the guest, which may have acted on it, and no
@@ -180,8 +191,14 @@ impl Refusal {
         let mut response = Response::new(full(body));
         *response.status_mut() = status;
         let headers = response.headers_mut();
-        if let Answer::Code(_) = self.answer {
+        if let Answer::Code(code) = self.answer {
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            let mark = if self.port_closed {
+                PORT_CLOSED
+            } else {
+                code.as_str()
+            };
+            headers.insert(REFUSED_HEADER, HeaderValue::from_static(mark));
         }
         if let Some(secs) = self.retry_after_secs {
             headers.insert(RETRY_AFTER, HeaderValue::from(secs));

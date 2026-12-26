@@ -33,6 +33,10 @@ pub(crate) struct FakeGuest {
     pub(crate) refuse: Option<&'static str>,
     pub(crate) unreachable: bool,
     pub(crate) dials: Arc<AtomicUsize>,
+    /// Holds every dial back until it has a permit.
+    pub(crate) hold: Option<Arc<tokio::sync::Semaphore>>,
+    /// The path and the daemon's credential of each request that reached the guest.
+    pub(crate) reached: Arc<parking_lot::Mutex<Vec<(String, String)>>>,
 }
 
 impl GuestDial for FakeGuest {
@@ -43,8 +47,16 @@ impl GuestDial for FakeGuest {
         if self.unreachable {
             return Err(io::ErrorKind::ConnectionRefused.into());
         }
+        if let Some(hold) = &self.hold {
+            hold.acquire().await.unwrap().forget();
+        }
         let (host, guest) = duplex(64 * 1024);
-        tokio::spawn(guest_side(guest, port, self.refuse));
+        tokio::spawn(guest_side(
+            guest,
+            port,
+            self.refuse,
+            Arc::clone(&self.reached),
+        ));
         Ok(host)
     }
 }
@@ -72,7 +84,12 @@ fn endless(flood: bool) -> GuestBody {
     body.boxed()
 }
 
-async fn guest_side(mut stream: DuplexStream, port: u32, refuse: Option<&'static str>) {
+async fn guest_side(
+    mut stream: DuplexStream,
+    port: u32,
+    refuse: Option<&'static str>,
+    reached: Arc<parking_lot::Mutex<Vec<(String, String)>>>,
+) {
     if port == AGENT_PORT {
         let mut buffer = [0u8; 1024];
         while let Ok(read) = stream.read(&mut buffer).await {
@@ -102,77 +119,89 @@ async fn guest_side(mut stream: DuplexStream, port: u32, refuse: Option<&'static
         return;
     }
     let _ = stream.write_all(b"OK\n").await;
-    let service = service_fn(|mut request: Request<hyper::body::Incoming>| async move {
-        if request.uri().path() == "/ws" {
-            let key = request.headers()["sec-websocket-key"].clone();
-            let version = request.headers()["sec-websocket-version"].clone();
-            let upgrade = hyper::upgrade::on(&mut request);
-            tokio::spawn(async move {
-                if let Ok(upgraded) = upgrade.await {
-                    let mut io = TokioIo::new(upgraded);
-                    let mut buffer = [0u8; 64];
-                    while let Ok(read) = io.read(&mut buffer).await {
-                        if read == 0 || io.write_all(&buffer[..read]).await.is_err() {
-                            break;
+    let service = service_fn(|mut request: Request<hyper::body::Incoming>| {
+        let credential = request.headers().get("x-access-token");
+        let credential = credential.map(|value| value.to_str().unwrap().to_owned());
+        reached.lock().push((
+            request.uri().path().to_owned(),
+            credential.unwrap_or_default(),
+        ));
+        async move {
+            if request.uri().path() == "/ws" {
+                let key = request.headers()["sec-websocket-key"].clone();
+                let version = request.headers()["sec-websocket-version"].clone();
+                let upgrade = hyper::upgrade::on(&mut request);
+                tokio::spawn(async move {
+                    if let Ok(upgraded) = upgrade.await {
+                        let mut io = TokioIo::new(upgraded);
+                        let mut buffer = [0u8; 64];
+                        while let Ok(read) = io.read(&mut buffer).await {
+                            if read == 0 || io.write_all(&buffer[..read]).await.is_err() {
+                                break;
+                            }
                         }
                     }
+                });
+                let response = Response::builder()
+                    .status(StatusCode::SWITCHING_PROTOCOLS)
+                    .header("connection", "upgrade")
+                    .header("upgrade", "websocket")
+                    .header(
+                        "sec-websocket-accept",
+                        if key == "dGhlIHNhbXBsZSBub25jZQ==" {
+                            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+                        } else {
+                            "an answer to another key"
+                        },
+                    )
+                    .header("sec-websocket-protocol", "chat")
+                    .header("x-seen-version", version)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+                return Ok::<_, io::Error>(response.map(whole));
+            }
+            match request.uri().path() {
+                "/never" => return std::future::pending().await,
+                "/hangup" => return Err(io::ErrorKind::ConnectionReset.into()),
+                "/process.Process/List" => return std::future::pending().await,
+                path @ ("/quiet"
+                | "/flood"
+                | "/process.Process/Start"
+                | "/process.Process/Connect") => {
+                    let flood = matches!(path, "/flood" | "/process.Process/Connect");
+                    return Ok(Response::new(endless(flood)));
                 }
-            });
+                "/http10" => {
+                    let mut response = Response::new(whole(Full::new(Bytes::from("of 1.0"))));
+                    *response.version_mut() = http::Version::HTTP_10;
+                    return Ok(response);
+                }
+                _ => {}
+            }
+            let mut seen = String::new();
+            seen.push_str(&format!("{} {}\n", request.method(), request.uri()));
+            let mut names: Vec<_> = request.headers().iter().collect();
+            names.sort_by_key(|(name, _)| name.as_str().to_owned());
+            for (name, value) in names {
+                seen.push_str(&format!("{}: {}\n", name, value.to_str().unwrap_or("?")));
+            }
+            let body = request
+                .into_body()
+                .collect()
+                .await
+                .map(|b| b.to_bytes())
+                .unwrap_or_default();
+            seen.push_str(&format!("body: {}\n", String::from_utf8_lossy(&body)));
             let response = Response::builder()
-                .status(StatusCode::SWITCHING_PROTOCOLS)
-                .header("connection", "upgrade")
-                .header("upgrade", "websocket")
-                .header(
-                    "sec-websocket-accept",
-                    if key == "dGhlIHNhbXBsZSBub25jZQ==" {
-                        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
-                    } else {
-                        "an answer to another key"
-                    },
-                )
-                .header("sec-websocket-protocol", "chat")
-                .header("x-seen-version", version)
-                .body(Full::new(Bytes::new()))
+                .header("set-cookie", "session=1")
+                .header("x-agentrun-owner-not-here", "1")
+                .header("x-access-token", "daemon-secret")
+                .header("connection", "x-hidden")
+                .header("x-hidden", "1")
+                .body(whole(Full::new(Bytes::from(seen))))
                 .unwrap();
-            return Ok::<_, io::Error>(response.map(whole));
+            Ok(response)
         }
-        match request.uri().path() {
-            "/never" => return std::future::pending().await,
-            "/hangup" => return Err(io::ErrorKind::ConnectionReset.into()),
-            path @ ("/quiet" | "/flood") => {
-                let flood = path == "/flood";
-                return Ok(Response::new(endless(flood)));
-            }
-            "/http10" => {
-                let mut response = Response::new(whole(Full::new(Bytes::from("of 1.0"))));
-                *response.version_mut() = http::Version::HTTP_10;
-                return Ok(response);
-            }
-            _ => {}
-        }
-        let mut seen = String::new();
-        seen.push_str(&format!("{} {}\n", request.method(), request.uri()));
-        let mut names: Vec<_> = request.headers().iter().collect();
-        names.sort_by_key(|(name, _)| name.as_str().to_owned());
-        for (name, value) in names {
-            seen.push_str(&format!("{}: {}\n", name, value.to_str().unwrap_or("?")));
-        }
-        let body = request
-            .into_body()
-            .collect()
-            .await
-            .map(|b| b.to_bytes())
-            .unwrap_or_default();
-        seen.push_str(&format!("body: {}\n", String::from_utf8_lossy(&body)));
-        let response = Response::builder()
-            .header("set-cookie", "session=1")
-            .header("x-agentrun-owner-not-here", "1")
-            .header("x-access-token", "daemon-secret")
-            .header("connection", "x-hidden")
-            .header("x-hidden", "1")
-            .body(whole(Full::new(Bytes::from(seen))))
-            .unwrap();
-        Ok(response)
     });
     let _ = hyper::server::conn::http1::Builder::new()
         .serve_connection(TokioIo::new(stream), service)
@@ -272,7 +301,7 @@ fn sealed_request(
         .unwrap()
 }
 
-async fn code_of(
+pub(crate) async fn code_of(
     response: Response<crate::body::Body>,
 ) -> (StatusCode, Option<String>, http::HeaderMap) {
     let (parts, body) = response.into_parts();
@@ -283,7 +312,9 @@ async fn code_of(
     (parts.status, code, parts.headers)
 }
 
-async fn text_of(response: Response<crate::body::Body>) -> (StatusCode, http::HeaderMap, String) {
+pub(crate) async fn text_of(
+    response: Response<crate::body::Body>,
+) -> (StatusCode, http::HeaderMap, String) {
     let (parts, body) = response.into_parts();
     let bytes = body.collect().await.unwrap().to_bytes();
     (
@@ -294,7 +325,7 @@ async fn text_of(response: Response<crate::body::Body>) -> (StatusCode, http::He
 }
 
 /// Waits until no session is open: the task that talks to the guest gives it back.
-async fn no_session(h: &Harness) {
+pub(crate) async fn no_session(h: &Harness) {
     for _ in 0..200 {
         if h.ingress.limits.open() == 0 {
             return;
@@ -304,7 +335,7 @@ async fn no_session(h: &Harness) {
     panic!("{} sessions are still open", h.ingress.limits.open());
 }
 
-fn state(h: &Harness, routes: Vec<crate::route::Route>) {
+pub(crate) fn state(h: &Harness, routes: Vec<crate::route::Route>) {
     h.ingress.table.restate(routes);
 }
 
@@ -569,7 +600,7 @@ async fn a_paused_sandbox_is_woken_and_then_reached() {
     assert_eq!(request.await.unwrap().status(), StatusCode::OK);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_sdk_route_admits_its_calls_and_holds_the_daemon_credential() {
     let h = harness();
     let mut route = running(sandbox(1), run(1, 1));
@@ -585,7 +616,7 @@ async fn the_sdk_route_admits_its_calls_and_holds_the_daemon_credential() {
         .handle(forwarded_request(
             &token,
             49_983,
-            "/process.Process/Start",
+            "/filesystem.Filesystem/Stat",
             Method::POST,
         ))
         .await;
@@ -615,7 +646,7 @@ async fn the_sdk_route_admits_its_calls_and_holds_the_daemon_credential() {
     let dials = h.ingress.dial.dials.load(Ordering::SeqCst);
     let (status, code, headers) = code_of(
         Arc::clone(&h.ingress)
-            .handle(forwarded_request(&token, 49_983, "/health", Method::GET))
+            .handle(forwarded_request(&token, 49_983, "/files", Method::GET))
             .await,
     )
     .await;
@@ -656,7 +687,7 @@ async fn a_guest_port_that_refuses_answers_503() {
     );
     state(&h, vec![running(sandbox(1), run(1, 1))]);
     let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
-    let (status, code, _) = code_of(
+    let (status, code, headers) = code_of(
         Arc::clone(&h.ingress)
             .handle(forwarded_request(&token, 8080, "/", Method::GET))
             .await,
@@ -666,6 +697,7 @@ async fn a_guest_port_that_refuses_answers_503() {
         (status, code.as_deref()),
         (StatusCode::SERVICE_UNAVAILABLE, Some("owner_unavailable"))
     );
+    assert_eq!(headers["x-agentrun-refused"], "port_closed");
 
     let unreachable = harness_with(
         IngressConfig::default(),
@@ -676,7 +708,7 @@ async fn a_guest_port_that_refuses_answers_503() {
     );
     state(&unreachable, vec![running(sandbox(1), run(1, 1))]);
     let token = connect_ticket(&unreachable.issuer, sandbox(1));
-    let (status, code, _) = code_of(
+    let (status, code, headers) = code_of(
         Arc::clone(&unreachable.ingress)
             .handle(agent_request(&token))
             .await,
@@ -686,6 +718,7 @@ async fn a_guest_port_that_refuses_answers_503() {
         (status, code.as_deref()),
         (StatusCode::SERVICE_UNAVAILABLE, Some("owner_unavailable"))
     );
+    assert_eq!(headers["x-agentrun-refused"], "owner_unavailable");
 }
 
 #[tokio::test]

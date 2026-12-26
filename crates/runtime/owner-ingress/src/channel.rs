@@ -34,7 +34,6 @@ use crate::error::{
 use crate::guest::GuestDial;
 use crate::metrics::METRICS;
 use crate::route::Route;
-use crate::sdk;
 use crate::service::Ingress;
 
 /// How often the process beats.
@@ -209,7 +208,11 @@ impl<D: GuestDial> ChannelServer<D> {
                     Some(message) => message,
                     None => break,
                 },
-                _ = beat.tick() => envelope(wire::from_net::Message::Beat(self.beat())),
+                _ = beat.tick() => {
+                    // What was owed while the queue was full or a predecessor still served.
+                    self.ingress.table.acknowledge_drained(&self.ingress.link);
+                    envelope(wire::from_net::Message::Beat(self.beat()))
+                }
                 () = ended.cancelled() => break,
             };
             if write_message(&mut writer, &message).await.is_err() {
@@ -304,7 +307,9 @@ impl<D: GuestDial> ChannelServer<D> {
             })
             .collect();
         for (route, sessions) in self.ingress.table.restate(routes) {
-            sdk::follow(&route, &sessions, &self.ingress.link);
+            sessions
+                .sdk
+                .acknowledge(route.sandbox_id, &self.ingress.link);
         }
     }
 
@@ -312,9 +317,9 @@ impl<D: GuestDial> ChannelServer<D> {
         let sandbox = SandboxId::parse(&route.sandbox_id).ok();
         match Route::from_wire(route) {
             Ok(route) => {
-                let route = Arc::new(route);
-                let sessions = self.ingress.table.upsert((*route).clone());
-                sdk::follow(&route, &sessions, &self.ingress.link);
+                let sandbox = route.sandbox_id;
+                let sessions = self.ingress.table.upsert(route);
+                sessions.sdk.acknowledge(sandbox, &self.ingress.link);
             }
             Err(refusal) => {
                 tracing::warn!(reason = refusal.as_str(), "a route is refused");

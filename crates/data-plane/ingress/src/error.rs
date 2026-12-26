@@ -21,6 +21,7 @@ use snafu::{Location, Snafu};
 
 use crate::admission::AdmissionBound;
 use crate::api::AnswerClass;
+use crate::sdk::Refused;
 
 /// The wait an answer names when nothing says better.
 pub(crate) const SHORTEST_WAIT: Duration = Duration::from_secs(1);
@@ -39,6 +40,12 @@ pub enum RequestError {
 
     #[snafu(display("no ticket was presented"))]
     NoTicket {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("signed file URLs are not served; use files.read and files.write"))]
+    SignedUrl {
         #[snafu(implicit)]
         location: Location,
     },
@@ -151,7 +158,9 @@ impl RequestError {
     pub fn data_plane_code(&self) -> DataPlaneCode {
         match self {
             RequestError::Malformed { .. } => DataPlaneCode::InvalidIngressRequest,
-            RequestError::NoTicket { .. } => DataPlaneCode::InvalidCapability,
+            RequestError::NoTicket { .. } | RequestError::SignedUrl { .. } => {
+                DataPlaneCode::InvalidCapability
+            }
             RequestError::Ticket { source, .. } => source.data_plane_code(),
             RequestError::SdkPort { .. } => DataPlaneCode::SdkPortNeedsSdkOrigin,
             RequestError::ConnectionLimit { .. } => DataPlaneCode::ConnectionLimit,
@@ -175,6 +184,17 @@ impl RequestError {
         };
         let whole = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
         Some(whole.max(SHORTEST_WAIT.as_secs()))
+    }
+
+    /// The refusal, to be said in the words of the SDK origin.
+    pub(crate) fn refused(&self) -> Refused {
+        Refused {
+            code: self.data_plane_code(),
+            message: self.to_string(),
+            retryable: self.retryable(),
+            retry_after: self.retry_after_secs().map(HeaderValue::from),
+            port_closed: false,
+        }
     }
 
     /// The error body and headers of this answer: a `Retry-After` on every retryable one.
