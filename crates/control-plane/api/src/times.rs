@@ -178,6 +178,8 @@ pub enum RestoreStep {
     Restore,
     /// What became of a restore that gave no answer or that another resume sent, and its reversal.
     Settle,
+    /// The store's confirm of the run, as long as the answer waits for it.
+    Confirm,
 }
 
 impl RestoreStep {
@@ -187,6 +189,7 @@ impl RestoreStep {
         RestoreStep::Assign,
         RestoreStep::Restore,
         RestoreStep::Settle,
+        RestoreStep::Confirm,
     ];
 }
 

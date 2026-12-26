@@ -96,8 +96,18 @@ async fn whatever_call_goes_wrong_a_repeat_brings_the_sandbox_back() {
             let first = way.drive(recover_at(&replica, &id)).await;
             let case = format!("{fault:?} at {at}");
             if first.is_none_or(|reply| !reply.status.is_success()) {
+                // The replica may have stopped between the confirm and its answer: then the sandbox
+                // is back, and a repeat finds nothing to restore.
+                let anchor = cell.anchor(&id).await;
+                let is_done = anchor["state"] == "active"
+                    && anchor["pending"].is_null()
+                    && anchor["replica"].is_null();
                 let again = recover_at(&cell.server, &id).await;
-                assert!(again.status.is_success(), "{case}: {}", again.body);
+                if is_done {
+                    assert_eq!(again.body["code"], "lifecycle_conflict", "{case}");
+                } else {
+                    assert!(again.status.is_success(), "{case}: {}", again.body);
+                }
             }
             is_back(&cell, &id, &case).await;
             let made = way.take();

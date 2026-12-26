@@ -176,8 +176,10 @@ operation, the lease (`restore_lease_secs`, 900) and `assigned_at`. The write is
 request operation with its semantic digest, and what the tenant's policy says **now** of the archive delay, the archive's target
 and the replicas. While the answer is out it asks the target how the restore stands, so a target that died is not waited for.
 
-5. On ready it answers `200` with the record and the execution at once. `Confirm`, which releases the consumed archive, is
-sent beside the answer and again until the store takes it; should the replica stop before that, the admin worker confirms.
+5. On ready it sends `Confirm`, which releases the consumed archive, and answers `200` with the record and the execution once the store took it, or
+250 ms after the target's answer: the run stands without the confirm, so a slow store delays the answer by no more. The confirm is sent until
+the store answers it; should the replica stop before that, the admin worker confirms. Where the store refuses it because the sandbox was killed or has
+moved on, the caller gets what the sandbox has become (`410` for a killed one), not `200`.
 
 At most 3 targets are tried, and none twice. The node that an earlier resume took the sandbox back from is asked last, not never:
 it may have been full, and it may be the only one. When every target refused, the caller gets the last refusal, and the sandbox is

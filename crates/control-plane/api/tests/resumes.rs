@@ -113,7 +113,7 @@ async fn assert_runs(cell: &Cell, id: &SandboxId, why: &str) -> Value {
     let began = Instant::now();
     let anchor = loop {
         let anchor = cell.anchor(id).await;
-        // Nobody waits for the confirm.
+        // A slow confirm is not waited for to its end.
         if anchor["pending"].is_null() || began.elapsed() > Duration::from_secs(5) {
             break anchor;
         }
@@ -550,7 +550,113 @@ async fn a_resume_whose_every_target_refuses_leaves_the_archive_and_says_why() {
 }
 
 #[tokio::test]
-async fn the_answer_does_not_wait_for_the_confirm() {
+async fn an_answer_says_what_the_store_confirmed() {
+    let (cell, id) = cell_with(Where::Archived).await;
+    let late = Arc::new(parking_lot::Mutex::new(0_u32));
+    let calls = Calls::default();
+    let seen = Arc::clone(&late);
+    calls.watch(&cell, STORE, cell.store.clone(), move |call| {
+        if call != "store PUT anchors" {
+            return None;
+        }
+        let mut seen = seen.lock();
+        *seen += 1;
+        // The store does not take the confirm when it is first sent, but soon.
+        (*seen == 2).then(|| {
+            refusing(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "capacity_unavailable",
+                true,
+            )
+        })
+    });
+    let resumed = resume(&cell, &id, "r-1").await;
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
+    let anchor = cell.anchor(&id).await;
+    assert!(
+        anchor["pending"].is_null(),
+        "the answer came before the confirm: {anchor}"
+    );
+}
+
+/// Resumes a sandbox of a fresh cell whose store holds the confirm back until a kill of the sandbox
+/// is over; answers the resume, and how long the kill took.
+async fn killed_before_its_confirm() -> (Reply, Duration) {
+    let (cell, id) = cell_with(Where::Archived).await;
+    let gate = || Arc::new(tokio::sync::Notify::new());
+    let (arrived, killed) = (gate(), gate());
+    let (heard, over) = (Arc::clone(&arrived), Arc::clone(&killed));
+    let layer = axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let (heard, over) = (Arc::clone(&heard), Arc::clone(&over));
+            async move {
+                let (head, body) = request.into_parts();
+                let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                let sent: Value = serde_json::from_slice(&body).unwrap_or_default();
+                if sent["command"] == "confirm" {
+                    heard.notify_one();
+                    over.notified().await;
+                }
+                next.run(axum::extract::Request::from_parts(head, body.into()))
+                    .await
+            }
+        },
+    );
+    (cell.transport).serve(STORE, cell.store.clone().layer(layer));
+    let path = format!("/v1/sandboxes/{id}");
+    let (resumed, took) = tokio::join!(resume(&cell, &id, "r-1"), async {
+        arrived.notified().await;
+        let began = Instant::now();
+        let headers = [("idempotency-key", "k-1")];
+        let reply = cell
+            .call_with(Method::DELETE, &path, Some(TENANT_TOKEN), None, &headers)
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        killed.notify_one();
+        began.elapsed()
+    });
+    assert!(!cell.nodes.iter().any(|node| node.runs(&id)));
+    (resumed, took)
+}
+
+#[tokio::test]
+async fn a_run_that_was_killed_before_its_confirm_is_not_answered_as_running() {
+    // An answer does not wait for a kill that takes long, as on a busy machine: that one says
+    // nothing here.
+    for _ in 0..20 {
+        let (resumed, took) = killed_before_its_confirm().await;
+        if took < Duration::from_millis(150) {
+            assert_eq!(resumed.status, StatusCode::GONE, "{}", resumed.body);
+            return;
+        }
+    }
+    panic!("no kill of twenty was over in time");
+}
+
+#[tokio::test]
+async fn a_run_whose_confirm_is_somebody_else_s_is_answered() {
+    let (cell, id) = cell_with(Where::Archived).await;
+    let writes = Arc::new(parking_lot::Mutex::new(0_u32));
+    let calls = Calls::default();
+    calls.watch(&cell, STORE, cell.store.clone(), move |call| {
+        if call != "store PUT anchors" {
+            return None;
+        }
+        let mut seen = writes.lock();
+        *seen += 1;
+        // As the store answers while a move of the sandbox is on record.
+        (*seen > 1).then(|| refusing(StatusCode::CONFLICT, "anchor_superseded", false))
+    });
+    let resumed = resume(&cell, &id, "r-1").await;
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
+    let after = calls.take();
+    let refused = after.iter().rposition(|call| call.ends_with("PUT anchors"));
+    assert_eq!(after[refused.unwrap() + 1..], ["store GET anchors"]);
+    assert!(cell.nodes.iter().any(|node| node.runs(&id)));
+}
+
+#[tokio::test]
+async fn an_answer_waits_only_a_moment_for_the_confirm() {
     let (cell, id) = cell_with(Where::Archived).await;
     let writes = Arc::new(parking_lot::Mutex::new(0_u32));
     let calls = Calls::default();
@@ -570,9 +676,13 @@ async fn the_answer_does_not_wait_for_the_confirm() {
             )
         })
     });
+    let began = Instant::now();
     let resumed = resume(&cell, &id, "r-1").await;
     assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
     assert!(*writes.lock() < 5, "the confirm was still refused");
+    let took = began.elapsed();
+    assert!(took >= Duration::from_millis(250), "{took:?}");
+    assert!(took < Duration::from_secs(2), "{took:?}");
     let after = calls.take();
     let ready = after.iter().rposition(|call| call.ends_with("PUT anchors"));
     assert!(

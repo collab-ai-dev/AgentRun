@@ -25,6 +25,10 @@
 //! No restore is sent before the anchor names it, and no target is given up before it can start
 //! nothing any more or is lost. A lost one may still hold a run: that run has a tenancy the anchor
 //! has left, so it can commit nothing, and it is ended as soon as its node answers.
+//!
+//! The callers hear of a run once the store confirmed it, or [`CONFIRM_WITHIN`] after its node
+//! reported it. A run that the store refuses to confirm is looked for again: a kill was faster, or
+//! the sandbox has moved on.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -69,6 +73,11 @@ pub(crate) const ANSWER_WITHIN: Duration = Duration::from_secs(5);
 
 /// How often a write that the store does not take is sent again, once nobody waits for it.
 const WRITE_AGAIN: Duration = Duration::from_secs(1);
+
+/// How long a run that a node reported waits for the store to confirm it before its callers hear of
+/// it. The run stands without the confirm, so a store that is slow delays an answer by this much and
+/// no more.
+const CONFIRM_WITHIN: Duration = Duration::from_millis(250);
 
 /// What became of the sandbox, as each caller of its drive hears it.
 #[derive(Clone, Debug)]
@@ -480,7 +489,8 @@ impl Drive {
         let word = match sent {
             Sent::Answered(answered) => match *answered {
                 Ok(answer) => {
-                    return Ok(self.runs(&active, &target, answer.body, answer.replayed));
+                    let (ready, replayed) = (answer.body, answer.replayed);
+                    return Ok(self.runs(&active, &target, ready, replayed).await);
                 }
                 Err(error) => {
                     let word = awaited.after(&error).await;
@@ -618,7 +628,7 @@ impl Drive {
                 .with(SettleLabel::of(action))
                 .inc();
             match action {
-                SettleAction::Confirm => return Ok(self.confirmed(active, word)),
+                SettleAction::Confirm => return Ok(self.confirmed(active, word).await),
                 SettleAction::Revert => {
                     // What another resume sent, or did not send, says little of the node: it is
                     // asked again where no other is left.
@@ -678,17 +688,17 @@ impl Drive {
     }
 
     /// The restore of `active` runs.
-    fn confirmed(&self, active: &ActiveAnchor, word: Word) -> Step {
+    async fn confirmed(&mut self, active: &ActiveAnchor, word: Word) -> Step {
         match word.ready {
-            Some((node, ready)) => self.runs(active, &node, ready, false),
+            Some((node, ready)) => self.runs(active, &node, ready, false).await,
             None => Step::Look,
         }
     }
 
-    /// The sandbox runs at `node`: this replica's hints say so, and the anchor will. Nobody waits
-    /// for that.
-    fn runs(
-        &self,
+    /// The sandbox runs at `node`: this replica's hints say so, and the anchor will. That is waited
+    /// for only a moment; the confirm is sent until the store answers it, whoever waits.
+    async fn runs(
+        &mut self,
         active: &ActiveAnchor,
         node: &NodeEntry,
         ready: NodeResumeReady,
@@ -706,17 +716,32 @@ impl Drive {
             tenancy: active.tenancy.clone(),
             operation_id: attempt,
         });
+        self.times.enter(RestoreStep::Confirm);
         let (service, sandbox) = (Arc::clone(&self.service), self.sandbox);
-        tokio::spawn(async move {
+        let confirmed = tokio::spawn(async move {
             while let Err(error) = service.anchor_write(sandbox, &confirm).await {
                 if error.is_final() {
                     // A move confirms its own restore; a kill may have been faster.
                     tracing::debug!(%sandbox, %error, "the anchor of a run was not confirmed");
-                    return;
+                    return false;
                 }
                 tokio::time::sleep(WRITE_AGAIN).await;
             }
+            true
         });
+        let refused = matches!(
+            tokio::time::timeout(CONFIRM_WITHIN, confirmed).await,
+            Ok(Ok(false))
+        );
+        if refused {
+            match self.service.store().anchor(&self.sandbox).await {
+                // The same run, of a move that confirms it itself.
+                Ok(Some(SandboxAnchor::ActiveAnchor(now)))
+                    if now.owner == active.owner && now.tenancy == active.tenancy => {}
+                Ok(Some(now)) => return Step::At(Box::new(now)),
+                Ok(None) | Err(_) => return Step::Look,
+            }
+        }
         Step::Ready(Arc::new(Restored {
             record,
             endpoint: ready.data_plane.endpoint,

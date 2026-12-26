@@ -32,7 +32,7 @@ anchor `Archived` in one store transaction ([lifecycle/pause-resume.md](../lifec
 
 ## Archived resume
 
-One conditional anchor write (tenancy t → t + 1, pending) → place the restore → the target restores under its lease → confirm → `200`
+One conditional anchor write (tenancy t → t + 1, pending) → place the restore → the target restores under its lease → confirm (waited for 250 ms at most) → `200`
 ([lifecycle/archive.md](../lifecycle/archive.md)).
 
 ## Migration
