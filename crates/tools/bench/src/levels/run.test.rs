@@ -174,14 +174,16 @@ fn a_level_not_yet_ported_never_runs() {
 }
 
 /// A node that answers every create as `create` says, by its number from 0, and holds no warm
-/// stock. It serves as long as the test runs.
-fn node_answering(create: fn(usize) -> (u16, String)) -> String {
+/// stock. It answers `together` creates at once, when all of them came: a run sends no more
+/// creates after the first that failed. It serves as long as the test runs.
+fn node_answering(together: usize, create: fn(usize) -> (u16, String)) -> String {
     use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
         let mut creates = 0;
+        let mut held = Vec::new();
         for stream in listener.incoming() {
             let mut reader = BufReader::new(stream.unwrap());
             let mut request = String::new();
@@ -199,7 +201,8 @@ fn node_answering(create: fn(usize) -> (u16, String)) -> String {
                 }
             }
             reader.read_exact(&mut vec![0; length]).unwrap();
-            let (status, body) = if request.starts_with("POST /v1/sandboxes ") {
+            let is_create = request.starts_with("POST /v1/sandboxes ");
+            let (status, body) = if is_create {
                 creates += 1;
                 create(creates - 1)
             } else if request.starts_with("GET /v1/warm-profiles") {
@@ -215,9 +218,13 @@ fn node_answering(create: fn(usize) -> (u16, String)) -> String {
                  content-length: {}\r\nconnection: close\r\n\r\n",
                 body.len()
             );
-            let mut stream = reader.into_inner();
-            stream.write_all(head.as_bytes()).unwrap();
-            stream.write_all(body.as_bytes()).unwrap();
+            held.push((reader.into_inner(), head + &body));
+            if is_create && held.len() < together {
+                continue;
+            }
+            for (mut stream, answer) in held.drain(..) {
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
         }
     });
     endpoint
@@ -229,7 +236,7 @@ fn refusal(code: &str) -> String {
 
 #[test]
 fn a_run_that_creates_failed_says_how_many_were_refused_and_how_many_failed() {
-    let endpoint = node_answering(|n| match n {
+    let endpoint = node_answering(3, |n| match n {
         0 => (429, refusal("rate_limited")),
         1 => (503, refusal("overloaded")),
         _ => (500, refusal("internal")),

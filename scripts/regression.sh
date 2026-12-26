@@ -62,7 +62,8 @@
 #   --oci-cache DIR       where the OCI layouts are saved once per host
 #                         (default /var/lib/agentrun/acceptance/oci)
 #   --ci-tmpdir DIR       the temporary directory (TMPDIR) of the ci item, on a disk with room for
-#                         its builds
+#                         its builds. Every account can enter it: its tests run VMMs and a database
+#                         server under other accounts, and a home directory often admits its owner alone
 #   --exec-samples N      the exec level's samples in linux-kvm (AGENTRUN_EXEC_SAMPLES)
 #   --transfer-bytes N    accepted and not used here: this tree builds no guest transfer bench,
 #                         which linux-kvm counts as unported
@@ -484,6 +485,9 @@ done
 if [[ -n "${ci_tmpdir}" ]]; then
   mkdir -p "${ci_tmpdir}" || acc_die "cannot make --ci-tmpdir ${ci_tmpdir}"
   ci_tmpdir="$(cd "${ci_tmpdir}" && pwd)"
+  if (( EUID == 0 )) && ! setpriv --reuid=65534 --regid=65534 --clear-groups test -x "${ci_tmpdir}"; then
+    acc_die "other accounts cannot enter --ci-tmpdir ${ci_tmpdir}: each directory above it must admit them (chmod o+x)"
+  fi
 fi
 run="${scratch_dir}/run"
 # The verdicts that an earlier run left in this directory are not this run's.
