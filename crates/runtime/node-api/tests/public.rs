@@ -606,6 +606,85 @@ async fn a_bearer_that_names_no_tenant_is_refused() {
     }
 }
 
+/// The two fields of an answer that tell how its start went: what served it, and the outcome of
+/// its application's start.
+fn start_of(sandbox: &Value) -> (Option<&str>, Option<&str>) {
+    (
+        sandbox["served_from"].as_str(),
+        sandbox["application_start"].as_str(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_answer_of_a_start_says_how_the_application_started_and_no_other_answer_does() {
+    let node = TestNode::new();
+    let router = node.router();
+    let boot = json!({"source": {"kind": "boot", "template": TEMPLATE}});
+    let created = call(
+        &router,
+        "POST",
+        "/v1/sandboxes",
+        Some(TENANT_TOKEN),
+        &[],
+        Some(boot),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:#}", created.body);
+    assert_eq!(start_of(&created.body), (Some("template"), Some("none")));
+    let id = created.body["sandbox_id"].as_str().unwrap().to_owned();
+    let read = call(
+        &router,
+        "GET",
+        &format!("/v1/sandboxes/{id}"),
+        Some(TENANT_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(read.status, StatusCode::OK, "{:#}", read.body);
+    assert_eq!(start_of(&read.body), (None, None));
+
+    let act = |action: &'static str, key: String, body: Value| {
+        let (router, path) = (router.clone(), format!("/v1/sandboxes/{id}:{action}"));
+        async move {
+            let headers = [("idempotency-key", key.as_str())];
+            let answer = call(
+                &router,
+                "POST",
+                &path,
+                Some(TENANT_TOKEN),
+                &headers,
+                Some(body),
+            )
+            .await;
+            assert!(answer.status.is_success(), "{action}: {:#}", answer.body);
+            answer
+        }
+    };
+    let paused = act("pause", key(), json!({})).await;
+    assert_eq!(start_of(&paused.body), (None, None));
+    let resumed = act("resume", key(), json!({})).await;
+    valid::<public::Sandbox>(&resumed.body);
+    assert_eq!(start_of(&resumed.body), (None, Some("restored")));
+
+    act("pause", key(), json!({})).await;
+    let (again, restart) = (key(), json!({"restart_application": true}));
+    let restarted = act("resume", again.clone(), restart.clone()).await;
+    assert_eq!(start_of(&restarted.body), (None, Some("started")));
+    let replayed = act("resume", again, restart).await;
+    assert!(replayed.replayed());
+    assert_eq!(start_of(&replayed.body), (None, Some("started")));
+
+    let snapshot = act("snapshot", key(), json!({})).await;
+    let target = json!({"snapshot_id": snapshot.body["artifact_id"]});
+    let rolled = act("rollback", key(), target).await;
+    assert_eq!(start_of(&rolled.body), (None, Some("restored")));
+    let forked = act("fork", key(), json!({"count": 1})).await;
+    let child = &forked.body["sandboxes"][0];
+    valid::<public::Sandbox>(child);
+    assert_eq!(start_of(child), (Some("snapshot"), Some("restored")));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_managed_node_serves_no_public_route() {
     let node = TestNode::build(|settings, _| settings.managed = true, true);

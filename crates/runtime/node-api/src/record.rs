@@ -402,14 +402,29 @@ pub(crate) fn created_record(
     restarted: bool,
 ) -> Result<internal::NodeSandboxRecord> {
     let mut record = node_record(view, owner, known)?;
+    record.application_start = Some(created_start(view, restarted));
+    Ok(record)
+}
+
+/// The outcome of the application's start on the create or the take that made `view`.
+fn created_start(view: &SandboxView, restarted: bool) -> internal::ApplicationStart {
     let row = &view.entry().record;
-    record.application_start = Some(start_outcome(
+    start_outcome(
         row.served_from,
         row.start.kind,
         view.boots_application(),
         restarted,
-    ));
-    Ok(record)
+    )
+}
+
+/// The outcome of the application's start on a resume or a rollback of `view`: a cold boot starts
+/// the application as a boot does.
+fn resumed_start(view: &SandboxView, restarted: bool) -> internal::ApplicationStart {
+    if restarted || disks_alone(view) {
+        internal::ApplicationStart::Started
+    } else {
+        internal::ApplicationStart::Restored
+    }
 }
 
 /// The ready answer of a resume, a rollback or an archived restore: the row as it stands.
@@ -422,12 +437,7 @@ pub(crate) fn resume_ready(
     restarted: bool,
 ) -> Result<internal::NodeResumeReady> {
     let mut sandbox = node_record(view, owner, known)?;
-    // A cold boot starts the application as a boot does.
-    sandbox.application_start = Some(if restarted || disks_alone(view) {
-        internal::ApplicationStart::Started
-    } else {
-        internal::ApplicationStart::Restored
-    });
+    sandbox.application_start = Some(resumed_start(view, restarted));
     Ok(internal::NodeResumeReady {
         sandbox,
         resume_mode: pause_shape(view).1,
@@ -437,6 +447,42 @@ pub(crate) fn resume_ready(
             protocol: internal::data_plane_endpoint::Protocol::SandboxVsockHttpUpgradeV1,
         },
     })
+}
+
+/// The public record a standalone node's create answers, a fork's child among them: the row, with
+/// what served it and the outcome of its application's start, which no other answer has.
+/// `restarted` where the caller asked for the application replaced.
+pub(crate) fn public_created(
+    view: &SandboxView,
+    owner: &Owner,
+    known: Beside,
+    restarted: bool,
+) -> Result<public::Sandbox> {
+    let mut sandbox = public_sandbox(view, owner, known)?;
+    sandbox.served_from = served_from_of(view)
+        .map(|served| same_shape("a source", &served))
+        .transpose()?;
+    sandbox.application_start = Some(same_shape(
+        "an application's start",
+        &created_start(view, restarted),
+    )?);
+    Ok(sandbox)
+}
+
+/// The public record a standalone node's resume or rollback answers: the row, with the outcome of
+/// its application's start.
+pub(crate) fn public_resumed(
+    view: &SandboxView,
+    owner: &Owner,
+    known: Beside,
+    restarted: bool,
+) -> Result<public::Sandbox> {
+    let mut sandbox = public_sandbox(view, owner, known)?;
+    sandbox.application_start = Some(same_shape(
+        "an application's start",
+        &resumed_start(view, restarted),
+    )?);
+    Ok(sandbox)
 }
 
 /// The public record of a row on a standalone node.
@@ -502,9 +548,7 @@ pub(crate) fn public_sandbox(
         checkpoint_artifact_id: node.checkpoint_artifact_id,
         survives_node_failure: false,
         replicated_at_ms: None,
-        served_from: served_from_of(view)
-            .map(|served| same_shape("a source", &served))
-            .transpose()?,
+        served_from: None,
         connect_ticket: None,
         ticket_expires_at: None,
         application_start: None,

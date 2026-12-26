@@ -42,7 +42,7 @@ use crate::control::{param, query_params, sandbox_id, split_action};
 use crate::error::{
     DomainSnafu, IdentitySnafu, NodeApiError, Result, TicketSnafu, UnknownActionSnafu,
 };
-use crate::record::{Owner, beside, disk_mib, public_sandbox};
+use crate::record::{Owner, beside, disk_mib, public_created, public_resumed, public_sandbox};
 use crate::server::{Shared, journaled};
 use crate::start::{CREATE_WAIT, digest_of, public_start};
 
@@ -223,12 +223,54 @@ where
     D: Driver + 'static,
     F: FnOnce(&Engine<D>) -> Result<SandboxView> + Send + 'static,
 {
+    answered_verb(shared, lane, sandbox, mutation, call, sandbox_answer).await
+}
+
+/// Runs a keyed start of a sandbox that stood still, and answers its public record with the
+/// outcome of its application's start. `restarted` where the caller asked for the application
+/// replaced.
+async fn resumed_verb<D, F>(
+    shared: &Shared<D>,
+    sandbox: SandboxId,
+    mutation: Mutation,
+    restarted: bool,
+    call: F,
+) -> Result<Response>
+where
+    D: Driver + 'static,
+    F: FnOnce(&Engine<D>) -> Result<SandboxView> + Send + 'static,
+{
+    answered_verb(
+        shared,
+        LaneKind::Starts,
+        sandbox,
+        mutation,
+        call,
+        move |engine, view, owner| public_resumed(view, owner, beside(engine, view), restarted),
+    )
+    .await
+}
+
+/// Runs a keyed mutation in `lane` and answers what `shape` makes of the row it leaves.
+async fn answered_verb<D, F, S>(
+    shared: &Shared<D>,
+    lane: LaneKind,
+    sandbox: SandboxId,
+    mutation: Mutation,
+    call: F,
+    shape: S,
+) -> Result<Response>
+where
+    D: Driver + 'static,
+    F: FnOnce(&Engine<D>) -> Result<SandboxView> + Send + 'static,
+    S: FnOnce(&Engine<D>, &SandboxView, &Owner) -> Result<public::Sandbox> + Send + 'static,
+{
     let owner = shared.owner.clone();
     let (record, replayed) = shared
         .run(lane, move |engine| {
             let replayed = journaled(engine, &sandbox, &mutation.operation_id, &mutation.digest)?;
             let view = call(engine)?;
-            Ok((sandbox_answer(engine, &view, &owner)?, replayed))
+            Ok((shape(engine, &view, &owner)?, replayed))
         })
         .await?;
     Ok(replayable(StatusCode::OK, &record, replayed))
@@ -281,6 +323,7 @@ async fn create_inner<D: Driver + 'static>(
             start.sized(|reference| engine.template_size(reference))?;
             let profile = crate::profiles::cover(engine, &mut start);
             start.default_unbound();
+            let restarted = start.options.restart_application;
             let taken = match &profile {
                 Some(profile) if start.take_first => {
                     crate::profiles::take_first(engine, &start, profile, wait)
@@ -292,7 +335,8 @@ async fn create_inner<D: Driver + 'static>(
                 None => engine.create_with_options(start.create, start.options)?,
             };
             let sandbox = outcome.sandbox.sandbox_id();
-            let answer = sandbox_answer(engine, &outcome.sandbox, &owner)?;
+            let known = beside(engine, &outcome.sandbox);
+            let answer = public_created(&outcome.sandbox, &owner, known, restarted)?;
             Ok((answer, sandbox, dispatch_took, Instant::now()))
         })
         .await?;
@@ -606,7 +650,8 @@ async fn action_inner<D: Driver + 'static>(
                 mem_mib: request.mem_mib,
                 restart_application: request.restart_application == Some(true),
             };
-            record_verb(shared, LaneKind::Starts, sandbox, mutation, move |engine| {
+            let restarted = resume.restart_application;
+            resumed_verb(shared, sandbox, mutation, restarted, move |engine| {
                 let resumed = engine.resume_with(sandbox, resume)?;
                 // The node is its own API server: a memory restore that names another size is
                 // resized after, once, under an operation derived from the resume's.
@@ -638,7 +683,7 @@ async fn action_inner<D: Driver + 'static>(
             )?;
             let artifact_id = agentrun_identity::ArtifactId::parse(&request.snapshot_id)
                 .context(IdentitySnafu { what: "snapshot" })?;
-            record_verb(shared, LaneKind::Starts, sandbox, mutation, move |engine| {
+            resumed_verb(shared, sandbox, mutation, false, move |engine| {
                 Ok(engine.rollback(
                     sandbox,
                     RollbackRequest {
@@ -782,7 +827,7 @@ async fn fork<D: Driver + 'static>(
             let sandboxes = outcome
                 .children
                 .iter()
-                .map(|view| sandbox_answer(engine, view, &owner))
+                .map(|view| public_created(view, &owner, beside(engine, view), false))
                 .collect::<Result<Vec<_>>>()?;
             Ok((
                 public::ForkResult {
