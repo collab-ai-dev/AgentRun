@@ -88,12 +88,18 @@ impl<C: Copy + PartialEq> Tasks<C> {
         stepping.map(|(sandbox, _)| *sandbox).collect()
     }
 
-    /// Whether a thread steps `sandbox`.
-    pub(crate) fn steps(&self, sandbox: &SandboxId) -> bool {
-        matches!(
-            self.claims.lock().get(sandbox),
-            Some(Claim::Stepping { .. })
-        )
+    /// Whether a thread steps `sandbox`. `named` where an event named it: that step is then
+    /// followed by another. It is asked and told at once and takes nothing: a step that ended
+    /// between a question and a claim would leave a claim that no thread works on, and the
+    /// sandbox would never be stepped again.
+    pub(crate) fn steps(&self, sandbox: &SandboxId, named: bool) -> bool {
+        match self.claims.lock().get_mut(sandbox) {
+            Some(Claim::Stepping { named: again, .. }) => {
+                *again |= named;
+                true
+            }
+            Some(Claim::Resting { .. }) | None => false,
+        }
     }
 
     /// Ends the step of `sandbox`: named again where work came meanwhile or `again`, else left
