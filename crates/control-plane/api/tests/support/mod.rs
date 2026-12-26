@@ -1289,7 +1289,8 @@ control_token_file = "/s/nodeb-control"
 pub async fn stage_tools(store: &Router) {
     let body = json!({"images": [{
         "system": "linux", "architecture": "x86_64", "flavor": "envd", "digest": TOOLS_DIGEST,
-        "size_bytes": 1, "format": "tools-erofs", "agent_wire": "1.2", "envd_version": "0.4.0"
+        "size_bytes": 1, "format": "tools-erofs", "agent_wire": "1.2", "envd_version": "0.4.0",
+        "envd_commit": "4".repeat(40)
     }, {
         "system": "linux", "architecture": "x86_64", "flavor": "plain",
         "digest": format!("sha256:{}", "e".repeat(64)),

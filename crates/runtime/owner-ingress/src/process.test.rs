@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use super::*;
+use crate::channel::tests::{next_answer, state, to_net};
 use crate::service::tests::harness;
 use crate::upgrade::Inherited;
 
@@ -178,4 +179,141 @@ async fn the_process_serves_its_metrics_on_the_listener_it_binds_or_inherits() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+/// A candidate that takes the state, says that it serves and stays until its predecessor goes.
+/// It accepts nothing.
+const CANDIDATE: &str = r#"
+fd=${AGENTRUN_NET_UPGRADE##*handoff=}; fd=${fd%%,*}
+printf P >&"$fd"; head -c 1 <&"$fd" >/dev/null; printf R >&"$fd"; cat <&"$fd" >/dev/null
+"#;
+
+/// The process under a test's control connection, whose hot upgrade runs `script`.
+struct Upgrading {
+    socket: PathBuf,
+    control: tokio::net::UnixStream,
+    upgrades: tokio::sync::mpsc::Sender<()>,
+    running: tokio::task::JoinHandle<Result<()>>,
+    stop: CancellationToken,
+    /// The channel's listener, as a candidate that serves would hold it.
+    _held: std::os::unix::net::UnixListener,
+    _directory: tempfile::TempDir,
+}
+
+async fn upgrading(script: &str) -> Upgrading {
+    use tokio::io::AsyncWriteExt as _;
+    let h = harness();
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("net.sock");
+    let mut inherited = Inherited::default();
+    let listeners =
+        Listeners::take_or_bind(&mut inherited, "127.0.0.1:0".parse().unwrap(), &socket).unwrap();
+    let held = listeners.channel.try_clone().unwrap();
+    let process = NetworkProcess::new(
+        Arc::clone(&h.ingress),
+        None,
+        ListenerTransport::cleartext(),
+        PathBuf::from("bash"),
+        vec!["-c".into(), script.into()],
+    );
+    let (upgrades, receiver) = tokio::sync::mpsc::channel(1);
+    let stop = CancellationToken::new();
+    let stopped = stop.clone();
+    let running =
+        tokio::spawn(async move { process.run(listeners, inherited, receiver, stopped).await });
+    let mut control = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    let route = crate::support::running(crate::support::sandbox(1), crate::support::run(1, 1));
+    control
+        .write_all(&to_net(state(vec![route.to_wire()])))
+        .await
+        .unwrap();
+    Upgrading {
+        socket,
+        control,
+        upgrades,
+        running,
+        stop,
+        _held: held,
+        _directory: directory,
+    }
+}
+
+impl Upgrading {
+    /// The sandbox's SDK route closes at `epoch`, with nothing in flight on it.
+    async fn close_sdk(&mut self, epoch: u64) {
+        use tokio::io::AsyncWriteExt as _;
+        let route = crate::support::running(crate::support::sandbox(1), crate::support::run(1, 1));
+        let mut route = route.to_wire();
+        route.sdk = Some(wire::SdkRoute {
+            port: 49_983,
+            epoch,
+            credential: None,
+        });
+        let change = wire::to_net::Message::Route(wire::RouteChange { route: Some(route) });
+        self.control.write_all(&to_net(change)).await.unwrap();
+    }
+
+    /// What the process says next that is not a beat, within `wait`.
+    async fn says(&mut self, wait: Duration) -> Option<wire::from_net::Message> {
+        tokio::time::timeout(wait, next_answer(&mut self.control))
+            .await
+            .ok()
+    }
+}
+
+#[tokio::test]
+async fn a_process_that_hands_over_says_so_once_its_successor_alone_accepts() {
+    use tokio::io::AsyncWriteExt as _;
+    let mut up = upgrading(CANDIDATE).await;
+    up.close_sdk(1).await;
+    let said = up.says(Duration::from_secs(10)).await;
+    assert!(matches!(
+        said,
+        Some(wire::from_net::Message::SdkClosed(closed)) if closed.epoch == 1
+    ));
+    up.upgrades.send(()).await.unwrap();
+    let said = up.says(Duration::from_secs(10)).await;
+    assert!(
+        matches!(said, Some(wire::from_net::Message::HandedOver(_))),
+        "{said:?}"
+    );
+    // The next connection waits for the successor, which holds the same listener.
+    let mut next = tokio::net::UnixStream::connect(&up.socket).await.unwrap();
+    next.write_all(&to_net(state(Vec::new()))).await.unwrap();
+    let beats = crate::channel::BEAT_INTERVAL * 2;
+    assert!(
+        tokio::time::timeout(beats, next_answer(&mut next))
+            .await
+            .is_err()
+    );
+    // Of its successor's calls it knows nothing: it calls no route drained any more.
+    up.close_sdk(2).await;
+    assert!(up.says(beats).await.is_none());
+    tokio::time::timeout(Duration::from_secs(15), up.running)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_drain_that_a_failed_upgrade_held_back_is_said_after_it() {
+    // The candidate takes the state, stays a moment and ends without a word.
+    let failing = CANDIDATE.replace("printf R >&\"$fd\"; cat <&\"$fd\" >/dev/null", "sleep 1");
+    assert_ne!(failing, CANDIDATE);
+    let mut up = upgrading(&failing).await;
+    up.close_sdk(1).await;
+    assert!(up.says(Duration::from_secs(10)).await.is_some());
+    up.upgrades.send(()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    up.close_sdk(2).await;
+    assert!(up.says(Duration::from_millis(200)).await.is_none());
+    let said = up.says(Duration::from_secs(10)).await;
+    assert!(matches!(
+        said,
+        Some(wire::from_net::Message::SdkClosed(closed)) if closed.epoch == 2
+    ));
+    assert!(!up.running.is_finished());
+    up.stop.cancel();
+    up.running.await.unwrap().unwrap();
 }

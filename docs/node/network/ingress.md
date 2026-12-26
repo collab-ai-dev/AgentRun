@@ -221,7 +221,11 @@ once the candidate serves, it sends `R` and waits for `A`, all
 within the 15 s; the candidate then tells the service manager `MAINPID=<its pid>` and `READY=1`. A successful candidate refuses another
 upgrade until its predecessor exits: at most one active process and one draining predecessor. **The handoff needs no control
 process**: the control state a candidate receives is its predecessor's, so an upgrade completes while the control process is down
-or restarting, and the control process states the node again on its next dial of the channel, which the candidate now holds. The
+or restarting. Once the candidate serves, the predecessor tells the control process (`HandedOver`), which dials the candidate at once,
+states the node to it, and keeps the old connection as well until the predecessor drained: a wake that a request there began still gets
+its answer, and its sessions still count as activity. **No process says that an SDK route is drained while another one may still hold
+requests of it**: from the moment the predecessor sends its state, neither of the two says `SdkClosed`; the candidate says it for every
+closed route once the predecessor exited, and the predecessor says it again where the upgrade failed. The
 candidate feeds the unit's watchdog from its start, as the main process it becomes: it inherits the watchdog's period without the
 predecessor's `WATCHDOG_PID`, which would name the period another process's. Continuity is best
 effort, not a guarantee for every stream. `SIGHUP` reloads the ticket keys.

@@ -679,6 +679,7 @@ fn commit_running<D: Driver + 'static>(
     }
     // A run whose template runs the SDK daemon brings it up again before its commit: one that
     // does not come up leaves the route closed, the sandbox kept and a replacement due.
+    let mut session = None;
     if row.record.envd.is_some() {
         let target = core.run_target(sandbox, row.record.tenancy, execution, backend, generation);
         let defaults = if booted {
@@ -689,10 +690,11 @@ fn commit_running<D: Driver + 'static>(
         } else {
             None
         };
-        if let Some(run) =
+        if let Some(brought) =
             crate::envd::bring_up_restored(core, &target, &row.record, defaults.as_ref())
         {
-            run.write(&mut running.record)?;
+            brought.run.write(&mut running.record)?;
+            session = brought.session;
         }
     }
     core.live.file(sandbox, live);
@@ -716,7 +718,7 @@ fn commit_running<D: Driver + 'static>(
             core.host_memory.guest_ready(reservation);
         }
     });
-    crate::envd::after_running(core, &running);
+    crate::envd::after_running(core, &running, session);
     if !mounted.guest.is_empty() {
         // The guest mounts each live mount at the new generation once it runs.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);

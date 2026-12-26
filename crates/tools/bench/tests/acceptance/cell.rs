@@ -779,22 +779,21 @@ impl Cell {
 
     /// Publishes a registered template `name` of the tenant `acme` to the cell's origin and
     /// registers it: an overlay root, each object under a copy of its own, its start running the
-    /// SDK daemon; and stages and activates a tools release whose one image (the host's
-    /// architecture, with the SDK daemon `envd_version`) the version pins.
+    /// SDK daemon; and stages and activates a tools release of the host's architecture, one image
+    /// with an SDK daemon that the nodes were tested with, which the version pins, and one without.
     ///
-    /// Over the simulated backend the root is one layer of stand-in images and the tools image
+    /// Over the simulated backend the root is one layer of stand-in images and the tools images
     /// stand-in bytes. Over a real backend a guest mounts the root and runs the tools, so the root
-    /// is the kit's published root and the tools image the kit's tools drive, which must carry
-    /// the SDK daemon; the release names the daemon version the drive attests.
-    pub fn register_envd_template(&self, name: &str, envd_version: &str) -> Outcome {
-        self.register_root(name, None, envd_version, None)
+    /// is the kit's published root and the tools images the kit's tools drives.
+    pub fn register_envd_template(&self, name: &str) -> Outcome {
+        self.register_root(name, None, None)
     }
 
     /// Registers a template as [`Cell::register_envd_template`] does, whose guests hold `hooks`.
     pub fn register_hooked_template(&self, name: &str, hooks: &serde_json::Value) -> Outcome {
         let mut start = sdk_start();
         start["hooks"] = hooks.clone();
-        self.register_root(name, None, "0.2.0", Some(start))
+        self.register_root(name, None, Some(start))
     }
 
     /// Publishes the overlay root whose upper manifest is `manifest` (in a complete-local
@@ -806,7 +805,7 @@ impl Cell {
         manifest: &Path,
         start: Option<serde_json::Value>,
     ) -> Outcome {
-        self.register_root(name, Some(manifest), "0.2.0", start)
+        self.register_root(name, Some(manifest), start)
     }
 
     /// Registers the template `base` of the tenant `acme`, as
@@ -827,7 +826,7 @@ impl Cell {
             });
             start
         });
-        self.register_root("base", None, "0.2.0", start)?;
+        self.register_root("base", None, start)?;
         let tenant = self.tenant.ok_or("the cell names no tenant `acme`")?;
         Ok(format!("{}/base", tenant.as_str()))
     }
@@ -836,29 +835,36 @@ impl Cell {
     pub fn activate_stand_in_tools(&self, name: &str) -> Outcome {
         let objects = self.root.join("origin").join("objects");
         std::fs::create_dir_all(&objects).ctx("the origin's objects")?;
-        let tools = upload_stand_in_tools(&objects, "0.2.0")?;
+        let tools = upload_stand_in_tools(&objects)?;
         self.activate_tools(name, &tools).map(|_| ())
     }
 
     /// Stages `tools` as the release of `name` and makes it the active one; answers its name.
-    fn activate_tools(&self, name: &str, tools: &UploadedTools) -> Result<String, String> {
+    fn activate_tools(&self, name: &str, tools: &[UploadedTools; 2]) -> Result<String, String> {
         let architecture = if cfg!(target_arch = "aarch64") {
             "aarch64"
         } else {
             "x86_64"
         };
         let release = format!("acceptance-{name}");
-        // One drive under both of its flavors: a start with the SDK daemon and one without.
-        let plain = json!({
-            "system": "linux", "architecture": architecture, "flavor": "plain",
-            "digest": tools.digest, "size_bytes": tools.size, "format": "tools-erofs",
-            "tools_version": tools.tools_version, "agent_wire": tools.agent_wire,
-            "copy": tools.copy
-        });
-        let mut envd = plain.clone();
-        envd["flavor"] = json!("envd");
-        envd["envd_version"] = json!(tools.envd_version);
-        let mut stage = json!({"images": [plain, envd], "origin_id": "origin-a"});
+        let images: Vec<_> = tools
+            .iter()
+            .map(|tools| {
+                let mut image = json!({
+                    "system": "linux", "architecture": architecture, "flavor": "plain",
+                    "digest": tools.digest, "size_bytes": tools.size, "format": "tools-erofs",
+                    "tools_version": tools.tools_version, "agent_wire": tools.agent_wire,
+                    "copy": tools.copy
+                });
+                if let Some((version, commit)) = &tools.envd {
+                    image["flavor"] = json!("envd");
+                    image["envd_version"] = json!(version);
+                    image["envd_commit"] = json!(commit);
+                }
+                image
+            })
+            .collect();
+        let mut stage = json!({"images": images, "origin_id": "origin-a"});
         // A real backend's guest boots the release's kernel: the kit's.
         if crate::real::is_real() {
             let mut kernel = upload_kit_kernel(&self.root.join("origin").join("objects"))?;
@@ -903,7 +909,6 @@ impl Cell {
         &self,
         name: &str,
         manifest: Option<&Path>,
-        envd_version: &str,
         start: Option<serde_json::Value>,
     ) -> Outcome {
         let tenant = self.tenant.ok_or("the cell names no tenant `acme`")?;
@@ -918,12 +923,12 @@ impl Cell {
         } else if let Some(manifest) = manifest {
             (
                 upload_root(manifest, &objects)?,
-                upload_stand_in_tools(&objects, envd_version)?,
+                upload_stand_in_tools(&objects)?,
             )
         } else {
             (
                 self.upload_stand_in_root(name, tenant, &objects)?,
-                upload_stand_in_tools(&objects, envd_version)?,
+                upload_stand_in_tools(&objects)?,
             )
         };
         let release = self.activate_tools(name, &tools)?;
@@ -1603,7 +1608,8 @@ struct UploadedTools {
     size: u64,
     tools_version: String,
     agent_wire: String,
-    envd_version: String,
+    /// The version and the commit of the SDK daemon it holds, where it holds one.
+    envd: Option<(String, String)>,
 }
 
 fn manifest_json(
@@ -1621,21 +1627,28 @@ fn upload_object(path: &Path, object: &str, objects: &Path) -> Result<serde_json
     Ok(json!({"name": object, "copy": copy}))
 }
 
-/// Uploads 2 MiB of stand-in tools bytes, which only the simulated backend's guest takes.
-fn upload_stand_in_tools(objects: &Path, envd_version: &str) -> Result<UploadedTools, String> {
-    let bytes = vec![0x7e_u8; 2 << 20];
-    let digest = agentrun_identity::ObjectDigest::of_bytes(&bytes).to_string();
-    let copy = agentrun_identity::CopyId::new_v7().to_string();
-    std::fs::write(objects.join(format!("{digest}.{copy}")), &bytes)
-        .ctx("upload the tools image")?;
-    Ok(UploadedTools {
-        digest,
-        copy,
-        size: 2 << 20,
-        tools_version: "2.0.0".to_owned(),
-        agent_wire: "1.0".to_owned(),
-        envd_version: envd_version.to_owned(),
-    })
+/// Uploads 2 MiB of stand-in bytes for each tools image, one with an SDK daemon that a node was
+/// tested with and one without: only the simulated backend's guest takes them.
+fn upload_stand_in_tools(objects: &Path) -> Result<[UploadedTools; 2], String> {
+    let upload = |fill: u8, envd: Option<(&str, &str)>| -> Result<UploadedTools, String> {
+        let bytes = vec![fill; 2 << 20];
+        let digest = agentrun_identity::ObjectDigest::of_bytes(&bytes).to_string();
+        let copy = agentrun_identity::CopyId::new_v7().to_string();
+        std::fs::write(objects.join(format!("{digest}.{copy}")), &bytes)
+            .ctx("upload the tools image")?;
+        Ok(UploadedTools {
+            digest,
+            copy,
+            size: 2 << 20,
+            tools_version: "2.3.0".to_owned(),
+            agent_wire: "1.0".to_owned(),
+            envd: envd.map(|(version, commit)| (version.to_owned(), commit.to_owned())),
+        })
+    };
+    Ok([
+        upload(0x7e, Some(agentrun_node::QUALIFIED_DAEMONS[0]))?,
+        upload(0x7d, None)?,
+    ])
 }
 
 /// Uploads the kit's guest kernel, and answers the release's kernel as its attestation names it
@@ -1665,11 +1678,27 @@ fn upload_kit_kernel(objects: &Path) -> Result<serde_json::Value, String> {
     }))
 }
 
-/// Uploads the kit's tools drive, named by the digest, size and versions its attestation
-/// records; refuses a drive that carries no SDK daemon.
-fn upload_kit_tools(objects: &Path) -> Result<UploadedTools, String> {
+/// Uploads the kit's two tools drives, each as [`upload_kit_drive`] does: the one with the SDK
+/// daemon, and the one without it.
+fn upload_kit_tools(objects: &Path) -> Result<[UploadedTools; 2], String> {
     let kit = crate::real::kit()?;
-    let attestation = PathBuf::from(format!("{}.manifest", kit.tools.display()));
+    let tools = [
+        upload_kit_drive(&kit.tools, objects)?,
+        upload_kit_drive(&kit.plain_tools, objects)?,
+    ];
+    ensure!(
+        tools[0].envd.is_some() && tools[1].envd.is_none(),
+        "{} holds the SDK daemon, and {} none: build the two",
+        kit.tools.display(),
+        kit.plain_tools.display()
+    );
+    Ok(tools)
+}
+
+/// Uploads the tools drive at `path`, named by the digest, size and versions its attestation
+/// records.
+fn upload_kit_drive(path: &Path, objects: &Path) -> Result<UploadedTools, String> {
+    let attestation = PathBuf::from(format!("{}.manifest", path.display()));
     let text = std::fs::read_to_string(&attestation)
         .map_err(|e| format!("the tools attestation {}: {e}", attestation.display()))?;
     let field = |key: &str| {
@@ -1677,18 +1706,12 @@ fn upload_kit_tools(objects: &Path) -> Result<UploadedTools, String> {
             .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
             .map(str::to_owned)
     };
-    let envd_version = field("envd_version").ok_or_else(|| {
-        format!(
-            "the tools drive {} carries no SDK daemon: build one with envd",
-            kit.tools.display()
-        )
-    })?;
     let digest = format!(
         "sha256:{}",
         field("tools_sha256").ok_or("the tools attestation names no digest")?
     );
-    let size = std::fs::metadata(&kit.tools).ctx("the tools drive")?.len();
-    let mut uploaded = upload_object(&kit.tools, &digest, objects)?;
+    let size = std::fs::metadata(path).ctx("the tools drive")?.len();
+    let mut uploaded = upload_object(path, &digest, objects)?;
     let copy = uploaded["copy"]
         .take()
         .as_str()
@@ -1701,6 +1724,6 @@ fn upload_kit_tools(objects: &Path) -> Result<UploadedTools, String> {
         tools_version: field("tools_version").ok_or("the tools attestation names no version")?,
         agent_wire: field("agent_wire_version")
             .ok_or("the tools attestation names no agent wire")?,
-        envd_version,
+        envd: field("envd_version").zip(field("envd_commit")),
     })
 }

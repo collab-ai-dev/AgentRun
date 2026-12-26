@@ -143,6 +143,8 @@ impl<D: Driver + 'static> Engine<D> {
         }
         core.gate.end_inventory();
         *core.phase.lock() = Phase::Settling;
+        // Every row is known now, and its VM filed: what each SDK daemon lacks is due.
+        self.watch_envd_rows();
         for work in deferred {
             self.run_deferred(work, &mut report);
         }

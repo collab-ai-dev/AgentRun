@@ -16860,6 +16860,11 @@
     "envd_version": {
      "$ref": "#/$defs/EnvdVersion"
     },
+    "envd_commit": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{40}$",
+     "description": "The upstream commit the image's SDK daemon was built of. A node fetches and boots an image only where its daemon's version and commit are of the releases it was tested with."
+    },
     "sentry_revision": {
      "type": "integer",
      "format": "int32",

@@ -59,6 +59,18 @@ pub fn extent_dir(prefix: &str) -> tempfile::TempDir {
         .unwrap()
 }
 
+/// The VM of the fake node's templates under `dir`: [`linux_spec`] with a tools drive that holds a
+/// daemon the node was tested with.
+pub fn sdk_spec(dir: &str) -> agentrun_vmm_ir::VmSpec {
+    let mut spec = linux_spec(dir).unwrap();
+    let (version, commit) = crate::QUALIFIED_DAEMONS[0];
+    spec.tools.envd = Some(agentrun_vmm_ir::EnvdRelease {
+        version: version.to_owned(),
+        commit: commit.to_owned(),
+    });
+    spec
+}
+
 /// The template every test boots.
 pub const TEMPLATE: &str = "t0a1b2c3/base:1";
 /// The wall clock the tests start at.
@@ -1663,6 +1675,10 @@ pub struct Script {
     pub envd_launches: Vec<(SandboxId, String, String)>,
     /// Every initialization of an SDK daemon: the sandbox and its body.
     pub envd_inits: Vec<(SandboxId, String)>,
+    /// Guests whose agent does not answer what it holds to its SDK daemon's session.
+    pub envd_unread: Vec<SandboxId>,
+    /// Guests that booted, by their run's epoch: they hold no variable of the run before.
+    pub booted: std::collections::HashSet<(SandboxId, String)>,
     /// Guests whose SDK daemon refuses its initialization (401).
     pub envd_refuses: Vec<SandboxId>,
     /// What each SDK daemon answers a reading, its status and its body; one of none is silent.
@@ -1696,11 +1712,278 @@ fn fake_epoch(target: &GuestTarget) -> String {
     format!("{:032x}", target.generation.0)
 }
 
+/// A step of the node's session with a guest's SDK daemon, as the fake agent takes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvdStep {
+    Open,
+    Launch,
+    /// After the start's answer was sent.
+    Launched,
+    Environment,
+    Initialize,
+    /// After the daemon took its initialization.
+    Initialized,
+    Attach,
+    Watch,
+}
+
+/// What a fake SDK daemon holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FakeDaemon {
+    /// Its execution in the guest.
+    pub execution: u64,
+    /// The variables of its last initialization that carried some; none before.
+    pub variables: Option<BTreeMap<String, String>>,
+    /// The credential it was initialized with last.
+    pub credential: Option<String>,
+}
+
+type WatchEnded = Box<dyn FnOnce(crate::subsystems::EnvdWatchEnd) + Send>;
+
+/// The SDK daemons of the fake guests, and the node's sessions of them.
+#[derive(Default)]
+pub struct FakeDaemons {
+    /// Each guest's running daemon.
+    pub running: std::collections::HashMap<SandboxId, FakeDaemon>,
+    /// What the agents answered each start's key with: they answer it so again.
+    answered: std::collections::HashMap<(SandboxId, String), (u64, bool)>,
+    started: u64,
+    watches: Vec<(SandboxId, u64, WatchEnded)>,
+    /// What happens at the next of a step, once.
+    at: Vec<(EnvdStep, Box<dyn FnOnce() + Send>)>,
+    /// Sessions opened and not yet gone, in all.
+    pub sessions: usize,
+}
+
+impl std::fmt::Debug for FakeDaemons {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakeDaemons")
+            .field("running", &self.running)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The fake guest link: a guest answers while its VMM runs and is not silent.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct FakeGuest {
     pub host: FakeHost,
-    pub script: Mutex<Script>,
+    pub script: Arc<Mutex<Script>>,
+    pub daemons: Arc<Mutex<FakeDaemons>>,
+}
+
+impl FakeGuest {
+    /// Runs `event` when the next session comes to `step`, before the step has its effect.
+    pub fn at(&self, step: EnvdStep, event: impl FnOnce() + Send + 'static) {
+        self.daemons.lock().at.push((step, Box::new(event)));
+    }
+
+    fn step(&self, step: EnvdStep) {
+        let event = {
+            let mut daemons = self.daemons.lock();
+            let at = daemons.at.iter().position(|(at, _)| *at == step);
+            at.map(|at| daemons.at.remove(at).1)
+        };
+        if let Some(event) = event {
+            event();
+        }
+    }
+
+    /// The SDK daemon of a guest exits: its watches hear it.
+    pub fn end_daemon(&self, sandbox: SandboxId) {
+        self.daemons.lock().running.remove(&sandbox);
+        self.end_watches(sandbox, crate::subsystems::EnvdWatchEnd::Exited);
+    }
+
+    /// Every watch of a guest's SDK daemon ends so.
+    pub fn end_watches(&self, sandbox: SandboxId, end: crate::subsystems::EnvdWatchEnd) {
+        let ended: Vec<WatchEnded> = {
+            let mut daemons = self.daemons.lock();
+            let (ended, kept) = std::mem::take(&mut daemons.watches)
+                .into_iter()
+                .partition(|(of, ..)| *of == sandbox);
+            daemons.watches = kept;
+            let ended: Vec<(SandboxId, u64, WatchEnded)> = ended;
+            ended.into_iter().map(|(.., ended)| ended).collect()
+        };
+        for ended in ended {
+            ended(end);
+        }
+    }
+
+    /// How many watches of a guest's SDK daemon are held.
+    pub fn watches_of(&self, sandbox: SandboxId) -> usize {
+        let daemons = self.daemons.lock();
+        daemons
+            .watches
+            .iter()
+            .filter(|(of, ..)| *of == sandbox)
+            .count()
+    }
+
+    fn answers(&self, target: &GuestTarget) -> Result<(), GuestError> {
+        if self.host.answers(target.backend_id) {
+            return Ok(());
+        }
+        Err(GuestError::Unanswered {
+            reason: "the guest is silent".into(),
+        })
+    }
+
+    /// The daemon of `sandbox` takes `body`, where it runs and does not refuse it.
+    fn daemon_takes(&self, sandbox: SandboxId, body: &str) -> crate::subsystems::HttpAnswer {
+        let mut script = self.script.lock();
+        script.envd_inits.push((sandbox, body.to_owned()));
+        let status = if script.envd_refuses.contains(&sandbox) {
+            401
+        } else {
+            if let Some(daemon) = self.daemons.lock().running.get_mut(&sandbox) {
+                let body: serde_json::Value = serde_json::from_str(body).unwrap();
+                if let Some(variables) = body.get("envVars") {
+                    daemon.variables = Some(serde_json::from_value(variables.clone()).unwrap());
+                }
+                daemon.credential = body["accessToken"].as_str().map(str::to_owned);
+            }
+            204
+        };
+        crate::subsystems::HttpAnswer {
+            status,
+            excerpt: String::new(),
+        }
+    }
+}
+
+/// The node's session of a fake guest's SDK daemon.
+struct FakeEnvdSession {
+    guest: FakeGuest,
+    target: GuestTarget,
+    execution: Option<u64>,
+}
+
+impl Drop for FakeEnvdSession {
+    fn drop(&mut self) {
+        self.guest.daemons.lock().sessions -= 1;
+    }
+}
+
+impl FakeEnvdSession {
+    fn runs(&self) -> bool {
+        let daemons = self.guest.daemons.lock();
+        let running = daemons.running.get(&self.target.sandbox_id);
+        self.execution.is_some() && running.map(|daemon| daemon.execution) == self.execution
+    }
+}
+
+impl crate::subsystems::EnvdSession for FakeEnvdSession {
+    fn launch(
+        &mut self,
+        key: &str,
+        again: bool,
+        document: &str,
+        request: &agentrun_guest_wire::operations::ExecRequest,
+        _bound: Duration,
+    ) -> Result<crate::subsystems::EnvdLaunch, GuestError> {
+        assert_eq!(request.name.as_deref(), Some(crate::envd::ENVD_NAME));
+        self.guest.step(EnvdStep::Launch);
+        self.guest.answers(&self.target)?;
+        let sandbox = self.target.sandbox_id;
+        self.guest
+            .script
+            .lock()
+            .envd_launches
+            .push((sandbox, key.to_owned(), document.to_owned()));
+        let (execution, started) = {
+            let mut daemons = self.guest.daemons.lock();
+            let known = (sandbox, key.to_owned());
+            let answer = match (daemons.answered.get(&known), daemons.running.get(&sandbox)) {
+                (Some(answer), _) => *answer,
+                (None, Some(running)) => (running.execution, false),
+                (None, None) => {
+                    let execution = 7 + daemons.started;
+                    daemons.started += 1;
+                    let daemon = FakeDaemon {
+                        execution,
+                        ..FakeDaemon::default()
+                    };
+                    daemons.running.insert(sandbox, daemon);
+                    (execution, true)
+                }
+            };
+            daemons.answered.insert(known, answer);
+            answer
+        };
+        self.guest.step(EnvdStep::Launched);
+        self.guest.answers(&self.target)?;
+        self.execution = Some(execution);
+        if again && !self.runs() {
+            return Ok(crate::subsystems::EnvdLaunch::Ended);
+        }
+        Ok(crate::subsystems::EnvdLaunch::Running { execution, started })
+    }
+
+    fn attach(&mut self, execution: u64, _bound: Duration) -> Result<bool, GuestError> {
+        self.guest.step(EnvdStep::Attach);
+        self.guest.answers(&self.target)?;
+        self.execution = Some(execution);
+        Ok(self.runs())
+    }
+
+    fn environment(
+        &mut self,
+        bound: Duration,
+    ) -> Result<crate::subsystems::GuestEnvironment, GuestError> {
+        self.guest.step(EnvdStep::Environment);
+        if self
+            .guest
+            .script
+            .lock()
+            .envd_unread
+            .contains(&self.target.sandbox_id)
+        {
+            return Err(GuestError::Unanswered {
+                reason: "the agent is silent".into(),
+            });
+        }
+        self.guest.set_environment(
+            &self.target,
+            "envd:read",
+            &crate::subsystems::EnvironmentDelivery::read(),
+            Instant::now() + bound,
+        )
+    }
+
+    fn initialize(
+        &mut self,
+        port: u16,
+        body: &str,
+        _bound: Duration,
+    ) -> Result<crate::subsystems::EnvdInit, GuestError> {
+        use crate::subsystems::EnvdInit;
+        assert_eq!(port, crate::envd::SDK_PORT);
+        self.guest.step(EnvdStep::Initialize);
+        if self.guest.answers(&self.target).is_err() {
+            return Ok(EnvdInit::Lost);
+        }
+        if !self.runs() {
+            return Ok(EnvdInit::Ended("the daemon's last words".to_owned()));
+        }
+        let answer = self.guest.daemon_takes(self.target.sandbox_id, body);
+        self.guest.step(EnvdStep::Initialized);
+        Ok(EnvdInit::Answered(answer))
+    }
+
+    fn watch(self: Box<Self>, ended: WatchEnded) {
+        self.guest.step(EnvdStep::Watch);
+        let sandbox = self.target.sandbox_id;
+        let execution = self.execution.unwrap();
+        let watched = (sandbox, execution);
+        self.guest.script.lock().envd_watches.push(watched);
+        if self.runs() {
+            let mut daemons = self.guest.daemons.lock();
+            daemons.watches.push((sandbox, execution, ended));
+        } else {
+            ended(crate::subsystems::EnvdWatchEnd::Exited);
+        }
+    }
 }
 
 impl GuestAgent for FakeGuest {
@@ -1712,6 +1995,11 @@ impl GuestAgent for FakeGuest {
         deadline: Instant,
         cancel: &CancelFlag,
     ) -> Result<HelloAck, GuestError> {
+        if restore.is_none() {
+            let booted = (target.sandbox_id, fake_epoch(target));
+            self.script.lock().booted.insert(booted);
+            self.daemons.lock().running.remove(&target.sandbox_id);
+        }
         loop {
             if cancel.is_cancelled() {
                 return Err(GuestError::Cancelled);
@@ -2104,11 +2392,16 @@ impl GuestAgent for FakeGuest {
         let (held_epoch, held_revision, held_map) = if held.0 == epoch {
             held
         } else {
-            // A new run of the guest starts a new epoch.
-            script
-                .environments
-                .insert(target.sandbox_id, (epoch.clone(), 0, BTreeMap::new()));
-            (epoch.clone(), 0, BTreeMap::new())
+            // A new run of the guest starts a new epoch; a restored one keeps its map.
+            let booted = (target.sandbox_id, epoch.clone());
+            let map = if script.booted.contains(&booted) {
+                BTreeMap::new()
+            } else {
+                held.2
+            };
+            let held = (epoch.clone(), 0, map);
+            script.environments.insert(target.sandbox_id, held.clone());
+            held
         };
         if delivery.mode == EnvironmentMode::Read {
             script
@@ -2413,25 +2706,19 @@ impl GuestAgent for FakeGuest {
         })
     }
 
-    fn launch_envd(
+    fn open_envd(
         &self,
         target: &GuestTarget,
-        key: &str,
-        document: &str,
-        _request: &agentrun_guest_wire::operations::ExecRequest,
         _bound: Duration,
-    ) -> Result<crate::subsystems::EnvdLaunch, GuestError> {
-        if !self.host.answers(target.backend_id) {
-            return Err(GuestError::Unanswered {
-                reason: "the guest is silent".into(),
-            });
-        }
-        self.script.lock().envd_launches.push((
-            target.sandbox_id,
-            key.to_owned(),
-            document.to_owned(),
-        ));
-        Ok(crate::subsystems::EnvdLaunch::Running(7))
+    ) -> Result<Box<dyn crate::subsystems::EnvdSession>, GuestError> {
+        self.step(EnvdStep::Open);
+        self.answers(target)?;
+        self.daemons.lock().sessions += 1;
+        Ok(Box::new(FakeEnvdSession {
+            guest: self.clone(),
+            target: target.clone(),
+            execution: None,
+        }))
     }
 
     fn initialize_envd(
@@ -2441,22 +2728,8 @@ impl GuestAgent for FakeGuest {
         body: &str,
         _bound: Duration,
     ) -> Result<crate::subsystems::HttpAnswer, GuestError> {
-        if !self.host.answers(target.backend_id) {
-            return Err(GuestError::Unanswered {
-                reason: "the guest is silent".into(),
-            });
-        }
-        let mut script = self.script.lock();
-        script.envd_inits.push((target.sandbox_id, body.to_owned()));
-        let status = if script.envd_refuses.contains(&target.sandbox_id) {
-            401
-        } else {
-            204
-        };
-        Ok(crate::subsystems::HttpAnswer {
-            status,
-            excerpt: String::new(),
-        })
+        self.answers(target)?;
+        Ok(self.daemon_takes(target.sandbox_id, body))
     }
 
     fn envd_metrics(
@@ -2478,19 +2751,6 @@ impl GuestAgent for FakeGuest {
                 reason: "the daemon is silent".into(),
             })?;
         Ok(crate::subsystems::HttpAnswer { status, excerpt })
-    }
-
-    fn watch_envd(
-        &self,
-        target: &GuestTarget,
-        execution: u64,
-        _ended: Box<dyn FnOnce(crate::subsystems::EnvdWatchEnd) + Send>,
-    ) -> Result<(), GuestError> {
-        self.script
-            .lock()
-            .envd_watches
-            .push((target.sandbox_id, execution));
-        Ok(())
     }
 }
 
@@ -2888,7 +3148,7 @@ impl StartAssembly for FakeAssembly {
         Ok(ResolvedTemplate {
             reference: TEMPLATE.to_owned(),
             identity: Some(serde_json::json!({ "root": "sha256:test" })),
-            spec: linux_spec(&self.dir.display().to_string()).unwrap(),
+            spec: sdk_spec(&self.dir.display().to_string()),
             disk_mib: 1_024,
             kernel: None,
             boot_args: "console=off".to_owned(),
@@ -4290,7 +4550,7 @@ impl FakeNode {
                 .install_template(crate::subsystems::TemplateRecord {
                     reference: TEMPLATE.to_owned(),
                     identity: Some(serde_json::json!({ "root": "sha256:test" })),
-                    spec: linux_spec(&dir.path().display().to_string()).unwrap(),
+                    spec: sdk_spec(&dir.path().display().to_string()),
                     disk_mib: 1_024,
                     disk_base: None,
                     kernel: None,
@@ -4326,7 +4586,8 @@ impl FakeNode {
             },
             guest: Arc::new(FakeGuest {
                 host: host.clone(),
-                script: Mutex::new(Script::default()),
+                script: Arc::default(),
+                daemons: Arc::default(),
             }),
             assembly: Arc::new(FakeAssembly {
                 dir: dir.path().to_path_buf(),
@@ -4659,7 +4920,7 @@ impl FakeNode {
             template: ResolvedTemplate {
                 reference: reference.to_owned(),
                 identity: Some(serde_json::json!({ "root": reference })),
-                spec: linux_spec(&self.dir.path().display().to_string()).unwrap(),
+                spec: sdk_spec(&self.dir.path().display().to_string()),
                 disk_mib: 1_024,
                 kernel: None,
                 boot_args: "console=off".to_owned(),

@@ -88,8 +88,8 @@ pub use entry::{
     PinnedTools, PoolPin, PublishTools, RegisteredRoot, RegisteredTemplate, ResumeRequest,
     SnapshotView, StartupBuildSettings, StartupCheckpoint, TemplateOrder, ToolkitImageRef,
     ToolkitMode, ToolkitMount, ToolkitStart, UsageView, check_environment, check_firmware,
-    kernel_switcher, node_runtime, node_tenant, read_reference, read_registered, read_tools_drive,
-    resume_size, sentry_boot_line, sentry_of, toolkits,
+    daemon_of, kernel_switcher, node_runtime, node_tenant, read_reference, read_registered,
+    read_tools_drive, resume_size, sentry_boot_line, sentry_of, toolkits,
 };
 pub use entry::{BUILD_GRACE, build_lifecycle};
 pub use entry::{CUSTODY_PAGE, CustodyPhase, CustodyReport, STALE_IMPORT, Settlement, UNADOPTED};
@@ -97,7 +97,7 @@ pub use entry::{DistributionLevel, FlatAsk, HYDRATION_TICK, HeldStartup, Hydrati
 pub use entry::{HELD_FIRST_RETRY, HELD_MOST_RETRY};
 pub use entry::{HeadStore, MaintenanceReport, RootfsAccepted, RootfsDisposition, RootfsSettings};
 pub use entry::{RootHolding, RootImage, RootShape, StartupHolding};
-pub use envd::{EnvdDefaults, EnvdRun};
+pub use envd::{EnvdDefaults, EnvdRun, QUALIFIED_DAEMONS, check_release};
 pub use error::{EngineError, RECOVERING_RETRY_AFTER, Result, refusal_code};
 pub use kp::{Crash, Point};
 pub use metrics::{

@@ -74,8 +74,10 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
         oom: Arc::new(OomRecord::default()),
         metadata: Arc::new(Metadata::default()),
         started: Instant::now(),
-        environment: Mutex::new(crate::application::Environment::new(EPOCH.to_owned())),
-        environment_file: dir.join("environment.env"),
+        environment: crate::application::HeldEnvironment::new(
+            crate::application::Environment::new(EPOCH.to_owned()),
+            dir.join("environment.env"),
+        ),
         application,
         places: crate::within::Places::root(),
         storage: crate::storage::Storage::new(crate::within::Places::root(), None),
@@ -400,11 +402,11 @@ async fn a_restore_seed_writes_the_machine_id_and_releases_the_reclaim_hold() {
 async fn a_hook_runs_as_a_process_of_the_guest_with_the_sandbox_environment() {
     let dir = tempfile::tempdir().unwrap();
     let platform = Arc::new(guest(dir.path()));
+    let request = json!({"env": {"FROM_SANDBOX": "s"}, "mode": "replace"});
     platform
         .environment
-        .lock()
-        .entries
-        .insert("FROM_SANDBOX".to_string(), "s".to_string());
+        .set(&serde_json::from_value(request).unwrap())
+        .unwrap();
     let agent = Agent::new(Arc::clone(&platform), AgentBounds::DEFAULT);
     let mut host = Host::connect(&agent);
     host.hello(None).await;

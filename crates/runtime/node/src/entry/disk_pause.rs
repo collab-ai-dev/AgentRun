@@ -45,9 +45,7 @@ use crate::entry::pause::{PauseRun, capture_failed, runs_on, seal_failed, seal_p
 use crate::error::{EngineError, Result};
 use crate::kp;
 use crate::restore::{RestoreFailure, end_after_failure, wait_failure};
-use crate::subsystems::{
-    CancelFlag, EnvironmentDelivery, EnvironmentMode, GuestTarget, ResolvedTemplate,
-};
+use crate::subsystems::{CancelFlag, EnvironmentDelivery, GuestTarget, ResolvedTemplate};
 
 /// The memory form of a checkpoint of the disks alone, as the row records it.
 pub(crate) const FILESYSTEM_ONLY: &str = "filesystem_only";
@@ -115,13 +113,7 @@ pub(crate) fn refresh_boot_record<D: Driver + 'static>(
     match core.guest.set_environment(
         target,
         &format!("{operation}:environment:boot"),
-        &EnvironmentDelivery {
-            mode: EnvironmentMode::Read,
-            entries: BTreeMap::new(),
-            epoch: None,
-            revision: None,
-            reader_gid: None,
-        },
+        &EnvironmentDelivery::read(),
         Instant::now() + ENVIRONMENT_READ_BOUND,
     ) {
         Ok(held) => boot.environment = Some(held.entries),

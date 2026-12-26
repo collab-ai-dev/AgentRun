@@ -120,7 +120,7 @@ fn e2b_sdk() -> Outcome {
     let cell = cell(1, 1)?;
     // The facade starts only a registered template whose start runs the SDK daemon, on the
     // tools release's image that names its version.
-    cell.register_envd_template("base", "0.2.0")?;
+    cell.register_envd_template("base")?;
     let script = cell.root.join("e2b_flow.py");
     std::fs::write(&script, E2B_FLOW).ctx("write the E2B flow")?;
     let output = std::process::Command::new(python)
@@ -807,7 +807,7 @@ pub(crate) fn prepare_startup(
     cell: &Cell,
     name: &str,
 ) -> Result<(agentrun_sdk::Client, agentrun_sdk::TemplateName), String> {
-    cell.register_envd_template(name, "0.2.0")?;
+    cell.register_envd_template(name)?;
     prepare_registered(cell, name)
 }
 

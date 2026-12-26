@@ -2121,7 +2121,8 @@ components:
           items: {type: string}
         agent_applied: {type: boolean}
         file_applied: {type: boolean}
-        envd_applied: {type: boolean}
+        envd_applied: {type: boolean, description: Whether the SDK daemon holds the revision; absent where the sandbox runs none or it is pending.}
+        envd_pending: {type: boolean, description: Set while the SDK daemon starts or is replaced; it takes the whole map before its route opens.}
         operation_id: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
         failure: {type: string, maxLength: 4096}
         reader_gid: {type: integer, format: int64, minimum: 0, maximum: 4294967294}

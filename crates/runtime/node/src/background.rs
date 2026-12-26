@@ -83,6 +83,7 @@ pub struct Background {
     stopper: Arc<Stopper>,
     threads: Vec<JoinHandle<()>>,
     checkpointer: Option<CheckpointerHandle>,
+    envd: Arc<crate::envd::EnvdWatches>,
 }
 
 impl Background {
@@ -93,6 +94,7 @@ impl Background {
 
     fn shutdown(&mut self) {
         self.stopper.stop();
+        self.envd.stop();
         for thread in self.threads.drain(..) {
             if thread.join().is_err() {
                 tracing::error!("a background thread panicked");
@@ -291,9 +293,9 @@ impl<D: Driver + 'static> Engine<D> {
             )?);
         }
 
-        // The SDK daemons: a few workers attach their watches and replace the one that ended,
-        // so a guest that does not answer holds one of them. The first starts with a watch of
-        // each ready daemon, which a restart of the process held none of.
+        // The SDK daemons: a few workers attach their watches and replace the ones that ended,
+        // so a guest that does not answer holds one of them.
+        self.core.envd.start();
         for index in 0..crate::envd::WORKERS {
             threads.push(self.spawn(
                 if index == 0 {
@@ -302,10 +304,7 @@ impl<D: Driver + 'static> Engine<D> {
                     "engine-envd"
                 },
                 &stopper,
-                move |engine, stopper| {
-                    if index == 0 {
-                        engine.watch_envd_rows();
-                    }
+                |engine, stopper| {
                     while !stopper.stopped() && engine.is_alive() {
                         engine.serve_envd(Duration::from_millis(500));
                     }
@@ -353,6 +352,7 @@ impl<D: Driver + 'static> Engine<D> {
             stopper,
             threads,
             checkpointer: Some(checkpointer),
+            envd: Arc::clone(&self.core.envd),
         })
     }
 

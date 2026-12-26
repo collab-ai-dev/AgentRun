@@ -824,6 +824,7 @@ pub fn tools_image(architecture: &str, flavor: &str, seed: &str) -> Value {
     });
     if flavor == "envd" {
         image["envd_version"] = json!("0.4.0");
+        image["envd_commit"] = json!("4".repeat(40));
     }
     image
 }

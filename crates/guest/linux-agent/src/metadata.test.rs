@@ -53,6 +53,33 @@ async fn the_server_serves_on_a_loopback_port_and_takes_a_new_document() {
     assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
 }
 
+#[tokio::test]
+async fn connections_that_say_nothing_keep_nobody_out_and_end_by_themselves() {
+    let server = MetadataServer::start("{}".to_string(), "tok".to_string())
+        .await
+        .unwrap();
+    let connect = || TcpStream::connect(("127.0.0.1", server.port()));
+    let mut silent = Vec::new();
+    for _ in 0..40 {
+        silent.push(connect().await.unwrap());
+    }
+    let started = std::time::Instant::now();
+    let mut stream = connect().await.unwrap();
+    stream.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).await.unwrap();
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(started.elapsed() < CONNECTION_TIME, "it waited for nobody");
+    // The oldest ended as others came, and the rest end at their time.
+    let mut byte = [0u8; 1];
+    let ended = silent[0].read(&mut byte).await;
+    assert!(!matches!(ended, Ok(1..)));
+    for stream in &mut silent {
+        let read = tokio::time::timeout(CONNECTION_TIME * 2, stream.read(&mut byte));
+        assert!(!matches!(read.await.unwrap(), Ok(1..)));
+    }
+}
+
 #[test]
 fn the_redirect_program_rewrites_only_the_metadata_address() {
     let program: Vec<[u8; 8]> = redirect_program(0x1234)

@@ -47,8 +47,8 @@ impl ControlLink {
         false
     }
 
-    /// While a predecessor still serves its last requests, this process does not say that a
-    /// sandbox's SDK route is drained: it cannot know.
+    /// While another process of a hot upgrade may hold calls of a sandbox's SDK route, this one
+    /// does not say that the route is drained: it cannot know.
     pub(crate) fn withhold_drains(&self, withhold: bool) {
         self.withholds_drains.store(withhold, Ordering::Release);
     }

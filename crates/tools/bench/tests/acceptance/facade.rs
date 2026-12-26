@@ -63,7 +63,7 @@ fn refused_pause() -> Outcome {
             }
         }),
     )?;
-    cell.register_envd_template("base", "0.2.0")?;
+    cell.register_envd_template("base")?;
     let client = cell.client(0)?;
     let native = |id: &str| -> Result<String, String> {
         let id = SandboxId::parse(id).ctx("the sandbox's ID")?;

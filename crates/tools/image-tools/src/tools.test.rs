@@ -83,6 +83,20 @@ fn image_entries_follow_their_attestations() {
     assert_eq!(entry.digest, format!("sha256:{ZERO}"));
     assert_eq!(entry.agent_wire, "1.3");
     assert_eq!(entry.tools_version.as_deref(), Some("2.6.0"));
+    assert_eq!((entry.envd_version, entry.envd_commit), (None, None));
+    // A drive with the SDK daemon names its release by version and commit.
+    let commit = "f".repeat(40);
+    let sdk = drive_manifest(ZERO).replace(
+        "envd_sha256=none\n",
+        &format!(
+            "envd_sha256={ZERO}\nguest_envd=/run/agentrun-tools/bin/envd\nenvd_version=0.5.28\n\
+             envd_commit={commit}\n"
+        ),
+    );
+    let entry = image_entry(&ToolsAttestation::parse(&sdk).unwrap(), 4 << 20).unwrap();
+    assert_eq!(entry.flavor, tools_image::Flavor::Envd);
+    assert_eq!(entry.envd_version.as_deref(), Some("0.5.28"));
+    assert_eq!(entry.envd_commit, Some(commit));
     let no_arch =
         ToolsAttestation::parse(&drive_manifest(ZERO).replace("arch=aarch64\n", "")).unwrap();
     assert!(image_entry(&no_arch, 4 << 20).is_err());

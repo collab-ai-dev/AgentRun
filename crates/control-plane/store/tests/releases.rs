@@ -84,12 +84,28 @@ async fn an_image_that_a_guest_of_its_system_cannot_use_is_refused() {
             vec![image("x86_64", "envd", json!({"envd_version": null}))],
         ),
         (
+            "a drive with an SDK daemon of no commit",
+            vec![image("x86_64", "envd", json!({"envd_commit": null}))],
+        ),
+        (
+            "a commit of an SDK daemon that is not there",
+            vec![image(
+                "x86_64",
+                "plain",
+                json!({"envd_commit": "4".repeat(40)}),
+            )],
+        ),
+        (
             "a version of an SDK daemon that is not there",
             vec![image("x86_64", "plain", json!({"envd_version": "0.5.0"}))],
         ),
         (
             "a malformed version",
             vec![image("x86_64", "envd", json!({"envd_version": "v0.5"}))],
+        ),
+        (
+            "a malformed commit",
+            vec![image("x86_64", "envd", json!({"envd_commit": "main"}))],
         ),
         (
             "a malformed wire",

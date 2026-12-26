@@ -69,6 +69,10 @@ pub struct EnvironmentView {
     /// Whether the ready SDK daemon took the revision; none where no daemon was ready for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub envd_applied: Option<bool>,
+    /// Whether the sandbox's SDK daemon is starting or being replaced: it takes the guest's
+    /// whole map before its route opens, so nothing waits for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub envd_pending: bool,
     /// Why a consumer did not take the revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
@@ -86,19 +90,27 @@ impl EnvironmentView {
             operation_id: operation,
             reader_gid: environment.reader_gid,
             envd_applied: None,
+            envd_pending: false,
             failure: None,
         }
     }
 
-    /// Records what the ready SDK daemon made of the revision, where one was ready.
-    fn daemon_took(&mut self, outcome: Option<Result<()>>) {
-        match outcome {
-            None => {}
-            Some(Ok(())) => {
-                self.envd_applied = Some(true);
+    /// Records what the SDK daemon made of the revision, where the sandbox runs one.
+    fn daemon_took(&mut self, delivery: crate::envd::Delivery) {
+        use crate::envd::Delivery;
+        match delivery {
+            Delivery::NoDaemon => {}
+            Delivery::Pending => {
+                self.envd_applied = None;
+                self.envd_pending = true;
                 self.failure = None;
             }
-            Some(Err(error)) => {
+            Delivery::Taken => {
+                self.envd_applied = Some(true);
+                self.envd_pending = false;
+                self.failure = None;
+            }
+            Delivery::Refused(error) => {
                 let mut why = error.to_string();
                 if why.len() > MAX_FAILURE_BYTES {
                     let mut end = MAX_FAILURE_BYTES;
@@ -108,6 +120,7 @@ impl EnvironmentView {
                     why.truncate(end);
                 }
                 self.envd_applied = Some(false);
+                self.envd_pending = false;
                 self.failure = Some(why);
             }
         }
@@ -131,20 +144,50 @@ pub(crate) fn delivery_incomplete(entry: &SandboxEntry) -> bool {
         .is_some_and(|view| view.incomplete())
 }
 
-/// Marks in `record` that the SDK daemon now holds the revision its environment section names:
-/// a replaced daemon initialized with the map the guest holds.
-pub(crate) fn envd_took_revision(record: &mut agentrun_node_store::SandboxRecord) -> Result<()> {
-    let Some(mut view) = record
+/// Which map a row names: the guest run's epoch and the revision, or none where no delivery
+/// wrote one since the run began.
+pub(crate) type EnvironmentMark = Option<(String, u64)>;
+
+fn recorded(record: &agentrun_node_store::SandboxRecord) -> Result<Option<EnvironmentView>> {
+    record
         .environment
         .as_ref()
         .map(|section| decode::<EnvironmentView>(section, "an environment section"))
-        .transpose()?
-    else {
+        .transpose()
+}
+
+/// The mark of the map `record` names.
+pub(crate) fn mark_of(record: &agentrun_node_store::SandboxRecord) -> Result<EnvironmentMark> {
+    Ok(recorded(record)?.map(|view| (view.epoch, view.revision)))
+}
+
+/// Whether the SDK daemon of `record` misses a revision: it refused it, or was away.
+pub(crate) fn daemon_owed(record: &agentrun_node_store::SandboxRecord) -> bool {
+    recorded(record)
+        .ok()
+        .flatten()
+        .is_some_and(|view| view.envd_pending || view.incomplete())
+}
+
+/// Marks in `record` what the SDK daemon holds of the revision that its environment section
+/// names: a daemon whose route opens holds it (`ready`), and one whose route closes takes the
+/// guest's map before it opens again. A revision that no daemon was asked for stays so.
+pub(crate) fn mark_daemon(
+    record: &mut agentrun_node_store::SandboxRecord,
+    ready: bool,
+) -> Result<()> {
+    let Some(mut view) = recorded(record)? else {
         return Ok(());
     };
-    if view.envd_applied == Some(false) {
-        view.envd_applied = Some(true);
-        view.failure = None;
+    let before = view.clone();
+    if ready {
+        if view.envd_pending || view.envd_applied.is_some() {
+            view.daemon_took(crate::envd::Delivery::Taken);
+        }
+    } else if view.incomplete() {
+        view.daemon_took(crate::envd::Delivery::Pending);
+    }
+    if view != before {
         record.environment = section(&view)?;
     }
     Ok(())
@@ -322,13 +365,7 @@ pub(crate) fn replace_at_start<D: Driver + 'static>(
                 .set_environment(
                     target,
                     &format!("{operation}:environment:read"),
-                    &EnvironmentDelivery {
-                        mode: EnvironmentMode::Read,
-                        entries: BTreeMap::new(),
-                        epoch: None,
-                        revision: None,
-                        reader_gid: None,
-                    },
+                    &EnvironmentDelivery::read(),
                     deadline,
                 )
                 .map_err(|error| error.to_string())?;
@@ -378,13 +415,7 @@ impl<D: Driver + 'static> Engine<D> {
             .set_environment(
                 &target,
                 &format!("{sandbox}:{}:environment:read", target.generation.0),
-                &EnvironmentDelivery {
-                    mode: EnvironmentMode::Read,
-                    entries: BTreeMap::new(),
-                    epoch: None,
-                    revision: None,
-                    reader_gid: None,
-                },
+                &EnvironmentDelivery::read(),
                 Instant::now() + GUEST_BOUND,
             )
             .map_err(|error| guest_failure(sandbox, error))?;
@@ -430,13 +461,7 @@ impl<D: Driver + 'static> Engine<D> {
                 .set_environment(
                     &target,
                     &format!("{key}:read{}", u8::from(entries)),
-                    &EnvironmentDelivery {
-                        mode: EnvironmentMode::Read,
-                        entries: BTreeMap::new(),
-                        epoch: None,
-                        revision: None,
-                        reader_gid: None,
-                    },
+                    &EnvironmentDelivery::read(),
                     deadline,
                 )
                 .map_err(|error| guest_failure(sandbox, error))
@@ -495,7 +520,7 @@ impl<D: Driver + 'static> Engine<D> {
             &delivered.entries,
             deadline,
         );
-        if let Some(Err(error)) = &taken {
+        if let crate::envd::Delivery::Refused(error) = &taken {
             tracing::warn!(%sandbox, %error, "the SDK daemon did not take the environment's revision: captures wait for a retry");
         }
         view.daemon_took(taken);
@@ -540,13 +565,7 @@ impl<D: Driver + 'static> Engine<D> {
             .set_environment(
                 &target,
                 &format!("{operation}:environment:repair"),
-                &EnvironmentDelivery {
-                    mode: EnvironmentMode::Read,
-                    entries: BTreeMap::new(),
-                    epoch: None,
-                    revision: None,
-                    reader_gid: None,
-                },
+                &EnvironmentDelivery::read(),
                 deadline,
             )
             .map_err(|error| guest_failure(sandbox, error))?;
@@ -557,10 +576,6 @@ impl<D: Driver + 'static> Engine<D> {
             &held.entries,
             deadline,
         );
-        // No daemon ready: the replacement due takes the map the guest holds, and repairs it.
-        if taken.is_none() {
-            return Ok(view);
-        }
         view.daemon_took(taken);
         let mut draft = entry.to_draft();
         draft.updated_at_ms = core.now_ms();

@@ -393,8 +393,10 @@ impl<D: Driver + 'static> Engine<D> {
         let kernels = self.kernels_of_rows();
         let mut configured: Vec<&Path> = kernels.iter().map(|kernel| kernel.as_path()).collect();
         if let Some(kit) = &core.settings.guest {
-            kept.insert(hex_of(&kit.tools.image.digest.to_string()).to_owned());
-            configured.push(kit.tools.image.path.as_path());
+            for drive in std::iter::once(&kit.tools).chain(kit.sdk.as_ref().map(|sdk| &sdk.tools)) {
+                kept.insert(hex_of(&drive.image.digest.to_string()).to_owned());
+                configured.push(drive.image.path.as_path());
+            }
             configured.extend(kit.kernel.as_ref().map(|kernel| kernel.as_path()));
         }
         if let Some(base) = &core.settings.guest_base {

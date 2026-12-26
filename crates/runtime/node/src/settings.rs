@@ -240,6 +240,9 @@ pub struct EngineSettings {
     /// The guest kit a node-configured template's VM is built from; none refuses a template
     /// registration.
     pub guest: Option<crate::entry::GuestKit>,
+    /// Whether the node file gives the node a network process, which serves its data plane: a
+    /// start with the SDK daemon needs one, up or not.
+    pub has_data_plane: bool,
     /// The guest base a registered template's VM is built from, with the tools its version
     /// pins; none refuses a start of a registered template the node does not hold.
     pub guest_base: Option<crate::entry::GuestBase>,
@@ -390,6 +393,7 @@ impl EngineSettings {
             archive_retry_max: Duration::from_secs(300),
             fork_max: 16,
             guest: None,
+            has_data_plane: true,
             guest_base: None,
             lower_dax: false,
             served_pmem_images: false,

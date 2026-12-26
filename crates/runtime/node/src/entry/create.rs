@@ -67,8 +67,9 @@ struct Admitted<'a> {
     environment: parking_lot::Mutex<Option<crate::entry::environment::EnvironmentView>>,
     /// What a boot over the run's disks starts again, which the running commit records.
     boot: parking_lot::Mutex<Option<crate::entry::disk_pause::BootRecord>>,
-    /// The SDK daemon's run the start brought up, which the running commit records.
-    envd: parking_lot::Mutex<Option<crate::envd::EnvdRun>>,
+    /// The SDK daemon the start brought up: the running commit records its run, and it is
+    /// watched on its session from then on.
+    envd: parking_lot::Mutex<Option<crate::envd::Brought>>,
 }
 
 /// How a start that may have a VM failed.
@@ -712,58 +713,48 @@ impl<D: Driver + 'static> Engine<D> {
                     EngineError::invalid("a started row names no execution"),
                 ));
             };
-            let template = admitted
-                .entry
-                .record
-                .start
-                .template_version
-                .as_deref()
-                .unwrap_or_default();
-            // The daemon takes the sandbox's current defaults: the map the start delivered, else
-            // (a restore that delivered none: a fork child, a handoff, stock from a checkpoint)
-            // the one the restored guest's agent holds.
-            let read;
-            let defaults = if environment.is_empty()
-                && admitted.entry.record.start.kind == agentrun_node_store::StartKind::Restore
-            {
-                read = crate::envd::guest_defaults(
-                    core.guest.as_ref(),
-                    &target,
-                    &format!("{}:envd:defaults", admitted.operation),
-                    deadline,
-                );
-                read.as_ref()
-            } else {
-                Some(&environment)
+            // The daemon takes the map the start delivered, else (a restore that delivered none: a
+            // fork child, a handoff, stock from a checkpoint) the one the restored guest holds.
+            let start = &admitted.entry.record.start;
+            let restored = start.kind == agentrun_node_store::StartKind::Restore;
+            let ask = crate::envd::BringUp {
+                template: start.template_version.as_deref().unwrap_or_default(),
+                defaults: if environment.is_empty() && restored {
+                    crate::envd::Defaults::Held { or_kept: false }
+                } else {
+                    crate::envd::Defaults::Given(&environment)
+                },
+                fresh: true,
+                deadline,
             };
             let before = run.clone();
-            if let Err(error) = crate::envd::bring_up(
-                core.guest.as_ref(),
-                &target,
-                &mut run,
-                template,
-                defaults,
-                deadline,
-            ) {
-                if admitted.options.archived.is_none() {
+            let session = match crate::envd::bring_up(core.guest.as_ref(), &target, &mut run, &ask)
+            {
+                Ok(up) => Some(up.session),
+                Err(error) if admitted.options.archived.is_none() => {
                     return Err(self.end_failed(admitted, live, error));
                 }
-                tracing::warn!(%sandbox, %error, "a restored sandbox's SDK daemon did not come up: its route stays closed");
-                run = before.kept_after(&run);
-            }
-            *admitted.envd.lock() = Some(run);
+                Err(error) => {
+                    tracing::warn!(%sandbox, %error, "a restored sandbox's SDK daemon did not come up: its route stays closed");
+                    run = before.kept_after(&run);
+                    None
+                }
+            };
+            *admitted.envd.lock() = Some(crate::envd::Brought { run, session });
         }
         Ok(live)
     }
 
     /// Records in `record` the SDK daemon's run a start asks for: the one that the sandbox ran
     /// where it was saved, else by its own start where it carries one, else by the start of the
-    /// node-configured template it names.
+    /// node-configured template it names. Refuses the start, before any work of its guest, where
+    /// the daemon of `tools`, the drive that this guest boots or was booted from, cannot serve it.
     fn envd_of(
         &self,
         sandbox: agentrun_identity::SandboxId,
         options: &StartOptions,
         template: Option<&str>,
+        tools: &agentrun_vmm_ir::ToolsDrive,
         record: &mut SandboxRecord,
     ) -> Result<()> {
         let run = if let Some(saved) = &options.envd {
@@ -776,6 +767,7 @@ impl<D: Driver + 'static> Engine<D> {
             crate::envd::EnvdRun::for_start(sandbox, start.as_ref())?
         };
         if let Some(run) = run {
+            crate::envd::admit(tools, self.core.settings.has_data_plane)?;
             run.write(record)?;
         }
         Ok(())
@@ -872,7 +864,11 @@ impl<D: Driver + 'static> Engine<D> {
         // restore keeps its snapshot's guest and is not checked).
         if template.spec.sentry
             && let Some(kit) = &core.settings.guest
-            && let Err(why) = kit.serves_sentry()
+            && let Err(why) = kit
+                .for_start(template.spec.tools.envd.is_some())
+                .as_deref()
+                .unwrap_or(kit)
+                .serves_sentry()
         {
             return Err(EngineError::refused(
                 Refusal::new(RefusalCode::NodeInfeasible, why)
@@ -950,7 +946,13 @@ impl<D: Driver + 'static> Engine<D> {
         record.archive_after_secs = options.archive_after_secs;
         record.replica_period_secs = options.replica_period_secs;
         record.role = options.role;
-        self.envd_of(sandbox, options, Some(&template.reference), &mut record)?;
+        self.envd_of(
+            sandbox,
+            options,
+            Some(&template.reference),
+            &template.spec.tools,
+            &mut record,
+        )?;
         record.diagnostics = options.diagnostics.as_ref().and_then(|ask| {
             crate::entry::diagnostics::DiagnosticsSection::of(
                 ask,
@@ -1387,6 +1389,7 @@ impl<D: Driver + 'static> Engine<D> {
             sandbox,
             options,
             checkpoint.template.as_deref(),
+            &saved.spec().tools,
             &mut record,
         )?;
         record.diagnostics = options.diagnostics.as_ref().and_then(|ask| {
@@ -1977,8 +1980,9 @@ impl<D: Driver + 'static> Engine<D> {
         if let Some(boot) = admitted.boot.lock().take() {
             boot.write(&mut draft.record)?;
         }
-        if let Some(run) = admitted.envd.lock().take() {
-            run.write(&mut draft.record)?;
+        let brought = admitted.envd.lock().take();
+        if let Some(brought) = &brought {
+            brought.run.write(&mut draft.record)?;
         }
         if let Some(warm) = warm {
             // Stock: `warm` with no business deadline, its readiness recorded.
@@ -2017,7 +2021,7 @@ impl<D: Driver + 'static> Engine<D> {
         });
         // A running sandbox's daemon is watched; stock's is watched once taken.
         if entry.state == NodeState::Running {
-            crate::envd::after_running(core, &entry);
+            crate::envd::after_running(core, &entry, brought.and_then(|brought| brought.session));
         }
         if let Some(warm) = warm {
             let charge = core.with_book(|book| book.charge_of(&entry));
@@ -2124,8 +2128,8 @@ impl<D: Driver + 'static> Engine<D> {
         draft.record.timing = section(&timing)?;
         draft.record.after_restore_owed = admitted.entry.record.after_restore;
         // The captured guest holds its daemon ready: the take routes it at once.
-        if let Some(run) = admitted.envd.lock().take() {
-            run.write(&mut draft.record)?;
+        if let Some(brought) = admitted.envd.lock().take() {
+            brought.run.write(&mut draft.record)?;
         }
         draft.record.snapshot = Some(agentrun_node_store::SnapshotRecord {
             artifact_id: ArtifactId::archive(sandbox, admitted.entry.record.tenancy.0, operation),

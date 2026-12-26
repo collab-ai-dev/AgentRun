@@ -71,10 +71,8 @@ pub struct LinuxGuest {
     pub metadata: Arc<Metadata>,
     /// The clock `uptime_us` falls back to off Linux.
     pub started: Instant,
-    /// The sandbox environment the agent holds.
-    pub environment: Mutex<crate::application::Environment>,
-    /// Where the environment is published.
-    pub environment_file: std::path::PathBuf,
+    /// The sandbox environment the agent holds and publishes.
+    pub environment: crate::application::HeldEnvironment,
     /// The template's application.
     pub application: Arc<crate::application::Application<crate::application::LinuxAppHost>>,
     /// Where a request's paths land: in a sentry guest, the tenant tree.
@@ -281,34 +279,19 @@ impl GuestPlatform for LinuxGuest {
             AgentRequest::GetMetrics => {
                 Ok(AgentResponse::Metrics(collect(self.uptime_us(), &self.oom)))
             }
-            AgentRequest::SetEnvironment(request) => {
-                let held = self.environment.lock().clone();
-                match held.apply(&request) {
-                    Ok(next) => {
-                        // The file is published before the map is acknowledged.
-                        match crate::env_file::publish(&self.environment_file, &next.file()) {
-                            Ok(()) => {
-                                let snapshot = next.snapshot();
-                                *self.environment.lock() = next;
-                                Ok(AgentResponse::EnvironmentSet(snapshot))
-                            }
-                            Err(error) => Err(agentrun_agent_core::internal(format!(
-                                "cannot publish the environment: {error}"
-                            ))),
-                        }
-                    }
-                    Err(error) => Err(error),
-                }
-            }
+            AgentRequest::SetEnvironment(request) => self
+                .environment
+                .set(&request)
+                .map(AgentResponse::EnvironmentSet),
             AgentRequest::GetApplication => {
-                let environment = self.environment.lock().clone();
+                let environment = self.environment.get();
                 Ok(AgentResponse::Application(
                     self.application.status(&environment),
                 ))
             }
             AgentRequest::StartApplication(request) => {
                 let application = Arc::clone(&self.application);
-                let environment = self.environment.lock().clone();
+                let environment = self.environment.get();
                 return Box::pin(async move {
                     application
                         .start(request, &environment)
@@ -318,7 +301,7 @@ impl GuestPlatform for LinuxGuest {
             }
             AgentRequest::RestartApplication(request) => {
                 let application = Arc::clone(&self.application);
-                let environment = self.environment.lock().clone();
+                let environment = self.environment.get();
                 let key = operation.idempotency_key.to_string();
                 return Box::pin(async move {
                     application
@@ -439,12 +422,7 @@ impl GuestPlatform for LinuxGuest {
     }
 
     fn sandbox_environment(&self) -> Vec<(String, String)> {
-        self.environment
-            .lock()
-            .entries
-            .iter()
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect()
+        self.environment.get().entries.into_iter().collect()
     }
 
     fn checks_held(&self) -> bool {

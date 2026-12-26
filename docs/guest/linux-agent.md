@@ -207,7 +207,7 @@ one guest file; the public API is [contracts/api/sandboxes.md](../contracts/api/
 | Grammar | The line `# agentrun-environment-v1`, then `# epoch=<32 lowercase hex>` and `# revision=<u64>`, then one `NAME="value"` line per entry, sorted by name. A name is 1 to 256 bytes of ASCII letters, digits and `_`, not starting with a digit. A reader refuses a file above 2 × 131,072 + 128 × 4 + 256 bytes before it parses it, and refuses a missing or other header, epoch or revision |
 | Characters | UTF-8, no NUL; backslash, double quote, dollar and backtick escaped; multiline values keep literal newlines |
 | Bounds | 128 entries; names at most 256 bytes; values at most 32,768 bytes; at most 131,072 bytes in all |
-| Publication | Present even when empty; atomic rename in the same directory, no sync |
+| Publication | Present even when empty; atomic rename in the same directory, no sync. One update at a time, from the map it starts from to the map it leaves, so none undoes another; a request that changes nothing answers the held map and writes no file |
 | Permissions | Root-owned directory 0700, file 0600; a configured reader group gets 0750 and 0640 |
 | Restore | Memory keeps the map and revision; a reseed republishes under a new epoch; a disk-only boot applies the boot record again |
 
@@ -427,30 +427,58 @@ marks.
 ## The SDK daemon
 
 A template whose start sets `envd: true` runs the pinned upstream E2B daemon ([contracts/e2b-facade.md](../contracts/e2b-facade.md)),
-version 0.5.28, at `/run/agentrun-tools/bin/envd`, port 49983. A node starts only a daemon whose upstream version and commit are in
-its qualified list, and refuses an image with any other before any byte is fetched.
+version 0.5.28, at `/run/agentrun-tools/bin/envd`, port 49983.
+
+**Which daemon.** A node keeps the list of the releases it was tested with, by version and upstream commit, beside the code that speaks to
+the daemon. A tools release names both for an image that holds the daemon, and the node checks them before it fetches a byte of the image;
+its own SDK drive it checks at its start. A new release goes into the list first, then the nodes with that list are rolled out, then a
+tools release names it. An old one stays in the list as long as a checkpoint may name it.
+
+**Admission.** A start that asks for the daemon is refused before any work of its guest:
+
+| What the node finds | Answer |
+|---|---|
+| The tools image the guest boots (for a checkpoint: the one it was booted from) holds no daemon | `node_infeasible`: another node's drive may hold one, so placement goes on |
+| The daemon of that image is not in the list | `unsupported_combination`, naming what was found and what the node runs |
+| The node file gives the node no network process (`network.ingress.listen`), which alone serves the SDK's calls | `unsupported_combination`; a network process that is down at the moment refuses nothing |
 
 1. The node gives the agent the metadata document (`ServeMetadata`) on the connection of each start of the daemon. The agent answers
 `PUT /latest/api/token` and `GET /` for `169.254.169.254:80` (`instanceID`, `envID`, empty `address`, `accessTokenHash`: the SHA-512
 of the credential) from a port of the guest's loopback the kernel picks; a `cgroup/connect4` program on the root of the guest's
 hierarchy rewrites a connect to the address into a connect to that port, so the agent holds no socket on port 80 (which would refuse a
-tenant's wildcard bind) and the guest needs no NIC to reach it.
+tenant's wildcard bind) and the guest needs no NIC to reach it. Any process of the guest may connect there: the agent holds at most 8
+connections, ends the oldest for a ninth, and gives each 2 s from its accept to the end of its answer.
 
 2. The node starts the daemon by name as `/run/agentrun-tools/bin/sh -c "exec /run/agentrun-tools/bin/envd -port 49983 >/dev/null"` with `PATH` set to the base path (the daemon's fallback for SDK processes), `oom_score_adj` −900, supervised with a liveness (`GET /health` on port 49983, which answers 204 without a credential; every 10 s, timeout 2 s, the first after 10 s, ending it after 3 failures) and no restart;
 the name finds a daemon a restored guest already runs.
 
 3. The node posts `/init` through the agent's forward (waiting for the port inside the guest) for up to 10 s, with the credential (32
 random bytes per sandbox, kept in the node's row across resumes and rollbacks, never in a wire record), the template user and directory,
-and the current defaults; no timestamp.
+and **the sandbox's whole map of variables**: the one this start delivered, else the one the agent holds, which the node reads first. A
+daemon whose variables the node does not know gets no open route. The request carries no timestamp. A session that breaks before the
+daemon answered is made once more with the same launch key, so the agent answers the daemon it started already.
 
 4. A `204` opens the sandbox's SDK route at its next epoch ([node/network/ingress.md](../node/network/ingress.md#the-sdk-route)).
 
-5. A watch holds an agent connection attached to the daemon's execution in the epoll set that watches every VMM's exit; no thread is held
-per daemon. On an exit (its own or its liveness's), the node closes the route, waits for it to drain, starts exactly one daemon,
-initializes it with the same credential, and opens the route again; a failure, or a daemon that exits within 10 s, is retried after 1 s
-to 30 s, route closed, while the sandbox runs.
+5. The session that started the daemon goes on as its watch: an agent connection attached to the daemon's execution, in the epoll set that
+watches every VMM's exit; no thread is held per daemon. After a restart of the node every running sandbox's daemon is watched again.
 
-A create whose daemon does not come up fails; a restore keeps its sandbox and leaves the route closed until a replacement is ready.
+**Replacement.** A daemon that ended (its own exit, or its liveness's) is replaced a step at a time, each a due of the sandbox in one table
+that 4 workers take from:
+
+| Step | Rule |
+|---|---|
+| Close the route | In one commit of the row; from then on a request waits or is refused at the owner |
+| Wait for the owner's word that nothing is left on it (`SdkClosed`) | A due of its own, not a worker's wait. Without the word no daemon starts: a new one takes any caller until it is initialized. The close is stated again every 5 s |
+| Start exactly one daemon, give it the same credential and the whole map, and watch it | Up to 3 starts of a daemon that ends at once; a failure, or a daemon that ends within 10 s, comes back after 1 s to 30 s |
+| Open the route at the next epoch | In one commit under the sandbox's lock, which checks that the run, the daemon and the variables are the ones the replacement worked with. Where only the variables moved on, the daemon is given them again |
+
+A sandbox that is busy, or inside an operation that may end in the same run (a snapshot, a pause that a hook aborts, a resize), keeps what is due of
+it for a moment later. A due of a later run stands over an earlier run's. At most half of the workers serve sandboxes whose last step took more than
+2 s, so a guest that hangs holds up no other daemon.
+
+A create whose daemon does not come up fails; a restore keeps its sandbox and leaves the route closed until a replacement is ready. Meanwhile the
+environment's status says `envd_pending`: the daemon takes the whole map before its route opens, so an update need not wait for it.
 
 ## Android mode
 

@@ -1730,7 +1730,8 @@ pub fn resume_answer<B: crate::backend::Backend>(
 }
 
 /// The link to the network process: `<run_dir>/net/net.sock` dialled, and dialled again
-/// whenever the connection ends (100 ms doubling to 2 s while it refuses); each connection
+/// whenever the connection ends or its process handed over to the next (100 ms doubling to 2 s
+/// while it refuses); each connection
 /// states everything first. Runs until `stop`.
 pub fn spawn_link(
     plane: Arc<NetPlane>,
@@ -1756,10 +1757,17 @@ pub fn spawn_link(
                     Ok(connection) => {
                         tracing::info!("the network process's link is up");
                         backoff = Duration::from_millis(100);
-                        while !connection.ended() && !stop.is_cancelled() {
+                        while !connection.ended()
+                            && !connection.handed_over()
+                            && !stop.is_cancelled()
+                        {
                             std::thread::sleep(Duration::from_millis(50));
                         }
-                        if !stop.is_cancelled() {
+                        // The connection of a process that handed over goes on beside the next,
+                        // held by the plane.
+                        if connection.handed_over() {
+                            tracing::info!("the network process handed over: dialling the next");
+                        } else if !stop.is_cancelled() {
                             tracing::info!("the network process's link ended: dialling again");
                         }
                     }

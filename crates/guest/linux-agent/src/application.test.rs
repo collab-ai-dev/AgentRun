@@ -260,3 +260,46 @@ async fn no_check_runs_while_the_checks_are_held() {
         ApplicationPhase::Running
     );
 }
+
+#[test]
+fn an_acknowledged_update_outlives_every_read_beside_it_and_a_read_writes_no_file() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("agentrun/environment.env");
+    let held = HeldEnvironment::new(Environment::new(EPOCH.to_owned()), file.clone());
+    let read = set(EnvironmentApplyMode::Inherit, &[], None);
+    held.set(&read).unwrap();
+    assert!(!file.exists(), "a read publishes nothing");
+
+    let done = AtomicBool::new(false);
+    std::thread::scope(|threads| {
+        for _ in 0..2 {
+            threads.spawn(|| {
+                while !done.load(Ordering::Acquire) {
+                    held.set(&read).unwrap();
+                }
+            });
+        }
+        let updates: Vec<_> = ["A", "B"]
+            .into_iter()
+            .map(|name| {
+                let held = &held;
+                threads.spawn(move || {
+                    for value in 0..200 {
+                        let value = value.to_string();
+                        held.set(&set(EnvironmentApplyMode::Merge, &[(name, &value)], None))
+                            .unwrap();
+                        assert_eq!(held.get().entries.get(name), Some(&value));
+                    }
+                })
+            })
+            .collect();
+        let ended: Vec<_> = updates.into_iter().map(|update| update.join()).collect();
+        done.store(true, Ordering::Release);
+        assert!(ended.iter().all(Result::is_ok));
+    });
+    let last = held.get();
+    assert_eq!(last.revision, 400, "each update took a revision of its own");
+    let published = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(EnvFile::parse(&published).unwrap(), last.file());
+}

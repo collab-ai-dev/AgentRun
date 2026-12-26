@@ -514,7 +514,7 @@ impl<D: Driver + 'static> Engine<D> {
         // The SDK daemon is watched again: a watch the hold outlasted was forgotten while the row
         // was paused, and a new one stands over any that held on.
         if let Some(committed) = &committed {
-            crate::envd::after_running(core, committed);
+            crate::envd::after_running(core, committed, None);
         }
         // Only then the checkpoint's record goes; a failure is left to the sweep.
         if let Some(artifact) = artifact

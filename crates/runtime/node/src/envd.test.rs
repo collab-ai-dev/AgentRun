@@ -1,8 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use agentrun_error::{ErrorExt as _, InternalCode, StatusCode};
 use agentrun_guest_wire::operations::{AgentRequest, LivenessProbe, RestartPolicy};
 use agentrun_guest_wire::{HelloAck, ReadyExpectation};
 use agentrun_identity::{
@@ -12,13 +14,13 @@ use agentrun_node_store::NodeState;
 use parking_lot::Mutex;
 
 use super::{
-    DueKind, ENVD_NAME, EnvdCredential, EnvdPhase, EnvdRun, SDK_PORT, bring_up, init_body,
-    launch_request, metadata_document,
+    BringUp, Defaults, DueKind, ENVD_NAME, EnvdCredential, EnvdPhase, EnvdRun, SDK_PORT, bring_up,
+    init_body, launch_request, metadata_document,
 };
 use crate::error::EngineError;
 use crate::subsystems::{
-    CancelFlag, EnvdLaunch, GuestAgent, GuestError, GuestTarget, HookOutcome, HookPoint,
-    HttpAnswer, RestoreHello,
+    CancelFlag, EnvdInit, EnvdLaunch, EnvdSession, EnvdWatchEnd, GuestAgent, GuestEnvironment,
+    GuestError, GuestTarget, HookOutcome, HookPoint, HttpAnswer, RestoreHello, TemplateHooks,
 };
 use crate::testing::{FakeNode, mutation, sandbox};
 
@@ -58,16 +60,115 @@ fn target(id: SandboxId) -> GuestTarget {
 /// What the fake agent was asked, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Asked {
-    Launch { key: String, document: String },
-    Init { body: String },
+    Open,
+    Launch { key: String, again: bool },
+    Environment,
+    Init { variables: serde_json::Value },
+}
+
+#[derive(Default)]
+struct Scripted {
+    launches: VecDeque<Result<EnvdLaunch, GuestError>>,
+    inits: VecDeque<Result<EnvdInit, GuestError>>,
+    variables: Option<std::collections::BTreeMap<String, String>>,
+    asked: Vec<Asked>,
+    documents: Vec<String>,
 }
 
 /// A fake agent: each start and each initialization answers the next scripted answer.
-#[derive(Default)]
-struct ScriptedAgent {
-    launches: Mutex<VecDeque<Result<EnvdLaunch, GuestError>>>,
-    inits: Mutex<VecDeque<Result<HttpAnswer, GuestError>>>,
-    asked: Mutex<Vec<Asked>>,
+#[derive(Clone, Default)]
+struct ScriptedAgent(Arc<Mutex<Scripted>>);
+
+impl ScriptedAgent {
+    fn of(
+        launches: impl IntoIterator<Item = Result<EnvdLaunch, GuestError>>,
+        inits: impl IntoIterator<Item = Result<EnvdInit, GuestError>>,
+    ) -> Self {
+        ScriptedAgent(Arc::new(Mutex::new(Scripted {
+            launches: launches.into_iter().collect(),
+            inits: inits.into_iter().collect(),
+            ..Scripted::default()
+        })))
+    }
+
+    fn asked(&self) -> Vec<Asked> {
+        self.0.lock().asked.clone()
+    }
+
+    /// The keys the daemon was started under, and whether each was asked before.
+    fn starts(&self) -> Vec<(String, bool)> {
+        self.asked()
+            .into_iter()
+            .filter_map(|asked| match asked {
+                Asked::Launch { key, again } => Some((key, again)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn running(execution: u64, started: bool) -> Result<EnvdLaunch, GuestError> {
+    Ok(EnvdLaunch::Running { execution, started })
+}
+
+impl EnvdSession for ScriptedAgent {
+    fn launch(
+        &mut self,
+        key: &str,
+        again: bool,
+        document: &str,
+        request: &agentrun_guest_wire::operations::ExecRequest,
+        _bound: Duration,
+    ) -> Result<EnvdLaunch, GuestError> {
+        assert_eq!(
+            request.name.as_deref(),
+            Some(ENVD_NAME),
+            "a start is by name"
+        );
+        let mut script = self.0.lock();
+        script.asked.push(Asked::Launch {
+            key: key.to_owned(),
+            again,
+        });
+        script.documents.push(document.to_owned());
+        script.launches.pop_front().unwrap_or(Err(silent()))
+    }
+
+    fn attach(&mut self, _execution: u64, _bound: Duration) -> Result<bool, GuestError> {
+        Err(silent())
+    }
+
+    fn environment(&mut self, _bound: Duration) -> Result<GuestEnvironment, GuestError> {
+        let mut script = self.0.lock();
+        script.asked.push(Asked::Environment);
+        script
+            .variables
+            .clone()
+            .map(|entries| GuestEnvironment {
+                epoch: "e".to_owned(),
+                revision: 5,
+                entries,
+                reader_gid: None,
+            })
+            .ok_or_else(silent)
+    }
+
+    fn initialize(
+        &mut self,
+        port: u16,
+        body: &str,
+        _bound: Duration,
+    ) -> Result<EnvdInit, GuestError> {
+        assert_eq!(port, SDK_PORT);
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        let mut script = self.0.lock();
+        script.asked.push(Asked::Init {
+            variables: body["envVars"].clone(),
+        });
+        script.inits.pop_front().unwrap_or(Err(silent()))
+    }
+
+    fn watch(self: Box<Self>, _ended: Box<dyn FnOnce(EnvdWatchEnd) + Send>) {}
 }
 
 fn silent() -> GuestError {
@@ -76,15 +177,15 @@ fn silent() -> GuestError {
     }
 }
 
-fn answer(status: u16) -> Result<HttpAnswer, GuestError> {
-    Ok(HttpAnswer {
+fn answer(status: u16) -> Result<EnvdInit, GuestError> {
+    Ok(EnvdInit::Answered(HttpAnswer {
         status,
         excerpt: if status == 204 {
             String::new()
         } else {
             "{\"code\":401,\"message\":\"unauthorized access\"}".to_owned()
         },
-    })
+    }))
 }
 
 impl GuestAgent for ScriptedAgent {
@@ -132,38 +233,13 @@ impl GuestAgent for ScriptedAgent {
         Err(silent())
     }
 
-    fn launch_envd(
+    fn open_envd(
         &self,
         _target: &GuestTarget,
-        key: &str,
-        document: &str,
-        request: &agentrun_guest_wire::operations::ExecRequest,
         _bound: Duration,
-    ) -> Result<EnvdLaunch, GuestError> {
-        assert_eq!(
-            request.name.as_deref(),
-            Some(ENVD_NAME),
-            "a start is by name"
-        );
-        self.asked.lock().push(Asked::Launch {
-            key: key.to_owned(),
-            document: document.to_owned(),
-        });
-        self.launches.lock().pop_front().unwrap_or(Err(silent()))
-    }
-
-    fn initialize_envd(
-        &self,
-        _target: &GuestTarget,
-        port: u16,
-        body: &str,
-        _bound: Duration,
-    ) -> Result<HttpAnswer, GuestError> {
-        assert_eq!(port, SDK_PORT);
-        self.asked.lock().push(Asked::Init {
-            body: body.to_owned(),
-        });
-        self.inits.lock().pop_front().unwrap_or(Err(silent()))
+    ) -> Result<Box<dyn EnvdSession>, GuestError> {
+        self.0.lock().asked.push(Asked::Open);
+        Ok(Box::new(self.clone()))
     }
 }
 
@@ -288,80 +364,86 @@ fn an_initialization_carries_the_credential_the_defaults_and_no_timestamp() {
     ))
     .unwrap();
     assert_eq!(bare, serde_json::json!({ "accessToken": CREDENTIAL }));
+    // A map with nothing in it is said: the daemon keeps the one it holds where none is named.
+    let none = std::collections::BTreeMap::new();
+    let emptied: serde_json::Value = serde_json::from_str(&init_body(&run(), Some(&none))).unwrap();
+    assert_eq!(emptied["envVars"], serde_json::json!({}));
 }
 
+fn ask<'a>(defaults: Defaults<'a>, fresh: bool) -> BringUp<'a> {
+    BringUp {
+        template: "acme/python:v3",
+        defaults,
+        fresh,
+        deadline: Instant::now() + Duration::from_secs(20),
+    }
+}
+
+const HELD: Defaults<'static> = Defaults::Held { or_kept: false };
+
 #[test]
-fn a_bring_up_serves_metadata_before_it_starts_the_daemon() {
+fn a_bring_up_starts_the_daemon_and_initializes_it_with_the_given_map() {
     let id = sandbox();
     let target = target(id);
-    let agent = ScriptedAgent::default();
-    // The first start answers a daemon that ended at once; the second runs.
-    agent
-        .launches
-        .lock()
-        .extend([Ok(EnvdLaunch::Ended), Ok(EnvdLaunch::Running(9))]);
-    // The port accepts only at the third try.
-    agent
-        .inits
-        .lock()
-        .extend([Err(silent()), Err(silent()), answer(204)]);
+    let key = |launch: u32| format!("{}:envd:{launch}", target.execution_id);
+    // The first daemon ends during its initialization. The second one's port accepts only at
+    // the third try.
+    let agent = ScriptedAgent::of(
+        [running(8, true), running(9, true)],
+        [
+            Ok(EnvdInit::Ended("no memory".to_owned())),
+            Err(silent()),
+            Err(silent()),
+            answer(204),
+        ],
+    );
+    let given = std::collections::BTreeMap::from([("A".to_owned(), "1".to_owned())]);
     let mut run = run();
-    bring_up(
+    let up = bring_up(
         &agent,
         &target,
         &mut run,
-        "acme/python:v3",
-        None,
-        Instant::now() + Duration::from_secs(20),
+        &ask(Defaults::Given(&given), true),
     )
     .unwrap();
+    assert_eq!(up.given, None);
+    let init = Asked::Init {
+        variables: serde_json::json!({"A": "1"}),
+    };
+    let start = |launch| Asked::Launch {
+        key: key(launch),
+        again: false,
+    };
+    // One session holds all of it, and the map that was given is not read.
+    assert_eq!(
+        agent.asked(),
+        [
+            Asked::Open,
+            start(1),
+            init.clone(),
+            start(2),
+            init.clone(),
+            init.clone(),
+            init
+        ]
+    );
     let document = metadata_document(&id.to_string(), "acme/python:v3", &credential());
-    let asked = agent.asked.lock().clone();
-    assert_eq!(asked.len(), 5, "{asked:?}");
-    // Each start serves the document first, on its own connection, under a key of its launch.
-    assert_eq!(
-        asked[0],
-        Asked::Launch {
-            key: format!("{id}:4:envd:1"),
-            document: document.clone(),
-        }
-    );
-    assert_eq!(
-        asked[1],
-        Asked::Launch {
-            key: format!("{id}:4:envd:2"),
-            document,
-        }
-    );
-    assert!(
-        asked[2..]
-            .iter()
-            .all(|asked| matches!(asked, Asked::Init { .. }))
-    );
+    assert_eq!(agent.0.lock().documents, [document.clone(), document]);
     assert_eq!(run.phase, EnvdPhase::Ready);
     assert_eq!(
         run.epoch, 1,
         "a ready daemon opens the route at the next epoch"
     );
-    assert_eq!(run.launch, 2);
-    assert_eq!(run.execution, Some(9));
+    assert_eq!((run.launch, run.execution), (2, Some(9)));
 
     // A daemon that refuses its initialization fails the bring-up with its status.
-    let refusing = ScriptedAgent::default();
-    refusing
-        .launches
-        .lock()
-        .push_back(Ok(EnvdLaunch::Running(3)));
-    refusing.inits.lock().push_back(answer(401));
-    let mut refused = super::EnvdRun { ..run.clone() };
-    let before = refused.epoch;
+    let refusing = ScriptedAgent::of([running(3, true)], [answer(401)]);
+    let mut refused = run.clone();
     let error = bring_up(
         &refusing,
         &target,
         &mut refused,
-        "acme/python:v3",
-        None,
-        Instant::now() + Duration::from_secs(20),
+        &ask(Defaults::Given(&given), true),
     )
     .unwrap_err();
     match &error {
@@ -373,26 +455,111 @@ fn a_bring_up_serves_metadata_before_it_starts_the_daemon() {
         }
         other => panic!("the bring-up failed as {other}"),
     }
-    assert_eq!(refused.epoch, before, "a failed bring-up opens nothing");
+    assert_eq!(refused.epoch, run.epoch, "a failed bring-up opens nothing");
 
-    // A daemon that never stays up fails after its bounded starts.
-    let ending = ScriptedAgent::default();
-    ending.launches.lock().extend([
-        Ok(EnvdLaunch::Ended),
-        Ok(EnvdLaunch::Ended),
-        Ok(EnvdLaunch::Ended),
-    ]);
+    // One that never stays up fails after three starts, with the last words any of them said.
+    let words = |said: &str| Ok(EnvdInit::Ended(said.to_owned()));
+    let ending = ScriptedAgent::of(
+        [running(1, true), running(2, true), Ok(EnvdLaunch::Ended)],
+        [words("first"), words("cannot bind\n")],
+    );
     let error = bring_up(
         &ending,
         &target,
-        &mut super::EnvdRun { ..run.clone() },
-        "",
-        None,
-        Instant::now() + Duration::from_secs(20),
+        &mut run,
+        &ask(Defaults::Given(&given), false),
     )
-    .unwrap_err();
-    assert!(matches!(error, EngineError::EnvdNotReady { .. }), "{error}");
-    assert_eq!(ending.asked.lock().len(), 3);
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("3 starts; the last said: cannot bind"),
+        "{error}"
+    );
+    assert_eq!(
+        ending.starts(),
+        [(key(3), true), (key(4), true), (key(5), true)],
+        "each under a launch of its own"
+    );
+    assert_eq!(run.launch, 5);
+}
+
+#[test]
+fn a_bring_up_whose_session_breaks_asks_the_same_start_again_once() {
+    let target = target(sandbox());
+    let key = |launch: u32| format!("{}:envd:{launch}", target.execution_id);
+    let given = std::collections::BTreeMap::new();
+    // The start's answer is lost: a new session asks for the same start, attached this time.
+    let agent = ScriptedAgent::of([Err(silent()), running(8, true)], [answer(204)]);
+    let mut run = run();
+    bring_up(
+        &agent,
+        &target,
+        &mut run,
+        &ask(Defaults::Given(&given), true),
+    )
+    .unwrap();
+    assert_eq!(agent.starts(), [(key(1), false), (key(1), true)]);
+    assert_eq!(
+        agent.asked().iter().filter(|a| **a == Asked::Open).count(),
+        2
+    );
+    assert_eq!((run.launch, run.execution), (1, Some(8)));
+
+    // So does a session that breaks during the initialization. A second break is a failure.
+    let agent = ScriptedAgent::of(
+        [running(8, true), running(8, true)],
+        [Ok(EnvdInit::Lost), Ok(EnvdInit::Lost)],
+    );
+    let mut lost = run.clone();
+    let error = bring_up(
+        &agent,
+        &target,
+        &mut lost,
+        &ask(Defaults::Given(&given), true),
+    );
+    assert!(matches!(error, Err(EngineError::EnvdNotReady { .. })));
+    assert_eq!(agent.starts(), [(key(2), false), (key(2), true)]);
+    assert_eq!(lost.epoch, run.epoch);
+    assert_eq!(lost.launch, 2, "the launch it took is known");
+}
+
+#[test]
+fn a_daemon_whose_variables_nobody_can_say_does_not_become_ready() {
+    let target = target(sandbox());
+    let kept = Defaults::Held { or_kept: true };
+    // The agent answers: the daemon takes its whole map, and the caller hears which it was.
+    let agent = ScriptedAgent::of([running(8, false)], [answer(204)]);
+    let map = std::collections::BTreeMap::from([("A".to_owned(), "1".to_owned())]);
+    agent.0.lock().variables = Some(map);
+    let up = bring_up(&agent, &target, &mut run(), &ask(HELD, false)).unwrap();
+    assert_eq!(up.given, Some(("e".to_owned(), 5)));
+    assert_eq!(
+        agent.asked().last(),
+        Some(&Asked::Init {
+            variables: serde_json::json!({"A": "1"})
+        })
+    );
+
+    // It does not: a daemon that the restored guest ran keeps its own map, where nothing was
+    // owed to it.
+    let agent = ScriptedAgent::of([running(8, false)], [answer(204)]);
+    let up = bring_up(&agent, &target, &mut run(), &ask(kept, false)).unwrap();
+    assert_eq!(up.given, None);
+    assert_eq!(
+        agent.asked().last(),
+        Some(&Asked::Init {
+            variables: serde_json::Value::Null
+        }),
+        "no map is named"
+    );
+    // One that started afresh holds none, and one that is owed a map may hold an old one.
+    for (started, defaults) in [(true, kept), (false, HELD)] {
+        let agent = ScriptedAgent::of([running(8, started)], [answer(204)]);
+        let mut run = run();
+        let error = bring_up(&agent, &target, &mut run, &ask(defaults, false)).unwrap_err();
+        assert!(error.to_string().contains("variables"), "{error}");
+        assert_eq!(run.epoch, 0);
+    }
 }
 
 fn envd_start() -> crate::StartOptions {
@@ -410,6 +577,54 @@ fn pause() -> crate::PauseRequest {
         hook_timeout_ms: None,
         archived: false,
     }
+}
+
+#[test]
+fn a_start_that_cannot_have_its_daemon_is_refused_before_its_guest_boots() {
+    // The drive of this template holds no daemon: another node's may.
+    let node = FakeNode::new();
+    let mut pull = node.template_pull("plain", "origin", crate::TemplateDisk::Holes);
+    pull.template.spec.tools.envd = None;
+    node.assembly.pulled.lock().push((pull.template, None));
+    let id = sandbox();
+    let refused = node
+        .engine()
+        .create_with_options(node.template_request(id, "plain"), envd_start())
+        .unwrap_err();
+    assert_eq!(
+        refused.status_code(),
+        StatusCode::Internal(InternalCode::NodeInfeasible)
+    );
+    assert!(node.engine().core.row_any(&id).unwrap().is_none());
+    // The same template without the daemon starts.
+    node.engine()
+        .create(node.template_request(id, "plain"))
+        .unwrap();
+
+    // A node with no network process serves no SDK call, wherever the start goes.
+    let node = FakeNode::with(TemplateHooks::default(), |settings| {
+        settings.has_data_plane = false;
+    });
+    let refused = node
+        .engine()
+        .create_with_options(node.boot_request(id), envd_start())
+        .unwrap_err();
+    assert_eq!(
+        refused.status_code(),
+        StatusCode::Internal(InternalCode::Unsupported)
+    );
+    assert!(node.engine().core.row_any(&id).unwrap().is_none());
+}
+
+/// Serves the daemon of `id` until nothing is due of it.
+fn serve(node: &FakeNode, id: SandboxId) {
+    for _ in 0..10 {
+        assert!(node.engine().serve_envd(Duration::from_secs(5)));
+        if node.engine().core.envd.due_of(&id).is_none() {
+            return;
+        }
+    }
+    panic!("due still: {:?}", node.engine().core.envd.due_of(&id));
 }
 
 fn sdk_of(node: &FakeNode, id: SandboxId) -> Option<agentrun_node_channel::net::v1::SdkRoute> {
@@ -440,11 +655,9 @@ fn a_create_brings_up_its_daemon_and_opens_its_route() {
     assert_eq!(body["accessToken"], run.credential.text());
     assert_eq!(body["defaultUser"], "user");
     drop(script);
-    // The ready daemon is due a watch.
-    assert_eq!(
-        node.engine().core.envd.due_of(&id).map(|due| due.kind),
-        Some(DueKind::Watch)
-    );
+    // The daemon is watched from its start on: nothing is due.
+    assert_eq!(node.guest.watches_of(id), 1);
+    assert!(node.engine().core.envd.due_of(&id).is_none());
     // A sandbox of a template that runs no daemon takes no exchange and has no SDK route.
     let plain = sandbox();
     node.engine().create(node.boot_request(plain)).unwrap();
@@ -550,16 +763,13 @@ fn a_restore_whose_daemon_fails_keeps_the_sandbox_with_its_route_closed() {
     assert_eq!(Some(run.credential.text()), opened.credential.as_deref());
     // The watch's worker owes it a replacement.
     let due = node.engine().core.envd.due_of(&id).unwrap();
-    assert_eq!(due.kind, DueKind::Replace);
+    assert!(matches!(due.kind, DueKind::Replace), "{due:?}");
     assert_eq!(due.generation, entry.record.execution_generation);
 
     // Once the daemon takes its credential, the worker opens the route at the next epoch.
     node.guest.script.lock().envd_refuses.clear();
-    assert!(node.engine().serve_envd(Duration::from_secs(5)));
-    assert_eq!(
-        node.engine().core.envd.due_of(&id).map(|due| due.kind),
-        Some(DueKind::Watch)
-    );
+    serve(&node, id);
+    assert_eq!(node.guest.watches_of(id), 2, "the paused run's and its own");
     let reopened = sdk_of(&node, id).unwrap();
     assert_eq!(reopened.epoch, opened.epoch + 1);
     assert_eq!(reopened.credential, opened.credential);
@@ -656,10 +866,7 @@ fn a_live_update_initializes_the_ready_daemon_with_the_complete_map() {
         serde_json::json!({"A": "1", "B": "2"})
     );
     // The ready route stays open at its epoch: no replacement is owed.
-    assert_eq!(
-        node.engine().core.envd.due_of(&id).map(|due| due.kind),
-        Some(DueKind::Watch)
-    );
+    assert!(node.engine().core.envd.due_of(&id).is_none());
 }
 
 #[test]
@@ -734,7 +941,7 @@ fn a_replaced_daemon_takes_the_defaults_the_guest_holds_and_repairs_a_missed_rev
         .core
         .envd
         .failed(id, generation, DueKind::Replace);
-    assert!(node.engine().serve_envd(Duration::from_secs(5)));
+    serve(&node, id);
     assert_eq!(last_defaults(&node, id), serde_json::json!({"A": "1"}));
     assert_eq!(
         node.engine().environment(id).unwrap().envd_applied,
@@ -744,147 +951,6 @@ fn a_replaced_daemon_takes_the_defaults_the_guest_holds_and_repairs_a_missed_rev
         node.engine().pause(id, pause()).unwrap().state(),
         NodeState::Paused
     );
-}
-
-/// The engine's watches of the daemons, as one node holds them.
-fn watches() -> super::EnvdWatches {
-    super::EnvdWatches::new()
-}
-
-/// Whether `due` falls `pause` after the call made between `before` and `after`.
-fn due_after(due: super::Due, before: Instant, after: Instant, pause: Duration) -> bool {
-    before + pause <= due.at && due.at <= after + pause
-}
-
-#[test]
-fn a_watch_s_exit_is_replaced_at_once_or_after_a_pause_that_doubles_to_30_s() {
-    use crate::subsystems::EnvdWatchEnd;
-    let watches = watches();
-    let id = sandbox();
-    let generation = ExecutionGeneration(3);
-    watches.ready(id, generation);
-    assert_eq!(
-        watches.due_of(&id).map(|due| due.kind),
-        Some(DueKind::Watch)
-    );
-    let watch = watches.watching(id, generation);
-
-    // A daemon that exits within 10 s of becoming ready is replaced after 1 s.
-    let before = Instant::now();
-    watches.ended(id, generation, watch, EnvdWatchEnd::Exited);
-    let due = watches.due_of(&id).unwrap();
-    assert_eq!(due.kind, DueKind::Replace);
-    assert!(due_after(
-        due,
-        before,
-        Instant::now(),
-        Duration::from_secs(1)
-    ));
-    // Each replacement that fails is tried again after twice the pause, up to 30 s.
-    for pause in [2, 4, 8, 16, 30, 30] {
-        let before = Instant::now();
-        watches.failed(id, generation, DueKind::Replace);
-        let due = watches.due_of(&id).unwrap();
-        assert_eq!(due.kind, DueKind::Replace);
-        assert!(
-            due_after(due, before, Instant::now(), Duration::from_secs(pause)),
-            "{pause}"
-        );
-    }
-
-    // A daemon that ran 10 s and more is replaced at once, and its pause starts again at 1 s.
-    watches.ready(id, generation);
-    let watch = watches.watching(id, generation);
-    watches.state.lock().backoff.get_mut(&id).unwrap().2 =
-        Instant::now().checked_sub(Duration::from_secs(11));
-    let before = Instant::now();
-    watches.ended(id, generation, watch, EnvdWatchEnd::Exited);
-    let due = watches.due_of(&id).unwrap();
-    assert_eq!(due.kind, DueKind::Replace);
-    assert!(due.at <= Instant::now() && due.at >= before);
-    let before = Instant::now();
-    watches.failed(id, generation, DueKind::Replace);
-    assert!(due_after(
-        watches.due_of(&id).unwrap(),
-        before,
-        Instant::now(),
-        Duration::from_secs(1)
-    ));
-
-    // A watch whose connection ended is attached again after 1 s.
-    watches.ready(id, generation);
-    let watch = watches.watching(id, generation);
-    let before = Instant::now();
-    watches.ended(id, generation, watch, EnvdWatchEnd::Lost);
-    let due = watches.due_of(&id).unwrap();
-    assert_eq!(due.kind, DueKind::Watch);
-    assert!(due_after(
-        due,
-        before,
-        Instant::now(),
-        Duration::from_secs(1)
-    ));
-}
-
-#[test]
-fn only_the_latest_watch_of_a_daemon_and_the_latest_run_s_due_speak_for_it() {
-    use crate::subsystems::EnvdWatchEnd;
-    let watches = watches();
-    let id = sandbox();
-    let generation = ExecutionGeneration(3);
-    watches.ready(id, generation);
-    let first = watches.watching(id, generation);
-    let second = watches.watching(id, generation);
-    watches.forget(id, ExecutionGeneration(2));
-    assert!(watches.due_of(&id).is_some(), "another run's forget");
-    drop(watches.next(Duration::ZERO));
-    // The end of a watch a later one stands over says nothing.
-    watches.ended(id, generation, first, EnvdWatchEnd::Exited);
-    assert!(watches.due_of(&id).is_none());
-    watches.ended(id, generation, second, EnvdWatchEnd::Exited);
-    assert_eq!(
-        watches.due_of(&id).map(|due| due.kind),
-        Some(DueKind::Replace)
-    );
-    // A second end of the same watch says nothing more.
-    watches.state.lock().due.remove(&id);
-    watches.ended(id, generation, second, EnvdWatchEnd::Exited);
-    assert!(watches.due_of(&id).is_none());
-
-    // A later run's due stands over an earlier run's, and the earlier run's forget keeps it.
-    let later = ExecutionGeneration(4);
-    watches.ready(id, later);
-    let stale = watches.watching(id, generation);
-    watches.ended(id, generation, stale, EnvdWatchEnd::Lost);
-    let due = watches.due_of(&id).unwrap();
-    assert_eq!((due.kind, due.generation), (DueKind::Watch, later));
-    watches.forget(id, generation);
-    assert_eq!(watches.due_of(&id).map(|due| due.generation), Some(later));
-    watches.forget(id, later);
-    assert!(watches.due_of(&id).is_none());
-}
-
-#[test]
-fn a_sandbox_s_due_waits_for_the_worker_that_serves_it_and_others_go_on() {
-    let watches = watches();
-    let (one, two) = (sandbox(), sandbox());
-    watches.ready(one, ExecutionGeneration(1));
-    let serving = watches.next(Duration::ZERO).unwrap();
-    assert_eq!(serving.due.sandbox, one);
-    // While one sandbox is served (a replacement waiting on its guest), its next due waits and
-    // another sandbox's is taken.
-    watches.failed(one, ExecutionGeneration(1), DueKind::Replace);
-    watches.state.lock().due.get_mut(&one).unwrap().at = Instant::now();
-    watches.ready(two, ExecutionGeneration(1));
-    let other = watches.next(Duration::from_millis(50)).unwrap();
-    assert_eq!(other.due.sandbox, two);
-    assert!(watches.next(Duration::from_millis(50)).is_none());
-    drop(serving);
-    let next = watches.next(Duration::from_millis(50)).unwrap();
-    assert_eq!((next.due.sandbox, next.due.kind), (one, DueKind::Replace));
-    drop((other, next));
-    watches.stop();
-    assert!(watches.next(Duration::from_secs(5)).is_none());
 }
 
 #[test]
@@ -900,7 +966,9 @@ fn a_restored_run_whose_daemon_fails_is_kept_closed_with_the_launches_it_took() 
     let (backend, generation) = core.live.filed(&id).unwrap();
     let target = core.target(&entry, backend, generation).unwrap();
     node.guest.script.lock().envd_refuses.push(id);
-    let kept = super::bring_up_restored(core, &target, &entry.record, None).unwrap();
+    let brought = super::bring_up_restored(core, &target, &entry.record, None).unwrap();
+    assert!(brought.session.is_none());
+    let kept = brought.run;
     assert_eq!(kept.phase, EnvdPhase::Closed);
     assert_eq!(kept.epoch, before.epoch, "the route opens at no new epoch");
     assert_eq!(kept.credential, before.credential);
@@ -912,7 +980,10 @@ fn a_restored_run_whose_daemon_fails_is_kept_closed_with_the_launches_it_took() 
     assert_eq!(kept, before.kept_after(&kept));
     let script = node.guest.script.lock();
     let last = &script.envd_launches.last().unwrap().1;
-    assert_eq!(*last, format!("{id}:{}:envd:{}", generation.0, kept.launch));
+    assert_eq!(
+        *last,
+        format!("{}:envd:{}", target.execution_id, kept.launch)
+    );
     drop(script);
     // A row whose template runs no daemon brings nothing up.
     let plain = sandbox();
@@ -985,12 +1056,10 @@ fn an_archived_resume_whose_daemon_fails_keeps_the_sandbox_with_its_route_closed
     // The watch's worker owes it a replacement, which opens the route once the daemon takes
     // its credential.
     let due = node.engine().core.envd.due_of(&id).unwrap();
-    assert_eq!(
-        (due.kind, due.generation),
-        (DueKind::Replace, entry.record.execution_generation)
-    );
+    assert!(matches!(due.kind, DueKind::Replace), "{due:?}");
+    assert_eq!(due.generation, entry.record.execution_generation);
     node.guest.script.lock().envd_refuses.clear();
-    assert!(node.engine().serve_envd(Duration::from_secs(5)));
+    serve(&node, id);
     let opened = sdk_of(&node, id).unwrap();
     assert_eq!(opened.credential.as_deref(), Some(run.credential.text()));
     assert_eq!(opened.epoch, run.epoch + 1);

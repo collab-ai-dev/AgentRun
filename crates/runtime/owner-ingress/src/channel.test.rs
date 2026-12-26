@@ -10,7 +10,7 @@ use super::*;
 use crate::service::tests::{FakeGuest, harness};
 use crate::support::{run, running, sandbox};
 
-fn to_net(message: wire::to_net::Message) -> Vec<u8> {
+pub(crate) fn to_net(message: wire::to_net::Message) -> Vec<u8> {
     encode_frame(&wire::ToNet {
         version: Some(ContractVersion::NET.into()),
         message: Some(message),
@@ -27,7 +27,7 @@ async fn read_from_net(stream: &mut UnixStream) -> wire::FromNet {
 }
 
 /// The next message that is not a beat.
-async fn next_answer(stream: &mut UnixStream) -> wire::from_net::Message {
+pub(crate) async fn next_answer(stream: &mut UnixStream) -> wire::from_net::Message {
     loop {
         let message = read_from_net(stream).await.message.unwrap();
         if !matches!(message, wire::from_net::Message::Beat(_)) {
@@ -44,7 +44,7 @@ fn server() -> (Arc<ChannelServer<FakeGuest>>, Arc<Ingress<FakeGuest>>) {
     )
 }
 
-fn state(routes: Vec<wire::Route>) -> wire::to_net::Message {
+pub(crate) fn state(routes: Vec<wire::Route>) -> wire::to_net::Message {
     wire::to_net::Message::State(wire::State {
         routes,
         admissions: vec![],
