@@ -30,6 +30,7 @@ use crate::audit::{self, Actor, Audit, Call, Object};
 use crate::auth::Auth;
 use crate::metrics::API_METRICS;
 use crate::routes::gate::{Group, PUBLIC};
+use crate::sdk_calls;
 
 /// A read that takes this long fails its caller, whatever its answer.
 pub const SLOW_READ: Duration = Duration::from_secs(10);
@@ -433,6 +434,12 @@ pub async fn facade(facade: Facade, request: Request, next: Next) -> Response {
         .iter()
         .find(|route| Some(route.path()) == path && route.method() == method)
         .map_or(Route::Unknown, |route| Route::Facade(*route));
+    let sdk = sdk_calls::counts(request.headers());
+    if route == Route::Unknown {
+        let asked = request.uri().path();
+        let asked = asked.strip_prefix(&*facade.prefix).unwrap_or(asked);
+        sdk_calls::is_unserved(sdk, request.method(), asked);
+    }
     let mut told = Told::begin(route);
     let object = path.and_then(|path| Object::of(path, request.uri().path()));
     told.audit(facade.audit.as_ref(), &facade.auth, &request, object);

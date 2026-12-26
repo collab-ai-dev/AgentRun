@@ -208,6 +208,7 @@ impl SdkGate {
             link: Arc::clone(link),
         };
         state.in_flight += 1;
+        METRICS.sdk_calls_open.inc();
         Some(pass)
     }
 
@@ -282,6 +283,7 @@ impl std::fmt::Debug for SdkPass {
 impl Drop for SdkPass {
     fn drop(&mut self) {
         self.gate.state.lock().in_flight -= 1;
+        METRICS.sdk_calls_open.dec();
         self.gate.acknowledge(self.sandbox, &self.link);
     }
 }

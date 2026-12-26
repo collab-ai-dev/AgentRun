@@ -29,7 +29,7 @@ use crate::convert;
 use crate::error::{ApiError, Result};
 use crate::facts::FactPlane;
 use crate::metrics::REPLICA_METRICS;
-use crate::nodes::{NodeClient, NodeTable};
+use crate::nodes::{NodeClient, NodeEntry, NodeTable};
 use crate::policy::TenantCaller;
 use crate::store::{StoreClient, encode};
 
@@ -48,6 +48,33 @@ pub struct ListSettings {
     pub concurrency: usize,
     /// How long a page may take: its nodes and its archived sandboxes together.
     pub deadline: Duration,
+    /// How long a node has been silent once its sandboxes read as lost.
+    pub lost_after: Duration,
+}
+
+/// What a page may leave out without its caller being refused.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Gaps {
+    /// Whatever did not answer: the page counts it.
+    #[default]
+    Any,
+    /// The sandboxes of a node that is lost, or that this replica may not call. Any other that does not
+    /// answer fails the list, as archived sandboxes that cannot be read do.
+    Lost,
+    /// Nothing: every node is asked.
+    None,
+}
+
+/// How long ago a node was last heard, where it ever was.
+type SilentFor<'a> = &'a (dyn Fn(&NodeEntry) -> Option<Duration> + Sync);
+
+/// What the nodes left out of a page.
+#[derive(Clone, Copy, Debug, Default)]
+struct Missed {
+    /// The nodes that did not answer, were not asked for they are lost, or may not be called.
+    nodes: usize,
+    /// Whether one of them is not lost, as far as is known.
+    is_unexplained: bool,
 }
 
 /// A list query.
@@ -61,8 +88,8 @@ pub struct ListQuery {
     pub states: Vec<public::SandboxState>,
     /// Label filters, each `key=value`.
     pub labels: Vec<(String, String)>,
-    /// Ask every node, and fail instead of answering a partial page.
-    pub consistent: bool,
+    /// What the page may leave out.
+    pub gaps: Gaps,
 }
 
 /// The cursor after `last`.
@@ -193,6 +220,8 @@ pub struct Lister {
     store: Arc<StoreClient>,
     facts: Arc<FactPlane>,
     settings: ListSettings,
+    /// Since when a node could have been heard.
+    since: Instant,
 }
 
 impl Lister {
@@ -210,14 +239,16 @@ impl Lister {
             store,
             facts,
             settings,
+            since: Instant::now(),
         }
     }
 
-    /// One page of the caller's sandboxes.
+    /// One page of the caller's sandboxes. `silent_for` says how long ago a node was heard.
     pub async fn list(
         &self,
         caller: &TenantCaller,
         query: ListQuery,
+        silent_for: SilentFor<'_>,
     ) -> Result<public::SandboxList> {
         let refuse = |why: String| ApiError::refused(PublicCode::InvalidRequest, why);
         let limit = PageLimit::or_default(query.limit)
@@ -250,17 +281,22 @@ impl Lister {
             Duration::ZERO
         };
         let mut page = Page::new(limit);
-        let unreached = self
-            .ask_nodes(caller, &ask, deadline - lead, &mut page)
+        let missed = self
+            .ask_nodes(caller, &ask, deadline - lead, &mut page, silent_for)
             .await?;
         let unread = archived && !self.read_archived(caller, &ask, deadline, &mut page).await;
         if unread {
             REPLICA_METRICS.list_anchors_unread_total.inc();
         }
-        if ask.query.consistent && (unreached > 0 || unread) {
+        let is_refused = match ask.query.gaps {
+            Gaps::Any => false,
+            Gaps::Lost => missed.is_unexplained || unread,
+            Gaps::None => missed.nodes > 0 || unread,
+        };
+        if is_refused {
             return Err(ApiError::refused(
                 PublicCode::OwnerUnavailable,
-                "a consistent list could not reach every node or read the archived sandboxes",
+                "a complete list could not reach every node or read the archived sandboxes",
             ));
         }
         let (found, next) = page.finish();
@@ -276,22 +312,32 @@ impl Lister {
         Ok(public::SandboxList {
             sandboxes,
             next_cursor: next.as_ref().map(encode_cursor),
-            unreached_nodes: u32::try_from(unreached).unwrap_or(u32::MAX),
+            unreached_nodes: u32::try_from(missed.nodes).unwrap_or(u32::MAX),
             anchors_unread: unread,
         })
     }
 
-    /// Puts what the nodes answer until `until` into `page`, and answers how many did not.
+    /// Puts what the nodes answer until `until` into `page`, and answers what is missing of it.
+    ///
+    /// A node that has been silent for so long that its sandboxes read as lost is not asked: it would cost
+    /// every page its deadline. A node that was never heard is asked, for a replica that hears no node knows
+    /// nothing of any.
     async fn ask_nodes(
         &self,
         caller: &TenantCaller,
         ask: &Ask,
         until: Instant,
         page: &mut Page,
-    ) -> Result<usize> {
+        silent_for: SilentFor<'_>,
+    ) -> Result<Missed> {
         let view = self.nodes.view();
         // What runs at a node this replica may not call is missing from the page as well.
-        let mut unreached = view.unadmitted().count();
+        let mut missed = Missed {
+            nodes: view.unadmitted().count(),
+            is_unexplained: false,
+        };
+        let is_everyone = ask.query.gaps == Gaps::None;
+        let never_heard = self.since.elapsed();
         let states: Vec<internal::NodeSandboxLifecycle> = ask
             .query
             .states
@@ -311,12 +357,19 @@ impl Lister {
         )?;
         let places = Arc::new(Semaphore::new(self.settings.concurrency.max(1)));
         let mut calls = JoinSet::new();
-        let mut waits: BTreeMap<agentrun_identity::NodeId, ()> = BTreeMap::new();
+        // Each node that is asked, and whether it is lost if it does not answer.
+        let mut waits: BTreeMap<agentrun_identity::NodeId, bool> = BTreeMap::new();
         for node in view.nodes() {
-            if !ask.query.consistent && !self.facts.may_hold(node, &caller.tenant) {
+            if !is_everyone && !self.facts.may_hold(node, &caller.tenant) {
                 continue;
             }
-            waits.insert(node.node_id.clone(), ());
+            let silent = silent_for(node);
+            if !is_everyone && silent.is_some_and(|silent| silent > self.settings.lost_after) {
+                missed.nodes += 1;
+                continue;
+            }
+            let is_lost = silent.is_none() && never_heard > self.settings.lost_after;
+            waits.insert(node.node_id.clone(), is_lost);
             let (node, client) = (Arc::clone(node), Arc::clone(&self.client));
             let (places, body) = (Arc::clone(&places), body.clone());
             calls.spawn(async move {
@@ -350,11 +403,12 @@ impl Lister {
             let first: Vec<&str> = waits.keys().take(8).map(|id| id.as_str()).collect();
             tracing::warn!(nodes = waits.len(), ?first, "a list is partial");
         }
-        unreached += waits.len();
+        missed.nodes += waits.len();
+        missed.is_unexplained = waits.values().any(|is_lost| !is_lost);
         REPLICA_METRICS
             .list_nodes_unreached_total
-            .add(unreached as u64);
-        Ok(unreached)
+            .add(missed.nodes as u64);
+        Ok(missed)
     }
 
     /// Puts the archived sandboxes into `page`; false when nothing of them was read. A reading

@@ -44,6 +44,7 @@ pub fn validate(name: &str, value: &Value) -> Option<Result<(), Violation>> {
         "ListedSandbox" => check_listed_sandbox,
         "ListedSandboxes" => check_listed_sandboxes,
         "NewSandbox" => check_new_sandbox,
+        "NewSandboxV2" => check_new_sandbox_v2,
         "PauseSandbox" => check_pause_sandbox,
         "Sandbox" => check_sandbox,
         "SandboxAutoResumeConfig" => check_sandbox_auto_resume_config,
@@ -71,6 +72,7 @@ pub const NAMES: &[&str] = &[
     "ListedSandbox",
     "ListedSandboxes",
     "NewSandbox",
+    "NewSandboxV2",
     "PauseSandbox",
     "Sandbox",
     "SandboxAutoResumeConfig",
@@ -142,6 +144,14 @@ impl Validated for models::NewSandbox {
 
     fn validate(value: &Value) -> Result<(), Violation> {
         check_new_sandbox(value, &At::Root)
+    }
+}
+
+impl Validated for models::NewSandboxV2 {
+    const NAME: &'static str = "NewSandboxV2";
+
+    fn validate(value: &Value) -> Result<(), Violation> {
+        check_new_sandbox_v2(value, &At::Root)
     }
 }
 
@@ -349,6 +359,18 @@ fn check_connect_sandbox_v2(v: &Value, at: &At<'_>) -> R {
                 refuse(below(x5, 0), at6, "below 0")?;
                 refuse(above(x5, 4294967295), at6, "above 4294967295")?;
             }
+            "memory" => {
+                refuse(!(x5.is_boolean()), at6, "not boolean")?;
+            }
+            "cpuCount" => {
+                refuse(!(is_integer(x5)), at6, "not integer")?;
+                refuse(below(x5, 1), at6, "below 1")?;
+                refuse(above(x5, 32), at6, "above 32")?;
+            }
+            "memoryMB" => {
+                refuse(!(is_integer(x5)), at6, "not integer")?;
+                refuse(below(x5, 1), at6, "below 1")?;
+            }
             _ => {
                 return at6.fail("unknown field");
             }
@@ -381,6 +403,9 @@ fn check_error(v: &Value, at: &At<'_>) -> R {
                 refuse(above(x11, 599), at12, "above 599")?;
             }
             "message" => {
+                refuse(!(x11.is_string()), at12, "not string")?;
+            }
+            "error_code" => {
                 refuse(!(x11.is_string()), at12, "not string")?;
             }
             _ => {}
@@ -537,16 +562,95 @@ fn check_new_sandbox(v: &Value, at: &At<'_>) -> R {
     Ok(())
 }
 
-fn check_pause_sandbox(v: &Value, at: &At<'_>) -> R {
+fn check_new_sandbox_v2(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
+    refuse(missing(v, "templateID"), at, "missing field templateID")?;
     for (k23, x24) in v.as_object().into_iter().flatten() {
         let at25 = &At::Key(at, k23);
         match k23.as_str() {
-            "memory" => {
+            "templateID" => {
+                refuse(!(x24.is_string()), at25, "not string")?;
+                refuse(chars_below(x24, 1), at25, "shorter than 1 characters")?;
+                refuse(chars_above(x24, 256), at25, "longer than 256 characters")?;
+            }
+            "timeout" => {
+                refuse(!(is_integer(x24)), at25, "not integer")?;
+                refuse(below(x24, 1), at25, "below 1")?;
+                refuse(above(x24, 604800), at25, "above 604800")?;
+            }
+            "cpuCount" => {
+                refuse(!(is_integer(x24)), at25, "not integer")?;
+                refuse(below(x24, 1), at25, "below 1")?;
+                refuse(above(x24, 32), at25, "above 32")?;
+            }
+            "memoryMB" => {
+                refuse(!(is_integer(x24)), at25, "not integer")?;
+                refuse(below(x24, 1), at25, "below 1")?;
+            }
+            "autoPause" => {
                 refuse(!(x24.is_boolean()), at25, "not boolean")?;
+            }
+            "autoPauseMemory" => {
+                refuse(!(x24.is_boolean()), at25, "not boolean")?;
+            }
+            "autoResume" => {
+                check_sandbox_auto_resume_config(x24, at25)?;
+            }
+            "pausedRetentionSeconds" => {
+                refuse(
+                    !(is_integer(x24) || x24.is_null()),
+                    at25,
+                    "not integer or null",
+                )?;
+                refuse(below(x24, 3600), at25, "below 3600")?;
+            }
+            "secure" => {
+                refuse(!(x24.is_boolean()), at25, "not boolean")?;
+            }
+            "allow_internet_access" => {
+                refuse(!(x24.is_boolean()), at25, "not boolean")?;
+            }
+            "network" => {
+                check_sandbox_network_config(x24, at25)?;
+            }
+            "metadata" => {
+                check_sandbox_metadata(x24, at25)?;
+            }
+            "envVars" => {
+                check_env_vars(x24, at25)?;
+            }
+            "mcp" => {
+                refuse(!(x24.is_object()), at25, "not object")?;
+            }
+            "volumeMounts" => {
+                refuse(!(x24.is_array()), at25, "not array")?;
+                refuse(items_above(x24, 16), at25, "more than 16 items")?;
+                for (i, x26) in x24.as_array().into_iter().flatten().enumerate() {
+                    let at27 = &At::Index(at25, i);
+                    check_sandbox_volume_mount(x26, at27)?;
+                }
             }
             _ => {
                 return at25.fail("unknown field");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_pause_sandbox(v: &Value, at: &At<'_>) -> R {
+    refuse(!(v.is_object()), at, "not object")?;
+    for (k28, x29) in v.as_object().into_iter().flatten() {
+        let at30 = &At::Key(at, k28);
+        match k28.as_str() {
+            "memory" => {
+                refuse(!(x29.is_boolean()), at30, "not boolean")?;
+            }
+            "requireHealthyGuest" => {
+                refuse(!(x29.is_boolean()), at30, "not boolean")?;
+            }
+            _ => {
+                return at30.fail("unknown field");
             }
         }
     }
@@ -565,29 +669,29 @@ fn check_sandbox(v: &Value, at: &At<'_>) -> R {
         "missing field envdAccessToken",
     )?;
     refuse(missing(v, "domain"), at, "missing field domain")?;
-    for (k26, x27) in v.as_object().into_iter().flatten() {
-        let at28 = &At::Key(at, k26);
-        match k26.as_str() {
+    for (k31, x32) in v.as_object().into_iter().flatten() {
+        let at33 = &At::Key(at, k31);
+        match k31.as_str() {
             "templateID" => {
-                refuse(!(x27.is_string()), at28, "not string")?;
+                refuse(!(x32.is_string()), at33, "not string")?;
             }
             "sandboxID" => {
-                refuse(!(x27.is_string()), at28, "not string")?;
+                refuse(!(x32.is_string()), at33, "not string")?;
             }
             "alias" => {
-                refuse(!(x27.is_string()), at28, "not string")?;
+                refuse(!(x32.is_string()), at33, "not string")?;
             }
             "clientID" => {
-                refuse(!(x27.is_string()), at28, "not string")?;
+                refuse(!(x32.is_string()), at33, "not string")?;
             }
             "envdVersion" => {
-                refuse(!(x27.is_string()), at28, "not string")?;
+                refuse(!(x32.is_string()), at33, "not string")?;
             }
             "envdAccessToken" => {
-                refuse(!(x27.is_string()), at28, "not string")?;
+                refuse(!(x32.is_string()), at33, "not string")?;
             }
             "domain" => {
-                refuse(!(x27.is_string()), at28, "not string")?;
+                refuse(!(x32.is_string()), at33, "not string")?;
             }
             _ => {}
         }
@@ -598,14 +702,14 @@ fn check_sandbox(v: &Value, at: &At<'_>) -> R {
 fn check_sandbox_auto_resume_config(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "enabled"), at, "missing field enabled")?;
-    for (k29, x30) in v.as_object().into_iter().flatten() {
-        let at31 = &At::Key(at, k29);
-        match k29.as_str() {
+    for (k34, x35) in v.as_object().into_iter().flatten() {
+        let at36 = &At::Key(at, k34);
+        match k34.as_str() {
             "enabled" => {
-                refuse(!(x30.is_boolean()), at31, "not boolean")?;
+                refuse(!(x35.is_boolean()), at36, "not boolean")?;
             }
             _ => {
-                return at31.fail("unknown field");
+                return at36.fail("unknown field");
             }
         }
     }
@@ -638,67 +742,67 @@ fn check_sandbox_detail(v: &Value, at: &At<'_>) -> R {
         "missing field pausedRetentionSeconds",
     )?;
     refuse(missing(v, "expiresAt"), at, "missing field expiresAt")?;
-    for (k32, x33) in v.as_object().into_iter().flatten() {
-        let at34 = &At::Key(at, k32);
-        match k32.as_str() {
+    for (k37, x38) in v.as_object().into_iter().flatten() {
+        let at39 = &At::Key(at, k37);
+        match k37.as_str() {
             "templateID" => {
-                refuse(!(x33.is_string()), at34, "not string")?;
+                refuse(!(x38.is_string()), at39, "not string")?;
             }
             "sandboxID" => {
-                refuse(!(x33.is_string()), at34, "not string")?;
+                refuse(!(x38.is_string()), at39, "not string")?;
             }
             "clientID" => {
-                refuse(!(x33.is_string()), at34, "not string")?;
+                refuse(!(x38.is_string()), at39, "not string")?;
             }
             "startedAt" => {
-                refuse(!(x33.is_string()), at34, "not string")?;
+                refuse(!(x38.is_string()), at39, "not string")?;
             }
             "endAt" => {
-                refuse(!(x33.is_string()), at34, "not string")?;
+                refuse(!(x38.is_string()), at39, "not string")?;
             }
             "cpuCount" => {
-                refuse(!(is_integer(x33)), at34, "not integer")?;
-                refuse(below(x33, 1), at34, "below 1")?;
-                refuse(above(x33, 4294967295), at34, "above 4294967295")?;
+                refuse(!(is_integer(x38)), at39, "not integer")?;
+                refuse(below(x38, 1), at39, "below 1")?;
+                refuse(above(x38, 4294967295), at39, "above 4294967295")?;
             }
             "memoryMB" => {
-                refuse(!(is_integer(x33)), at34, "not integer")?;
-                refuse(below(x33, 1), at34, "below 1")?;
+                refuse(!(is_integer(x38)), at39, "not integer")?;
+                refuse(below(x38, 1), at39, "below 1")?;
             }
             "diskSizeMB" => {
-                refuse(!(is_integer(x33)), at34, "not integer")?;
-                refuse(below(x33, 1), at34, "below 1")?;
+                refuse(!(is_integer(x38)), at39, "not integer")?;
+                refuse(below(x38, 1), at39, "below 1")?;
             }
             "metadata" => {
-                check_sandbox_metadata(x33, at34)?;
+                check_sandbox_metadata(x38, at39)?;
             }
             "state" => {
-                check_sandbox_state(x33, at34)?;
+                check_sandbox_state(x38, at39)?;
             }
             "envdVersion" => {
-                refuse(!(x33.is_string()), at34, "not string")?;
+                refuse(!(x38.is_string()), at39, "not string")?;
             }
             "envdAccessToken" => {
-                refuse(!(x33.is_string()), at34, "not string")?;
+                refuse(!(x38.is_string()), at39, "not string")?;
             }
             "domain" => {
-                refuse(!(x33.is_string()), at34, "not string")?;
+                refuse(!(x38.is_string()), at39, "not string")?;
             }
             "lifecycle" => {
-                check_sandbox_lifecycle(x33, at34)?;
+                check_sandbox_lifecycle(x38, at39)?;
             }
             "pausedRetentionSeconds" => {
                 refuse(
-                    !(is_integer(x33) || x33.is_null()),
-                    at34,
+                    !(is_integer(x38) || x38.is_null()),
+                    at39,
                     "not integer or null",
                 )?;
-                refuse(below(x33, 1), at34, "below 1")?;
+                refuse(below(x38, 1), at39, "below 1")?;
             }
             "expiresAt" => {
                 refuse(
-                    !(x33.is_string() || x33.is_null()),
-                    at34,
+                    !(x38.is_string() || x38.is_null()),
+                    at39,
                     "not string or null",
                 )?;
             }
@@ -712,14 +816,14 @@ fn check_sandbox_lifecycle(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "autoResume"), at, "missing field autoResume")?;
     refuse(missing(v, "onTimeout"), at, "missing field onTimeout")?;
-    for (k35, x36) in v.as_object().into_iter().flatten() {
-        let at37 = &At::Key(at, k35);
-        match k35.as_str() {
+    for (k40, x41) in v.as_object().into_iter().flatten() {
+        let at42 = &At::Key(at, k40);
+        match k40.as_str() {
             "autoResume" => {
-                refuse(!(x36.is_boolean()), at37, "not boolean")?;
+                refuse(!(x41.is_boolean()), at42, "not boolean")?;
             }
             "onTimeout" => {
-                check_sandbox_on_timeout(x36, at37)?;
+                check_sandbox_on_timeout(x41, at42)?;
             }
             _ => {}
         }
@@ -730,10 +834,10 @@ fn check_sandbox_lifecycle(v: &Value, at: &At<'_>) -> R {
 fn check_sandbox_metadata(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(fields_above(v, 128), at, "more than 128 fields")?;
-    for (k38, x39) in v.as_object().into_iter().flatten() {
-        let at40 = &At::Key(at, k38);
-        refuse(!(x39.is_string()), at40, "not string")?;
-        refuse(chars_above(x39, 4096), at40, "longer than 4096 characters")?;
+    for (k43, x44) in v.as_object().into_iter().flatten() {
+        let at45 = &At::Key(at, k43);
+        refuse(!(x44.is_string()), at45, "not string")?;
+        refuse(chars_above(x44, 4096), at45, "longer than 4096 characters")?;
     }
     Ok(())
 }
@@ -753,44 +857,44 @@ fn check_sandbox_metric(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "memCache"), at, "missing field memCache")?;
     refuse(missing(v, "diskUsed"), at, "missing field diskUsed")?;
     refuse(missing(v, "diskTotal"), at, "missing field diskTotal")?;
-    for (k41, x42) in v.as_object().into_iter().flatten() {
-        let at43 = &At::Key(at, k41);
-        match k41.as_str() {
+    for (k46, x47) in v.as_object().into_iter().flatten() {
+        let at48 = &At::Key(at, k46);
+        match k46.as_str() {
             "timestamp" => {
-                refuse(!(x42.is_string()), at43, "not string")?;
+                refuse(!(x47.is_string()), at48, "not string")?;
             }
             "timestampUnix" => {
-                refuse(!(is_integer(x42)), at43, "not integer")?;
-                refuse(below(x42, 0), at43, "below 0")?;
+                refuse(!(is_integer(x47)), at48, "not integer")?;
+                refuse(below(x47, 0), at48, "below 0")?;
             }
             "cpuCount" => {
-                refuse(!(is_integer(x42)), at43, "not integer")?;
-                refuse(below(x42, 0), at43, "below 0")?;
-                refuse(above(x42, 4294967295), at43, "above 4294967295")?;
+                refuse(!(is_integer(x47)), at48, "not integer")?;
+                refuse(below(x47, 0), at48, "below 0")?;
+                refuse(above(x47, 4294967295), at48, "above 4294967295")?;
             }
             "cpuUsedPct" => {
-                refuse(!(x42.is_number()), at43, "not number")?;
-                refuse(below(x42, 0), at43, "below 0")?;
+                refuse(!(x47.is_number()), at48, "not number")?;
+                refuse(below(x47, 0), at48, "below 0")?;
             }
             "memUsed" => {
-                refuse(!(is_integer(x42)), at43, "not integer")?;
-                refuse(below(x42, 0), at43, "below 0")?;
+                refuse(!(is_integer(x47)), at48, "not integer")?;
+                refuse(below(x47, 0), at48, "below 0")?;
             }
             "memTotal" => {
-                refuse(!(is_integer(x42)), at43, "not integer")?;
-                refuse(below(x42, 0), at43, "below 0")?;
+                refuse(!(is_integer(x47)), at48, "not integer")?;
+                refuse(below(x47, 0), at48, "below 0")?;
             }
             "memCache" => {
-                refuse(!(is_integer(x42)), at43, "not integer")?;
-                refuse(below(x42, 0), at43, "below 0")?;
+                refuse(!(is_integer(x47)), at48, "not integer")?;
+                refuse(below(x47, 0), at48, "below 0")?;
             }
             "diskUsed" => {
-                refuse(!(is_integer(x42)), at43, "not integer")?;
-                refuse(below(x42, 0), at43, "below 0")?;
+                refuse(!(is_integer(x47)), at48, "not integer")?;
+                refuse(below(x47, 0), at48, "below 0")?;
             }
             "diskTotal" => {
-                refuse(!(is_integer(x42)), at43, "not integer")?;
-                refuse(below(x42, 0), at43, "below 0")?;
+                refuse(!(is_integer(x47)), at48, "not integer")?;
+                refuse(below(x47, 0), at48, "below 0")?;
             }
             _ => {}
         }
@@ -802,49 +906,49 @@ fn check_sandbox_metrics(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_array()), at, "not array")?;
     refuse(items_below(v, 1), at, "fewer than 1 items")?;
     refuse(items_above(v, 1), at, "more than 1 items")?;
-    for (i, x44) in v.as_array().into_iter().flatten().enumerate() {
-        let at45 = &At::Index(at, i);
-        check_sandbox_metric(x44, at45)?;
+    for (i, x49) in v.as_array().into_iter().flatten().enumerate() {
+        let at50 = &At::Index(at, i);
+        check_sandbox_metric(x49, at50)?;
     }
     Ok(())
 }
 
 fn check_sandbox_network_config(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
-    for (k46, x47) in v.as_object().into_iter().flatten() {
-        let at48 = &At::Key(at, k46);
-        match k46.as_str() {
+    for (k51, x52) in v.as_object().into_iter().flatten() {
+        let at53 = &At::Key(at, k51);
+        match k51.as_str() {
             "allowOut" => {
-                refuse(!(x47.is_array()), at48, "not array")?;
-                refuse(items_above(x47, 256), at48, "more than 256 items")?;
-                for (i, x49) in x47.as_array().into_iter().flatten().enumerate() {
-                    let at50 = &At::Index(at48, i);
-                    refuse(!(x49.is_string()), at50, "not string")?;
-                    refuse(chars_below(x49, 1), at50, "shorter than 1 characters")?;
-                    refuse(chars_above(x49, 255), at50, "longer than 255 characters")?;
+                refuse(!(x52.is_array()), at53, "not array")?;
+                refuse(items_above(x52, 256), at53, "more than 256 items")?;
+                for (i, x54) in x52.as_array().into_iter().flatten().enumerate() {
+                    let at55 = &At::Index(at53, i);
+                    refuse(!(x54.is_string()), at55, "not string")?;
+                    refuse(chars_below(x54, 1), at55, "shorter than 1 characters")?;
+                    refuse(chars_above(x54, 255), at55, "longer than 255 characters")?;
                 }
             }
             "denyOut" => {
-                refuse(!(x47.is_array()), at48, "not array")?;
-                refuse(items_above(x47, 256), at48, "more than 256 items")?;
-                for (i, x51) in x47.as_array().into_iter().flatten().enumerate() {
-                    let at52 = &At::Index(at48, i);
-                    refuse(!(x51.is_string()), at52, "not string")?;
-                    refuse(chars_below(x51, 1), at52, "shorter than 1 characters")?;
-                    refuse(chars_above(x51, 255), at52, "longer than 255 characters")?;
+                refuse(!(x52.is_array()), at53, "not array")?;
+                refuse(items_above(x52, 256), at53, "more than 256 items")?;
+                for (i, x56) in x52.as_array().into_iter().flatten().enumerate() {
+                    let at57 = &At::Index(at53, i);
+                    refuse(!(x56.is_string()), at57, "not string")?;
+                    refuse(chars_below(x56, 1), at57, "shorter than 1 characters")?;
+                    refuse(chars_above(x56, 255), at57, "longer than 255 characters")?;
                 }
             }
             "allowPublicTraffic" => {
-                refuse(!(x47.is_boolean()), at48, "not boolean")?;
+                refuse(!(x52.is_boolean()), at53, "not boolean")?;
             }
             "maskRequestHost" => {
-                refuse(!(x47.is_string()), at48, "not string")?;
+                refuse(!(x52.is_string()), at53, "not string")?;
             }
             "rules" => {
-                refuse(!(x47.is_object()), at48, "not object")?;
+                refuse(!(x52.is_object()), at53, "not object")?;
             }
             _ => {
-                return at48.fail("unknown field");
+                return at53.fail("unknown field");
             }
         }
     }
@@ -874,16 +978,16 @@ fn check_sandbox_state(v: &Value, at: &At<'_>) -> R {
 fn check_sandbox_timeout(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "timeout"), at, "missing field timeout")?;
-    for (k53, x54) in v.as_object().into_iter().flatten() {
-        let at55 = &At::Key(at, k53);
-        match k53.as_str() {
+    for (k58, x59) in v.as_object().into_iter().flatten() {
+        let at60 = &At::Key(at, k58);
+        match k58.as_str() {
             "timeout" => {
-                refuse(!(is_integer(x54)), at55, "not integer")?;
-                refuse(below(x54, 1), at55, "below 1")?;
-                refuse(above(x54, 4294967295), at55, "above 4294967295")?;
+                refuse(!(is_integer(x59)), at60, "not integer")?;
+                refuse(below(x59, 1), at60, "below 1")?;
+                refuse(above(x59, 4294967295), at60, "above 4294967295")?;
             }
             _ => {
-                return at55.fail("unknown field");
+                return at60.fail("unknown field");
             }
         }
     }
@@ -894,21 +998,21 @@ fn check_sandbox_volume_mount(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "name"), at, "missing field name")?;
     refuse(missing(v, "path"), at, "missing field path")?;
-    for (k56, x57) in v.as_object().into_iter().flatten() {
-        let at58 = &At::Key(at, k56);
-        match k56.as_str() {
+    for (k61, x62) in v.as_object().into_iter().flatten() {
+        let at63 = &At::Key(at, k61);
+        match k61.as_str() {
             "name" => {
-                refuse(!(x57.is_string()), at58, "not string")?;
-                refuse(chars_below(x57, 1), at58, "shorter than 1 characters")?;
-                refuse(chars_above(x57, 2048), at58, "longer than 2048 characters")?;
+                refuse(!(x62.is_string()), at63, "not string")?;
+                refuse(chars_below(x62, 1), at63, "shorter than 1 characters")?;
+                refuse(chars_above(x62, 2048), at63, "longer than 2048 characters")?;
             }
             "path" => {
-                refuse(!(x57.is_string()), at58, "not string")?;
-                refuse(chars_below(x57, 2), at58, "shorter than 2 characters")?;
-                refuse(chars_above(x57, 4096), at58, "longer than 4096 characters")?;
+                refuse(!(x62.is_string()), at63, "not string")?;
+                refuse(chars_below(x62, 2), at63, "shorter than 2 characters")?;
+                refuse(chars_above(x62, 4096), at63, "longer than 4096 characters")?;
             }
             _ => {
-                return at58.fail("unknown field");
+                return at63.fail("unknown field");
             }
         }
     }

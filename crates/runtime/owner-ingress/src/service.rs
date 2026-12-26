@@ -43,6 +43,7 @@ use crate::refusal::{Refusal, RefusalReason};
 use crate::relay::{Ends, Liveness};
 use crate::request::{Parsed, Target};
 use crate::route::{Meets, Route};
+use crate::sdk_calls::{SdkCall, SdkOutcome};
 use crate::session::{Counts, LimitHit, SessionLimits, SessionPermit};
 use crate::table::{Lookup, RouteTable, Slot};
 use crate::wake::Wakes;
@@ -184,13 +185,28 @@ impl<D: GuestDial> Ingress<D> {
         response
     }
 
-    async fn serve<B>(self: &Arc<Self>, mut request: Request<B>) -> Result<Response<Body>, Refusal>
+    async fn serve<B>(self: &Arc<Self>, request: Request<B>) -> Result<Response<Body>, Refusal>
     where
         B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
         B::Error: Into<BodyError>,
     {
         let parsed = request::parse(&request)?;
+        let mut call = SdkCall::begin(&parsed.target);
+        let answered = self.answer(request, parsed, &mut call).await;
+        call.ended(&answered);
+        answered
+    }
 
+    async fn answer<B>(
+        self: &Arc<Self>,
+        mut request: Request<B>,
+        parsed: Parsed,
+        call: &mut SdkCall,
+    ) -> Result<Response<Body>, Refusal>
+    where
+        B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
+        B::Error: Into<BodyError>,
+    {
         // 1. The ticket.
         let token = request::ticket(request.headers(), &parsed.target)?.to_owned();
         let now = now_secs();
@@ -207,10 +223,12 @@ impl<D: GuestDial> Ingress<D> {
             })?;
 
         // 2 and 3. The route, waited for while it is on its way to running.
+        call.step(SdkOutcome::NotHere);
         let deadline = Instant::now() + self.config.handshake_timeout;
         let slot = self.settle(&parsed, deadline).await?;
 
         // 4. Forwarded metadata, and the SDK route's own checks.
+        call.step(SdkOutcome::RefusedCall);
         let forwarded = match &parsed.target {
             Target::Internal {
                 port,
@@ -270,14 +288,16 @@ impl<D: GuestDial> Ingress<D> {
             })?;
 
         // 6. The guest, awake and with its SDK route open. What was read before is old from here.
+        call.step(SdkOutcome::WakeFailed);
         let (slot, pass) = if paused || sdk_call {
-            self.reach(&parsed, request.headers(), slot, sdk_call)
+            self.reach(&parsed, request.headers(), slot, sdk_call, call)
                 .await?
         } else {
             (slot, None)
         };
 
         // 7. Bind and dial; 8. relay.
+        call.step(SdkOutcome::DialFailed);
         permit.bind(slot.route.run);
         let route = Arc::clone(&slot.route);
         let stalls = (request.version() == Version::HTTP_2)
@@ -340,6 +360,7 @@ impl<D: GuestDial> Ingress<D> {
                         path_and_query: &path_and_query,
                         forwarded: forwarded.as_ref(),
                         pass,
+                        call,
                     },
                 )
                 .await
@@ -359,6 +380,7 @@ impl<D: GuestDial> Ingress<D> {
         headers: &HeaderMap,
         mut slot: Slot,
         sdk_call: bool,
+        call: &mut SdkCall,
     ) -> Result<(Slot, Option<sdk::SdkPass>), Refusal> {
         let mut woken = false;
         let mut waiting: Option<sdk::Waiting> = None;
@@ -379,6 +401,7 @@ impl<D: GuestDial> Ingress<D> {
                     ));
                 }
                 woken = true;
+                call.wakes();
                 self.wakes.wake(&self.link, parsed.sandbox_id, run).await?;
                 continue;
             }

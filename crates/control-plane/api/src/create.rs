@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_api::models as public;
-use agentrun_cp_e2b::Startup;
+use agentrun_cp_e2b::{Size, Startup};
 use agentrun_cp_placement::delivered::Delivered;
 use agentrun_cp_placement::engine::{Born, CreateKind, PlaceRequest, Reason, Unplaceable};
 use agentrun_cp_placement::nodes::NodeList;
@@ -705,6 +705,17 @@ struct Start {
     template: Option<Arc<internal::StoreTemplateRecord>>,
 }
 
+/// What a create that names a template version alone starts from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Begin {
+    /// A restore, or a boot and why.
+    pub startup: Startup,
+    /// The size it starts at; none where the checkpoint does not state it.
+    pub size: Option<Size>,
+    /// Whether the version boots as well.
+    pub boots: bool,
+}
+
 /// The synchronous create.
 #[derive(Debug)]
 pub struct CreateBoundary {
@@ -1118,24 +1129,43 @@ impl CreateBoundary {
         Ok(self.settings.default_network.clone())
     }
 
-    /// What a create of `record` that names no network starts from, where `restore` is the restore
-    /// of a startup checkpoint of it by the name its caller wrote.
+    /// What a create of `record` that names no network and no size starts from, where `restore` is
+    /// the restore of a startup checkpoint of it by the name its caller wrote.
     pub fn startup_of(
         &self,
         caller: &TenantCaller,
         record: &internal::StoreTemplateRecord,
         restore: &public::CreateSource,
-    ) -> Result<Startup> {
+    ) -> Result<Begin> {
+        let boots = !carries_source_memory(record);
+        let boot = |startup| {
+            let size = self.settings.boot_shape(Some(record), None, None)?;
+            Ok(Begin {
+                startup,
+                size: Some(Size {
+                    vcpus: size.0,
+                    mem_mib: size.1,
+                }),
+                boots,
+            })
+        };
         if !has_ready_startup(record) {
-            return Ok(Startup::Unprepared);
+            return boot(Startup::Unprepared);
         }
         let shape = guest_shape(&self.network_of(caller.tenant, restore)?)?;
-        Ok(match self.live_startup(caller, record, &shape) {
-            Ok(_) => Startup::Restorable,
-            Err(NoStartup::Shape { .. }) => Startup::OtherNetwork,
-            Err(NoStartup::Kind(_) | NoStartup::NoNode) => Startup::NoNode,
-            Err(NoStartup::NeverPrepared | NoStartup::NotReady) => Startup::Unprepared,
-        })
+        match self.live_startup(caller, record, &shape) {
+            Ok((_, ready)) => Ok(Begin {
+                startup: Startup::Restorable,
+                size: ready
+                    .vcpus
+                    .zip(ready.mem_mib)
+                    .map(|(vcpus, mem_mib)| Size { vcpus, mem_mib }),
+                boots,
+            }),
+            Err(NoStartup::Shape { .. }) => boot(Startup::OtherNetwork),
+            Err(NoStartup::Kind(_) | NoStartup::NoNode) => boot(Startup::NoNode),
+            Err(NoStartup::NeverPrepared | NoStartup::NotReady) => boot(Startup::Unprepared),
+        }
     }
 
     /// [`pick_startup`], of a checkpoint that a node of the cell restores now. Where no node takes

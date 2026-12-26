@@ -68,6 +68,7 @@ pub mod resources;
 pub(crate) mod restores;
 mod resume;
 pub mod routes;
+pub mod sdk_calls;
 pub mod server;
 pub mod service;
 pub mod slots;

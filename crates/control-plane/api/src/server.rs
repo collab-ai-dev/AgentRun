@@ -754,6 +754,7 @@ impl ApiServer {
                     ListSettings {
                         concurrency: config.api_server.list_concurrency,
                         deadline: Duration::from_millis(config.api_server.list_deadline_ms),
+                        lost_after: Duration::from_secs(config.api_server.lost_declare_after_secs),
                     },
                 ),
             )

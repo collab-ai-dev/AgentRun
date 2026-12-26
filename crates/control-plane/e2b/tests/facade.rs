@@ -22,7 +22,7 @@ use agentrun_error::{Condition, PublicCode};
 use agentrun_identity::SandboxId;
 use axum::body::Body;
 use axum::http::Request;
-use serde_json::json;
+use serde_json::{Value, json};
 use support::{
     BASE_ARTIFACT, ENVD_RELEASE, Harness, PLAIN_IMAGE, SDK_DOMAIN, SNAP_ARTIFACT, START_MS,
     TOOLS_IMAGE, alice, alice_next, bob, key, operation, revoked, stale,
@@ -765,7 +765,6 @@ async fn list_answers_running_and_paused_sandboxes_with_their_fields() {
     assert_eq!(listed[3]["endAt"], "9999-12-31T23:59:59Z");
 
     let query = &h.backend.lists()[0];
-    assert!(!query.consistent);
     assert_eq!(query.limit, PageLimit::new(100).unwrap());
     assert_eq!(query.states.len(), 8);
     assert!(!query.states.contains(&SandboxState::Creating));
@@ -1463,17 +1462,293 @@ async fn the_paths_of_a_later_sdk_serve_the_same_create_and_connect() {
     assert_eq!(patch.ttl_secs, Some(300));
     let reply = h.call("POST", &connect, Some(json!({"timeout": 60}))).await;
     assert_eq!(reply.status, 200, "{reply:?}");
-    // What only a later release has is refused by its name.
-    for (path, body) in [
-        (
-            "/v2/sandboxes",
-            json!({"templateID": "base", "cpuCount": 2}),
-        ),
-        (connect.as_str(), json!({"memory": false})),
-    ] {
-        let reply = h.call("POST", path, Some(body)).await;
+    // A body that a later release leaves out asks for nothing.
+    let reply = h.call("POST", &connect, None).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let answered = h
+        .call("POST", &connect, Some(json!({"memory": "no"})))
+        .await;
+    assert_eq!(answered.status, 400, "{answered:?}");
+    // What this deployment does not serve is refused by its name.
+    for field in ["pausedRetentionSeconds", "iam"] {
+        let mut body = json!({"templateID": "base"});
+        body[field] = match field {
+            "iam" => json!({"tokens": {}}),
+            _ => json!(3_600),
+        };
+        let reply = h.call("POST", "/v2/sandboxes", Some(body)).await;
         assert_eq!(reply.status, 400, "{reply:?}");
+        assert!(reply.error_message().contains(field), "{reply:?}");
+        assert_eq!(reply.body["error_code"], "field_not_served");
     }
+    let creates = h.backend.creates().len();
+    let body = json!({"templateID": "base", "pausedRetentionSeconds": null});
+    let reply = h.call("POST", "/v2/sandboxes", Some(body)).await;
+    assert_eq!(
+        (reply.status, h.backend.creates().len()),
+        (201, creates + 1)
+    );
+}
+
+/// The size and the start of the last create.
+fn started(h: &Harness) -> (Option<u32>, Option<u64>, Startup) {
+    let from = *h.backend.starts().last().unwrap();
+    match &h.backend.creates().last().unwrap().source {
+        CreateSource::BootSource(boot) => (boot.vcpus, boot.mem_mib, from),
+        CreateSource::RestoreSource(_) => {
+            assert_eq!(from, Startup::Restorable);
+            (None, None, from)
+        }
+    }
+}
+
+/// A restore starts at the size of its checkpoint, so another size is a boot; it is never another size than the
+/// one named, and never one that is not said.
+#[tokio::test]
+async fn a_create_that_names_a_size_starts_at_it_or_not_at_all() {
+    let h = Harness::new();
+    let no_node = Startup::NoNode;
+    for (template, size, expected) in [
+        ("base", json!({"cpuCount": 4}), (Some(4), None, no_node)),
+        (
+            "base",
+            json!({"cpuCount": 2, "memoryMB": 2048}),
+            (Some(2), Some(2_048), no_node),
+        ),
+        (
+            "snap",
+            json!({"cpuCount": 2, "memoryMB": 2048}),
+            (None, None, Startup::Restorable),
+        ),
+        (
+            "snap",
+            json!({"memoryMB": 2048}),
+            (None, None, Startup::Restorable),
+        ),
+        (
+            "snap",
+            json!({"cpuCount": 4}),
+            (Some(4), Some(2_048), Startup::OtherSize),
+        ),
+        (
+            "snap",
+            json!({"memoryMB": 4096}),
+            (Some(2), Some(4_096), Startup::OtherSize),
+        ),
+        (
+            "carried",
+            json!({"cpuCount": 2}),
+            (None, None, Startup::Restorable),
+        ),
+    ] {
+        let mut body = size.clone();
+        body["templateID"] = json!(template);
+        let reply = h.call("POST", "/v2/sandboxes", Some(body)).await;
+        assert_eq!(reply.status, 201, "{template} {size}: {reply:?}");
+        assert_eq!(started(&h), expected, "{template} {size}");
+    }
+    let creates = h.backend.creates().len();
+    for (template, size, field) in [
+        ("carried", json!({"cpuCount": 4}), "cpuCount"),
+        ("carried", json!({"memoryMB": 512}), "memoryMB"),
+        ("base", json!({"cpuCount": 0}), "cpuCount"),
+        ("base", json!({"cpuCount": 33}), "cpuCount"),
+        ("base", json!({"memoryMB": 0}), "memoryMB"),
+    ] {
+        let mut body = size.clone();
+        body["templateID"] = json!(template);
+        let reply = h.call("POST", "/v2/sandboxes", Some(body)).await;
+        assert_eq!(reply.status, 400, "{template} {size}: {reply:?}");
+        assert!(reply.error_message().contains(field), "{reply:?}");
+    }
+    assert_eq!(h.backend.creates().len(), creates);
+    // The qualified release names no size, and its schema has none.
+    let reply = h
+        .call(
+            "POST",
+            "/sandboxes",
+            Some(json!({"templateID": "base", "cpuCount": 2})),
+        )
+        .await;
+    assert_eq!(reply.status, 400);
+}
+
+/// A sandbox that runs goes on as it is; one that was paused with its memory resumes as it was; one that was
+/// paused to its disk boots, at the size that is named.
+#[tokio::test]
+async fn a_connect_resumes_as_it_is_asked_or_says_why_not() {
+    let h = Harness::new();
+    let connect = async |id: &str, body: Value| {
+        let path = format!("/v2/sandboxes/{id}/connect");
+        h.call("POST", &path, Some(body)).await
+    };
+    let running = h.backend.insert(SandboxState::Running);
+    let all = json!({"memory": false, "cpuCount": 8, "memoryMB": 512});
+    assert_eq!(connect(&running, all.clone()).await.status, 200);
+    assert!(h.backend.resumes().is_empty());
+
+    let paused = h.backend.insert(SandboxState::Paused);
+    for (field, value) in [
+        ("memory", json!(false)),
+        ("cpuCount", json!(4)),
+        ("memoryMB", json!(4_096)),
+    ] {
+        let mut body = json!({});
+        body[field] = value;
+        let reply = connect(&paused, body).await;
+        assert_eq!(reply.status, 400, "{reply:?}");
+        assert!(reply.error_message().starts_with(field), "{reply:?}");
+    }
+    assert_eq!(
+        h.backend.sandbox(&paused).unwrap().state,
+        SandboxState::Paused
+    );
+    let same = json!({"memory": true, "cpuCount": 2, "memoryMB": 2048});
+    assert_eq!(connect(&paused, same).await.status, 201);
+
+    let on_disk = || {
+        let id = h.backend.insert(SandboxState::Paused);
+        h.backend
+            .update(&id, |r| r.pause_kind = Some(PauseKind::FilesystemOnly));
+        id
+    };
+    assert_eq!(
+        connect(&on_disk(), json!({"memory": false})).await.status,
+        201
+    );
+    assert_eq!(connect(&on_disk(), all).await.status, 201);
+    let sizes: Vec<_> = (h.backend.resumes().iter())
+        .map(|resume| (resume.vcpus, resume.mem_mib))
+        .collect();
+    assert_eq!(sizes, [(None, None), (None, None), (Some(8), Some(512))]);
+
+    // A pause that must first find the guest healthy is not one that this deployment takes.
+    let path = format!("/sandboxes/{running}/pause");
+    let reply = h
+        .call("POST", &path, Some(json!({"requireHealthyGuest": true})))
+        .await;
+    assert_eq!(reply.status, 400, "{reply:?}");
+    assert!(reply.error_message().contains("requireHealthyGuest"));
+    let body = json!({"memory": true, "requireHealthyGuest": false});
+    assert_eq!(h.call("POST", &path, Some(body)).await.status, 204);
+}
+
+/// A create of `tenant01` under `key`.
+fn named(key: &str, body: &Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/v2/sandboxes")
+        .header("X-API-KEY", alice())
+        .header("idempotency-key", key)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_create_sent_again_under_its_key_is_the_first_one() {
+    let h = Harness::new();
+    let body = json!({"templateID": "base", "metadata": {"a": "1", "b": "2"}, "timeout": 300});
+    h.backend.takes("create", Duration::from_secs(5));
+    let (one, two) = tokio::join!(h.send(named("k-1", &body)), h.send(named("k-1", &body)));
+    assert_eq!((one.status, two.status), (201, 201), "{one:?} {two:?}");
+    let same = json!({"metadata": {"b": "2", "a": "1"}, "templateID": "base"});
+    let three = h.send(named("k-1", &same)).await;
+    assert_eq!(h.backend.creates().len(), 1);
+    let id = &one.body["sandboxID"];
+    let mut tickets = Vec::new();
+    for reply in [&one, &two, &three] {
+        assert_eq!(reply.body["sandboxID"], *id);
+        assert_eq!(reply.body["envdVersion"], ENVD_RELEASE);
+        tickets.push(reply.body["envdAccessToken"].as_str().unwrap().to_owned());
+    }
+    tickets.sort();
+    assert_eq!(tickets, ["ticket-1", "ticket-2", "ticket-3"]);
+
+    let other = h
+        .send(named("k-1", &json!({"templateID": "base", "cpuCount": 4})))
+        .await;
+    assert_eq!(other.status, 409, "{other:?}");
+    assert_eq!(other.body["error_code"], "idempotency_request_mismatch");
+    assert!(other.error_message().contains("k-1"));
+    assert_eq!(other.header(SHOULD_RETRY_HEADER), Some("false"));
+    assert_eq!(h.send(named("K_1", &body)).await.status, 400);
+    assert_eq!(h.backend.creates().len(), 1);
+}
+
+/// The call that is sent again is on its way, so the create goes on without its client.
+#[tokio::test(start_paused = true)]
+async fn a_create_with_a_key_goes_on_when_its_client_leaves() {
+    let h = Harness::new();
+    let body = json!({"templateID": "base"});
+    h.backend.takes("create", Duration::from_secs(5));
+    let left = tokio::time::timeout(Duration::from_millis(100), h.send(named("k", &body))).await;
+    assert!(left.is_err());
+    let again = h.send(named("k", &body)).await;
+    assert_eq!(again.status, 201, "{again:?}");
+    assert_eq!(h.backend.creates().len(), 1);
+    let id = again.body["sandboxID"].as_str().unwrap();
+    assert_eq!(h.backend.sandbox(id).unwrap().state, SandboxState::Running);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_key_says_what_became_of_its_create() {
+    let h = Harness::new();
+    let body = json!({"templateID": "base"});
+    // Refused: it made nothing, and the next call runs.
+    let full = NativeError::code(PublicCode::QuotaExceeded, "no room");
+    h.backend.fail("create", full);
+    assert_eq!(h.send(named("refused", &body)).await.status, 429);
+    assert_eq!(h.send(named("refused", &body)).await.status, 201);
+    // Not known: no second one runs, and what it may have left is named.
+    let left = SandboxId::parse(&h.backend.insert(SandboxState::Running)).unwrap();
+    let ambiguous = NativeError::code(PublicCode::CreateOutcomeAmbiguous, "nobody knows");
+    h.backend
+        .fail("create", ambiguous.with_sandbox_ids(vec![left]));
+    assert_eq!(h.send(named("ambiguous", &body)).await.status, 500);
+    let creates = h.backend.creates().len();
+    let again = h.send(named("ambiguous", &body)).await;
+    assert_eq!(again.status, 422, "{again:?}");
+    assert_eq!(again.body["error_code"], "idempotency_outcome_unknown");
+    assert!(again.error_message().contains(&left.to_string()));
+    assert_eq!(again.header(SHOULD_RETRY_HEADER), Some("false"));
+    // The facade ended what it could not name to its client: the next call makes another.
+    let away = NativeError::code(PublicCode::OwnerUnavailable, "the signer is away");
+    h.backend.fail("issue_ticket", away);
+    assert_eq!(h.send(named("unsigned", &body)).await.status, 503);
+    let made = h.send(named("unsigned", &body)).await;
+    assert_eq!(made.status, 201);
+    assert_eq!(h.backend.creates().len(), creates + 2);
+    // Longer than a call waits.
+    h.backend.takes("create", Duration::from_secs(70));
+    let first = tokio::time::timeout(Duration::from_secs(1), h.send(named("slow", &body))).await;
+    assert!(first.is_err());
+    let waits = h.send(named("slow", &body)).await;
+    assert_eq!(waits.status, 409, "{waits:?}");
+    assert_eq!(waits.body["error_code"], "idempotency_in_progress");
+    assert_eq!(waits.header(SHOULD_RETRY_HEADER), Some("true"));
+}
+
+/// Nobody was told of the sandbox, so nobody else ends it.
+#[tokio::test(start_paused = true)]
+async fn a_client_that_leaves_before_its_answer_leaves_no_sandbox() {
+    let h = Harness::new();
+    h.backend.takes("issue_ticket", Duration::from_secs(5));
+    let create = h.call("POST", "/sandboxes", Some(sdk_create("base")));
+    let left = tokio::time::timeout(Duration::from_secs(1), create).await;
+    assert!(left.is_err());
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let kills = || h.backend.ops().iter().filter(|op| **op == "kill").count();
+    assert_eq!((kills(), h.backend.unanswered()), (1, 1));
+    // A ticket that cannot be signed ends it once, and an answered one not at all.
+    let away = NativeError::code(PublicCode::OwnerUnavailable, "the signer is away");
+    h.backend.fail("issue_ticket", away);
+    let refused = h.call("POST", "/sandboxes", Some(sdk_create("base"))).await;
+    assert_eq!(refused.status, 503);
+    let made = h.call("POST", "/sandboxes", Some(sdk_create("base"))).await;
+    assert_eq!(made.status, 201);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!((kills(), h.backend.unanswered()), (2, 1));
 }
 
 /// The lifetime the sandbox was created with ends sooner than the one asked for now.
@@ -1513,6 +1788,7 @@ async fn connect_waits_out_a_pause_then_resumes() {
     assert_eq!(reply.status, 201, "{reply:?}");
     let gets = h.backend.ops().iter().filter(|op| **op == "get").count();
     assert_eq!(gets, 3);
+    assert_eq!(h.backend.waits(), [SandboxState::Pausing], "counted once");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1548,12 +1824,12 @@ async fn connect_joins_a_restore_and_gives_up_before_the_sdk_does() {
         let path = format!("/sandboxes/{id}/connect");
         h.call("POST", &path, Some(json!({"timeout": 30}))).await
     };
-    h.backend.resume_takes(Duration::from_secs(20));
+    h.backend.takes("resume", Duration::from_secs(20));
     let reply = connect(&id).await;
     assert_eq!(reply.status, 201, "{reply:?}");
     assert!(reply.body["envdAccessToken"].is_string());
 
-    h.backend.resume_takes(Duration::from_secs(90));
+    h.backend.takes("resume", Duration::from_secs(90));
     let began = tokio::time::Instant::now();
     let reply = connect(&restoring()).await;
     assert_eq!(reply.status, 503, "{reply:?}");

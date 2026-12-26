@@ -1915,7 +1915,12 @@ impl ApiService {
         caller: &TenantCaller,
         query: ListQuery,
     ) -> Result<public::SandboxList> {
-        self.list.list(caller, query).await
+        let placer = self.create.placer();
+        let silent_for = |node: &NodeEntry| {
+            let instance = InstanceId::from_uuid(node.instance);
+            placer.silent_for(&NodeKey::new(node.node_id.clone(), instance))
+        };
+        self.list.list(caller, query, &silent_for).await
     }
 
     /// Reads a node's answer for the data plane: the owner's address of a sandbox.

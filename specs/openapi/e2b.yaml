@@ -105,12 +105,16 @@ paths:
       summary: Create a sandbox, as a later SDK release asks for it
       description: |
         `createSandbox` under the path that the SDK sends its creates to from a release between 2.46.4 and 2.53.1 on. A
-        timeout that is absent is 300 s. An `Idempotency-Key` is not read: a retry creates another sandbox.
+        timeout that is absent is 300 s. With an `Idempotency-Key` the replica that served the create answers a repeat of
+        it with the same sandbox for ten minutes, and goes on with a create whose client left. Another create under the
+        key answers 409, and one whose outcome is not known 422.
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
       requestBody:
         required: true
         content:
           application/json:
-            schema: {$ref: "#/components/schemas/NewSandbox"}
+            schema: {$ref: "#/components/schemas/NewSandboxV2"}
       responses:
         "201":
           description: Ready.
@@ -128,6 +132,7 @@ paths:
         "409": {$ref: "#/components/responses/Conflict"}
         "413": {$ref: "#/components/responses/PayloadTooLarge"}
         "429": {$ref: "#/components/responses/TooManyRequests"}
+        "422": {$ref: "#/components/responses/OutcomeUnknown"}
         "500": {$ref: "#/components/responses/ServerError"}
         "503": {$ref: "#/components/responses/Unavailable"}
   /sandboxes/{sandboxID}:
@@ -254,11 +259,11 @@ paths:
       summary: Connect to a sandbox, as a later SDK release asks for it
       description: |
         `connectSandbox` under the path that the SDK connects by from a release between 2.46.4 and 2.53.1 on. A timeout
-        that is absent is 300 s.
+        that is absent is 300 s, also where the body is absent.
       parameters:
         - {$ref: "#/components/parameters/SandboxId"}
       requestBody:
-        required: true
+        required: false
         content:
           application/json:
             schema: {$ref: "#/components/schemas/ConnectSandboxV2"}
@@ -372,6 +377,12 @@ components:
       required: true
       description: A sandbox ID; one that does not parse answers 404.
       schema: {type: string, minLength: 1, maxLength: 256}
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: The client's own name for the create, under which it repeats it.
+      schema: {type: string, minLength: 1, maxLength: 255, pattern: "^[a-z0-9-]+$"}
   headers:
     NextToken:
       description: The cursor of the next page; absent on the last page.
@@ -424,6 +435,13 @@ components:
           schema: {$ref: "#/components/schemas/Error"}
     Conflict:
       description: The sandbox's state does not accept the call.
+      headers:
+        Should-Retry: {$ref: "#/components/headers/ShouldRetry"}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    OutcomeUnknown:
+      description: The first create under the key ended without an answer; the message names what it may have left.
       headers:
         Should-Retry: {$ref: "#/components/headers/ShouldRetry"}
       content:
@@ -483,6 +501,20 @@ components:
           maximum: 4294967295
           default: 300
           description: Seconds from now; 0 changes nothing. At most 604,800 where it extends.
+        memory:
+          type: boolean
+          default: true
+          description: "False resumes a paused sandbox by a boot of its disk: refused where the pause kept the memory. A running sandbox goes on."
+        cpuCount:
+          type: integer
+          minimum: 1
+          maximum: 32
+          description: The vCPUs a paused sandbox resumes with; a running one goes on with its own.
+        memoryMB:
+          type: integer
+          format: int64
+          minimum: 1
+          description: The memory in MiB a paused sandbox resumes with; a running one goes on with its own.
     EnvVars:
       type: object
       maxProperties: 128
@@ -497,6 +529,7 @@ components:
       properties:
         code: {type: integer, minimum: 400, maximum: 599, description: The HTTP status.}
         message: {type: string}
+        error_code: {type: string, description: "The cause in one word. The set is open: a cause that has no word of E2B's own has AgentRun's."}
     ListedSandbox:
       type: object
       required: [templateID, sandboxID, clientID, startedAt, endAt, cpuCount, memoryMB, diskSizeMB, metadata, state, envdVersion, pausedRetentionSeconds, expiresAt]
@@ -556,11 +589,60 @@ components:
           type: array
           maxItems: 16
           items: {$ref: "#/components/schemas/SandboxVolumeMount"}
+    NewSandboxV2:
+      type: object
+      additionalProperties: false
+      description: "`NewSandbox` as a later SDK release sends it: it may name a size, and does not name `secure`."
+      required: [templateID]
+      properties:
+        templateID:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: As in `NewSandbox`.
+        timeout:
+          type: integer
+          minimum: 1
+          maximum: 604800
+          default: 300
+          description: The TTL in seconds.
+        cpuCount:
+          type: integer
+          minimum: 1
+          maximum: 32
+          description: The vCPUs. Absent takes those of the template's start.
+        memoryMB:
+          type: integer
+          format: int64
+          minimum: 1
+          description: The memory in MiB. Absent takes that of the template's start.
+        autoPause: {type: boolean, default: false, description: Pause at the deadline instead of killing.}
+        autoPauseMemory:
+          type: boolean
+          default: true
+          description: With `autoPause`, false takes a filesystem-only pause at the deadline.
+        autoResume: {$ref: "#/components/schemas/SandboxAutoResumeConfig"}
+        pausedRetentionSeconds:
+          type: [integer, "null"]
+          format: int64
+          minimum: 3600
+          description: Null, as absent, keeps a paused sandbox whatever its age. A number is refused.
+        secure: {type: boolean, description: Accepted and ignored; the daemon always requires its credential.}
+        allow_internet_access: {type: boolean, description: False closes egress as a deny of `0.0.0.0/0` does.}
+        network: {$ref: "#/components/schemas/SandboxNetworkConfig"}
+        metadata: {$ref: "#/components/schemas/SandboxMetadata"}
+        envVars: {$ref: "#/components/schemas/EnvVars", x-agentrun-secret: true}
+        mcp: {type: object, description: Not served; refused unless it is empty.}
+        volumeMounts:
+          type: array
+          maxItems: 16
+          items: {$ref: "#/components/schemas/SandboxVolumeMount"}
     PauseSandbox:
       type: object
       additionalProperties: false
       properties:
         memory: {type: boolean, default: true, description: False takes a filesystem-only pause.}
+        requireHealthyGuest: {type: boolean, default: false, description: True is refused.}
     Sandbox:
       type: object
       required: [templateID, sandboxID, clientID, envdVersion, envdAccessToken, domain]

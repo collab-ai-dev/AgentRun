@@ -62,7 +62,7 @@ pub use drain::{Drain, DrainGuard, END_WAIT, Phase, StopBounds, Stopped};
 pub use error::{ApiError, IngressError, RequestError};
 pub use metrics::{
     AnswerCode, ApiOutcome, CutSide, EVENTS, ForwardOutcome, IngressEvent, IngressMetrics,
-    LookupSource, METRICS, REQUESTS, RequestPhase, TicketCheck, register_metrics,
+    LookupSource, METRICS, REQUESTS, RequestPhase, SdkOutcome, TicketCheck, register_metrics,
 };
 pub use node_table::{NodeTable, NodeTableFile, normalize_origin};
 pub use owner_client::{IDLE_PER_OWNER, IDLE_TIMEOUT, OwnerClients, POOLS, Sent};

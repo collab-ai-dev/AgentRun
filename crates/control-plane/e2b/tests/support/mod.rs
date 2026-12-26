@@ -15,7 +15,7 @@ use agentrun_api::models::{
 use agentrun_cp_e2b::{
     Caller, E2bKey, FacadeBackend, FacadeConfig, ImageDaemon, NativeError, NativeListQuery,
     PathPrefix, PauseOutcome, RateDecision, RateGroup, RateHeaders, RateVerdict, ResolvedTemplate,
-    SdkDomain, Startup, router,
+    SdkDomain, Size, Startup, router,
 };
 use agentrun_domain::{IdempotencyKey, TemplatePin};
 use agentrun_error::PublicCode;
@@ -35,6 +35,12 @@ pub const PLAIN_IMAGE: &str =
     "sha256:2222222222222222222222222222222222222222222222222222222222222222";
 pub const ENVD_RELEASE: &str = "0.8.0";
 pub const BASE_ARTIFACT: &str = "art1-tenant01-0123456789ab7123a123456789abcdef0";
+pub const CARRIED_ARTIFACT: &str = "art1-tenant01-0123456789ab7123a123456789abcdef5";
+/// The size that every version's start gives.
+pub const SIZE: Size = Size {
+    vcpus: 2,
+    mem_mib: 2_048,
+};
 pub const SNAP_ARTIFACT: &str = "art1-tenant01-0123456789ab7123a123456789abcdef1";
 pub const PLAIN_ARTIFACT: &str = "art1-tenant01-0123456789ab7123a123456789abcdef2";
 pub const SLOTTED_ARTIFACT: &str = "art1-tenant01-0123456789ab7123a123456789abcdef3";
@@ -92,6 +98,8 @@ struct State {
     default_network: Option<NetworkInput>,
     network_sources: Vec<CreateSource>,
     starts: Vec<Startup>,
+    waits: Vec<SandboxState>,
+    unanswered: usize,
     refused_fields: Vec<String>,
     epochs: HashMap<TenantId, u64>,
     revoked: Vec<TenantId>,
@@ -110,8 +118,9 @@ struct State {
     archive: Option<VecDeque<Operation>>,
     transitions: HashMap<String, VecDeque<SandboxState>>,
     envd: Option<SandboxEnvdUsage>,
-    /// How long a resume takes.
-    resume_takes: std::time::Duration,
+    /// How long a call of an operation takes.
+    takes: HashMap<&'static str, std::time::Duration>,
+    resumes: Vec<ResumeRequest>,
     next_id: u128,
     next_ticket: u64,
 }
@@ -162,6 +171,13 @@ impl Memory {
             ("base", BASE_ARTIFACT, true, Startup::NoNode, json!([])),
             ("snap", SNAP_ARTIFACT, true, Startup::Restorable, json!([])),
             (
+                "carried",
+                CARRIED_ARTIFACT,
+                true,
+                Startup::Restorable,
+                json!([]),
+            ),
+            (
                 "plain",
                 PLAIN_ARTIFACT,
                 false,
@@ -184,6 +200,8 @@ impl Memory {
                 envd,
                 envd_version: (envd && name != "unnamed").then(|| ENVD_RELEASE.to_owned()),
                 startup,
+                size: Some(SIZE),
+                boots: name != "carried",
                 mount_slots: serde_json::from_value(slots).unwrap(),
             };
             state
@@ -222,8 +240,13 @@ impl Memory {
         self.now_ms.load(Ordering::SeqCst)
     }
 
-    pub fn resume_takes(&self, wait: std::time::Duration) {
-        self.state.lock().resume_takes = wait;
+    /// Makes each later call of `op` take `wait`: of a create, a resume or a ticket's issue.
+    pub fn takes(&self, op: &'static str, wait: std::time::Duration) {
+        self.state.lock().takes.insert(op, wait);
+    }
+
+    fn time_of(&self, op: &'static str) -> std::time::Duration {
+        self.state.lock().takes.get(op).copied().unwrap_or_default()
     }
 
     pub fn advance_ms(&self, ms: u64) {
@@ -294,12 +317,22 @@ impl Memory {
         self.state.lock().default_network = Some(network);
     }
 
-    /// What each create was counted as starting from, in order.
     /// The fields requests were refused for, which the qualified SDK release does not send.
     pub fn refused_fields(&self) -> Vec<String> {
         self.state.lock().refused_fields.clone()
     }
 
+    /// The transitions that connects were counted as waiting out, in order.
+    pub fn waits(&self) -> Vec<SandboxState> {
+        self.state.lock().waits.clone()
+    }
+
+    /// The sandboxes counted as ended because their clients left.
+    pub fn unanswered(&self) -> usize {
+        self.state.lock().unanswered
+    }
+
+    /// What each create was counted as starting from, in order.
     pub fn starts(&self) -> Vec<Startup> {
         self.state.lock().starts.clone()
     }
@@ -374,6 +407,10 @@ impl Memory {
 
     pub fn pauses(&self) -> Vec<PauseRequest> {
         self.state.lock().pauses.clone()
+    }
+
+    pub fn resumes(&self) -> Vec<ResumeRequest> {
+        self.state.lock().resumes.clone()
     }
 
     pub fn patches(&self) -> Vec<PatchSandboxRequest> {
@@ -574,6 +611,14 @@ impl FacadeBackend for Memory {
         self.state.lock().starts.push(startup);
     }
 
+    fn waits_for(&self, state: SandboxState) {
+        self.state.lock().waits.push(state);
+    }
+
+    fn ends_unanswered(&self) {
+        self.state.lock().unanswered += 1;
+    }
+
     fn default_network(
         &self,
         _caller: &Caller,
@@ -597,8 +642,11 @@ impl FacadeBackend for Memory {
         request: CreateSandboxRequest,
     ) -> Result<Sandbox, NativeError> {
         let now = self.now();
-        let mut s = self.begin("create", None, None)?;
-        s.creates.push(request.clone());
+        self.begin("create", None, None)?
+            .creates
+            .push(request.clone());
+        tokio::time::sleep(self.time_of("create")).await;
+        let mut s = self.state.lock();
         let owner = caller.tenant.to_string();
         let id = mint(&mut s, &owner);
         let template = match &request.source {
@@ -741,14 +789,14 @@ impl FacadeBackend for Memory {
         &self,
         caller: &Caller,
         sandbox: SandboxId,
-        _request: ResumeRequest,
+        request: ResumeRequest,
         key: IdempotencyKey,
     ) -> Result<Sandbox, NativeError> {
         let now = self.now();
-        let wait = self
-            .begin("resume", Some(sandbox), Some(&key))?
-            .resume_takes;
-        tokio::time::sleep(wait).await;
+        self.begin("resume", Some(sandbox), Some(&key))?
+            .resumes
+            .push(request);
+        tokio::time::sleep(self.time_of("resume")).await;
         let mut s = self.state.lock();
         let record = find(&mut s, caller, sandbox)?;
         match record.state {
@@ -840,7 +888,9 @@ impl FacadeBackend for Memory {
         sandbox: SandboxId,
         request: IngressTicketRequest,
     ) -> Result<IngressTicket, NativeError> {
-        let mut s = self.begin("issue_ticket", Some(sandbox), None)?;
+        drop(self.begin("issue_ticket", Some(sandbox), None)?);
+        tokio::time::sleep(self.time_of("issue_ticket")).await;
+        let mut s = self.state.lock();
         if sandbox.tenant() != caller.tenant {
             return Err(refuse(PublicCode::NotFound, "no such sandbox"));
         }

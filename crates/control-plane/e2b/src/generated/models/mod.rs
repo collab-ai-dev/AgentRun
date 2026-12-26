@@ -19,6 +19,8 @@ pub mod listed_sandbox;
 pub use self::listed_sandbox::ListedSandbox;
 pub mod new_sandbox;
 pub use self::new_sandbox::NewSandbox;
+pub mod new_sandbox_v2;
+pub use self::new_sandbox_v2::NewSandboxV2;
 pub mod pause_sandbox;
 pub use self::pause_sandbox::PauseSandbox;
 pub mod sandbox;

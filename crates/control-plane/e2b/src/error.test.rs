@@ -22,6 +22,7 @@ fn a_native_refusal_answers_its_matrix_status_and_message() {
         answer,
         E2bAnswer {
             status: 404,
+            error_code: "not_found",
             message: "no such template".to_owned(),
             retry_after_secs: None,
             should_retry: false,

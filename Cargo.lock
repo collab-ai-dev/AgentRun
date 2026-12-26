@@ -440,6 +440,7 @@ dependencies = [
  "agentrun-error",
  "agentrun-identity",
  "agentrun-network-policy",
+ "ahash",
  "axum",
  "base64 0.22.1",
  "parking_lot",

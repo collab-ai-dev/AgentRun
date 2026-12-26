@@ -62,7 +62,7 @@ use crate::error::{ConnectionLimitSnafu, RequestError, SdkPortSnafu, TicketSnafu
 use crate::headers::{strip_client, strip_hop_by_hop};
 use crate::metrics::{
     AnswerCode, CutSide, EVENTS, ForwardOutcome, IngressEvent, METRICS, REQUESTS, RequestPhase,
-    count_cut,
+    SdkOutcome, count_cut,
 };
 use crate::owner_client::{OwnerClients, Sent};
 use crate::owners::{Attempts, Candidate, ControlPlane, MAX_CANDIDATES, OwnerLookup};
@@ -390,6 +390,9 @@ impl<C: ControlPlane> PublicIngress<C> {
         let took = started.elapsed();
         let mut response = match served {
             Ok(response) => {
+                if to_sdk {
+                    METRICS.sdk_calls_total.with(SdkOutcome::PassedOn).inc();
+                }
                 self.log.answered(&line, native_status(&response), took);
                 response
             }
@@ -397,6 +400,7 @@ impl<C: ControlPlane> PublicIngress<C> {
                 let code = AnswerCode::from(error.data_plane_code());
                 METRICS.refusals_total.with(code).inc();
                 let answer = if to_sdk {
+                    METRICS.sdk_calls_total.with(code.into()).inc();
                     error.refused().answer(line.port(), request_id)
                 } else {
                     error.answer(request_id)

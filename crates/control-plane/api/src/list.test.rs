@@ -193,7 +193,11 @@ fn caller() -> TenantCaller {
 struct Fixture {
     world: Arc<World>,
     lister: Lister,
+    /// How long ago each node was heard; one that is not here never was.
+    silent: Mutex<BTreeMap<String, Duration>>,
 }
+
+const LOST_AFTER: Duration = Duration::from_secs(600);
 
 fn fixture(nodes: usize) -> Fixture {
     let world = Arc::new(World::default());
@@ -242,10 +246,12 @@ fn fixture(nodes: usize) -> Fixture {
     let settings = ListSettings {
         concurrency: 64,
         deadline: Duration::from_secs(2),
+        lost_after: LOST_AFTER,
     };
     Fixture {
         world,
         lister: Lister::new(table, client, store, facts, settings),
+        silent: Mutex::default(),
     }
 }
 
@@ -257,8 +263,36 @@ fn limit(limit: u32) -> ListQuery {
 }
 
 impl Fixture {
+    async fn list(&self, query: ListQuery) -> Result<public::SandboxList> {
+        let silent_for = |node: &NodeEntry| {
+            let silent = self.silent.lock();
+            silent.get(node.node_id.as_str()).copied()
+        };
+        self.lister.list(&caller(), query, &silent_for).await
+    }
+
     async fn page(&self, query: ListQuery) -> public::SandboxList {
-        self.lister.list(&caller(), query).await.unwrap()
+        self.list(query).await.unwrap()
+    }
+
+    /// Whether a list that may leave out lost nodes alone is refused.
+    async fn is_refused(&self) -> bool {
+        let query = ListQuery {
+            gaps: Gaps::Lost,
+            ..ListQuery::default()
+        };
+        let error = match self.list(query).await {
+            Ok(page) => {
+                assert_eq!(ids(&page), [id(1)]);
+                return false;
+            }
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.public_code(agentrun_error::OperationKind::Other),
+            PublicCode::OwnerUnavailable
+        );
+        true
     }
 
     /// Every page of a walk.
@@ -359,14 +393,10 @@ async fn hung_nodes_cost_one_deadline_and_are_asked_again() {
         "the archived ones are read in what is left"
     );
     let consistent = ListQuery {
-        consistent: true,
+        gaps: Gaps::None,
         ..limit(1_000)
     };
-    let error = f
-        .lister
-        .list(&caller(), consistent.clone())
-        .await
-        .unwrap_err();
+    let error = f.list(consistent.clone()).await.unwrap_err();
     assert_eq!(
         error.public_code(agentrun_error::OperationKind::Other),
         PublicCode::OwnerUnavailable
@@ -499,7 +529,7 @@ async fn a_store_that_is_away_leaves_the_running_ones() {
     // A list of running sandboxes needs no anchor.
     let running = ListQuery {
         states: vec![public::SandboxState::Running],
-        consistent: true,
+        gaps: Gaps::None,
         ..ListQuery::default()
     };
     let page = f.page(running).await;
@@ -539,11 +569,50 @@ async fn a_cursor_of_no_list_of_the_caller_is_refused_and_asks_no_node() {
             cursor: Some(cursor),
             ..ListQuery::default()
         };
-        let error = f.lister.list(&caller(), query).await.unwrap_err();
+        let error = f.list(query).await.unwrap_err();
         assert_eq!(
             error.public_code(agentrun_error::OperationKind::Other),
             PublicCode::InvalidRequest
         );
     }
     assert_eq!(f.world.calls(), (0, 0));
+}
+
+/// Who lists to clean up, or to find a sandbox again, reads a page as all there is. Past the time at which
+/// the sandboxes of a silent node read as lost, one dead node ends no list any more, and costs none its
+/// deadline.
+#[tokio::test(start_paused = true)]
+async fn a_list_is_whole_but_for_the_nodes_that_are_lost() {
+    let f = fixture(2);
+    f.world.run(0, id(1), 0);
+    f.world.run(1, id(2), 0);
+    f.world.hung.lock().insert(origin(1));
+    let silent = |secs| f.silent.lock().insert(name(1), Duration::from_secs(secs));
+    silent(10);
+    assert!(f.is_refused().await);
+    let page = f.page(ListQuery::default()).await;
+    assert_eq!((ids(&page), page.unreached_nodes), (vec![id(1)], 1));
+    silent(601);
+    f.world.calls();
+    let began = Instant::now();
+    assert!(!f.is_refused().await);
+    let page = f.page(ListQuery::default()).await;
+    assert_eq!((ids(&page), page.unreached_nodes), (vec![id(1)], 1));
+    assert_eq!(began.elapsed(), Duration::ZERO);
+    // The archived sandboxes are no node's.
+    f.world.hung.lock().insert(STORE.to_owned());
+    assert!(f.is_refused().await);
+}
+
+/// A replica that has just begun, or that holds no channel to any node, does not know that one is lost.
+#[tokio::test(start_paused = true)]
+async fn a_node_that_was_never_heard_is_asked_whatever_the_time() {
+    let f = fixture(2);
+    f.world.run(0, id(1), 0);
+    f.world.hung.lock().insert(origin(1));
+    assert!(f.is_refused().await);
+    tokio::time::advance(LOST_AFTER).await;
+    f.world.calls();
+    assert!(!f.is_refused().await);
+    assert_eq!(f.world.calls().0, 1, "the node that answers was asked");
 }
