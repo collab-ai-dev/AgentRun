@@ -22,7 +22,12 @@ const FRONT_PORT: u16 = 443;
 const BOUND: Duration = Duration::from_secs(1_500);
 
 /// The suites: each runner, what it reads beside it, and the TLS front.
-const SUITE: [(&str, &str); 9] = [
+const SUITE: [(&str, &str); 11] = [
+    ("requirements.txt", crate::r2::E2B_SDK_PINS),
+    (
+        "js/package.json",
+        include_str!("../../../../control-plane/e2b/conformance/js/package.json"),
+    ),
     (
         "js/suite.mjs",
         include_str!("../../../../control-plane/e2b/conformance/js/suite.mjs"),

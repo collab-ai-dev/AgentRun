@@ -2177,9 +2177,9 @@ def gate_store_postgres():
     print(f"  {passed} store tests passed on PostgreSQL")
 
 
-E2B_SDK_VERSION = "2.26.0"
-E2B_SDK_WHEEL = f"e2b-{E2B_SDK_VERSION}-py3-none-any.whl"
-E2B_SDK_SHA256 = "55cdb88b30d3026084fff862275815d88ffd37665814f73f09beea9c057de5bc"
+E2B_CONFORMANCE = os.path.join(ROOT, "crates", "control-plane", "e2b", "conformance")
+# The qualified release of the Python SDK, and the newest one that has to pass as well.
+E2B_REQUIREMENTS = ("requirements.txt", "requirements-newest.txt")
 # The suite against the simulated target: the cases that run there, and those that need a guest or a volume. The
 # numbers are exact, so a case that is lost, or that a target quietly stops being able to serve, is seen.
 E2B_CASES = (56, 41)
@@ -2189,10 +2189,20 @@ E2B_JS_CASES = (56, 16)
 E2B_JS_COUNT = re.compile(r"^e2b js conformance: (\d+) of (\d+) cases passed \((\d+) skipped", re.M)
 
 
-def e2b_digest_problems(name, actual, expected):
-    if actual != expected:
-        return [f"{name} has SHA-256 {actual}, not the pinned {expected}"]
-    return []
+def e2b_requirements(text):
+    """The requirements of `text`: each name with its version and its digests."""
+    lines = re.sub(r"\\\n", " ", re.sub(r"(?m)^#.*\n", "", text)).splitlines()
+    return [(line.split()[0], re.findall(r"--hash=sha256:([0-9a-f]{64})(?:\s|$)", line)) for line in lines if line.strip()]
+
+
+def e2b_pin_problems(text):
+    """Whatever would let a release in that nobody has seen: a version or a digest that is not stated."""
+    pins = e2b_requirements(text)
+    bad = [f"{name}: no exact version" for name, _ in pins if not re.fullmatch(r"[\w.-]+==[\w.]+", name)]
+    bad += [f"{name}: no digest" for name, digests in pins if not digests]
+    if sum(name.startswith("e2b==") for name, _ in pins) != 1:
+        bad.append("not one release of the E2B SDK")
+    return bad
 
 
 def e2b_count_problems(output, cases, count=E2B_COUNT):
@@ -2207,43 +2217,29 @@ def e2b_count_problems(output, cases, count=E2B_COUNT):
     return []
 
 
-def e2b_sdk_python():
-    """A virtual environment outside the repository with the pinned SDK wheel (checked by its digest)
-    and its dependency closure pinned by exact version; built once, rebuilt when a pin changes."""
-    import hashlib
+def e2b_sdk_python(requirements=E2B_REQUIREMENTS[0]):
+    """A virtual environment outside the repository with a pinned release of the SDK and its dependency closure,
+    each checked by its digest before anything is installed; built once, rebuilt when a pin changes."""
     import shutil
 
+    path = os.path.join(E2B_CONFORMANCE, requirements)
+    wanted = read(path)
+    bad = e2b_pin_problems(wanted)
+    if bad:
+        raise GateFailure(f"{requirements}: " + "; ".join(bad))
+    release = next(name.removeprefix("e2b==") for name, _ in e2b_requirements(wanted) if name.startswith("e2b=="))
     base = os.environ.get("AGENTRUN_E2B_SDK_CACHE") or os.path.join(
         os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"), "agentrun", "e2b-sdk"
     )
-    cache = os.path.join(base, E2B_SDK_VERSION)
-    venv = os.path.join(cache, "venv")
+    venv = os.path.join(base, release, "venv")
     python = os.path.join(venv, "bin", "python")
-    requirements = os.path.join(ROOT, "crates", "control-plane", "e2b", "conformance", "requirements.txt")
     stamp = os.path.join(venv, ".agentrun-installed")
-    wanted = f"{E2B_SDK_SHA256}\n{read(requirements)}"
     if os.path.exists(python) and os.path.exists(stamp) and read(stamp) == wanted:
         return python
     shutil.rmtree(venv, ignore_errors=True)
     run([sys.executable, "-m", "venv", venv])
     pip = [python, "-m", "pip", "--disable-pip-version-check", "--quiet"]
-    wheel_dir = os.path.join(cache, "wheel")
-    wheel = os.path.join(wheel_dir, E2B_SDK_WHEEL)
-
-    def digest():
-        with open(wheel, "rb") as handle:
-            return hashlib.sha256(handle.read()).hexdigest()
-
-    if not os.path.exists(wheel) or digest() != E2B_SDK_SHA256:
-        if os.path.exists(wheel):
-            os.remove(wheel)
-        run(pip + ["download", "--no-deps", "--only-binary=:all:", "--dest", wheel_dir, f"e2b=={E2B_SDK_VERSION}"])
-    bad = e2b_digest_problems(E2B_SDK_WHEEL, digest(), E2B_SDK_SHA256)
-    if bad:
-        os.remove(wheel)
-        raise GateFailure("; ".join(bad))
-    run(pip + ["install", "--no-deps", "-r", requirements])
-    run(pip + ["install", "--no-deps", wheel])
+    run(pip + ["install", "--no-deps", "--require-hashes", "--only-binary=:all:", "-r", path])
     # The pinned list is the whole closure: nothing the SDK needs is missing.
     run(pip + ["check"])
     with open(stamp, "w", encoding="utf-8") as handle:
@@ -2276,14 +2272,28 @@ def e2b_sdk_javascript():
     return home
 
 
-def gate_e2b_conformance():
-    import hashlib
-
-    prove(
-        e2b_digest_problems,
-        (E2B_SDK_WHEEL, hashlib.sha256(b"planted").hexdigest(), E2B_SDK_SHA256),
-        "E2B SDK digest",
+def e2b_suites(**sdk):
+    """What the suites of the SDKs that `sdk` names said against the simulated target, and their exit status."""
+    printable = "cargo test --locked -p agentrun-cp-e2b --test sdk -- --nocapture"
+    print(f"  $ {' '.join(f'{name}={value}' for name, value in sdk.items())} {printable}", flush=True)
+    result = subprocess.run(
+        printable.split(), cwd=ROOT, env=dict(ENV, **sdk), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
     )
+    output = result.stdout
+    print("\n".join(line for line in output.splitlines() if re.match(r"(ok   |skip |FAIL |e2b (js )?conformance:|refused:)", line)))
+    if result.returncode != 0:
+        print(output[-8000:])
+    return output, [f"`{printable}` exited {result.returncode}"] if result.returncode != 0 else []
+
+
+def gate_e2b_conformance():
+    digest = "--hash=sha256:" + "0" * 64
+    for label, planted in {
+        "without a digest": f"e2b==1.0 {digest}\nh2==4.0\n",
+        "with a range": f"e2b==1.0 {digest}\nh2>=4.0 {digest}\n",
+        "without the SDK": f"h2==4.0 {digest}\n",
+    }.items():
+        prove(e2b_pin_problems, (planted,), f"E2B SDK requirements {label}")
     ran, skipped = E2B_CASES
     for label, counts in {
         "no case": (0, 0, 0),
@@ -2294,22 +2304,14 @@ def gate_e2b_conformance():
         line = "e2b conformance: {} of {} cases passed ({} skipped; e2b==0)\n".format(*counts)
         prove(e2b_count_problems, (line, E2B_CASES), f"E2B SDK suite, {label}")
         prove(e2b_count_problems, (line, E2B_JS_CASES, E2B_JS_COUNT), f"E2B JavaScript SDK suite, {label}")
-    python = e2b_sdk_python()
-    javascript = e2b_sdk_javascript()
-    env = dict(ENV, AGENTRUN_E2B_SDK_PYTHON=python, AGENTRUN_E2B_SDK_JS=javascript)
-    printable = "cargo test --locked -p agentrun-cp-e2b --test sdk -- --nocapture"
-    print(f"  $ AGENTRUN_E2B_SDK_PYTHON={python} AGENTRUN_E2B_SDK_JS={javascript} {printable}", flush=True)
-    result = subprocess.run(
-        printable.split(), cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-    )
-    output = result.stdout
-    print("\n".join(line for line in output.splitlines() if re.match(r"(ok   |skip |FAIL |e2b (js )?conformance:|refused:)", line)))
-    if result.returncode != 0:
-        print(output[-8000:])
+    qualified, newest = (e2b_sdk_python(requirements) for requirements in E2B_REQUIREMENTS)
+    output, exited = e2b_suites(AGENTRUN_E2B_SDK_PYTHON=qualified, AGENTRUN_E2B_SDK_JS=e2b_sdk_javascript())
     bad = e2b_count_problems(output, E2B_CASES)
     bad += [f"JavaScript: {problem}" for problem in e2b_count_problems(output, E2B_JS_CASES, E2B_JS_COUNT)]
-    if result.returncode != 0 and not bad:
-        bad = [f"`{printable}` exited {result.returncode}"]
+    bad = bad or exited
+    # Who installs the SDK today gets a release like this one.
+    output, exited = e2b_suites(AGENTRUN_E2B_SDK_PYTHON=newest, AGENTRUN_E2B_SDK_CANDIDATE="1")
+    bad += [f"the newest release: {problem}" for problem in e2b_count_problems(output, E2B_CASES) or exited]
     if bad:
         raise GateFailure("; ".join(bad))
 

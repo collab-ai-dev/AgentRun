@@ -19,8 +19,8 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 
-const QUALIFIED = '2.28.0'
 const HERE = dirname(fileURLToPath(import.meta.url))
+const QUALIFIED = JSON.parse(readFileSync(join(HERE, 'package.json'), 'utf8')).dependencies.e2b
 
 const env = (name) => process.env[name] || undefined
 

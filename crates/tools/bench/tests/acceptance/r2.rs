@@ -73,8 +73,16 @@ fn lifecycle_cell() -> Result<Cell, String> {
     cell(3, 2)
 }
 
-/// The E2B SDK release the verification script pins and builds an environment for.
-const E2B_SDK_VERSION: &str = "2.26.0";
+/// The E2B SDK release that the verification script builds an environment for, and what it needs.
+pub(crate) const E2B_SDK_PINS: &str =
+    include_str!("../../../../control-plane/e2b/conformance/requirements.txt");
+
+fn e2b_sdk_version() -> Option<&'static str> {
+    let line = E2B_SDK_PINS
+        .lines()
+        .find_map(|line| line.strip_prefix("e2b=="))?;
+    line.split_whitespace().next()
+}
 
 /// What a scenario that needs the SDK says without one.
 pub(crate) const NO_E2B_SDK: &str = "no pinned E2B SDK: set AGENTRUN_E2B_SDK_PYTHON to its environment's interpreter, or build it with the verification script's e2b-conformance gate (it looks under AGENTRUN_E2B_SDK_CACHE, XDG_CACHE_HOME or ~/.cache)";
@@ -106,7 +114,7 @@ pub(crate) fn e2b_sdk_python() -> Option<std::path::PathBuf> {
             .join("e2b-sdk"),
     };
     let python = base
-        .join(E2B_SDK_VERSION)
+        .join(e2b_sdk_version()?)
         .join("venv")
         .join("bin")
         .join("python");
