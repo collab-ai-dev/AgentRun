@@ -33,7 +33,8 @@ struct Cell {
 impl Cell {
     async fn new(lease_secs: u64) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let db = SqliteDatabase::open(&dir.path().join("store.db"), Arc::new(SystemClock)).unwrap();
+        // The leases here are seconds, and a commit to a busy disk can wait as long as that.
+        let db = SqliteDatabase::open_in_memory(Arc::new(SystemClock)).unwrap();
         let store = Store::new(Database::Sqlite(db), CallBounds::default());
         let other = |role: &str| format!("{role}-token-0123456789");
         let tokens = Tokens::new(
