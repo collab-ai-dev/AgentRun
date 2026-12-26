@@ -23,6 +23,7 @@ use agentrun_singleflight::{Flight, FlightGroup};
 use ahash::{AHashMap, AHashSet};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
+use tokio::time::Instant;
 
 use crate::clock::Clock;
 use crate::discovery::Members;
@@ -69,6 +70,7 @@ pub struct NodeView {
     loaded: bool,
     revision: u64,
     by_id: AHashMap<NodeId, Arc<NodeEntry>>,
+    known_since: AHashMap<NodeId, Instant>,
     by_tag: AHashMap<NodeTag, NodeId>,
     unadmitted: AHashMap<NodeTag, NodeId>,
     members: Arc<Members>,
@@ -89,6 +91,11 @@ impl NodeView {
     /// A node by ID.
     pub fn get(&self, node: &NodeId) -> Option<&Arc<NodeEntry>> {
         self.by_id.get(node)
+    }
+
+    /// Since when this replica knows of the present incarnation of `node`.
+    pub fn known_since(&self, node: &NodeId) -> Option<Instant> {
+        self.known_since.get(node).copied()
     }
 
     /// The node incarnation `(node, instance)`, if it is the admitted one.
@@ -201,6 +208,8 @@ struct Row {
     record: NodeRecord,
     /// `None` where the record does not parse.
     entry: Option<Arc<NodeEntry>>,
+    /// When the table first held this incarnation.
+    since: Instant,
 }
 
 impl Row {
@@ -214,7 +223,13 @@ impl Row {
             (Some(new), Some(old)) if new == **old => Some(Arc::clone(old)),
             (new, _) => new.map(Arc::new),
         };
-        Row { record, entry }
+        let same = before.filter(|row| row.record.instance == record.instance);
+        let since = same.map_or_else(Instant::now, |row| row.since);
+        Row {
+            record,
+            entry,
+            since,
+        }
     }
 }
 
@@ -289,7 +304,11 @@ impl Held {
             ..NodeView::default()
         };
         let mut tags: AHashSet<NodeTag> = AHashSet::new();
-        for entry in self.rows.values().filter_map(|row| row.entry.as_ref()) {
+        let entries = self
+            .rows
+            .values()
+            .filter_map(|row| Some((row.entry.as_ref()?, row.since)));
+        for (entry, since) in entries {
             if !tags.insert(entry.tag) {
                 tracing::warn!(tag = %entry.tag, "two nodes carry one tag; the first is kept");
                 continue;
@@ -297,6 +316,7 @@ impl Held {
             if self.admissions.instance(&entry.node_id) == Some(entry.instance) {
                 view.by_tag.insert(entry.tag, entry.node_id.clone());
                 view.by_id.insert(entry.node_id.clone(), Arc::clone(entry));
+                view.known_since.insert(entry.node_id.clone(), since);
             } else {
                 view.unadmitted.insert(entry.tag, entry.node_id.clone());
             }

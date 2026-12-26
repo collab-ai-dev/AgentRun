@@ -148,6 +148,22 @@ async fn a_create_that_was_refused_leaves_its_key_free() {
     let _entry = new(&creates, "tenant01", "k");
 }
 
+/// A client that lost the answer of a slow create sends it again after that answer, whenever that was.
+#[tokio::test(start_paused = true)]
+async fn a_key_is_kept_from_the_end_of_its_create() {
+    let creates = Arc::<NamedCreates>::default();
+    let slow = new(&creates, "tenant01", "slow");
+    tokio::time::advance(KEPT_FOR - Duration::from_secs(1)).await;
+    slow.settle(&Ok(made("sb")));
+    tokio::time::advance(KEPT_FOR - Duration::from_secs(1)).await;
+    assert!(matches!(
+        *same(&creates, "tenant01", "slow").borrow(),
+        Fate::Made(_)
+    ));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let _entry = new(&creates, "tenant01", "slow");
+}
+
 /// Nothing may run a second create where the first may have left a sandbox.
 #[tokio::test(start_paused = true)]
 async fn a_create_whose_outcome_is_not_known_keeps_its_key() {

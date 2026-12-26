@@ -26,7 +26,7 @@ use crate::wire::models::Sandbox;
 /// The header that names a create.
 pub const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
 
-/// How long an entry answers for its create.
+/// How long an entry answers for its create, from the create's end.
 pub const KEPT_FOR: Duration = Duration::from_secs(600);
 
 /// The most entries of one tenant. A new one takes the place of the oldest whose create has ended.
@@ -162,7 +162,8 @@ impl OfTenant {
 #[derive(Debug, Default)]
 struct Table {
     next: u64,
-    /// When each entry ends, the first first. An entry that went earlier leaves its line here.
+    /// When each entry goes whose create has ended, the first first. An entry that went earlier leaves its
+    /// line here.
     ends: VecDeque<(Instant, TenantId, u64)>,
     tenants: AHashMap<TenantId, OfTenant>,
 }
@@ -171,13 +172,6 @@ impl Table {
     /// Drops what has been kept long enough. A create that runs is kept whatever its age.
     fn expire(&mut self, now: Instant) {
         while let Some((_, tenant, number)) = self.ends.pop_front_if(|(end, ..)| *end <= now) {
-            let Some(of_tenant) = self.tenants.get_mut(&tenant) else {
-                continue;
-            };
-            if of_tenant.entries.get(&number).is_some_and(Kept::is_running) {
-                self.ends.push_back((now + KEPT_FOR, tenant, number));
-                continue;
-            }
             self.remove(tenant, number);
         }
     }
@@ -239,7 +233,6 @@ impl NamedCreates {
             },
         );
         table.next += 1;
-        table.ends.push_back((now + KEPT_FOR, tenant, number));
         Named::New(Entry {
             creates: Arc::clone(self),
             tenant,
@@ -263,26 +256,36 @@ pub struct Entry {
 impl Entry {
     /// Says what became of the create.
     pub fn settle(mut self, made: &Result<Sandbox>) {
-        self.is_settled = true;
         match made {
             Ok(sandbox) => {
                 let mut sandbox = sandbox.clone();
                 sandbox.envd_access_token.clear();
-                self.fate.send_replace(Fate::Made(Box::new(sandbox)));
+                self.end(Fate::Made(Box::new(sandbox)));
             }
-            Err(error) if error.leaves_in_doubt() => {
-                self.fate.send_replace(Fate::InDoubt(told(error)));
-            }
+            Err(error) if error.leaves_in_doubt() => self.end(Fate::InDoubt(told(error))),
             // It made nothing: the next call with the key runs. Who waits reads the channel's end.
-            Err(_) => self.creates.table.lock().remove(self.tenant, self.number),
+            Err(_) => {
+                self.is_settled = true;
+                self.creates.table.lock().remove(self.tenant, self.number);
+            }
         }
+    }
+
+    /// The create ended so: the entry stays for a while.
+    fn end(&mut self, fate: Fate) {
+        self.is_settled = true;
+        self.fate.send_replace(fate);
+        // Under the lock, so that the lines stand in the order of their times.
+        let mut table = self.creates.table.lock();
+        let gone_at = Instant::now() + KEPT_FOR;
+        table.ends.push_back((gone_at, self.tenant, self.number));
     }
 }
 
 impl Drop for Entry {
     fn drop(&mut self) {
         if !self.is_settled {
-            self.fate.send_replace(Fate::InDoubt(
+            self.end(Fate::InDoubt(
                 "the create ended without an answer".to_owned(),
             ));
         }

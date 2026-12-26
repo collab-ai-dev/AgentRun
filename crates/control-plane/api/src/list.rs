@@ -220,8 +220,6 @@ pub struct Lister {
     store: Arc<StoreClient>,
     facts: Arc<FactPlane>,
     settings: ListSettings,
-    /// Since when a node could have been heard.
-    since: Instant,
 }
 
 impl Lister {
@@ -239,7 +237,6 @@ impl Lister {
             store,
             facts,
             settings,
-            since: Instant::now(),
         }
     }
 
@@ -336,8 +333,12 @@ impl Lister {
             nodes: view.unadmitted().count(),
             is_unexplained: false,
         };
+        let may_hold = |node: &NodeEntry| match ask.query.gaps {
+            Gaps::Any => self.facts.may_hold(node, &caller.tenant),
+            Gaps::Lost => self.facts.may_hold_now(node, &caller.tenant),
+            Gaps::None => true,
+        };
         let is_everyone = ask.query.gaps == Gaps::None;
-        let never_heard = self.since.elapsed();
         let states: Vec<internal::NodeSandboxLifecycle> = ask
             .query
             .states
@@ -360,7 +361,7 @@ impl Lister {
         // Each node that is asked, and whether it is lost if it does not answer.
         let mut waits: BTreeMap<agentrun_identity::NodeId, bool> = BTreeMap::new();
         for node in view.nodes() {
-            if !is_everyone && !self.facts.may_hold(node, &caller.tenant) {
+            if !may_hold(node) {
                 continue;
             }
             let silent = silent_for(node);
@@ -368,7 +369,11 @@ impl Lister {
                 missed.nodes += 1;
                 continue;
             }
-            let is_lost = silent.is_none() && never_heard > self.settings.lost_after;
+            // One that was never heard is silent since it came.
+            let is_lost = silent.is_none()
+                && view
+                    .known_since(&node.node_id)
+                    .is_some_and(|since| since.elapsed() > self.settings.lost_after);
             waits.insert(node.node_id.clone(), is_lost);
             let (node, client) = (Arc::clone(node), Arc::clone(&self.client));
             let (places, body) = (Arc::clone(&places), body.clone());

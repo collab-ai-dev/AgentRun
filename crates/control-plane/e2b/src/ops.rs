@@ -139,6 +139,8 @@ impl<B: FacadeBackend> Facade<B> {
                         entry.settle(&made);
                         made
                     };
+                    let request = agentrun_telemetry::request_id_or_new();
+                    let create = agentrun_telemetry::with_request_id(request, create);
                     return tokio::spawn(create.in_current_span())
                         .await
                         .unwrap_or_else(|error| {

@@ -84,7 +84,7 @@ list, `GET /sandboxes/metrics`, logs, refreshes, `POST /sandboxes/{id}/resume`, 
 | `autoPauseMemory: false` with `autoPause` | `expiry_pause_kind: filesystem_only` |
 | `autoResume.enabled` | `auto_resume`; absent is false |
 | `metadata` | Labels, at most 128. An empty map is absent. |
-| `envVars` | The sandbox environment under the native rules: at most 128 entries; names `[A-Za-z_][A-Za-z0-9_]*` of at most 256 bytes; values of at most 32 KiB; 128 KiB in total. Reserved names are refused ([guest/linux-agent.md](../guest/linux-agent.md#environment)). They are laid over the template's own, whether the create boots, restores a startup checkpoint or takes warm stock. An empty map is absent, so the template's apply. |
+| `envVars` | The sandbox environment under the native rules: at most 128 entries; names `[A-Za-z_][A-Za-z0-9_]*` of at most 256 bytes; values of at most 32 KiB; 128 KiB in total. Reserved names are refused ([guest/linux-agent.md](../guest/linux-agent.md#environment)). They are laid over the template's own, whether the create boots, restores a startup checkpoint or takes warm stock, and the bounds hold for the two together. An empty map is absent, so the template's apply. |
 | `allow_internet_access`, `network.allowOut`, `network.denyOut` | One inline egress policy ([Egress translation](#egress-translation)) |
 | `network.allowPublicTraffic`, `secure` | Accepted and ignored: the daemon always requires its credential |
 | `network.maskRequestHost`, `network.rules`, `mcp` | `400`, naming the field. An empty map of `network.rules` or `mcp` asks for nothing and is served |
@@ -169,8 +169,8 @@ label must match.
 
 - A page is whole, or it is refused: a client that ends what it does not find in a list must not be told a part. A node that does not answer within the
 list's deadline, and archived sandboxes that cannot be read, make it `503`. Two kinds of nodes are left out of a page and
-counted in a metric: one that has been silent for longer than `api_server.lost_declare_after_secs`, whose sandboxes read as lost, and one that the replica
-does not admit. A sandbox created within one heartbeat may be missing.
+counted in a metric: one that has been silent for longer than `api_server.lost_declare_after_secs` (counted from when the replica learned of it, where it was never
+heard), whose sandboxes read as lost, and one that the replica does not admit. A sandbox created within one heartbeat may be missing.
 
 - Archived sandboxes are listed as `paused`.
 

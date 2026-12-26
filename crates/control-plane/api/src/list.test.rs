@@ -199,6 +199,21 @@ struct Fixture {
 
 const LOST_AFTER: Duration = Duration::from_secs(600);
 
+/// Registers the first `nodes` nodes of the cell, as the `read`th reading of the registry.
+fn register(table: &NodeTable, nodes: usize, read: u64) {
+    let nodes = (0..nodes)
+        .map(|n| node_record(&name(n), instance(n), tag(n).as_str(), &origin(n)))
+        .collect();
+    table.install(
+        NodeRegistrySnapshot {
+            epoch: "e".to_owned(),
+            revision: read,
+            nodes,
+        },
+        read_at(read),
+    );
+}
+
 fn fixture(nodes: usize) -> Fixture {
     let world = Arc::new(World::default());
     let mut admissions = NodeAdmissions::new();
@@ -213,16 +228,7 @@ fn fixture(nodes: usize) -> Fixture {
     let admissions = Arc::new(admissions);
     let table = Arc::new(NodeTable::new());
     table.set_admissions(Arc::clone(&admissions));
-    table.install(
-        NodeRegistrySnapshot {
-            epoch: "e".to_owned(),
-            revision: 1,
-            nodes: (0..nodes)
-                .map(|n| node_record(&name(n), instance(n), tag(n).as_str(), &origin(n)))
-                .collect(),
-        },
-        read_at(1),
-    );
+    register(&table, nodes, 1);
     let client = Arc::new(NodeClient::new(world.clone(), admissions));
     let store = Arc::new(StoreClient::new(
         world.clone(),
@@ -615,4 +621,21 @@ async fn a_node_that_was_never_heard_is_asked_whatever_the_time() {
     f.world.calls();
     assert!(!f.is_refused().await);
     assert_eq!(f.world.calls().0, 1, "the node that answers was asked");
+}
+
+/// Its own time counts, and not the replica's: a node that has just come may hold a sandbox already.
+#[tokio::test(start_paused = true)]
+async fn a_node_that_came_late_is_not_lost_yet() {
+    let f = fixture(2);
+    f.world.run(0, id(1), 0);
+    register(&f.lister.nodes, 1, 2);
+    tokio::time::advance(LOST_AFTER * 2).await;
+    f.world.hung.lock().insert(origin(1));
+    assert!(!f.is_refused().await);
+    register(&f.lister.nodes, 2, 3);
+    assert!(f.is_refused().await);
+    // The registry read again brings no new node.
+    tokio::time::advance(LOST_AFTER).await;
+    register(&f.lister.nodes, 2, 4);
+    assert!(!f.is_refused().await);
 }

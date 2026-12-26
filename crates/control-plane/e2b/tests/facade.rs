@@ -1732,6 +1732,13 @@ async fn a_key_says_what_became_of_its_create() {
     h.backend.fail("create", full);
     assert_eq!(h.send(named("refused", &body)).await.status, 429);
     assert_eq!(h.send(named("refused", &body)).await.status, 201);
+    // So did one whose attempts are named, and all ended.
+    let ended = SandboxId::parse(&h.backend.insert(SandboxState::Running)).unwrap();
+    let faults = NativeError::code(PublicCode::CapacityUnavailable, "the nodes tried failed it");
+    h.backend
+        .fail("create", faults.with_sandbox_ids(vec![ended]));
+    assert_eq!(h.send(named("failed", &body)).await.status, 503);
+    assert_eq!(h.send(named("failed", &body)).await.status, 201);
     // Not known: no second one runs, and what it may have left is named.
     let left = SandboxId::parse(&h.backend.insert(SandboxState::Running)).unwrap();
     let ambiguous = NativeError::code(PublicCode::CreateOutcomeAmbiguous, "nobody knows");

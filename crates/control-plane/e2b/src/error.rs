@@ -477,16 +477,14 @@ impl FacadeError {
         )
     }
 
-    /// Whether the call may have left something behind that nobody was told of.
+    /// Whether the call may have left something behind that nobody was told of. The code alone says so: a
+    /// create whose every attempt was refused or ended names those attempts too.
     pub(crate) fn leaves_in_doubt(&self) -> bool {
         match self {
-            FacadeError::Native { kind, source, .. } => {
-                let is_ambiguous = matches!(
-                    source.answer(*kind).code,
-                    PublicCode::CreateOutcomeAmbiguous | PublicCode::OperationOutcomeAmbiguous
-                );
-                is_ambiguous || !source.sandbox_ids().is_empty()
-            }
+            FacadeError::Native { kind, source, .. } => matches!(
+                source.answer(*kind).code,
+                PublicCode::CreateOutcomeAmbiguous | PublicCode::OperationOutcomeAmbiguous
+            ),
             FacadeError::LeftBehind { .. } | FacadeError::Derive { .. } => true,
             _ => false,
         }

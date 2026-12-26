@@ -25,6 +25,10 @@ use parking_lot::Mutex;
 /// upload is not, and its client sends it again.
 pub const KEPT_BYTES: usize = 16 * 1024;
 
+/// The most frames of a body that are kept, whatever their size: each costs more than a small one
+/// holds.
+const KEPT_FRAMES: usize = 64;
+
 /// The body type the ingress reads from a client.
 pub type ClientBody = http_body_util::combinators::UnsyncBoxBody<Bytes, hyper::Error>;
 
@@ -42,6 +46,8 @@ struct Slot {
     /// The frames that came from the client and are held: all of them while the body is whole, else
     /// those the present attempt has not got yet.
     kept: VecDeque<Bytes>,
+    /// The bytes of `kept` while the body is whole.
+    held: usize,
     /// How many of `kept` the present attempt got.
     given: usize,
     /// Whether a next attempt could send the whole body.
@@ -66,9 +72,9 @@ impl Slot {
         if !self.whole {
             return;
         }
-        let held: usize = self.kept.iter().map(Bytes::len).sum();
         match frame.data_ref() {
-            Some(data) if held + data.len() <= KEPT_BYTES => {
+            Some(data) if self.held + data.len() <= KEPT_BYTES && self.kept.len() < KEPT_FRAMES => {
+                self.held += data.len();
                 self.kept.push_back(data.clone());
                 self.given += 1;
             }
@@ -117,6 +123,7 @@ impl BodySlot {
                 body,
                 generation: 0,
                 kept: VecDeque::new(),
+                held: 0,
                 given: 0,
                 whole: true,
                 broken: false,

@@ -55,6 +55,19 @@ async fn a_small_body_that_went_goes_whole_to_the_next_owner_until_one_has_it() 
 }
 
 #[tokio::test]
+async fn a_body_in_many_small_pieces_goes_once() {
+    let (mut sender, body) = channel();
+    let slot = BodySlot::new(body);
+    let mut lent = slot.lend();
+    for piece in 0..=KEPT_FRAMES {
+        assert!(slot.is_whole(), "{piece}");
+        sender.send_data(Bytes::from_static(b"a")).await.unwrap();
+        assert!(lent.frame().await.unwrap().is_ok());
+    }
+    assert!(!slot.is_whole());
+}
+
+#[tokio::test]
 async fn a_body_of_a_known_length_has_it_for_each_owner() {
     let slot = BodySlot::new(full("hello"));
     for _ in 0..3 {

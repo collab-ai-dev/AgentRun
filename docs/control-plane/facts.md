@@ -77,7 +77,8 @@ tenant's entries: all of them, and those that are not idle warm stock. **The ros
 
 A lost stream leaves the last roster in place. The reset that opens the next stream is compared with it, so a sandbox that ended meanwhile is removed then. An
 incarnation that leaves the node table takes its roster and all its directory rows with it. Readiness waits for no stream: until a roster is read, its node may hold
-any tenant.
+any tenant. A list asks the nodes whose roster holds something of the tenant. One that must be whole, as [the E2B facade's](../contracts/e2b-facade.md#list-rules),
+asks a node without a live stream too: a sandbox may have come there since.
 
 ## Peer discovery
 

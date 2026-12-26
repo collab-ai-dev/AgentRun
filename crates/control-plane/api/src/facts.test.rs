@@ -260,6 +260,13 @@ impl Fixture {
         self.plane.may_hold(view.get(&id).unwrap(), tenant)
     }
 
+    /// The same for who must miss nothing.
+    fn may_hold_now(&self, node: u8, tenant: &TenantId) -> bool {
+        let view = self.table.view();
+        let id = NodeId::parse(&format!("node{node}")).unwrap();
+        self.plane.may_hold_now(view.get(&id).unwrap(), tenant)
+    }
+
     /// The sandbox was deleted at `tenancy`.
     fn deleted(&self, sandbox: &SandboxId, tenancy: u64) {
         let path = format!("/internal/v1/anchors/{sandbox}");
@@ -388,15 +395,21 @@ async fn what_ended_while_the_stream_was_down_leaves_with_the_next_roster() {
     f.open(1, 1).await;
     assert_eq!(f.derived.view().snapshot().len(), 2);
     assert_eq!(f.shared().await, 0, "the first roster is not sent at once");
+    assert!(!f.may_hold_now(1, &tenant(1)));
     f.nodes[0].cut();
     f.roster(1).change(&[], &[b]);
     settle().await;
     assert_eq!(f.derived.view().snapshot().len(), 2, "nothing is known yet");
     assert!(f.may_hold(1, &tenant(0)), "the last roster stands");
     assert!(!f.may_hold(1, &tenant(1)));
+    assert!(
+        f.may_hold_now(1, &tenant(1)),
+        "a sandbox of any tenant may have come since"
+    );
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(f.nodes[0].streams(), 2, "dialled again");
     f.open(1, 1).await;
+    assert!(!f.may_hold_now(1, &tenant(1)));
     assert!(f.owner(&a).is_some());
     assert_eq!(f.owner(&b), None);
 
