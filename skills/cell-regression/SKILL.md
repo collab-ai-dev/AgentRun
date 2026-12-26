@@ -81,7 +81,8 @@ sudo -E env PATH="$PATH" scripts/regression.sh --source /srv/ar/profile --envd /
 - `--strict` before a release: a step that AgentRun cannot take yet fails then.
 - On a small or shared host: `--lanes 1`, and nothing of yours beside it. Each node keeps 8 VMM processes ready (`--pool-stock 8,64`), so a
   drill of three nodes has 24 idle ones; `--pool-stock shipped` gives each node over two thousand, about 5.6 GB, which only a measurement on
-  a large host needs. Watch the count while a drill runs: `pgrep -cx firecracker`. Leave out what loads the host for long:
+  a large host needs. Watch the count while a drill runs: `pgrep -cf '^firecracker '` (the
+  process has another name than its command line). Leave out what loads the host for long:
   `cell-burst`, `cell-renewals`, `aio` and the soaks, unless the host's owner agrees.
 - Lanes cost accuracy: `ci` takes every CPU it finds, and a drill with bounds in seconds beside it can miss one. A failure in a lane is
   read only after the drill ran alone (`--drills NAME --lanes 1`).
