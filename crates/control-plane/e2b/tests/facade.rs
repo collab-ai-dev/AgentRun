@@ -205,6 +205,12 @@ async fn each_served_route_is_checked_in_its_native_group_with_ratelimit_headers
             Some(sdk_create("base")),
             RateGroup::Create,
         ),
+        (
+            "POST",
+            "/v2/sandboxes".to_owned(),
+            Some(sdk_create("base")),
+            RateGroup::Create,
+        ),
         ("GET", "/v2/sandboxes".to_owned(), None, RateGroup::List),
         ("GET", format!("/sandboxes/{id}"), None, RateGroup::Read),
         (
@@ -223,6 +229,12 @@ async fn each_served_route_is_checked_in_its_native_group_with_ratelimit_headers
             "POST",
             format!("/sandboxes/{id}/connect"),
             Some(json!({"timeout": 60})),
+            RateGroup::Ticket,
+        ),
+        (
+            "POST",
+            format!("/v2/sandboxes/{id}/connect"),
+            None,
             RateGroup::Ticket,
         ),
         (

@@ -216,3 +216,73 @@ async fn a_guest_that_needs_eight_seconds_to_its_first_byte_is_waited_for() {
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     assert!(answer.ends_with("worth the wait"), "{answer}");
 }
+
+/// A WebSocket server that is still starting: it answers the handshake after 8 s.
+fn slow_websocket(stream: DuplexStream) -> futures_util::future::BoxFuture<'static, ()> {
+    async move {
+        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+        echo_websocket(stream).await;
+    }
+    .boxed()
+}
+
+#[tokio::test]
+async fn a_websocket_whose_guest_needs_eight_seconds_opens() {
+    let open = |tls| async move {
+        let path = public_path(slow_websocket, tls).await;
+        let request = format!("ws://{}{}", path.address, target("/ws"));
+        let stream = TcpStream::connect(path.address).await.unwrap();
+        let (mut socket, _) = tokio_tungstenite::client_async(request, stream)
+            .await
+            .expect("the guest's late answer reaches the client");
+        socket.send(Message::text("late")).await.unwrap();
+        let echoed = socket.next().await.unwrap().unwrap();
+        assert_eq!(echoed.into_text().unwrap().as_str(), "late");
+    };
+    tokio::join!(open(true), open(false));
+}
+
+/// A guest that refuses an upload by its head and reads none of its body.
+fn refuses_uploads(stream: DuplexStream) -> futures_util::future::BoxFuture<'static, ()> {
+    async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = stream;
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let Ok(byte) = stream.read_u8().await else {
+                return;
+            };
+            head.push(byte);
+        }
+        let answer = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 7\r\n\r\ntoo big";
+        let _ = stream.write_all(answer.as_bytes()).await;
+        // The connection stays: only the answer may end the wait.
+        std::future::pending::<()>().await;
+    }
+    .boxed()
+}
+
+#[tokio::test]
+async fn an_answer_before_the_end_of_the_body_arrives_at_once() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for tls in [true, false] {
+        let path = public_path(refuses_uploads, tls).await;
+        let mut client = TcpStream::connect(path.address).await.unwrap();
+        let head = format!(
+            "POST {} HTTP/1.1\r\nHost: app\r\nContent-Length: 1000000\r\n\r\nthe first piece",
+            target("/upload")
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        // The client holds the rest of the body back.
+        let mut answer = Vec::new();
+        let whole = async {
+            while !answer.ends_with(b"too big") {
+                assert_ne!(client.read_buf(&mut answer).await.unwrap(), 0);
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), whole)
+            .await
+            .expect("the guest's answer waits for no more of the body");
+        assert!(answer.starts_with(b"HTTP/1.1 413"));
+    }
+}
