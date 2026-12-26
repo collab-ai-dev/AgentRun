@@ -65,7 +65,7 @@ state accepts.
 | `labels` | As in the record: at most 128, and 16,384 bytes of names and values |
 | `class` | Absent: the tenant's default class; above the tenant's highest class: `400` (never lowered) |
 | `limits` | `disk` and `egress` `{bytes_per_sec?, operations_per_sec?}`, each with at least one of the two, and at most the class's ceiling per vCPU times the vCPUs. A later change of the vCPUs [moves them](../../lifecycle/resize.md#what-a-resize-does) |
-| `env` | At most 128 names of 1 to 256 bytes (`[A-Za-z_][A-Za-z0-9_]*`, not the reserved prefix `AGENTRUN_`), values of at most 32,768 bytes with no NUL, 131,072 bytes together, and 163,840 bytes as JSON; never answered back; with warm stock, only with `restart_application: true` |
+| `env` | At most 128 names of 1 to 256 bytes (`[A-Za-z_][A-Za-z0-9_]*`, not the reserved prefix `AGENTRUN_`), values of at most 32,768 bytes with no NUL, 131,072 bytes together, and 163,840 bytes as JSON; never answered back. A restore lays them over the variables that its checkpoint's guest holds, those of the template's start among them, as a boot lays them over the start's. Warm stock serves them where the result is the same: a restore, a template whose start has no command, or `restart_application: true`. A standalone node's stock serves them only with the last |
 | `timeout_secs` | How long the caller waits for ready, 1 or more. The default is the ceiling, and a value above it is cut to it. **The ceiling** is `placement.create_wait_timeout_secs` (60) and [what the start is known to need](../../lifecycle/create.md#cluster-side-managed-cell) |
 | `mounts`, `live_fs` | Live mounts ([node/mounts.md](../../node/mounts.md#live-mounts)); a create with a provider's mount (`source.kind: provider`) names `live_fs` (`delivery: nfs`, `capture`, optional `hold_budget_ms` 1 to 600,000), one with none names none: a scratch disk or a filesystem device alone names none. A cached provider's mount may bound its cache: `cache_secs` (1 to 3,600) and `cache_lookups` (`all`, `positive`); either on a mount that is not cached is `400` |
 | `toolkits`, `exports` | Toolkit mounts (at most 8) and an export path ([node/toolkits-and-exports.md](../../node/toolkits-and-exports.md)) |
@@ -106,7 +106,9 @@ size of the cell. A cursor that is not one of the caller's lists answers `400`.
 
 2. A page asks the nodes that may hold a sandbox of the tenant: those whose roster names one that is not idle warm stock, and those whose
 roster the replica has not read ([control-plane/facts.md](../../control-plane/facts.md#the-roster-and-the-directory)). Each is asked for the first
-`limit + 1` records after the cursor (at most 1,000).
+`limit + 1` records after the cursor (at most 1,000). A node that has been silent for so long that its sandboxes read as `lost`
+([control-plane/api-servers.md](../../control-plane/api-servers.md)) is not asked, for it would cost every page its deadline: it counts as unreached. One that the
+replica never heard is asked.
 
 3. One deadline holds for the page, `api_server.list_deadline_ms` (2,000). At most `api_server.list_concurrency` (64) nodes are asked at a time. The
 archived sandboxes are read after the nodes, in the last 500 ms or more, so a sandbox that is archived meanwhile is found.
@@ -116,7 +118,7 @@ archived sandboxes are read after the nodes, in the last 500 ms or more, so a sa
 5. A node that did not answer is asked again by the next page, for the IDs after the cursor. What it holds before the cursor is missing from this
 walk: a caller that needs every sandbox starts the list again, or asks with `consistent=true`.
 
-6. `consistent=true` asks every node, and fails, retryable, instead of answering a partial page.
+6. `consistent=true` asks every node, the lost ones too, and fails, retryable, instead of answering a partial page.
 
 ## Patch, kill and delete
 

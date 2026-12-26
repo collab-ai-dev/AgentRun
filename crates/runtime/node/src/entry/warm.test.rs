@@ -923,6 +923,78 @@ fn a_take_that_restarts_the_application_reads_the_guest_s_map_only_for_a_ready_s
 }
 
 #[test]
+fn a_take_delivers_its_environment_over_the_stock_s_and_restarts_nothing() {
+    let node = FakeNode::new();
+    let stock = [build_with_start(&node), build_with_start(&node)];
+    let mut held = BTreeMap::new();
+    for mode in ["first", "second"] {
+        let options = crate::StartOptions {
+            environment: BTreeMap::from([
+                ("MODE".to_owned(), mode.to_owned()),
+                ("PORT".to_owned(), "9090".to_owned()),
+            ]),
+            ..crate::StartOptions::default()
+        };
+        let request = take(KEY);
+        let taken = node
+            .engine()
+            .take_with(request.clone(), options.clone())
+            .unwrap();
+        let id = taken.sandbox.sandbox_id();
+        assert!(stock.contains(&id));
+        assert!(
+            taken.sandbox.entry().record.application.is_none(),
+            "the intent ends with the commit"
+        );
+        let map = node.guest.script.lock().environments[&id].2.clone();
+        assert_eq!(map["PROGRAM"], "first line\nsecond line", "the start's");
+        assert_eq!(
+            (map["MODE"].as_str(), map["PORT"].as_str(), map.len()),
+            (mode, "9090", 3)
+        );
+        // A repeated delivery answers the completed take.
+        assert!(node.engine().take_with(request, options).unwrap().replayed);
+        held.insert(id, map);
+    }
+    assert_eq!(held.len(), 2, "each take sees its own");
+    let script = node.guest.script.lock();
+    assert_eq!(script.launch_environments.len(), 2, "one launch for each");
+    assert!(script.restarts.is_empty());
+}
+
+#[test]
+fn the_ready_sdk_daemon_of_a_take_hears_the_guest_s_whole_map_at_once() {
+    let node = FakeNode::new();
+    let served = sandbox();
+    let options = crate::StartOptions {
+        start: Some(serde_json::json!({"envd": true, "env": {"PORT": "8080"}})),
+        ..crate::StartOptions::default()
+    };
+    node.engine()
+        .build_warm_with(warm_request(node.boot_request(served), KEY), options)
+        .unwrap();
+    let inits = node.guest.script.lock().envd_inits.len();
+    let options = crate::StartOptions {
+        environment: BTreeMap::from([("MODE".to_owned(), "taken".to_owned())]),
+        ..crate::StartOptions::default()
+    };
+    let taken = node.engine().take_with(take(KEY), options).unwrap();
+    assert_eq!(taken.sandbox.sandbox_id(), served);
+    let script = node.guest.script.lock();
+    assert_eq!(script.envd_inits.len(), inits + 1);
+    let said = &script.envd_inits[inits].1;
+    assert!(
+        said.contains(r#""MODE":"taken""#) && said.contains(r#""PORT":"8080""#),
+        "{said}"
+    );
+    assert!(
+        (script.environment_reads.iter()).all(|(sandbox, _)| *sandbox != served),
+        "the delivery answered the map: {:?}",
+        script.environment_reads
+    );
+}
+
+#[test]
 fn a_take_whose_application_does_not_restart_destroys_the_stock() {
     let node = FakeNode::new();
     let id = build(&node);

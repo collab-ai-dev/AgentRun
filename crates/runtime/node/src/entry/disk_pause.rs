@@ -686,10 +686,11 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
                 core,
                 &target,
                 boot.operation,
+                crate::subsystems::EnvironmentMode::Replace,
                 entries,
                 boot.deadline,
             ) {
-                Ok(delivered) => delivered,
+                Ok(delivered) => delivered.map(|delivered| delivered.view),
                 Err(error) => return Err(end_after_failure(core, boot.operation, live, error)),
             }
         }

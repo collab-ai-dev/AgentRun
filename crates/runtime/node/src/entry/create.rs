@@ -579,6 +579,7 @@ impl<D: Driver + 'static> Engine<D> {
                     core,
                     &target,
                     admitted.operation,
+                    crate::subsystems::EnvironmentMode::Replace,
                     &environment,
                     deadline,
                 ) {
@@ -598,15 +599,28 @@ impl<D: Driver + 'static> Engine<D> {
                     EngineError::invalid("a started row names no execution"),
                 ));
             };
-            // The sandbox environment, the run's first revision, before the application.
+            // The sandbox environment, the run's first revision, before the application. A
+            // restored guest holds the map of its checkpoint, a startup checkpoint's that of the
+            // template's start: it stays beneath the create's, as a boot delivers the two.
+            let mode = match admitted.entry.record.start.kind {
+                agentrun_node_store::StartKind::Boot => crate::subsystems::EnvironmentMode::Replace,
+                agentrun_node_store::StartKind::Restore => {
+                    crate::subsystems::EnvironmentMode::Merge
+                }
+            };
             match crate::entry::environment::deliver_start(
                 core,
                 &target,
                 admitted.operation,
+                mode,
                 &environment,
                 deadline,
             ) {
-                Ok(delivered) => *admitted.environment.lock() = delivered,
+                Ok(Some(delivered)) => {
+                    environment = delivered.entries;
+                    *admitted.environment.lock() = Some(delivered.view);
+                }
+                Ok(None) => {}
                 Err(error) => return Err(self.end_failed(admitted, live, error)),
             }
             // A create that turns the memory guard's early kills off tells the ready guest.
@@ -654,7 +668,7 @@ impl<D: Driver + 'static> Engine<D> {
             Err(error) => return Err(self.end_failed(admitted, live, error)),
         };
         // The boot record: the guest's whole map where the start knows it (a boot's, stock's
-        // included, or what a restore replaced its map with), and the application a boot over
+        // included, or what a restore answered once it took the create's), and the application a boot over
         // the disks launches. Restored stock's map is its checkpoint's, which no start knows.
         // A cold boot of an archive of the disks alone brought its own.
         let boots = admitted.entry.record.start.kind == agentrun_node_store::StartKind::Boot;
