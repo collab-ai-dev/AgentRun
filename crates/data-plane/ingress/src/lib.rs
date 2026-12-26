@@ -50,7 +50,7 @@ mod streams;
 pub use admission::{Admission, AdmissionBound, AdmissionBounds, RelayPermit};
 pub use agentrun_http_server::{TrustedProxies, X_FORWARDED_FOR};
 pub use api::{AnswerClass, ApiClient, MAX_API_ANSWER_BYTES};
-pub use body::{BodySlot, ClientBody, LentBody, client_body};
+pub use body::{BodySlot, ClientBody, KEPT_BYTES, LentBody, client_body};
 pub use cache::{Cache, SHARDS};
 pub use config::{ControlPlaneConfig, IngressConfig, TicketKeyConfig, TlsConfig};
 pub use connection::{ClientConnection, ConnectionBounds};
@@ -67,8 +67,8 @@ pub use metrics::{
 pub use node_table::{NodeTable, NodeTableFile, normalize_origin};
 pub use owner_client::{IDLE_PER_OWNER, IDLE_TIMEOUT, OwnerClients, POOLS, Sent};
 pub use owners::{
-    ABSENT_MEMORY, Attempts, Candidate, ControlPlane, GONE_MEMORY, LONGEST_MEMORY, LookupSettings,
-    MAX_CANDIDATES, OwnerLookup, Refusal, TableAnswer,
+    ABSENT_MEMORY, ARCHIVED_MEMORY, Attempts, Candidate, ControlPlane, GONE_MEMORY, LONGEST_MEMORY,
+    LookupSettings, MAX_CANDIDATES, OwnerLookup, Refusal, TableAnswer,
 };
 pub use peers::{PeerHealth, PeerMark, SILENT_MEMORY, UNREACHABLE_MEMORY};
 pub use proxy::{CAPABILITY_HEADER, IngressSettings, ProxyBody, PublicIngress};

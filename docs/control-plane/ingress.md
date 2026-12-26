@@ -171,8 +171,8 @@ the owner had read learns only that the connection is gone, `broken`, and the ow
 |---|---|
 | No connection, TLS handshake included, within `owner_connect_timeout_ms` | Nothing was sent; take the body back; try the next |
 | The dial of a TLS owner given up because the client that started it left | The same owner once more: requests to it share one connection, and a client that leaves says nothing about the owner |
-| Marked `not_here` before any of the body went | Take the body back; try the next. A body that was polled and gave no frame yet did not go |
-| Marked `not_here` after some of the body went | Ask an API server: a sandbox absent, archived or deleted is answered so; else `503 owner_unavailable`, the owner found for the client's retry |
+| Marked `not_here`, and the body is whole | Take the body back; try the next: the owner gave the request to nobody. A body is whole while none of it went, or while all that went is held: up to 16 KiB, which the replica keeps by reference until an owner's answer. So the first command of an SDK reaches a sandbox that was restored on another node. A body that was polled and gave no frame yet did not go |
+| Marked `not_here` after more than 16 KiB of the body went | Ask an API server: a sandbox absent, archived or deleted is answered so; else `503 owner_unavailable`, the owner found for the client's retry |
 | Any failure or timeout after the request went | `504 outcome_unknown`; **never sent again**, because the owner may have acted on it. Its `retryable` is true only for a method with no effect by contract |
 
 ## Owner resolution
@@ -185,7 +185,7 @@ the owner had read learns only that the connection is gone, `broken`, and the ow
 
 Order: the cached owner (if not tried); a remembered tombstone; the node the ID's tag names; any other remembered refusal; an API server, naming the nodes that answered
 `not_here` (one question per sandbox and candidate set at a time). A node an API server names that this request already passed is no candidate and is not kept.
-The proxy remembers `gone` for 60 s, absent, attempt-cancelled and explicit-resume-required for 2 s, `restoring` and `owner_unavailable` for the given `Retry-After`, at
+The proxy remembers `gone` for 60 s, absent and attempt-cancelled for 2 s, explicit-resume-required for 250 ms (a caller resumes the sandbox and then reaches it at once), `restoring` and `owner_unavailable` for the given `Retry-After`, at
 most 60 s; a client that asks meanwhile hears the time that is left.
 Given while an unreachable node was among the candidates, only `owner_unavailable` is remembered, for at most 1 s and while that node stays marked
 ([below](#owners-that-do-not-answer)): the cut may be this replica's own. **The node tag is a hint and never decides the owner.**
@@ -331,7 +331,7 @@ ends. `agentrun_ingress_reloads_total{result}` (`ok`, `refused`) counts the relo
 
 4. The proxy's control-plane credential admits two read-only routes and nothing else.
 
-5. A request whose body went to an owner is never sent to another.
+5. A request that an owner may have given to a guest is never sent to another: only the marked "not here" passes one on, with its whole body.
 
 ## Failures
 

@@ -578,8 +578,31 @@ async fn a_sandbox_that_is_gone_is_not_a_missing_file_on_the_sdk_origin() {
     );
 }
 
+/// A command of the SDK to a sandbox that this replica saw archived, and that is restored on another
+/// node now: the node of its ID says that it is not there, and the command goes on to the other.
 #[tokio::test]
-async fn a_not_here_after_the_body_went_is_never_sent_again() {
+async fn a_small_body_that_went_to_the_wrong_node_goes_on_to_the_right_one() {
+    let birth = fake_owner().await;
+    let current = fake_owner().await;
+    birth.set(Behavior::NotHereAfterBody);
+    let control = FakeControl::default();
+    control.route_tag_to(&birth.origin());
+    control.refuse("explicit_resume_required", 409);
+    let h = start(control, Options::default()).await;
+    let target = path_target(8080, "/run", &ticket(ID, 8080));
+    let refused = get(h.address, HOST, &target, &[]).await;
+    assert_refused(&refused, 409, "owner_unresolved", false);
+    h.control.answer_owner(&current.origin());
+    tokio::time::sleep(agentrun_dp_ingress::ARCHIVED_MEMORY).await;
+    let raw = post(h.address, HOST, &target, &[], "a command").await;
+    assert_eq!(raw.status, 200, "{raw:?}");
+    assert_eq!((birth.count(), current.count()), (2, 1));
+    assert_eq!(birth.last().body, "a command");
+    assert_eq!(current.last().body, "a command");
+}
+
+#[tokio::test]
+async fn a_large_body_that_went_to_the_wrong_node_is_not_sent_again() {
     let birth = fake_owner().await;
     let current = fake_owner().await;
     birth.set(Behavior::NotHereAfterBody);
@@ -587,17 +610,18 @@ async fn a_not_here_after_the_body_went_is_never_sent_again() {
     control.route_tag_to(&birth.origin());
     control.answer_owner(&current.origin());
     let h = start(control, Options::default()).await;
+    let large = "a".repeat(agentrun_dp_ingress::KEPT_BYTES + 1);
     let raw = post(
         h.address,
         HOST,
         &path_target(8080, "/upload", &ticket(ID, 8080)),
         &[],
-        "the body went",
+        &large,
     )
     .await;
     assert_refusal(&raw, 503, "owner_unavailable");
     assert_eq!(birth.count(), 1);
-    assert_eq!(birth.last().body, "the body went");
+    assert_eq!(birth.last().body, large);
     assert_eq!(current.count(), 0, "the request is never sent again");
     assert_eq!(
         h.control.asked(),

@@ -323,9 +323,8 @@ async fn a_body_that_cannot_be_sent_again_is_counted() {
     owner.set(Behavior::NotHereAfterBody);
     let before = METRICS.body_resend_refused_total.value();
     let target = path_target(8080, "/", &ticket(ID, 8080));
-    assert_eq!(
-        post(h.address, HOST, &target, &[], "body").await.status,
-        503
-    );
+    let large = "a".repeat(agentrun_dp_ingress::KEPT_BYTES + 1);
+    let refused = post(h.address, HOST, &target, &[], &large).await;
+    assert_eq!(refused.status, 503);
     assert_eq!(METRICS.body_resend_refused_total.value(), before + 1);
 }
