@@ -633,7 +633,8 @@ fn a_tools_drive_is_read_from_its_attestation_and_must_hash_to_it() {
 /// A configured drive of `dir` named `name`, which holds the SDK daemon `release` where given.
 fn configured(dir: &Path, name: &str, release: Option<(&str, &str)>) -> super::ConfiguredDrive {
     let path = dir.join(name);
-    let bytes = name.as_bytes().repeat(512);
+    let mut bytes = name.as_bytes().to_vec();
+    bytes.resize(2 << 20, 0);
     fs::write(&path, &bytes).unwrap();
     let mut text = drive_attestation(&sha256_hex(&bytes), None);
     if let Some((version, commit)) = release {

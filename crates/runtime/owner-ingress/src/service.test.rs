@@ -31,6 +31,9 @@ const FORWARDING_KEY: [u8; 32] = [5; 32];
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FakeGuest {
     pub(crate) refuse: Option<&'static str>,
+    /// The agent takes the forward and the head of the request, and answers this in place of
+    /// `OK`; an empty text closes the stream, and `...` answers nothing for ever.
+    pub(crate) after_the_head: Option<&'static str>,
     pub(crate) unreachable: bool,
     pub(crate) dials: Arc<AtomicUsize>,
     /// Holds every dial back until it has a permit.
@@ -55,6 +58,7 @@ impl GuestDial for FakeGuest {
             guest,
             port,
             self.refuse,
+            self.after_the_head,
             Arc::clone(&self.reached),
         ));
         Ok(host)
@@ -88,6 +92,7 @@ async fn guest_side(
     mut stream: DuplexStream,
     port: u32,
     refuse: Option<&'static str>,
+    after_the_head: Option<&'static str>,
     reached: Arc<parking_lot::Mutex<Vec<(String, String)>>>,
 ) {
     if port == AGENT_PORT {
@@ -105,6 +110,17 @@ async fn guest_side(
     assert!(line.starts_with("FORWARD "), "{line}");
     if let Some(code) = refuse {
         let _ = stream.write_all(format!("ERR {code}\n").as_bytes()).await;
+        return;
+    }
+    if let Some(answer) = after_the_head {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+        }
+        if answer == "..." {
+            std::future::pending::<()>().await;
+        }
+        let _ = stream.write_all(answer.as_bytes()).await;
         return;
     }
     if line == "FORWARD 7000" {
@@ -719,6 +735,44 @@ async fn a_guest_port_that_refuses_answers_503() {
         (StatusCode::SERVICE_UNAVAILABLE, Some("owner_unavailable"))
     );
     assert_eq!(headers["x-agentrun-refused"], "owner_unavailable");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_leaves_with_its_dial_and_an_answer_that_is_lost_is_not_called_unsent() {
+    let ask = |answer, method: Method| async move {
+        let h = harness_with(
+            IngressConfig::default(),
+            FakeGuest {
+                after_the_head: Some(answer),
+                ..FakeGuest::default()
+            },
+        );
+        state(&h, vec![running(sandbox(1), run(1, 1))]);
+        let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+        let request = forwarded_request(&token, 8080, "/", method);
+        Arc::clone(&h.ingress).handle(request).await
+    };
+    // The agent answers only once it holds the request: nobody waits for it.
+    let answered = ask("OK\nHTTP/1.1 204 No Content\r\n\r\n", Method::GET).await;
+    assert_eq!(answered.status(), StatusCode::NO_CONTENT);
+    // It refused the port: the port got nothing, and the request may go again.
+    let (status, code, headers) =
+        code_of(ask("ERR guest_port_refused\n", Method::POST).await).await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("owner_unavailable"))
+    );
+    assert_eq!(headers["x-agentrun-refused"], "port_closed");
+    // It said nothing, or closed: the port may have the request.
+    for answer in ["", "..."] {
+        let (status, code, headers) = code_of(ask(answer, Method::POST).await).await;
+        assert_eq!(
+            (status, code.as_deref()),
+            (StatusCode::GATEWAY_TIMEOUT, Some("outcome_unknown")),
+            "{answer:?}"
+        );
+        assert!(headers.get("retry-after").is_none(), "{answer:?}");
+    }
 }
 
 #[tokio::test]

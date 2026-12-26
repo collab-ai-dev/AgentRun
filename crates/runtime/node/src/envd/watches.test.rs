@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use agentrun_identity::{ExecutionGeneration, SandboxId};
 
 use super::{Due, DueKind, EnvdWatches, SLOW, SLOW_WORKERS};
+use crate::metrics::EnvdClosed;
 use crate::subsystems::EnvdWatchEnd;
 use crate::testing::sandbox;
 
@@ -223,4 +224,28 @@ fn guests_that_hold_a_worker_for_long_take_half_of_them_at_most() {
     drop(serving.pop());
     assert_eq!(watches.state.lock().slow.len(), SLOW_WORKERS);
     assert!(watches.next(Duration::ZERO).is_some());
+}
+
+#[test]
+fn a_closed_route_is_counted_from_its_first_word_until_it_opens() {
+    let watches = EnvdWatches::new();
+    let id = sandbox();
+    let next = ExecutionGeneration(RUN.0 + 1);
+    assert_eq!(watches.opened(id, RUN), None);
+    let watch = watches.watching(id, RUN);
+    watches.ended(id, RUN, watch, EnvdWatchEnd::OomKilled);
+    assert!(watches.is_closed(&id));
+    std::thread::sleep(Duration::from_millis(20));
+    // What else is heard of it does not begin it again.
+    watches.closed(id, RUN, Some(EnvdClosed::Gone));
+    let closed = watches.opened(id, RUN).unwrap();
+    assert!(closed >= Duration::from_millis(20), "{closed:?}");
+    assert!(!watches.is_closed(&id));
+    // An earlier run opens nothing of a later one, and its end forgets nothing of it.
+    watches.closed(id, next, None);
+    assert_eq!(watches.opened(id, RUN), None);
+    watches.forget(id, RUN);
+    assert!(watches.is_closed(&id));
+    watches.forget(id, next);
+    assert!(!watches.is_closed(&id));
 }

@@ -1,6 +1,9 @@
 //! The workload cgroup `user`: the agent turns on the root's memory controller, makes `user`,
 //! holds it to the guest's memory less a reserve, and moves itself into it, so every child is
 //! born there and no exec pays a move. A sentry guest also writes the soft limit below it.
+//!
+//! Inside `user` the agent makes `sdk`, which the SDK daemon's start moves itself into. It has no
+//! controller of its own: the agent alone writes the guest's memory limits.
 
 use agentrun_sentry_memory::MemorySoftLimit;
 
@@ -10,6 +13,8 @@ pub const ROOT: &str = "/sys/fs/cgroup";
 pub const WORKLOAD: &str = "/sys/fs/cgroup/user";
 /// The workload cgroup's name under the root.
 pub const WORKLOAD_NAME: &str = "user";
+/// The name of the SDK daemon's cgroup under the workload's.
+pub const SDK_NAME: &str = "sdk";
 
 /// What the cgroup files get: the hard limit and, in a sentry guest, the soft limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,18 +40,23 @@ pub fn make(limits: Limits) -> Result<(), crate::error::Error> {
 }
 
 /// Makes the workload cgroup `user` under the hierarchy mounted at `root` and writes its
-/// limits: the memory controller turned on in the root, the group made (or kept), its hard
-/// limit and, in a sentry guest, its soft limit.
+/// limits: the memory controller turned on in the root, the group made (or kept) with the SDK
+/// daemon's inside it, its hard limit and, in a sentry guest, its soft limit.
 pub fn make_under(root: &std::path::Path, limits: Limits) -> Result<(), crate::error::Error> {
     use crate::error::system;
 
     let workload = root.join(WORKLOAD_NAME);
     std::fs::write(root.join("cgroup.subtree_control"), "+memory")
         .map_err(system("turn on the memory controller"))?;
-    match std::fs::create_dir(&workload) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(system("make the workload cgroup")(error)),
+    for (group, step) in [
+        (workload.clone(), "make the workload cgroup"),
+        (workload.join(SDK_NAME), "make the SDK daemon's cgroup"),
+    ] {
+        match std::fs::create_dir(&group) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(system(step)(error)),
+        }
     }
     std::fs::write(workload.join("memory.max"), limits.max.to_string())
         .map_err(system("write the workload's memory.max"))?;

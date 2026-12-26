@@ -35,6 +35,13 @@ fn the_workload_group_is_made_under_the_root_with_its_limits() {
     assert_eq!(read("cgroup.subtree_control"), "+memory");
     assert_eq!(read("user/memory.max"), "1600");
     assert_eq!(read("user/memory.high"), "1500");
+    // The SDK daemon's group stands inside it, with no limit of its own.
+    let sdk = root.path().join("user/sdk");
+    assert_eq!(std::fs::read_dir(&sdk).unwrap().count(), 0);
+    assert_eq!(
+        agentrun_guest_wire::boot::SDK_CGROUP,
+        format!("{WORKLOAD}/{SDK_NAME}")
+    );
     // A second start keeps the group; a plain guest writes no soft limit.
     std::fs::remove_file(root.path().join("user/memory.high")).unwrap();
     make_under(root.path(), limits(2048, false)).unwrap();
@@ -61,9 +68,7 @@ fn a_hierarchy_that_is_not_mounted_is_a_typed_failure() {
     std::fs::write(root.path().join(WORKLOAD_NAME), "").unwrap();
     let error = make_under(root.path(), limits(1600, false)).unwrap_err();
     assert!(
-        error
-            .to_string()
-            .contains("write the workload's memory.max"),
+        error.to_string().contains("make the SDK daemon's cgroup"),
         "{error}"
     );
 }

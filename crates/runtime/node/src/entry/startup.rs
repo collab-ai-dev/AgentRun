@@ -3,17 +3,21 @@
 //!
 //! **The steps** (a registered template's build and a node-configured one's alike):
 //!
-//! 1. **Settle.** The agent runs each settle command as root within its bound; one the guest
+//! 1. **The SDK's command.** Where the template runs the SDK daemon, one command runs through it
+//!    as the SDK runs one, and one that does not fails the build: every sandbox of the template
+//!    would run none. What it read stays in the page cache that the checkpoint keeps, so the
+//!    first command of each sandbox finds it in memory.
+//! 2. **Settle.** The agent runs each settle command as root within its bound; one the guest
 //!    refuses, that fails or that runs past its bound (ended by the node) is logged and the build
 //!    goes on; one whose end the node did not see fails it, as the capture could hold it running.
 //!    Then the node waits a fixed time.
-//! 2. **Trim.** The guest trims its disks within the trim budget, as before every capture: best
+//! 3. **Trim.** The guest trims its disks within the trim budget, as before every capture: best
 //!    effort, a trim that does not run is logged. It comes before the shed, so the shed drops the
 //!    block bitmaps the trim read.
-//! 3. **Shed and stop.** One reclaim request carries the configured steps and, last,
+//! 4. **Shed and stop.** One reclaim request carries the configured steps and, last,
 //!    `stop_reclaim`, each within the step budget. A step or a stop that does not answer `ran`
 //!    fails the build; a stop answered `unsupported` (a guest that runs no reclaim) does not.
-//! 4. **The backend's shed.** Where the plan names steps, the backend then sheds the guest's
+//! 5. **The backend's shed.** Where the plan names steps, the backend then sheds the guest's
 //!    free pages within the shed bound (Firecracker's free page hinting run, Cloud Hypervisor's
 //!    wait for its anonymous memory to hold). A shed that ends short of its goal (`not_applied`:
 //!    refused, or stopped at its bound) costs the checkpoint only its size, so it is logged and
@@ -303,8 +307,8 @@ impl<D: Driver + 'static> Engine<D> {
             })
     }
 
-    /// The steps of a startup build between its ready guest `sandbox` and its capture: the
-    /// settle, the trim, and the shed with the stop of the guest's reclaim, keyed by `operation`.
+    /// The steps of a startup build between its ready guest `sandbox` and its capture: the SDK's
+    /// command, the settle, the trim, and the shed with the stop of the guest's reclaim, keyed by `operation`.
     pub(crate) fn startup_steps(&self, sandbox: SandboxId, operation: OperationId) -> Result<()> {
         let core = &self.core;
         let plan = &core.settings.startup_build;
@@ -322,6 +326,8 @@ impl<D: Driver + 'static> Engine<D> {
             reason,
             location: snafu::location!(),
         };
+        let key = format!("{operation}:sdk-programs");
+        crate::envd::check_command(core, &target, &entry.record, &key)?;
         for (index, argv) in plan.settle_commands.iter().enumerate() {
             let key = format!("{operation}:settle:{index}");
             match core

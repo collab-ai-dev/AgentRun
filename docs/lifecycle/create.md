@@ -170,7 +170,7 @@ it from its queue. A start's timings begin once it holds the place.
 | 14 | File the launch; keep the row (consuming handover of the guards) | — |
 | 15 | Hand the network to the VM; nothing is written | Kill the VM; unwind, or quarantine the row if the kill is not proven, which records the network `active` in the same write |
 | 16 | Wait for the guest agent, bounded by the attempt | As step 15 |
-| 17 | Have the guest mount its live mounts and toolkits; deliver the sandbox environment; start the SDK daemon if the start asks | As step 15 |
+| 17 | Have the guest mount its live mounts and toolkits; deliver the sandbox environment; start the SDK daemon if the start asks, beside the application | As step 15 |
 | 18 | Hand the guest the start's hooks; start the template's application and wait for its readiness check | As step 15 |
 | 19 | Check the attempt once more under the lock: budget left, no cancel | As step 15 |
 | 20 | **Commit `running`** and the network `active` in one write, with the business TTL counted from this commit | The handle stays filed; recovery settles the row |

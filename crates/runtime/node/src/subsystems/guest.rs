@@ -747,6 +747,21 @@ pub trait GuestAgent: Send + Sync {
         })
     }
 
+    /// Runs `argv` through the SDK daemon on the guest's `port` as the SDK runs a command: with
+    /// the daemon's `credential` and as its default user. Answers how it ended, within `bound`.
+    fn envd_command(
+        &self,
+        _target: &GuestTarget,
+        _port: u16,
+        _credential: &str,
+        _argv: &[&str],
+        _bound: Duration,
+    ) -> Result<crate::envd::CommandAnswer, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link runs no command of an SDK daemon".to_owned(),
+        })
+    }
+
     /// Asks the daemon on the guest's `port` for `/metrics` with its `credential`, bounded by
     /// `bound`; answers the status and the body.
     fn envd_metrics(
@@ -832,6 +847,8 @@ pub enum EnvdLaunch {
 pub enum EnvdWatchEnd {
     /// The daemon's execution ended: its own exit, or its liveness ended it.
     Exited,
+    /// The guest's kernel ended the daemon for memory.
+    OomKilled,
     /// The connection ended first: the guest went, or the link broke.
     Lost,
 }

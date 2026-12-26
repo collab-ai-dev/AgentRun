@@ -194,6 +194,15 @@ task that owns the connection to the guest holds the pass, and drops it after th
 | A request meets the closed route of a running sandbox | It waits up to 2 s for the next daemon, then looks at the route again from the start; at most 32 wait for one sandbox. Where none came, too many wait, or the route has been closed for 5 s, it gets `503 route_closed`. Nothing of it was sent |
 | A paused sandbox whose route is closed | The call wakes it like any other: the pause says nothing of the run to come |
 
+**One write.** The owner sends the two lines of a forward's dial ([contracts/guest-wire.md](../../contracts/guest-wire.md#port-forwarding)) and the
+request behind them in one write: neither the VMM nor the agent reads past its line, so the request waits in the socket until the port takes it, and
+a call pays one round trip into the guest where it paid three. What became of the dial is known only afterwards, and decides the answer:
+
+| The dial | Answer |
+|---|---|
+| The agent refused the forward, or the VMM gave no connection to the agent | `503 owner_unavailable`: the port got nothing, so the caller may send it again |
+| The guest was reached and then nothing more was heard, or no answer came within `handshake_timeout_ms` | `504 outcome_unknown`: the port may have got the request |
+
 `GET /health` asks whether the sandbox runs and changes nothing: it does not wake a paused one (`409 explicit_resume_required`), and its session is no
 activity for the idle pause.
 

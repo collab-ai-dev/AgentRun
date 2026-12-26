@@ -512,6 +512,7 @@ pub(crate) fn restore_own<D: Driver + 'static>(
             directory: &restore.directory,
             execution: restore.execution,
             deadline: restore.deadline,
+            brings_daemon: true,
         };
         let booted = match crate::entry::disk_pause::cold_boot_vm(core, &boot, guard) {
             Ok(booted) => booted,
@@ -541,6 +542,7 @@ pub(crate) fn restore_own<D: Driver + 'static>(
             booted.live,
             booted.environment,
             Some(MemoryStart::boot()),
+            booted.envd,
         );
     }
     let cancel = CancelFlag::new();
@@ -607,17 +609,45 @@ pub(crate) fn commit_restored<D: Driver + 'static>(
     // Then each scratch disk, from the restored VM's drive: fresh over its base where the
     // capture dropped it.
     crate::entry::capture_mounts::mount_restored_scratch(core, &target, &live.vm);
-    let memory = row
-        .record
-        .snapshot
-        .as_ref()
-        .map(|snapshot| MemoryStart::restored(snapshot.artifact_id));
-    commit_running(core, row, operation, execution, live, None, memory)
+    let snapshot = row.record.snapshot.as_ref();
+    let memory = snapshot.map(|snapshot| MemoryStart::restored(snapshot.artifact_id));
+    let envd = restored_daemon(core, row, &target);
+    commit_running(core, row, operation, execution, live, None, memory, envd)
+}
+
+/// The SDK daemon of a run restored over its row's checkpoint; none where its template runs none.
+///
+/// The memory holds the daemon of its capture. Where that one lacked nothing there is nothing to
+/// bring up: its route opens with the running commit, and the watch attached after the commit
+/// finds out whether the daemon lived through the capture. The checkpoint says it, not the row,
+/// whose daemon may be the one of a run that a rollback replaced.
+fn restored_daemon<D: Driver + 'static>(
+    core: &Core<D>,
+    row: &SandboxEntry,
+    target: &crate::subsystems::GuestTarget,
+) -> Option<crate::envd::Brought> {
+    row.record.envd.as_ref()?;
+    let checkpoint = row.record.snapshot.as_ref().and_then(|snapshot| {
+        crate::entry::create::load_checkpoint(core, &snapshot.artifact_id).ok()
+    });
+    let still_up = checkpoint.and_then(|held| crate::envd::still_up(&row.record, &held));
+    match still_up {
+        Some(run) => Some(crate::envd::Brought { run, session: None }),
+        None => crate::envd::bring_up_restored(
+            core,
+            target,
+            &row.record,
+            None,
+            crate::envd::replacement_deadline(),
+        ),
+    }
 }
 
 /// The `running` commit of a run restored or booted over the row's checkpoint, with its new
-/// execution, the environment a boot delivered and where its memory came from, and the handle
-/// filed.
+/// execution, the environment a boot delivered and where its memory came from, its SDK daemon,
+/// and the handle filed. A daemon that did not come up leaves the route closed, the sandbox kept
+/// and a replacement due.
+#[allow(clippy::too_many_arguments)]
 fn commit_running<D: Driver + 'static>(
     core: &Core<D>,
     row: &Arc<SandboxEntry>,
@@ -626,6 +656,7 @@ fn commit_running<D: Driver + 'static>(
     live: LiveVm<D::Vm>,
     environment: Option<crate::entry::environment::EnvironmentView>,
     memory: Option<MemoryStart>,
+    envd: Option<crate::envd::Brought>,
 ) -> Result<Arc<SandboxEntry>> {
     let sandbox = row.sandbox_id;
     let now = core.now_ms();
@@ -643,10 +674,6 @@ fn commit_running<D: Driver + 'static>(
         Some(view) => section(&view)?,
         None => None,
     };
-    // A boot over the checkpoint's disks starts a daemon that holds none of the defaults.
-    let booted = memory
-        .as_ref()
-        .is_some_and(|memory| memory.from == crate::entry::memory_start::MemoryFrom::Boot);
     match memory {
         Some(memory) => memory.write(&mut running.record)?,
         None => running.record.memory = None,
@@ -677,25 +704,10 @@ fn commit_running<D: Driver + 'static>(
     ) {
         tracing::warn!(%sandbox, %error, "a restored run was not admitted");
     }
-    // A run whose template runs the SDK daemon brings it up again before its commit: one that
-    // does not come up leaves the route closed, the sandbox kept and a replacement due.
     let mut session = None;
-    if row.record.envd.is_some() {
-        let target = core.run_target(sandbox, row.record.tenancy, execution, backend, generation);
-        let defaults = if booted {
-            crate::entry::disk_pause::BootRecord::of(&row.record)
-                .ok()
-                .flatten()
-                .and_then(|boot| boot.environment)
-        } else {
-            None
-        };
-        if let Some(brought) =
-            crate::envd::bring_up_restored(core, &target, &row.record, defaults.as_ref())
-        {
-            brought.run.write(&mut running.record)?;
-            session = brought.session;
-        }
+    if let Some(brought) = envd {
+        brought.run.write(&mut running.record)?;
+        session = brought.session;
     }
     core.live.file(sandbox, live);
     let done = applied(

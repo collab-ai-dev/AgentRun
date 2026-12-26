@@ -145,6 +145,7 @@ pub(crate) fn checkpoint_record(
         memory_chain: None,
         toolkits: crate::entry::toolkits::row_toolkits(entry),
         scratch: crate::entry::capture_mounts::dropped_scratch(entry, &captured.capture),
+        envd: crate::envd::CapturedEnvd::of(record),
         layout: sealed_layout(&captured.directory),
     }
 }

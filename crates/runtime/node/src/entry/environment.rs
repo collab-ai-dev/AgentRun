@@ -161,12 +161,12 @@ pub(crate) fn mark_of(record: &agentrun_node_store::SandboxRecord) -> Result<Env
     Ok(recorded(record)?.map(|view| (view.epoch, view.revision)))
 }
 
-/// Whether the SDK daemon of `record` misses a revision: it refused it, or was away.
+/// Whether the SDK daemon of `record` misses a revision: it refused it, or was away. A section
+/// that does not read says nothing good of it.
 pub(crate) fn daemon_owed(record: &agentrun_node_store::SandboxRecord) -> bool {
-    recorded(record)
-        .ok()
-        .flatten()
-        .is_some_and(|view| view.envd_pending || view.incomplete())
+    recorded(record).map_or(true, |view| {
+        view.is_some_and(|view| view.envd_pending || view.incomplete())
+    })
 }
 
 /// Marks in `record` what the SDK daemon holds of the revision that its environment section

@@ -111,8 +111,8 @@ impl LinkedGuest {
     }
 
     /// Sends the HTTP `request`, which closes its connection, to the daemon on the guest's `port`
-    /// through the agent's forward, and answers its status and at most `most` characters of its
-    /// body; `what` names the exchange in an error.
+    /// and answers its status and at most `most` characters of its body; `what` names the
+    /// exchange in an error.
     async fn ask_port(
         &self,
         target: &GuestTarget,
@@ -122,6 +122,27 @@ impl LinkedGuest {
         most: usize,
         bound: Duration,
     ) -> Result<HttpAnswer, GuestError> {
+        let enough =
+            |answer: &[u8]| answer.len() >= HTTP_ANSWER_MAX || answer_complete(answer, most);
+        let answer = self
+            .converse(target, port, request.as_bytes(), what, enough, bound)
+            .await?;
+        http_answer(&answer, most).ok_or_else(|| GuestError::Unanswered {
+            reason: format!("the daemon's answer to its {what} is no HTTP answer"),
+        })
+    }
+
+    /// Sends `request` to the daemon on the guest's `port` through the agent's forward, and
+    /// answers the bytes that came back until they were `enough` or the daemon closed.
+    async fn converse(
+        &self,
+        target: &GuestTarget,
+        port: u16,
+        request: &[u8],
+        what: &str,
+        enough: impl Fn(&[u8]) -> bool,
+        bound: Duration,
+    ) -> Result<Vec<u8>, GuestError> {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let link = self.link(target);
         let failed = |reason: String| GuestError::Unanswered { reason };
@@ -131,14 +152,15 @@ impl LinkedGuest {
             wait_ms: Some(millis_u32(bound).min(agentrun_guest_wire::forward::MAX_WAIT_MS)),
         };
         let exchanged = tokio::time::timeout(bound, async {
-            let mut stream = link.forward(prelude).await.map_err(classify)?;
+            // One write takes the dial and the request into the guest.
+            let mut stream = link.forward_early(prelude).await.map_err(classify)?;
             stream
-                .write_all(request.as_bytes())
+                .write_all(request)
                 .await
                 .map_err(|error| failed(format!("the daemon's {what} was not sent: {error}")))?;
             let mut answer = Vec::with_capacity(512);
             let mut buffer = [0u8; 512];
-            while answer.len() < HTTP_ANSWER_MAX && !answer_complete(&answer, most) {
+            while !enough(&answer) {
                 match stream.read(&mut buffer).await {
                     Ok(0) => break,
                     Ok(read) => answer.extend_from_slice(&buffer[..read]),
@@ -150,11 +172,7 @@ impl LinkedGuest {
                     Err(_) => break,
                 }
             }
-            http_answer(&answer, most).ok_or_else(|| {
-                failed(format!(
-                    "the daemon's answer to its {what} is no HTTP answer"
-                ))
-            })
+            Ok(answer)
         })
         .await;
         exchanged.unwrap_or_else(|_| Err(failed(format!("the daemon's {what} ran past its bound"))))
@@ -1193,6 +1211,26 @@ impl GuestAgent for LinkedGuest {
         ))
     }
 
+    fn envd_command(
+        &self,
+        target: &GuestTarget,
+        port: u16,
+        credential: &str,
+        argv: &[&str],
+        bound: Duration,
+    ) -> Result<crate::envd::CommandAnswer, GuestError> {
+        use crate::envd::{ANSWER_MAX, answer_of, start_request};
+        let request = start_request(port, credential, argv);
+        let enough =
+            |answer: &[u8]| answer.len() >= ANSWER_MAX || answer_of(answer, false).is_some();
+        let answer = self
+            .runtime
+            .block_on(self.converse(target, port, &request, "command", enough, bound))?;
+        answer_of(&answer, true).ok_or_else(|| GuestError::Unanswered {
+            reason: "the daemon said nothing of its command".to_owned(),
+        })
+    }
+
     fn envd_metrics(
         &self,
         target: &GuestTarget,
@@ -1260,7 +1298,7 @@ struct LinkedEnvd {
 
 /// How the stream of a daemon ended.
 enum StreamEnd {
-    Exited,
+    Exited(agentrun_guest_wire::operations::ExecResult),
     Lost,
 }
 
@@ -1278,7 +1316,9 @@ async fn follow(
             _ = session.closed() => return StreamEnd::Lost,
         };
         match event {
-            Some(agentrun_agent_link::ProcessEvent::Exit(_)) => return StreamEnd::Exited,
+            Some(agentrun_agent_link::ProcessEvent::Exit(result)) => {
+                return StreamEnd::Exited(result);
+            }
             Some(agentrun_agent_link::ProcessEvent::Output { data, .. }) => {
                 said.push_str(&String::from_utf8_lossy(&data));
                 let from = said.len().saturating_sub(EXCERPT_MAX);
@@ -1425,7 +1465,7 @@ impl EnvdSession for LinkedEnvd {
                     tokio::time::timeout(Duration::ZERO, follow(stream, session, said)).await
                 });
                 match end {
-                    Ok(StreamEnd::Exited) => Err(StreamEnd::Exited),
+                    Ok(ended @ StreamEnd::Exited(_)) => Err(ended),
                     _ => Ok(answer),
                 }
             }
@@ -1433,7 +1473,7 @@ impl EnvdSession for LinkedEnvd {
         };
         match answered {
             Ok(answer) => answer.map(EnvdInit::Answered),
-            Err(StreamEnd::Exited) => Ok(EnvdInit::Ended(std::mem::take(&mut self.said))),
+            Err(StreamEnd::Exited(_)) => Ok(EnvdInit::Ended(std::mem::take(&mut self.said))),
             Err(StreamEnd::Lost) => Ok(EnvdInit::Lost),
         }
     }
@@ -1446,7 +1486,16 @@ impl EnvdSession for LinkedEnvd {
             let mut held = *self;
             let end = match &mut held.stream {
                 Some(stream) => match follow(stream, &held.session, &mut held.said).await {
-                    StreamEnd::Exited => EnvdWatchEnd::Exited,
+                    StreamEnd::Exited(result) => {
+                        let sandbox = held.target.sandbox_id;
+                        let killed = result.oom_killed == Some(true);
+                        tracing::warn!(%sandbox, exit_code = result.exit_code, oom_killed = killed, said = held.said.trim(), "a sandbox's SDK daemon ended");
+                        if killed {
+                            EnvdWatchEnd::OomKilled
+                        } else {
+                            EnvdWatchEnd::Exited
+                        }
+                    }
                     StreamEnd::Lost => EnvdWatchEnd::Lost,
                 },
                 None => EnvdWatchEnd::Lost,

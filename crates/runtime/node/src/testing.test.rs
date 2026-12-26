@@ -1681,6 +1681,10 @@ pub struct Script {
     pub booted: std::collections::HashSet<(SandboxId, String)>,
     /// Guests whose SDK daemon refuses its initialization (401).
     pub envd_refuses: Vec<SandboxId>,
+    /// Every command run through an SDK daemon: the sandbox, the port, the credential, the argv.
+    pub sdk_commands: Vec<(SandboxId, u16, String, Vec<String>)>,
+    /// How every command of an SDK daemon ends; none exits 0.
+    pub sdk_command_end: Option<crate::envd::CommandAnswer>,
     /// What each SDK daemon answers a reading, its status and its body; one of none is silent.
     pub envd_readings: std::collections::HashMap<SandboxId, (u16, String)>,
     /// Every reading asked of an SDK daemon: the sandbox, the port and the credential.
@@ -1751,6 +1755,8 @@ pub struct FakeDaemons {
     watches: Vec<(SandboxId, u64, WatchEnded)>,
     /// What happens at the next of a step, once.
     at: Vec<(EnvdStep, Box<dyn FnOnce() + Send>)>,
+    /// Every step of every session, in order.
+    pub steps: Vec<EnvdStep>,
     /// Sessions opened and not yet gone, in all.
     pub sessions: usize,
 }
@@ -1780,6 +1786,7 @@ impl FakeGuest {
     fn step(&self, step: EnvdStep) {
         let event = {
             let mut daemons = self.daemons.lock();
+            daemons.steps.push(step);
             let at = daemons.at.iter().position(|(at, _)| *at == step);
             at.map(|at| daemons.at.remove(at).1)
         };
@@ -2732,6 +2739,24 @@ impl GuestAgent for FakeGuest {
         Ok(self.daemon_takes(target.sandbox_id, body))
     }
 
+    fn envd_command(
+        &self,
+        target: &GuestTarget,
+        port: u16,
+        credential: &str,
+        argv: &[&str],
+        _bound: Duration,
+    ) -> Result<crate::envd::CommandAnswer, GuestError> {
+        self.answers(target)?;
+        let mut script = self.script.lock();
+        let argv = argv.iter().map(|arg| (*arg).to_owned()).collect();
+        script
+            .sdk_commands
+            .push((target.sandbox_id, port, credential.to_owned(), argv));
+        let end = script.sdk_command_end.clone();
+        Ok(end.unwrap_or(crate::envd::CommandAnswer::Exited(0)))
+    }
+
     fn envd_metrics(
         &self,
         target: &GuestTarget,
@@ -3136,6 +3161,7 @@ impl StartAssembly for FakeAssembly {
             .pulled
             .lock()
             .iter()
+            .rev()
             .find(|(template, _)| template.reference == reference)
         {
             return Ok(pulled.clone());

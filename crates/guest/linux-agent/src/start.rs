@@ -279,6 +279,14 @@ mod linux {
             if let Some(binary) = &sentry_binary {
                 crate::sentry::system::read_ahead(binary);
             }
+            // Neither are the SDK daemon's pages, which a boot of its template needs soon: read one
+            // fault at a time they cost several times as long.
+            let envd = std::path::Path::new(agentrun_guest_wire::boot::ENVD_PATH);
+            if envd.exists()
+                && let Err(error) = agentrun_sentry_memory::read_ahead(envd)
+            {
+                log::line(&format!("cannot read the SDK daemon ahead: {error}"));
+            }
             cgroup::enter()?;
             // Before the orphan collector, which would reap the mode's process first.
             if boot.android {

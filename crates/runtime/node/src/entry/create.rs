@@ -687,61 +687,87 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(self.end_failed(admitted, live, error));
             }
         }
-        if let Some(application) = application {
-            let Some(target) = target_of(core, &admitted.entry, &live) else {
-                return Err(self.end_failed(
-                    admitted,
-                    live,
-                    EngineError::invalid("a started row names no execution"),
-                ));
-            };
-            if let Err(error) =
-                start_application(core, &target, admitted.operation, &application, deadline)
-            {
+        // The last of a start: its application and, beside it, the template's SDK daemon.
+        let run = crate::envd::EnvdRun::of(&admitted.entry.record);
+        if application.is_none() && run.is_none() {
+            return Ok(live);
+        }
+        let Some(target) = target_of(core, &admitted.entry, &live) else {
+            return Err(self.end_failed(
+                admitted,
+                live,
+                EngineError::invalid("a started row names no execution"),
+            ));
+        };
+        let beside = application.is_some() && run.is_some();
+        let launch = || match &application {
+            None => Ok(live),
+            Some(application) => {
+                match start_application(core, &target, admitted.operation, application, deadline) {
+                    Ok(()) => Ok(live),
+                    Err(error) => Err(self.end_failed(admitted, live, error)),
+                }
+            }
+        };
+        // The daemon takes the map the start delivered, else (a restore that delivered none: a
+        // fork child, a handoff, stock from a checkpoint) the one the restored guest holds.
+        let start = &admitted.entry.record.start;
+        let restored = start.kind == agentrun_node_store::StartKind::Restore;
+        let defaults = if environment.is_empty() && restored {
+            // Its daemon holds that map already where the checkpoint says so, and this start told
+            // the guest nothing.
+            let untouched = warm.is_some() || (options.early_kill.is_none() && !replaces);
+            let checkpoint = start.checkpoint.filter(|_| untouched && run.is_some());
+            crate::envd::Defaults::Held {
+                complete: checkpoint
+                    .and_then(|artifact| load_checkpoint(core, &artifact).ok())
+                    .and_then(|checkpoint| checkpoint.envd?.complete()),
+            }
+        } else {
+            crate::envd::Defaults::Given(&environment)
+        };
+        let ask = crate::envd::BringUp {
+            template: start.template_version.as_deref().unwrap_or_default(),
+            defaults,
+            start: match (warm, &admitted.options.archived) {
+                (Some(_), _) => crate::metrics::EnvdStart::Warm,
+                (None, Some(_)) => crate::metrics::EnvdStart::Resume,
+                (None, None) => crate::metrics::EnvdStart::Create,
+            },
+            fresh: true,
+            deadline,
+        };
+        let daemon = || {
+            let before = run?;
+            let mut run = before.clone();
+            let up = crate::envd::bring_up(core.guest.as_ref(), &target, &mut run, &ask);
+            Some((before, run, up))
+        };
+        let (live, brought) = if beside {
+            crate::envd::beside(daemon, launch)?
+        } else {
+            (launch()?, daemon())
+        };
+        // A create (a fork child's included) whose daemon does not come up fails; a restore of an
+        // existing sandbox (an archived resume, a handoff's target) keeps it with the route
+        // closed, and the watch replaces the daemon once the row runs.
+        *admitted.envd.lock() = match brought {
+            None => None,
+            Some((_, run, Ok(up))) => Some(crate::envd::Brought {
+                run,
+                session: Some(up.session),
+            }),
+            Some((_, _, Err(error))) if admitted.options.archived.is_none() => {
                 return Err(self.end_failed(admitted, live, error));
             }
-        }
-        // A start whose template runs the SDK daemon brings it up last: a create (a fork child's
-        // included) whose daemon does not come up fails; a restore of an existing sandbox (an
-        // archived resume, a handoff's target) keeps it with the route closed, and the watch
-        // replaces the daemon once the row runs.
-        if let Some(mut run) = crate::envd::EnvdRun::of(&admitted.entry.record) {
-            let Some(target) = target_of(core, &admitted.entry, &live) else {
-                return Err(self.end_failed(
-                    admitted,
-                    live,
-                    EngineError::invalid("a started row names no execution"),
-                ));
-            };
-            // The daemon takes the map the start delivered, else (a restore that delivered none: a
-            // fork child, a handoff, stock from a checkpoint) the one the restored guest holds.
-            let start = &admitted.entry.record.start;
-            let restored = start.kind == agentrun_node_store::StartKind::Restore;
-            let ask = crate::envd::BringUp {
-                template: start.template_version.as_deref().unwrap_or_default(),
-                defaults: if environment.is_empty() && restored {
-                    crate::envd::Defaults::Held { or_kept: false }
-                } else {
-                    crate::envd::Defaults::Given(&environment)
-                },
-                fresh: true,
-                deadline,
-            };
-            let before = run.clone();
-            let session = match crate::envd::bring_up(core.guest.as_ref(), &target, &mut run, &ask)
-            {
-                Ok(up) => Some(up.session),
-                Err(error) if admitted.options.archived.is_none() => {
-                    return Err(self.end_failed(admitted, live, error));
-                }
-                Err(error) => {
-                    tracing::warn!(%sandbox, %error, "a restored sandbox's SDK daemon did not come up: its route stays closed");
-                    run = before.kept_after(&run);
-                    None
-                }
-            };
-            *admitted.envd.lock() = Some(crate::envd::Brought { run, session });
-        }
+            Some((before, tried, Err(error))) => {
+                tracing::warn!(%sandbox, %error, "a restored sandbox's SDK daemon did not come up: its route stays closed");
+                Some(crate::envd::Brought {
+                    run: before.kept_after(&tried),
+                    session: None,
+                })
+            }
+        };
         Ok(live)
     }
 
@@ -1491,6 +1517,7 @@ impl<D: Driver + 'static> Engine<D> {
                     directory: &directory,
                     execution,
                     deadline: attempt.deadline(),
+                    brings_daemon: false,
                 };
                 let booted = crate::entry::disk_pause::cold_boot_vm(core, &boot, guard);
                 timeline.lap(PhaseLabel::Boot);

@@ -28,6 +28,7 @@ use super::{BringUp, Defaults, EnvdRun, bring_up, initialize_again, replacement_
 use crate::engine::{Core, Engine};
 use crate::entry::environment::{EnvironmentMark, mark_daemon, mark_of};
 use crate::error::Result;
+use crate::metrics::{EnvdClosed, EnvdPart, EnvdStart, EnvdTimed, METRICS};
 use crate::subsystems::{EnvdSession, GuestTarget};
 
 /// The bound of an attach to a daemon that is not watched: the connection and the attach.
@@ -150,14 +151,18 @@ pub(crate) fn after_running<D: Driver + 'static>(
     };
     let (sandbox, generation) = (entry.sandbox_id, entry.record.execution_generation);
     if !run.is_ready() {
+        let reason = Some(EnvdClosed::NotUp);
+        core.envd.closed(sandbox, generation, reason);
         core.envd.failed(sandbox, generation, DueKind::Replace);
         return;
     }
-    core.envd.came_up(sandbox, generation);
+    core.envd.opened(sandbox, generation);
     match session {
         Some(session) => {
+            core.envd.came_up(sandbox, generation);
             watch_on(core, sandbox, generation, session);
         }
+        // It came out of the run's memory or was up before: no exit of it is an early one.
         None => core
             .envd
             .schedule(sandbox, generation, DueKind::Watch, Duration::ZERO),
@@ -203,6 +208,7 @@ impl<D: Driver + 'static> Engine<D> {
         let kind = if run.is_ready() {
             DueKind::Watch
         } else {
+            envd.closed(sandbox, generation, None);
             DueKind::Replace
         };
         envd.schedule(sandbox, generation, kind, Duration::ZERO);
@@ -239,9 +245,11 @@ impl<D: Driver + 'static> Engine<D> {
             DueKind::Watch | DueKind::Replace => self.close_envd(due, &look),
             DueKind::Drain { epoch, since } => {
                 if core.sessions.sdk_drained(sandbox, epoch) {
+                    timed(EnvdPart::Drain, since.elapsed());
                     self.replace_envd(&due, &look);
                     return;
                 }
+                METRICS.envd_drains_late_total.inc();
                 tracing::warn!(%sandbox, epoch, waited = ?since.elapsed(), "the owner has not said that the closed SDK route is drained: the daemon waits");
                 core.sessions.state_again(sandbox);
                 self.wait_for_drain(sandbox, generation, epoch, since);
@@ -267,6 +275,8 @@ impl<D: Driver + 'static> Engine<D> {
             }
             // It ended while nobody watched: it is replaced at once, however young it was.
             Ok(None) => {
+                let reason = Some(EnvdClosed::Gone);
+                core.envd.closed(sandbox, generation, reason);
                 core.envd
                     .schedule(sandbox, generation, DueKind::Replace, Duration::ZERO);
             }
@@ -340,7 +350,8 @@ impl<D: Driver + 'static> Engine<D> {
                 &mut next,
                 &BringUp {
                     template: super::template_of(&look.entry.record),
-                    defaults: Defaults::Held { or_kept: false },
+                    defaults: Defaults::Held { complete: None },
+                    start: EnvdStart::Replacement,
                     fresh: false,
                     deadline: replacement_deadline(),
                 },
@@ -388,7 +399,12 @@ impl<D: Driver + 'static> Engine<D> {
                 Some(&finished),
             );
             let pauses = match committed {
-                Ok(Committed::Done) => return,
+                Ok(Committed::Done) => {
+                    if let Some(closed) = core.envd.opened(sandbox, generation) {
+                        timed(EnvdPart::Outage, closed);
+                    }
+                    return;
+                }
                 Ok(Committed::Over) => {
                     core.envd.forget(sandbox, generation);
                     return;
@@ -542,6 +558,16 @@ impl Finished {
                 .as_ref()
                 .is_some_and(|(epoch, revision)| *epoch != self.given.0 || *revision > self.given.1)
     }
+}
+
+/// Records `took` as `phase` of a replacement.
+fn timed(phase: EnvdPart, took: Duration) {
+    let start = EnvdStart::Replacement;
+    let labels = EnvdTimed { phase, start };
+    METRICS
+        .envd_phase_seconds
+        .with(labels)
+        .observe_duration(took);
 }
 
 /// A session attached to the daemon's `execution`; none where it ended.

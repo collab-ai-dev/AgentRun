@@ -28,6 +28,12 @@ pub const STORAGE_ROOT: &str = "/run/agentrun-storage/root";
 pub const STORAGE_LOWER: &str = "/run/agentrun-storage/lower";
 /// The environment file every process's launcher reads.
 pub const ENVIRONMENT_FILE: &str = "/run/agentrun/environment.env";
+/// The cgroup of the SDK daemon and of what it starts, inside the workload's. The agent makes it at
+/// its start, and the daemon's own start moves in. No controller is on in it, so what runs there
+/// counts to the workload's limit like everything else.
+pub const SDK_CGROUP: &str = "/sys/fs/cgroup/user/sdk";
+/// The SDK daemon's program on the tools drive that holds one, as the guest's root sees it.
+pub const ENVD_PATH: &str = "/run/agentrun-tools/bin/envd";
 /// The host name of every Linux guest on a cold boot.
 pub const HOST_NAME: &str = "sandbox";
 /// The status every checked failure of the init exits PID 1 with, which panics the guest.

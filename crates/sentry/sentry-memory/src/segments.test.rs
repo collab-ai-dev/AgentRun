@@ -82,6 +82,23 @@ fn headers_past_the_head_read_the_whole_file() {
     assert_eq!(ranges(read_ahead_plan(&overflow)), None);
 }
 
+#[test]
+fn the_pieces_of_a_segment_cover_it_without_a_gap() {
+    const KIB: u64 = 1 << 10;
+    assert_eq!(pieces(4 * KIB, 0).count(), 0);
+    assert_eq!(pieces(0, 1).collect::<Vec<_>>(), [(0, 1)]);
+    for length in [128 * KIB, 128 * KIB + 1, 12 << 20] {
+        let mut at = 4 * KIB;
+        for (offset, piece) in pieces(4 * KIB, length) {
+            assert_eq!(offset, at);
+            assert!(piece > 0 && piece <= 128 * KIB);
+            at += piece;
+        }
+        assert_eq!(at, 4 * KIB + length);
+    }
+    assert_eq!(pieces(u64::MAX - 1, u64::MAX).count(), 1);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_read_ahead_advises_a_real_file() {

@@ -17,6 +17,7 @@ use ahash::{AHashMap, AHashSet};
 use parking_lot::{Condvar, Mutex};
 
 use super::replace::Finished;
+use crate::metrics::{EnvdClosed, METRICS};
 use crate::subsystems::EnvdWatchEnd;
 
 /// The first and the longest pause before a replacement is tried again.
@@ -132,6 +133,8 @@ struct Watched {
     /// The sandboxes a worker serves now, and whether each is slow.
     serving: AHashMap<SandboxId, bool>,
     slow: AHashSet<SandboxId>,
+    /// The sandboxes that run with their route closed: their run, and since when.
+    closed: AHashMap<SandboxId, (ExecutionGeneration, Instant)>,
     stopped: bool,
 }
 
@@ -157,6 +160,37 @@ impl Watched {
         if !stands {
             self.due.insert(due.sandbox, due);
         }
+    }
+
+    /// The route of the run of `generation` is closed. The first word of it stands: its time and
+    /// its `reason`, which is none where another process saw it.
+    fn close(
+        &mut self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+        reason: Option<EnvdClosed>,
+    ) {
+        let held = self.closed.get(&sandbox).map(|(held, _)| held.0);
+        if held.is_some_and(|held| held >= generation.0) {
+            return;
+        }
+        self.closed.insert(sandbox, (generation, Instant::now()));
+        if let Some(reason) = reason {
+            METRICS.envd_routes_closed_total.with(reason).inc();
+        }
+        self.show();
+    }
+
+    /// States how many routes are closed, and for how long the oldest.
+    fn show(&self) {
+        let oldest = self.closed.values().map(|(_, since)| since.elapsed()).max();
+        let units = |number: u64| i64::try_from(number).unwrap_or(i64::MAX);
+        METRICS
+            .envd_routes_closed
+            .set(units(self.closed.len() as u64));
+        METRICS
+            .envd_route_closed_oldest_seconds
+            .set(units(oldest.unwrap_or_default().as_secs()));
     }
 
     /// Whether a worker may take a due of `sandbox` now.
@@ -247,6 +281,29 @@ impl EnvdWatches {
         }
     }
 
+    /// The route of the run of `generation` is closed, for `reason` where this process saw why.
+    pub fn closed(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+        reason: Option<EnvdClosed>,
+    ) {
+        self.state.lock().close(sandbox, generation, reason);
+    }
+
+    /// The route of the run of `generation` is open: how long it, or an earlier run's, was
+    /// closed.
+    pub fn opened(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> Option<Duration> {
+        let mut state = self.state.lock();
+        let (held, since) = *state.closed.get(&sandbox)?;
+        if held.0 > generation.0 {
+            return None;
+        }
+        state.closed.remove(&sandbox);
+        state.show();
+        Some(since.elapsed())
+    }
+
     /// The highest launch a start of `generation` took, as far as this process knows.
     pub fn last_launch(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> u32 {
         let mut state = self.state.lock();
@@ -318,7 +375,12 @@ impl EnvdWatches {
             state.watching.remove(&sandbox);
             match end {
                 EnvdWatchEnd::Lost => (DueKind::Watch, RETRY_FIRST),
-                EnvdWatchEnd::Exited => {
+                EnvdWatchEnd::Exited | EnvdWatchEnd::OomKilled => {
+                    let reason = match end {
+                        EnvdWatchEnd::OomKilled => EnvdClosed::OomKilled,
+                        _ => EnvdClosed::Exited,
+                    };
+                    state.close(sandbox, generation, Some(reason));
                     let Some(lived) = state.lived(sandbox, generation) else {
                         return;
                     };
@@ -385,6 +447,14 @@ impl EnvdWatches {
         {
             state.watching.remove(&sandbox);
         }
+        if state
+            .closed
+            .get(&sandbox)
+            .is_some_and(|closed| closed.0 == generation)
+        {
+            state.closed.remove(&sandbox);
+            state.show();
+        }
     }
 
     /// What is due of the sandbox, if anything.
@@ -405,7 +475,17 @@ impl EnvdWatches {
     #[cfg(test)]
     pub fn held(&self) -> usize {
         let state = self.state.lock();
-        state.due.len() + state.lived.len() + state.watching.len() + state.slow.len()
+        state.due.len()
+            + state.lived.len()
+            + state.watching.len()
+            + state.slow.len()
+            + state.closed.len()
+    }
+
+    /// Whether the sandbox's route is known to be closed.
+    #[cfg(test)]
+    pub fn is_closed(&self, sandbox: &SandboxId) -> bool {
+        self.state.lock().closed.contains_key(sandbox)
     }
 
     /// Takes the next due whose time came of a sandbox no worker serves, waiting up to `wait`;
@@ -435,6 +515,7 @@ impl EnvdWatches {
                 });
             }
             if now >= until {
+                state.show();
                 return None;
             }
             let wake = state

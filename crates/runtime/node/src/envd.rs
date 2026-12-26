@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use agentrun_guest_wire::boot::TOOLS_MOUNT;
+use agentrun_guest_wire::boot::{ENVD_PATH, SDK_CGROUP, TOOLS_MOUNT};
 use agentrun_guest_wire::operations::{
     ExecRequest, HttpLivenessProbe, Liveness, LivenessProbe, RestartPolicy, Supervision,
 };
@@ -38,15 +38,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::{Core, section};
 use crate::error::{EngineError, EnvdNotReadySnafu, EnvdRefusedSnafu, Result};
+use crate::metrics::{EnvdPart, EnvdStart, EnvdTimed, METRICS};
 use crate::subsystems::{
     EnvdInit, EnvdLaunch, EnvdSession, EnvironmentDelivery, GuestAgent, GuestEnvironment,
     GuestError, GuestTarget, HttpAnswer,
 };
 
+mod captured;
+mod command;
 mod releases;
 mod replace;
 mod watches;
 
+pub use captured::CapturedEnvd;
+pub(crate) use captured::still_up;
+pub use command::CommandAnswer;
+pub(crate) use command::{ANSWER_MAX, answer_of, check_command, start_request};
 pub(crate) use releases::admit;
 pub use releases::{QUALIFIED_DAEMONS, check_release};
 pub(crate) use replace::after_running;
@@ -293,7 +300,14 @@ pub fn launch_request() -> ExecRequest {
         argv: vec![
             format!("{TOOLS_MOUNT}/bin/sh"),
             "-c".to_owned(),
-            format!("exec {TOOLS_MOUNT}/bin/envd -port {SDK_PORT} >/dev/null"),
+            // It moves itself into its cgroup first; where the guest's programs see none, it runs
+            // on. A cgroup root that is no cgroup file system keeps the daemon from managing any:
+            // it would write its own limits into the workload's group, which a resize of the guest
+            // then leaves behind, and run terminals outside of it.
+            format!(
+                "{{ echo $$ >{SDK_CGROUP}/cgroup.procs; }} 2>/dev/null; \
+                 exec {ENVD_PATH} -port {SDK_PORT} -cgroup-root {TOOLS_MOUNT} >/dev/null"
+            ),
         ],
         cwd: None,
         env: Some(BTreeMap::from([("PATH".to_owned(), BASE_PATH.to_owned())])),
@@ -387,10 +401,10 @@ pub enum Defaults<'a> {
     Given(&'a BTreeMap<String, String>),
     /// The map the guest's agent holds, read once the daemon runs.
     Held {
-        /// Whether a daemon that the guest already ran may keep the map it holds, where the
-        /// agent does not answer: that map is the agent's, since the two came out of one memory
-        /// and the daemon had missed nothing.
-        or_kept: bool,
+        /// The execution of a daemon that holds this map already: it came out of one memory with
+        /// the agent, had missed nothing, and no start delivered anything since. Where the start
+        /// finds this one running, nothing is read or sent.
+        complete: Option<u64>,
     },
 }
 
@@ -401,11 +415,24 @@ pub struct BringUp<'a> {
     pub template: &'a str,
     /// The variables.
     pub defaults: Defaults<'a>,
+    /// What it is brought up for.
+    pub start: EnvdStart,
     /// Whether no start of this run was ever asked before. The agent may answer any other start
     /// from its memory.
     pub fresh: bool,
     /// When it is given up.
     pub deadline: Instant,
+}
+
+impl BringUp<'_> {
+    /// Records the time since `from` as `phase` of this bring-up.
+    fn timed(&self, phase: EnvdPart, from: Instant) {
+        let start = self.start;
+        METRICS
+            .envd_phase_seconds
+            .with(EnvdTimed { phase, start })
+            .observe_duration(from.elapsed());
+    }
 }
 
 /// A daemon that a bring-up left ready.
@@ -463,6 +490,8 @@ pub fn bring_up(
     let mut ended = Vec::new();
     while ended.len() < MAX_START_ATTEMPTS {
         run.launch = launch;
+        METRICS.envd_starts_total.inc();
+        let asked = Instant::now();
         let launched = session.launch(
             &launch_key(target.execution_id, launch),
             again,
@@ -472,11 +501,15 @@ pub fn bring_up(
         );
         let said = match launched {
             Ok(EnvdLaunch::Running { execution, started }) => {
+                ask.timed(EnvdPart::Launch, asked);
                 run.execution = Some(execution);
-                let variables = variables_of(session.as_mut(), sandbox, started, ask)?;
+                let found = (!started).then_some(execution);
+                let variables = variables_of(session.as_mut(), sandbox, found, ask)?;
                 let body = init_body(run, variables.map(ask.defaults));
+                let posted = Instant::now();
                 match initialize(session.as_mut(), sandbox, run.port, &body, ask.deadline)? {
                     EnvdInit::Answered(_) => {
+                        ask.timed(EnvdPart::Init, posted);
                         run.phase = EnvdPhase::Ready;
                         run.epoch = run.epoch.saturating_add(1);
                         return Ok(Up {
@@ -552,29 +585,31 @@ impl Variables {
     }
 }
 
-/// The variables to initialize the daemon of `session` with; an error where nobody can say
-/// whether what it holds is right.
+/// The variables to initialize the daemon of `session` with, whose execution is `found` where
+/// the guest already ran it; an error where nobody can say whether what it holds is right.
 fn variables_of(
     session: &mut dyn EnvdSession,
     sandbox: SandboxId,
-    started: bool,
+    found: Option<u64>,
     ask: &BringUp<'_>,
 ) -> Result<Variables> {
-    let Defaults::Held { or_kept } = ask.defaults else {
+    let Defaults::Held { complete } = ask.defaults else {
         return Ok(Variables::Given);
     };
-    let bound = left(sandbox, ask.deadline, LAUNCH_BOUND)?;
-    match session.environment(bound) {
-        Ok(held) => Ok(Variables::Read(held)),
-        Err(error) if or_kept && !started => {
-            tracing::debug!(%sandbox, %error, "the guest's variables were not read: its SDK daemon keeps the ones it holds");
-            Ok(Variables::Kept)
-        }
-        Err(error) => Err(not_ready(
-            sandbox,
-            format!("the guest's variables were not read for it: {error}"),
-        )),
+    if found.is_some() && found == complete {
+        return Ok(Variables::Kept);
     }
+    let asked = Instant::now();
+    session
+        .environment(left(sandbox, ask.deadline, LAUNCH_BOUND)?)
+        .inspect(|_| ask.timed(EnvdPart::Defaults, asked))
+        .map(Variables::Read)
+        .map_err(|error| {
+            not_ready(
+                sandbox,
+                format!("the guest's variables were not read for it: {error}"),
+            )
+        })
 }
 
 /// Posts `body` until the daemon answers it with `204`, for up to 10 s within `deadline`: then
@@ -607,6 +642,7 @@ fn initialize_until(
                 format!("its initialization was not answered in time: {last}"),
             ));
         }
+        METRICS.envd_init_tries_total.inc();
         match post(bound) {
             Ok(EnvdInit::Answered(HttpAnswer { status, excerpt })) if status != 204 => {
                 return EnvdRefusedSnafu {
@@ -730,7 +766,7 @@ fn template_of(record: &SandboxRecord) -> &str {
 }
 
 /// The bound of a bring-up the node makes outside a create: a start and its initialization.
-fn replacement_deadline() -> Instant {
+pub(crate) fn replacement_deadline() -> Instant {
     Instant::now() + LAUNCH_BOUND + INIT_BUDGET
 }
 
@@ -743,6 +779,37 @@ pub(crate) struct Brought {
     pub session: Option<Box<dyn EnvdSession>>,
 }
 
+/// Runs `application` and, on a thread of its own beside it, `daemon`: the two need nothing of
+/// each other, so the start takes as long as the slower one. An application that fails ends its
+/// VM before it returns: the daemon's exchanges with the guest break then, and its error is not
+/// heard. Without a thread the two run one after the other.
+pub(crate) fn beside<A, E, B: Send>(
+    daemon: impl FnOnce() -> Option<B> + Send,
+    application: impl FnOnce() -> std::result::Result<A, E>,
+) -> std::result::Result<(A, Option<B>), E> {
+    let waiting = parking_lot::Mutex::new(Some(daemon));
+    let bring_up = || {
+        let daemon = waiting.lock().take();
+        daemon.and_then(|daemon| daemon())
+    };
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new()
+            .name("envd-start".to_owned())
+            .spawn_scoped(scope, bring_up);
+        let applied = application()?;
+        let brought = match thread {
+            Ok(thread) => thread
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            Err(error) => {
+                tracing::debug!(%error, "no thread to bring the SDK daemon up beside the application");
+                bring_up()
+            }
+        };
+        Ok((applied, brought))
+    })
+}
+
 /// Brings up the daemon of a restored run (a resume, a rollback, a boot over a checkpoint's
 /// disks) before its running commit: ready at its next epoch, or closed, the sandbox kept, with
 /// a replacement due once the row commits.
@@ -751,21 +818,18 @@ pub(crate) fn bring_up_restored<D: Driver + 'static>(
     target: &GuestTarget,
     record: &SandboxRecord,
     defaults: Option<&BTreeMap<String, String>>,
+    deadline: Instant,
 ) -> Option<Brought> {
     let mut run = EnvdRun::of(record)?;
     let before = run.clone();
     let ask = BringUp {
         template: template_of(record),
         // A restored guest's defaults are the map its memory kept, which its agent holds.
-        defaults: defaults.map_or(
-            Defaults::Held {
-                or_kept: !crate::entry::environment::daemon_owed(record),
-            },
-            Defaults::Given,
-        ),
+        defaults: defaults.map_or(Defaults::Held { complete: None }, Defaults::Given),
+        start: EnvdStart::Resume,
         // A recovery may finish a restore whose bring-up another process began.
         fresh: false,
-        deadline: replacement_deadline(),
+        deadline,
     };
     Some(
         match bring_up(core.guest.as_ref(), target, &mut run, &ask) {

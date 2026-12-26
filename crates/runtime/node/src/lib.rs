@@ -97,13 +97,15 @@ pub use entry::{DistributionLevel, FlatAsk, HYDRATION_TICK, HeldStartup, Hydrati
 pub use entry::{HELD_FIRST_RETRY, HELD_MOST_RETRY};
 pub use entry::{HeadStore, MaintenanceReport, RootfsAccepted, RootfsDisposition, RootfsSettings};
 pub use entry::{RootHolding, RootImage, RootShape, StartupHolding};
-pub use envd::{EnvdDefaults, EnvdRun, QUALIFIED_DAEMONS, check_release};
+pub use envd::{
+    CapturedEnvd, CommandAnswer, EnvdDefaults, EnvdRun, QUALIFIED_DAEMONS, check_release,
+};
 pub use error::{EngineError, RECOVERING_RETRY_AFTER, Result, refusal_code};
 pub use kp::{Crash, Point};
 pub use metrics::{
-    CreateRefusal, EngineMetrics, FactPlane, METRICS, NodePhases, OperationLabel, PHASES,
-    PhaseLabel, PolicyReadSource, ReplicaOutcome, ReportKind, RosterWrite, RowState,
-    StartupFillState, TemplateTargetState, Timeline, timeline,
+    CreateRefusal, EngineMetrics, EnvdClosed, EnvdPart, EnvdStart, EnvdTimed, FactPlane, METRICS,
+    NodePhases, OperationLabel, PHASES, PhaseLabel, PolicyReadSource, ReplicaOutcome, ReportKind,
+    RosterWrite, RowState, StartupFillState, TemplateTargetState, Timeline, timeline,
 };
 pub use placement::TicketRequest;
 pub use recovery::{InventoryReport, SettleReport};

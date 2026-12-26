@@ -297,7 +297,10 @@ fn the_daemon_s_start_is_named_supervised_and_never_restarted() {
         vec![
             "/run/agentrun-tools/bin/sh".to_owned(),
             "-c".to_owned(),
-            "exec /run/agentrun-tools/bin/envd -port 49983 >/dev/null".to_owned(),
+            "{ echo $$ >/sys/fs/cgroup/user/sdk/cgroup.procs; } 2>/dev/null; \
+             exec /run/agentrun-tools/bin/envd -port 49983 -cgroup-root /run/agentrun-tools \
+             >/dev/null"
+                .to_owned(),
         ]
     );
     assert_eq!(request.name.as_deref(), Some("e2b-envd"));
@@ -374,12 +377,13 @@ fn ask<'a>(defaults: Defaults<'a>, fresh: bool) -> BringUp<'a> {
     BringUp {
         template: "acme/python:v3",
         defaults,
+        start: crate::metrics::EnvdStart::Create,
         fresh,
         deadline: Instant::now() + Duration::from_secs(20),
     }
 }
 
-const HELD: Defaults<'static> = Defaults::Held { or_kept: false };
+const HELD: Defaults<'static> = Defaults::Held { complete: None };
 
 #[test]
 fn a_bring_up_starts_the_daemon_and_initializes_it_with_the_given_map() {
@@ -526,7 +530,7 @@ fn a_bring_up_whose_session_breaks_asks_the_same_start_again_once() {
 #[test]
 fn a_daemon_whose_variables_nobody_can_say_does_not_become_ready() {
     let target = target(sandbox());
-    let kept = Defaults::Held { or_kept: true };
+    let complete = Defaults::Held { complete: Some(8) };
     // The agent answers: the daemon takes its whole map, and the caller hears which it was.
     let agent = ScriptedAgent::of([running(8, false)], [answer(204)]);
     let map = std::collections::BTreeMap::from([("A".to_owned(), "1".to_owned())]);
@@ -540,11 +544,12 @@ fn a_daemon_whose_variables_nobody_can_say_does_not_become_ready() {
         })
     );
 
-    // It does not: a daemon that the restored guest ran keeps its own map, where nothing was
-    // owed to it.
+    // A daemon that came with its guest's memory, and lacked nothing in it, keeps its own map:
+    // nobody is asked for it.
     let agent = ScriptedAgent::of([running(8, false)], [answer(204)]);
-    let up = bring_up(&agent, &target, &mut run(), &ask(kept, false)).unwrap();
+    let up = bring_up(&agent, &target, &mut run(), &ask(complete, false)).unwrap();
     assert_eq!(up.given, None);
+    assert_eq!(agent.asked().len(), 3, "a session, a start and `/init`");
     assert_eq!(
         agent.asked().last(),
         Some(&Asked::Init {
@@ -552,14 +557,28 @@ fn a_daemon_whose_variables_nobody_can_say_does_not_become_ready() {
         }),
         "no map is named"
     );
-    // One that started afresh holds none, and one that is owed a map may hold an old one.
-    for (started, defaults) in [(true, kept), (false, HELD)] {
-        let agent = ScriptedAgent::of([running(8, started)], [answer(204)]);
+    // Neither one that this start made, nor another one, nor one that nobody vouches for.
+    for (execution, started, defaults) in
+        [(8, true, complete), (9, false, complete), (8, false, HELD)]
+    {
+        let agent = ScriptedAgent::of([running(execution, started)], [answer(204)]);
         let mut run = run();
         let error = bring_up(&agent, &target, &mut run, &ask(defaults, false)).unwrap_err();
         assert!(error.to_string().contains("variables"), "{error}");
         assert_eq!(run.epoch, 0);
     }
+}
+
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+
+/// The daemon of `id` ends and its route closes; the replacement waits.
+fn close(node: &FakeNode, id: SandboxId) {
+    node.guest.end_daemon(id);
+    node.engine().core.envd.ripen(&id);
+    assert!(node.engine().serve_envd(Duration::from_secs(1)));
+    assert!(sdk_of(node, id).unwrap().credential.is_none());
 }
 
 fn envd_start() -> crate::StartOptions {
@@ -727,9 +746,7 @@ fn a_usage_reading_asks_a_ready_daemon_for_its_figures() {
 
     // A daemon that is not ready is not asked, nor is one of a template that runs none.
     let asked = node.guest.script.lock().envd_asked.len();
-    node.engine().pause(id, pause()).unwrap();
-    node.guest.script.lock().envd_refuses.push(id);
-    node.engine().resume(id, mutation()).unwrap();
+    close(&node, id);
     assert_eq!(figures(), None);
     let plain = node.create();
     assert_eq!(node.engine().usage(plain).unwrap().daemon, None);
@@ -745,6 +762,8 @@ fn a_restore_whose_daemon_fails_keeps_the_sandbox_with_its_route_closed() {
         .unwrap();
     let opened = sdk_of(&node, id).unwrap();
     assert!(opened.credential.is_some());
+    // The checkpoint says that its daemon was being replaced.
+    close(&node, id);
     node.engine().pause(id, pause()).unwrap();
     node.guest.script.lock().envd_refuses.push(id);
     let resumed = node.engine().resume(id, mutation()).unwrap();
@@ -769,32 +788,33 @@ fn a_restore_whose_daemon_fails_keeps_the_sandbox_with_its_route_closed() {
     // Once the daemon takes its credential, the worker opens the route at the next epoch.
     node.guest.script.lock().envd_refuses.clear();
     serve(&node, id);
-    assert_eq!(node.guest.watches_of(id), 2, "the paused run's and its own");
+    assert_eq!(
+        node.guest.watches_of(id),
+        1,
+        "the first daemon's ended with it"
+    );
     let reopened = sdk_of(&node, id).unwrap();
     assert_eq!(reopened.epoch, opened.epoch + 1);
     assert_eq!(reopened.credential, opened.credential);
 }
 
 #[test]
-fn a_resume_brings_the_daemon_up_again_with_the_same_credential() {
+fn a_resume_whose_daemon_was_gone_starts_one_with_the_same_credential() {
     let node = FakeNode::new();
     let id = sandbox();
     node.engine()
         .create_with_options(node.boot_request(id), envd_start())
         .unwrap();
     let opened = sdk_of(&node, id).unwrap();
+    close(&node, id);
     node.engine().pause(id, pause()).unwrap();
     node.engine().resume(id, mutation()).unwrap();
     let resumed = sdk_of(&node, id).unwrap();
     assert_eq!(resumed.credential, opened.credential);
     assert_eq!(resumed.epoch, opened.epoch + 1);
     let script = node.guest.script.lock();
-    assert_eq!(
-        script.envd_launches.len(),
-        2,
-        "the restored guest's daemon is found by name"
-    );
-    // Each start serves the document, so the restored daemon reads its sandbox's hash again.
+    assert_eq!(script.envd_launches.len(), 2);
+    // Each start serves the document, so the daemon reads its sandbox's hash.
     assert_eq!(script.envd_launches[0].2, script.envd_launches[1].2);
     assert_ne!(script.envd_launches[0].1, script.envd_launches[1].1);
 }
@@ -966,7 +986,7 @@ fn a_restored_run_whose_daemon_fails_is_kept_closed_with_the_launches_it_took() 
     let (backend, generation) = core.live.filed(&id).unwrap();
     let target = core.target(&entry, backend, generation).unwrap();
     node.guest.script.lock().envd_refuses.push(id);
-    let brought = super::bring_up_restored(core, &target, &entry.record, None).unwrap();
+    let brought = super::bring_up_restored(core, &target, &entry.record, None, soon()).unwrap();
     assert!(brought.session.is_none());
     let kept = brought.run;
     assert_eq!(kept.phase, EnvdPhase::Closed);
@@ -992,7 +1012,7 @@ fn a_restored_run_whose_daemon_fails_is_kept_closed_with_the_launches_it_took() 
     let (backend, generation) = core.live.filed(&plain).unwrap();
     let target = core.target(&entry, backend, generation).unwrap();
     let launches = node.guest.script.lock().envd_launches.len();
-    assert!(super::bring_up_restored(core, &target, &entry.record, None).is_none());
+    assert!(super::bring_up_restored(core, &target, &entry.record, None, soon()).is_none());
     assert_eq!(node.guest.script.lock().envd_launches.len(), launches);
 }
 
@@ -1063,4 +1083,68 @@ fn an_archived_resume_whose_daemon_fails_keeps_the_sandbox_with_its_route_closed
     let opened = sdk_of(&node, id).unwrap();
     assert_eq!(opened.credential.as_deref(), Some(run.credential.text()));
     assert_eq!(opened.epoch, run.epoch + 1);
+}
+
+#[test]
+fn the_daemon_and_the_application_start_beside_each_other() {
+    use crate::testing::EnvdStep;
+    let start = |timeout_secs: u64| crate::StartOptions {
+        start: Some(serde_json::json!({
+            "envd": true,
+            "argv": ["server"],
+            "readiness": {
+                "probe": {"kind": "tcp", "port": 80},
+                "period_ms": 100,
+                "timeout_secs": timeout_secs,
+            },
+        })),
+        ..crate::StartOptions::default()
+    };
+    let never_ready = |node: &FakeNode| {
+        let mut script = node.guest.script.lock();
+        script.never_ready.push("server".to_owned());
+    };
+    // This application answers only once the daemon was initialized: one after the other, the
+    // create would fail.
+    let node = FakeNode::new();
+    let id = sandbox();
+    never_ready(&node);
+    let script = Arc::clone(&node.guest.script);
+    node.guest.at(EnvdStep::Initialized, move || {
+        script.lock().never_ready.clear();
+    });
+    node.engine()
+        .create_with_options(node.boot_request(id), start(5))
+        .unwrap();
+    assert!(sdk_of(&node, id).unwrap().credential.is_some());
+    assert_eq!(node.guest.watches_of(id), 1);
+
+    // Both fail: the create says what became of the application, and nothing is left.
+    let node = FakeNode::new();
+    let id = sandbox();
+    never_ready(&node);
+    node.guest.script.lock().envd_refuses.push(id);
+    let error = node
+        .engine()
+        .create_with_options(node.boot_request(id), start(1))
+        .unwrap_err();
+    assert!(error.to_string().contains("readiness"), "{error}");
+    assert!(node.host.live().is_empty());
+    assert_eq!(node.guest.daemons.lock().sessions, 0);
+}
+
+#[test]
+fn a_failed_application_does_not_wait_for_the_daemon_s_own_bound() {
+    let (gone, vm_ended) = std::sync::mpsc::channel::<()>();
+    let started = Instant::now();
+    let failed = super::beside(
+        // An exchange with a guest that hangs, until its VM ends.
+        move || vm_ended.recv_timeout(Duration::from_secs(20)).err(),
+        move || {
+            drop(gone);
+            Err::<(), _>("the application")
+        },
+    );
+    assert_eq!(failed.unwrap_err(), "the application");
+    assert!(started.elapsed() < Duration::from_secs(10));
 }

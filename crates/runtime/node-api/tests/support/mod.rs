@@ -53,6 +53,18 @@ use http::StatusCode;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
+/// The VM of the tests' template under `dir`, whose tools drive holds an SDK daemon the node was
+/// tested with.
+fn sdk_spec(dir: &str) -> VmSpec {
+    let mut spec = linux_spec(dir).unwrap();
+    let (version, commit) = agentrun_node::QUALIFIED_DAEMONS[0];
+    spec.tools.envd = Some(agentrun_vmm_ir::EnvdRelease {
+        version: version.to_owned(),
+        commit: commit.to_owned(),
+    });
+    spec
+}
+
 /// The template every test boots.
 pub const TEMPLATE: &str = "t0a1b2c3/base:1";
 /// The wall clock the tests start at.
@@ -1024,7 +1036,7 @@ impl StartAssembly for FakeAssembly {
         Ok(ResolvedTemplate {
             reference: TEMPLATE.to_owned(),
             identity: Some(serde_json::json!({ "root": "sha256:test" })),
-            spec: linux_spec(&self.dir.display().to_string()).unwrap(),
+            spec: sdk_spec(&self.dir.display().to_string()),
             disk_mib: 1_024,
             kernel: None,
             boot_args: "console=off".to_owned(),

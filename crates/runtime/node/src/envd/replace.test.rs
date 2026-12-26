@@ -138,6 +138,7 @@ fn holds(node: &FakeNode, id: SandboxId, what: &str) {
     assert_eq!(row.state, NodeState::Running, "{what}");
     let run = run_of(engine, id);
     let due = engine.core.envd.due_of(&id);
+    assert_eq!(engine.core.envd.is_closed(&id), !run.is_ready(), "{what}");
     if !run.is_ready() {
         assert!(due.is_some(), "{what}: closed for good");
         return;
@@ -456,4 +457,193 @@ fn a_failed_replacement_is_tried_again_under_a_launch_of_its_own() {
             .all(|key| !before.contains(key))
     );
     holds(&node, id, "a failed replacement");
+}
+
+/// The steps taken since the last call.
+fn steps(node: &FakeNode) -> Vec<EnvdStep> {
+    std::mem::take(&mut node.guest.daemons.lock().steps)
+}
+
+fn paused(engine: &Engine<FakeDriver>, id: SandboxId) {
+    let pause = crate::PauseRequest {
+        mutation: mutation(),
+        filesystem_only: false,
+        drop_page_cache: false,
+        hook_timeout_ms: None,
+        archived: false,
+    };
+    engine.pause(id, pause).unwrap();
+}
+
+#[test]
+fn a_resume_with_memory_asks_the_daemon_nothing_before_its_route_opens() {
+    let node = FakeNode::new();
+    let id = create(&node);
+    let engine = node.engine();
+    let before = run_of(engine, id);
+    paused(engine, id);
+    steps(&node);
+    engine.resume(id, mutation()).unwrap();
+    assert_eq!(steps(&node), []);
+    let after = run_of(engine, id);
+    assert!(after.is_ready());
+    assert_eq!(after.epoch, before.epoch + 1, "a new opening of the route");
+    assert_eq!(after.credential, before.credential);
+    settle(engine, id);
+    use EnvdStep as S;
+    assert_eq!(steps(&node), [S::Open, S::Attach, S::Watch]);
+    holds(&node, id, "a resume");
+}
+
+#[test]
+fn a_daemon_that_ended_in_the_capture_is_replaced_without_a_pause() {
+    let node = FakeNode::new();
+    let id = create(&node);
+    let engine = node.engine();
+    paused(engine, id);
+    node.guest.daemons.lock().running.remove(&id);
+    engine.resume(id, mutation()).unwrap();
+    let opened = run_of(engine, id);
+    let resumed = std::time::Instant::now();
+    while engine.core.envd.due_of(&id).is_some() {
+        assert!(engine.serve_envd(Duration::from_secs(5)));
+    }
+    assert!(
+        resumed.elapsed() < Duration::from_secs(1),
+        "its exit is no early one"
+    );
+    assert_eq!(run_of(engine, id).epoch, opened.epoch + 1);
+    holds(&node, id, "a daemon that ended in the capture");
+}
+
+#[test]
+fn a_memory_whose_daemon_was_being_replaced_has_it_brought_up_again() {
+    let node = FakeNode::new();
+    let id = create(&node);
+    let engine = node.engine();
+    node.guest.end_daemon(id);
+    engine.core.envd.ripen(&id);
+    assert!(engine.serve_envd(Duration::from_secs(1)));
+    assert_eq!(run_of(engine, id).phase, EnvdPhase::Closed);
+    // The new daemon runs already, and nobody told it anything.
+    let stranger = crate::testing::FakeDaemon {
+        execution: 40,
+        ..crate::testing::FakeDaemon::default()
+    };
+    node.guest.daemons.lock().running.insert(id, stranger);
+    paused(engine, id);
+    steps(&node);
+    engine.resume(id, mutation()).unwrap();
+    let taken = steps(&node);
+    for step in [
+        EnvdStep::Launch,
+        EnvdStep::Environment,
+        EnvdStep::Initialized,
+    ] {
+        assert!(taken.contains(&step), "{step:?} in {taken:?}");
+    }
+    settle(engine, id);
+    holds(&node, id, "a daemon that nobody initialized");
+}
+
+#[test]
+fn a_rollback_opens_the_route_to_the_daemon_its_checkpoint_names() {
+    use crate::testing::FakeFault;
+    let node = FakeNode::new();
+    let id = create(&node);
+    let engine = node.engine();
+    let request = crate::SnapshotRequest {
+        mutation: mutation(),
+        hook_timeout_ms: None,
+    };
+    let captured = node.guest.daemons.lock().running[&id].clone();
+    let snapshot = engine.snapshot(id, request).unwrap();
+    let rollback = || crate::RollbackRequest {
+        mutation: mutation(),
+        artifact_id: snapshot.artifact_id,
+    };
+    let replaced = || {
+        node.guest.end_daemon(id);
+        settle(engine, id);
+        assert_ne!(run_of(engine, id).execution, Some(captured.execution));
+        // The guest's memory goes back, and its count of executions with it.
+        let held = captured.clone();
+        node.guest.daemons.lock().running.insert(id, held);
+        steps(&node);
+    };
+    replaced();
+    engine.rollback(id, rollback()).unwrap();
+    assert_eq!(steps(&node), []);
+    assert_eq!(run_of(engine, id).execution, Some(captured.execution));
+    settle(engine, id);
+    holds(&node, id, "a rollback");
+
+    // A rollback that cannot start leaves the row on its checkpoint, with the daemon of the run
+    // before: the resume follows the checkpoint.
+    replaced();
+    node.host.inject(FakeFault::RestoreFails(
+        agentrun_vmm_driver::Disposition::NotApplied,
+    ));
+    engine.rollback(id, rollback()).unwrap_err();
+    assert_eq!(engine.core.row(&id).unwrap().state, NodeState::Paused);
+    assert_ne!(run_of(engine, id).execution, Some(captured.execution));
+    engine.resume(id, mutation()).unwrap();
+    assert_eq!(steps(&node), []);
+    assert_eq!(run_of(engine, id).execution, Some(captured.execution));
+    settle(engine, id);
+    holds(&node, id, "a resume after a rollback that failed");
+}
+
+#[test]
+fn a_create_from_a_checkpoint_sends_the_variables_only_where_the_daemon_lacks_them() {
+    let node = FakeNode::new();
+    let id = create(&node);
+    let engine = node.engine();
+    let snapshot = |engine: &Engine<FakeDriver>| {
+        let request = crate::SnapshotRequest {
+            mutation: mutation(),
+            hook_timeout_ms: None,
+        };
+        engine.snapshot(id, request).unwrap().artifact_id
+    };
+    // A child of `artifact`, whose memory holds the parent's daemon; the steps of its bring-up.
+    let child = |artifact_id, options: crate::StartOptions| {
+        let child = sandbox();
+        let daemon = node.guest.daemons.lock().running[&id].clone();
+        node.guest.daemons.lock().running.insert(child, daemon);
+        let mut request = node.boot_request(child);
+        request.source = crate::StartSource::Checkpoint { artifact_id };
+        steps(&node);
+        engine.create_with_options(request, options).unwrap();
+        let daemon = node.guest.daemons.lock().running[&child].clone();
+        let run = run_of(engine, child);
+        assert_eq!(daemon.credential.as_deref(), Some(run.credential.text()));
+        (steps(&node), daemon.variables.unwrap())
+    };
+    let quiet = || crate::StartOptions {
+        environment: BTreeMap::new(),
+        ..options()
+    };
+    let complete = snapshot(engine);
+    let parents = BTreeMap::from([("A".to_owned(), "1".to_owned())]);
+    let (taken, held) = child(complete, quiet());
+    assert!(!taken.contains(&EnvdStep::Environment), "{taken:?}");
+    assert_eq!(held, parents, "the daemon kept its own");
+    // A start that brings variables sends the whole map.
+    let others = BTreeMap::from([("C".to_owned(), "3".to_owned())]);
+    let brings = crate::StartOptions {
+        environment: others.clone(),
+        ..options()
+    };
+    assert_eq!(child(complete, brings).1, others);
+
+    // A checkpoint that holds a daemon of a closed route does not say what it holds.
+    node.guest.end_daemon(id);
+    engine.core.envd.ripen(&id);
+    assert!(engine.serve_envd(Duration::from_secs(1)));
+    let closed = snapshot(engine);
+    let stranger = crate::testing::FakeDaemon::default();
+    node.guest.daemons.lock().running.insert(id, stranger);
+    let (taken, _) = child(closed, quiet());
+    assert!(taken.contains(&EnvdStep::Environment), "{taken:?}");
 }

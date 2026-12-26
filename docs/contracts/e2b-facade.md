@@ -258,6 +258,25 @@ error of the facade carries its status there.
 | Protocol | Connect RPC with the JSON codec and no compression; unary calls `application/json`, server streams `application/connect+json` with 5-byte envelopes; `connect-protocol-version: 1` |
 | Port | 49983 |
 
+### What the daemon needs from an image
+
+The daemon starts no program itself: it goes through programs of the image, and the SDK asks for a shell by its path. The platform's own agent needs
+nothing of the kind, so an image that runs well without the daemon may lack one of these:
+
+| Needed | For | Without it |
+|---|---|---|
+| `/bin/sh` | Every command: the daemon's wrapper | Every command fails |
+| `/bin/bash` | `commands.run` and terminals | Both fail |
+| `/usr/bin/ionice`, `/usr/bin/nice` | The wrapper of the pinned release, by these paths (`ionice` is in the package `util-linux` of Debian and Alpine; a busybox image has one elsewhere). Upstream releases from 0.8.0 on do without | Every command fails |
+| The template's user, in `/etc/passwd` | Every call of the default user | `401`: invalid default user |
+| That user's home directory, or the template's `cwd` | Commands without a directory of their own | `400`: the directory does not exist |
+| A quick login profile | `commands.run` starts a login shell each time | It works, and every command pays for it |
+
+An image is better without `socat`: the daemon starts one for each program that listens on the guest's loopback, and nothing here uses them.
+
+A startup build checks this by running one command as the SDK does ([control-plane/templates.md](../control-plane/templates.md#startup-checkpoints)).
+A template that is only booted, with no startup checkpoint, is not checked.
+
 ### The SDK route of the owner node
 
 The owner's network process admits only these calls on the SDK route, as exact paths, `POST` only

@@ -95,6 +95,9 @@ On port 1025 the host sends `FORWARD <port>\n`; the agent connects to `127.0.0.1
 `guest_port_unavailable`), then copies bytes both ways with half-close. `FORWARD <port> <wait_ms>\n` waits up to
 `wait_ms` (at most 60,000) for a port that refuses, trying every 2 ms inside the guest.
 
+The host may send bytes for the port right behind the prelude, and behind `CONNECT 1025\n` before it: each peer reads its own line and no byte after it,
+and the port gets the rest once it took the connection. After `ERR` the port got nothing of them.
+
 ## Framing
 
 1. Every frame is a 4-byte big-endian length and one protobuf envelope ([schemas/agent.proto](schemas/agent.proto)).

@@ -62,15 +62,17 @@ state lives in guest memory, so a snapshot carries it to every restored guest. M
 6. Turn on the memory controller of the root, make the workload cgroup `user`, write its `memory.max` (`MemTotal` less an
 eighth, at most 128 MiB, rounded down to a page), start the memory guard, run one look of it, and move the agent into
 `user`. **Every child is born in its parent's cgroup**, so every process the agent starts runs in `user` and no exec pays
-a move. A guest that cannot make the cgroup does not start. A sentry guest also writes `memory.high`, the soft limit
+a move. Inside `user` it makes `sdk` for the SDK daemon, with no controller of its own. **The agent is the only writer of memory limits in the
+guest.** A guest that cannot make the cgroup does not start. A sentry guest also writes `memory.high`, the soft limit
 `limit - limit / 16` of the base limit (a rescue's raise does not move it), at this start and at each resize: the
 kernel's OOM killer sees the sentry as one process and would end every tenant process with it, so the soft limit holds an
 allocator back while the sentry's memory watch ends one of its processes
 ([sentry/integration.md](../sentry/integration.md#the-memory-soft-limit)). The guard of a sentry guest ends no process
 ([Memory guard](#memory-guard)). Between the guard's start and the move into `user`, a sentry guest reads the loaded
 segments of the sentry binary ahead (`posix_fadvise(WILLNEED)`): their page cache pages are then charged to the root, so
-the workload's reclaim at its limit cannot take the code of the sentry's memory watch, which must act there. A read-ahead
-that fails is logged, and the start goes on.
+the workload's reclaim at its limit cannot take the code of the sentry's memory watch, which must act there. A guest whose tools drive holds
+the SDK daemon reads that program ahead at the same place: on a boot it is needed soon. The advice is given for each 128 KiB, since the kernel
+cuts a longer one to its read-ahead window. A read-ahead that fails is logged, and the start goes on.
 
 7. In a sentry guest, start the sentry after the move into `user`, so the sentry and every tenant page count to the workload
 and no tenant code runs before it ([sentry/integration.md](../sentry/integration.md#start)). With
@@ -449,7 +451,7 @@ hierarchy rewrites a connect to the address into a connect to that port, so the 
 tenant's wildcard bind) and the guest needs no NIC to reach it. Any process of the guest may connect there: the agent holds at most 8
 connections, ends the oldest for a ninth, and gives each 2 s from its accept to the end of its answer.
 
-2. The node starts the daemon by name as `/run/agentrun-tools/bin/sh -c "exec /run/agentrun-tools/bin/envd -port 49983 >/dev/null"` with `PATH` set to the base path (the daemon's fallback for SDK processes), `oom_score_adj` −900, supervised with a liveness (`GET /health` on port 49983, which answers 204 without a credential; every 10 s, timeout 2 s, the first after 10 s, ending it after 3 failures) and no restart;
+2. The node starts the daemon by name as `/run/agentrun-tools/bin/sh -c "{ echo $$ >/sys/fs/cgroup/user/sdk/cgroup.procs; } 2>/dev/null; exec /run/agentrun-tools/bin/envd -port 49983 -cgroup-root /run/agentrun-tools >/dev/null"`. The shell moves itself into the daemon's cgroup before it becomes the daemon, so SDK commands and terminals are born there and count to `user`. The cgroup root names a directory that is no cgroup file system, so the daemon manages none: by its own rules it writes `memory.max` and `memory.high` into `user` from the memory it finds at its start, which a later resize leaves behind, and runs terminals in a group outside `user`. It starts with `PATH` set to the base path (the daemon's fallback for SDK processes), `oom_score_adj` −900, supervised with a liveness (`GET /health` on port 49983, which answers 204 without a credential; every 10 s, timeout 2 s, the first after 10 s, ending it after 3 failures) and no restart;
 the name finds a daemon a restored guest already runs.
 
 3. The node posts `/init` through the agent's forward (waiting for the port inside the guest) for up to 10 s, with the credential (32
@@ -462,6 +464,22 @@ daemon answered is made once more with the same launch key, so the agent answers
 
 5. The session that started the daemon goes on as its watch: an agent connection attached to the daemon's execution, in the epoll set that
 watches every VMM's exit; no thread is held per daemon. After a restart of the node every running sandbox's daemon is watched again.
+
+**What a checkpoint says of the daemon.** A guest's memory holds the daemon as a running program, with its credential, its variables and its
+metadata document. The record of a checkpoint with memory states, from the row at the capture and under the sandbox's lock, the daemon's
+phase, its execution and whether the guest held variables that the daemon had not taken. A daemon that was ready and lacked nothing is
+*complete*. A published root does not carry this, so a restore from the origin brings the daemon up again.
+
+| Start | What the node does with the daemon |
+|---|---|
+| Boot, or a resume from a disk pause | All steps above |
+| Create or fork child from a checkpoint, with variables of its own | All steps; the start by name finds the daemon that runs. The sandbox has a credential of its own, so `/init` is owed in any case |
+| Create from a checkpoint without variables of its own | The same, but where the daemon is complete the node does not read the variables, and `/init` carries none: the daemon keeps what it has |
+| Resume or rollback in the same tenancy, daemon complete | Nothing before the answer: the row that commits the run opens the route at its next epoch, and the watch attaches afterwards. A daemon that is gone after all is replaced |
+| Resume or rollback where the daemon is not complete | All steps |
+
+**Beside the application.** Where a boot, or a resume from a disk pause, starts both the template's application and the daemon, the two start at the
+same time, the daemon on a thread of its own; the start waits for both. The application's failure is told first and does not wait for the daemon's bound.
 
 **Replacement.** A daemon that ended (its own exit, or its liveness's) is replaced a step at a time, each a due of the sandbox in one table
 that 4 workers take from:
