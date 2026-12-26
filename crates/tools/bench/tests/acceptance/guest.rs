@@ -412,6 +412,33 @@ fn http_answer(status: u16, body: &str) -> String {
     )
 }
 
+/// The stream in which the daemon tells of a command that ran and ended with 0: its messages, each
+/// in an envelope of its flags and its length, the last one with the flag that ends the stream.
+fn command_ended() -> Vec<u8> {
+    let messages = [
+        (0, r#"{"event":{"start":{"pid":2}}}"#),
+        (
+            0,
+            r#"{"event":{"end":{"exited":true,"status":"exit status 0"}}}"#,
+        ),
+        (2, "{}"),
+    ];
+    let mut body = Vec::new();
+    for (flags, message) in messages {
+        body.push(flags);
+        body.extend_from_slice(&u32::try_from(message.len()).unwrap().to_be_bytes());
+        body.extend_from_slice(message.as_bytes());
+    }
+    let mut answer = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/connect+json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    answer.extend_from_slice(&body);
+    answer
+}
+
 /// The lowercase hexadecimal SHA-512 of `text`.
 fn sha512_hex(text: &str) -> String {
     use sha2::Digest as _;
@@ -552,40 +579,69 @@ impl HostGuest {
         }
         let answer = match read_request(&mut stream, leftover).await {
             Some((head, body)) => self.answer_daemon(&head, &body),
-            None => http_answer(400, "no HTTP request"),
+            None => http_answer(400, "no HTTP request").into_bytes(),
         };
-        let _ = stream.write_all(answer.as_bytes()).await;
+        let _ = stream.write_all(&answer).await;
         let _ = stream.shutdown().await;
     }
 
     /// The stand-in daemon's answer to a request: `/init` is taken with the credential whose
-    /// hash the metadata document names, `/health` answers, the SDK's data plane is not served.
-    fn answer_daemon(&self, head: &str, body: &[u8]) -> String {
-        let line = head.lines().next().unwrap_or_default();
-        let mut words = line.split_ascii_whitespace();
+    /// hash the metadata document names, `/health` answers, and a command asked for with that
+    /// credential ends with 0 and runs nothing. The rest of the SDK's data plane is not served.
+    fn answer_daemon(&self, head: &str, body: &[u8]) -> Vec<u8> {
+        let mut lines = head.lines();
+        let mut words = lines.next().unwrap_or_default().split_ascii_whitespace();
         match (words.next(), words.next()) {
             (Some("GET"), Some("/health")) => http_answer(204, ""),
             (Some("POST"), Some("/init")) => {
-                let document = self.daemon.lock().document.clone();
-                let Some(hash) = document
-                    .and_then(|document| serde_json::from_str::<serde_json::Value>(&document).ok())
-                    .and_then(|document| document["accessTokenHash"].as_str().map(str::to_owned))
-                else {
-                    return http_answer(401, "no metadata document names a credential's hash");
-                };
                 let token = serde_json::from_slice::<serde_json::Value>(body)
                     .ok()
                     .and_then(|init| init["accessToken"].as_str().map(str::to_owned));
-                match token {
-                    Some(token) if sha512_hex(&token) == hash => http_answer(204, ""),
-                    Some(_) => http_answer(401, "the credential is not the one the document names"),
-                    None => http_answer(400, "the initialization names no credential"),
+                match self.refused_credential(token.as_deref()) {
+                    Some(refusal) => refusal,
+                    None => http_answer(204, ""),
+                }
+            }
+            (Some("POST"), Some("/process.Process/Start")) => {
+                let token = lines.find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("x-access-token")
+                        .then(|| value.trim())
+                });
+                match self.refused_credential(token) {
+                    Some(refusal) => refusal,
+                    None => return command_ended(),
                 }
             }
             _ => http_answer(
                 501,
-                "the acceptance guest's SDK daemon serves no data plane",
+                "the acceptance guest's SDK daemon serves no more of the data plane",
             ),
+        }
+        .into_bytes()
+    }
+
+    /// The answer that refuses `token`; none where it is the credential whose hash the metadata
+    /// document names.
+    fn refused_credential(&self, token: Option<&str>) -> Option<String> {
+        let document = self.daemon.lock().document.clone();
+        let Some(hash) = document
+            .and_then(|document| serde_json::from_str::<serde_json::Value>(&document).ok())
+            .and_then(|document| document["accessTokenHash"].as_str().map(str::to_owned))
+        else {
+            return Some(http_answer(
+                401,
+                "no metadata document names a credential's hash",
+            ));
+        };
+        match token {
+            Some(token) if sha512_hex(token) == hash => None,
+            Some(_) => Some(http_answer(
+                401,
+                "the credential is not the one the document names",
+            )),
+            None => Some(http_answer(400, "the request names no credential")),
         }
     }
 
