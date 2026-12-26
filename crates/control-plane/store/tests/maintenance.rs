@@ -19,9 +19,6 @@ use agentrun_internal_api::boundary;
 use agentrun_internal_api::models::NodeRecord;
 use support::*;
 
-const MAINTENANCE: &str = env!("CARGO_BIN_EXE_agentrun-store-maintenance");
-const STORE: &str = env!("CARGO_BIN_EXE_agentrun-store");
-
 fn register(h: &Harness, n: &agentrun_internal_api::models::NodeInstanceKey, tag: &str) {
     let record: NodeRecord = boundary::from_value(node_record(n, tag)).unwrap();
     h.write(move |tx| nodes::register(tx, &record)).unwrap();
@@ -125,18 +122,21 @@ fn the_maintenance_binary_backs_up_and_drills_a_sqlite_file() {
     let backup = backup.to_str().unwrap();
     let flags = ["--backend", "sqlite", "--sqlite-path", db];
 
-    let (ok, help) = run(MAINTENANCE, &["--help"]);
+    let (ok, help) = run(&programs::maintenance(), &["--help"]);
     assert!(ok, "{help}");
     for word in ["backup", "integrity", "drill", "--check", "--backend"] {
         assert!(help.contains(word), "{word} in {help}");
     }
     let (ok, text) = run(
-        MAINTENANCE,
+        &programs::maintenance(),
         &[&flags[..], &["--check", "integrity"]].concat(),
     );
     assert!(ok && text.contains("valid"), "{text}");
     assert!(!Path::new(db).exists(), "--check opens no database");
-    let (ok, text) = run(MAINTENANCE, &["--check", "drill", "--from", backup]);
+    let (ok, text) = run(
+        &programs::maintenance(),
+        &["--check", "drill", "--from", backup],
+    );
     assert!(
         !ok,
         "a drill of a missing backup is refused by --check: {text}"
@@ -144,7 +144,7 @@ fn the_maintenance_binary_backs_up_and_drills_a_sqlite_file() {
 
     let on = |db: &str, args: &[&str]| {
         let flags = ["--backend", "sqlite", "--sqlite-path", db];
-        run(MAINTENANCE, &[&flags[..], args].concat())
+        run(&programs::maintenance(), &[&flags[..], args].concat())
     };
     // A mistyped path is no empty store that passes its check.
     let (ok, text) = on(db, &["integrity"]);
@@ -157,7 +157,7 @@ fn the_maintenance_binary_backs_up_and_drills_a_sqlite_file() {
     assert!(ok && text.contains("\"passed\":true"), "{text}");
     let (ok, text) = on(db, &["backup", "--to", backup]);
     assert!(ok && text.contains("\"command\":\"backup\""), "{text}");
-    let (ok, text) = run(MAINTENANCE, &["drill", "--from", backup]);
+    let (ok, text) = run(&programs::maintenance(), &["drill", "--from", backup]);
     assert!(ok && text.contains("\"passed\":true"), "{text}");
 
     // Into a directory, with a file of metrics; the newest is drilled, and restored beside.
@@ -170,7 +170,7 @@ fn the_maintenance_binary_backs_up_and_drills_a_sqlite_file() {
     let (ok, text) = on(db, &[&into[..], &["--metrics-file", metrics]].concat());
     assert!(ok, "{text}");
     assert!(std::fs::read_to_string(metrics).unwrap().contains("backup"));
-    let (ok, text) = run(MAINTENANCE, &["drill", "--newest-in", kept]);
+    let (ok, text) = run(&programs::maintenance(), &["drill", "--newest-in", kept]);
     assert!(ok, "{text}");
     let other = dir.path().join("restored.db");
     let other = other.to_str().unwrap();
@@ -200,7 +200,7 @@ fn the_store_binary_checks_its_flags_without_opening_the_database() {
         args.push(path.to_str().unwrap().to_owned());
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (ok, text) = run(STORE, &args);
+    let (ok, text) = run(&programs::store(), &args);
     assert!(ok && text.contains("valid"), "{text}");
     assert!(!db.exists(), "--check opens no database");
 
@@ -209,6 +209,6 @@ fn the_store_binary_checks_its_flags_without_opening_the_database() {
         .copied()
         .filter(|a| *a != "--backend" && *a != "sqlite")
         .collect();
-    let (ok, text) = run(STORE, &without_backend);
+    let (ok, text) = run(&programs::store(), &without_backend);
     assert!(!ok && text.contains("--backend"), "{text}");
 }

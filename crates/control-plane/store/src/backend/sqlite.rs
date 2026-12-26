@@ -32,7 +32,7 @@ const STATEMENT_CACHE: usize = 1024;
 pub struct SqliteDatabase {
     path: Option<PathBuf>,
     conn: Mutex<Connection>,
-    _lock: Option<File>,
+    _lock: Option<Held>,
     clock: Arc<dyn Clock>,
 }
 
@@ -115,8 +115,19 @@ impl ToSql for Value {
     }
 }
 
+/// `<file>.lock`, held. A child that this process forks has the descriptor too until it executes its
+/// program, so a close alone would leave the file locked that long: the lock is let go by name.
+struct Held(File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // A file that does not unlock is closed next, which lets go of it too.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Holds `<file>.lock`: one process has the database.
-fn hold(path: &Path) -> Result<File> {
+fn hold(path: &Path) -> Result<Held> {
     let lock_path = {
         let mut p = path.as_os_str().to_owned();
         p.push(".lock");
@@ -129,7 +140,7 @@ fn hold(path: &Path) -> Result<File> {
         .open(&lock_path)
         .context(ReadFileSnafu { path: &lock_path })?;
     match lock.try_lock() {
-        Ok(()) => Ok(lock),
+        Ok(()) => Ok(Held(lock)),
         Err(TryLockError::WouldBlock) => FileLockedSnafu { path: lock_path }.fail(),
         Err(TryLockError::Error(error)) => Err(error).context(ReadFileSnafu { path: lock_path }),
     }
@@ -210,7 +221,7 @@ impl SqliteDatabase {
     fn prepare(
         conn: Connection,
         path: Option<PathBuf>,
-        lock: Option<File>,
+        lock: Option<Held>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self> {
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);

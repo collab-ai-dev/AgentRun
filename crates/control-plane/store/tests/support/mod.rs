@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 pub mod cell;
+pub mod programs;
 
 use std::sync::Arc;
 

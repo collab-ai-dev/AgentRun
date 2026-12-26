@@ -215,7 +215,7 @@ async fn the_probe_port_answers_the_probes_and_nothing_of_the_store() {
 #[test]
 fn the_store_is_not_started_in_cleartext_off_its_host() {
     let dir = tempfile::tempdir().unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_agentrun-store"));
+    let mut command = Command::new(programs::store());
     for role in ["api-server", "admin-worker", "collector", "scraper"] {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.path().join(role);
@@ -241,7 +241,7 @@ fn the_store_is_not_started_in_cleartext_off_its_host() {
     std::fs::create_dir(&from).unwrap();
     std::fs::create_dir(&into).unwrap();
     std::fs::write(from.join("scraper.token"), "a token").unwrap();
-    let mut install = Command::new(env!("CARGO_BIN_EXE_agentrun-store"));
+    let mut install = Command::new(programs::store());
     install.arg("--install-secrets").arg(&from);
     let done = install.arg("--into").arg(&into).output().unwrap();
     assert!(done.status.success(), "{}", said(&done));
@@ -318,7 +318,7 @@ async fn a_stopping_store_serves_on_until_its_balancer_has_seen_it() {
         bound.local_addr().unwrap()
     };
     let (api, health) = (free(), free());
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_agentrun-store"));
+    let mut command = tokio::process::Command::new(programs::store());
     for role in ["api-server", "admin-worker", "collector", "scraper"] {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.path().join(role);

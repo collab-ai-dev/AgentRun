@@ -4,6 +4,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/programs.rs"]
+mod programs;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -24,10 +27,7 @@ const HOST_SECRETS: &str = "/etc/agentrun-store";
 const COPIES: &str = "/var/lib/agentrun-store-backups";
 
 fn store(args: &[String]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_agentrun-store"))
-        .args(args)
-        .output()
-        .unwrap()
+    Command::new(programs::store()).args(args).output().unwrap()
 }
 
 /// The pod of the manifest, and the arguments of one of its containers.
@@ -164,7 +164,7 @@ fn the_unit_starts_with_the_flags_of_its_example() {
 #[test]
 fn the_timer_makes_the_copy_that_the_cluster_s_job_makes() {
     let maintenance = |args: &[String]| {
-        Command::new(env!("CARGO_BIN_EXE_agentrun-store-maintenance"))
+        Command::new(programs::maintenance())
             .args(args)
             .output()
             .unwrap()

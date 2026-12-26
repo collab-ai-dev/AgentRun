@@ -54,6 +54,18 @@ fn a_new_file_is_declared_and_reopens_at_its_layout() {
 }
 
 #[test]
+fn a_closed_file_opens_again_while_a_child_still_has_its_descriptors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let db = SqliteDatabase::open(&path, clock()).unwrap();
+    // What a child between its fork and its program holds: the same open file.
+    let of_child = db._lock.as_ref().unwrap().0.try_clone().unwrap();
+    drop(db);
+    SqliteDatabase::open(&path, clock()).unwrap();
+    drop(of_child);
+}
+
+#[test]
 fn a_second_process_cannot_hold_the_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.db");

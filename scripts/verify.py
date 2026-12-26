@@ -2070,8 +2070,8 @@ def as_account(account, cmd):
 
 
 def store_test_binaries(output):
-    """The test executables a `cargo test --no-run --message-format=json` built."""
-    binaries = []
+    """The test executables a `cargo test --no-run --message-format=json` built, and the programs that they start."""
+    binaries, programs = [], []
     for line in output.splitlines():
         if not line.startswith("{"):
             continue
@@ -2079,9 +2079,9 @@ def store_test_binaries(output):
             message = json.loads(line)
         except ValueError:
             continue
-        if message.get("reason") == "compiler-artifact" and message.get("executable") and message.get("profile", {}).get("test"):
-            binaries.append(message["executable"])
-    return binaries
+        if message.get("reason") == "compiler-artifact" and message.get("executable"):
+            (binaries if message.get("profile", {}).get("test") else programs).append(message["executable"])
+    return binaries, programs
 
 
 def store_postgres_problems(output):
@@ -2101,7 +2101,7 @@ def gate_store_postgres():
     prove(store_postgres_problems, ("test result: ok. 0 passed; 0 failed\n",), "store on PostgreSQL")
     prove(store_postgres_problems, (f"x: not run: AGENTRUN_TEST_POSTGRES_URL {STORE_NOT_RUN}\ntest result: ok. 1 passed\n",), "store on PostgreSQL")
     built = '{"reason":"compiler-artifact","executable":"/t/routes-1","profile":{"test":true}}\n{"reason":"compiler-artifact","executable":"/t/agentrund","profile":{"test":false}}\n   Compiling x\n'
-    if store_test_binaries(built) != ["/t/routes-1"]:
+    if store_test_binaries(built) != (["/t/routes-1"], ["/t/agentrund"]):
         raise GateFailure("the store's test executables are not read from cargo's messages")
     tools = postgres_tools()
     account = postgres_account()
@@ -2141,7 +2141,8 @@ def gate_store_postgres():
                     out += run(["cargo", "test", "--locked", *target, *names, "--", *arguments], capture=True, env=dict(ENV, **variables))
             else:
                 # Built by the caller, run by the account, which reaches neither the toolchain nor
-                # the target directory: each test executable is copied where it can read it.
+                # the target directory: each test executable is copied where it can read it, and so
+                # is each program that a test starts, which looks for it under Cargo's name first.
                 tests = os.path.join(scratch, "tests")
                 temporary = os.path.join(scratch, "tmp")
                 os.mkdir(tests, 0o755)
@@ -2151,9 +2152,13 @@ def gate_store_postgres():
                 setting = [f"{name}={value}" for name, value in variables.items()]
                 for target, names in suites:
                     built = run(["cargo", "test", "--locked", *target, "--no-run", "--message-format=json"], capture=True)
-                    binaries = store_test_binaries(built)
+                    binaries, programs = store_test_binaries(built)
                     if not binaries:
                         raise GateFailure(f"cargo built no test executable of {' '.join(target)}")
+                    for program in programs:
+                        copy = shutil.copy(program, tests)
+                        os.chmod(copy, 0o755)
+                        setting.append(f"CARGO_BIN_EXE_{os.path.basename(program)}={copy}")
                     for binary in binaries:
                         copy = shutil.copy(binary, tests)
                         os.chmod(copy, 0o755)
