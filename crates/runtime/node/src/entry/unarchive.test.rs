@@ -473,6 +473,42 @@ fn a_discard_of_a_sandbox_the_node_does_not_run_has_ended_already() {
     );
 }
 
+/// The discard cancels the restore and then reads its row, which the restore may have ended by
+/// then: that end is the discard's own, and one that nobody cancelled is not.
+#[test]
+fn a_restore_that_ends_as_soon_as_a_discard_cancels_it_was_discarded() {
+    let node = FakeNode::new();
+    let (id, artifact) = archived(&node);
+    node.host.inject(crate::testing::FakeFault::GuestSilent);
+    let engine = node.engine();
+    let run = std::thread::scope(|scope| {
+        let restore = scope.spawn(|| {
+            engine.restore_archived(
+                restore_request(&node, id, artifact),
+                lease(&node, 1),
+                None,
+                StartOptions::default(),
+            )
+        });
+        wait_until("the VM starts", || !node.host.live().is_empty());
+        let run = engine.get(id).unwrap().execution_id().unwrap();
+        assert!(engine.core.attempts.cancel(&id));
+        assert!(restore.join().unwrap().is_err());
+        run
+    });
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Ended);
+    let end = |cancelled| {
+        engine
+            .end_superseded(id, Tenancy(1), run, cancelled)
+            .unwrap()
+    };
+    assert_eq!(end(false), DiscardOutcome::AlreadyEnded);
+    assert_eq!(refusal(&node, id), None);
+    assert_eq!(end(true), DiscardOutcome::Discarded);
+    assert_eq!(refusal(&node, id), Some(Tenancy(1)));
+    assert!(node.host.live().is_empty());
+}
+
 /// The row of `id` as it stands, in `state` at `tenancy`.
 fn put_state(node: &FakeNode, id: agentrun_identity::SandboxId, state: NodeState, tenancy: u64) {
     let store = &node.engine().core.store;

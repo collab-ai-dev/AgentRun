@@ -319,7 +319,8 @@ repeated. The node checks the tuple before it acts:
 
 2. It cancels a running restore of exactly that run, then takes the lock with kill access.
 
-3. No row, or an ended row: `already_ended`.
+3. No row, or an ended row: `already_ended`. Where step 2 cancelled the restore, the end is the discard's own: the
+run's tenancy is refused as in step 6, and the answer is `discarded`.
 
 4. The row's run is not the one named: `stale`.
 
