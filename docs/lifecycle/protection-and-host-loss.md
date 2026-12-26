@@ -35,8 +35,8 @@ period later.
 last capture than `replica.busy_cpu_permille` (10) thousandths of one CPU over one period costs
 no round, and its next look is one period on. The use adds up over skipped periods, so a little
 work in each period is captured once it reaches one period's budget. The guest's own kernel counts too.
-An idle guest used 2 thousandths on a nested host, a round about every fifth period. After its work a guest reclaims
-file pages for some minutes ([node/memory](../node/memory/README.md)), which on that host alone used 36 thousandths, a round
+An idle guest used 2 to 3 thousandths on a nested host, a round about every fourth period. After its work a guest reclaims
+file pages for some minutes ([node/memory](../node/memory/README.md)), which on that host alone used 36 to 47 thousandths, a round
 each period until the reclaim stopped ([M-376](../provenance.md)).
 
 3. For a busy guest it counts the round in the row, then snapshots the guest as a snapshot with no
