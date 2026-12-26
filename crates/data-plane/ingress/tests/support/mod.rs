@@ -107,6 +107,8 @@ pub enum Behavior {
     GuestMisdirected,
     /// Answers this status and body.
     Status(u16, &'static str),
+    /// Refuses as the owner itself: this status, mark and body.
+    Refusal(u16, &'static str, &'static str),
     /// Waits this long, then echoes.
     Slow(Duration),
     /// Waits for the notify, then echoes.
@@ -333,6 +335,16 @@ async fn owner_answer(
                     response
                         .headers_mut()
                         .insert("set-by-guest", "1".parse().unwrap());
+                    Ok(response)
+                }
+                Behavior::Refusal(status, mark, text) => {
+                    let mut response = respond(status, text);
+                    let headers = response.headers_mut();
+                    headers.insert("x-agentrun-refused", mark.parse().unwrap());
+                    headers.insert("content-type", "application/json".parse().unwrap());
+                    if status == 503 {
+                        headers.insert("retry-after", "1".parse().unwrap());
+                    }
                     Ok(response)
                 }
                 Behavior::Slow(wait) => {

@@ -227,6 +227,7 @@ impl<D: GuestDial> NetworkProcess<D> {
                     }
                     .build()
                 })??;
+            self.ingress.link.withhold_drains(true);
             self.channel_state(state);
         }
 
@@ -253,8 +254,11 @@ impl<D: GuestDial> NetworkProcess<D> {
                 tracing::warn!(%error, "the service manager was not told of the handoff");
             }
             let guard = Arc::clone(&self.guard);
+            let ingress = Arc::clone(&self.ingress);
             tokio::spawn(async move {
                 predecessor_exit(&mut stream).await;
+                ingress.link.withhold_drains(false);
+                ingress.table.acknowledge_drained(&ingress.link);
                 guard.release();
             });
         }
@@ -302,9 +306,7 @@ impl<D: GuestDial> NetworkProcess<D> {
             .into_iter()
             .filter_map(|route| crate::route::Route::from_wire(route).ok())
             .collect();
-        for (route, sessions) in self.ingress.table.restate(routes) {
-            crate::sdk::follow(&route, &sessions, &self.ingress.link);
-        }
+        self.ingress.table.restate(routes);
     }
 
     /// Starts a candidate and hands off to it; on any failure the candidate is killed and this

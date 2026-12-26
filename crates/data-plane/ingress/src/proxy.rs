@@ -28,8 +28,8 @@ use std::time::{Duration, Instant};
 use agentrun_http_server::UnreadBody;
 use agentrun_identity::RequestId;
 use agentrun_relay::{
-    CopyEnd, Direction, NOT_HERE_HEADER, NOT_SWITCHED_HEADER, Silence, StallBody, StallBounds,
-    StallTable, StallWatch, Unanswered, await_head, copy_both,
+    CopyEnd, Direction, NOT_HERE_HEADER, NOT_SWITCHED_HEADER, REFUSED_HEADER, Silence, StallBody,
+    StallBounds, StallTable, StallWatch, Unanswered, await_head, copy_both,
 };
 use agentrun_telemetry::{InboundId, REQUEST_ID_HEADER, request_id_from_header};
 use agentrun_ticket::{
@@ -69,6 +69,7 @@ use crate::owners::{Attempts, Candidate, ControlPlane, MAX_CANDIDATES, OwnerLook
 use crate::reload::Live;
 use crate::request_log::{RequestLine, RequestLog};
 use crate::route::{self, Domains, IngressOrigin, Redirect, Route, host_name};
+use crate::sdk::{self, NativeStatus};
 use crate::streams::OwnerStream;
 
 /// The header that carries the verified ticket to the owner.
@@ -285,6 +286,13 @@ fn not_switched(headers: &HeaderMap) -> Option<StatusCode> {
     StatusCode::from_bytes(headers.get(NOT_SWITCHED_HEADER)?.as_bytes()).ok()
 }
 
+/// The status an answer is counted and logged with: a sandbox that does not run is no failure of
+/// the platform, though the SDK reads it as a `502`.
+fn native_status<B>(response: &Response<B>) -> StatusCode {
+    let native = response.extensions().get::<NativeStatus>();
+    native.map_or(response.status(), |status| status.0)
+}
+
 fn is_not_here(response: &Response<Incoming>) -> bool {
     response.status() == StatusCode::MISDIRECTED_REQUEST
         && response
@@ -375,20 +383,27 @@ impl<C: ControlPlane> PublicIngress<C> {
             EVENTS.record_invalid_request_id();
         }
         let mut line = RequestLine::new(request.method(), request_id);
+        let to_sdk = self.names_the_sdk_origin(request.headers());
         let served = self.serve(request, client, open, &mut line).await;
         // Counted and timed at the answer's head: a relay's or a tunnel's life is not a
         // request's duration.
         let took = started.elapsed();
         let mut response = match served {
             Ok(response) => {
-                self.log.answered(&line, response.status(), took);
+                self.log.answered(&line, native_status(&response), took);
                 response
             }
             Err(error) => {
                 let code = AnswerCode::from(error.data_plane_code());
                 METRICS.refusals_total.with(code).inc();
-                let answer = error.answer(request_id).map(boxed);
-                self.log.refused(&line, &error, answer.status(), took);
+                let answer = if to_sdk {
+                    error.refused().answer(line.port(), request_id)
+                } else {
+                    error.answer(request_id)
+                }
+                .map(boxed);
+                self.log
+                    .refused(&line, &error, native_status(&answer), took);
                 answer
             }
         };
@@ -403,8 +418,18 @@ impl<C: ControlPlane> PublicIngress<C> {
                 .headers_mut()
                 .insert(CONNECTION, HeaderValue::from_static("close"));
         }
-        REQUESTS.record(response.status().as_u16(), took);
+        REQUESTS.record(native_status(&response).as_u16(), took);
         response
+    }
+
+    /// Whether the request came to the SDK origin, also where it is refused before it is read.
+    fn names_the_sdk_origin(&self, headers: &HeaderMap) -> bool {
+        self.settings.domains.sdk.is_some()
+            && headers
+                .get(HOST)
+                .and_then(|host| host.to_str().ok())
+                .and_then(|host| Some(self.settings.domains.label(&host_name(host))?.0))
+                == Some(IngressOrigin::Sdk)
     }
 
     /// The answer to a health probe. On a host that names a sandbox the path is the sandbox's.
@@ -718,6 +743,16 @@ impl<C: ControlPlane> PublicIngress<C> {
                         ));
                     }
                 }
+                Ok(Sent::Answered(response))
+                    if forward.route.origin == IngressOrigin::Sdk
+                        && sdk::is_refusal(response.headers()) =>
+                {
+                    METRICS.forwards_total.with(ForwardOutcome::Answered).inc();
+                    let refused = sdk::read(response).await;
+                    return Ok(refused
+                        .answer(Some(forward.route.port), forward.request_id)
+                        .map(boxed));
+                }
                 Ok(Sent::Answered(response)) => {
                     return self.answer(response, &origin, &mut forward);
                 }
@@ -848,6 +883,7 @@ impl<C: ControlPlane> PublicIngress<C> {
         strip_hop_by_hop(&mut parts.headers);
         parts.headers.remove(NOT_HERE_HEADER);
         parts.headers.remove(NOT_SWITCHED_HEADER);
+        parts.headers.remove(REFUSED_HEADER);
         if let Some(status) = kept_status {
             parts.status = status;
         }

@@ -136,7 +136,9 @@ fn activity_lists_only_sandboxes_that_had_a_session() {
     ]);
     let limits = Arc::new(crate::session::SessionLimits::new(10, 10));
     let slot = found(table.lookup(&sandbox(2)));
-    let _permit = limits.reserve(&slot.sessions, 1).unwrap();
+    let _permit = limits
+        .reserve(&slot.sessions, 1, crate::session::Counts::Activity)
+        .unwrap();
     let activity = table.activity();
     assert_eq!(activity, vec![(sandbox(2), Ok(()))]);
 }

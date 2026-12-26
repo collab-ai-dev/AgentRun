@@ -24,7 +24,7 @@ use agentrun_owner_ingress::{
     ChannelServer, ControlLink, DataPlane, Ingress, IngressConfig, Lifecycle, RouteTable,
 };
 use agentrun_ticket::{
-    ForwardedScheme, ForwardingKey, KeyId, KeySet, OfflineVerifier, TicketIssuer,
+    ForwardedScheme, ForwardingKey, KeyId, KeySet, OfflineVerifier, SDK_DAEMON_PORT, TicketIssuer,
 };
 use agentrun_tls::{AddressRule, HopIdentity};
 use rcgen::{
@@ -45,6 +45,12 @@ pub const SANDBOXES: u128 = 48;
 /// own, would refuse requests on a small or busy host for want of a CPU.
 const OWNER_CONNECT_WITHIN: Duration = Duration::from_secs(10);
 pub const PORT: u16 = 8080;
+/// The domain of the SDK origin.
+const SDK_DOMAIN: &str = "sdk.test";
+
+/// What the sandbox's SDK daemon was initialized with.
+pub const DAEMON_CREDENTIAL: &str = "the-daemons-own-credential";
+
 const FORWARDING_KEY: [u8; 32] = [9; 32];
 
 /// Why the path could not be set up.
@@ -147,6 +153,18 @@ pub fn target_of(sandbox: &SandboxId, rest: &str) -> Result<String, Failure> {
     Ok(format!("/sandbox/{sandbox}/{PORT}{rest}?cap={ticket}"))
 }
 
+/// The host of the sandbox's SDK daemon, and the ticket its calls carry.
+#[allow(dead_code)]
+pub fn sdk_call() -> Result<(String, String), Failure> {
+    let sandbox = sandbox()?;
+    let now = agentrun_ticket::now_secs();
+    let ticket = issuer()?.issue_ingress(sandbox, SDK_DAEMON_PORT, Some(600), now)?;
+    Ok((
+        format!("{SDK_DAEMON_PORT}-{sandbox}.{SDK_DOMAIN}"),
+        ticket.into_token(),
+    ))
+}
+
 /// The certificate authority of a cell.
 pub struct Pki {
     ca: String,
@@ -214,7 +232,11 @@ fn route(n: u128) -> Result<wire::Route, Failure> {
         execution_id: ExecutionId::from_uuid(Uuid::from_bytes([1; 16]))
             .as_bytes()
             .to_vec(),
-        sdk: None,
+        sdk: Some(wire::SdkRoute {
+            port: u32::from(SDK_DAEMON_PORT),
+            epoch: 1,
+            credential: Some(DAEMON_CREDENTIAL.to_owned()),
+        }),
         data_plane: DataPlane::Open as i32,
         auto_resume: None,
         desktop: None,
@@ -315,7 +337,10 @@ async fn ingress(origin: String, identity: Option<HopIdentity>) -> Result<Socket
     let ingress = Arc::new(PublicIngress::new(
         IngressSettings {
             scheme: ForwardedScheme::Https,
-            domains: Domains::default(),
+            domains: Domains {
+                browser: None,
+                sdk: Some(SDK_DOMAIN.to_owned()),
+            },
             admission: example.admission_bounds(),
             clients: example.client_bounds(),
         },

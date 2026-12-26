@@ -5,6 +5,13 @@
 /// The owner's mark on an answer that says it does not hold the sandbox.
 pub const NOT_HERE_HEADER: &str = "x-agentrun-owner-not-here";
 
+/// The owner's mark on an answer that is its own and not the guest's: its data-plane code, or
+/// [`PORT_CLOSED`]. The public ingress says such an answer in the words of its caller's origin.
+pub const REFUSED_HEADER: &str = "x-agentrun-refused";
+
+/// The value of [`REFUSED_HEADER`] where the guest runs and nothing listens on the port.
+pub const PORT_CLOSED: &str = "port_closed";
+
 /// How many seconds without a byte either way the caller of a port stream lets it live. It is for
 /// a caller that knows by other means whether its peer is there, such as the desktop gateway, whose
 /// browser answers pings; the node's own bound holds without it, and its most in any case.

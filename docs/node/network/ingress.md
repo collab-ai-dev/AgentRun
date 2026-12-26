@@ -68,11 +68,14 @@ the same refusal as a 503 `owner_unavailable`.
 The agent, port, internal and desktop routes all wait here.
 
 4. For the internal route, open and strip the forwarded metadata
-([control-plane/ingress.md](../../control-plane/ingress.md#forwarded-metadata)).
+([control-plane/ingress.md](../../control-plane/ingress.md#forwarded-metadata)). Check a call on [the SDK route](#the-sdk-route) by its method, path
+and headers. Then ask whether the sandbox's state takes a session or a wake: a request that is refused anyway wakes nothing and learns nothing of
+the state.
 
 5. Reserve a session within `max_sandbox_connections` (1,024) and `max_node_connections` (65,536).
 
-6. For a paused sandbox, wake it ([Wake](#wake)).
+6. For a paused sandbox, wake it ([Wake](#wake)); on the SDK route, take a pass through its gate. From here the route of the run that is
+reached decides, and nothing that was read of the one before.
 
 7. Bind the session to the run it reaches, and dial the guest through the VMM's hybrid vsock socket.
 
@@ -94,8 +97,9 @@ request went, answers 503 `owner_unavailable`. Once the request went, no answer 
 504 `outcome_unknown`: the guest may have acted on it.
 
 **Responses.** Every answer from a guest, plain HTTP or the head of an upgrade, has its hop-by-hop headers removed with every
-header its `Connection` field names (except `Upgrade` on an upgrade), `Set-Cookie` removed, `x-agentrun-owner-not-here` and `x-agentrun-not-switched` removed
-(a guest cannot speak for the node that serves it, so only the owner's own `not_here` carries the marker, set to `1`), and
+header its `Connection` field names (except `Upgrade` on an upgrade), `Set-Cookie` removed, every `x-agentrun-` header removed
+(a guest cannot speak for the node that serves it, so only the owner's own `not_here` carries its marker, and only the owner's own refusals
+`x-agentrun-refused`: the data-plane code, or `port_closed` where the guest runs and nothing listens on the port), and
 `Referrer-Policy: no-referrer` added. The version is each hop's own: a guest that answers in HTTP/1.0 ends neither the node's connection
 nor the client's. Headers that act on a whole browser origin are removed too, because sandboxes share one on the path origin
 ([control-plane/ingress.md](../../control-plane/ingress.md#origins)): `Service-Worker-Allowed`, `Clear-Site-Data`, `Strict-Transport-Security`, `Alt-Svc`,
@@ -176,8 +180,22 @@ sandbox paused with its memory on another node is not this node's, and its route
 A sandbox whose template runs the E2B SDK daemon has an **SDK route**: a request for the daemon's port must be one
 of the SDK's process, filesystem or `/files` calls (the allow list in
 [contracts/e2b-facade.md](../../contracts/e2b-facade.md#the-sdk-route-of-the-owner-node)). The owner adds the daemon's
-credential as `X-Access-Token` and strips it from the response. While the daemon starts or restarts, the route is
-closed: the owner answers 503 and forwards nothing, and acknowledges the drained close by epoch (`SdkClosed`).
+credential as `X-Access-Token` and strips it from the response. While the daemon starts or restarts, the route is closed.
+
+**The gate.** Beside a sandbox's sessions stands one gate, under one lock: whether the route is open, for which run, epoch and credential, and how
+many requests are through. A request takes its pass before the dial, in the same step that finds the gate open, and the pass holds the credential. The
+task that owns the connection to the guest holds the pass, and drops it after the connection.
+
+| Event | What happens |
+|---|---|
+| The same daemon is stated again (a checkpoint, a control process that reconnects) | Nothing: no stream is cut |
+| The route closes, or names another run, epoch or credential | Every pass ends: a dial is given up (`503 route_closed`), a request without an answer gets `504 outcome_unknown`, an answer under way ends with an error. No client delays this |
+| The last pass of a closed epoch is gone | The owner says so (`SdkClosed`): from then on nothing of that epoch reaches the guest. It says it again whenever the closed route is stated again, and with the next beat where it could not be sent |
+| A request meets the closed route of a running sandbox | It waits up to 2 s for the next daemon, then looks at the route again from the start; at most 32 wait for one sandbox. Where none came, too many wait, or the route has been closed for 5 s, it gets `503 route_closed`. Nothing of it was sent |
+| A paused sandbox whose route is closed | The call wakes it like any other: the pause says nothing of the run to come |
+
+`GET /health` asks whether the sandbox runs and changes nothing: it does not wake a paused one (`409 explicit_resume_required`), and its session is no
+activity for the idle pause.
 
 ## Desktop routes
 

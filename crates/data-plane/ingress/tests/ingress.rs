@@ -43,6 +43,17 @@ fn assert_refusal(raw: &Raw, status: u16, code: &str) {
     assert_refused(raw, status, code, retryable);
 }
 
+/// A refusal on the SDK origin: in the SDK's words, with the native code beside.
+fn assert_sdk_refusal(raw: &Raw, status: u16, code: serde_json::Value, native: &str) {
+    assert_eq!(raw.status, status, "{raw:?}");
+    let body = raw.json();
+    assert_eq!(body["code"], code, "{raw:?}");
+    assert_eq!(body["agentrun_code"], native, "{raw:?}");
+    assert_eq!(raw.header("x-agentrun-code"), Some(native));
+    assert_eq!(raw.header("content-type"), Some("application/json"));
+    assert!(body["request_id"].is_string());
+}
+
 fn assert_refused(raw: &Raw, status: u16, code: &str, retryable: bool) {
     assert_eq!(raw.status, status, "{raw:?}");
     let body = raw.json();
@@ -194,11 +205,21 @@ async fn the_sdk_origin_keeps_its_ticket_to_its_header_and_its_port() {
     assert_eq!(raw.header("set-cookie"), None);
 
     let raw = get(h.address, &sdk_host(9090), "/", &[&token]).await;
-    assert_refusal(&raw, 403, "capability_scope_denied");
+    assert_sdk_refusal(
+        &raw,
+        403,
+        "permission_denied".into(),
+        "capability_scope_denied",
+    );
     let cap = format!("/?cap={}", ticket(ID, 8080));
     for target in ["/a/../b", "/a/%2e%2e/b", &cap] {
         let raw = get(h.address, &host, target, &[&token]).await;
-        assert_refusal(&raw, 400, "invalid_ingress_request");
+        assert_sdk_refusal(
+            &raw,
+            400,
+            "invalid_argument".into(),
+            "invalid_ingress_request",
+        );
         assert_eq!(raw.header("set-cookie"), None);
     }
     assert_eq!(owner.count(), 1);
@@ -275,7 +296,16 @@ async fn malformed_requests_answer_invalid_ingress_request() {
     ];
     for request in cases {
         let raw = send_raw(h.address, request.as_bytes()).await;
-        assert_refusal(&raw, 400, "invalid_ingress_request");
+        if request.contains(SDK_DOMAIN) {
+            assert_sdk_refusal(
+                &raw,
+                400,
+                "invalid_argument".into(),
+                "invalid_ingress_request",
+            );
+        } else {
+            assert_refusal(&raw, 400, "invalid_ingress_request");
+        }
     }
     assert_eq!(owner.count(), 0, "nothing malformed reaches an owner");
 }
@@ -291,7 +321,13 @@ async fn ticket_refusals_answer_their_codes() {
         "invalid_capability",
     );
     let sdk = get(h.address, &sdk_host(8080), "/", &[]).await;
-    assert_refusal(&sdk, 401, "invalid_capability");
+    assert_sdk_refusal(&sdk, 401, "unauthenticated".into(), "invalid_capability");
+    // A URL the SDK signed for a caller without a token says what to do instead.
+    let signed = "/files?path=/a&signature=v1_x&signature_expiration=9";
+    let raw = get(h.address, &sdk_host(49983), signed, &[]).await;
+    assert_sdk_refusal(&raw, 401, "unauthenticated".into(), "invalid_capability");
+    let message = raw.json()["message"].as_str().unwrap().to_owned();
+    assert!(message.contains("files.read"), "{message}");
     // A bad signature.
     let good = ticket(ID, 8080);
     let (head, signature) = good.rsplit_once('.').unwrap();
@@ -488,6 +524,58 @@ async fn an_owners_answer_passes_through_unchanged() {
     assert_eq!(raw.status, 409);
     assert_eq!(raw.code(), "explicit_resume_required");
     assert_eq!(raw.header("set-by-guest"), Some("1"));
+}
+
+/// What each owner's refusal is on the SDK origin; a guest's answer of the same shape stays.
+#[tokio::test]
+async fn the_sdk_origin_says_an_owners_refusal_in_the_sdks_words() {
+    let (h, owner) = one_owner(Options::default()).await;
+    let token = format!("X-Access-Token: {}", ticket(ID, 49983));
+    let paused = r#"{"code":"explicit_resume_required","message":"paused","retryable":false,"request_id":"x"}"#;
+    owner.set(Behavior::Refusal(409, "explicit_resume_required", paused));
+    let raw = get(h.address, &sdk_host(49983), "/health", &[&token]).await;
+    assert_sdk_refusal(&raw, 502, 502.into(), "explicit_resume_required");
+    assert_eq!(raw.json()["message"], "The sandbox was not found: paused");
+    assert_eq!(raw.header("x-agentrun-refused"), None);
+
+    let closed = r#"{"code":"route_closed","message":"closed","retryable":true,"request_id":"x","retry_after_ms":1000}"#;
+    owner.set(Behavior::Refusal(503, "route_closed", closed));
+    let raw = get(h.address, &sdk_host(49983), "/files", &[&token]).await;
+    assert_sdk_refusal(&raw, 503, "unavailable".into(), "route_closed");
+    assert_eq!(raw.header("retry-after"), Some("1"));
+
+    let refused = r#"{"code":"owner_unavailable","message":"no","retryable":true,"request_id":"01a2b31f27927657b9cac47b987b9940","retry_after_ms":1000}"#;
+    owner.set(Behavior::Refusal(503, "port_closed", refused));
+    let app = format!("X-Access-Token: {}", ticket(ID, 8080));
+    let raw = get(h.address, &sdk_host(8080), "/", &[&app]).await;
+    assert_sdk_refusal(&raw, 502, 502.into(), "owner_unavailable");
+
+    // The path origin keeps the native body, and the mark stays between the hops.
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let raw = get(h.address, HOST, &target, &[]).await;
+    assert_refusal(&raw, 503, "owner_unavailable");
+    assert_eq!(raw.header("x-agentrun-refused"), None);
+
+    owner.set(Behavior::Status(409, paused));
+    let raw = get(h.address, &sdk_host(49983), "/files", &[&token]).await;
+    assert_eq!(raw.status, 409);
+    assert_eq!(raw.body, paused.as_bytes(), "the guest's own");
+}
+
+/// Whether a node remembers the sandbox or an API server says it: the SDK hears the same.
+#[tokio::test]
+async fn a_sandbox_that_is_gone_is_not_a_missing_file_on_the_sdk_origin() {
+    let control = FakeControl::default();
+    control.refuse("not_found", 404);
+    let h = start(control, Options::default()).await;
+    let token = format!("X-Access-Token: {}", ticket(ID, 49983));
+    let raw = get(h.address, &sdk_host(49983), "/files?path=/a", &[&token]).await;
+    assert_sdk_refusal(&raw, 502, 502.into(), "not_found");
+    let message = raw.json()["message"].as_str().unwrap().to_owned();
+    assert!(
+        message.starts_with("The sandbox was not found"),
+        "{message}"
+    );
 }
 
 #[tokio::test]

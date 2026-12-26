@@ -546,11 +546,17 @@ impl NetPlane {
         }
     }
 
-    /// The owner says a sandbox's SDK route, closed at an epoch, has nothing in flight.
+    /// The owner says a sandbox's SDK route, closed at an epoch, has nothing in flight. Of a
+    /// sandbox whose row is gone it says nothing: nobody waits, and nobody would forget it.
     pub fn sdk_closed(&self, closed: &wire::SdkClosed) {
         let Ok(sandbox) = SandboxId::parse(&closed.sandbox_id) else {
             return;
         };
+        // The rows' lock is held over the note, as where a row goes with its note.
+        let state = self.state.lock();
+        if !state.rows.contains_key(&sandbox) {
+            return;
+        }
         let mut drained = self.sdk_drained.lock();
         let epoch = drained.entry(sandbox).or_insert(closed.epoch);
         *epoch = (*epoch).max(closed.epoch);

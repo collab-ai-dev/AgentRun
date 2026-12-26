@@ -26,9 +26,8 @@ use crate::metrics::METRICS;
 use crate::refusal::{Refusal, RefusalReason};
 use crate::relay::{Ends, Liveness, relay};
 use crate::request::{Parsed, WEBSOCKET_UPGRADE};
-use crate::route::SdkRoute;
-use crate::sdk::SdkFlight;
-use crate::service::{Ingress, OpenedForwarded, scheme_text, upgrade_response};
+use crate::sdk::SdkPass;
+use crate::service::{Ingress, OpenedForwarded, ended, scheme_text, upgrade_response};
 use crate::session::SessionPermit;
 
 /// A guest's answer that the hop to the public ingress would not carry.
@@ -41,8 +40,8 @@ pub(crate) struct Exchange<'a> {
     pub(crate) port: u16,
     pub(crate) path_and_query: &'a str,
     pub(crate) forwarded: Option<&'a OpenedForwarded>,
-    pub(crate) sdk: Option<&'a SdkRoute>,
-    pub(crate) flight: Option<SdkFlight>,
+    /// The pass of a call on the SDK route.
+    pub(crate) pass: Option<SdkPass>,
 }
 
 /// Sends `request` to the guest over `guest`, the forwarder's stream, and answers what the
@@ -76,32 +75,42 @@ where
         .map_err(|_| Refusal::unavailable(RefusalReason::Guest, "the guest port's HTTP failed"))?;
     // The session lasts as long as the exchange with the guest. The task that drives it holds the
     // permit, not the answer's body: nobody asks a body for more while its client reads nothing.
-    let session = Arc::new((permit, exchange.flight));
-    let own = session.0.ended().child_token();
+    let session = Arc::new(permit);
+    let own = session.ended().child_token();
+    // The credential of the daemon this connection was made to, and of no other.
+    let sdk = exchange.pass.is_some();
+    let credential = exchange
+        .pass
+        .as_ref()
+        .and_then(|pass| HeaderValue::from_str(pass.credential()).ok());
     let bounds = HeadBounds {
         body_idle: ingress.config.stream_idle_timeout,
         head: ingress.config.response_header_timeout,
     };
     tokio::spawn({
-        let (session, own) = (Arc::clone(&session), own.clone());
+        let (session, own, pass) = (Arc::clone(&session), own.clone(), exchange.pass);
         async move {
+            let closed = pass.as_ref().map(SdkPass::closed);
+            // The connection to the guest ends with this: only then may its pass go.
             tokio::select! {
                 biased;
                 () = own.cancelled() => {}
+                () = ended(closed.as_ref()) => {}
                 _ = connection.with_upgrades() => {}
                 () = heard.silence(bounds.body_idle.max(bounds.head)) => {
                     METRICS.silent_exchanges_total.inc();
                     tracing::debug!("an exchange with a guest moved no byte for its bound");
                 }
             }
+            drop(pass);
             drop(session);
         }
     });
 
     let (mut head, body) = request.into_parts();
-    let basic = exchange
-        .sdk
-        .and_then(|_| head.headers.get(AUTHORIZATION).cloned());
+    let basic = sdk
+        .then(|| head.headers.get(AUTHORIZATION).cloned())
+        .flatten();
     let host = exchange
         .forwarded
         .map(|forwarded| forwarded.host.clone())
@@ -119,17 +128,11 @@ where
     if let Ok(value) = HeaderValue::from_str(&host) {
         head.headers.insert(HOST, value);
     }
-    if let Some(sdk) = exchange.sdk {
-        if let Some(basic) = basic {
-            head.headers.insert(AUTHORIZATION, basic);
-        }
-        if let Some(value) = sdk
-            .credential
-            .as_deref()
-            .and_then(|credential| HeaderValue::from_str(credential).ok())
-        {
-            head.headers.insert(ACCESS_TOKEN_HEADER, value);
-        }
+    if let Some(basic) = basic {
+        head.headers.insert(AUTHORIZATION, basic);
+    }
+    if let Some(credential) = credential {
+        head.headers.insert(ACCESS_TOKEN_HEADER, credential);
     }
     let client_key = head.headers.contains_key(SEC_WEBSOCKET_KEY);
     if upgrade && !client_key {
@@ -183,7 +186,6 @@ where
         return Err(Refusal::outcome_unknown(method, HEAD_TOO_LARGE));
     }
 
-    let sdk = exchange.sdk.is_some();
     if let Some(client_upgrade) = client_upgrade
         && response.status() == StatusCode::SWITCHING_PROTOCOLS
     {
@@ -198,7 +200,7 @@ where
         }
         let liveness = Liveness::Idle(ingress.config.stream_idle_timeout);
         let ends = Ends {
-            run: session.0.ended(),
+            run: session.ended(),
             stop: ingress.stops.sessions.clone(),
             stalls: http2.then(|| (Arc::clone(&ingress.stalls), sandbox)),
         };

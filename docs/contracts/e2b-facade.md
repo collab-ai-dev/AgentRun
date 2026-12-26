@@ -273,10 +273,12 @@ It refuses with `403` every other path, `POST /init`, `GET /envs`, `GET /metrics
 `DELETE /files`, `/files/compose`, `GET` on an RPC path, an unknown method, a percent-encoded
 spelling and a trailing slash. It refuses with `400` any protocol upgrade or WebSocket, and any
 `Authorization` other than exactly one `Basic`. While the daemon starts or is replaced, the route
-is closed and answers `503` with `Retry-After: 1`, forwarding nothing.
+is closed: calls in flight are cut, and a new one waits up to 2 s for the next daemon, then gets `503` with `Retry-After: 1`
+([node/network/ingress.md](../node/network/ingress.md#the-sdk-route)).
 
 `GET /health` is admitted so that the SDK's `Sandbox.is_running()` works; this is a deviation
-([decisions/register.md](../decisions/register.md#deviations-from-sandbox-lab)).
+([decisions/register.md](../decisions/register.md#deviations-from-sandbox-lab)). It neither wakes a paused sandbox nor keeps a running one from its
+idle pause.
 
 ### Data-plane path of an SDK call
 
@@ -292,11 +294,41 @@ owner node. A `cap` query is refused on this origin. Port 49983 on the path orig
 back the Basic user, sets `X-Access-Token` to the daemon credential, and relays to the guest over
 HTTP/1.1 through the guest agent. It removes `X-Access-Token` from the response.
 
-4. Data-plane errors answer the native body `{code, message, retryable, request_id}`
-([contracts/errors.md](errors.md#data-plane-errors)), not the E2B body.
+4. The public ingress says every error that is not the guest's own in the SDK's words ([below](#errors-on-the-sdk-origin)).
 
 The SDK's `E2b-Sandbox-Id` and `E2b-Sandbox-Port` headers are ignored. `E2B_SANDBOX_URL` header
 routing is not served.
+
+### Errors on the SDK origin
+
+The SDK raises by the `code` in an error's body, which it knows as a Connect code or as a number, and by two texts of the proxy that its daemon
+usually stands behind. A native code would be unknown to it or, as `not_found`, mean a missing file. So on the SDK origin, for every port, the body is
+`{code, message, agentrun_code, retryable, request_id}`, and the header `x-agentrun-code` repeats the native code ([contracts/errors.md](errors.md#data-plane-errors)).
+Metrics and logs count such an answer by its native status. The other origins keep the native body.
+
+| Native code | Status and `code` | `message` | `is_running()` |
+|---|---|---|---|
+| `not_found`, `gone`, `owner_unresolved`, `explicit_resume_required` | `502`, `502` | `The sandbox was not found: ` and the reason | `False` |
+| `owner_unavailable` of a guest port on which nothing listens, except the daemon's | `502`, `502` | `The sandbox is running but port is not open` | |
+| `owner_unavailable`, `route_closed`, `restoring` | `503`, `unavailable`, with `Retry-After` | The reason | Raises |
+| `outcome_unknown` | `504`, `unavailable` | The reason | Raises |
+| `connection_limit` | `429`, `resource_exhausted`, with `Retry-After` | Which limit | Raises |
+| `invalid_capability`, `capability_expired`, `unsupported_capability_version` | `401`, `unauthenticated` | The reason, and to connect for a new token | Raises |
+| `capability_scope_denied` | `403`, `permission_denied` | What was refused | Raises |
+| `invalid_ingress_request` | `400`, `invalid_argument` | The reason | Raises |
+
+What a call then raises:
+
+| Cause | `commands.run()`, `files.exists()` in 2.26.0 | The same in 2.68.1 |
+|---|---|---|
+| The sandbox does not run | `TimeoutException` | `SandboxNotRunningException` |
+| The daemon or the owner is away | `TimeoutException` | `SandboxUnreachableException` |
+
+The SDK sends a unary RPC again, up to three times, when the connection breaks before an answer, and never after an answer with a status. A daemon
+that ends in the middle of an answer breaks it, so such a call may run twice; a stream is never sent again. That is the SDK's own rule for every broken connection.
+
+**Signed file URLs are not served.** `download_url()` and `upload_url()` compute a signature from the token the SDK holds, which is a ticket and not
+the daemon's credential, and the URL carries no header. Such a request answers `401` with the advice to use `files.read` and `files.write`.
 
 ## Rate limits
 
@@ -327,7 +359,7 @@ The facade shares the native rate groups ([control-plane/api-servers.md](../cont
 | Create wait | The native create waits up to `placement.create_wait_timeout_secs` (60) plus the template's readiness timeout, which can exceed the SDK's own 60 s request timeout. A create whose caller left is ended ([lifecycle/create.md](../lifecycle/create.md)); one that was answered as the SDK gave up leaves a sandbox that the SDK never learned of, which lives its TTL. |
 | `set_timeout` | Rewrites the sandbox's TTL policy, so a later resume restarts with the new TTL. A paused sandbox answers `404`. |
 | Connect | Always resumes, whatever `autoResume` says |
-| Traffic auto-resume | Only on the owner node, only with `auto_resume` true and a pause that kept memory; otherwise `409`. The public ingress never resumes, so an archived sandbox is resumed only by connect. |
+| Traffic auto-resume | Only on the owner node, only with `auto_resume` true and a pause that kept memory; otherwise the SDK reads that the sandbox does not run. The public ingress never resumes, so an archived sandbox is resumed only by connect. |
 | Filesystem-only pause | `memory: false` and `autoPauseMemory: false` take a filesystem-only pause; its resume boots, so processes are lost |
 | Daemon credential | The ticket in `envdAccessToken` expires after 24 h; the SDK calls `connect` again for a fresh one |
 | Metadata | Cannot change after create: no route serves it |
