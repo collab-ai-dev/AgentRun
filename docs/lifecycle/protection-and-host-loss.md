@@ -34,7 +34,10 @@ period later.
 2. At each period it reads the CPU time of the VMM's cgroup. A guest that used less CPU since its
 last capture than `replica.busy_cpu_permille` (10) thousandths of one CPU over one period costs
 no round, and its next look is one period on. The use adds up over skipped periods, so a little
-work in each period is captured once it reaches one period's budget.
+work in each period is captured once it reaches one period's budget. The guest's own kernel counts too.
+An idle guest used 2 thousandths on a nested host, a round about every fifth period. After its work a guest reclaims
+file pages for some minutes ([node/memory](../node/memory/README.md)), which on that host alone used 36 thousandths, a round
+each period until the reclaim stopped ([M-376](../provenance.md)).
 
 3. For a busy guest it counts the round in the row, then snapshots the guest as a snapshot with no
 children does ([snapshot-fork.md](snapshot-fork.md#snapshot-and-fork-source)), under an
@@ -70,7 +73,7 @@ periods goes first. A due round waits at most `replica.start_deferral_secs` (30)
 **What the tenant sees.** The sandbox's record carries `replicated_at_ms`, the time of its last committed replica. The node
 holds these times in memory, reads them from its replica rows once at its start, and forgets one where the cell refuses a
 round because the anchor went on. While the node is silent nobody can answer a record: the `503 owner_unavailable` then
-carries the time that the anchor holds, from the read that looked for the owner. An idle guest takes no replica, so an old
+carries the time that the anchor holds, from the read that looked for the owner. An idle guest takes a replica seldom, so an old
 time alone does not say that something would be lost.
 
 **The limit.** Two rounds at once that each capture and encode for 5 s are 0.4 rounds a second: 120 busy sandboxes at a

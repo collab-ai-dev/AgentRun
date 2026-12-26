@@ -48,6 +48,8 @@ read -r -a system_dirs <<< "${CELL_NODE_SYSTEM_DIRS:-${CELL_NODE_DATA_DIRS}}"
 nodes=${#names[@]}
 (( nodes >= 2 )) || acc_die "host loss needs at least two nodes"
 period="${CELL_REPLICA_PERIOD_SECS}"
+# A guest is busy from ten thousandths of a CPU (replica.busy_cpu_permille), here in tenths of one.
+busy_tenths=100
 [[ "${period}" =~ ^[0-9]+$ ]] && (( period > 0 )) || acc_die "CELL_REPLICA_PERIOD_SECS is no period: ${period}"
 # The admin worker's role: the store admits an incarnation's retirement from it alone, and it reads
 # anchors too.
@@ -120,6 +122,14 @@ for path in (p for root in sys.argv[2:] for p in glob.glob(root + "/vms/*/owner.
         continue
 PY
 }
+vmm_cpu_tenths() { # <id> <seconds>: what its VMM uses over so long, in tenths of a thousandth of a CPU
+  local before after
+  before="$(vmm_cpu_usec "$1")"
+  sleep "$2"
+  after="$(vmm_cpu_usec "$1")"
+  [[ "${before}" =~ ^[0-9]+$ && "${after}" =~ ^[0-9]+$ ]] && echo $(( (after - before) / ($2 * 100) ))
+}
+tenths() { printf '%d.%d' $(( $1 / 10 )) $(( $1 % 10 )); }
 
 # The writer in the guest, and its samples: `<label> <n> <digest>` lines in ${samples}.
 samples="${dir}/samples"
@@ -307,24 +317,53 @@ else
   acc_fail "no round's stop was measured: the guest answered '${gap}'"
 fi
 
-# An idle guest: once its spinner, its clock loop and its writer stopped, and a period and 30 s
-# settled the round its last busy period owed (its capture and its commit), two more periods take no
-# round of it, and its node counts them idle.
+# An idle guest. Once its spinner, its clock loop and its writer stopped, its kernel still reclaims
+# file pages until the agent's pacer finds nothing left to give back, at looks 30 s apart. The
+# reclaim wakes 200 times a second, which alone makes a guest busy where a wake is dear (a nested
+# KVM). So the step waits for its end, then a period and 30 s for the round that is owed (its capture
+# and its commit); two more periods take no round, and the node counts them idle.
 acc_note "an idle replicated sandbox costs no round"
 owner_index="$(index_of "${owner}")" || owner_index=""
 guest "${id}" 'kill "$(cat /dev/shm/replica-spinner)" "$(cat /dev/shm/replica-clock)"' \
   || acc_fail "the guest's spinner and clock loop could not be stopped"
 signal_writer "${id}" STOP || acc_fail "the guest's writer could not be stopped"
-sleep $(( period + 30 ))
-idle_round="$(round_of "${id}")"
-idle_before="$(rounds idle "${owner_index}")"
-cpu_before="$(vmm_cpu_usec "${id}")"
-sleep $(( period * 2 ))
-cpu_after="$(vmm_cpu_usec "${id}")"
-if [[ "${cpu_before}" =~ ^[0-9]+$ && "${cpu_after}" =~ ^[0-9]+$ ]]; then
-  acc_note "LATENCY idle guest: its VMM used $(awk -v d="$(( cpu_after - cpu_before ))" -v s="$(( period * 2 ))" 'BEGIN { printf "%.1f", d / s / 1000 }') thousandths of a CPU over $(( period * 2 )) s (shared host)"
+stopped_at="$(acc_now_ms)"
+most=0 used=""
+while (( $(acc_now_ms) < stopped_at + 240000 )); do
+  used="$(vmm_cpu_tenths "${id}" 10)"
+  [[ -n "${used}" ]] || break
+  (( used < busy_tenths )) && break
+  (( used > most )) && most="${used}"
+done
+if [[ -n "${used}" ]] && (( used < busy_tenths )); then
+  acc_pass "the guest's reclaim ends after its work (within $(( ($(acc_now_ms) - stopped_at) / 1000 )) s, at most $(tenths "${most}") thousandths of a CPU)"
 else
-  acc_fail "the idle guest's CPU time was not read: '${cpu_before}', '${cpu_after}'"
+  acc_fail "a guest that does nothing still uses ${used:-an unread number of} tenths of a thousandth of a CPU after $(( ($(acc_now_ms) - stopped_at) / 1000 )) s"
+fi
+sleep $(( period + 30 ))
+# What a guest uses adds up over the periods it was skipped, so one more round may still come due.
+# The two periods begin again at that one, which leaves nothing over: they take none.
+begin_idle() { # <round>
+  idle_round="$1" idle_since="$(acc_now_ms)"
+  idle_before="$(rounds idle "${owner_index}")"
+  idle_cpu="$(vmm_cpu_usec "${id}")"
+}
+begin_idle "$(round_of "${id}")"
+added_up=0
+while (( $(acc_now_ms) < idle_since + period * 2000 )); do
+  sleep 1
+  now="$(round_of "${id}")"
+  # A store that did not answer names no round.
+  [[ -z "${now}" || "${now}" == "${idle_round}" ]] && continue
+  (( added_up++ )) && break
+  acc_note "the idle guest's use since its last capture added up to a round (${now}); its two periods begin again"
+  begin_idle "${now}"
+done
+used="$(vmm_cpu_usec "${id}")"
+if [[ "${used}" =~ ^[0-9]+$ && "${idle_cpu}" =~ ^[0-9]+$ ]]; then
+  acc_note "LATENCY idle guest: its VMM used $(tenths $(( (used - idle_cpu) * 10 / ($(acc_now_ms) - idle_since) ))) thousandths of a CPU over $(( ($(acc_now_ms) - idle_since) / 1000 )) s (shared host)"
+else
+  acc_fail "the idle guest's CPU time was not read: '${idle_cpu}', '${used}'"
 fi
 acc_expect "an idle guest's replica takes no round in two periods" "${idle_round:-none}" "$(round_of "${id}" || true)"
 idle_after="$(rounds idle "${owner_index}")"
