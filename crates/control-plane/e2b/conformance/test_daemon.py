@@ -12,11 +12,14 @@ from e2b import CommandExitException, Sandbox
 import target
 from target import check, equal, eventually, needs, raises
 
+# The life of a short ticket, and how far past it a cell of the default configuration takes one.
+TICKET_SECS, SKEW_SECS = 5, 30
+
 # The cgroup that holds the daemon and what it starts.
 GROUP = "/sys/fs/cgroup/user/sdk"
 
 # The daemon's process: the one of its name whose program is the daemon's.
-DAEMON = 'daemon() { for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = envd ] && echo ${p#/proc/}; done; }'
+DAEMON = 'daemon() { for p in /proc/[0-9]*; do if [ "$(cat $p/comm 2>/dev/null)" = envd ]; then echo ${p#/proc/}; fi; done; }'
 
 # Runs the text that follows on after its command has answered, outside the daemon's cgroup: a process inside
 # keeps the daemon awake.
@@ -120,7 +123,7 @@ def case_a_ticket_ends_at_its_time():
     sbx = target.create()
     size = 256 << 20
     root(sbx, f"truncate -s {size} /tmp/large && chmod 644 /tmp/large")
-    status, ticket = target.native("POST", f"/v1/sandboxes/{sbx.sandbox_id}/ingress", {"port": 49983, "ttl_secs": 5})
+    status, ticket = target.native("POST", f"/v1/sandboxes/{sbx.sandbox_id}/ingress", {"port": 49983, "ttl_secs": TICKET_SECS})
     equal(status, 200, "the native ingress ticket's status")
     host, path = sbx.get_host(49983), "/files?path=/tmp/large&username=root"
     headers = {"X-Access-Token": ticket["ticket"]}
@@ -130,9 +133,15 @@ def case_a_ticket_ends_at_its_time():
     answer = connection.getresponse()
     equal(answer.status, 200, "the status of a read within the ticket's time")
     read = len(answer.read(1 << 20))
-    time.sleep(7)
-    status, _ = target.http("GET", f"https://{host}/files?path=/etc/hostname&username=root", headers)
-    check(status in (401, 403), f"a call past the ticket's time answered {status}")
+
+    def is_refused():
+        status, _ = target.http("GET", f"https://{host}/files?path=/etc/hostname&username=root", headers)
+        check(status in (200, 401, 403), f"a call by the ticket answered {status}")
+        return status != 200
+
+    started = time.monotonic()
+    check(eventually(is_refused, TICKET_SECS + SKEW_SECS + 5, 1), "the ticket is taken past its time")
+    took = time.monotonic() - started
     # What began within it goes on.
     while piece := answer.read(1 << 20):
         read += len(piece)
@@ -143,6 +152,7 @@ def case_a_ticket_ends_at_its_time():
     text = secrets.token_hex(8)
     same.files.write("/tmp/after", text)
     equal(same.files.read("/tmp/after"), text, "a file through the connected SDK")
+    return f"refused after {took:.0f} s"
 
 
 CASES = [needs("guest")(case) for case in (

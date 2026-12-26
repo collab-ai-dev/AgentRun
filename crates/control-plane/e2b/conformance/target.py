@@ -242,11 +242,12 @@ def _opener():
 
 
 def http(method, url, headers=None, body=None, timeout=30):
-    """One request; answers `(status, body bytes)`, an error status included."""
+    """One request; answers `(status, body bytes)`, an error status included. A body is JSON unless `headers` say
+    what it is."""
     data = None if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
     request = urllib.request.Request(url, data=data, method=method, headers=dict(headers or {}))
-    if data is not None:
-        request.add_header("content-type", "application/json")
+    if data is not None and not request.has_header("Content-type"):
+        request.add_header("Content-type", "application/json")
     try:
         with _opener().open(request, timeout=timeout) as response:
             return response.status, response.read()
