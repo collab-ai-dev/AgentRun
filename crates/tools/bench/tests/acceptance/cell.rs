@@ -331,9 +331,6 @@ impl Default for CellSetup {
     }
 }
 
-/// How a registered template starts over the simulated backend: the guest double answers the
-/// application running, and a guest's ports are the host's, so readiness is a command the host
-/// runs.
 /// The start of a template that runs the SDK daemon, on the run's backend.
 fn sdk_start() -> serde_json::Value {
     if !crate::real::is_real() {
@@ -348,6 +345,9 @@ fn sdk_start() -> serde_json::Value {
     })
 }
 
+/// How a registered template starts over the simulated backend: the guest double answers the
+/// application running, and a guest's ports are the host's, so readiness is a command the host
+/// runs.
 fn stand_in_start() -> serde_json::Value {
     json!({
         "argv": ["/usr/local/bin/app"],
@@ -944,14 +944,18 @@ impl Cell {
         let template = agentrun_sdk::TemplateName::new(tenant, name).ctx("template name")?;
         let client = self.client(0)?;
         self.block_on(async {
-            // Each replica reads the new release at its next policy poll; poll now, so its
-            // tools catalog names the image's SDK daemon before the first create.
+            // Each replica reads the policies and the tools releases in rounds of seconds; read both
+            // now, so its tools catalog names the image's SDK daemon before the first call.
             for replica in &self.replicas {
                 if let Some(server) = &replica.server {
                     server
                         .refresh_policies()
                         .await
                         .ctx("a replica's policy poll")?;
+                    server
+                        .refresh_tools()
+                        .await
+                        .ctx("a replica's read of the tools releases")?;
                 }
             }
             client
