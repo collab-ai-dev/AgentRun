@@ -1477,6 +1477,10 @@ node_config() { # <index>: the node's file, from the shipped example by editing 
   # The example names a production host's disk volumes: this node measures its scratch alone.
   acc_toml_drop "${toml}" capacity.disk.volumes
   acc_toml_set "${toml}" capacity.disk node_reserve_mib 0
+  # A guest that does nothing still runs its timers, and what it uses adds up over the periods it was
+  # skipped: under a nested or a busy KVM about half of the default. The drill's guest is either idle
+  # or spins, so a bound between the two tells them apart on any host.
+  (( host_loss )) && acc_toml_set "${toml}" replica busy_cpu_permille 50
   acc_toml_set "${toml}" network.ingress listen "$(toml_str "127.0.0.1:$(node_ingress_port "$k")")"
   acc_toml_set "${toml}" network.ingress advertise "$(toml_str "127.0.0.1:$(node_ingress_port "$k")")"
   acc_toml_set "${toml}" network.ingress forwarded_metadata_key_file "$(toml_str "${secrets}/ingress-forwarding-key")"

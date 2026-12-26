@@ -105,6 +105,21 @@ rounds() { # <outcome> [node index]: the replica rounds the node (else every nod
   echo "${total}"
 }
 round_of() { anchor "$1"; [[ "$(field state)" == active ]] && field replica.round; }
+vmm_cpu_usec() { # <id>: the CPU time of its VMM's cgroup, in microseconds
+  python3 -I - "$1" "${system_dirs[@]}" <<'PY'
+import glob, json, sys
+for path in (p for root in sys.argv[2:] for p in glob.glob(root + "/vms/*/owner.json")):
+    try:
+        owner = json.load(open(path))
+        if owner["owner_lease"]["sandbox_id"] != sys.argv[1]:
+            continue
+        group = next(line[3:].strip() for line in open(f"/proc/{owner['pid']}/cgroup") if line.startswith("0::"))
+        print(next(line.split()[1] for line in open(f"/sys/fs/cgroup{group}/cpu.stat") if line.startswith("usage_usec")))
+        break
+    except (OSError, ValueError, KeyError, TypeError, StopIteration):
+        continue
+PY
+}
 
 # The writer in the guest, and its samples: `<label> <n> <digest>` lines in ${samples}.
 samples="${dir}/samples"
@@ -292,10 +307,9 @@ else
   acc_fail "no round's stop was measured: the guest answered '${gap}'"
 fi
 
-# An idle guest: once its spinner, its clock loop (ten times a second five processes: more than the
-# hundredth of a CPU that makes a guest busy) and its writer stopped, and a period and 30 s settled the
-# round its last busy period owed (its capture and its commit), two more periods take no round of
-# it, and its node counts them idle.
+# An idle guest: once its spinner, its clock loop and its writer stopped, and a period and 30 s
+# settled the round its last busy period owed (its capture and its commit), two more periods take no
+# round of it, and its node counts them idle.
 acc_note "an idle replicated sandbox costs no round"
 owner_index="$(index_of "${owner}")" || owner_index=""
 guest "${id}" 'kill "$(cat /dev/shm/replica-spinner)" "$(cat /dev/shm/replica-clock)"' \
@@ -304,7 +318,14 @@ signal_writer "${id}" STOP || acc_fail "the guest's writer could not be stopped"
 sleep $(( period + 30 ))
 idle_round="$(round_of "${id}")"
 idle_before="$(rounds idle "${owner_index}")"
+cpu_before="$(vmm_cpu_usec "${id}")"
 sleep $(( period * 2 ))
+cpu_after="$(vmm_cpu_usec "${id}")"
+if [[ "${cpu_before}" =~ ^[0-9]+$ && "${cpu_after}" =~ ^[0-9]+$ ]]; then
+  acc_note "LATENCY idle guest: its VMM used $(awk -v d="$(( cpu_after - cpu_before ))" -v s="$(( period * 2 ))" 'BEGIN { printf "%.1f", d / s / 1000 }') thousandths of a CPU over $(( period * 2 )) s (shared host)"
+else
+  acc_fail "the idle guest's CPU time was not read: '${cpu_before}', '${cpu_after}'"
+fi
 acc_expect "an idle guest's replica takes no round in two periods" "${idle_round:-none}" "$(round_of "${id}" || true)"
 idle_after="$(rounds idle "${owner_index}")"
 if (( idle_after > idle_before )); then
