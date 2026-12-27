@@ -89,18 +89,39 @@ fn a_dynset_nests_its_limit() {
     let (name, attrs) = data(&encoded(&Expr::Dynset {
         set: "fragments".into(),
         sreg_key: REG_1,
-        expr: Box::new(Expr::Limit {
+        update: false,
+        expr: Some(Box::new(Expr::Limit {
             rate: 1_000,
             unit_secs: 1,
             burst: 200,
             over: true,
-        }),
+        })),
     }));
     assert_eq!(name, "dynset");
+    assert!(attrs.contains(&(3, vec![0; 4])));
     let nested = attrs.iter().find(|(kind, _)| *kind == 7).unwrap();
     let inner = super::super::netlink::attrs(&nested.1).unwrap();
     assert_eq!(inner[0].str(), Some("limit"));
     let limit = super::super::netlink::attrs(inner[1].value).unwrap();
     assert_eq!(limit[0].value, &1_000u64.to_be_bytes());
     assert_eq!(limit[4].be32(), Some(1));
+}
+
+#[test]
+fn a_dynset_without_an_expression_updates_and_a_counter_is_named() {
+    let (name, attrs) = data(&encoded(&Expr::Dynset {
+        set: "refused".into(),
+        sreg_key: REG_1,
+        update: true,
+        expr: None,
+    }));
+    assert_eq!(name, "dynset");
+    assert!(attrs.contains(&(3, 1u32.to_be_bytes().to_vec())));
+    assert!(!attrs.iter().any(|(kind, _)| *kind == 7));
+    let (name, attrs) = data(&encoded(&Expr::Counter {
+        name: "refused_tcp".into(),
+    }));
+    assert_eq!(name, "objref");
+    assert_eq!(attrs[0], (1, 1u32.to_be_bytes().to_vec()));
+    assert_eq!(attrs[1], (2, b"refused_tcp\0".to_vec()));
 }

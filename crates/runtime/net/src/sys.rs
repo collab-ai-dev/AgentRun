@@ -192,18 +192,18 @@ mod linux {
         ANSWER_TIMEOUT, NETFILTER_RECEIVE_BUFFER, NetNamespace, TapQueue, VNET_HEADER_BYTES,
     };
     use crate::admission::NamespaceIdentity;
-    use crate::conntrack::TableShape;
+    use crate::conntrack::{IPPROTO_TCP, SockEntry, TableShape, sock_destroy_request};
     use crate::error::{ChannelSnafu, NetError, Result, RtnlSnafu, SettingSnafu, SystemSnafu};
     use crate::exchange::{
-        NetlinkQuery, NfSocket, Socket, add_addresses, add_routes, apply_alone, ignore_exists,
-        link_named, purge_hub_conntrack, purge_root_conntrack, sweep_hub_conntrack,
+        EOPNOTSUPP, NetlinkQuery, NfSocket, Socket, add_addresses, add_routes, apply_alone,
+        ignore_exists, link_named, purge_hub_conntrack, purge_root_conntrack, sweep_hub_conntrack,
         sweep_hub_sockets, sweep_root_over,
     };
     use crate::hub::{GATEWAY_MAC, HubTables, UPLINK_HUB_MAC, UPLINK_ROOT_MAC};
     use crate::links::{DeleteLink, FwmarkRule, LinkSetup, NewDummy, NewVeth, VethPeer, no_device};
     use crate::names::{IfName, LOOPBACK, STEER, UPLINK_HUB};
     use crate::plan::{HubPlan, Sysctl, TPROXY_RULE_PRIORITY};
-    use crate::sweep::{Purge, SweepPass};
+    use crate::sweep::{Purge, Purged, Refusal, SweepPass};
     use crate::threads::HubThreads;
 
     /// The name of a scratch TAP, alone in its namespace.
@@ -411,6 +411,12 @@ mod linux {
         Ok(fd)
     }
 
+    /// Has the kernel load connection tracking where it is not loaded: its settings do not exist
+    /// before.
+    pub fn load_conntrack() -> Result<()> {
+        NetlinkQuery::conntrack()?.conntrack_fill().map(drop)
+    }
+
     /// Reads the conntrack table's entries and buckets; `None` where either cannot be read.
     pub fn conntrack_shape() -> (Option<u64>, Option<u64>) {
         (
@@ -431,12 +437,39 @@ mod linux {
     }
 
     /// The hub's part of a sweep pass, run on a hub thread: the TCP sockets on the pass's
-    /// listener ports, then the conntrack entries of its zones. Answers the entries the hub is
-    /// left with, where they can be counted.
-    pub fn sweep_hub(pass: &SweepPass) -> Result<Option<u64>> {
-        sweep_hub_sockets(&mut NetlinkQuery::sock_diag()?, pass)?;
-        sweep_hub_conntrack(&mut NetlinkQuery::conntrack()?, pass)?;
-        Ok(conntrack_entries())
+    /// listener ports, then the conntrack entries of its zones. Answers what the kernel refused,
+    /// and the entries the hub is left with where they can be counted.
+    pub fn sweep_hub(pass: &SweepPass) -> Result<(Vec<Refusal>, Option<u64>)> {
+        let mut refused = sweep_hub_sockets(&mut NetlinkQuery::sock_diag()?, pass)?;
+        refused.extend(sweep_hub_conntrack(&mut NetlinkQuery::conntrack()?, pass)?);
+        Ok((refused, conntrack_entries()))
+    }
+
+    /// Whether this kernel destroys a socket when asked (`CONFIG_INET_DIAG_DESTROY`): asked for
+    /// one that cannot be there, one that does says it is not.
+    pub fn destroys_sockets() -> Result<bool> {
+        let nobody = SockEntry {
+            family: agentrun_network_policy::Family::V4,
+            protocol: IPPROTO_TCP,
+            state: 0,
+            local: std::net::Ipv4Addr::UNSPECIFIED.into(),
+            local_port: 0,
+            remote: std::net::Ipv4Addr::UNSPECIFIED.into(),
+            remote_port: 0,
+            id: [0; 48],
+        };
+        let asked = NetlinkQuery::sock_diag()?.delete_all(
+            &[nobody],
+            sock_destroy_request,
+            "a socket's destroy",
+        );
+        match asked {
+            Ok(_) => Ok(true),
+            Err(NetError::Kernel {
+                errno: EOPNOTSUPP, ..
+            }) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// The calling thread's namespace's part of an epoch's proof: its TCP connections of
@@ -465,7 +498,7 @@ mod linux {
 
     /// The root's part of a sweep pass, over the root namespace's conntrack table, beside the
     /// `hub_entries` of the hub: the host has one hash table for every namespace.
-    pub fn sweep_root(pass: &SweepPass, hub_entries: u64) -> Result<()> {
+    pub fn sweep_root(pass: &SweepPass, hub_entries: u64) -> Result<Vec<Refusal>> {
         sweep_root_over(
             &mut NetlinkQuery::conntrack()?,
             || {
@@ -480,13 +513,13 @@ mod linux {
         )
     }
 
-    /// The hub's part of the purge at start, run on a hub thread; answers the entries deleted.
-    pub fn purge_hub(purge: &Purge) -> Result<usize> {
+    /// The hub's part of the purge at start, run on a hub thread.
+    pub fn purge_hub(purge: &Purge) -> Result<Purged> {
         purge_hub_conntrack(&mut NetlinkQuery::conntrack()?, purge)
     }
 
-    /// The root's part of the purge at start; answers the entries deleted.
-    pub fn purge_root(purge: &Purge, uplink: &[std::net::IpAddr]) -> Result<usize> {
+    /// The root's part of the purge at start.
+    pub fn purge_root(purge: &Purge, uplink: &[std::net::IpAddr]) -> Result<Purged> {
         purge_root_conntrack(&mut NetlinkQuery::conntrack()?, purge, uplink)
     }
 

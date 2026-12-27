@@ -24,9 +24,11 @@
 //!   the slots of runs that no longer have a row.
 
 pub mod feed;
+pub mod flows;
 pub mod kernel;
 pub mod slots;
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,9 +42,10 @@ use agentrun_identity::{
 };
 use agentrun_net::nft::model::Transaction;
 use agentrun_net::{
-    AdmissionMark, Binding, FragmentLimits, GATEWAY_MAC, GUEST_MAC, GuestLink, HostNames,
+    AdmissionMark, Binding, FragmentLimits, GATEWAY_MAC, GUEST_MAC, GuestLink, Halved, HostNames,
     HubLimits, HubPlan, HubSettings, HubTables, Ipam, IpamSettings, MarkRange, PolicyTable,
-    PolicyTableSettings, SlotGeneration, StockSettings, SweepPass, TrustedDirect, host_gate,
+    PolicyTableSettings, Refusal, Remnant, SlotGeneration, StockSettings, SweepPass, TrustedDirect,
+    host_gate, in_halves,
 };
 use agentrun_network_policy::{CanonicalPolicy, Cidr, PolicyDigest};
 use agentrun_node::egress::{EgressSupervisor, ExecutionKey};
@@ -71,6 +74,11 @@ pub const LEND_BOUND: Duration = Duration::from_secs(10);
 
 /// The delay after the sweep before a generation's addresses are given out again.
 pub const REUSE_DELAY: Duration = Duration::from_secs(30);
+
+/// The failed transactions after which a pass leaves the elements it has not come to for the
+/// next one: enough to find four generations that fail among the 16 of a transaction, and an end
+/// where none goes through.
+const ELEMENT_FAILURES: usize = 25;
 
 /// How often the purge at start is tried before the start is refused.
 const PURGE_TRIES: u32 = 3;
@@ -308,7 +316,11 @@ impl NativeSettings {
             ipv6,
             marks,
             direct: TrustedDirect::default(),
-            limits: HubLimits::default(),
+            limits: HubLimits {
+                flows_per_second: native.hub.flows_per_second,
+                flow_burst: native.hub.flow_burst,
+                ..HubLimits::default()
+            },
         };
         let stock = StockSettings {
             low_watermark: pool.slot.low_watermark as usize,
@@ -618,9 +630,15 @@ fn live_bindings(
     live.collect()
 }
 
+/// What the refused deletes name.
+fn named(refused: &[Refusal]) -> BTreeSet<Remnant> {
+    refused.iter().map(|refusal| refusal.remnant).collect()
+}
+
 /// The purge at start: the conntrack entries no slot taken over accounts for go before a
-/// generation is given out, whose zone or addresses they would meet. Tried again a few times;
-/// then the start is refused, as where a table is not sealed.
+/// generation is given out, whose zone or addresses they would meet. An entry the kernel does
+/// not delete holds back its zone or its addresses alone. A purge that cannot tell what is left
+/// is tried again a few times; then the start is refused, as where a table is not sealed.
 fn purge_stale(slots: &SlotBook, kernel: &dyn HubKernel) -> Result<()> {
     let (purge, uplink) = slots.purge();
     let mut tries = 1;
@@ -628,9 +646,18 @@ fn purge_stale(slots: &SlotBook, kernel: &dyn HubKernel) -> Result<()> {
         match kernel.purge(&purge, &uplink) {
             Ok(purged) => {
                 tracing::info!(
-                    purged,
+                    purged = purged.deleted,
                     "the conntrack entries no slot accounts for are purged"
                 );
+                if let Some(first) = purged.refused.first() {
+                    let held_back = slots.hold_back(&purged.refused);
+                    tracing::warn!(
+                        entries = purged.refused.len(),
+                        ?first,
+                        held_back,
+                        "the kernel did not delete every stale conntrack entry: the zones and addresses of the rest are not given out until a later sweep removes them"
+                    );
+                }
                 return Ok(());
             }
             Err(error) if tries < PURGE_TRIES => {
@@ -668,6 +695,8 @@ pub struct NativeNetwork {
     refill_workers: usize,
     /// The NIC and guest link of this network's VMs.
     guest: NativeGuest,
+    /// What the last look at the hub's connection tracking table found.
+    flows: flows::FlowWatch,
 }
 
 impl std::fmt::Debug for NativeNetwork {
@@ -824,6 +853,7 @@ impl NativeNetwork {
             threads: Mutex::new(Vec::new()),
             refill_workers,
             guest,
+            flows: flows::FlowWatch::default(),
         }))
     }
 
@@ -890,22 +920,26 @@ impl NativeNetwork {
     fn maintain_loop(self: Arc<Self>, released: Option<mpsc::Receiver<SandboxId>>) {
         let mut next_pass = Instant::now();
         let mut next_orphans = Instant::now() + ORPHANS_EVERY;
+        let mut next_look = Instant::now();
         while !self.stopping.load(Ordering::Acquire) {
             let wait = next_pass
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(250));
             match released.as_ref().map(|channel| channel.recv_timeout(wait)) {
-                Some(Ok(sandbox)) => {
-                    self.release_slot(sandbox);
-                    continue;
-                }
+                // No end of the loop's turn: a steady stream of releases holds no pass back.
+                Some(Ok(sandbox)) => self.release_slot(sandbox),
                 Some(Err(_)) => {}
                 None => std::thread::sleep(wait),
             }
             let now = Instant::now();
             if now >= next_pass {
                 self.feeds.maintain();
+                self.slots.observe();
                 next_pass = now + MAINTAIN_EVERY;
+            }
+            if now >= next_look {
+                self.flows.look(&self.kernel, &self.slots);
+                next_look = now + flows::LOOK_EVERY;
             }
             if now >= next_orphans {
                 self.release_orphans();
@@ -914,39 +948,111 @@ impl NativeNetwork {
         }
     }
 
-    /// One sweep step: a pass over the retired generations where one is due. Answers whether a
-    /// pass ran and deleted what its generations left.
+    /// One sweep step: a pass over the retired generations where one is due, then one over what
+    /// was set apart where that is. Answers whether a pass ran and whether all of it is given
+    /// out again.
     pub fn sweep_once(&self) -> Option<bool> {
-        let generations = self.slots.sweep_due()?;
-        if generations.is_empty() {
-            return None;
+        let retired = self
+            .slots
+            .sweep_due()
+            .filter(|generations| !generations.is_empty())
+            .map(|generations| self.sweep_retired(generations));
+        let apart = self.slots.apart_pass().map(|pass| self.sweep_apart(&pass));
+        match (retired, apart) {
+            (None, None) => None,
+            (retired, apart) => Some(retired.unwrap_or(true) && apart.unwrap_or(true)),
         }
-        let pass = SweepPass::new(generations.clone());
-        if let Err(error) = self.kernel.sweep(&pass) {
-            tracing::warn!(%error, "a sweep pass failed: its generations wait for the next");
-            self.slots.swept(&generations, false);
-            return Some(false);
-        }
-        // Whatever a failed step left of the generations' elements, in the hub and in the policy
-        // table, `PURGE_BATCH` generations a transaction: a pass of thousands in one batch
-        // outgrows the netlink socket's buffer and fails whole, every pass after it larger
-        // still. A chunk that fails sends only its own generations to the next pass.
-        let mut done = Vec::with_capacity(generations.len());
-        let mut failed = Vec::new();
-        for chunk in generations.chunks(agentrun_net::PURGE_BATCH) {
-            if self.retire_elements(chunk) {
-                done.extend_from_slice(chunk);
-            } else {
-                failed.extend_from_slice(chunk);
+    }
+
+    /// A pass over `generations`: an object the kernel does not delete keeps its own generation
+    /// alone. Where nothing goes through, the host failed and no generation did.
+    fn sweep_retired(&self, generations: Vec<SlotGeneration>) -> bool {
+        let pass = SweepPass::new(generations);
+        let ended = match self.kernel.sweep(&pass) {
+            Ok(refused) => {
+                let named = named(&refused);
+                let (alone, clear): (Vec<_>, Vec<_>) = pass
+                    .generations()
+                    .iter()
+                    .copied()
+                    .partition(|generation| generation.remnants().any(|r| named.contains(&r)));
+                let mut ended = self.retire_all(&clear);
+                if ended.done.is_empty() {
+                    ended.again.extend(alone);
+                } else {
+                    ended.alone.extend(alone);
+                }
+                if !refused.is_empty() {
+                    tracing::warn!(
+                        objects = refused.len(),
+                        first = ?refused[0],
+                        "the kernel did not delete all that retired slots left"
+                    );
+                }
+                ended
             }
+            Err(error) => {
+                tracing::warn!(%error, "a sweep pass failed: its generations wait for the next");
+                Halved {
+                    done: Vec::new(),
+                    alone: Vec::new(),
+                    again: pass.generations().to_vec(),
+                }
+            }
+        };
+        if !ended.alone.is_empty() {
+            tracing::warn!(
+                zones = ?ended.alone.iter().map(|g| g.zone.get()).collect::<Vec<_>>(),
+                "generations are set apart: their addresses are not given out until a later sweep removes what they left"
+            );
         }
-        if !done.is_empty() {
-            self.slots.swept(&done, true);
+        self.slots.pass_ended(&ended);
+        ended.alone.is_empty() && ended.again.is_empty()
+    }
+
+    /// The pass over everything set apart: what goes through is given out again.
+    fn sweep_apart(&self, pass: &SweepPass) -> bool {
+        let kept = match self.kernel.sweep(pass) {
+            Ok(refused) => {
+                let mut kept = named(&refused);
+                let clear: Vec<SlotGeneration> = pass
+                    .generations()
+                    .iter()
+                    .copied()
+                    .filter(|generation| !generation.remnants().any(|r| kept.contains(&r)))
+                    .collect();
+                let ended = self.retire_all(&clear);
+                kept.extend(
+                    ended
+                        .alone
+                        .iter()
+                        .chain(&ended.again)
+                        .map(|generation| Remnant::Zone(generation.zone.get())),
+                );
+                kept
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the sweep of what is set apart failed");
+                pass.remnants().collect()
+            }
+        };
+        let freed = self.slots.apart_ended(&kept);
+        if freed > 0 {
+            tracing::info!(freed, "what was set apart is given out again");
         }
-        if !failed.is_empty() {
-            self.slots.swept(&failed, false);
-        }
-        Some(failed.is_empty())
+        kept.is_empty()
+    }
+
+    /// Whatever a failed step left of the generations' elements, in the hub and in the policy
+    /// table, `PURGE_BATCH` generations a transaction: a pass of thousands in one batch outgrows
+    /// the netlink socket's buffer and fails whole, every pass after it larger still.
+    fn retire_all(&self, generations: &[SlotGeneration]) -> Halved<SlotGeneration> {
+        in_halves(
+            generations,
+            agentrun_net::PURGE_BATCH,
+            ELEMENT_FAILURES,
+            |part| self.retire_elements(part),
+        )
     }
 
     /// Removes what `generations` left in the hub and in the policy table, in one transaction

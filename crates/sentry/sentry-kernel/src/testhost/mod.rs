@@ -271,9 +271,11 @@ impl TestHost {
             if h.is_empty() {
                 return;
             }
+            // A sleep on an `epoll` is one on each of its interests.
             fds.iter()
                 .filter(|e| e.revents == 0)
-                .filter_map(|e| h.remove(&e.fd))
+                .flat_map(|e| io::interests_of(e.fd).unwrap_or_else(|| vec![e.fd]))
+                .filter_map(|fd| h.remove(&fd))
                 .collect()
         };
         for hook in hooks {
@@ -317,6 +319,18 @@ impl TestHost {
         }
     }
 
+    /// `POLLIN` for an `epoll` that has a change of a socket to tell.
+    fn told_of_sockets(&self, epfd: i32, ready: &HashMap<i32, i16>) -> i16 {
+        let tells = io::interests_of(epfd).is_some_and(|fds| {
+            fds.into_iter().any(|fd| {
+                ready
+                    .get(&fd)
+                    .is_some_and(|&r| io::tells(epfd, fd, r, self.net.changes_of(fd)))
+            })
+        });
+        if tells { POLLIN } else { 0 }
+    }
+
     fn readiness(&self, fds: &mut [PollEntry]) -> usize {
         let eventfds = locked(&self.eventfds);
         let ready = locked(&self.ready);
@@ -328,7 +342,7 @@ impl TestHost {
                 None => ready
                     .get(&e.fd)
                     .copied()
-                    .or_else(|| io::readiness(e.fd))
+                    .or_else(|| io::readiness(e.fd).map(|r| r | self.told_of_sockets(e.fd, &ready)))
                     .unwrap_or(0),
             };
             e.revents = r & (e.events | 0x38);

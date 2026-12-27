@@ -16,7 +16,7 @@ use std::sync::Arc;
 use agentrun_network_policy::CanonicalPolicy;
 use agentrun_node_channel::net::v1 as wire;
 
-use crate::admission::{Admission, AdmissionKey, Counters};
+use crate::admission::{Admission, AdmissionKey, Counters, WorkerBudget};
 use crate::exports::ExportService;
 use crate::judge::{Denials, Judge, Policy, content_of};
 use crate::metrics::METRICS;
@@ -63,6 +63,8 @@ type SocketTagger = dyn Fn(&OwnedFd, u32) -> std::io::Result<()> + Send + Sync;
 /// The admissions a worker serves, and the policy content they are judged by.
 pub struct Worker<B> {
     settings: WorkerSettings,
+    /// The flow places its admissions take theirs from.
+    flows: Arc<WorkerBudget>,
     identity: WorkerIdentity,
     denials: Arc<Denials>,
     binder: B,
@@ -94,6 +96,7 @@ impl<B: Binder> Worker<B> {
         binder: B,
     ) -> Self {
         Worker {
+            flows: WorkerBudget::new(settings.max_flows, settings.max_executions),
             settings,
             identity,
             denials,
@@ -252,7 +255,7 @@ impl<B: Binder> Worker<B> {
         let mut admission = match Admission::from_admit(
             &admit,
             judge,
-            self.settings.max_connections_per_sandbox,
+            self.flows.sandbox(self.settings.max_flows_per_sandbox),
             now_ms,
         ) {
             Ok(admission) => admission,

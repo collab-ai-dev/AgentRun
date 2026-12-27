@@ -24,13 +24,17 @@ archives and guests' disks.
 
 ## Host setup
 
-`agentrund --setup-host`, run once as root, makes the host fit the configuration and never lowers a limit:
+`agentrund --setup-host`, run once as root, makes the host fit the configuration and never lowers a limit. The node's start
+and `agentrund --doctor --config FILE` name each setting below that the host does not meet; the start changes none of them and
+goes on.
 
 | Change | Why |
 |---|---|
 | Raise `vm.max_map_count` (1,048,576) and the neighbour table limits to at least the profile's need: `gc_thresh1..3` 4,096, 16,384 and 32,768 for IPv4, 4,096, 65,536 and 131,072 for IPv6 ([node/network/topology.md](../node/network/topology.md)) | Memory layers map many runs; the hub keeps one neighbour entry per guest address |
 | Raise `net.core.somaxconn` (4,096) and `net.core.rmem_max` (4,194,304) | Every listener asks for a backlog of 4,096; a connection to an origin asks for a receive buffer of 4 MiB, which the kernel cuts to its limit without an error ([artifacts/remote-reads.md](../artifacts/remote-reads.md#the-origins-http-client)) |
-| Install the sysctl file for the next boot | The same values after a reboot |
+| Raise `net.netfilter.nf_conntrack_max` to 512 for each of `admission.max_network_slots`, at most 2,097,152 (the default's 4,096 slots); 0, no limit, is kept | Past it the kernel drops new connections of every guest, those with few included. An entry takes 256 bytes, only while it exists. All namespaces share the 262,144 hash buckets: with more than 2,097,152 entries in both the hub's and the root's tables the kernel drops connections for the length of a bucket, so more slots need more buckets first, and a measurement |
+| Set `net.ipv4.tcp_tw_reuse` to 1, exactly | A new connection may take the port of one closed at least a second ago whose other end closed too. With the kernel's 2 (loopback only) all guests of a host together open about 470 connections a second to one address and port |
+| Install the sysctl file for the next boot, and a modules file that loads `nf_conntrack` before it is applied (where `/etc/modules-load.d` exists) | The same values after a reboot |
 | Install the modprobe file `options ublk_drv ublks_max=8192` | The ublk device limit ([node/README.md](../node/README.md)); takes effect the next time the module loads |
 | Install a networkd file that leaves the uplink's root end alone (where networkd is installed) | networkd would configure it |
 | Install the udev rule, reload udev, apply it to `/dev/userfaultfd` (the VMMs' group) | For the uplink's root end and each ublk disk, make udev's program list final (no device unit, no NetworkManager, no storage probe or watch) |
@@ -48,7 +52,7 @@ A node that needs more threads or descriptors than the host allows refuses to st
 |---|---|
 | `/etc/agentrun/config.toml` | The node's configuration |
 | `/etc/agentrun/*.token`, `ticket.seed`, `ingress-forwarding.key`, TLS files | Secrets (regular files, 0600, at most 16 KiB) |
-| `/etc/sysctl.d/90-agentrun.conf`, `/etc/udev/rules.d/59-agentrun.rules`, the networkd file, the sysusers file | Installed by host setup |
+| `/etc/sysctl.d/90-agentrun.conf`, `/etc/modules-load.d/agentrun.conf`, `/etc/udev/rules.d/59-agentrun.rules`, the networkd file, the sysusers file | Installed by host setup |
 | `/var/lib/agentrun` (`node.system_dir`) | The node database and shards, keys, VMM control directories, the device stock and other records the remote process shares, egress worker groups ([node/README.md](../node/README.md)) |
 | Each directory of `node.data_dirs` | A shard: deltas, decoded disks, snapshots, memory images, hydrated objects; the first also the scratch bases ([node/disks/roots.md](../node/disks/roots.md#data-directories)). The tmpfiles entry creates the system directory and `vms/`; an operator who names other directories adds them |
 | `/run/agentrun` (`node.run_dir`) | Sockets, VM run directories, locks |

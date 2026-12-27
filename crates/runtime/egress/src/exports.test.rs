@@ -123,3 +123,93 @@ async fn a_record_past_its_bound_ends_the_connection() {
     guest.read_to_end(&mut rest).await.unwrap();
     assert!(rest.is_empty());
 }
+
+/// A connection of an execution with its own two places, over a pipe that holds `pipe` bytes.
+fn connected(
+    service: &Arc<ExportService>,
+    pipe: usize,
+) -> (
+    tokio::io::DuplexStream,
+    CancellationToken,
+    Arc<Semaphore>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (server, guest) = duplex(pipe);
+    let cut = CancellationToken::new();
+    let execution_reads = Arc::new(Semaphore::new(READS_PER_EXECUTION));
+    let connection = ExportConnection {
+        service: Arc::clone(service),
+        key: key(),
+        execution_reads: Arc::clone(&execution_reads),
+        cut: cut.clone(),
+    };
+    let served = tokio::spawn(connection.serve(server));
+    (guest, cut, execution_reads, served)
+}
+
+/// Waits, for at most 5 s, until `done`.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{what} within 5 s");
+}
+
+#[tokio::test]
+async fn guests_that_take_no_reply_hold_up_their_own_reads_alone() {
+    let service = service();
+    let mut stalled = Vec::new();
+    for _ in 0..READS_PER_PROCESS {
+        // The pipe holds less than one reply.
+        let (guest, cut, places, served) = connected(&service, 16);
+        let (reads, mut writes) = tokio::io::split(guest);
+        let sending = tokio::spawn(async move {
+            for xid in 0..32 {
+                let call = marked(&call(xid, 100_003, 3, 0, &[]));
+                if writes.write_all(&call).await.is_err() {
+                    return;
+                }
+            }
+        });
+        stalled.push((reads, cut, places, served, sending));
+    }
+    for (_, _, places, ..) in &stalled {
+        until("a guest's two places are taken", || {
+            places.available_permits() == 0
+        })
+        .await;
+    }
+    until("the process's places are free", || {
+        service.reads.available_permits() == READS_PER_PROCESS
+    })
+    .await;
+    let (mut guest, _cut, _places, _served) = connected(&service, 1 << 20);
+    guest
+        .write_all(&marked(&call(7, 100_003, 3, 0, &[])))
+        .await
+        .unwrap();
+    let (xid, _) = tokio::time::timeout(Duration::from_secs(5), reply(&mut guest))
+        .await
+        .unwrap();
+    assert_eq!(xid, 7);
+    // The admissions end: the calls, their replies and the sockets go with them.
+    for (mut reads, cut, places, served, sending) in stalled {
+        cut.cancel();
+        tokio::time::timeout(Duration::from_secs(5), served)
+            .await
+            .unwrap()
+            .unwrap();
+        until("the guest's places are free", || {
+            places.available_permits() == READS_PER_EXECUTION
+        })
+        .await;
+        let mut rest = Vec::new();
+        reads.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.len() <= 16);
+        sending.await.unwrap();
+    }
+    assert_eq!(service.reads.available_permits(), READS_PER_PROCESS);
+}

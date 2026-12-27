@@ -461,17 +461,12 @@ fn ct_payload(source: IpAddr, zone: u16) -> Vec<u8> {
         .bytes(src_kind, &bytes)
         .bytes(dst_kind, &other)
         .end();
-    attrs
-        .begin(2)
-        .u8(1, 6)
-        .be16(2, 4_000)
-        .be16(3, 443)
-        .end()
-        .end();
-    attrs.be32(8, 0).be32(12, 7);
+    attrs.begin(2).u8(1, 6).be16(2, 4_000).be16(3, 443).end();
     if zone != 0 {
-        attrs.be16(18, zone);
+        attrs.be16(3, zone);
     }
+    attrs.end();
+    attrs.be32(8, 0).be32(12, 7);
     let mut payload = vec![family, 0, 0, 0];
     payload.extend_from_slice(&attrs.into_bytes());
     payload
@@ -487,7 +482,10 @@ fn table_kernel(tables: BTreeMap<(u16, u8), Vec<Vec<u8>>>) -> Kernel {
                 let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
                 vec![Ok([dumped(sequence, &rows), done(sequence)].concat())]
             }
-            None => vec![Ok(answer(sequence, 0))],
+            None => vec![Ok(messages(request)
+                .iter()
+                .flat_map(|message| answer(message.1, 0))
+                .collect())],
         }
     })
 }
@@ -611,6 +609,107 @@ fn the_root_sweep_dumps_whole_or_per_source_as_the_table_shape_says() {
     assert!(quiet.sent().is_empty());
 }
 
+/// A hub whose table holds the entries of `zones` in order, that answers each delete as `errno`
+/// says by its place in the order the deletes came, one datagram of answers for each `split` of
+/// them and the last delete's first.
+fn deleting_kernel(
+    zones: Vec<u16>,
+    split: usize,
+    errno: impl Fn(usize) -> i32 + Send + 'static,
+) -> Kernel {
+    let peer: IpAddr = "169.254.0.21".parse().unwrap();
+    let mut seen = 0;
+    Kernel::new(move |request| {
+        let asked = messages(request);
+        let (kind, sequence, payload) = asked[0].clone();
+        if kind == CT_GET {
+            let rows: Vec<Vec<u8>> = if payload[0] == 2 {
+                zones.iter().map(|zone| ct_payload(peer, *zone)).collect()
+            } else {
+                Vec::new()
+            };
+            let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+            return vec![Ok([dumped(sequence, &rows), done(sequence)].concat())];
+        }
+        let mut answers: Vec<Vec<u8>> = asked
+            .iter()
+            .map(|message| {
+                seen += 1;
+                answer(message.1, errno(seen - 1))
+            })
+            .collect();
+        answers.reverse();
+        answers
+            .chunks(split)
+            .map(|part| Ok(part.concat()))
+            .collect()
+    })
+}
+
+#[test]
+fn deletes_go_many_to_a_datagram_and_a_refused_one_keeps_none_of_the_others() {
+    let gens = generations(3);
+    let zone = |place: usize| gens[place * 3 / 130].zone.get();
+    let zones: Vec<u16> = (0..130).map(zone).collect();
+    let pass = SweepPass::new(gens.clone());
+    for split in [64, 7, 1] {
+        // The 65th is refused, and one that went already is no refusal.
+        let kernel = deleting_kernel(zones.clone(), split, |place| match place {
+            64 => 16,
+            90 => ENOENT,
+            _ => 0,
+        });
+        let refused = sweep_hub_conntrack(&mut NetlinkQuery::over(kernel.socket()), &pass).unwrap();
+        assert_eq!(
+            refused,
+            [Refusal {
+                remnant: Remnant::Zone(zone(64)),
+                errno: 16
+            }]
+        );
+        let deletes: Vec<usize> = kernel
+            .sent()
+            .iter()
+            .map(|datagram| messages(datagram))
+            .filter(|asked| asked[0].0 == CT_DELETE)
+            .map(|asked| asked.len())
+            .collect();
+        assert_eq!(deletes, [64, 64, 2]);
+    }
+}
+
+#[test]
+fn a_reason_that_is_the_hosts_fails_the_whole_pass() {
+    let gens = generations(2);
+    let zones: Vec<u16> = gens.iter().map(|g| g.zone.get()).collect();
+    for errno in [1, EOPNOTSUPP] {
+        let kernel = deleting_kernel(zones.clone(), 64, move |_| errno);
+        let pass = SweepPass::new(gens.clone());
+        let outcome = sweep_hub_conntrack(&mut NetlinkQuery::over(kernel.socket()), &pass);
+        assert!(
+            matches!(outcome, Err(NetError::Kernel { errno: told, .. }) if told == errno),
+            "{outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn the_purge_names_the_zone_of_an_entry_the_kernel_keeps() {
+    let gens = generations(3);
+    let zones: Vec<u16> = gens.iter().map(|g| g.zone.get()).collect();
+    let purge = Purge::new([zones[0]], [], Vec::new());
+    let kernel = deleting_kernel(zones.clone(), 64, |place| if place == 1 { 16 } else { 0 });
+    let purged = purge_hub_conntrack(&mut NetlinkQuery::over(kernel.socket()), &purge).unwrap();
+    assert_eq!(purged.deleted, 1);
+    assert_eq!(
+        purged.refused,
+        [Refusal {
+            remnant: Remnant::Zone(zones[2]),
+            errno: 16
+        }]
+    );
+}
+
 #[test]
 fn the_purge_deletes_the_stale_zones_of_the_hub_and_the_stale_pool_addresses_of_the_root() {
     let gens = generations(2);
@@ -638,7 +737,7 @@ fn the_purge_deletes_the_stale_zones_of_the_hub_and_the_stale_pool_addresses_of_
     tables.insert((CT_GET, 10), Vec::new());
     let hub = table_kernel(tables);
     let purged = purge_hub_conntrack(&mut NetlinkQuery::over(hub.socket()), &purge).unwrap();
-    assert_eq!(purged, 1);
+    assert_eq!((purged.deleted, purged.refused.len()), (1, 0));
     let kinds: Vec<u16> = hub.sent().iter().map(|m| messages(m)[0].0).collect();
     assert_eq!(kinds, [CT_GET, CT_DELETE, CT_GET]);
 
@@ -658,7 +757,7 @@ fn the_purge_deletes_the_stale_zones_of_the_hub_and_the_stale_pool_addresses_of_
     let purged =
         purge_root_conntrack(&mut NetlinkQuery::over(root.socket()), &purge, &[uplink]).unwrap();
     assert_eq!(
-        purged, 1,
+        purged.deleted, 1,
         "neither the uplink's, a held one nor the host's own"
     );
     let kinds: Vec<u16> = root.sent().iter().map(|m| messages(m)[0].0).collect();

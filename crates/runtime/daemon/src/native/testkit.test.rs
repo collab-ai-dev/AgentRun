@@ -10,7 +10,7 @@ use std::sync::Arc;
 use agentrun_error::BoxError;
 use agentrun_identity::NodeId;
 use agentrun_net::nft::model::Transaction;
-use agentrun_net::{IfName, Purge, SweepPass};
+use agentrun_net::{HubLook, IfName, Purge, Purged, Refusal, Remnant, SweepPass, Trimmed};
 use agentrun_node_config::NodeConfiguration;
 use parking_lot::Mutex;
 
@@ -52,6 +52,17 @@ pub(crate) struct KernelState {
     pub fail_purges: usize,
     /// Fail sweeps.
     pub fail_sweep: bool,
+    /// What a look at the hub finds.
+    pub look: HubLook,
+    /// Fail the next looks.
+    pub fail_looks: usize,
+    /// Every trim asked, by its excess.
+    pub trims: Vec<u64>,
+    /// The zones a trim takes entries from.
+    pub trimmed: Vec<(u16, u64)>,
+    /// What an object the kernel never deletes belongs to: a sweep that meets it answers it
+    /// refused, and so does the purge at start.
+    pub stuck: BTreeSet<Remnant>,
     /// Fail root transactions of this kind, applying nothing.
     pub fail_root: Option<&'static str>,
     /// Root transactions of this kind apply and answer a failure, their answer lost.
@@ -61,6 +72,11 @@ pub(crate) struct KernelState {
     /// The hub's set elements, by set and key.
     pub hub_elements: BTreeSet<(String, Vec<u8>)>,
     next_index: u32,
+}
+
+/// A delete refused because something still uses the object.
+fn stuck(remnant: Remnant) -> Refusal {
+    Refusal { remnant, errno: 16 }
 }
 
 impl KernelState {
@@ -318,23 +334,49 @@ impl HubKernel for FakeKernel {
             .collect())
     }
 
-    fn purge(&self, purge: &Purge, uplink: &[std::net::IpAddr]) -> Result<usize, BoxError> {
+    fn purge(&self, purge: &Purge, uplink: &[std::net::IpAddr]) -> Result<Purged, BoxError> {
         let mut state = self.state.lock();
         if state.fail_purges > 0 {
             state.fail_purges -= 1;
             return Err(refused("the purge"));
         }
         state.purges.push((purge.clone(), uplink.to_vec()));
-        Ok(0)
+        Ok(Purged {
+            deleted: 0,
+            refused: state.stuck.iter().copied().map(stuck).collect(),
+        })
     }
 
-    fn sweep(&self, pass: &SweepPass) -> Result<(), BoxError> {
+    fn sweep(&self, pass: &SweepPass) -> Result<Vec<Refusal>, BoxError> {
         let mut state = self.state.lock();
         if state.fail_sweep {
             return Err(refused("the sweep"));
         }
         state.sweeps.push(pass.generations().len());
-        Ok(())
+        Ok(pass
+            .remnants()
+            .filter(|remnant| state.stuck.contains(remnant))
+            .map(stuck)
+            .collect())
+    }
+
+    fn look(&self) -> Result<HubLook, BoxError> {
+        let mut state = self.state.lock();
+        if state.fail_looks > 0 {
+            state.fail_looks -= 1;
+            return Err(refused("the look"));
+        }
+        Ok(state.look.clone())
+    }
+
+    fn trim(&self, excess: u64) -> Result<Trimmed, BoxError> {
+        let mut state = self.state.lock();
+        state.trims.push(excess);
+        Ok(Trimmed {
+            deleted: state.trimmed.iter().map(|(_, count)| count).sum(),
+            level: agentrun_net::TRIM_KEEPS,
+            zones: state.trimmed.clone(),
+        })
     }
 
     fn hub_namespace(&self) -> Result<OwnedFd, BoxError> {

@@ -351,8 +351,9 @@ trusted_direct = ["10.10.0.0/16"]
 [network.native.workers]
 max_executions = 50
 max_processes = 256
-max_flows = 8192
-memory_max_mib = 256
+max_flows = 12800
+max_flows_per_sandbox = 1024
+memory_max_mib = 2560
 
 [network.ingress]
 listen = "0.0.0.0:8443"

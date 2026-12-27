@@ -7,7 +7,7 @@ use tokio::io::{DuplexStream, duplex};
 use agentrun_node_channel::net::v1 as wire;
 
 use super::*;
-use crate::admission::tests::admit;
+use crate::admission::tests::{admit, places};
 use crate::dns::{build_query, parse_response, rcode, rtype};
 use crate::judge::{Denials, Policy};
 use crate::support::{https_with_ech, policy, response};
@@ -160,7 +160,7 @@ fn flow_context(
         ..WorkerSettings::default()
     };
     FlowContext {
-        admission: Arc::new(Admission::from_admit(&admit(9), judge, max_flows, 0).unwrap()),
+        admission: Arc::new(Admission::from_admit(&admit(9), judge, places(max_flows), 0).unwrap()),
         original: original.parse().unwrap(),
         settings: Arc::new(settings),
         resolver: Arc::new(Resolver::new(
@@ -310,6 +310,67 @@ async fn http_requests_are_checked_one_by_one() {
     assert!(String::from_utf8_lossy(&received).starts_with("HTTP/1.1 400"));
 }
 
+#[tokio::test]
+async fn an_inspected_http_connection_holds_two_places_while_it_is_open() {
+    let context = flow_context(policy(POLICY), Behavior::Http, "192.0.2.10:80", 2);
+    let flows = Arc::clone(&context.admission.flows);
+    let (client, mut guest) = duplex(4096);
+    let flow = tokio::spawn(context.serve_tcp(client, None));
+    guest
+        .write_all(b"GET /x HTTP/1.1\r\nHost: allowed.test\r\n\r\n")
+        .await
+        .unwrap();
+    assert_eq!(guest.read_u8().await.unwrap(), b'H');
+    assert_eq!(flows.open(), 2);
+    drop(guest);
+    assert_eq!(flow.await.unwrap(), FlowEnd::Http);
+    assert_eq!(flows.open(), 0);
+
+    // With one place left it is refused once it is known to be HTTP.
+    let context = flow_context(policy(POLICY), Behavior::Http, "192.0.2.10:80", 1);
+    let flows = Arc::clone(&context.admission.flows);
+    let request = b"GET /x HTTP/1.1\r\nHost: allowed.test\r\n\r\n";
+    let (end, received) = run(context, request).await;
+    assert_eq!(
+        end,
+        FlowEnd::Refused(Denial::Flows(FlowRefusal::SandboxFlows))
+    );
+    assert!(received.is_empty());
+    assert_eq!(flows.open(), 0);
+}
+
+#[tokio::test]
+async fn a_request_head_past_the_buffer_is_refused() {
+    let head = |bytes: usize| {
+        let mut request =
+            b"GET /x HTTP/1.1\r\nHost: allowed.test\r\nConnection: close\r\n".to_vec();
+        for line in 0..bytes / 1_024 {
+            request.extend_from_slice(format!("x-{line:05}: {}\r\n", "a".repeat(1_013)).as_bytes());
+        }
+        request.extend_from_slice(b"\r\n");
+        request
+    };
+    let served = |request: Vec<u8>| async move {
+        let context = flow_context(policy(POLICY), Behavior::Http, "192.0.2.10:80", 8);
+        let (client, guest) = duplex(4096);
+        let flow = tokio::spawn(context.serve_tcp(client, None));
+        let (mut reads, mut writes) = tokio::io::split(guest);
+        // The worker may close before it read the head to its end.
+        let sent = tokio::spawn(async move {
+            let _ = writes.write_all(&request).await;
+        });
+        let mut received = Vec::new();
+        let _ = reads.read_to_end(&mut received).await;
+        sent.await.unwrap();
+        assert_eq!(flow.await.unwrap(), FlowEnd::Http);
+        String::from_utf8_lossy(&received).into_owned()
+    };
+    let text = served(head(64 * 1_024)).await;
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    let text = served(head(192 * 1_024)).await;
+    assert!(text.starts_with("HTTP/1.1 431"), "{text}");
+}
+
 /// The version and the end of the upstream's connection are that hop's: the guest's connection
 /// takes the next request, which goes to a connection of its own.
 #[tokio::test]
@@ -374,7 +435,10 @@ async fn forwards_listeners_capacity_and_packet_bindings() {
 
     let full = flow_context(Policy::allow_all(), Behavior::Echo, "192.0.2.100:22", 1);
     let _held = full.admission.flows.take().unwrap();
-    assert_eq!(run(full, b"x").await.0, FlowEnd::Refused(Denial::Capacity));
+    assert_eq!(
+        run(full, b"x").await.0,
+        FlowEnd::Refused(Denial::Flows(FlowRefusal::SandboxFlows))
+    );
 
     let mut packet = policy(POLICY);
     packet.inspection = false;
@@ -613,7 +677,7 @@ async fn the_export_port_is_served_by_the_worker_past_every_policy() {
         entries: Vec::new(),
     });
     let mut admission =
-        Admission::from_admit(&admit, context.admission.judge.clone(), 8, 0).unwrap();
+        Admission::from_admit(&admit, context.admission.judge.clone(), places(8), 0).unwrap();
     admission.exports = Some(crate::exports::ExportService::new());
     let admission = Arc::new(admission);
     let live = admission

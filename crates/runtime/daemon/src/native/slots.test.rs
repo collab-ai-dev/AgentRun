@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_identity::{BackendId, BackendKind, SandboxId};
-use agentrun_net::{HubTables, Ipam};
+use agentrun_net::{Halved, HubTables, Ipam, Remnant};
 use agentrun_node::StandingSlot;
 
 use super::SlotBook;
@@ -221,11 +221,21 @@ fn a_sweep_pass_is_due_for_aged_generations_and_a_failed_one_puts_them_back() {
     }
     let generations = book.sweep_due().unwrap();
     assert_eq!(generations.len(), 1);
-    book.swept(&generations, false);
+    book.pass_ended(&Halved {
+        done: Vec::new(),
+        alone: Vec::new(),
+        again: generations.clone(),
+    });
     assert_eq!(book.sweeping(), 1, "a failed pass puts them back");
     book.book.lock().pool_spent = true;
+    assert!(book.sweep_due().is_none(), "and not for the next moment");
+    std::thread::sleep(agentrun_net::SWEEP_RETRY);
     let generations = book.sweep_due().unwrap();
-    book.swept(&generations, true);
+    book.pass_ended(&Halved {
+        done: generations,
+        alone: Vec::new(),
+        again: Vec::new(),
+    });
     assert_eq!(book.sweeping(), 0);
 }
 
@@ -732,4 +742,18 @@ fn a_standing_slot_of_another_plan_is_destroyed() {
     let next = next_book(dir.path(), &kernel);
     let taken = next.take_over(&standing);
     assert_eq!((taken.held, taken.doomed, taken.strays), (0, 1, 0));
+}
+
+#[test]
+fn a_start_whose_purge_meets_an_entry_that_stays_holds_back_what_it_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let (book, kernel) = book(dir.path(), 0, 4, 1);
+    let address: std::net::Ipv4Addr = "10.240.0.3".parse().unwrap();
+    let stuck = [Remnant::Zone(1), Remnant::Source(address.into())];
+    kernel.state.lock().stuck.extend(stuck);
+    crate::native::purge_stale(&book, &kernel).unwrap();
+    assert_eq!(book.set_apart(), 2);
+    let given = book.claim(sandbox(0), 1, Instant::now()).unwrap();
+    assert_ne!(given.generation.zone.get(), 1);
+    assert_ne!(given.generation.transit_v4, Some(address));
 }

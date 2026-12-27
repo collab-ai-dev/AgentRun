@@ -337,6 +337,25 @@ if [ "${os}" = Linux ]; then
         fi
     done
 
+    # The connection tracking table: 512 entries for each network slot of the node's default 4,096.
+    # 0 is no limit. A module that is not loaded has no setting yet.
+    tracked=$(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || true)
+    if ! [[ "${tracked}" =~ ^[0-9]+$ ]]; then
+        record WARN net.netfilter.nf_conntrack_max "unreadable: nf_conntrack is not loaded (agentrund --setup-host loads it at boot and sets it)"
+    elif [ "${tracked}" -ne 0 ] && [ "${tracked}" -lt 2097152 ]; then
+        record WARN net.netfilter.nf_conntrack_max "${tracked} is below 2097152, 512 for each of 4,096 network slots: past it the kernel drops new connections of every guest (agentrund --setup-host sets what the node's own slots need)"
+    else
+        record PASS net.netfilter.nf_conntrack_max "${tracked}"
+    fi
+
+    # A mode, not an amount: 1 lets a new connection take the port of a closed one.
+    reuse=$(cat /proc/sys/net/ipv4/tcp_tw_reuse 2>/dev/null || true)
+    if [ "${reuse}" = 1 ]; then
+        record PASS net.ipv4.tcp_tw_reuse "${reuse}"
+    else
+        record WARN net.ipv4.tcp_tw_reuse "${reuse:-unreadable}, not 1: all guests of the host together open about 470 connections a second to one address and port (agentrund --setup-host sets it)"
+    fi
+
     # The ublk device limit: every served disk and memory device of a restore burst is one.
     recommended_ublks=8192
     ublks_max=$(cat /sys/module/ublk_drv/parameters/ublks_max 2>/dev/null || true)

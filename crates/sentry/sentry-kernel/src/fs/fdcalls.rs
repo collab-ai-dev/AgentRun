@@ -48,7 +48,7 @@ fn dup_to(ctx: &mut ThreadContext, old: u32, new: u32, cloexec: bool) -> SysResu
     // The table borrowed: no count of it; the looked-up file moves into the entry.
     let table = fd::table_ref(ctx);
     let owner = table.owner();
-    let replaced = table.set(new as i32, file, cloexec);
+    let replaced = table.set(new as i32, file, cloexec)?;
     if let Some(old) = replaced {
         fd::release_locks(&ctx.kernel, owner, &old.file);
         fd::end_dropped(&ctx.kernel, &ctx.process, old.file);

@@ -20,15 +20,13 @@ use super::{InMsg, NetNamespace, OutMsg, namespace_of};
 use crate::context::ThreadContext;
 use crate::fs::fd::{self as fds, FileKind, OpenFile, OpenFileInit};
 use crate::fs::types::FileId;
+use crate::io::ready::{ReadyWait, look_at};
 use crate::io::user::Ranges;
-use crate::platform::{
-    Errno, Host, HostFd, POLLERR, POLLIN, POLLOUT, PollEntry, SysResult, monotonic_ns,
-};
+use crate::platform::{Errno, Host, HostFd, POLLERR, POLLIN, POLLOUT, SysResult, monotonic_ns};
 use crate::refusal::RefusalKind;
 use crate::signals::{self, SI_USER, SIGPIPE, SigInfo};
 use crate::task::cred::{CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN, CAP_SYS_RESOURCE};
 use crate::task::rlimit::RLIMIT_NOFILE;
-use crate::wait::{Deadline, WaitEnd, Watch};
 
 const O_RDWR: u32 = 2;
 const O_NONBLOCK: u32 = 0o4000;
@@ -127,11 +125,16 @@ impl Deref for Sock<'_> {
 /// kernel `ENOTSOCK`.
 fn lookup(ctx: &mut ThreadContext, fd: i32) -> SysResult<(Arc<OpenFile>, i32)> {
     let file = fds::file(ctx, fd)?;
+    let raw = raw_socket(&file)?;
+    Ok((file, raw))
+}
+
+/// The guest kernel's number of an open socket; `ENOTSOCK` for any other file.
+fn raw_socket(file: &OpenFile) -> SysResult<i32> {
     if file.kind != FileKind::Socket || file.is_path() {
         return Err(Errno::ENOTSOCK);
     }
-    let raw = file.raw().ok_or(Errno::ENOTSOCK)?;
-    Ok((file, raw))
+    file.raw().ok_or(Errno::ENOTSOCK)
 }
 
 fn sock<'a>(ctx: &ThreadContext, file: &'a OpenFile, raw: i32) -> Sock<'a> {
@@ -217,38 +220,66 @@ fn registered(
 
 // ---- Waits.
 
-/// A blocking wait on one poll entry of a socket: with no timeout an interrupt answers
-/// `ERESTARTSYS`; with one it answers `EINTR`, and expiry `EAGAIN`.
-fn wait_for(
-    ctx: &ThreadContext,
-    raw: i32,
-    events: i16,
-    timeout: Option<Timeout>,
-) -> SysResult<i16> {
-    let deadline = match timeout {
-        None => None,
-        Some(Timeout::Now) => return Err(Errno::EAGAIN),
-        Some(Timeout::After(ns)) => Some(Deadline {
-            at_ns: monotonic_ns(&**ctx.host()).saturating_add(ns),
-            slack: false,
-        }),
-    };
-    let mut fds = vec![PollEntry {
-        fd: raw,
-        events,
-        revents: 0,
-    }];
-    let got = ctx
-        .thread
-        .block_until(ctx.host(), deadline, Watch::Fds(&mut fds), |seen| {
-            seen.first().map(|e| e.revents).filter(|&r| r != 0)
-        });
-    match got {
-        Ok(r) => Ok(r),
-        Err(WaitEnd::Interrupted) if timeout.is_some() => Err(Errno::EINTR),
-        Err(WaitEnd::Interrupted) => Err(Errno::ERESTARTSYS),
-        Err(WaitEnd::Timeout) => Err(Errno::EAGAIN),
-        Err(WaitEnd::Error(e)) => Err(e),
+/// Whose the `POLLERR` of a socket is: true for an error of the socket itself, which the next
+/// call answers once, false for an entry of its error queue alone, which is the program's to read
+/// and ends no call. Asked after a look that saw it.
+fn error_is_the_sockets(ctx: &ThreadContext, s: &Socket, raw: i32) -> bool {
+    if !s.kind.is_tcp() {
+        return true;
+    }
+    let host = ctx.host();
+    // The count takes the socket's lock: what was under way when the look was made is done.
+    let _ = host.io_fionread(raw);
+    let mut state = [0u8; 1];
+    let closed = host
+        .net_getsockopt(raw, IPPROTO_TCP, TCP_INFO, &mut state)
+        .is_ok()
+        && state[0] == TCP_CLOSE;
+    if closed {
+        return true;
+    }
+    if s.refusal_queued.load(Ordering::Acquire) {
+        return false;
+    }
+    // An open connection has an error of its own only where the program asked for ICMP reports.
+    [(IPPROTO_IP, IP_RECVERR), (IPPROTO_IPV6, IPV6_RECVERR)]
+        .into_iter()
+        .any(|(level, name)| {
+            let mut asked = [0u8; 4];
+            host.net_getsockopt(raw, level, name, &mut asked).is_ok() && asked != [0; 4]
+        })
+}
+
+/// Whether a socket has an error now: one poll that does not wait, and where that says so a look
+/// at whose it is. A socket with no record of the sentry's is taken at the poll's word.
+pub(crate) fn reports_error(ctx: &ThreadContext, s: Option<&Socket>, raw: i32) -> bool {
+    look_at(ctx, raw, POLLOUT) & POLLERR != 0 && s.is_none_or(|s| error_is_the_sockets(ctx, s, raw))
+}
+
+/// Whether a TCP receive that has a part of what it wants receives again: where bytes wait or the
+/// stream has ended, since neither can take the socket's error, which the guest kernel tells
+/// once. Where that error waits, or the wait ends, the part is the answer and the error the next
+/// call's.
+fn stream_goes_on(ctx: &ThreadContext, s: &Socket, raw: i32, ready: &mut ReadyWait) -> bool {
+    loop {
+        let found = ready.found();
+        if found != 0 && found & POLLERR == 0 {
+            return true;
+        }
+        // The guest kernel hands bytes out before the error.
+        if ctx.host().io_fionread(raw).is_ok_and(|bytes| bytes != 0) {
+            return true;
+        }
+        if found & POLLERR != 0 && error_is_the_sockets(ctx, s, raw) {
+            return false;
+        }
+        // Readable with no byte and no error: the end.
+        if found & POLLIN != 0 {
+            return true;
+        }
+        if ready.wait(ctx, raw, || s.rcvtimeo()).is_err() {
+            return false;
+        }
     }
 }
 
@@ -696,19 +727,26 @@ pub fn connect(ctx: &mut ThreadContext) -> SysResult<u64> {
         }
         _ => {
             let blocking = !nonblocking(&file);
-            match host.net_connect(raw, &a) {
-                Err(e) if blocking && (e == Errno::EINPROGRESS || e == Errno::EALREADY) => {
-                    match wait_for(ctx, raw, POLLOUT, s.sndtimeo()) {
-                        Err(e) if e == Errno::EAGAIN => return Err(Errno::EINPROGRESS),
-                        r => r?,
-                    };
-                    match host.net_connect(raw, &a) {
-                        Err(e) if e == Errno::EISCONN => Ok(0),
-                        r => r.map(|()| 0),
+            let mut ready = ReadyWait::of_socket(POLLOUT);
+            let mut waited = false;
+            let answer = loop {
+                match host.net_connect(raw, &a) {
+                    Err(e) if blocking && (e == Errno::EINPROGRESS || e == Errno::EALREADY) => {
+                        match ready.wait(ctx, raw, || s.sndtimeo()) {
+                            Err(e) if e == Errno::EAGAIN => break Err(Errno::EINPROGRESS),
+                            r => r?,
+                        }
+                        waited = true;
                     }
+                    Err(e) if waited && e == Errno::EISCONN => break Ok(0),
+                    r => break r.map(|()| 0),
                 }
-                r => r.map(|()| 0),
+            };
+            // The error is taken: what the socket still reports is the report behind it.
+            if answer.is_err() && s.kind.is_tcp() && look_at(ctx, raw, POLLOUT) & POLLERR != 0 {
+                s.refusal_queued.store(true, Ordering::Release);
             }
+            answer
         }
     }
 }
@@ -760,9 +798,6 @@ pub fn accept(ctx: &mut ThreadContext) -> SysResult<u64> {
 /// `accept4`.
 pub fn accept4(ctx: &mut ThreadContext) -> SysResult<u64> {
     let flags = ctx.arg_i32(3);
-    if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
-        return Err(Errno::EINVAL);
-    }
     accept_with(ctx, flags)
 }
 
@@ -770,10 +805,17 @@ fn accept_with(ctx: &mut ThreadContext, flags: i32) -> SysResult<u64> {
     let fd = ctx.arg_i32(0);
     let addr_ptr = ctx.arg(1);
     let len_ptr = ctx.arg(2);
-    let (file, raw) = lookup(ctx, fd)?;
+    let file = fds::file(ctx, fd)?;
+    if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    // The number comes before the connection: a full table leaves the connection in the queue.
+    let number = fds::hold_number(ctx)?;
+    let raw = raw_socket(&file)?;
     let s = sock(ctx, &file, raw);
     let host = Arc::clone(ctx.host());
     let listener = s.state.lock().listener.as_ref().map(|(_, l)| Arc::clone(l));
+    let mut ready = ReadyWait::of_socket(POLLIN);
     let (newfd, peer_addr, taken) = loop {
         let got = match &listener {
             Some(l) => {
@@ -784,7 +826,7 @@ fn accept_with(ctx: &mut ThreadContext, flags: i32) -> SysResult<u64> {
         };
         match got {
             Err(e) if e == Errno::EAGAIN && !nonblocking(&file) => {
-                wait_for(ctx, raw, POLLIN, s.rcvtimeo())?;
+                ready.wait(ctx, raw, || s.rcvtimeo())?;
             }
             r => break r?,
         }
@@ -823,8 +865,8 @@ fn accept_with(ctx: &mut ThreadContext, flags: i32) -> SysResult<u64> {
     let shown = tenant_addr(ctx, &s, &peer_addr);
     drop(s);
     // The peer's name is written now, before the install, as Linux copies it before
-    // `fd_install`: on a fault the accepted descriptor closes as `real` drops, no number is
-    // taken, and the call answers `EFAULT`. A write that landed at the thread's return would
+    // `fd_install`: on a fault the accepted descriptor closes as `real` drops, its number goes
+    // back, and the call answers `EFAULT`. A write that landed at the thread's return would
     // fault only after the number was installed, leaving it to no one.
     if addr_ptr != 0 {
         let len = read_i32(ctx, len_ptr)?;
@@ -834,7 +876,7 @@ fn accept_with(ctx: &mut ThreadContext, flags: i32) -> SysResult<u64> {
         put_name(ctx, addr_ptr, len_ptr, len, &shown)?;
     }
     let file = new_file(real, new, flags);
-    let n = fds::install(ctx, file, 0, flags & SOCK_CLOEXEC != 0)?;
+    let n = fds::install_held(ctx, number, file, flags & SOCK_CLOEXEC != 0)?;
     Ok(n as u64)
 }
 
@@ -1648,6 +1690,7 @@ fn send_one(
     };
     let blocking = !nonblocking(file) && flags & MSG_DONTWAIT == 0;
     let guest_flags = (flags & !(MSG_NOSIGNAL | MSG_DONTWAIT)) | MSG_DONTWAIT | MSG_NOSIGNAL;
+    let mut ready = ReadyWait::of_socket(POLLOUT);
     let mut sent = 0u64;
     let mut at = 0usize;
     // The error of the send the enter already made answers the first send: a socket reports a
@@ -1702,11 +1745,15 @@ fn send_one(
                 }
                 // A send that moved bytes looks at its socket before it goes on: its error stays
                 // for the next call.
-                if socket_reports_error(ctx, raw) {
+                if reports_error(ctx, Some(&s), raw) {
                     break Ok(());
                 }
                 if crate::io::rw::fatal_pending(ctx) {
                     break Ok(());
+                }
+                // A Unix stream counts its timeout for each part, TCP for the call.
+                if s.kind.is_unix_stream() {
+                    ready.restart();
                 }
                 if !direct && at >= piece.len() {
                     match out.piece(ctx, sent, SEND_PIECE) {
@@ -1721,12 +1768,12 @@ fn send_one(
             }
             // `EINPROGRESS` is a Fast Open connect that has not finished.
             Err(e) if (e == Errno::EAGAIN || e == Errno::EINPROGRESS) && blocking => {
-                if let Err(w) = wait_for(ctx, raw, POLLOUT, s.sndtimeo()) {
+                if let Err(w) = ready.wait(ctx, raw, || s.sndtimeo()) {
                     break Err(w);
                 }
                 // A send that moved bytes and then waited for room looks again: an error that
                 // came in the wait (a reset) stays for the next call.
-                if sent > 0 && socket_reports_error(ctx, raw) {
+                if sent > 0 && reports_error(ctx, Some(&s), raw) {
                     break Ok(());
                 }
             }
@@ -1755,16 +1802,6 @@ fn send_one(
             Err(e)
         }
     }
-}
-
-/// Whether a socket reports an error now: one poll that does not wait.
-fn socket_reports_error(ctx: &ThreadContext, raw: i32) -> bool {
-    let mut e = [PollEntry {
-        fd: raw,
-        events: POLLOUT,
-        revents: 0,
-    }];
-    ctx.host().poll(&mut e, Some(0)).is_ok() && e[0].revents & POLLERR != 0
 }
 
 type GuestControl = (Vec<u8>, Vec<HostFd>, Vec<Key>);
@@ -2392,8 +2429,11 @@ fn recv_into(
     } else {
         guest_room
     };
-    let stream_all =
-        flags & MSG_WAITALL != 0 && blocking && (s.kind.is_unix_stream() || s.kind.is_tcp());
+    // A receive that takes nothing would be given the same bytes again: it answers those there are.
+    let stream_all = flags & MSG_WAITALL != 0
+        && flags & MSG_PEEK == 0
+        && blocking
+        && (s.kind.is_unix_stream() || s.kind.is_tcp());
     // The pages take the bytes when the request fits the space's one request.
     let direct = into.filter(|r| {
         want as u64 <= IO_MAX_BYTES && r.iter().filter(|r| r.1 > 0).count() <= IO_MAX_RANGES
@@ -2402,6 +2442,7 @@ fn recv_into(
     let mut landed = 0usize;
     let mut first: Option<(usize, InMsg)> = None;
     let mut standing = ctx.carry.standing_error.take();
+    let mut ready = ReadyWait::of_socket(POLLIN);
     loop {
         let moved = data.len() + landed;
         let got = match standing.take() {
@@ -2427,12 +2468,22 @@ fn recv_into(
                 if !stream_all || end || data.len() + landed >= want {
                     break;
                 }
+                ready.took();
+                if s.kind.is_tcp() && !stream_goes_on(ctx, &s, raw, &mut ready) {
+                    break;
+                }
             }
             Err(e) if e == Errno::EAGAIN && blocking => {
                 if s.kind.ty == SOCK_DGRAM && s.shut_read.load(Ordering::Acquire) {
                     break;
                 }
-                if let Err(w) = wait_for(ctx, raw, POLLIN, s.rcvtimeo()) {
+                if first.is_some() && s.kind.is_tcp() {
+                    // Another receive took the bytes this one was told of.
+                    ready.took();
+                    if !stream_goes_on(ctx, &s, raw, &mut ready) {
+                        break;
+                    }
+                } else if let Err(w) = ready.wait(ctx, raw, || s.rcvtimeo()) {
                     if first.is_some() {
                         break;
                     }

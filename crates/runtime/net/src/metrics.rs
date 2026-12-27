@@ -2,6 +2,7 @@
 
 use agentrun_metrics::{Collection, Counter, Gauge, LabelSet};
 
+use crate::conntrack::TableFill;
 use crate::ipam::IpamCounts;
 use crate::stock::SlotStock;
 
@@ -50,6 +51,26 @@ pub enum AdmissionOutcome {
     Retired,
 }
 
+/// A connection tracking table of the host.
+#[derive(Clone, Copy, Debug, LabelSet)]
+#[label(name = "table")]
+pub enum ConnectionTable {
+    /// The hub's: every guest's flows.
+    Hub,
+    /// The root namespace's: those the egress workers carry on.
+    Root,
+}
+
+/// What a guest's refused flow would have been.
+#[derive(Clone, Copy, Debug, LabelSet)]
+#[label(name = "protocol")]
+pub enum RefusedFlow {
+    /// A TCP connection.
+    Tcp,
+    /// A flow of any other protocol.
+    Datagrams,
+}
+
 /// The native network's families.
 #[derive(Debug, Collection)]
 #[metrics(prefix = "agentrun_")]
@@ -72,6 +93,16 @@ pub struct NetMetrics {
     native_slot_stock_doomed: Gauge,
     /// Retired generations waiting for the sweep.
     native_sweep_waiting: Gauge,
+    /// Generations, zones and subnets with an object in the kernel that no sweep deleted.
+    native_sweep_apart: Gauge,
+    /// Entries of the connection tracking tables.
+    native_conntrack_entries: Gauge<ConnectionTable, { ConnectionTable::CARDINALITY }>,
+    /// The most entries each table holds; 0 where nothing bounds it.
+    native_conntrack_maximum: Gauge,
+    /// Packets that would have opened a flow past their guest's rate.
+    native_flows_refused_total: Counter<RefusedFlow, { RefusedFlow::CARDINALITY }>,
+    /// Entries deleted from the hub's table because it filled.
+    native_conntrack_trimmed_total: Counter,
 }
 
 /// The process's native network families.
@@ -112,6 +143,35 @@ impl NetMetrics {
             }
         }
         self.native_sweep_waiting.set(gauge(counts.sweeping));
+        self.native_sweep_apart.set(gauge(counts.apart));
+    }
+
+    /// Records how full the connection tracking tables are.
+    pub fn connections(&self, fill: &TableFill, root_entries: Option<u64>) {
+        self.native_conntrack_entries
+            .with(ConnectionTable::Hub)
+            .set(gauge(fill.entries));
+        if let Some(entries) = root_entries {
+            self.native_conntrack_entries
+                .with(ConnectionTable::Root)
+                .set(gauge(entries));
+        }
+        self.native_conntrack_maximum.set(gauge(fill.maximum));
+    }
+
+    /// Counts the flows refused since the last look.
+    pub fn refused_flows(&self, tcp: u64, datagrams: u64) {
+        self.native_flows_refused_total
+            .with(RefusedFlow::Tcp)
+            .add(tcp);
+        self.native_flows_refused_total
+            .with(RefusedFlow::Datagrams)
+            .add(datagrams);
+    }
+
+    /// Counts the entries a trim deleted.
+    pub fn trimmed(&self, entries: u64) {
+        self.native_conntrack_trimmed_total.add(entries);
     }
 
     /// Counts an answer of the serving end.

@@ -145,7 +145,9 @@ file IDs, attributes and listing cookies are functions of the image. Bounds: a c
 most 1 MiB (the mounts' `rsize`), a reply of at most 1 MiB + 4,096 bytes. `FSINFO` answers the properties `LINK`, `SYMLINK`
 and `HOMOGENEOUS`; the MOUNT program serves `NULL`, `MNT`, `UMNT`, `UMNTALL` and `EXPORT`. **Two nodes with the same image answer the same handles**, so a guest's open
 files, mappings and listings stay valid across a pause, a resume and a move. Each connection has at most 4 requests
-in flight; reads run on the blocking pool, 4 in the process and 2 per execution. The connection sets `TCP_NODELAY`,
+in flight; reads run on the blocking pool, 4 in the process. An execution has at most 2 requests that read or whose
+reply is not written to its guest yet, so a guest that takes no reply holds up its own reads and no other guest's, and at
+most 2 replies of it (1 MiB each) exist. The requests and their replies end with their connection. The connection sets `TCP_NODELAY`,
 and each reply leaves with its record marker in one vectored write: a marker sent alone is a small segment the host
 holds until the guest acknowledges the one before, and a guest delays that acknowledgement.
 

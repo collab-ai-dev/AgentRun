@@ -76,6 +76,11 @@ pub const SO_SNDTIMEO_NEW: i32 = 67;
 pub const SO_DETACH_REUSEPORT_BPF: i32 = 68;
 pub const SO_PREFER_BUSY_POLL: i32 = 69;
 
+pub const TCP_INFO: i32 = 11;
+/// The state of `TCP_INFO`'s first byte in which a connection has ended or was never made.
+pub const TCP_CLOSE: u8 = 7;
+pub const IP_RECVERR: i32 = 11;
+pub const IPV6_RECVERR: i32 = 25;
 pub const TCP_REPAIR: i32 = 19;
 pub const TCP_ULP: i32 = 31;
 

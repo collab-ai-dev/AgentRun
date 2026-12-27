@@ -10,6 +10,7 @@ mod digest;
 mod epoch;
 mod error;
 mod exchange;
+mod flows;
 mod hub;
 mod ipam;
 mod joined;
@@ -32,10 +33,11 @@ pub use admission::{
     LinkCounters, NamespaceIdentity, listener_address, same_key,
 };
 pub use conntrack::{
-    CtEntry, DumpPlan, IPCTNL_MSG_CT_DELETE, IPCTNL_MSG_CT_GET, IPCTNL_MSG_CT_NEW, IPPROTO_TCP,
-    IPPROTO_UDP, SOCK_DESTROY, SOCK_DIAG_BY_FAMILY, SockEntry, TableShape, ct_delete_request,
-    ct_dump_request, ipv4_dump_plan, ipv6_dump_plan, parse_ct_entry, parse_sock_entry,
-    parse_sock_entry_of, sock_destroy_request, sock_dump_request, sock_dump_request_of,
+    CtEntry, CtZones, DumpPlan, IPCTNL_MSG_CT_DELETE, IPCTNL_MSG_CT_GET, IPCTNL_MSG_CT_GET_STATS,
+    IPCTNL_MSG_CT_NEW, IPPROTO_TCP, IPPROTO_UDP, SOCK_DESTROY, SOCK_DIAG_BY_FAMILY, SockEntry,
+    TableFill, TableShape, ct_delete_request, ct_dump_request, ct_stats_request, ipv4_dump_plan,
+    ipv6_dump_plan, parse_ct_entry, parse_ct_stats, parse_sock_entry, parse_sock_entry_of,
+    sock_destroy_request, sock_dump_request, sock_dump_request_of,
 };
 pub use deny::{deny_set_from_files, read_list};
 pub use digest::{
@@ -43,6 +45,10 @@ pub use digest::{
 };
 pub use epoch::{DiagSockets, EpochProof, EpochSockets, Leftover, host_marks, sweep_epoch};
 pub use error::{NetError, Result};
+pub use flows::{
+    HubLook, TRIM_KEEPS, TRIM_WAIT, TRIM_WAIT_MOST, TrimPace, Trimmed, look_at_hub, surplus_of,
+    trim_hub,
+};
 pub use hub::{
     DirectSelector, GATEWAY_MAC, GUEST_MAC, GuestLink, HUB_TABLE, HubLimits, HubSettings,
     HubTables, LISTENER4, LISTENER6, MAX_DIRECT_PORTS, MAX_DIRECT_SELECTORS, STEER_TABLE,
@@ -65,7 +71,10 @@ pub use marks::{
     GenerationMark, LOCAL_UDP, LedgerState, MarkLedger, MarkRange, NetworkEpoch, RESERVATION_BLOCK,
     Take, Zone,
 };
-pub use metrics::{AdmissionOutcome, IpamFamily, IpamSlot, IpamState, NET_METRICS, NetMetrics};
+pub use metrics::{
+    AdmissionOutcome, ConnectionTable, IpamFamily, IpamSlot, IpamState, NET_METRICS, NetMetrics,
+    RefusedFlow,
+};
 pub use names::{
     CLAIM_TABLE_PREFIX, HostNames, HubTag, IFNAME_MAX, IfName, LOOPBACK, POLICY_TABLE_PREFIX,
     STEER, UPLINK_HUB,
@@ -84,4 +93,7 @@ pub use stock::{
     DESTROY_PACE, DESTROY_URGENT, RELEASE_READY, ReleaseTicket, SLOW_BUILD, START_QUIET, SlotStock,
     StockSettings, TARGET_RELAX, Work,
 };
-pub use sweep::{Purge, SWEEP_AGE, SWEEP_BATCH, SWEEP_RETRY, SweepPass, pass_due};
+pub use sweep::{
+    Halved, Purge, Purged, Refusal, Remnant, SWEEP_AGE, SWEEP_APART, SWEEP_BATCH, SWEEP_RETRY,
+    SWEEP_RETRY_MOST, SweepPass, in_halves, pass_due,
+};

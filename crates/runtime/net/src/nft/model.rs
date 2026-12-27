@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::nft::expr::{Expr, Verdict, encode_value};
+use crate::nft::expr::{Expr, NFT_OBJECT_COUNTER, Verdict, encode_value};
 use crate::nft::netlink::{
     Attrs, NFNL_SUBSYS_NFTABLES, NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, NLM_F_REQUEST, message,
 };
@@ -29,6 +29,10 @@ pub const MSG_NEWSETELEM: u16 = 12;
 pub const MSG_GETSETELEM: u16 = 13;
 /// `NFT_MSG_DELSETELEM`.
 pub const MSG_DELSETELEM: u16 = 14;
+/// `NFT_MSG_NEWOBJ`.
+pub const MSG_NEWOBJ: u16 = 18;
+/// `NFT_MSG_GETOBJ`.
+pub const MSG_GETOBJ: u16 = 19;
 /// `NFT_MSG_DESTROYCHAIN` (Linux 6.3).
 pub const MSG_DESTROYCHAIN: u16 = 27;
 /// `NFT_MSG_DESTROYSETELEM` (Linux 6.3).
@@ -50,6 +54,12 @@ const NFTA_HOOK_DEV: u16 = 3;
 const NFTA_RULE_TABLE: u16 = 1;
 const NFTA_RULE_CHAIN: u16 = 2;
 const NFTA_RULE_EXPRESSIONS: u16 = 4;
+const NFTA_OBJ_TABLE: u16 = 1;
+const NFTA_OBJ_NAME: u16 = 2;
+const NFTA_OBJ_TYPE: u16 = 3;
+const NFTA_OBJ_DATA: u16 = 4;
+const NFTA_COUNTER_BYTES: u16 = 1;
+const NFTA_COUNTER_PACKETS: u16 = 2;
 const NFTA_SET_TABLE: u16 = 1;
 const NFTA_SET_NAME: u16 = 2;
 const NFTA_SET_FLAGS: u16 = 3;
@@ -593,6 +603,13 @@ pub enum Command {
         /// The chain.
         name: String,
     },
+    /// `add counter`: a counter that is there keeps what it counted.
+    AddCounter {
+        /// The table.
+        table: TableRef,
+        /// The counter.
+        name: String,
+    },
     /// `add set` or `add map`.
     AddSet {
         /// The table.
@@ -670,6 +687,7 @@ impl Command {
             Command::DestroyChain { table, name } => {
                 format!("destroy chain {} {name}", table.text())
             }
+            Command::AddCounter { table, name } => format!("add counter {} {name}", table.text()),
             Command::AddSet { table, set } => format!(
                 "add {} {} {} {{ {} }}",
                 if set.is_map() { "map" } else { "set" },
@@ -755,6 +773,17 @@ impl Command {
                     MSG_DESTROYCHAIN
                 };
                 out.push(nft(kind, plain, table.family, &attrs));
+            }
+            Command::AddCounter { table, name } => {
+                let mut attrs = Attrs::new();
+                attrs.strz(NFTA_OBJ_TABLE, &table.name);
+                attrs.strz(NFTA_OBJ_NAME, name);
+                attrs.be32(NFTA_OBJ_TYPE, NFT_OBJECT_COUNTER);
+                attrs.begin(NFTA_OBJ_DATA);
+                attrs.be64(NFTA_COUNTER_BYTES, 0);
+                attrs.be64(NFTA_COUNTER_PACKETS, 0);
+                attrs.end();
+                out.push(nft(MSG_NEWOBJ, create, table.family, &attrs));
             }
             Command::AddSet { table, set } => {
                 out.push(encode_set(table, set, None));
@@ -1079,6 +1108,31 @@ pub fn parse_elements(payload: &[u8]) -> Option<Vec<DumpedElement>> {
         });
     }
     Some(out)
+}
+
+/// The dump request of the named counters of `table`, numbered `sequence`.
+pub fn counters_request(table: &TableRef, sequence: u32) -> Vec<u8> {
+    let mut attrs = Attrs::new();
+    attrs.strz(NFTA_OBJ_TABLE, &table.name);
+    attrs.be32(NFTA_OBJ_TYPE, NFT_OBJECT_COUNTER);
+    let mut out = nft(
+        MSG_GETOBJ,
+        NLM_F_REQUEST | crate::nft::netlink::NLM_F_DUMP,
+        table.family,
+        &attrs,
+    );
+    crate::nft::netlink::set_sequence(&mut out, sequence);
+    out
+}
+
+/// A counter's name and the packets it counted, from the payload of one answer to
+/// [`counters_request`].
+pub fn parse_counter(payload: &[u8]) -> Option<(String, u64)> {
+    use crate::nft::netlink::{attrs, find};
+    let top = attrs(payload.get(4..)?)?;
+    let name = find(&top, NFTA_OBJ_NAME)?.str()?.to_owned();
+    let data = attrs(find(&top, NFTA_OBJ_DATA)?.value)?;
+    Some((name, find(&data, NFTA_COUNTER_PACKETS)?.be64()?))
 }
 
 /// The comment of an element's user data: type-length-value records, the comment's type 0.

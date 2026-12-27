@@ -2,16 +2,19 @@
 //! gateway, served by the worker itself, past every policy.
 //!
 //! Each connection reads record-marked calls of at most 8 KiB and has at most 4 in flight; each
-//! call is answered on the blocking pool, where at most 4 reads run in the process and 2 for one
-//! execution, so a guest that reads hard cannot starve the worker's flows nor another guest's
-//! reads. A reply leaves with its record marker in one write; replies leave in the order they
-//! are ready, which RPC over TCP allows (the xid pairs them). A record past its bound ends the
-//! connection, as does the admission's retirement.
+//! call is answered on the blocking pool, where at most 4 reads run in the process, so a guest
+//! that reads hard cannot starve the worker's flows. One execution has at most 2 calls that read
+//! or whose reply is not written yet: a guest that takes no reply holds up its own reads and
+//! nobody else's, and no more than 2 replies of it exist. A reply leaves with its record marker
+//! in one write; replies leave in the order they are ready, which RPC over TCP allows (the xid
+//! pairs them). A record past its bound ends the connection, as does the admission's retirement;
+//! the calls and their replies end with it.
 
 use std::sync::{Arc, RwLock};
 
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::admission::AdmissionKey;
@@ -24,7 +27,7 @@ use crate::rpc::{RecordReader, denied, parse_call};
 pub const CALLS_PER_CONNECTION: usize = 4;
 /// The reads the process runs at once.
 pub const READS_PER_PROCESS: usize = 4;
-/// The reads one execution runs at once.
+/// The calls of one execution that read, or whose reply its guest did not take yet.
 pub const READS_PER_EXECUTION: usize = 2;
 
 /// The bytes one socket read takes.
@@ -88,7 +91,7 @@ pub struct ExportConnection {
     pub service: Arc<ExportService>,
     /// The admission whose table answers.
     pub key: AdmissionKey,
-    /// The bound of the execution's reads.
+    /// The bound of the execution's reads and of its replies on the way.
     pub execution_reads: Arc<Semaphore>,
     /// Ends the connection.
     pub cut: CancellationToken,
@@ -111,60 +114,61 @@ impl ExportConnection {
     where
         C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (mut reader, mut writer) = tokio::io::split(client);
-        let (replies, mut ready) = mpsc::channel::<Vec<u8>>(CALLS_PER_CONNECTION);
-        let writing = tokio::spawn(async move {
-            while let Some(reply) = ready.recv().await {
-                if writer.write_all(&reply).await.is_err() {
-                    return;
-                }
-            }
-            let _ = writer.shutdown().await;
-        });
-        let in_flight = Arc::new(Semaphore::new(CALLS_PER_CONNECTION));
+        let (mut reader, writer) = tokio::io::split(client);
+        let writer = tokio::sync::Mutex::new(writer);
+        // The calls are this future's own: whoever drops it drops them, their replies and the
+        // socket.
+        let mut calls = FuturesUnordered::new();
         let mut records = RecordReader::default();
         let mut buffer = vec![0u8; READ_BYTES];
         'connection: loop {
-            let read = match reader.read(&mut buffer).await {
-                Ok(0) | Err(_) => break,
-                Ok(read) => read,
-            };
-            records.push(&buffer[..read]);
-            loop {
-                let record = match records.next_record() {
-                    Ok(Some(record)) => record,
+            while calls.len() < CALLS_PER_CONNECTION {
+                match records.next_record() {
+                    Ok(Some(record)) => calls.push(self.call(record, &writer)),
                     Ok(None) => break,
                     Err(_) => break 'connection,
-                };
-                let Ok(permit) = Arc::clone(&in_flight).acquire_owned().await else {
-                    break 'connection;
-                };
-                let service = Arc::clone(&self.service);
-                let execution = Arc::clone(&self.execution_reads);
-                let key = self.key.clone();
-                let replies = replies.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let (Ok(_execution), Ok(_process)) = (
-                        execution.acquire_owned().await,
-                        Arc::clone(&service.reads).acquire_owned().await,
-                    ) else {
-                        return;
-                    };
-                    let answered =
-                        tokio::task::spawn_blocking(move || service.answer(&key, &record)).await;
-                    if let Ok(Some(reply)) = answered {
-                        let _ = replies.send(reply).await;
+                }
+            }
+            tokio::select! {
+                read = reader.read(&mut buffer), if calls.len() < CALLS_PER_CONNECTION => {
+                    match read {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => records.push(&buffer[..read]),
                     }
-                });
+                }
+                Some(()) = calls.next(), if !calls.is_empty() => {}
             }
         }
-        drop(replies);
-        // The calls in flight finish and their replies leave before the writer ends.
-        let _ = Arc::clone(&in_flight)
-            .acquire_many_owned(CALLS_PER_CONNECTION as u32)
-            .await;
-        let _ = writing.await;
+        // The calls that were read are answered before the connection ends.
+        while calls.next().await.is_some() {}
+        let _ = writer.lock().await.shutdown().await;
+    }
+
+    /// Answers one call and writes its reply.
+    async fn call<W>(&self, record: Vec<u8>, writer: &tokio::sync::Mutex<W>)
+    where
+        W: AsyncWrite + Unpin,
+    {
+        // The execution's place first: one that waits for its own guest holds none of the
+        // process's.
+        let (Ok(execution), Ok(process)) = (
+            Arc::clone(&self.execution_reads).acquire_owned().await,
+            Arc::clone(&self.service.reads).acquire_owned().await,
+        ) else {
+            return;
+        };
+        let (service, key) = (Arc::clone(&self.service), self.key.clone());
+        let answered = tokio::task::spawn_blocking(move || {
+            let reply = service.answer(&key, &record);
+            // The process's place is the read's, which goes on where the connection is dropped;
+            // the execution's is the reply's.
+            drop(process);
+            (reply, execution)
+        })
+        .await;
+        if let Ok((Some(reply), _execution)) = answered {
+            let _ = writer.lock().await.write_all(&reply).await;
+        }
     }
 }
 

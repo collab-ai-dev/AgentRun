@@ -152,7 +152,7 @@ fn every_way_out_of_a_number_clears_its_slot_first() {
     let (t, f) = fx.table_with_pages();
     let name = |n: i32, real: i32| {
         let g = fx.regular(real);
-        t.set(n, Arc::clone(&g), false);
+        t.set(n, Arc::clone(&g), false).unwrap();
         assert!(fx.ask(&t, n, &g, Some(real)));
         assert!(matches!(fx.slot(n), Named::File { fd, .. } if fd == real));
         g
@@ -172,7 +172,7 @@ fn every_way_out_of_a_number_clears_its_slot_first() {
         id: FileId::default(),
         object: None,
     });
-    let old = t.set(5, pipe, false);
+    let old = t.set(5, pipe, false).unwrap();
     assert!(old.is_some_and(|e| !e.named()));
     assert_eq!(fx.slot(5), Named::Nothing);
     // `close_range`, close-on-exec and the end of every entry.
@@ -297,16 +297,16 @@ fn a_number_of_a_later_page_maps_it_once() {
     let fx = Fixture::new();
     let (t, _) = fx.table_with_pages();
     let f = fx.regular(140);
-    t.set(1000, Arc::clone(&f), false);
+    t.set(1000, Arc::clone(&f), false).unwrap();
     assert!(fx.ask(&t, 1000, &f, Some(140)));
     assert!(matches!(fx.slot(1000), Named::File { fd: 140, .. }));
     assert_eq!(fx.pages().pages.mapped(), 2);
     fx.pages().fail_more();
     let g = fx.regular(141);
-    t.set(2000, Arc::clone(&g), false);
+    t.set(2000, Arc::clone(&g), false).unwrap();
     assert!(!fx.ask(&t, 2000, &g, Some(141)), "a page that fails to map");
     let h = fx.regular(142);
-    t.set(300_000, Arc::clone(&h), false);
+    t.set(300_000, Arc::clone(&h), false).unwrap();
     assert!(!fx.ask(&t, 300_000, &h, Some(142)), "a number with no slot");
 }
 
@@ -315,7 +315,7 @@ fn a_sink_is_named_by_the_same_store() {
     let fx = Fixture::new();
     let (t, f) = fx.table_with_pages();
     drop(t.remove(0));
-    t.set(0, Arc::clone(&f), false);
+    t.set(0, Arc::clone(&f), false).unwrap();
     assert!(fx.ask(&t, 0, &f, None));
     assert!(matches!(fx.slot(0), Named::Sink { .. }));
     drop(t.remove(0));

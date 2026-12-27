@@ -117,6 +117,8 @@ pub struct NativeSettings {
     pub policy_directory: Option<PathBuf>,
     /// Destinations reached directly, outside egress workers.
     pub trusted_direct: Vec<String>,
+    /// The hub's limits of each guest.
+    pub hub: HubSettings,
     /// Egress workers.
     pub workers: WorkerSettings,
 }
@@ -138,10 +140,37 @@ impl Default for NativeSettings {
             mtu: 1_500,
             policy_directory: None,
             trusted_direct: Vec::new(),
+            hub: HubSettings::default(),
             workers: WorkerSettings::default(),
         }
     }
 }
+
+/// `[network.native.hub]`: what one guest may take of what all guests of the node share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HubSettings {
+    /// New TCP connections a second one guest may open, and as many new flows of every other
+    /// protocol beside them.
+    pub flows_per_second: u64,
+    /// The burst of each of the two.
+    pub flow_burst: u32,
+}
+
+impl Default for HubSettings {
+    fn default() -> Self {
+        HubSettings {
+            flows_per_second: 500,
+            flow_burst: 2_000,
+        }
+    }
+}
+
+/// The connections a worker's listener holds that it did not accept yet.
+const LISTENER_BACKLOG: u64 = 4_096;
+
+/// The seconds of a guest's rate a listener holds beside its burst: how long a worker may be slow.
+const BACKLOG_SECONDS: u64 = 4;
 
 /// `[network.native.workers]`: egress workers.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -155,9 +184,12 @@ pub struct WorkerSettings {
     pub max_executions: u32,
     /// Worker processes.
     pub max_processes: u32,
-    /// Flows of a worker.
+    /// Flows of a worker: half of them in equal parts, one for each of its executions, the rest
+    /// for whichever asks first. An inspected HTTP connection counts twice.
     pub max_flows: u32,
-    /// A worker's memory limit, in MiB.
+    /// Flows of one execution.
+    pub max_flows_per_sandbox: u32,
+    /// A worker's memory limit, in MiB. It holds every flow at its worst.
     pub memory_max_mib: u64,
     /// Empty groups of the active version kept prepared; 0 keeps as many as
     /// `node.max_concurrent_restores` executions fill.
@@ -170,14 +202,51 @@ impl Default for WorkerSettings {
             binary: None,
             max_executions: 50,
             max_processes: 256,
-            max_flows: 8_192,
-            memory_max_mib: 256,
+            max_flows: 12_800,
+            max_flows_per_sandbox: 1_024,
+            memory_max_mib: 2_560,
             spare_groups: 0,
         }
     }
 }
 
+/// What one flow of an egress worker takes of its memory at the worst, in KiB: a relayed
+/// connection whose ends both write little by little and neither reads.
+const FLOW_KIB: u64 = 184;
+
+/// What an egress worker takes beside its flows, in MiB.
+const WORKER_BASE_MIB: u64 = 166;
+
 impl WorkerSettings {
+    fn check(&self, check: &mut Check) {
+        check.at_least(
+            "network.native.workers.max_flows",
+            u64::from(self.max_flows),
+            2 * u64::from(self.max_executions),
+        );
+        check.at_least(
+            "network.native.workers.max_flows_per_sandbox",
+            self.max_flows_per_sandbox,
+            1,
+        );
+        check.at_most(
+            "network.native.workers.max_flows_per_sandbox",
+            self.max_flows_per_sandbox,
+            self.max_flows,
+        );
+        let needed = (u64::from(self.max_flows) * FLOW_KIB).div_ceil(1_024) + WORKER_BASE_MIB;
+        if self.memory_max_mib < needed {
+            check.fail(
+                "network.native.workers.memory_max_mib",
+                format!(
+                    "is at least {needed} for network.native.workers.max_flows = {}: one flow \
+                     takes up to {FLOW_KIB} KiB, and the worker {WORKER_BASE_MIB} MiB beside them",
+                    self.max_flows
+                ),
+            );
+        }
+    }
+
     /// The empty groups kept prepared on a node that admits `max_concurrent_restores`
     /// restores at once: the configured count, else one for every `max_executions` restores.
     pub fn spares(&self, max_concurrent_restores: u64) -> u32 {
@@ -258,6 +327,27 @@ impl NativeSettings {
             }
         }
         check.range("network.native.mtu", self.mtu, MTU_MIN, MTU_MAX);
+        // The kernel refuses a rate of 0, and the hub's whole table with it.
+        check.at_least(
+            "network.native.hub.flows_per_second",
+            self.hub.flows_per_second,
+            1,
+        );
+        check.at_least("network.native.hub.flow_burst", self.hub.flow_burst, 1);
+        let waiting = self
+            .hub
+            .flows_per_second
+            .saturating_mul(BACKLOG_SECONDS)
+            .saturating_add(u64::from(self.hub.flow_burst));
+        if waiting > LISTENER_BACKLOG {
+            check.fail(
+                "network.native.hub.flow_burst",
+                format!(
+                    "with {BACKLOG_SECONDS} seconds of network.native.hub.flows_per_second it is \
+                     {waiting}, and a worker's listener holds {LISTENER_BACKLOG} connections that wait"
+                ),
+            );
+        }
         check.at_least(
             "network.native.workers.max_executions",
             self.workers.max_executions,
@@ -268,16 +358,7 @@ impl NativeSettings {
             self.workers.max_processes,
             1,
         );
-        check.at_least(
-            "network.native.workers.max_flows",
-            self.workers.max_flows,
-            1,
-        );
-        check.at_least(
-            "network.native.workers.memory_max_mib",
-            self.workers.memory_max_mib,
-            1,
-        );
+        self.workers.check(check);
         check.at_most(
             "network.native.workers.spare_groups",
             self.workers.spare_groups,

@@ -822,6 +822,7 @@ dependencies = [
  "agentrun-node-config",
  "ahash",
  "bytes",
+ "futures-util",
  "hex",
  "http",
  "http-body-util",
@@ -1169,6 +1170,7 @@ dependencies = [
  "rustix",
  "sha2 0.10.9",
  "snafu",
+ "socket2",
  "tempfile",
 ]
 

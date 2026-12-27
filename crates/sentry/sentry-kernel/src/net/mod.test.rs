@@ -2207,3 +2207,78 @@ fn a_waitall_receive_keeps_the_part_that_landed_and_puts_the_rest_after_it() {
         assert_eq!(landed, if held { 1 } else { 2 }, "{what}: {requests:?}");
     }
 }
+
+/// A listener on a Unix path with one connection in its queue: the listener's number and its real
+/// descriptor.
+fn listener_with_a_connection(world: &World, ctx: &mut ThreadContext) -> (i32, i32) {
+    let l = socket(ctx, AF_UNIX, SOCK_STREAM, 0).unwrap();
+    let mut name = vec![1, 0];
+    name.extend_from_slice(b"\0full-table");
+    poke(world, ctx, NAME, &name);
+    let len = name.len() as u64;
+    call(ctx, calls::bind, &[l as u64, NAME, len]).unwrap();
+    call(ctx, calls::listen, &[l as u64, 4]).unwrap();
+    let c = socket(ctx, AF_UNIX, SOCK_STREAM, 0).unwrap();
+    call(ctx, calls::connect, &[c as u64, NAME, len]).unwrap();
+    (l, raw_of(ctx, l))
+}
+
+#[test]
+fn an_accept_on_a_full_table_leaves_the_connection_in_the_queue() {
+    use crate::task::rlimit::{RLIMIT_NOFILE, Rlimits};
+    let world = World::new();
+    let mut ctx = world.context();
+    let (l, raw) = listener_with_a_connection(&world, &mut ctx);
+    // The table is full: every number below the limit has a file.
+    let spare = socket(&mut ctx, AF_INET, SOCK_DGRAM, 0).unwrap();
+    let mut limits = Rlimits::default();
+    limits
+        .set(RLIMIT_NOFILE, spare as u64 + 1, spare as u64 + 1)
+        .unwrap();
+    ctx.process.publish_limits(&limits);
+    assert!(!fds::number_free(&mut ctx));
+    // The number of a file that is no socket answers the full table first, a free one `EBADF`,
+    // and a bad flag comes between the two.
+    let args = [l as u64, 0, 0, 0];
+    assert_eq!(call(&mut ctx, calls::accept4, &args), Err(Errno::EMFILE));
+    assert_eq!(
+        call(&mut ctx, calls::accept4, &[l as u64, 0, 0, 1]),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        call(&mut ctx, calls::accept4, &[spare as u64 + 1, 0, 0, 1]),
+        Err(Errno::EBADF)
+    );
+    assert!(world.host.net.accepts().is_empty(), "nothing was taken");
+    fds::close(&mut ctx, spare).unwrap();
+    assert_eq!(call(&mut ctx, calls::accept4, &args), Ok(spare as u64));
+    assert_eq!(world.host.net.accepts().len(), 1);
+    assert_eq!(world.host.net.accepts()[0].0, raw);
+}
+
+#[test]
+fn a_waiting_accept_holds_its_number_until_a_signal_ends_it() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let (l, raw) = listener_with_a_connection(&world, &mut ctx);
+    let first = call(&mut ctx, calls::accept, &[l as u64, 0, 0]).unwrap() as i32;
+    let mut other = ThreadContext::new(
+        Arc::clone(&world.kernel),
+        Arc::clone(&ctx.thread),
+        Arc::clone(&ctx.process),
+        Arc::clone(&ctx.space),
+    );
+    let (told, tells) = std::sync::mpsc::channel();
+    world.host.on_wait(raw, move |_| {
+        let opened = socket(&mut other, AF_INET, SOCK_DGRAM, 0);
+        told.send(opened).unwrap();
+        other.thread.interrupted.store(true, Ordering::SeqCst);
+    });
+    assert_eq!(
+        call(&mut ctx, calls::accept, &[l as u64, 0, 0]),
+        Err(Errno::ERESTARTSYS)
+    );
+    ctx.thread.interrupted.store(false, Ordering::SeqCst);
+    assert_eq!(tells.recv().unwrap(), Ok(first + 2), "past the held number");
+    assert_eq!(socket(&mut ctx, AF_INET, SOCK_DGRAM, 0), Ok(first + 1));
+}

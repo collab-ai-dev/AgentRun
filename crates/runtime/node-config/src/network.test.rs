@@ -28,6 +28,10 @@ fn the_defaults_are_the_documented_ones_and_valid() {
     assert_eq!(n.native.guest_ipv6_cidr, "fd42:7362:6e62:ffff::/126");
     assert_eq!(n.native.dns_resolver.to_string(), "1.1.1.1:53");
     assert_eq!(n.native.mtu, 1_500);
+    assert_eq!(
+        (n.native.hub.flows_per_second, n.native.hub.flow_burst),
+        (500, 2_000)
+    );
     let w = &n.native.workers;
     assert_eq!(w.binary, None);
     assert_eq!(
@@ -35,9 +39,10 @@ fn the_defaults_are_the_documented_ones_and_valid() {
             w.max_executions,
             w.max_processes,
             w.max_flows,
+            w.max_flows_per_sandbox,
             w.memory_max_mib
         ),
-        (50, 256, 8_192, 256)
+        (50, 256, 12_800, 1_024, 2_560)
     );
     assert_eq!(n.serving_threads, 16);
     assert_eq!(n.metrics_listen.to_string(), "127.0.0.1:2676");
@@ -386,4 +391,46 @@ fn the_default_policy_is_an_inline_table_kept_as_written() {
             .as_str(),
         Some("203.0.113.0/24")
     );
+}
+
+#[test]
+fn a_guests_rate_of_new_flows_fits_the_listener_that_takes_them() {
+    let refused = |flows_per_second, flow_burst| {
+        let mut native = native();
+        native.hub = HubSettings {
+            flows_per_second,
+            flow_burst,
+        };
+        keys(|c| native.check(c))
+    };
+    assert!(refused(500, 2_000).is_empty());
+    assert!(refused(512, 2_048).is_empty(), "4,096 exactly");
+    assert_eq!(refused(512, 2_049), ["network.native.hub.flow_burst"]);
+    assert_eq!(refused(0, 1), ["network.native.hub.flows_per_second"]);
+    assert_eq!(refused(1, 0), ["network.native.hub.flow_burst"]);
+    assert_eq!(refused(u64::MAX, 1), ["network.native.hub.flow_burst"]);
+}
+
+#[test]
+fn a_workers_flows_fit_its_memory_and_leave_every_execution_a_part() {
+    let refused = |max_flows, max_flows_per_sandbox, memory_max_mib| {
+        let mut native = native();
+        native.workers.max_flows = max_flows;
+        native.workers.max_flows_per_sandbox = max_flows_per_sandbox;
+        native.workers.memory_max_mib = memory_max_mib;
+        keys(|c| native.check(c))
+    };
+    assert!(refused(12_800, 1_024, 2_466).is_empty());
+    let memory = "network.native.workers.memory_max_mib";
+    assert_eq!(refused(12_800, 1_024, 2_465), [memory]);
+    assert_eq!(refused(8_192, 1_024, 256), [memory]);
+    assert!(refused(384, 96, 256).is_empty());
+    assert!(
+        refused(100, 100, 256).is_empty(),
+        "two flows for each of 50"
+    );
+    assert_eq!(refused(99, 99, 256), ["network.native.workers.max_flows"]);
+    let sandbox = "network.native.workers.max_flows_per_sandbox";
+    assert_eq!(refused(384, 385, 256), [sandbox]);
+    assert_eq!(refused(384, 0, 256), [sandbox]);
 }

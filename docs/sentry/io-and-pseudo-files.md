@@ -100,7 +100,8 @@ call checks step 7 against the total.
 ([platform.md](platform.md#io-that-moves-once)): first the carried call, then I/O requests. For a carried call on a non-blocking
 descriptor `EAGAIN` passes to the application; on a blocking one every error comes back to the sentry as the answer of its first
 request. A read or write of no bytes still reaches the descriptor. A blocking socket read waits under `SO_RCVTIMEO`: the time's end
-answers `EAGAIN`, a signal `ERESTARTSYS` (`EINTR` when a timeout is set).
+answers `EAGAIN`, a signal `ERESTARTSYS` (`EINTR` when a timeout is set). An unread entry of the socket's error queue does not keep
+the read or a write awake ([network-and-ipc.md](network-and-ipc.md#connect-accept-send-and-receive)).
 
 2. **eventfd and timerfd counts** are carried at the enter; after the enter's `EAGAIN` on a blocking descriptor the sentry copies. Any
 other error of the enter's call is the answer: the guest took the count before it failed.
@@ -137,7 +138,7 @@ moved**, as the kernel's one send answers the part and leaves the closed stream 
 | A blocking `write` of one range to a socket is carried as `sendto` with `MSG_DONTWAIT` and `MSG_NOSIGNAL`, with the whole length as its least count ([platform.md](platform.md#carried-calls)) | The application takes the count only when whole; a part, or `EAGAIN`, comes back to the sentry, which goes on from the bytes that moved. Evidence (sandbox-lab): historical measurement (M-202) |
 | A Unix socket that is not a byte stream, or that the sentry did not make, keeps the plain write | The kernel's write ends a record on a sequenced-packet socket; a send with these flags does not |
 | The rest of a write that the enter began goes only to the open file that the enter wrote to: the file whose real descriptor has the number the thread holds since it armed the call | The kernel's write holds its file for the whole call. When the number names another file or none, or the socket must now carry its sender, the write ends with the bytes that moved |
-| Before each further step of a send that moved bytes, the sentry polls the socket for `POLLOUT` with no wait; `POLLERR` ends the send with its bytes. The wait for room reports the same | A second send would take the socket's error, and the next call would meet `EPIPE` with a signal where Linux answers the error once |
+| Before each further step of a send that moved bytes, the sentry polls the socket for `POLLOUT` with no wait; `POLLERR` that is the socket's own error, and no unread entry of its error queue, ends the send with its bytes. So does the look after a wait for room | A second send would take the socket's error, and the next call would meet `EPIPE` with a signal where Linux answers the error once |
 | A wait for room runs under `SO_SNDTIMEO`; `EAGAIN` and `EINPROGRESS` (a deferred TCP Fast Open connect) both wait | As the kernel's send |
 | A first send whose buffer faults asks the protocol (`SO_PROTOCOL`) of an `AF_INET` or `AF_INET6` socket: a UDP datagram of `AF_INET`, or an ICMP echo (ICMP over `AF_INET`, ICMPv6 over `AF_INET6`), above 65,535 bytes answers `EMSGSIZE`; an ICMP echo shorter than its 8-byte header `EINVAL`; every other case `EFAULT` | The kernel checks the length before it reads the buffer; the switcher reads the pages first |
 
@@ -367,7 +368,7 @@ on either side.
 
 | Input | Output | What moves the bytes |
 |---|---|---|
-| Real | Real, not a netlink socket, its peer wants no sender's identity | **The guest's `splice`** with `SPLICE_F_NONBLOCK`, bounded by `RLIMIT_FSIZE` of a regular output. The guest refuses a pair with no pipe (`EINVAL`) and an eventfd output. `EAGAIN` on a blocking call polls both sides once and waits on the one not ready; both ready and still no room: an interrupt answers `ERESTARTSYS`, else the thread yields and tries again. `EPIPE` raises `SIGPIPE`. The offsets are read before and written back after |
+| Real | Real, not a netlink socket, its peer wants no sender's identity | **The guest's `splice`** with `SPLICE_F_NONBLOCK`, bounded by `RLIMIT_FSIZE` of a regular output. The guest refuses a pair with no pipe (`EINVAL`) and an eventfd output. `EAGAIN` on a blocking call polls both sides once and waits on the one not ready, a socket no longer than its timeout; a side is ready with the wanted event or its end, and an unread entry of a socket's error queue is neither; both ready and still no room: an interrupt answers `ERESTARTSYS`, else the thread yields and tries again. `EPIPE` raises `SIGPIPE`. The offsets are read before and written back after |
 | Pipe or FIFO | `/dev/null`, `zero`, `random`, `urandom` | A plain copy: read the pipe, the device takes every byte |
 | Pipe or FIFO | A terminal; a `/sys` file; a `/proc/sys` file; a netlink socket; a Unix socket whose peer wants the sender's identity | **A copy through `tee`** (below) |
 | Pipe or FIFO | A sentry file that takes no splice, or any of these outputs with `O_APPEND` | `EINVAL`, and the pipe keeps its bytes |

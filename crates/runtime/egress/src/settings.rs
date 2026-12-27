@@ -23,9 +23,9 @@ pub struct WorkerSettings {
     /// Executions a group serves.
     pub max_executions: u32,
     /// Flows of the worker.
-    pub max_connections: u32,
+    pub max_flows: u32,
     /// Flows of one sandbox, TCP and UDP sessions together.
-    pub max_connections_per_sandbox: u32,
+    pub max_flows_per_sandbox: u32,
     /// The bound of recognition, in milliseconds.
     pub inspect_timeout_ms: u64,
     /// The bound of an upstream connect, in milliseconds.
@@ -56,8 +56,8 @@ impl Default for WorkerSettings {
     fn default() -> Self {
         WorkerSettings {
             max_executions: 50,
-            max_connections: 8_192,
-            max_connections_per_sandbox: 1_024,
+            max_flows: 12_800,
+            max_flows_per_sandbox: 1_024,
             inspect_timeout_ms: 5_000,
             connect_timeout_ms: 10_000,
             dns_timeout_ms: 5_000,
@@ -80,7 +80,8 @@ impl WorkerSettings {
     pub fn from_network(network: &NetworkSettings) -> Self {
         WorkerSettings {
             max_executions: network.native.workers.max_executions,
-            max_connections: network.native.workers.max_flows,
+            max_flows: network.native.workers.max_flows,
+            max_flows_per_sandbox: network.native.workers.max_flows_per_sandbox,
             dns_resolver: network.native.dns_resolver,
             audit_file: network.audit.file.clone(),
             audit_rotate_mib: network.audit.rotate_mib,
@@ -103,14 +104,14 @@ impl WorkerSettings {
         serde_json::to_vec_pretty(self).context(SettingsJsonSnafu)
     }
 
-    /// Refuses a bound of zero.
+    /// Refuses a bound of zero, and a total of flows that leaves a sandbox no part.
     pub fn check(&self) -> Result<()> {
         for (key, value) in [
             ("max_executions", u64::from(self.max_executions)),
-            ("max_connections", u64::from(self.max_connections)),
+            ("max_flows", u64::from(self.max_flows)),
             (
-                "max_connections_per_sandbox",
-                u64::from(self.max_connections_per_sandbox),
+                "max_flows_per_sandbox",
+                u64::from(self.max_flows_per_sandbox),
             ),
             ("inspect_timeout_ms", self.inspect_timeout_ms),
             ("connect_timeout_ms", self.connect_timeout_ms),
@@ -126,6 +127,12 @@ impl WorkerSettings {
                 }
             );
         }
+        ensure!(
+            u64::from(self.max_flows) >= 2 * u64::from(self.max_executions),
+            SettingsSnafu {
+                reason: "max_flows is at least twice max_executions".to_owned(),
+            }
+        );
         Ok(())
     }
 

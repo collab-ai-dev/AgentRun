@@ -106,7 +106,19 @@ fn every_fragment_queue_takes_its_marks_over_smaller_and_larger_ones() {
 fn connection_trackings_own_queue_follows_the_hubs_limits() {
     let dual = plan(true).conntrack_sysctls();
     assert!(has(&dual, "net/netfilter/nf_conntrack_frag6_timeout", "2"));
-    assert!(plan(false).conntrack_sysctls().is_empty());
+    let v4 = plan(false).conntrack_sysctls();
+    assert!(v4.iter().all(|s| !s.path.contains("frag6")));
+}
+
+#[test]
+fn a_connection_that_is_not_open_leaves_the_table_soon() {
+    for settings in [plan(true), plan(false)].map(|plan| plan.conntrack_sysctls()) {
+        for state in ["syn_sent", "syn_recv", "time_wait"] {
+            let path = format!("net/netfilter/nf_conntrack_tcp_timeout_{state}");
+            assert!(has(&settings, &path, "30"));
+        }
+        assert!(settings.iter().all(|s| !s.path.contains("close_wait")));
+    }
 }
 
 #[test]

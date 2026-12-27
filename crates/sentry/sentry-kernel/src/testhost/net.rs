@@ -76,9 +76,12 @@ struct Sock {
     hung_up: bool,
     /// The bytes the socket's sends still take; `None` takes every send whole.
     room: Option<usize>,
-    /// The error the next send answers once, shown as `POLLERR` until then.
+    /// The error the next send, or the next receive that finds no byte, answers once, shown as
+    /// `POLLERR` until then.
     error: Option<Errno>,
-    /// The connection was reset by the error a send answered: every later send answers `EPIPE`.
+    /// An entry of the error queue that nobody reads: `POLLERR`, and no call answers it.
+    report: bool,
+    /// The connection was reset by the error a call answered: every later send answers `EPIPE`.
     reset: bool,
 }
 
@@ -117,6 +120,10 @@ pub struct NetScript {
     world: Mutex<World>,
     calls: Mutex<Vec<NetCall>>,
     fails: Mutex<Vec<(&'static str, Errno)>>,
+    /// The changes of each number's socket, as an edge-triggered interest counts them.
+    changes: Mutex<HashMap<i32, u64>>,
+    /// The receives asked of each number.
+    receives: Mutex<HashMap<i32, usize>>,
 }
 
 impl NetScript {
@@ -130,12 +137,27 @@ impl NetScript {
         locked(&self.fails).push((name, errno));
     }
 
+    /// How often number `fd` was asked for bytes: a call that turns beside its socket asks without
+    /// end.
+    pub fn receives(&self, fd: i32) -> usize {
+        locked(&self.receives).get(&fd).copied().unwrap_or(0)
+    }
+
+    /// The changes of number `fd`'s socket so far.
+    pub(super) fn changes_of(&self, fd: i32) -> u64 {
+        locked(&self.changes).get(&fd).copied().unwrap_or(0)
+    }
+
     fn failing(&self, name: &str) -> SysResult<()> {
         let mut f = locked(&self.fails);
         if let Some(i) = f.iter().position(|(n, _)| *n == name) {
             return Err(f.remove(i).1);
         }
         Ok(())
+    }
+
+    fn changed(&self, fd: i32) {
+        *locked(&self.changes).entry(fd).or_default() += 1;
     }
 
     fn call(&self, c: NetCall) {
@@ -326,7 +348,7 @@ impl World {
         if s.hung_up {
             r |= POLLHUP;
         }
-        if s.error.is_some() {
+        if s.error.is_some() || s.report {
             r |= POLLERR;
         }
         if s.reset {
@@ -403,6 +425,55 @@ impl TestHost {
             w.sock(fd)?.error = Some(errno);
             Ok(())
         })
+    }
+
+    /// Leaves an entry in socket number `fd`'s error queue: it shows `POLLERR` from now on, and no
+    /// call answers it.
+    pub fn plant_report(&self, fd: i32) -> SysResult<()> {
+        self.with_world(|w| {
+            w.sock(fd)?.report = true;
+            Ok(())
+        })?;
+        self.net.changed(fd);
+        Ok(())
+    }
+
+    /// Gives socket number `fd` the bytes `data`, as its peer's send would.
+    pub fn deliver(&self, fd: i32, data: &[u8]) -> SysResult<()> {
+        self.with_world(|w| {
+            w.sock(fd)?.rx.push_back(Message {
+                data: data.to_vec(),
+                ..Message::default()
+            });
+            Ok(())
+        })?;
+        self.net.changed(fd);
+        Ok(())
+    }
+
+    /// Lets socket number `fd` take every send whole from now on: a change of it.
+    pub fn make_room(&self, fd: i32) -> SysResult<()> {
+        self.set_room(fd, None)?;
+        self.net.changed(fd);
+        Ok(())
+    }
+
+    /// Ends the stream that socket number `fd` receives, as its peer's close would.
+    pub fn end_stream(&self, fd: i32) -> SysResult<()> {
+        self.with_world(|w| {
+            w.sock(fd)?.shut_rd = true;
+            Ok(())
+        })?;
+        self.net.changed(fd);
+        Ok(())
+    }
+
+    /// The bytes that wait on socket number `fd`: a datagram socket counts its first alone.
+    pub(super) fn waiting_bytes(&self, fd: i32) -> Option<usize> {
+        let mut w = locked(&self.net.world);
+        let s = w.sock(fd).ok()?;
+        let parts = if s.ty == 1 { usize::MAX } else { 1 };
+        Some(s.rx.iter().take(parts).map(|m| m.data.len()).sum())
     }
 
     fn make_socket(&self, family: i32, ty: i32, protocol: i32) -> SysResult<i32> {
@@ -673,6 +744,7 @@ impl HostNet for TestHost {
         control: usize,
         flags: i32,
     ) -> SysResult<(usize, InMsg)> {
+        *locked(&self.net.receives).entry(fd).or_default() += 1;
         self.net.failing("recv")?;
         let peek = flags & 0x2 != 0;
         self.with_world(|w| {
@@ -680,7 +752,11 @@ impl HostNet for TestHost {
             let s = w.sock_obj(me)?;
             let stream = s.ty == 1;
             let Some(front) = s.rx.front().cloned() else {
-                if s.hung_up || s.shut_rd {
+                if let Some(e) = s.error.take() {
+                    s.reset = true;
+                    return Err(e);
+                }
+                if s.reset || s.hung_up || s.shut_rd {
                     return Ok((0, InMsg::default()));
                 }
                 return Err(Errno::EAGAIN);
@@ -784,6 +860,8 @@ impl HostNet for TestHost {
                 (1, 38) => int(s.protocol),
                 (1, 30) => int(i32::from(s.listening)),
                 (1, 7) => s.opts.get(&(1, 7)).cloned().unwrap_or_else(|| int(212_992)),
+                // The state of `TCP_INFO`: closed by an error, or open.
+                (6, 11) => vec![if s.error.is_some() || s.reset { 7 } else { 1 }],
                 (270, 9) => s.opts.get(&(270, 9)).cloned().unwrap_or_default(),
                 _ => s
                     .opts

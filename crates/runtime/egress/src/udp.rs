@@ -43,6 +43,36 @@ pub const DNS_QUERIES: usize = 2;
 /// destination.
 pub const PORT_TRIES: usize = 8;
 
+/// The one buffer datagrams are received into: a datagram is held at its own length from there on,
+/// so a session that waits holds no buffer of the largest datagram.
+pub struct Scratch(Mutex<Box<[u8]>>);
+
+impl Default for Scratch {
+    fn default() -> Self {
+        Scratch(Mutex::new(vec![0; MAX_DATAGRAM].into_boxed_slice()))
+    }
+}
+
+impl std::fmt::Debug for Scratch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Scratch")
+    }
+}
+
+impl Scratch {
+    /// The bytes `receive` leaves in the buffer, whose length `length` tells of its answer.
+    fn receive<T, E>(
+        &self,
+        receive: impl FnOnce(&mut [u8]) -> Result<T, E>,
+        length: impl FnOnce(&T) -> usize,
+    ) -> Result<(T, Vec<u8>), E> {
+        let mut buffer = self.0.lock();
+        let received = receive(&mut buffer)?;
+        let bytes = buffer[..length(&received).min(MAX_DATAGRAM)].to_vec();
+        Ok((received, bytes))
+    }
+}
+
 /// An upstream port and the destination it cools for.
 type CoolingPort = (u16, SocketAddr);
 
@@ -358,6 +388,8 @@ pub(crate) struct Shared {
     pub flows: Arc<AtomicU64>,
     /// The worker's cooling ports.
     pub ports: Arc<PortBook>,
+    /// Where every datagram of the worker is received.
+    pub scratch: Arc<Scratch>,
 }
 
 /// Serves the admission's UDP listener `socket` until the admission is cut.
@@ -390,17 +422,16 @@ pub(crate) async fn serve(socket: std::net::UdpSocket, shared: Shared) {
         if ready.is_err() {
             return;
         }
-        // The buffer is taken only once a datagram waits.
-        let mut buffer = vec![0u8; MAX_DATAGRAM];
-        let received = listener.try_io(tokio::io::Interest::READABLE, || {
-            sys::receive_datagram(
-                std::os::fd::AsFd::as_fd(&listener),
-                &mut buffer,
-                &mut control,
-            )
-        });
-        let datagram = match received {
-            Ok(datagram) => datagram,
+        let received = shared.scratch.receive(
+            |buffer| {
+                listener.try_io(tokio::io::Interest::READABLE, || {
+                    sys::receive_datagram(std::os::fd::AsFd::as_fd(&listener), buffer, &mut control)
+                })
+            },
+            |datagram| datagram.length,
+        );
+        let (datagram, bytes) = match received {
+            Ok(received) => received,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
             Err(error) => {
                 tracing::debug!(%error, "a guest datagram is dropped");
@@ -411,19 +442,21 @@ pub(crate) async fn serve(socket: std::net::UdpSocket, shared: Shared) {
         if datagram.destination.ip() == own.ip() {
             continue;
         }
-        buffer.truncate(datagram.length);
         let tuple = Tuple {
             peer: datagram.peer,
             destination: datagram.destination,
         };
-        match sessions.offer(tuple, buffer) {
+        match sessions.offer(tuple, bytes) {
             Offered::Delivered => {}
             Offered::Full => count(FlowKind::Udp, FlowDecision::Capacity),
             Offered::New(first) => {
                 let admission = Admission::current(&bound);
-                let Some(permit) = admission.flows.take() else {
-                    count(FlowKind::Udp, FlowDecision::Capacity);
-                    continue;
+                let permit = match admission.flows.take() {
+                    Ok(permit) => permit,
+                    Err(refusal) => {
+                        context(&shared, &admission, tuple).limited(FlowKind::Udp, refusal);
+                        continue;
+                    }
                 };
                 let mailbox = sessions.open(tuple, first);
                 tokio::spawn(session(
@@ -440,6 +473,23 @@ pub(crate) async fn serve(socket: std::net::UdpSocket, shared: Shared) {
 
 type UdpContext = FlowContext<MarkedUpstream, MarkedDns>;
 
+fn context(shared: &Shared, admission: &Arc<Admission>, tuple: Tuple) -> UdpContext {
+    FlowContext {
+        admission: Arc::clone(admission),
+        original: tuple.destination,
+        settings: Arc::clone(&shared.settings),
+        resolver: Arc::clone(&shared.resolver),
+        upstream: Arc::new(MarkedUpstream),
+        dns: Arc::new(MarkedDns {
+            mark: admission.identity.mark,
+        }),
+        audit: shared.audit.clone(),
+        flow: shared.flows.fetch_add(1, Ordering::Relaxed),
+        recognized_tls: AtomicBool::new(false),
+        live: None,
+    }
+}
+
 /// Serves one tuple's session to its end: its flow place held for its life.
 async fn session(
     shared: Arc<Shared>,
@@ -449,18 +499,7 @@ async fn session(
     _permit: FlowPermit,
 ) {
     let mark = admission.identity.mark;
-    let context = Arc::new(FlowContext {
-        admission: Arc::clone(&admission),
-        original: tuple.destination,
-        settings: Arc::clone(&shared.settings),
-        resolver: Arc::clone(&shared.resolver),
-        upstream: Arc::new(MarkedUpstream),
-        dns: Arc::new(MarkedDns { mark }),
-        audit: shared.audit.clone(),
-        flow: shared.flows.fetch_add(1, Ordering::Relaxed),
-        recognized_tls: AtomicBool::new(false),
-        live: None,
-    });
+    let context = Arc::new(context(&shared, &admission, tuple));
     let dns = tuple.destination.port() == DNS_PORT;
     if !dns {
         let upstream = Arc::clone(&context.upstream);
@@ -532,7 +571,6 @@ async fn session(
         },
         sys::descriptor_of_udp(&upstream),
     );
-    let mut buffer = vec![0u8; MAX_DATAGRAM];
     // The length of the guest's last datagram, which an ICMP error quotes.
     let mut last = 0;
     loop {
@@ -560,9 +598,12 @@ async fn session(
                     });
                 }
                 if ready.is_readable() {
-                    match upstream.try_recv(&mut buffer) {
-                        Ok(length) => {
-                            if let Err(error) = reply.send_to(&buffer[..length], tuple.peer).await {
+                    let received = shared
+                        .scratch
+                        .receive(|buffer| upstream.try_recv(buffer), |length| *length);
+                    match received {
+                        Ok((_, bytes)) => {
+                            if let Err(error) = reply.send_to(&bytes, tuple.peer).await {
                                 tracing::debug!(%error, "an answer did not reach the guest");
                             }
                         }

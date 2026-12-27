@@ -23,6 +23,9 @@ pub const fn reg32(index: u32) -> Reg {
 }
 
 const NFTA_LIST_ELEM: u16 = 1;
+/// The object type of a named counter.
+pub(crate) const NFT_OBJECT_COUNTER: u32 = 1;
+
 const NFTA_EXPR_NAME: u16 = 1;
 const NFTA_EXPR_DATA: u16 = 2;
 const NFTA_DATA_VALUE: u16 = 1;
@@ -264,12 +267,16 @@ pub enum Expr {
         burst: u32,
         over: bool,
     },
-    /// Adds the key in a register to a dynamic set, evaluating `expr` on the element.
+    /// Adds the key in a register to a dynamic set, evaluating `expr` on the element. An
+    /// `update` also gives an element that is there its whole timeout again.
     Dynset {
         set: String,
         sreg_key: Reg,
-        expr: Box<Expr>,
+        update: bool,
+        expr: Option<Box<Expr>>,
     },
+    /// Counts the packet in a named counter of the table.
+    Counter { name: String },
     /// Forwards to a device.
     Fwd { sreg_dev: Reg },
     /// Checks an IPv6 extension header's presence.
@@ -292,6 +299,7 @@ impl Expr {
             Expr::Tproxy { .. } => "tproxy",
             Expr::Limit { .. } => "limit",
             Expr::Dynset { .. } => "dynset",
+            Expr::Counter { .. } => "objref",
             Expr::Fwd { .. } => "fwd",
             Expr::ExthdrExists { .. } => "exthdr",
         }
@@ -475,15 +483,24 @@ impl Expr {
             Expr::Dynset {
                 set,
                 sreg_key,
+                update,
                 expr,
             } => {
-                attrs.strz(1, set).be32(3, 0).be32(4, *sreg_key);
-                attrs.begin(7);
-                attrs.strz(NFTA_EXPR_NAME, expr.name());
-                attrs.begin(NFTA_EXPR_DATA);
-                expr.encode_data(attrs, anonymous);
-                attrs.end();
-                attrs.end();
+                attrs
+                    .strz(1, set)
+                    .be32(3, u32::from(*update))
+                    .be32(4, *sreg_key);
+                if let Some(expr) = expr {
+                    attrs.begin(7);
+                    attrs.strz(NFTA_EXPR_NAME, expr.name());
+                    attrs.begin(NFTA_EXPR_DATA);
+                    expr.encode_data(attrs, anonymous);
+                    attrs.end();
+                    attrs.end();
+                }
+            }
+            Expr::Counter { name } => {
+                attrs.be32(1, NFT_OBJECT_COUNTER).strz(2, name);
             }
             Expr::Fwd { sreg_dev } => {
                 attrs.be32(1, *sreg_dev);

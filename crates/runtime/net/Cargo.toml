@@ -27,6 +27,8 @@ libc.workspace = true
 rustix = { workspace = true, features = ["net", "process", "thread", "mount", "fs"] }
 
 [dev-dependencies]
+# The kernel tests bind the transparent listener a worker binds.
+socket2.workspace = true
 tempfile.workspace = true
 
 [lints]

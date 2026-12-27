@@ -16,6 +16,7 @@
 //! | [`make`] | `pipe`, `pipe2`, `eventfd`, `eventfd2`, `memfd_create` |
 //! | [`poll`] | `poll`, `ppoll`, `select`, `pselect6` and the readiness of a file |
 //! | [`epoll`] | `epoll_create*`, `epoll_ctl`, the `epoll` waits |
+//! | [`ready`] | The wait of a blocking call until a descriptor is ready, beside an unread socket error |
 //! | [`splice`] | `sendfile`, `splice`, `tee`, `copy_file_range`, `vmsplice` |
 //! | [`inotify`] | `inotify_init*`, `inotify_add_watch`, `inotify_rm_watch` |
 //! | [`ioctl`] | `ioctl`: the generic requests and each kind's |
@@ -36,6 +37,7 @@ pub mod locks;
 pub mod make;
 pub mod mirror;
 pub mod poll;
+pub mod ready;
 pub mod rw;
 pub mod sig;
 pub mod splice;

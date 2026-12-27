@@ -288,6 +288,37 @@ pub(super) fn readiness(fd: i32) -> Option<i16> {
     Some(ready_of(&object).0)
 }
 
+/// The interests of an `epoll` of the registry; none for any other number.
+pub(super) fn interests_of(epfd: i32) -> Option<Vec<i32>> {
+    match object(epfd)? {
+        Object::Epoll(e) => Some(locked(&e).interests.keys().copied().collect()),
+        _ => None,
+    }
+}
+
+/// Whether an `epoll` has something to tell of a number that is no object of the registry:
+/// `ready` is what the number shows and `changes` counts its changes.
+pub(super) fn tells(epfd: i32, fd: i32, ready: i16, changes: u64) -> bool {
+    let Some(Object::Epoll(e)) = object(epfd) else {
+        return false;
+    };
+    let e = locked(&e);
+    let Some(i) = e.interests.get(&fd) else {
+        return false;
+    };
+    let ready = ready & (i.events as i16 | POLLERR | POLLHUP);
+    let side = |events: i16| {
+        if i.events & events as u32 != 0 {
+            changes
+        } else {
+            0
+        }
+    };
+    let told =
+        i.events & (1 << 31) != 0 && i.reported == Some(((side(POLLIN), side(POLLOUT)), ready));
+    ready != 0 && !i.disabled && !told
+}
+
 /// The events ready on an object and its generations: of input, of output.
 fn ready_of(obj: &Object) -> (i16, (u64, u64)) {
     match obj {
@@ -580,7 +611,7 @@ impl HostIo for TestHost {
                 Ok(len.saturating_sub(*locked(&f.pos)) as i32)
             }
             Some(_) => Err(Errno::ENOTTY),
-            None => Err(Errno::EBADF),
+            None => self.waiting_bytes(fd).map(|n| n as i32).ok_or(Errno::EBADF),
         }
     }
 
@@ -665,7 +696,8 @@ impl HostIo for TestHost {
                         revents: 0,
                     }];
                     let _ = HostCore::poll(self, &mut p, Some(0));
-                    (p[0].revents, (0, 0))
+                    let changes = self.net.changes_of(fd);
+                    (p[0].revents, (changes, changes))
                 }
             };
             let generation = (
@@ -714,8 +746,16 @@ impl HostIo for TestHost {
         len: usize,
         _flags: u32,
     ) -> SysResult<usize> {
-        let i = object(fd_in).ok_or(Errno::EBADF)?;
         let o = object(fd_out).ok_or(Errno::EBADF)?;
+        // A socket's bytes into a pipe.
+        if let Some(waiting) = self.waiting_bytes(fd_in) {
+            if waiting == 0 {
+                return crate::net::HostNet::net_recvmsg(self, fd_in, 0, 0, 0).map(|(n, _)| n);
+            }
+            let (_, taken) = crate::net::HostNet::net_recvmsg(self, fd_in, len, 0, 0)?;
+            return object_write(&o, &taken.data, None);
+        }
+        let i = object(fd_in).ok_or(Errno::EBADF)?;
         let in_pipe = matches!(i, Object::PipeRead(_));
         let out_pipe = matches!(o, Object::PipeWrite(_));
         if !in_pipe && !out_pipe {
