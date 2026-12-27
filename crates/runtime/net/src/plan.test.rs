@@ -118,6 +118,10 @@ fn a_connection_that_is_not_open_leaves_the_table_soon() {
             assert!(has(&settings, &path, "30"));
         }
         assert!(settings.iter().all(|s| !s.path.contains("close_wait")));
+        assert!(
+            has(&settings, "net/netfilter/nf_conntrack_tcp_loose", "1"),
+            "the first segment of a resumed guest's old connection is reset"
+        );
     }
 }
 

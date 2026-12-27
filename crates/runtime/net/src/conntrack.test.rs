@@ -96,12 +96,12 @@ fn an_entry_is_found_by_any_of_its_zones_and_never_by_none() {
 
 #[test]
 fn a_filtered_dump_names_its_source() {
-    let whole = ct_dump_request(Family::V6, None, 1);
+    let whole = ct_dump_request(Some(Family::V6), None, 1);
     let parsed = split(&whole).unwrap();
     assert_eq!(parsed[0].flags & NLM_F_DUMP, NLM_F_DUMP);
     assert_eq!(parsed[0].payload[0], 10);
     assert_eq!(parsed[0].payload.len(), 4);
-    let filtered = ct_dump_request(Family::V4, Some(ip("10.240.0.3")), 2);
+    let filtered = ct_dump_request(Some(Family::V4), Some(ip("10.240.0.3")), 2);
     let parsed = split(&filtered).unwrap();
     let attrs = crate::nft::netlink::attrs(&parsed[0].payload[4..]).unwrap();
     assert_eq!(attrs.len(), 2);

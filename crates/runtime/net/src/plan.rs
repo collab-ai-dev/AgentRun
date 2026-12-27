@@ -215,7 +215,11 @@ impl HubPlan {
     }
 
     /// The hub's settings that exist only once its tables have loaded connection tracking, written
-    /// after them. A TCP connection that is not open yet or is closed leaves the table after 30 s
+    /// after them. A TCP segment of a connection the table does not know opens an entry
+    /// (`tcp_loose`): so the first segment a resumed guest sends on a connection of before is
+    /// reset, where it would go into silence without. The kernel's own default, written because
+    /// every resume depends on it.
+    /// A TCP connection that is not open yet or is closed leaves the table after 30 s
     /// (no other timeout is cut: a connection one end closed still carries the other's answer).
     /// Connection tracking reassembles IPv6 in a queue of its own before the stack sees a
     /// fragment: that queue takes the limits of the stack's. IPv4 has one queue for both.
@@ -229,6 +233,7 @@ impl HubPlan {
                 )
             })
             .collect();
+        out.push(sysctl("net/netfilter/nf_conntrack_tcp_loose", 1));
         if self.has_v6() {
             out.push(sysctl(
                 "net/netfilter/nf_conntrack_frag6_timeout",

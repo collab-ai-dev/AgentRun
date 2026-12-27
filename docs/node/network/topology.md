@@ -220,13 +220,18 @@ address.
 `agentrun_native_sweep_waiting` counts the subnets that wait, those set apart included, and
 `agentrun_native_sweep_apart` what is set apart; the log names the zones.
 
+**The sockets of a pass stay open.** The kernel closes a bound netfilter socket, one that only asks questions included, under the
+lock that every change of the namespace's rules takes, and waits there until it destroyed what earlier changes removed. So no
+thread that a create waits for closes one: the sweep, the looks and the trims keep theirs, and one that failed is closed on a
+thread of its own.
+
 Every conntrack dump walks the host's whole hash table under a ctnetlink lock that
 every node of the host takes, so the executor coalesces the deletes asked while one dump runs into the next
-dump, one per family. The IPv4 sources of one dump share a dump of the whole IPv4 table or take a filtered dump each, whichever
+dump, and one dump answers for both families. The IPv4 sources of one dump share a dump of the whole table or take a filtered dump each, whichever
 is cheaper in walked buckets. Every dump walks the buckets and passes over the entries that are not its answer (an entry costs
 5 buckets to pass over, 96 to return): with W = buckets + 5 × the hub's entries, the shared dump is taken when
 W + 96 × entries is below sources × (W + 5 × entries). From 20 sources on that is always so, which decides where the table's
-shape cannot be read. Linux 6.8 inverts the IPv6 address match of a filtered dump, so the IPv6 dump reads the
+shape cannot be read. Linux 6.8 inverts the IPv6 address match of a filtered dump, so an IPv6 source is found by a dump of the
 whole table and the executor checks each entry's source itself before it deletes it.
 
 ## Restart
@@ -285,7 +290,7 @@ three tries.
 | The neighbour table's hard limit (`gc_thresh3`) holds 1,024 entries of the host's own per family, plus the stock | Refused below; a warning below the soft limit (`gc_thresh2`). The shipped sysctl file sets `gc_thresh1/2/3` to 4,096 / 16,384 / 32,768 for IPv4 and 4,096 / 65,536 / 131,072 for IPv6 (not measured); `gc_thresh1` stays low so the kernel collects stale entries |
 | `nf_conntrack_max` holds 512 entries for each network slot (at most 2,097,152), and `tcp_tw_reuse` is 1 | A warning at start and from `--doctor`; `--setup-host` sets both ([operations/units-and-manifests.md](../../operations/units-and-manifests.md#host-setup)) |
 | A kernel built with `CONFIG_INET_DIAG_DESTROY` | The sweep destroys the TCP sockets a retired generation left. Without it a pass that meets one fails, and no address or zone is given out again; the start asks the kernel once and logs an error |
-| The hub's sysctls | `ip_unprivileged_port_start=0` (zone ports can be below 1024), `net.core.somaxconn` 4,096 (the workers' listeners' backlog) and the fragment limits of [enforcement.md](enforcement.md#the-hubs-packet-path). A refused one stops the start, and the error names the setting and the value |
+| The hub's sysctls | `ip_unprivileged_port_start=0` (zone ports can be below 1024), `net.core.somaxconn` 4,096 (the workers' listeners' backlog), `nf_conntrack_tcp_loose=1` (a segment of a connection the hub does not know is answered with a reset and does not go into silence: what ends a resumed guest's old connections) and the fragment limits of [enforcement.md](enforcement.md#the-hubs-packet-path). A refused one stops the start, and the error names the setting and the value |
 | A kernel that runs IPv6, for a profile that carries it | Refused before anything is made, naming the boot parameter `ipv6.disable=1`. An IPv4-only profile runs on a kernel without IPv6: it writes no IPv6 setting there |
 | No route overlaps the node's address pools | Refused, except routes on the node's own links and a route whose device went while the routes were read |
 | Another table's forward chain that drops by policy (Docker's `FORWARD`) | A warning from `--doctor`: the operator admits the uplink's root end in both directions |

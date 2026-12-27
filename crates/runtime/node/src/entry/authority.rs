@@ -18,6 +18,7 @@
 //! does not wait for: one that is held, or whose cut the kernel refuses, is tried again.
 
 use std::collections::VecDeque;
+use std::time::Instant;
 
 use agentrun_error::{ErrorExt as _, InternalCode, StatusCode};
 use agentrun_identity::{OperationId, SandboxId};
@@ -29,11 +30,14 @@ use parking_lot::Mutex;
 use serde::Deserialize as _;
 
 use crate::engine::{Core, Engine, section};
-use crate::entry::admit::{NetworkSection, StatedNetwork, close_admission, section_of, standing};
+use crate::entry::admit::{
+    NetworkSection, StatedNetwork, close_admission, name_policies, name_statement, section_of,
+    standing,
+};
 use crate::entry::policy_update::UpdateRecord;
 use crate::entry::reads::BindingPhase;
 use crate::error::{EngineError, Result};
-use crate::policies::{PolicyError, Revocation};
+use crate::policies::{NamedPolicies, PolicyError, Revocation};
 
 /// The most networks a pass closes.
 pub(crate) const MOST: usize = 64;
@@ -74,7 +78,7 @@ pub(crate) fn revocation_of<D: Driver + 'static>(
     catalog.revocation(&sandbox.tenant(), &policy)
 }
 
-fn policy_of(stated: &StatedNetwork) -> Option<internal::NetworkPolicyBinding> {
+pub(crate) fn policy_of(stated: &StatedNetwork) -> Option<internal::NetworkPolicyBinding> {
     internal::NetworkPolicyBinding::deserialize(stated.0.get("policy")?).ok()
 }
 
@@ -183,6 +187,26 @@ pub(crate) fn resumed_network<D: Driver + 'static>(
 }
 
 impl<D: Driver + 'static> Engine<D> {
+    /// Drops the policy objects that nothing on the node names any more, where a sweep is due;
+    /// answers what it dropped.
+    pub fn sweep_policies(&self) -> usize {
+        let core = &self.core;
+        let now = Instant::now();
+        let Some(catalog) = core.policies.as_ref().filter(|c| c.sweep_is_due(now)) else {
+            return 0;
+        };
+        let mut named = NamedPolicies::default();
+        for profile in core.warm_profiles.lock().iter() {
+            if let Some(binding) = &profile.options.network {
+                named.binding(&binding.policy_digest);
+                name_statement(binding.stated.as_ref(), &mut named);
+            }
+        }
+        // After the profiles: stock that one of them filled meanwhile has its row.
+        name_policies(&core.store, &mut named);
+        catalog.sweep(&named, now)
+    }
+
     /// One pass over the networks that no longer stand; answers those it closed.
     pub fn close_revoked_networks(&self) -> usize {
         let core = &self.core;

@@ -117,7 +117,7 @@ pub struct NativeSettings {
     pub claim_directory: Option<PathBuf>,
     /// The guest link and TAP MTU.
     pub mtu: u32,
-    /// The directory of compiled policy objects; `/etc/<node>/egress-policies` where unset.
+    /// The directory of compiled policy objects; `<system_dir>/network-policies` where unset.
     pub policy_directory: Option<PathBuf>,
     /// Destinations reached directly, outside egress workers.
     pub trusted_direct: Vec<String>,

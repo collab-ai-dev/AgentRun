@@ -62,6 +62,9 @@ fn dns_servers_are_bounded_and_encoded_in_order() {
         .map(|i| format!("9.9.9.{i}:53").parse().unwrap())
         .collect();
     assert!(DnsServers::new(four).is_err());
+    for no_server in ["0.0.0.0:53", "[::]:53", "[::ffff:0.0.0.0]:53", "9.9.9.9:0"] {
+        assert!(DnsServers::new(vec![no_server.parse().unwrap()]).is_err());
+    }
     let servers = DnsServers::new(vec![one, "[2620:fe::fe]:5353".parse().unwrap()]).unwrap();
     let bytes = servers.canonical_bytes();
     assert_eq!(&bytes[..5], &[1, 0, 0, 0, 2]);

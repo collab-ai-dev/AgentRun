@@ -5,6 +5,7 @@
 use std::net::SocketAddr;
 
 use agentrun_network_policy::{InspectionProfile, PolicyDigest};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use snafu::ensure;
 
@@ -45,12 +46,27 @@ fn digests(hash: &mut Sha256, list: &[PolicyDigest]) {
 }
 
 /// A network's DNS servers, in the order the proxy asks them: one to three, none twice.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "Vec<SocketAddr>", into = "Vec<SocketAddr>")]
 pub struct DnsServers(Vec<SocketAddr>);
 
+impl TryFrom<Vec<SocketAddr>> for DnsServers {
+    type Error = crate::error::NetError;
+
+    fn try_from(servers: Vec<SocketAddr>) -> Result<Self> {
+        DnsServers::new(servers)
+    }
+}
+
+impl From<DnsServers> for Vec<SocketAddr> {
+    fn from(servers: DnsServers) -> Self {
+        servers.0
+    }
+}
+
 impl DnsServers {
-    /// Checks a list: one to three servers, none twice. A server whose IPv4 address is written as
-    /// a mapped IPv6 one is the IPv4 server.
+    /// Checks a list: one to three servers, none twice, each an address and a port that can be
+    /// asked. A server whose IPv4 address is written as a mapped IPv6 one is the IPv4 server.
     pub fn new(mut servers: Vec<SocketAddr>) -> Result<Self> {
         for server in &mut servers {
             *server = SocketAddr::new(server.ip().to_canonical(), server.port());
@@ -62,6 +78,12 @@ impl DnsServers {
             }
         );
         for (index, server) in servers.iter().enumerate() {
+            ensure!(
+                !server.ip().is_unspecified() && server.port() != 0,
+                InvalidSettingSnafu {
+                    reason: format!("{server} is no address and port of a DNS server"),
+                }
+            );
             ensure!(
                 !servers[..index].contains(server),
                 InvalidSettingSnafu {

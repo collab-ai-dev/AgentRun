@@ -44,6 +44,7 @@ pub use digest::{
 };
 pub use epoch::{DiagSockets, EpochProof, EpochSockets, Leftover, host_marks, sweep_epoch};
 pub use error::{NetError, Result};
+pub use exchange::close_aside;
 pub use flows::{
     HubLook, TRIM_KEEPS, TRIM_WAIT, TRIM_WAIT_MOST, TrimPace, Trimmed, look_at_hub, surplus_of,
     trim_hub,

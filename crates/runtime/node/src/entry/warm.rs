@@ -1522,10 +1522,10 @@ impl<D: Driver + 'static> Engine<D> {
             // binds it.
             if !warm.network_open
                 && let Some(binding) = crate::entry::admit::binding_of(&entry)
-                && let Err(error) = core.network.bind(
+                && let Err(error) = core.bind_withheld(
                     entry.sandbox_id,
                     entry.record.execution_generation.0,
-                    &binding.policy_digest,
+                    &binding,
                 )
             {
                 tracing::warn!(sandbox = %entry.sandbox_id, %error, "stock was not bound to its policy again");

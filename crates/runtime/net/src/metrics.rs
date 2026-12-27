@@ -173,6 +173,9 @@ pub struct NetMetrics {
     native_denied_dials_total: Counter,
     /// Entries deleted from the hub's table because it filled.
     native_conntrack_trimmed_total: Counter,
+    /// Changes of the nf_tables rules that did not take: a refused one waits for the kernel under
+    /// the lock every other change of the namespace needs.
+    native_refused_transactions_total: Counter<ConnectionTable, { ConnectionTable::CARDINALITY }>,
 }
 
 /// The process's native network families.
@@ -272,6 +275,11 @@ impl NetMetrics {
     /// Counts the entries a trim deleted.
     pub fn trimmed(&self, entries: u64) {
         self.native_conntrack_trimmed_total.add(entries);
+    }
+
+    /// Counts one change of the rules of a namespace that did not take.
+    pub fn refused_transaction(&self, table: ConnectionTable) {
+        self.native_refused_transactions_total.with(table).inc();
     }
 
     /// Counts an answer of the serving end.

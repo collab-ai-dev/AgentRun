@@ -1208,7 +1208,7 @@ pub fn open_policies(configuration: &NodeConfiguration) -> Option<PolicyCatalog>
             if skipped > 0 {
                 tracing::warn!(
                     skipped,
-                    "kept policy objects that do not read are fetched again"
+                    "kept policy scopes that do not read are synchronized again"
                 );
             }
             catalog
@@ -1218,6 +1218,20 @@ pub fn open_policies(configuration: &NodeConfiguration) -> Option<PolicyCatalog>
             PolicyCatalog::in_memory()
         }
     })
+}
+
+/// Holds the policy bindings of the runs that survived the last process again, from their rows
+/// where a file does not read. A run whose policy nobody can tell stays denied, and is named.
+pub fn restate_policies(catalog: &PolicyCatalog, store: &agentrun_node_store::NodeStore) {
+    let lost = agentrun_node::restate_bindings(catalog, store);
+    if !lost.is_empty() {
+        let first: Vec<String> = lost.iter().take(10).map(ToString::to_string).collect();
+        tracing::error!(
+            runs = lost.len(),
+            ?first,
+            "the policies of runs that survived are gone: they have no network until a live policy update"
+        );
+    }
 }
 
 /// Keeps what a standalone node's catalog binds, every [`policies::PASS_PERIOD`] until `stop`,

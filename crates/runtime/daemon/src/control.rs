@@ -1422,6 +1422,7 @@ impl<B: Backend> ControlProcess<B> {
                     Some(catalog) => {
                         catalog.set_deny_set(host.deny_set_digest());
                         catalog.set_server_check(host.server_check());
+                        crate::cell::restate_policies(catalog, &store);
                         Arc::new(crate::native::CatalogPolicies::new(catalog.clone()))
                     }
                     None => Arc::new(crate::native::NoPolicies),

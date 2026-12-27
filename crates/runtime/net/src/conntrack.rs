@@ -134,9 +134,10 @@ pub fn parse_ct_stats(payload: &[u8]) -> Option<TableFill> {
     })
 }
 
-/// A conntrack dump request: the whole table of a family, or only the entries whose original
-/// source is `source`.
-pub fn ct_dump_request(family: Family, source: Option<IpAddr>, sequence: u32) -> Vec<u8> {
+/// A conntrack dump request: the whole table of `family`, or of both with none, which costs one
+/// walk of the table as each family alone does; or only the entries whose original source is
+/// `source`.
+pub fn ct_dump_request(family: Option<Family>, source: Option<IpAddr>, sequence: u32) -> Vec<u8> {
     let mut attrs = Attrs::new();
     if let Some(source) = source {
         attrs.begin(CTA_TUPLE_ORIG);
@@ -156,7 +157,7 @@ pub fn ct_dump_request(family: Family, source: Option<IpAddr>, sequence: u32) ->
         IPCTNL_MSG_CT_GET,
         NLM_F_REQUEST | NLM_F_DUMP,
         sequence,
-        family_number(family),
+        family.map_or(0, family_number),
         0,
         &attrs.into_bytes(),
     )

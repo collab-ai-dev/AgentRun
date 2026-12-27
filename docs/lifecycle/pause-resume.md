@@ -150,6 +150,12 @@ restored: the launch is a boot whose disk is a new local writer over the checkpo
 The node checks the checkpoint's boot fingerprint against its own boot of the template, and starts
 the application from the row's boot record.
 
+**Every connection of the guest ends with a resume**, those to other hosts and those from the ingress alike: the run has a new
+network slot. The guest is not told as it wakes. Its first write to an old connection still succeeds, because its kernel only
+queues the data; a moment later the connection is reset, and the next call fails with `ECONNRESET`. An application opens it again,
+as after any reset. A connection the guest only reads from gets no reset, since it sends nothing: it needs a keepalive or
+a timeout of its own.
+
 ### Hooks and the application after a restore
 
 The node asks a hook only where the guest holds one for that point (the boot tells it so, and after a restore the guest's ready

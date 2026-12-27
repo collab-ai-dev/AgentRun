@@ -342,7 +342,7 @@ fn the_visits_go_round_the_tenants() {
 }
 
 #[test]
-fn what_the_catalog_keeps_is_loaded_back_and_a_damaged_content_is_skipped() {
+fn what_the_catalog_keeps_is_read_at_its_first_use_and_a_damaged_content_comes_again() {
     let dir = tempfile::tempdir().unwrap();
     let (catalog, skipped) = PolicyCatalog::open(dir.path()).unwrap();
     assert_eq!(skipped, 0);
@@ -371,15 +371,203 @@ fn what_the_catalog_keeps_is_loaded_back_and_a_damaged_content_is_skipped() {
     assert!(!catalog.is_persisted());
     assert_eq!(catalog.persist(PERSIST_PER_PASS), 2);
     assert!(catalog.is_persisted());
-    std::fs::write(dir.path().join("contents").join("00"), b"junk").unwrap();
     let (again, skipped) = PolicyCatalog::open(dir.path()).unwrap();
-    assert_eq!(skipped, 1);
-    assert!(
-        again
-            .pinned(&tenant(), &reference("egress", "v1"))
-            .is_some()
-    );
+    assert_eq!(skipped, 0);
+    assert_eq!(again.content_count(), 0, "a start reads no content");
+    assert!(again.missing_contents(&tenant(), 16).is_empty());
+    let held = || again.pinned(&tenant(), &reference("egress", "v1"));
+    assert!(held().is_some());
     assert_eq!(again.content_count(), 1);
+    // One that is not what its name says is not held: it is asked for again, and written again.
+    let file = dir.path().join("contents").join(&egress_digest[7..]);
+    std::fs::write(&file, b"junk").unwrap();
+    let (again, _) = PolicyCatalog::open(dir.path()).unwrap();
+    assert!(again.content_of(&egress_digest).is_none());
+    let missing = again.missing_contents(&tenant(), 16);
+    assert_eq!(missing, [egress_digest.as_str()]);
+    again
+        .insert_document(&egress_digest, &document("10.0.0.0/8"))
+        .unwrap();
+    while again.persist(PERSIST_PER_PASS) > 0 {}
+    let (again, _) = PolicyCatalog::open(dir.path()).unwrap();
+    assert!(again.content_of(&egress_digest).is_some());
+}
+
+/// The binding of `cidr` alone as an inline document, the packet profile, on file at once.
+fn kept_binding(catalog: &PolicyCatalog, cidr: &str) -> BoundPolicy {
+    let packet = internal::NetworkInspectionProfile::Packet;
+    let servers = dns(&[("192.0.2.53", None)]);
+    let bound = catalog
+        .bind_inline(Some(&document(cidr)), packet, Some(&servers))
+        .unwrap();
+    catalog.keep_now(&bound.effective.to_string());
+    bound
+}
+
+fn binding_file(dir: &Path, bound: &BoundPolicy) -> PathBuf {
+    let name = &bound.effective.to_string()[7..];
+    dir.join("bindings").join(format!("{name}.json"))
+}
+
+#[test]
+fn a_binding_is_on_file_as_soon_as_a_run_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (catalog, _) = PolicyCatalog::open(dir.path()).unwrap();
+    let bound: Vec<BoundPolicy> = (0..32)
+        .map(|i| kept_binding(&catalog, &format!("10.0.{i}.0/24")))
+        .collect();
+    // No pass ran: the process that is killed now leaves nothing behind that a start misses.
+    let (again, _) = PolicyCatalog::open(dir.path()).unwrap();
+    for bound in &bound {
+        let held = again.binding(&bound.effective.to_string()).unwrap();
+        assert_eq!(held.effective, bound.effective);
+        assert_eq!(
+            held.restrictions[0].digest(),
+            bound.restrictions[0].digest()
+        );
+        assert_eq!((held.inspected, &held.dns), (false, &bound.dns));
+    }
+    // What is on file already is not written once more by the pass.
+    assert_eq!(catalog.persist(PERSIST_PER_PASS), 0);
+    assert!(catalog.is_persisted());
+}
+
+#[test]
+fn a_binding_file_that_says_something_else_than_its_name_binds_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (catalog, _) = PolicyCatalog::open(dir.path()).unwrap();
+    let (one, two) = (
+        kept_binding(&catalog, "10.0.0.0/8"),
+        kept_binding(&catalog, "192.168.0.0/16"),
+    );
+    let (file, other) = (
+        binding_file(dir.path(), &one),
+        binding_file(dir.path(), &two),
+    );
+    let good = std::fs::read_to_string(&file).unwrap();
+    let held = |bound: &BoundPolicy| {
+        let (again, _) = PolicyCatalog::open(dir.path()).unwrap();
+        again.binding(&bound.effective.to_string()).is_some()
+    };
+    assert!(held(&one) && held(&two));
+    for bad in [
+        good.replace("\"inspected\":false", "\"inspected\":true"),
+        good.replace("\"version\":1", "\"version\":2"),
+        good.replace("192.0.2.53:53", "192.0.2.54:53"),
+        good.replace("\"inspected\"", "\"later\":0,\"inspected\""),
+        good[..good.len() / 2].to_owned(),
+        std::fs::read_to_string(&other).unwrap(),
+    ] {
+        assert_ne!(bad, good);
+        std::fs::write(&file, bad).unwrap();
+        assert!(!held(&one));
+        assert!(held(&two));
+    }
+    std::fs::write(&file, good).unwrap();
+    assert!(held(&one));
+}
+
+#[test]
+fn a_binding_whose_file_is_gone_comes_back_from_what_its_run_states() {
+    let dir = tempfile::tempdir().unwrap();
+    let (catalog, _) = PolicyCatalog::open(dir.path()).unwrap();
+    catalog.set_deny_set([7; 32]);
+    let bound = kept_binding(&catalog, "10.0.0.0/8");
+    let effective = bound.effective.to_string();
+    let stated = internal::NodeEffectiveNetwork {
+        egress_mode: internal::EgressMode::Native,
+        policy_digest: effective.clone(),
+        required_capabilities: Vec::new(),
+        adapter_profile_version: 1,
+        inspection: internal::NetworkInspectionProfile::Packet,
+        policy: internal::NetworkPolicyBinding {
+            inline_digest: Some(digest(&document("10.0.0.0/8"))),
+            ..Default::default()
+        },
+        binding_revision: 1,
+        dns: Some(dns(&[("192.0.2.53", None)])),
+    };
+    std::fs::write(binding_file(dir.path(), &bound), b"{}").unwrap();
+    let (again, _) = PolicyCatalog::open(dir.path()).unwrap();
+    again.set_deny_set([7; 32]);
+    assert!(again.binding(&effective).is_none());
+    let other = internal::NodeEffectiveNetwork {
+        dns: None,
+        ..stated.clone()
+    };
+    assert!(
+        !again.restate(&effective, &other),
+        "a statement of another binding is not this one"
+    );
+    assert!(again.restate(&effective, &stated));
+    assert_eq!(again.binding(&effective).unwrap().dns, bound.dns);
+    // It is written over the damaged file.
+    again.keep_now(&effective);
+    let (again, _) = PolicyCatalog::open(dir.path()).unwrap();
+    assert!(again.binding(&effective).is_some());
+    // Under a changed deny set the file still reads, since it holds the set it was bound under.
+    again.set_deny_set([8; 32]);
+    assert!(again.binding(&effective).is_some());
+}
+
+#[test]
+fn what_nothing_names_goes_after_its_time_and_the_rest_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let (catalog, _) = PolicyCatalog::open(dir.path()).unwrap();
+    let (kept, unused) = (
+        kept_binding(&catalog, "10.0.0.0/8"),
+        kept_binding(&catalog, "192.168.0.0/16"),
+    );
+    let content = |bound: &BoundPolicy| bound.restrictions[0].digest().to_string();
+    let paused = document("172.16.0.0/12");
+    let paused = catalog.insert(canonical(&paused).unwrap());
+    let paused = paused.digest().to_string();
+    let mut named = NamedPolicies::default();
+    named.binding(&kept.effective.to_string());
+    named.stated(&internal::NetworkPolicyBinding {
+        inline_digest: Some(paused.clone()),
+        ..Default::default()
+    });
+    while catalog.persist(PERSIST_PER_PASS) > 0 {}
+    let now = Instant::now();
+    assert!(!catalog.sweep_is_due(now));
+    assert!(catalog.sweep_is_due(now + SWEEP_EVERY));
+    assert_eq!(catalog.sweep(&named, now + UNUSED_FOR / 2), 0);
+    let later = now + UNUSED_FOR + Duration::from_secs(1);
+    let (gone, stays) = (content(&unused), content(&kept));
+    drop(unused);
+    assert_eq!(catalog.sweep(&named, later), 2, "a binding and its content");
+    // On file and in memory alike, and in a catalog that is opened after it.
+    let (again, _) = PolicyCatalog::open(dir.path()).unwrap();
+    for catalog in [&catalog, &again] {
+        assert!(catalog.content_of(&gone).is_none());
+        assert!(catalog.content_of(&stays).is_some());
+        assert!(catalog.content_of(&paused).is_some());
+        assert!(catalog.binding(&kept.effective.to_string()).is_some());
+    }
+    // What was never asked for since the start goes too; the rest is on file alone.
+    let (again, _) = PolicyCatalog::open(dir.path()).unwrap();
+    let nothing = NamedPolicies::default();
+    assert_eq!(again.sweep(&nothing, now + UNUSED_FOR / 2), 0);
+    assert_eq!(again.sweep(&nothing, later + UNUSED_FOR), 3);
+    let left = |sub: &str| std::fs::read_dir(dir.path().join(sub)).unwrap().count();
+    assert_eq!((left("contents"), left("bindings")), (0, 0));
+}
+
+#[test]
+fn a_burst_of_starts_under_one_document_compiles_it_once() {
+    let catalog = PolicyCatalog::in_memory();
+    let inline = document("10.0.0.0/8");
+    let binding = internal::NetworkPolicyBinding {
+        inline_digest: Some(digest(&inline)),
+        ..Default::default()
+    };
+    let packet = internal::NetworkInspectionProfile::Packet;
+    let bind = |document| catalog.bind(&tenant(), &binding, Some(document), packet, None);
+    let first = bind(&inline).unwrap();
+    // The digest names the content the node holds: the document beside it is not read again.
+    let again = bind(&document("192.168.0.0/16")).unwrap();
+    assert!(Arc::ptr_eq(&first.restrictions[0], &again.restrictions[0]));
 }
 
 /// A catalog that knows `egress@v1` (pinned to `egress`'s content) and `grant@v1`.
@@ -590,7 +778,7 @@ fn a_binding_the_tenant_s_scope_does_not_back_is_refused() {
     // Inline content must be the content the binding names.
     let inline = document("172.16.0.0/12");
     let named = internal::NetworkPolicyBinding {
-        inline_digest: Some(digest(&egress)),
+        inline_digest: Some(digest(&document("172.17.0.0/16"))),
         mandatory_epoch: 3,
         ..Default::default()
     };
@@ -659,7 +847,6 @@ fn an_empty_selection_binds_the_deny_set_alone_and_bindings_are_kept_across_a_re
     assert!(catalog.is_persisted());
     let (again, skipped) = PolicyCatalog::open(dir.path()).unwrap();
     assert_eq!(skipped, 0);
-    assert_eq!(again.binding_count(), 2);
     let kept = again.binding(&fenced.effective.to_string()).unwrap();
     assert_eq!(kept.restrictions[0].digest().to_string(), digest(&inline));
     assert!(!kept.inspected);

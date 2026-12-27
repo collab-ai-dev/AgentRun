@@ -19,6 +19,7 @@ hex.workspace = true
 parking_lot.workspace = true
 prost.workspace = true
 rustix = { workspace = true, features = ["net"] }
+serde.workspace = true
 sha2.workspace = true
 snafu.workspace = true
 
