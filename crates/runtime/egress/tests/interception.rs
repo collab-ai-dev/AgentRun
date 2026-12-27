@@ -99,6 +99,18 @@ async fn a_redirected_flow_reaches_the_hub_listener_with_its_original_destinatio
             .unwrap()
     );
 
+    // The listener holds as many finished handshakes as it asked for.
+    let listed = Command::new("ip")
+        .args(["netns", "exec", &name, "ss", "-Htln"])
+        .output()
+        .unwrap();
+    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+    let backlog: Vec<&str> = listed
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(2))
+        .collect();
+    assert_eq!(backlog, ["4096"], "{listed}");
+
     // A flow from inside the namespace to an address nothing holds, redirected by the NAT rule.
     let hub = std::fs::File::open(format!("/run/netns/{name}")).unwrap();
     let client = std::thread::spawn(move || {

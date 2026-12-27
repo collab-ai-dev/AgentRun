@@ -51,8 +51,8 @@ pub enum HostCapability {
     Tun,
     /// The native network's namespace, TAP, steer device and hub tables can be built.
     NativeNetwork,
-    /// `ip_nonlocal_bind` is off for both families, so a bind answers whether the node holds an
-    /// address.
+    /// `ip_nonlocal_bind` is off for the profile's families, so a bind answers whether the node
+    /// holds an address.
     LocalBindDetection,
     /// The ublk control device and its feature word.
     Ublk,
@@ -379,7 +379,7 @@ impl HostCapability {
                 NETWORK,
                 required,
                 None,
-                "net.ipv4.ip_nonlocal_bind and net.ipv6.ip_nonlocal_bind are 0",
+                "net.ipv4.ip_nonlocal_bind and net.ipv6.ip_nonlocal_bind are 0 for the profile's families",
                 "refused",
                 Kernel,
             ),

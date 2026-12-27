@@ -192,7 +192,8 @@ mod linux {
         ANSWER_TIMEOUT, NETFILTER_RECEIVE_BUFFER, NetNamespace, TapQueue, VNET_HEADER_BYTES,
     };
     use crate::admission::NamespaceIdentity;
-    use crate::error::{ChannelSnafu, NetError, Result, RtnlSnafu, SystemSnafu};
+    use crate::conntrack::TableShape;
+    use crate::error::{ChannelSnafu, NetError, Result, RtnlSnafu, SettingSnafu, SystemSnafu};
     use crate::exchange::{
         NetlinkQuery, NfSocket, Socket, add_addresses, add_routes, apply_alone, ignore_exists,
         link_named, purge_hub_conntrack, purge_root_conntrack, sweep_hub_conntrack,
@@ -412,22 +413,30 @@ mod linux {
 
     /// Reads the conntrack table's entries and buckets; `None` where either cannot be read.
     pub fn conntrack_shape() -> (Option<u64>, Option<u64>) {
-        let read = |path: &str| {
-            std::fs::read_to_string(path)
-                .ok()
-                .and_then(|text| text.trim().parse::<u64>().ok())
-        };
         (
-            read("/proc/sys/net/netfilter/nf_conntrack_count"),
-            read("/proc/sys/net/netfilter/nf_conntrack_buckets"),
+            conntrack_entries(),
+            number_in("/proc/sys/net/netfilter/nf_conntrack_buckets"),
         )
     }
 
+    /// The conntrack entries of the calling thread's namespace.
+    pub fn conntrack_entries() -> Option<u64> {
+        number_in("/proc/sys/net/netfilter/nf_conntrack_count")
+    }
+
+    fn number_in(path: &str) -> Option<u64> {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+    }
+
     /// The hub's part of a sweep pass, run on a hub thread: the TCP sockets on the pass's
-    /// listener ports, then the conntrack entries of its zones.
-    pub fn sweep_hub(pass: &SweepPass) -> Result<()> {
+    /// listener ports, then the conntrack entries of its zones. Answers the entries the hub is
+    /// left with, where they can be counted.
+    pub fn sweep_hub(pass: &SweepPass) -> Result<Option<u64>> {
         sweep_hub_sockets(&mut NetlinkQuery::sock_diag()?, pass)?;
-        sweep_hub_conntrack(&mut NetlinkQuery::conntrack()?, pass)
+        sweep_hub_conntrack(&mut NetlinkQuery::conntrack()?, pass)?;
+        Ok(conntrack_entries())
     }
 
     /// The calling thread's namespace's part of an epoch's proof: its TCP connections of
@@ -454,9 +463,21 @@ mod linux {
         Ok(answers.into_iter().flatten().collect())
     }
 
-    /// The root's part of a sweep pass, over the root namespace's conntrack table.
-    pub fn sweep_root(pass: &SweepPass) -> Result<()> {
-        sweep_root_over(&mut NetlinkQuery::conntrack()?, conntrack_shape, pass)
+    /// The root's part of a sweep pass, over the root namespace's conntrack table, beside the
+    /// `hub_entries` of the hub: the host has one hash table for every namespace.
+    pub fn sweep_root(pass: &SweepPass, hub_entries: u64) -> Result<()> {
+        sweep_root_over(
+            &mut NetlinkQuery::conntrack()?,
+            || {
+                let (entries, buckets) = conntrack_shape();
+                TableShape {
+                    entries,
+                    others: hub_entries,
+                    buckets,
+                }
+            },
+            pass,
+        )
     }
 
     /// The hub's part of the purge at start, run on a hub thread; answers the entries deleted.
@@ -475,9 +496,15 @@ mod linux {
             format!("/proc/sys/{}", sysctl.path),
             sysctl.value.as_bytes(),
         )
-        .context(SystemSnafu {
-            what: "writing a sysctl",
+        .context(SettingSnafu {
+            path: &sysctl.path,
+            value: &sysctl.value,
         })
+    }
+
+    /// Whether this kernel runs IPv6: one booted with `ipv6.disable=1` has none of its settings.
+    pub fn kernel_has_ipv6() -> bool {
+        std::path::Path::new("/proc/sys/net/ipv6").exists()
     }
 
     const TUNSETIFF: u64 = 0x4004_54ca;
@@ -715,8 +742,14 @@ mod linux {
     /// the routes and the transparent listeners' rule, then its base tables. Every slot's
     /// elements are kept. Answers the hub.
     pub fn ensure_hub(plan: &HubPlan, tables: &HubTables) -> Result<NetNamespace> {
+        let kernel_ipv6 = kernel_has_ipv6();
+        plan.check_kernel(kernel_ipv6)?;
         let hub = NetNamespace::open_or_create(&plan.names.hub())?;
-        hub.run(|| plan.hub_sysctls().iter().try_for_each(write_sysctl))??;
+        hub.run(|| {
+            plan.hub_sysctls(kernel_ipv6)
+                .iter()
+                .try_for_each(write_sysctl)
+        })??;
         let root_end = plan.root_end();
         let hub_end = IfName::new(UPLINK_HUB)?;
         let mut rtnl = NetlinkSocket::open().context(RtnlSnafu)?;
@@ -734,7 +767,7 @@ mod linux {
             })
             .context(RtnlSnafu)?;
         }
-        for sysctl in plan.root_end_sysctls() {
+        for sysctl in plan.root_end_sysctls(kernel_ipv6) {
             write_sysctl(&sysctl)?;
         }
         let (root_addresses, hub_addresses) = plan.uplink_addresses();
@@ -762,6 +795,7 @@ mod linux {
         let hub_routes = plan.hub_routes();
         let rules = plan.tproxy_rules();
         let install = tables.install();
+        let conntrack = plan.conntrack_sysctls();
         hub.run(move || -> Result<()> {
             let mut rtnl = NetlinkSocket::open().context(RtnlSnafu)?;
             let lo = link_named(&mut rtnl, LOOPBACK)?.unwrap_or(1);
@@ -809,7 +843,8 @@ mod linux {
                 }))?;
             }
             let mut nf = NfSocket::with_opener(Box::new(netfilter));
-            apply_alone(&mut nf, &install, "the hub's tables")
+            apply_alone(&mut nf, &install, "the hub's tables")?;
+            conntrack.iter().try_for_each(write_sysctl)
         })??;
         add_routes(&mut rtnl, &plan.root_routes())?;
         Ok(hub)

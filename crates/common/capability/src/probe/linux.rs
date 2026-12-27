@@ -96,8 +96,12 @@ pub(super) fn probe(prober: &HostProber, capability: C) -> ProbeOutcome {
         ),
         C::NeighbourLimits => neighbour_limits(prober).0,
         C::LocalBindDetection => judge::judge_nonlocal_bind(
-            read_sysctl("/proc/sys/net/ipv4/ip_nonlocal_bind"),
-            read_sysctl("/proc/sys/net/ipv6/ip_nonlocal_bind"),
+            context
+                .ipv4
+                .then(|| read_sysctl("/proc/sys/net/ipv4/ip_nonlocal_bind")),
+            context
+                .ipv6
+                .then(|| read_sysctl("/proc/sys/net/ipv6/ip_nonlocal_bind")),
         ),
         C::Ublk | C::UblkWorkerRecovery | C::UblkUserCopy | C::UblkUpdateSize | C::UblkBatchIo => {
             match prober.ublk_word() {

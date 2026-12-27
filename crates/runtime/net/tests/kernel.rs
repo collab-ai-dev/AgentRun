@@ -264,9 +264,32 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
     let generation = ipam.allocate(Instant::now()).unwrap();
     let hub_names = names.clone();
     let result = scratch.run(move || {
-        // The hub, made over its plan, then ensured again over what is there.
+        // The hub, made over its plan, then ensured again over what is there: with other
+        // fragment limits, smaller and larger, and at last its own.
         let hub = Arc::new(ensure_hub(&plan, &tables).unwrap());
-        drop(ensure_hub(&plan, &tables).unwrap());
+        for memory_mib in [64, 512, plan.fragments.memory_mib] {
+            let mut plan = plan.clone();
+            plan.fragments.memory_mib = memory_mib;
+            drop(ensure_hub(&plan, &tables).unwrap());
+            let read = hub
+                .run(|| {
+                    [
+                        "net/ipv4/ipfrag_high_thresh",
+                        "net/ipv6/ip6frag_high_thresh",
+                        "net/netfilter/nf_conntrack_frag6_high_thresh",
+                        "net/netfilter/nf_conntrack_frag6_low_thresh",
+                        "net/netfilter/nf_conntrack_frag6_timeout",
+                        "net/core/somaxconn",
+                    ]
+                    .map(|path| {
+                        let text = std::fs::read_to_string(format!("/proc/sys/{path}")).unwrap();
+                        text.trim().parse::<u64>().unwrap()
+                    })
+                })
+                .unwrap();
+            let high = memory_mib << 20;
+            assert_eq!(read, [high, high, high, high / 4 * 3, 2, 4_096]);
+        }
         let mut rtnl = NetlinkSocket::open().unwrap();
         rtnl.link_index(hub_names.uplink_root().as_str())
             .expect("the uplink's root end is in the host's namespace");

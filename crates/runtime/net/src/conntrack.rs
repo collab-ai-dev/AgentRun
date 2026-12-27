@@ -161,18 +161,44 @@ pub enum DumpPlan {
     PerSource,
 }
 
-/// The plan of an IPv4 dump for `sources` sources: the whole table when its entries × 96 is
-/// below (sources − 1) × its buckets (a dump returns every entry, a filtered dump walks every
-/// bucket), per source otherwise and where the table's shape cannot be read.
-pub fn ipv4_dump_plan(sources: usize, entries: Option<u64>, buckets: Option<u64>) -> DumpPlan {
-    match (entries, buckets) {
-        (Some(entries), Some(buckets))
-            if entries.saturating_mul(96)
-                < (sources as u64).saturating_sub(1).saturating_mul(buckets) =>
-        {
-            DumpPlan::Whole
+/// The conntrack table a dump walks: one hash table holds the entries of every namespace of the
+/// host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TableShape {
+    /// The entries of the namespace the dump is of; `None` where they cannot be counted.
+    pub entries: Option<u64>,
+    /// The entries known of other namespaces.
+    pub others: u64,
+    /// The table's buckets; `None` where they cannot be read.
+    pub buckets: Option<u64>,
+}
+
+/// What an entry costs that a dump returns, in walked buckets (Linux 6.8: about 1.1 µs, where
+/// 262,144 buckets take 2.9 ms).
+const RETURNED: u128 = 96;
+
+/// What an entry costs that a dump passes over (about 50 ns).
+const PASSED: u128 = 5;
+
+/// The plan of an IPv4 dump for `sources` sources: the cheaper of one dump of the whole table and
+/// one filtered dump for each source. Every dump walks every bucket and every entry of the host;
+/// the whole dump returns what is the namespace's, a filtered one passes it over. From 20 sources
+/// on the whole dump is cheaper whatever the table holds, which decides where its shape cannot be
+/// read.
+pub fn ipv4_dump_plan(sources: usize, shape: TableShape) -> DumpPlan {
+    let sources = sources as u128;
+    let whole = match (shape.entries, shape.buckets) {
+        (Some(entries), Some(buckets)) => {
+            let [entries, others, buckets] = [entries, shape.others, buckets].map(u128::from);
+            let walk = buckets + others * PASSED;
+            walk + entries * RETURNED < sources * (walk + entries * PASSED)
         }
-        _ => DumpPlan::PerSource,
+        _ => sources * PASSED > RETURNED,
+    };
+    if whole {
+        DumpPlan::Whole
+    } else {
+        DumpPlan::PerSource
     }
 }
 

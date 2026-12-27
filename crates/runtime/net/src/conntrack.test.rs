@@ -75,23 +75,38 @@ fn a_filtered_dump_names_its_source() {
 }
 
 #[test]
-fn the_dump_plan_weighs_entries_against_buckets() {
-    // 1,000 entries × 96 against 3 × 262,144 buckets: one whole dump.
-    assert_eq!(
-        ipv4_dump_plan(4, Some(1_000), Some(262_144)),
-        DumpPlan::Whole
-    );
-    // A full table: each source alone.
-    assert_eq!(
-        ipv4_dump_plan(4, Some(200_000), Some(262_144)),
-        DumpPlan::PerSource
-    );
-    assert_eq!(
-        ipv4_dump_plan(1, Some(0), Some(262_144)),
-        DumpPlan::PerSource
-    );
-    assert_eq!(ipv4_dump_plan(64, None, Some(1)), DumpPlan::PerSource);
-    assert_eq!(ipv6_dump_plan(), DumpPlan::Whole);
+fn the_dump_plan_takes_the_cheaper_dumps() {
+    use DumpPlan::{PerSource, Whole};
+    let hub = 2_097_152;
+    for (sources, entries, others, plan) in [
+        (1, 0, 0, PerSource),
+        (4, 1_000, 0, Whole),
+        (4, 200_000, 0, PerSource),
+        // Each filtered dump walks the hub's entries again.
+        (4, 200_000, hub, Whole),
+        (16, 400_000, 0, PerSource),
+        (16, 400_000, hub, Whole),
+        (64, 0, 0, Whole),
+        (64, 30_000, 0, Whole),
+        (64, 200_000, 0, Whole),
+        (64, hub, 0, Whole),
+        (64, u64::MAX, u64::MAX, Whole),
+    ] {
+        let shape = TableShape {
+            entries: Some(entries),
+            others,
+            buckets: Some(262_144),
+        };
+        assert_eq!(
+            ipv4_dump_plan(sources, shape),
+            plan,
+            "{sources} sources over {shape:?}"
+        );
+    }
+    let unread = TableShape::default();
+    assert_eq!(ipv4_dump_plan(4, unread), PerSource);
+    assert_eq!(ipv4_dump_plan(64, unread), Whole);
+    assert_eq!(ipv6_dump_plan(), Whole);
 }
 
 #[test]

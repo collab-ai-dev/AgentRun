@@ -46,6 +46,7 @@ thing that names it.
 On an `Admit`, the owning worker checks the hub descriptor's device and inode, resolves the policy digest,
 and binds a TCP listener and a UDP socket in the hub at each listener address of the generation's port
 (four sockets for dual stack), each marked with `SO_MARK` before `bind`. One slot serves one admission.
+A listener's backlog is 4,096: a handshake past it loses its end, and its connection tracking entry stays for days.
 The worker reads no link: the `Admit` carries the TAP's counters as the control process read them, and the
 worker keeps them as the admission's usage baseline ([Usage](#usage)).
 The listener reads the pre-NAT destination with `SO_ORIGINAL_DST` and refuses a flow to the listener

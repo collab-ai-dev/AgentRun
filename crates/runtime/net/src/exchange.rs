@@ -12,8 +12,9 @@ use agentrun_rtnl::{AddressRequest, Datagrams, NetlinkSocket, RouteRequest};
 use snafu::ResultExt;
 
 use crate::conntrack::{
-    CtEntry, DumpPlan, IPPROTO_TCP, SockEntry, ct_delete_request, ct_dump_request, ipv4_dump_plan,
-    parse_ct_entry, parse_sock_entry_of, sock_destroy_request, sock_dump_request_of,
+    CtEntry, DumpPlan, IPPROTO_TCP, SockEntry, TableShape, ct_delete_request, ct_dump_request,
+    ipv4_dump_plan, parse_ct_entry, parse_sock_entry_of, sock_destroy_request,
+    sock_dump_request_of,
 };
 use crate::error::{ChannelSnafu, KernelSnafu, ReplySnafu, Result, RtnlSnafu, SystemSnafu};
 use crate::joined::{BatchError, BatchSender};
@@ -393,18 +394,17 @@ pub fn sweep_hub_conntrack(conntrack: &mut NetlinkQuery, pass: &SweepPass) -> Re
 }
 
 /// The root's part of a sweep pass: the conntrack entries from its transit addresses, one whole
-/// dump or a filtered dump per source for IPv4 as the table's shape (`entries`, `buckets`, read
-/// only where IPv4 sources wait) says, and one whole dump for IPv6 checked here.
+/// dump or a filtered dump per source for IPv4 as the table's `shape` (read only where IPv4
+/// sources wait) says, and one whole dump for IPv6 checked here.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn sweep_root_over(
     conntrack: &mut NetlinkQuery,
-    shape: impl FnOnce() -> (Option<u64>, Option<u64>),
+    shape: impl FnOnce() -> TableShape,
     pass: &SweepPass,
 ) -> Result<()> {
     let sources = pass.sources(Family::V4);
     if !sources.is_empty() {
-        let (entries, buckets) = shape();
-        let found = match ipv4_dump_plan(sources.len(), entries, buckets) {
+        let found = match ipv4_dump_plan(sources.len(), shape()) {
             DumpPlan::Whole => conntrack.conntrack_dump(Family::V4, None)?,
             DumpPlan::PerSource => {
                 let mut all = Vec::new();

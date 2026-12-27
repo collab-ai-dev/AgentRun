@@ -6,6 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use agentrun_network_policy::{Cidr, Family};
 
+use crate::error::{InvalidSettingSnafu, Result};
 use crate::hub::{GUEST_MAC, GuestLink, LISTENER4, LISTENER6, UPLINK_HUB_MAC, UPLINK_ROOT_MAC};
 use crate::ipam::UplinkAddresses;
 use crate::marks::LOCAL_UDP;
@@ -31,6 +32,22 @@ fn sysctl(path: impl Into<String>, value: impl ToString) -> Sysctl {
         path: path.into(),
         value: value.to_string(),
     }
+}
+
+/// The backlog each TCP listener in the hub asks for: a guest that opens many connections at once
+/// must not outrun a worker that is slow for a moment. A handshake past the backlog loses its end,
+/// and its conntrack entry stays for days.
+pub const LISTEN_BACKLOG: u32 = 4_096;
+
+/// The marks of a fragment queue, as the kernel takes them over any marks it holds: it refuses a
+/// high mark below the low one and a low mark above the high one, so the low mark leaves the way
+/// first.
+fn marks(queue: &str, high: u64) -> [Sysctl; 3] {
+    [
+        sysctl(format!("{queue}_low_thresh"), 0),
+        sysctl(format!("{queue}_high_thresh"), high),
+        sysctl(format!("{queue}_low_thresh"), high / 4 * 3),
+    ]
 }
 
 /// Where a route goes.
@@ -121,21 +138,36 @@ impl HubPlan {
         self.ipv6.is_some()
     }
 
+    /// The memory of one fragment queue, in bytes.
+    fn fragment_bytes(&self) -> u64 {
+        self.fragments.memory_mib.saturating_mul(1 << 20)
+    }
+
+    /// Refuses a plan that carries IPv6 on a kernel without it (`kernel_ipv6`).
+    pub fn check_kernel(&self, kernel_ipv6: bool) -> Result<()> {
+        if self.has_v6() && !kernel_ipv6 {
+            return InvalidSettingSnafu {
+                reason: "the guest profile carries IPv6 and this kernel runs without it: start the \
+                         kernel without ipv6.disable=1, or choose an IPv4-only guest profile",
+            }
+            .fail();
+        }
+        Ok(())
+    }
+
     /// The hub's settings, written before any link is made: every link takes them from
-    /// `default`.
-    pub fn hub_sysctls(&self) -> Vec<Sysctl> {
-        let high = self.fragments.memory_mib.saturating_mul(1 << 20);
-        let low = high / 4 * 3;
+    /// `default`. A kernel without IPv6 (`kernel_ipv6`) has no IPv6 setting to write.
+    pub fn hub_sysctls(&self, kernel_ipv6: bool) -> Vec<Sysctl> {
         let mut out = vec![
+            sysctl("net/core/somaxconn", LISTEN_BACKLOG),
             sysctl("net/ipv4/ip_forward", 1),
             sysctl("net/ipv4/icmp_ratelimit", 0),
             sysctl("net/ipv4/icmp_ratemask", 0),
             sysctl("net/ipv4/fwmark_reflect", 1),
             sysctl("net/ipv4/ip_unprivileged_port_start", 0),
             sysctl("net/ipv4/ipfrag_time", self.fragments.seconds),
-            sysctl("net/ipv4/ipfrag_high_thresh", high),
-            sysctl("net/ipv4/ipfrag_low_thresh", low),
         ];
+        out.extend(marks("net/ipv4/ipfrag", self.fragment_bytes()));
         for scope in ["all", "default"] {
             for (key, value) in [
                 ("forwarding", 1),
@@ -155,9 +187,8 @@ impl HubPlan {
                 sysctl("net/ipv6/icmp/ratemask", 0),
                 sysctl("net/ipv6/fwmark_reflect", 1),
                 sysctl("net/ipv6/ip6frag_time", self.fragments.seconds),
-                sysctl("net/ipv6/ip6frag_high_thresh", high),
-                sysctl("net/ipv6/ip6frag_low_thresh", low),
             ]);
+            out.extend(marks("net/ipv6/ip6frag", self.fragment_bytes()));
             for scope in ["all", "default"] {
                 for (key, value) in [
                     ("disable_ipv6", 0),
@@ -172,7 +203,7 @@ impl HubPlan {
                     out.push(sysctl(format!("net/ipv6/conf/{scope}/{key}"), value));
                 }
             }
-        } else {
+        } else if kernel_ipv6 {
             for scope in ["all", "default"] {
                 out.push(sysctl(format!("net/ipv6/conf/{scope}/disable_ipv6"), 1));
             }
@@ -180,9 +211,28 @@ impl HubPlan {
         out
     }
 
+    /// The hub's settings that exist only once its tables have loaded connection tracking, written
+    /// after them. Connection tracking reassembles IPv6 in a queue of its own before the stack sees
+    /// a fragment: that queue takes the limits of the stack's. IPv4 has one queue for both.
+    pub fn conntrack_sysctls(&self) -> Vec<Sysctl> {
+        if !self.has_v6() {
+            return Vec::new();
+        }
+        let mut out = vec![sysctl(
+            "net/netfilter/nf_conntrack_frag6_timeout",
+            self.fragments.seconds,
+        )];
+        out.extend(marks(
+            "net/netfilter/nf_conntrack_frag6",
+            self.fragment_bytes(),
+        ));
+        out
+    }
+
     /// The uplink root end's settings, written in the root namespace before it comes up: it
-    /// announces no link-local address and takes no router's advertisement.
-    pub fn root_end_sysctls(&self) -> Vec<Sysctl> {
+    /// announces no link-local address and takes no router's advertisement. A kernel without IPv6
+    /// (`kernel_ipv6`) has none of them.
+    pub fn root_end_sysctls(&self, kernel_ipv6: bool) -> Vec<Sysctl> {
         let root = self.names.uplink_root();
         if self.has_v6() {
             [
@@ -195,8 +245,10 @@ impl HubPlan {
             .filter_map(|pair| pair.split_once('='))
             .map(|(key, value)| sysctl(format!("net/ipv6/conf/{root}/{key}"), value))
             .collect()
-        } else {
+        } else if kernel_ipv6 {
             vec![sysctl(format!("net/ipv6/conf/{root}/disable_ipv6"), 1)]
+        } else {
+            Vec::new()
         }
     }
 

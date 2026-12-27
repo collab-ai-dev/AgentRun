@@ -113,6 +113,16 @@ pub enum NetError {
         location: Location,
     },
 
+    #[snafu(display("the kernel setting {path} did not take {value}"))]
+    Setting {
+        path: String,
+        value: String,
+        #[snafu(source)]
+        error: std::io::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("an rtnetlink request failed"))]
     Rtnl {
         source: agentrun_rtnl::Error,
@@ -182,7 +192,8 @@ impl ErrorExt for NetError {
             | E::Kernel { .. }
             | E::Reply { .. }
             | E::Unanswered { .. }
-            | E::System { .. } => StatusCode::Internal(InternalCode::NetworkUnavailable),
+            | E::System { .. }
+            | E::Setting { .. } => StatusCode::Internal(InternalCode::NetworkUnavailable),
         }
     }
 
