@@ -2571,7 +2571,12 @@ components:
         access: {$ref: "#/components/schemas/MountAccess"}
         subpath: {type: string, minLength: 1, maxLength: 512}
         secret_ref: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", x-agentrun-secret: false}
-    MountSourceKind: {type: string, enum: [host_directory, external_socket, ephemeral, in_band, provider]}
+    MountSourceKind:
+      type: string
+      enum: [host_directory, external_socket, ephemeral, in_band, provider]
+      description: |
+        `host_directory` and `external_socket` name a path of a host. A cell refuses both; a standalone node serves
+        exactly the paths that its operator lists in `mounts.host_paths`.
     NetworkBindingPhase:
       type: string
       enum: [pending, preparing, transferring, applied, closing, closed]

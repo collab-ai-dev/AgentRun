@@ -378,11 +378,11 @@ fn a_credential_that_cannot_be_used_starts_no_server() {
 fn a_host_directory_goes_through_the_exporter() {
     let fixture = Fixture::new(CapabilityMatrix::cloud_hypervisor(), 4);
     reconciled(&fixture);
-    let shared = tempfile::tempdir().unwrap();
+    let shared = fixture.shared();
     let mounts = [host_directory(
         "data",
         "/data",
-        shared.path().to_str().unwrap(),
+        &shared,
         MountAccess::ReadOnly,
     )];
     let admitted = fixture
@@ -428,15 +428,48 @@ fn a_host_directory_goes_through_the_exporter() {
     assert!(fixture.ledger.sessions().unwrap().is_empty());
 }
 
+/// A tenant names any path; only what the operator lists, spelled as it is listed, is mounted.
+#[test]
+fn a_path_of_the_host_is_mounted_only_where_the_operator_lists_it() {
+    let fixture = Fixture::new(CapabilityMatrix::cloud_hypervisor(), 4);
+    reconciled(&fixture);
+    let shared = fixture.shared();
+    std::fs::create_dir(format!("{shared}/below")).unwrap();
+    let link = fixture.dir.path().join("link");
+    std::os::unix::fs::symlink(&shared, &link).unwrap();
+    let refused = |mount: Declaration| {
+        let error = fixture
+            .plane
+            .admit(&admission(sandbox(), &[], &[mount]))
+            .unwrap_err();
+        assert!(matches!(error, MountError::Invalid { .. }), "{error:?}");
+        assert!(fixture.ledger.sessions().unwrap().is_empty());
+    };
+    for path in ["/etc", &format!("{shared}/below"), link.to_str().unwrap()] {
+        refused(host_directory("data", "/data", path, MountAccess::ReadOnly));
+    }
+    refused(crate::test_support::socket(
+        "data",
+        "/data",
+        &format!("{shared}/fs.sock"),
+        MountAccess::ReadOnly,
+    ));
+    let listed = host_directory("data", "/data", &shared, MountAccess::ReadOnly);
+    fixture
+        .plane
+        .admit(&admission(sandbox(), &[], &[listed]))
+        .unwrap();
+}
+
 #[test]
 fn two_sandboxes_share_a_directory_session_and_each_has_its_own_exporter() {
     let fixture = Fixture::new(CapabilityMatrix::cloud_hypervisor(), 4);
     reconciled(&fixture);
-    let shared = tempfile::tempdir().unwrap();
+    let shared = fixture.shared();
     let mounts = [host_directory(
         "data",
         "/data",
-        shared.path().to_str().unwrap(),
+        &shared,
         MountAccess::ReadOnly,
     )];
     for holder in [sandbox(), crate::test_support::sibling()] {
@@ -480,13 +513,16 @@ fn a_host_directory_without_an_exporter_fails_its_acquire() {
         HostPath::from_path(&dir.path().join("b")).unwrap(),
         Arc::new(crate::test_support::NoFormat),
     ));
+    let mut settings =
+        PlaneSettings::new(HostPath::from_path(&dir.path().join("d")).unwrap(), 1 << 40);
+    settings.host_paths = vec![HostPath::new("/srv/data").unwrap()];
     let plane = MountPlane::new(
         Arc::new(crate::ledger::MemoryLedger::new()),
         Providers::new(bases),
         Credentials::default(),
         Arc::new(crate::scratch::SparseDeltas),
         CapabilityMatrix::cloud_hypervisor(),
-        PlaneSettings::new(HostPath::from_path(&dir.path().join("d")).unwrap(), 1 << 40),
+        settings,
     );
     plane.reconcile(&|_| false).unwrap();
     let mounts = [host_directory(
@@ -790,11 +826,11 @@ fn a_capture_reads_each_live_mounts_locality_from_its_provider() {
 fn an_exporter_whose_daemon_ended_is_started_again_before_a_run_attaches_its_device() {
     let fixture = Fixture::new(CapabilityMatrix::cloud_hypervisor(), 4);
     reconciled(&fixture);
-    let shared = tempfile::tempdir().unwrap();
+    let shared = fixture.shared();
     let mounts = [host_directory(
         "data",
         "/data",
-        shared.path().to_str().unwrap(),
+        &shared,
         MountAccess::ReadOnly,
     )];
     let admitted = fixture

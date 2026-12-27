@@ -20,6 +20,9 @@ const MIB: u64 = 1_024 * 1_024;
 pub struct MountsSettings {
     /// One subdirectory per tenant; absent, a mount naming a secret is refused.
     pub credentials_dir: Option<PathBuf>,
+    /// The host's directories and sockets that a sandbox of a standalone node may mount, each
+    /// named exactly; empty, none. A managed node lists none.
+    pub host_paths: Vec<PathBuf>,
     /// Live mount providers, by name.
     pub providers: BTreeMap<String, MountProvider>,
 }
@@ -57,6 +60,17 @@ impl MountsSettings {
     pub(crate) fn check(&self, check: &mut Check) {
         if let Some(dir) = &self.credentials_dir {
             check.absolute("mounts.credentials_dir", dir);
+        }
+        for path in &self.host_paths {
+            check.absolute("mounts.host_paths", path);
+            // A guest that writes the outer one could put a link where the inner one is.
+            let nested = |other: &PathBuf| other != path && path.starts_with(other);
+            if self.host_paths.iter().any(nested) {
+                check.fail(
+                    "mounts.host_paths",
+                    format!("{} is below another entry", path.display()),
+                );
+            }
         }
         if self.providers.len() > PROVIDERS_MAX {
             check.fail("mounts.providers", "a node has at most 32 providers");

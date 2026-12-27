@@ -295,16 +295,7 @@ impl<D: Driver + 'static> Engine<D> {
         self.core
             .mounts
             .admit_live(sandbox, start, &options.mounts)
-            .map_err(|refusal| {
-                let mounts = options.mounts.mounts.iter();
-                let provider = mounts
-                    .clone()
-                    .find_map(|declaration| match declaration.source() {
-                        agentrun_mounts::Source::Provider(live) => Some(live.provider.to_string()),
-                        _ => None,
-                    });
-                mount_refusal(provider, refusal)
-            })
+            .map_err(mount_refusal)
     }
 
     /// Step 6, for toolkits: the mounts checked again (no warm stock build names one, and the
@@ -2545,17 +2536,18 @@ fn in_doubt(sandbox: agentrun_identity::SandboxId, error: &EngineError) -> Engin
     .build()
 }
 
-/// The typed refusal of live mounts, the first of them of `provider`.
-pub(crate) fn mount_refusal(provider: Option<String>, refusal: MountRefusal) -> EngineError {
+/// The typed refusal of mounts. It names a provider only where the node does not serve it to
+/// anyone, or has no room at it: placement keeps every create of that provider away.
+pub(crate) fn mount_refusal(refusal: MountRefusal) -> EngineError {
     match refusal {
         MountRefusal::NoRoom { provider, reason } => EngineError::refused(
             Refusal::capacity(format!("a live mount's provider has no room: {reason}"))
                 .with_subject(RefusalSubject::MountProvider(provider)),
         ),
-        MountRefusal::Infeasible { reason } => {
+        MountRefusal::Infeasible { provider, reason } => {
             let refusal = Refusal::new(
                 RefusalCode::NodeInfeasible,
-                format!("the live mounts cannot be served here: {reason}"),
+                format!("the mounts cannot be served here: {reason}"),
             );
             EngineError::refused(match provider {
                 Some(provider) => refusal.with_subject(RefusalSubject::MountProvider(provider)),

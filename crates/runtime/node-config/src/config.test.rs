@@ -178,6 +178,11 @@ fn a_managed_node_names_its_control_plane_and_signs_nothing() {
         ]
     );
 
+    // Its creates are tenants', and a path of the host is not theirs to name.
+    let mut c = managed();
+    c.mounts.host_paths = vec!["/srv/share".into()];
+    assert_eq!(violations(&c), ["mounts.host_paths"]);
+
     let mut c = managed();
     c.auth.tenants = vec![TenantEntry {
         name: "acme0001".into(),

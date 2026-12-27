@@ -467,14 +467,28 @@ pub fn virtio_fs() -> Outcome {
         .ctx("the export's mode")?;
     std::fs::write(export.join("from-host"), "before-pause\n").ctx("the host's file")?;
     let mut setup = NodeSetup::standalone("node-a");
+    // The operator lists each path: the export, and the sockets of the steps below.
+    let mut listed = vec![export.display().to_string()];
+    for socket in ["provider.sock", "absent.sock", "stale.sock"] {
+        listed.push(dir.path().join(socket).display().to_string());
+    }
     setup.extra = format!(
-        "\n[vmm]\nvirtiofsd = {:?}\n",
+        "\n[vmm]\nvirtiofsd = {:?}\n\n[mounts]\nhost_paths = {listed:?}\n",
         virtiofsd().display().to_string()
     );
     let mut node = Node::new(setup)?;
     node.start()?;
     let client = node.client()?;
     let record = sample_record(&node, &client)?;
+    refused_mount(
+        &node,
+        &client,
+        &record,
+        mount(
+            json!({"kind": "host_directory", "path": dir.path().display().to_string(), "access": "shared_write"}),
+        ),
+        "a directory that the operator does not list",
+    )?;
     let mut refused = Vec::new();
     let mut faults = Vec::new();
     if let Err(fault) = host_directory(&node, &client, &record, &export, &mut refused) {

@@ -28,6 +28,13 @@ impl BaseFormatter for NoFormat {
     }
 }
 
+/// The settings of a plane that lets a sandbox mount `shared` of `dir`.
+fn sharing(dir: &std::path::Path) -> PlaneSettings {
+    let mut settings = PlaneSettings::new(host(dir, "scratch-deltas"), 1 << 40);
+    settings.host_paths = vec![host(dir, "shared")];
+    settings
+}
+
 fn host(dir: &Path, name: &str) -> HostPath {
     HostPath::from_path(&dir.join(name)).unwrap()
 }
@@ -561,7 +568,7 @@ fn a_cloud_hypervisor_boot_joins_a_host_directory_as_a_virtio_fs_device_detached
         Credentials::new(None),
         Arc::new(SparseDeltas),
         CapabilityMatrix::cloud_hypervisor(),
-        PlaneSettings::new(host(dir.path(), "scratch-deltas"), 1 << 40),
+        sharing(dir.path()),
     );
     let mounts = PlaneMounts::new(Arc::new(plane));
     mounts.plane().reconcile(&|_| false).unwrap();
@@ -645,7 +652,7 @@ fn a_live_filesystem_on_a_backend_without_hotplug_refuses_the_capture() {
         Credentials::new(None),
         Arc::new(SparseDeltas),
         matrix,
-        PlaneSettings::new(host(dir.path(), "scratch-deltas"), 1 << 40),
+        sharing(dir.path()),
     );
     let mounts = PlaneMounts::new(Arc::new(plane));
     mounts.plane().reconcile(&|_| false).unwrap();

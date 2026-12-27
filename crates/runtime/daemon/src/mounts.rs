@@ -380,10 +380,13 @@ impl NodeMounts {
                 ),
             }
         }
-        let plane_settings = PlaneSettings::new(
+        let mut plane_settings = PlaneSettings::new(
             host_path(&inputs.data_dir.join(SCRATCH_DELTAS_DIR))?,
             inputs.sellable_disk_bytes,
         );
+        plane_settings.host_paths = (configuration.mounts.host_paths.iter())
+            .map(|path| host_path(path))
+            .collect::<Result<_>>()?;
         let ledger = Arc::new(StoreLedger::new());
         let plane = Arc::new(agentrun_mounts::MountPlane::new(
             Arc::clone(&ledger) as _,

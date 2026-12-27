@@ -2,6 +2,7 @@
 
 use agentrun_error::{BoxError, Disposition, ErrorExt, HttpStatus, InternalCode, StatusCode};
 use agentrun_launch::{RefusalCode, RefusalSubject};
+use agentrun_mounts::declaration::{Declaration, ScratchFs, ScratchSpec, Source};
 use agentrun_node_store::NodeState;
 
 use crate::subsystems::TemplateHooks;
@@ -140,6 +141,40 @@ fn a_provider_that_fails_ends_the_create_with_nothing_left() {
 }
 
 /// What the request names wrong is answered as the request's, and not as a fault of the host.
+/// Placement keeps every create of the provider that a refusal names away from the node.
+#[test]
+fn a_refusal_names_a_provider_only_where_the_node_does_not_serve_it() {
+    let node = node(1);
+    let refused = |mounts: Vec<Declaration>| {
+        let error = node
+            .engine()
+            .create_with_options(node.boot_request(sandbox()), mounted(mounts))
+            .unwrap_err();
+        let refusal = error.refusal().unwrap();
+        assert_eq!(refusal.code(), RefusalCode::NodeInfeasible, "{error}");
+        refusal.subject().cloned()
+    };
+    let mut elsewhere = live_mount("data", "/data", "vol-a").fields().clone();
+    let Source::Provider(live) = &mut elsewhere.source else {
+        unreachable!("a live mount")
+    };
+    live.provider = agentrun_domain::ProviderName::parse("elsewhere").unwrap();
+    let good = || live_mount("ours", "/ours", "vol-b");
+    assert_eq!(
+        refused(vec![good(), Declaration::new(elsewhere).unwrap()]),
+        Some(RefusalSubject::MountProvider("elsewhere".to_owned()))
+    );
+    // The provider is served here; the disk beside its mount is not.
+    let mut disk = live_mount("cache", "/cache", "vol-c").fields().clone();
+    disk.source = Source::Ephemeral(ScratchSpec {
+        size_bytes: 1 << 50,
+        fs: ScratchFs::Ext4,
+        owner: None,
+        mode: None,
+    });
+    assert_eq!(refused(vec![good(), Declaration::new(disk).unwrap()]), None);
+}
+
 #[test]
 fn a_mount_no_node_can_serve_is_the_request_s_fault() {
     let (node, provider) = node_of_one_mount();

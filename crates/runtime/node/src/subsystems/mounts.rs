@@ -42,11 +42,15 @@ fn refusal(error: MountError) -> MountRefusal {
             provider,
             reason: reason.to_owned(),
         },
+        MountError::Unregistered { ref provider, .. } => MountRefusal::Infeasible {
+            provider: Some(provider.clone()),
+            reason: error.to_string(),
+        },
         // What a backend or a start does not take, another node's may.
-        MountError::Unregistered { .. }
-        | MountError::NodeInfeasible { .. }
+        MountError::NodeInfeasible { .. }
         | MountError::NoExporter { .. }
         | MountError::Unsupported { .. } => MountRefusal::Infeasible {
+            provider: None,
             reason: error.to_string(),
         },
         MountError::Invalid { .. } | MountError::NotCapturableRefusal { .. } => {
@@ -328,6 +332,7 @@ impl MountPlane for PlaneMounts {
         }
         if let Some(declaration) = self.unjoined(mounts, start) {
             return Err(MountRefusal::Infeasible {
+                provider: None,
                 reason: format!(
                     "{} mount `{}`: a live filesystem and a scratch disk join a boot alone",
                     declaration.kind(),

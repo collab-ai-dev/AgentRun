@@ -45,7 +45,7 @@ use crate::metrics::{METRICS, MountMetrics};
 use crate::provider::{AcquireDisposition, AcquireRequest, Provider, Providers};
 use crate::scratch::{ScratchDeltas, ScratchShape, admit_scratch, scratch_data_disk};
 use crate::session::{Endpoint, SessionIdentity, SessionPhase, SessionRecord};
-use crate::support::{StartKind, check_backend, check_start};
+use crate::support::{StartKind, check_backend, check_host_paths, check_start};
 
 /// The most mounts of one sandbox acquired at once.
 pub const ACQUIRE_PARALLELISM: usize = 8;
@@ -65,6 +65,8 @@ pub struct PlaneSettings {
     pub scratch_deltas_dir: HostPath,
     /// The guest volume the node sells, in bytes: no scratch disk is larger.
     pub sellable_disk_bytes: u64,
+    /// The host's directories and sockets that a start may mount, each exactly as it is listed.
+    pub host_paths: Vec<HostPath>,
     pub acquire_parallelism: usize,
     pub provider_workers: usize,
     pub acquire_budget: Duration,
@@ -78,6 +80,7 @@ impl PlaneSettings {
         PlaneSettings {
             scratch_deltas_dir,
             sellable_disk_bytes,
+            host_paths: Vec::new(),
             acquire_parallelism: ACQUIRE_PARALLELISM,
             provider_workers: PROVIDER_WORKERS,
             acquire_budget: ACQUIRE_BUDGET,
@@ -360,6 +363,7 @@ impl MountPlane {
     /// [`MountPlane::teardown`], which a failed start runs as an ended sandbox does.
     pub fn admit(&self, request: &AdmissionRequest<'_>) -> Result<Admitted> {
         let set = MountSet::merge(request.template, request.request)?;
+        check_host_paths(&set, &self.settings.host_paths)?;
         check_start(request.start, request.request)?;
         let warned = check_backend(&set, &self.matrix, request.os, request.networked)?
             .into_iter()

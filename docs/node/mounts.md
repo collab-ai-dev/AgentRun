@@ -31,11 +31,16 @@ and a snapshot policy. The guest path may not be `/`, a pseudo-filesystem or the
 
 | Delivery | Source kind | Data | Access |
 |---|---|---|---|
-| `device` | `host_directory` | A live host directory | `read_only`, `exclusive`, `shared_write` |
-| `device` | `external_socket` | A vhost-user-fs socket someone else's daemon serves | As declared |
+| `device` | `host_directory` | A live host directory, of a standalone node alone | `read_only`, `exclusive`, `shared_write` |
+| `device` | `external_socket` | A vhost-user-fs socket someone else's daemon serves, of a standalone node alone | As declared |
 | `device` | `ephemeral` | A scratch disk of a stated size, ext4 or XFS | Exclusive |
 | `nfs` | `provider` | A `volume` of a named `provider`, an optional `subpath`, `secret_ref`, `cache`, and for a cached mount `cache_secs` and `cache_lookups` | `read_only`, `exclusive`, `shared_write` |
 | `in_band` | — | The guest runs its own client of a named provider, volume and options | Not mediated |
+
+**A path of a host is its operator's to give.** The cell's API server refuses `host_directory` and `external_socket`, and so
+does every managed node, whatever sent the start. A standalone node mounts exactly the paths that `mounts.host_paths`
+lists, none by default: a path below a listed directory is refused, because a guest that writes the directory could put
+a link to anywhere in its place.
 
 **The mount domain is not a declaration field**: the node mints it from the authenticated tenant. A device
 profile names a cache preset, a DAX setting and a queue shape. Validation refuses: a writeback cache without
@@ -419,7 +424,8 @@ charge and no server, and answers so ([contracts/placement.md](../contracts/plac
 | A scratch base cannot be built | The start fails before the VM starts, with `mkfs`'s reason |
 | A kept scratch file is missing at a local resume | The snapshot is refused |
 | A provider mount without `live_fs`, or `live_fs` without a provider mount | `invalid` |
-| A provider the node does not register; a node with no exporter | `node_infeasible`, naming the provider or the exporter: placement asks another node, and no fault is counted |
+| A provider the node does not register | `node_infeasible` with the provider as its subject: placement asks another node, and sends this one no create with the provider for a while |
+| What a node lacks for this request alone: a scratch disk larger than it sells, a kind that its backend does not serve, no exporter | `node_infeasible` with no subject: placement asks another node, and other creates with the same provider still come here |
 | A create past `max_mounts` | `capacity_unavailable`, naming the provider |
 | A credential the request names and the node does not hold; a store that refuses the credential or has no such bucket; a declaration no node serves | `invalid_request`: the create fails at once, and no other node is asked |
 | A credential file that is not plain, not the node's, or readable by others; a provider, its server or its store that does not answer; a lost compare-and-set of the ledger | `backing_failed`, a host fault: the create is tried on another node. No server starts from such a file |
@@ -433,6 +439,7 @@ charge and no server, and answers so ([contracts/placement.md](../contracts/plac
 |---|---|
 | `vmm.virtiofsd` | The virtiofsd binary; absent, no exporter, and a host directory fails closed |
 | `mounts.credentials_dir` | One subdirectory per tenant; absent, a mount naming a `secret_ref` is refused |
+| `mounts.host_paths` | The host's directories and sockets that a sandbox of a standalone node may mount, each named exactly and none below another. Empty by default; a managed node with an entry does not start |
 | `mounts.providers.<name>` | One live mount provider: `kind = "s3"`, `max_mounts`, the server binary, `endpoint`, `region`, `product`, and `cache_max_bytes`, the bound on one server's cache (10 GiB where unset) |
 
 ## Open work

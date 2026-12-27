@@ -242,6 +242,12 @@ impl NodeConfiguration {
             if auth.ticket_seed_file.is_some() || auth.ticket_kid.is_some() {
                 check.fail("auth.ticket_seed_file", "a managed node signs no ticket");
             }
+            if !self.mounts.host_paths.is_empty() {
+                check.fail(
+                    "mounts.host_paths",
+                    "a managed node mounts no path of its host: empty",
+                );
+            }
             if self.classes.sets_a_rate() {
                 check.fail("classes", "a managed node refuses rates here");
             }

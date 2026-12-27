@@ -244,11 +244,11 @@ fn a_teardown_and_a_pass_at_the_same_rows_both_succeed() {
 fn a_pass_ends_no_session_a_mount_has_just_taken() {
     let fixture = Fixture::new(CapabilityMatrix::cloud_hypervisor(), 4);
     fixture.plane.reconcile(&|_| false).unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let shared = fixture.shared();
     let mounts = [host_directory(
         "data",
         "/data",
-        dir.path().to_str().unwrap(),
+        &shared,
         MountAccess::ReadOnly,
     )];
     let over = std::sync::atomic::AtomicBool::new(false);

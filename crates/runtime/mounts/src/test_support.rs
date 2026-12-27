@@ -474,6 +474,7 @@ impl Fixture {
         let mut settings =
             PlaneSettings::new(HostPath::from_path(&dir.join("deltas")).unwrap(), 100 * GIB);
         settings.reconcile_budget = Duration::from_secs(2);
+        settings.host_paths = vec![shared_directory(dir)];
         MountPlane::new(
             Arc::clone(ledger) as Arc<dyn crate::ledger::MountLedger>,
             providers,
@@ -483,6 +484,20 @@ impl Fixture {
             settings,
         )
         .with_metrics(metrics)
+    }
+}
+
+/// The one directory of the host that a fixture's plane lets a sandbox mount.
+fn shared_directory(dir: &Path) -> HostPath {
+    HostPath::from_path(&dir.join("shared")).unwrap()
+}
+
+impl Fixture {
+    /// The path of the directory that a sandbox may mount, made where it is missing.
+    pub(crate) fn shared(&self) -> String {
+        let shared = shared_directory(self.dir.path());
+        std::fs::create_dir_all(shared.as_path()).unwrap();
+        shared.to_string()
     }
 }
 

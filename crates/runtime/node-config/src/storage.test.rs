@@ -215,6 +215,14 @@ fn mount_providers_are_named_and_bounded() {
     )
     .unwrap();
     assert!(keys(|c| mounts.check(c)).is_empty());
+    let shares = |paths: &[&str]| MountsSettings {
+        host_paths: paths.iter().map(std::path::PathBuf::from).collect(),
+        ..mounts.clone()
+    };
+    assert!(keys(|c| shares(&["/srv/a", "/srv/ab", "/run/fs.sock"]).check(c)).is_empty());
+    assert_eq!(keys(|c| shares(&["srv"]).check(c)), ["mounts.host_paths"]);
+    let nested = shares(&["/srv/a", "/srv/a/b"]);
+    assert_eq!(keys(|c| nested.check(c)), ["mounts.host_paths"]);
     let provider = &mounts.providers["s3-main"];
     assert_eq!(provider.kind, ProviderKind::S3);
     let mut bad = mounts.clone();

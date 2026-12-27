@@ -508,6 +508,9 @@ pub enum MountRefusal {
     },
     /// The node can never serve them: another node may.
     Infeasible {
+        /// The provider that this node does not serve for anyone; none where the request alone
+        /// asks for what the node has not.
+        provider: Option<String>,
         /// What was refused.
         reason: String,
     },
@@ -526,7 +529,7 @@ impl std::fmt::Display for MountRefusal {
             MountRefusal::NoRoom { provider, reason } => {
                 write!(f, "provider {provider} has no room: {reason}")
             }
-            MountRefusal::Infeasible { reason } | MountRefusal::Invalid { reason } => {
+            MountRefusal::Infeasible { reason, .. } | MountRefusal::Invalid { reason } => {
                 write!(f, "{reason}")
             }
             MountRefusal::Failed(error) => write!(f, "the mount plane failed: {error}"),
@@ -570,6 +573,7 @@ pub trait MountPlane: Send + Sync {
             Ok(())
         } else {
             Err(MountRefusal::Infeasible {
+                provider: None,
                 reason: "this node runs no mount plane".to_owned(),
             })
         }
@@ -591,6 +595,7 @@ pub trait MountPlane: Send + Sync {
             Ok(())
         } else {
             Err(MountRefusal::Infeasible {
+                provider: None,
                 reason: "this node runs no mount plane".to_owned(),
             })
         }

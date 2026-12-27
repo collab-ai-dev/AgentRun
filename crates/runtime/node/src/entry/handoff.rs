@@ -598,10 +598,7 @@ impl<D: Driver + 'static> Engine<D> {
         }
         core.mounts
             .await_live(sandbox, &needs.mounts)
-            .map_err(|refusal| {
-                let provider = needs.mounts.first().map(ToString::to_string);
-                mount_refusal(provider, refusal)
-            })?;
+            .map_err(mount_refusal)?;
         let conditions = core.conditions();
         let operation = OperationId::from_uuid(migration);
         let reserved = core.with_book(|book| {

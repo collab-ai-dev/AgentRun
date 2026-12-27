@@ -113,6 +113,44 @@ fn check_cache_bounds(request: &public::CreateSandboxRequest) -> Result<()> {
     Ok(())
 }
 
+/// Whether a cell serves the source of mount `i`, and it names what its kind needs.
+fn check_source(i: usize, mount: &public::MountDeclaration) -> Result<()> {
+    let source = &mount.source;
+    let missing = match source.kind {
+        // A path of a host is its operator's to give, and a cell's nodes are no tenant's.
+        public::MountSourceKind::HostDirectory | public::MountSourceKind::ExternalSocket => {
+            return Err(invalid(format!(
+                "mounts[{i}].source.kind: a cell mounts no path of a host"
+            )));
+        }
+        public::MountSourceKind::Provider => {
+            if mount.cache == Some(true) && source.access == Some(public::MountAccess::SharedWrite)
+            {
+                return Err(invalid(format!(
+                    "mounts[{i}].cache: a shared_write mount is never cached"
+                )));
+            }
+            [
+                ("provider", source.provider.is_none()),
+                ("volume", source.volume.is_none()),
+                ("access", source.access.is_none()),
+            ]
+            .into_iter()
+            .find(|(_, missing)| *missing)
+        }
+        public::MountSourceKind::Ephemeral => {
+            source.size_bytes.is_none().then_some(("size_bytes", true))
+        }
+        public::MountSourceKind::InBand => None,
+    };
+    match missing {
+        Some((field, _)) => Err(invalid(format!(
+            "mounts[{i}].source.{field}: a mount of this kind names it"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Binds a create's live mounts to its start, and asks placement for a node with room for each
 /// provider's mounts. A start that restores a startup checkpoint takes them as a boot does.
 /// `live_fs` is named exactly when a mount is a provider's: a scratch disk or a filesystem
@@ -139,11 +177,7 @@ fn bind_mounts(start: &mut Start, request: &public::CreateSandboxRequest) -> Res
         if mount.guest_path.is_none() {
             return Err(invalid(format!("mounts[{i}].guest_path: required")));
         }
-        if mount.source.kind == public::MountSourceKind::Provider && mount.source.access.is_none() {
-            return Err(invalid(format!(
-                "mounts[{i}].source.access: a provider's mount names its access"
-            )));
-        }
+        check_source(i, mount)?;
     }
     check_cache_bounds(request)?;
     let mounts: Option<Vec<internal::NodeMountDeclaration>> = request

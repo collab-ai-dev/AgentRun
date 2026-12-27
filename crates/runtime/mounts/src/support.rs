@@ -1,10 +1,10 @@
 //! What a backend serves of each source, which start may carry which mounts, and the
 //! compatibility fingerprint of a checkpoint's filesystem devices.
 
-use agentrun_vmm_ir::{Backend, CapabilityMatrix, GuestOs};
+use agentrun_vmm_ir::{Backend, CapabilityMatrix, GuestOs, HostPath};
 
 use crate::declaration::{Dax, Declaration, ExportId, MountSet, Source, SourceKind};
-use crate::error::{Result, unsupported};
+use crate::error::{Result, invalid, unsupported};
 
 /// What a backend does with a source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -77,6 +77,29 @@ pub fn check_backend<'a>(
         }
     }
     Ok(warned)
+}
+
+/// Checks each mount of a path of the host: the operator lists the path itself. A path below a
+/// listed directory is not enough, since a guest that writes the directory could turn it into a
+/// link to anywhere.
+pub fn check_host_paths(set: &MountSet, listed: &[HostPath]) -> Result<()> {
+    for declaration in set {
+        let path = match declaration.source() {
+            Source::HostDirectory(directory) => &directory.path,
+            Source::ExternalSocket(socket) => &socket.socket_path,
+            Source::Ephemeral(_) | Source::Provider(_) | Source::InBand(_) => continue,
+        };
+        if !listed.contains(path) {
+            return invalid(
+                "a mount",
+                format!(
+                    "mount `{}`: this node lets no sandbox mount {path}",
+                    declaration.name()
+                ),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// A start, as the mounts it may carry see it.
