@@ -4,17 +4,17 @@
 //! binding is elements keyed by its generation's transit addresses.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use agentrun_network_policy::{
-    AllowMode, CanonicalPolicy, Family, MatchRule, PolicyDigest, Transport,
+    AllowMode, CanonicalPolicy, FORWARD_SOURCE, Family, MatchRule, PolicyDigest, Transport,
 };
 
-use crate::deny::{AddressRange, DenySet, Nat64Prefix};
+use crate::deny::{AddressRange, DenySet, bits};
 use crate::digest::digest_hex;
 use crate::ipam::SlotGeneration;
-use crate::marks::{AdmissionMark, GenerationMark};
+use crate::marks::{AdmissionMark, GenerationMark, MarkRange};
 use crate::names::{HostNames, IfName, LOOPBACK};
 use crate::nft::build::{
     AddressSource, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP, RuleBuilder, address_bytes,
@@ -36,6 +36,10 @@ pub const CT_ESTABLISHED_RELATED: u32 = 0x2 | 0x4;
 /// `invalid,untracked`.
 pub const CT_INVALID_UNTRACKED: u32 = 0x1 | 0x40;
 
+/// The counter of the packets an egress worker sent to a destination of the deny set: above 0 a
+/// worker's verdict was wrong, or a worker of an earlier start serves on under the lists of then.
+pub const DENIED_DIALS: &str = "denied_dials";
+
 /// What the policy table is built from.
 #[derive(Clone, Debug)]
 pub struct PolicyTableSettings {
@@ -47,10 +51,13 @@ pub struct PolicyTableSettings {
     pub masquerade_v4: bool,
     /// Whether the IPv6 pool is masqueraded (`nat66`).
     pub masquerade_v6: bool,
-    /// The NAT64 prefixes, dropped as a destination of forwarded traffic.
-    pub nat64: Vec<Nat64Prefix>,
-    /// The node's deny set.
+    /// The node's deny set. Its NAT64 prefixes are dropped as a destination of forwarded traffic:
+    /// no egress worker judges the address such a packet's destination embeds.
     pub deny: Arc<DenySet>,
+    /// The node's admission marks: what is sent with one is an egress worker's.
+    pub marks: MarkRange,
+    /// The node's own resolver, which the workers ask wherever it is.
+    pub resolver: SocketAddr,
 }
 
 /// A binding: one generation bound to an effective digest and its composition.
@@ -268,6 +275,7 @@ impl PolicyTable {
             ("prefilter", ChainType::Filter, Hook::Prerouting, -300),
             ("input", ChainType::Filter, Hook::Input, -500),
             ("forward", ChainType::Filter, Hook::Forward, -500),
+            ("output", ChainType::Filter, Hook::Output, -300),
             ("postrouting", ChainType::Nat, Hook::Postrouting, 100),
         ];
         for (name, kind, hook, priority) in base {
@@ -323,7 +331,11 @@ impl PolicyTable {
                 set: SetDecl::set(name, key, text),
             });
         }
-        for command in self.install_rules() {
+        tx.push(Command::AddCounter {
+            table: table.clone(),
+            name: DENIED_DIALS.into(),
+        });
+        for command in self.install_rules().into_iter().chain(self.output()) {
             tx.push(command);
         }
         tx
@@ -503,7 +515,7 @@ impl PolicyTable {
                     .build(),
             ),
         );
-        for prefix in &self.settings.nat64 {
+        for prefix in self.settings.deny.nat64() {
             out.push(
                 self.rule(
                     "forward",
@@ -579,6 +591,55 @@ impl PolicyTable {
             );
         }
         out
+    }
+
+    /// What an egress worker may not reach whatever it judged: a second line behind its own
+    /// verdict, which a fault of the worker does not cross. The first rule is all that the host's
+    /// own packets pay. It holds no tenant's rule, and a worker of an older version meets the
+    /// deny set of the node's present start here.
+    fn output(&self) -> Vec<Command> {
+        let settings = &self.settings;
+        let mut rules = vec![
+            RuleBuilder::new()
+                .mark_masked(settings.marks.mask(), settings.marks.prefix(), false)
+                .verdict(Verdict::Return),
+        ];
+        let resolver = settings.resolver;
+        if settings.deny.denies(resolver.ip()) {
+            let (family, address) = bits(resolver.ip());
+            let only = AddressRange {
+                family,
+                first: address,
+                last: address,
+            };
+            rules.push(
+                RuleBuilder::new()
+                    .address_in(AddressSource::PacketDestination, family, &[only], true)
+                    .l4proto_in(&[PROTO_TCP, PROTO_UDP], true)
+                    .destination_port(resolver.port())
+                    .verdict(Verdict::Accept),
+            );
+        }
+        for family in [Family::V4, Family::V6] {
+            let denied = settings.deny.on_the_wire(family);
+            let mut rule = RuleBuilder::new().address_in(
+                AddressSource::PacketDestination,
+                family,
+                &denied,
+                true,
+            );
+            // The servers of live mounts are on loopback. By its source and not by its
+            // destination, or a wrong verdict would reach the servers of every sandbox.
+            if family == Family::V4 {
+                let forwards = [IpAddr::V4(FORWARD_SOURCE)];
+                rule = rule.address_not_in_list(AddressSource::PacketSource, family, &forwards);
+            }
+            rules.push(rule.counted(DENIED_DIALS).verdict(Verdict::Drop));
+        }
+        let rules = rules.into_iter();
+        rules
+            .map(|rule| self.rule("output", rule.build()))
+            .collect()
     }
 
     /// The three chains of a component document: its denies (`drop`), its allows as a

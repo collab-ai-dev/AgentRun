@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agentrun_egress::{Denials, WorkerSettings};
+use agentrun_egress::{WorkerSettings, read_denials};
 use agentrun_error::BoxError;
 use agentrun_identity::Uuid;
+use agentrun_network_policy::DenySet;
 use agentrun_node::egress::{
     EgressSupervisor, SupervisorSettings, WAY_BACK, WorkerGroup, WorkerLauncher, WorkerVersion,
 };
@@ -106,10 +107,10 @@ impl Setup {
     }
 
     /// The addresses the workers of `version` refuse, as they read it.
-    fn denials(&self, version: &WorkerVersion) -> Denials {
+    fn denials(&self, version: &WorkerVersion) -> DenySet {
         let path = settings_of(&self.configuration.node.system_dir, version);
         let settings = WorkerSettings::from_json(&std::fs::read(&path).unwrap()).unwrap();
-        Denials::read(&settings.in_dir(path.parent().unwrap())).unwrap()
+        read_denials(&settings.in_dir(path.parent().unwrap())).unwrap()
     }
 
     /// The names under `kind` (`objects` or `versions`).
@@ -129,7 +130,7 @@ impl Setup {
     }
 }
 
-fn denies(denials: &Denials, address: &str) -> bool {
+fn denies(denials: &DenySet, address: &str) -> bool {
     denials.denies(address.parse().unwrap())
 }
 
@@ -170,6 +171,8 @@ fn each_part_of_a_version_makes_another_one() {
     offered(&setup);
     let mut setup = setup;
     setup.configuration.network.native.workers.memory_max_mib += 1;
+    offered(&setup);
+    setup.configuration.network.nat64 = vec!["2001:db8:64::/96".parse().unwrap()];
     offered(&setup);
 }
 

@@ -57,6 +57,9 @@ pub struct HubLook {
     pub refused_datagrams: u64,
     /// The TAPs a flow was refused on in the last minute.
     pub refused_taps: Vec<String>,
+    /// The packets of egress workers that the root namespace dropped as sent to a destination of
+    /// the deny set, since the policy table was made; none where they cannot be read.
+    pub denied_dials: Option<u64>,
 }
 
 /// Looks at the hub through a netfilter socket of its namespace: three requests.

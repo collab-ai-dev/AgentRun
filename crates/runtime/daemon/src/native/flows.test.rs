@@ -73,6 +73,28 @@ fn a_first_look_sets_the_base_and_later_ones_count_what_was_refused_since() {
 }
 
 #[test]
+fn what_workers_sent_to_denied_destinations_is_counted_and_told_once_a_minute() {
+    let dir = tempfile::tempdir().unwrap();
+    let (watch, kernel, shared, slots) = watched(dir.path());
+    let look = |denied_dials| {
+        kernel.state.lock().look = HubLook {
+            denied_dials,
+            ..HubLook::default()
+        };
+        watch.look(&shared, &slots);
+        let watched = watch.0.lock();
+        (watched.denied, watched.told_denied)
+    };
+    assert_eq!(look(Some(7)), (Some(7), None));
+    assert_eq!(look(Some(7)), (Some(7), None));
+    let (_, told) = look(Some(9));
+    assert!(told.is_some());
+    assert_eq!(look(Some(12)), (Some(12), told));
+    // A look that could not read it keeps the base.
+    assert_eq!(look(None), (Some(12), told));
+}
+
+#[test]
 fn a_tight_table_is_trimmed_to_half_and_not_again_at_once_where_nothing_went() {
     let dir = tempfile::tempdir().unwrap();
     let (watch, kernel, shared, slots) = watched(dir.path());

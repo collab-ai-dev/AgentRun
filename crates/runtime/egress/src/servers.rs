@@ -4,15 +4,17 @@
 //! Every query asks the permitted servers in order: an I/O error, the end of an attempt,
 //! `SERVFAIL`, `NOTIMP` or `REFUSED` moves it to the next; each attempt has the shorter of
 //! 700 ms and its share of the query's bound, and the last server has the rest (its answer, of
-//! any code, is the query's; where it gives none, the last answer of another server is). A network with no servers forwards once to the node's resolver.
+//! any code, is the query's; where it gives none, the last answer of another server is). A
+//! network with no servers forwards once to the node's resolver.
 
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
+use agentrun_network_policy::DenySet;
+
 use crate::dns::rcode;
-use crate::judge::Denials;
 
 /// The longest attempt of a server that is not the last.
 pub const ATTEMPT_CAP: Duration = Duration::from_millis(700);
@@ -56,7 +58,7 @@ impl ServerRefusal {
 /// address a NAT64 prefix embeds).
 pub fn check_servers(
     servers: &[SocketAddr],
-    denials: &Denials,
+    denials: &DenySet,
     holds: impl Fn(IpAddr) -> bool,
 ) -> Result<(), (SocketAddr, ServerRefusal)> {
     if let Some(server) = servers.get(MAX_SERVERS) {
@@ -71,7 +73,7 @@ pub fn check_servers(
 /// Checks one server, as [`check_servers`] does.
 pub fn check_server(
     server: SocketAddr,
-    denials: &Denials,
+    denials: &DenySet,
     holds: impl Fn(IpAddr) -> bool,
 ) -> Result<(), ServerRefusal> {
     let address = server.ip();

@@ -257,3 +257,13 @@ fn an_alias_needs_no_allow_and_every_deny_counts() {
     assert!(of_flow("port.test", &outside, 80) && !of_flow("port.test", &outside, 443));
     assert!(!of_answer("port.test", &[outside]));
 }
+
+#[test]
+fn a_folded_composition_holds_its_inline_content_and_its_ceiling_beside_the_references() {
+    let open = policy(r#"{"allow": {"mode": "unrestricted"}, "deny": []}"#);
+    let of = |count: usize| vec![Arc::clone(&open); count];
+    assert!(Composition::new(of(16), None, Some(Arc::clone(&open)), Some(open.clone())).is_ok());
+    assert!(Composition::new(of(17), None, None, None).is_err());
+    assert!(Composition::folded(of(18), None).is_ok());
+    assert!(Composition::folded(of(10), Some(of(9))).is_err());
+}

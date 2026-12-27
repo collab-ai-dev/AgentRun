@@ -3,7 +3,7 @@
 //! its guest reaches, its usage baseline, its places among the worker's and the token that cuts its
 //! flows. A live update gives it another identity and policy, and everything else stays.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use agentrun_node_channel::net::v1 as wire;
@@ -219,6 +219,8 @@ pub enum AdmitRefusal {
     Address,
     /// More forwards than an admission takes.
     Forwards,
+    /// A forward to a server that is not on the node's loopback.
+    ForwardServer,
     /// A limit of no open flow, which is no limit: a guest with no network has no admission.
     NoFlow,
 }
@@ -230,6 +232,7 @@ impl AdmitRefusal {
             AdmitRefusal::Identity => "the admission names no identity",
             AdmitRefusal::Address => "a listener or forward is not an address and a port",
             AdmitRefusal::Forwards => "more than 16 forwards",
+            AdmitRefusal::ForwardServer => "a forward's server is not on the node's loopback",
             AdmitRefusal::NoFlow => "a limit of 0 open flows",
         }
     }
@@ -274,6 +277,13 @@ impl Admission {
             })
             .collect::<Option<Vec<_>>>()
             .ok_or(AdmitRefusal::Address)?;
+        let on_loopback = |forward: &Forward| match forward.host.ip() {
+            IpAddr::V4(host) => host.is_loopback(),
+            IpAddr::V6(_) => false,
+        };
+        if !forwards.iter().all(on_loopback) {
+            return Err(AdmitRefusal::ForwardServer);
+        }
         let export_guests = admit
             .exports
             .iter()

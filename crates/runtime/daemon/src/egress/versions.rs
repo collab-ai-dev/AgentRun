@@ -19,7 +19,7 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use agentrun_egress::{Denials, WorkerSettings, version_digest};
+use agentrun_egress::{WorkerSettings, read_denials, version_digest};
 use agentrun_node::egress::{EgressSupervisor, WorkerVersion};
 use agentrun_node_config::NodeConfiguration;
 use parking_lot::Mutex;
@@ -226,7 +226,7 @@ fn files_of(configuration: &NodeConfiguration) -> Result<Files> {
         landlock: configuration.node.landlock,
         ..WorkerSettings::from_network(&configuration.network)
     };
-    Denials::read(&settings)
+    read_denials(&settings)
         .map_err(|reason| DaemonError::refused(format!("the address denials: {reason}")))?;
     let mut lists = Vec::new();
     for (n, path) in settings.deny_files.iter_mut().enumerate() {

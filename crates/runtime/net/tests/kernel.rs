@@ -55,8 +55,9 @@ fn the_rulesets_apply_in_a_fresh_namespace() {
         pools,
         masquerade_v4: true,
         masquerade_v6: true,
-        nat64: Vec::new(),
-        deny: Arc::new(DenySet::new(&[], &[]).unwrap()),
+        deny: Arc::new(DenySet::new(&[], &[], &[]).unwrap()),
+        marks: MarkRange::DEFAULT,
+        resolver: "1.1.1.1:53".parse().unwrap(),
     };
     let result = namespace.run(move || {
         let mut rtnl = NetlinkSocket::open().unwrap();
@@ -258,8 +259,9 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
         pools,
         masquerade_v4: true,
         masquerade_v6: true,
-        nat64: Vec::new(),
-        deny: Arc::new(DenySet::new(&[], &[]).unwrap()),
+        deny: Arc::new(DenySet::new(&[], &[], &[]).unwrap()),
+        marks: MarkRange::DEFAULT,
+        resolver: "1.1.1.1:53".parse().unwrap(),
     };
     let generation = ipam.allocate(Instant::now()).unwrap();
     let hub_names = names.clone();
@@ -435,8 +437,9 @@ fn a_live_update_stages_commits_reads_its_evidence_back_and_closes() {
         pools,
         masquerade_v4: true,
         masquerade_v6: true,
-        nat64: Vec::new(),
-        deny: Arc::new(DenySet::new(&[], &[]).unwrap()),
+        deny: Arc::new(DenySet::new(&[], &[], &[]).unwrap()),
+        marks: MarkRange::DEFAULT,
+        resolver: "1.1.1.1:53".parse().unwrap(),
     };
     let result = namespace.run(move || {
         let mut nf = NfSocket::root();
@@ -1118,5 +1121,86 @@ fn a_guest_opens_flows_at_its_rate_and_its_neighbour_does_not_notice() {
         let _ = rustix::mount::unmount(path.as_str(), rustix::mount::UnmountFlags::DETACH);
         let _ = std::fs::remove_file(&path);
     }
+    result.unwrap();
+}
+
+/// Needs Linux (network namespaces, nf_tables, socket marks) and root: in a namespace of its own,
+/// with 127.0.0.0/8 in the deny set as on every node and a resolver there, what a socket with an
+/// admission mark reaches. Skipped where not root.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_marked_socket_reaches_no_denied_address_but_the_two_that_workers_need() {
+    use std::net::UdpSocket;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use agentrun_identity::NodeId;
+    use agentrun_net::nft::model::TableRef;
+    use agentrun_net::sys::{NetNamespace, NetlinkQuery, NfSocket, apply_alone};
+    use agentrun_net::{DENIED_DIALS, HostNames, MarkRange, PolicyTable, PolicyTableSettings};
+    use agentrun_network_policy::{Cidr, DenySet, FORWARD_SOURCE};
+    use agentrun_rtnl::{LinkRequest, NetlinkSocket};
+
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("skipped: the kernel test needs root");
+        return;
+    }
+    let name = format!("artest-out-{}", std::process::id());
+    let namespace = NetNamespace::create(&name).unwrap();
+    let names = HostNames::new(NodeId::parse("kernel-out").unwrap());
+    let result = namespace.run(move || {
+        NetlinkSocket::open()
+            .unwrap()
+            .execute(&LinkRequest {
+                index: 1,
+                up: Some(true),
+                mtu: None,
+                ipv6_addr_gen_mode: None,
+            })
+            .unwrap();
+        let open = Cidr::parse("10.9.0.0/16").unwrap();
+        let settings = PolicyTableSettings {
+            names: names.clone(),
+            pools: vec![Cidr::parse("10.240.0.0/16").unwrap()],
+            masquerade_v4: true,
+            masquerade_v6: true,
+            deny: Arc::new(DenySet::new(&[open], &[], &[]).unwrap()),
+            marks: MarkRange::DEFAULT,
+            resolver: "127.0.0.2:5353".parse().unwrap(),
+        };
+        let table = PolicyTable::new(settings);
+        let mut nf = NfSocket::root();
+        // Twice, as a later start installs it over what is there.
+        for _ in 0..2 {
+            apply_alone(&mut nf, &table.install(), "the policy table").unwrap();
+        }
+        let worker = MarkRange::DEFAULT.mark(1).unwrap().get();
+        let arrives = |mark: u32, source: std::net::Ipv4Addr, to: &str| {
+            let server = UdpSocket::bind(to).unwrap();
+            server
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            let client = UdpSocket::bind((source, 0)).unwrap();
+            socket2::SockRef::from(&client).set_mark(mark).unwrap();
+            let _ = client.send_to(b"x", to);
+            server.recv(&mut [0; 8]).is_ok()
+        };
+        let any = std::net::Ipv4Addr::UNSPECIFIED;
+        assert!(!arrives(worker, any, "127.0.0.1:2049"));
+        assert!(arrives(worker, FORWARD_SOURCE, "127.0.0.1:2049"));
+        assert!(arrives(worker, any, "127.0.0.2:5353"));
+        assert!(!arrives(worker, any, "127.0.0.2:53"));
+        // The host's own, and a mark that is no admission's.
+        assert!(arrives(0, any, "127.0.0.1:2049"));
+        assert!(arrives(1, any, "127.0.0.1:2049"));
+        let counters = NetlinkQuery::conntrack()
+            .unwrap()
+            .counters(&TableRef::inet(names.policy_table()))
+            .unwrap();
+        assert_eq!(counters, [(DENIED_DIALS.to_owned(), 2)]);
+    });
+    let path = format!("/run/netns/{name}");
+    let _ = rustix::mount::unmount(path.as_str(), rustix::mount::UnmountFlags::DETACH);
+    let _ = std::fs::remove_file(&path);
     result.unwrap();
 }

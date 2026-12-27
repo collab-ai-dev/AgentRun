@@ -7,12 +7,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use agentrun_egress::{
-    Binder, Binds as Binding, Bound, DOCUMENTS_IN_WAIT, Denials, Worker, WorkerIdentity,
-    WorkerSettings,
+    Binder, Binds as Binding, Bound, DOCUMENTS_IN_WAIT, Worker, WorkerIdentity, WorkerSettings,
 };
 use agentrun_error::BoxError;
 use agentrun_identity::{SandboxId, Uuid};
-use agentrun_network_policy::CanonicalPolicy;
+use agentrun_network_policy::{CanonicalPolicy, DenySet};
 use agentrun_node::egress::{
     EgressSupervisor, ExecutionKey, SILENT_FOR, SupervisorSettings, WAY_BACK, WorkerGroup,
     WorkerLauncher, WorkerVersion,
@@ -159,7 +158,7 @@ fn worker_as<B: Binder + 'static>(
                     start_time: 1,
                     started_at: 1,
                 },
-                Arc::new(Denials::of_lists("", "").unwrap()),
+                Arc::new(DenySet::of_lists("", "", &[]).unwrap()),
                 binds,
             );
             loop {

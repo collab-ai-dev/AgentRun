@@ -59,7 +59,7 @@ reference is `{policy_id, version}`.
 
 | Case | Rule |
 |---|---|
-| A domain pattern | `example.com` matches that name only; `*.example.com` matches every deeper name and **not** the apex. `*` is allowed only as a whole leading label |
+| A domain pattern | `example.com` matches that name only; `*.example.com` matches every deeper name and **not** the apex. `*` is allowed only as a whole leading label. An IP address is refused, alone or behind `*.`: a flow to an address proves no name, so the rule would match nothing; a network selector holds it |
 | A DNS query | A query name passes a layer whose rules carry no domains (only CIDRs or ports): the answers are then judged, each address against that layer's CIDRs. DNS ignores a rule's transport and ports |
 | A deny rule and DNS | A deny acts on a DNS query only where its transport is `any`; a CIDR deny acts once the answer's addresses are known |
 | Ports | `ports` restrict TCP and UDP only: a rule with ports and transport `any`, `icmp` or `icmpv6` is refused at publish and at restore |
@@ -85,4 +85,4 @@ and a revision.
 
 `vectors/network-policy/` holds documents with their canonical bytes and digest (normalization of every field kind, the empty `none` policy,
 `unrestricted` with denies), and invalid documents: `rules` with no rules, a rule with neither domains nor CIDRs, ports on `icmp`, a domain with an
-empty label, a CIDR with a bad prefix, and an oversize document.
+empty label, a domain that is an IP address, a CIDR with a bad prefix, and an oversize document.

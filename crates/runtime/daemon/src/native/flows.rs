@@ -27,6 +27,9 @@ struct Watched {
     /// process, so the first look counts nothing.
     refused: Option<(u64, u64)>,
     told: Option<Instant>,
+    /// The workers' packets to denied destinations at the last look, counted likewise.
+    denied: Option<u64>,
+    told_denied: Option<Instant>,
     tight: bool,
     failing: bool,
     trimming: bool,
@@ -50,6 +53,37 @@ fn names(sandboxes: &[SandboxId]) -> String {
     text.join(", ")
 }
 
+/// What a counter counted since it was `last`. One made again counts from 0.
+fn since(now: u64, last: u64) -> u64 {
+    now.checked_sub(last).unwrap_or(now)
+}
+
+/// Whether a line last written at `told` may be written again, which this notes.
+fn is_due(told: &mut Option<Instant>, now: Instant) -> bool {
+    let due = told.is_none_or(|told| now.saturating_duration_since(told) >= TELL_EVERY);
+    if due {
+        *told = Some(now);
+    }
+    due
+}
+
+fn tell_denied(watched: &mut Watched, look: &HubLook, now: Instant) {
+    let Some(counted) = look.denied_dials else {
+        return;
+    };
+    let Some(last) = watched.denied.replace(counted) else {
+        return;
+    };
+    let packets = since(counted, last);
+    NET_METRICS.denied_dials(packets);
+    if packets > 0 && is_due(&mut watched.told_denied, now) {
+        tracing::warn!(
+            packets,
+            "egress workers sent to destinations the node denies, and the kernel dropped it: a sandbox older than the deny lists of this start reached for one, or a worker's verdict was wrong"
+        );
+    }
+}
+
 impl FlowWatch {
     /// One look at the hub, and a trim begun where one is due.
     pub fn look(&self, kernel: &Arc<dyn HubKernel>, slots: &Arc<SlotBook>) {
@@ -67,6 +101,7 @@ impl FlowWatch {
         let mut watched = self.0.lock();
         watched.failing = false;
         self.tell_refused(&mut watched, &look, slots, now);
+        tell_denied(&mut watched, &look, now);
         let tight = look.fill.is_tight();
         if tight && !watched.tight {
             tracing::warn!(
@@ -88,17 +123,11 @@ impl FlowWatch {
         let Some(last) = watched.refused.replace(counted) else {
             return;
         };
-        // A hub made again counts from 0.
-        let since = |now: u64, last: u64| now.checked_sub(last).unwrap_or(now);
         let (tcp, datagrams) = (since(counted.0, last.0), since(counted.1, last.1));
         NET_METRICS.refused_flows(tcp, datagrams);
-        let quiet = watched
-            .told
-            .is_some_and(|told| now.saturating_duration_since(told) < TELL_EVERY);
-        if tcp + datagrams == 0 || quiet {
+        if tcp + datagrams == 0 || !is_due(&mut watched.told, now) {
             return;
         }
-        watched.told = Some(now);
         let sandboxes = slots.holders_of(&look.refused_taps, &[]);
         tracing::warn!(
             tcp,

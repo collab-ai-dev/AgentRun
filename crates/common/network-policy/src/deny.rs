@@ -1,7 +1,7 @@
 //! The deny set: what no guest reaches whatever its policy allows, merged into the fewest
-//! non-overlapping ranges, and the NAT64 prefixes under which a destination also names the IPv4
+//! non-overlapping ranges, with the NAT64 prefixes under which a destination also names the IPv4
 //! address it embeds. Each process reads the operator's two lists once, at its start, and
-//! builds the set from their text ([`parse_list`], [`DenySet::new`]); nothing here reads a file.
+//! builds the set from their text ([`DenySet::of_lists`]); nothing here reads a file.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -32,6 +32,10 @@ pub const PRIVATE_RANGES: [&str; 5] = [
 
 /// Multicast and broadcast: opened by nothing.
 pub const MULTICAST_RANGES: [&str; 3] = ["224.0.0.0/4", "255.255.255.255/32", "ff00::/8"];
+
+/// The source address of the connections an egress worker opens to the node's own servers of a
+/// guest's live mounts, and of no other: the kernel lets a worker reach loopback from it alone.
+pub const FORWARD_SOURCE: Ipv4Addr = Ipv4Addr::new(127, 77, 0, 2);
 
 /// An inclusive range of one family's addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -187,12 +191,21 @@ fn ranges_of(texts: &[&str]) -> Vec<AddressRange> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DenySet {
     ranges: Vec<AddressRange>,
+    /// Sorted, the well-known one among them.
+    nat64: Vec<Nat64Prefix>,
 }
 
 impl DenySet {
+    /// The deny set of the text of the operator's two lists (see [`parse_list`]) and the
+    /// NAT64 prefixes the operator names.
+    pub fn of_lists(allowed: &str, denied: &str, nat64: &[Cidr]) -> Result<Self> {
+        DenySet::new(&parse_list(allowed)?, &parse_list(denied)?, nat64)
+    }
+
     /// The deny set of the operator's lists: `allowed` opens parts of the private ranges (a
-    /// range outside them is refused), `denied` adds ranges and wins over `allowed`.
-    pub fn new(allowed: &[Cidr], denied: &[Cidr]) -> Result<Self> {
+    /// range outside them is refused), `denied` adds ranges and wins over `allowed`. A
+    /// destination is judged under each prefix of `nat64` and under the well-known one.
+    pub fn new(allowed: &[Cidr], denied: &[Cidr], nat64: &[Cidr]) -> Result<Self> {
         let private = merge(ranges_of(&PRIVATE_RANGES));
         let allowed: Vec<AddressRange> =
             allowed.iter().map(|cidr| AddressRange::of(*cidr)).collect();
@@ -217,7 +230,18 @@ impl DenySet {
         ranges.extend(denied.iter().map(|cidr| AddressRange::of(*cidr)));
         Ok(DenySet {
             ranges: merge(ranges),
+            nat64: Nat64Prefix::with_well_known(nat64)?,
         })
+    }
+
+    /// The NAT64 prefixes, the well-known one among them.
+    pub fn nat64(&self) -> &[Nat64Prefix] {
+        &self.nat64
+    }
+
+    /// The canonical form of `address` under the set's NAT64 prefixes.
+    pub fn destination(&self, address: IpAddr) -> Destination {
+        Destination::of(address, &self.nat64)
     }
 
     /// The merged, sorted, non-overlapping ranges.
@@ -240,9 +264,28 @@ impl DenySet {
             .filter(move |range| range.family == family)
     }
 
-    /// Whether the set denies `destination`: a deny of either address it names wins.
-    pub fn denies(&self, destination: &Destination) -> bool {
-        destination
+    /// The ranges of one family as a host that knows no NAT64 meets them in its packets: the
+    /// IPv6 ones hold each denied IPv4 network under each prefix too.
+    pub fn on_the_wire(&self, family: Family) -> Vec<AddressRange> {
+        let mut ranges: Vec<AddressRange> = self.family(family).copied().collect();
+        if family == Family::V6 {
+            let denied: Vec<Cidr> = self
+                .family(Family::V4)
+                .flat_map(AddressRange::networks)
+                .collect();
+            for prefix in &self.nat64 {
+                let embedding = denied
+                    .iter()
+                    .filter_map(|network| prefix.embedding(*network));
+                ranges.extend(embedding.map(AddressRange::of));
+            }
+        }
+        merge(ranges)
+    }
+
+    /// Whether a flow to `address` is denied: a deny of either address it names wins.
+    pub fn denies(&self, address: IpAddr) -> bool {
+        self.destination(address)
             .addresses()
             .any(|address| self.contains(address))
     }
@@ -261,7 +304,8 @@ impl DenySet {
 
     /// The deny set's digest: SHA-256 over `agentrun-deny-set`, a NUL, format 1, the count of
     /// ranges (u32 big-endian), then each range's family tag and its first and last address
-    /// bytes. A change of the set is a change of every effective digest.
+    /// bytes, then the count of NAT64 prefixes (u32 big-endian) and each one's address bytes and
+    /// length. A change of the set is a change of every effective digest.
     pub fn digest(&self) -> [u8; 32] {
         let mut hash = Sha256::new();
         hash.update(b"agentrun-deny-set\x00\x01");
@@ -275,6 +319,11 @@ impl DenySet {
                     Family::V6 => hash.update(value.to_be_bytes()),
                 }
             }
+        }
+        hash.update((self.nat64.len() as u32).to_be_bytes());
+        for Nat64Prefix(prefix) in &self.nat64 {
+            hash.update(prefix.address_bytes());
+            hash.update([prefix.prefix()]);
         }
         hash.finalize().into()
     }
@@ -304,7 +353,7 @@ pub fn parse_list(text: &str) -> Result<Vec<Cidr>> {
 }
 
 /// A NAT64 prefix of length 32, 40, 48, 56, 64 or 96 (RFC 6052).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Nat64Prefix(Cidr);
 
 impl Nat64Prefix {
@@ -324,14 +373,21 @@ impl Nat64Prefix {
         Ok(Nat64Prefix(prefix))
     }
 
-    /// Checks a list: no prefix overlaps another.
-    pub fn list(prefixes: &[Cidr]) -> Result<Vec<Nat64Prefix>> {
-        let checked: Vec<Nat64Prefix> = prefixes
-            .iter()
-            .map(|prefix| Nat64Prefix::new(*prefix))
-            .collect::<Result<_>>()?;
-        for (index, a) in checked.iter().enumerate() {
-            for b in &checked[index + 1..] {
+    /// Checks the prefixes an operator names and adds the well-known one, sorted: none overlaps
+    /// another.
+    pub fn with_well_known(prefixes: &[Cidr]) -> Result<Vec<Nat64Prefix>> {
+        let mut checked = vec![Nat64Prefix::new(Cidr::parse(Nat64Prefix::WELL_KNOWN)?)?];
+        for prefix in prefixes {
+            let prefix = Nat64Prefix::new(*prefix)?;
+            // The operator may name the well-known one.
+            if checked.first() != Some(&prefix) {
+                checked.push(prefix);
+            }
+        }
+        checked.sort_unstable();
+        // Networks that overlap are one inside the other, so side by side once sorted.
+        for pair in checked.windows(2) {
+            if let [a, b] = pair {
                 ensure!(
                     !overlaps(a.0, b.0),
                     InvalidDenySetSnafu {
@@ -364,6 +420,27 @@ impl Nat64Prefix {
             _ => [b[12], b[13], b[14], b[15]],
         };
         Some(Ipv4Addr::from(v4))
+    }
+
+    /// The network of the addresses that embed one of the IPv4 `network`. Where the IPv4 bits go
+    /// past the reserved octet it is the one with that octet zero, as a translator writes it; an
+    /// address with another value there is told by [`Nat64Prefix::embedded`] alone.
+    pub fn embedding(&self, network: Cidr) -> Option<Cidr> {
+        let IpAddr::V4(v4) = network.network() else {
+            return None;
+        };
+        let IpAddr::V6(base) = self.0.network() else {
+            return None;
+        };
+        let mut octets = base.octets();
+        let places = (usize::from(self.0.prefix() / 8)..).filter(|place| *place != 8);
+        for (place, octet) in places.zip(v4.octets()) {
+            *octets.get_mut(place)? = octet;
+        }
+        let end = self.0.prefix() + network.prefix();
+        let skipped = self.0.prefix() < 96 && end > 64;
+        let end = if skipped { end + 8 } else { end };
+        Cidr::new(IpAddr::V6(Ipv6Addr::from(octets)), end).ok()
     }
 }
 

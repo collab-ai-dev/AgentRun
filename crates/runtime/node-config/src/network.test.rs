@@ -128,6 +128,45 @@ fn native_networking_needs_its_accounts_marks_and_claims() {
         ..native()
     };
     assert_eq!(keys(|c| same.check(c)), ["network.native.net_uid"]);
+    let root = NativeSettings {
+        net_uid: Some(0),
+        control_uid: Some(990),
+        ..native()
+    };
+    assert_eq!(keys(|c| root.check(c)), ["network.native.net_uid"]);
+}
+
+#[test]
+fn nat64_prefixes_have_a_translators_length_and_overlap_nothing() {
+    let refused = |nat64: &[&str], direct: &[&str]| {
+        let settings = NetworkSettings {
+            nat64: nat64.iter().map(|text| text.parse().unwrap()).collect(),
+            native: NativeSettings {
+                trusted_direct: direct.iter().map(ToString::to_string).collect(),
+                ..native()
+            },
+            ..NetworkSettings::default()
+        };
+        keys(|c| settings.check(c))
+    };
+    assert!(refused(&["2001:db8:64::/96", "2001:db8:1::/48"], &["10.1.0.0/16"]).is_empty());
+    assert!(refused(&["64:ff9b::/96"], &[]).is_empty());
+    for wrong in [
+        &["10.0.0.0/8"][..],
+        &["2001:db8::/72"],
+        &["2001:db8::/32", "2001:db8:64::/96"],
+        &["64:ff9b::/64"],
+    ] {
+        assert_eq!(refused(wrong, &[]), ["network.nat64"], "{wrong:?}");
+    }
+    for (nat64, direct) in [
+        (&["2001:db8:1::/48"][..], "2001:db8:1:2::/64"),
+        (&[], "64:ff9b::/64"),
+    ] {
+        assert_eq!(refused(nat64, &[direct]), ["network.native.trusted_direct"]);
+    }
+    let parsed: Result<NetworkSettings, _> = toml::from_str("nat64 = [\"2001:db8::/129\"]");
+    assert!(parsed.is_err());
 }
 
 #[test]

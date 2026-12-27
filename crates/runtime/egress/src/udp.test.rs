@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::judge::{Denials, Policy};
+use crate::judge::Policy;
 use crate::support::policy;
+use agentrun_network_policy::DenySet;
 
 fn tuple(peer: &str, destination: &str) -> Tuple {
     Tuple {
@@ -66,7 +67,7 @@ fn a_tuple_has_one_session_whose_mailbox_holds_two_datagrams() {
 #[test]
 fn a_datagram_is_judged_by_the_denials_the_node_and_the_policy() {
     let judge = |policy: Policy| Judge {
-        denials: Arc::new(Denials::of_lists("", "203.0.113.0/24").unwrap()),
+        denials: Arc::new(DenySet::of_lists("", "203.0.113.0/24", &[]).unwrap()),
         policy: Arc::new(policy),
     };
     let node: IpAddr = "192.0.2.64".parse().unwrap();

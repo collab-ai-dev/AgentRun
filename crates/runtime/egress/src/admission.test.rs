@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
+use agentrun_network_policy::DenySet;
 use agentrun_node_channel::net::v1 as wire;
 
 use super::*;
-use crate::judge::{Denials, Policy};
+use crate::judge::Policy;
 
 pub(crate) fn listener(address: [u8; 4], port: u32) -> wire::Listener {
     wire::Listener {
@@ -60,7 +61,7 @@ pub(crate) fn admission(
 
 fn judge() -> Judge {
     Judge {
-        denials: Arc::new(Denials::of_lists("", "").unwrap()),
+        denials: Arc::new(DenySet::of_lists("", "", &[]).unwrap()),
         policy: Arc::new(Policy::allow_all()),
     }
 }
@@ -100,6 +101,16 @@ fn malformed_admits_are_refused() {
     assert_eq!(
         admission(&bad, judge(), 1).unwrap_err(),
         AdmitRefusal::Address
+    );
+    // Whatever the control process says, a forward leads to the node's own loopback.
+    let mut away = admit(1);
+    away.forwards[0].host = Some(wire::Listener {
+        address: vec![10, 0, 0, 1],
+        port: 2049,
+    });
+    assert_eq!(
+        admission(&away, judge(), 1).unwrap_err(),
+        AdmitRefusal::ForwardServer
     );
     let mut many = admit(1);
     many.forwards = (0..17).map(|_| many.forwards[0].clone()).collect();

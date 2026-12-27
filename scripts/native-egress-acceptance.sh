@@ -941,9 +941,7 @@ PY
 
 # Records each PASS and FAIL line of a probe's answer and counts them in probe_lines. With
 # invert 1, the IPv4 lines of the witness probe are judged the other way round: under a deny
-# file that names the witness's IPv4 address, a reach is the failure. With invert 2 only the
-# IPv4 echo is: the kernel carries it, under the file the control process read at its start,
-# while a worker that started under the earlier file still carries the guest's TCP and UDP.
+# file that names the witness's IPv4 address, a reach is the failure.
 probe_lines=0
 record_probe_lines() { # <label> <answer> <invert>
   local label="$1" answer="$2" invert="$3" line
@@ -953,8 +951,6 @@ record_probe_lines() { # <label> <answer> <invert>
         probe_lines=$(( probe_lines + 1 ))
         if (( invert == 1 )) && [[ "${line}" == *IPv4* ]]; then
           acc_fail "${label}: the new deny file does not hold: ${line#PASS }"
-        elif (( invert == 2 )) && [[ "${line}" == *"ICMP echo over IPv4"* ]]; then
-          acc_fail "${label}: the kernel's rules do not hold the new deny file: ${line#PASS }"
         else
           acc_pass "${label}: ${line#PASS }"
         fi
@@ -963,8 +959,6 @@ record_probe_lines() { # <label> <answer> <invert>
         probe_lines=$(( probe_lines + 1 ))
         if (( invert == 1 )) && [[ "${line}" == *IPv4* ]]; then
           acc_pass "${label}: the new deny file holds: ${line#FAIL }"
-        elif (( invert == 2 )) && [[ "${line}" == *"ICMP echo over IPv4"* ]]; then
-          acc_pass "${label}: the kernel's rules hold the new deny file: ${line#FAIL }"
         else
           acc_fail "${label}: ${line#FAIL }"
         fi
@@ -993,11 +987,8 @@ egress() { # <label> <sandbox>
   after="$(udp_received)"
   acc_expect "$1: the host received no datagram from the guest" "${before}" "${after}"
 }
-witness_denied_v4() { # <label> <sandbox>: a guest whose worker and kernel rules hold a deny file naming the witness
+witness_denied_v4() { # <label> <sandbox>: a guest of a node that started under a deny file naming the witness
   run_probes "$1" "$2" 1
-}
-witness_kept_v4() { # <label> <sandbox>: a guest that ran before a start under such a file
-  run_probes "$1" "$2" 2
 }
 # The worker versions the node has made active: each is the line it logs when a group of a
 # changed executable, settings or deny file is prepared, from which that version takes the
@@ -1867,11 +1858,11 @@ egress "after restoring access with a new revision" "${policy_guest}"
 
 # A start under a changed deny file. A process reads the file once, at its start, and an egress
 # worker is a process of a version that names the file's contents: the running guest's
-# execution stays in the group that serves it, so the guest keeps its binding revision and the
-# reach its worker gives it, while the kernel's rules, which the control process writes again
-# at its start, hold the new file for it at once. A guest created once a group of the new
-# contents takes executions is refused the address the file names. A later start under the old
-# file gives the running guest its whole reach back.
+# execution stays in the group that serves it, so the guest keeps its binding revision and its
+# worker the earlier file, while the kernel's rules, which the control process writes again at
+# its start, hold the new file at once for the guest's echo and for what its worker dials. A
+# guest created once a group of the new contents takes executions is refused the address by its
+# worker too. A later start under the old file gives the running guest its whole reach back.
 revision_before="$(binding_revision)"
 [[ "${revision_before}" =~ ^[0-9]+$ ]] || acc_die "the live policy guest's binding revision could not be read"
 versions_before="$(worker_versions)"
@@ -1881,14 +1872,14 @@ acc_stop_checked node
 start_node || acc_die "the node did not listen under a changed deny file: $(last_lines "${report_dir}/node.log")"
 acc_expect "a start under a tightened deny file leaves the running guest's binding revision" \
   "${revision_before}" "$(binding_revision)"
-witness_kept_v4 "the running guest under the tightened deny file" "${policy_guest}"
+witness_denied_v4 "the running guest under the tightened deny file" "${policy_guest}"
 await_worker_version "$(( versions_before + 1 ))" "the tightened deny file"
 tight_guest="$(create_guest)" || acc_die "a create under the tightened deny file was refused"
 witness_denied_v4 "a guest created under the tightened deny file" "${tight_guest}"
 live_update none
 live_refused "an update of the running guest under the tightened deny file takes effect"
 live_update unrestricted
-witness_kept_v4 "the running guest under the tightened deny file, after two updates" "${policy_guest}"
+witness_denied_v4 "the running guest under the tightened deny file, after two updates" "${policy_guest}"
 succeeds "kill ${tight_guest}" tenant sandbox delete "${tight_guest}"
 cp "${config}/deny.always.before" "${config}/deny.always"
 acc_stop_checked node

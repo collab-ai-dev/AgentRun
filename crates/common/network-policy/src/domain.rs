@@ -4,10 +4,12 @@
 //! letters, digits, dots and hyphens with no `--` at the third and fourth position of a label is
 //! taken as it is (after ASCII lowercasing); every other name goes through UTS #46 (nontransitional,
 //! `UseSTD3ASCIIRules` false, hyphens allowed, length not checked by the mapping) to Punycode ASCII.
-//! The result must be at most 253 bytes of labels of 1 to 63 letters, digits and interior hyphens.
+//! The result must be at most 253 bytes of labels of 1 to 63 letters, digits and interior hyphens,
+//! and no IP address: a flow to an address proves no name.
 
 use std::borrow::Cow;
 use std::fmt;
+use std::net::IpAddr;
 use std::str::FromStr;
 
 use idna::AsciiDenyList;
@@ -255,6 +257,9 @@ fn normalize(text: &str) -> std::result::Result<Box<str>, &'static str> {
             Err(_) => return Err("not a valid internationalized name"),
         }
     };
+    if ascii.parse::<IpAddr>().is_ok() {
+        return Err("an IP address is no name: a rule names it as a network");
+    }
     check_labels(&ascii)?;
     Ok(ascii.into_owned().into_boxed_str())
 }

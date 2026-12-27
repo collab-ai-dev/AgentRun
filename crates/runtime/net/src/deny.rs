@@ -21,9 +21,13 @@ pub fn read_list(path: &Path) -> Result<Vec<Cidr>> {
     parse_list(&text).context(PolicySnafu)
 }
 
-/// The deny set of the two files: `allow_file` opens parts of the private ranges, `deny_file`
-/// adds ranges and wins. A missing path is an empty list.
-pub fn deny_set_from_files(allow_file: Option<&Path>, deny_file: Option<&Path>) -> Result<DenySet> {
+/// The deny set of the two files and the NAT64 prefixes the node names: `allow_file` opens parts
+/// of the private ranges, `deny_file` adds ranges and wins. A missing path is an empty list.
+pub fn deny_set_from_files(
+    allow_file: Option<&Path>,
+    deny_file: Option<&Path>,
+    nat64: &[Cidr],
+) -> Result<DenySet> {
     let allowed = match allow_file {
         Some(path) => read_list(path)?,
         None => Vec::new(),
@@ -32,7 +36,7 @@ pub fn deny_set_from_files(allow_file: Option<&Path>, deny_file: Option<&Path>) 
         Some(path) => read_list(path)?,
         None => Vec::new(),
     };
-    DenySet::new(&allowed, &denied).context(PolicySnafu)
+    DenySet::new(&allowed, &denied, nat64).context(PolicySnafu)
 }
 
 #[cfg(test)]

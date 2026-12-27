@@ -16,12 +16,12 @@
 //! refuses it, and a document allows it by either.
 
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use agentrun_network_policy::{
-    Audit, CanonicalPolicy, Cidr, Composition, DenySet, Destination, DomainName, FlowTransport,
-    Nat64Prefix, PolicyDigest, Verdict, canonical_address, parse_list,
+    Audit, CanonicalPolicy, Composition, DenySet, DomainName, FlowTransport, PolicyDigest, Verdict,
+    canonical_address,
 };
 use agentrun_node_channel::net::v1 as wire;
 
@@ -32,67 +32,23 @@ use crate::places::FlowRefusal;
 use crate::settings::WorkerSettings;
 use crate::tls::ClientHello;
 
-/// The node-wide address denials as a worker judges them: the node's deny set, and the NAT64
-/// prefixes under which a destination also names the IPv4 address it embeds.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Denials {
-    set: DenySet,
-    nat64: Vec<Nat64Prefix>,
-}
-
-impl Denials {
-    /// The denials of `set`, judged under `nat64`.
-    pub fn new(set: DenySet, nat64: Vec<Nat64Prefix>) -> Self {
-        Denials { set, nat64 }
+/// The node's deny set, from the operator's files a worker's settings name, read once at its
+/// start: the internal allow file, then each deny file.
+pub fn read_denials(settings: &WorkerSettings) -> Result<DenySet, String> {
+    let read = |path: &Path| {
+        std::fs::read_to_string(path)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))
+    };
+    let allowed = match &settings.internal_allow_file {
+        Some(path) => read(path)?,
+        None => String::new(),
+    };
+    let mut denied = String::new();
+    for path in &settings.deny_files {
+        denied.push_str(&read(path)?);
+        denied.push('\n');
     }
-
-    /// The node's deny set of the operator's lists' text, judged under the well-known NAT64
-    /// prefix: `allowed` opens parts of the private ranges, `denied` adds ranges and wins.
-    pub fn of_lists(allowed: &str, denied: &str) -> Result<Self, String> {
-        let list = |text| parse_list(text).map_err(|error| error.to_string());
-        let set =
-            DenySet::new(&list(allowed)?, &list(denied)?).map_err(|error| error.to_string())?;
-        let nat64 = Cidr::parse(Nat64Prefix::WELL_KNOWN)
-            .and_then(Nat64Prefix::new)
-            .map_err(|error| error.to_string())?;
-        Ok(Denials::new(set, vec![nat64]))
-    }
-
-    /// The denials of the operator's files a worker's settings name, read once at its start:
-    /// the internal allow file, then each deny file.
-    pub fn read(settings: &WorkerSettings) -> Result<Self, String> {
-        Denials::read_files(
-            settings.internal_allow_file.as_deref(),
-            &settings.deny_files,
-        )
-    }
-
-    fn read_files(allow_file: Option<&Path>, deny_files: &[PathBuf]) -> Result<Self, String> {
-        let read = |path: &Path| {
-            std::fs::read_to_string(path)
-                .map_err(|error| format!("cannot read {}: {error}", path.display()))
-        };
-        let allowed = match allow_file {
-            Some(path) => read(path)?,
-            None => String::new(),
-        };
-        let mut denied = String::new();
-        for path in deny_files {
-            denied.push_str(&read(path)?);
-            denied.push('\n');
-        }
-        Denials::of_lists(&allowed, &denied)
-    }
-
-    /// The canonical form of a destination under the node's NAT64 prefixes.
-    pub fn destination(&self, address: IpAddr) -> Destination {
-        Destination::of(address, &self.nat64)
-    }
-
-    /// Whether `address` is denied, by itself or by the IPv4 address a NAT64 prefix embeds.
-    pub fn denies(&self, address: IpAddr) -> bool {
-        self.set.denies(&self.destination(address))
-    }
+    DenySet::of_lists(&allowed, &denied, &settings.nat64).map_err(|error| error.to_string())
 }
 
 /// The policy an admission runs under: the composition of its binding, whether the binding
@@ -145,8 +101,8 @@ impl Policy {
         } else {
             None
         };
-        let composition = Composition::new(restrictions, grants, None, None)
-            .map_err(|error| error.to_string())?;
+        let composition =
+            Composition::folded(restrictions, grants).map_err(|error| error.to_string())?;
         let dns_servers = binding
             .dns
             .iter()
@@ -258,7 +214,7 @@ pub struct Answered {
 #[derive(Clone, Debug)]
 pub struct Judge {
     /// The node-wide denials.
-    pub denials: Arc<Denials>,
+    pub denials: Arc<DenySet>,
     /// The admission's policy.
     pub policy: Arc<Policy>,
 }
@@ -413,7 +369,7 @@ impl Judge {
             }
         }
         for destination in &destinations {
-            let allowed = !self.denials.set.denies(destination)
+            let allowed = !self.denials.denies(destination.address)
                 && composition.judge_answer(name, destination).is_allowed();
             if !allowed {
                 return Err(DnsRefusal::AnswerDenied);

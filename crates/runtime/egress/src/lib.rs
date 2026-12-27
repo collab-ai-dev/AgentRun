@@ -1,7 +1,7 @@
 //! An egress worker: the process that carries the intercepted TCP and UDP of a bounded group of
 //! VM executions under each admission's policy.
 //!
-//! - Judgment ([`Judge`], [`Denials`], [`Policy`]): node-wide address denials before any
+//! - Judgment ([`Judge`], [`read_denials`], [`Policy`]): node-wide address denials before any
 //!   protocol byte, then the admission's policy by what a flow proves: a DNS query name and its
 //!   answers, an HTTP `Host`, a TLS server name, or the original destination alone.
 //! - Recognition ([`recognize`]), the ClientHello ([`tls`]), HTTP/1 checks ([`http1`]) and DNS
@@ -65,7 +65,7 @@ pub use cache::{
     Resolver, ResolverCache, SHARD_FLIGHTS,
 };
 pub use error::{EgressError, Result};
-pub use judge::{Denial, Denials, Judge, Policy, content_of, socket_of};
+pub use judge::{Denial, Judge, Policy, content_of, read_denials, socket_of};
 pub use metrics::{EgressMetrics, METRICS};
 pub use places::{Counted, FlowRefusal, Place, SandboxPlaces, WorkerPlaces};
 pub use policies::DOCUMENTS_IN_WAIT;

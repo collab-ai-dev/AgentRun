@@ -94,7 +94,7 @@ mod linux {
     use std::sync::Arc;
 
     use agentrun_error::BoxError;
-    use agentrun_net::nft::model::Transaction;
+    use agentrun_net::nft::model::{TableRef, Transaction};
     use agentrun_net::sys::{HubThreads, NetNamespace, NetlinkQuery, NfSocket, TapQueue};
     use agentrun_net::{
         HubLook, HubPlan, HubTables, IfName, JoinedSocket, LinkCounters, LinkView, Purge, Purged,
@@ -120,6 +120,9 @@ mod linux {
         /// The socket of the looks at the hub. A socket that failed is closed and made again at
         /// the next use; a close waits for the hub's nf_tables lock, so none is closed that works.
         looks: parking_lot::Mutex<Option<NetlinkQuery>>,
+        /// The socket of the looks at the policy table's counters, kept likewise.
+        root_looks: parking_lot::Mutex<Option<NetlinkQuery>>,
+        policy_table: TableRef,
         /// The sockets of a trim: one dumps while the other deletes.
         trims: parking_lot::Mutex<Option<(NetlinkQuery, NetlinkQuery)>>,
     }
@@ -160,6 +163,8 @@ mod linux {
                 root_tables: JoinedSocket::new(NfSocket::root(), "the root namespace's tables"),
                 links: parking_lot::Mutex::new(None),
                 looks: parking_lot::Mutex::new(None),
+                root_looks: parking_lot::Mutex::new(None),
+                policy_table: TableRef::inet(plan.names.policy_table()),
                 trims: parking_lot::Mutex::new(None),
                 hub,
             })
@@ -396,8 +401,24 @@ mod linux {
 
         fn look(&self) -> Result<HubLook, BoxError> {
             let look = over_kept(&self.looks, || self.query(), agentrun_net::look_at_hub)?;
+            let denied = over_kept(
+                &self.root_looks,
+                || NetlinkQuery::conntrack().map_err(boxed),
+                |query| query.counters(&self.policy_table),
+            );
+            let denied = match denied {
+                Ok(counters) => counters.into_iter(),
+                Err(error) => {
+                    tracing::debug!(%error, "the policy table's counters were not read");
+                    Vec::new().into_iter()
+                }
+            };
             Ok(HubLook {
                 root_entries: agentrun_net::sys::conntrack_entries(),
+                denied_dials: denied
+                    .filter(|(name, _)| name == agentrun_net::DENIED_DIALS)
+                    .map(|(_, packets)| packets)
+                    .next(),
                 ..look
             })
         }

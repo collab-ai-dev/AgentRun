@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use agentrun_network_policy::{CanonicalPolicy, Composition};
+use agentrun_network_policy::{CanonicalPolicy, Composition, DenySet};
 
-use crate::judge::{Denials, Judge, Policy};
+use crate::judge::{Judge, Policy};
 
 /// The policy of one document's JSON, inspecting.
 pub(crate) fn policy(json: &str) -> Policy {
@@ -20,7 +20,7 @@ pub(crate) fn policy(json: &str) -> Policy {
 /// A judge of `policy` with `denials` (CIDRs, one a line).
 pub(crate) fn judge(policy: Policy, denials: &str) -> Judge {
     Judge {
-        denials: Arc::new(Denials::of_lists("", denials).unwrap()),
+        denials: Arc::new(DenySet::of_lists("", denials, &[]).unwrap()),
         policy: Arc::new(policy),
     }
 }

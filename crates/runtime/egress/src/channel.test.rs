@@ -1,6 +1,7 @@
 use std::io::IoSlice;
 use std::os::fd::{AsFd, AsRawFd};
 
+use agentrun_network_policy::DenySet;
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
 
 use agentrun_node_channel::net::session::SessionEnd;
@@ -190,7 +191,7 @@ fn gated_worker(open: &std::sync::Arc<tokio::sync::Semaphore>) -> Worker<Gated> 
             start_time: 7,
             started_at: 1,
         },
-        std::sync::Arc::new(crate::Denials::of_lists("", "").unwrap()),
+        std::sync::Arc::new(DenySet::of_lists("", "", &[]).unwrap()),
         Gated {
             open: std::sync::Arc::clone(open),
         },
