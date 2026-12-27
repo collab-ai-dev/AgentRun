@@ -69,9 +69,11 @@ fn the_defaults_are_the_documented_ones_and_valid() {
         (
             n.audit.file.as_ref(),
             n.audit.rotate_mib,
-            n.audit.queue_records
+            n.audit.queue_records,
+            n.audit.keep_mib,
+            n.audit.keep_days
         ),
-        (None, 64, 8_192)
+        (None, 64, 8_192, 4_096, 7)
     );
     assert!(keys(|c| n.check(c)).is_empty());
     let p = PoolSettings::default();
@@ -422,6 +424,19 @@ fn the_default_policy_is_an_inline_table_kept_as_written() {
             .as_str(),
         Some("203.0.113.0/24")
     );
+}
+
+#[test]
+fn a_default_policy_that_audits_needs_a_file() {
+    let refused = |text: &str| {
+        let settings: NetworkSettings = toml::from_str(text).unwrap();
+        keys(|c| settings.check(c))
+    };
+    let key = ["network.default_policy.audit"];
+    assert_eq!(refused("[default_policy]\naudit = \"metadata\""), key);
+    assert!(refused("[default_policy]\naudit = \"none\"").is_empty());
+    let with_a_file = "[audit]\nfile = \"/a\"\n[default_policy]\naudit = \"full\"";
+    assert!(refused(with_a_file).is_empty());
 }
 
 #[test]

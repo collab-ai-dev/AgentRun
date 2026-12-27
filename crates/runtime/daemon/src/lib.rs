@@ -23,6 +23,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod audit_files;
 pub mod backend;
 pub mod cell;
 pub mod children;

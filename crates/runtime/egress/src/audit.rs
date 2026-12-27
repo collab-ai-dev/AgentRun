@@ -7,13 +7,15 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::net::IpAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use tokio::time::Instant;
 
 use crate::metrics::{AuditOutcome, METRICS};
@@ -63,7 +65,17 @@ pub struct AuditSubject {
     pub policy: String,
 }
 
-/// One audit record. No field holds a payload.
+/// The subject of an admission's records, which share it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Subject(pub Arc<AuditSubject>);
+
+impl Serialize for Subject {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+/// One audit record. No field holds a payload. The writer's thread makes text of it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AuditRecord {
     pub event: AuditEvent,
@@ -71,15 +83,15 @@ pub struct AuditRecord {
     /// Joins one flow's records.
     pub flow: u64,
     #[serde(flatten)]
-    pub subject: AuditSubject,
+    pub subject: Subject,
     /// Unix milliseconds.
     pub time: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision: Option<AuditDecision>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+    pub reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ip: Option<String>,
+    pub ip: Option<IpAddr>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -98,7 +110,7 @@ pub struct AuditRecord {
     pub headers: Option<Vec<String>>,
     /// A DNS answer's addresses.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub answers: Option<Vec<String>>,
+    pub answers: Option<Vec<IpAddr>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -116,7 +128,7 @@ impl AuditRecord {
         event: AuditEvent,
         protocol: AuditProtocol,
         flow: u64,
-        subject: AuditSubject,
+        subject: Subject,
         time: i64,
     ) -> Self {
         AuditRecord {
@@ -181,6 +193,7 @@ impl AuditLog {
                         file: output,
                         size,
                         rotate_bytes,
+                        torn: false,
                     },
                 )
             })?;
@@ -198,7 +211,7 @@ impl AuditLog {
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
                 METRICS
                     .audit_records_total
-                    .with(AuditOutcome::Dropped)
+                    .with(AuditOutcome::QueueFull)
                     .inc();
             }
         }
@@ -230,11 +243,16 @@ fn open_append(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// How often the log says that the audit's file takes nothing.
+const TELL_EVERY: Duration = Duration::from_secs(60);
+
 struct Output {
     path: PathBuf,
     file: File,
     size: u64,
     rotate_bytes: u64,
+    /// A write failed, maybe within a line: the next one begins a line of its own.
+    torn: bool,
 }
 
 impl Output {
@@ -242,11 +260,22 @@ impl Output {
         if self.size > 0 && self.size + bytes.len() as u64 > self.rotate_bytes {
             let mut rotated = self.path.as_os_str().to_owned();
             rotated.push(".1");
-            std::fs::rename(&self.path, PathBuf::from(rotated))?;
+            match std::fs::rename(&self.path, PathBuf::from(rotated)) {
+                Ok(()) => {}
+                // Somebody else took the file away, or no new one was begun after the last rename.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
             self.file = open_append(&self.path)?;
             self.size = 0;
+            self.torn = false;
         }
+        if self.torn {
+            self.file.write_all(b"\n")?;
+        }
+        self.torn = true;
         self.file.write_all(bytes)?;
+        self.torn = false;
         self.size += bytes.len() as u64;
         Ok(())
     }
@@ -254,6 +283,7 @@ impl Output {
 
 fn write_loop(records: Receiver<AuditRecord>, mut output: Output) {
     let mut batch = Vec::with_capacity(64 * 1024);
+    let mut told: Option<std::time::Instant> = None;
     while let Ok(first) = records.recv() {
         batch.clear();
         let mut count = 0;
@@ -275,9 +305,12 @@ fn write_loop(records: Receiver<AuditRecord>, mut output: Output) {
             Err(error) => {
                 METRICS
                     .audit_records_total
-                    .with(AuditOutcome::Dropped)
+                    .with(AuditOutcome::WriteFailed)
                     .add(count as u64);
-                tracing::warn!(%error, "the audit write failed");
+                if told.is_none_or(|told| told.elapsed() >= TELL_EVERY) {
+                    told = Some(std::time::Instant::now());
+                    tracing::error!(%error, path = %output.path.display(), "the audit file takes nothing: its records are lost");
+                }
             }
         }
     }

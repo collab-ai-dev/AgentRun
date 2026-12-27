@@ -45,6 +45,18 @@ fn marked(record: &[u8]) -> Vec<u8> {
     out
 }
 
+type Served = tokio::task::JoinHandle<(Result<(), Broken>, u64, u64)>;
+
+/// Serves `connection`; answers how it ended, and the bytes it read and wrote.
+fn serving(connection: ExportConnection, server: tokio::io::DuplexStream) -> Served {
+    tokio::spawn(async move {
+        let moved = Moved::default();
+        let ended = connection.serve(server, &moved).await;
+        let bytes = |moved: &std::sync::atomic::AtomicU64| moved.load(Ordering::Relaxed);
+        (ended, bytes(&moved.up), bytes(&moved.down))
+    })
+}
+
 /// Reads one reply record; answers its xid and body after the accept status.
 async fn reply(stream: &mut tokio::io::DuplexStream) -> (u32, Vec<u8>) {
     let mut marker = [0u8; 4];
@@ -66,7 +78,7 @@ async fn pipelined_calls_are_each_answered_by_xid() {
         execution_reads: Arc::new(Semaphore::new(READS_PER_EXECUTION)),
         cut: cut.clone(),
     };
-    let served = tokio::spawn(connection.serve(server));
+    let served = serving(connection, server);
     let mut path = XdrOut::default();
     path.opaque(b"/mounts");
     let mut lookup = XdrOut::default();
@@ -95,10 +107,9 @@ async fn pipelined_calls_are_each_answered_by_xid() {
     seen.sort_unstable();
     assert_eq!(seen, (1..10).collect::<Vec<_>>());
     cut.cancel();
-    tokio::time::timeout(Duration::from_secs(5), served)
-        .await
-        .unwrap()
-        .unwrap();
+    let served = tokio::time::timeout(Duration::from_secs(5), served);
+    let (ended, up, _) = served.await.unwrap().unwrap();
+    assert_eq!((ended, up), (Err(Broken::Cut), calls.len() as u64));
 }
 
 #[tokio::test]
@@ -110,15 +121,13 @@ async fn a_record_past_its_bound_ends_the_connection() {
         execution_reads: Arc::new(Semaphore::new(READS_PER_EXECUTION)),
         cut: CancellationToken::new(),
     };
-    let served = tokio::spawn(connection.serve(server));
+    let served = serving(connection, server);
     guest
         .write_all(&(9_000u32 | 0x8000_0000).to_be_bytes())
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), served)
-        .await
-        .unwrap()
-        .unwrap();
+    let served = tokio::time::timeout(Duration::from_secs(5), served);
+    assert_eq!(served.await.unwrap().unwrap().0, Ok(()));
     let mut rest = Vec::new();
     guest.read_to_end(&mut rest).await.unwrap();
     assert!(rest.is_empty());
@@ -132,7 +141,7 @@ fn connected(
     tokio::io::DuplexStream,
     CancellationToken,
     Arc<Semaphore>,
-    tokio::task::JoinHandle<()>,
+    Served,
 ) {
     let (server, guest) = duplex(pipe);
     let cut = CancellationToken::new();
@@ -143,7 +152,7 @@ fn connected(
         execution_reads: Arc::clone(&execution_reads),
         cut: cut.clone(),
     };
-    let served = tokio::spawn(connection.serve(server));
+    let served = serving(connection, server);
     (guest, cut, execution_reads, served)
 }
 
@@ -198,10 +207,8 @@ async fn guests_that_take_no_reply_hold_up_their_own_reads_alone() {
     // The admissions end: the calls, their replies and the sockets go with them.
     for (mut reads, cut, places, served, sending) in stalled {
         cut.cancel();
-        tokio::time::timeout(Duration::from_secs(5), served)
-            .await
-            .unwrap()
-            .unwrap();
+        let served = tokio::time::timeout(Duration::from_secs(5), served);
+        assert_eq!(served.await.unwrap().unwrap().0, Err(Broken::Cut));
         until("the guest's places are free", || {
             places.available_permits() == READS_PER_EXECUTION
         })
@@ -250,12 +257,13 @@ async fn a_guest_that_takes_nothing_of_a_reply_loses_its_connection_alone() {
             execution_reads: Arc::clone(&places),
             cut: CancellationToken::new(),
         };
-        let served = tokio::spawn(connection.serve(server));
+        let served = serving(connection, server);
         guest.write_all(&reads(&service, 0..5)).await.unwrap();
         stalled.push((guest, served));
     }
     for (mut guest, served) in stalled {
-        served.await.unwrap();
+        let (ended, _, down) = served.await.unwrap();
+        assert_eq!((ended, down), (Err(Broken::Stalled), 4_096));
         let mut taken = Vec::new();
         guest.read_to_end(&mut taken).await.unwrap();
         assert_eq!(taken.len(), 4_096, "what the pipe held of one reply");
@@ -282,7 +290,7 @@ async fn a_guest_that_takes_a_reply_slowly_gets_all_of_it() {
     }
     assert_eq!(taken[4..8], 7u32.to_be_bytes());
     cut.cancel();
-    served.await.unwrap();
+    assert_eq!(served.await.unwrap().0, Err(Broken::Cut));
 }
 
 /// An image whose reads wait until the test lets them go.

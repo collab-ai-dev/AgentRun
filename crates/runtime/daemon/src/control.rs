@@ -41,6 +41,7 @@ use snafu::IntoError as _;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::audit_files::AuditFiles;
 use crate::backend::{
     Backend, BackendInputs, BackendKind, HostFacts, decided_capabilities, probe_context,
     prove_at_start, vmm_namespace,
@@ -1422,6 +1423,7 @@ impl<B: Backend> ControlProcess<B> {
                     Some(catalog) => {
                         catalog.set_deny_set(host.deny_set_digest());
                         catalog.set_server_check(host.server_check());
+                        catalog.set_audits(configuration.network.audit.file.is_some());
                         crate::cell::restate_policies(catalog, &store);
                         Arc::new(crate::native::CatalogPolicies::new(catalog.clone()))
                     }
@@ -1748,6 +1750,9 @@ impl<B: Backend> ControlProcess<B> {
                     draining.clone(),
                     pass,
                 ));
+            }
+            if let Some(files) = AuditFiles::of(&configuration.network.audit) {
+                tokio::spawn(files.keep(Arc::clone(supervisor), draining.clone()));
             }
         }
         Ok(ControlProcess {

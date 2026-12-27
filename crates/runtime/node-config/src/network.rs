@@ -601,6 +601,10 @@ pub struct AuditSettings {
     pub rotate_mib: u64,
     /// Records queued for the writer.
     pub queue_records: u32,
+    /// What the files of ended workers may take together, in MiB.
+    pub keep_mib: u64,
+    /// How long after its last record the file of an ended worker is kept, in days.
+    pub keep_days: u64,
 }
 
 impl Default for AuditSettings {
@@ -609,6 +613,8 @@ impl Default for AuditSettings {
             file: None,
             rotate_mib: 64,
             queue_records: 8_192,
+            keep_mib: 4_096,
+            keep_days: 7,
         }
     }
 }
@@ -620,6 +626,8 @@ impl AuditSettings {
         }
         check.at_least("network.audit.rotate_mib", self.rotate_mib, 1);
         check.at_least("network.audit.queue_records", self.queue_records, 1);
+        check.at_least("network.audit.keep_mib", self.keep_mib, 1);
+        check.at_least("network.audit.keep_days", self.keep_days, 1);
     }
 }
 
@@ -641,6 +649,16 @@ impl NetworkSettings {
         self.native.check(check);
         self.ingress.check(check);
         self.audit.check(check);
+        let audits = |policy: &toml::Table| {
+            let audit = policy.get("audit").and_then(toml::Value::as_str);
+            audit.is_some_and(|audit| audit != "none")
+        };
+        if self.audit.file.is_none() && self.default_policy.as_ref().is_some_and(audits) {
+            check.fail(
+                "network.default_policy.audit",
+                "needs a file for its records: network.audit.file",
+            );
+        }
         crate::metrics::check_listener(
             check,
             "network",

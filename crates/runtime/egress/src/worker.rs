@@ -22,14 +22,14 @@ use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
-use agentrun_network_policy::DenySet;
+use agentrun_network_policy::{Audit, DenySet};
 use agentrun_node_channel::net::v1 as wire;
 use futures_util::future::BoxFuture;
 use tokio_util::task::TaskTracker;
 
 use crate::admission::{Admission, AdmissionKey, Binding, Budget, Counters};
 use crate::exports::ExportService;
-use crate::judge::Judge;
+use crate::judge::{Judge, Policy};
 use crate::live::{SocketTagger, Unmarked};
 use crate::metrics::METRICS;
 use crate::places::{Counted, WorkerPlaces};
@@ -83,7 +83,22 @@ fn key_of(identity: &wire::AdmissionIdentity) -> AdmissionKey {
     }
 }
 
+/// The policy of `digest`, where a worker of `settings` does all that it asks: one that audits
+/// needs a file.
+fn policy_of(
+    policies: &Policies,
+    settings: &WorkerSettings,
+    digest: &str,
+) -> Result<Arc<Policy>, String> {
+    let policy = policies.of(digest)?;
+    if policy.audit() != Audit::None && settings.audit_file.is_none() {
+        return Err("the policy audits, and the worker has no audit file".into());
+    }
+    Ok(policy)
+}
+
 fn admit_refused(key: Option<wire::AdmissionKey>, reason: String) -> wire::from_net::Message {
+    METRICS.admissions_refused_total.inc();
     wire::from_net::Message::AdmitRefused(wire::AdmitRefused { key, reason })
 }
 
@@ -394,7 +409,7 @@ impl<B: Binder> Worker<B> {
             .as_ref()
             .map(|identity| identity.policy_digest.clone())
             .unwrap_or_default();
-        let policy = match self.policies.of(&digest) {
+        let policy = match policy_of(&self.policies, &self.settings, &digest) {
             Ok(policy) => policy,
             Err(reason) => return refused(reason),
         };
@@ -715,7 +730,7 @@ impl<B: Binder> Worker<B> {
                 next.clone(),
                 Judge {
                     denials: Arc::clone(&self.denials),
-                    policy: self.policies.of(&next.policy_digest)?,
+                    policy: policy_of(&self.policies, &self.settings, &next.policy_digest)?,
                 },
             )),
         };

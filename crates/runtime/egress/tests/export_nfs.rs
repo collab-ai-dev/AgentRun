@@ -25,8 +25,8 @@ fn the_kernel_client_mounts_and_reads_a_toolkit_from_the_export_server() {
     use std::process::Command;
     use std::sync::Arc;
 
-    use agentrun_egress::AdmissionKey;
     use agentrun_egress::exports::{ExportConnection, ExportService, READS_PER_EXECUTION};
+    use agentrun_egress::{AdmissionKey, Moved};
     use agentrun_image_builder::{ToolkitBounds, ToolkitImage, ToolkitOwner};
     use agentrun_node_channel::net::v1 as wire;
     use sha2::Digest as _;
@@ -144,7 +144,9 @@ fn the_kernel_client_mounts_and_reads_a_toolkit_from_the_export_server() {
                     execution_reads: Arc::new(tokio::sync::Semaphore::new(READS_PER_EXECUTION)),
                     cut: cut.clone(),
                 };
-                tokio::spawn(connection.serve(stream));
+                tokio::spawn(async move {
+                    let _ = connection.serve(stream, &Moved::default()).await;
+                });
             }
         });
     }

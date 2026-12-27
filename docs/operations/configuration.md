@@ -128,7 +128,7 @@ Keys whose owning page gives the behavior but not the key, with their defaults:
 | `network.deny_always_file`, `internal_allow_file` | — | [node/network/enforcement.md](../node/network/enforcement.md#the-deny-set) |
 | `network.nat64` | Empty: `64:ff9b::/96` alone | [node/network/enforcement.md](../node/network/enforcement.md#the-deny-set) |
 | `network.ingress.*` | `127.0.0.1:8443`, `loopback-cleartext` | [node/network/ingress.md](../node/network/ingress.md#settings) |
-| `network.audit.file`, `rotate_mib`, `queue_records` | absent, 64, 8,192 | [node/network/egress-workers.md](../node/network/egress-workers.md#egress-audit) |
+| `network.audit.file`, `rotate_mib`, `queue_records`, `keep_mib`, `keep_days` | absent, 64, 8,192, 4,096, 7 | [node/network/egress-workers.md](../node/network/egress-workers.md#egress-audit) |
 | `pool.slot.low_watermark`, `high_watermark`, `refill_workers`, `inline_builds` | 1,024, 2,048, 8, 8 | [node/network/topology.md](../node/network/topology.md#the-slot-stock) |
 
 ### Retention and the create wait

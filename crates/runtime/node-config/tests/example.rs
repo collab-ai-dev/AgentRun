@@ -377,6 +377,8 @@ ca_file = "/etc/agentrun/tls/ca.crt"
 file = "/var/log/agentrun/egress-audit.jsonl"
 rotate_mib = 64
 queue_records = 8192
+keep_mib = 4096
+keep_days = 7
 
 [network.probes]
 ipv4_endpoint = "192.0.2.10:443"

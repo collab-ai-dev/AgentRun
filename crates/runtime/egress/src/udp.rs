@@ -22,18 +22,20 @@ use ahash::AHashMap;
 use parking_lot::Mutex;
 use tokio::io::Interest;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use crate::admission::Admission;
-use crate::audit::AuditLog;
+use crate::audit::{AuditLog, AuditProtocol};
 use crate::cache::Resolver;
 use crate::flow::{Course, DNS_PORT, FlowContext, Upstream};
 use crate::hub::Hub;
 use crate::icmp::{self, Quote};
 use crate::judge::{Denial, Judge};
 use crate::live::{LiveFlowGuard, Marked, Proof};
-use crate::metrics::{FlowDecision, FlowKind, count};
+use crate::metrics::{FlowDecision, FlowKind, METRICS, count};
 use crate::places::{FlowRefusal, Place};
 use crate::ports::PortPool;
+use crate::relay::{Broken, Moved};
 use crate::serve::MarkedDns;
 use crate::settings::WorkerSettings;
 use crate::sys::{self, MarkedUpstream};
@@ -268,11 +270,21 @@ pub(crate) async fn serve(listener: tokio::net::UdpSocket, shared: Arc<Shared>) 
     let mut sweep = tokio::time::interval(Duration::from_secs(1));
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut control = sys::datagram_control();
+    let mut dropped = 0;
+    let mut count_dropped = || {
+        let now = sys::dropped(listener.as_fd());
+        count_drops(now.wrapping_sub(dropped));
+        dropped = now;
+    };
     loop {
         let ready = tokio::select! {
-            () = admission.cut.cancelled() => return,
+            () = admission.cut.cancelled() => {
+                count_dropped();
+                return;
+            }
             _ = sweep.tick(), if !sessions.is_empty() => {
                 sessions.sweep();
+                count_dropped();
                 continue;
             }
             ready = listener.readable() => ready,
@@ -477,6 +489,7 @@ async fn session(
     });
     let budget = &admission.budget.tuples;
     let mark = admission.mark();
+    let started = Instant::now();
     // The tuple is let go after its socket: what is declared last is dropped first.
     let (_port, upstream) = match shared.ports.open(budget, tuple.destination, mark) {
         Ok(Ok(opened)) => opened,
@@ -486,81 +499,131 @@ async fn session(
         }
         Err(error) => {
             tracing::debug!(%error, "a guest UDP session's upstream cannot be reached");
+            context.allowed(FlowKind::Udp, |_| {});
+            context.ended(AuditProtocol::Udp, started, Some(UNREACHABLE));
             return;
         }
     };
-    let upstream = match tokio::net::UdpSocket::from_std(upstream) {
-        Ok(upstream) => upstream,
-        Err(error) => {
-            tracing::debug!(%error, "a guest UDP session's upstream cannot be served");
-            return;
-        }
-    };
-    if let Some(descriptor) = sys::descriptor_of_udp(&upstream) {
-        live.hold_upstream(Marked::new(descriptor, mark));
-    }
     context.allowed(FlowKind::Udp, |_| {});
-    let reply = match reply_socket(&shared, tuple.destination, &live).await {
-        Ok(made) => made,
+    let session = Session {
+        shared: &shared,
+        tuple,
+        live: &live,
+        moved: &context.course.moved,
+    };
+    let ended = match tokio::net::UdpSocket::from_std(upstream) {
+        Ok(upstream) => {
+            if let Some(descriptor) = sys::descriptor_of_udp(&upstream) {
+                live.hold_upstream(Marked::new(descriptor, mark));
+            }
+            let ended = session.run(&mut mailbox, &upstream).await;
+            count_drops(sys::dropped(upstream.as_fd()));
+            ended
+        }
+        Err(error) => Err(error),
+    };
+    let reason = match ended {
+        Ok(reason) => reason,
         Err(error) => {
-            tracing::debug!(%error, "a guest UDP session has no reply socket");
-            return;
+            tracing::debug!(%error, "a guest UDP session cannot be served");
+            Some(UNREACHABLE)
         }
     };
-    let idle = Duration::from_secs(shared.settings.udp_idle_secs.max(1));
-    let mut errors = Errors {
-        hub: shared.hub.clone(),
-        admission: Arc::clone(admission),
-        socket: None,
-    };
-    // The length of the guest's last datagram, which an ICMP error quotes.
-    let mut last = 0;
-    loop {
-        tokio::select! {
-            () = live.cut().cancelled() => return,
-            next = mailbox.recv() => match next {
-                Some(datagram) => {
-                    last = datagram.len();
-                    if let Err(error) = upstream.send(&datagram).await {
-                        tracing::debug!(%error, "a guest datagram did not go upstream");
-                        errors.forward(&upstream, tuple, last).await;
-                    }
-                }
-                None => return,
-            },
-            // An error alone (EPOLLERR with nothing to read) is seen only by waiting for it.
-            ready = upstream.ready(Interest::READABLE | Interest::ERROR) => {
-                let Ok(ready) = ready else {
-                    return;
-                };
-                if ready.is_error() {
-                    errors.forward(&upstream, tuple, last).await;
-                    let _ = upstream.try_io(Interest::ERROR, || {
-                        Err::<(), _>(std::io::ErrorKind::WouldBlock.into())
-                    });
-                }
-                if ready.is_readable() {
-                    let received = shared
-                        .scratch
-                        .receive(|buffer| upstream.try_recv_from(buffer), |(length, _)| 0..*length);
-                    match received {
-                        // It came for another sandbox's session of the port, before this one's
-                        // socket was connected.
-                        Ok(((_, from), _)) if !is_from(from, tuple.destination) => {}
-                        Ok((_, bytes)) => {
-                            if let Err(error) = reply.send_to(&bytes, tuple.peer).await {
-                                tracing::debug!(%error, "an answer did not reach the guest");
+    context.ended(AuditProtocol::Udp, started, reason);
+}
+
+/// Why a session that has no way to its destination or to its guest ended.
+pub(crate) const UNREACHABLE: &str = "unreachable";
+
+/// Why a session of an admission that ended, or that a live update denied, ended.
+pub(crate) const CUT: &str = Broken::Cut.as_str();
+
+/// Counts datagrams that the kernel dropped at a full queue.
+fn count_drops(dropped: u32) {
+    if dropped > 0 {
+        METRICS.udp_receive_drops_total.add(u64::from(dropped));
+    }
+}
+
+/// An allowed session.
+struct Session<'a> {
+    shared: &'a Shared,
+    tuple: Tuple,
+    live: &'a LiveFlowGuard,
+    moved: &'a Moved,
+}
+
+impl Session<'_> {
+    /// Carries the session's datagrams until it is idle or cut; answers why it ended, where that
+    /// was not by its idle time.
+    async fn run(
+        &self,
+        mailbox: &mut mpsc::Receiver<Vec<u8>>,
+        upstream: &tokio::net::UdpSocket,
+    ) -> std::io::Result<Option<&'static str>> {
+        let (shared, tuple) = (self.shared, self.tuple);
+        let reply = reply_socket(shared, tuple.destination, self.live).await?;
+        let idle = Duration::from_secs(shared.settings.udp_idle_secs.max(1));
+        let mut errors = Errors {
+            hub: shared.hub.clone(),
+            admission: Arc::clone(&shared.admission),
+            socket: None,
+        };
+        // The length of the guest's last datagram, which an ICMP error quotes.
+        let mut last = 0;
+        loop {
+            tokio::select! {
+                () = self.live.cut().cancelled() => return Ok(Some(CUT)),
+                next = mailbox.recv() => match next {
+                    Some(datagram) => {
+                        last = datagram.len();
+                        match upstream.send(&datagram).await {
+                            Ok(sent) => {
+                                self.moved.up.fetch_add(sent as u64, Ordering::Relaxed);
+                            }
+                            Err(error) => {
+                                tracing::debug!(%error, "a guest datagram did not go upstream");
+                                errors.forward(upstream, tuple, last).await;
                             }
                         }
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                        Err(error) => {
-                            tracing::debug!(%error, "an upstream datagram was not received");
-                            errors.forward(&upstream, tuple, last).await;
+                    }
+                    None => return Ok(Some(CUT)),
+                },
+                // An error alone (EPOLLERR with nothing to read) is seen only by waiting for it.
+                ready = upstream.ready(Interest::READABLE | Interest::ERROR) => {
+                    let ready = ready?;
+                    if ready.is_error() {
+                        errors.forward(upstream, tuple, last).await;
+                        let _ = upstream.try_io(Interest::ERROR, || {
+                            Err::<(), _>(std::io::ErrorKind::WouldBlock.into())
+                        });
+                    }
+                    if ready.is_readable() {
+                        let received = shared
+                            .scratch
+                            .receive(|buffer| upstream.try_recv_from(buffer), |(length, _)| 0..*length);
+                        match received {
+                            // It came for another sandbox's session of the port, before this one's
+                            // socket was connected.
+                            Ok(((_, from), _)) if !is_from(from, tuple.destination) => {}
+                            Ok((_, bytes)) => match reply.send_to(&bytes, tuple.peer).await {
+                                Ok(sent) => {
+                                    self.moved.down.fetch_add(sent as u64, Ordering::Relaxed);
+                                }
+                                Err(error) => {
+                                    tracing::debug!(%error, "an answer did not reach the guest");
+                                }
+                            },
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                            Err(error) => {
+                                tracing::debug!(%error, "an upstream datagram was not received");
+                                errors.forward(upstream, tuple, last).await;
+                            }
                         }
                     }
                 }
+                () = tokio::time::sleep(idle) => return Ok(None),
             }
-            () = tokio::time::sleep(idle) => return,
         }
     }
 }

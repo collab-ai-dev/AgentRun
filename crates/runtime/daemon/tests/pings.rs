@@ -209,8 +209,8 @@ fn each_guest_gets_the_answers_to_its_own_pings() {
     use agentrun_egress::exports::ExportService;
     use agentrun_egress::ports::HostSockets;
     use agentrun_egress::{
-        Admission, Binder, Budget, Counted, HubBinder, Judge, Policy, Resolver, WorkerPlaces,
-        WorkerSettings,
+        Admission, AuditLog, Binder, Budget, Counted, HubBinder, Judge, Policy, Resolver,
+        WorkerPlaces, WorkerSettings, audit_path,
     };
     use agentrun_identity::NodeId;
     use agentrun_net::sys::{
@@ -220,7 +220,7 @@ fn each_guest_gets_the_answers_to_its_own_pings() {
         FragmentLimits, GuestLink, HostNames, HubLimits, HubPlan, HubSettings, HubTables, Ipam,
         IpamSettings, LISTENER4, LISTENER6, MarkRange, SlotElements, Sysctl,
     };
-    use agentrun_network_policy::{Cidr, DenySet};
+    use agentrun_network_policy::{CanonicalPolicy, Cidr, DenySet};
     use agentrun_node_channel::net::v1 as wire;
     use guest::{Message, received, request, send};
 
@@ -311,6 +311,17 @@ fn each_guest_gets_the_answers_to_its_own_pings() {
         limits: HubLimits::default(),
     });
     let hub_names = names.clone();
+    let records = tempfile::tempdir().unwrap();
+    let audit_file = records.path().join("audit");
+    let audited = br#"{"allow": {"mode": "unrestricted"}, "deny": [], "audit": "metadata"}"#;
+    let document = Arc::new(CanonicalPolicy::from_json(audited).unwrap());
+    let audited = wire::PolicyBinding {
+        restrictions: vec![document.digest().to_string()],
+        inspection: true,
+        ..wire::PolicyBinding::default()
+    };
+    let audited = Policy::from_binding(&audited, |_| Some(Arc::clone(&document)));
+    let audited = Arc::new(audited.unwrap());
     let result = host.run(move || {
         set("net/ipv4/ping_group_range", "0 2147483647");
         let hub = Arc::new(ensure_hub(&plan, &tables).unwrap());
@@ -323,7 +334,9 @@ fn each_guest_gets_the_answers_to_its_own_pings() {
         runtime.block_on(async {
             let settings = Arc::new(WorkerSettings::default());
             let resolver = Resolver::new(settings.dns_resolver, settings.dns_timeout());
-            let binder = HubBinder::new(settings, Arc::new(resolver), None, HostSockets::new());
+            let audit = AuditLog::open(&audit_file, "w", 1 << 20, 1_024).unwrap();
+            let audit = Some(Arc::new(audit));
+            let binder = HubBinder::new(settings, Arc::new(resolver), audit, HostSockets::new());
             let mut guests = Vec::new();
             for (name, denied) in [("ping-a", ""), ("ping-b", ""), ("ping-c", "93.184.0.0/16")] {
                 let generation = ipam.allocate(Instant::now()).unwrap();
@@ -372,7 +385,7 @@ fn each_guest_gets_the_answers_to_its_own_pings() {
                 };
                 let judge = Judge {
                     denials: Arc::new(DenySet::of_lists("", denied, &[]).unwrap()),
-                    policy: Arc::new(Policy::allow_all()),
+                    policy: Arc::clone(&audited),
                 };
                 let places = |counted| WorkerPlaces::new(counted, 64, 1).sandbox(32);
                 let admission = Admission::from_admit(
@@ -473,6 +486,37 @@ fn each_guest_gets_the_answers_to_its_own_pings() {
             tokio::time::sleep(Duration::from_millis(20)).await;
             send(a, &ping(far, request(far, 7, 5, b"late")), 64);
             assert_eq!(received(a, 0).await, []);
+            // Each session of it has a decision and one end; a refused one has no end.
+            let said = |guest: &str| {
+                let text = std::fs::read_to_string(audit_path(&audit_file, "w")).unwrap();
+                let records = text.lines().map(|line| serde_json::from_str(line).unwrap());
+                let of = |record: &serde_json::Value| record["sandbox"] == guest;
+                let mut records: Vec<serde_json::Value> = records.filter(of).collect();
+                records.sort_by_key(|record| record["flow"].as_u64());
+                records
+            };
+            let records = said("ping-a");
+            assert!(records.len() >= 8, "{records:?}");
+            for session in records.chunks(2) {
+                let [decision, end] = session else {
+                    panic!("{records:?}");
+                };
+                assert_eq!(decision["flow"], end["flow"]);
+                assert_eq!(
+                    (&decision["event"], &end["event"]),
+                    (&"decision".into(), &"end".into())
+                );
+                assert_eq!(decision["decision"], "allow");
+                assert_eq!(
+                    (&end["protocol"], &end["port"]),
+                    (&"icmp".into(), &serde_json::Value::Null)
+                );
+                assert_eq!(end["reason"], "cut");
+                assert!(end["bytes_up"].as_u64() >= Some(8), "{end}");
+            }
+            let refused = said("ping-c");
+            assert_eq!(refused.len(), 1, "{refused:?}");
+            assert_eq!(refused[0]["reason"], "deny_set");
             for (queue, admission, bound) in guests {
                 admission.cut.cancel();
                 drop(bound);

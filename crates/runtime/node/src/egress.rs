@@ -790,6 +790,23 @@ impl EgressSupervisor {
         groups.map(|group| group.record.id).collect()
     }
 
+    /// The groups on record: every one that may have a process. A group's record is there before its
+    /// process is started, and goes once that is gone.
+    pub fn recorded(&self) -> std::io::Result<BTreeSet<Uuid>> {
+        let mut groups = BTreeSet::new();
+        for entry in std::fs::read_dir(self.groups_dir())? {
+            let path = entry?.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            {
+                let name = path.file_stem().and_then(|name| name.to_str());
+                groups.extend(name.and_then(|name| Uuid::parse(name).ok()));
+            }
+        }
+        Ok(groups)
+    }
+
     /// What the retained files are kept for: every group, one whose process is still to be
     /// stopped included, and the versions that groups may be started of.
     pub fn named(&self) -> Named {

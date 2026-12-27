@@ -1037,6 +1037,26 @@ fn a_dns_server_the_node_refuses_refuses_the_binding_before_anything_is_kept() {
     assert_eq!(catalog.binding_count(), 1);
 }
 
+#[test]
+fn a_policy_that_audits_needs_the_node_s_file() {
+    let catalog = PolicyCatalog::in_memory();
+    let mut audited = document("10.0.0.0/8");
+    audited.audit = Some(internal::NetworkPolicyAudit::Metadata);
+    let bind = |document: &internal::NetworkPolicyDocument| {
+        let profile = internal::NetworkInspectionProfile::HttpTlsSni;
+        catalog.bind_inline(Some(document), profile, None)
+    };
+    let kept = bind(&audited).unwrap();
+    catalog.set_audits(false);
+    assert_eq!(
+        bind(&audited).unwrap_err().status_code(),
+        StatusCode::Internal(InternalCode::Unsupported)
+    );
+    assert!(bind(&document("10.0.0.0/8")).is_ok());
+    // What was bound before the setting went goes on.
+    assert!(catalog.binding(&kept.effective.to_string()).is_some());
+}
+
 // ---- what a catalog that begins again, a late page and a wrong one may change
 
 use internal::NetworkPolicyVersionState::{Active, Retired, Revoked};

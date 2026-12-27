@@ -23,6 +23,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::dns::{self, rtype};
+use crate::metrics::{LookupOutcome, METRICS};
 use crate::servers::ask_in_order;
 
 /// The shards of the cache.
@@ -204,6 +205,7 @@ impl ResolverCache {
         }
         loop {
             if let Some(found) = self.get(&key, Instant::now()) {
+                count_lookup(LookupOutcome::Cached);
                 return Ok(found);
             }
             let next = {
@@ -223,6 +225,7 @@ impl ResolverCache {
                 Next::Join(mut flight) => {
                     let landed = flight.wait_for(Option::is_some).await;
                     if let Some(result) = landed.ok().and_then(|answer| answer.clone()) {
+                        count_lookup(LookupOutcome::Joined);
                         return result;
                     }
                 }
@@ -267,6 +270,10 @@ impl ResolverCache {
         key: &CacheKey,
         fetched: Result<(Resolution, u32), ResolveFailure>,
     ) -> Resolved {
+        count_lookup(match &fetched {
+            Ok(_) => LookupOutcome::Resolved,
+            Err(_) => LookupOutcome::Failed,
+        });
         let (resolution, ttl) = fetched?;
         let resolution = Arc::new(resolution);
         self.insert(
@@ -277,6 +284,10 @@ impl ResolverCache {
         );
         Ok(resolution)
     }
+}
+
+fn count_lookup(outcome: LookupOutcome) {
+    METRICS.lookups_total.with(outcome).inc();
 }
 
 /// How the resolver reaches DNS servers: over UDP and TCP, on sockets that carry the
