@@ -7,6 +7,7 @@ pub(crate) mod archive_tasks;
 mod cancel;
 pub(crate) mod capture;
 pub(crate) mod capture_mounts;
+pub mod claims;
 pub(crate) mod condemn;
 pub(crate) mod create;
 pub(crate) mod custody;

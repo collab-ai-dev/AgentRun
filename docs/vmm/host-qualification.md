@@ -85,7 +85,7 @@ The host probe also reads `/sys/devices/system/cpu/vulnerabilities/meltdown` and
 node's CPU label; no check judges it. `--setup-host` turns off KVM's per-VM NX huge page recovery
 thread only on a CPU that reports `itlb_multihit` as `Not affected`, and raises (never lowers) the
 kernel limits the configuration needs: `vm.max_map_count` (1,048,576), `fs.nr_open`, `kernel.pid_max`,
-`kernel.threads-max`, `net.core.somaxconn`, and the `ublk_drv` device limit (8192).
+`kernel.threads-max`, `net.core.somaxconn`, `net.core.rmem_max`, and the `ublk_drv` device limit (8192).
 
 ## KVM
 

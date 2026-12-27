@@ -15,6 +15,11 @@ use crate::flow::Upstream;
 /// 32 KiB queue, four queues a flow.
 pub const SOCKET_BUFFER_BYTES: usize = 16 * 1024;
 
+/// The backlog a TCP listener asks for, which the hub's `net.core.somaxconn` grants: past it the
+/// kernel drops the end of a handshake that connection tracking took as complete, whose entry then
+/// stays for days.
+pub const LISTEN_BACKLOG: i32 = 4_096;
+
 /// The listeners of an admission, bound in the hub.
 #[derive(Debug)]
 pub struct HubListeners {
@@ -53,7 +58,7 @@ pub fn bind_in_hub(hub: OwnedFd, addresses: &[SocketAddr], mark: u32) -> io::Res
                     tcp.set_only_v6(true)?;
                 }
                 tcp.bind(&(*address).into())?;
-                tcp.listen(1_024)?;
+                tcp.listen(LISTEN_BACKLOG)?;
                 tcp.set_nonblocking(true)?;
                 listeners.tcp.push(tcp.into());
 

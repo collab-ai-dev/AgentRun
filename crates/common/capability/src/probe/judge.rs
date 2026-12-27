@@ -418,21 +418,24 @@ pub(crate) fn judge_forwarding(
     }
 }
 
-/// `local_bind_detection`: both `ip_nonlocal_bind` sysctls are 0.
-pub(crate) fn judge_nonlocal_bind(ipv4: Option<i64>, ipv6: Option<i64>) -> ProbeOutcome {
+/// `local_bind_detection`: the `ip_nonlocal_bind` sysctl of each family the profile uses is 0.
+pub(crate) fn judge_nonlocal_bind(
+    ipv4: Option<Option<i64>>,
+    ipv6: Option<Option<i64>>,
+) -> ProbeOutcome {
     let mut on = Vec::new();
     for (name, value) in [
         ("net.ipv4.ip_nonlocal_bind", ipv4),
         ("net.ipv6.ip_nonlocal_bind", ipv6),
     ] {
         match value {
-            Some(0) => {}
-            Some(other) => on.push(format!("{name} is {other}")),
-            None => on.push(format!("{name} cannot be read")),
+            None | Some(Some(0)) => {}
+            Some(Some(other)) => on.push(format!("{name} is {other}")),
+            Some(None) => on.push(format!("{name} cannot be read")),
         }
     }
     if on.is_empty() {
-        ProbeOutcome::present("ip_nonlocal_bind is 0 for both families")
+        ProbeOutcome::present("ip_nonlocal_bind is 0 for the profile's families")
     } else {
         ProbeOutcome::absent(on.join("; "))
     }

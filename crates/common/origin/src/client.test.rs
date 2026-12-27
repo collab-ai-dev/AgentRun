@@ -102,3 +102,13 @@ fn a_static_authorization_prints_as_nothing() {
     assert_eq!(parts.headers[AUTHORIZATION], "Bearer secret-token");
     assert!(parts.headers[AUTHORIZATION].is_sensitive());
 }
+
+#[test]
+fn a_receive_buffer_the_kernel_would_cut_is_not_asked_for() {
+    assert_eq!(granted_buffer(RECV_BUFFER_BYTES, Some(212_992)), None);
+    assert_eq!(granted_buffer(RECV_BUFFER_BYTES, None), None);
+    assert_eq!(
+        granted_buffer(RECV_BUFFER_BYTES, Some(4_194_304)),
+        Some(4_194_304)
+    );
+}

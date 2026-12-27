@@ -140,6 +140,21 @@ the old keys stay then.
 
 4. On every node leave the new key alone in the file, and `SIGHUP`.
 
+## Unclaimed checkpoints are not removed
+
+`agentrun_orphan_sweep_age_seconds` above 86,400: for a day no sweep of the node read every claim on its checkpoints, so it removed
+none, and the checkpoints that nothing names fill the disk.
+
+1. The node's log names what did not read at each sweep: a table of the store, a claimed directory that cannot be looked at, or a row
+that does not decode, with its key.
+
+2. `agentrund claims --config FILE` prints each such row and the start of its body. It runs beside the node.
+
+3. Find out what wrote the row. Its checkpoint is still on the disk, and the directory's name may be in the body.
+
+4. `agentrund claims --config FILE --delete TABLE/KEY` deletes that row; a row that reads is refused. The next sweep removes
+the row's checkpoint where nothing else names it, once it is older than `lifecycle.orphan_age_guard_secs`.
+
 ## An SDK user is not served
 
 Four conditions cover most of what a user of the E2B SDK sees. The numbers are where to start, not measured limits.

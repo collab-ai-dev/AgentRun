@@ -38,20 +38,86 @@ fn has(list: &[Sysctl], path: &str, value: &str) -> bool {
 
 #[test]
 fn the_hubs_settings_follow_the_profile() {
-    let dual = plan(true).hub_sysctls();
+    let dual = plan(true).hub_sysctls(true);
     assert!(has(&dual, "net/ipv4/conf/default/arp_ignore", "2"));
     assert!(has(&dual, "net/ipv4/conf/all/rp_filter", "0"));
     assert!(has(&dual, "net/ipv4/ip_unprivileged_port_start", "0"));
-    assert!(has(&dual, "net/ipv4/ipfrag_high_thresh", "268435456"));
-    assert!(has(&dual, "net/ipv4/ipfrag_low_thresh", "201326592"));
+    assert!(has(&dual, "net/core/somaxconn", "4096"));
     assert!(has(&dual, "net/ipv6/conf/default/addr_gen_mode", "1"));
     assert!(has(&dual, "net/ipv6/icmp/ratemask", "0"));
-    let v4 = plan(false).hub_sysctls();
+    let v4 = plan(false).hub_sysctls(true);
     assert!(has(&v4, "net/ipv6/conf/all/disable_ipv6", "1"));
     assert!(!v4.iter().any(|s| s.path.ends_with("accept_ra")));
-    let root = plan(true).root_end_sysctls();
+    let root = plan(true).root_end_sysctls(true);
     assert!(root[0].path.starts_with("net/ipv6/conf/av"));
-    assert_eq!(plan(false).root_end_sysctls().len(), 1);
+    assert_eq!(plan(false).root_end_sysctls(true).len(), 1);
+}
+
+/// The marks of the fragment queues as a kernel holds them, refusing what it refuses.
+#[derive(Default)]
+struct Queues(std::collections::BTreeMap<String, u64>);
+
+impl Queues {
+    fn write(&mut self, setting: &Sysctl) {
+        let Some((queue, mark)) = setting
+            .path
+            .strip_suffix("_thresh")
+            .and_then(|path| path.rsplit_once('_'))
+        else {
+            return;
+        };
+        let value: u64 = setting.value.parse().unwrap();
+        let held = |mark: &str| self.0.get(&format!("{queue}_{mark}")).copied();
+        match mark {
+            "low" => assert!(value <= held("high").unwrap_or(u64::MAX), "{setting:?}"),
+            "high" => assert!(value >= held("low").unwrap_or(0), "{setting:?}"),
+            _ => return,
+        }
+        self.0.insert(format!("{queue}_{mark}"), value);
+    }
+}
+
+#[test]
+fn every_fragment_queue_takes_its_marks_over_smaller_and_larger_ones() {
+    let mut queues = Queues::default();
+    for memory_mib in [256, 64, 1_024, 1, 256] {
+        let mut plan = plan(true);
+        plan.fragments.memory_mib = memory_mib;
+        for setting in plan
+            .hub_sysctls(true)
+            .iter()
+            .chain(&plan.conntrack_sysctls())
+        {
+            queues.write(setting);
+        }
+        let high = memory_mib << 20;
+        for queue in [
+            "net/ipv4/ipfrag",
+            "net/ipv6/ip6frag",
+            "net/netfilter/nf_conntrack_frag6",
+        ] {
+            assert_eq!(queues.0[&format!("{queue}_high")], high);
+            assert_eq!(queues.0[&format!("{queue}_low")], high / 4 * 3);
+        }
+    }
+}
+
+#[test]
+fn connection_trackings_own_queue_follows_the_hubs_limits() {
+    let dual = plan(true).conntrack_sysctls();
+    assert!(has(&dual, "net/netfilter/nf_conntrack_frag6_timeout", "2"));
+    assert!(plan(false).conntrack_sysctls().is_empty());
+}
+
+#[test]
+fn a_kernel_without_ipv6_runs_an_ipv4_plan_alone() {
+    let v4 = plan(false);
+    v4.check_kernel(false).unwrap();
+    let settings = v4.hub_sysctls(false);
+    assert!(settings.iter().all(|s| !s.path.contains("ipv6")));
+    assert!(v4.root_end_sysctls(false).is_empty());
+    let refused = plan(true).check_kernel(false).unwrap_err().to_string();
+    assert!(refused.contains("ipv6.disable=1"), "{refused}");
 }
 
 #[test]

@@ -861,6 +861,7 @@ pub(crate) mod stock {
                 disk: MEMORY,
                 disk_floor: 0,
                 max_shapes: 4,
+                pass_yield: crate::driver::stock::PASS_YIELD,
                 records: self.records.clone(),
             }
         }

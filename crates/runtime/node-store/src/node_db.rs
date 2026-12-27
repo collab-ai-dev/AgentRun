@@ -16,7 +16,7 @@ use crate::record::{
     ArchiveClass, ArchiveRow, ArtifactRow, CondemnationRow, CustodyCheckpointRow, CustodyRow,
     FailureReportRow, KeptCopyRow, MemoryEncodeRow, MountAttachmentRow, MountPinRow,
     MountSessionRow, NodeIdentityRow, PublicationIntentRow, ReplicaRow, RootfsCutRow,
-    RootfsHeadRow, RootfsObjectRow, TemplateRow,
+    RootfsHeadRow, RootfsObjectRow, StoredClaim, TemplateRow,
 };
 use crate::writer::StoreWriter;
 
@@ -159,6 +159,9 @@ impl NodeView<'_> {
         artifact(id: &ArtifactId) -> Option<ArtifactRow> = node_sql::get_artifact;
         /// Every artifact.
         artifacts() -> Vec<ArtifactRow> = node_sql::artifacts;
+        /// Every row that claims a checkpoint directory, as it is stored: each artifact, and
+        /// each publication job in none of the phases `ended`.
+        claims(ended: &[&str]) -> Vec<StoredClaim> = node_sql::claims;
         /// A template by its name.
         template(name: &str) -> Option<TemplateRow> = node_sql::get_template;
         /// Every template.

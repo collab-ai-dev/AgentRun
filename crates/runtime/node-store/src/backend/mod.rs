@@ -99,6 +99,17 @@ pub(crate) fn open_reader(path: &Path, kind: DatabaseKind) -> SqlResult<Connecti
     Ok(conn)
 }
 
+/// Opens a connection of another process beside the one that owns the database: it makes no file,
+/// waits at most 5 s for a busy database, and leaves the log to the owner's checkpoints.
+pub(crate) fn open_beside(path: &Path) -> SqlResult<Connection> {
+    let conn = open(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.busy_timeout(READER_BUSY_TIMEOUT)?;
+    conn.execute_batch(
+        "PRAGMA synchronous = OFF; PRAGMA foreign_keys = ON; PRAGMA wal_autocheckpoint = 0;",
+    )?;
+    Ok(conn)
+}
+
 /// Opens the checkpoint connection: no busy handler, so a truncate that meets a reader or a
 /// writer answers `blocked` at once, and the synchronous level of the database's writer, since
 /// SQLite applies the level of the connection that runs a checkpoint.

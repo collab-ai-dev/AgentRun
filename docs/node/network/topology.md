@@ -192,9 +192,11 @@ Then IPAM releases them. A pass runs when 64 generations wait, when the oldest h
 when an allocation finds the pool spent while generations wait. A failed pass puts its generations back for
 the next, a second later. Every conntrack dump walks the host's whole hash table under a ctnetlink lock that
 every node of the host takes, so the executor coalesces the deletes asked while one dump runs into the next
-dump, one per family. The IPv4 sources of one dump share a dump of the whole IPv4 table when the table's entries × 96 is
-below (sources − 1) × its buckets (a dump returns every entry, while a filtered dump only walks every bucket); otherwise each
-source takes a filtered dump of its own, as it does where the table's shape cannot be read. Linux 6.8 inverts the IPv6 address match of a filtered dump, so the IPv6 dump reads the
+dump, one per family. The IPv4 sources of one dump share a dump of the whole IPv4 table or take a filtered dump each, whichever
+is cheaper in walked buckets. Every dump walks the buckets and passes over the entries that are not its answer (an entry costs
+5 buckets to pass over, 96 to return): with W = buckets + 5 × the hub's entries, the shared dump is taken when
+W + 96 × entries is below sources × (W + 5 × entries). From 20 sources on that is always so, which decides where the table's
+shape cannot be read. Linux 6.8 inverts the IPv6 address match of a filtered dump, so the IPv6 dump reads the
 whole table and the executor checks each entry's source itself before it deletes it.
 
 ## Restart
@@ -246,10 +248,11 @@ start is refused.
 |---|---|
 | Linux 6.3 or later, `/dev/net/tun`, the forwarding sysctls of the profile's families | The host probe at start |
 | `nft` and `ss` installed | The policy table's install and seal at start and a policy activation use `nft`; an epoch's retirement uses `ss`. No create or release starts either |
-| `net.ipv4.ip_nonlocal_bind` and `net.ipv6.ip_nonlocal_bind` are 0 | The network process refuses to start otherwise: it asks the kernel whether the node holds an address by binding it |
+| `ip_nonlocal_bind` of the profile's families is 0 | The network process refuses to start otherwise: it asks the kernel whether the node holds an address by binding it |
 | The neighbour table's hard limit (`gc_thresh3`) holds 1,024 entries of the host's own per family, plus the stock | Refused below; a warning below the soft limit (`gc_thresh2`). The shipped sysctl file sets `gc_thresh1/2/3` to 4,096 / 16,384 / 32,768 for IPv4 and 4,096 / 65,536 / 131,072 for IPv6 (not measured); `gc_thresh1` stays low so the kernel collects stale entries |
 | A kernel built with `CONFIG_INET_DIAG_DESTROY` | A recycle's sweep sends one `SOCK_DESTROY` a TCP socket in-process (each within 5 s); without it the recycle fails and the slot is destroyed |
-| The hub's sysctls | `ip_unprivileged_port_start=0` (zone ports can be below 1024) and the fragment limits of [enforcement.md](enforcement.md#the-hubs-packet-path) |
+| The hub's sysctls | `ip_unprivileged_port_start=0` (zone ports can be below 1024), `net.core.somaxconn` 4,096 (the workers' listeners' backlog) and the fragment limits of [enforcement.md](enforcement.md#the-hubs-packet-path). A refused one stops the start, and the error names the setting and the value |
+| A kernel that runs IPv6, for a profile that carries it | Refused before anything is made, naming the boot parameter `ipv6.disable=1`. An IPv4-only profile runs on a kernel without IPv6: it writes no IPv6 setting there |
 | No route overlaps the node's address pools | Refused, except routes on the node's own links and a route whose device went while the routes were read |
 | Another table's forward chain that drops by policy (Docker's `FORWARD`) | A warning from `--doctor`: the operator admits the uplink's root end in both directions |
 

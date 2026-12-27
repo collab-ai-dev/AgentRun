@@ -2,7 +2,7 @@
 //!
 //! HTTP/1 only, one request on a connection at a time, over rustls (ring) with the host's native
 //! roots. A new connection tries the other address family after 50 ms; the receive buffer is set
-//! to 4 MiB. A response is at most 64 MiB. Only a `206` answers a ranged GET: a `200` is refused
+//! to 4 MiB where the kernel grants all of it, and left to the kernel elsewhere. A response is at most 64 MiB. Only a `206` answers a ranged GET: a `200` is refused
 //! before its body is read, `Content-Range` must name exactly the interval asked (absent is
 //! accepted), and a clean body of the wrong length is refused. At most 5 redirects; the
 //! credential is dropped on a redirect to another origin.
@@ -13,8 +13,8 @@
 //! held. A stall bound under 1 s gives nothing up.
 
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -56,12 +56,34 @@ const STALL_TOKEN_EARNED: u32 = 5;
 /// The longest error body read for its code.
 const MAX_ERROR_BODY: u64 = 64 << 10;
 
+/// The most a process may ask for as a socket's receive buffer, read once.
+static RECV_BUFFER_LIMIT: LazyLock<Option<usize>> = LazyLock::new(|| {
+    let limit = std::fs::read_to_string("/proc/sys/net/core/rmem_max")
+        .ok()
+        .and_then(|text| text.trim().parse().ok());
+    if cfg!(target_os = "linux") && granted_buffer(RECV_BUFFER_BYTES, limit).is_none() {
+        tracing::warn!(
+            limit,
+            wanted = RECV_BUFFER_BYTES,
+            "net.core.rmem_max is below the receive buffer of an origin's connection: the kernel sizes it"
+        );
+    }
+    limit
+});
+
+/// The receive buffer to ask for where the kernel's limit is `limit`. The kernel cuts a larger
+/// request without an error, and a buffer that was set grows no more: one that would be cut is
+/// not asked for, and a limit that cannot be read counts as too small.
+fn granted_buffer(wanted: usize, limit: Option<usize>) -> Option<usize> {
+    limit.is_some_and(|limit| limit >= wanted).then_some(wanted)
+}
+
 /// The client's settings.
 #[derive(Clone, Debug)]
 pub struct ClientSettings {
     /// The wait before a new connection tries the other address family.
     pub happy_eyeballs: Duration,
-    /// The receive buffer set on each connection.
+    /// The receive buffer set on each connection, where the kernel grants all of it.
     pub recv_buffer_bytes: usize,
     /// The longest response body.
     pub max_response_bytes: u64,
@@ -277,7 +299,10 @@ impl OriginClient {
         let mut http = HttpConnector::new_with_resolver(resolver);
         http.enforce_http(false);
         http.set_happy_eyeballs_timeout(Some(settings.happy_eyeballs));
-        http.set_recv_buffer_size(Some(settings.recv_buffer_bytes));
+        http.set_recv_buffer_size(granted_buffer(
+            settings.recv_buffer_bytes,
+            *RECV_BUFFER_LIMIT,
+        ));
         http.set_nodelay(true);
         let connector = builder.https_or_http().enable_http1().wrap_connector(http);
         let client = Client::builder(TokioExecutor::new())

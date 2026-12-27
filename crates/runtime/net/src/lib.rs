@@ -33,9 +33,9 @@ pub use admission::{
 };
 pub use conntrack::{
     CtEntry, DumpPlan, IPCTNL_MSG_CT_DELETE, IPCTNL_MSG_CT_GET, IPCTNL_MSG_CT_NEW, IPPROTO_TCP,
-    IPPROTO_UDP, SOCK_DESTROY, SOCK_DIAG_BY_FAMILY, SockEntry, ct_delete_request, ct_dump_request,
-    ipv4_dump_plan, ipv6_dump_plan, parse_ct_entry, parse_sock_entry, parse_sock_entry_of,
-    sock_destroy_request, sock_dump_request, sock_dump_request_of,
+    IPPROTO_UDP, SOCK_DESTROY, SOCK_DIAG_BY_FAMILY, SockEntry, TableShape, ct_delete_request,
+    ct_dump_request, ipv4_dump_plan, ipv6_dump_plan, parse_ct_entry, parse_sock_entry,
+    parse_sock_entry_of, sock_destroy_request, sock_dump_request, sock_dump_request_of,
 };
 pub use deny::{deny_set_from_files, read_list};
 pub use digest::{

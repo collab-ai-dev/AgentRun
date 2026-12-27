@@ -331,11 +331,12 @@ mod linux {
 
         fn sweep(&self, pass: &SweepPass) -> Result<(), BoxError> {
             let owned = pass.clone();
-            self.threads
+            let hub_entries = self
+                .threads
                 .run(move || agentrun_net::sys::sweep_hub(&owned))
                 .map_err(boxed)?
                 .map_err(boxed)?;
-            agentrun_net::sys::sweep_root(pass).map_err(boxed)
+            agentrun_net::sys::sweep_root(pass, hub_entries.unwrap_or(0)).map_err(boxed)
         }
 
         fn root_elements(

@@ -93,7 +93,7 @@ impl StoreConfig {
 
     /// The node database's file.
     pub fn node_path(&self) -> PathBuf {
-        self.system_dir.join("node.sqlite")
+        node_path(&self.system_dir)
     }
 
     /// The directory of the shards.
@@ -110,6 +110,11 @@ impl StoreConfig {
     pub fn shard_path(&self, index: usize) -> PathBuf {
         shard_path(&self.live_dir(), index)
     }
+}
+
+/// The node database of the store in `system_dir`.
+pub(crate) fn node_path(system_dir: &Path) -> PathBuf {
+    system_dir.join("node.sqlite")
 }
 
 pub(crate) fn shard_path(live_dir: &Path, index: usize) -> PathBuf {

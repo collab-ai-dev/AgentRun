@@ -331,7 +331,9 @@ nothing up and 2,574.1 ms giving up at half the 5 s attempt timeout; with the p9
 HTTP/1 only, one request on a connection at a time, over rustls with the host's native roots. A new connection tries the other address
 family after 50 ms (a client library's default of 300 ms was paid on every new connection to a gateway whose name carried an address
 that never answered). The receive buffer is 4 MiB, set explicitly (unbounded, a busy connection grew to the kernel's 32 MiB ceiling, and
-setting it cost nothing measurable in 100-restore cells). A response is at most 64 MiB. Only a `206` answers a ranged GET: a `200` is
+setting it cost nothing measurable in 100-restore cells). It is set only where `net.core.rmem_max` grants all of it, which the host setup
+raises it to: the kernel cuts a larger request without an error, and a buffer that was set does not grow, so a cut one would be smaller
+than the kernel's own. Elsewhere, or where the limit cannot be read, the kernel sizes the buffer and the process logs a warning once. A response is at most 64 MiB. Only a `206` answers a ranged GET: a `200` is
 refused before its body is read, `Content-Range` must name exactly the interval asked (absent is accepted), and a clean body of the wrong
 length is a refusal. At most 5 redirects; the credential is dropped on a redirect to another origin.
 

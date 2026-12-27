@@ -2400,33 +2400,6 @@ pub(crate) fn own_images<D: Driver + 'static>(
     }
 }
 
-/// The checkpoint directories the jobs that are not ended name: the sweep keeps them.
-pub(crate) fn named_directories<D: Driver + 'static>(core: &Core<D>) -> Vec<String> {
-    let read = core.store.node().read(|view| {
-        let mut rows = Vec::new();
-        for phase in [
-            JobPhase::Encoding,
-            JobPhase::Sending,
-            JobPhase::Blocked,
-            JobPhase::Published,
-        ] {
-            rows.extend(view.publication_intents_in(phase.as_str())?);
-        }
-        Ok(rows)
-    });
-    match read {
-        Ok(rows) => rows
-            .iter()
-            .filter_map(|row| Job::of(row).ok())
-            .map(|job| job.record.directory)
-            .collect(),
-        Err(error) => {
-            tracing::warn!(%error, "the publication jobs do not read");
-            Vec::new()
-        }
-    }
-}
-
 fn no_job(artifact: ArtifactId) -> EngineError {
     EngineError::ArtifactUnavailable {
         what: format!("no publication of {artifact} is known here"),

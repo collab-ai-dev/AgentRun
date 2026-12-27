@@ -200,9 +200,17 @@ pub struct StockSettings {
     pub disk_floor: u32,
     /// The most shapes refilled: the refill threads' term of the thread bound.
     pub max_shapes: usize,
+    /// How long one pass of deletions waits for the starts to pause.
+    pub pass_yield: Duration,
     /// The records' directory.
     pub records: PathBuf,
 }
+
+/// How long one pass of deletions waits for the starts to pause, over all its devices.
+pub const PASS_YIELD: Duration = Duration::from_secs(5);
+
+/// How long each deletion still waits once its pass has waited that long.
+pub const LATE_YIELD: Duration = Duration::from_millis(100);
 
 impl StockSettings {
     /// The settings of `pool.ublk`, with memory devices of `memory_queues` queues of the disk's
@@ -227,6 +235,7 @@ impl StockSettings {
                 settings.bounds.max_vcpus,
             ))
             .unwrap_or(usize::MAX),
+            pass_yield: PASS_YIELD,
             records: settings.unit.system_dir.join(STOCK_DIR),
         }
     }
@@ -695,8 +704,9 @@ impl PlaneStock {
                 } else {
                     self.publish(&state.stock);
                     drop(state);
+                    let yields_until = self.pass();
                     for info in surplus {
-                        if self.paced() {
+                        if self.paced(yields_until) {
                             self.delete_stocked(&info);
                         } else {
                             self.state.lock().stock.adopt(shape_of(&info), info);
@@ -793,25 +803,34 @@ impl PlaneStock {
         }
     }
 
+    /// Until when a pass of deletions that begins now waits for the starts to pause.
+    fn pass(&self) -> Instant {
+        Instant::now() + self.settings.pass_yield
+    }
+
     /// Waits while a device starts and for the settle after the last start, as a refill yields:
-    /// the driver serves a deletion as it serves an add, one at a time for the whole host.
-    /// Answers false where the stock stops first.
-    fn paced(&self) -> bool {
+    /// the driver serves a deletion as it serves an add, one at a time for the whole host. Starts
+    /// that never pause hold a pass up until `yields_until`, and each deletion after that for
+    /// [`LATE_YIELD`]: the devices of a gone process count against the host's limit until they
+    /// are deleted. Answers false where the stock stops first.
+    fn paced(&self, yields_until: Instant) -> bool {
         let settle = self.settings.policy.yield_after_start;
+        let until = yields_until.max(Instant::now() + LATE_YIELD);
         loop {
             let starting = self.parts.turns.starting();
             let since = self.parts.turns.last_start().map(|at| at.elapsed());
             let wait = if starting {
                 settle
             } else {
-                match since {
-                    Some(since) if since < settle => settle - since,
-                    _ => return !self.state.lock().stopped,
-                }
+                since.map_or(Duration::ZERO, |since| settle.saturating_sub(since))
             };
+            let wait = wait.min(until.saturating_duration_since(Instant::now()));
             let mut state = self.state.lock();
             if state.stopped {
                 return false;
+            }
+            if wait.is_zero() {
+                return true;
             }
             let _ = self
                 .wake
@@ -834,11 +853,11 @@ impl PlaneStock {
         }
     }
 
-    /// Deletes `dev_id` of the gone `mark`, whose lock the caller holds: paced against starts,
-    /// and only where the device read again is still that mark's unstarted device. Answers
+    /// Deletes `dev_id` of the gone `mark`, whose lock the caller holds: paced against starts by
+    /// its pass, and only where the device read again is still that mark's unstarted device. Answers
     /// whether the device needs nothing more (deleted, gone, or no longer that device).
-    fn delete_gone(&self, dev_id: u32, mark: DeviceMark) -> bool {
-        if !self.paced() {
+    fn delete_gone(&self, dev_id: u32, mark: DeviceMark, yields_until: Instant) -> bool {
+        if !self.paced(yields_until) {
             return false;
         }
         match self.parts.control.info(dev_id) {
@@ -876,9 +895,10 @@ impl PlaneStock {
     /// still held, or a deletion waited out a start).
     fn sweep_once(&self) -> bool {
         let mut again = false;
+        let yields_until = self.pass();
         let unkept = std::mem::take(&mut *self.unkept.lock());
         for (dev_id, mark) in unkept {
-            if !self.delete_gone(dev_id, mark) {
+            if !self.delete_gone(dev_id, mark, yields_until) {
                 self.unkept.lock().push((dev_id, mark));
                 again = true;
             }
@@ -929,7 +949,7 @@ impl PlaneStock {
                 Ok(MarkState::Free(file)) => {
                     let mut left = false;
                     for dev_id in devices {
-                        left |= !self.delete_gone(dev_id, mark);
+                        left |= !self.delete_gone(dev_id, mark, yields_until);
                     }
                     if left {
                         again = true;

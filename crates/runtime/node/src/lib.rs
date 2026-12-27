@@ -61,6 +61,7 @@ pub use engine::{
     TimingSection, UnrecordedKill, UnrecordedKills, WarmStock, load_or_create_owner_key,
     random_bytes,
 };
+pub use entry::claims;
 pub use entry::encode::{EncodeRecord, SelectedObject, SelectedRecord};
 pub use entry::pushed_tools;
 pub use entry::{

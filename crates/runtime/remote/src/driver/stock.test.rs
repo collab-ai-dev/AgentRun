@@ -387,6 +387,78 @@ fn a_deletion_waits_out_the_settle_after_a_start() {
     stock.close();
 }
 
+/// Starts that overlap, so one always runs, until dropped.
+struct EndlessStarts(
+    Arc<std::sync::atomic::AtomicBool>,
+    Vec<std::thread::JoinHandle<()>>,
+);
+
+impl EndlessStarts {
+    fn begin(turns: &Arc<DeviceTurns>) -> Self {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let threads = (0..2)
+            .map(|half| {
+                let (turns, stop) = (Arc::clone(turns), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(10 * half));
+                    while !stop.load(Ordering::Relaxed) {
+                        let start = turns.begin_start();
+                        std::thread::sleep(Duration::from_millis(20));
+                        drop(start);
+                    }
+                })
+            })
+            .collect();
+        EndlessStarts(stop, threads)
+    }
+}
+
+impl Drop for EndlessStarts {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+        for thread in self.1.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[test]
+fn starts_that_never_pause_hold_the_sweep_up_for_its_bound_alone() {
+    let node = Node::new();
+    let gone = gone_mark(&node.marks);
+    let dead: Vec<u32> = (0..8)
+        .map(|_| node.kernel.add_as(MEMORY, gone.value(), FLAGS))
+        .collect();
+    let starts = EndlessStarts::begin(&node.turns);
+    let mut settings = node.settings(0);
+    settings.pass_yield = Duration::from_millis(500);
+    let began = Instant::now();
+    let stock = node.open(settings);
+    until("the sweep deletes the gone process's devices", || {
+        dead.iter().all(|dev_id| !node.kernel.holds(*dev_id))
+    });
+    let took = began.elapsed();
+    // The pass's bound, then one wait for each of the other devices.
+    assert!(took >= Duration::from_millis(500 + 7 * 100), "{took:?}");
+    drop(starts);
+    stock.close();
+}
+
+#[test]
+fn a_stop_ends_a_deletions_wait_at_once() {
+    let node = Node::new();
+    let gone = gone_mark(&node.marks);
+    let dead = node.kernel.add_as(MEMORY, gone.value(), FLAGS);
+    let start = node.turns.begin_start();
+    let stock = node.open(node.settings(0));
+    std::thread::sleep(Duration::from_millis(50));
+    let began = Instant::now();
+    stock.close();
+    assert!(began.elapsed() < Duration::from_secs(2));
+    assert!(node.kernel.holds(dead), "the next process sweeps it");
+    drop(start);
+}
+
 #[test]
 fn a_release_deletes_everything_and_stocks_none_again() {
     let node = Node::new();

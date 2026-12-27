@@ -91,7 +91,8 @@ const fn limit(key: &'static str, least: u64) -> Limit {
 }
 
 /// The kernel limits of every node: memory layers map many runs, the hub keeps one neighbour
-/// entry per guest address, and every listener asks for a backlog of 4,096.
+/// entry per guest address, every listener asks for a backlog of 4,096, and a connection to an
+/// origin for a receive buffer of 4 MiB, which the kernel cuts to its limit without an error.
 pub const LIMITS: &[Limit] = &[
     limit("vm.max_map_count", 1_048_576),
     limit("net.ipv4.neigh.default.gc_thresh1", 4_096),
@@ -101,6 +102,7 @@ pub const LIMITS: &[Limit] = &[
     limit("net.ipv6.neigh.default.gc_thresh2", 65_536),
     limit("net.ipv6.neigh.default.gc_thresh3", 131_072),
     limit("net.core.somaxconn", 4_096),
+    limit("net.core.rmem_max", 4_194_304),
 ];
 
 /// The neighbour entries the host keeps of its own, per family, beside the slot stock's.

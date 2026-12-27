@@ -86,7 +86,9 @@ A frame from a TAP passes, in order:
 1. `bounds` (prerouting, priority -460): drop a TAP's fragments past its rate, before reassembly holds
 them. The hub's limits (`network.native.hub.*`, the owner's values): `fragments_per_second` 1,000, `fragment_burst`
 200, a fragment queue's 2 s and the 256 MiB of all of them, which the hub's own `ipfrag_time`, `ipfrag_high_thresh` and
-`ipfrag_low_thresh` (three quarters of the high) take for both families; `errors_per_second` 50 with `error_burst` 20. Each
+`ipfrag_low_thresh` (three quarters of the high) take for both families, and `nf_conntrack_frag6_timeout`, `_high_thresh` and
+`_low_thresh` for the queue in which connection tracking reassembles IPv6 before the stack does (written after the hub's tables,
+which load it). Each pair is written as low 0, high, low, since the kernel refuses a high below the low it holds; `errors_per_second` 50 with `error_burst` 20. Each
 limit is a dynamic set of size 65,535 with `timeout 60s` (`fragments` and `solicitations` keyed by input interface index,
 `errors` by generation mark), applied as `add @<set> { <key> limit rate over <N>/second burst <B> packets } drop`. A fragment queue is
 about 2.5 KB (measured in a prototype), so about 50 flooding slots fill 256 MiB; with the kernel's shared limits

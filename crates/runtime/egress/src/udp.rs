@@ -8,6 +8,7 @@
 //! session ends with cools for its destination before another session takes it, and the ICMP
 //! errors its path answers go back to the guest, quoting the guest's datagram.
 
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
@@ -42,11 +43,23 @@ pub const DNS_QUERIES: usize = 2;
 /// destination.
 pub const PORT_TRIES: usize = 8;
 
+/// An upstream port and the destination it cools for.
+type CoolingPort = (u16, SocketAddr);
+
+#[derive(Debug, Default)]
+struct Cooling {
+    /// Until when each port cools.
+    until: AHashMap<CoolingPort, Instant>,
+    /// The ends of sessions, the oldest first.
+    order: VecDeque<(Instant, CoolingPort)>,
+}
+
 /// The upstream ports that cool, each for the destination its session ended with: one book a
-/// worker.
+/// worker. Every port cools for the same time, so the ports are free in the order in which their
+/// sessions ended, and an end looks at those alone that have cooled.
 #[derive(Debug, Default)]
 pub struct PortBook {
-    cooling: Mutex<AHashMap<(u16, SocketAddr), Instant>>,
+    cooling: Mutex<Cooling>,
 }
 
 impl PortBook {
@@ -54,6 +67,7 @@ impl PortBook {
     pub fn cooling(&self, port: u16, destination: SocketAddr, now: Instant) -> bool {
         self.cooling
             .lock()
+            .until
             .get(&(port, destination))
             .is_some_and(|until| *until > now)
     }
@@ -62,18 +76,26 @@ impl PortBook {
     /// `delay`. The entries that cooled are forgotten.
     pub fn ended(&self, port: u16, destination: SocketAddr, now: Instant, delay: Duration) {
         let mut cooling = self.cooling.lock();
-        cooling.retain(|_, until| *until > now);
-        cooling.insert((port, destination), now + delay);
+        let Cooling { until, order } = &mut *cooling;
+        while let Some((_, tuple)) = order.pop_front_if(|(end, _)| *end <= now) {
+            // A port that ended again meanwhile cools until its later end.
+            if until.get(&tuple).is_some_and(|end| *end <= now) {
+                until.remove(&tuple);
+            }
+        }
+        let end = now + delay;
+        until.insert((port, destination), end);
+        order.push_back((end, (port, destination)));
     }
 
     /// The entries held.
     pub fn len(&self) -> usize {
-        self.cooling.lock().len()
+        self.cooling.lock().until.len()
     }
 
     /// Whether none is.
     pub fn is_empty(&self) -> bool {
-        self.cooling.lock().is_empty()
+        self.cooling.lock().until.is_empty()
     }
 }
 

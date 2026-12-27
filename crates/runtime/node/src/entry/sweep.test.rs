@@ -178,3 +178,85 @@ fn a_sweep_keeps_a_hold_whose_checkpoint_is_gone_within_its_grace() {
     assert_eq!(node.engine().sweep().holds_released, 0);
     assert!(hold.dir().is_dir());
 }
+
+/// A node whose orphan guard is no wait, with a checkpoint directory that nothing names.
+fn node_with_an_orphan() -> (FakeNode, std::path::PathBuf) {
+    let node = FakeNode::with(crate::subsystems::TemplateHooks::default(), |settings| {
+        settings.orphan_age_guard = std::time::Duration::ZERO;
+    });
+    let orphan = node.settings.snapshots_dir().join("nobodys");
+    std::fs::create_dir_all(&orphan).unwrap();
+    (node, orphan)
+}
+
+fn beside(node: &FakeNode, statements: &str) {
+    agentrun_node_store::testkit::run_beside(node.engine().store().node().path(), statements)
+        .unwrap();
+}
+
+#[test]
+fn a_sweep_that_cannot_read_a_table_of_claims_removes_nothing() {
+    for table in ["artifacts", "publication_intents"] {
+        let (node, orphan) = node_with_an_orphan();
+        beside(&node, &format!("ALTER TABLE {table} RENAME TO away"));
+        let report = node.engine().sweep();
+        assert_eq!(report.orphans_removed, 0, "{table}");
+        assert!(report.orphans_incomplete, "{table}");
+        assert!(orphan.is_dir(), "{table}");
+        beside(&node, &format!("ALTER TABLE away RENAME TO {table}"));
+        let report = node.engine().sweep();
+        assert_eq!(report.orphans_removed, 1, "{table}");
+        assert!(!report.orphans_incomplete, "{table}");
+        assert!(!orphan.exists(), "{table}");
+    }
+}
+
+#[test]
+fn a_claim_that_does_not_decode_stops_the_removal_until_its_row_is_deleted() {
+    for row in [
+        "INSERT INTO artifacts VALUES ('broken', 'checkpoint', 1, x'7b')",
+        "INSERT INTO publication_intents VALUES ('broken', 'sending', 1, NULL, x'7b7d')",
+        // A phase of no build of this node: its job may have work left.
+        "INSERT INTO publication_intents VALUES ('broken', 'halfway', 1, NULL, x'7b7d')",
+    ] {
+        let (node, orphan) = node_with_an_orphan();
+        beside(&node, row);
+        let report = node.engine().sweep();
+        assert!(report.orphans_incomplete, "{row}");
+        assert!(orphan.is_dir(), "{row}");
+        beside(
+            &node,
+            "DELETE FROM artifacts; DELETE FROM publication_intents;",
+        );
+        assert_eq!(node.engine().sweep().orphans_removed, 1, "{row}");
+    }
+    // A job that ended claims nothing, so what its row holds stops no pass.
+    let (node, orphan) = node_with_an_orphan();
+    beside(
+        &node,
+        "INSERT INTO publication_intents VALUES ('broken', 'failed', 1, 1, x'7b7d')",
+    );
+    assert_eq!(node.engine().sweep().orphans_removed, 1);
+    assert!(!orphan.exists());
+}
+
+#[test]
+fn a_claimed_directory_is_known_by_another_spelling_of_its_path() {
+    let (node, orphan) = node_with_an_orphan();
+    let snapshots = node.settings.snapshots_dir();
+    let link = node.dir.path().join("another-spelling");
+    std::os::unix::fs::symlink(&snapshots, &link).unwrap();
+    let claimed = snapshots.join("claimed");
+    std::fs::create_dir_all(&claimed).unwrap();
+    beside(
+        &node,
+        &format!(
+            "INSERT INTO artifacts VALUES ('a', 'checkpoint', 1, CAST('{{\"directory\": \"{}\"}}' AS BLOB))",
+            link.join("claimed").display()
+        ),
+    );
+    let report = node.engine().sweep();
+    assert_eq!(report.orphans_removed, 1);
+    assert!(claimed.is_dir());
+    assert!(!orphan.exists());
+}

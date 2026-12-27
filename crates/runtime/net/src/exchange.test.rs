@@ -561,7 +561,11 @@ fn the_root_sweep_dumps_whole_or_per_source_as_the_table_shape_says() {
 
     // A small table against many buckets: one whole IPv4 dump.
     let whole = table_kernel(tables.clone());
-    let shape = || (Some(1_000), Some(262_144));
+    let shape = || TableShape {
+        entries: Some(1_000),
+        others: 0,
+        buckets: Some(262_144),
+    };
     sweep_root_over(&mut NetlinkQuery::over(whole.socket()), shape, &pass).unwrap();
     let sent: Vec<(u16, usize)> = whole
         .sent()
@@ -580,7 +584,11 @@ fn the_root_sweep_dumps_whole_or_per_source_as_the_table_shape_says() {
 
     // A table too large to read whole: one filtered dump a transit source.
     let filtered = table_kernel(tables);
-    let shape = || (Some(10_000_000), Some(1_024));
+    let shape = || TableShape {
+        entries: Some(10_000_000),
+        others: 0,
+        buckets: Some(1_024),
+    };
     sweep_root_over(&mut NetlinkQuery::over(filtered.socket()), shape, &pass).unwrap();
     let dumps: Vec<usize> = filtered
         .sent()

@@ -272,9 +272,11 @@ fn sysctls_judge_forwarding_and_nonlocal_binds() {
     assert!(!off.present);
     assert!(off.found.contains("net.ipv4.ip_forward is 0"));
     assert!(off.found.contains("cannot be read"));
-    assert!(judge_nonlocal_bind(Some(0), Some(0)).present);
-    assert!(!judge_nonlocal_bind(Some(1), Some(0)).present);
-    assert!(!judge_nonlocal_bind(Some(0), None).present);
+    assert!(judge_nonlocal_bind(Some(Some(0)), Some(Some(0))).present);
+    assert!(!judge_nonlocal_bind(Some(Some(1)), Some(Some(0))).present);
+    assert!(!judge_nonlocal_bind(Some(Some(0)), Some(None)).present);
+    // A kernel without IPv6 has no such setting, and an IPv4-only node asks for none.
+    assert!(judge_nonlocal_bind(Some(Some(0)), None).present);
 }
 
 #[test]
