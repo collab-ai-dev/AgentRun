@@ -264,7 +264,9 @@ pause of the disks alone reads the guest's map again before it commits `pausing`
 the checkpoint's `disk-checkpoint.json` carries the record, so a cold boot elsewhere applies it. A cold boot, once the agent answers,
 delivers the map as its run's first revision under the new epoch (committed with `running`), then launches the application and waits
 for its readiness; a failure ends the VM and the row stays paused. A cold boot asked to restart an application is `invalid` where the
-record holds none, and is the boot's own launch otherwise.
+record holds none, and is the boot's own launch otherwise. A boot elsewhere (an archived resume, a create from the checkpoint) follows
+the same order: the network, the mounts and the toolkits first, then the record's map with the variables its start names over it, as
+one revision, then the hooks and the application.
 
 ### The limits of a cold boot that names vCPUs
 

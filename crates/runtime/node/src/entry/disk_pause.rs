@@ -488,12 +488,20 @@ pub(crate) struct ColdBoot<'a> {
     pub directory: &'a Path,
     pub execution: ExecutionId,
     pub deadline: Instant,
-    /// Whether the boot brings the row's SDK daemon up too, beside its application; else the
-    /// caller does, once it has delivered what is its own.
-    pub brings_daemon: bool,
 }
 
-/// A cold boot's guest, answered and given its boot record again.
+/// A guest that booted over a checkpoint's disks and answers. It holds nothing of its run yet:
+/// no mount, no environment, no hook and no application.
+pub(crate) struct DiskBooted<V> {
+    /// The VM.
+    pub live: LiveVm<V>,
+    /// How its guest is reached.
+    pub target: GuestTarget,
+    /// What the caller applies again once the guest has what its run needs, the application last.
+    pub record: BootRecord,
+}
+
+/// A cold boot's guest, given its boot record again.
 pub(crate) struct ColdBooted<V> {
     /// The VM.
     pub live: LiveVm<V>,
@@ -503,16 +511,14 @@ pub(crate) struct ColdBooted<V> {
     pub envd: Option<crate::envd::Brought>,
 }
 
-/// Boots the row's checkpoint of the disks alone at the row's size, waits for its guest, has
-/// `set_up` give the guest what its run needs, and applies the row's boot record again: the
-/// application starts last. A failure carries the handle of a VM that may run.
+/// Boots the row's checkpoint of the disks alone at the row's size and waits for its guest. A
+/// failure carries the handle of a VM that may run.
 #[allow(clippy::result_large_err)]
-pub(crate) fn cold_boot_vm<D: Driver + 'static>(
+pub(crate) fn boot_disks<D: Driver + 'static>(
     core: &Arc<Core<D>>,
     boot: &ColdBoot<'_>,
     guard: StartGuard<'_, D>,
-    set_up: &dyn Fn(&GuestTarget, &D::Vm) -> Result<()>,
-) -> std::result::Result<ColdBooted<D::Vm>, RestoreFailure<D::Vm>> {
+) -> std::result::Result<DiskBooted<D::Vm>, RestoreFailure<D::Vm>> {
     let not_started = RestoreFailure::NotStarted;
     let row = boot.row;
     let sandbox = row.sandbox_id;
@@ -692,6 +698,29 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
         return Err(end_after_failure(core, boot.operation, live, error));
     }
     core.driver.guest_answered(&live.vm);
+    Ok(DiskBooted {
+        live,
+        target,
+        record,
+    })
+}
+
+/// Boots the row's checkpoint of the disks alone ([`boot_disks`]), has `set_up` give the guest
+/// what its run needs, and applies the row's boot record again: the application starts last, the
+/// row's SDK daemon beside it. A failure carries the handle of a VM that may run.
+#[allow(clippy::result_large_err)]
+pub(crate) fn cold_boot_vm<D: Driver + 'static>(
+    core: &Arc<Core<D>>,
+    boot: &ColdBoot<'_>,
+    guard: StartGuard<'_, D>,
+    set_up: &dyn Fn(&GuestTarget, &D::Vm) -> Result<()>,
+) -> std::result::Result<ColdBooted<D::Vm>, RestoreFailure<D::Vm>> {
+    let row = boot.row;
+    let DiskBooted {
+        live,
+        target,
+        record,
+    } = boot_disks(core, boot, guard)?;
     if let Err(error) = set_up(&target, &live.vm) {
         return Err(end_after_failure(core, boot.operation, live, error));
     }
@@ -741,10 +770,9 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
             boot.deadline.min(crate::envd::replacement_deadline()),
         )
     };
-    let (live, envd) = match (boot.brings_daemon, application) {
-        (true, Some(_)) => crate::envd::beside(daemon, launch)?,
-        (true, None) => (launch()?, daemon()),
-        (false, _) => (launch()?, None),
+    let (live, envd) = match application {
+        Some(_) => crate::envd::beside(daemon, launch)?,
+        None => (launch()?, daemon()),
     };
     Ok(ColdBooted {
         live,

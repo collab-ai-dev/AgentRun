@@ -36,6 +36,8 @@ pub fn catalog() -> Vec<Scenario> {
         Scenario::run("r2.fork.peer-refused", "R2", "The same fork with a peer listener that admits another key: every child is as correct, and the check of the peers' bytes fails", crate::forkpeer::peer_refused).within(Duration::from_secs(900)),
         Scenario::run("r2.hydration.running", "R2", "A startup restore on the node that did not build the checkpoint runs over the remote process's devices, and that node fills the running memory and disk chains whole into its hydration store; the guest runs on over the devices when the remote process restarts", hydration_running).within(Duration::from_secs(600)),
         Scenario::run("r2.warm-stock.frozen-takes", "R2", "Takes of frozen stock under a burst", warm_frozen),
+        Scenario::run("r2.archive.disks-live-mounts", "R2", "An application booted over archived disks starts with its live mounts", crate::livemounts::archived_disks)
+            .within(Duration::from_secs(600)),
         Scenario::run("r2.warm-stock.live-mounts", "R2", "A take with live mounts", crate::livemounts::warm_take)
             .within(Duration::from_secs(300)),
         Scenario::run("r2.cell-lifecycle.boot", "R2", "A create placed on one of three nodes through either of two replicas", cell_boot),
