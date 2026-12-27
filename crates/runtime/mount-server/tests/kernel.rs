@@ -190,8 +190,23 @@ fn the_kernel_client_writes_through_a_session_to_the_store_and_reads_it_back() {
     assert_eq!(s3.get("team/empty/").unwrap(), b"");
     assert_eq!(s3.get("team/log").unwrap(), b"two\n");
     assert_eq!(s3.get("team/log.1").unwrap(), b"one\nthree\n");
+    // Six files, and markers of directories that are still there: one that has files by now may
+    // have been sent while it had none.
     let left = s3.keys();
-    assert_eq!(left.len(), 7, "{left:?}");
+    let (markers, files): (Vec<_>, Vec<_>) = left.iter().partition(|key| key.ends_with('/'));
+    assert_eq!(files.len(), 6, "{left:?}");
+    let directories = [
+        "team/empty/",
+        "team/moved/",
+        "team/work/",
+        "team/work/deep/",
+    ];
+    assert!(
+        markers
+            .iter()
+            .all(|key| directories.contains(&key.as_str())),
+        "{left:?}"
+    );
     assert_eq!(s3.get("team/work/deep/big.bin").unwrap().len(), 12 << 20);
 
     // A cached, read-only mount of a fresh server: the files come back from the store.
