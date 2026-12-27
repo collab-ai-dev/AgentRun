@@ -197,9 +197,9 @@ impl Binder for HubBinder {
         );
         let listeners = sys::bind_in_hub(hub, &admission.listeners, admission.identity.mark)
             .map_err(|error| format!("cannot bind the listeners: {error}"))?;
-        // Each listener joins the admission's live sockets as the node's own: a live update's
-        // prepare retags it with the held flows, and an abandoned transfer restores it; a
-        // listener left on the old mark would answer no guest's SYN.
+        // Each listener joins the admission's live sockets: a live update's prepare retags it
+        // with the held flows, and one that is given up restores it; a listener left on another
+        // mark than the gates pass would answer no guest's SYN.
         let mut guards = Vec::with_capacity(listeners.tcp.len() + listeners.udp.len());
         let descriptors = listeners
             .tcp
@@ -214,11 +214,11 @@ impl Binder for HubBinder {
         for descriptor in descriptors {
             let descriptor =
                 descriptor.map_err(|error| format!("cannot hold a listener: {error}"))?;
-            let guard = admission
-                .sockets
-                .register(Some(descriptor), admission.cut.child_token());
-            guard.prove(crate::live::Proof::Node, None);
-            guards.push(guard);
+            guards.push(
+                admission
+                    .sockets
+                    .register_listener(descriptor, admission.cut.child_token()),
+            );
         }
         let mut serving = Tasks {
             listeners: Vec::with_capacity(listeners.tcp.len()),
@@ -237,7 +237,9 @@ impl Binder for HubBinder {
                 audit: self.audit.clone(),
                 flows: Arc::clone(&self.flows),
             };
-            let task = self.runtime.spawn(accept_loop(listener, shared));
+            let task = admission
+                .tasks
+                .spawn_on(accept_loop(listener, shared), &self.runtime);
             serving.tasks.push(task);
         }
         for socket in listeners.udp {
@@ -251,7 +253,9 @@ impl Binder for HubBinder {
                 ports: Arc::clone(&self.ports),
                 scratch: Arc::clone(&self.scratch),
             };
-            let task = self.runtime.spawn(crate::udp::serve(socket, shared));
+            let task = admission
+                .tasks
+                .spawn_on(crate::udp::serve(socket, shared), &self.runtime);
             serving.tasks.push(task);
         }
         Ok(Box::new((serving, guards)))
@@ -317,7 +321,7 @@ async fn accept_loop(listener: Arc<tokio::net::TcpListener>, shared: Shared) {
                 .sockets
                 .register(sys::descriptor_of(&stream), admission.cut.child_token()),
         );
-        tokio::spawn(async move {
+        bound.tasks.spawn(async move {
             let _ = stream.set_nodelay(true);
             context.serve_tcp(stream, Some(permit)).await;
         });

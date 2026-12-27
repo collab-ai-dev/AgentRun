@@ -295,6 +295,36 @@ fn the_stop_records_every_slot_and_the_next_start_takes_them_over() {
     assert_eq!(next.take_over(&[]).stocked, 0);
 }
 
+/// The admission of a run that an earlier process started is known once it is restated: before,
+/// nobody can say that no socket of it is left in the hub.
+#[test]
+fn a_slot_taken_over_is_recycled_only_where_its_admission_is_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let (book, kernel) = book(dir.path(), 0, 4, 2);
+    for n in 0..2 {
+        book.claim(sandbox(n), 1, Instant::now()).unwrap();
+        book.opened(&sandbox(n), (1, 0x8000_0001 + u32::from(n)));
+    }
+    assert_eq!(book.record().unwrap(), 2);
+    let next = next_book(dir.path(), &kernel);
+    assert_eq!(next.take_over(&[]).held, 2);
+    next.opened(&sandbox(0), (1, 0x8000_0001));
+    for n in 0..2 {
+        assert!(next.release(&sandbox(n), 1).is_some());
+    }
+    refill(&next);
+    let recycled = |kernel: &FakeKernel| {
+        let state = kernel.state.lock();
+        let hub = state.hub.iter();
+        hub.filter(|what| **what == "a slot's recycle").count()
+    };
+    assert_eq!((recycled(&kernel), next.returning().0), (1, 1));
+    // A confirmation of an admission that nobody knows to be its own changes nothing.
+    next.retired((1, 0x8000_0002));
+    refill(&next);
+    assert_eq!((recycled(&kernel), next.returning().0), (1, 1));
+}
+
 #[test]
 fn a_held_slot_no_run_takes_again_is_destroyed_not_stocked() {
     let dir = tempfile::tempdir().unwrap();
@@ -628,6 +658,8 @@ fn a_held_slot_whose_vmm_runs_on_is_taken_over_unattached_and_its_queue_taken_ba
         let state = kernel.state.lock();
         assert_eq!((state.found.len(), state.attached.len()), (1, 0));
     }
+    // Its admission is restated, so the slot can be recycled once that is retired.
+    next.opened(&sandbox(0), (1, 0x8000_0001));
     next.vmm_launched(&sandbox(0), 3, vmm(1));
     assert!(
         !next.take_back(&sandbox(0), 2, copy()).unwrap(),
@@ -668,6 +700,7 @@ fn a_held_slot_with_no_queue_taken_back_attaches_once_no_vmm_holds_its_queue() {
         .insert(held.tap.as_str().to_owned());
     let next = next_book(dir.path(), &kernel);
     assert_eq!(next.take_over(&[]).held, 1);
+    next.opened(&sandbox(0), (1, 0x8000_0001));
     next.vmm_launched(&sandbox(0), 3, vmm(1));
     assert!(
         next.lend(&sandbox(0)).unwrap().is_err(),

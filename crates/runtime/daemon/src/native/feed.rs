@@ -45,14 +45,16 @@
 //!   the writer thread reads the counters as it writes each `Admit`, off the create's path, and
 //!   [`EgressFeeds::usage`] reads them again for its ask.
 //!
-//! Nothing else here waits for a worker: a send queues a frame for the feed's writer thread.
+//! Nothing else here waits for a worker: a send queues a frame for the feed's writer thread, which
+//! opens the descriptor the frame carries as it writes it. A worker so far behind that
+//! [`MOST_QUEUED`] frames wait for it loses its connection, and the next one states what holds.
 
 use std::io::{IoSlice, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -102,19 +104,20 @@ fn envelope(message: wire::to_net::Message) -> wire::ToNet {
     }
 }
 
-/// One frame and the descriptor its kind carries.
-struct Outgoing {
-    frame: Frame,
-    descriptor: Option<OwnedFd>,
-}
-
-/// What a feed's writer thread writes.
+/// What a feed's writer thread writes. It holds no descriptor while it waits: the writer opens
+/// the one its kind carries, off the create's path and outside the feeds' lock.
 enum Frame {
-    /// A frame encoded already.
+    /// A frame encoded already, without a descriptor.
     Encoded(Vec<u8>),
-    /// An admission, encoded as it is written with the counters its TAP has then.
+    /// The toolkit image of a digest, with its length and its file.
+    Image(Vec<u8>),
+    /// An admission, with the counters its TAP has as it is written and the hub.
     Admit(Box<wire::Admit>),
 }
+
+/// The most frames that wait for a feed's writer, beyond what its connection began with: every
+/// admission of its group stated again.
+const MOST_QUEUED: usize = 4_096;
 
 /// How the counters of the hub's TAP of a name are read; none where they cannot be.
 pub type TapCounters = Arc<dyn Fn(&str) -> Option<wire::LinkCounters> + Send + Sync>;
@@ -158,8 +161,20 @@ fn write_frame(
 /// A live connection of a feed.
 struct Connection {
     id: u64,
-    frames: mpsc::Sender<Outgoing>,
+    frames: mpsc::Sender<Frame>,
+    /// The frames that wait for the writer, and the most that may.
+    waiting: Arc<AtomicUsize>,
+    most: usize,
+    stream: Arc<UnixStream>,
     ended: Arc<AtomicBool>,
+}
+
+impl Connection {
+    /// Ends the connection: its reader and its writer see that it is over.
+    fn end(&self) {
+        self.ended.store(true, Ordering::Release);
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 /// What a transfer's acknowledgement is matched by: its operation, the replacement's key and
@@ -192,6 +207,13 @@ struct Unserved {
 /// An admission its worker was told to retire.
 struct Retiring {
     placed: Placed,
+    since: Instant,
+}
+
+/// An admission to retire that nothing here knows the group of.
+struct Owed {
+    /// The groups whose worker may serve it, and did not say yet that it does not.
+    by: AHashSet<Uuid>,
     since: Instant,
 }
 
@@ -262,6 +284,12 @@ struct FeedState {
     retiring: AHashMap<Key, Retiring>,
     /// The groups taken back whose worker did not say what it serves, until recovery ended.
     unasked: AHashSet<Uuid>,
+    /// The groups an earlier process prepared, until their worker was first heard: it may serve
+    /// what nothing here names.
+    unheard: AHashSet<Uuid>,
+    /// Admissions to retire that no group is known to serve, by the unheard groups whose worker
+    /// may: each is asked, and the last answer confirms the retirement.
+    owed: AHashMap<Key, Owed>,
     /// Admissions of the plane that no worker serves, offered again as they fall due.
     unserved: AHashMap<Key, Unserved>,
     feeds: AHashMap<Uuid, Feed>,
@@ -346,16 +374,45 @@ impl EgressFeeds {
         let _ = self.counters.set(counters);
     }
 
-    /// The bytes of `frame` as it is written now; none where it does not encode.
-    fn encoded(&self, frame: Frame) -> Option<Vec<u8>> {
-        let mut admit = match frame {
-            Frame::Encoded(bytes) => return Some(bytes),
-            Frame::Admit(admit) => admit,
+    /// The bytes of `frame` as it is written now and the descriptor it carries; none where there
+    /// is nothing to write.
+    fn opened(&self, frame: Frame) -> Option<(Vec<u8>, Option<OwnedFd>)> {
+        let (message, descriptor) = match frame {
+            Frame::Encoded(bytes) => return Some((bytes, None)),
+            Frame::Image(digest) => self.image(digest)?,
+            Frame::Admit(mut admit) => {
+                let hub = match (self.hub)() {
+                    Ok(hub) => hub,
+                    Err(error) => {
+                        tracing::warn!(%error, "the hub's descriptor is not there: the admission waits");
+                        self.not_sent(admit.identity.as_ref());
+                        return None;
+                    }
+                };
+                admit.counters = self.counters_of(&admit.interface);
+                (wire::to_net::Message::Admit(*admit), hub)
+            }
         };
-        admit.counters = self.counters_of(&admit.interface);
-        encode_frame(&envelope(wire::to_net::Message::Admit(*admit)))
-            .inspect_err(|error| tracing::error!(%error, "an admission does not encode"))
+        encode_frame(&envelope(message))
+            .inspect_err(
+                |error| tracing::error!(%error, "a frame for an egress worker does not encode"),
+            )
             .ok()
+            .map(|bytes| (bytes, Some(descriptor)))
+    }
+
+    /// The admission of `identity` did not go out: it is offered again, where it is still placed.
+    fn not_sent(&self, identity: Option<&wire::AdmissionIdentity>) {
+        let key = identity.and_then(|identity| {
+            key_of(&wire::AdmissionKey {
+                network_epoch: identity.network_epoch.clone(),
+                mark: identity.mark,
+            })
+        });
+        let mut state = self.state.lock();
+        if let Some(key) = key.filter(|key| state.placed.contains_key(key)) {
+            state.not_served(key);
+        }
     }
 
     /// The counters of the TAP `interface` now; none where no reader is set or it cannot read
@@ -390,13 +447,7 @@ impl EgressFeeds {
                 counters: Some(counters),
             });
             let frame = encode_frame(&envelope(message)).ok()?;
-            Self::queue(
-                feed,
-                vec![Outgoing {
-                    frame: Frame::Encoded(frame),
-                    descriptor: None,
-                }],
-            );
+            Self::queue(feed, vec![Frame::Encoded(frame)]);
             state
                 .usage_waiters
                 .insert(ask, UsageWaiter { connection, answer });
@@ -421,51 +472,40 @@ impl EgressFeeds {
         }
     }
 
-    /// The frames that hand the worker each image `entries` name: its digest and length, its
-    /// file attached read-only. An image the node does not hold is logged and left out: the
-    /// worker then refuses the table that names it.
-    fn image_frames(&self, entries: &[wire::ExportEntry]) -> Vec<Outgoing> {
-        let mut out = Vec::new();
-        let mut seen: Vec<&[u8]> = Vec::new();
-        for entry in entries {
-            if seen.contains(&entry.digest.as_slice()) {
-                continue;
+    /// The frames that hand the worker each image `entries` name, once each.
+    fn image_frames(entries: &[wire::ExportEntry]) -> Vec<Frame> {
+        let mut seen = AHashSet::new();
+        entries
+            .iter()
+            .filter(|entry| seen.insert(entry.digest.as_slice()))
+            .map(|entry| Frame::Image(entry.digest.clone()))
+            .collect()
+    }
+
+    /// What hands the worker the image of `digest`: its digest and length, and its file, opened
+    /// read-only. An image the node does not hold is logged and left out: the worker then
+    /// refuses the table that names it.
+    fn image(&self, digest: Vec<u8>) -> Option<(wire::to_net::Message, OwnedFd)> {
+        let Some(dir) = self.images.get() else {
+            tracing::warn!("no toolkit image directory: an export image is not handed over");
+            return None;
+        };
+        let name: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        let path = dir.join(name);
+        let opened = std::fs::File::open(&path).and_then(|file| {
+            let length = file.metadata()?.len();
+            Ok((OwnedFd::from(file), length))
+        });
+        match opened {
+            Ok((file, length)) => {
+                let image = wire::ExportImage { digest, length };
+                Some((wire::to_net::Message::ExportImage(image), file))
             }
-            seen.push(&entry.digest);
-            let Some(dir) = self.images.get() else {
-                tracing::warn!("no toolkit image directory: an export image is not handed over");
-                continue;
-            };
-            let name: String = entry
-                .digest
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            let path = dir.join(name);
-            let opened = std::fs::File::open(&path).and_then(|file| {
-                let length = file.metadata()?.len();
-                Ok((OwnedFd::from(file), length))
-            });
-            let (file, length) = match opened {
-                Ok(opened) => opened,
-                Err(error) => {
-                    tracing::warn!(path = %path.display(), %error, "an export image is not held");
-                    continue;
-                }
-            };
-            let message = wire::to_net::Message::ExportImage(wire::ExportImage {
-                digest: entry.digest.clone(),
-                length,
-            });
-            match encode_frame(&envelope(message)) {
-                Ok(frame) => out.push(Outgoing {
-                    frame: Frame::Encoded(frame),
-                    descriptor: Some(file),
-                }),
-                Err(error) => tracing::error!(%error, "an export image does not encode"),
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "an export image is not held");
+                None
             }
         }
-        out
     }
 
     /// Adds `entries` to the export table of the served admission `key` and waits for the
@@ -485,7 +525,7 @@ impl EgressFeeds {
                 .get(&key)
                 .copied()
                 .ok_or_else(|| "no egress worker group serves the admission".to_owned())?;
-            let mut frames = self.image_frames(&entries);
+            let mut frames = Self::image_frames(&entries);
             let feed = self.feed(&mut state, placed.group);
             let Some(connection) = feed.live().map(|connection| connection.id) else {
                 return Err("the egress worker's feed is not connected".to_owned());
@@ -496,10 +536,7 @@ impl EgressFeeds {
                 entries,
             });
             let frame = encode_frame(&envelope(message)).map_err(|error| error.to_string())?;
-            frames.push(Outgoing {
-                frame: Frame::Encoded(frame),
-                descriptor: None,
-            });
+            frames.push(Frame::Encoded(frame));
             Self::queue(feed, frames);
             state
                 .export_waiters
@@ -544,8 +581,13 @@ impl EgressFeeds {
     fn adopt(&self, supervisor: &EgressSupervisor) {
         let mut workers = 0usize;
         let mut adopted = 0usize;
-        let groups = supervisor.groups();
-        self.state.lock().unasked = groups.into_iter().map(|(group, ..)| group).collect();
+        let groups: AHashSet<Uuid> = supervisor.groups().iter().map(|(id, ..)| *id).collect();
+        {
+            let mut state = self.state.lock();
+            state.unasked = groups;
+            // A group this process prepared serves nothing yet.
+            state.unheard = supervisor.taken_back().into_iter().collect();
+        }
         for some in supervisor.ready_groups().chunks(ASKED_AT_ONCE) {
             let inventories: Vec<Option<wire::Inventory>> = std::thread::scope(|scope| {
                 let asked: Vec<_> = some
@@ -572,6 +614,7 @@ impl EgressFeeds {
                 };
                 workers += 1;
                 state.unasked.remove(&group.id);
+                state.unheard.remove(&group.id);
                 for held in &inventory.admissions {
                     let (Some(key), Ok(sandbox)) = (
                         held.key.as_ref().and_then(key_of),
@@ -602,8 +645,8 @@ impl EgressFeeds {
     }
 
     /// Recovery has restated every admission the node holds: an admission a worker still
-    /// serves beyond them is none of the node's. Its place is freed, and its worker is stated
-    /// its admissions again, which retires the rest. Answers the admissions let go.
+    /// serves beyond them is none of the node's, and its worker is told to retire it. Its place
+    /// is free once that is confirmed. Answers the admissions let go.
     pub fn settle(&self) -> usize {
         let Some(supervisor) = self.supervisor.get() else {
             return 0;
@@ -611,11 +654,13 @@ impl EgressFeeds {
         let left = {
             let mut state = self.state.lock();
             state.unasked.clear();
-            let left: Vec<Placed> = state.adopted.drain().map(|(_, placed)| placed).collect();
-            for gone in &left {
-                self.vacated(&state, &gone.execution);
-            }
-            let groups: AHashSet<Uuid> = left.iter().map(|gone| gone.group).collect();
+            let since = Instant::now();
+            let left: Vec<(Key, Placed)> = state.adopted.drain().collect();
+            let groups: AHashSet<Uuid> = left.iter().map(|(_, gone)| gone.group).collect();
+            let leaving = left.iter().copied();
+            state
+                .retiring
+                .extend(leaving.map(|(key, placed)| (key, Retiring { placed, since })));
             for group in groups {
                 let frame = Self::state_frame(&state, group);
                 let feed = self.feed(&mut state, group);
@@ -636,25 +681,27 @@ impl EgressFeeds {
     }
 
     /// The `State` of group `group`: the admissions placed in it and the ones taken back with
-    /// it, and the ones it is retiring.
-    fn state_frame(state: &FeedState, group: Uuid) -> std::io::Result<Outgoing> {
+    /// it, and the ones it is retiring or may have to.
+    fn state_frame(state: &FeedState, group: Uuid) -> std::io::Result<Frame> {
         let of_group = |(key, placed): (&Key, &Placed)| -> Option<wire::AdmissionKey> {
             (placed.group == group).then(|| wire_key(*key))
         };
         let served = state.placed.iter().chain(&state.adopted);
         let retiring = state.retiring.iter();
+        let owed = state
+            .owed
+            .iter()
+            .filter(|(_, owed)| owed.by.contains(&group));
         let message = wire::to_net::Message::State(wire::State {
             routes: Vec::new(),
             admissions: served.filter_map(of_group).collect(),
             retiring: retiring
                 .filter_map(|(key, retiring)| of_group((key, &retiring.placed)))
+                .chain(owed.map(|(key, _)| wire_key(*key)))
                 .collect(),
         });
         encode_frame(&envelope(message))
-            .map(|frame| Outgoing {
-                frame: Frame::Encoded(frame),
-                descriptor: None,
-            })
+            .map(Frame::Encoded)
             .map_err(|error| std::io::Error::other(error.to_string()))
     }
 
@@ -742,56 +789,56 @@ impl EgressFeeds {
         })
     }
 
+    /// The frames of the policy `digest` that this connection of `feed` has not had: its content,
+    /// then its binding.
+    fn policy_frames(&self, feed: &mut Feed, digest: &str) -> Vec<Frame> {
+        if digest.is_empty() || feed.prepared.contains(digest) {
+            return Vec::new();
+        }
+        let Some(policy) = self.policies.resolve(digest) else {
+            return Vec::new();
+        };
+        feed.prepared.insert(digest.to_owned());
+        let frames = policy.messages(digest).into_iter();
+        frames
+            .filter_map(|message| encode_frame(&envelope(message)).ok())
+            .map(Frame::Encoded)
+            .collect()
+    }
+
     /// Queues an `Admit` on `feed`: the policy's content and binding first where this connection
-    /// has not had them, then the admission with the hub attached. Answers whether the admission
-    /// itself was among them.
-    fn queue_admit(&self, feed: &mut Feed, admit: wire::Admit) -> bool {
-        let mut out = Vec::new();
+    /// has not had them, then each image its table names, then the admission.
+    fn queue_admit(&self, feed: &mut Feed, admit: wire::Admit) {
         let digest = admit
             .identity
             .as_ref()
-            .map(|identity| identity.policy_digest.clone())
-            .unwrap_or_default();
-        if !digest.is_empty()
-            && !feed.prepared.contains(&digest)
-            && let Some(policy) = self.policies.resolve(&digest)
-        {
-            for message in policy.messages(&digest) {
-                if let Ok(frame) = encode_frame(&envelope(message)) {
-                    out.push(Outgoing {
-                        frame: Frame::Encoded(frame),
-                        descriptor: None,
-                    });
-                }
-            }
-            feed.prepared.insert(digest);
-        }
-        let descriptor = match (self.hub)() {
-            Ok(descriptor) => descriptor,
-            Err(error) => {
-                tracing::warn!(%error, "the hub's descriptor is not there: the admission waits");
-                Self::queue(feed, out);
-                return false;
-            }
+            .map(|identity| &identity.policy_digest);
+        let mut out = match digest {
+            Some(digest) => self.policy_frames(feed, digest),
+            None => Vec::new(),
         };
-        // Each image the admission's table names reaches the worker before the table.
         if let Some(exports) = &admit.exports {
-            out.extend(self.image_frames(&exports.entries));
+            out.extend(Self::image_frames(&exports.entries));
         }
-        out.push(Outgoing {
-            frame: Frame::Admit(Box::new(admit)),
-            descriptor: Some(descriptor),
-        });
+        out.push(Frame::Admit(Box::new(admit)));
         Self::queue(feed, out);
-        true
     }
 
-    fn queue(feed: &Feed, frames: Vec<Outgoing>) {
-        if let Some(connection) = feed.live() {
-            for frame in frames {
-                // A connection that ended drops what it is sent: the next one replays.
-                let _ = connection.frames.send(frame);
-            }
+    /// Queues `frames` for the writer of `feed`, in order. A connection that ended drops what it
+    /// is sent, and one with no room for more ends: the next one replays.
+    fn queue(feed: &Feed, frames: Vec<Frame>) {
+        let Some(connection) = feed.live() else {
+            return;
+        };
+        if connection.waiting.load(Ordering::Acquire) >= connection.most {
+            tracing::warn!(socket = %feed.socket.display(), "an egress worker is too far behind: its feed ends and is stated anew");
+            connection.end();
+            return;
+        }
+        connection.waiting.fetch_add(frames.len(), Ordering::AcqRel);
+        for frame in frames {
+            // The writer of a connection that ended is gone.
+            let _ = connection.frames.send(frame);
         }
     }
 
@@ -834,9 +881,7 @@ impl EgressFeeds {
         };
         let feed = self.feed(&mut state, group);
         if feed.live().is_some() {
-            if !self.queue_admit(feed, admit) {
-                state.not_served(key);
-            }
+            self.queue_admit(feed, admit);
             return;
         }
         drop(state);
@@ -857,6 +902,19 @@ impl EgressFeeds {
         self.answered.notify_all();
         let held = state.placed.remove(&key);
         let Some(placed) = held.or_else(|| state.adopted.remove(&key)) else {
+            // Told already: its worker's answer is waited for.
+            if state.retiring.contains_key(&key) || state.owed.contains_key(&key) {
+                return;
+            }
+            if !state.unheard.is_empty() {
+                let by = state.unheard.clone();
+                for group in &by {
+                    self.queue_retire(&mut state, *group, key);
+                }
+                let since = Instant::now();
+                state.owed.insert(key, Owed { by, since });
+                return;
+            }
             drop(state);
             // No group serves it: nothing of it is left in the hub.
             self.confirm(key);
@@ -864,23 +922,38 @@ impl EgressFeeds {
         };
         let since = Instant::now();
         state.retiring.insert(key, Retiring { placed, since });
-        let feed = self.feed(&mut state, placed.group);
+        self.queue_retire(&mut state, placed.group, key);
+    }
+
+    /// Tells the worker of `group` to retire `key`, where it is connected: a later connection
+    /// states it.
+    fn queue_retire(&self, state: &mut FeedState, group: Uuid, key: Key) {
         let message = wire::to_net::Message::Retire(wire::Retire {
             key: Some(wire_key(key)),
         });
         if let Ok(frame) = encode_frame(&envelope(message)) {
-            Self::queue(
-                feed,
-                vec![Outgoing {
-                    frame: Frame::Encoded(frame),
-                    descriptor: None,
-                }],
-            );
+            Self::queue(self.feed(state, group), vec![Frame::Encoded(frame)]);
         }
     }
 
-    /// A worker confirmed the admission `key` is retired: its execution's place is free where
-    /// it was the execution's last, and the plane and the slot stock are told.
+    /// The worker of `group` says that nothing of the admission `key` is left with it.
+    fn retired_by(&self, group: Uuid, key: Key) {
+        {
+            let mut state = self.state.lock();
+            if let Some(owed) = state.owed.get_mut(&key) {
+                owed.by.remove(&group);
+                if !owed.by.is_empty() {
+                    return;
+                }
+                state.owed.remove(&key);
+            }
+        }
+        self.confirm(key);
+    }
+
+    /// The admission `key` is retired, as its worker confirmed or as no worker serves it: its
+    /// execution's place is free where it was the execution's last, and the plane and the slot
+    /// stock are told.
     pub fn confirm(&self, key: Key) {
         {
             let mut state = self.state.lock();
@@ -890,6 +963,29 @@ impl EgressFeeds {
         }
         self.plane.retired(&wire_key(key));
         (self.on_retired)(key);
+    }
+
+    /// Ends the connection of the group that serves `key` and dials its worker anew, which
+    /// states what the node permits: a worker that did not acknowledge that a live update was
+    /// given up gives its sockets their marks back then.
+    pub fn restate(self: &Arc<Self>, key: Key) {
+        let group = {
+            let mut state = self.state.lock();
+            let held = state.placed.get(&key).or_else(|| state.adopted.get(&key));
+            let Some(placed) = held.copied() else {
+                return;
+            };
+            if let Some(feed) = state.feeds.get_mut(&placed.group)
+                && let Some(connection) = feed.connection.take()
+            {
+                // Its writer ends with the last sender, and shuts the stream down.
+                connection.ended.store(true, Ordering::Release);
+            }
+            placed.group
+        };
+        if let Err(error) = self.dial(group) {
+            tracing::debug!(%group, %error, "an egress worker is not connected again yet");
+        }
     }
 
     /// Sends a live update's `phase` of the transfer from `previous` to `next` to the worker
@@ -920,6 +1016,7 @@ impl EgressFeeds {
                 .placed
                 .get(&previous_key)
                 .or_else(|| state.placed.get(&next_key))
+                .or_else(|| state.adopted.get(&previous_key))
                 .copied()
                 .ok_or_else(|| "no egress worker group serves the admission".to_owned())?;
             if phase == wire::PolicyTransferPhase::Prepare {
@@ -929,22 +1026,7 @@ impl EgressFeeds {
             let Some(connection) = feed.live().map(|connection| connection.id) else {
                 return Err("the egress worker's feed is not connected".to_owned());
             };
-            let mut frames = Vec::new();
-            let digest = next.policy_digest.clone();
-            if !digest.is_empty()
-                && !feed.prepared.contains(&digest)
-                && let Some(policy) = self.policies.resolve(&digest)
-            {
-                for message in policy.messages(&digest) {
-                    if let Ok(frame) = encode_frame(&envelope(message)) {
-                        frames.push(Outgoing {
-                            frame: Frame::Encoded(frame),
-                            descriptor: None,
-                        });
-                    }
-                }
-                feed.prepared.insert(digest);
-            }
+            let mut frames = self.policy_frames(feed, &next.policy_digest);
             let budget = deadline.saturating_duration_since(Instant::now());
             let message = wire::to_net::Message::PolicyTransfer(wire::PolicyTransfer {
                 operation: operation.to_vec(),
@@ -954,10 +1036,7 @@ impl EgressFeeds {
                 budget_ms: u32::try_from(budget.as_millis()).unwrap_or(u32::MAX),
             });
             let frame = encode_frame(&envelope(message)).map_err(|error| error.to_string())?;
-            frames.push(Outgoing {
-                frame: Frame::Encoded(frame),
-                descriptor: None,
-            });
+            frames.push(Frame::Encoded(frame));
             Self::queue(feed, frames);
             state
                 .waiters
@@ -988,6 +1067,7 @@ impl EgressFeeds {
     pub fn abandoned(&self, next: Key) {
         let mut state = self.state.lock();
         state.placed.remove(&next);
+        state.adopted.remove(&next);
         state.answers.remove(&next);
         self.answered.notify_all();
     }
@@ -1079,10 +1159,12 @@ impl EgressFeeds {
 
     /// A frame came over connection `connection` of group `group`: its worker is heard.
     fn heard(&self, connection: u64, group: Uuid) {
-        let state = self.state.lock();
-        if state.is_current(connection, group)
-            && let Some(supervisor) = self.supervisor.get()
-        {
+        let mut state = self.state.lock();
+        if !state.is_current(connection, group) {
+            return;
+        }
+        state.unheard.remove(&group);
+        if let Some(supervisor) = self.supervisor.get() {
             supervisor.set_ready(&group, true);
         }
     }
@@ -1162,10 +1244,18 @@ impl EgressFeeds {
                 state.placed.remove(key);
             }
             let retiring = state.retiring.iter();
-            let retired: Vec<Key> = retiring
+            let mut retired: Vec<Key> = retiring
                 .filter(|(_, retiring)| gone(&retiring.placed))
                 .map(|(key, _)| *key)
                 .collect();
+            state.unheard.retain(|group| held.contains(group));
+            state.owed.retain(|key, owed| {
+                owed.by.retain(|group| held.contains(group));
+                if owed.by.is_empty() {
+                    retired.push(*key);
+                }
+                !owed.by.is_empty()
+            });
             (moved, retired)
         };
         for key in retired {
@@ -1212,10 +1302,12 @@ impl EgressFeeds {
     fn observe(&self, supervisor: &EgressSupervisor) {
         let (open, retiring, oldest, unserved) = {
             let state = self.state.lock();
+            let retiring = state.retiring.values().map(|retiring| retiring.since);
+            let owed = state.owed.values().map(|owed| owed.since);
             (
                 state.placed.len() + state.adopted.len(),
-                state.retiring.len(),
-                state.retiring.values().map(|retiring| retiring.since).min(),
+                state.retiring.len() + state.owed.len(),
+                retiring.chain(owed).min(),
                 state.unserved.len(),
             )
         };
@@ -1251,29 +1343,34 @@ impl EgressFeeds {
             }
         })?;
         stream.set_read_timeout(Some(SILENT_AFTER))?;
-        let reader = stream.try_clone()?;
-        let (frames, queued) = mpsc::channel::<Outgoing>();
+        let stream = Arc::new(stream);
+        let reader = Arc::clone(&stream);
+        let writer = Arc::clone(&stream);
+        let (frames, queued) = mpsc::channel::<Frame>();
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let written = Arc::clone(&waiting);
         let ended = Arc::new(AtomicBool::new(false));
         let writer_ended = Arc::clone(&ended);
         let writing = Arc::downgrade(self);
         std::thread::Builder::new()
             .name("egress-feed-writer".to_owned())
             .spawn(move || {
-                while let Ok(Outgoing { frame, descriptor }) = queued.recv() {
+                while let Ok(frame) = queued.recv() {
+                    written.fetch_sub(1, Ordering::AcqRel);
                     let Some(feeds) = writing.upgrade() else {
                         break;
                     };
-                    let Some(frame) = feeds.encoded(frame) else {
+                    let Some((frame, descriptor)) = feeds.opened(frame) else {
                         continue;
                     };
                     drop(feeds);
-                    if let Err(error) = write_frame(&stream, &frame, descriptor.as_ref()) {
+                    if let Err(error) = write_frame(&writer, &frame, descriptor.as_ref()) {
                         tracing::info!(%error, "an egress worker's feed ended");
                         break;
                     }
                 }
                 writer_ended.store(true, Ordering::Release);
-                let _ = stream.shutdown(std::net::Shutdown::Both);
+                let _ = writer.shutdown(std::net::Shutdown::Both);
             })?;
         let feeds = Arc::downgrade(self);
         let reader_ended = Arc::clone(&ended);
@@ -1309,6 +1406,9 @@ impl EgressFeeds {
         feed.connection = Some(Connection {
             id,
             frames,
+            waiting,
+            most: usize::MAX,
+            stream,
             ended: Arc::clone(&ended),
         });
         match first {
@@ -1318,16 +1418,13 @@ impl EgressFeeds {
                 return Err(error);
             }
         }
-        let mut not_sent = Vec::new();
         for key in admissions {
-            if let Some(admit) = self.plane.admit_of(key.0, key.1)
-                && !self.queue_admit(feed, admit)
-            {
-                not_sent.push(key);
+            if let Some(admit) = self.plane.admit_of(key.0, key.1) {
+                self.queue_admit(feed, admit);
             }
         }
-        for key in not_sent {
-            state.not_served(key);
+        if let Some(connection) = &mut feed.connection {
+            connection.most = connection.waiting.load(Ordering::Acquire) + MOST_QUEUED;
         }
         Ok(())
     }
@@ -1466,7 +1563,7 @@ fn read_answers(
             Some(wire::from_net::Message::Retired(retired)) => {
                 NET_METRICS.answer(AdmissionOutcome::Retired);
                 if let Some(key) = retired.key.as_ref().and_then(key_of) {
-                    feeds.confirm(key);
+                    feeds.retired_by(group, key);
                 }
             }
             Some(wire::from_net::Message::AdmitRefused(refused)) => {

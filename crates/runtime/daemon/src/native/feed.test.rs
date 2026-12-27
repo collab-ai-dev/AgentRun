@@ -19,7 +19,7 @@ use agentrun_node_channel::net::v1 as wire;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use super::{EgressFeeds, Key, management_socket};
+use super::{EgressFeeds, HubDescriptor, Key, management_socket};
 use crate::native::{PolicySource, ResolvedPolicy};
 
 const DIGEST: &str = "sha256:aa";
@@ -191,6 +191,13 @@ struct Setup {
 }
 
 fn setup() -> Setup {
+    setup_with(Arc::new(|| {
+        Ok(OwnedFd::from(tempfile::tempfile().unwrap()))
+    }))
+}
+
+/// A set-up whose feeds take the hub's descriptor from `hub`.
+fn setup_with(hub: HubDescriptor) -> Setup {
     let dir = tempfile::Builder::new()
         .prefix("fd")
         .tempdir_in("/tmp")
@@ -219,7 +226,7 @@ fn setup() -> Setup {
     let feeds = EgressFeeds::new(
         &run_dir,
         Arc::clone(&plane),
-        Arc::new(|| Ok(OwnedFd::from(tempfile::tempfile().unwrap()))),
+        hub,
         Arc::new(OnePolicy),
         Arc::new(move |key| told.lock().push(key)),
     );
@@ -552,6 +559,28 @@ fn a_retirement_no_group_holds_is_confirmed_at_once_and_an_unplaced_admission_is
     assert_eq!(setup.supervisor.executions_of(&setup.group).len(), 1);
 }
 
+#[test]
+fn a_retirement_asked_for_twice_waits_for_its_worker_still() {
+    let setup = setup();
+    setup.plane.admit(&admission(0x8000_0001)).unwrap();
+    for _ in 0..2 {
+        setup.plane.retire(sandbox(), 4, 0x8000_0001).unwrap();
+        assert!(setup.retired.lock().is_empty());
+        assert_eq!(setup.supervisor.executions_of(&setup.group).len(), 1);
+    }
+    let (stop, thread) = worker(
+        &management_socket(&setup.run_dir, &setup.group),
+        Binds::default(),
+    );
+    wait("its worker confirms it", || {
+        setup.feeds.maintain();
+        setup.retired.lock().contains(&(4, 0x8000_0001))
+    });
+    assert!(setup.supervisor.executions_of(&setup.group).is_empty());
+    stop.cancel();
+    thread.join().unwrap();
+}
+
 /// The execution of [`admission`].
 fn execution() -> ExecutionKey {
     ExecutionKey {
@@ -750,6 +779,111 @@ fn an_admission_with_no_place_is_offered_again_once_a_group_has_one() {
     );
 }
 
+/// Opening the hub or an image may take long: the feeds are free meanwhile, and so are the
+/// creates of the other groups.
+#[test]
+fn an_admission_waits_for_no_descriptor() {
+    let gate = Arc::new(Mutex::new(()));
+    let opening = Arc::clone(&gate);
+    let setup = setup_with(Arc::new(move || {
+        drop(opening.lock());
+        Ok(OwnedFd::from(tempfile::tempfile().unwrap()))
+    }));
+    let binds = Binds::default();
+    let (stop, thread) = worker(
+        &management_socket(&setup.run_dir, &setup.group),
+        binds.clone(),
+    );
+    let closed = gate.lock();
+    state_admission(&setup);
+    let second = (4, 0x8000_0002);
+    setup.feeds.assign(second, another(8)).unwrap();
+    setup
+        .plane
+        .admit(&admission_of(another(8), second.1))
+        .unwrap();
+    assert_eq!(setup.feeds.counts(), (2, 0));
+    assert!(binds.0.lock().is_empty());
+    drop(closed);
+    let until = Instant::now() + Duration::from_secs(5);
+    for key in [SERVED, second] {
+        assert_eq!(setup.feeds.await_served(key, until), Ok(()));
+    }
+    let bound = binds.0.lock().clone();
+    assert_eq!(bound.len(), 2);
+    assert!(bound.iter().all(|(hub, _)| *hub), "each came with the hub");
+    stop.cancel();
+    thread.join().unwrap();
+}
+
+#[test]
+fn an_admission_whose_hub_does_not_open_is_offered_again() {
+    let refused = Arc::new(AtomicUsize::new(1));
+    let left = Arc::clone(&refused);
+    let setup = setup_with(Arc::new(move || {
+        let refuses = left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            left.checked_sub(1)
+        });
+        match refuses {
+            Ok(_) => Err(BoxError::new(crate::DaemonError::refused("no hub"))),
+            Err(_) => Ok(OwnedFd::from(tempfile::tempfile().unwrap())),
+        }
+    }));
+    let binds = Binds::default();
+    let (stop, thread) = worker(
+        &management_socket(&setup.run_dir, &setup.group),
+        binds.clone(),
+    );
+    state_admission(&setup);
+    wait("it waits to be offered again", || {
+        setup.feeds.state.lock().unserved.contains_key(&SERVED)
+    });
+    assert!(binds.0.lock().is_empty());
+    setup
+        .feeds
+        .offer_again(Instant::now() + Duration::from_secs(2));
+    let until = Instant::now() + Duration::from_secs(5);
+    assert_eq!(setup.feeds.await_served(SERVED, until), Ok(()));
+    assert!(setup.feeds.state.lock().unserved.is_empty());
+    stop.cancel();
+    thread.join().unwrap();
+}
+
+/// A process that hangs reads nothing: what waits for it is bounded, and nothing is lost, since
+/// the next connection states what holds.
+#[test]
+fn a_feed_with_no_room_for_more_ends() {
+    let setup = setup();
+    let hanging = management_socket(&setup.run_dir, &setup.group);
+    std::fs::create_dir_all(hanging.parent().unwrap()).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&hanging).unwrap();
+    assert_eq!(setup.feeds.maintain(), 1);
+    let send = |frames: usize| {
+        let frames = (0..frames).map(|_| super::Frame::Encoded(vec![0; 1 << 10]));
+        let state = setup.feeds.state.lock();
+        EgressFeeds::queue(&state.feeds[&setup.group], frames.collect());
+    };
+    send(super::MOST_QUEUED / 2);
+    assert!(setup.feeds.connected(&setup.group));
+    let began = Instant::now();
+    // Far more than the socket and the queue take together: the next one finds no room.
+    send(super::MOST_QUEUED * 2);
+    send(1);
+    assert!(!setup.feeds.connected(&setup.group));
+    assert!(began.elapsed() < super::SILENT_AFTER);
+    drop(listener);
+    let (stop, thread) = worker(&hanging, Binds::default());
+    wait("its feed is there again", || setup.feeds.maintain() == 1);
+    wait("its worker is heard", || {
+        setup.supervisor.census().silent == 0
+    });
+    state_admission(&setup);
+    let until = Instant::now() + Duration::from_secs(5);
+    assert_eq!(setup.feeds.await_served(SERVED, until), Ok(()));
+    stop.cancel();
+    thread.join().unwrap();
+}
+
 /// The process of a group is gone and starts no more: nothing holds what it served.
 #[test]
 fn what_a_group_that_went_served_goes_to_another() {
@@ -836,6 +970,68 @@ fn a_worker_heard_late_loses_nothing_it_serves() {
     assert_eq!(binder.bound.lock().len(), 2, "nothing is bound again");
     stop.cancel();
     thread.join().unwrap();
+}
+
+/// A run that ended as its node started again, before its worker was heard: the sockets of its
+/// admission are gone once every worker that may hold them says so.
+#[test]
+fn what_a_silent_worker_may_serve_is_retired_once_it_is_heard() {
+    let dir = tempfile::Builder::new()
+        .prefix("fd")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let first = process(dir.path(), false);
+    first.feeds.attach(Arc::clone(&first.supervisor));
+    first.feeds.settle();
+    let group = first.feeds.assign(SERVED, execution()).unwrap();
+    let groups = first.supervisor.groups();
+    let other = groups.iter().map(|g| g.0).find(|id| *id != group).unwrap();
+    let served_by = |group: Uuid, binder: &Tracked| {
+        worker_as(
+            &management_socket(&dir.path().join("run"), &group),
+            binder.clone(),
+            group.as_bytes().to_vec(),
+        )
+    };
+    let (binder, idle) = (Tracked::default(), Tracked::default());
+    let one = served_by(group, &binder);
+    let mut served = admission(SERVED.1);
+    served.group = Some(group);
+    first.plane.admit(&served).unwrap();
+    wait("it is bound", || binder.bound.lock().len() == 1);
+    first.plane.route_admissions(Arc::new(NoLink));
+    drop(first);
+
+    let again = process_that(dir.path(), |supervisor| {
+        supervisor.recover();
+        assert_eq!(supervisor.verify(&|_| false).silent, 2);
+    });
+    again.feeds.attach(Arc::clone(&again.supervisor));
+    for _ in 0..2 {
+        again.plane.retire(sandbox(), SERVED.0, SERVED.1).unwrap();
+        assert!(again.retired.lock().is_empty(), "no worker was asked");
+    }
+    again.feeds.settle();
+    wait("its worker closed it", || {
+        again.feeds.maintain();
+        binder.closed.lock().contains(&SERVED.1)
+    });
+    // The other worker may hold it as well, for all this process knows. Those that this process
+    // prepared since hold nothing.
+    assert!(again.supervisor.groups().len() > 2);
+    assert!(again.retired.lock().is_empty());
+    let two = served_by(other, &idle);
+    wait("the last worker says that it holds nothing of it", || {
+        again.feeds.maintain();
+        again.retired.lock().contains(&SERVED)
+    });
+    // Every worker was heard now: one that nobody serves is gone at once.
+    again.plane.retire(sandbox(), 4, 0x8000_0009).unwrap();
+    assert!(again.retired.lock().contains(&(4, 0x8000_0009)));
+    for (stop, thread) in [one, two] {
+        stop.cancel();
+        thread.join().unwrap();
+    }
 }
 
 /// A worker that is slow as its node starts again may serve what it served: its executions are
@@ -992,6 +1188,26 @@ fn a_transfer_waits_for_its_workers_acknowledgement_and_moves_the_execution_s_pl
             .transfer(&previous, &next, phase, &[3; 16], deadline())
             .unwrap();
     }
+    // The worker of one that is given up and not acknowledged is dialled anew.
+    let connection = || {
+        let state = setup.feeds.state.lock();
+        let feed = &state.feeds[&setup.group];
+        feed.connection.as_ref().map(|connection| connection.id)
+    };
+    let before = connection();
+    assert!(before.is_some());
+    setup.feeds.restate((4, 0x8000_0001));
+    assert!(connection().is_some_and(|now| Some(now) != before));
+    setup
+        .feeds
+        .transfer(
+            &previous,
+            &next,
+            wire::PolicyTransferPhase::Publish,
+            &[3; 16],
+            deadline(),
+        )
+        .unwrap();
     setup.feeds.transferred((4, 0x8000_0001), (4, 0x8000_0002));
     // The replacement is served by the listeners of the admission it replaced.
     setup
@@ -1335,7 +1551,11 @@ fn a_restart_takes_each_admission_back_in_its_group_and_cuts_nothing_before_reco
     wait("the admission nothing holds is retired", || {
         binder(full).closed.lock().contains(&0x8000_0001)
     });
-    assert!(supervisor.executions_of(&full).is_empty());
+    // Its place is free once its worker says that it is gone, and not before.
+    wait("its place is free", || {
+        supervisor.executions_of(&full).is_empty()
+    });
+    assert!(retired.lock().contains(&(4, 0x8000_0001)));
     assert_eq!(supervisor.executions_of(&other), vec![execution(2)]);
     assert!(binder(other).closed.lock().is_empty());
     for (stop, thread) in workers {

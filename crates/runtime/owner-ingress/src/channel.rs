@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use agentrun_identity::SandboxId;
-use agentrun_node_channel::net::session::{Delivery, ServedAdmissions, ServerSession, SessionEnd};
+use agentrun_node_channel::net::session::{Delivery, ServerSession, SessionEnd};
 use agentrun_node_channel::net::v1 as wire;
 use agentrun_node_channel::{FRAME_HEADER_BYTES, encode_frame, frame_length};
 use parking_lot::Mutex;
@@ -123,7 +123,7 @@ impl<D: GuestDial> ChannelServer<D> {
                 });
                 write_message(&mut writer, &envelope(inventory)).await
             }
-            Delivery::State { state, .. } => self.manage(state, session, reader, writer).await,
+            Delivery::State(state) => self.manage(state, session, reader, writer).await,
             Delivery::End(end) => end_connection(&mut writer, end).await,
             Delivery::Immediate(_) | Delivery::Queued => ChannelRefusedSnafu {
                 reason: "a connection began with neither its state nor an inspection",
@@ -161,7 +161,7 @@ impl<D: GuestDial> ChannelServer<D> {
                 () = ended.cancelled() => break Ok(()),
             };
             let applied = match delivery {
-                Ok(Delivery::State { state, .. }) => {
+                Ok(Delivery::State(state)) => {
                     self.restate(state);
                     Ok(())
                 }
@@ -371,7 +371,6 @@ impl<D: GuestDial> ChannelServer<D> {
 #[derive(Debug, Default)]
 struct Session {
     session: ServerSession<()>,
-    served: ServedAdmissions,
 }
 
 impl Session {
@@ -379,7 +378,7 @@ impl Session {
     async fn next<R: AsyncRead + Unpin>(&mut self, reader: &mut R) -> Result<Delivery> {
         let frame = read_frame(reader).await?;
         self.session
-            .receive(&frame, || Some(()), &self.served)
+            .receive(&frame, || Some(()))
             .context(ChannelFrameSnafu)
     }
 

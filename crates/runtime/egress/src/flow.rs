@@ -410,7 +410,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
             let upstream = Arc::clone(&self.upstream);
             let mark = self.admission.identity.mark;
             let within = self.settings.connect_timeout();
-            Connecting::new(tokio::spawn(async move {
+            Connecting::new(self.admission.tasks.spawn(async move {
                 tokio::time::timeout(within, upstream.connect(original, mark))
                     .await
                     .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
@@ -529,7 +529,9 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
                         _ => break recognize(&prefix, true),
                     }
                 };
-                let ready = Some(Connecting::new(tokio::spawn(async move { Ok(upstream) })));
+                let ready = Some(Connecting::new(
+                    self.admission.tasks.spawn(async move { Ok(upstream) }),
+                ));
                 match recognition {
                     Recognition::Tls => self.tls(client, prefix, ready).await,
                     Recognition::Http => self.http(client, prefix, ready).await,
@@ -770,7 +772,9 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
                 .handshake(TokioIo::new(stream));
             match connecting.await {
                 Ok((sender, connection)) => {
-                    upstream.driver = Some(AbortOnDropHandle::new(tokio::spawn(connection)));
+                    upstream.driver = Some(AbortOnDropHandle::new(
+                        self.admission.tasks.spawn(connection),
+                    ));
                     upstream.sender = Some(sender);
                 }
                 Err(_) => return answer(http::StatusCode::BAD_GATEWAY, "upstream_unreachable"),

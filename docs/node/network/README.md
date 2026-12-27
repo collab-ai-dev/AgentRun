@@ -119,7 +119,7 @@ for at most `network.ingress.handshake_timeout_ms`. No lifecycle path waits for 
 | No ready slot and no build permit by a create's deadline | `unavailable` |
 | Marks spent or the epoch retiring | A native create is `unavailable`, retry after 1 s |
 | Transit pool exhausted | `capacity`, retry after 100 ms; where retired generations wait, the refusal wakes the sweep |
-| A gate change fails | The admission stays `closing`; recovery or the next close finishes the cut |
+| A gate change fails | The admission stays `closing`; recovery or the next close finishes the cut. That of a failed live policy update is tried again by the node until it holds |
 | A channel of another major | Nothing is served until both run one major |
 | The kernel refuses a policy table transaction | The bind or release fails; a refused bind leaves the slot denied |
 | Topology incomplete at recovery | Recovery of that sandbox fails and is retried; its transit addresses stay held |

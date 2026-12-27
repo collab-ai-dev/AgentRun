@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
 use crate::engine::Core;
+use crate::entry::reads::BindingPhase;
 use crate::error::{EngineError, Result, StoreSnafu};
 use crate::kp;
 use crate::metrics::{PHASES, PhaseLabel};
@@ -106,6 +107,22 @@ impl NetworkSection {
     /// The binding revision.
     pub(crate) fn revision(&self) -> u64 {
         self.revision.unwrap_or(1).max(1)
+    }
+
+    /// Whether a live update that failed closed the binding, or is closing it.
+    fn is_closed(&self) -> bool {
+        let update = self.update.as_ref();
+        update.is_some_and(|update| {
+            matches!(update.phase, BindingPhase::Closing | BindingPhase::Closed)
+        })
+    }
+
+    /// Whether a live update of the binding is under way or did not end: which digest its kernel
+    /// holds is not known from here. One the kernel committed, whose worker alone is waited for,
+    /// is recorded with its own digest already.
+    pub(crate) fn unsettled(&self) -> bool {
+        let update = self.update.as_ref();
+        update.is_some_and(|update| update.in_flight() && update.digest != self.policy_digest)
     }
 
     /// The statement kept of the network `digest` names: the update's, in flight or last
@@ -672,7 +689,7 @@ pub(crate) fn reopen_admission_with<D: Driver + 'static>(
     };
     // The run serves the same export table, its indexes kept: the guest's handles name them.
     let exports = crate::entry::toolkits::export_table_of(entry);
-    open_admission(
+    let mark = open_admission(
         core,
         operation,
         sandbox,
@@ -680,8 +697,12 @@ pub(crate) fn reopen_admission_with<D: Driver + 'static>(
         &binding,
         &forwards,
         exports.as_deref(),
-    )
-    .map(Some)
+    )?;
+    // A binding that a failed live update closed stands again: its status is to say so.
+    if section_of(entry).is_some_and(|section| section.is_closed()) {
+        core.network_mends.owe(sandbox);
+    }
+    Ok(Some(mark))
 }
 
 /// Closes the sandbox's admission where one may be open: recorded `closing`, retired by the
@@ -827,10 +848,8 @@ fn standing_binding(
     let runs = matches!(entry.state, NodeState::Running | NodeState::Warm)
         && entry.record.execution_generation.0 == row.generation;
     let policy_digest = record_of(row)?.policy_digest;
-    let settled = section_of(&entry).is_some_and(|section| {
-        section.policy_digest == policy_digest
-            && section.update.is_none_or(|update| !update.in_flight())
-    });
+    let settled = section_of(&entry)
+        .is_some_and(|section| section.policy_digest == policy_digest && !section.unsettled());
     (runs && settled).then_some(StandingBinding {
         sandbox: row.sandbox_id,
         generation: row.generation,

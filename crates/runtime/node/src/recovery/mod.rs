@@ -165,6 +165,7 @@ impl<D: Driver + 'static> Engine<D> {
         if restated > 0 {
             tracing::info!(restated, "open admissions told to the network plane again");
         }
+        crate::entry::network_mend::owe_at_start(core);
         // Once every admission stands as recorded, a spent mark epoch is retired.
         crate::entry::epoch::retire_at_start(core, crate::entry::epoch::RETIRED_WAIT);
         report.unfinished = core.unfinished.lock().len();

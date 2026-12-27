@@ -1,4 +1,4 @@
-use agentrun_node_channel::net::session::{Delivery, ServedAdmissions, ServerSession};
+use agentrun_node_channel::net::session::{Delivery, ServerSession};
 use agentrun_node_channel::net::v1 as wire;
 use prost::Message;
 
@@ -47,17 +47,6 @@ fn a_new_connection_states_everything_and_the_serving_end_reconciles() {
         mark: 2,
     });
     assert!(!retire.carries_hub);
-    // The serving end serves admissions 1 and 7 from an earlier control process.
-    let mut served = ServedAdmissions::new();
-    for mark in [1, 7] {
-        served.served(
-            &wire::AdmissionKey {
-                network_epoch: "e1".into(),
-                mark,
-            },
-            &format!("tap{mark}"),
-        );
-    }
     // The control process restarts: a new connection states everything again.
     let messages = feed.connect();
     assert_eq!(feed.connections(), 1);
@@ -65,26 +54,19 @@ fn a_new_connection_states_everything_and_the_serving_end_reconciles() {
     assert!(!messages[0].carries_hub);
     assert!(messages[1].carries_hub);
     let mut session: ServerSession<()> = ServerSession::new();
-    let delivery = session
-        .receive(&messages[0].message.encode_to_vec(), || None, &served)
-        .unwrap();
-    let Delivery::State {
-        state,
-        retire,
-        answer_retired,
-    } = delivery
+    let Delivery::State(state) = session
+        .receive(&messages[0].message.encode_to_vec(), || None)
+        .unwrap()
     else {
         panic!("a state");
     };
+    let marks = |keys: &[wire::AdmissionKey]| keys.iter().map(|k| k.mark).collect::<Vec<_>>();
     assert_eq!(state.routes.len(), 2);
-    assert_eq!(retire.iter().map(|k| k.mark).collect::<Vec<_>>(), vec![7]);
-    assert_eq!(
-        answer_retired.iter().map(|k| k.mark).collect::<Vec<_>>(),
-        vec![2]
-    );
+    assert_eq!(marks(&state.admissions), vec![1]);
+    assert_eq!(marks(&state.retiring), vec![2]);
     assert!(matches!(
         session
-            .receive(&messages[1].message.encode_to_vec(), || Some(()), &served)
+            .receive(&messages[1].message.encode_to_vec(), || Some(()))
             .unwrap(),
         Delivery::Queued
     ));

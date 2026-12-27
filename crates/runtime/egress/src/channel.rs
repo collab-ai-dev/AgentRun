@@ -14,16 +14,17 @@ use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
 use std::time::Duration;
 
-use agentrun_node_channel::net::session::{Delivery, ServedAdmissions, ServerSession};
+use agentrun_node_channel::net::session::{Delivery, ServerSession};
 use agentrun_node_channel::net::v1 as wire;
 use agentrun_node_channel::{ContractVersion, FRAME_HEADER_BYTES, encode_frame, frame_length};
 use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
 use snafu::{ResultExt, ensure};
 use tokio::io::{AsyncWriteExt, Interest};
 use tokio::net::UnixStream;
+use tokio::task::JoinSet;
 
 use crate::error::{ChannelFrameSnafu, ChannelIoSnafu, ChannelRuleSnafu, Result};
-use crate::worker::{Binder, Worker};
+use crate::worker::{Binder, Reply, Worker};
 
 /// The most descriptors one receive takes.
 pub const DESCRIPTORS_PER_RECEIVE: usize = 4;
@@ -58,13 +59,12 @@ impl FrameReader {
         &mut self,
         stream: &UnixStream,
         session: &mut ServerSession<OwnedFd>,
-        served: &ServedAdmissions,
     ) -> Result<Delivery> {
         loop {
             if let Some(frame) = self.next_frame()? {
                 let descriptors = &mut self.descriptors;
                 return session
-                    .receive(&frame, || descriptors.pop_front(), served)
+                    .receive(&frame, || descriptors.pop_front())
                     .context(ChannelFrameSnafu);
             }
             stream.readable().await.context(ChannelIoSnafu {
@@ -189,9 +189,9 @@ pub async fn serve_management<B: Binder>(
     }
     let mut reader = FrameReader::default();
     let mut session = ServerSession::new();
-    // The worker keeps the admissions it serves and answers a state from them itself.
-    let served = ServedAdmissions::new();
     let mut beats: Option<tokio::time::Interval> = None;
+    // The admissions retired whose end this connection waits to hear of.
+    let mut ends: JoinSet<wire::AdmissionKey> = JoinSet::new();
     loop {
         let due = async {
             match beats.as_mut() {
@@ -203,7 +203,7 @@ pub async fn serve_management<B: Binder>(
         };
         // A read gives its turn away only while it waits for bytes: nothing it took is lost.
         let read = tokio::select! {
-            read = reader.read(&stream, &mut session, &served) => read?,
+            read = reader.read(&stream, &mut session) => read?,
             () = due => {
                 let beat = wire::from_net::Message::Beat(wire::Beat {
                     status: Some(worker.status()),
@@ -212,16 +212,23 @@ pub async fn serve_management<B: Binder>(
                 write_message(&mut stream, beat).await?;
                 continue;
             }
+            Some(Ok(key)) = ends.join_next(), if !ends.is_empty() => {
+                let retired = wire::from_net::Message::Retired(wire::Retired { key: Some(key) });
+                write_message(&mut stream, retired).await?;
+                continue;
+            }
         };
         let applied = match read {
             Delivery::Inspect => {
                 let inspect = wire::to_net::Message::Inspect(wire::Inspect {});
-                for answer in worker.apply(inspect, None, now_ms()) {
-                    write_message(&mut stream, answer).await?;
+                for reply in worker.apply(inspect, None, now_ms()) {
+                    if let Reply::Now(answer) = reply {
+                        write_message(&mut stream, answer).await?;
+                    }
                 }
                 return Ok(());
             }
-            Delivery::State { state, .. } => {
+            Delivery::State(state) => {
                 beats.get_or_insert_with(|| {
                     let mut beats = tokio::time::interval(BEAT_EVERY);
                     beats.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -247,8 +254,13 @@ pub async fn serve_management<B: Binder>(
                 .fail();
             }
         };
-        for answer in applied {
-            write_message(&mut stream, answer).await?;
+        for reply in applied {
+            match reply {
+                Reply::Now(answer) => write_message(&mut stream, answer).await?,
+                Reply::Gone(ending) => {
+                    ends.spawn(ending.over());
+                }
+            }
         }
     }
 }

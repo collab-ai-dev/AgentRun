@@ -116,6 +116,8 @@ that is still exiting holds a copy of the queue. The engine tells the network ea
 and each one's exit, by the VMM and its run, so an exit counts only against its own run's slot; a start that
 launched no VMM holds nothing back
 ([decisions/open-questions-node.md](../../decisions/open-questions-node.md#taking-a-held-slot-over-at-a-restart)).
+The run of a slot taken over at a restart may have an admission this process never heard of: where recovery did
+not name it, nobody can say that it is retired, and the slot is destroyed.
 A refill worker destroys a slot that is not ready within 5 s, and the oldest released slot while more
 than the larger of the high watermark and 64 wait. A row that pauses releases its run's slot, except where
 the run's VM is held stopped for a handoff
@@ -259,7 +261,8 @@ The seals at start, the hub's and the policy table's, already hold the binding o
 the stop, so its traffic is not cut while recovery takes inventory. A binding is live there where the store
 records the run running with its admission open, the run's own slot was taken over, and the node holds the
 policy's content. A run whose policy was being updated is left out: which digest its kernel holds is decided
-when recovery settles the update, and it stays denied until then.
+when recovery settles the update, and it stays denied until then. One whose commit an earlier recovery proved is bound
+like the rest.
 
 The reclamation at start removes every TAP of the node's prefix that no record and no stock accounts for, at the
 pace and after the slots queued for destruction; the seal at start makes the hub's elements exactly those of the live

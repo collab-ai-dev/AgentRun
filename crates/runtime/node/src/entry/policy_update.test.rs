@@ -306,6 +306,27 @@ fn an_unreadable_commit_closes_and_a_refused_close_stays_closing_until_it_succee
     assert_eq!(only_open(&node, id).policy_digest, THIRD);
 }
 
+#[test]
+fn a_preparation_that_leaves_no_time_for_the_publication_is_given_up_before_the_commit() {
+    let (node, id) = node();
+    *node.network.prepares_for.lock() = Duration::from_millis(350);
+    let short = PolicyUpdate {
+        budget: Duration::from_millis(400),
+        ..update(1, OTHER, mutation())
+    };
+    let error = node.engine().update_network_policy(id, short).unwrap_err();
+    assert!(error.to_string().contains("too little time"), "{error}");
+    assert!(!node.network.steps.lock().contains(&PolicyStep::Commit));
+    assert_eq!(only_open(&node, id).policy_digest, DIGEST);
+    let view = node.engine().network_binding(id).unwrap();
+    assert_eq!(view.phase, BindingPhase::Applied);
+    // With time left it applies.
+    node.engine()
+        .update_network_policy(id, update(1, OTHER, mutation()))
+        .unwrap();
+    assert_eq!(only_open(&node, id).policy_digest, OTHER);
+}
+
 /// Every kill point and commit point an update reaches, in order.
 fn points_of(command: impl FnOnce()) -> Vec<Point> {
     let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -352,9 +373,20 @@ fn a_crash_at_every_point_of_an_update_settles_by_the_kernel_evidence() {
         node.engine().run_chores();
         // Exactly one admission is recorded open, and the gates hold its mark alone.
         let open = only_open(&node, id);
+        let committed = points[..=index].contains(&Point::Named("NP2"));
+        // A commit whose end nobody saw is no applied update before its worker serves it.
+        let view = node.engine().network_binding(id).unwrap();
+        if view.phase == BindingPhase::Transferring {
+            assert!(committed, "{label}");
+            assert_eq!(view.active_digest.as_deref(), Some(OTHER), "{label}");
+            assert_eq!((view.desired_revision, view.last_applied_revision), (2, 1));
+            assert_eq!(node.engine().mend_networks(), 1, "{label}");
+        } else {
+            assert_ne!(points[index], Point::Named("NP2"));
+            assert_eq!(node.engine().mend_networks(), 0, "{label}");
+        }
         let view = node.engine().network_binding(id).unwrap();
         assert_eq!(view.phase, BindingPhase::Applied, "{label}");
-        let committed = points[..=index].contains(&Point::Named("NP2"));
         if committed {
             assert_eq!(open.policy_digest, OTHER, "{label}: a proven commit wins");
             assert_eq!(view.recorded_revision, 2, "{label}");

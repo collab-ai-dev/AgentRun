@@ -151,6 +151,9 @@ struct Group {
     silent_since: Option<Instant>,
     /// Whether its worker was ever heard, beyond the start that said so.
     heard: bool,
+    /// Whether an earlier process of the node prepared it: its worker may serve what this one
+    /// does not know of.
+    taken_back: bool,
     /// Since when it holds no execution, where it holds none.
     empty_since: Instant,
     executions: Vec<ExecutionKey>,
@@ -162,6 +165,7 @@ impl Group {
             record,
             silent_since,
             heard: false,
+            taken_back: false,
             empty_since: now,
             executions: Vec::new(),
         }
@@ -483,7 +487,11 @@ impl EgressSupervisor {
                 continue;
             }
             let id = record.id;
-            state.groups.insert(id, Group::new(record, Some(now), now));
+            let group = Group {
+                taken_back: true,
+                ..Group::new(record, Some(now), now)
+            };
+            state.groups.insert(id, group);
             taken += 1;
         }
         state.recovering = taken > 0;
@@ -773,6 +781,13 @@ impl EgressSupervisor {
             )
         };
         state.groups.values().map(of).collect()
+    }
+
+    /// The groups an earlier process of the node prepared.
+    pub fn taken_back(&self) -> Vec<Uuid> {
+        let state = self.state.lock();
+        let groups = state.groups.values().filter(|group| group.taken_back);
+        groups.map(|group| group.record.id).collect()
     }
 
     /// What the retained files are kept for: every group, one whose process is still to be

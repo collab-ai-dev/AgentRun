@@ -9,9 +9,13 @@
 //! At `PREPARE` each proven flow is judged again under the replacement's policy, by what it
 //! proved and with no lookup: one that passes has each of its sockets given the replacement's
 //! mark, so it keeps passing the gates once the commit opens that mark and closes the previous
-//! one; any other flow is cut. A `CLOSE` of a transfer the worker never published gives each
-//! retagged socket its previous mark back. A descriptor of each socket is held for this, the
-//! registry's one cost: two descriptors a proxied flow.
+//! one; any other flow is cut. A transfer that is given up before the worker published it gives
+//! each retagged socket its previous mark back. A descriptor of each socket is held for this,
+//! the registry's one cost: two descriptors a proxied flow.
+//!
+//! The admission's listeners are among the sockets, and go first both ways: a listener on a mark
+//! no gate passes answers no guest, so one that does not take its mark fails the whole step, where
+//! a flow's socket costs that flow alone.
 
 use std::net::IpAddr;
 use std::os::fd::OwnedFd;
@@ -77,6 +81,14 @@ struct LiveFlow {
     cut: CancellationToken,
     /// The mark the flow's sockets had before a prepared transfer retagged them.
     previous_mark: Option<u32>,
+    /// A listener of the admission and no flow.
+    listener: bool,
+}
+
+impl LiveFlow {
+    fn tag(&self, mark: u32, tag: Tagger<'_>) -> std::io::Result<()> {
+        self.sockets.iter().try_for_each(|socket| tag(socket, mark))
+    }
 }
 
 /// Gives a socket a mark.
@@ -89,6 +101,16 @@ pub struct Retagged {
     pub kept: usize,
     /// Flows cut: unproven, denied, or a socket that would not take the mark.
     pub cut: usize,
+}
+
+/// A listener did not take a mark, and why: no guest would be answered.
+#[derive(Debug)]
+pub struct ListenerUnmarked(pub std::io::Error);
+
+impl std::fmt::Display for ListenerUnmarked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a listener did not take its mark: {}", self.0)
+    }
 }
 
 /// The live flows of one admission (and of the replacements a transfer gives it).
@@ -158,14 +180,34 @@ impl LiveSockets {
         client: Option<OwnedFd>,
         cut: CancellationToken,
     ) -> LiveFlowGuard {
+        self.insert(client.into_iter().collect(), Proof::Unproven, cut, false)
+    }
+
+    /// Registers a listener of the admission, cut by `cut`.
+    pub fn register_listener(
+        self: &Arc<Self>,
+        listener: OwnedFd,
+        cut: CancellationToken,
+    ) -> LiveFlowGuard {
+        self.insert(vec![listener], Proof::Node, cut, true)
+    }
+
+    fn insert(
+        self: &Arc<Self>,
+        sockets: Vec<OwnedFd>,
+        proof: Proof,
+        cut: CancellationToken,
+        listener: bool,
+    ) -> LiveFlowGuard {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.flows.lock().insert(
             id,
             LiveFlow {
-                sockets: client.into_iter().collect(),
-                proof: Proof::Unproven,
+                sockets,
+                proof,
                 cut: cut.clone(),
                 previous_mark: None,
+                listener,
             },
         );
         LiveFlowGuard {
@@ -177,22 +219,27 @@ impl LiveSockets {
 
     /// Prepares a transfer to `next_mark` under `judge`, the replacement's: each flow that
     /// passes has its sockets retagged (remembering `previous_mark`), every other one is cut.
+    /// Prepared again, it takes the flows that came in between. Where a listener does not take
+    /// the mark, the listeners go back and no flow is touched.
     pub fn prepare(
         &self,
         previous_mark: u32,
         next_mark: u32,
         judge: &Judge,
         tag: Tagger<'_>,
-    ) -> Retagged {
-        let mut outcome = Retagged::default();
+    ) -> Result<Retagged, ListenerUnmarked> {
         let mut flows = self.flows.lock();
-        for flow in flows.values_mut() {
-            let tagged = flow.proof.passes(judge)
-                && flow
-                    .sockets
-                    .iter()
-                    .all(|socket| tag(socket, next_mark).is_ok());
-            if tagged {
+        for listener in flows.values_mut().filter(|flow| flow.listener) {
+            // Before it is tried: a listener of two sockets may have one of them retagged.
+            listener.previous_mark.get_or_insert(previous_mark);
+            if let Err(error) = listener.tag(next_mark, tag) {
+                let _ = Self::restore_listeners(&mut flows, tag);
+                return Err(ListenerUnmarked(error));
+            }
+        }
+        let mut outcome = Retagged::default();
+        for flow in flows.values_mut().filter(|flow| !flow.listener) {
+            if flow.proof.passes(judge) && flow.tag(next_mark, tag).is_ok() {
                 flow.previous_mark.get_or_insert(previous_mark);
                 outcome.kept += 1;
             } else {
@@ -200,28 +247,43 @@ impl LiveSockets {
                 outcome.cut += 1;
             }
         }
-        outcome
+        Ok(outcome)
     }
 
     /// Gives each socket a prepared transfer retagged its previous mark back: the transfer was
-    /// abandoned before the worker published it.
-    pub fn restore(&self, tag: Tagger<'_>) -> usize {
-        let mut restored = 0;
+    /// given up before the worker published it. A flow whose socket does not take it is cut. A
+    /// listener that does not is an error, once all the others have theirs, and is tried again
+    /// at the next call.
+    pub fn restore(&self, tag: Tagger<'_>) -> Result<usize, ListenerUnmarked> {
         let mut flows = self.flows.lock();
-        for flow in flows.values_mut() {
+        let listeners = Self::restore_listeners(&mut flows, tag);
+        let mut restored = 0;
+        for flow in flows.values_mut().filter(|flow| !flow.listener) {
             if let Some(previous) = flow.previous_mark.take() {
-                if flow
-                    .sockets
-                    .iter()
-                    .all(|socket| tag(socket, previous).is_ok())
-                {
+                if flow.tag(previous, tag).is_ok() {
                     restored += 1;
                 } else {
                     flow.cut.cancel();
                 }
             }
         }
-        restored
+        listeners.map(|()| restored)
+    }
+
+    fn restore_listeners(
+        flows: &mut AHashMap<u64, LiveFlow>,
+        tag: Tagger<'_>,
+    ) -> Result<(), ListenerUnmarked> {
+        let mut outcome = Ok(());
+        for listener in flows.values_mut().filter(|flow| flow.listener) {
+            if let Some(previous) = listener.previous_mark {
+                match listener.tag(previous, tag) {
+                    Ok(()) => listener.previous_mark = None,
+                    Err(error) => outcome = Err(ListenerUnmarked(error)),
+                }
+            }
+        }
+        outcome
     }
 
     /// Forgets the previous marks once a transfer is published: the replacement stands.
