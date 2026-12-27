@@ -644,63 +644,197 @@ async fn an_audited_policy_records_decisions_and_ends_without_payloads() {
     assert!(!text.contains("SSH-2.0"), "no record holds a payload");
 }
 
+/// An audit file of a test, and the records in it.
+pub(crate) struct Trail {
+    directory: tempfile::TempDir,
+    log: Arc<crate::audit::AuditLog>,
+}
+
+impl Trail {
+    pub(crate) fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("audit");
+        let log = Arc::new(crate::audit::AuditLog::open(&file, "w", 1 << 20, 64).unwrap());
+        Trail { directory, log }
+    }
+
+    /// `context` as the flow `flow`, its records kept here.
+    pub(crate) fn of(
+        &self,
+        flow: u64,
+        mut context: FlowContext<FakeUpstream, FakeDns>,
+    ) -> FlowContext<FakeUpstream, FakeDns> {
+        context.audit = Some(Arc::clone(&self.log));
+        context.flow = flow;
+        context
+    }
+
+    /// The records, once every flow let go of the log.
+    pub(crate) async fn records(self) -> Vec<serde_json::Value> {
+        let mut log = self.log;
+        loop {
+            match Arc::try_unwrap(log) {
+                Ok(log) => break log.close(),
+                Err(held) => log = held,
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let file = crate::audit::audit_path(&self.directory.path().join("audit"), "w");
+        let text = std::fs::read_to_string(file).unwrap();
+        let lines = text.lines();
+        lines.map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+}
+
+/// What the records of `flow` say, each as its event, its protocol, and its decision or, of an
+/// end, the reason or the status.
+pub(crate) fn said_of(records: &[serde_json::Value], flow: u64) -> Vec<String> {
+    let of = records.iter().filter(|record| record["flow"] == flow);
+    of.map(|record| {
+        let text = |field: &str| record[field].as_str().unwrap_or_default().to_owned();
+        let status = record["status"].as_u64().map(|status| status.to_string());
+        let what = text("decision") + &text("reason") + &status.unwrap_or_default();
+        assert_eq!(record["duration"].is_u64(), record["event"] == "end");
+        format!("{} {} {what}", text("event"), text("protocol"))
+            .trim_end()
+            .to_owned()
+    })
+    .collect()
+}
+
+/// A policy that audits, and allows one name and one address.
+pub(crate) const AUDITED: &str = r#"{"allow": {"mode": "rules", "rules": [
+    {"transport": "tcp", "domains": ["allowed.test"]},
+    {"transport": "tcp", "cidrs": ["192.0.2.100/32"]}
+]}, "deny": [], "audit": "metadata"}"#;
+
+#[tokio::test(start_paused = true)]
+async fn every_allowed_flow_has_one_end_however_it_ends() {
+    let trail = Trail::new();
+    let context = |flow, behavior, original| {
+        trail.of(flow, flow_context(policy(AUDITED), behavior, original, 8))
+    };
+    let hello = client_hello(Some("allowed.test"), false);
+    run(context(1, Behavior::Echo, "192.0.2.10:443"), &hello).await;
+    // Nobody answers its connect.
+    let (end, _) = run(context(2, Behavior::Silent, "192.0.2.100:22"), b"\x01x").await;
+    assert_eq!(end, FlowEnd::Unreachable);
+    // Cut before its guest said a word, and once it is known but not connected.
+    for (flow, original, said) in [
+        (3, "192.0.2.100:22", &[][..]),
+        (4, "192.0.2.10:443", &hello),
+    ] {
+        let context = context(flow, Behavior::Silent, original);
+        let (upstream, cut) = (Arc::clone(&context.upstream), context.admission.cut.clone());
+        let (client, mut guest) = duplex(4_096);
+        let served = tokio::spawn(context.serve_tcp(client, None));
+        guest.write_all(said).await.unwrap();
+        dialing(&upstream, 1).await;
+        cut.cancel();
+        assert_eq!(served.await.unwrap(), FlowEnd::Cut);
+    }
+    // Its connect stands before the guest says what it speaks.
+    let late = context(5, Behavior::Echo, "192.0.2.100:443");
+    let (client, mut guest) = duplex(4_096);
+    let served = tokio::spawn(late.serve_tcp(client, None));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    guest.write_all(&client_hello(None, false)).await.unwrap();
+    drop(guest);
+    served.await.unwrap();
+    // Refused ones, before and after it is known what they speak.
+    run(context(6, Behavior::Echo, "203.0.113.9:22"), b"x").await;
+    let other = client_hello(Some("other.test"), false);
+    run(context(7, Behavior::Echo, "192.0.2.10:443"), &other).await;
+
+    let records = trail.records().await;
+    let said = |flow| said_of(&records, flow);
+    assert_eq!(said(1), ["decision tls allow", "end tls"]);
+    assert_eq!(said(2), ["decision tcp allow", "end tcp unreachable"]);
+    assert_eq!(said(3), ["decision tcp allow", "end tcp cut"]);
+    assert_eq!(said(4), ["decision tls allow", "end tls cut"]);
+    assert_eq!(said(5)[0], "decision tls allow");
+    assert!(said(5)[1].starts_with("end tls"), "{:?}", said(5));
+    assert_eq!(said(5).len(), 2);
+    assert_eq!(said(6), ["decision tcp denydeny_set"]);
+    assert_eq!(said(7), ["decision tls denyresolution_mismatch"]);
+    let end = |flow| {
+        let of = |record: &&serde_json::Value| record["flow"] == flow && record["event"] == "end";
+        records.iter().find(of).unwrap()
+    };
+    let sent = hello.len() as u64;
+    assert_eq!(end(1)["bytes_up"].as_u64(), Some(sent));
+    assert_eq!(end(1)["bytes_down"].as_u64(), Some(sent));
+    assert_eq!(end(2)["bytes_up"].as_u64(), Some(0));
+    assert_eq!(end(2)["duration"].as_u64(), Some(10_000));
+}
+
+#[tokio::test]
+async fn a_query_s_record_names_what_was_asked_also_where_it_is_refused() {
+    let trail = Trail::new();
+    let context = |flow, rules: &str| {
+        let flow_of = flow_context(policy(rules), Behavior::Echo, "169.254.0.21:53", 8);
+        trail.of(flow, flow_of)
+    };
+    let ask = async |flow, rules: &str, name: &str| {
+        let context = context(flow, rules);
+        let query = build_query(1, name, rtype::A);
+        context.answer_dns(&query, true).await.unwrap();
+    };
+    let open = r#"{"allow": {"mode": "unrestricted"}, "deny": [], "audit": "metadata"}"#;
+    // Without an address rule only the names of its rules may be asked about.
+    let names = r#"{"allow": {"mode": "rules", "rules": [
+        {"transport": "tcp", "domains": ["allowed.test"]}
+    ]}, "deny": [], "audit": "metadata"}"#;
+    ask(1, names, "allowed.test").await;
+    ask(2, names, "denied.test").await;
+    ask(3, open, "rebind.test").await;
+    let records = trail.records().await;
+    assert_eq!(said_of(&records, 1), ["decision dns allow"]);
+    assert_eq!(records[0]["answers"], serde_json::json!(["192.0.2.10"]));
+    assert_eq!(said_of(&records, 2), ["decision dns denydns_query_denied"]);
+    assert_eq!(records[1]["name"], "denied.test");
+    assert_eq!(said_of(&records, 3), ["decision dns denydns_answer_denied"]);
+    assert_eq!(records[2]["name"], "rebind.test");
+}
+
 /// The audit records of what `contexts` ran, each with the bytes its guest sent.
 async fn audited(
-    name: &str,
     contexts: Vec<(FlowContext<FakeUpstream, FakeDns>, Vec<u8>)>,
 ) -> Vec<serde_json::Value> {
-    let directory = tempfile::tempdir().unwrap();
-    let file = directory.path().join("audit");
-    let log = Arc::new(crate::audit::AuditLog::open(&file, name, 1 << 20, 64).unwrap());
-    for (mut context, send) in contexts {
-        context.audit = Some(Arc::clone(&log));
-        let _ = run(context, &send).await;
+    let trail = Trail::new();
+    for (flow, (context, send)) in (1..).zip(contexts) {
+        let _ = run(trail.of(flow, context), &send).await;
     }
-    // The writer ends once the last reference to the log is gone, which a task of a flow may
-    // still hold for a moment.
-    drop(log);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    std::fs::read_to_string(crate::audit::audit_path(&file, name))
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
+    trail.records().await
 }
 
 #[tokio::test]
 async fn an_audited_decision_names_the_host_its_flow_claimed() {
-    const AUDITED: &str = r#"{"allow": {"mode": "rules", "rules": [
-        {"transport": "tcp", "domains": ["allowed.test"]},
-        {"transport": "tcp", "cidrs": ["192.0.2.100/32"]}
-    ]}, "deny": [], "audit": "metadata"}"#;
     let http = |host: &str| {
         format!("HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").into_bytes()
     };
-    let records = audited(
-        "names",
-        vec![
-            (
-                flow_context(policy(AUDITED), Behavior::Http, "192.0.2.10:80", 8),
-                http("Allowed.Test"),
-            ),
-            (
-                flow_context(policy(AUDITED), Behavior::Http, "192.0.2.10:80", 8),
-                http("other.test"),
-            ),
-            (
-                flow_context(policy(AUDITED), Behavior::Http, "192.0.2.100:80", 8),
-                http("192.0.2.100"),
-            ),
-            (
-                flow_context(policy(AUDITED), Behavior::Echo, "192.0.2.10:443", 8),
-                client_hello(Some("allowed.test"), false),
-            ),
-            (
-                flow_context(policy(AUDITED), Behavior::Echo, "192.0.2.10:443", 8),
-                client_hello(Some("cover.test"), false),
-            ),
-        ],
-    )
+    let records = audited(vec![
+        (
+            flow_context(policy(AUDITED), Behavior::Http, "192.0.2.10:80", 8),
+            http("Allowed.Test"),
+        ),
+        (
+            flow_context(policy(AUDITED), Behavior::Http, "192.0.2.10:80", 8),
+            http("other.test"),
+        ),
+        (
+            flow_context(policy(AUDITED), Behavior::Http, "192.0.2.100:80", 8),
+            http("192.0.2.100"),
+        ),
+        (
+            flow_context(policy(AUDITED), Behavior::Echo, "192.0.2.10:443", 8),
+            client_hello(Some("allowed.test"), false),
+        ),
+        (
+            flow_context(policy(AUDITED), Behavior::Echo, "192.0.2.10:443", 8),
+            client_hello(Some("cover.test"), false),
+        ),
+    ])
     .await;
     let decisions = |protocol: &str, decision: &str| -> Vec<&serde_json::Value> {
         records
@@ -764,8 +898,8 @@ async fn the_export_port_is_served_by_the_worker_past_every_policy() {
     send.extend_from_slice(&record);
     let (end, received) = run(context, &send).await;
     let served = FlowEnd::Relayed {
-        up: 0,
-        down: 0,
+        up: send.len() as u64,
+        down: received.len() as u64,
         broken: None,
     };
     assert_eq!(end, served);

@@ -36,12 +36,14 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 
+use crate::audit::{AuditEvent, AuditProtocol, AuditRecord};
 use crate::cache::DnsTransport;
 use crate::flow::{Connecting, FlowContext, FlowEnd, Prefixed, Upstream};
 use crate::http1::{self, HttpClaim, RequestHost};
 use crate::judge::{Denial, VerifiedName};
 use crate::live::{LiveFlowRef, Proof};
 use crate::metrics::FlowKind;
+use crate::relay::Broken;
 
 /// The most bytes the HTTP library buffers on each side of a connection, and so the longest head of
 /// a request: with it a connection whose two ends read nothing stays within its two places.
@@ -187,6 +189,35 @@ impl Drop for Answer {
     }
 }
 
+/// An allowed request, whose end is recorded once its answer begins, or once nobody waits for it.
+struct Asked<'a, U: Upstream, T: DnsTransport + 'static> {
+    context: &'a FlowContext<U, T>,
+    method: String,
+    path: String,
+    started: Instant,
+    /// The status of its answer, or why it has none; nothing while it waits.
+    end: Option<Result<u16, &'static str>>,
+}
+
+impl<U: Upstream, T: DnsTransport + 'static> Drop for Asked<'_, U, T> {
+    fn drop(&mut self) {
+        let context = self.context;
+        let end = self.end.unwrap_or_else(|| {
+            Err(match context.is_cut() {
+                true => Broken::Cut.as_str(),
+                false => Broken::Reset.as_str(),
+            })
+        });
+        context.record(AuditEvent::End, AuditProtocol::Http, |record| {
+            record.method = Some(std::mem::take(&mut self.method));
+            record.path = Some(std::mem::take(&mut self.path));
+            record.status = end.ok();
+            record.reason = end.err();
+            record.duration = Some(self.started.elapsed().as_millis() as u64);
+        });
+    }
+}
+
 impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
     /// Serves a connection recognized as HTTP, whose first bytes are `prefix`, to its end.
     pub(crate) async fn http<C>(
@@ -255,6 +286,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         kept: &mut Kept<U::Stream>,
         exchange: &Arc<Exchange>,
     ) -> Response<Body> {
+        let started = Instant::now();
         let (mut head, body) = request.into_parts();
         let claim =
             match http1::check_request(&head.method, &head.uri, head.version, &mut head.headers) {
@@ -266,41 +298,47 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
             };
         // The name a request's record carries is its normalized host; an address literal is
         // the record's address and no name.
-        let host = match &claim.host {
-            RequestHost::Name(name) => Some(name.as_str().to_owned()),
-            RequestHost::Address(_) => None,
+        let tell = |record: &mut AuditRecord| {
+            record.name = match &claim.host {
+                RequestHost::Name(name) => Some(name.as_str().to_owned()),
+                RequestHost::Address(_) => None,
+            };
+            record.method = Some(head.method.to_string());
+            record.path = Some(head.uri.path().to_owned());
         };
-        let (method, path) = (head.method.to_string(), head.uri.path().to_owned());
         let verified = match self.verify_http(&claim).await {
             Ok(verified) => verified,
             Err(denial) => {
-                self.refused_of(FlowKind::Http, denial, |record| {
-                    record.name = host;
-                    record.method = Some(method);
-                    record.path = Some(path);
-                });
+                self.refused_of(FlowKind::Http, denial, tell);
                 return answer(StatusCode::FORBIDDEN, denial.as_str());
             }
         };
         // Until its answer ends, the connection goes by what this request proved.
         self.prove(self.verified(verified));
-        let full = self.judge().policy.audit() == Audit::Full;
-        let names: Option<Vec<String>> = full.then(|| {
-            head.headers
-                .keys()
-                .map(|name| name.as_str().to_owned())
-                .collect()
-        });
         self.allowed(FlowKind::Http, |record| {
-            record.name = host;
-            record.method = Some(method);
-            record.path = Some(path);
-            record.headers = names;
+            tell(record);
+            if self.judge().policy.audit() == Audit::Full {
+                let names = head.headers.keys();
+                record.headers = Some(names.map(|name| name.as_str().to_owned()).collect());
+            }
         });
+        let mut asked = self.is_audited().then(|| Asked {
+            context: self,
+            method: head.method.to_string(),
+            path: head.uri.path().to_owned(),
+            started,
+            end: None,
+        });
+        let mut ended = |end| {
+            if let Some(asked) = &mut asked {
+                asked.end = Some(end);
+            }
+        };
         head.uri = match claim.target.parse() {
             Ok(uri) => uri,
             Err(_) => {
                 self.prove(self.reached());
+                ended(Err("http_target"));
                 return answer(StatusCode::BAD_REQUEST, "http_target");
             }
         };
@@ -319,7 +357,10 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
                 break "upstream_unreachable";
             };
             let mut error = match sender.try_send_request(outbound).await {
-                Ok(response) => return self.answered(response, exchange),
+                Ok(response) => {
+                    ended(Ok(response.status().as_u16()));
+                    return self.answered(response, exchange);
+                }
                 Err(error) => error,
             };
             kept.sender = None;
@@ -337,6 +378,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
             }
         };
         self.prove(self.reached());
+        ended(Err(failed));
         answer(StatusCode::BAD_GATEWAY, failed)
     }
 

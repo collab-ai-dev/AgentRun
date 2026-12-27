@@ -300,6 +300,70 @@ fn an_admission_of_an_unprepared_policy_or_past_the_group_is_refused() {
     ));
 }
 
+/// Without a file for its records neither an admission whose policy audits is taken nor a live
+/// update to such a policy.
+#[test]
+fn a_policy_that_audits_needs_the_worker_s_file() {
+    let document = br#"{"allow": {"mode": "unrestricted"}, "deny": [], "audit": "metadata"}"#;
+    let document = CanonicalPolicy::from_json(document).unwrap();
+    let digest = document.digest().to_string();
+    for file in [None, Some(std::path::PathBuf::from("/var/log/audit"))] {
+        let mut worker = worker(50);
+        worker.settings.audit_file = file.clone();
+        for prepared in [
+            wire::to_net::Message::PolicyContent(wire::PolicyContent {
+                digest: digest.clone(),
+                canonical: document.canonical_bytes().into_bytes(),
+            }),
+            wire::to_net::Message::PolicyBinding(wire::PolicyBinding {
+                digest: "audited".into(),
+                restrictions: vec![digest.clone()],
+                inspection: true,
+                ..wire::PolicyBinding::default()
+            }),
+        ] {
+            said(&mut worker, prepared);
+        }
+        let served = |mark, policy: &str| {
+            let mut admit = admit(mark);
+            admit.identity.as_mut().unwrap().policy_digest = policy.into();
+            admit
+        };
+        let quiet = served(1, "");
+        let next = wire::AdmissionIdentity {
+            mark: 2,
+            admission: quiet.identity.as_ref().unwrap().admission + 1,
+            policy_digest: "audited".into(),
+            ..quiet.identity.clone().unwrap()
+        };
+        let update = wire::to_net::Message::PolicyTransfer(wire::PolicyTransfer {
+            operation: vec![1],
+            previous: quiet.identity.clone(),
+            next: Some(next),
+            phase: wire::PolicyTransferPhase::Prepare as i32,
+            budget_ms: 100,
+        });
+        said(&mut worker, wire::to_net::Message::Admit(quiet));
+        let answers = said(&mut worker, update);
+        let [wire::from_net::Message::PolicyTransferAck(ack)] = &answers[..] else {
+            panic!("{answers:?}");
+        };
+        let admit = at(15_002, served(3, "audited"));
+        let answers = said(&mut worker, wire::to_net::Message::Admit(admit));
+        if file.is_some() {
+            assert_eq!(ack.error, None);
+            assert!(admitted(&answers), "{answers:?}");
+        } else {
+            let refused = |reason: &str| reason.contains("no audit file");
+            assert!(ack.error.as_deref().is_some_and(refused), "{ack:?}");
+            assert!(
+                matches!(&answers[..], [wire::from_net::Message::AdmitRefused(answer)] if refused(&answer.reason)),
+                "{answers:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn prepared_content_and_a_binding_judge_the_admission_and_a_transfer_replaces_it() {
     let mut worker = worker(50);

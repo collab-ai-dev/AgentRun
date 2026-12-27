@@ -4,6 +4,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use crate::metrics::DnsOutcome;
+
 /// The most aliases a DNS answer is followed through.
 pub const MAX_ALIASES: usize = 16;
 
@@ -95,6 +97,21 @@ impl DnsRefusal {
             DnsRefusal::AnswerDenied => "dns_answer_denied",
             DnsRefusal::AliasDenied => "dns_alias_denied",
             DnsRefusal::Servers => "dns_servers_denied",
+        }
+    }
+
+    /// How a query that ends so is counted.
+    pub(crate) const fn outcome(self) -> DnsOutcome {
+        match self {
+            DnsRefusal::QueryDenied | DnsRefusal::Name => DnsOutcome::QueryRefused,
+            DnsRefusal::AnswerDenied | DnsRefusal::AliasDenied => DnsOutcome::AnswerRefused,
+            DnsRefusal::Servers => DnsOutcome::NoServer,
+            DnsRefusal::Malformed
+            | DnsRefusal::Trailing
+            | DnsRefusal::Question
+            | DnsRefusal::Size
+            | DnsRefusal::Mismatch
+            | DnsRefusal::Chain => DnsOutcome::AnswerInvalid,
         }
     }
 }

@@ -496,7 +496,10 @@ fn a_restart_takes_every_recorded_group_back_under_its_version() {
     std::fs::write(dir.path().join("groups").join("junk.json"), b"{}")
         .unwrap_or_else(|_| unreachable!());
     let again = supervisor(dir.path(), &launches, 2);
+    let recorded = again.recorded().unwrap_or_else(|_| unreachable!());
+    assert_eq!(recorded.len(), 2, "a name that is no group's is none");
     assert_eq!(again.recover(), 2, "the invalid record is skipped");
+    assert!(again.taken_back().iter().all(|id| recorded.contains(id)));
     assert_eq!(again.active(), Some(version(1)));
     assert!(!again.has_place(), "a record says nothing of its process");
     assert_eq!(again.verify(&|_| true).answered, 2);

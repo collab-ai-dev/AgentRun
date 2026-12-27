@@ -19,14 +19,16 @@ use std::time::Duration;
 use agentrun_network_policy::FlowTransport;
 use tokio::io::Interest;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
+use crate::audit::AuditProtocol;
 use crate::flow::Upstream;
 use crate::icmp::{self, EchoRequest, Quote};
 use crate::live::{Marked, Proof};
 use crate::metrics::{FlowDecision, FlowKind, count};
 use crate::places::{FlowRefusal, Place};
 use crate::sys;
-use crate::udp::{self, Shared};
+use crate::udp::{self, CUT, Shared, UNREACHABLE};
 
 /// The most sessions a guest has open at once in one address family. The ping sockets of the
 /// whole host share 65,535 identifiers.
@@ -196,6 +198,9 @@ async fn session(
         transport,
         destination: key.destination,
     });
+    let started = Instant::now();
+    context.allowed(FlowKind::Icmp, |_| {});
+    let ended = |reason| context.ended(AuditProtocol::Icmp, started, reason);
     let mark = admission.mark();
     let upstream = sys::ping_socket(key.destination, mark);
     let upstream = match upstream.and_then(tokio::net::UdpSocket::from_std) {
@@ -205,13 +210,13 @@ async fn session(
                 say_not_permitted();
             }
             tracing::debug!(%error, "a guest's ping has no socket to its destination");
+            ended(Some(UNREACHABLE));
             return;
         }
     };
     if let Some(descriptor) = sys::descriptor_of_udp(&upstream) {
         live.hold_upstream(Marked::new(descriptor, mark));
     }
-    context.allowed(FlowKind::Icmp, |_| {});
     let mark = admission.mark();
     let (source, guest) = (key.destination, key.guest);
     let make = move || sys::icmp_socket(source, guest, mark);
@@ -223,6 +228,7 @@ async fn session(
         }
         Err(error) => {
             tracing::debug!(%error, "a guest's ping has no reply socket");
+            ended(Some(UNREACHABLE));
             return;
         }
     };
@@ -240,12 +246,13 @@ async fn session(
         }
     };
     let mut hops = 0;
-    loop {
+    let moved = &context.course.moved;
+    let reason = loop {
         tokio::select! {
-            () = live.cut().cancelled() => return,
+            () = live.cut().cancelled() => break Some(CUT),
             next = mailbox.recv() => {
                 let Some(request) = next else {
-                    return;
+                    break Some(CUT);
                 };
                 if hops != request.hops
                     && let Err(error) = sys::set_hops(upstream.as_fd(), key.destination, request.hops)
@@ -255,15 +262,20 @@ async fn session(
                 }
                 hops = request.hops;
                 last = (request.header(), request.message.len());
-                if let Err(error) = upstream.send(&request.message).await {
-                    tracing::debug!(%error, "a guest's echo request did not go upstream");
-                    errors(last);
+                match upstream.send(&request.message).await {
+                    Ok(sent) => {
+                        moved.up.fetch_add(sent as u64, Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "a guest's echo request did not go upstream");
+                        errors(last);
+                    }
                 }
             }
             // An error alone (EPOLLERR with nothing to read) is seen only by waiting for it.
             ready = upstream.ready(Interest::READABLE | Interest::ERROR) => {
                 let Ok(ready) = ready else {
-                    return;
+                    break Some(UNREACHABLE);
                 };
                 if ready.is_error() {
                     errors(last);
@@ -280,6 +292,7 @@ async fn session(
                         Ok(((_, from), mut message)) if from.ip() == key.destination => {
                             if icmp::address_reply(&mut message, from.ip(), key.identifier) {
                                 to_guest(&message);
+                                moved.down.fetch_add(message.len() as u64, Ordering::Relaxed);
                             }
                         }
                         Ok(_) => {}
@@ -291,9 +304,10 @@ async fn session(
                     }
                 }
             }
-            () = tokio::time::sleep(IDLE) => return,
+            () = tokio::time::sleep(IDLE) => break None,
         }
-    }
+    };
+    ended(reason);
 }
 
 #[cfg(test)]

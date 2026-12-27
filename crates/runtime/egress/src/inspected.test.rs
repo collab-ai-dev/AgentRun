@@ -3,7 +3,9 @@ use std::sync::atomic::AtomicUsize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 
 use super::*;
-use crate::flow::tests::{Behavior, FakeDns, FakeUpstream, POLICY, flow_context, run};
+use crate::flow::tests::{
+    AUDITED, Behavior, FakeDns, FakeUpstream, POLICY, Trail, flow_context, run, said_of,
+};
 use crate::live::Marked;
 use crate::places::FlowRefusal;
 use crate::support::policy;
@@ -309,6 +311,62 @@ async fn a_server_that_does_not_answer_a_connect_delays_no_refusal_and_is_asked_
     assert_eq!(upstream.connects.lock().len(), 2);
     drop(guest);
     assert_eq!(flow.await.unwrap(), FlowEnd::Http);
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_allowed_request_has_one_end_and_its_connection_has_none() {
+    let trail = Trail::new();
+    let context = |flow, behavior| {
+        let context = flow_context(policy(AUDITED), behavior, "192.0.2.10:80", 8);
+        trail.of(flow, context)
+    };
+    // Two requests and a refused one of a connection, then one that nobody answers.
+    let closing = b"GET /x HTTP/1.1\r\nHost: allowed.test\r\nConnection: close\r\n\r\n";
+    let asked = [GET, DENIED, closing].concat();
+    run(context(1, Behavior::Http), &asked).await;
+    run(context(2, Behavior::Silent), closing).await;
+    // One that waits for its answer as its admission ends.
+    let mut waiting = context(3, Behavior::Scripted);
+    let script: crate::flow::tests::Script = Box::new(|_, mut stream| {
+        Box::pin(async move {
+            head_of(&mut stream).await;
+            std::future::pending::<()>().await;
+        })
+    });
+    Arc::get_mut(&mut waiting.upstream).unwrap().script = Some(script);
+    let cut = waiting.admission.cut.clone();
+    let (client, mut guest) = duplex(4_096);
+    let served = tokio::spawn(waiting.serve_tcp(client, None));
+    guest.write_all(GET).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    cut.cancel();
+    assert_eq!(served.await.unwrap(), FlowEnd::Cut);
+
+    let records = trail.records().await;
+    assert_eq!(
+        said_of(&records, 1),
+        [
+            "decision http allow",
+            "end http 200",
+            "decision http denyresolution_mismatch",
+            "decision http allow",
+            "end http 200",
+        ]
+    );
+    assert_eq!(
+        said_of(&records, 2),
+        ["decision http allow", "end http upstream_unreachable"]
+    );
+    assert_eq!(
+        said_of(&records, 3),
+        ["decision http allow", "end http cut"]
+    );
+    let end = &records[1];
+    assert_eq!(
+        (&end["method"], &end["path"]),
+        (&"GET".into(), &"/x".into())
+    );
+    assert!(end.get("headers").is_none());
 }
 
 /// A kept connection that ends as a request goes out on it: the server reads the request and

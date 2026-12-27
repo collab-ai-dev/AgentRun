@@ -764,6 +764,37 @@ pub fn unacknowledged(_socket: &OwnedFd) -> usize {
     0
 }
 
+/// The datagrams that the kernel dropped because the queue of `socket` was full, since it was made.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub fn dropped(socket: std::os::fd::BorrowedFd<'_>) -> u32 {
+    use nix::libc;
+    use std::os::fd::AsRawFd;
+    /// The words of `SO_MEMINFO`, and the place of the drops among them.
+    const WORDS: usize = 9;
+    const DROPS: usize = 8;
+    let mut words = [0u32; WORDS];
+    let mut length = std::mem::size_of_val(&words) as libc::socklen_t;
+    // SAFETY: the descriptor is open for the call, which writes at most `length` bytes at the
+    // address, the size of the array there.
+    let read = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_MEMINFO,
+            words.as_mut_ptr().cast(),
+            &mut length,
+        )
+    };
+    if read == 0 { words[DROPS] } else { 0 }
+}
+
+/// The datagrams dropped at a full queue: only Linux is asked.
+#[cfg(not(target_os = "linux"))]
+pub fn dropped(_socket: std::os::fd::BorrowedFd<'_>) -> u32 {
+    0
+}
+
 /// Whether the connection of the TCP `socket` is over: a socket without one names no peer.
 pub fn is_over(socket: &OwnedFd) -> bool {
     rustix::net::getpeername(socket).is_err()

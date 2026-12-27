@@ -7,8 +7,68 @@ use agentrun_metrics::{Collection, Counter, Gauge, LabelSet};
 pub enum AuditOutcome {
     /// Appended to the file.
     Written,
-    /// Dropped: the queue was full or the write failed.
-    Dropped,
+    /// Dropped: the queue was full.
+    QueueFull,
+    /// Lost: the file took nothing.
+    WriteFailed,
+}
+
+/// How a TCP connect to a destination that was allowed went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+pub enum ConnectOutcome {
+    Connected,
+    /// The destination answered with a reset.
+    Refused,
+    /// No answer within the bound of a connect.
+    TimedOut,
+    /// No way there, or an ICMP error on it.
+    Unreachable,
+    /// The host has no source port left to this destination.
+    NoPort,
+    Failed,
+}
+
+/// How the relay of a TCP flow ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+pub enum RelayOutcome {
+    /// As its two ends wanted.
+    Whole,
+    /// One end reset its connection.
+    Reset,
+    /// One end took nothing more.
+    Stalled,
+    /// Its admission ended, or a live update denied it.
+    Cut,
+}
+
+/// How a guest's DNS query was answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+pub enum DnsOutcome {
+    /// With a server's answer.
+    Answered,
+    /// Refused: the name is not allowed, or is none.
+    QueryRefused,
+    /// Refused: an address or an alias of the answer is not allowed.
+    AnswerRefused,
+    /// Refused: the answer is not one to the query, or not one that all read alike.
+    AnswerInvalid,
+    /// Refused: no server answered in time.
+    Unanswered,
+    /// Refused: the node may ask none of the network's servers.
+    NoServer,
+}
+
+/// Where the addresses of a name that a flow claimed came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+pub enum LookupOutcome {
+    /// From the cache.
+    Cached,
+    /// From a lookup that another flow had begun.
+    Joined,
+    /// From a server.
+    Resolved,
+    /// From nowhere: no server gave an answer of use.
+    Failed,
 }
 
 /// What a flow was recognized as.
@@ -63,6 +123,18 @@ pub struct EgressMetrics {
     pub flows_total: Counter<FlowLabel, { FlowLabel::CARDINALITY }>,
     /// Denials held back from the log by its bound; every denial is still counted.
     pub denial_log_held_total: Counter,
+    /// Connects to destinations that were allowed, by outcome.
+    pub connects_total: Counter<ConnectOutcome, { ConnectOutcome::CARDINALITY }>,
+    /// Relayed TCP flows that ended, by how.
+    pub relays_total: Counter<RelayOutcome, { RelayOutcome::CARDINALITY }>,
+    /// Guests' DNS queries, by outcome.
+    pub dns_queries_total: Counter<DnsOutcome, { DnsOutcome::CARDINALITY }>,
+    /// Lookups of names that HTTP and TLS flows claimed, by where the answer came from.
+    pub lookups_total: Counter<LookupOutcome, { LookupOutcome::CARDINALITY }>,
+    /// Datagrams that the kernel dropped because the queue of their socket was full.
+    pub udp_receive_drops_total: Counter,
+    /// Admissions that the worker refused.
+    pub admissions_refused_total: Counter,
     /// Admissions served.
     pub admissions: Gauge,
     /// Flows open.
@@ -90,4 +162,22 @@ pub static METRICS: EgressMetrics = EgressMetrics::new();
 /// Counts a flow's decision.
 pub(crate) fn count(kind: FlowKind, decision: FlowDecision) {
     METRICS.flows_total.with(FlowLabel { kind, decision }).inc();
+}
+
+/// Counts how a connect went.
+pub(crate) fn count_connect<T>(result: &std::io::Result<T>) {
+    use std::io::ErrorKind;
+    let outcome = match result {
+        Ok(_) => ConnectOutcome::Connected,
+        Err(error) => match error.kind() {
+            ErrorKind::ConnectionRefused => ConnectOutcome::Refused,
+            ErrorKind::TimedOut => ConnectOutcome::TimedOut,
+            ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable => {
+                ConnectOutcome::Unreachable
+            }
+            ErrorKind::AddrNotAvailable => ConnectOutcome::NoPort,
+            _ => ConnectOutcome::Failed,
+        },
+    };
+    METRICS.connects_total.with(outcome).inc();
 }

@@ -14,6 +14,7 @@
 //! A call reads the table that is served when it comes, and no image is read while the tables are
 //! held: an admission that is made or ended meanwhile, which changes them, waits for no disk.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -26,6 +27,7 @@ use crate::admission::AdmissionKey;
 use crate::export::ExportTables;
 use crate::images::TableImages;
 use crate::nfs::ExportServer;
+use crate::relay::{Broken, Moved};
 use crate::rpc::{RecordReader, denied, parse_call};
 
 /// The calls of one connection in flight.
@@ -102,19 +104,20 @@ pub struct ExportConnection {
 }
 
 impl ExportConnection {
-    /// Serves `client` until it closes, breaks a bound, or the connection is cut.
-    pub async fn serve<C>(self, client: C)
+    /// Serves `client` until it closes, breaks a bound, or the connection is cut, and counts in
+    /// `moved` what it sent and took. The error says how the connection broke.
+    pub async fn serve<C>(self, client: C, moved: &Moved) -> Result<(), Broken>
     where
         C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let cut = self.cut.clone();
         tokio::select! {
-            () = self.run(client) => {}
-            () = cut.cancelled() => {}
+            served = self.run(client, moved) => served,
+            () = cut.cancelled() => Err(Broken::Cut),
         }
     }
 
-    async fn run<C>(self, client: C)
+    async fn run<C>(self, client: C, moved: &Moved) -> Result<(), Broken>
     where
         C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -127,35 +130,36 @@ impl ExportConnection {
         'connection: loop {
             while calls.len() < CALLS_PER_CONNECTION {
                 match records.next_record() {
-                    Ok(Some(record)) => calls.push(self.call(record, &writer)),
+                    Ok(Some(record)) => calls.push(self.call(record, &writer, moved)),
                     Ok(None) => break,
                     Err(_) => break 'connection,
                 }
             }
             tokio::select! {
                 read = reader.read_buf(records.room()), if calls.len() < CALLS_PER_CONNECTION => {
-                    if matches!(read, Ok(0) | Err(_)) {
-                        break;
-                    }
+                    match read {
+                        Ok(count) if count > 0 => moved.up.fetch_add(count as u64, Ordering::Relaxed),
+                        _ => break,
+                    };
                 }
-                Some(taken) = calls.next(), if !calls.is_empty() => {
-                    if !taken {
-                        return;
-                    }
-                }
+                Some(taken) = calls.next(), if !calls.is_empty() => taken?,
             }
         }
         // The calls that were read are answered before the connection ends.
         while let Some(taken) = calls.next().await {
-            if !taken {
-                return;
-            }
+            taken?;
         }
         let _ = writer.lock().await.shutdown().await;
+        Ok(())
     }
 
-    /// Answers one call and writes its reply; answers whether the connection goes on.
-    async fn call<W>(&self, record: Vec<u8>, writer: &tokio::sync::Mutex<W>) -> bool
+    /// Answers one call and writes its reply; the error ends the connection.
+    async fn call<W>(
+        &self,
+        record: Vec<u8>,
+        writer: &tokio::sync::Mutex<W>,
+        moved: &Moved,
+    ) -> Result<(), Broken>
     where
         W: AsyncWrite + Unpin,
     {
@@ -165,7 +169,7 @@ impl ExportConnection {
             Arc::clone(&self.execution_reads).acquire_owned().await,
             Arc::clone(&self.service.reads).acquire_owned().await,
         ) else {
-            return false;
+            return Err(Broken::Reset);
         };
         let (service, key) = (Arc::clone(&self.service), self.key.clone());
         let answered = tokio::task::spawn_blocking(move || {
@@ -178,28 +182,37 @@ impl ExportConnection {
         .await;
         match answered {
             Ok((Some(reply), _execution)) => {
-                write_reply(&mut *writer.lock().await, &reply, REPLY_STALL).await
+                write_reply(&mut *writer.lock().await, &reply, REPLY_STALL, moved).await
             }
-            Ok((None, _)) => true,
-            Err(_) => false,
+            Ok((None, _)) => Ok(()),
+            Err(_) => Err(Broken::Reset),
         }
     }
 }
 
-/// Writes `reply`; answers whether its guest took it. One that takes a part goes on for as long
-/// as the next part takes less than `stall`.
-async fn write_reply<W>(writer: &mut W, reply: &[u8], stall: Duration) -> bool
+/// Writes `reply` to its guest. One that takes a part goes on for as long as the next part takes
+/// less than `stall`.
+async fn write_reply<W>(
+    writer: &mut W,
+    reply: &[u8],
+    stall: Duration,
+    moved: &Moved,
+) -> Result<(), Broken>
 where
     W: AsyncWrite + Unpin,
 {
     let mut left = reply;
     while !left.is_empty() {
         match tokio::time::timeout(stall, writer.write(left)).await {
-            Ok(Ok(written)) if written > 0 => left = &left[written..],
-            _ => return false,
+            Ok(Ok(written)) if written > 0 => {
+                moved.down.fetch_add(written as u64, Ordering::Relaxed);
+                left = &left[written..];
+            }
+            Ok(_) => return Err(Broken::Reset),
+            Err(_) => return Err(Broken::Stalled),
         }
     }
-    true
+    Ok(())
 }
 
 #[cfg(test)]

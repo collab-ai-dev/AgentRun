@@ -21,16 +21,19 @@ use std::time::Duration;
 use agentrun_network_policy::{Audit, DomainName, FlowTransport};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::admission::Admission;
-use crate::audit::{AuditDecision, AuditEvent, AuditLog, AuditProtocol, AuditRecord, AuditSubject};
+use crate::audit::{AuditDecision, AuditEvent, AuditLog, AuditProtocol, AuditRecord};
 use crate::cache::{DnsTransport, Resolution, Resolver};
 use crate::dns::{self, DnsRefusal};
 use crate::exports::ExportConnection;
 use crate::judge::{Denial, Judge, VerifiedName};
 use crate::live::{Dial, LiveFlowGuard, Proof};
-use crate::metrics::{FlowDecision, FlowKind, METRICS, count};
+use crate::metrics::{
+    DnsOutcome, FlowDecision, FlowKind, METRICS, RelayOutcome, count, count_connect,
+};
 use crate::places::{FlowRefusal, Place};
 use crate::recognize::{RECOGNITION_BOUND, Recognition, recognize};
 use crate::relay::{Broken, Moved, STILL, relay};
@@ -127,10 +130,16 @@ pub struct FlowContext<U, T> {
 pub struct Course {
     /// It was recognized as TLS.
     tls: AtomicBool,
+    /// It dialed its destination, which its address allows, before anything else was known of it.
+    dialed: AtomicBool,
+    /// It, or a request on it, was allowed or refused.
+    decided: AtomicBool,
+    /// Its end is to be recorded: it was allowed, and no HTTP request of it.
+    open: AtomicBool,
     /// Its relay began.
     relayed: AtomicBool,
     /// What its relay moved.
-    moved: Moved,
+    pub(crate) moved: Moved,
     /// The answer to one of its HTTP requests broke off.
     pub(crate) broken: Arc<AtomicBool>,
 }
@@ -234,9 +243,10 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
             ),
             None => METRICS.denial_log_held_total.inc(),
         }
+        self.course.decided.store(true, Ordering::Relaxed);
         self.record(AuditEvent::Decision, protocol_of(kind), |record| {
             record.decision = Some(AuditDecision::Deny);
-            record.reason = Some(denial.as_str().to_owned());
+            record.reason = Some(denial.as_str());
             fill(record);
         });
         FlowEnd::Refused(denial)
@@ -259,6 +269,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
                 FlowRefusal::SandboxEchoes => FlowDecision::SandboxEchoes,
             },
         );
+        self.course.decided.store(true, Ordering::Relaxed);
         let binding = self.admission.binding();
         let logged = binding.denial_log.lock().admit(Instant::now());
         let Some(held_back) = logged else {
@@ -274,7 +285,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         );
         self.record(AuditEvent::Decision, protocol_of(kind), |record| {
             record.decision = Some(AuditDecision::Limited);
-            record.reason = Some(denial.as_str().to_owned());
+            record.reason = Some(denial.as_str());
         });
         FlowEnd::Refused(denial)
     }
@@ -282,14 +293,24 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
     /// Counts and audits an allowed flow or request.
     pub(crate) fn allowed(&self, kind: FlowKind, fill: impl FnOnce(&mut AuditRecord)) {
         count(kind, FlowDecision::Allowed);
+        self.course.decided.store(true, Ordering::Relaxed);
+        // A query is over with its decision, and a request has an end of its own.
+        if !matches!(kind, FlowKind::Dns | FlowKind::Http) {
+            self.course.open.store(true, Ordering::Relaxed);
+        }
         self.record(AuditEvent::Decision, protocol_of(kind), |record| {
             record.decision = Some(AuditDecision::Allow);
             fill(record);
         });
     }
 
+    /// Whether the flow's records are kept.
+    pub(crate) fn is_audited(&self) -> bool {
+        self.audit.is_some() && self.admission.binding().judge.policy.audit() != Audit::None
+    }
+
     /// Queues a record where the policy audits; a flow that is not audited builds none.
-    fn record(
+    pub(crate) fn record(
         &self,
         event: AuditEvent,
         protocol: AuditProtocol,
@@ -300,36 +321,76 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         if binding.judge.policy.audit() == Audit::None {
             return;
         }
-        let identity = &binding.identity;
-        let tenant = agentrun_identity::SandboxId::parse(&identity.sandbox_id)
-            .map(|id| id.tenant().as_str().to_owned())
-            .unwrap_or_default();
-        let subject = AuditSubject {
-            sandbox: identity.sandbox_id.clone(),
-            tenant,
-            run: identity.generation,
-            admission: identity.admission,
-            policy: identity.policy_digest.clone(),
-        };
+        let subject = binding.subject.clone();
         let mut record = AuditRecord::new(event, protocol, self.flow, subject, unix_ms());
-        record.ip = Some(self.original.ip().to_string());
+        record.ip = Some(self.original.ip());
         // ICMP has no ports.
         record.port = (protocol != AuditProtocol::Icmp).then_some(self.original.port());
         fill(&mut record);
         audit.record(record);
     }
 
-    /// Audits the end of a relayed flow.
-    fn ended(&self, protocol: AuditProtocol, started: Instant, end: FlowEnd) -> FlowEnd {
-        if let FlowEnd::Relayed { up, down, broken } = end {
-            self.record(AuditEvent::End, protocol, |record| {
-                record.reason = broken.map(|broken| broken.as_str().to_owned());
-                record.bytes_up = Some(up);
-                record.bytes_down = Some(down);
-                record.duration = Some(started.elapsed().as_millis() as u64);
-            });
+    /// Audits the end of a flow or session that was allowed, once.
+    pub(crate) fn ended(
+        &self,
+        protocol: AuditProtocol,
+        started: Instant,
+        reason: Option<&'static str>,
+    ) {
+        if !self.course.open.swap(false, Ordering::Relaxed) {
+            return;
         }
-        end
+        let moved = &self.course.moved;
+        self.record(AuditEvent::End, protocol, |record| {
+            record.reason = reason;
+            record.bytes_up = Some(moved.up.load(Ordering::Relaxed));
+            record.bytes_down = Some(moved.down.load(Ordering::Relaxed));
+            record.duration = Some(started.elapsed().as_millis() as u64);
+        });
+    }
+
+    /// Counts and audits the end `end` of a TCP flow.
+    fn tcp_ended(&self, started: Instant, end: &FlowEnd) {
+        let reason = match end {
+            FlowEnd::Relayed { broken, .. } => {
+                METRICS
+                    .relays_total
+                    .with(match broken {
+                        None => RelayOutcome::Whole,
+                        Some(Broken::Reset) => RelayOutcome::Reset,
+                        Some(Broken::Stalled) => RelayOutcome::Stalled,
+                        Some(Broken::Cut) => RelayOutcome::Cut,
+                    })
+                    .inc();
+                broken.map(Broken::as_str)
+            }
+            FlowEnd::Unreachable => Some("unreachable"),
+            FlowEnd::Cut => Some(Broken::Cut.as_str()),
+            FlowEnd::Refused(_) | FlowEnd::Dns | FlowEnd::Http => None,
+        };
+        // Its destination heard of it, whatever the guest did not say.
+        let course = &self.course;
+        if course.dialed.load(Ordering::Relaxed) && !course.decided.load(Ordering::Relaxed) {
+            self.allowed(FlowKind::Opaque, |_| {});
+        }
+        let protocol = match course.tls.load(Ordering::Relaxed) {
+            true => AuditProtocol::Tls,
+            false => AuditProtocol::Tcp,
+        };
+        self.ended(protocol, started, reason);
+    }
+
+    /// What ends the flow: its admission's end, or a live update that denies it.
+    fn cut(&self) -> &CancellationToken {
+        match &self.live {
+            Some(live) => live.cut(),
+            None => &self.admission.cut,
+        }
+    }
+
+    /// Whether the flow was ended so.
+    pub(crate) fn is_cut(&self) -> bool {
+        self.cut().is_cancelled()
     }
 
     /// How the flow is judged now.
@@ -410,10 +471,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
             Ok(place) => place,
             Err(refusal) => return self.limited(FlowKind::Opaque, refusal),
         };
-        let cut = match &self.live {
-            Some(live) => live.cut().clone(),
-            None => self.admission.cut.clone(),
-        };
+        let cut = self.cut().clone();
         let started = Instant::now();
         let end = tokio::select! {
             end = self.tcp(client) => end,
@@ -422,11 +480,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
                 false => FlowEnd::Cut,
             },
         };
-        let protocol = match self.course.tls.load(Ordering::Relaxed) {
-            true => AuditProtocol::Tls,
-            false => AuditProtocol::Tcp,
-        };
-        let end = self.ended(protocol, started, end);
+        self.tcp_ended(started, &end);
         if let Some(live) = self.live.take() {
             let broken = match &end {
                 FlowEnd::Relayed { broken, .. } => broken.is_some(),
@@ -454,13 +508,11 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
                 service,
                 key: self.admission.key(),
                 execution_reads: Arc::clone(&self.admission.export_reads),
-                cut: self
-                    .live
-                    .as_ref()
-                    .map_or_else(|| self.admission.cut.clone(), |live| live.cut().clone()),
+                cut: self.cut().clone(),
             };
-            connection.serve(client).await;
-            return self.course.relayed(None);
+            self.course.relayed.store(true, Ordering::Relaxed);
+            let served = connection.serve(client, &self.course.moved).await;
+            return self.course.relayed(served.err());
         }
         if let Some(forward) = self.admission.forward_of(original) {
             self.allowed(FlowKind::Forward, |_| {});
@@ -504,12 +556,15 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         let mut early = authorized.is_ok().then(|| {
             let upstream = Arc::clone(&self.upstream);
             self.prove(self.reached());
+            self.course.dialed.store(true, Ordering::Relaxed);
             let dial = self.dial();
             let within = self.settings.connect_timeout();
             Connecting::new(self.admission.tasks.spawn(async move {
-                tokio::time::timeout(within, upstream.connect(original, dial))
+                let connected = tokio::time::timeout(within, upstream.connect(original, dial))
                     .await
-                    .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+                    .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+                count_connect(&connected);
+                connected
             }))
         });
         let inspect = self.settings.inspect_timeout();
@@ -642,7 +697,10 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
                     self.admission.tasks.spawn(async move { Ok(upstream) }),
                 ));
                 match recognition {
-                    Recognition::Tls => self.tls(client, prefix, ready).await,
+                    Recognition::Tls => {
+                        self.course.tls.store(true, Ordering::Relaxed);
+                        self.tls(client, prefix, ready).await
+                    }
                     Recognition::Http => self.http(client, prefix, ready).await,
                     Recognition::Opaque | Recognition::NeedMore => {
                         self.opaque(client, prefix, ready).await
@@ -679,26 +737,20 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         };
         match self.verify_tls(&hello).await {
             Ok(verified) => {
-                let sni = hello.server_name.clone();
-                let ech = hello.ech;
                 // The name is the one the flow proved; the SNI is what its ClientHello said.
-                let proven = (verified.as_ref()).map(|proven| proven.name.as_str().to_owned());
                 self.allowed(FlowKind::Tls, |record| {
-                    record.name = proven;
-                    record.sni = sni;
-                    record.ech = ech.then_some(true);
+                    let proven = verified.as_ref();
+                    record.name = proven.map(|proven| proven.name.as_str().to_owned());
+                    record.sni = hello.server_name;
+                    record.ech = hello.ech.then_some(true);
                 });
                 self.prove(self.verified(verified));
                 self.relay_to(client, early, self.original, prefix).await
             }
-            Err(denial) => {
-                let sni = hello.server_name.clone();
-                let ech = hello.ech;
-                self.refused_of(FlowKind::Tls, denial, |record| {
-                    record.sni = sni;
-                    record.ech = ech.then_some(true);
-                })
-            }
+            Err(denial) => self.refused_of(FlowKind::Tls, denial, |record| {
+                record.sni = hello.server_name;
+                record.ech = hello.ech.then_some(true);
+            }),
         }
     }
 
@@ -739,7 +791,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
             };
             let denial = Denial::Protocol(refusal.reason());
             self.refused_of(FlowKind::Dns, denial, |record| {
-                record.ip = Some(server.ip().to_string());
+                record.ip = Some(server.ip());
                 record.port = Some(server.port());
             });
             false
@@ -781,7 +833,11 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
 
     async fn reach_with(&self, dial: Dial, destination: SocketAddr) -> io::Result<U::Stream> {
         let connect = self.upstream.connect(destination, dial);
-        tokio::time::timeout(self.settings.connect_timeout(), connect).await?
+        let connected = tokio::time::timeout(self.settings.connect_timeout(), connect)
+            .await
+            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+        count_connect(&connected);
+        connected
     }
 
     /// Relays an authorized flow whose upstream connected.
@@ -833,21 +889,22 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
     /// `REFUSED`; `None` for a message that is no query at all.
     pub async fn answer_dns(&self, message: &[u8], udp: bool) -> Option<Vec<u8>> {
         let query = dns::parse_query(message).ok()?;
+        let refused = |reason, outcome| {
+            METRICS.dns_queries_total.with(outcome).inc();
+            self.refused_of(FlowKind::Dns, Denial::Protocol(reason), |record| {
+                record.name = Some(query.question.name.clone());
+            });
+            Some(dns::refused(message, &query))
+        };
         self.ready().await;
         let judge = self.judge();
         let name = match judge.dns_query(&query) {
             Ok(name) => name,
-            Err(refusal) => {
-                self.refused(FlowKind::Dns, Denial::Protocol(refusal.as_str()));
-                return Some(dns::refused(message, &query));
-            }
+            Err(refusal) => return refused(refusal.as_str(), refusal.outcome()),
         };
         let Some(servers) = self.permitted_servers(&judge) else {
-            self.refused(
-                FlowKind::Dns,
-                Denial::Protocol(DnsRefusal::Servers.as_str()),
-            );
-            return Some(dns::refused(message, &query));
+            let refusal = DnsRefusal::Servers;
+            return refused(refusal.as_str(), refusal.outcome());
         };
         let transport = &*self.dns;
         let asked = ask_in_order(
@@ -863,22 +920,18 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         )
         .await;
         let Ok((answer, _server)) = asked else {
-            self.refused(FlowKind::Dns, Denial::Protocol("dns_unanswered"));
-            return Some(dns::refused(message, &query));
+            return refused("dns_unanswered", DnsOutcome::Unanswered);
         };
         match judge.dns_answer(message, &query, &name, answer, udp) {
             Ok(answered) => {
+                METRICS.dns_queries_total.with(DnsOutcome::Answered).inc();
                 self.allowed(FlowKind::Dns, |record| {
-                    let addresses = answered.addresses.iter();
                     record.name = Some(name.as_str().to_owned());
-                    record.answers = Some(addresses.map(IpAddr::to_string).collect());
+                    record.answers = Some(answered.addresses);
                 });
                 Some(answered.message)
             }
-            Err(refusal) => {
-                self.refused(FlowKind::Dns, Denial::Protocol(refusal.as_str()));
-                Some(dns::refused(message, &query))
-            }
+            Err(refusal) => refused(refusal.as_str(), refusal.outcome()),
         }
     }
 }

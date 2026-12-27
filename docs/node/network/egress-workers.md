@@ -323,20 +323,38 @@ A policy's `audit` is `none` (default), `metadata` or `full`.
 |---|---|---|
 | `decision` | `tcp`, `tls` | `decision`, `reason` of a refusal, `ip`, `port`, `name`, the SNI, `ech` where offered |
 | `decision` | `http` | The same, `method`, `path` without the query; at `full` the request's header names |
-| `decision` | `icmp` | `decision`, `reason` of a refusal, `ip`: one a session of pings |
-| `decision` | `dns` | `name`, `ip` of each answer address; a refused DNS server's `ip` and `port` |
+| `decision` | `udp`, `icmp` | `decision`, `reason` of a refusal, `ip`, and `port` for `udp`: one a session |
+| `decision` | `dns` | `decision`, `reason` of a refusal, `name` (also of a refused query), `answers`: the addresses; a refused DNS server's `ip` and `port` |
 | `decision` | Any | `limited` with `reason` `sandbox_flows` or `worker_flows` where the flow got no place, `sandbox_udp_tuples`, `worker_udp_tuples` or `udp_ports` where a UDP session got no source port, `sandbox_dns_queries` where a query was dropped, `sandbox_echoes` where a ping found 8 sessions; as often as the denial log admits, since a guest repeats such a flow as fast as it sends |
-| `end` | `tcp`, `tls` | `bytes_up`, `bytes_down`, `duration` (ms), and `reason` where the relay broke: `reset`, `stalled` or `cut` |
-| `end` | `http` | `method`, `path`, `status` or `reason`, `duration` to the response head |
+| `end` | `tcp`, `tls` | `bytes_up`, `bytes_down`, `duration` (ms), and `reason` where the flow did not end as its two ends wanted: `unreachable`, `reset`, `stalled` or `cut` |
+| `end` | `udp`, `icmp` | `bytes_up`, `bytes_down` (payload), `duration` (ms), and `reason` where the session did not end by its idle time: `unreachable` or `cut` |
+| `end` | `http` | `method`, `path`, `status` or `reason` (`upstream_unreachable`, `upstream_failed`, `http_target`, `reset`, `cut`), `duration` (ms) to the response head |
 
-A `flow` number joins one flow's records; **no record holds a payload**. A flow queues its record in a bounded
-queue (`network.audit.queue_records`, 8,192) by reference and goes on; one thread per worker appends JSON lines
-to `<network.audit.file>.<worker id>` (mode 0600), up to 1,024 records a write, renaming the file to `.1` past
-`network.audit.rotate_mib` (64). A record that finds the queue full is dropped and counted
-(`agentrun_egress_audit_records_total{outcome}`). A node with no audit file refuses a sandbox whose policy
-audits (`unsupported_combination`). Audit requires an inspected binding. A flow that is not audited reads one
-field and builds no record. Exec, file and port operations through owner ingress are not recorded,
-and nothing makes the file tamper-evident.
+A `flow` number joins one flow's records; **no record holds a payload**. Every flow, session and request that was
+allowed has exactly one `end`, however it ends. A flow that its address let connect and that ended before it
+showed what it speaks is recorded as an allowed `tcp` flow: something of it left the host. A DNS query has its
+decision alone.
+
+A flow queues its record in a bounded queue (`network.audit.queue_records`, 8,192) and goes on; the records of an
+admission share its subject, and the text is made by the writer: one thread per worker, which appends JSON lines to
+`<network.audit.file>.<worker id>` (mode 0600), up to 1,024 records a write, renaming the file to `.1` past
+`network.audit.rotate_mib` (64). A record that finds the queue full is dropped, one that the file does not take is
+lost, and each is counted (`agentrun_egress_audit_records_total{outcome}`: `written`, `queue_full`,
+`write_failed`); the log names a file that takes nothing once a minute. Audit requires an inspected binding. A flow
+that is not audited reads one field and builds no record.
+
+A node with no audit file refuses a sandbox whose policy audits, a live update to such a policy, and a node file
+whose default policy audits (`unsupported_combination`); a worker without one refuses such an admission. A sandbox
+that runs keeps its network where the file's setting is taken away.
+
+**Retention.** A worker ends with its group and leaves its two files. The control process looks at them at its
+start and once an hour: of the files whose group is gone it removes those last written more than
+`network.audit.keep_days` (7) ago, then the oldest until those of all groups together take at most
+`network.audit.keep_mib` (4,096). It touches no file of a group that is there, so what these take is bounded by the
+groups times two times `rotate_mib`, and no name that is not `<network.audit.file>.<worker id>` with or without
+`.1`. Whoever needs the records longer collects them before.
+
+Exec, file and port operations through owner ingress are not recorded, and nothing makes the file tamper-evident.
 
 ## Forwards
 

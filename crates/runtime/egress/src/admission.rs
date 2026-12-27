@@ -10,7 +10,7 @@ use agentrun_node_channel::net::v1 as wire;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::audit::DenialLog;
+use crate::audit::{AuditSubject, DenialLog, Subject};
 use crate::exports::{ExportService, READS_PER_EXECUTION};
 use crate::judge::{Judge, socket_of};
 use crate::live::{LiveSockets, SocketTagger};
@@ -151,6 +151,8 @@ impl Budget {
 pub struct Binding {
     /// Who the admission is: its mark is on every socket.
     pub identity: wire::AdmissionIdentity,
+    /// What its audit records say of it.
+    pub subject: Subject,
     /// How its flows are judged.
     pub judge: Judge,
     /// The bound of its denial log.
@@ -160,8 +162,19 @@ pub struct Binding {
 impl Binding {
     /// `identity`, its flows judged by `judge`.
     pub fn new(identity: wire::AdmissionIdentity, judge: Judge) -> Self {
+        let tenant = agentrun_identity::SandboxId::parse(&identity.sandbox_id)
+            .map(|id| id.tenant().as_str().to_owned())
+            .unwrap_or_default();
+        let subject = Subject(Arc::new(AuditSubject {
+            sandbox: identity.sandbox_id.clone(),
+            tenant,
+            run: identity.generation,
+            admission: identity.admission,
+            policy: identity.policy_digest.clone(),
+        }));
         Binding {
             identity,
+            subject,
             judge,
             denial_log: parking_lot::Mutex::new(DenialLog::new(tokio::time::Instant::now())),
         }

@@ -99,6 +99,22 @@ Further control process families, gauges (g), counters (c) and histograms (h):
 | `agentrun_net_wakes_total{outcome}` (`resumed`, `refused`, `unanswered`), `agentrun_net_sdk_closes_total`, `agentrun_net_channel_refusals_total` | Wakes of paused sandboxes asked of the control process, drained closes of SDK routes acknowledged, and network channel connections refused or ended for a broken rule |
 | Process | `events_total{event}` (`invalid_request_id`), `http_requests_total{status_class}` and `http_request_duration_seconds` of the data listener, counted and timed at the answer's head (a session's life is not a request's duration); `log_events_dropped_total` |
 
+## Egress workers
+
+Each worker answers for itself, on the socket beside its management socket; what the control process knows of all of them is
+in its native network families. No label comes from a guest or names a tenant.
+
+| Family | Meaning |
+|---|---|
+| `agentrun_egress_admissions`, `agentrun_egress_admissions_refused_total` | Admissions served, and those the worker refused: its answer names the reason, and the control process logs it |
+| `agentrun_egress_flows_total{kind,decision}`, `agentrun_egress_flows_open`, `agentrun_egress_denial_log_held_total` | Flows, sessions, requests and queries judged, by kind and by what became of them (`allowed`, `denied`, or the limit that had no place); flows open now; refusals that the log's bound held back |
+| `agentrun_egress_connects_total{outcome}` (`connected`, `refused`, `timed_out`, `unreachable`, `no_port`, `failed`) | TCP connects to destinations that were allowed. `no_port`: the host has no source port left to that destination |
+| `agentrun_egress_relays_total{outcome}` (`whole`, `reset`, `stalled`, `cut`) | How the relays of TCP flows ended. `cut`: with their admission, or by a live update |
+| `agentrun_egress_dns_queries_total{outcome}` (`answered`, `query_refused`, `answer_refused`, `answer_invalid`, `unanswered`, `no_server`) | Guests' DNS queries. `unanswered`: no server of the network answered in time; `no_server`: the node may ask none of them |
+| `agentrun_egress_lookups_total{outcome}` (`cached`, `joined`, `resolved`, `failed`) | Names that HTTP and TLS flows claimed, by where their addresses came from |
+| `agentrun_egress_udp_tuples`, `agentrun_egress_udp_ports_leased`, `agentrun_egress_udp_port_shortages_total`, `agentrun_egress_udp_receive_drops_total` | UDP tuples open or cooling, the host's ports they stand on, the times the host had none left for a worker, and the datagrams that the kernel dropped at a full queue |
+| `agentrun_egress_audit_records_total{outcome}` (`written`, `queue_full`, `write_failed`) | Audit records. Any but `written` is lost: alert on it |
+
 ## Remote process
 
 | Family | Meaning |

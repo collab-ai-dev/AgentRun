@@ -38,13 +38,16 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use agentrun_error::{ErrorExt, InternalCode, StatusCode, stack_trace_debug};
 use agentrun_identity::TenantId;
 use agentrun_internal_api::models as internal;
 use agentrun_net::DnsServers;
-use agentrun_network_policy::{CanonicalPolicy, Composition, InspectionProfile, PolicyDigest};
+use agentrun_network_policy::{
+    Audit, CanonicalPolicy, Composition, InspectionProfile, PolicyDigest,
+};
 use ahash::{AHashMap, AHashSet};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -137,6 +140,12 @@ pub enum PolicyError {
         location: Location,
     },
 
+    #[snafu(display("the policy audits, and the node has no network.audit.file"))]
+    Unaudited {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("cannot {what} {}", path.display()))]
     Io {
         what: &'static str,
@@ -179,7 +188,9 @@ impl ErrorExt for PolicyError {
                 StatusCode::Internal(InternalCode::NetworkUnavailable)
             }
             PolicyError::Unbindable { .. } => StatusCode::Internal(InternalCode::InvalidRequest),
-            PolicyError::RefusedServer { .. } => StatusCode::Internal(InternalCode::Unsupported),
+            PolicyError::RefusedServer { .. } | PolicyError::Unaudited { .. } => {
+                StatusCode::Internal(InternalCode::Unsupported)
+            }
             PolicyError::Io { .. } => StatusCode::Internal(InternalCode::StoreFailed),
         }
     }
@@ -663,6 +674,8 @@ struct CatalogInner {
     deny_set: Mutex<[u8; 32]>,
     /// The node's check of a network's DNS servers; none checks only their form.
     server_check: Mutex<Option<ServerCheck>>,
+    /// Whether the node has a file for the records of a policy that audits.
+    audits: AtomicBool,
 }
 
 /// The node's check of a network's DNS servers: against its deny set and the addresses it
@@ -760,6 +773,7 @@ impl PolicyCatalog {
                 swept: Mutex::new((now, now)),
                 deny_set: Mutex::new([0; 32]),
                 server_check: Mutex::new(None),
+                audits: AtomicBool::new(true),
             }),
         }
     }
@@ -774,6 +788,20 @@ impl PolicyCatalog {
     /// before anything is kept.
     pub fn set_server_check(&self, check: ServerCheck) {
         *self.inner.server_check.lock() = Some(check);
+    }
+
+    /// States whether the node has an audit file: without one no network is bound whose policy
+    /// audits.
+    pub fn set_audits(&self, audits: bool) {
+        self.inner.audits.store(audits, Ordering::Relaxed);
+    }
+
+    /// Refuses a `composition` whose records the node has no file for.
+    fn check_audit(&self, composition: &Composition) -> Result<()> {
+        if composition.audit() != Audit::None && !self.inner.audits.load(Ordering::Relaxed) {
+            return UnauditedSnafu.fail();
+        }
+        Ok(())
     }
 
     /// A network's DNS servers, checked by the node's check where it states one.
@@ -1362,6 +1390,7 @@ impl PolicyCatalog {
         composition
             .check_profile(profile)
             .map_err(|error| PolicyError::unbindable(error.to_string()))?;
+        self.check_audit(&composition)?;
         restrictions.extend(composition.inline().cloned());
         restrictions.extend(composition.ceiling().cloned());
         Ok(self.hold(restrictions, grants, profile, dns))
@@ -1390,6 +1419,7 @@ impl PolicyCatalog {
         composition
             .check_profile(profile)
             .map_err(|error| PolicyError::unbindable(error.to_string()))?;
+        self.check_audit(&composition)?;
         Ok(self.hold(inline.into_iter().collect(), None, profile, dns))
     }
 
