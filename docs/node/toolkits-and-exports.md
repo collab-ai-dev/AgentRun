@@ -146,15 +146,29 @@ of each tree: `0x7362786d6e740001` for `/mounts` and `0x7362786578700002` for `/
 0. A file's ID is `((entry index + 1) << 32) | inode number`, and a tree root's is 1. A tree root lists `.`, `..` and its
 entries with cookies 1, 2 and each entry's index plus 3; an image's directory gives each entry the cookie of the position, in
 the directory's data, of the entry after it, and a directory that omits `.` lists it last, at the position of its size. So
-file IDs, attributes and listing cookies are functions of the image. Bounds: a call record of at most 8 KiB, a `READ` of at
+file IDs, attributes and listing cookies are functions of the image.
+
+A tree root's attributes follow from the number *n* of its entries: *n* + 2 links, a size of 4,096 × (*n* + 1), and *n* seconds
+for each of its times. A guest's kernel keeps a directory's listing until these change, so it lists `/exports` again after an
+export came, at its next check of the attributes (30 to 60 s; a name it never saw is looked up at once). The number is enough as
+a version because no entry leaves a table. Every answer about a root states the same attributes, that for the `..` of an image too.
+
+Bounds: a call record of at most 8 KiB, a `READ` of at
 most 1 MiB (the mounts' `rsize`), a reply of at most 1 MiB + 4,096 bytes. `FSINFO` answers the properties `LINK`, `SYMLINK`
 and `HOMOGENEOUS`; the MOUNT program serves `NULL`, `MNT`, `UMNT`, `UMNTALL` and `EXPORT`. **Two nodes with the same image answer the same handles**, so a guest's open
 files, mappings and listings stay valid across a pause, a resume and a move. Each connection has at most 4 requests
 in flight; reads run on the blocking pool, 4 in the process. An execution has at most 2 requests that read or whose
 reply is not written to its guest yet, so a guest that takes no reply holds up its own reads and no other guest's, and at
-most 2 replies of it (1 MiB each) exist. The requests and their replies end with their connection. The connection sets `TCP_NODELAY`,
+most 2 replies of it (1 MiB each) exist. A connection whose guest takes nothing of a reply for 30 s ends, and its requests and
+their replies with it; a client that lives connects again and repeats them. The connection sets `TCP_NODELAY`,
 and each reply leaves with its record marker in one vectored write: a marker sent alone is a small segment the host
 holds until the guest acknowledges the one before, and a guest delays that acknowledgement.
+
+**What a request costs.** A request reads the table that is served when it comes. No image is read while the tables are held, nor
+opened when the control process hands it over: an admission that begins, changes or ends beside a slow disk waits for none of it,
+and neither do the worker's flows. A `LOOKUP` halves the directory's sorted blocks (some ten reads of 4 KiB in a directory of
+65,536 names, no allocation), a listing begins at the block that its cookie names and ends when the reply is full, and a `READ`
+goes from the image to its place in the reply, whose size is that of what the file holds.
 
 ## Captures, restores and moves
 

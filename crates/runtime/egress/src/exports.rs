@@ -7,10 +7,15 @@
 //! or whose reply is not written yet: a guest that takes no reply holds up its own reads and
 //! nobody else's, and no more than 2 replies of it exist. A reply leaves with its record marker
 //! in one write; replies leave in the order they are ready, which RPC over TCP allows (the xid
-//! pairs them). A record past its bound ends the connection, as does the admission's retirement;
-//! the calls and their replies end with it.
+//! pairs them). A connection whose guest takes nothing of a reply for 30 s ends, as does one with
+//! a record past its bound, and as every one does at the admission's retirement; the calls and
+//! their replies end with it. The guest's client connects again and repeats what it asked.
+//!
+//! A call reads the table that is served when it comes, and no image is read while the tables are
+//! held: an admission that is made or ended meanwhile, which changes them, waits for no disk.
 
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -30,8 +35,8 @@ pub const READS_PER_PROCESS: usize = 4;
 /// The calls of one execution that read, or whose reply its guest did not take yet.
 pub const READS_PER_EXECUTION: usize = 2;
 
-/// The bytes one socket read takes.
-const READ_BYTES: usize = 16 * 1024;
+/// How long a guest may take nothing of a reply before its connection ends.
+pub const REPLY_STALL: Duration = Duration::from_secs(30);
 
 /// The worker's export server: the tables, and the bound of the process's reads.
 #[derive(Debug)]
@@ -75,9 +80,8 @@ impl ExportService {
     pub fn answer(&self, key: &AdmissionKey, record: &[u8]) -> Option<Vec<u8>> {
         match parse_call(record) {
             Ok(call) => {
-                let tables = self.read();
-                let images = TableImages::new(&tables);
-                Some(ExportServer::new(&tables, key, &images).dispatch(&call))
+                let table = self.read().table(key);
+                Some(ExportServer::new(&table, &TableImages::new(&table)).dispatch(&call))
             }
             Err(refusal) => denied(refusal),
         }
@@ -120,7 +124,6 @@ impl ExportConnection {
         // socket.
         let mut calls = FuturesUnordered::new();
         let mut records = RecordReader::default();
-        let mut buffer = vec![0u8; READ_BYTES];
         'connection: loop {
             while calls.len() < CALLS_PER_CONNECTION {
                 match records.next_record() {
@@ -130,22 +133,29 @@ impl ExportConnection {
                 }
             }
             tokio::select! {
-                read = reader.read(&mut buffer), if calls.len() < CALLS_PER_CONNECTION => {
-                    match read {
-                        Ok(0) | Err(_) => break,
-                        Ok(read) => records.push(&buffer[..read]),
+                read = reader.read_buf(records.room()), if calls.len() < CALLS_PER_CONNECTION => {
+                    if matches!(read, Ok(0) | Err(_)) {
+                        break;
                     }
                 }
-                Some(()) = calls.next(), if !calls.is_empty() => {}
+                Some(taken) = calls.next(), if !calls.is_empty() => {
+                    if !taken {
+                        return;
+                    }
+                }
             }
         }
         // The calls that were read are answered before the connection ends.
-        while calls.next().await.is_some() {}
+        while let Some(taken) = calls.next().await {
+            if !taken {
+                return;
+            }
+        }
         let _ = writer.lock().await.shutdown().await;
     }
 
-    /// Answers one call and writes its reply.
-    async fn call<W>(&self, record: Vec<u8>, writer: &tokio::sync::Mutex<W>)
+    /// Answers one call and writes its reply; answers whether the connection goes on.
+    async fn call<W>(&self, record: Vec<u8>, writer: &tokio::sync::Mutex<W>) -> bool
     where
         W: AsyncWrite + Unpin,
     {
@@ -155,7 +165,7 @@ impl ExportConnection {
             Arc::clone(&self.execution_reads).acquire_owned().await,
             Arc::clone(&self.service.reads).acquire_owned().await,
         ) else {
-            return;
+            return false;
         };
         let (service, key) = (Arc::clone(&self.service), self.key.clone());
         let answered = tokio::task::spawn_blocking(move || {
@@ -166,10 +176,30 @@ impl ExportConnection {
             (reply, execution)
         })
         .await;
-        if let Ok((Some(reply), _execution)) = answered {
-            let _ = writer.lock().await.write_all(&reply).await;
+        match answered {
+            Ok((Some(reply), _execution)) => {
+                write_reply(&mut *writer.lock().await, &reply, REPLY_STALL).await
+            }
+            Ok((None, _)) => true,
+            Err(_) => false,
         }
     }
+}
+
+/// Writes `reply`; answers whether its guest took it. One that takes a part goes on for as long
+/// as the next part takes less than `stall`.
+async fn write_reply<W>(writer: &mut W, reply: &[u8], stall: Duration) -> bool
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut left = reply;
+    while !left.is_empty() {
+        match tokio::time::timeout(stall, writer.write(left)).await {
+            Ok(Ok(written)) if written > 0 => left = &left[written..],
+            _ => return false,
+        }
+    }
+    true
 }
 
 #[cfg(test)]

@@ -8,16 +8,15 @@
 //! lists it last, at the position of its size. The `..` of an image's root is its tree's root.
 //! So file IDs, attributes and listing cookies are functions of the image.
 
-use std::sync::Arc;
-
 use crate::erofs::{
     BLOCK_SIZE, DirEntry, Erofs, Inode, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFREG,
     S_IFSOCK,
 };
-use crate::export::{Bytes, ExportEntry, ExportTables, Handle};
+use crate::export::{Bytes, ExportEntry, ExportTable, Handle, Tree};
 use crate::nfs::{
     ACCESS, FSINFO, FSSTAT, GETATTR, ImageFiles, LOOKUP, MAX_NAME, MAX_READ, NfsStatus, PATHCONF,
-    READ, READDIR, READDIRPLUS, READLINK, fsinfo_body, pathconf_body, root_attributes,
+    READ, READDIR, READDIRPLUS, READLINK, fsinfo_body, listing_arguments, pathconf_body,
+    root_attributes,
 };
 use crate::rpc::{AuthSys, Xdr, XdrOut};
 
@@ -37,21 +36,24 @@ const LISTING_FIXED: usize = 4 + 84 + 8 + 8;
 /// The images of an export table, read for the guest's calls.
 #[derive(Clone, Copy, Debug)]
 pub struct TableImages<'a> {
-    tables: &'a ExportTables,
+    table: &'a ExportTable,
 }
 
 impl<'a> TableImages<'a> {
-    /// The images `tables` holds.
-    pub fn new(tables: &'a ExportTables) -> Self {
-        TableImages { tables }
+    /// The images `table` names.
+    pub fn new(table: &'a ExportTable) -> Self {
+        TableImages { table }
     }
 
-    fn image(&self, entry: &ExportEntry) -> Result<Arc<Erofs<Bytes>>, NfsStatus> {
-        match self.tables.image(&entry.digest).map(|image| &image.reader) {
-            Some(Ok(reader)) => Ok(Arc::clone(reader)),
-            Some(Err(_)) => Err(NfsStatus::Io),
-            None => Err(NfsStatus::Stale),
-        }
+    fn image(&self, entry: &ExportEntry) -> Result<&'a Erofs<Bytes>, NfsStatus> {
+        let image = self.table.image(entry).ok_or(NfsStatus::Stale)?;
+        image.reader().map_err(|_| NfsStatus::Io)
+    }
+
+    /// The attributes of the root of `tree`, behind the word that says they are there.
+    fn post_op_root(&self, out: &mut XdrOut, tree: Tree) {
+        out.u32(1);
+        root_attributes(out, tree, self.table.count(tree));
     }
 }
 
@@ -127,54 +129,60 @@ fn permitted(inode: &Inode, auth: &AuthSys) -> u16 {
     }
 }
 
-/// One entry of a listing: its name, file ID, node and cookie.
-struct Listed {
-    name: Vec<u8>,
-    file_id: u64,
-    /// The node, or `None` for the tree's root.
-    nid: Option<u64>,
-    cookie: u64,
+/// A listing as it is written.
+struct Page<'a> {
+    images: TableImages<'a>,
+    image: &'a Erofs<Bytes>,
+    entry: &'a ExportEntry,
+    /// Whether the listed directory is the image's root, whose `..` is its tree's.
+    at_root: bool,
+    plus: bool,
+    budget: usize,
+    used: usize,
+    written: usize,
+}
+
+impl Page<'_> {
+    /// Writes `found` where the page has room for it; answers whether it had.
+    fn add(&mut self, out: &mut XdrOut, found: &DirEntry<'_>) -> bool {
+        let mut cost = ENTRY_OVERHEAD + found.name.len().next_multiple_of(4);
+        if self.plus {
+            cost += PLUS_OVERHEAD;
+        }
+        if self.used + cost > self.budget {
+            return false;
+        }
+        self.used += cost;
+        self.written += 1;
+        let tree = self.entry.tree;
+        let handle = if self.at_root && found.name == b".." {
+            Handle::Root(tree)
+        } else {
+            handle_of(self.entry, found.nid)
+        };
+        out.u32(1)
+            .u64(handle.file_id())
+            .opaque(found.name)
+            .u64(found.next);
+        if !self.plus {
+            return true;
+        }
+        match handle {
+            Handle::Root(_) => self.images.post_op_root(out, tree),
+            Handle::File { inode, .. } => match self.image.inode(inode) {
+                Ok(inode) => post_op(out, self.entry, &inode),
+                Err(_) => {
+                    out.u32(0).u32(0);
+                    return true;
+                }
+            },
+        }
+        out.u32(1).opaque(&handle.encode());
+        true
+    }
 }
 
 impl TableImages<'_> {
-    fn listing(
-        &self,
-        image: &Erofs<Bytes>,
-        entry: &ExportEntry,
-        dir: &Inode,
-    ) -> Result<Vec<Listed>, NfsStatus> {
-        let mut entries: Vec<DirEntry> = image.read_dir(dir).map_err(io)?;
-        entries.sort_by_key(|entry| entry.position);
-        if !entries.iter().any(|entry| entry.name == b".") {
-            entries.push(DirEntry {
-                name: b".".to_vec(),
-                nid: dir.nid,
-                position: dir.size,
-            });
-        }
-        let at_root = dir.nid == image.root_nid();
-        let mut listed = Vec::with_capacity(entries.len());
-        for (i, found) in entries.iter().enumerate() {
-            let cookie = match entries.get(i + 1) {
-                Some(next) => next.position,
-                None if found.position >= dir.size => dir.size + 1,
-                None => dir.size,
-            };
-            let (file_id, nid) = if at_root && found.name == b".." {
-                (Handle::Root(entry.tree).file_id(), None)
-            } else {
-                (handle_of(entry, found.nid).file_id(), Some(found.nid))
-            };
-            listed.push(Listed {
-                name: found.name.clone(),
-                file_id,
-                nid,
-                cookie,
-            });
-        }
-        Ok(listed)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn readdir(
         &self,
@@ -184,74 +192,45 @@ impl TableImages<'_> {
         auth: &AuthSys,
         arguments: &mut Xdr<'_>,
         plus: bool,
-    ) -> Result<Vec<u8>, NfsStatus> {
-        let (Some(cookie), Some(_verifier)) = (arguments.u64(), arguments.u64()) else {
-            return Err(NfsStatus::Inval);
-        };
-        let count = if plus {
-            let (Some(_dircount), Some(maxcount)) = (arguments.u32(), arguments.u32()) else {
-                return Err(NfsStatus::Inval);
-            };
-            maxcount
-        } else {
-            arguments.u32().ok_or(NfsStatus::Inval)?
-        };
+        out: &mut XdrOut,
+    ) -> Result<(), NfsStatus> {
+        let (cookie, budget) = listing_arguments(plus, arguments)?;
         if !dir.is_dir() {
             return Err(NfsStatus::NotDir);
         }
         if permitted(dir, auth) & 0o4 == 0 {
             return Err(NfsStatus::Access);
         }
-        let budget = (count as usize).min(MAX_READ as usize);
-        let listing = self.listing(image, entry, dir)?;
-        let mut out = XdrOut::default();
-        post_op(&mut out, entry, dir);
+        post_op(out, entry, dir);
         out.u64(0);
-        let mut used = LISTING_FIXED;
-        let mut written = 0usize;
-        let mut eof = true;
-        for listed in listing
-            .iter()
-            .filter(|listed| cookie == 0 || listed.cookie > cookie)
-        {
-            let mut cost = ENTRY_OVERHEAD + listed.name.len().next_multiple_of(4);
-            if plus {
-                cost += PLUS_OVERHEAD;
-            }
-            if used + cost > budget {
-                eof = false;
-                break;
-            }
-            used += cost;
-            written += 1;
-            out.u32(1)
-                .u64(listed.file_id)
-                .opaque(&listed.name)
-                .u64(listed.cookie);
-            if plus {
-                match listed.nid {
-                    Some(nid) => match image.inode(nid) {
-                        Ok(inode) => {
-                            post_op(&mut out, entry, &inode);
-                            out.u32(1).opaque(&handle_of(entry, nid).encode());
-                        }
-                        Err(_) => {
-                            out.u32(0).u32(0);
-                        }
-                    },
-                    None => {
-                        out.u32(1);
-                        root_attributes(&mut out, entry.tree);
-                        out.u32(1).opaque(&Handle::Root(entry.tree).encode());
-                    }
-                }
-            }
+        let mut page = Page {
+            images: *self,
+            image,
+            entry,
+            at_root: dir.nid == image.root_nid(),
+            plus,
+            budget,
+            used: LISTING_FIXED,
+            written: 0,
+        };
+        let mut eof = image
+            .list(dir, cookie, |found| page.add(out, &found))
+            .map_err(io)?;
+        // The cookie of a `.` that the directory omits is past its size.
+        if eof && cookie <= dir.size && image.lookup(dir, b".").map_err(io)?.is_none() {
+            let itself = DirEntry {
+                name: b".",
+                nid: dir.nid,
+                position: dir.size,
+                next: dir.size + 1,
+            };
+            eof = page.add(out, &itself);
         }
-        if written == 0 && !eof {
+        if page.written == 0 && !eof {
             return Err(NfsStatus::TooSmall);
         }
         out.u32(0).u32(u32::from(eof));
-        Ok(out.into_bytes())
+        Ok(())
     }
 
     fn lookup(
@@ -261,7 +240,8 @@ impl TableImages<'_> {
         dir: &Inode,
         auth: &AuthSys,
         arguments: &mut Xdr<'_>,
-    ) -> Result<Vec<u8>, NfsStatus> {
+        out: &mut XdrOut,
+    ) -> Result<(), NfsStatus> {
         let name = arguments.opaque(MAX_NAME).ok_or(NfsStatus::NameTooLong)?;
         if !dir.is_dir() {
             return Err(NfsStatus::NotDir);
@@ -269,12 +249,11 @@ impl TableImages<'_> {
         if permitted(dir, auth) & 0o1 == 0 {
             return Err(NfsStatus::Access);
         }
-        let mut out = XdrOut::default();
         if name == b".." && dir.nid == image.root_nid() {
-            out.opaque(&Handle::Root(entry.tree).encode()).u32(1);
-            root_attributes(&mut out, entry.tree);
-            post_op(&mut out, entry, dir);
-            return Ok(out.into_bytes());
+            out.opaque(&Handle::Root(entry.tree).encode());
+            self.post_op_root(out, entry.tree);
+            post_op(out, entry, dir);
+            return Ok(());
         }
         let nid = if name == b"." {
             dir.nid
@@ -286,9 +265,9 @@ impl TableImages<'_> {
         };
         let found = image.inode(nid).map_err(io)?;
         out.opaque(&handle_of(entry, nid).encode());
-        post_op(&mut out, entry, &found);
-        post_op(&mut out, entry, dir);
-        Ok(out.into_bytes())
+        post_op(out, entry, &found);
+        post_op(out, entry, dir);
+        Ok(())
     }
 
     fn read(
@@ -298,7 +277,8 @@ impl TableImages<'_> {
         inode: &Inode,
         auth: &AuthSys,
         arguments: &mut Xdr<'_>,
-    ) -> Result<Vec<u8>, NfsStatus> {
+        out: &mut XdrOut,
+    ) -> Result<(), NfsStatus> {
         let (Some(offset), Some(count)) = (arguments.u64(), arguments.u32()) else {
             return Err(NfsStatus::Inval);
         };
@@ -312,15 +292,16 @@ impl TableImages<'_> {
         if auth.uid != inode.uid && permitted(inode, auth) & 0o5 == 0 {
             return Err(NfsStatus::Access);
         }
-        let count = count.min(MAX_READ) as usize;
-        let mut data = vec![0u8; count];
-        let read = image.read(inode, offset, &mut data).map_err(io)?;
-        data.truncate(read);
-        let eof = offset.saturating_add(read as u64) >= inode.size;
-        let mut out = XdrOut::default();
-        post_op(&mut out, entry, inode);
-        out.u32(read as u32).u32(u32::from(eof)).opaque(&data);
-        Ok(out.into_bytes())
+        let left = inode.size.saturating_sub(offset);
+        // At most 1 MiB.
+        let count = u64::from(count.min(MAX_READ)).min(left) as u32;
+        post_op(out, entry, inode);
+        out.u32(count).u32(u32::from(u64::from(count) == left));
+        // The data goes from the image to its place in the reply.
+        out.opaque_with(count as usize, |data| {
+            image.read(inode, offset, data).map(|_read| ())
+        })
+        .map_err(io)
     }
 }
 
@@ -329,12 +310,10 @@ impl ImageFiles for TableImages<'_> {
         Ok(self.image(entry)?.root_nid())
     }
 
-    fn attributes(&self, entry: &ExportEntry, nid: u64) -> Result<Vec<u8>, NfsStatus> {
-        let image = self.image(entry)?;
-        let inode = image.inode(nid).map_err(io)?;
-        let mut out = XdrOut::default();
-        attributes(&mut out, entry, &inode);
-        Ok(out.into_bytes())
+    fn attributes(&self, entry: &ExportEntry, nid: u64, out: &mut XdrOut) -> Result<(), NfsStatus> {
+        let inode = self.image(entry)?.inode(nid).map_err(io)?;
+        attributes(out, entry, &inode);
+        Ok(())
     }
 
     fn call(
@@ -344,14 +323,14 @@ impl ImageFiles for TableImages<'_> {
         nid: u64,
         arguments: &mut Xdr<'_>,
         auth: &AuthSys,
-    ) -> Result<Vec<u8>, NfsStatus> {
+        out: &mut XdrOut,
+    ) -> Result<(), NfsStatus> {
         let image = self.image(entry)?;
         // A node the image does not hold is a handle no server of this image gave.
         let inode = image.inode(nid).map_err(|_| NfsStatus::Stale)?;
-        let mut out = XdrOut::default();
         match procedure {
-            GETATTR => attributes(&mut out, entry, &inode),
-            LOOKUP => return self.lookup(&image, entry, &inode, auth, arguments),
+            GETATTR => attributes(out, entry, &inode),
+            LOOKUP => return self.lookup(image, entry, &inode, auth, arguments, out),
             ACCESS => {
                 let asked = arguments.u32().ok_or(NfsStatus::Inval)?;
                 let bits = permitted(&inode, auth);
@@ -366,7 +345,7 @@ impl ImageFiles for TableImages<'_> {
                         ACCESS_EXECUTE
                     };
                 }
-                post_op(&mut out, entry, &inode);
+                post_op(out, entry, &inode);
                 out.u32(asked & granted);
             }
             READLINK => {
@@ -374,15 +353,15 @@ impl ImageFiles for TableImages<'_> {
                     return Err(NfsStatus::Inval);
                 }
                 let target = image.read_link(&inode).map_err(io)?;
-                post_op(&mut out, entry, &inode);
+                post_op(out, entry, &inode);
                 out.opaque(&target);
             }
-            READ => return self.read(&image, entry, &inode, auth, arguments),
-            READDIR => return self.readdir(&image, entry, &inode, auth, arguments, false),
-            READDIRPLUS => return self.readdir(&image, entry, &inode, auth, arguments, true),
+            READ => return self.read(image, entry, &inode, auth, arguments, out),
+            READDIR => return self.readdir(image, entry, &inode, auth, arguments, false, out),
+            READDIRPLUS => return self.readdir(image, entry, &inode, auth, arguments, true, out),
             FSSTAT => {
                 let sb = image.superblock();
-                post_op(&mut out, entry, &inode);
+                post_op(out, entry, &inode);
                 out.u64(sb.blocks * BLOCK_SIZE)
                     .u64(0)
                     .u64(0)
@@ -392,16 +371,16 @@ impl ImageFiles for TableImages<'_> {
                     .u32(0);
             }
             FSINFO => {
-                post_op(&mut out, entry, &inode);
-                fsinfo_body(&mut out);
+                post_op(out, entry, &inode);
+                fsinfo_body(out);
             }
             PATHCONF => {
-                post_op(&mut out, entry, &inode);
-                pathconf_body(&mut out);
+                post_op(out, entry, &inode);
+                pathconf_body(out);
             }
             _ => return Err(NfsStatus::NotSupp),
         }
-        Ok(out.into_bytes())
+        Ok(())
     }
 }
 

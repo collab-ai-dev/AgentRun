@@ -1,4 +1,5 @@
 use super::*;
+use crate::admission::AdmissionKey;
 use crate::export::ExportTables;
 use crate::rpc::tests::call;
 use crate::rpc::{XdrOut, parse_call};
@@ -49,9 +50,12 @@ impl ImageFiles for Fixed {
         inode: u64,
         _arguments: &mut Xdr<'_>,
         _auth: &AuthSys,
-    ) -> Result<Vec<u8>, NfsStatus> {
+        out: &mut XdrOut,
+    ) -> Result<(), NfsStatus> {
+        // What a failure wrote is not in the reply.
+        out.u32(0xab);
         if procedure == GETATTR && inode == 36 {
-            Ok(vec![0xab])
+            Ok(())
         } else {
             Err(NfsStatus::NoEnt)
         }
@@ -65,9 +69,8 @@ fn body(reply: &[u8]) -> (u32, Vec<u8>) {
 }
 
 fn dispatch(program: u32, version: u32, procedure: u32, arguments: &[u8]) -> (u32, Vec<u8>) {
-    let tables = tables();
-    let key = key();
-    let server = ExportServer::new(&tables, &key, &Fixed);
+    let table = tables().table(&key());
+    let server = ExportServer::new(&table, &Fixed);
     let record = call(1, program, version, procedure, arguments);
     body(&server.dispatch(&parse_call(&record).unwrap()))
 }
@@ -173,7 +176,9 @@ fn file_handles_go_to_the_image_and_stale_ones_are_refused() {
         inode: 36,
     };
     let (_, reply) = dispatch(NFS_PROGRAM, VERSION, GETATTR, &handle_args(&file, &[]));
-    assert_eq!(reply, vec![0, 0, 0, 0, 0xab]);
+    assert_eq!(reply, vec![0, 0, 0, 0, 0, 0, 0, 0xab]);
+    let (_, refused) = dispatch(NFS_PROGRAM, VERSION, ACCESS, &handle_args(&file, &[]));
+    assert_eq!(refused, vec![0, 0, 0, 2, 0, 0, 0, 0]);
     let stale = Handle::File {
         index: 2,
         digest_prefix: [5; 16],

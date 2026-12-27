@@ -17,16 +17,29 @@ fn walk(image: &Erofs<Vec<u8>>, path: &str) -> Inode {
     inode
 }
 
+/// An entry of a directory: its name, node, position and the position after it.
+pub(crate) type Listed = (Vec<u8>, u64, u64, u64);
+
+/// Every entry of directory `inode`.
+pub(crate) fn entries<S: ImageBytes>(image: &Erofs<S>, inode: &Inode) -> io::Result<Vec<Listed>> {
+    let mut entries = Vec::new();
+    let ended = image.list(inode, 0, |entry| {
+        entries.push((entry.name.to_vec(), entry.nid, entry.position, entry.next));
+        true
+    })?;
+    assert!(ended);
+    Ok(entries)
+}
+
 #[test]
 fn a_toolkit_image_reads_its_tree() {
     let image = open();
     let root = image.inode(image.root_nid()).unwrap();
     assert!(root.is_dir());
-    let names: Vec<Vec<u8>> = image
-        .read_dir(&root)
+    let names: Vec<Vec<u8>> = entries(&image, &root)
         .unwrap()
         .into_iter()
-        .map(|entry| entry.name)
+        .map(|entry| entry.0)
         .collect();
     for name in [&b"."[..], b"..", b"bin", b"data", b"lib", b"many"] {
         assert!(names.contains(&name.to_vec()), "{names:?}");
@@ -63,13 +76,15 @@ fn a_read_crosses_blocks_and_stops_at_the_end() {
 fn a_large_directory_spans_blocks_with_rising_positions() {
     let image = open();
     let many = walk(&image, "many");
-    let entries = image.read_dir(&many).unwrap();
+    let entries = entries(&image, &many).unwrap();
     assert_eq!(entries.len(), 402);
     assert!(many.size > BLOCK_SIZE);
     for pair in entries.windows(2) {
-        assert!(pair[0].position < pair[1].position);
+        assert!(pair[0].2 < pair[1].2);
+        assert_eq!(pair[0].3, pair[1].2, "the next entry's position");
     }
-    assert!(entries.iter().any(|entry| entry.position >= BLOCK_SIZE));
+    assert_eq!(entries[401].3, many.size);
+    assert!(entries.iter().any(|entry| entry.2 >= BLOCK_SIZE));
     assert!(image.lookup(&many, b"file-0399").unwrap().is_some());
     assert!(image.lookup(&many, b"file-0400").unwrap().is_none());
 }
@@ -92,4 +107,158 @@ fn a_damaged_image_refuses_rather_than_reading_past_itself() {
 
     let short = sample_toolkit()[..8_192].to_vec();
     assert!(Erofs::open(short).is_err());
+}
+
+/// An image of one directory with `names`, which are sorted: its root, whose blocks begin at
+/// block 2. The node of a name is its place among them plus 100.
+fn directory(names: &[Vec<u8>]) -> Vec<u8> {
+    let mut blocks: Vec<Vec<u8>> = Vec::new();
+    let mut rest = names;
+    let mut nid = 100u64;
+    while !rest.is_empty() {
+        let mut bytes = 0;
+        let count = rest
+            .iter()
+            .take_while(|name| {
+                bytes += name.len() + DIRENT_BYTES as usize;
+                bytes <= BLOCK_BYTES
+            })
+            .count();
+        let mut block = Vec::with_capacity(BLOCK_BYTES);
+        let mut name_at = count * DIRENT_BYTES as usize;
+        for name in &rest[..count] {
+            block.extend(nid.to_le_bytes());
+            block.extend((name_at as u16).to_le_bytes());
+            block.extend([0, 0]);
+            name_at += name.len();
+            nid += 1;
+        }
+        block.extend(rest[..count].concat());
+        blocks.push(block);
+        rest = &rest[count..];
+    }
+    let size = (blocks.len() - 1) * BLOCK_BYTES + blocks[blocks.len() - 1].len();
+    let mut image = vec![0u8; 2 * BLOCK_BYTES];
+    let mut put = |at: usize, bytes: &[u8]| image[at..at + bytes.len()].copy_from_slice(bytes);
+    put(1_024, &MAGIC.to_le_bytes());
+    put(1_024 + 12, &[12]);
+    put(1_024 + 36, &((blocks.len() + 2) as u32).to_le_bytes());
+    put(1_024 + 40, &1u32.to_le_bytes());
+    // The root: an extended inode, node 0, with its data in plain blocks.
+    put(BLOCK_BYTES, &1u16.to_le_bytes());
+    put(BLOCK_BYTES + 4, &(S_IFDIR | 0o755).to_le_bytes());
+    put(BLOCK_BYTES + 8, &(size as u64).to_le_bytes());
+    put(BLOCK_BYTES + 16, &2u32.to_le_bytes());
+    for mut block in blocks {
+        block.resize(BLOCK_BYTES, 0);
+        image.extend(block);
+    }
+    image
+}
+
+/// An image that counts its reads.
+struct Counted(Vec<u8>, std::sync::atomic::AtomicUsize);
+
+impl ImageBytes for Counted {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.read_exact_at(offset, buf)
+    }
+}
+
+impl Counted {
+    fn take(&self) -> usize {
+        self.1.swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[test]
+fn a_name_is_found_in_a_directory_of_any_size_in_few_reads() {
+    for (count, most) in [(1, 1), (2, 1), (170, 2), (5_000, 6), (65_536, 11)] {
+        let names: Vec<Vec<u8>> = (0..count)
+            .map(|i| format!("name-of-a-file-{i:08}").into_bytes())
+            .collect();
+        let image = Erofs::open(Counted(directory(&names), 0.into())).unwrap();
+        let root = image.inode(image.root_nid()).unwrap();
+        let listed = entries(&image, &root).unwrap();
+        assert_eq!(listed.len(), names.len());
+        assert_eq!(listed[count - 1].3, root.size);
+        // The first and the last name of each block, and some between them.
+        let edges = |at: usize| {
+            [at.checked_sub(1), Some(at), at.checked_add(1)]
+                .into_iter()
+                .flatten()
+                .any(|at| {
+                    listed
+                        .get(at)
+                        .is_some_and(|entry| entry.2 % BLOCK_SIZE == 0)
+                })
+        };
+        for (at, name) in names.iter().enumerate() {
+            if at % 97 != 0 && !edges(at) {
+                continue;
+            }
+            image.bytes.take();
+            assert_eq!(image.lookup(&root, name).unwrap(), Some(at as u64 + 100));
+            let reads = image.bytes.take();
+            assert!(reads <= most, "{reads} reads for name {at} of {count}");
+            // Its beginning, and a name between it and the next.
+            assert_eq!(image.lookup(&root, &name[..name.len() - 1]).unwrap(), None);
+            assert_eq!(
+                image.lookup(&root, &[name, &b"-"[..]].concat()).unwrap(),
+                None
+            );
+        }
+        for absent in [&b""[..], b"a", b"name", b"z", &[0xff; 255]] {
+            image.bytes.take();
+            assert_eq!(image.lookup(&root, absent).unwrap(), None);
+            assert!(image.bytes.take() <= most);
+        }
+    }
+}
+
+#[test]
+fn a_listing_goes_on_from_a_position_and_reads_no_more_than_it_takes() {
+    let names: Vec<Vec<u8>> = (0..5_000).map(|i| format!("{i:04}").into_bytes()).collect();
+    let image = Erofs::open(Counted(directory(&names), 0.into())).unwrap();
+    let root = image.inode(image.root_nid()).unwrap();
+    image.bytes.take();
+    let whole = entries(&image, &root).unwrap();
+    let blocks = image.bytes.take() as u64;
+    assert_eq!(blocks, root.size.div_ceil(BLOCK_SIZE));
+    // Pages of 100 names list every name once.
+    let (mut listed, mut position) = (Vec::new(), 0);
+    loop {
+        let mut left = 100;
+        let ended = image
+            .list(&root, position, |entry| {
+                if left == 0 {
+                    return false;
+                }
+                left -= 1;
+                listed.push((entry.name.to_vec(), entry.nid, entry.position, entry.next));
+                true
+            })
+            .unwrap();
+        assert!(image.bytes.take() <= 2, "100 names are in two blocks");
+        if ended {
+            break;
+        }
+        position = listed.last().unwrap().3;
+    }
+    assert!(listed == whole, "the pages list what one listing does");
+    // A position between two records goes on at the next one, and one past the end at none.
+    let mut first = None;
+    image
+        .list(&root, 13, |entry| {
+            first = Some(entry.position);
+            false
+        })
+        .unwrap();
+    assert_eq!(first, Some(24));
+    assert!(image.list(&root, u64::MAX, |_| panic!("an entry")).unwrap());
 }

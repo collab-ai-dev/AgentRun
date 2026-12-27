@@ -1390,7 +1390,7 @@ fn an_export_table_reaches_the_worker_after_its_images_and_an_addition_waits_for
         mark: 0x8000_0001,
     };
     wait("the table holds the mount", || {
-        service.read().table(&key).len() == 1
+        service.read().table(&key).entries().len() == 1
     });
     assert_eq!(
         service.read().images(),
@@ -1412,7 +1412,7 @@ fn an_export_table_reaches_the_worker_after_its_images_and_an_addition_waits_for
         .feeds
         .add_exports((4, 0x8000_0001), vec![wired], deadline)
         .unwrap();
-    assert_eq!(service.read().table(&key).len(), 2);
+    assert_eq!(service.read().table(&key).entries().len(), 2);
     // An image the node does not hold: the worker refuses the entry, and the call says so.
     let missing =
         agentrun_node::subsystems::export_entry(&entry(2, ExportTree::Exports, "gone", 0x33))

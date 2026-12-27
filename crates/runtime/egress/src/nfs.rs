@@ -4,8 +4,7 @@
 //! `FSINFO` answers the properties `LINK`, `SYMLINK` and `HOMOGENEOUS`; the READDIR cookie
 //! verifier is always 0.
 
-use crate::admission::AdmissionKey;
-use crate::export::{ExportEntry, ExportTables, HANDLE_BYTES, Handle, Tree};
+use crate::export::{ExportEntry, ExportTable, HANDLE_BYTES, Handle, Tree};
 use crate::rpc::{AUTH_SYS, Accept, AuthSys, Call, Xdr, XdrOut, accepted};
 
 /// The MOUNT program.
@@ -41,18 +40,24 @@ pub enum NfsStatus {
     TooSmall = 10_005,
 }
 
-/// Reads inside an entry's image: every NFSv3 read procedure on a file handle.
+/// Reads inside an entry's image: every NFSv3 read procedure on a file handle. Each writes into
+/// the reply; what it wrote before it failed is taken back.
 pub trait ImageFiles {
     /// The root inode of an entry's image.
     fn root_inode(&self, entry: &ExportEntry) -> Result<u64, NfsStatus>;
 
-    /// The `fattr3` of `inode` of an entry's image.
-    fn attributes(&self, _entry: &ExportEntry, _inode: u64) -> Result<Vec<u8>, NfsStatus> {
+    /// Writes the `fattr3` of `inode` of an entry's image.
+    fn attributes(
+        &self,
+        _entry: &ExportEntry,
+        _inode: u64,
+        _out: &mut XdrOut,
+    ) -> Result<(), NfsStatus> {
         Err(NfsStatus::NotSupp)
     }
 
-    /// Answers `procedure` on `inode` of `entry`'s image: the reply body after the status, or
-    /// the status of a failure.
+    /// Answers `procedure` on `inode` of `entry`'s image: writes the reply's body after the
+    /// status, or answers the status of a failure.
     fn call(
         &self,
         entry: &ExportEntry,
@@ -60,14 +65,14 @@ pub trait ImageFiles {
         inode: u64,
         arguments: &mut Xdr<'_>,
         auth: &AuthSys,
-    ) -> Result<Vec<u8>, NfsStatus>;
+        out: &mut XdrOut,
+    ) -> Result<(), NfsStatus>;
 }
 
-/// The export server of one admission.
+/// The export server of one admission's table.
 #[derive(Debug)]
 pub struct ExportServer<'a, F> {
-    tables: &'a ExportTables,
-    key: &'a AdmissionKey,
+    table: &'a ExportTable,
     files: &'a F,
 }
 
@@ -97,286 +102,276 @@ pub(crate) const FSINFO: u32 = 19;
 pub(crate) const PATHCONF: u32 = 20;
 
 impl<'a, F: ImageFiles> ExportServer<'a, F> {
-    /// The server of `key`'s table.
-    pub fn new(tables: &'a ExportTables, key: &'a AdmissionKey, files: &'a F) -> Self {
-        ExportServer { tables, key, files }
+    /// The server of `table`.
+    pub fn new(table: &'a ExportTable, files: &'a F) -> Self {
+        ExportServer { table, files }
     }
 
     /// The record-marked reply to `call`.
     pub fn dispatch(&self, call: &Call<'_>) -> Vec<u8> {
         let mut arguments = Xdr::new(call.arguments);
-        match (call.program, call.version) {
-            (MOUNT_PROGRAM, VERSION) => self.mount(call, &mut arguments),
-            (NFS_PROGRAM, VERSION) => self.nfs(call, &mut arguments),
-            (MOUNT_PROGRAM | NFS_PROGRAM, _) => accepted(call.xid, Accept::ProgramMismatch, &[]),
-            _ => accepted(call.xid, Accept::ProgramUnavailable, &[]),
+        let mut out = accepted(call.xid, Accept::Success);
+        let answered = match (call.program, call.version) {
+            (MOUNT_PROGRAM, VERSION) => mount(call, &mut arguments, &mut out),
+            (NFS_PROGRAM, VERSION) => self.nfs(call, &mut arguments, &mut out),
+            (MOUNT_PROGRAM | NFS_PROGRAM, _) => Err(Accept::ProgramMismatch),
+            _ => Err(Accept::ProgramUnavailable),
+        };
+        if let Err(refused) = answered {
+            out = accepted(call.xid, refused);
         }
+        out.into_record()
     }
 
-    fn mount(&self, call: &Call<'_>, arguments: &mut Xdr<'_>) -> Vec<u8> {
-        let mut body = XdrOut::default();
-        match call.procedure {
-            0 | 4 => {}
-            1 => {
-                let Some(path) = arguments.string(MAX_MOUNT_PATH) else {
-                    return accepted(call.xid, Accept::GarbageArguments, &[]);
-                };
-                match Tree::of_path(path) {
-                    Some(tree) => {
-                        body.u32(0)
-                            .opaque(&Handle::Root(tree).encode())
-                            .u32(1)
-                            .u32(AUTH_SYS);
-                    }
-                    None => {
-                        body.u32(2);
-                    }
-                }
-            }
-            3 => {
-                if arguments.string(MAX_MOUNT_PATH).is_none() {
-                    return accepted(call.xid, Accept::GarbageArguments, &[]);
-                }
-            }
-            5 => {
-                for tree in [Tree::Mounts, Tree::Exports] {
-                    body.u32(1).opaque(tree.path().as_bytes()).u32(0);
-                }
-                body.u32(0);
-            }
-            _ => return accepted(call.xid, Accept::ProcedureUnavailable, &[]),
-        }
-        accepted(call.xid, Accept::Success, &body.into_bytes())
-    }
-
-    fn nfs(&self, call: &Call<'_>, arguments: &mut Xdr<'_>) -> Vec<u8> {
+    fn nfs(
+        &self,
+        call: &Call<'_>,
+        arguments: &mut Xdr<'_>,
+        out: &mut XdrOut,
+    ) -> Result<(), Accept> {
         if call.procedure == 0 {
-            return accepted(call.xid, Accept::Success, &[]);
+            return Ok(());
         }
         if call.procedure > 21 {
-            return accepted(call.xid, Accept::ProcedureUnavailable, &[]);
+            return Err(Accept::ProcedureUnavailable);
         }
         if let Some((_, zeros)) = WRITE_PROCEDURES
             .iter()
             .find(|(procedure, _)| *procedure == call.procedure)
         {
-            let mut body = XdrOut::default();
-            body.u32(NfsStatus::Rofs as u32);
+            out.u32(NfsStatus::Rofs as u32);
             for _ in 0..zeros / 4 {
-                body.u32(0);
+                out.u32(0);
             }
-            return accepted(call.xid, Accept::Success, &body.into_bytes());
+            return Ok(());
         }
-        let Some(auth) = &call.auth else {
-            // Only AUTH_SYS reaches the trees: a guest user's permissions are checked with it.
-            let mut body = XdrOut::default();
-            body.u32(NfsStatus::Access as u32).u32(0);
-            return accepted(call.xid, Accept::Success, &body.into_bytes());
-        };
-        let Some(handle_bytes) = arguments.opaque(MAX_HANDLE_WIRE) else {
-            return accepted(call.xid, Accept::GarbageArguments, &[]);
-        };
-        let body = match Handle::decode(handle_bytes) {
-            None if handle_bytes.len() != HANDLE_BYTES => status_only(NfsStatus::BadHandle),
-            None => status_only(NfsStatus::Stale),
-            Some(Handle::Root(tree)) => self.root(call.procedure, tree, arguments),
-            Some(handle @ Handle::File { inode, .. }) => match self
-                .tables
-                .resolve(self.key, &handle)
-            {
-                None => status_only(NfsStatus::Stale),
-                Some(entry) => match self
-                    .files
-                    .call(entry, call.procedure, inode, arguments, auth)
-                {
-                    Ok(body) => {
-                        let mut out = XdrOut::default();
-                        out.u32(NfsStatus::Ok as u32);
-                        let mut bytes = out.into_bytes();
-                        bytes.extend_from_slice(&body);
-                        bytes
-                    }
-                    Err(status) => status_only(status),
-                },
-            },
-        };
-        accepted(call.xid, Accept::Success, &body)
+        let body = out.len();
+        if let Err(status) = self.read_only(call, arguments, out)? {
+            out.truncate(body);
+            out.u32(status as u32).u32(0);
+        }
+        Ok(())
     }
 
-    fn root(&self, procedure: u32, tree: Tree, arguments: &mut Xdr<'_>) -> Vec<u8> {
-        let mut body = XdrOut::default();
+    fn read_only(
+        &self,
+        call: &Call<'_>,
+        arguments: &mut Xdr<'_>,
+        out: &mut XdrOut,
+    ) -> Result<Result<(), NfsStatus>, Accept> {
+        // Only AUTH_SYS reaches the trees: a guest user's permissions are checked with it.
+        let Some(auth) = &call.auth else {
+            return Ok(Err(NfsStatus::Access));
+        };
+        let Some(handle_bytes) = arguments.opaque(MAX_HANDLE_WIRE) else {
+            return Err(Accept::GarbageArguments);
+        };
+        Ok(match Handle::decode(handle_bytes) {
+            None if handle_bytes.len() != HANDLE_BYTES => Err(NfsStatus::BadHandle),
+            None => Err(NfsStatus::Stale),
+            Some(Handle::Root(tree)) => self.root(call.procedure, tree, arguments, out),
+            Some(handle @ Handle::File { inode, .. }) => match self.table.resolve(&handle) {
+                None => Err(NfsStatus::Stale),
+                Some(entry) => {
+                    out.u32(NfsStatus::Ok as u32);
+                    self.files
+                        .call(entry, call.procedure, inode, arguments, auth, out)
+                }
+            },
+        })
+    }
+
+    /// The attributes of `tree`'s root, behind the word that says they are there.
+    fn post_op_root(&self, out: &mut XdrOut, tree: Tree) {
+        out.u32(1);
+        root_attributes(out, tree, self.table.count(tree));
+    }
+
+    fn root(
+        &self,
+        procedure: u32,
+        tree: Tree,
+        arguments: &mut Xdr<'_>,
+        out: &mut XdrOut,
+    ) -> Result<(), NfsStatus> {
         match procedure {
             GETATTR => {
-                body.u32(NfsStatus::Ok as u32);
-                root_attributes(&mut body, tree);
+                out.u32(NfsStatus::Ok as u32);
+                root_attributes(out, tree, self.table.count(tree));
             }
             ACCESS => {
-                let Some(asked) = arguments.u32() else {
-                    return status_only(NfsStatus::Inval);
-                };
-                body.u32(NfsStatus::Ok as u32).u32(1);
-                root_attributes(&mut body, tree);
+                let asked = arguments.u32().ok_or(NfsStatus::Inval)?;
+                out.u32(NfsStatus::Ok as u32);
+                self.post_op_root(out, tree);
                 // A tree's root is a read-only directory anyone lists and enters.
-                body.u32(asked & (0x01 | 0x02 | 0x20));
+                out.u32(asked & (0x01 | 0x02 | 0x20));
             }
             FSSTAT => {
-                body.u32(NfsStatus::Ok as u32).u32(1);
-                root_attributes(&mut body, tree);
-                body.u64(0).u64(0).u64(0).u64(0).u64(0).u64(0).u32(0);
+                out.u32(NfsStatus::Ok as u32);
+                self.post_op_root(out, tree);
+                out.u64(0).u64(0).u64(0).u64(0).u64(0).u64(0).u32(0);
             }
             FSINFO => {
-                body.u32(NfsStatus::Ok as u32).u32(1);
-                root_attributes(&mut body, tree);
-                fsinfo_body(&mut body);
+                out.u32(NfsStatus::Ok as u32);
+                self.post_op_root(out, tree);
+                fsinfo_body(out);
             }
             PATHCONF => {
-                body.u32(NfsStatus::Ok as u32).u32(1);
-                root_attributes(&mut body, tree);
-                pathconf_body(&mut body);
+                out.u32(NfsStatus::Ok as u32);
+                self.post_op_root(out, tree);
+                pathconf_body(out);
             }
-            LOOKUP => {
-                let Some(name) = arguments.string(MAX_NAME) else {
-                    return status_only(NfsStatus::Inval);
-                };
-                if name == "." || name == ".." {
-                    body.u32(NfsStatus::Ok as u32)
-                        .opaque(&Handle::Root(tree).encode())
-                        .u32(1);
-                    root_attributes(&mut body, tree);
-                    body.u32(1);
-                    root_attributes(&mut body, tree);
-                    return body.into_bytes();
-                }
-                let found = self
-                    .tables
-                    .table(self.key)
-                    .iter()
-                    .find(|entry| entry.tree == tree && entry.name == name);
-                let Some(entry) = found else {
-                    body.u32(NfsStatus::NoEnt as u32).u32(1);
-                    root_attributes(&mut body, tree);
-                    return body.into_bytes();
-                };
-                let inode = match self.files.root_inode(entry) {
-                    Ok(inode) => inode,
-                    Err(status) => return status_only(status),
-                };
-                let handle = Handle::File {
-                    index: entry.index,
-                    digest_prefix: entry.digest_prefix(),
-                    inode,
-                };
-                body.u32(NfsStatus::Ok as u32).opaque(&handle.encode());
-                match self.files.attributes(entry, inode) {
-                    Ok(attributes) => {
-                        body.u32(1);
-                        let mut bytes = body.into_bytes();
-                        bytes.extend_from_slice(&attributes);
-                        body = XdrOut::default();
-                        body.u32(1);
-                        root_attributes(&mut body, tree);
-                        bytes.extend_from_slice(&body.into_bytes());
-                        return bytes;
+            LOOKUP => return self.look_up_in_root(tree, arguments, out),
+            READDIR => return self.list_root(false, tree, arguments, out),
+            READDIRPLUS => return self.list_root(true, tree, arguments, out),
+            _ => return Err(NfsStatus::NotSupp),
+        }
+        Ok(())
+    }
+
+    fn look_up_in_root(
+        &self,
+        tree: Tree,
+        arguments: &mut Xdr<'_>,
+        out: &mut XdrOut,
+    ) -> Result<(), NfsStatus> {
+        let name = arguments.string(MAX_NAME).ok_or(NfsStatus::Inval)?;
+        if name == "." || name == ".." {
+            out.u32(NfsStatus::Ok as u32)
+                .opaque(&Handle::Root(tree).encode());
+            self.post_op_root(out, tree);
+        } else if let Some(entry) = self.table.named(tree, name) {
+            let inode = self.files.root_inode(entry)?;
+            let handle = Handle::File {
+                index: entry.index,
+                digest_prefix: entry.digest_prefix(),
+                inode,
+            };
+            out.u32(NfsStatus::Ok as u32).opaque(&handle.encode());
+            self.post_op_entry(out, entry, inode);
+        } else {
+            out.u32(NfsStatus::NoEnt as u32);
+        }
+        self.post_op_root(out, tree);
+        Ok(())
+    }
+
+    /// The attributes of `inode` of an entry's image, or the word that says there are none.
+    fn post_op_entry(&self, out: &mut XdrOut, entry: &ExportEntry, inode: u64) -> bool {
+        let at = out.len();
+        out.u32(1);
+        let written = self.files.attributes(entry, inode, out).is_ok();
+        if !written {
+            out.truncate(at);
+            out.u32(0);
+        }
+        written
+    }
+
+    fn list_root(
+        &self,
+        plus: bool,
+        tree: Tree,
+        arguments: &mut Xdr<'_>,
+        out: &mut XdrOut,
+    ) -> Result<(), NfsStatus> {
+        let body = out.len();
+        let (cookie, budget) = listing_arguments(plus, arguments)?;
+        out.u32(NfsStatus::Ok as u32);
+        self.post_op_root(out, tree);
+        out.u64(0);
+        let listing = self.table.list_root(tree, cookie, |entry| {
+            self.files.root_inode(entry).unwrap_or(0)
+        });
+        let (mut written, mut eof) = (0, true);
+        for listed in listing {
+            let at = out.len();
+            out.u32(1)
+                .u64(listed.handle.file_id())
+                .opaque(listed.name.as_bytes())
+                .u64(listed.cookie);
+            if plus {
+                let known = match (listed.entry, listed.handle) {
+                    (Some(entry), Handle::File { inode, .. }) => {
+                        self.post_op_entry(out, entry, inode)
                     }
-                    Err(_) => {
-                        body.u32(0).u32(1);
-                        root_attributes(&mut body, tree);
+                    // `.` and `..`: the root itself.
+                    _ => {
+                        self.post_op_root(out, tree);
+                        true
                     }
-                }
-            }
-            READDIR | READDIRPLUS => {
-                let plus = procedure == READDIRPLUS;
-                let (Some(cookie), Some(_verifier)) = (arguments.u64(), arguments.u64()) else {
-                    return status_only(NfsStatus::Inval);
                 };
-                let budget = if plus {
-                    let (Some(_dircount), Some(maxcount)) = (arguments.u32(), arguments.u32())
-                    else {
-                        return status_only(NfsStatus::Inval);
-                    };
-                    maxcount
+                if known {
+                    out.u32(1).opaque(&listed.handle.encode());
                 } else {
-                    let Some(count) = arguments.u32() else {
-                        return status_only(NfsStatus::Inval);
-                    };
-                    count
-                };
-                let budget = (budget as usize).min(MAX_READ as usize);
-                body.u32(NfsStatus::Ok as u32).u32(1);
-                root_attributes(&mut body, tree);
-                body.u64(0);
-                let listing = self.tables.list_root(self.key, tree, cookie, |entry| {
-                    self.files.root_inode(entry).unwrap_or(0)
-                });
-                let mut eof = true;
-                let mut bytes = body.into_bytes();
-                for (name, file_id, at) in listing {
-                    let mut item = XdrOut::default();
-                    item.u32(1).u64(file_id).opaque(name.as_bytes()).u64(at);
-                    if plus {
-                        let entry = self
-                            .tables
-                            .table(self.key)
-                            .iter()
-                            .find(|entry| entry.tree == tree && entry.name == name);
-                        match entry {
-                            None => {
-                                // `.` and `..`: the root itself.
-                                item.u32(1);
-                                root_attributes(&mut item, tree);
-                                item.u32(1).opaque(&Handle::Root(tree).encode());
-                            }
-                            Some(entry) => {
-                                let inode = self.files.root_inode(entry);
-                                let attributes =
-                                    inode.and_then(|inode| self.files.attributes(entry, inode));
-                                match (inode, attributes) {
-                                    (Ok(inode), Ok(attributes)) => {
-                                        item.u32(1);
-                                        let mut item_bytes = item.into_bytes();
-                                        item_bytes.extend_from_slice(&attributes);
-                                        item = XdrOut::default();
-                                        item.u32(1).opaque(
-                                            &Handle::File {
-                                                index: entry.index,
-                                                digest_prefix: entry.digest_prefix(),
-                                                inode,
-                                            }
-                                            .encode(),
-                                        );
-                                        item_bytes.extend_from_slice(&item.into_bytes());
-                                        if bytes.len() + item_bytes.len() + 8 > budget {
-                                            eof = false;
-                                            break;
-                                        }
-                                        bytes.extend_from_slice(&item_bytes);
-                                        continue;
-                                    }
-                                    _ => {
-                                        item.u32(0).u32(0);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let item = item.into_bytes();
-                    if bytes.len() + item.len() + 8 > budget {
-                        eof = false;
-                        break;
-                    }
-                    bytes.extend_from_slice(&item);
+                    out.u32(0);
                 }
-                let mut end = XdrOut::default();
-                end.u32(0).u32(u32::from(eof));
-                bytes.extend_from_slice(&end.into_bytes());
-                return bytes;
             }
-            _ => {
-                body.u32(NfsStatus::NotSupp as u32).u32(0);
+            // The end of the list takes 8 bytes.
+            if out.len() - body + 8 > budget {
+                out.truncate(at);
+                eof = false;
+                break;
+            }
+            written += 1;
+        }
+        if written == 0 && !eof {
+            return Err(NfsStatus::TooSmall);
+        }
+        out.u32(0).u32(u32::from(eof));
+        Ok(())
+    }
+}
+
+/// The cookie a listing goes on from, and the most bytes of its reply.
+pub(crate) fn listing_arguments(
+    plus: bool,
+    arguments: &mut Xdr<'_>,
+) -> Result<(u64, usize), NfsStatus> {
+    let mut read = || {
+        let cookie = arguments.u64()?;
+        let _verifier = arguments.u64()?;
+        if plus {
+            let _dircount = arguments.u32()?;
+        }
+        Some((cookie, arguments.u32()?.min(MAX_READ) as usize))
+    };
+    read().ok_or(NfsStatus::Inval)
+}
+
+fn mount(call: &Call<'_>, arguments: &mut Xdr<'_>, out: &mut XdrOut) -> Result<(), Accept> {
+    match call.procedure {
+        0 | 4 => {}
+        1 => {
+            let path = arguments
+                .string(MAX_MOUNT_PATH)
+                .ok_or(Accept::GarbageArguments)?;
+            match Tree::of_path(path) {
+                Some(tree) => {
+                    out.u32(0)
+                        .opaque(&Handle::Root(tree).encode())
+                        .u32(1)
+                        .u32(AUTH_SYS);
+                }
+                None => {
+                    out.u32(2);
+                }
             }
         }
-        body.into_bytes()
+        3 => {
+            arguments
+                .string(MAX_MOUNT_PATH)
+                .ok_or(Accept::GarbageArguments)?;
+        }
+        5 => {
+            for tree in [Tree::Mounts, Tree::Exports] {
+                out.u32(1).opaque(tree.path().as_bytes()).u32(0);
+            }
+            out.u32(0);
+        }
+        _ => return Err(Accept::ProcedureUnavailable),
     }
+    Ok(())
 }
 
 /// The body of `FSINFO` after its attributes: reads and writes of at most 1 MiB, the properties
@@ -398,40 +393,17 @@ pub(crate) fn pathconf_body(out: &mut XdrOut) {
         .u32(1);
 }
 
-fn status_only(status: NfsStatus) -> Vec<u8> {
-    let mut body = XdrOut::default();
-    body.u32(status as u32).u32(0);
-    body.into_bytes()
-}
-
-/// A tree root's attributes: a read-only directory whose file ID is 1, in the tree's `fsid`.
-pub(crate) fn root_attributes(out: &mut XdrOut, tree: Tree) {
-    out.u32(2).u32(0o555).u32(2).u32(0).u32(0);
-    out.u64(4_096).u64(4_096).u32(0).u32(0);
+/// The attributes of the root of a tree with `entries` entries: a read-only directory whose file
+/// ID is 1, in the tree's `fsid`. Its links, its size and its times follow from that number, so a
+/// guest that listed the tree sees that an entry came and lists it again; the same entries answer
+/// the same attributes on every node.
+pub(crate) fn root_attributes(out: &mut XdrOut, tree: Tree, entries: u32) {
+    let size = 4_096 * (u64::from(entries) + 1);
+    out.u32(2).u32(0o555).u32(entries + 2).u32(0).u32(0);
+    out.u64(size).u64(size).u32(0).u32(0);
     out.u64(tree.fsid()).u64(1);
     for _ in 0..3 {
-        out.u32(0).u32(0);
-    }
-}
-
-/// Image reads where no image reader is built: every read inside an image is unsupported.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NoImageReader;
-
-impl ImageFiles for NoImageReader {
-    fn root_inode(&self, _entry: &ExportEntry) -> Result<u64, NfsStatus> {
-        Err(NfsStatus::NotSupp)
-    }
-
-    fn call(
-        &self,
-        _entry: &ExportEntry,
-        _procedure: u32,
-        _inode: u64,
-        _arguments: &mut Xdr<'_>,
-        _auth: &AuthSys,
-    ) -> Result<Vec<u8>, NfsStatus> {
-        Err(NfsStatus::NotSupp)
+        out.u32(entries).u32(0);
     }
 }
 

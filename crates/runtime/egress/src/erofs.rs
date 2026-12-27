@@ -8,6 +8,7 @@
 //! Every read is checked against the image's length, so a corrupt image answers an error and
 //! never reads past itself.
 
+use std::cmp::Ordering;
 use std::io;
 use std::os::fd::OwnedFd;
 
@@ -17,6 +18,8 @@ const SUPER_OFFSET: u64 = 1_024;
 const MAGIC: u32 = 0xE0F5_E1E2;
 /// The one block size a toolkit image has.
 pub const BLOCK_SIZE: u64 = 4_096;
+/// It, as the size of a buffer.
+const BLOCK_BYTES: usize = BLOCK_SIZE as usize;
 /// An inode slot: a node ID counts them from the metadata area's start.
 const SLOT_BYTES: u64 = 32;
 /// A directory entry.
@@ -26,8 +29,6 @@ const NULL_ADDR: u32 = u32::MAX;
 /// The incompatible features a plain image may carry: zero padding, chunk-based files and the
 /// device table (whose use is refused below).
 const ACCEPTED_INCOMPAT: u32 = 0x1 | 0x4 | 0x8;
-/// The largest directory the server reads.
-pub const MAX_DIR_BYTES: u64 = 16 << 20;
 /// The longest symbolic link.
 pub const MAX_LINK_BYTES: u64 = 4_096;
 
@@ -208,15 +209,17 @@ impl Inode {
 }
 
 /// One directory entry, at its position in the directory's data.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DirEntry {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirEntry<'a> {
     /// The name.
-    pub name: Vec<u8>,
+    pub name: &'a [u8],
     /// The node ID.
     pub nid: u64,
     /// Where the entry's record is in the directory's data: its block's start plus 12 bytes for
     /// each record before it in the block.
     pub position: u64,
+    /// The position of the entry after it; the directory's size after the last.
+    pub next: u64,
 }
 
 /// What the superblock says.
@@ -421,68 +424,145 @@ impl<S: ImageBytes> Erofs<S> {
         self.read_whole(inode, MAX_LINK_BYTES)
     }
 
-    /// The entries of directory `inode` as stored, each at its position.
-    pub fn read_dir(&self, inode: &Inode) -> io::Result<Vec<DirEntry>> {
+    /// Hands the entries of directory `inode` at or after `position` to `take`, in their order,
+    /// until it answers that it takes no more; answers whether the directory ended. It reads one
+    /// block at a time, from that of `position`.
+    pub fn list(
+        &self,
+        inode: &Inode,
+        position: u64,
+        mut take: impl FnMut(DirEntry<'_>) -> bool,
+    ) -> io::Result<bool> {
         if !inode.is_dir() {
             return Err(bad("not a directory"));
         }
-        let data = self.read_whole(inode, MAX_DIR_BYTES)?;
-        let mut out = Vec::new();
-        for start in (0..data.len()).step_by(BLOCK_SIZE as usize) {
-            let block = &data[start..(start + BLOCK_SIZE as usize).min(data.len())];
-            parse_block(block, start as u64, &mut out)?;
+        let mut buffer = [0u8; BLOCK_BYTES];
+        let mut first = (position % BLOCK_SIZE).div_ceil(DIRENT_BYTES) as usize;
+        for index in position / BLOCK_SIZE..inode.size.div_ceil(BLOCK_SIZE) {
+            let block = self.dir_block(inode, index, &mut buffer)?;
+            for at in first..block.count {
+                let (nid, name) = block.entry(at)?;
+                let position = block.start + at as u64 * DIRENT_BYTES;
+                let next = if at + 1 < block.count {
+                    position + DIRENT_BYTES
+                } else {
+                    past(block.start, BLOCK_SIZE).min(inode.size)
+                };
+                let entry = DirEntry {
+                    name,
+                    nid,
+                    position,
+                    next,
+                };
+                if !take(entry) {
+                    return Ok(false);
+                }
+            }
+            first = 0;
         }
-        Ok(out)
+        Ok(true)
     }
 
-    /// The entry `name` of directory `inode`.
+    /// The entry `name` of directory `inode`. The names of a directory are sorted, as the format
+    /// demands, and a block holds whole entries, so this halves the blocks and then the one
+    /// block's entries: a directory of 65,536 names takes some ten reads of a block.
     pub fn lookup(&self, inode: &Inode, name: &[u8]) -> io::Result<Option<u64>> {
-        Ok(self
-            .read_dir(inode)?
-            .into_iter()
-            .find(|entry| entry.name == name)
-            .map(|entry| entry.nid))
+        if !inode.is_dir() {
+            return Err(bad("not a directory"));
+        }
+        let mut buffer = [0u8; BLOCK_BYTES];
+        let (mut low, mut high) = (0, inode.size.div_ceil(BLOCK_SIZE));
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let block = self.dir_block(inode, middle, &mut buffer)?;
+            if name < block.entry(0)?.1 {
+                high = middle;
+            } else if name > block.entry(block.count - 1)?.1 {
+                low = middle + 1;
+            } else {
+                return block.find(name);
+            }
+        }
+        Ok(None)
+    }
+
+    fn dir_block<'b>(
+        &self,
+        inode: &Inode,
+        index: u64,
+        buffer: &'b mut [u8; BLOCK_BYTES],
+    ) -> io::Result<DirBlock<'b>> {
+        let start = index.saturating_mul(BLOCK_SIZE);
+        let read = self.read(inode, start, buffer)?;
+        DirBlock::of(&buffer[..read], start)
     }
 }
 
-fn parse_block(block: &[u8], start: u64, out: &mut Vec<DirEntry>) -> io::Result<()> {
-    if block.len() < DIRENT_BYTES as usize {
-        return Err(bad("a directory block shorter than an entry"));
+/// One block of a directory: the records of its entries, and their names behind them.
+struct DirBlock<'a> {
+    bytes: &'a [u8],
+    /// Its position in the directory's data.
+    start: u64,
+    /// Its entries, at least one.
+    count: usize,
+}
+
+impl<'a> DirBlock<'a> {
+    fn of(bytes: &'a [u8], start: u64) -> io::Result<Self> {
+        if bytes.len() < DIRENT_BYTES as usize {
+            return Err(bad("a directory block shorter than an entry"));
+        }
+        let first_name = usize::from(le16(bytes, 8));
+        if first_name % DIRENT_BYTES as usize != 0 || first_name == 0 || first_name > bytes.len() {
+            return Err(bad("a directory block's first name is misplaced"));
+        }
+        Ok(DirBlock {
+            bytes,
+            start,
+            count: first_name / DIRENT_BYTES as usize,
+        })
     }
-    let first_name = usize::from(le16(block, 8));
-    if first_name % DIRENT_BYTES as usize != 0 || first_name == 0 || first_name > block.len() {
-        return Err(bad("a directory block's first name is misplaced"));
-    }
-    let count = first_name / DIRENT_BYTES as usize;
-    for i in 0..count {
-        let at = i * DIRENT_BYTES as usize;
-        let nid = le64(block, at);
-        let name_at = usize::from(le16(block, at + 8));
-        let name_end = if i + 1 < count {
-            usize::from(le16(block, at + DIRENT_BYTES as usize + 8))
+
+    /// The node ID and the name of entry `at`, which is less than `count`.
+    fn entry(&self, at: usize) -> io::Result<(u64, &'a [u8])> {
+        let record = at * DIRENT_BYTES as usize;
+        let name_at = usize::from(le16(self.bytes, record + 8));
+        let name_end = if at + 1 < self.count {
+            usize::from(le16(self.bytes, record + DIRENT_BYTES as usize + 8))
         } else {
-            let rest = block.get(name_at..).unwrap_or_default();
+            // Zeros fill what the last name leaves of the block.
+            let rest = self.bytes.get(name_at..).unwrap_or_default();
             name_at
                 + rest
                     .iter()
                     .position(|byte| *byte == 0)
                     .unwrap_or(rest.len())
         };
-        if name_at < first_name || name_end < name_at || name_end > block.len() {
+        let names = self.count * DIRENT_BYTES as usize;
+        if name_at < names || name_end < name_at || name_end > self.bytes.len() {
             return Err(bad("a directory entry's name is out of its block"));
         }
         if name_end == name_at || name_end - name_at > 255 {
             return Err(bad("a directory entry's name length"));
         }
-        out.push(DirEntry {
-            name: block[name_at..name_end].to_vec(),
-            nid,
-            position: start + at as u64,
-        });
+        Ok((le64(self.bytes, record), &self.bytes[name_at..name_end]))
     }
-    Ok(())
+
+    fn find(&self, name: &[u8]) -> io::Result<Option<u64>> {
+        let (mut low, mut high) = (0, self.count);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let (nid, found) = self.entry(middle)?;
+            match name.cmp(found) {
+                Ordering::Less => high = middle,
+                Ordering::Greater => low = middle + 1,
+                Ordering::Equal => return Ok(Some(nid)),
+            }
+        }
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
 #[path = "erofs.test.rs"]
-mod tests;
+pub(crate) mod tests;
