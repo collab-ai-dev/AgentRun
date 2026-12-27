@@ -18,8 +18,9 @@ pub const ADMISSION_BIT: u32 = 0x8000_0000;
 /// The base of every generation mark: `0x00100000 | zone`.
 pub const GENERATION_BASE: u32 = 0x0010_0000;
 
-/// The packet mark of the transparent UDP listener's packets.
-pub const LOCAL_UDP: u32 = 0x0020_0000;
+/// The packet mark of what the hub hands to its own stack, whatever its destination: a guest's
+/// datagram for the transparent UDP listener, and its echo request.
+pub const LOCAL_DELIVERY: u32 = 0x0020_0000;
 
 /// The conntrack mark bit of a flow on a trusted direct route.
 pub const DIRECT_ROUTE: u32 = 0x0040_0000;

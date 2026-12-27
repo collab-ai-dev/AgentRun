@@ -10,7 +10,8 @@
 //! its answers sent back from the address the guest named. The ICMP errors its path answers go
 //! back to the guest, quoting the guest's datagram.
 
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
+use std::ops::Range;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,6 +28,7 @@ use crate::audit::AuditLog;
 use crate::cache::Resolver;
 use crate::flow::{Course, DNS_PORT, FlowContext, Upstream};
 use crate::hub::Hub;
+use crate::icmp::{self, Quote};
 use crate::judge::{Denial, Judge};
 use crate::live::{LiveFlowGuard, Marked, Proof};
 use crate::metrics::{FlowDecision, FlowKind, count};
@@ -34,7 +36,7 @@ use crate::places::{FlowRefusal, Place};
 use crate::ports::PortPool;
 use crate::serve::MarkedDns;
 use crate::settings::WorkerSettings;
-use crate::sys::{self, IcmpError, MarkedUpstream};
+use crate::sys::{self, MarkedUpstream};
 
 /// The largest datagram a session takes.
 pub const MAX_DATAGRAM: usize = 65_535;
@@ -65,15 +67,15 @@ impl std::fmt::Debug for Scratch {
 }
 
 impl Scratch {
-    /// The bytes `receive` leaves in the buffer, whose length `length` tells of its answer.
-    fn receive<T, E>(
+    /// The bytes `receive` leaves in the buffer, whose place in it `part` tells of its answer.
+    pub(crate) fn receive<T, E>(
         &self,
         receive: impl FnOnce(&mut [u8]) -> Result<T, E>,
-        length: impl FnOnce(&T) -> usize,
+        part: impl FnOnce(&T) -> Range<usize>,
     ) -> Result<(T, Vec<u8>), E> {
         let mut buffer = self.0.lock();
         let received = receive(&mut buffer)?;
-        let bytes = buffer[..length(&received).min(MAX_DATAGRAM)].to_vec();
+        let bytes = buffer.get(part(&received)).unwrap_or_default().to_vec();
         Ok((received, bytes))
     }
 }
@@ -101,8 +103,8 @@ impl Errors {
             };
             let mark = self.admission.mark();
             if self.socket.is_none() {
-                let source = tuple.destination.ip();
-                let make = move || sys::icmp_socket(source, mark);
+                let (source, guest) = (tuple.destination.ip(), tuple.peer.ip());
+                let make = move || sys::icmp_socket(source, guest, mark);
                 match self.hub.make(&self.admission.tasks, make).await {
                     Ok(socket) => self.socket = Some((socket, mark)),
                     Err(error) => {
@@ -123,7 +125,7 @@ impl Errors {
                 }
                 *has = mark;
             }
-            let message = icmp_message(error, tuple.peer, tuple.destination, last);
+            let message = icmp::error_message(&error, &quote(tuple, last));
             if let Err(error) = sys::send_icmp(socket, &message, tuple.peer.ip()) {
                 tracing::debug!(%error, "an ICMP error did not reach the guest");
             }
@@ -131,80 +133,20 @@ impl Errors {
     }
 }
 
-/// The ICMP message that carries `error` to the guest: its header, then the quote of the
-/// guest's datagram from `peer` to `destination` (an IP and a UDP header for `payload` bytes,
-/// none of them quoted). ICMPv4 is checksummed here; the kernel fills ICMPv6's.
-pub fn icmp_message(
-    error: IcmpError,
-    peer: SocketAddr,
-    destination: SocketAddr,
-    payload: usize,
-) -> Vec<u8> {
-    let udp_length = u16::try_from(8 + payload).unwrap_or(u16::MAX);
-    let mut udp = [0u8; 8];
-    udp[0..2].copy_from_slice(&peer.port().to_be_bytes());
-    udp[2..4].copy_from_slice(&destination.port().to_be_bytes());
-    udp[4..6].copy_from_slice(&udp_length.to_be_bytes());
-    match (peer.ip(), destination.ip()) {
-        (IpAddr::V4(from), IpAddr::V4(to)) => {
-            let mut message = Vec::with_capacity(8 + 20 + 8);
-            message.extend_from_slice(&[error.kind, error.code, 0, 0, 0, 0]);
-            message.extend_from_slice(&u16::try_from(error.info).unwrap_or(u16::MAX).to_be_bytes());
-            let mut header = [0u8; 20];
-            header[0] = 0x45;
-            header[2..4].copy_from_slice(&udp_length.saturating_add(20).to_be_bytes());
-            header[8] = 64;
-            header[9] = 17;
-            header[12..16].copy_from_slice(&from.octets());
-            header[16..20].copy_from_slice(&to.octets());
-            let sum = checksum(&header);
-            header[10..12].copy_from_slice(&sum.to_be_bytes());
-            message.extend_from_slice(&header);
-            message.extend_from_slice(&udp);
-            let sum = checksum(&message);
-            message[2..4].copy_from_slice(&sum.to_be_bytes());
-            message
-        }
-        (from, to) => {
-            let mut message = Vec::with_capacity(8 + 40 + 8);
-            message.extend_from_slice(&[error.kind, error.code, 0, 0]);
-            message.extend_from_slice(&error.info.to_be_bytes());
-            let mut header = [0u8; 40];
-            header[0] = 0x60;
-            header[4..6].copy_from_slice(&udp_length.to_be_bytes());
-            header[6] = 17;
-            header[7] = 64;
-            header[8..24].copy_from_slice(&v6_of(from).octets());
-            header[24..40].copy_from_slice(&v6_of(to).octets());
-            message.extend_from_slice(&header);
-            message.extend_from_slice(&udp);
-            message
-        }
+/// A datagram of `payload` bytes of the guest's, as an error quotes it.
+fn quote(tuple: Tuple, payload: usize) -> Quote {
+    let length = 8 + payload;
+    let mut head = [0; 8];
+    head[0..2].copy_from_slice(&tuple.peer.port().to_be_bytes());
+    head[2..4].copy_from_slice(&tuple.destination.port().to_be_bytes());
+    head[4..6].copy_from_slice(&u16::try_from(length).unwrap_or(u16::MAX).to_be_bytes());
+    Quote {
+        protocol: icmp::UDP,
+        from: tuple.peer.ip(),
+        to: tuple.destination.ip(),
+        head,
+        length,
     }
-}
-
-fn v6_of(address: IpAddr) -> Ipv6Addr {
-    match address {
-        IpAddr::V4(v4) => v4.to_ipv6_mapped(),
-        IpAddr::V6(v6) => v6,
-    }
-}
-
-/// The Internet checksum of `bytes`.
-pub fn checksum(bytes: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    for pair in bytes.chunks(2) {
-        let word = match pair {
-            [high, low] => u16::from_be_bytes([*high, *low]),
-            [high] => u16::from_be_bytes([*high, 0]),
-            _ => 0,
-        };
-        sum += u32::from(word);
-    }
-    while sum > 0xffff {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !u16::try_from(sum).unwrap_or(u16::MAX)
 }
 
 /// A session's key.
@@ -282,30 +224,28 @@ fn is_from(sender: SocketAddr, destination: SocketAddr) -> bool {
     (sender.ip(), sender.port()) == (destination.ip(), destination.port())
 }
 
-/// The verdict on a datagram that is no DNS query: the deny set, then any address of the
-/// destination the node holds (`holds`), then the policy by address.
+/// The verdict on what a guest sends to `destination` and is no connection and no DNS query: the
+/// deny set, then any address of the destination the node holds (`holds`), then the policy by
+/// address.
 pub fn verdict(
     judge: &Judge,
     holds: impl Fn(IpAddr) -> bool,
-    destination: SocketAddr,
+    transport: FlowTransport,
+    destination: IpAddr,
 ) -> Result<(), Denial> {
-    judge.address(destination.ip())?;
-    if judge
-        .denials
-        .destination(destination.ip())
-        .addresses()
-        .any(holds)
-    {
+    judge.address(destination)?;
+    let named = judge.denials.destination(destination);
+    if named.addresses().any(holds) {
         return Err(Denial::NodeAddress);
     }
-    judge.by_address(FlowTransport::Udp(destination.port()), destination.ip())
+    judge.by_address(transport, destination)
 }
 
-/// What a listener's sessions share.
+/// What the sessions of an admission share: its datagrams' and its pings'.
 pub(crate) struct Shared {
-    /// The admission the listener was bound for: its cut ends the listener.
+    /// The admission its listeners were bound for: its cut ends them.
     pub admission: Arc<Admission>,
-    /// The hub, where each session's reply socket is made.
+    /// The hub, where what answers the guest is made.
     pub hub: Hub,
     pub settings: Arc<WorkerSettings>,
     pub resolver: Arc<Resolver>,
@@ -313,13 +253,12 @@ pub(crate) struct Shared {
     pub flows: Arc<AtomicU64>,
     /// The source ports of the worker's sessions.
     pub ports: Arc<PortPool>,
-    /// Where every datagram of the worker is received.
+    /// Where every datagram and ICMP message of the worker is received.
     pub scratch: Arc<Scratch>,
 }
 
 /// Serves the admission's UDP `listener` until the admission is cut.
-pub(crate) async fn serve(listener: tokio::net::UdpSocket, shared: Shared) {
-    let shared = Arc::new(shared);
+pub(crate) async fn serve(listener: tokio::net::UdpSocket, shared: Arc<Shared>) {
     let Ok(own) = listener.local_addr() else {
         return;
     };
@@ -347,7 +286,7 @@ pub(crate) async fn serve(listener: tokio::net::UdpSocket, shared: Shared) {
                     sys::receive_datagram(std::os::fd::AsFd::as_fd(&listener), buffer, &mut control)
                 })
             },
-            |datagram| datagram.length,
+            |datagram| 0..datagram.length,
         );
         let (datagram, bytes) = match received {
             Ok(received) => received,
@@ -367,13 +306,14 @@ pub(crate) async fn serve(listener: tokio::net::UdpSocket, shared: Shared) {
         };
         if tuple.destination.port() == DNS_PORT {
             if bytes.len() > MAX_QUERY {
-                context(&shared, tuple)
+                context(&shared, tuple.destination)
                     .refused(FlowKind::Dns, Denial::Protocol("dns_query_too_long"));
                 continue;
             }
             // Past the queries that may wait one is dropped: the guest's resolver asks again.
             let Ok(place) = Arc::clone(&admission.budget.queries).try_acquire_owned() else {
-                context(&shared, tuple).limited(FlowKind::Dns, FlowRefusal::SandboxQueries);
+                context(&shared, tuple.destination)
+                    .limited(FlowKind::Dns, FlowRefusal::SandboxQueries);
                 continue;
             };
             let reply = replies.of(tuple.destination);
@@ -391,7 +331,7 @@ pub(crate) async fn serve(listener: tokio::net::UdpSocket, shared: Shared) {
                 let permit = match admission.budget.flows.take() {
                     Ok(permit) => permit,
                     Err(refusal) => {
-                        context(&shared, tuple).limited(FlowKind::Udp, refusal);
+                        context(&shared, tuple.destination).limited(FlowKind::Udp, refusal);
                         continue;
                     }
                 };
@@ -403,12 +343,13 @@ pub(crate) async fn serve(listener: tokio::net::UdpSocket, shared: Shared) {
     }
 }
 
-type UdpContext = FlowContext<MarkedUpstream, MarkedDns>;
+pub(crate) type UdpContext = FlowContext<MarkedUpstream, MarkedDns>;
 
-fn context(shared: &Shared, tuple: Tuple) -> UdpContext {
+/// The context of a flow to `original`.
+pub(crate) fn context(shared: &Shared, original: SocketAddr) -> UdpContext {
     FlowContext {
         admission: Arc::clone(&shared.admission),
-        original: tuple.destination,
+        original,
         settings: Arc::clone(&shared.settings),
         resolver: Arc::clone(&shared.resolver),
         upstream: Arc::new(MarkedUpstream),
@@ -482,7 +423,7 @@ async fn reply_socket(
 async fn answer(shared: &Shared, tuple: Tuple, query: &[u8], reply: &Reply) {
     let admission = &shared.admission;
     let answered = async {
-        let context = context(shared, tuple);
+        let context = context(shared, tuple.destination);
         let answer = context.answer_dns(query, true).await?;
         let made = reply.get_or_try_init(async || {
             let cut = admission.cut.child_token();
@@ -515,7 +456,7 @@ async fn session(
     _permit: Place,
 ) {
     let admission = &shared.admission;
-    let context = context(&shared, tuple);
+    let context = context(&shared, tuple.destination);
     let node = Arc::clone(&context.upstream);
     context.ready().await;
     // Among the live flows before its first socket: a live update finds it, and judges it again by
@@ -523,17 +464,16 @@ async fn session(
     let live = admission
         .sockets
         .register(None, admission.cut.child_token());
-    if let Err(denial) = verdict(
-        &context.judge(),
-        |address| node.holds(address),
-        tuple.destination,
-    ) {
+    let transport = FlowTransport::Udp(tuple.destination.port());
+    let destination = tuple.destination.ip();
+    let holds = |address| node.holds(address);
+    if let Err(denial) = verdict(&context.judge(), holds, transport, destination) {
         context.refused(FlowKind::Udp, denial);
         return;
     }
     live.prove(Proof::Address {
-        transport: FlowTransport::Udp(tuple.destination.port()),
-        destination: tuple.destination.ip(),
+        transport,
+        destination,
     });
     let budget = &admission.budget.tuples;
     let mark = admission.mark();
@@ -602,7 +542,7 @@ async fn session(
                 if ready.is_readable() {
                     let received = shared
                         .scratch
-                        .receive(|buffer| upstream.try_recv_from(buffer), |(length, _)| *length);
+                        .receive(|buffer| upstream.try_recv_from(buffer), |(length, _)| 0..*length);
                     match received {
                         // It came for another sandbox's session of the port, before this one's
                         // socket was connected.

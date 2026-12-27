@@ -4,7 +4,8 @@
 //! other platform refuses these as unsupported, so the judgment code builds and tests anywhere.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::ops::Range;
 use std::os::fd::OwnedFd;
 
 use tokio::net::TcpStream;
@@ -46,6 +47,14 @@ pub const LISTEN_BACKLOG: i32 = 4_096;
 /// waits for one answer, and a guest may have many such questions open.
 pub const DNS_QUEUE_BYTES: usize = 8 * 1024;
 
+/// The receive queue option of a socket of a guest's pings: 16 KiB, which the kernel doubles. The hub
+/// lets few requests of one guest through, and one datagram more than the queue holds is taken.
+pub const PING_QUEUE_BYTES: usize = 16 * 1024;
+
+/// The socket filter program that takes nothing.
+#[cfg(target_os = "linux")]
+const DROP_ALL: &[socket2::SockFilter] = &[socket2::SockFilter::new(0x06, 0, 0, 0)];
+
 /// The listeners of an admission, bound in the hub.
 #[derive(Debug)]
 pub struct HubListeners {
@@ -53,6 +62,9 @@ pub struct HubListeners {
     pub tcp: Vec<std::net::TcpListener>,
     /// One UDP socket a listener address.
     pub udp: Vec<std::net::UdpSocket>,
+    /// One raw ICMP socket a family of the listener addresses, for the guest's echo requests. The
+    /// runtime waits for it as for any datagram socket.
+    pub echo: Vec<std::net::UdpSocket>,
 }
 
 /// Brings the calling thread into the network namespace `hub`: a thread that runs nothing else.
@@ -74,14 +86,16 @@ pub fn enter(_hub: &OwnedFd) -> io::Result<()> {
 
 /// Binds a TCP listener and a UDP socket at each of `addresses` in the calling thread's namespace,
 /// each marked with `mark` before it binds. Neither shares its address: a socket that an earlier
-/// admission left there is an error, and takes nothing of what the guest sends.
+/// admission left there is an error, and takes nothing of what the guest sends. Beside them, what
+/// takes the echo requests that come in by `interface`.
 #[cfg(target_os = "linux")]
-pub fn listeners(addresses: &[SocketAddr], mark: u32) -> io::Result<HubListeners> {
+pub fn listeners(addresses: &[SocketAddr], interface: &str, mark: u32) -> io::Result<HubListeners> {
     use socket2::{Domain, Protocol, Socket, Type};
 
     let mut listeners = HubListeners {
         tcp: Vec::with_capacity(addresses.len()),
         udp: Vec::with_capacity(addresses.len()),
+        echo: Vec::with_capacity(addresses.len()),
     };
     for address in addresses {
         let domain = Domain::for_address(*address);
@@ -116,13 +130,91 @@ pub fn listeners(addresses: &[SocketAddr], mark: u32) -> io::Result<HubListeners
         udp.bind(&(*address).into())?;
         udp.set_nonblocking(true)?;
         listeners.udp.push(udp.into());
+        listeners.echo.push(echo_listener(address.ip(), interface)?);
     }
     Ok(listeners)
 }
 
+/// The socket filter program that takes an echo request to any address but `listener`, whose own
+/// pings the hub answers.
+#[cfg(target_os = "linux")]
+fn echo_requests(listener: IpAddr) -> Vec<socket2::SockFilter> {
+    use socket2::SockFilter;
+    const LOAD_BYTE: u16 = 0x30;
+    const LOAD_BYTE_PAST_HEADER: u16 = 0x50;
+    const LOAD_HEADER_LENGTH: u16 = 0xb1;
+    const LOAD_WORD: u16 = 0x20;
+    const JUMP_IF_EQUAL: u16 = 0x15;
+    const RETURN: u16 = 0x06;
+    /// Where a load counts from the packet's IP header (`SKF_NET_OFF`).
+    const FROM_HEADER: u32 = 0xfff0_0000;
+    let step = |code, then, otherwise, value| SockFilter::new(code, then, otherwise, value);
+    let end = [step(RETURN, 0, 0, u32::MAX), step(RETURN, 0, 0, 0)];
+    let mut program = match listener {
+        // The packet begins with its IP header.
+        IpAddr::V4(listener) => vec![
+            step(LOAD_HEADER_LENGTH, 0, 0, 0),
+            step(LOAD_BYTE_PAST_HEADER, 0, 0, 0),
+            step(JUMP_IF_EQUAL, 0, 3, 8),
+            step(LOAD_WORD, 0, 0, 16),
+            step(JUMP_IF_EQUAL, 1, 0, u32::from(listener)),
+        ],
+        // The packet begins with its ICMPv6 message.
+        IpAddr::V6(listener) => {
+            let bits = u128::from(listener);
+            let word = |at: u32| ((bits >> (96 - 32 * at)) & 0xffff_ffff) as u32;
+            let load = |at: u32| step(LOAD_WORD, 0, 0, FROM_HEADER + 24 + 4 * at);
+            vec![
+                step(LOAD_BYTE, 0, 0, 0),
+                step(JUMP_IF_EQUAL, 0, 9, 128),
+                load(0),
+                step(JUMP_IF_EQUAL, 0, 6, word(0)),
+                load(1),
+                step(JUMP_IF_EQUAL, 0, 4, word(1)),
+                load(2),
+                step(JUMP_IF_EQUAL, 0, 2, word(2)),
+                load(3),
+                step(JUMP_IF_EQUAL, 1, 0, word(3)),
+            ]
+        }
+    };
+    program.extend(end);
+    program
+}
+
+/// A raw socket that takes the echo requests of the guest on `interface`, of the family of
+/// `listener`, with the destination it named. The kernel looks at the interface before it makes a
+/// copy of a packet, so no guest's pings cost another's worker anything.
+#[cfg(target_os = "linux")]
+fn echo_listener(listener: IpAddr, interface: &str) -> io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let (domain, protocol) = match listener {
+        IpAddr::V4(_) => (Domain::IPV4, Protocol::ICMPV4),
+        IpAddr::V6(_) => (Domain::IPV6, Protocol::ICMPV6),
+    };
+    let socket = Socket::new(domain, Type::RAW, Some(protocol))?;
+    socket.attach_filter(&echo_requests(listener))?;
+    socket.set_recv_buffer_size(PING_QUEUE_BYTES)?;
+    socket.bind_device(Some(interface.as_bytes()))?;
+    if listener.is_ipv6() {
+        let destination = nix::sys::socket::sockopt::Ipv6RecvPacketInfo;
+        nix::sys::socket::setsockopt(&socket, destination, &true)?;
+        socket.set_recv_hoplimit_v6(true)?;
+    }
+    socket.set_nonblocking(true)?;
+    // It took everything from its first moment to its filter and its interface.
+    let mut taken = [std::mem::MaybeUninit::uninit(); 1];
+    while socket.recv(&mut taken).is_ok() {}
+    Ok(socket.into())
+}
+
 /// Binds listeners of the hub: only Linux has one.
 #[cfg(not(target_os = "linux"))]
-pub fn listeners(_addresses: &[SocketAddr], _mark: u32) -> io::Result<HubListeners> {
+pub fn listeners(
+    _addresses: &[SocketAddr],
+    _interface: &str,
+    _mark: u32,
+) -> io::Result<HubListeners> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "interception needs Linux",
@@ -234,6 +326,150 @@ pub fn receive_datagram(
     ))
 }
 
+/// An echo request of a guest as a raw socket of the hub received it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EchoPacket {
+    /// The guest, as the hub translated it.
+    pub guest: IpAddr,
+    /// The destination the guest named.
+    pub destination: IpAddr,
+    /// Its hop limit.
+    pub hops: u8,
+    /// Where its ICMP message is in the buffer.
+    pub message: Range<usize>,
+}
+
+/// The control buffer that an echo request's destination and hop limit are received into, reused
+/// across receives.
+#[cfg(target_os = "linux")]
+pub fn echo_control() -> Vec<u8> {
+    nix::cmsg_space!(nix::libc::in6_pktinfo, nix::libc::c_int)
+}
+
+/// No control buffer off Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn echo_control() -> Vec<u8> {
+    Vec::new()
+}
+
+/// Receives one echo request into `buffer` without waiting. One that is truncated or names no
+/// destination is refused as invalid data.
+#[cfg(target_os = "linux")]
+pub fn receive_echo(
+    socket: std::os::fd::BorrowedFd<'_>,
+    buffer: &mut [u8],
+    control: &mut [u8],
+) -> io::Result<EchoPacket> {
+    use std::os::fd::AsRawFd;
+
+    use nix::sys::socket::{ControlMessageOwned, MsgFlags, SockaddrStorage};
+    let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
+    let mut iov = [io::IoSliceMut::new(&mut *buffer)];
+    let received = nix::sys::socket::recvmsg::<SockaddrStorage>(
+        socket.as_raw_fd(),
+        &mut iov,
+        Some(control),
+        MsgFlags::MSG_DONTWAIT,
+    )
+    .map_err(io::Error::from)?;
+    if received
+        .flags
+        .intersects(MsgFlags::MSG_TRUNC | MsgFlags::MSG_CTRUNC)
+    {
+        return Err(invalid("a truncated echo request"));
+    }
+    let length = received.bytes;
+    let sender = received.address.as_ref();
+    let sender = sender.and_then(|sender| sender.as_sockaddr_in6().map(|v6| v6.ip()));
+    let (mut destination, mut hops) = (None, None);
+    for control in received.cmsgs().map_err(io::Error::from)? {
+        match control {
+            ControlMessageOwned::Ipv6PacketInfo(named) => {
+                destination = Some(IpAddr::from(named.ipi6_addr.s6_addr));
+            }
+            ControlMessageOwned::Ipv6HopLimit(limit) => hops = u8::try_from(limit).ok(),
+            _ => {}
+        }
+    }
+    let Some(guest) = sender else {
+        let parts = crate::icmp::parts_of_v4(&buffer[..length]);
+        let (guest, destination, hops, message) =
+            parts.ok_or_else(|| invalid("an echo request in no whole packet"))?;
+        return Ok(EchoPacket {
+            guest,
+            destination,
+            hops,
+            message,
+        });
+    };
+    Ok(EchoPacket {
+        guest: IpAddr::V6(guest),
+        destination: destination.ok_or_else(|| invalid("an echo request to nowhere"))?,
+        hops: hops.ok_or_else(|| invalid("an echo request with no hop limit"))?,
+        message: 0..length,
+    })
+}
+
+/// Receives an echo request: only Linux has the socket.
+#[cfg(not(target_os = "linux"))]
+pub fn receive_echo(
+    _socket: std::os::fd::BorrowedFd<'_>,
+    _buffer: &mut [u8],
+    _control: &mut [u8],
+) -> io::Result<EchoPacket> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "interception needs Linux",
+    ))
+}
+
+/// A ping socket of the calling thread's namespace, connected to `destination`, marked with `mark`.
+/// The kernel gives it an identifier that no other has, puts it on each request and hands it the
+/// replies that carry it. Refused as permission where `net.ipv4.ping_group_range` leaves the
+/// process's groups out.
+#[cfg(target_os = "linux")]
+pub fn ping_socket(destination: IpAddr, mark: u32) -> io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let (domain, protocol) = match destination {
+        IpAddr::V4(_) => (Domain::IPV4, Protocol::ICMPV4),
+        IpAddr::V6(_) => (Domain::IPV6, Protocol::ICMPV6),
+    };
+    let socket = Socket::new(domain, Type::DGRAM, Some(protocol))?;
+    socket.set_mark(mark)?;
+    socket.set_recv_buffer_size(PING_QUEUE_BYTES)?;
+    socket.set_nonblocking(true)?;
+    // The errors its requests meet are queued for the session to forward.
+    if destination.is_ipv6() {
+        nix::sys::socket::setsockopt(&socket, nix::sys::socket::sockopt::Ipv6RecvErr, &true)?;
+    } else {
+        nix::sys::socket::setsockopt(&socket, nix::sys::socket::sockopt::Ipv4RecvErr, &true)?;
+    }
+    socket.connect(&SocketAddr::new(destination, 0).into())?;
+    Ok(socket.into())
+}
+
+/// A ping socket: only Linux marks one.
+#[cfg(not(target_os = "linux"))]
+pub fn ping_socket(_destination: IpAddr, _mark: u32) -> io::Result<std::net::UdpSocket> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "a marked socket needs Linux",
+    ))
+}
+
+/// Gives what `socket` sends to `destination` the hop limit `hops`.
+pub fn set_hops(
+    socket: std::os::fd::BorrowedFd<'_>,
+    destination: IpAddr,
+    hops: u8,
+) -> io::Result<()> {
+    match destination {
+        IpAddr::V4(_) => rustix::net::sockopt::set_ip_ttl(socket, u32::from(hops))?,
+        IpAddr::V6(_) => rustix::net::sockopt::set_ipv6_unicast_hops(socket, Some(hops))?,
+    }
+    Ok(())
+}
+
 /// A socket in the calling thread's namespace whose answers reach the guest as from `source` (the
 /// address and port the guest named): transparent, marked with `mark`, bound to `source`,
 /// unconnected.
@@ -271,9 +507,7 @@ pub fn reply_socket(_source: SocketAddr, _mark: u32) -> io::Result<std::net::Udp
 /// datagram, whose port sockets of [`udp_on`] share.
 #[cfg(target_os = "linux")]
 pub fn port_lease(v6: bool) -> io::Result<std::net::UdpSocket> {
-    use socket2::{Domain, Protocol, SockFilter, Socket, Type};
-    /// The program "take nothing of any datagram".
-    const DROP_ALL: &[SockFilter] = &[SockFilter::new(0x06, 0, 0, 0)];
+    use socket2::{Domain, Protocol, Socket, Type};
     let (domain, any): (_, SocketAddr) = match v6 {
         true => (Domain::IPV6, (std::net::Ipv6Addr::UNSPECIFIED, 0).into()),
         false => (Domain::IPV4, (std::net::Ipv4Addr::UNSPECIFIED, 0).into()),
@@ -366,6 +600,8 @@ pub struct IcmpError {
     pub code: u8,
     /// Its information: the next hop's MTU where the error names one.
     pub info: u32,
+    /// The first bytes the packet carried behind its UDP header, or of its ICMP message.
+    pub head: [u8; 8],
 }
 
 /// The next ICMP error of an upstream socket's error queue, without waiting; `None` when the
@@ -391,6 +627,7 @@ pub fn upstream_error(socket: std::os::fd::BorrowedFd<'_>) -> io::Result<Option<
             Err(nix::errno::Errno::EAGAIN) => return Ok(None),
             Err(error) => return Err(io::Error::from(error)),
         };
+        let mut errors = Vec::with_capacity(1);
         for control in message.cmsgs().map_err(io::Error::from)? {
             let error = match control {
                 ControlMessageOwned::Ipv4RecvErr(error, _)
@@ -398,12 +635,18 @@ pub fn upstream_error(socket: std::os::fd::BorrowedFd<'_>) -> io::Result<Option<
                 _ => continue,
             };
             if error.ee_origin == ICMP || error.ee_origin == ICMP6 {
-                return Ok(Some(IcmpError {
-                    kind: error.ee_type,
-                    code: error.ee_code,
-                    info: error.ee_info,
-                }));
+                errors.push(error);
             }
+        }
+        if let Some(error) = errors.first() {
+            let mut head = [0; 8];
+            head.copy_from_slice(&payload[..8]);
+            return Ok(Some(IcmpError {
+                kind: error.ee_type,
+                code: error.ee_code,
+                info: error.ee_info,
+                head,
+            }));
         }
         // An error of another origin (a local one): the next.
     }
@@ -415,10 +658,11 @@ pub fn upstream_error(_socket: std::os::fd::BorrowedFd<'_>) -> io::Result<Option
     Ok(None)
 }
 
-/// A raw ICMP (ICMPv6 for an IPv6 `source`) socket in the calling thread's namespace that sends as
-/// from `source`: transparent, marked with `mark`, non-blocking.
+/// A raw ICMP (ICMPv6 for an IPv6 `source`) socket in the calling thread's namespace that sends to
+/// `guest` as from `source`: transparent, marked with `mark`, non-blocking. It takes nothing, and
+/// the kernel copies nothing for it but what `guest` sends to `source`.
 #[cfg(target_os = "linux")]
-pub fn icmp_socket(source: std::net::IpAddr, mark: u32) -> io::Result<OwnedFd> {
+pub fn icmp_socket(source: IpAddr, guest: IpAddr, mark: u32) -> io::Result<OwnedFd> {
     use socket2::{Domain, Protocol, Socket, Type};
     let (domain, protocol) = if source.is_ipv6() {
         (Domain::IPV6, Protocol::ICMPV6)
@@ -426,8 +670,8 @@ pub fn icmp_socket(source: std::net::IpAddr, mark: u32) -> io::Result<OwnedFd> {
         (Domain::IPV4, Protocol::ICMPV4)
     };
     let socket = Socket::new(domain, Type::RAW, Some(protocol))?;
+    socket.attach_filter(DROP_ALL)?;
     socket.set_mark(mark)?;
-    // It only sends: the kernel's least queue.
     socket.set_recv_buffer_size(0)?;
     if source.is_ipv6() {
         socket.set_ip_transparent_v6(true)?;
@@ -435,13 +679,14 @@ pub fn icmp_socket(source: std::net::IpAddr, mark: u32) -> io::Result<OwnedFd> {
         socket.set_ip_transparent_v4(true)?;
     }
     socket.bind(&SocketAddr::new(source, 0).into())?;
+    socket.connect(&SocketAddr::new(guest, 0).into())?;
     socket.set_nonblocking(true)?;
     Ok(socket.into())
 }
 
 /// An ICMP socket of the hub: only Linux has one.
 #[cfg(not(target_os = "linux"))]
-pub fn icmp_socket(_source: std::net::IpAddr, _mark: u32) -> io::Result<OwnedFd> {
+pub fn icmp_socket(_source: IpAddr, _guest: IpAddr, _mark: u32) -> io::Result<OwnedFd> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "interception needs Linux",
@@ -450,7 +695,7 @@ pub fn icmp_socket(_source: std::net::IpAddr, _mark: u32) -> io::Result<OwnedFd>
 
 /// Sends the ICMP message `message` to `to` over `socket`, whole.
 #[cfg(target_os = "linux")]
-pub fn send_icmp(socket: &OwnedFd, message: &[u8], to: std::net::IpAddr) -> io::Result<()> {
+pub fn send_icmp(socket: &OwnedFd, message: &[u8], to: IpAddr) -> io::Result<()> {
     let sent = socket2::SockRef::from(socket).send_to(message, &SocketAddr::new(to, 0).into())?;
     if sent == message.len() {
         Ok(())
@@ -464,7 +709,7 @@ pub fn send_icmp(socket: &OwnedFd, message: &[u8], to: std::net::IpAddr) -> io::
 
 /// Sends an ICMP message: only Linux has the socket.
 #[cfg(not(target_os = "linux"))]
-pub fn send_icmp(_socket: &OwnedFd, _message: &[u8], _to: std::net::IpAddr) -> io::Result<()> {
+pub fn send_icmp(_socket: &OwnedFd, _message: &[u8], _to: IpAddr) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "interception needs Linux",
@@ -575,7 +820,7 @@ impl Upstream for MarkedUpstream {
         Ok(stream)
     }
 
-    fn holds(&self, address: std::net::IpAddr) -> bool {
+    fn holds(&self, address: IpAddr) -> bool {
         node_holds(address)
     }
 }
@@ -585,7 +830,7 @@ impl Upstream for MarkedUpstream {
 /// available" counts as held. Valid only where `ip_nonlocal_bind` is off, which the network
 /// process checks at its start.
 #[cfg(target_os = "linux")]
-pub fn node_holds(address: std::net::IpAddr) -> bool {
+pub fn node_holds(address: IpAddr) -> bool {
     use socket2::{Domain, Socket, Type};
     let bound = SocketAddr::new(address, 0);
     let socket = match Socket::new(Domain::for_address(bound), Type::DGRAM, None) {
@@ -603,7 +848,7 @@ pub fn node_holds(address: std::net::IpAddr) -> bool {
 
 /// Off Linux no guest's flow leaves: every address counts as held.
 #[cfg(not(target_os = "linux"))]
-pub fn node_holds(_address: std::net::IpAddr) -> bool {
+pub fn node_holds(_address: IpAddr) -> bool {
     true
 }
 

@@ -356,6 +356,17 @@ if [ "${os}" = Linux ]; then
         record WARN net.ipv4.tcp_tw_reuse "${reuse:-unreadable}, not 1: all guests of the host together open about 470 connections a second to one address and port (agentrund --setup-host sets it)"
     fi
 
+    # The groups that may open a ping socket, which is how an egress worker sends a guest's pings.
+    # The kernel's own "1 0" is none.
+    read -r first last < /proc/sys/net/ipv4/ping_group_range 2>/dev/null || true
+    if ! [[ "${first:-}" =~ ^[0-9]+$ && "${last:-}" =~ ^[0-9]+$ ]]; then
+        record WARN net.ipv4.ping_group_range "unreadable"
+    elif [ "${first}" -le "${last}" ]; then
+        record PASS net.ipv4.ping_group_range "${first} ${last}"
+    else
+        record WARN net.ipv4.ping_group_range "${first} ${last} names no group: no guest's ping is answered (agentrund --setup-host sets it)"
+    fi
+
     # The ublk device limit: every served disk and memory device of a restore burst is one.
     recommended_ublks=8192
     ublks_max=$(cat /sys/module/ublk_drv/parameters/ublks_max 2>/dev/null || true)

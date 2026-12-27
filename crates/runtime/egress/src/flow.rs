@@ -256,6 +256,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
                 FlowRefusal::WorkerTuples => FlowDecision::WorkerUdpTuples,
                 FlowRefusal::UdpPorts => FlowDecision::UdpPorts,
                 FlowRefusal::SandboxQueries => FlowDecision::SandboxDnsQueries,
+                FlowRefusal::SandboxEchoes => FlowDecision::SandboxEchoes,
             },
         );
         let binding = self.admission.binding();
@@ -312,7 +313,8 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         };
         let mut record = AuditRecord::new(event, protocol, self.flow, subject, unix_ms());
         record.ip = Some(self.original.ip().to_string());
-        record.port = Some(self.original.port());
+        // ICMP has no ports.
+        record.port = (protocol != AuditProtocol::Icmp).then_some(self.original.port());
         fill(&mut record);
         audit.record(record);
     }
@@ -891,6 +893,7 @@ fn protocol_of(kind: FlowKind) -> AuditProtocol {
         FlowKind::Http => AuditProtocol::Http,
         FlowKind::Tls => AuditProtocol::Tls,
         FlowKind::Udp => AuditProtocol::Udp,
+        FlowKind::Icmp => AuditProtocol::Icmp,
         FlowKind::Opaque | FlowKind::Forward => AuditProtocol::Tcp,
     }
 }

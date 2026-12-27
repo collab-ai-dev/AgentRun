@@ -7,9 +7,9 @@ use agentrun_identity::NodeId;
 use agentrun_node_config::{GuestProfile, NodeConfiguration};
 
 use super::{
-    CONNTRACK_MAX, Change, HostState, KVM_MODPROBE_FILE, LIMITS, MODULES, MODULES_FILE, NETWORKD,
-    NETWORKD_FILE, SYSCTL_FILE, SYSUSERS, UBLK_MODPROBE, UDEV_RULES, apply, limits, plan,
-    sysctl_file, sysctl_path, unmet,
+    CONNTRACK_MAX, Change, EVERY_GROUP, HostState, KVM_MODPROBE_FILE, LIMITS, MODULES,
+    MODULES_FILE, NETWORKD, NETWORKD_FILE, SYSCTL_FILE, SYSUSERS, UBLK_MODPROBE, UDEV_RULES, apply,
+    limits, plan, sysctl_file, sysctl_path, unmet,
 };
 
 fn host(value: u64) -> HostState {
@@ -18,6 +18,7 @@ fn host(value: u64) -> HostState {
             .iter()
             .map(|limit| (limit.key, Some(value)))
             .collect(),
+        ping_groups: Some(EVERY_GROUP),
         networkd: true,
         modules_load: true,
         itlb_multihit: Some("Not affected".to_owned()),
@@ -92,7 +93,8 @@ fn a_host_below_the_limits_is_raised_and_one_above_is_kept() {
     let high = plan(&configuration, &large);
     assert!(set(&high).is_empty(), "a limit is never lowered");
     assert!(unmet(&configuration, &large).is_empty());
-    assert_eq!(high.kept.len(), LIMITS.len());
+    // The groups that may ping with them.
+    assert_eq!(high.kept.len(), LIMITS.len() + 1);
     // The file for the next boot never holds less than the host now.
     assert_eq!(at_boot(&high, "vm.max_map_count"), u64::from(u32::MAX));
 }
@@ -106,11 +108,11 @@ fn the_connection_table_follows_the_slots_up_to_what_the_hash_carries() {
         limit.unwrap().wanted
     };
     assert_eq!(wanted(&configuration), 2_097_152);
-    assert!(plan(&configuration, &host(10)).kept.is_empty());
+    assert_eq!(plan(&configuration, &host(10)).kept.len(), 1);
     configuration.admission.max_network_slots = 8_192;
     assert_eq!(wanted(&configuration), 2_097_152);
     let kept = plan(&configuration, &host(10)).kept;
-    assert!(kept[0].contains("8192 network slots"), "{kept:?}");
+    assert!(kept[1].contains("8192 network slots"), "{kept:?}");
     configuration.admission.max_network_slots = 1 << 20;
     assert_eq!(wanted(&configuration), 2_097_152);
     configuration.admission.max_network_slots = 100;
@@ -153,6 +155,44 @@ fn a_setting_that_is_a_mode_is_set_to_its_value_from_above_too() {
     }
 }
 
+/// A host whose groups may ping keeps its own choice, at the next boot too.
+#[test]
+fn every_group_may_ping_where_none_may() {
+    const KEY: &str = "proc/sys/net/ipv4/ping_group_range";
+    let configuration = NodeConfiguration::default();
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join(KEY);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    for (held, after) in [
+        ("1\t0\n", "0 2147483647"),
+        ("100\t200\n", "100 200"),
+        ("0\t2147483647\n", "0 2147483647"),
+    ] {
+        std::fs::write(&file, held).unwrap();
+        let mut state = host(u64::from(u32::MAX));
+        state.ping_groups = HostState::read(root.path()).ping_groups;
+        let none = held.starts_with('1') && held.ends_with("0\n") && !held.starts_with("100");
+        assert_eq!(state.ping_groups.is_none(), none, "{held}");
+        let warned = unmet(&configuration, &state);
+        let warned = warned.iter().any(|line| line.contains("ping_group_range"));
+        assert_eq!(warned, none, "{held}");
+        let mut plan = plan(&configuration, &state);
+        assert_eq!(plan.changes.contains(&Change::OpenPings), none, "{held}");
+        let line = format!("net.ipv4.ping_group_range = {after}\n");
+        assert!(plan.changes.iter().any(|change| matches!(
+            change,
+            Change::Install { content, .. } if content.ends_with(&line)
+        )));
+        plan.changes.retain(|change| *change == Change::OpenPings);
+        apply(&plan, root.path()).unwrap();
+        let set = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(set.split_whitespace().collect::<Vec<_>>().join(" "), after);
+        // One the host opened meanwhile is left.
+        plan.changes = vec![Change::OpenPings];
+        assert_eq!(apply(&plan, root.path()).unwrap().left.len(), 1);
+    }
+}
+
 #[test]
 fn the_modules_file_is_installed_where_the_host_reads_one() {
     let configuration = NodeConfiguration::default();
@@ -161,7 +201,7 @@ fn the_modules_file_is_installed_where_the_host_reads_one() {
     state.modules_load = false;
     let without = plan(&configuration, &state);
     assert!(!installed(&without).contains(&PathBuf::from(MODULES_FILE)));
-    assert_eq!(without.kept.len(), 1);
+    assert_eq!(without.kept.len(), 2);
 }
 
 #[test]
@@ -180,7 +220,7 @@ fn networkd_and_kvm_files_are_installed_only_where_they_apply() {
         !files.contains(&PathBuf::from(KVM_MODPROBE_FILE)),
         "never on a CPU the erratum reaches"
     );
-    assert_eq!(some.kept.len(), 2);
+    assert_eq!(some.kept.len(), 3);
     state.itlb_multihit = None;
     assert!(!installed(&plan(&configuration, &state)).contains(&PathBuf::from(KVM_MODPROBE_FILE)));
 }
@@ -263,7 +303,10 @@ fn the_shipped_host_files_are_the_ones_setup_installs() {
         .iter()
         .map(|limit| (limit.key, limit.wanted))
         .collect();
-    assert_eq!(shipped("90-agentrun.conf"), sysctl_file(&values));
+    assert_eq!(
+        shipped("90-agentrun.conf"),
+        sysctl_file(&values, EVERY_GROUP)
+    );
     assert_eq!(shipped("agentrun-modules.conf"), MODULES);
     assert_eq!(shipped("agentrun-ublk.conf"), UBLK_MODPROBE);
     assert_eq!(shipped("10-agentrun-uplink.network"), NETWORKD);

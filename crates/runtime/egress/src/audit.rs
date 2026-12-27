@@ -40,6 +40,7 @@ pub enum AuditProtocol {
     Http,
     Dns,
     Udp,
+    Icmp,
 }
 
 /// A decision's outcome.

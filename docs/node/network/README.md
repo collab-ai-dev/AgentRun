@@ -12,8 +12,8 @@
 Every native guest gets a network link of its own, and the node enforces that guest's egress policy on
 the host. **The kernel's gates are the authority for every flow**: the control process records which
 run may use the network and opens or closes the gates; the network process serves owner ingress; egress
-workers carry intercepted TCP and UDP for bounded groups of executions; ICMP and trusted direct TCP stay
-on the kernel path. No process on a flow's path can open what the control process closed.
+workers carry intercepted TCP and UDP and the guests' pings for bounded groups of executions; trusted direct
+TCP stays on the kernel path. No process on a flow's path can open what the control process closed.
 
 | Page | Holds |
 |---|---|
@@ -67,7 +67,7 @@ mark epoch retires ([enforcement.md](enforcement.md)).
 | Event | Interrupts | Continues |
 |---|---|---|
 | Ingress hot upgrade (`SIGUSR2`) | Agent streams reconnect at the handoff; other sessions end after a bounded grace | The candidate inherits the listeners (the metrics listener with them: the predecessor answers no scrape after the handoff, and its counters end with it), receives control state, and becomes the unit's main process; egress workers keep their flows |
-| Ingress restart | Owner ingress sessions | systemd keeps the data, management and metrics listeners; requests answer a retryable 503 until the control state is replayed; egress workers and kernel ICMP continue. A metrics listener that cannot be bound is logged and the process serves without one: a scrape never holds the data plane down |
+| Ingress restart | Owner ingress sessions | systemd keeps the data, management and metrics listeners; requests answer a retryable 503 until the control state is replayed; egress workers continue. A metrics listener that cannot be bound is logged and the process serves without one: a scrape never holds the data plane down |
 | Ingress hang | Owner ingress until the watchdog restarts it | Egress workers |
 | Egress worker crash | The TCP and UDP flows of its execution group | systemd restarts the retained version; the control process replays admissions, each with the TAP's counters read again, and the worker counts its usage from them; other groups continue |
 | Control process restart | Transparent resumes; unconfirmed slot reuse | Ingress keeps routes and workers keep admissions and their usage baselines; recovery adopts worker ownership before replay and recovers the TAP queues, after a kill as after a stop ([topology.md](topology.md#restart)) |

@@ -25,6 +25,8 @@ pub enum FlowRefusal {
     UdpPorts,
     /// As many DNS queries of the sandbox wait for an answer as one may have.
     SandboxQueries,
+    /// The sandbox pings as many destinations as one may at once.
+    SandboxEchoes,
 }
 
 impl FlowRefusal {
@@ -37,6 +39,7 @@ impl FlowRefusal {
             FlowRefusal::WorkerTuples => "worker_udp_tuples",
             FlowRefusal::UdpPorts => "udp_ports",
             FlowRefusal::SandboxQueries => "sandbox_dns_queries",
+            FlowRefusal::SandboxEchoes => "sandbox_echoes",
         }
     }
 }

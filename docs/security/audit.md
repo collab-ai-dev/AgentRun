@@ -16,7 +16,7 @@
 | Request logs | Route, tenant, sandbox, status, code, request ID, duration | Each API server's log | Request bodies, headers carrying credentials, query strings of the ingress |
 | Ingress logs | Upgrade failures, stream ends, byte counts, fixed error categories | The network process's log | Headers, credentials, payloads |
 
-A node with no audit file refuses a sandbox whose policy audits. **Limits**: ICMP, and exec, file and port operations through owner ingress, are not recorded in the egress audit; a
+A node with no audit file refuses a sandbox whose policy audits. **Limits**: exec, file and port operations through owner ingress are not recorded in the egress audit; a
 record that finds the audit queue full is dropped and counted; nothing makes a file tamper-evident (shipping logs to an append-only store is the operator's).
 
 ## Changes

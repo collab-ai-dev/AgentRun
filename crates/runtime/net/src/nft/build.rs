@@ -709,6 +709,19 @@ impl RuleBuilder {
         })
     }
 
+    /// `limit rate over <rate>/second burst <burst> packets`: one rate for all that comes here.
+    pub fn over(self, rate: u64, burst: u32) -> Self {
+        self.word(format!(
+            "limit rate over {rate}/second burst {burst} packets"
+        ))
+        .expr(Expr::Limit {
+            rate,
+            unit_secs: 1,
+            burst,
+            over: true,
+        })
+    }
+
     /// `update @<set> { iifname }`: the input interface's name stays in the set for its timeout
     /// after the last packet.
     pub fn note_iifname(self, set: &str) -> Self {

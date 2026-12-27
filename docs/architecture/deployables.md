@@ -12,7 +12,7 @@
 | Node control process | The node database and shards (durable on the node) | Lifecycle calls on its node answer retryable; transparent resumes wait | Every guest, its network and its ingress; a restart adopts the VMMs |
 | Node remote process | Backing records (not synced) | Remote-backed guests stall | Guests whose bytes are local; nothing ends; a restart takes devices back |
 | Node network process | None (memory) | Owner ingress sessions | Egress workers, kernel gates, guests |
-| Egress worker | None (memory) | The flows of its group | Other groups; ICMP; a restart replays admissions |
+| Egress worker | None (memory) | The flows and pings of its group | Other groups; a restart replays admissions |
 | VMM | The guest | That guest | Everything else |
 | A host | Everything on it | Its guests (replicated ones restore elsewhere; archived ones resume on demand) | The cell |
 | API server replica | Memory (view, operations, catalogs) | Its in-flight requests | Other replicas; nodes; data plane |

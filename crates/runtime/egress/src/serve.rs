@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use agentrun_kept_threads::KeptThreads;
 use agentrun_node_channel::net::v1 as wire;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 
 use crate::admission::Admission;
 use crate::audit::AuditLog;
@@ -77,7 +77,6 @@ async fn exchange(
     query: &Query,
     message: &[u8],
 ) -> io::Result<Vec<u8>> {
-    use tokio::io::Interest;
     socket.send(message).await?;
     loop {
         let ready = socket.ready(Interest::READABLE | Interest::ERROR).await?;
@@ -216,7 +215,9 @@ async fn serve_in(
     let admission = Arc::clone(&shared.admission);
     let mark = admission.mark();
     let addresses = admission.listeners.clone();
-    let made = hub.make(&admission.tasks, move || sys::listeners(&addresses, mark));
+    let interface = admission.interface.clone();
+    let make = move || sys::listeners(&addresses, &interface, mark);
+    let made = hub.make(&admission.tasks, make);
     let listeners = made.await?;
     // Each listener joins the admission's live sockets: a live update's prepare gives it the new
     // mark with the flows, and one that is given up restores it. A listener left on another mark
@@ -237,21 +238,31 @@ async fn serve_in(
     let udp: Vec<_> = udp
         .map(tokio::net::UdpSocket::from_std)
         .collect::<io::Result<_>>()?;
+    // What takes a guest's echo requests sends nothing, so it has no mark to keep.
+    let echo = listeners.echo.into_iter();
+    let echo: Vec<_> = echo
+        .map(tokio::net::UdpSocket::from_std)
+        .collect::<io::Result<_>>()?;
     for listener in tcp {
         admission.tasks.spawn(accept_loop(listener, shared.clone()));
     }
+    let shared = Arc::new(crate::udp::Shared {
+        admission: Arc::clone(&admission),
+        hub,
+        settings: shared.settings,
+        resolver: shared.resolver,
+        audit: shared.audit,
+        flows: shared.flows,
+        ports,
+        scratch,
+    });
     for listener in udp {
-        let shared = crate::udp::Shared {
-            admission: Arc::clone(&admission),
-            hub: hub.clone(),
-            settings: Arc::clone(&shared.settings),
-            resolver: Arc::clone(&shared.resolver),
-            audit: shared.audit.clone(),
-            flows: Arc::clone(&shared.flows),
-            ports: Arc::clone(&ports),
-            scratch: Arc::clone(&scratch),
-        };
-        admission.tasks.spawn(crate::udp::serve(listener, shared));
+        let serve = crate::udp::serve(listener, Arc::clone(&shared));
+        admission.tasks.spawn(serve);
+    }
+    for listener in echo {
+        let serve = crate::echo::serve(listener, Arc::clone(&shared));
+        admission.tasks.spawn(serve);
     }
     Ok(Box::new(guards))
 }

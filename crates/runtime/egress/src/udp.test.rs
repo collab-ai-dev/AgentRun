@@ -72,6 +72,9 @@ fn a_datagram_is_judged_by_the_denials_the_node_and_the_policy() {
     };
     let node: IpAddr = "192.0.2.64".parse().unwrap();
     let holds = |address: IpAddr| address == node;
+    let verdict = |judge: &Judge, holds, to: SocketAddr| {
+        verdict(judge, holds, FlowTransport::Udp(to.port()), to.ip())
+    };
     let open = judge(Policy::allow_all());
     assert_eq!(
         verdict(&open, holds, "203.0.113.5:7010".parse().unwrap()),
@@ -139,56 +142,13 @@ fn a_listener_keeps_a_reply_socket_for_each_of_the_last_servers_named() {
 
 #[test]
 fn an_icmp_error_quotes_the_guests_datagram() {
-    let peer: SocketAddr = "10.0.0.2:5000".parse().unwrap();
-    let destination: SocketAddr = "192.0.2.9:7010".parse().unwrap();
-    let unreachable = IcmpError {
-        kind: 3,
-        code: 3,
-        info: 0,
-    };
-    let message = icmp_message(unreachable, peer, destination, 12);
-    assert_eq!(message.len(), 8 + 20 + 8);
-    assert_eq!(&message[..2], &[3, 3]);
-    // The message and its quoted header each sum to zero.
-    assert_eq!(checksum(&message), 0);
-    assert_eq!(checksum(&message[8..28]), 0);
-    let quoted = &message[8..];
-    assert_eq!(quoted[0], 0x45);
-    assert_eq!(u16::from_be_bytes([quoted[2], quoted[3]]), 20 + 8 + 12);
-    assert_eq!(quoted[9], 17);
-    assert_eq!(&quoted[12..16], &[10, 0, 0, 2]);
-    assert_eq!(&quoted[16..20], &[192, 0, 2, 9]);
-    assert_eq!(u16::from_be_bytes([quoted[20], quoted[21]]), 5000);
-    assert_eq!(u16::from_be_bytes([quoted[22], quoted[23]]), 7010);
-    assert_eq!(u16::from_be_bytes([quoted[24], quoted[25]]), 8 + 12);
-
-    let too_big = IcmpError {
-        kind: 3,
-        code: 4,
-        info: 1_400,
-    };
-    let message = icmp_message(too_big, peer, destination, 1_500);
-    assert_eq!(u16::from_be_bytes([message[6], message[7]]), 1_400);
-    assert_eq!(checksum(&message), 0);
-
-    let peer: SocketAddr = "[fd00::2]:5000".parse().unwrap();
-    let destination: SocketAddr = "[2001:db8::9]:7010".parse().unwrap();
-    let too_big = IcmpError {
-        kind: 2,
-        code: 0,
-        info: 70_000,
-    };
-    let message = icmp_message(too_big, peer, destination, 12);
-    assert_eq!(message.len(), 8 + 40 + 8);
-    assert_eq!(&message[2..4], &[0, 0]);
+    let tuple = tuple("10.0.0.2:5000", "192.0.2.9:7010");
+    let quoted = quote(tuple, 12);
     assert_eq!(
-        u32::from_be_bytes([message[4], message[5], message[6], message[7]]),
-        70_000
+        (quoted.from, quoted.to),
+        (tuple.peer.ip(), tuple.destination.ip())
     );
-    assert_eq!(message[8], 0x60);
-    assert_eq!(message[8 + 6], 17);
-    assert_eq!(
-        &message[8 + 8..8 + 24],
-        &"fd00::2".parse::<Ipv6Addr>().unwrap().octets()
-    );
+    assert_eq!((quoted.protocol, quoted.length), (17, 8 + 12));
+    let port = |at: usize| u16::from_be_bytes([quoted.head[at], quoted.head[at + 1]]);
+    assert_eq!((port(0), port(2), port(4)), (5000, 7010, 8 + 12));
 }

@@ -75,6 +75,7 @@ suites=(
     "agentrun-linux-agent|--lib|in_a_mount_namespace"
     "agentrun-capability|--lib|probe"
     "agentrun-daemon|--test children|"
+    "agentrun-daemon|--test pings|"
 )
 
 # unlisted_skips <suite> <list> < <log>: the skips of the log that no line of the list names.
