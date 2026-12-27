@@ -57,7 +57,8 @@ impl Figures for Cell {
 }
 
 /// Runs `step` on `threads` threads for `time`; answers the nanoseconds one thread took for a
-/// step. `state` makes each thread's own state from its index.
+/// step. `state` makes each thread's own state from its index. A thread's time ends with its last
+/// step and not when it is told to stop: of a long step it takes many more by then.
 pub fn repeat<S>(
     threads: usize,
     time: Duration,
@@ -67,13 +68,14 @@ pub fn repeat<S>(
     let threads = threads.max(1);
     let stop = AtomicBool::new(false);
     let start = Barrier::new(threads + 1);
-    let (steps, wall) = std::thread::scope(|scope| {
+    let (steps, taken) = std::thread::scope(|scope| {
         let running: Vec<_> = (0..threads)
             .map(|index| {
                 let (stop, start, state, step) = (&stop, &start, &state, &step);
                 scope.spawn(move || {
                     let mut state = state(index);
                     start.wait();
+                    let started = Instant::now();
                     let mut steps = 0u64;
                     while !stop.load(Ordering::Relaxed) {
                         for _ in 0..BATCH {
@@ -81,25 +83,24 @@ pub fn repeat<S>(
                         }
                         steps += BATCH;
                     }
-                    steps
+                    (steps, started.elapsed())
                 })
             })
             .collect();
         start.wait();
-        let started = Instant::now();
         std::thread::sleep(time);
         stop.store(true, Ordering::Relaxed);
-        let wall = started.elapsed();
-        let steps: u64 = running
+        running
             .into_iter()
-            .map(|thread| thread.join().unwrap_or(0))
-            .sum();
-        (steps, wall)
+            .map(|thread| thread.join().unwrap_or_default())
+            .fold((0, Duration::ZERO), |all, one| {
+                (all.0 + one.0, all.1 + one.1)
+            })
     });
     if steps == 0 {
         return f64::INFINITY;
     }
-    wall.as_nanos() as f64 * threads as f64 / steps as f64
+    taken.as_nanos() as f64 / steps as f64
 }
 
 /// Runs every case at every number of threads, round by round.

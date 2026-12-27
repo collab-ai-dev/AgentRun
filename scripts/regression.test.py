@@ -120,6 +120,10 @@ class Changed(unittest.TestCase):
         self.assertEqual(self.picks("a.md", PAGES_FILE, "crates/control-plane/sim/src/x.rs"), [])
         self.assertEqual(self.picks("crates/control-plane/collector/src/x.rs"), ["cell-collection"])
         self.assertIn("cell-host-loss", self.picks("crates/control-plane/admin/src/x.rs"))
+        for file in ("crates/runtime/egress/src/x.rs", "crates/runtime/net/src/x.rs"):
+            network = self.picks(file)
+            self.assertLessEqual({"native-egress", "native-epoch", "linux-kvm"}, set(network), file)
+            self.assertNotIn("disk-pressure", network, file)
         self.assertIn("cell-postgres", self.picks("crates/control-plane/store/src/x.rs"))
         self.assertEqual(
             self.picks("scripts/paged-checkpoint-acceptance.sh"),

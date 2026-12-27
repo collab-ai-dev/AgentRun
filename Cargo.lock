@@ -120,6 +120,7 @@ dependencies = [
  "agentrun-metrics",
  "agentrun-mount-server",
  "agentrun-net",
+ "agentrun-network-policy",
  "agentrun-node",
  "agentrun-node-api",
  "agentrun-node-channel",

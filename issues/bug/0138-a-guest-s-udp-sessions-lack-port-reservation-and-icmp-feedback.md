@@ -3,9 +3,11 @@ id: 138
 title: "A guest's UDP sessions keep no reserved source port and carry no ICMP error back to the guest"
 type: bug
 labels: [type/bug, area/guest, priority/p3]
-status: open
+status: closed
 opened: 2026-12-11
 milestone: M8
+closed: 2026-12-27
+resolution: "fixed: leased source ports with a rest between two tuples, and upstream ICMP errors sent back to the guest"
 ---
 
 ## Summary
@@ -34,7 +36,7 @@ None: the evidence is the code path the summary names.
 
 ## Analysis
 
-Inferred from code reading; marked as a hypothesis until a run confirms it. Not yet fixed.
+Inferred from code reading; marked as a hypothesis until a run confirms it. Fixed since: a session takes its source port from a lease of the worker, which rests before it serves another tuple, and an ICMP error of its upstream goes back to the guest, quoting its own datagram. `crates/runtime/daemon/tests/datagrams.rs` shows the error over a kernel in both address families.
 
 ## Proposed next steps
 
@@ -43,8 +45,8 @@ Inferred from code reading; marked as a hypothesis until a run confirms it. Not 
 
 ## Acceptance criteria
 
-- [ ] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
-- [ ] Workspace tests and `python3 scripts/verify.py` stay green.
+- [x] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
+- [x] Workspace tests and `python3 scripts/verify.py` stay green.
 
 ## References
 

@@ -753,6 +753,14 @@ acc_unported() {{ :; }}
             if not line.startswith("#"):
                 self.assertIn(f'"{line.split(chr(9))[0]}"', suites)
 
+    def test_a_suite_without_a_test_is_one_of_the_list_and_no_other_is(self):
+        suites = re.search(r"^named_suites=\((.*?)^\)", source("linux-suites.sh"), re.M | re.S).group(1)
+        rows = [row.split("|") for row in re.findall(r'^    "(.*)"$', suites, re.M)]
+        self.assertGreater(len(rows), 10)
+        listed = [line.split("\t") for line in source("unported-steps.tsv").splitlines()]
+        listed = {fields[1] for fields in listed if fields[0] == "linux-suites"}
+        self.assertEqual({row[0] for row in rows if row[1] == "-"}, listed)
+
     # -- what a drill's node keeps ready
 
     def stock(self, asked, tables=""):
