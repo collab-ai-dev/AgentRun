@@ -50,8 +50,9 @@ fn bytes(len: usize) -> Vec<u8> {
     out
 }
 
-/// Serves `files` over TLS under the identity of the cell's CA; answers where.
+/// Serves `files` over TLS at `host` under the identity of the cell's CA; answers where.
 async fn serve(
+    host: &str,
     files: BTreeMap<&'static str, Vec<u8>>,
     identity: &agentrun_tls::IdentityFiles,
 ) -> Result<SocketAddr, String> {
@@ -65,7 +66,7 @@ async fn serve(
         .with_single_cert(chain, key)
         .ctx("the server's TLS")?;
     let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let listener = tokio::net::TcpListener::bind((host, 0))
         .await
         .ctx("the source's listener")?;
     let address = listener.local_addr().ctx("the source's address")?;
@@ -256,15 +257,18 @@ pub fn toolkits() -> Outcome {
         "late.tar",
         archive(&[("late.txt", b"late\n".to_vec(), 0o644)])?,
     );
-    let identity = cell.identity_for("sources", &["localhost"])?;
-    let address = cell.block_on(serve(sources, &identity))?;
+    // A node reads no source from its loopback or from a private address.
+    let host = crate::isolation::own_address();
+    let _link = crate::isolation::OwnLink::add(&host)?;
+    let identity = cell.identity_for("sources", &[host.as_str()])?;
+    let address = cell.block_on(serve(&host, sources, &identity))?;
     let hosts = crate::raw::call(
         cell.store.address,
         "PUT",
         "/internal/v1/toolkits/hosts",
         STORE_ADMIN_TOKEN,
         &[],
-        Some(&json!({"hosts": ["127.0.0.1"]})),
+        Some(&json!({"hosts": [host]})),
     )?;
     ensure!(
         hosts.status == 200,

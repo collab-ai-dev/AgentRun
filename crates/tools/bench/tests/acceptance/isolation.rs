@@ -374,8 +374,8 @@ pub(crate) async fn create(
     id_of(&client.create_sandbox(request).await.ctx("create")?)
 }
 
-/// The node's own address the node-address part adds: outside the deny set, one per slot.
-fn own_address() -> String {
+/// An address that a run may give this host ([`OwnLink`]): outside the deny set, one per slot.
+pub(crate) fn own_address() -> String {
     format!("192.0.2.{}", 64 + crate::slot::current())
 }
 
@@ -672,27 +672,40 @@ pub fn dns_reply(query: &[u8], names: &[(&str, &str)]) -> Option<Vec<u8>> {
 // ----------------------------------------------------------------------------------------------
 // node-address
 
-/// A host listener on the node's own address: a dummy link of the slot, removed on drop, and
-/// the peers it accepted.
+/// A dummy link of the slot that holds an address of this host, removed on drop.
+pub(crate) struct OwnLink(String);
+
+impl OwnLink {
+    pub(crate) fn add(address: &str) -> Result<OwnLink, String> {
+        let link = format!("ar-own-s{}", crate::slot::current());
+        let _ = quiet("ip", &["link", "delete", &link]);
+        must("ip", &["link", "add", &link, "type", "dummy"])?;
+        let own = OwnLink(link);
+        let held = format!("{address}/32");
+        must("ip", &["addr", "add", &held, "dev", &own.0])?;
+        must("ip", &["link", "set", &own.0, "up"])?;
+        Ok(own)
+    }
+}
+
+impl Drop for OwnLink {
+    fn drop(&mut self) {
+        let _ = quiet("ip", &["link", "delete", &self.0]);
+    }
+}
+
+/// A host listener on the node's own address, and the peers it accepted.
 struct OwnAddress {
-    link: String,
+    _link: OwnLink,
     accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl OwnAddress {
     fn add(address: &str) -> Result<OwnAddress, String> {
-        let link = format!("ar-own-s{}", crate::slot::current());
-        let _ = quiet("ip", &["link", "delete", &link]);
-        must("ip", &["link", "add", &link, "type", "dummy"])?;
         let own = OwnAddress {
-            link,
+            _link: OwnLink::add(address)?,
             accepted: std::sync::Arc::default(),
         };
-        must(
-            "ip",
-            &["addr", "add", &format!("{address}/32"), "dev", &own.link],
-        )?;
-        must("ip", &["link", "set", &own.link, "up"])?;
         let listener = std::net::TcpListener::bind((
             address
                 .parse::<std::net::Ipv4Addr>()
@@ -712,12 +725,6 @@ impl OwnAddress {
 
     fn accepted(&self) -> usize {
         self.accepted.load(std::sync::atomic::Ordering::Acquire)
-    }
-}
-
-impl Drop for OwnAddress {
-    fn drop(&mut self) {
-        let _ = quiet("ip", &["link", "delete", &self.link]);
     }
 }
 

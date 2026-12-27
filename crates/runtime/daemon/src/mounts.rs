@@ -629,7 +629,7 @@ impl NodeMounts {
                             metrics.set_owed(owing.changes, owing.bytes, owing.oldest_secs);
                         }
                         // No live mount needs one, or it does not start.
-                        None => std::thread::sleep(pace.look()),
+                        None => await_server(&server, pace.look()),
                     }
                 }
             });
@@ -664,6 +664,23 @@ impl NodeMounts {
         refill_started(engine.driver().start_pool_refill());
         let settled = engine.settle(engine.settings().settle_deadline);
         Ok((inventory, settled))
+    }
+}
+
+/// How often the node looks whether a mount server runs by now. A look opens a socket that is not
+/// there.
+const SERVER_LOOK: Duration = Duration::from_secs(1);
+
+/// Waits until a mount server runs, at most `bound`: one that a create just started may end as
+/// soon as any other.
+fn await_server(server: &Client, bound: Duration) {
+    let until = Instant::now() + bound;
+    while server.await_end(Duration::ZERO) == Watched::Absent {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(SERVER_LOOK));
     }
 }
 
