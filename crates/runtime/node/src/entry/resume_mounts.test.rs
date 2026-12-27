@@ -325,6 +325,78 @@ fn the_steps_of_guest_network_and_servers_keep_their_order() {
     }
 }
 
+/// A move of a running sandbox, on the node it leaves: the stores hold everything before the
+/// guest is captured, and the servers stay until the commit is known, for a move that is refused
+/// runs on against them.
+#[test]
+fn a_move_leaves_its_servers_until_its_commit_is_known() {
+    use crate::subsystems::ArchiveAnswer;
+    let runs_on = [
+        "resume_held",
+        "network: open",
+        "network: admit",
+        "network: served",
+        "guest: mount again",
+        "guest: run on",
+    ];
+    for (answer, state, steps) in [
+        (
+            ArchiveAnswer::Committed,
+            NodeState::Ended,
+            &["kill", "server: stop"][..],
+        ),
+        (ArchiveAnswer::Refused, NodeState::Running, &runs_on),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(FakeLiveProvider::default());
+        let adapter = live_mounts_of(dir.path(), 4, Arc::clone(&provider));
+        let node = FakeNode::with_mounts(TemplateHooks::default(), adapter as _);
+        let journal = node.host.journal.clone();
+        provider.journal.set(journal.clone()).unwrap();
+        let id = sandbox();
+        let mut options = crate::StartOptions {
+            network: networked(DIGEST).network,
+            ..mounted(vec![live_mount("data", "/data", "vol-a")])
+        };
+        options.mounts.live_fs = Some(agentrun_mounts::LiveFsCapture::RemountOnResume);
+        let engine = node.engine();
+        engine
+            .create_with_options(node.boot_request(id), options)
+            .unwrap();
+        journal.take();
+        let plan = crate::HandoffRecord {
+            plan: serde_json::json!({}),
+            migration: agentrun_identity::Uuid::now_v7(),
+            running: true,
+            stop_timeout_secs: 20,
+            stopped_at_ms: 0,
+            running_deadline_ms: None,
+        };
+        engine.handoff_pause(id, mutation(), plan).unwrap();
+        assert_eq!(
+            journal.take(),
+            [
+                "server: flush",
+                "guest: hold",
+                "server: flush",
+                "network: retire",
+                "network: close",
+                "checkpoint_held",
+            ]
+        );
+        *node.archives.answers.lock() = vec![Some(answer.clone()), Some(ArchiveAnswer::Abandoned)];
+        for _ in 0..8 {
+            engine.run_archives();
+            for status in engine.owed_publications().unwrap() {
+                engine.turn_publication(status.artifact_id).unwrap();
+            }
+            node.clock.advance(1_100);
+        }
+        assert_eq!(engine.get(id).unwrap().state(), state);
+        assert_eq!(journal.take(), steps, "{answer:?}");
+    }
+}
+
 /// Whichever step of a create fails, the answer says that nothing was applied, and the mount's
 /// row, its session, its server and its place at the provider are gone.
 #[test]

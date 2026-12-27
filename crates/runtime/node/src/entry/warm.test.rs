@@ -1205,6 +1205,47 @@ fn a_take_s_guest_mounts_only_once_its_network_is_served() {
     assert_eq!(node.guest.mounts_asked(), 1);
 }
 
+/// Each step of a take with a live mount, as the guest, the network, the VMM and the mount's
+/// server saw them, for stock that runs and for stock that is restored first.
+#[test]
+fn the_steps_of_a_take_with_a_live_mount_keep_their_order() {
+    const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
+    let dir = tempfile::tempdir().unwrap();
+    let provider = std::sync::Arc::new(crate::testing::FakeLiveProvider::default());
+    let adapter = crate::testing::live_mounts_of(dir.path(), 2, provider.clone());
+    let node = FakeNode::with_mounts(TemplateHooks::default(), adapter);
+    let journal = node.host.journal.clone();
+    provider.journal.set(journal.clone()).unwrap();
+    build(&node);
+    build_frozen(&node);
+    for (key, volume, before, after) in [
+        (KEY, "vol-a", &[][..], &[][..]),
+        (
+            FROZEN,
+            "vol-b",
+            &["restore", "resume_restored"],
+            &["guest: restart the application"],
+        ),
+    ] {
+        let mut request = take(key);
+        request.restart_application = key == FROZEN;
+        let options = crate::StartOptions {
+            network: crate::testing::networked(DIGEST).network,
+            ..crate::testing::mounted(vec![crate::testing::live_mount("data", "/data", volume)])
+        };
+        journal.take();
+        node.engine().take_with(request, options).unwrap();
+        let bound = [
+            "server: start",
+            "network: admit",
+            "network: open",
+            "network: served",
+            "guest: mount",
+        ];
+        assert_eq!(journal.take(), [before, &bound, after].concat(), "{key}");
+    }
+}
+
 #[test]
 fn a_take_binds_its_guard_replicas_and_recording() {
     let node = FakeNode::new();

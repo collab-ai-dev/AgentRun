@@ -83,7 +83,7 @@ the tenant may publish again. Where the build's node left the cell, the worker s
 |---|---|
 | Warm-up | Before a node joins its cell, its warm-up fetches the pushed set (optional) |
 | Push | The template-target push names toolkits; the node fetches each image it lacks, one at a time, and retries a failed one |
-| Start | A create, take, restore and cold boot hold each image before the network admission, one flight per digest; of those the node lacks, up to 8 are fetched at once |
+| Start | A create, take, restore and cold boot hold each image before the network admission, one flight per digest; of those the node lacks, up to 8 are fetched at once. The node asks the page cache for the image as it hands it to the worker, so the guest's first read waits for no disk |
 | Resume | The node holds each image the row names before anything of the resume is written, within 10 s: without one the sandbox stays paused, and the caller is told why |
 | Export | The export call fetches the image before it locks the sandbox, so a kill or a pause never waits for a slow origin |
 | Move | The target's hold of room fetches the sandbox's images while the rounds run; the stop fetches none |

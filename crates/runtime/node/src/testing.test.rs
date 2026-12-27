@@ -2505,6 +2505,7 @@ impl GuestAgent for FakeGuest {
         environment: &BTreeMap<String, String>,
         _deadline: Instant,
     ) -> Result<(), GuestError> {
+        self.host.journal.push("guest: restart the application");
         let mut script = self.script.lock();
         script
             .restarts

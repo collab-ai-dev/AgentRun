@@ -44,7 +44,7 @@ pub(crate) fn credentials(dir: &Path, tenant: &str, store: &FakeS3) -> Outcome {
 
 pub(crate) fn mount_lines(dir: &Path, store: &FakeS3) -> Result<String, String> {
     Ok(format!(
-        "\n[mounts]\ncredentials_dir = {:?}\n[mounts.providers.{PROVIDER}]\nkind = \"s3\"\nmax_mounts = {MAX_MOUNTS}\nserver = {:?}\nendpoint = {:?}\ncache_max_bytes = 268435456\n",
+        "\n[mounts]\ncredentials_dir = {:?}\nallow_shared_mount_server = true\n[mounts.providers.{PROVIDER}]\nkind = \"s3\"\nmax_mounts = {MAX_MOUNTS}\nserver = {:?}\nendpoint = {:?}\ncache_max_bytes = 268435456\n",
         dir.display().to_string(),
         crate::real::kit()?.agentrund.display().to_string(),
         store.endpoint()
