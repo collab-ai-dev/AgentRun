@@ -588,8 +588,12 @@ fn a_pause_that_keeps_live_mounts_holds_the_workload_while_the_servers_are_reach
         script.holds,
         vec![(id, vec!["/data".to_owned()], budget, true)]
     );
-    assert!(script.held.contains(&id), "the restore's seed lets it run");
+    assert!(script.held.contains(&id), "it is captured as it stands");
     assert_eq!(script.sheds.len(), 1, "the shed is a step of its own");
+    drop(script);
+    node.engine().resume(id, mutation()).unwrap();
+    let script = node.guest.script.lock();
+    assert!(script.held.is_empty(), "it runs again, on its new mounts");
 }
 
 #[test]

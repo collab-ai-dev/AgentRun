@@ -5,12 +5,17 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use agentrun_agent_state::SeedPlan;
 use agentrun_guest_wire::AgentError;
 
 /// The machine ID file.
 pub const MACHINE_ID_FILE: &str = "/run/agentrun-agent/machine-id";
+
+/// How long a workload that a capture stopped waits for the mounts of its restore: longer than a
+/// node gives their servers to start.
+const MOUNTS_BOUND: Duration = Duration::from_secs(60);
 
 /// The machine ID of a UUID's text: its 32 hex digits, lowercase.
 pub fn machine_id_of_uuid(uuid: &str) -> Option<String> {
@@ -64,19 +69,20 @@ pub struct SeedTaker {
     pub reclaim_min_age_ms: Arc<parking_lot::Mutex<Option<u64>>>,
     /// The freezes a capture took, which a seed thaws.
     pub freezer: Arc<crate::freeze::Freezer>,
-    /// The hold of the workload a capture took, which a seed ends.
+    /// The hold of the workload a capture took, which the mounts after a seed end.
     pub hold: Arc<crate::hold::WorkloadHold>,
 }
 
 impl SeedTaker {
     /// Takes a seed's plan: releases the reclaim hold with one store, thaws what a capture
-    /// froze, sets the clock, writes the machine ID, keeps the reclaim age, and lets a workload
-    /// that a capture held run on.
+    /// froze, sets the clock, writes the machine ID and keeps the reclaim age. A workload that a
+    /// capture held stays so until the guest has its mounts, which come next.
     pub fn take(&self, plan: &SeedPlan) -> Result<(), AgentError> {
-        let seeded = self.seed(plan);
-        // Last, so that the workload finds the clock and the ID set; and whatever became of them.
-        let released = self.hold.release();
-        seeded.and(released.map(drop))
+        match self.seed(plan) {
+            Ok(()) => self.hold.release_within(MOUNTS_BOUND),
+            // No mount follows a restore that failed.
+            Err(error) => self.hold.release().and(Err(error)),
+        }
     }
 
     fn seed(&self, plan: &SeedPlan) -> Result<(), AgentError> {

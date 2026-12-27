@@ -2297,6 +2297,8 @@ impl GuestAgent for FakeGuest {
         for mount in mounts {
             script.mounted.push((target.sandbox_id, mount.gateway_port));
         }
+        // What a capture stopped runs on once it has its mounts.
+        script.held.remove(&target.sandbox_id);
         Ok(())
     }
 

@@ -169,9 +169,10 @@ impl crate::hold::HoldSystem for Stopped {
     }
 }
 
-/// The capture was taken with the workload stopped, and nobody else starts it again.
+/// The capture was taken with the workload stopped: it runs once the guest is itself and has its
+/// mounts, whose request ends the hold.
 #[test]
-fn a_seed_lets_a_held_workload_run_once_the_guest_is_itself() {
+fn a_held_workload_waits_past_the_seed_for_its_mounts() {
     let dir = tempfile::tempdir().unwrap();
     let system = Arc::new(Stopped {
         machine_id: dir.path().join("machine-id"),
@@ -203,7 +204,8 @@ fn a_seed_lets_a_held_workload_run_once_the_guest_is_itself() {
     };
     hold.hold(&request).unwrap();
     taker.take(&plan).unwrap();
-    assert!(!hold.is_held());
+    assert!(hold.is_held() && system.ends.lock().is_empty());
+    hold.release().unwrap();
     let ends = std::mem::take(&mut *system.ends.lock());
     assert_eq!(ends, [("thaw", true), ("enter", true)]);
     // A seed that fails still lets it run: nobody would end the hold of a failed restore.

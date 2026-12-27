@@ -82,7 +82,7 @@ async fn map(
     let mode = if sync { "sync" } else { "keep" };
     put(client, id, "/tmp/mapper.py", MAPPER).await?;
     let start = format!(
-        "rm -f /tmp/stored; nohup python3 /tmp/mapper.py {path} {size} {mode} > /tmp/mapper.log 2>&1 < /dev/null & \
+        "rm -f /tmp/stored; nohup python3 /tmp/mapper.py {path} {size} {mode} > /tmp/mapper.log 2>&1 < /dev/null & echo $! > /tmp/mapper.pid; \
          i=0; while [ ! -e /tmp/stored ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; \
          [ -e /tmp/stored ] || cat /tmp/mapper.log; grep -E '^(Dirty|Writeback|NFS_Unstable):' /proc/meminfo"
     );
@@ -160,6 +160,8 @@ pub fn mapped_pages() -> Outcome {
         let mounts = vec![provider_mount("work", "/mnt/work", "exclusive", None)];
         let id = create(&client, kept_request(mounts, 1_024)).await?;
         until_nfs(&client, &id, "/mnt/work").await?;
+        // A program that opens its file anew at each write meets no error over the pauses.
+        sh(&client, &id, &writer("/mnt/work/loop.log", 100_000)).await?;
         // Without its `sync` nothing but the pause itself writes the page; with it the store has
         // the page before; the large file is more than a write-back in passing would carry.
         for (name, size, sync) in [
@@ -193,14 +195,25 @@ pub fn mapped_pages() -> Outcome {
             let (_, marks) = sh(
                 &client,
                 &id,
-                &format!("tr -d '\\000' < /mnt/work/{name}.bin | wc -c; pgrep -f mapper.py >/dev/null && echo runs; pkill -f mapper.py; true"),
+                &format!("tr -d '\\000' < /mnt/work/{name}.bin | wc -c; kill $(cat /tmp/mapper.pid) && echo runs; true"),
             )
             .await?;
             let wanted = format!("{}\nruns\n", size / PAGE);
             ensure!(marks == wanted, "{name}: the resumed guest reads {marks:?}");
+            let at = written(&client, &id).await?;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let on = written(&client, &id).await?;
+            ensure!(on > at, "{name}: the writer stands at {at} after the resume");
         }
+        sh(&client, &id, "kill $(cat /tmp/writer.pid); sync").await?;
+        let at = written(&client, &id).await?;
         client.delete_sandbox(&id).await.ctx("the kill")?;
         server.until_sessions(0, Duration::from_secs(15))?;
+        let log = store.get("runs/work/loop.log").unwrap_or_default();
+        let log = String::from_utf8_lossy(&log).into_owned();
+        let gone = log.lines().enumerate().find(|(at, line)| *line != at.to_string());
+        ensure!(gone.is_none(), "the writer's file is not what it wrote at {gone:?}");
+        ensure!(log.lines().count() >= at, "{} of {at} lines are stored", log.lines().count());
         for (name, size) in [("page", PAGE), ("synced", PAGE), ("large", 128 << 20)] {
             holds_all(&store, &format!("runs/work/{name}.bin"), size)?;
         }
@@ -208,11 +221,12 @@ pub fn mapped_pages() -> Outcome {
     })
 }
 
-/// Appends its number to a file of the volume ten times a second, and says how far it is.
-fn writer(name: &str, lines: usize) -> String {
+/// Appends its number to `path` ten times a second, `lines` times, opening the file anew for each,
+/// and says how far it is. It ends at the first write that fails.
+fn writer(path: &str, lines: usize) -> String {
     format!(
-        "nohup sh -c 'i=0; while [ $i -lt {lines} ]; do echo $i >> /mnt/shared/{name}.log || {{ echo $i > /tmp/failed; exit 1; }}; \
-         i=$((i+1)); echo $i > /tmp/at; sleep 0.1; done; echo done > /tmp/done' > /tmp/writer.log 2>&1 < /dev/null &"
+        "nohup sh -c 'i=0; while [ $i -lt {lines} ]; do echo $i >> {path} || {{ echo $i > /tmp/failed; exit 1; }}; \
+         i=$((i+1)); echo $i > /tmp/at; sleep 0.1; done; echo done > /tmp/done' > /tmp/writer.log 2>&1 < /dev/null & echo $! > /tmp/writer.pid"
     )
 }
 
@@ -255,7 +269,12 @@ pub fn server_killed() -> Outcome {
         let two = create(&client, kept_request(shared(), 256)).await?;
         for (id, name) in [(&one, "one"), (&two, "two")] {
             until_nfs(&client, id, "/mnt/shared").await?;
-            sh(&client, id, &writer(name, LINES)).await?;
+            sh(
+                &client,
+                id,
+                &writer(&format!("/mnt/shared/{name}.log"), LINES),
+            )
+            .await?;
         }
         ensure!(
             server.sessions() == 1,

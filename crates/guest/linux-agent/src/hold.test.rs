@@ -50,11 +50,11 @@ impl HoldSystem for Script {
     }
 }
 
-fn hold() -> (Arc<Script>, Births, WorkloadHold) {
+fn hold() -> (Arc<Script>, Births, Arc<WorkloadHold>) {
     let script = Arc::new(Script::default());
     let births = Births::start().unwrap();
     let hold = WorkloadHold::new(Arc::clone(&script) as Arc<dyn HoldSystem>, births.clone());
-    (script, births, hold)
+    (script, births, Arc::new(hold))
 }
 
 fn request(paths: &[&str], budget_ms: u32) -> HoldWorkloadRequest {
@@ -91,6 +91,34 @@ fn the_workload_stops_before_its_mounts_are_written_back_and_starts_after_the_th
     assert!(is_born(&births));
     assert!(!hold.release().unwrap().released);
     assert!(script.take().is_empty(), "there was nothing to end");
+}
+
+/// The mounts end the hold of a restore; a restore that brings none does not stop the workload
+/// for good, and its clock ends no later hold.
+#[test]
+fn a_hold_ends_by_itself_where_nothing_ends_it_before() {
+    let (script, births, hold) = hold();
+    let bound = Duration::from_millis(200);
+    hold.release_within(bound).unwrap();
+    hold.hold(&request(&["/data"], 5_000)).unwrap();
+    std::thread::sleep(2 * bound);
+    assert!(hold.is_held(), "nothing stood when it was asked");
+
+    hold.release_within(bound).unwrap();
+    assert!(hold.is_held(), "the mounts are to come");
+    hold.release().unwrap();
+    hold.hold(&request(&["/data"], 5_000)).unwrap();
+    std::thread::sleep(2 * bound);
+    assert!(hold.is_held(), "it was another hold's");
+
+    script.take();
+    hold.release_within(bound).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while hold.is_held() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(script.take(), ["thaw", "enter"]);
+    assert!(is_born(&births));
 }
 
 #[test]

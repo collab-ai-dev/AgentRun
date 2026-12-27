@@ -13,8 +13,10 @@
 //!   held to the workload's memory.
 //! - **A write-back that waits for a server that is gone** cannot be cancelled: each runs on a
 //!   thread of its own, and the answer goes out at the deadline all the same.
-//! - **The hold's end** is `release_workload`, or the seed of the next restore. An end that fails
-//!   stays owed, and the next one tries it again.
+//! - **The hold's end** is `release_workload`. After a restore it is the guest's next
+//!   `mount_nfs`: the mounts of the capture answer no more, and a program that ran before the new
+//!   ones are there would meet errors. A restore that brings no mount ends the hold after a while.
+//!   An end that fails stays owed, and the next one tries it again.
 
 use std::io;
 use std::sync::Arc;
@@ -54,14 +56,21 @@ pub trait HoldSystem: Send + Sync + 'static {
 pub struct WorkloadHold {
     system: Arc<dyn HoldSystem>,
     births: Births,
+    standing: Mutex<Standing>,
+}
+
+#[derive(Debug, Default)]
+struct Standing {
     /// Whether a hold stands, or the end of one is owed.
-    held: Mutex<bool>,
+    held: bool,
+    /// The holds taken so far.
+    taken: u64,
 }
 
 impl std::fmt::Debug for WorkloadHold {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WorkloadHold")
-            .field("held", &*self.held.lock())
+            .field("standing", &*self.standing.lock())
             .finish_non_exhaustive()
     }
 }
@@ -85,13 +94,13 @@ impl WorkloadHold {
         WorkloadHold {
             system,
             births,
-            held: Mutex::new(false),
+            standing: Mutex::default(),
         }
     }
 
     /// Whether a hold stands.
     pub fn is_held(&self) -> bool {
-        *self.held.lock()
+        self.standing.lock().held
     }
 
     /// Stops the workload and writes back what it stored at the request's paths. An error leaves
@@ -99,18 +108,20 @@ impl WorkloadHold {
     pub fn hold(&self, request: &HoldWorkloadRequest) -> Result<HoldWorkloadResponse, AgentError> {
         let started = Instant::now();
         let deadline = started + Duration::from_millis(u64::from(request.budget_ms.max(1)));
-        let mut held = self.held.lock();
-        if !*held {
+        let mut standing = self.standing.lock();
+        if !standing.held {
             if !self.births.pause(deadline) {
                 return Err(refused("births_busy", "a process start did not end", true));
             }
-            *held = true;
+            standing.held = true;
         }
+        // Whoever was to end an earlier hold, or this one before it was asked again, does not.
+        standing.taken += 1;
         let written = self
             .stop(deadline)
             .and_then(|()| self.write_back(&request.sync_paths, deadline));
         if let Err(error) = written {
-            self.end(&mut held)?;
+            self.end(&mut standing)?;
             return Err(error);
         }
         Ok(HoldWorkloadResponse {
@@ -121,12 +132,38 @@ impl WorkloadHold {
 
     /// Ends the hold that stands: the workload runs on.
     pub fn release(&self) -> Result<ReleaseWorkloadResponse, AgentError> {
-        let mut held = self.held.lock();
-        let released = *held;
+        let mut standing = self.standing.lock();
+        let released = standing.held;
         if released {
-            self.end(&mut held)?;
+            self.end(&mut standing)?;
         }
         Ok(ReleaseWorkloadResponse { released })
+    }
+
+    /// Has the hold that stands, if one does, end by itself after `bound` where nothing ends it
+    /// before.
+    pub fn release_within(self: &Arc<Self>, bound: Duration) -> Result<(), AgentError> {
+        let standing = self.standing.lock();
+        if !standing.held {
+            return Ok(());
+        }
+        let (hold, taken) = (Arc::clone(self), standing.taken);
+        drop(standing);
+        let waits = std::thread::Builder::new()
+            .name("agentrun-hold-end".to_owned())
+            .spawn(move || {
+                std::thread::sleep(bound);
+                let mut standing = hold.standing.lock();
+                if standing.held && standing.taken == taken {
+                    crate::log::line("no mount came after the restore: the workload runs on");
+                    // What fails is logged and stays owed.
+                    let _ = hold.end(&mut standing);
+                }
+            });
+        match waits {
+            Ok(_) => Ok(()),
+            Err(_) => self.release().map(drop),
+        }
     }
 
     fn stop(&self, deadline: Instant) -> Result<(), AgentError> {
@@ -174,7 +211,7 @@ impl WorkloadHold {
     }
 
     /// The thaw comes first: an agent that enters a frozen cgroup stops for good.
-    fn end(&self, held: &mut bool) -> Result<(), AgentError> {
+    fn end(&self, standing: &mut Standing) -> Result<(), AgentError> {
         self.system
             .set_frozen(false)
             .and_then(|()| self.system.enter())
@@ -183,7 +220,7 @@ impl WorkloadHold {
                 refused("cgroup", format!("the hold did not end: {error}"), true)
             })?;
         self.births.resume();
-        *held = false;
+        standing.held = false;
         Ok(())
     }
 }

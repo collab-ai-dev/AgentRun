@@ -376,11 +376,12 @@ impl GuestPlatform for LinuxGuest {
                     .place_placeholders(&self.mounts(), &request)
                     .map(AgentResponse::NfsPlaceholdersPlaced),
             ),
-            AgentRequest::MountNfs(request) => self.mounted(
-                self.storage
-                    .mount_nfs(&self.mounts(), &request)
-                    .map(AgentResponse::NfsMounted),
-            ),
+            AgentRequest::MountNfs(request) => {
+                let mounted = self.storage.mount_nfs(&self.mounts(), &request);
+                // What a capture stopped finds its mounts, and runs on.
+                let running = mounted.and_then(|mounted| self.seed.hold.release().map(|_| mounted));
+                self.mounted(running.map(AgentResponse::NfsMounted))
+            }
             AgentRequest::UnmountNfs(request) => self.mounted(
                 self.storage
                     .unmount_nfs(&self.mounts(), &request)

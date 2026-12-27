@@ -116,3 +116,18 @@ In the control process's unit, whose limit it shared, a large volume could end b
 an operator starts and that the node cannot give a session to before it stands. **Reading taken**: a cgroup of the node's own, with a
 limit that the node does not sell, and one setting. Its default of 1 GiB has room for about a million files in all; it is a design
 goal, not measured under load.
+
+## Found while running real guests over volumes
+
+### When a stopped workload runs again after a restore
+
+The page had the restore's seed let it run, before the guest had its new mounts. A program that opened a file in that moment met
+an error, and one that writes in a loop ended. **Reading taken**: the first `MountNfs` after the seed ends the hold. No request and no
+field were added: a hold is only ever taken for a capture that keeps a mount, so a mount always follows. Where none comes, the
+agent ends the hold 60 s after the seed.
+
+### What a paused sandbox needs before it leaves its node
+
+Its pause did not wait for the stores, since it stays. A later move or archive did not ask either. **Reading taken**: both ask, the
+move refuses with a retryable answer and the archive tries again. Waiting at every pause was the other choice: a store that is
+down would then hold up pauses that never leave the node.
