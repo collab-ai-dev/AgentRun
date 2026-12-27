@@ -1187,23 +1187,23 @@ impl PolicyTable {
     }
 }
 
-/// The evidence of `generation` among the elements of the `binding_fences` and
-/// `binding_states` sets as a dump read them; `None` where either element is absent or does
-/// not parse.
-pub fn read_evidence(
+/// The evidence of `generation`, whose elements of the `binding_fences` and `binding_states`
+/// sets `element` looks up by set and key; `None` where either is absent or does not parse.
+pub fn read_evidence<E>(
     generation: GenerationMark,
-    fences: &[crate::nft::model::DumpedElement],
-    states: &[crate::nft::model::DumpedElement],
     range: crate::marks::MarkRange,
-) -> Option<Evidence> {
+    mut element: impl FnMut(
+        &'static str,
+        &[u8],
+    ) -> std::result::Result<Option<crate::nft::model::DumpedElement>, E>,
+) -> std::result::Result<Option<Evidence>, E> {
     let key = Value::mark(generation.get()).bytes;
-    let comment = |elements: &[crate::nft::model::DumpedElement]| {
-        elements
-            .iter()
-            .find(|element| element.key == key)
-            .and_then(|element| element.comment.clone())
+    let mut comment = |set| Ok(element(set, &key)?.and_then(|element| element.comment));
+    let (Some(fence), Some(state)) = (comment("binding_fences")?, comment("binding_states")?)
+    else {
+        return Ok(None);
     };
-    Evidence::parse(&comment(fences)?, &comment(states)?, range)
+    Ok(Evidence::parse(&fence, &state, range))
 }
 
 fn suffix(family: Family) -> char {

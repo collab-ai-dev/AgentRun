@@ -219,6 +219,32 @@ fn served_mounts<'a, D: Driver + 'static>(
     }
 }
 
+/// The guest of `target` mounts `live`, whose servers were acquired as its capture ended, once
+/// its network serves them: it had none then.
+pub(crate) fn mount_again_live<D: Driver + 'static>(
+    core: &Core<D>,
+    target: &GuestTarget,
+    operation: &OperationId,
+    live: &[agentrun_mounts::live::GuestLiveMount],
+    deadline: Instant,
+) {
+    let sandbox = target.sandbox_id;
+    if served_mounts(core, sandbox, operation, live).is_empty() {
+        return;
+    }
+    let mounted = core
+        .guest
+        .mount_again(target, &operation.to_string(), live, &[], deadline)
+        .map_err(|error| error.to_string())
+        .and_then(|()| {
+            let activated = core.mounts.activate(sandbox);
+            activated.map_err(|error| error.to_string())
+        });
+    if let Err(error) = mounted {
+        tracing::warn!(%sandbox, %error, "a guest that has its network again did not mount its mounts again");
+    }
+}
+
 /// After a capture the guest of `entry` runs on from: its live mounts set up again (their
 /// servers acquired again where the capture released them), the admission reopened with their
 /// forwards, and the guest's mounts again of them and of the parked scratch disks.
@@ -257,7 +283,15 @@ pub(crate) fn mount_again<D: Driver + 'static>(
             generation.0,
             forwards,
         ) {
-            tracing::warn!(%sandbox, %error, "a run that goes on was not admitted again");
+            tracing::warn!(%sandbox, %error, "a run that goes on was not admitted again: it is tried again");
+            let unserved = crate::entry::network_mend::Unserved {
+                forwards: mounted.forwards.clone(),
+                mounts: mounted.guest.clone(),
+                target: target.cloned(),
+            };
+            let reason = error.to_string();
+            core.network_mends
+                .owe_network(sandbox, reason, Some(unserved));
         }
     }
     let blocks = core.mounts.take_remounts(sandbox);

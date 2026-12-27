@@ -96,6 +96,10 @@ const WORKER_NAP: Duration = Duration::from_millis(100);
 /// given up, whatever its caller's budget left: the other way out of a commit is a closed network.
 const SETTLING_WAIT: Duration = Duration::from_secs(1);
 
+/// The threads that release the slots of ended runs. Each waits for the kernel most of its
+/// time, so the transactions of runs that end together join into fewer.
+const RELEASE_WORKERS: usize = 4;
+
 /// A policy the node can enforce: the composition an admission's digest names, its effective
 /// digest (which names its kernel chains) and what its worker judges with.
 #[derive(Clone, Debug)]
@@ -929,16 +933,43 @@ impl NativeNetwork {
                 }
             }),
         )?);
+        if let Some(released) = self.released.lock().take() {
+            let released = Arc::new(Mutex::new(released));
+            for _ in 0..RELEASE_WORKERS {
+                let network = Arc::clone(self);
+                let released = Arc::clone(&released);
+                threads.push(spawn(
+                    "slot-release",
+                    Box::new(move || network.release_loop(&released)),
+                )?);
+            }
+        }
         let network = Arc::clone(self);
-        let released = self.released.lock().take();
         threads.push(spawn(
             "native-maintain",
-            Box::new(move || network.maintain_loop(released)),
+            Box::new(move || network.maintain_loop()),
         )?);
         Ok(())
     }
 
-    fn maintain_loop(self: Arc<Self>, released: Option<mpsc::Receiver<EndedRun>>) {
+    /// Releases the slots of ended runs, beside its like: the passes of the maintenance never
+    /// wait for one.
+    fn release_loop(&self, released: &Mutex<mpsc::Receiver<EndedRun>>) {
+        while !self.stopping.load(Ordering::Acquire) {
+            // One of them waits at the queue, and the rest for their turn to.
+            let next = released.lock().recv_timeout(WORKER_NAP);
+            match next {
+                Ok(EndedRun { sandbox, run }) => {
+                    self.release_slot(sandbox, run);
+                    agentrun_net::NET_METRICS.slot_release(false);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+
+    fn maintain_loop(self: Arc<Self>) {
         let mut next_pass = Instant::now();
         let mut next_orphans = Instant::now() + ORPHANS_EVERY;
         let mut next_look = Instant::now();
@@ -946,12 +977,7 @@ impl NativeNetwork {
             let wait = next_pass
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(250));
-            match released.as_ref().map(|channel| channel.recv_timeout(wait)) {
-                // No end of the loop's turn: a steady stream of releases holds no pass back.
-                Some(Ok(EndedRun { sandbox, run })) => self.release_slot(sandbox, run),
-                Some(Err(_)) => {}
-                None => std::thread::sleep(wait),
-            }
+            std::thread::sleep(wait);
             let now = Instant::now();
             if now >= next_pass {
                 self.feeds.maintain();
@@ -1355,14 +1381,9 @@ impl NativeNetwork {
         generation: SlotGeneration,
     ) -> std::result::Result<Option<agentrun_net::Evidence>, BoxError> {
         let table = self.policy.lock().table().clone();
-        let fences = self.kernel.root_elements(&table, "binding_fences")?;
-        let states = self.kernel.root_elements(&table, "binding_states")?;
-        Ok(agentrun_net::read_evidence(
-            generation.mark(),
-            &fences,
-            &states,
-            self.marks,
-        ))
+        agentrun_net::read_evidence(generation.mark(), self.marks, |set, key| {
+            self.kernel.root_element(&table, set, key)
+        })
     }
 
     /// One step of a live update of `sandbox`, whose slot generation is `generation`.
@@ -1902,10 +1923,10 @@ impl RowObserver for NativeNetwork {
             && self.gives_back(&change.sandbox_id, state)
             && let Some(releases) = self.releases.lock().as_ref()
         {
-            let _ = releases.send(EndedRun {
-                sandbox: change.sandbox_id,
-                run,
-            });
+            let sandbox = change.sandbox_id;
+            if releases.send(EndedRun { sandbox, run }).is_ok() {
+                agentrun_net::NET_METRICS.slot_release(true);
+            }
         }
     }
 }

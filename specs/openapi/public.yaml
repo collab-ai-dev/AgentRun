@@ -2572,7 +2572,11 @@ components:
         subpath: {type: string, minLength: 1, maxLength: 512}
         secret_ref: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", x-agentrun-secret: false}
     MountSourceKind: {type: string, enum: [host_directory, external_socket, ephemeral, in_band, provider]}
-    NetworkBindingPhase: {type: string, enum: [preparing, transferring, applied, closing, closed]}
+    NetworkBindingPhase:
+      type: string
+      enum: [pending, preparing, transferring, applied, closing, closed]
+      description: |
+        Where a run's network stands. `pending`: the run goes on with no network, for the reason `failure` gives, and the node tries to open it again. `preparing`: an update is staged and its worker prepared; the binding that stood is in force. `transferring`: the kernel enforces the update and the worker is told. `applied`: the worker serves the recorded binding. `closing`: an update failed after its commit and the node cuts the network. `closed`: it is cut, until another update or a resume.
     NetworkBindingStatus:
       type: object
       additionalProperties: false

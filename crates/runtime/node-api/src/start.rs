@@ -24,7 +24,7 @@ use agentrun_error::{ErrorExt as _, InternalCode};
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, SemanticDigest, TenantId, canon};
 use agentrun_internal_api::models as internal;
 use agentrun_mounts::{Declaration, LiveFsCapture};
-use agentrun_node::policies::{BoundPolicy, PolicyCatalog, PolicyError};
+use agentrun_node::policies::{BoundPolicy, PolicyCatalog, PolicyError, Revocation};
 use agentrun_node::subsystems::LiveMounts;
 use agentrun_node::{
     CreateRequest, LifecyclePolicy, NetworkBinding, StartOptions, StartSource, StatedNetwork,
@@ -628,6 +628,10 @@ pub(crate) async fn ensure_policies(
     let (true, Some(catalog), Some(sync)) = (native.enabled, &native.catalog, sync) else {
         return Ok(());
     };
+    // A revoked version is asked for no more: nothing gives it back.
+    if let Some(Revocation::Version(_)) = catalog.revocation(tenant, &network.policy) {
+        return Ok(());
+    }
     let deadline = tokio::time::Instant::now() + budget;
     if let Some(digest) = missing_inline(catalog, network) {
         sync.content(*tenant, digest, deadline)
@@ -693,6 +697,25 @@ pub(crate) fn restored_network(
         },
         inline: None,
         dns: kept.dns.clone(),
+    }
+}
+
+/// The binding a restore's egress is admitted under. One whose policy was revoked keeps the
+/// digest its checkpoint names: the node brings the sandbox back with its network closed.
+pub(crate) fn restored_binding(
+    kept: &internal::NodeEffectiveNetwork,
+    network: &internal::NodeNetworkInput,
+    tenant: &TenantId,
+    native: &Native,
+) -> Result<Option<NetworkBinding>> {
+    let revoked = native.catalog.as_ref().filter(|_| native.enabled);
+    let revoked = revoked.and_then(|catalog| catalog.revocation(tenant, &network.policy));
+    match revoked {
+        Some(why) => {
+            tracing::info!(%tenant, %why, "a restore goes on with its network closed");
+            Ok(Some(stated_binding(network, kept.policy_digest.clone())?))
+        }
+        None => network_binding(network, tenant, native),
     }
 }
 

@@ -45,8 +45,8 @@ use crate::engine::{
     Access, Core, Engine, ErrorRecord, OperationRequest, applied, begin, failed, replay, section,
 };
 use crate::entry::admit::{
-    NetworkBinding, NetworkSection, StatedNetwork, open_admission, record_admission, section_of,
-    standing, take_mark,
+    MarkUse, NetworkBinding, NetworkSection, StatedNetwork, open_admission, record_admission,
+    section_of, standing, take_mark,
 };
 use crate::entry::reads::{BindingPhase, BindingView};
 use crate::entry::{Mutation, check_run, live_row};
@@ -203,6 +203,20 @@ pub(crate) fn view_of<D: Driver + 'static>(
     core: &Core<D>,
     entry: &SandboxEntry,
 ) -> Result<BindingView> {
+    let mut view = recorded_view(core, entry)?;
+    // What the row records stands, and the run has nothing of it yet.
+    if view.active_revision.is_some()
+        && let Some(reason) = core.network_mends.missing(&entry.sandbox_id)
+    {
+        view.phase = BindingPhase::Pending;
+        view.active_revision = None;
+        view.failure = Some(reason);
+    }
+    Ok(view)
+}
+
+/// The binding as the row alone tells it.
+fn recorded_view<D: Driver + 'static>(core: &Core<D>, entry: &SandboxEntry) -> Result<BindingView> {
     let run_id = entry
         .record
         .execution_id
@@ -244,7 +258,7 @@ pub(crate) fn view_of<D: Driver + 'static>(
                 view.active_digest = Some(update.digest);
             }
             BindingPhase::Closing | BindingPhase::Closed => view.active_revision = None,
-            BindingPhase::Applied => {}
+            BindingPhase::Pending | BindingPhase::Applied => {}
         }
     }
     Ok(view)
@@ -263,7 +277,7 @@ fn with_section(
 }
 
 /// Commits the row's network section, with the operation records `operations`.
-fn commit_section<D: Driver + 'static>(
+pub(crate) fn commit_section<D: Driver + 'static>(
     core: &Core<D>,
     operation: &OperationId,
     entry: &SandboxEntry,
@@ -440,7 +454,7 @@ impl<D: Driver + 'static> Engine<D> {
         );
         let mut view_entry = entry.clone();
         view_entry.record.network = section(&network)?;
-        let view = view_of(core, &view_entry)?;
+        let view = recorded_view(core, &view_entry)?;
         let done = applied(&draft, serde_json::to_value(&view).ok(), core.now_ms());
         commit_section(core, &operation, entry, &network, &[done])?;
         Ok(view)
@@ -462,10 +476,13 @@ impl<D: Driver + 'static> Engine<D> {
         let generation = cut
             .as_ref()
             .map_or(entry.record.execution_generation.0, |cut| cut.generation);
-        let forwards = cut
-            .as_ref()
-            .map(|cut| cut.forwards.clone())
-            .unwrap_or_default();
+        // A guest that waits for its live mounts names the servers of this run.
+        let unserved = core.network_mends.unserved(&sandbox);
+        let forwards = match (&unserved, &cut) {
+            (Some(unserved), _) => unserved.forwards.clone(),
+            (None, Some(cut)) => cut.forwards.clone(),
+            (None, None) => Vec::new(),
+        };
         let request = OperationRequest::NetworkPolicy {
             revision: desired,
             previous_revision: desired - 1,
@@ -495,9 +512,15 @@ impl<D: Driver + 'static> Engine<D> {
         );
         let mut view_entry = entry.clone();
         view_entry.record.network = section(&network)?;
-        let view = view_of(core, &view_entry)?;
+        let view = recorded_view(core, &view_entry)?;
         let done = applied(&draft, serde_json::to_value(&view).ok(), core.now_ms());
         commit_section(core, &operation, entry, &network, &[done])?;
+        if unserved.is_some() {
+            // The next pass has the guest mount them.
+            core.network_mends.owe(sandbox);
+        } else {
+            core.network_mends.done(&sandbox);
+        }
         Ok(view)
     }
 
@@ -528,7 +551,7 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let revision = network.revision();
         let desired = revision.saturating_add(1);
-        let (epoch, mark) = take_mark(core, &operation)?;
+        let (epoch, mark) = take_mark(core, &operation, MarkUse::Update)?;
         let next = EgressAdmission {
             sandbox,
             epoch: epoch.get(),
@@ -663,9 +686,11 @@ impl<D: Driver + 'static> Engine<D> {
         );
         let mut view_entry = entry.clone();
         view_entry.record.network = section(&network)?;
-        let view = view_of(core, &view_entry)?;
+        let view = recorded_view(core, &view_entry)?;
         let done = applied(draft, serde_json::to_value(&view).ok(), core.now_ms());
         commit_section(core, &draft.operation_id, entry, &network, &[done])?;
+        // Its admission is open, whatever the run lacked before.
+        core.network_mends.done(&entry.sandbox_id);
         Ok(view)
     }
 

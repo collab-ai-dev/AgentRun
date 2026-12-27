@@ -403,7 +403,7 @@ fn a_live_update_stages_commits_reads_its_evidence_back_and_closes() {
     use std::time::{Duration, Instant};
 
     use agentrun_identity::NodeId;
-    use agentrun_net::sys::{NetNamespace, NfSocket, apply_alone, set_elements};
+    use agentrun_net::sys::{NetNamespace, NfSocket, apply_alone, set_element, set_elements};
     use agentrun_net::{
         Binding, Evidence, EvidencePhase, HostNames, Ipam, IpamSettings, MarkRange, PolicyTable,
         PolicyTableSettings, read_evidence,
@@ -491,10 +491,19 @@ fn a_live_update_stages_commits_reads_its_evidence_back_and_closes() {
         };
         let policy_table = table.table().clone();
         let read = |generation| {
-            let fences = set_elements(&policy_table, "binding_fences").unwrap();
-            let states = set_elements(&policy_table, "binding_states").unwrap();
-            read_evidence(generation, &fences, &states, MarkRange::DEFAULT)
+            read_evidence(generation, MarkRange::DEFAULT, |set, key| {
+                let one = set_element(&policy_table, set, key)?;
+                // The kernel answers by the key what a listing of the whole set holds.
+                let mut all = set_elements(&policy_table, set)?.into_iter();
+                assert_eq!(one, all.find(|element| element.key == key));
+                Ok::<_, agentrun_net::NetError>(one)
+            })
+            .unwrap()
         };
+        // Before the first stage, neither set holds the key; and there may be no such set.
+        assert_eq!(read(generation.mark()), None);
+        let missing = set_element(&policy_table, "no_such_set", &[0; 4]).unwrap();
+        assert_eq!(missing, None);
         apply_alone(&mut nf, &table.stage(&update, 1, &staged), "a stage").unwrap();
         assert_eq!(read(generation.mark()), Some(staged.clone()));
         // A stage sent again over what it wrote applies (the hold flushed and rewritten).

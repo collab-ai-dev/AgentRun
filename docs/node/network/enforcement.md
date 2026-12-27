@@ -766,7 +766,9 @@ original-direction packet from the network account with no mark of the range.
 
 3. The allocator reserves marks 1,024 at a time in the node database's `native_marks` row before it hands
 them out; a successor burns the reserved block. A ledger from another host boot starts a fresh epoch.
-Exhaustion refuses a create as `unavailable`; nothing wraps.
+Exhaustion refuses a create as `unavailable`; nothing wraps. The last 1,024 marks of an epoch, or the last sixteenth of
+a range where that is less, are for runs that start or go on: a live policy update and the repair of a closed binding
+are refused one, retryably, and leave the network that stood.
 
 **The claim in detail.**
 
@@ -845,6 +847,42 @@ network and it is not frozen. A take under the stock's own digest that forwards 
 admission; any other take closes it (ending every flow of the stock), binds the take's policy and opens an
 admission. A revoked version or a newer mandatory epoch closes an open stock's admission.
 
+**A run never starts without its network, and never stays without one.** A create, a resume or a restore whose
+admission does not open fails and gives back what it took; a resumed sandbox stays paused on its checkpoint and can be
+resumed again. A run that goes on already is not ended for one refusal: after a snapshot or a failed pause, after a
+restart that took it back, and as a new mark epoch admits it again. The node opens its network later: after 1 s, then after twice as long up to
+30 s, at most 8 sandboxes a second, and never waiting for a sandbox that another call holds. Its guest then mounts the
+live mounts it could not be asked for without a network. Until then its network status is `pending` with the reason, and
+`native_runs_without_network` counts it. A restart finds such runs by their records. An admission that is recorded open
+and that the network plane did not take back is stated again as it is, so what its worker serves goes on. A binding that a failed policy update
+closed is not opened this way: an update or a resume repairs it.
+
+### A policy that is revoked under a sandbox
+
+A binding is made as a run starts, and what its tenant may use can shrink after that. The node learns it from the
+tenant's catalog, which it reads again in a round over all its tenants, four a second, and at once for a start that lacks a version.
+
+| What changed | A running sandbox | Open warm stock |
+|---|---|---|
+| A version its binding pins is revoked, the ceiling's included | Its network is closed: every flow ends, the sandbox runs on, and its network status is `closed` with the reason. A network policy update opens another | Its admission is closed; a take opens its own |
+| The tenant is revoked | The same | The same |
+| The tenant's epoch rose, with another ceiling perhaps | Nothing: it keeps the ceiling it started under until a pause and a resume, or an update ([security/isolation.md](../../security/isolation.md#how-long-a-sandbox-keeps-a-network-ceiling)) | Its admission is closed |
+
+- A pass each second closes at most 64 networks. It does not wait for a sandbox that another call holds, and tries that one
+  again with the next pass, as it does where the kernel refused the cut.
+- Every admission is judged as it opens, after its row names the policy. So a start that bound its network just before the
+  revocation does not open it, and a restart judges each binding before it states it again.
+- **A resume takes the tenant's present authority**: the epoch and the ceiling the API server names, or, for a resume that traffic
+  asked for, those the node knows. Where they differ from what the row states, the network is bound again under a further revision.
+  A ceiling the node cannot bind, and an epoch older than the one it knows, refuse the resume, retryably, and the sandbox
+  stays paused.
+- **A sandbox that comes back under a revoked policy comes back closed.** That holds for a resume and for a restore, of an archive or
+  of a move to another node. Its data stays in reach, and nothing passes. Its live mounts are mounted once an update has opened another
+  network. Only a cold boot whose application starts from a toolkit mount is refused. A new sandbox under such a policy, a fork's child
+  included, is refused `network_unavailable`.
+
+`native_networks_revoked_total` counts the networks closed this way, and `native_revocations_waiting` those that wait.
+
 ### The release behind a pause
 
 A pause releases its sandbox's network after it answers. The admission is closed and retired before the
@@ -907,7 +945,8 @@ waited for at least 1 s, whatever the budget left.
 `2:<run fence, 32 bytes in hex>:<operation, 16 bytes in hex>`; the state element's comment is
 `2:<revision %016x>:<mark %08x>:<phase>:<policy digest in hex>`, with phase `s` (staged), `a` (committed) or `c` (closed). A
 commit transaction whose answer is lost or refused reads the evidence back: evidence equal to what it wrote means the commit
-stands, because a lost acknowledgement must never be read as a rollback. A close destroys both marks from the `open` set and
+stands, because a lost acknowledgement must never be read as a rollback. Each element is asked for by its key, so the read costs the
+same however many guests the node runs. A close destroys both marks from the `open` set and
 writes the evidence `c`.
 
 A failed transfer closes both marks; a later update can repair the binding with a fresh admission. The host's gate is

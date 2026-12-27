@@ -1204,7 +1204,7 @@ impl TestNode {
         )
         .unwrap();
         let managed = settings.managed;
-        let parts = EngineParts::new(
+        let mut parts = EngineParts::new(
             settings,
             store,
             driver,
@@ -1212,6 +1212,7 @@ impl TestNode {
             Arc::clone(&guest) as Arc<dyn GuestAgent>,
             Arc::clone(&assembly) as Arc<dyn StartAssembly>,
         );
+        parts.policies.clone_from(&api_settings.policies);
         let engine = Engine::new(parts).unwrap();
         if start {
             engine.start().unwrap();

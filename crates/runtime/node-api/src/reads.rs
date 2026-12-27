@@ -28,6 +28,7 @@ pub(crate) fn binding_status(view: &BindingView) -> Result<internal::NetworkBind
         last_applied_revision: view.last_applied_revision,
         recorded_revision: view.recorded_revision,
         phase: match view.phase {
+            BindingPhase::Pending => internal::NetworkBindingPhase::Pending,
             BindingPhase::Preparing => internal::NetworkBindingPhase::Preparing,
             BindingPhase::Transferring => internal::NetworkBindingPhase::Transferring,
             BindingPhase::Applied => internal::NetworkBindingPhase::Applied,

@@ -362,7 +362,7 @@ fn a_close_cuts_both_marks_and_an_abandon_restates_the_binding_that_stands() {
 }
 
 #[test]
-fn evidence_reads_back_from_a_dump_by_its_generation_mark() {
+fn evidence_reads_back_by_its_generation_mark() {
     use crate::nft::model::DumpedElement;
     let gens = generations(2);
     let mark = MarkRange::DEFAULT.mark(9).unwrap();
@@ -383,13 +383,20 @@ fn evidence_reads_back_from_a_dump_by_its_generation_mark() {
         element(gens[1].mark(), "2:garbage".into()),
         element(gens[0].mark(), evidence.state_comment()),
     ];
-    assert_eq!(
-        read_evidence(gens[0].mark(), &fences, &states, MarkRange::DEFAULT),
-        Some(evidence)
-    );
+    let read = |generation: GenerationMark| {
+        read_evidence(generation, MarkRange::DEFAULT, |set, key| {
+            let elements = match set {
+                "binding_fences" => &fences,
+                "binding_states" => &states,
+                _ => return Err(set),
+            };
+            Ok(elements.iter().find(|held| held.key == key).cloned())
+        })
+    };
+    assert_eq!(read(gens[0].mark()), Ok(Some(evidence)));
     // An element of one set alone, or one that does not parse, proves nothing.
-    assert_eq!(
-        read_evidence(gens[1].mark(), &fences, &states, MarkRange::DEFAULT),
-        None
-    );
+    assert_eq!(read(gens[1].mark()), Ok(None));
+    // A kernel that does not answer is no evidence of anything.
+    let unread = read_evidence(gens[0].mark(), MarkRange::DEFAULT, |_, _| Err("lost"));
+    assert_eq!(unread, Err("lost"));
 }

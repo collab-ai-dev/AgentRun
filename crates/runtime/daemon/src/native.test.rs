@@ -595,6 +595,36 @@ fn slots_of_runs_the_plane_does_not_route_go_back_to_the_stock() {
 }
 
 #[test]
+fn runs_that_end_together_are_released_together_and_the_maintenance_does_not_wait_for_them() {
+    let node = node(Arc::new(OnePolicy), 0, false);
+    let native = &node.native;
+    let release = "a binding's release";
+    let slow = std::time::Duration::from_millis(200);
+    node.kernel.state.lock().slow_root = Some((release, slow));
+    let ids = ["6v7", "6v8", "6v9"].map(|tail| {
+        let id = format!("ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw{tail}-n9x8y7w6");
+        SandboxId::parse(&id).unwrap()
+    });
+    for id in ids {
+        NetworkPlane::bind(native.as_ref(), id, 1, &narrow_digest()).unwrap();
+    }
+    native.start().unwrap();
+    for sandbox in ids {
+        let releases = native.releases.lock();
+        let ended = super::EndedRun { sandbox, run: 1 };
+        releases.as_ref().unwrap().send(ended).unwrap();
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while ids.iter().any(|id| native.slots().claimed(id).is_some()) {
+        assert!(std::time::Instant::now() < until, "a slot is not released");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let state = node.kernel.state.lock();
+    assert_eq!(state.slow.0, 0);
+    assert!(state.slow.1 > 1, "one after the other");
+}
+
+#[test]
 fn a_late_release_of_an_ended_run_leaves_the_next_run_its_slot_and_its_binding() {
     let node = node(Arc::new(OnePolicy), 0, false);
     let native = &node.native;

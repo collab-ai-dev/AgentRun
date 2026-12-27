@@ -75,7 +75,7 @@ reference is `{policy_id, version}`.
 | `GET /v1/network-policies/{policy_id}/versions/{version}` | — | The exact version, its digest and its state (`active`, `retired`, `revoked`) |
 | `GET /v1/network-policies` | `cursor`, `limit`, `policy_id?` | The tenant's versions |
 | `DELETE /v1/network-policies/{policy_id}/versions/{version}` | idempotency key | `200`: **retired**: no new selection may reference it; running sandboxes keep it |
-| `POST /v1/network-policies/{policy_id}/versions/{version}/revoke` | idempotency key | `200` with irreversible revocation evidence: no new reference, and every running binding that pins it is closed or replaced |
+| `POST /v1/network-policies/{policy_id}/versions/{version}/revoke` | idempotency key | `200` with irreversible revocation evidence: no new reference, and every running binding that pins it is closed: the sandbox runs on with no network until a network policy update gives it another ([node/network/enforcement.md](../../node/network/enforcement.md#a-policy-that-is-revoked-under-a-sandbox)) |
 
 `policy_id` matches `^[a-z][a-z0-9_-]{0,63}$`; `version` matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`. Publication of another version never
 changes a running sandbox's pins. A tenant holds at most 10,000 versions, 10,000 contents and 100,000 changes; its catalog carries an `auth_epoch`

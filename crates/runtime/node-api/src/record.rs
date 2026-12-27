@@ -187,8 +187,18 @@ pub(crate) fn no_network() -> Result<internal::NodeEffectiveNetwork> {
 fn effective_network(
     entry: &agentrun_node_store::SandboxEntry,
 ) -> Result<internal::NodeEffectiveNetwork> {
+    match stated_network(entry)? {
+        Some(network) => Ok(network),
+        None => no_network(),
+    }
+}
+
+/// The network a row's record states, where its run holds one.
+pub(crate) fn stated_network(
+    entry: &agentrun_node_store::SandboxEntry,
+) -> Result<Option<internal::NodeEffectiveNetwork>> {
     let Some(row) = agentrun_node::row_network(entry) else {
-        return no_network();
+        return Ok(None);
     };
     let stated = row
         .stated
@@ -199,7 +209,7 @@ fn effective_network(
     };
     network.policy_digest = row.policy_digest;
     network.binding_revision = row.revision;
-    Ok(network)
+    Ok(Some(network))
 }
 
 /// The recording a row's create asked for, as the archive of the sandbox carries it to the node

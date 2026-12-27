@@ -118,6 +118,8 @@ launched no VMM holds nothing back
 ([decisions/open-questions-node.md](../../decisions/open-questions-node.md#taking-a-held-slot-over-at-a-restart)).
 The run of a slot taken over at a restart may have an admission this process never heard of: where recovery did
 not name it, nobody can say that it is retired, and the slot is destroyed.
+Four threads release the slots of ended runs, so the transactions of runs that end together join, and a burst of
+kills holds back neither the pass that connects the egress workers nor another release.
 A refill worker destroys a slot that is not ready within 5 s, and the oldest released slot while more
 than the larger of the high watermark and 64 wait. A row that pauses releases its run's slot, except where
 the run's VM is held stopped for a handoff

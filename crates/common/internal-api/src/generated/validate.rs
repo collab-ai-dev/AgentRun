@@ -1298,7 +1298,14 @@ pub const ENUMERATIONS: &[(&str, &[&str])] = &[
     ("MigrationStep", &["queued", "restoring", "done"]),
     (
         "NetworkBindingPhase",
-        &["preparing", "transferring", "applied", "closing", "closed"],
+        &[
+            "pending",
+            "preparing",
+            "transferring",
+            "applied",
+            "closing",
+            "closed",
+        ],
     ),
     ("NetworkInspectionProfile", &["packet", "http_tls_sni"]),
     ("NetworkPolicyAllowMode", &["unrestricted", "none", "rules"]),
@@ -11529,7 +11536,7 @@ fn check_network_binding_phase(v: &Value, at: &At<'_>) -> R {
     refuse(
         !(matches!(
             v.as_str(),
-            Some("preparing" | "transferring" | "applied" | "closing" | "closed")
+            Some("pending" | "preparing" | "transferring" | "applied" | "closing" | "closed")
         )),
         at,
         "not a value of the enumeration",

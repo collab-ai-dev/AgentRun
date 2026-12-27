@@ -46,6 +46,8 @@ const SENTRY_DUMP_BOUND: Duration = Duration::from_secs(30);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BindingPhase {
+    /// The run goes on without a network, which the node tries to open again.
+    Pending,
     /// A new revision is staged and its worker prepared.
     Preparing,
     /// The kernel committed a revision and the worker is told.

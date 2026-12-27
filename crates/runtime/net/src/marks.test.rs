@@ -102,8 +102,11 @@ fn a_spent_range_refuses_and_asks_for_retirement() {
     assert_eq!(range.max_ordinal(), 0x7ff);
     let mut stored = None;
     let mut ledger = MarkLedger::resume(range, None, "boot");
-    assert!(!ledger.should_retire());
+    assert!(!ledger.should_retire() && !ledger.kept_for_starts());
     for _ in 0..0x7fe {
+        // The last sixteenth of so small a range is for sandboxes that start.
+        let kept = ledger.remaining() <= 0x80;
+        assert_eq!(ledger.kept_for_starts(), kept);
         take_mark(&mut ledger, &mut stored);
     }
     assert_eq!(ledger.remaining(), 1);

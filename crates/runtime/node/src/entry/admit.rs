@@ -23,8 +23,9 @@ use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
 use crate::engine::Core;
+use crate::entry::authority::{lapsed, revocation_of};
 use crate::entry::reads::BindingPhase;
-use crate::error::{EngineError, Result, StoreSnafu};
+use crate::error::{EngineError, PolicyRevokedSnafu, Result, StoreSnafu};
 use crate::kp;
 use crate::metrics::{PHASES, PhaseLabel};
 use crate::subsystems::{EgressAdmission, ExportTableEntry, HeldSlot};
@@ -109,8 +110,9 @@ impl NetworkSection {
         self.revision.unwrap_or(1).max(1)
     }
 
-    /// Whether a live update that failed closed the binding, or is closing it.
-    fn is_closed(&self) -> bool {
+    /// Whether a live update that failed closed the binding, or is closing it: it has no network
+    /// by decision, until another update or a resume.
+    pub(crate) fn is_closed(&self) -> bool {
         let update = self.update.as_ref();
         update.is_some_and(|update| {
             matches!(update.phase, BindingPhase::Closing | BindingPhase::Closed)
@@ -298,13 +300,30 @@ pub(crate) fn put_marks<D: Driver + 'static>(
     Ok(())
 }
 
-/// Takes a mark of the epoch: a reservation the ledger asks for is recorded first.
+/// What a mark is taken for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MarkUse {
+    /// The admission of a run that starts, or goes on.
+    Admission,
+    /// The replacement of a live policy update, or a closed binding's repair by one.
+    Update,
+}
+
+/// Takes a mark of the epoch: a reservation the ledger asks for is recorded first. The last
+/// marks of an epoch are not an update's.
 pub(crate) fn take_mark<D: Driver + 'static>(
     core: &Core<D>,
     operation: &OperationId,
+    used: MarkUse,
 ) -> Result<(NetworkEpoch, u32)> {
     let mut ledger = core.marks.ledger.lock();
     let ledger = resumed(core, &mut ledger)?;
+    if used == MarkUse::Update && ledger.kept_for_starts() {
+        return Err(no_mark(
+            operation,
+            &"the last marks of the epoch are kept for sandboxes that start",
+        ));
+    }
     loop {
         match ledger.take() {
             Ok(Take::Mark(mark)) => {
@@ -317,16 +336,18 @@ pub(crate) fn take_mark<D: Driver + 'static>(
             }
             // A spent or retiring epoch: the next start (or the retirement's retry) begins
             // another, so the refusal is the network's for now, not the node's fault.
-            Err(error) => {
-                return Err(EngineError::Recorded {
-                    operation: *operation,
-                    code: agentrun_error::InternalCode::NetworkUnavailable,
-                    message: format!("no admission mark: {error}"),
-                    retryable: true,
-                    location: snafu::location!(),
-                });
-            }
+            Err(error) => return Err(no_mark(operation, &error)),
         }
+    }
+}
+
+fn no_mark(operation: &OperationId, reason: &dyn std::fmt::Display) -> EngineError {
+    EngineError::Recorded {
+        operation: *operation,
+        code: agentrun_error::InternalCode::NetworkUnavailable,
+        message: format!("no admission mark: {reason}"),
+        retryable: true,
+        location: snafu::location!(),
     }
 }
 
@@ -488,6 +509,10 @@ pub(crate) fn open_admission<D: Driver + 'static>(
     forwards: &[(u16, u16)],
     exports: Option<&[ExportTableEntry]>,
 ) -> Result<u32> {
+    // Judged after the row names the policy: a revocation that comes later finds the row.
+    if let Some(why) = revocation_of(core, &sandbox, binding.stated.as_ref()) {
+        return PolicyRevokedSnafu { sandbox, why }.fail();
+    }
     let previous = core
         .store
         .shard_for(&sandbox)
@@ -514,7 +539,7 @@ pub(crate) fn open_admission<D: Driver + 'static>(
             count = record.admission.saturating_add(1);
         }
     }
-    let (epoch, mark) = take_mark(core, operation)?;
+    let (epoch, mark) = take_mark(core, operation, MarkUse::Admission)?;
     let mut record = AdmissionRecord {
         epoch: epoch.get(),
         admission: count,
@@ -662,7 +687,8 @@ pub(crate) fn lend_network<D: Driver + 'static>(
 /// Opens another admission of a run that goes on, or starts again, under the binding its row
 /// names, with `forwards` where named (a run whose live mounts' servers were acquired again on
 /// other ports), else the forwards of its last admission: a pause whose capture failed, a
-/// resume, a rollback. A row that names no network opens none.
+/// resume, a rollback. A row that names no network opens none, and one whose policy was revoked
+/// is recorded closed soon.
 pub(crate) fn reopen_admission_with<D: Driver + 'static>(
     core: &Core<D>,
     operation: &OperationId,
@@ -697,8 +723,15 @@ pub(crate) fn reopen_admission_with<D: Driver + 'static>(
         &binding,
         &forwards,
         exports.as_deref(),
-    )?;
-    // A binding that a failed live update closed stands again: its status is to say so.
+    )
+    .inspect_err(|error| {
+        if matches!(error, EngineError::PolicyRevoked { .. }) {
+            core.revocations.owe(sandbox);
+        }
+    })?;
+    // The run has a network, whatever an earlier one was owed. A binding that a failed live
+    // update closed stands again: its status is to say so.
+    core.network_mends.done(&sandbox);
     if section_of(entry).is_some_and(|section| section.is_closed()) {
         core.network_mends.owe(sandbox);
     }
@@ -903,8 +936,8 @@ fn standing_slot(
 }
 
 /// After a restart: an admission recorded open of a run the node holds is told to the network
-/// plane again; every other admission that may be open is closed, and the record of a sandbox
-/// with no live row is removed. Answers the admissions told.
+/// plane again, unless its policy was revoked; every other admission that may be open is closed,
+/// and the record of a sandbox with no live row is removed. Answers the admissions told.
 pub(crate) fn reconcile_admissions<D: Driver + 'static>(core: &Core<D>) -> usize {
     let mut told = 0;
     for shard in core.store.shards() {
@@ -926,6 +959,12 @@ pub(crate) fn reconcile_admissions<D: Driver + 'static>(core: &Core<D>) -> usize
                 matches!(entry.state, NodeState::Running | NodeState::Warm)
                     && entry.record.execution_generation.0 == row.generation
             }) && core.live.filed(&sandbox).is_some();
+            let revoked = held.as_ref().and_then(|entry| lapsed(core, entry));
+            if let Some(why) = &revoked {
+                tracing::info!(%sandbox, %why, "a network does not open again after the start");
+                core.revocations.owe(sandbox);
+            }
+            let runs = runs && revoked.is_none();
             match (phase, runs, record_of(&row), u32::try_from(row.mark)) {
                 (AdmissionPhase::Open, true, Some(record), Ok(mark)) => {
                     let admission = grant(
@@ -937,7 +976,9 @@ pub(crate) fn reconcile_admissions<D: Driver + 'static>(core: &Core<D>) -> usize
                         flows_of(core, &sandbox),
                     );
                     if let Err(error) = core.network.admit(&admission) {
-                        tracing::warn!(%sandbox, %error, "an admission was not restated");
+                        tracing::warn!(%sandbox, %error, "an admission was not restated: it is tried again");
+                        let reason = format!("its admission was not taken back: {error}");
+                        core.network_mends.owe_network(sandbox, reason, None);
                     }
                     told += 1;
                 }

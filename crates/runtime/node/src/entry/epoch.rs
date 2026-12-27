@@ -234,7 +234,9 @@ fn readmit<D: Driver + 'static>(core: &Core<D>, operation: &OperationId) -> usiz
             Ok(Some(_)) => readmitted += 1,
             Ok(None) => {}
             Err(error) => {
-                tracing::warn!(%sandbox, %error, "a running guest was not admitted again");
+                tracing::warn!(%sandbox, %error, "a running guest was not admitted again: it is tried again");
+                core.network_mends
+                    .owe_network(sandbox, error.to_string(), None);
             }
         }
     }

@@ -65,6 +65,10 @@ pub(crate) struct KernelState {
     pub stuck: BTreeSet<Remnant>,
     /// Fail root transactions of this kind, applying nothing.
     pub fail_root: Option<&'static str>,
+    /// Root transactions of this kind take this long.
+    pub slow_root: Option<(&'static str, std::time::Duration)>,
+    /// The root transactions under way that are slow, and the most there were at once.
+    pub slow: (usize, usize),
     /// Root transactions of this kind apply and answer a failure, their answer lost.
     pub lose_root: Option<&'static str>,
     /// The root's set elements, by table, set and key: their comment.
@@ -302,6 +306,14 @@ impl HubKernel for FakeKernel {
 
     fn root(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError> {
         let mut state = self.state.lock();
+        if let Some((_, takes)) = state.slow_root.filter(|(slow, _)| *slow == what) {
+            state.slow.0 += 1;
+            state.slow.1 = state.slow.1.max(state.slow.0);
+            drop(state);
+            std::thread::sleep(takes);
+            state = self.state.lock();
+            state.slow.0 -= 1;
+        }
         if state.fail_root == Some(what) {
             return Err(refused(what));
         }
@@ -320,24 +332,20 @@ impl HubKernel for FakeKernel {
         Ok(agentrun_net::EpochProof::default())
     }
 
-    fn root_elements(
+    fn root_element(
         &self,
         table: &agentrun_net::nft::model::TableRef,
         set: &str,
-    ) -> Result<Vec<agentrun_net::nft::model::DumpedElement>, BoxError> {
-        Ok(self
-            .state
-            .lock()
-            .elements
-            .iter()
-            .filter(|((name, of, _), _)| *name == table.name && of == set)
-            .map(
-                |((_, _, key), comment)| agentrun_net::nft::model::DumpedElement {
-                    key: key.clone(),
-                    comment: comment.clone(),
-                },
-            )
-            .collect())
+        key: &[u8],
+    ) -> Result<Option<agentrun_net::nft::model::DumpedElement>, BoxError> {
+        let named = (table.name.clone(), set.to_owned(), key.to_vec());
+        let comment = self.state.lock().elements.get(&named).cloned();
+        Ok(
+            comment.map(|comment| agentrun_net::nft::model::DumpedElement {
+                key: named.2,
+                comment,
+            }),
+        )
     }
 
     fn links(&self) -> Result<Vec<IfName>, BoxError> {

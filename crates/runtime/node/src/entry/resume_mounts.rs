@@ -19,6 +19,7 @@ use agentrun_vmm_driver::Driver;
 use crate::engine::Core;
 use crate::entry::admit::{await_served, close_admission, reopen_admission_with};
 use crate::entry::capture_mounts::{MOUNTS_BOUND, attach_filesystems, mount_restored_scratch};
+use crate::entry::network_mend::Unserved;
 use crate::entry::toolkits::{EXPORT_PORT, ToolkitStart, row_toolkits};
 use crate::error::{GuestNotReadySnafu, Result};
 use crate::restore::guest_failure;
@@ -64,13 +65,34 @@ pub(crate) fn set_up<D: Driver + 'static>(
     let toolkit_mounts = toolkits.guest_mounts();
     let asks = !mounted.guest.is_empty() || !toolkit_mounts.is_empty();
     let forwards = (!mounted.forwards.is_empty()).then_some(mounted.forwards.as_slice());
-    if let Err(error) = reopen_admission_with(core, operation, row, target.generation.0, forwards) {
-        if asks {
-            return Err(error);
+    let opened = reopen_admission_with(core, operation, row, target.generation.0, forwards);
+    let revoked = matches!(opened, Err(crate::EngineError::PolicyRevoked { .. }));
+    match opened {
+        Ok(_) => {}
+        // A sandbox whose policy was revoked while it was paused comes back with its network
+        // closed, and its live mounts wait for the update that opens another. Its toolkits
+        // cannot wait: the application that starts with them needs them.
+        Err(error) if revoked && toolkit_mounts.is_empty() => {
+            tracing::info!(%sandbox, %error, "a run goes on with its network closed");
+            let unserved = (!mounted.guest.is_empty()).then(|| Unserved {
+                forwards: mounted.forwards.clone(),
+                mounts: mounted.guest.clone(),
+                target: Some(target.clone()),
+            });
+            core.network_mends
+                .owe_network(sandbox, error.to_string(), unserved);
         }
-        tracing::warn!(%sandbox, %error, "a resumed run was not admitted");
+        // A guest that a restart adopted runs already, and is not given up for one refusal.
+        Err(error) if !asks && matches!(resumed, Resumed::Adopted(_)) => {
+            tracing::warn!(%sandbox, %error, "an adopted run was not admitted: it is tried again");
+            let reason = error.to_string();
+            core.network_mends.owe_network(sandbox, reason, None);
+        }
+        // A run that starts now does not start without its network, which its caller would take
+        // for a guest that is cut off: it stays paused, and is resumed again.
+        Err(error) => return Err(error),
     }
-    if asks {
+    if asks && !revoked {
         let deadline = Instant::now() + MOUNTS_BOUND;
         await_served(core, operation, sandbox, deadline)?;
         if !mounted.guest.is_empty() {

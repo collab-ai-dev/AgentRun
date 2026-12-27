@@ -562,6 +562,205 @@ async fn a_restore_binds_the_network_its_checkpoint_s_run_was_bound_to() {
     );
 }
 
+/// The cell's side of a start's policy reads: it has one version of the policy `web`, which it
+/// says is revoked where `revoked` is set, and counts what was asked.
+#[derive(Debug)]
+struct OneVersion {
+    catalog: agentrun_node::policies::PolicyCatalog,
+    revoked: std::sync::atomic::AtomicBool,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+const CEILING: &str = "10.1.0.0/16";
+
+impl OneVersion {
+    fn document() -> Value {
+        json!({
+            "allow": {"mode": "rules", "rules": [{"transport": "tcp", "cidrs": [CEILING]}]},
+            "deny": []
+        })
+    }
+
+    fn pin(version: &str) -> Value {
+        let document = serde_json::from_value(Self::document()).unwrap();
+        let canonical = agentrun_node::policies::canonical(&document).unwrap();
+        json!({
+            "reference": {"policy_id": "web", "version": version},
+            "content_digest": canonical.digest().to_string(),
+        })
+    }
+
+    fn answer(&self, required: &[internal::NetworkPolicyReference]) {
+        let request = self.catalog.sync_request(&tenant(), required);
+        let after = request.cursor.as_ref().map_or(1, |cursor| cursor.after + 1);
+        let revoked = self.revoked.load(std::sync::atomic::Ordering::Relaxed);
+        let epoch = Uuid::from_bytes([7; 16]);
+        let held = required.iter().filter(|named| named.version == "top");
+        let metadata = |named: &internal::NetworkPolicyReference| {
+            let mut metadata = Self::pin(&named.version);
+            metadata["tenant_id"] = json!(tenant().as_str());
+            metadata["state"] = json!(if revoked { "revoked" } else { "active" });
+            metadata["revision"] = json!(after);
+            metadata["catalog_epoch"] = json!(epoch);
+            metadata
+        };
+        let answer = json!({
+            "catalog": {
+                "cursor": {
+                    "tenant_id": tenant().as_str(), "epoch": epoch, "mode": "changes",
+                    "after": after, "watermark": after,
+                },
+                "has_more": false,
+                "reset": request.cursor.is_none(),
+                "changes": [],
+                "required": held.map(|named| json!({
+                    "metadata": metadata(named), "document": Self::document(),
+                })).collect::<Vec<_>>(),
+                "missing": [],
+            },
+            "mandatory_epoch": 1,
+            "revoked": false,
+        });
+        let answer = serde_json::from_value(answer).unwrap();
+        self.catalog
+            .apply_sync(&tenant(), &request, &answer)
+            .unwrap();
+    }
+}
+
+impl agentrun_node_api::PolicySync for OneVersion {
+    fn sync<'a>(
+        &'a self,
+        _place: &'a agentrun_node::policies::SyncPlace,
+        _tenant: agentrun_identity::TenantId,
+        required: Vec<internal::NetworkPolicyReference>,
+        _deadline: tokio::time::Instant,
+    ) -> agentrun_node_api::PolicyRead<'a> {
+        Box::pin(async move {
+            self.asked
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.answer(&required);
+            Ok(())
+        })
+    }
+
+    fn content<'a>(
+        &'a self,
+        _tenant: agentrun_identity::TenantId,
+        _digest: &'a str,
+        _deadline: tokio::time::Instant,
+    ) -> agentrun_node_api::PolicyRead<'a> {
+        Box::pin(async { Err("no content is asked here".to_owned().into()) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_is_bound_under_the_ceiling_its_tenant_has_now() {
+    use std::sync::atomic::Ordering;
+    let catalog = agentrun_node::policies::PolicyCatalog::in_memory();
+    let cell = std::sync::Arc::new(OneVersion {
+        catalog: catalog.clone(),
+        revoked: false.into(),
+        asked: 0.into(),
+    });
+    let (held, sync) = (catalog.clone(), std::sync::Arc::clone(&cell));
+    let node = TestNode::build(
+        move |engine, api| {
+            engine.max_network_slots = 64;
+            engine.ceiling = Charge::new(64, 1_000_000, 10_000_000, 100_000_000, 64);
+            api.native_network = true;
+            api.policies = Some(held);
+            api.policy_sync = Some(sync);
+        },
+        true,
+    );
+    let router = node.router();
+    let artifact = snapshot(&node);
+    let sandbox = SandboxId::standalone_create(tenant(), node.tag());
+    let restore = |sandbox: SandboxId, authority: Value| {
+        let mut body = restore_body(&node, &artifact, 1, now_ms() + 300_000);
+        body["network_authority"] = authority;
+        let router = &router;
+        async move {
+            let path = verb(&sandbox, "restore");
+            call(router, "POST", &path, Some(CONTROL), &[], Some(body)).await
+        }
+    };
+    let pause = || {
+        let pause = agentrun_node::PauseRequest {
+            mutation: agentrun_node::Mutation {
+                operation_id: OperationId::from_uuid(Uuid::now_v7()),
+                digest: SemanticDigest::of_bytes(b"pause"),
+                run: None,
+            },
+            filesystem_only: false,
+            drop_page_cache: false,
+            hook_timeout_ms: None,
+            archived: false,
+        };
+        node.engine().pause(sandbox, pause).unwrap();
+    };
+    let resume = |authority: Value| {
+        let body = json!({
+            "request_id": Uuid::now_v7(),
+            "operation_id": Uuid::now_v7(),
+            "operation_digest": SemanticDigest::of_bytes(b"resume").to_string(),
+            "tenant_id": tenant().as_str(),
+            "remote_memory": ["device"],
+            "rootfs": ["assembled"],
+            "network_authority": authority,
+        });
+        let router = &router;
+        async move {
+            let path = verb(&sandbox, "resume");
+            call(router, "POST", &path, Some(CONTROL), &[], Some(body)).await
+        }
+    };
+    let under = |version: &str| json!({"mandatory_epoch": 1, "ceiling": OneVersion::pin(version)});
+
+    let first = restore(sandbox, json!({"mandatory_epoch": 0})).await;
+    assert_eq!(first.status, StatusCode::OK, "{:#}", first.body);
+    let before = first.body["sandbox"]["effective_network"].clone();
+    pause();
+    // The same authority binds nothing again and asks the cell nothing.
+    let same = resume(json!({"mandatory_epoch": 0})).await;
+    assert_eq!(same.status, StatusCode::OK, "{:#}", same.body);
+    assert_eq!(same.body["sandbox"]["effective_network"], before);
+    assert_eq!(cell.asked.load(Ordering::Relaxed), 0);
+    pause();
+    // A ceiling the cell does not have leaves the sandbox paused.
+    let unknown = resume(under("other")).await;
+    assert_eq!(unknown.code(), "owner_unavailable", "{:#}", unknown.body);
+    let message = unknown.body["message"].as_str().unwrap();
+    assert!(message.contains("web@other"), "{message}");
+    // The ceiling the tenant has now: its version is read from the cell.
+    let resumed = resume(under("top")).await;
+    assert_eq!(resumed.status, StatusCode::OK, "{:#}", resumed.body);
+    valid::<internal::NodeResumeReady>(&resumed.body);
+    let network = &resumed.body["sandbox"]["effective_network"];
+    assert_eq!(network["policy"]["ceiling"], OneVersion::pin("top"));
+    assert_eq!(network["policy"]["mandatory_epoch"], 1);
+    assert_eq!(network["binding_revision"], 2);
+    assert_ne!(network["policy_digest"], before["policy_digest"]);
+    assert_eq!(cell.asked.load(Ordering::Relaxed), 2);
+
+    // A restore under a version that was revoked meanwhile brings the sandbox back, its network
+    // closed. The first one hears of it from the cell, and the next asks it no more.
+    cell.revoked.store(true, Ordering::Relaxed);
+    cell.answer(&[internal::NetworkPolicyReference {
+        policy_id: "web".to_owned(),
+        version: "top".to_owned(),
+    }]);
+    let moved = SandboxId::standalone_create(tenant(), node.tag());
+    let closed = restore(moved, under("top")).await;
+    assert_eq!(closed.status, StatusCode::OK, "{:#}", closed.body);
+    assert_eq!(closed.body["sandbox"]["state"], "running");
+    assert_eq!(cell.asked.load(Ordering::Relaxed), 2);
+    let view = node.engine().network_binding(moved).unwrap();
+    assert_eq!(view.active_revision, None);
+    assert!(view.failure.unwrap().contains("web@top is revoked"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restore_at_another_incarnation_or_past_its_lease_is_refused() {
     let node = TestNode::new();

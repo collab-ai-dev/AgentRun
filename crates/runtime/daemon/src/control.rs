@@ -1509,6 +1509,7 @@ impl<B: Backend> ControlProcess<B> {
         if let Some(archives) = archives {
             parts.archives = archives;
         }
+        parts.policies.clone_from(&policies);
         let engine = Engine::new(parts).map_err(boxed("build the engine"))?;
         RoundEncoder::report_holes(&rounds_dir);
         mounts.bind(&engine)?;

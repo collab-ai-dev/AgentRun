@@ -3441,6 +3441,8 @@ pub struct FakeNode {
     pub disk: Arc<FakeDisk>,
     /// The node's CPU template catalog, where a test sets one.
     pub cpu_catalog: Option<CpuTemplateCatalog>,
+    /// The catalog of the tenants' network policies, empty until a test tells it of one.
+    pub policies: crate::policies::PolicyCatalog,
 }
 
 /// One reading every filesystem gives, where a test set it, and the readings of the
@@ -4748,6 +4750,7 @@ impl FakeNode {
             settings,
             engine: None,
             cpu_catalog: None,
+            policies: crate::policies::PolicyCatalog::in_memory(),
             dir,
         };
         node.boot();
@@ -4802,6 +4805,7 @@ impl FakeNode {
             parts.sessions = Arc::clone(sessions);
         }
         parts.cpu_catalog = self.cpu_catalog.clone();
+        parts.policies = Some(self.policies.clone());
         Engine::new(parts).unwrap()
     }
 

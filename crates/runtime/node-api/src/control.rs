@@ -1127,31 +1127,48 @@ async fn resume<D: Driver + 'static>(
         restart_application,
     };
     let owner = shared.owner.clone();
-    let restored = shared
+    let (restored, paused) = shared
         .run(LaneKind::Reads, move |engine| {
             let Ok(view) = engine.get(sandbox) else {
-                return Ok(None);
+                return Ok((None, None));
             };
             match archived_replay(&view, &mutation) {
                 // The replay answers as the restore it replays did.
                 Some(Ok(())) => {
                     let known = beside(engine, &view);
-                    resume_ready(&view, &owner, known, restart_application).map(Some)
+                    let ready = resume_ready(&view, &owner, known, restart_application)?;
+                    Ok((Some(ready), None))
                 }
                 Some(Err(error)) => Err(error),
-                None => Ok(None),
+                None if view.state() == NodeState::Running => Ok((None, None)),
+                None => Ok((None, crate::record::stated_network(view.entry())?)),
             }
         })
         .await?;
     if let Some(ready) = restored {
         return Ok(replayable(StatusCode::OK, &ready, true));
     }
+    let authority = request.network_authority;
+    if let Some(kept) = paused {
+        // The tenant's ceiling may have changed since the sandbox was paused.
+        let network = crate::start::restored_network(&kept, &authority);
+        if network.policy != kept.policy {
+            crate::start::ensure_policies(
+                &shared.settings.native(),
+                shared.settings.policy_sync.as_ref(),
+                &sandbox.tenant(),
+                &network,
+                shared.engine.settings().max_create_budget,
+            )
+            .await?;
+        }
+    }
     ready_verb(
         shared,
         sandbox,
         mutation,
         restart_application,
-        move |engine| Ok(engine.resume_with(sandbox, resume)?),
+        move |engine| Ok(engine.resume_under(sandbox, resume, Some(&authority))?),
     )
     .await
 }
@@ -1331,7 +1348,12 @@ async fn restore<D: Driver + 'static>(
     .await?;
     let options = StartOptions {
         mounts: live_mounts(spec.mounts.as_ref(), spec.live_fs.as_ref())?,
-        network: network_binding(&network, &tenant, &native)?,
+        network: crate::start::restored_binding(
+            &spec.effective_network,
+            &network,
+            &tenant,
+            &native,
+        )?,
         // The restored guest holds its toolkit mounts and exports: the run serves them again.
         toolkits: crate::start::restored_toolkits(
             spec.toolkit_mounts.as_ref(),

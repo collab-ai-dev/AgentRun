@@ -20,7 +20,8 @@ use crate::error::{ChannelSnafu, KernelSnafu, ReplySnafu, Result, RtnlSnafu, Sys
 use crate::joined::{BatchError, BatchSender};
 use crate::links::{DeviceRoute, exists, no_device};
 use crate::nft::model::{
-    TableRef, Transaction, counters_request, elements_request, parse_counter, parse_elements,
+    DumpedElement, TableRef, Transaction, counters_request, element_request, elements_request,
+    parse_counter, parse_elements,
 };
 use crate::nft::netlink::{
     NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NLM_F_MULTI, NLMSG_DONE, NLMSG_ERROR,
@@ -302,6 +303,25 @@ impl NetlinkQuery {
                     }
                 }
             }
+        }
+    }
+
+    /// The element of `set` in `table` whose key is `key`; none where the set holds none, or
+    /// where either is not there.
+    pub fn element(
+        &mut self,
+        table: &TableRef,
+        set: &str,
+        key: &[u8],
+    ) -> Result<Option<DumpedElement>> {
+        let request = |sequence| element_request(table, set, key, sequence);
+        match self.dump(request, parse_elements) {
+            Ok(answers) => Ok(answers
+                .into_iter()
+                .flatten()
+                .find(|element| element.key == key)),
+            Err(crate::error::NetError::Kernel { errno: ENOENT, .. }) => Ok(None),
+            Err(error) => Err(error),
         }
     }
 

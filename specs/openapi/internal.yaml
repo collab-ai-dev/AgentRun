@@ -5367,7 +5367,11 @@ components:
         started_at: {type: integer, format: int64}
         deadline_at: {type: integer, format: int64}
         updated_at: {type: integer, format: int64}
-    NetworkBindingPhase: {type: string, enum: [preparing, transferring, applied, closing, closed]}
+    NetworkBindingPhase:
+      type: string
+      enum: [pending, preparing, transferring, applied, closing, closed]
+      description: |
+        Where a run's network stands. `pending`: the run goes on with no network, for the reason `failure` gives, and the node tries to open it again. `preparing`: an update is staged and its worker prepared; the binding that stood is in force. `transferring`: the kernel enforces the update and the worker is told. `applied`: the worker serves the recorded binding. `closing`: an update failed after its commit and the node cuts the network. `closed`: it is cut, until another update or a resume.
     NetworkBindingStatus:
       type: object
       additionalProperties: false

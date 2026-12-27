@@ -140,6 +140,12 @@ pub struct NetMetrics {
     native_worker_version_blocked: Gauge,
     /// Admission marks never handed out in this epoch.
     native_marks_remaining: Gauge,
+    /// Running sandboxes that go on without a network, which the node tries to open again.
+    native_runs_without_network: Gauge,
+    /// Networks closed under their sandboxes, whose policy or tenant was revoked.
+    native_networks_revoked_total: Counter,
+    /// Sandboxes whose network waits to be closed for that.
+    native_revocations_waiting: Gauge,
     /// The transit pools' subnets by family and state.
     native_network_ipam_slots: Gauge<IpamSlot, { IpamSlot::CARDINALITY }>,
     /// The serving end's answers to admissions.
@@ -152,6 +158,8 @@ pub struct NetMetrics {
     native_slot_stock_doomed: Gauge,
     /// Retired generations waiting for the sweep.
     native_sweep_waiting: Gauge,
+    /// Slots of ended runs that wait for a thread that releases them.
+    native_slot_releases_waiting: Gauge,
     /// Generations, zones and subnets with an object in the kernel that no sweep deleted.
     native_sweep_apart: Gauge,
     /// Entries of the connection tracking tables.
@@ -181,6 +189,30 @@ impl NetMetrics {
     /// Records the marks left in the epoch.
     pub fn marks_remaining(&self, remaining: u64) {
         self.native_marks_remaining.set(gauge(remaining));
+    }
+
+    /// Records the running sandboxes that go on without a network.
+    pub fn runs_without_network(&self, runs: usize) {
+        self.native_runs_without_network.set(gauge(runs as u64));
+    }
+
+    /// Counts one network closed for a revocation.
+    pub fn network_revoked(&self) {
+        self.native_networks_revoked_total.inc();
+    }
+
+    /// Records the sandboxes whose network waits to be closed for a revocation.
+    pub fn revocations_waiting(&self, waiting: usize) {
+        self.native_revocations_waiting.set(gauge(waiting as u64));
+    }
+
+    /// Counts one ended run whose slot is to be released, or that one has been.
+    pub fn slot_release(&self, waits: bool) {
+        if waits {
+            self.native_slot_releases_waiting.inc();
+        } else {
+            self.native_slot_releases_waiting.dec();
+        }
     }
 
     /// Records the IPAM's counts; both families track the same subnets.

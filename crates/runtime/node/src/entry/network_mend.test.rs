@@ -6,14 +6,17 @@ use std::time::{Duration, Instant};
 
 use agentrun_identity::SandboxId;
 use agentrun_net::AdmissionPhase;
+use agentrun_node_store::NodeState;
 
 use super::{AGAIN, MOST, NetworkMends};
 use crate::entry::admit::standing;
 use crate::entry::reads::BindingPhase;
 use crate::kp::{Point, hook};
-use crate::subsystems::PolicyStep;
-use crate::testing::{FakeNode, mutation, networked, sandbox};
-use crate::{NetworkBinding, PolicyUpdate};
+use crate::subsystems::{PolicyStep, TemplateHooks};
+use crate::testing::{
+    FakeFault, FakeNode, live_mount, live_mounts, mounted, mutation, networked, sandbox,
+};
+use crate::{NetworkBinding, PauseRequest, PolicyUpdate};
 
 const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
 const OTHER: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000002";
@@ -62,16 +65,58 @@ fn closing() -> (FakeNode, SandboxId) {
     (node, id)
 }
 
-fn pause_and_resume(node: &FakeNode, id: SandboxId) {
-    let pause = crate::PauseRequest {
+fn pause_request() -> PauseRequest {
+    PauseRequest {
         mutation: mutation(),
         filesystem_only: false,
         drop_page_cache: false,
         hook_timeout_ms: None,
         archived: false,
-    };
-    node.engine().pause(id, pause).unwrap();
+    }
+}
+
+fn pause(node: &FakeNode, id: SandboxId) {
+    node.engine().pause(id, pause_request()).unwrap();
+}
+
+fn pause_and_resume(node: &FakeNode, id: SandboxId) {
+    pause(node, id);
     node.engine().resume(id, mutation()).unwrap();
+}
+
+/// The kernel refuses every binding from now on, or none.
+fn refuse(node: &FakeNode, refuses: bool) {
+    node.network.refuse_admit.store(refuses, Ordering::SeqCst);
+}
+
+/// A run that goes on after a pause whose capture failed, with no network: the pause closed it,
+/// and another is refused.
+fn cut_off_by_a_pause(node: &FakeNode, id: SandboxId) {
+    refuse(node, true);
+    let fails = FakeFault::CaptureFails(agentrun_vmm_driver::Disposition::NotApplied);
+    node.host.inject(fails);
+    let pause = pause_request();
+    node.engine().pause(id, pause).unwrap_err();
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
+    assert!(gates(node).is_empty());
+    let view = node.engine().network_binding(id).unwrap();
+    assert_eq!(
+        (view.phase, view.active_revision),
+        (BindingPhase::Pending, None)
+    );
+    assert_eq!(view.recorded_revision, 1);
+    let reason = view.failure.unwrap();
+    assert!(reason.contains("refused the binding"), "{reason}");
+}
+
+/// The run of `id` has its network: one admission is open, and the kernel passes its mark alone.
+fn has_its_network(node: &FakeNode, id: SandboxId) {
+    let (at, admission) = standing(&node.engine().core, &id).unwrap().unwrap();
+    assert_eq!(at, AdmissionPhase::Open);
+    assert_eq!(gates(node), vec![(admission.epoch, admission.mark)]);
+    let view = node.engine().network_binding(id).unwrap();
+    assert_eq!(view.phase, BindingPhase::Applied);
+    assert_eq!((view.active_revision, view.failure), (Some(1), None));
 }
 
 #[test]
@@ -175,15 +220,97 @@ fn a_committed_update_is_applied_once_its_worker_serves_it_however_often_the_nod
     );
     // A run that stopped meanwhile is owed nothing: its next one opens its network.
     let (node, id) = closing();
-    let pause = crate::PauseRequest {
-        mutation: mutation(),
-        filesystem_only: false,
-        drop_page_cache: false,
-        hook_timeout_ms: None,
-        archived: false,
-    };
-    node.engine().pause(id, pause).unwrap();
+    pause(&node, id);
     assert_eq!(node.engine().mend_networks(), 1);
+}
+
+#[test]
+fn a_run_that_a_failed_pause_cut_off_gets_its_network_and_then_its_volumes_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = live_mounts(dir.path(), 4);
+    let node = FakeNode::with_mounts(TemplateHooks::default(), adapter as _);
+    let id = sandbox();
+    let options = crate::StartOptions {
+        network: networked(DIGEST).network,
+        ..mounted(vec![live_mount("data", "/data", "vol-a")])
+    };
+    node.engine()
+        .create_with_options(node.boot_request(id), options)
+        .unwrap();
+    let forwards = |node: &FakeNode| {
+        let held = standing(&node.engine().core, &id).unwrap().unwrap();
+        held.1.forwards
+    };
+    let before = forwards(&node);
+    assert_eq!(before.len(), 1);
+    cut_off_by_a_pause(&node, id);
+    let mounted_again = || node.guest.script.lock().mounted_again.clone();
+    assert!(mounted_again().is_empty(), "nothing serves its volume");
+
+    let now = Instant::now();
+    assert_eq!(node.engine().mend_networks_at(now), 0, "refused again");
+    assert_eq!(phase(&node, id), BindingPhase::Pending);
+    refuse(&node, false);
+    // A call that holds the sandbox is not waited for.
+    let at = now + AGAIN.0;
+    let held = node.engine().core.locks.try_acquire(id).unwrap();
+    assert_eq!(node.engine().mend_networks_at(at), 0);
+    drop(held);
+    assert_eq!(node.engine().mend_networks_at(at + super::EVERY), 1);
+    has_its_network(&node, id);
+    // The volume is served anew, and its forward leads there.
+    let after = forwards(&node);
+    assert_eq!((after.len(), after[0].0), (1, before[0].0));
+    assert_ne!(after[0].1, before[0].1);
+    assert_eq!(mounted_again(), vec![(id, 1, 0)]);
+    assert_eq!(node.engine().mend_networks_at(at + 2 * AGAIN.1), 0);
+}
+
+#[test]
+fn a_run_with_no_network_gets_one_after_a_restart_or_by_a_pause_and_a_resume() {
+    let (mut node, id) = node();
+    cut_off_by_a_pause(&node, id);
+    refuse(&node, false);
+    node.restart();
+    assert_eq!(phase(&node, id), BindingPhase::Pending);
+    assert_eq!(node.engine().mend_networks(), 1);
+    has_its_network(&node, id);
+
+    cut_off_by_a_pause(&node, id);
+    refuse(&node, false);
+    pause_and_resume(&node, id);
+    has_its_network(&node, id);
+    assert_eq!(node.engine().mend_networks(), 0, "nothing is owed");
+}
+
+#[test]
+fn an_admission_the_plane_does_not_take_back_after_a_restart_is_stated_again() {
+    let (mut node, id) = node();
+    let mark = gates(&node);
+    refuse(&node, true);
+    node.restart();
+    assert_eq!(phase(&node, id), BindingPhase::Pending);
+    refuse(&node, false);
+    let admitted = node.network.admitted.lock().len();
+    assert_eq!(node.engine().mend_networks(), 1);
+    // The same admission: what its worker serves of it goes on.
+    assert_eq!(node.network.admitted.lock().len(), admitted + 1);
+    assert_eq!(gates(&node), mark);
+    has_its_network(&node, id);
+}
+
+#[test]
+fn a_binding_that_an_update_closed_is_not_opened_again_for_its_run() {
+    let (mut node, id) = node();
+    node.network.fail_steps.lock().push(PolicyStep::Publish);
+    node.engine()
+        .update_network_policy(id, update(1, OTHER))
+        .unwrap_err();
+    node.network.fail_steps.lock().clear();
+    node.restart();
+    node.engine().mend_networks();
+    assert_eq!(phase(&node, id), BindingPhase::Closed);
+    assert!(gates(&node).is_empty());
 }
 
 #[test]

@@ -1117,6 +1117,24 @@ pub fn elements_request(table: &TableRef, set: &str, sequence: u32) -> Vec<u8> {
     out
 }
 
+/// The request of the one element of `set` in `table` whose key is `key`, numbered `sequence`:
+/// the kernel looks it up and lists nothing.
+pub fn element_request(table: &TableRef, set: &str, key: &[u8], sequence: u32) -> Vec<u8> {
+    let mut attrs = Attrs::new();
+    attrs.strz(NFTA_SET_ELEM_LIST_TABLE, &table.name);
+    attrs.strz(NFTA_SET_ELEM_LIST_SET, set);
+    attrs.begin(NFTA_SET_ELEM_LIST_ELEMENTS);
+    attrs.begin(NFTA_LIST_ELEM);
+    attrs.begin(NFTA_SET_ELEM_KEY);
+    attrs.bytes(1, key);
+    attrs.end();
+    attrs.end();
+    attrs.end();
+    let mut out = nft(MSG_GETSETELEM, NLM_F_REQUEST, table.family, &attrs);
+    crate::nft::netlink::set_sequence(&mut out, sequence);
+    out
+}
+
 /// The elements one answer of an elements dump carries, from its payload (the netfilter
 /// header, then the attributes); `None` where it does not parse.
 pub fn parse_elements(payload: &[u8]) -> Option<Vec<DumpedElement>> {
