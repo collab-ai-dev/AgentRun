@@ -15,7 +15,7 @@ use agentrun_daemon::command::{self, Command};
 use agentrun_daemon::control;
 use agentrun_daemon::start::RunMode;
 use agentrun_daemon::systemd::Manager;
-use agentrun_daemon::{DaemonError, children, egress, net, remote, setup, warmup};
+use agentrun_daemon::{DaemonError, children, claims, egress, net, remote, setup, warmup};
 use agentrun_node_config::{DevProfile, NodeConfiguration};
 use agentrun_vmm_cloud_hypervisor::CloudHypervisorDriver;
 use agentrun_vmm_firecracker::FirecrackerDriver;
@@ -197,6 +197,23 @@ fn run(command: Command) -> Result<ExitCode, DaemonError> {
                 Ok(ExitCode::SUCCESS)
             }
         },
+        Command::Claims { config, delete } => {
+            let system_dir = control::load(&config)?.node.system_dir.clone();
+            if let Some(name) = delete {
+                println!("deleted {}", claims::delete(&system_dir, &name)?);
+                return Ok(ExitCode::SUCCESS);
+            }
+            let unreadable = claims::unreadable(&system_dir)?;
+            for claim in &unreadable {
+                println!("{claim}");
+            }
+            println!("{} claims do not read", unreadable.len());
+            Ok(if unreadable.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
         Command::MountServer { dir } => {
             agentrun_mount_server::daemon::run(&dir, CancellationToken::new())
                 .map_err(|error| DaemonError::refused(format!("the mount server: {error}")))?;

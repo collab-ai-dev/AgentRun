@@ -151,6 +151,49 @@ pub struct PublicationIntentRow {
     pub body: JsonBody,
 }
 
+/// A table whose rows claim checkpoint directories.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClaimTable {
+    /// The artifacts.
+    Artifacts,
+    /// The publication jobs.
+    PublicationIntents,
+}
+
+impl ClaimTable {
+    /// Every table that claims.
+    pub const ALL: [ClaimTable; 2] = [ClaimTable::Artifacts, ClaimTable::PublicationIntents];
+
+    /// The table's name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ClaimTable::Artifacts => "artifacts",
+            ClaimTable::PublicationIntents => "publication_intents",
+        }
+    }
+
+    /// The table a name names.
+    pub fn parse(text: &str) -> Option<ClaimTable> {
+        ClaimTable::ALL
+            .into_iter()
+            .find(|table| table.as_str() == text)
+    }
+}
+
+/// A row of a [`ClaimTable`] as it is stored, whatever its columns hold: one that does not
+/// decode is still seen, with its key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredClaim {
+    /// The row's table.
+    pub table: ClaimTable,
+    /// The row's key.
+    pub key: String,
+    /// The artifact's kind, or the job's phase.
+    pub state: String,
+    /// The body's bytes.
+    pub body: Vec<u8>,
+}
+
 /// A disk capture.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootfsCutRow {

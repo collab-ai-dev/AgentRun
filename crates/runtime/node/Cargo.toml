@@ -48,6 +48,7 @@ tracing.workspace = true
 [dev-dependencies]
 agentrun-block-sys = { workspace = true, features = ["test-support"] }
 agentrun-image-builder.workspace = true
+agentrun-node-store = { workspace = true, features = ["test-support"] }
 agentrun-vmm-ir = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 # The perf lines' tests capture the timeline's line with a formatter of their own.

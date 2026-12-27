@@ -1,15 +1,16 @@
 //! The statements of the node database's tables.
 
 use agentrun_identity::{ArtifactId, ExecutionId, NodeId, NodeTag, OperationId, SandboxId};
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::backend::{SqlResult, enum_col, opt_text_col, schema, text_col, u64_col, u64_param};
 use crate::body::JsonBody;
 use crate::record::{
-    ArchiveClass, ArchiveRow, ArtifactRow, CondemnationRow, CustodyCheckpointRow, CustodyRow,
-    EncodeOwner, FailureReportRow, KeptCopyRow, MemoryEncodeRow, MountAttachmentRow, MountPinRow,
-    MountSessionRow, NodeIdentityRow, PublicationIntentRow, ReplicaRow, RootfsCutRow,
-    RootfsHeadRow, RootfsObjectRow, TemplateRow,
+    ArchiveClass, ArchiveRow, ArtifactRow, ClaimTable, CondemnationRow, CustodyCheckpointRow,
+    CustodyRow, EncodeOwner, FailureReportRow, KeptCopyRow, MemoryEncodeRow, MountAttachmentRow,
+    MountPinRow, MountSessionRow, NodeIdentityRow, PublicationIntentRow, ReplicaRow, RootfsCutRow,
+    RootfsHeadRow, RootfsObjectRow, StoredClaim, TemplateRow,
 };
 
 fn body(row: &Row<'_>, index: usize) -> SqlResult<JsonBody> {
@@ -76,6 +77,57 @@ pub(crate) fn artifacts(conn: &Connection) -> SqlResult<Vec<ArtifactRow>> {
         &format!("{ARTIFACT} ORDER BY artifact_id"),
         [],
         artifact,
+    )
+}
+
+/// Every row that claims a checkpoint directory, as it is stored: each artifact, then each
+/// publication job in none of the phases `ended`.
+pub(crate) fn claims(conn: &Connection, ended: &[&str]) -> SqlResult<Vec<StoredClaim>> {
+    let mut claims = Vec::new();
+    for table in ClaimTable::ALL {
+        let state = match table {
+            ClaimTable::Artifacts => "kind",
+            ClaimTable::PublicationIntents => "phase",
+        };
+        let name = table.as_str();
+        let mut statement = conn.prepare_cached(&format!(
+            "SELECT artifact_id, {state}, body FROM {name} ORDER BY artifact_id"
+        ))?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let bytes = |index| -> SqlResult<Vec<u8>> {
+                Ok(match row.get_ref(index)? {
+                    ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes.to_vec(),
+                    ValueRef::Integer(number) => number.to_string().into_bytes(),
+                    ValueRef::Real(number) => number.to_string().into_bytes(),
+                    ValueRef::Null => Vec::new(),
+                })
+            };
+            let text = |index| bytes(index).map(|text| String::from_utf8_lossy(&text).into_owned());
+            let state = text(1)?;
+            if table == ClaimTable::PublicationIntents && ended.contains(&state.as_str()) {
+                continue;
+            }
+            claims.push(StoredClaim {
+                table,
+                key: text(0)?,
+                state,
+                body: bytes(2)?,
+            });
+        }
+    }
+    Ok(claims)
+}
+
+/// Removes a claim while its row holds the body that was read.
+pub(crate) fn delete_claim(conn: &Connection, claim: &StoredClaim) -> SqlResult<bool> {
+    changed(
+        conn,
+        &format!(
+            "DELETE FROM {} WHERE artifact_id = ?1 AND CAST(body AS BLOB) = ?2",
+            claim.table.as_str()
+        ),
+        params![claim.key, claim.body],
     )
 }
 

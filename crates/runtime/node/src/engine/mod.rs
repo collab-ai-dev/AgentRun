@@ -24,6 +24,7 @@ mod wake;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Instant;
 
 use agentrun_domain::SandboxClass;
 use agentrun_identity::{ArtifactId, BackendId, ExecutionGeneration, OperationId, SandboxId};
@@ -262,6 +263,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) cpu_templates: CpuTemplateSet,
     pub(crate) probes: Mutex<AHashMap<SandboxId, ProbeState>>,
     pub(crate) own_pauses: Mutex<AHashMap<SandboxId, OwnPauseRetry>>,
+    /// When the last whole pass over the unclaimed checkpoints ended.
+    pub(crate) orphans_swept: Mutex<Instant>,
     pub(crate) unreserved: Mutex<AHashSet<SandboxId>>,
     /// The memory encodes running, one for each artifact.
     pub(crate) encodes: crate::entry::encode::EncodeFlights,
@@ -510,6 +513,7 @@ impl<D: Driver + 'static> Engine<D> {
             cpu_templates,
             probes: Mutex::new(AHashMap::new()),
             own_pauses: Mutex::new(AHashMap::new()),
+            orphans_swept: Mutex::new(Instant::now()),
             unreserved: Mutex::new(AHashSet::new()),
             encodes: crate::entry::encode::EncodeFlights::default(),
             unaccounted: Mutex::new(AHashSet::new()),

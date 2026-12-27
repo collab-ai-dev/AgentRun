@@ -30,6 +30,7 @@ mod backend;
 mod body;
 mod cache;
 mod checkpoint;
+mod claims;
 mod config;
 mod degraded;
 mod diagnostics;
@@ -60,6 +61,7 @@ pub use checkpoint::{
     CHECKPOINT_PERIOD, CheckpointOutcome, CheckpointerHandle, TRUNCATE_ABOVE_BYTES, TRUNCATE_QUIET,
     Truncate,
 };
+pub use claims::ClaimsFile;
 pub use config::{
     DEFAULT_BACKGROUND_STEPS, DEFAULT_HISTORY_BATCH, DEFAULT_LIVE_READERS, DEFAULT_LIVE_SHARDS,
     DEFAULT_NODE_READERS, DEFAULT_TERMINAL_RETENTION, StoreConfig, StoreIdentity,

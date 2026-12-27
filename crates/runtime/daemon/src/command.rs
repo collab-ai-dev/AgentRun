@@ -14,6 +14,7 @@
 //! | `--doctor [--json] [--config FILE]` | qualify the host, print the report and exit |
 //! | `--setup-host [--config FILE]` | set the host up once, as root, and exit |
 //! | `--warm-up-templates [FILE] --warm-up-toolkits [FILE] --config FILE` | hold a cell's pushed set once and exit |
+//! | `claims --config FILE [--delete TABLE/KEY]` | print the rows whose claim on a checkpoint does not read, or delete one, and exit |
 //! | `toolkit-build --operation UUID --out FILE --work DIR [...]` | a confined toolkit build: the source's tar on standard input |
 //! | `layer-encode --plan FILE --out FILE --direct-out FILE [...]` | a confined encode of a sandbox's disk cut as a layer's tar stream |
 //!
@@ -120,6 +121,14 @@ pub enum Command {
         /// The daemon's directory (`<system_dir>/mount-server`).
         dir: PathBuf,
     },
+    /// Print the rows of the node's store whose claim on a checkpoint does not read, or delete one
+    /// of them, and exit.
+    Claims {
+        /// The node file.
+        config: PathBuf,
+        /// The row to delete, as `<table>/<key>`.
+        delete: Option<String>,
+    },
     /// Ask the remote process on `socket` one thing, print its answer and exit.
     RemoteAsk {
         /// The remote process's socket (`<run>/remote.sock`).
@@ -166,6 +175,7 @@ impl Command {
             Command::ToolkitBuild { .. } => "toolkit-build",
             Command::LayerEncode { .. } => "layer-encode",
             Command::RemoteAsk { .. } => "remote-ask",
+            Command::Claims { .. } => "claims",
         }
     }
 
@@ -265,6 +275,7 @@ pub const USAGE: &str = "usage: agentrund --config <file>
        agentrund egress --settings <file> --id <uuid> --socket <path>
        agentrund mount-server --dir <dir>
        agentrund remote-ask --socket <path> serving|close-backings
+       agentrund claims --config <file> [--delete <table>/<key>]
        agentrund --dev [<dir>] [--listen <addr>]
        agentrund --check --config <file>
        agentrund --doctor [--json] [--config <file>]
@@ -333,6 +344,7 @@ pub const SUBCOMMANDS: &[(&str, &[Flag])] = &[
     ("net", &[valued("--config")]),
     ("mount-server", &[valued("--dir")]),
     ("remote-ask", &[valued("--socket")]),
+    ("claims", &[valued("--config"), valued("--delete")]),
     (
         "egress",
         &[valued("--settings"), valued("--id"), valued("--socket")],
@@ -502,6 +514,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             }),
             "mount-server" => Ok(Command::MountServer {
                 dir: words.required("--dir", "mount-server")?,
+            }),
+            "claims" => Ok(Command::Claims {
+                config: words.required("--config", "claims")?,
+                delete: words.value("--delete").map(str::to_owned),
             }),
             "toolkit-build" => Ok(Command::ToolkitBuild {
                 operation: words

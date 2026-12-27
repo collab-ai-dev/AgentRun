@@ -470,6 +470,12 @@ pub struct EngineMetrics {
     pub own_pause_failures_total: Counter,
     /// Own pauses waiting for their retry.
     pub own_pause_waiting: Gauge,
+    /// Passes over the unclaimed checkpoints that were not whole, since a claim or a directory did
+    /// not read.
+    pub orphan_sweeps_incomplete_total: Counter,
+    /// How long ago the last whole pass over the unclaimed checkpoints ended, from the process's
+    /// start where none has.
+    pub orphan_sweep_age_seconds: Gauge,
     /// Wakes of the archives' loop, by what woke it.
     pub archive_wakes_total: Counter<ArchiveWake, { ArchiveWake::CARDINALITY }>,
     /// Commits of a published root refused for copies a condemnation took.

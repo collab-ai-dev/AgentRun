@@ -7,9 +7,10 @@
 //! state for a VM whose kill was ambiguous, and passes over a sandbox whose lock another call
 //! holds: the next sweep comes back to it.
 
-use std::fs;
+use std::os::unix::fs::MetadataExt as _;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
+use std::{fs, io};
 
 use agentrun_identity::{OperationId, OwnPauseCause, SandboxId};
 use agentrun_launch::StartKind as PlanStart;
@@ -45,6 +46,9 @@ pub struct SweepReport {
     pub own_pause_failures: usize,
     /// Checkpoint and staging directories removed.
     pub orphans_removed: usize,
+    /// The pass over the unclaimed directories was not whole: a claim or a directory did not
+    /// read.
+    pub orphans_incomplete: bool,
     /// Holds of sealed deltas whose checkpoint is gone, released past their grace.
     pub holds_released: usize,
     /// Kept copies of committed archives removed past their age.
@@ -144,7 +148,10 @@ impl<D: Driver + 'static> Engine<D> {
         let (idle, failures) = self.idle_pauses(now);
         report.own_pauses += idle;
         report.own_pause_failures = failures;
-        report.orphans_removed = self.remove_orphans();
+        let (orphans, whole) = self.remove_orphans();
+        report.orphans_removed = orphans;
+        report.orphans_incomplete = !whole;
+        self.note_orphan_pass(whole);
         // A checkpoint the orphan sweep just removed releases its hold in the same pass.
         report.holds_released = self.release_orphan_holds();
         report.kept_copies_removed = self.remove_kept_copies();
@@ -634,62 +641,73 @@ impl<D: Driver + 'static> Engine<D> {
         released
     }
 
-    /// Removes each checkpoint directory no row, sealing step or artifact claims, and each staging
-    /// directory, once older than the orphan guard: a capture places its directory before the
-    /// commit that records it.
-    fn remove_orphans(&self) -> usize {
+    /// Removes each checkpoint directory no row, sealing step, artifact or publication job claims,
+    /// and each staging directory, once older than the orphan guard: a capture places its
+    /// directory before the commit that records it. A pass that cannot read every claim removes
+    /// nothing. Answers the directories removed, and whether the pass was whole.
+    fn remove_orphans(&self) -> (usize, bool) {
         let core = &self.core;
-        let listing: Vec<_> = core
-            .snapshots_dirs()
-            .iter()
-            .filter_map(|root| fs::read_dir(root).ok())
-            .flatten()
-            .collect();
+        let mut whole = true;
+        let mut listing = Vec::new();
+        // The claims are read after the listing, so a directory claimed in between is seen.
+        for root in core.snapshots_dirs() {
+            match fs::read_dir(&root).and_then(Iterator::collect::<io::Result<Vec<_>>>) {
+                Ok(entries) => listing.extend(entries),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    tracing::warn!(root = %root.display(), %error, "a directory of checkpoints was not listed");
+                    whole = false;
+                }
+            }
+        }
         if listing.is_empty() {
-            return 0;
+            return (0, whole);
         }
         let named = core.store.named_checkpoints();
-        let artifacts: std::collections::HashSet<String> = core
-            .store
-            .node()
-            .read(|view| view.artifacts())
-            .map(|rows| {
-                rows.into_iter()
-                    .filter_map(|row| {
-                        row.body
-                            .decode::<serde_json::Value>("artifacts")
-                            .ok()
-                            .and_then(|body| {
-                                body.get("directory")
-                                    .and_then(serde_json::Value::as_str)
-                                    .map(str::to_owned)
-                            })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let published: std::collections::HashSet<String> =
-            crate::entry::publish::named_directories(core)
-                .into_iter()
-                .collect();
+        let Some(claimed) = self.claimed_directories() else {
+            return (0, false);
+        };
         let guard = core.settings.orphan_age_guard;
-        let mut removed = 0;
-        for item in listing.into_iter().flatten() {
-            let path = item.path();
-            let text = path.display().to_string();
-            if named.directories.contains(&text)
-                || artifacts.contains(&text)
-                || published.contains(&text)
-            {
-                continue;
+        let candidates: Vec<_> = listing
+            .into_iter()
+            .map(|item| (item.path(), item))
+            .filter(|(path, _)| {
+                let text = path.display().to_string();
+                !named.directories.contains(&text) && !claimed.contains(&text)
+            })
+            .filter(|(_, item)| {
+                item.metadata()
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                    .is_some_and(|age| age >= guard)
+            })
+            .map(|(path, _)| path)
+            .collect();
+        if candidates.is_empty() {
+            return (0, whole);
+        }
+        // Another spelling of a claimed path names the same directory.
+        let mut held = std::collections::HashSet::new();
+        for claim in named.directories.iter().chain(&claimed) {
+            match fs::metadata(claim) {
+                Ok(meta) => {
+                    held.insert((meta.dev(), meta.ino()));
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(error) => {
+                    tracing::warn!(directory = %claim, %error, "a claimed checkpoint was not looked at: no unclaimed one is removed");
+                    return (0, false);
+                }
             }
-            let old_enough = item
-                .metadata()
-                .and_then(|meta| meta.modified())
-                .ok()
-                .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-                .is_some_and(|age| age >= guard);
-            if !old_enough {
+        }
+        let mut removed = 0;
+        for path in candidates {
+            if fs::metadata(&path).is_ok_and(|meta| held.contains(&(meta.dev(), meta.ino()))) {
                 continue;
             }
             match remove_checkpoint(core, OperationId::new_create(), &path) {
@@ -697,7 +715,53 @@ impl<D: Driver + 'static> Engine<D> {
                 Err(error) => tracing::warn!(%error, "an unclaimed checkpoint was not removed"),
             }
         }
-        removed
+        (removed, whole)
+    }
+
+    /// The directories the artifacts and the publication jobs claim, or none where a claim was
+    /// not read.
+    fn claimed_directories(&self) -> Option<std::collections::HashSet<String>> {
+        let ended = crate::entry::claims::ended_phases();
+        let claims = match self.core.store.node().read(|view| view.claims(&ended)) {
+            Ok(claims) => claims,
+            Err(error) => {
+                tracing::warn!(%error, "the claims on checkpoints were not read: no unclaimed one is removed");
+                return None;
+            }
+        };
+        let mut whole = true;
+        let mut directories = std::collections::HashSet::with_capacity(claims.len());
+        for claim in &claims {
+            match crate::entry::claims::claimed_directory(claim) {
+                Ok(directory) => {
+                    directories.insert(directory);
+                }
+                Err(reason) => {
+                    tracing::warn!(
+                        table = claim.table.as_str(),
+                        key = %claim.key,
+                        %reason,
+                        "a claim on a checkpoint does not read: no unclaimed one is removed until an operator deletes its row (`agentrund claims`)"
+                    );
+                    whole = false;
+                }
+            }
+        }
+        whole.then_some(directories)
+    }
+
+    /// Records whether this pass over the unclaimed checkpoints was whole, and how long ago the
+    /// last whole one was.
+    fn note_orphan_pass(&self, whole: bool) {
+        let mut last = self.core.orphans_swept.lock();
+        if whole {
+            *last = Instant::now();
+        } else {
+            METRICS.orphan_sweeps_incomplete_total.inc();
+        }
+        METRICS
+            .orphan_sweep_age_seconds
+            .set(i64::try_from(last.elapsed().as_secs()).unwrap_or(i64::MAX));
     }
 }
 

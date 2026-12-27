@@ -26,6 +26,7 @@
 pub mod backend;
 pub mod cell;
 pub mod children;
+pub mod claims;
 pub mod command;
 pub mod control;
 pub mod dev;

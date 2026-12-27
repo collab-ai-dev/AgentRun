@@ -1,11 +1,25 @@
 //! What a harness needs of a store from outside it: a database's write lock held as another
-//! process would hold it.
+//! process would hold it, and a statement run beside the store.
 
 use std::path::Path;
 
 use snafu::ResultExt;
 
 use crate::error::{Result, SqliteSnafu};
+
+/// Runs `statements` on the database at `path` over a connection of its own: what a damaged file
+/// or another program left in it.
+pub fn run_beside(path: &Path, statements: &str) -> Result<()> {
+    let database = path.display().to_string();
+    let conn = rusqlite::Connection::open(path).context(SqliteSnafu {
+        database: database.clone(),
+        what: "open a database beside its store",
+    })?;
+    conn.execute_batch(statements).context(SqliteSnafu {
+        database,
+        what: "run statements beside a store",
+    })
+}
 
 /// A write lock of a database file, held over a connection of its own until dropped: every
 /// writer of the file meets a busy database meanwhile.

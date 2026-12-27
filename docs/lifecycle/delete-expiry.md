@@ -101,7 +101,11 @@ and a tenant may still restore from one.
 
 2. Remove each checkpoint directory that no row claims, and each staging directory (an interrupted capture), once older than
 `min(lifecycle.terminal_retention_secs, orphan_age_guard_secs)`: a capture publishes its directory before the commit that
-records it, so a new directory is briefly unclaimed.
+records it, so a new directory is briefly unclaimed. The claims are the live rows, the sealing steps, the `artifacts` rows and the
+publication jobs that did not end, read after the directories were listed. A claim that cannot be read ends the step with nothing
+removed: a directory whose claim was not read looks unclaimed. A claimed directory is known by its device and inode as well as by
+its path, so another spelling of the path claims it too. A row that does not decode is named in the log at each sweep until an
+operator deletes it ([operations/runbooks.md](../operations/runbooks.md#unclaimed-checkpoints-are-not-removed)).
 
 3. Release each hold of sealed deltas whose checkpoint directory is gone, whoever removed it
 ([node/disks/chains.md](../node/disks/chains.md#release)), and what a handoff linked for a checkpoint the node no longer has.

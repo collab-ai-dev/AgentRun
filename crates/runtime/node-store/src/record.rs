@@ -14,10 +14,10 @@ mod state;
 pub(crate) mod text;
 
 pub use node_rows::{
-    ArchiveClass, ArchiveRow, ArtifactRow, CondemnationRow, CustodyCheckpointRow, CustodyRow,
-    EncodeOwner, FailureReportRow, KeptCopyRow, MemoryEncodeRow, MountAttachmentRow, MountPinRow,
-    MountSessionRow, NodeIdentityRow, PublicationIntentRow, ReplicaRow, RootfsCutRow,
-    RootfsHeadRow, RootfsObjectRow, TemplateRow,
+    ArchiveClass, ArchiveRow, ArtifactRow, ClaimTable, CondemnationRow, CustodyCheckpointRow,
+    CustodyRow, EncodeOwner, FailureReportRow, KeptCopyRow, MemoryEncodeRow, MountAttachmentRow,
+    MountPinRow, MountSessionRow, NodeIdentityRow, PublicationIntentRow, ReplicaRow, RootfsCutRow,
+    RootfsHeadRow, RootfsObjectRow, StoredClaim, TemplateRow,
 };
 pub use operation::{
     OperationDraft, OperationEntry, OperationKind, OperationPhase, OperationRecord, QuiesceRecord,

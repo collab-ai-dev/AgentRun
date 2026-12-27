@@ -135,6 +135,9 @@ fn a_flag_a_form_does_not_take_is_refused() {
         "remote-ask --socket /s serving close-backings",
         "remote-ask --socket /s --config /c serving",
         "remote-ask --socket /s --socket /t serving",
+        "claims",
+        "claims --config /c --delete",
+        "claims --config /c artifacts/x",
     ] {
         assert!(parse(args(line)).is_err(), "{line:?} parsed");
     }
@@ -220,6 +223,26 @@ fn the_confined_children_and_the_warm_up_parse() {
     );
     assert!(parse(args("--warm-up-toolkits")).is_err());
     assert!(parse(args(&format!("--warm-up-toolkits --dev --config {node}"))).is_err());
+}
+
+#[test]
+fn the_claims_are_shown_or_one_row_of_them_is_deleted() {
+    let command = parse(args("claims --config /c")).unwrap();
+    assert_eq!(command.form(), "claims");
+    assert_eq!(
+        command,
+        Command::Claims {
+            config: path("/c"),
+            delete: None
+        }
+    );
+    assert_eq!(
+        parse(args("claims --config /c --delete artifacts/x")).unwrap(),
+        Command::Claims {
+            config: path("/c"),
+            delete: Some("artifacts/x".to_owned())
+        }
+    );
 }
 
 #[test]
