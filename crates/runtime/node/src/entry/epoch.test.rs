@@ -81,6 +81,64 @@ fn spent_marks_refuse_a_create_and_the_next_start_retires_the_epoch() {
     assert_eq!(epoch_of(&node, next), vec![2]);
 }
 
+/// A range of 31 marks, whose last two are for sandboxes that start.
+const SMALL: (u32, u32) = (0x8000_0000, 0xffff_ffe0);
+
+#[test]
+fn the_last_marks_are_for_sandboxes_that_start_and_not_for_policy_updates() {
+    let node = node_with(SMALL);
+    node.network.transfers.store(true, Ordering::Release);
+    let id = create(&node).unwrap();
+    let other = |to: u64| {
+        let digest = format!("sha256:{to:064x}");
+        let update = crate::PolicyUpdate {
+            mutation: mutation(),
+            expected_revision: to - 1,
+            binding: crate::NetworkBinding {
+                policy_digest: digest,
+                stated: None,
+            },
+            budget: Duration::from_secs(5),
+        };
+        node.engine().update_network_policy(id, update)
+    };
+    for _ in 0..27 {
+        let other = create(&node).unwrap();
+        node.engine().kill(other, mutation()).unwrap();
+    }
+    // Three are left: one update takes one, and the next is refused.
+    other(2).unwrap();
+    let refused = other(3).unwrap_err();
+    assert!(network_unavailable(&refused), "{refused}");
+    assert!(
+        refused.to_string().contains("kept for sandboxes"),
+        "{refused}"
+    );
+    assert_eq!(epoch_of(&node, id).len(), 1, "the network that stood stays");
+    for _ in 0..2 {
+        create(&node).unwrap();
+    }
+    assert!(network_unavailable(&create(&node).unwrap_err()));
+}
+
+#[test]
+fn a_guest_that_the_next_epoch_does_not_admit_at_once_is_admitted_later() {
+    let mut node = node_with(SEVEN);
+    let kept = spend(&node);
+    node.network.refuse_admit.store(true, Ordering::SeqCst);
+    node.restart();
+    assert!(!node.engine().traffic_degraded(), "the epoch is retired");
+    for id in &kept {
+        let view = node.engine().network_binding(*id).unwrap();
+        assert_eq!(view.phase, crate::BindingPhase::Pending);
+    }
+    node.network.refuse_admit.store(false, Ordering::SeqCst);
+    assert_eq!(node.engine().mend_networks(), kept.len());
+    for id in &kept {
+        assert_eq!(epoch_of(&node, *id), vec![2], "{id}");
+    }
+}
+
 #[test]
 fn a_held_socket_fails_the_proof_and_the_retry_finishes_once_it_closes() {
     let mut node = node_with(SEVEN);

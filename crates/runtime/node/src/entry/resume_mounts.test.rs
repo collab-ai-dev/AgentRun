@@ -63,6 +63,31 @@ fn is_paused_again(node: &FakeNode, id: SandboxId, adapter: &PlaneMounts, what: 
     );
 }
 
+/// A run never starts without the network its row names, whether or not it mounts anything: the
+/// sandbox stays paused, and the next resume opens it.
+#[test]
+fn a_resume_whose_network_is_refused_goes_back_to_its_checkpoint() {
+    use std::sync::atomic::Ordering;
+    for filesystem_only in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = live_mounts(dir.path(), 4);
+        let node = FakeNode::local_with_mounts(adapter.clone() as _);
+        let id = sandbox();
+        node.engine()
+            .create_with_options(node.boot_request(id), networked(DIGEST))
+            .unwrap();
+        node.engine().pause(id, pause(filesystem_only)).unwrap();
+        node.network.refuse_admit.store(true, Ordering::SeqCst);
+        let error = node.engine().resume(id, mutation()).unwrap_err();
+        assert!(error.to_string().contains("was refused"), "{error}");
+        is_paused_again(&node, id, &adapter, "the network was refused");
+        node.network.refuse_admit.store(false, Ordering::SeqCst);
+        node.engine().resume(id, mutation()).unwrap();
+        assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
+        assert_eq!(node.network.open_of(id).len(), 1);
+    }
+}
+
 /// A resume whose guest cannot have its volume announces nothing: whoever is at fault, the
 /// sandbox is paused again, and the next resume finds the volume.
 #[test]

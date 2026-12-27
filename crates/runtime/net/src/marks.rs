@@ -27,6 +27,9 @@ pub const DIRECT_ROUTE: u32 = 0x0040_0000;
 /// The marks a ledger reserves at once before it hands one out.
 pub const RESERVATION_BLOCK: u64 = 1_024;
 
+/// The most marks at an epoch's end that a live policy update takes none of.
+pub const KEPT_FOR_STARTS: u64 = 1_024;
+
 /// A conntrack zone: unique on the node; zone 0 is the uplink's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Zone(u16);
@@ -335,6 +338,14 @@ impl MarkLedger {
     /// Marks never handed out in this epoch.
     pub fn remaining(&self) -> u64 {
         (self.range.max_ordinal() + 1).saturating_sub(self.next)
+    }
+
+    /// Whether the marks left are for the admissions of creates, resumes and restores alone: at
+    /// most 1,024, or a sixteenth of the range where that is less. A live update that is refused
+    /// one leaves its guest the network it had; a create that finds none has none.
+    pub fn kept_for_starts(&self) -> bool {
+        let range = self.range.max_ordinal() + 1;
+        self.remaining() <= KEPT_FOR_STARTS.min(range / 16)
     }
 
     /// Whether the start must retire the epoch: at most 1/1024 of the range is left, or a

@@ -396,6 +396,26 @@ fn a_dump_ends_at_a_single_message_an_acknowledgement_or_a_refusal() {
 }
 
 #[test]
+fn an_element_that_is_not_there_is_none_and_no_failure() {
+    let table = TableRef::inet("ar_policy_node-a");
+    for (errno, found) in [(ENOENT, Some(None)), (16, None)] {
+        let kernel = Kernel::new(move |request| vec![Ok(answer(messages(request)[0].1, errno))]);
+        let mut query = NetlinkQuery::over(kernel.socket());
+        let element = query.element(&table, "binding_states", &[1, 2, 3, 4]);
+        assert_eq!(element.ok(), found, "{errno}");
+    }
+    // The kernel's answer names the element as a listing does.
+    let kernel = Kernel::new(|request| {
+        let asked = messages(request).remove(0);
+        vec![Ok(raw_message(0x0a0c, 0, asked.1, &asked.2))]
+    });
+    let mut query = NetlinkQuery::over(kernel.socket());
+    let element = query.element(&table, "binding_states", &[1, 2, 3, 4]);
+    let element = element.unwrap().unwrap();
+    assert_eq!((element.key, element.comment), (vec![1, 2, 3, 4], None));
+}
+
+#[test]
 fn a_request_counts_an_object_gone_already_as_done() {
     for (errno, ok) in [(0, true), (ENOENT, true), (16, false)] {
         let kernel = Kernel::new(move |request| {

@@ -65,10 +65,15 @@ pub(crate) fn set_up<D: Driver + 'static>(
     let asks = !mounted.guest.is_empty() || !toolkit_mounts.is_empty();
     let forwards = (!mounted.forwards.is_empty()).then_some(mounted.forwards.as_slice());
     if let Err(error) = reopen_admission_with(core, operation, row, target.generation.0, forwards) {
-        if asks {
+        // A run that starts now does not start without its network, which its caller would take
+        // for a guest that is cut off: it stays paused, and is resumed again. A guest that a
+        // restart adopted runs already, and is not given up for one refusal.
+        if asks || !matches!(resumed, Resumed::Adopted(_)) {
             return Err(error);
         }
-        tracing::warn!(%sandbox, %error, "a resumed run was not admitted");
+        tracing::warn!(%sandbox, %error, "an adopted run was not admitted: it is tried again");
+        let reason = error.to_string();
+        core.network_mends.owe_network(sandbox, reason, None);
     }
     if asks {
         let deadline = Instant::now() + MOUNTS_BOUND;

@@ -170,6 +170,15 @@ mod portable {
     ) -> Result<Vec<crate::nft::model::DumpedElement>> {
         UnsupportedSnafu { what: "nf_tables" }.fail()
     }
+
+    /// Looks one element of a set up: this system has no nf_tables.
+    pub fn set_element(
+        _table: &crate::nft::model::TableRef,
+        _set: &str,
+        _key: &[u8],
+    ) -> Result<Option<crate::nft::model::DumpedElement>> {
+        UnsupportedSnafu { what: "nf_tables" }.fail()
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -494,6 +503,16 @@ mod linux {
             crate::nft::model::parse_elements,
         )?;
         Ok(answers.into_iter().flatten().collect())
+    }
+
+    /// The element of `set` in `table` of the calling thread's namespace whose key is `key`,
+    /// with its comment: the kernel looks it up, however many the set holds.
+    pub fn set_element(
+        table: &crate::nft::model::TableRef,
+        set: &str,
+        key: &[u8],
+    ) -> Result<Option<crate::nft::model::DumpedElement>> {
+        NetlinkQuery::over(netfilter()?).element(table, set, key)
     }
 
     /// The root's part of a sweep pass, over the root namespace's conntrack table, beside the

@@ -70,9 +70,14 @@ pub trait HubKernel: Send + Sync + Debug {
     /// The counters of the TAP `name` of the hub now, as the host counts them: read on the
     /// calling thread, entering no namespace.
     fn tap_counters(&self, name: &IfName) -> Result<LinkCounters, BoxError>;
-    /// The elements of `set` in the root namespace's `table`, with their comments: what a
-    /// live update's evidence is read back from.
-    fn root_elements(&self, table: &TableRef, set: &str) -> Result<Vec<DumpedElement>, BoxError>;
+    /// The element of `set` in the root namespace's `table` whose key is `key`, with its
+    /// comment: what a live update's evidence is read back from.
+    fn root_element(
+        &self,
+        table: &TableRef,
+        set: &str,
+        key: &[u8],
+    ) -> Result<Option<DumpedElement>, BoxError>;
     /// The proof that nothing of the epoch of `range` is left: in the root namespace and in the
     /// hub, the TCP connections whose mark lies in `range` destroyed, then every TCP and UDP
     /// socket of the range still there listed.
@@ -418,12 +423,13 @@ mod linux {
             Ok(refused)
         }
 
-        fn root_elements(
+        fn root_element(
             &self,
             table: &agentrun_net::nft::model::TableRef,
             set: &str,
-        ) -> Result<Vec<agentrun_net::nft::model::DumpedElement>, BoxError> {
-            agentrun_net::sys::set_elements(table, set).map_err(boxed)
+            key: &[u8],
+        ) -> Result<Option<agentrun_net::nft::model::DumpedElement>, BoxError> {
+            agentrun_net::sys::set_element(table, set, key).map_err(boxed)
         }
 
         fn epoch_sockets(

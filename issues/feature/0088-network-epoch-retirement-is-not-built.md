@@ -3,9 +3,11 @@ id: 88
 title: "Network epoch retirement is not built: a node whose marks are spent refuses native creates until the host reboots"
 type: feature
 labels: [type/feature, area/guest, area/node, priority/p2]
-status: open
+status: closed
 opened: 2026-12-11
 milestone: M8
+closed: 2026-12-27
+resolution: "fixed: a start retires a spent epoch and admits every running guest in the next; one that cannot prove it is finished while the node serves"
 ---
 
 ## Summary
@@ -30,8 +32,8 @@ None.
 
 ## Acceptance criteria
 
-- [ ] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
-- [ ] Workspace tests and `python3 scripts/verify.py` stay green.
+- [x] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix: `spent_marks_refuse_a_create_and_the_next_start_retires_the_epoch` and the tests beside it. `scripts/native-epoch-acceptance.sh` is the drill over real guests.
+- [x] Workspace tests and `python3 scripts/verify.py` stay green.
 
 ## References
 

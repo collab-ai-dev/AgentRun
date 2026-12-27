@@ -766,7 +766,9 @@ original-direction packet from the network account with no mark of the range.
 
 3. The allocator reserves marks 1,024 at a time in the node database's `native_marks` row before it hands
 them out; a successor burns the reserved block. A ledger from another host boot starts a fresh epoch.
-Exhaustion refuses a create as `unavailable`; nothing wraps.
+Exhaustion refuses a create as `unavailable`; nothing wraps. The last 1,024 marks of an epoch, or the last sixteenth of
+a range where that is less, are for runs that start or go on: a live policy update and the repair of a closed binding
+are refused one, retryably, and leave the network that stood.
 
 **The claim in detail.**
 
@@ -845,6 +847,16 @@ network and it is not frozen. A take under the stock's own digest that forwards 
 admission; any other take closes it (ending every flow of the stock), binds the take's policy and opens an
 admission. A revoked version or a newer mandatory epoch closes an open stock's admission.
 
+**A run never starts without its network, and never stays without one.** A create, a resume or a restore whose
+admission does not open fails and gives back what it took; a resumed sandbox stays paused on its checkpoint and can be
+resumed again. A run that goes on already is not ended for one refusal: after a snapshot or a failed pause, after a
+restart that took it back, and as a new mark epoch admits it again. The node opens its network later: after 1 s, then after twice as long up to
+30 s, at most 8 sandboxes a second, and never waiting for a sandbox that another call holds. Its guest then mounts the
+live mounts it could not be asked for without a network. Until then its network status is `pending` with the reason, and
+`native_runs_without_network` counts it. A restart finds such runs by their records. An admission that is recorded open
+and that the network plane did not take back is stated again as it is, so what its worker serves goes on. A binding that a failed policy update
+closed is not opened this way: an update or a resume repairs it.
+
 ### The release behind a pause
 
 A pause releases its sandbox's network after it answers. The admission is closed and retired before the
@@ -907,7 +919,8 @@ waited for at least 1 s, whatever the budget left.
 `2:<run fence, 32 bytes in hex>:<operation, 16 bytes in hex>`; the state element's comment is
 `2:<revision %016x>:<mark %08x>:<phase>:<policy digest in hex>`, with phase `s` (staged), `a` (committed) or `c` (closed). A
 commit transaction whose answer is lost or refused reads the evidence back: evidence equal to what it wrote means the commit
-stands, because a lost acknowledgement must never be read as a rollback. A close destroys both marks from the `open` set and
+stands, because a lost acknowledgement must never be read as a rollback. Each element is asked for by its key, so the read costs the
+same however many guests the node runs. A close destroys both marks from the `open` set and
 writes the evidence `c`.
 
 A failed transfer closes both marks; a later update can repair the binding with a fresh admission. The host's gate is

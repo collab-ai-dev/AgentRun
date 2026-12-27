@@ -270,4 +270,12 @@ fn an_elements_dump_reads_back_the_keys_and_comments_an_add_wrote() {
     assert_eq!(sent.sequence, 9);
     let fields = attrs(&sent.payload[4..]).unwrap();
     assert_eq!(find(&fields, 2).unwrap().str(), Some("binding_states"));
+    // One element is asked for by its key, and no listing.
+    let request = element_request(&table(), "binding_states", &7u32.to_ne_bytes(), 9);
+    let sent = &split(&request).unwrap()[0];
+    assert_eq!((sent.kind & 0xff, sent.sequence), (MSG_GETSETELEM, 9));
+    assert_eq!(sent.flags & crate::nft::netlink::NLM_F_DUMP, 0);
+    let asked = parse_elements(sent.payload).unwrap();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].key, 7u32.to_ne_bytes());
 }

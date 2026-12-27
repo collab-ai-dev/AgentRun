@@ -201,7 +201,9 @@ lifecycle mutations and environment updates until an identical retry fetches it;
 
 ## Network policy
 
-`GET /v1/sandboxes/{id}/network-policy` reads the desired, prepared, active and last-applied revisions. `PUT` with `{expected_revision, policy}`
+`GET /v1/sandboxes/{id}/network-policy` reads the desired, prepared, active and last-applied revisions, and the `phase` of the network: a
+sandbox that runs on without one says `pending` and why, until the node has opened it
+([node/network/enforcement.md](../../node/network/enforcement.md#open-and-close)). `PUT` with `{expected_revision, policy}`
 and an idempotency key changes the selection live ([node/network/enforcement.md](../../node/network/enforcement.md#live-policy-updates)); it
 answers `200` with the binding once the node reports it applied; a node that has not applied it answers as an owner failure does. The DNS servers never change on a live update.
 
