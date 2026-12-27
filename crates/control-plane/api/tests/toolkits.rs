@@ -109,6 +109,49 @@ async fn a_source_that_cannot_be_read_is_refused_before_anything_is_recorded() {
     assert!(!written.iter().any(|c| !c.contains(" GET ")), "{written:?}");
 }
 
+/// A build goes to the node whose turn its operation is, a repeated one where the first went, and
+/// a cell in which no node builds toolkits refuses it before anything is recorded.
+#[tokio::test]
+async fn a_build_goes_to_the_node_whose_turn_it_is() {
+    let cell = cell().await;
+    for n in 0..4 {
+        let name = format!("tk-{n}");
+        let first = build(&cell, TENANT_TOKEN, kit(&name), &name).await;
+        assert_eq!(first.status, StatusCode::ACCEPTED, "{}", first.body);
+        // It asks once more, with the same key.
+        ready(&cell, n).await;
+    }
+    let mut works = Vec::new();
+    for node in &cell.nodes {
+        for sent in node.toolkit_builds.lock().iter() {
+            let turn = |name: &str| agentrun_domain::turn_of(sent.operation_id.as_bytes(), name);
+            let next = cell.nodes.iter().map(|other| turn(&other.node_id)).max();
+            assert_eq!(Some(turn(&node.node_id)), next, "{}", node.node_id);
+            works.push(sent.operation_id.to_string());
+        }
+    }
+    works.sort();
+    works.dedup();
+    assert_eq!(works.len(), 4);
+
+    for node in &cell.nodes {
+        let mut body = node.registration();
+        body["capabilities"] = json!(["backend.simulated", "guest.linux"]);
+        let path = "/internal/v1/nodes/register";
+        let token = Some(&*node.identity_token);
+        let made = cell.call(Method::POST, path, token, Some(body)).await;
+        assert_eq!(made.status, StatusCode::OK, "{}", made.body);
+    }
+    cell.server.refresh_nodes().await.unwrap();
+    let refused = build(&cell, TENANT_TOKEN, kit("none"), "none").await;
+    assert_eq!(
+        refused.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        refused.body
+    );
+}
+
 #[tokio::test]
 async fn a_tenant_lists_its_own_toolkits_and_no_deleted_one() {
     let cell = cell().await;

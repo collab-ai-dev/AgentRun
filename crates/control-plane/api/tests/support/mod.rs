@@ -168,7 +168,7 @@ impl FakeNode {
             "beat_interval_secs": 5,
             "sent_at": 0,
             "catalog": {"revision": 1, "descriptors": []},
-            "capabilities": ["backend.simulated", "capture.disk", "guest.linux", "guest.linux.x86_64"],
+            "capabilities": ["backend.simulated", "build.toolkit", "capture.disk", "guest.linux", "guest.linux.x86_64"],
             "allocatable": {},
             "network": {
                 "egress_connect_v4": true, "egress_connect_v6": false, "nat64": false,

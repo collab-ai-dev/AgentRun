@@ -8,8 +8,11 @@
 //! operation records it, which the node starts or answers as the build its operation started,
 //! until the build's deadline, past which it fails. Without a sealed source it can open, only the
 //! caller's retry sends the build, and a node that keeps no result 30 s past the operation's
-//! start fails it. A plan's node no longer admitted is never sent the build.
+//! start fails it. Where the plan's node is no longer admitted, the build is another's: each pass
+//! finds the same one of the nodes that build toolkits, by the operation's ID, and a build that
+//! two of them run makes the same bytes.
 
+use agentrun_domain::{NodeCapability, turn_of};
 use agentrun_error::{PUBLIC_DETAIL_MAX, bounded};
 use agentrun_internal_api::models::{
     InternalError, InternalErrorCode, InternalOperationView, NodeToolkitBuild,
@@ -79,8 +82,11 @@ pub fn judge(
         None => lost(),
     };
     match answer {
-        // The plan's node is no longer admitted: nothing will answer, and nothing is sent to it.
-        None => lost(),
+        // The plan's node is no longer admitted, and no other builds toolkits.
+        None => match ends_by {
+            Some(_) if resend_until.is_some() => unended(),
+            _ => lost(),
+        },
         Some(Ok(build)) => match build.state {
             NodeToolkitBuildState::Building => unended(),
             NodeToolkitBuildState::Failed => Verdict::Failed(
@@ -168,6 +174,22 @@ async fn send<P: Ports>(
     })
 }
 
+/// The node that runs the build: the plan's while it is admitted, else the one whose turn it is.
+fn builder(registry: &Registry, view: &InternalOperationView) -> Option<NodeTarget> {
+    let planned = view.coordinator_plan.as_ref()?.target_node.as_ref()?;
+    registry.target(planned).or_else(|| {
+        let able = NodeCapability::ToolkitBuild.to_string();
+        registry
+            .records()
+            .filter(|node| node.admitted && node.capabilities.contains(&able))
+            .max_by_key(|node| {
+                let name = &node.instance.node_id;
+                (turn_of(view.operation_id.as_bytes(), name), name)
+            })
+            .map(NodeTarget::of)
+    })
+}
+
 /// Drives one toolkit build.
 pub async fn pass<P: Ports>(
     ctx: &Context<P>,
@@ -182,11 +204,7 @@ pub async fn pass<P: Ports>(
         }
         .fail();
     };
-    let node = view
-        .coordinator_plan
-        .as_ref()
-        .and_then(|p| p.target_node.clone());
-    let target = node.as_ref().and_then(|n| registry.target(n));
+    let target = builder(registry, &view);
     let kept = resendable(ctx, &view);
     let answer = match &target {
         Some(target) => Some(ctx.nodes.toolkit_build(target, view.operation_id).await),

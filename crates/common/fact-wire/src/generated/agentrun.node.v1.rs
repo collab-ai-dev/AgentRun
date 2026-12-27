@@ -96,7 +96,7 @@ pub struct NodeInventory {
     pub catalog: ::core::option::Option<ResourceCatalog>,
     #[prost(message, optional, tag = "8")]
     pub allocatable: ::core::option::Option<ResourceVector>,
-    /// "virt.<kind>", "backend.<vmm>", "guest.<system>", "guest.<system>.<architecture>", "capture.disk", and network requirements
+    /// "virt.<kind>", "backend.<vmm>", "guest.<system>", "guest.<system>.<architecture>", "capture.disk", "build.toolkit", and network requirements
     #[prost(string, repeated, tag = "9")]
     pub capabilities: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(uint32, tag = "10")]

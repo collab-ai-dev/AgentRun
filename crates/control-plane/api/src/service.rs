@@ -2369,7 +2369,14 @@ impl ApiService {
         let view = self.nodes.view();
         let node = view
             .nodes()
-            .max_by_key(|n| (n.memory_bytes, std::cmp::Reverse(n.node_id.to_string())))
+            .filter(|node| node.builds_toolkits)
+            .max_by_key(|node| {
+                let node = node.node_id.to_string();
+                (
+                    agentrun_domain::turn_of(operation.uuid().as_bytes(), &node),
+                    node,
+                )
+            })
             .cloned()
             .ok_or_else(|| {
                 ApiError::refused(

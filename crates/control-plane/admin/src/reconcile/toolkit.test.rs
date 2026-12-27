@@ -270,6 +270,49 @@ async fn a_build_whose_send_failed_completes_without_a_caller_retry() {
     );
 }
 
+/// The node that the plan names left the cell: another that builds toolkits takes the build, the
+/// same one at every pass, and one that builds none is not asked.
+#[tokio::test]
+async fn a_build_whose_node_left_goes_to_another_that_builds() {
+    let (rig, view, _) = sealed_op(KEY, KEY);
+    let node = |name: &str, n: u128, builds: bool| {
+        let mut record = node_record(name, n, true);
+        if builds {
+            record.capabilities = vec!["build.toolkit".to_owned()];
+        }
+        record
+    };
+    let mut gone = node("n1", 1, true);
+    gone.admitted = false;
+    let others = vec![
+        gone,
+        node("n2", 2, true),
+        node("n3", 3, true),
+        node("n4", 4, false),
+    ];
+    let registry = Registry::from_records(others);
+    let l = lease(&rig, &view).await;
+    for _ in 0..2 {
+        pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    }
+    let sent: Vec<_> = {
+        let state = rig.nodes.state.lock();
+        state.toolkit_sends.iter().map(|(n, _)| n.clone()).collect()
+    };
+    assert!(sent[0] == "n2" || sent[0] == "n3", "{sent:?}");
+    assert_eq!(sent, [sent[0].clone(), sent[0].clone()]);
+
+    // Where no other builds, the build waits for one until its deadline.
+    let alone = Registry::from_records(vec![node("n4", 4, false)]);
+    let (rig, view, _) = sealed_op(KEY, KEY);
+    rig.clock.advance(45_000);
+    let l = lease(&rig, &view).await;
+    pass(&rig.ctx, &alone, &l, view.clone()).await.unwrap();
+    let open = rig.store.operation_view(view.operation_id);
+    assert_eq!(open.status, OperationStatus::Accepted);
+    assert_eq!(rig.nodes.state.lock().toolkit_sends.len(), 0);
+}
+
 #[tokio::test]
 async fn a_node_still_busy_is_asked_again_next_pass() {
     let (rig, view, registry) = sealed_op(KEY, KEY);

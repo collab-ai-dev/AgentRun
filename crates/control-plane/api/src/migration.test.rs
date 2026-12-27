@@ -3,7 +3,7 @@
 use agentrun_internal_api::models as internal;
 use serde_json::json;
 
-use super::{terminal, view_of};
+use super::{images_of, terminal, view_of};
 
 fn operation(status: &str, result: serde_json::Value) -> internal::InternalOperationView {
     serde_json::from_value(json!({
@@ -160,4 +160,31 @@ fn a_round_s_fetch_names_the_source_and_waits_at_most_20_s() {
     );
     // A round past its deadline is not fetched.
     assert!(super::round_prefetch(&round(900), holder, &migration, 1_000).is_err());
+}
+
+/// The target fetches what the guest reads while the guest still runs: an export that the sandbox
+/// got after its start is among it.
+#[test]
+fn a_move_fetches_the_images_of_the_mounts_and_the_exports_once_each() {
+    let export = |n: u8| internal::NodeExport {
+        digest: format!("sha256:{n}"),
+        size_bytes: u64::from(n),
+        copy: Some(format!("copy-{n}")),
+        ..internal::NodeExport::default()
+    };
+    let mount = internal::NodeToolkitMount {
+        digest: "sha256:1".to_owned(),
+        size_bytes: 1,
+        ..internal::NodeToolkitMount::default()
+    };
+    let record = internal::NodeSandboxRecord {
+        toolkit_mounts: Some(vec![mount]),
+        exports: Some(vec![export(1), export(2)]),
+        ..internal::NodeSandboxRecord::default()
+    };
+    let images = images_of(&record);
+    let named: Vec<_> = images.iter().map(|i| (&*i.digest, i.size_bytes)).collect();
+    assert_eq!(named, [("sha256:1", 1), ("sha256:2", 2)]);
+    assert_eq!(images[1].copy.as_deref(), Some("copy-2"));
+    assert!(images_of(&internal::NodeSandboxRecord::default()).is_empty());
 }

@@ -46,8 +46,10 @@ fn the_revision_rises_only_when_the_set_changes() {
     assert_eq!(m.revision(), 1);
     assert!(!m.adopt(TargetSet::default()));
     assert_eq!(m.revision(), 1);
-    let mut next = TargetSet::default();
-    next.toolkits.push(PushedToolkit::default());
+    let next = TargetSet {
+        toolkits: Some(vec![PushedToolkit::default()]),
+        ..TargetSet::default()
+    };
     assert!(m.adopt(next));
     assert_eq!(m.revision(), 2);
 }
@@ -249,7 +251,7 @@ fn an_answer_to_an_older_push_is_not_the_current_set() {
     memory.adopt(TargetSet::default());
     let pushed = memory.revision();
     memory.adopt(TargetSet {
-        toolkits: vec![PushedToolkit::default()],
+        toolkits: Some(vec![PushedToolkit::default()]),
         ..TargetSet::default()
     });
     memory.answered(node.clone(), 1, Some((3, pushed)), Duration::ZERO);
@@ -289,6 +291,54 @@ async fn a_policy_that_was_not_read_does_not_have_the_set_read_again() {
     // It is read again, and says what it said before.
     rig.store.state.lock().unavailable.clear();
     assert_eq!(round(5_000).await, 2);
+}
+
+/// One read that fails does not keep the rest of the set from a node: a cell whose toolkits do not
+/// read still tells a node that joins of its templates, and the step says that it failed.
+#[tokio::test]
+async fn a_part_of_the_set_that_is_not_read_stands_as_it_was() {
+    let rig = Rig::new();
+    let held = rig.hold().await;
+    let (policies, mut memory) = (Policies::default(), TargetsMemory::default());
+    let template = |id: &str| RegisteredTemplateRef {
+        artifact_id: id.to_owned(),
+        ..RegisteredTemplateRef::default()
+    };
+    let toolkit = PushedToolkit::default();
+    let nodes = |count: u128| {
+        let names = (1..=count).map(|n| node_record(&format!("n{n}"), n, true));
+        Registry::from_records(names.collect())
+    };
+    let mut round = async |count: u128, unread: &[&'static str]| {
+        rig.store.state.lock().unavailable = unread.iter().copied().collect();
+        let registry = nodes(count);
+        let facts = speaking(&rig, &registry);
+        let round = run(&rig.ctx, &registry, &facts, &policies, &mut memory, held);
+        let ended = round.await;
+        let pushes = std::mem::take(&mut rig.nodes.state.lock().pushes);
+        (ended.is_ok(), pushes)
+    };
+    {
+        let mut state = rig.store.state.lock();
+        state.distributed = vec![template("one")];
+        state.toolkits = vec![toolkit.clone()];
+    }
+    // No template was read yet: a push would have the node let go of those it holds.
+    let (ended, pushes) = round(1, &["distributed_templates"]).await;
+    assert!(!ended && pushes.is_empty(), "{pushes:?}");
+    // No toolkit was read yet: the push says nothing of toolkits.
+    let (ended, pushes) = round(1, &["pushed_toolkits"]).await;
+    assert!(!ended);
+    assert_eq!(pushes[0].1.templates, [template("one")]);
+    assert_eq!(pushes[0].1.toolkits, None);
+    let (ended, pushes) = round(1, &[]).await;
+    assert!(ended);
+    assert_eq!(pushes[0].1.toolkits, Some(vec![toolkit.clone()]));
+    // What was read stands for the node that joins.
+    let (ended, pushes) = round(2, &["pushed_toolkits"]).await;
+    assert!(!ended);
+    assert_eq!((pushes.len(), &*pushes[0].0), (1, "n2"));
+    assert_eq!(pushes[0].1.toolkits, Some(vec![toolkit]));
 }
 
 #[tokio::test]

@@ -89,6 +89,8 @@ pub struct NodeEntry {
     pub memory_bytes: u64,
     /// Whether it takes the disk of a guest that runs on, apart from its memory.
     pub captures_disks: bool,
+    /// Whether it builds toolkit images.
+    pub builds_toolkits: bool,
 }
 
 /// A node's peer endpoint as its registration stated it.
@@ -136,6 +138,9 @@ impl NodeEntry {
             captures_disks: record
                 .capabilities
                 .contains(&NodeCapability::DiskCapture.to_string()),
+            builds_toolkits: record
+                .capabilities
+                .contains(&NodeCapability::ToolkitBuild.to_string()),
         })
     }
 

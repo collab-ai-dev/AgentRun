@@ -33,7 +33,8 @@ Evidence (sandbox-lab): on a shared host a toolkit mount added about 12 ms to a 
 
 1. The API (`POST /v1/toolkits`, [contracts/api/toolkits.md](../contracts/api/toolkits.md)) takes the source key out
 of the request before anything else reads it, checks the source's host against the operator's allow list, picks
-a live placeable node that writes a durable origin (the roomiest first), records the build operation with the
+a node that states `build.toolkit` by the operation's ID, so that builds spread over the nodes and a repeated request finds the
+same one, records the build operation with the
 toolkit's row in one store transaction (its request digest holds no key and no query; its plan keeps the build with
 no key and no query and, where the API servers hold toolkit seal keys, the whole source sealed under the first,
 which the store erases when the operation ends), sends the build with the key to the node, and answers `202`. Where
@@ -71,7 +72,8 @@ keeps it. The result goes after an hour, long before the object is old enough fo
 keeps no result of a build whose sealed source the worker opens is sent the build again, as recorded and with the
 source opened, until the build's deadline; otherwise a node that keeps no result 30 s past the start fails the
 build. A build that its node still runs 60 s past the deadline, or a node that answers nothing by then, fails too, and
-the tenant may publish again.
+the tenant may publish again. Where the build's node left the cell, the worker sends the build to another that states
+`build.toolkit`, again by the operation's ID: the same recipe makes the same bytes, whichever node runs it.
 
 ## Distribution
 

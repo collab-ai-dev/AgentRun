@@ -725,10 +725,9 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
 
 ### The cell's side of toolkits and exports
 
-- **The build's node.** Nodes state no capability for toolkit builds (a node builds where it keeps an artifact root and runs from
-  an absolute path). **Reading taken**: the API server sends the build to the node of its table that sells the most memory; a node
-  that cannot build answers `unsupported` and the operation fails at the worker's grace. The plan names the node, so a replay sends
-  the build to the node the first request picked, if it is still admitted.
+- **The build's node.** **Reading taken**: a node that can build and store an image states `build.toolkit`, and the build's
+  operation ID chooses among those; the node that sells the most memory got every build before. The plan names the node, so a
+  replay finds the one the first request picked, and the admin worker another once that one left the cell.
 - **The key and the replay.** The request's identity holds no source key (`access_key_id`, `secret_access_key`,
   `session_token`) and no query or fragment of the URL or the endpoint. A caller's retry under the same key sends the build again,
   and the node answers the build its operation started. **Reading taken** (the security review of the stored credential): so that

@@ -41,7 +41,8 @@ pub const AGAIN: (Duration, Duration) = (Duration::from_secs(5), Duration::from_
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TargetSet {
     pub templates: Vec<RegisteredTemplateRef>,
-    pub toolkits: Vec<PushedToolkit>,
+    /// None before the toolkits were read once: a push without them lets a node keep what it has.
+    pub toolkits: Option<Vec<PushedToolkit>>,
     pub tools: Vec<ToolsImage>,
     pub kernels: Vec<ToolsKernel>,
 }
@@ -87,6 +88,7 @@ pub struct TargetsMemory {
     generation: Option<u64>,
     read_at: Option<Duration>,
     templates: Vec<RegisteredTemplateRef>,
+    toolkits: Option<Vec<PushedToolkit>>,
     tools: Vec<ToolsImage>,
     kernels: Vec<ToolsKernel>,
     set: Option<TargetSet>,
@@ -132,7 +134,7 @@ impl TargetsMemory {
             fence,
             revision: self.revision,
             templates: set.templates.clone(),
-            toolkits: Some(set.toolkits.clone()),
+            toolkits: set.toolkits.clone(),
             tools: Some(set.tools.clone()),
             kernels: Some(set.kernels.clone()),
         };
@@ -179,7 +181,43 @@ impl TargetsMemory {
     }
 }
 
-/// One step.
+/// Reads the distributed set again and remembers it, as of `now` and `generation`.
+async fn read_set<P: Ports>(
+    ctx: &Context<P>,
+    memory: &mut TargetsMemory,
+    now: Duration,
+    generation: Option<u64>,
+) -> Result<()> {
+    let distributed = ctx
+        .store
+        .distributed_templates()
+        .await
+        .map_err(call("read the distributed templates"))?;
+    let releases = ctx
+        .store
+        .tools_releases()
+        .await
+        .map_err(call("read the tools releases"))?;
+    (memory.tools, memory.kernels) = tools_of(&releases);
+    memory.templates = distributed.templates;
+    let left_out = i64::from(distributed.left_out);
+    if left_out > 0 && !memory.is_cut {
+        tracing::warn!(
+            left_out,
+            "nodes are not told of every version that starts restore"
+        );
+    }
+    memory.is_cut = left_out > 0;
+    ctx.metrics.templates_not_pushed.set(left_out);
+    memory.read_at = Some(now);
+    if generation.is_some() {
+        memory.generation = generation;
+    }
+    Ok(())
+}
+
+/// One step. A part of the set that was not read stands as it was read last, so that the rest of
+/// it still reaches the nodes; the step then ends with that read's failure.
 pub async fn run<P: Ports>(
     ctx: &Context<P>,
     registry: &Registry,
@@ -209,43 +247,36 @@ pub async fn run<P: Ports>(
     let stale = memory
         .read_at
         .is_none_or(|at| now.saturating_sub(at) >= SET_MAX_AGE);
+    let mut unread = None;
     if moved || stale {
-        let distributed = ctx
-            .store
-            .distributed_templates()
-            .await
-            .map_err(call("read the distributed templates"))?;
-        let releases = ctx
-            .store
-            .tools_releases()
-            .await
-            .map_err(call("read the tools releases"))?;
-        let (tools, kernels) = tools_of(&releases);
-        memory.templates = distributed.templates;
-        let left_out = i64::from(distributed.left_out);
-        if left_out > 0 && !memory.is_cut {
-            tracing::warn!(
-                left_out,
-                "nodes are not told of every version that starts restore"
-            );
-        }
-        memory.is_cut = left_out > 0;
-        ctx.metrics.templates_not_pushed.set(left_out);
-        memory.tools = tools;
-        memory.kernels = kernels;
-        memory.read_at = Some(now);
-        if generation.is_some() {
-            memory.generation = generation;
+        match read_set(ctx, memory, now, generation).await {
+            Ok(()) => {}
+            // A set that was never read is no set: a node would let go of all it holds.
+            Err(error) if memory.read_at.is_none() => return Err(error),
+            Err(error) => unread = Some(error),
         }
     }
-    let toolkits = ctx
-        .store
-        .pushed_toolkits()
-        .await
-        .map_err(call("read the pushed toolkits"))?;
+    let toolkits = ctx.store.pushed_toolkits().await;
+    match toolkits.map_err(call("read the pushed toolkits")) {
+        Ok(read) => memory.toolkits = Some(read.toolkits),
+        Err(error) => unread = Some(error),
+    }
+    push_set(ctx, registry, facts, memory, held, now).await?;
+    unread.map_or(Ok(()), Err)
+}
+
+/// Pushes the set as it was read last to each node that is not known to hold it.
+async fn push_set<P: Ports>(
+    ctx: &Context<P>,
+    registry: &Registry,
+    facts: &RoundFacts,
+    memory: &mut TargetsMemory,
+    held: Held,
+    now: Duration,
+) -> Result<()> {
     memory.adopt(TargetSet {
         templates: memory.templates.clone(),
-        toolkits: toolkits.toolkits,
+        toolkits: memory.toolkits.clone(),
         tools: memory.tools.clone(),
         kernels: memory.kernels.clone(),
     });
