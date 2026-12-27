@@ -542,7 +542,7 @@ pub fn unacknowledged(socket: &OwnedFd) -> usize {
     /// `TIOCOUTQ`, which is `SIOCOUTQ` of a socket.
     const QUEUED: Opcode = 0x5411;
     // A connection that was reset keeps its last count, and its queue is gone.
-    if rustix::net::getpeername(socket).is_err() {
+    if is_over(socket) {
         return 0;
     }
     // SAFETY: the call writes one `int`, for which the getter has room.
@@ -554,6 +554,11 @@ pub fn unacknowledged(socket: &OwnedFd) -> usize {
 #[cfg(not(target_os = "linux"))]
 pub fn unacknowledged(_socket: &OwnedFd) -> usize {
     0
+}
+
+/// Whether the connection of the TCP `socket` is over: a socket without one names no peer.
+pub fn is_over(socket: &OwnedFd) -> bool {
+    rustix::net::getpeername(socket).is_err()
 }
 
 /// Makes the last close of `socket` a reset, which frees what the kernel holds of it at once.

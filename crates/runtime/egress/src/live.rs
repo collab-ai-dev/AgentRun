@@ -175,6 +175,15 @@ impl LiveFlowGuard {
         });
     }
 
+    /// Whether the guest's connection is over, by a reset: one it only closed its side of is not.
+    pub fn guest_is_gone(&self) -> bool {
+        let gone = self.with(|flow| {
+            let [guest, _] = &flow.sockets;
+            guest.as_ref().is_some_and(sys::is_over)
+        });
+        gone.unwrap_or(false)
+    }
+
     fn with<R>(&self, look: impl FnOnce(&mut LiveFlow) -> R) -> Option<R> {
         self.sockets.flows.lock().get_mut(&self.id).map(look)
     }

@@ -6,6 +6,11 @@ use tokio::io::{DuplexStream, duplex};
 
 use agentrun_node_channel::net::v1 as wire;
 
+use bytes::Bytes;
+use http::{Request, Response};
+use hyper::body::Incoming;
+use hyper_util::rt::TokioIo;
+
 use super::*;
 use crate::admission::tests::{admit, places};
 use crate::dns::{build_query, parse_response, rcode, rtype};
@@ -13,14 +18,14 @@ use crate::judge::{Denials, Policy};
 use crate::support::{https_with_ech, policy, response};
 use crate::tls::tests::client_hello;
 
-const POLICY: &str = r#"{"allow": {"mode": "rules", "rules": [
+pub(crate) const POLICY: &str = r#"{"allow": {"mode": "rules", "rules": [
     {"transport": "tcp", "domains": ["allowed.test"]},
     {"transport": "tcp", "cidrs": ["192.0.2.100/32"]}
 ]}, "deny": []}"#;
 
 /// How the fake upstream behaves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Behavior {
+pub(crate) enum Behavior {
     Echo,
     SpeaksFirst,
     Http,
@@ -34,15 +39,22 @@ enum Behavior {
     SpeaksLast,
     /// Answers no connect.
     Silent,
+    /// Serves each connection by the upstream's script.
+    Scripted,
 }
 
-struct FakeUpstream {
+/// Serves a connection, by its number from 0.
+pub(crate) type Script =
+    Box<dyn Fn(usize, DuplexStream) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+pub(crate) struct FakeUpstream {
     behavior: Behavior,
-    connects: Mutex<Vec<(SocketAddr, u32)>>,
+    pub(crate) script: Option<Script>,
+    pub(crate) connects: Mutex<Vec<(SocketAddr, u32)>>,
     /// The connects under way.
     dialing: AtomicUsize,
     /// The connections of a server that stopped reading which the worker still holds.
-    stalled: Arc<AtomicUsize>,
+    pub(crate) stalled: Arc<AtomicUsize>,
 }
 
 /// Counts a connect while its future lives.
@@ -65,11 +77,19 @@ impl Upstream for FakeUpstream {
     async fn connect(&self, destination: SocketAddr, mark: u32) -> io::Result<DuplexStream> {
         self.dialing.fetch_add(1, Ordering::SeqCst);
         let _dial = Dial(&self.dialing);
-        self.connects.lock().push((destination, mark));
+        let turn = {
+            let mut connects = self.connects.lock();
+            connects.push((destination, mark));
+            connects.len() - 1
+        };
         if self.behavior == Behavior::Silent {
             std::future::pending::<()>().await;
         }
         let (ours, mut theirs) = duplex(64 * 1024);
+        if let Some(script) = &self.script {
+            tokio::spawn(script(turn, theirs));
+            return Ok(ours);
+        }
         let behavior = self.behavior;
         let stalled = Arc::clone(&self.stalled);
         tokio::spawn(async move {
@@ -144,14 +164,14 @@ impl Upstream for FakeUpstream {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     let _ = theirs.write_all(b"ten bytes.").await;
                 }
-                Behavior::Silent => {}
+                Behavior::Silent | Behavior::Scripted => {}
             }
         });
         Ok(ours)
     }
 }
 
-struct FakeDns {
+pub(crate) struct FakeDns {
     asked: AtomicUsize,
 }
 
@@ -180,7 +200,7 @@ impl DnsTransport for FakeDns {
     }
 }
 
-fn flow_context(
+pub(crate) fn flow_context(
     policy: Policy,
     behavior: Behavior,
     original: &str,
@@ -204,6 +224,7 @@ fn flow_context(
         )),
         upstream: Arc::new(FakeUpstream {
             behavior,
+            script: None,
             connects: Mutex::new(Vec::new()),
             dialing: AtomicUsize::new(0),
             stalled: Arc::new(AtomicUsize::new(0)),
@@ -218,7 +239,10 @@ fn flow_context(
     }
 }
 
-async fn run(context: FlowContext<FakeUpstream, FakeDns>, send: &[u8]) -> (FlowEnd, Vec<u8>) {
+pub(crate) async fn run(
+    context: FlowContext<FakeUpstream, FakeDns>,
+    send: &[u8],
+) -> (FlowEnd, Vec<u8>) {
     let (client, mut guest) = duplex(64 * 1024);
     let flow = tokio::spawn(context.serve_tcp(client, None));
     guest.write_all(send).await.unwrap();
@@ -323,157 +347,6 @@ async fn tls_is_judged_by_its_server_name_through_the_resolver() {
 }
 
 #[tokio::test]
-async fn http_requests_are_checked_one_by_one() {
-    let context = flow_context(policy(POLICY), Behavior::Http, "192.0.2.10:80", 8);
-    let request =
-        b"GET http://Allowed.Test/x HTTP/1.1\r\nHost: allowed.test\r\nConnection: close\r\n\r\n";
-    let (end, received) = run(context, request).await;
-    assert_eq!(end, FlowEnd::Http);
-    let text = String::from_utf8_lossy(&received);
-    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
-    assert!(text.contains("GET /x host=allowed.test"), "{text}");
-    assert!(!text.contains("x-private"), "{text}");
-
-    let denied = flow_context(policy(POLICY), Behavior::Http, "192.0.2.10:80", 8);
-    let request = b"GET / HTTP/1.1\r\nHost: other.test\r\nConnection: close\r\n\r\n";
-    let (_, received) = run(denied, request).await;
-    assert!(String::from_utf8_lossy(&received).starts_with("HTTP/1.1 403"));
-
-    let malformed = flow_context(policy(POLICY), Behavior::Http, "192.0.2.10:80", 8);
-    let request =
-        b"GET / HTTP/1.1\r\nHost: allowed.test\r\nUpgrade: h2c\r\nConnection: close\r\n\r\n";
-    let (_, received) = run(malformed, request).await;
-    assert!(String::from_utf8_lossy(&received).starts_with("HTTP/1.1 400"));
-}
-
-#[tokio::test]
-async fn an_inspected_http_connection_holds_two_places_while_it_is_open() {
-    let context = flow_context(policy(POLICY), Behavior::Http, "192.0.2.10:80", 2);
-    let flows = Arc::clone(&context.admission.budget.flows);
-    let (client, mut guest) = duplex(4096);
-    let flow = tokio::spawn(context.serve_tcp(client, None));
-    guest
-        .write_all(b"GET /x HTTP/1.1\r\nHost: allowed.test\r\n\r\n")
-        .await
-        .unwrap();
-    assert_eq!(guest.read_u8().await.unwrap(), b'H');
-    assert_eq!(flows.taken(), 2);
-    drop(guest);
-    assert_eq!(flow.await.unwrap(), FlowEnd::Http);
-    assert_eq!(flows.taken(), 0);
-
-    // With one place left it is refused once it is known to be HTTP.
-    let context = flow_context(policy(POLICY), Behavior::Http, "192.0.2.10:80", 1);
-    let flows = Arc::clone(&context.admission.budget.flows);
-    let request = b"GET /x HTTP/1.1\r\nHost: allowed.test\r\n\r\n";
-    let (end, received) = run(context, request).await;
-    assert_eq!(
-        end,
-        FlowEnd::Refused(Denial::Flows(FlowRefusal::SandboxFlows))
-    );
-    assert!(received.is_empty());
-    assert_eq!(flows.taken(), 0);
-}
-
-/// A server that takes no more of an upload keeps nothing of a flow whose guest is gone.
-#[tokio::test]
-async fn the_upstream_connection_of_an_http_flow_ends_with_its_guest() {
-    let context = flow_context(policy(POLICY), Behavior::StopsReading, "192.0.2.10:80", 2);
-    let flows = Arc::clone(&context.admission.budget.flows);
-    let stalled = Arc::clone(&context.upstream.stalled);
-    let (client, guest) = duplex(4096);
-    let flow = tokio::spawn(context.serve_tcp(client, None));
-    let (mut reads, mut writes) = tokio::io::split(guest);
-    writes
-        .write_all(b"POST /x HTTP/1.1\r\nHost: allowed.test\r\nContent-Length: 1000000000\r\n\r\n")
-        .await
-        .unwrap();
-    // It uploads until nothing takes more.
-    let mut blocked = false;
-    for _ in 0..4_096 {
-        let part = writes.write_all(&[b'u'; 1_024]);
-        if tokio::time::timeout(Duration::from_millis(200), part)
-            .await
-            .is_err()
-        {
-            blocked = true;
-            break;
-        }
-    }
-    assert!(blocked);
-    assert_eq!(reads.read_u8().await.unwrap(), b'H');
-    assert_eq!(stalled.load(Ordering::SeqCst), 1);
-    drop((reads, writes));
-    assert_eq!(flow.await.unwrap(), FlowEnd::Http);
-    assert_eq!(flows.taken(), 0);
-    let mut waits = 0;
-    while stalled.load(Ordering::SeqCst) > 0 {
-        assert!(waits < 200, "the worker holds the upstream connection");
-        waits += 1;
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-#[tokio::test]
-async fn a_request_head_past_the_buffer_is_refused() {
-    let head = |bytes: usize| {
-        let mut request =
-            b"GET /x HTTP/1.1\r\nHost: allowed.test\r\nConnection: close\r\n".to_vec();
-        for line in 0..bytes / 1_024 {
-            request.extend_from_slice(format!("x-{line:05}: {}\r\n", "a".repeat(1_013)).as_bytes());
-        }
-        request.extend_from_slice(b"\r\n");
-        request
-    };
-    let served = |request: Vec<u8>| async move {
-        let context = flow_context(policy(POLICY), Behavior::Http, "192.0.2.10:80", 8);
-        let (client, guest) = duplex(4096);
-        let flow = tokio::spawn(context.serve_tcp(client, None));
-        let (mut reads, mut writes) = tokio::io::split(guest);
-        // The worker may close before it read the head to its end.
-        let sent = tokio::spawn(async move {
-            let _ = writes.write_all(&request).await;
-        });
-        let mut received = Vec::new();
-        let _ = reads.read_to_end(&mut received).await;
-        sent.await.unwrap();
-        assert_eq!(flow.await.unwrap(), FlowEnd::Http);
-        String::from_utf8_lossy(&received).into_owned()
-    };
-    let text = served(head(64 * 1_024)).await;
-    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
-    let text = served(head(192 * 1_024)).await;
-    assert!(text.starts_with("HTTP/1.1 431"), "{text}");
-}
-
-/// The version and the end of the upstream's connection are that hop's: the guest's connection
-/// takes the next request, which goes to a connection of its own.
-#[tokio::test]
-async fn an_upstream_of_http_1_0_does_not_end_the_guests_connection() {
-    let context = flow_context(policy(POLICY), Behavior::Http10, "192.0.2.10:80", 8);
-    let upstream = Arc::clone(&context.upstream);
-    let (client, mut guest) = duplex(4096);
-    let flow = tokio::spawn(context.serve_tcp(client, None));
-    for turn in 0..20 {
-        guest
-            .write_all(b"GET / HTTP/1.1\r\nHost: allowed.test\r\n\r\n")
-            .await
-            .unwrap();
-        let mut answer = Vec::new();
-        while !answer.ends_with(b"0\r\n\r\n") {
-            answer.push(guest.read_u8().await.unwrap());
-        }
-        let answer = String::from_utf8_lossy(&answer).to_ascii_lowercase();
-        assert!(answer.starts_with("http/1.1 200 "), "{turn}: {answer}");
-        assert!(answer.contains("of 1.0"), "{turn}: {answer}");
-        assert!(!answer.contains("connection: close"), "{turn}: {answer}");
-        assert_eq!(upstream.connects.lock().len(), turn + 1);
-    }
-    drop(guest);
-    assert_eq!(flow.await.unwrap(), FlowEnd::Http);
-}
-
-#[tokio::test]
 async fn a_server_that_speaks_first_makes_the_flow_opaque() {
     let context = flow_context(policy(POLICY), Behavior::SpeaksFirst, "192.0.2.100:25", 8);
     let (client, mut guest) = duplex(4096);
@@ -511,33 +384,6 @@ async fn a_client_that_says_nothing_hears_its_server() {
         broken: None,
     };
     assert_eq!(flow.await.unwrap(), whole);
-}
-
-#[tokio::test]
-async fn an_http_answer_that_breaks_off_does_not_look_whole() {
-    let mut context = flow_context(policy(POLICY), Behavior::BreaksOff, "192.0.2.10:80", 8);
-    let (client, mut guest) = crate::relay::tests::pair().await;
-    let admission = Arc::clone(&context.admission);
-    let cut = admission.cut.child_token();
-    context.live = Some(
-        admission
-            .sockets
-            .register(crate::sys::descriptor_of(&client), cut),
-    );
-    let flow = tokio::spawn(context.serve_tcp(client, None));
-    guest
-        .write_all(b"GET / HTTP/1.1\r\nHost: allowed.test\r\n\r\n")
-        .await
-        .unwrap();
-    let mut heard = Vec::new();
-    let ended = guest.read_to_end(&mut heard).await;
-    // Another kernel may drop what came before the reset, and Linux delivers both.
-    assert!(ended.is_err(), "a clean end after {} bytes", heard.len());
-    if cfg!(target_os = "linux") {
-        assert!(heard.ends_with(b"ten bytes."), "{} bytes", heard.len());
-    }
-    assert_eq!(flow.await.unwrap(), FlowEnd::Http);
-    assert_eq!(admission.budget.flows.taken(), 0);
 }
 
 #[tokio::test]
@@ -654,6 +500,43 @@ async fn dns_over_tcp_is_framed() {
     assert_eq!(parse_response(&answer).unwrap().id, 5);
     drop(guest);
     assert_eq!(flow.await.unwrap(), FlowEnd::Dns);
+}
+
+/// A connection for DNS costs its place while it asks, and no longer.
+#[tokio::test(start_paused = true)]
+async fn dns_over_tcp_takes_no_message_that_is_no_query_and_waits_for_none() {
+    let query = build_query(5, "allowed.test", rtype::A);
+    let mut asks = (query.len() as u16).to_be_bytes().to_vec();
+    asks.extend_from_slice(&query);
+    let part = [&4_095u16.to_be_bytes()[..], b"x"].concat();
+    for (said, answers, closed_after) in [
+        (&[0xff, 0xff][..], 0, Duration::ZERO),
+        (&[0x10, 0x01], 0, Duration::ZERO),
+        (&[0, 11], 0, Duration::ZERO),
+        (&part, 0, DNS_QUERY),
+        (&[], 0, DNS_IDLE),
+        (&asks, 2, DNS_IDLE),
+    ] {
+        let context = flow_context(policy(POLICY), Behavior::Echo, "169.254.0.21:53", 8);
+        let flows = Arc::clone(&context.admission.budget.flows);
+        let (client, mut guest) = duplex(4096);
+        let flow = tokio::spawn(context.serve_tcp(client, None));
+        for _ in 0..answers {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            guest.write_all(said).await.unwrap();
+            let length = guest.read_u16().await.unwrap();
+            let mut answer = vec![0u8; usize::from(length)];
+            guest.read_exact(&mut answer).await.unwrap();
+            assert_eq!(parse_response(&answer).unwrap().id, 5);
+        }
+        let since = Instant::now();
+        if answers == 0 {
+            guest.write_all(said).await.unwrap();
+        }
+        assert_eq!(flow.await.unwrap(), FlowEnd::Dns);
+        assert_eq!(since.elapsed().as_secs(), closed_after.as_secs());
+        assert_eq!(flows.taken(), 0);
+    }
 }
 
 #[tokio::test]

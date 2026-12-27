@@ -128,7 +128,18 @@ conflicting `Content-Length` values are refused. The version and the end of the 
 that hop's own: the guest's connection takes the next request, on a new upstream connection where the first ended.
 An upstream connection ends with the guest's, also where its server has stopped reading.
 The worker answers a request that it does not forward itself, the body naming the reason: `400` for one it
-refuses, `403` for one that the policy denies, `502` where the upstream takes no connection or fails.
+refuses, `403` for one that the policy denies, `502` where the upstream takes no connection or fails. A refusal
+does not wait for the connect that the flow began with, and a connect that failed is not tried again for the
+request that waited for it.
+
+**A server may close a kept connection just as a request goes out on it**, and no check before the write sees
+that. A request that was not written goes out once more over a new connection; so does one that was written and
+has no answer, where its method is idempotent (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`) and it has no
+body. Any other gets `502`, and nothing is sent a third time. A connection unused for 4 s is not used again, which is
+shorter than the usual limits of servers. **A server may also answer before it has read an upload.** The guest's next
+request can be read only past that body, so a server that has not taken the rest 1 s after the end of its answer loses its
+connection, and the guest's ends too, its answer whole. A guest that resets its connection while a request waits for its
+server is noticed within 5 s.
 
 **TLS and ECH.** An inspecting binding gives its guest no ECH configuration: the DNS proxy answers with the
 header and question alone where an answer holds an `SVCB` or `HTTPS` record with an `ech` parameter. A guest
@@ -329,7 +340,9 @@ connection does: a runtime that turns no more is restarted, and a control proces
 | UDP session idle timeout | 60 s |
 | Connect timeout (`connect_timeout_ms`) | 10,000 ms |
 | Socket buffer budget per proxied TCP connection | 256 KiB: four socket queues of 32 KiB (a 16 KiB option the kernel doubles) and two pipes of at most 64 KiB, each made at the first long read of its direction; a flow holds 4 descriptors (2 sockets, each once more for a live update) and 4 more for its two pipes. The listener asks for the option before it listens, so the guest's side of a flow has it too; a socket the kernel gives more is refused |
-| HTTP buffer of an inspected connection | 128 KiB on each side, which bounds a request's head (`431` past it). Such a connection takes two of the flow places |
+| HTTP buffer of an inspected connection | 32 KiB on each side, which bounds a request's head (`431` past it). Such a connection takes two of the flow places, which pay for its worst case: about 366 KiB, with an upload and a download that nobody reads |
+| Head of an HTTP request | 60 s from the start of the connection or the end of the last answer, so an idle guest connection ends then too |
+| DNS over TCP | A message of 12 to 4,096 bytes, all of it within 5 s of its length; a connection without a query ends after 10 s, and holds no buffer while it waits |
 
 A worker uses a current-thread runtime and at most six blocking threads (two, plus four for reads of an export
 image); logging and audit have bounded queues of their own; it reserves no core. Its unit restarts always after 200 ms,
@@ -428,7 +441,7 @@ the extension `metrics` (`management.metrics`).
 | Pre-recognition connect | Started at once for an address-authorized flow, which goes on with it after recognition ("dropping it could send a second SYN"). It ends with its flow and within `connect_timeout`: a guest that is gone, or a client refused, leaves no connect behind |
 | Accept failure | Logged; the loop sleeps 50 ms and goes on |
 | Denial log | Per admission, a token bucket of 20 with 10 a second refill; a held-back denial is counted, and the next written line carries the count. Every denial is still counted in the metrics |
-| HTTP/1 server and client | Default hyper http1 settings but for the buffer of 128 KiB. There is no header-read, keep-alive-idle or response-header timeout of the worker's own; a request is bounded only by `connect_timeout`, the admission's cut and the peers. `work.check()` fences are taken after connect, before the request is sent and after the response head |
+| HTTP/1 server and client | hyper's http1 settings but for the buffer of 32 KiB and the 60 s for a head. No limit on the time to an answer: a request waits as long as its guest and its server do |
 | Opaque and TLS relay | No idle timeout |
 | Relay | A read of less than 4 KiB is written on at once, with no buffer that the flow keeps. After a longer one the direction splices socket → its own pipe → socket, `SPLICE_F_NONBLOCK`, at most 64 KiB a call; the pipe is the kernel's default, `O_NONBLOCK` and close-on-exec, and is empty before the next read. Past the kernel's soft limit of pipe pages for the workers' account (`fs.pipe-user-pages-soft`, 64 MiB) a new pipe has two pages, and a worker that gets none copies. A byte of urgent data is stepped over. EOF shuts down the other side's write half. **The task yields after every 256 KiB moved** |
 | UDP with a full mailbox | The datagram is dropped and counted with the decision `capacity` |
