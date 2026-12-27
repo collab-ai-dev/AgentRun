@@ -105,11 +105,10 @@ fn an_allowed_name_passes_and_another_at_the_same_address_does_not() {
         ..WorkerSettings::default()
     };
     let wanted = Wanted {
-        name: "names-a",
-        denied: "",
         policy: r#"{"allow": {"mode": "rules", "rules": [
             {"transport": "tcp", "domains": ["allowed.test"]}
         ]}, "deny": [], "audit": "metadata"}"#,
+        ..Wanted::open("names-a")
     };
     with("names", settings, vec![wanted], async |all| {
         let served = Arc::new(AtomicUsize::new(0));
@@ -182,7 +181,7 @@ fn a_live_update_leaves_the_connection_it_allows_and_ends_the_other() {
     use agentrun_egress::WorkerSettings;
     use agentrun_net::MarkRange;
     use agentrun_net::sys::apply_alone;
-    use guests::{FAR, OPEN, Stack, Wanted, address, replacement, with};
+    use guests::{FAR, Stack, Wanted, address, replacement, with};
 
     /// Whether the far host sends back what the guest says on `stream`.
     async fn echoes(stack: &Stack, stream: &Arc<TcpStream>, said: &'static [u8]) -> bool {
@@ -205,11 +204,7 @@ fn a_live_update_leaves_the_connection_it_allows_and_ends_the_other() {
         stack.run(connect).await
     }
 
-    let wanted = Wanted {
-        name: "moves-a",
-        denied: "",
-        policy: OPEN,
-    };
+    let wanted = Wanted::open("moves-a");
     let settings = WorkerSettings::default();
     with("moves", settings, vec![wanted], async |all| {
         let [v4, v6] = FAR.map(|far| SocketAddr::from((address(far), 7_008)));
@@ -316,16 +311,11 @@ fn connections_that_nobody_reads_take_what_a_node_counts_for_them() {
 
     use agentrun_egress::WorkerSettings;
     use agentrun_node_config::WORKER_FLOW_KIB;
-    use guests::{FAR, OPEN, Wanted, address, with};
+    use guests::{FAR, Wanted, address, with};
 
     const FLOWS: usize = 16;
 
-    let wanted = |name| Wanted {
-        name,
-        denied: "",
-        policy: OPEN,
-    };
-    let guests = vec![wanted("full-a"), wanted("full-b")];
+    let guests = ["full-a", "full-b"].map(Wanted::open).into();
     with("full", WorkerSettings::default(), guests, async |all| {
         let [full, echo] = [7_008, 7_009].map(|port| SocketAddr::from((address(FAR[0]), port)));
         let over = Arc::new(AtomicBool::new(false));

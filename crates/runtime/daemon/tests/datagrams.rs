@@ -61,6 +61,7 @@ fn a_guest_s_datagrams_reach_what_it_named_and_are_answered_as_from_there() {
         name,
         denied,
         policy,
+        inspected: true,
     };
     let guests = vec![
         wanted("udp-a", "", OPEN),
@@ -211,13 +212,9 @@ fn a_live_update_ends_what_it_denies_and_leaves_the_rest_as_it_runs() {
     use agentrun_egress::WorkerSettings;
     use agentrun_net::MarkRange;
     use agentrun_net::sys::apply_alone;
-    use guests::{FAR, ICMP, OPEN, UDP, Wanted, address, datagram, replacement, request, with};
+    use guests::{FAR, ICMP, UDP, Wanted, address, datagram, replacement, request, with};
 
-    let wanted = Wanted {
-        name: "live-a",
-        denied: "",
-        policy: OPEN,
-    };
+    let wanted = Wanted::open("live-a");
     let guests = vec![wanted];
     with("live", WorkerSettings::default(), guests, async |all| {
         let [v4, v6] = FAR.map(address);
@@ -274,4 +271,142 @@ fn a_live_update_ends_what_it_denies_and_leaves_the_rest_as_it_runs() {
         let (udp, icmp, second) = ("udp".into(), "icmp".into(), 2.into());
         assert_eq!(refused, [(&udp, &second), (&icmp, &second)]);
     });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn what_one_guest_sends_too_much_of_is_its_own_loss() {
+    use agentrun_egress::WorkerSettings;
+    use agentrun_net::{LISTENER4, LISTENER6};
+    use guests::{FAR, ICMP, UDP, Wanted, address, datagram, frames, request, with};
+
+    let wanted = ["much-a", "much-b"].map(Wanted::open);
+    let settings = WorkerSettings::default();
+    with("much", settings, wanted.into(), async |all| {
+        let [a, b] = [0, 1].map(|at: usize| &all.guests[at]);
+        for far in FAR.map(address) {
+            all.far_serves((far, 7_777).into(), |said, _| Some(said.to_vec()));
+            let large = all.packet(far, UDP, datagram(5_000, 7_777, &[7; 3_000]));
+            // Fragments of datagrams that never come whole, more than the hub lets one guest have in
+            // the reassembly that all share.
+            let first = &frames(&large, 64)[0];
+            for _ in 0..1_300 {
+                a.write(first);
+            }
+            a.send(&large, 64);
+            b.send(&large, 64);
+            assert_eq!(b.received(1).await.len(), 1);
+            assert_eq!(a.received(0).await, []);
+
+            // An error for each datagram: a guest is told of some.
+            for _ in 0..80 {
+                b.send(&all.packet(far, UDP, datagram(5_000, 9, b"nobody")), 64);
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            let errors = b.received(80).await;
+            assert!(errors.iter().all(|error| error.protocol == ICMP));
+            assert!((20..=45).contains(&errors.len()), "{}", errors.len());
+        }
+
+        // The worker's own address is nothing that a guest reaches by name.
+        for listener in [LISTENER4.into(), LISTENER6.into()] {
+            b.send(&all.packet(listener, UDP, datagram(5_000, 7_777, b"")), 64);
+            b.send(
+                &all.packet(listener, ICMP, request(listener, 7, 1, b"")),
+                64,
+            );
+            assert_eq!(b.received(0).await, []);
+        }
+        let named = [LISTENER4.to_string(), LISTENER6.to_string()];
+        let records = all.records("much-b");
+        let to_listener = |r: &&serde_json::Value| named.iter().any(|n| r["ip"] == n.as_str());
+        assert_eq!(records.iter().find(to_listener), None);
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_answer_that_comes_late_passes_neither_gate_when_it_is_closed() {
+    use std::time::Duration;
+
+    use agentrun_egress::WorkerSettings;
+    use agentrun_net::MarkRange;
+    use agentrun_net::sys::apply_alone;
+    use guests::{FAR, UDP, Wanted, address, datagram, with};
+
+    let settings = WorkerSettings::default();
+    with(
+        "late",
+        settings,
+        vec![Wanted::open("late-a")],
+        async |all| {
+            const ANSWERS: Duration = Duration::from_millis(200);
+            for far in FAR.map(address) {
+                all.far_serves((far, 7_777).into(), |said, _| {
+                    std::thread::sleep(ANSWERS);
+                    Some(said.to_vec())
+                });
+            }
+            let (mark, generation) = (all.guests[0].mark, all.guests[0].generation);
+            let other = MarkRange::DEFAULT.mark(100).unwrap();
+            // The admission's gate alone, and then the generation's alone.
+            let gates = [
+                (
+                    all.tables.transfer(mark, other),
+                    all.tables.transfer(other, mark),
+                ),
+                (
+                    all.tables.close(other, generation),
+                    all.tables.open(mark, generation, None),
+                ),
+            ];
+            for (close, open) in gates {
+                for far in FAR.map(address) {
+                    let said = all.packet(far, UDP, datagram(5_000, 7_777, b"slow"));
+                    all.guests[0].send(&said, 64);
+                    assert_eq!(all.guests[0].received(1).await.len(), 1);
+                    all.guests[0].send(&said, 64);
+                    tokio::time::sleep(ANSWERS / 2).await;
+                    apply_alone(&mut all.rules, &close, "a closed gate").unwrap();
+                    tokio::time::sleep(ANSWERS).await;
+                    assert_eq!(all.guests[0].received(0).await, []);
+                    apply_alone(&mut all.rules, &open, "an open gate").unwrap();
+                }
+            }
+        },
+    );
+}
+
+/// What is not inspected goes to the worker by another set of the hub, and is judged and answered as
+/// what is.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_guest_that_is_not_inspected_is_served_as_one_that_is() {
+    use agentrun_egress::WorkerSettings;
+    use guests::{FAR, ICMP, UDP, Wanted, address, datagram, request, with};
+
+    let guest = Wanted {
+        inspected: false,
+        ..Wanted::open("plain-a")
+    };
+    with(
+        "plain",
+        WorkerSettings::default(),
+        vec![guest],
+        async |all| {
+            let a = &all.guests[0];
+            for far in FAR.map(address) {
+                all.far_serves((far, 7_777).into(), |said, _| Some(said.to_vec()));
+                a.send(&all.packet(far, UDP, datagram(5_000, 7_777, b"plain")), 64);
+                let answer = all.answer(far, UDP, datagram(7_777, 5_000, b"plain"));
+                assert_eq!(a.received(1).await, [answer]);
+                let asked = request(far, 7, 1, b"plain");
+                a.send(&all.packet(far, ICMP, asked.clone()), 64);
+                let mut answer = all.answer(far, ICMP, asked);
+                answer.bytes[0] = if far.is_ipv4() { 0 } else { 129 };
+                assert_eq!(a.received(1).await, [answer]);
+            }
+            assert_eq!(all.records("plain-a").len(), 4);
+        },
+    );
 }

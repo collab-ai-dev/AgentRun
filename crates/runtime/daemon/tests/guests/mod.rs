@@ -419,11 +419,26 @@ impl Drop for Stack {
     }
 }
 
-/// What a guest is to be: its name, the addresses its node denies, and its policy.
+/// What a guest is to be: its name, the addresses its node denies, its policy, and whether the
+/// worker inspects its connections.
+#[derive(Clone, Copy)]
 pub struct Wanted {
     pub name: &'static str,
     pub denied: &'static str,
     pub policy: &'static str,
+    pub inspected: bool,
+}
+
+impl Wanted {
+    /// A guest `name` that may reach everything, inspected.
+    pub fn open(name: &'static str) -> Self {
+        Wanted {
+            name,
+            denied: "",
+            policy: OPEN,
+            inspected: true,
+        }
+    }
 }
 
 /// A policy that allows everything and audits.
@@ -519,13 +534,13 @@ impl Guests {
     }
 }
 
-/// The policy of `document`, inspecting.
-pub fn policy(document: &str) -> Arc<Policy> {
+/// The policy of `document`, whose connections are `inspected`.
+pub fn policy(document: &str, inspected: bool) -> Arc<Policy> {
     let document = Arc::new(CanonicalPolicy::from_json(document.as_bytes()).unwrap());
     let binding = wire::PolicyBinding {
         digest: document.digest().to_string(),
         restrictions: vec![document.digest().to_string()],
-        inspection: true,
+        inspection: inspected,
         ..wire::PolicyBinding::default()
     };
     Arc::new(Policy::from_binding(&binding, |_| Some(Arc::clone(&document))).unwrap())
@@ -539,7 +554,7 @@ pub fn replacement(guest: &Guest, mark: AdmissionMark, document: &str) -> Arc<Bi
     identity.mark = mark.get();
     let judge = Judge {
         denials: Arc::clone(&standing.judge.denials),
-        policy: policy(document),
+        policy: policy(document, true),
     };
     Arc::new(Binding::new(identity, judge))
 }
@@ -549,6 +564,17 @@ pub fn replacement(guest: &Guest, mark: AdmissionMark, document: &str) -> Arc<Bi
 pub fn with(
     test: &str,
     settings: WorkerSettings,
+    wanted: Vec<Wanted>,
+    body: impl AsyncFnOnce(&mut Guests) + Send + 'static,
+) {
+    with_limits(test, settings, HubLimits::default(), wanted, body);
+}
+
+/// As [`with`], in a hub of `limits`.
+pub fn with_limits(
+    test: &str,
+    settings: WorkerSettings,
+    limits: HubLimits,
     wanted: Vec<Wanted>,
     body: impl AsyncFnOnce(&mut Guests) + Send + 'static,
 ) {
@@ -603,6 +629,9 @@ pub fn with(
     far.run(|| {
         set("net/ipv4/ip_forward", "1");
         set("net/ipv6/conf/all/forwarding", "1");
+        // Every error is answered: what limits them is the hub.
+        set("net/ipv4/icmp_ratemask", "0");
+        set("net/ipv6/icmp/ratelimit", "0");
     })
     .unwrap();
     // The kernel tells a new link's far end up to a second late that the link is there. Until then
@@ -647,7 +676,7 @@ pub fn with(
         ipv4: Some(ipv4),
         ipv6: Some(ipv6),
         marks: MarkRange::DEFAULT,
-        limits: HubLimits::default(),
+        limits,
     });
     let hub_names = names.clone();
     let records = tempfile::tempdir().unwrap();
@@ -687,7 +716,7 @@ pub fn with(
                     .unwrap();
                 for (rule, what) in [
                     (tables.build(&elements), "a build"),
-                    (tables.bind(mark, true), "a bind"),
+                    (tables.bind(mark, wanted.inspected), "a bind"),
                     (tables.open(admitted, mark, None), "the gates"),
                 ] {
                     apply_alone(&mut rules, &rule, what).unwrap();
@@ -697,7 +726,7 @@ pub fn with(
                     address,
                     port: port.into(),
                 };
-                let policy = policy(wanted.policy);
+                let policy = policy(wanted.policy, wanted.inspected);
                 let admit = wire::Admit {
                     identity: Some(wire::AdmissionIdentity {
                         network_epoch: "e1".into(),

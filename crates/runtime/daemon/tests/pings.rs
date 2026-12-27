@@ -20,13 +20,12 @@ fn each_guest_gets_the_answers_to_its_own_pings() {
     use std::time::Duration;
 
     use agentrun_egress::WorkerSettings;
-    use guests::{ICMP, OPEN, Wanted, address, request, with};
+    use guests::{ICMP, Wanted, address, request, with};
 
     let wanted = [("ping-a", ""), ("ping-b", ""), ("ping-c", "93.184.0.0/16")];
     let wanted = wanted.map(|(name, denied)| Wanted {
-        name,
         denied,
-        policy: OPEN,
+        ..Wanted::open(name)
     });
     with(
         "ping",
@@ -136,7 +135,7 @@ fn a_guest_that_solicits_a_router_is_told_the_resolver_and_its_neighbour_is_not(
     use agentrun_egress::WorkerSettings;
     use agentrun_egress::advert::{ALL_NODES, ALL_ROUTERS, GATEWAY, advertisement};
     use agentrun_net::{GATEWAY_MAC, link_local};
-    use guests::{FAR, ICMP, OPEN, Packet, Wanted, address, with};
+    use guests::{FAR, ICMP, Packet, Wanted, address, with};
 
     assert_eq!(GATEWAY, link_local(GATEWAY_MAC));
     let IpAddr::V6(resolver) = address(FAR[1]) else {
@@ -146,11 +145,7 @@ fn a_guest_that_solicits_a_router_is_told_the_resolver_and_its_neighbour_is_not(
         dns_resolver: (resolver, 53).into(),
         ..WorkerSettings::default()
     };
-    let wanted = ["asks-a", "asks-b"].map(|name| Wanted {
-        name,
-        denied: "",
-        policy: OPEN,
-    });
+    let wanted = ["asks-a", "asks-b"].map(Wanted::open);
     with("asks", settings, wanted.into(), async move |all| {
         let [a, b] = [0, 1].map(|at: usize| &all.guests[at]);
         let solicitation = Packet {
@@ -179,5 +174,38 @@ fn a_guest_that_solicits_a_router_is_told_the_resolver_and_its_neighbour_is_not(
         a.send(&solicitation, 255);
         assert_eq!(a.received(1).await, told);
         assert_eq!(b.received(0).await, []);
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn all_guests_together_ping_at_the_rate_of_the_hub() {
+    use std::time::Duration;
+
+    use agentrun_egress::WorkerSettings;
+    use agentrun_net::HubLimits;
+    use guests::{FAR, ICMP, Wanted, address, request, with_limits};
+
+    let limits = HubLimits {
+        all_echoes_per_second: 6,
+        ..HubLimits::default()
+    };
+    let wanted = ["many-a", "many-b"].map(Wanted::open);
+    let settings = WorkerSettings::default();
+    with_limits("many", settings, limits, wanted.into(), async |all| {
+        let far = address(FAR[0]);
+        // Each is far below its own rate.
+        for guest in &all.guests {
+            for sequence in 0..5 {
+                let bytes = request(far, 7, sequence, b"");
+                guest.send(&all.packet(far, ICMP, bytes), 64);
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+        }
+        let mut answered = 0;
+        for guest in &all.guests {
+            answered += guest.received(5).await.len();
+        }
+        assert!((6..=7).contains(&answered), "{answered} answers");
     });
 }
