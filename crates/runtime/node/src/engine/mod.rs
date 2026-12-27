@@ -469,6 +469,14 @@ impl<D: Driver + 'static> Engine<D> {
         let flat = crate::flat::FlatCatalog::open(&settings.shard_dirs())?;
         let parts = crate::flat::PartStore::open(&settings.data_dir)?;
         let replica_tasks = crate::entry::replica_tasks::ReplicaTasks::of(&store)?;
+        let envd = Arc::new(crate::envd::EnvdWatches::new());
+        // What waits for the owner's word on a closed SDK route is due when it comes.
+        let drained = Arc::downgrade(&envd);
+        sessions.on_sdk_drained(Box::new(move |sandbox, epoch| {
+            if let Some(envd) = drained.upgrade() {
+                envd.drained(sandbox, epoch);
+            }
+        }));
         let core = Core {
             flat,
             checkpoint_chains: crate::flat::CheckpointChains::default(),
@@ -494,7 +502,7 @@ impl<D: Driver + 'static> Engine<D> {
             disk_used_ppm: std::sync::atomic::AtomicU64::new(0),
             restore_gate: RestoreGates::new(restore_gate),
             chores: Chores::new(),
-            envd: Arc::new(crate::envd::EnvdWatches::new()),
+            envd,
             unrecorded,
             unrecorded_at_start: Mutex::new(entries),
             phase: Mutex::new(Phase::Inventory),

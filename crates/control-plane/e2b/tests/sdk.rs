@@ -145,7 +145,7 @@ fn passes(program: &OsStr, file: &str, arguments: &[&str]) {
         .env("E2B_COMPAT_SNAPSHOT_TEMPLATE", "snap")
         .env(
             "E2B_COMPAT_CAPABILITIES",
-            "clock,native,tenants,rate,refusals",
+            "clock,native,tenants,rate,refusals,snapshot",
         )
         .env("AGENTRUN_E2B_SIM_URL", format!("http://{address}"))
         .env("AGENTRUN_E2B_OTHER_KEY", bob())

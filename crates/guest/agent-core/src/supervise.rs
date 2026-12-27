@@ -6,8 +6,8 @@
 //! - **Restart.** `never`, `on_failure` (an exit other than 0, or a liveness end) or `always`,
 //!   after a pause of 10 s doubled after each start, up to 300 s; a run of at least 600 s
 //!   resets it. A kill a client asks for ends the supervision for good.
-//! - **Holds.** No check runs while the guest's filesystems are frozen or a `before_checkpoint`
-//!   hook holds the checks; a held check counts no failure.
+//! - **Holds.** No check runs while the guest's filesystems are frozen, a `before_checkpoint`
+//!   hook holds the checks, or the SDK daemon it is of rests; a held check counts no failure.
 //! - **Restore.** Each check waits out its initial delay again, with no failure counted.
 //!
 //! At most 32 names are supervised; a name whose supervision ended gives its place to a new one.
@@ -216,6 +216,7 @@ pub(crate) fn adopt<P: GuestPlatform>(
         .names
         .lock()
         .insert(name.clone(), Arc::clone(&entry));
+    shared.rest.started(&name, process.pid);
     let shared = Arc::clone(shared);
     tokio::spawn(async move { supervise(shared, name, entry, process).await });
 }
@@ -234,6 +235,7 @@ async fn supervise<P: GuestPlatform>(
         let started = Instant::now();
         let ended_by_liveness =
             until_end(&shared, &entry, &process, supervision.liveness.as_ref()).await;
+        shared.rest.ended(process.pid);
         let info = process.finished().unwrap_or_default();
         let failed = ended_by_liveness || info.code != 0;
         {
@@ -274,6 +276,7 @@ async fn supervise<P: GuestPlatform>(
             match start(&shared, &name, &entry.request).await {
                 Started::Process(next) => {
                     process = next;
+                    shared.rest.started(&name, process.pid);
                     let mut state = entry.state.lock();
                     state.running = true;
                     state.execution_id = Some(process.reference.id);
@@ -324,6 +327,7 @@ async fn start<P: GuestPlatform>(
         confinement: request.confinement.clone(),
         oom_score_adj: request.oom_score_adj,
     };
+    shared.rest.starting(Some(name));
     match crate::connection::launch(shared, reference, Some(name.to_string()), spec).await {
         Ok(process) => Started::Process(process),
         Err(failure) => Started::Failed(failure.error),
@@ -369,7 +373,14 @@ async fn until_end<P: GuestPlatform>(
                 if shared.platform.checks_held() || shared.hooks.holds_checks() {
                     continue;
                 }
-                if probe(&liveness.probe, timeout).await {
+                // A daemon that rests was healthy when it was stopped: nothing is asked of it.
+                let Some(check) = shared.rest.check(process.pid) else {
+                    failures = 0;
+                    continue;
+                };
+                let healthy = probe(&liveness.probe, timeout).await;
+                drop(check);
+                if healthy {
                     failures = 0;
                     continue;
                 }

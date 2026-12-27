@@ -473,4 +473,4 @@ pub(crate) fn is_unknown_change(error: &IngressError) -> bool {
 
 #[cfg(test)]
 #[path = "channel.test.rs"]
-mod tests;
+pub(crate) mod tests;

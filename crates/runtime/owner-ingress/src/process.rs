@@ -237,7 +237,7 @@ impl<D: GuestDial> NetworkProcess<D> {
             serve_metrics(listener, access, registry, scrapes.clone());
         }
         let channel_stop = CancellationToken::new();
-        tokio::spawn(Arc::clone(&self.channel).serve(channel, channel_stop.clone()));
+        let channels = tokio::spawn(Arc::clone(&self.channel).serve(channel, channel_stop.clone()));
         let data = self.transport.listen(listeners.data)?;
         let serving = tokio::spawn(serve(Arc::clone(&self.ingress), data, accepting.clone()));
 
@@ -291,6 +291,14 @@ impl<D: GuestDial> NetworkProcess<D> {
         }
         accepting.cancel();
         channel_stop.cancel();
+        if successor.is_some() {
+            // The control process dials the successor now, which is the only one that accepts:
+            // it hears each route's changes there, and here until this process is gone.
+            let _ = channels.await;
+            self.ingress
+                .link
+                .send(wire::from_net::Message::HandedOver(wire::HandedOver {}));
+        }
         // Agent streams end at the handoff, so their clients reconnect to the candidate.
         self.ingress.stops.agents.cancel();
         let _ = serving.await;
@@ -320,6 +328,8 @@ impl<D: GuestDial> NetworkProcess<D> {
         }
         let result = self.hand_off_to_candidate(kept).await;
         if result.is_err() {
+            self.ingress.link.withhold_drains(false);
+            self.ingress.table.acknowledge_drained(&self.ingress.link);
             self.guard.release();
         }
         result
@@ -346,6 +356,9 @@ impl<D: GuestDial> NetworkProcess<D> {
         let mut stream = tokio::net::UnixStream::from_std(ours).context(UpgradeSnafu {
             step: "use the handoff pair",
         })?;
+        // From here the candidate may admit calls this process does not know: what it says of a
+        // drained route would be said of its own calls alone.
+        self.ingress.link.withhold_drains(true);
         let state = wire::State {
             routes: self
                 .ingress

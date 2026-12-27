@@ -156,6 +156,7 @@ that is refused would leave its guest without a network.
 | From net | `Admitted`, `AdmitRefused` | Whether an admission's listeners are bound and its export server serves |
 | From net | `Retired` | No socket of the admission is left in the hub |
 | From net | `SdkClosed` | Nothing is left in flight on a closed SDK route |
+| From net | `HandedOver` | A process that took over the listeners serves from here on: the control process dials it at once, and keeps this connection until this process drained, for its wakes and its beats |
 | From net | `Refused` | This connection is refused, with a reason |
 | To net / from net | `Usage` | The TAP's counters as the control process reads them now / what crossed since the admission's baseline, or none (not served here, no baseline, or no counters sent) |
 

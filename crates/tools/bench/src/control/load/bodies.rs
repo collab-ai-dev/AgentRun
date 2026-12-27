@@ -275,6 +275,7 @@ pub fn tools() -> Result<ToolsReleaseStage> {
         });
         if flavor == "envd" {
             image["envd_version"] = json!("0.1.0");
+            image["envd_commit"] = json!("1".repeat(40));
         }
         image
     };

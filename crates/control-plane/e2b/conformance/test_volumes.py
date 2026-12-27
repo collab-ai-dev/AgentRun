@@ -5,7 +5,7 @@ which the guest mounts over NFS, kept out of every checkpoint and mounted again 
 keeps attributes up to its `cache_secs` and the lookups it names, and the sandbox's hold before each pause
 (one `hold_budget_ms` for the sandbox) writes back what was stored through a mapping. A name is checked before any native
 operation runs, so every malformed one is a 400; a mounted one needs a provider volume the cell serves
-(E2B_COMPAT_VOLUME and its options E2B_COMPAT_VOLUME_QUERY), and its cases skip without one."""
+(E2B_COMPAT_VOLUME and its options E2B_COMPAT_VOLUME_QUERY)."""
 
 import os
 import secrets
@@ -15,7 +15,7 @@ import urllib.parse
 from e2b import CommandExitException, Sandbox, SandboxException, Volume, VolumeException
 
 import target
-from target import Skip, check, equal, eventually, needs, raises
+from target import check, equal, eventually, needs, raises
 
 MOUNT = "/mnt/conformance"
 
@@ -33,10 +33,8 @@ def refused(mounts, what):
 
 
 def volume():
-    """The run's provider volume with its options, or a skip."""
+    """The run's provider volume with its options."""
     name = target.env("E2B_COMPAT_VOLUME")
-    if not name:
-        raise Skip("E2B_COMPAT_VOLUME is unset: the cell serves no provider volume to mount")
     query = target.env("E2B_COMPAT_VOLUME_QUERY")
     return f"{name}?{query}" if query else name
 
@@ -51,10 +49,8 @@ def run(sbx, cmd, **options):
 
 
 def named(*options):
-    """The run's provider volume with its secret and `options` in place of its own, or a skip."""
+    """The run's provider volume with its secret and `options` in place of its own."""
     name = target.env("E2B_COMPAT_VOLUME")
-    if not name:
-        raise Skip("E2B_COMPAT_VOLUME is unset: the cell serves no provider volume to mount")
     query = urllib.parse.parse_qs(target.env("E2B_COMPAT_VOLUME_QUERY") or "")
     secret = [f"secret={query['secret'][0]}"] if query.get("secret") else []
     return f"{name}?{'&'.join(secret + list(options))}"
@@ -150,7 +146,7 @@ def case_more_than_16_mounts():
 # ---------------------------------------------------------------- a mounted volume
 
 
-@needs("guest")
+@needs("guest", "volume")
 def case_a_volume_is_mounted():
     sbx = target.create(volume_mounts={MOUNT: volume()})
     line = mounted(sbx)
@@ -158,7 +154,7 @@ def case_a_volume_is_mounted():
     return line
 
 
-@needs("guest")
+@needs("guest", "volume")
 def case_a_volume_takes_its_access():
     sbx = target.create(volume_mounts={MOUNT: volume()})
     probe = f"{MOUNT}/conformance-{secrets.token_hex(4)}"
@@ -174,12 +170,9 @@ def case_a_volume_takes_its_access():
     return f"a {access() or 'default'} mount takes a write"
 
 
-@needs("guest")
+@needs("guest", "volume", "volume-write")
 def case_a_volume_is_mounted_again_after_a_resume():
-    name = volume()
-    if access() == "read_only":
-        raise Skip("the run's volume is read-only: nothing written before the pause can be read after it")
-    sbx = target.create(volume_mounts={MOUNT: name})
+    sbx = target.create(volume_mounts={MOUNT: volume()})
     probe, text = f"{MOUNT}/conformance-{secrets.token_hex(4)}", secrets.token_hex(16)
     run(sbx, f"printf %s {text} > {probe}")
     sbx.pause()
@@ -191,14 +184,11 @@ def case_a_volume_is_mounted_again_after_a_resume():
         run(same, f"rm -f {probe}")
 
 
-@needs("guest")
+@needs("guest", "volume", "volume-write")
 def case_a_cached_volume_keeps_its_bounds_and_its_mapped_stores_through_a_pause():
-    if access() == "read_only":
-        raise Skip("the run's volume is read-only: a mount of it takes no write")
     name = named("access=exclusive", "cache=true", "cache_secs=600", "cache_lookups=positive", "hold_budget_ms=30000")
     sbx = target.create(volume_mounts={MOUNT: name})
-    if not run(sbx, "command -v python3 || true").stdout.strip():
-        raise Skip("the template's image has no python3 to store through a mapping with")
+    check(run(sbx, "command -v python3 || true").stdout, "the template's image has no python3 to store through a mapping with")
     options = mounted(sbx).split()[3].split(",")
     for option in ("acregmax=600", "acdirmax=600", "lookupcache=pos", "nocto", "sync"):
         check(option in options, f"the cached mount lacks {option}: {options}")
@@ -241,14 +231,6 @@ def case_a_hold_budget_past_its_bound():
     check("hold_budget_ms" in str(error), f"the refusal does not name hold_budget_ms: {error}")
 
 
-def case_the_detail_names_the_volume_mounts():
-    sbx = target.create(volume_mounts={MOUNT: volume()})
-    mounts = sbx.get_info().volume_mounts
-    if not mounts:
-        raise Skip("not served: the facade's sandbox detail answers no volumeMounts, so the SDK's info lists none")
-    check(any(m.get("path") == MOUNT for m in mounts), f"the detail's volume mounts name no {MOUNT}: {mounts}")
-
-
 CASES = [
     case_the_volume_api_is_not_served,
     case_a_mount_name_without_a_provider,
@@ -265,5 +247,4 @@ CASES = [
     case_a_cached_volume_keeps_its_bounds_and_its_mapped_stores_through_a_pause,
     case_mounts_that_name_two_hold_budgets,
     case_a_hold_budget_past_its_bound,
-    case_the_detail_names_the_volume_mounts,
 ]

@@ -7,6 +7,7 @@
 //! - [`GuestPlatform`]: what a guest system gives the core: processes, files, the seed's system
 //!   calls, the readiness evidence and the operations that are its own.
 //! - [`Forwarder`]: the port-forward line protocol.
+//! - [`Rest`]: the rest of the SDK daemon while no forward reaches it.
 //! - [`files`]: the file operations a Unix platform shares.
 //! - [`sentries`]: the guest's sentries as diagnostics read them: the agent's own sentry through
 //!   its connection and log ring, the OCI runtime's through their index; logs past a cursor,
@@ -28,6 +29,7 @@ mod hooks;
 mod operations;
 mod platform;
 mod process;
+mod rest;
 pub mod sentries;
 mod supervise;
 mod transfer;
@@ -43,4 +45,5 @@ pub use platform::{
     ProcessControl, ProcessInput, ProcessOutput, ReadyEvidence, Signal, SpawnError, SpawnedProcess,
     UploadOpen, UploadSink,
 };
+pub use rest::{DaemonGroup, REST_AFTER, Rest, Talk};
 pub use supervise::{SUPERVISED_MOST, SupervisionTimings};

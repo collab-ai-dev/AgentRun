@@ -361,8 +361,13 @@ message FromNet {
     Inventory inventory = 11;
     // The answer to an ExportAdd.
     ExportAdded export_added = 12;
+    // A process that took over the listeners serves from here on: dial it. This
+    // connection stays until this process drained, for its wakes and its beats.
+    HandedOver handed_over = 13;
   }
 }
+
+message HandedOver {}
 
 message ExportAdded {
   uint64 ask = 1;

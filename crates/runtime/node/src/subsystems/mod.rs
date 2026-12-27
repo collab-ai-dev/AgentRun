@@ -45,9 +45,10 @@ pub use backings::{
     ServedRoot, records_dir,
 };
 pub use guest::{
-    ApplicationRestart, CancelFlag, CommandEnd, EnvdLaunch, EnvdWatchEnd, EnvironmentDelivery,
-    EnvironmentMode, GuestAgent, GuestApplication, GuestEnvironment, GuestError, GuestTarget,
-    HookOutcome, HookPoint, HttpAnswer, ReadyParts, RestoreHello, ready_expectation,
+    ApplicationRestart, CancelFlag, CommandEnd, EnvdInit, EnvdLaunch, EnvdSession, EnvdWatchEnd,
+    EnvironmentDelivery, EnvironmentMode, GuestAgent, GuestApplication, GuestEnvironment,
+    GuestError, GuestTarget, HookOutcome, HookPoint, HttpAnswer, ReadyParts, RestoreHello,
+    ready_expectation,
 };
 pub use health::{BEAT, HUNG_AFTER, Health, MISSED_BEATS, RemoteHealth, UNANSWERED_HUNG};
 pub use link::LinkedGuest;
@@ -57,8 +58,8 @@ pub use local::{
 };
 pub use mounts::{PlaneMounts, StoreLedger};
 pub use net::{
-    FRAMEBUFFER, KeptLink, MOUSE, NetConnection, NetLink, NetPlane, NoLink, ResumeAnswer,
-    SlotFacts, TABLET, digest_bytes, export_entry, route_of,
+    DrainedHook, FRAMEBUFFER, KeptLink, MOUSE, NetConnection, NetLink, NetPlane, NoLink,
+    ResumeAnswer, SlotFacts, TABLET, digest_bytes, export_entry, route_of,
 };
 pub use planes::{
     ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, CaptureUnmounts, EgressAdmission, EndedRun,

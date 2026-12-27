@@ -257,13 +257,8 @@ impl<D: Driver + 'static> Engine<D> {
             if !seen.insert(sandbox) {
                 continue;
             }
-            if tasks.tasks.steps(&sandbox) {
-                if named {
-                    // Its step may have read the row before what named it.
-                    let _ = tasks
-                        .tasks
-                        .claim(sandbox, ReplicaWork::Call, CALLS_AT_ONCE, true);
-                }
+            // A step under way may have read the row before what named it.
+            if tasks.tasks.steps(&sandbox, named) {
                 continue;
             }
             if stepping.contains(&sandbox) {

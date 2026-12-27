@@ -637,6 +637,7 @@ pub(crate) fn seal_pause<D: Driver + 'static>(
     memory_form.clone_into(&mut record.memory_form);
     if run.filesystem_only() {
         record.memory_base = None;
+        record.envd = None;
     }
     let archive = run
         .archive

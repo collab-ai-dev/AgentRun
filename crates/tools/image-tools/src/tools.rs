@@ -171,60 +171,56 @@ impl KernelAttestation {
 /// The release's entry of a tools image, from its attestation, its size and (for a Linux drive)
 /// the architecture its manifest records; a Windows or macOS agent disk is x86_64.
 pub fn image_entry(attestation: &ToolsAttestation, size: u64) -> Result<ToolsImage> {
-    let (system, flavor, format, arch, tools_version, envd_version, sentry_revision) =
-        match attestation {
-            ToolsAttestation::Drive(drive) => {
-                let Some(arch) = drive.recorded.get("arch") else {
-                    return invalid("a tools drive's attestation", "no `arch`".to_string());
-                };
-                let sentry_revision = match &drive.sentry {
-                    None => None,
-                    Some(sentry) => Some(sentry.revision.parse::<u32>().map_or_else(
-                        |_| {
-                            invalid(
-                                "a tools drive's attestation",
-                                format!("sentry_revision `{}`", sentry.revision),
-                            )
-                        },
-                        Ok,
-                    )?),
-                };
-                (
-                    tools_image::System::Linux,
-                    if drive.envd.is_some() {
-                        tools_image::Flavor::Envd
-                    } else {
-                        tools_image::Flavor::Plain
+    let (system, flavor, format, arch, tools_version, envd, sentry_revision) = match attestation {
+        ToolsAttestation::Drive(drive) => {
+            let Some(arch) = drive.recorded.get("arch") else {
+                return invalid("a tools drive's attestation", "no `arch`".to_string());
+            };
+            let sentry_revision = match &drive.sentry {
+                None => None,
+                Some(sentry) => Some(sentry.revision.parse::<u32>().map_or_else(
+                    |_| {
+                        invalid(
+                            "a tools drive's attestation",
+                            format!("sentry_revision `{}`", sentry.revision),
+                        )
                     },
-                    tools_image::Format::ToolsErofs,
-                    Arch::parse(arch)?,
-                    Some(drive.tools_version.to_string()),
-                    drive.envd.as_ref().map(|envd| envd.version.clone()),
-                    sentry_revision,
-                )
-            }
-            ToolsAttestation::AgentDisk(disk) => {
-                let system = match disk.guest_os.as_str() {
-                    "windows" => tools_image::System::Windows,
-                    "macos" => tools_image::System::Macos,
-                    other => {
-                        return invalid(
-                            "an agent disk's attestation",
-                            format!("guest_os `{other}`"),
-                        );
-                    }
-                };
-                (
-                    system,
-                    tools_image::Flavor::Agent,
-                    tools_image::Format::AgentDiskFat32,
-                    Arch::X86_64,
-                    None,
-                    None,
-                    None,
-                )
-            }
-        };
+                    Ok,
+                )?),
+            };
+            (
+                tools_image::System::Linux,
+                if drive.envd.is_some() {
+                    tools_image::Flavor::Envd
+                } else {
+                    tools_image::Flavor::Plain
+                },
+                tools_image::Format::ToolsErofs,
+                Arch::parse(arch)?,
+                Some(drive.tools_version.to_string()),
+                drive.envd.as_ref(),
+                sentry_revision,
+            )
+        }
+        ToolsAttestation::AgentDisk(disk) => {
+            let system = match disk.guest_os.as_str() {
+                "windows" => tools_image::System::Windows,
+                "macos" => tools_image::System::Macos,
+                other => {
+                    return invalid("an agent disk's attestation", format!("guest_os `{other}`"));
+                }
+            };
+            (
+                system,
+                tools_image::Flavor::Agent,
+                tools_image::Format::AgentDiskFat32,
+                Arch::X86_64,
+                None,
+                None,
+                None,
+            )
+        }
+    };
     let mut image = ToolsImage::new(
         system,
         match arch {
@@ -238,7 +234,8 @@ pub fn image_entry(attestation: &ToolsAttestation, size: u64) -> Result<ToolsIma
         attestation.agent_wire_version().to_string(),
     );
     image.tools_version = tools_version;
-    image.envd_version = envd_version;
+    image.envd_version = envd.map(|envd| envd.version.clone());
+    image.envd_commit = envd.map(|envd| envd.commit.clone());
     image.sentry_revision = sentry_revision;
     Ok(image)
 }

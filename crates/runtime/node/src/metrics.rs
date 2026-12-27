@@ -342,6 +342,65 @@ pub const REPORT_BYTES_EDGES: [f64; 9] = [
     4_194_304.0,
 ];
 
+/// A part of the time an SDK daemon takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "phase")]
+pub enum EnvdPart {
+    /// The guest's variables read for it.
+    Defaults,
+    /// Its metadata document given and its start asked for, until the node is attached to it.
+    Launch,
+    /// Its initialization, from the first try to its answer.
+    Init,
+    /// The wait for the word that nothing is left on its closed route.
+    Drain,
+    /// From the end of one daemon, as the node saw it, to the open route of the next.
+    Outage,
+}
+
+/// What an SDK daemon is brought up for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "start")]
+pub enum EnvdStart {
+    /// A new sandbox, a fork child included.
+    Create,
+    /// A sandbox that comes back: a resume, a rollback, or a restore of its archive.
+    Resume,
+    /// Warm stock.
+    Warm,
+    /// The next daemon of a sandbox that runs.
+    Replacement,
+}
+
+/// A part of the time an SDK daemon takes, at a kind of start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+pub struct EnvdTimed {
+    /// The part.
+    pub phase: EnvdPart,
+    /// The start.
+    pub start: EnvdStart,
+}
+
+/// Why the SDK route of a running sandbox closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "reason")]
+pub enum EnvdClosed {
+    /// The daemon ended: its own exit, or its liveness ended it.
+    Exited,
+    /// The guest's kernel ended it for memory.
+    OomKilled,
+    /// It was gone when the node looked: it ended while nobody watched it.
+    Gone,
+    /// The start of its sandbox left it closed: it did not come up, or did not take the
+    /// sandbox's variables.
+    NotUp,
+}
+
+/// 12 edges from 250 µs to 30 s.
+pub const ENVD_PHASE_EDGES: [f64; 12] = [
+    0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01, 0.05, 0.25, 1.0, 5.0, 10.0, 30.0,
+];
+
 /// 14 edges from 10 µs to 10 s.
 pub const LANE_WAIT_EDGES: [f64; 14] = [
     0.000_01, 0.000_025, 0.000_05, 0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.01, 0.05, 0.25,
@@ -392,6 +451,21 @@ pub struct EngineMetrics {
     pub agent_checks_total: Counter<CheckOutcome, { CheckOutcome::CARDINALITY }>,
     /// Running guests whose agent is reported unresponsive.
     pub agents_unresponsive: Gauge,
+    /// The parts of the time the SDK daemons take, by what they are brought up for.
+    #[metric(buckets = ENVD_PHASE_EDGES)]
+    pub envd_phase_seconds: Histogram<12, EnvdTimed, { EnvdTimed::CARDINALITY }>,
+    /// SDK routes of running sandboxes that closed, by reason: each has its daemon replaced.
+    pub envd_routes_closed_total: Counter<EnvdClosed, { EnvdClosed::CARDINALITY }>,
+    /// Starts of SDK daemons asked of guests, repeated ones included.
+    pub envd_starts_total: Counter,
+    /// Initializations posted to SDK daemons, repeated ones included.
+    pub envd_init_tries_total: Counter,
+    /// Looks at a closed SDK route whose owner had not said in time that nothing is left on it.
+    pub envd_drains_late_total: Counter,
+    /// Running sandboxes whose SDK route is closed: they have no SDK.
+    pub envd_routes_closed: Gauge,
+    /// How long the longest of them has been closed, as this process saw it.
+    pub envd_route_closed_oldest_seconds: Gauge,
     /// Own pauses that failed and wait for a retry.
     pub own_pause_failures_total: Counter,
     /// Own pauses waiting for their retry.

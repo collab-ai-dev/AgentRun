@@ -2944,6 +2944,9 @@ fn check_environment_status(v: &Value, at: &At<'_>) -> R {
             "envd_applied" => {
                 refuse(!(x41.is_boolean()), at42, "not boolean")?;
             }
+            "envd_pending" => {
+                refuse(!(x41.is_boolean()), at42, "not boolean")?;
+            }
             "operation_id" => {
                 refuse(!(x41.is_string()), at42, "not string")?;
                 refuse(!fits(&RE_2, x41), at42, "does not match ^[0-9a-f]{32}$")?;

@@ -9,8 +9,11 @@ use agentrun_node_store::NodeState;
 use super::{BUILD_GRACE, build_lifecycle};
 use agentrun_vmm_driver::Disposition;
 
+use agentrun_error::ErrorExt as _;
+
 use crate::EngineError;
 use crate::entry::StartupBuildSettings;
+use crate::envd::CommandAnswer;
 use crate::subsystems::CommandEnd;
 use crate::testing::{FakeFault, FakeNode, sandbox};
 
@@ -89,6 +92,70 @@ fn the_shed_carries_the_configured_steps_before_the_stop() {
         ]
     );
     assert_eq!(key, &format!("{operation}:shed"));
+}
+
+/// A running build sandbox whose template runs the SDK daemon.
+fn running_sdk(node: &FakeNode) -> agentrun_identity::SandboxId {
+    let id = sandbox();
+    let options = crate::StartOptions {
+        start: Some(serde_json::json!({"envd": true, "user": "app"})),
+        ..crate::StartOptions::default()
+    };
+    node.engine()
+        .create_with_options(node.boot_request(id), options)
+        .unwrap();
+    id
+}
+
+#[test]
+fn a_build_with_the_sdk_daemon_runs_one_command_through_it_before_it_settles() {
+    let node = FakeNode::new();
+    let id = running_sdk(&node);
+    let operation = OperationId::from_uuid(Uuid::now_v7());
+    node.engine()
+        .capture_startup(id, operation, None, false)
+        .unwrap();
+    let script = node.guest.script.lock();
+    let [(sandbox, port, credential, argv)] = script.sdk_commands.as_slice() else {
+        panic!("{:?}", script.sdk_commands);
+    };
+    assert_eq!((*sandbox, *port), (id, crate::envd::SDK_PORT));
+    assert_eq!(credential.len(), 64);
+    assert_eq!(argv, &["/bin/bash", "-l", "-c", "true"]);
+    // The settle's command alone ran as root: nothing was looked for.
+    assert_eq!(script.commands.len(), 1);
+}
+
+#[test]
+fn a_build_whose_image_runs_no_sdk_command_fails_and_names_what_is_missing() {
+    let missing = |code: i64| Some(CommandEnd::Exited { exit_code: code });
+    let refused = CommandAnswer::Refused("invalid default user: 'app'".to_owned());
+    for (end, look, said) in [
+        (CommandAnswer::Exited(127), missing(2), "no /bin/bash"),
+        (CommandAnswer::Exited(127), missing(3), "no /usr/bin/ionice"),
+        // Nothing is missing, or the look says nothing: the daemon's word stands.
+        (refused.clone(), missing(0), "invalid default user: 'app'"),
+        (refused, missing(127), "invalid default user: 'app'"),
+        (CommandAnswer::Exited(1), None, "ended with 1"),
+    ] {
+        let node = FakeNode::new();
+        let id = running_sdk(&node);
+        {
+            let mut script = node.guest.script.lock();
+            script.sdk_command_end = Some(end);
+            script.command_end = look;
+        }
+        let error = node
+            .engine()
+            .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+            .unwrap_err();
+        assert!(matches!(error, EngineError::SdkCommand { .. }), "{error}");
+        assert!(error.to_string().contains(said), "{said}: {error}");
+        assert!(error.public_detail().unwrap().contains(said));
+        assert!(!error.is_retryable(), "the same image fails again");
+        assert!(gone(&node, id));
+        assert!(node.guest.script.lock().reclaims.is_empty());
+    }
 }
 
 fn with_steps() -> FakeNode {

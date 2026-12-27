@@ -412,8 +412,11 @@ fn check_image(image: &ToolsImage) -> Result<()> {
         "an agent disk is for a guest that is not Linux, and a drive for one that is"
     } else if linux != (image.format == Format::ToolsErofs) {
         "a drive is a tools-erofs image, and an agent disk an agent-disk-fat32 one"
-    } else if (image.flavor == Flavor::Envd) != image.envd_version.is_some() {
-        "an image names the version of its SDK daemon where it holds one, and only there"
+    } else if (image.flavor == Flavor::Envd) != image.envd_version.is_some()
+        || image.envd_version.is_some() != image.envd_commit.is_some()
+    {
+        "an image names the version and the commit of its SDK daemon where it holds one, and only \
+         there"
     } else if !linux && image.sentry_revision.is_some() {
         "an agent disk has no sentry"
     } else {

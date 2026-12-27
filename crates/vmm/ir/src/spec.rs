@@ -80,13 +80,24 @@ pub struct ImageFile {
 }
 
 /// The tools drive: the image every Linux guest boots from (the agent disk of a Windows or macOS
-/// guest), and the wire version of the agent it carries.
+/// guest), the wire version of the agent it carries, and the SDK daemon it holds, where it does.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolsDrive {
     pub image: ImageFile,
     #[serde(with = "agent_wire")]
     pub agent_wire: AgentVersion,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envd: Option<EnvdRelease>,
+}
+
+/// The release of the SDK daemon that a tools image holds, as the image's attestation names it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvdRelease {
+    pub version: String,
+    /// The upstream commit it was built of.
+    pub commit: String,
 }
 
 /// What a block root's slot holds.

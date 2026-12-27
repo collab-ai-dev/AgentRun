@@ -15,8 +15,12 @@ pub struct EnvironmentStatus {
     pub agent_applied: bool,
     #[serde(rename = "file_applied")]
     pub file_applied: bool,
+    /// Whether the SDK daemon holds the revision; absent where the sandbox runs none or it is pending.
     #[serde(rename = "envd_applied", skip_serializing_if = "Option::is_none")]
     pub envd_applied: Option<bool>,
+    /// Set while the SDK daemon starts or is replaced; it takes the whole map before its route opens.
+    #[serde(rename = "envd_pending", skip_serializing_if = "Option::is_none")]
+    pub envd_pending: Option<bool>,
     #[serde(rename = "operation_id", skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
     #[serde(rename = "failure", skip_serializing_if = "Option::is_none")]
@@ -40,6 +44,7 @@ impl EnvironmentStatus {
             agent_applied,
             file_applied,
             envd_applied: None,
+            envd_pending: None,
             operation_id: None,
             failure: None,
             reader_gid: None,

@@ -8,14 +8,16 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use agentrun_guest_wire::ForwardPrelude;
 use agentrun_guest_wire::transport::{
-    MAX_CONNECT_REPLY_BYTES, VSOCK_SOCKET, connect_line, parse_connect_reply,
+    FORWARD_PORT, MAX_CONNECT_REPLY_BYTES, VSOCK_SOCKET, connect_line, parse_connect_reply,
 };
 use snafu::ResultExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::time::Instant;
 
+use crate::early::EarlyForward;
 use crate::error::{ConnectSocketSnafu, Error, TimedOutSnafu, VmmRefusedSnafu};
 
 /// Where a guest's vsock is reached.
@@ -47,6 +49,28 @@ impl VsockTarget {
         let deadline = Instant::now() + timeout;
         match tokio::time::timeout_at(deadline, self.dial_inner(port)).await {
             Ok(result) => result,
+            Err(_) => TimedOutSnafu {
+                what: "the vsock dial",
+            }
+            .fail(),
+        }
+    }
+
+    /// A forward of `prelude`'s port whose dial goes out with the first bytes written to it: only
+    /// the socket of the VMM is connected here, within `timeout`.
+    pub async fn forward_early(
+        &self,
+        prelude: ForwardPrelude,
+        timeout: Duration,
+    ) -> Result<EarlyForward<UnixStream>, Error> {
+        let VsockTarget::Hybrid { socket } = self else {
+            let stream = self.dial(FORWARD_PORT, timeout).await?;
+            return Ok(EarlyForward::from_agent(stream, prelude));
+        };
+        match tokio::time::timeout(timeout, UnixStream::connect(socket)).await {
+            Ok(connected) => connected
+                .map(|stream| EarlyForward::from_vmm(stream, prelude))
+                .context(ConnectSocketSnafu { path: socket }),
             Err(_) => TimedOutSnafu {
                 what: "the vsock dial",
             }

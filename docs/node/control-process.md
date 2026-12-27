@@ -230,6 +230,7 @@ every change to a sandbox: the per-sandbox lock, the operation journal, and the 
 | Keeper | 1 s | Watch backings; end the VM of a backing that hung or ended |
 | Distribution | Event | Pull pushed templates; lay out their startup checkpoints |
 | Watch thread | Event | One epoll set: every VMM exit and every SDK daemon's agent connection |
+| SDK daemon workers (4) | Event; what is due next | Watch, replace and open again the daemons that ended ([guest/linux-agent.md](../guest/linux-agent.md#the-sdk-daemon)) |
 | Toolkit push | Event | Fetch pushed toolkit and tools images; evict old ones |
 | Agent probe | `lifecycle.agent_probe_period_secs` (60) | [lifecycle/delete-expiry.md](../lifecycle/delete-expiry.md#an-agent-that-stops-answering) |
 | Diagnostics drain | `diagnostics.drain_period_secs` (30) | Take what each recording guest kept; a non-answering guest costs a task until its bound, never a thread |

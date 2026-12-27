@@ -33,6 +33,14 @@ fn the_allow_list_is_exact() {
         (Method::PUT, "/files"),
         (Method::DELETE, "/files"),
         (Method::POST, "/files/compose"),
+        // What later daemons offer their own host: each would act on the whole guest.
+        (Method::POST, "/freeze"),
+        (Method::POST, "/unfreeze"),
+        (Method::POST, "/collapse"),
+        (Method::POST, "/memory/reclaim"),
+        (Method::POST, "/fsfreeze"),
+        (Method::POST, "/fsthaw"),
+        (Method::POST, "/upgrade"),
         (Method::GET, "/files/"),
         (Method::POST, "/health"),
     ] {

@@ -18,9 +18,9 @@ use tokio::runtime::Handle;
 
 use crate::metrics::{PHASES, PhaseLabel};
 use crate::subsystems::{
-    ApplicationRestart, CancelFlag, CommandEnd, EnvdLaunch, EnvdWatchEnd, EnvironmentDelivery,
-    EnvironmentMode, GuestAgent, GuestApplication, GuestEnvironment, GuestError, GuestTarget,
-    HookOutcome, HookPoint, HttpAnswer, RestoreHello,
+    ApplicationRestart, CancelFlag, CommandEnd, EnvdInit, EnvdLaunch, EnvdSession, EnvdWatchEnd,
+    EnvironmentDelivery, EnvironmentMode, GuestAgent, GuestApplication, GuestEnvironment,
+    GuestError, GuestTarget, HookOutcome, HookPoint, HttpAnswer, RestoreHello,
 };
 
 /// How often a readiness wait looks at its cancel flag.
@@ -111,9 +111,9 @@ impl LinkedGuest {
     }
 
     /// Sends the HTTP `request`, which closes its connection, to the daemon on the guest's `port`
-    /// through the agent's forward, and answers its status and at most `most` characters of its
-    /// body; `what` names the exchange in an error.
-    fn ask_port(
+    /// and answers its status and at most `most` characters of its body; `what` names the
+    /// exchange in an error.
+    async fn ask_port(
         &self,
         target: &GuestTarget,
         port: u16,
@@ -122,6 +122,27 @@ impl LinkedGuest {
         most: usize,
         bound: Duration,
     ) -> Result<HttpAnswer, GuestError> {
+        let enough =
+            |answer: &[u8]| answer.len() >= HTTP_ANSWER_MAX || answer_complete(answer, most);
+        let answer = self
+            .converse(target, port, request.as_bytes(), what, enough, bound)
+            .await?;
+        http_answer(&answer, most).ok_or_else(|| GuestError::Unanswered {
+            reason: format!("the daemon's answer to its {what} is no HTTP answer"),
+        })
+    }
+
+    /// Sends `request` to the daemon on the guest's `port` through the agent's forward, and
+    /// answers the bytes that came back until they were `enough` or the daemon closed.
+    async fn converse(
+        &self,
+        target: &GuestTarget,
+        port: u16,
+        request: &[u8],
+        what: &str,
+        enough: impl Fn(&[u8]) -> bool,
+        bound: Duration,
+    ) -> Result<Vec<u8>, GuestError> {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let link = self.link(target);
         let failed = |reason: String| GuestError::Unanswered { reason };
@@ -130,39 +151,31 @@ impl LinkedGuest {
             port,
             wait_ms: Some(millis_u32(bound).min(agentrun_guest_wire::forward::MAX_WAIT_MS)),
         };
-        self.runtime.block_on(async {
-            let exchanged = tokio::time::timeout(bound, async {
-                let mut stream = link.forward(prelude).await.map_err(classify)?;
-                stream
-                    .write_all(request.as_bytes())
-                    .await
-                    .map_err(|error| {
-                        failed(format!("the daemon's {what} was not sent: {error}"))
-                    })?;
-                let mut answer = Vec::with_capacity(512);
-                let mut buffer = [0u8; 512];
-                while answer.len() < HTTP_ANSWER_MAX && !answer_complete(&answer, most) {
-                    match stream.read(&mut buffer).await {
-                        Ok(0) => break,
-                        Ok(read) => answer.extend_from_slice(&buffer[..read]),
-                        Err(error) if answer.is_empty() => {
-                            return Err(failed(format!(
-                                "the daemon did not answer its {what}: {error}"
-                            )));
-                        }
-                        Err(_) => break,
+        let exchanged = tokio::time::timeout(bound, async {
+            // One write takes the dial and the request into the guest.
+            let mut stream = link.forward_early(prelude).await.map_err(classify)?;
+            stream
+                .write_all(request)
+                .await
+                .map_err(|error| failed(format!("the daemon's {what} was not sent: {error}")))?;
+            let mut answer = Vec::with_capacity(512);
+            let mut buffer = [0u8; 512];
+            while !enough(&answer) {
+                match stream.read(&mut buffer).await {
+                    Ok(0) => break,
+                    Ok(read) => answer.extend_from_slice(&buffer[..read]),
+                    Err(error) if answer.is_empty() => {
+                        return Err(failed(format!(
+                            "the daemon did not answer its {what}: {error}"
+                        )));
                     }
+                    Err(_) => break,
                 }
-                http_answer(&answer, most).ok_or_else(|| {
-                    failed(format!(
-                        "the daemon's answer to its {what} is no HTTP answer"
-                    ))
-                })
-            })
-            .await;
-            exchanged
-                .unwrap_or_else(|_| Err(failed(format!("the daemon's {what} ran past its bound"))))
+            }
+            Ok(answer)
         })
+        .await;
+        exchanged.unwrap_or_else(|_| Err(failed(format!("the daemon's {what} ran past its bound"))))
     }
 
     /// Asks one request of the agent within `bound`.
@@ -915,28 +928,8 @@ impl GuestAgent for LinkedGuest {
         delivery: &EnvironmentDelivery,
         deadline: Instant,
     ) -> Result<GuestEnvironment, GuestError> {
-        let mode = match delivery.mode {
-            EnvironmentMode::Read => EnvironmentApplyMode::Inherit,
-            EnvironmentMode::Merge => EnvironmentApplyMode::Merge,
-            EnvironmentMode::Replace => EnvironmentApplyMode::Replace,
-        };
-        let request = AgentRequest::SetEnvironment(SetEnvironmentRequest {
-            env: delivery.entries.clone(),
-            mode,
-            epoch: delivery.epoch.clone(),
-            revision: delivery.revision,
-            reader_gid: delivery.reader_gid,
-        });
         let bound = deadline.saturating_duration_since(Instant::now());
-        match self.ask(target, key, request, bound)? {
-            AgentResponse::EnvironmentSet(snapshot) => Ok(GuestEnvironment {
-                epoch: snapshot.epoch,
-                revision: snapshot.revision,
-                entries: snapshot.env,
-                reader_gid: snapshot.reader_gid,
-            }),
-            other => Err(unexpected(&other)),
-        }
+        environment_of(self.ask(target, key, environment_request(delivery), bound)?)
     }
 
     fn application(
@@ -1187,24 +1180,186 @@ impl GuestAgent for LinkedGuest {
         }
     }
 
-    fn launch_envd(
+    fn open_envd(
         &self,
         target: &GuestTarget,
+        bound: Duration,
+    ) -> Result<Box<dyn EnvdSession>, GuestError> {
+        Ok(Box::new(LinkedEnvd {
+            session: self.connect(target, bound)?.session,
+            guest: self.clone(),
+            target: target.clone(),
+            stream: None,
+            said: String::new(),
+        }))
+    }
+
+    fn initialize_envd(
+        &self,
+        target: &GuestTarget,
+        port: u16,
+        body: &str,
+        bound: Duration,
+    ) -> Result<HttpAnswer, GuestError> {
+        self.runtime.block_on(self.ask_port(
+            target,
+            port,
+            &init_request(port, body),
+            "initialization",
+            EXCERPT_MAX,
+            bound,
+        ))
+    }
+
+    fn envd_command(
+        &self,
+        target: &GuestTarget,
+        port: u16,
+        credential: &str,
+        argv: &[&str],
+        bound: Duration,
+    ) -> Result<crate::envd::CommandAnswer, GuestError> {
+        use crate::envd::{ANSWER_MAX, answer_of, start_request};
+        let request = start_request(port, credential, argv);
+        let enough =
+            |answer: &[u8]| answer.len() >= ANSWER_MAX || answer_of(answer, false).is_some();
+        let answer = self
+            .runtime
+            .block_on(self.converse(target, port, &request, "command", enough, bound))?;
+        answer_of(&answer, true).ok_or_else(|| GuestError::Unanswered {
+            reason: "the daemon said nothing of its command".to_owned(),
+        })
+    }
+
+    fn envd_metrics(
+        &self,
+        target: &GuestTarget,
+        port: u16,
+        credential: &str,
+        bound: Duration,
+    ) -> Result<HttpAnswer, GuestError> {
+        let request = format!(
+            "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Access-Token: {credential}\r\n\
+             Connection: close\r\n\r\n"
+        );
+        self.runtime
+            .block_on(self.ask_port(target, port, &request, "reading", READING_MAX, bound))
+    }
+}
+
+/// The request of a delivery or a read of the guest's environment.
+fn environment_request(delivery: &EnvironmentDelivery) -> AgentRequest {
+    let mode = match delivery.mode {
+        EnvironmentMode::Read => EnvironmentApplyMode::Inherit,
+        EnvironmentMode::Merge => EnvironmentApplyMode::Merge,
+        EnvironmentMode::Replace => EnvironmentApplyMode::Replace,
+    };
+    AgentRequest::SetEnvironment(SetEnvironmentRequest {
+        env: delivery.entries.clone(),
+        mode,
+        epoch: delivery.epoch.clone(),
+        revision: delivery.revision,
+        reader_gid: delivery.reader_gid,
+    })
+}
+
+/// What the guest's agent holds, as it answers a delivery or a read.
+fn environment_of(answer: AgentResponse) -> Result<GuestEnvironment, GuestError> {
+    match answer {
+        AgentResponse::EnvironmentSet(snapshot) => Ok(GuestEnvironment {
+            epoch: snapshot.epoch,
+            revision: snapshot.revision,
+            entries: snapshot.env,
+            reader_gid: snapshot.reader_gid,
+        }),
+        other => Err(unexpected(&other)),
+    }
+}
+
+/// The request that initializes the SDK daemon on the guest's `port`.
+fn init_request(port: u16, body: &str) -> String {
+    format!(
+        "POST /init HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// The agent's session of one SDK daemon.
+struct LinkedEnvd {
+    guest: LinkedGuest,
+    target: GuestTarget,
+    session: agentrun_agent_link::GuestSession,
+    /// The daemon's events, from the launch or the attach that found it running.
+    stream: Option<agentrun_agent_link::ProcessStream>,
+    /// The end of what the daemon said on its standard error.
+    said: String,
+}
+
+/// How the stream of a daemon ended.
+enum StreamEnd {
+    Exited(agentrun_guest_wire::operations::ExecResult),
+    Lost,
+}
+
+/// Follows a daemon's stream to its end, keeping the end of what it says in `said`. Dropped
+/// before that, it has lost no event.
+async fn follow(
+    stream: &mut agentrun_agent_link::ProcessStream,
+    session: &agentrun_agent_link::GuestSession,
+    said: &mut String,
+) -> StreamEnd {
+    loop {
+        let event = tokio::select! {
+            biased;
+            event = stream.next() => event,
+            _ = session.closed() => return StreamEnd::Lost,
+        };
+        match event {
+            Some(agentrun_agent_link::ProcessEvent::Exit(result)) => {
+                return StreamEnd::Exited(result);
+            }
+            Some(agentrun_agent_link::ProcessEvent::Output { data, .. }) => {
+                said.push_str(&String::from_utf8_lossy(&data));
+                let from = said.len().saturating_sub(EXCERPT_MAX);
+                if let Some(from) = (from..said.len()).find(|at| said.is_char_boundary(*at)) {
+                    said.drain(..from);
+                }
+            }
+            Some(_) => {}
+            None => return StreamEnd::Lost,
+        }
+    }
+}
+
+impl LinkedEnvd {
+    /// A key of this process's own: an exchange under it is never answered from an earlier
+    /// one's record.
+    fn fresh_key(&self, what: &str) -> Result<IdempotencyKey, GuestError> {
+        key_of(format!(
+            "{}:envd:{what}:{}",
+            self.target.execution_id,
+            agentrun_identity::OperationId::new_create()
+        ))
+    }
+}
+
+impl EnvdSession for LinkedEnvd {
+    fn launch(
+        &mut self,
         key: &str,
+        again: bool,
         document: &str,
         request: &agentrun_guest_wire::operations::ExecRequest,
         bound: Duration,
     ) -> Result<EnvdLaunch, GuestError> {
         use agentrun_guest_wire::operations::ServeMetadataPayload;
-        let started = Instant::now();
-        let connected = self.connect(target, bound)?;
-        let session = connected.session;
-        let left = bound.saturating_sub(started.elapsed());
-        let deadline = tokio::time::Instant::now() + left;
-        let metadata = key_of(format!("{key}:metadata"))?;
+        let deadline = tokio::time::Instant::now() + bound;
+        let metadata = self.fresh_key("metadata")?;
+        let attach = self.fresh_key("attach")?;
         let start = key_of(key.to_owned())?;
-        let attach = key_of(format!("{key}:attach"))?;
-        let launched = self.runtime.block_on(async {
+        let session = &self.session;
+        let launched = self.guest.runtime.block_on(async {
             // Before the daemon reads it: a daemon that starts here reads it at once, and one
             // a restored guest runs at its initialization.
             let served = session
@@ -1220,105 +1375,136 @@ impl GuestAgent for LinkedGuest {
             if !matches!(served.response, AgentResponse::MetadataServed) {
                 return Err(unexpected(&served.response));
             }
-            let execution = match session.execute(start, request.clone(), deadline).await {
-                Ok((accepted, _)) => accepted.execution_id,
+            let (accepted, stream) = match session.execute(start, request.clone(), deadline).await {
+                Ok(started) => started,
                 // A retried start whose first answer named a daemon evicted since: it ended.
-                Err(error) if not_found(&error) => return Ok(EnvdLaunch::Ended),
+                Err(error) if not_found(&error) => return Ok(None),
                 Err(error) => return Err(classify(error)),
             };
-            // A daemon found under its name ran when the agent answered, and may have ended a
-            // moment after; the attach says whether it runs now.
+            if !again {
+                return Ok(Some((accepted, stream)));
+            }
             Ok(
-                match attach_execution(&session, attach, execution, deadline).await? {
-                    Attached::Running(_) => EnvdLaunch::Running(execution),
-                    Attached::Ended => EnvdLaunch::Ended,
+                match attach_execution(session, attach, accepted.execution_id, deadline).await? {
+                    Attached::Running(stream) => Some((accepted, stream)),
+                    Attached::Ended => None,
                 },
             )
-        });
-        session.close();
-        launched
+        })?;
+        Ok(match launched {
+            Some((accepted, stream)) => {
+                self.stream = Some(stream);
+                self.said.clear();
+                EnvdLaunch::Running {
+                    execution: accepted.execution_id,
+                    started: accepted.started,
+                }
+            }
+            None => EnvdLaunch::Ended,
+        })
     }
 
-    fn initialize_envd(
-        &self,
-        target: &GuestTarget,
+    fn attach(&mut self, execution: u64, bound: Duration) -> Result<bool, GuestError> {
+        let deadline = tokio::time::Instant::now() + bound;
+        let key = self.fresh_key("attach")?;
+        let attached = self.guest.runtime.block_on(attach_execution(
+            &self.session,
+            key,
+            execution,
+            deadline,
+        ))?;
+        self.stream = match attached {
+            Attached::Running(stream) => Some(stream),
+            Attached::Ended => None,
+        };
+        Ok(self.stream.is_some())
+    }
+
+    fn environment(&mut self, bound: Duration) -> Result<GuestEnvironment, GuestError> {
+        let deadline = tokio::time::Instant::now() + bound;
+        let key = self.fresh_key("environment")?;
+        let request = environment_request(&EnvironmentDelivery::read());
+        let answer = self
+            .guest
+            .runtime
+            .block_on(self.session.request(key, request, deadline))
+            .map_err(classify)?;
+        environment_of(answer.response)
+    }
+
+    fn initialize(
+        &mut self,
         port: u16,
         body: &str,
         bound: Duration,
-    ) -> Result<HttpAnswer, GuestError> {
-        let request = format!(
-            "POST /init HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
+    ) -> Result<EnvdInit, GuestError> {
+        let request = init_request(port, body);
+        let answer = self.guest.ask_port(
+            &self.target,
+            port,
+            &request,
+            "initialization",
+            EXCERPT_MAX,
+            bound,
         );
-        self.ask_port(target, port, &request, "initialization", EXCERPT_MAX, bound)
-    }
-
-    fn envd_metrics(
-        &self,
-        target: &GuestTarget,
-        port: u16,
-        credential: &str,
-        bound: Duration,
-    ) -> Result<HttpAnswer, GuestError> {
-        let request = format!(
-            "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Access-Token: {credential}\r\n\
-             Connection: close\r\n\r\n"
-        );
-        self.ask_port(target, port, &request, "reading", READING_MAX, bound)
-    }
-
-    fn watch_envd(
-        &self,
-        target: &GuestTarget,
-        execution: u64,
-        ended: Box<dyn FnOnce(EnvdWatchEnd) + Send>,
-    ) -> Result<(), GuestError> {
-        // Each hold is a new attach, never answered from an earlier one's record.
-        static WATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let key = key_of(format!(
-            "{}:{}:envd-watch:{}",
-            target.sandbox_id,
-            target.generation.0,
-            WATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ))?;
-        let connected = self.connect(target, ENVD_WATCH_BOUND)?;
-        let session = connected.session;
-        let deadline = tokio::time::Instant::now() + ENVD_WATCH_BOUND;
-        let attached = self
-            .runtime
-            .block_on(attach_execution(&session, key, execution, deadline));
-        let mut stream = match attached {
-            Ok(Attached::Running(stream)) => stream,
-            Ok(Attached::Ended) => {
-                session.close();
-                ended(EnvdWatchEnd::Exited);
-                return Ok(());
-            }
-            Err(error) => {
-                session.close();
-                return Err(error);
-            }
+        let (session, said) = (&self.session, &mut self.said);
+        let Some(stream) = &mut self.stream else {
+            return self.guest.runtime.block_on(answer).map(EnvdInit::Answered);
         };
+        let answered = self.guest.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                end = follow(stream, session, said) => Err(end),
+                answer = answer => Ok(answer),
+            }
+        });
+        // An exit that came beside the answer: another program answered on the daemon's port.
+        let answered = match answered {
+            Ok(answer) => {
+                let end = self.guest.runtime.block_on(async {
+                    tokio::time::timeout(Duration::ZERO, follow(stream, session, said)).await
+                });
+                match end {
+                    Ok(ended @ StreamEnd::Exited(_)) => Err(ended),
+                    _ => Ok(answer),
+                }
+            }
+            ended => ended,
+        };
+        match answered {
+            Ok(answer) => answer.map(EnvdInit::Answered),
+            Err(StreamEnd::Exited(_)) => Ok(EnvdInit::Ended(std::mem::take(&mut self.said))),
+            Err(StreamEnd::Lost) => Ok(EnvdInit::Lost),
+        }
+    }
+
+    fn watch(self: Box<Self>, ended: Box<dyn FnOnce(EnvdWatchEnd) + Send>) {
         // A task of the runtime holds the connection: its socket waits in the runtime's poller
         // beside every other, and no thread is held for it.
-        self.runtime.spawn(async move {
-            let end = tokio::select! {
-                exit = exit_of(&mut stream) => match exit {
-                    Some(_) => EnvdWatchEnd::Exited,
-                    None => EnvdWatchEnd::Lost,
+        let runtime = self.guest.runtime.clone();
+        runtime.spawn(async move {
+            let mut held = *self;
+            let end = match &mut held.stream {
+                Some(stream) => match follow(stream, &held.session, &mut held.said).await {
+                    StreamEnd::Exited(result) => {
+                        let sandbox = held.target.sandbox_id;
+                        let killed = result.oom_killed == Some(true);
+                        tracing::warn!(%sandbox, exit_code = result.exit_code, oom_killed = killed, said = held.said.trim(), "a sandbox's SDK daemon ended");
+                        if killed {
+                            EnvdWatchEnd::OomKilled
+                        } else {
+                            EnvdWatchEnd::Exited
+                        }
+                    }
+                    StreamEnd::Lost => EnvdWatchEnd::Lost,
                 },
-                _ = session.closed() => EnvdWatchEnd::Lost,
+                None => EnvdWatchEnd::Lost,
             };
-            session.close();
+            held.session.close();
             ended(end);
         });
-        Ok(())
     }
 }
-
-/// How long a watch of the SDK daemon takes to connect and attach.
-const ENVD_WATCH_BOUND: Duration = Duration::from_secs(5);
 
 /// The most of an HTTP answer a daemon's initialization reads: its head and the start of its
 /// body.

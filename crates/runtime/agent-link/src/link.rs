@@ -16,6 +16,7 @@ use tokio::net::UnixStream;
 use tokio::time::Instant;
 
 use crate::dial::VsockTarget;
+use crate::early::EarlyForward;
 use crate::error::{Error, InconclusiveSnafu, NotAsSpecifiedSnafu};
 use crate::forward::PortForward;
 use crate::session::{GuestSession, SessionConfig};
@@ -153,6 +154,17 @@ impl AgentLink {
         let forward = PortForward::new(prelude);
         let timeout = forward.default_timeout(self.config.attempt_timeout);
         forward.open(&self.target, timeout).await
+    }
+
+    /// Opens a forward to the guest's TCP port for one request, whose first bytes go out with
+    /// the dial. What became of the dial is known once the stream is read.
+    pub async fn forward_early(
+        &self,
+        prelude: ForwardPrelude,
+    ) -> Result<EarlyForward<UnixStream>, Error> {
+        self.target
+            .forward_early(prelude, self.config.attempt_timeout)
+            .await
     }
 }
 

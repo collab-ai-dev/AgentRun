@@ -10,7 +10,8 @@
 // wrong, and where a case of the Python suite is neither here nor in CELLS_OWN: the two never drift apart.
 //
 // One line a case, then `e2b js conformance: P of T cases passed`; the exit status is non-zero unless every case
-// that ran passed and at least one ran.
+// that ran passed and at least one ran. A case is skipped only for a capability that the target does not claim. The
+// last line of a run with --only is `partial run`.
 
 import { randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
@@ -52,20 +53,23 @@ const PLAIN_TEMPLATE = env('E2B_COMPAT_PLAIN_TEMPLATE')
 const SNAPSHOT_TEMPLATE = env('E2B_COMPAT_SNAPSHOT_TEMPLATE')
 const USER = env('E2B_COMPAT_USER')
 const RUN = { 'e2b-conformance': env('E2B_COMPAT_RUN') ?? 'unnamed' }
-const CAPABILITIES = ['guest', 'clock', 'native', 'tenants', 'rate', 'refusals']
+const SIMULATED = ['clock', 'native', 'tenants', 'rate', 'refusals']
+const CAPABILITIES = ['guest', ...SIMULATED, 'snapshot', 'ipv4', 'ipv6', 'volume', 'volume-write', 'native-api', 'archive']
 const HAS = new Set((env('E2B_COMPAT_CAPABILITIES') ?? 'guest').split(','))
 
 const required = ['E2B_API_URL', 'E2B_API_KEY', 'E2B_DOMAIN', 'E2B_COMPAT_TEMPLATE', 'E2B_COMPAT_PLAIN_TEMPLATE']
 if (['clock', 'native', 'rate', 'refusals'].some((name) => HAS.has(name))) required.push('AGENTRUN_E2B_SIM_URL')
 if (HAS.has('tenants')) required.push('AGENTRUN_E2B_OTHER_KEY', 'AGENTRUN_E2B_REVOKED_KEY')
+if (HAS.has('snapshot')) required.push('E2B_COMPAT_SNAPSHOT_TEMPLATE')
+if (HAS.has('native-api')) required.push('AGENTRUN_API_URL', 'AGENTRUN_TENANT_TOKEN_FILE')
 const missing = required.filter((name) => !env(name))
 if (missing.length) refuse(`the target is not named: ${missing.join(', ')} unset`)
 for (const name of HAS) if (!CAPABILITIES.includes(name)) refuse(`no such capability: ${name}`)
+if (SNAPSHOT_TEMPLATE && !HAS.has('snapshot')) refuse('E2B_COMPAT_SNAPSHOT_TEMPLATE is set and the target does not claim `snapshot`')
 
 // ---------------------------------------------------------------- checks
 
 class Failed extends Error {}
-class Skip extends Error {}
 
 const show = (value) => JSON.stringify(value)
 
@@ -187,9 +191,12 @@ async function gone(id) {
   }
 }
 
-function snapshotTemplate() {
-  if (!SNAPSHOT_TEMPLATE) throw new Skip('E2B_COMPAT_SNAPSHOT_TEMPLATE names no template with a startup snapshot')
-  return SNAPSHOT_TEMPLATE
+// A call of the native API as the tenant.
+async function native(method, path, body) {
+  const token = readFileSync(env('AGENTRUN_TENANT_TOKEN_FILE'), 'utf8').trim()
+  const headers = { Authorization: `Bearer ${token}`, 'Idempotency-Key': `conformance-${hex(8)}` }
+  const [status, text] = await http(method, env('AGENTRUN_API_URL').replace(/\/+$/, '') + path, headers, body)
+  return [status, text ? JSON.parse(text) : null]
 }
 
 const run = (sbx, cmd, options = {}) => sbx.commands.run(cmd, { user: USER, ...options })
@@ -238,6 +245,8 @@ const cases = new Map()
 const define = (suite, needs, named) => {
   for (const [name, body] of Object.entries(named)) cases.set(`${suite}.${name}`, { needs, body })
 }
+// What one case needs beside its group.
+const alsoNeeds = (name, ...more) => cases.set(name, { ...cases.get(name), needs: [...cases.get(name).needs, ...more] })
 
 async function refusedMount(volumeMounts, what) {
   const { message } = await raises('SandboxError', () => create({ volumeMounts }), '400:')
@@ -273,8 +282,14 @@ define('control_plane', [], {
     equal(await stateOf(sbx), 'running', 'the state')
   },
   async create_from_the_snapshot_template() {
-    const sbx = await create({ template: snapshotTemplate() })
-    equal(await stateOf(sbx), 'running', 'the state')
+    const suite = `c${hex(6)}`
+    const sbx = await create({ template: SNAPSHOT_TEMPLATE, metadata: { suite } })
+    const info = await sbx.getInfo()
+    equal(info.state, 'running', 'the state')
+    check(info.envdVersion, 'the detail names no daemon release')
+    await settles(() => ids({ suite }), [sbx.sandboxId], 'the sandboxes listed')
+    const same = await Sandbox.connect(sbx.sandboxId, { timeoutMs: secs(120) })
+    equal(same.sandboxId, sbx.sandboxId, 'the connected sandbox')
     if (HAS.has('guest')) equal((await run(sbx, 'echo ready')).stdout, 'ready\n', "a command's output")
   },
   async connect_extends_the_deadline() {
@@ -357,6 +372,19 @@ define('control_plane', [], {
     const resumed = await Sandbox.connect(sbx.sandboxId, { timeoutMs: secs(120) })
     equal(await stateOf(resumed), 'running', 'the state after a connect of a paused sandbox')
   },
+  async an_archived_sandbox_is_paused() {
+    const suite = `c${hex(6)}`
+    const sbx = await create({ metadata: { suite } })
+    if (HAS.has('guest')) await sbx.files.write('/tmp/archived', suite)
+    const [status, answer] = await native('POST', `/v1/sandboxes/${sbx.sandboxId}:pause`, { retention: 'archived' })
+    check(status === 200 || status === 202, `the archived pause answered ${status}: ${show(answer)}`)
+    const paused = async () => (await listed({ metadata: { suite }, state: ['paused'] })).flat().map((s) => s.sandboxId)
+    await settles(paused, [sbx.sandboxId], 'the paused sandboxes listed, the archived one once', 90)
+    equal(await stateOf(sbx), 'paused', 'the state')
+    const same = await Sandbox.connect(sbx.sandboxId, { timeoutMs: secs(120) })
+    equal(await stateOf(same), 'running', 'the state after a connect')
+    if (HAS.has('guest')) equal(await same.files.read('/tmp/archived'), suite, 'the file after the archive')
+  },
   async a_second_pause() {
     const sbx = await create()
     await sbx.pause()
@@ -422,6 +450,13 @@ define('control_plane', [], {
     const network = { maskRequestHost: 'x.example' }
     const { message } = await raises('SandboxError', () => create({ network }), '400:')
     check(message.includes('mask'), `the refusal does not name the field: ${message}`)
+    // What an SDK sends for `network.rules` and `mcp`: the first would open less than was asked, the second nothing.
+    const rules = { 'api.example.com': [{ transform: { headers: { 'X-A': 'b' } } }] }
+    for (const [name, body] of Object.entries({ rules: { network: { rules } }, mcp: { mcp: { browserbase: { apiKey: 'x' } } } })) {
+      const headers = { 'X-API-Key': KEY }
+      const [status, text] = await http('POST', `${API_URL}/sandboxes`, headers, { templateID: TEMPLATE, ...body })
+      check(status === 400 && text.includes(name), `a create with ${name} answered ${status}: ${text.slice(0, 200)}`)
+    }
   },
   async refusal_a_domain_without_a_deny_all() {
     const { message } = await raises('SandboxError', () => create({ network: { allowOut: ['example.com'] } }), '400:')
@@ -499,7 +534,7 @@ define('translation', ['native'], {
     equal(sourceOf(await lastCreate()), ['boot', 'tenant01/base@2'], 'the native source')
   },
   async a_create_restores_a_ready_startup_snapshot() {
-    await create({ template: snapshotTemplate() })
+    await create({ template: SNAPSHOT_TEMPLATE })
     equal(sourceOf(await lastCreate()), ['restore', 'tenant01/snap@2'], 'the native source')
   },
   async a_pause_keeps_the_memory() {
@@ -623,6 +658,15 @@ define('volumes', [], {
   },
 })
 
+// A sandbox with a file in it that paused at its deadline.
+async function pausedAtItsDeadline(autoResume) {
+  const sbx = await create({ timeoutMs: secs(10), lifecycle: { onTimeout: 'pause', autoResume } })
+  const [path, text] = [`/tmp/conformance-${hex(4)}`, hex(16)]
+  await sbx.files.write(path, text)
+  check(await eventually(async () => (await stateOf(sbx)) === 'paused', 90), 'not paused 90 s after a 10 s deadline')
+  return [sbx, path, text]
+}
+
 define('data_plane', ['guest'], {
   async commands_run() {
     const { exitCode, stdout, stderr } = await run(await create(), 'echo hello')
@@ -686,6 +730,44 @@ define('data_plane', ['guest'], {
     const exists = [await sbx.files.exists(`${base}/b.txt`), await sbx.files.exists(`${base}/c.txt`)]
     equal(exists, [false, true], 'what exists')
   },
+  async a_directory_watch_sees_every_file() {
+    const sbx = await create()
+    const base = `/tmp/conformance-${hex(4)}`
+    check(await sbx.files.makeDir(base), 'makeDir answered false')
+    const seen = new Set()
+    const watch = await sbx.files.watchDir(base, (event) => void (event.type === 'create' && seen.add(event.name)), { timeoutMs: 0 })
+    await run(sbx, `(sleep 9; for i in $(seq 100); do : > ${base}/$i; done) >/dev/null 2>&1 &`)
+    check(await eventually(() => seen.size === 100, 30, 0.2), `${seen.size} of 100 files were seen`)
+    await watch.stop()
+    await sbx.files.write(`${base}/after`, 'x')
+    await sleep(500)
+    equal(seen.size, 100, 'the files seen after the stop')
+  },
+  async is_running_follows_the_sandbox() {
+    const sbx = await create()
+    equal(await sbx.isRunning(), true, 'of a running sandbox')
+    await sbx.pause()
+    equal(await sbx.isRunning(), false, 'of a paused sandbox')
+    await Sandbox.connect(sbx.sandboxId, { timeoutMs: secs(120) })
+    equal(await sbx.isRunning(), true, 'of a resumed sandbox, by the object made before the pause')
+    await sbx.kill()
+    check(await eventually(async () => !(await sbx.isRunning()), 15), 'a killed sandbox is said to run')
+    // False would say that the file is absent.
+    await raises('SandboxError', () => sbx.files.exists('/etc/passwd'))
+  },
+  async a_call_resumes_a_paused_sandbox() {
+    const [sbx, path, text] = await pausedAtItsDeadline(true)
+    equal(await sbx.files.read(path), text, 'the file, read from a paused sandbox')
+    equal(await stateOf(sbx), 'running', 'the state after the read')
+  },
+  async a_call_resumes_nothing_without_leave() {
+    const [sbx, path, text] = await pausedAtItsDeadline(false)
+    await raises('SandboxError', () => sbx.files.read(path))
+    equal(await sbx.isRunning(), false, 'isRunning() of the paused sandbox')
+    equal(await stateOf(sbx), 'paused', 'the state after the calls')
+    const same = await Sandbox.connect(sbx.sandboxId, { timeoutMs: secs(120) })
+    equal(await same.files.read(path), text, 'the file after a connect')
+  },
   async a_pause_keeps_files_environment_and_processes() {
     const sbx = await create({ envs: { KEPT: 'kept' } })
     const [path, text] = [`/tmp/conformance-${hex(4)}`, hex(16)]
@@ -731,13 +813,18 @@ const CELLS_OWN = new Set([
   'volumes.a_volume_is_mounted_again_after_a_resume',
   'volumes.a_cached_volume_keeps_its_bounds_and_its_mapped_stores_through_a_pause',
   'volumes.a_hold_budget_past_its_bound',
-  'volumes.the_detail_names_the_volume_mounts',
+  'daemon.a_daemon_that_ends_is_replaced',
+  'daemon.a_daemon_that_hangs_is_replaced',
+  'daemon.a_daemon_nobody_talks_to_rests',
+  'daemon.a_daemon_that_ends_at_rest_is_replaced',
+  'daemon.a_ticket_ends_at_its_time',
+  'data_plane.files_carry_metadata',
 ])
 
 // What the Python suite has and this one neither has nor leaves to it, and the other way round.
 function drift() {
   const python = new Set()
-  for (const suite of ['control_plane', 'translation', 'data_plane', 'volumes']) {
+  for (const suite of ['control_plane', 'translation', 'data_plane', 'daemon', 'volumes']) {
     const text = readFileSync(join(HERE, '..', `test_${suite}.py`), 'utf8')
     for (const [, name] of text.matchAll(/^def case_(\w+)\(/gm)) python.add(`${suite}.${name}`)
   }
@@ -755,8 +842,8 @@ async function runCase({ needs, body }) {
   try {
     await body()
   } catch (error) {
-    verdict = error instanceof Skip ? 'skip' : 'FAIL'
-    detail = error instanceof Skip || error instanceof Failed ? error.message : `${error.constructor?.name}: ${error.message}`
+    verdict = 'FAIL'
+    detail = error instanceof Failed ? error.message : `${error.constructor?.name}: ${error.message}`
   }
   const unkilled = await reap()
   if (unkilled.length) {
@@ -767,6 +854,9 @@ async function runCase({ needs, body }) {
   return [verdict, detail.split(/\s+/).join(' ')]
 }
 
+alsoNeeds('control_plane.create_from_the_snapshot_template', 'snapshot')
+alsoNeeds('control_plane.an_archived_sandbox_is_paused', 'native-api', 'archive')
+alsoNeeds('translation.a_create_restores_a_ready_startup_snapshot', 'snapshot')
 const drifted = drift()
 if (drifted.length) refuse(`the two suites do not have the same cases: ${drifted.join(', ')}`)
 const at = process.argv.indexOf('--only')
@@ -781,4 +871,5 @@ for (const [name, body] of cases) {
 }
 const ran = counts.ok + counts.FAIL
 console.log(`e2b js conformance: ${counts.ok} of ${ran} cases passed (${counts.skip} skipped; e2b@${INSTALLED})`)
+if (only) console.log('partial run')
 process.exit(ran > 0 && counts.FAIL === 0 ? 0 : 1)

@@ -780,6 +780,8 @@ impl<D: Driver + 'static> Engine<D> {
             toolkits: remote.toolkits.clone(),
             // A publication carries no scratch disk: a restore of it names its own.
             scratch: None,
+            // Nor does it say what its memory holds of the SDK daemon.
+            envd: None,
             layout: crate::entry::capture::sealed_layout(&directory),
         };
         let sealing = record_checkpoint(core, *artifact_id, SNAPSHOT_KIND, &record, &operation)?;

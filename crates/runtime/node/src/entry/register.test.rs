@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use agentrun_artifact_format::{AgentVersion, FilesystemProfile, RootRole};
 use agentrun_domain::Size;
+use agentrun_error::{ErrorExt as _, InternalCode, StatusCode};
 use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest};
 use agentrun_image_builder::{EncodeOptions, EncodedImage, RemoteImage};
 use agentrun_node_store::NodeState;
@@ -114,7 +115,9 @@ pub(crate) fn kit(dir: &Path) -> GuestKit {
                 size_bytes: 2 * MIB,
             },
             agent_wire: AgentVersion { major: 1, minor: 3 },
+            envd: None,
         },
+        sdk: None,
         kernel: None,
         boot_args: "console=off".to_owned(),
         kernel_features: agentrun_vmm_driver::KernelFeatures::default(),
@@ -625,6 +628,106 @@ fn a_tools_drive_is_read_from_its_attestation_and_must_hash_to_it() {
     assert!(super::read_tools_drive(&drive, &LINUX).is_err());
     fs::remove_file(&manifest).unwrap();
     assert!(super::read_tools_drive(&drive, &LINUX).is_err());
+}
+
+/// A configured drive of `dir` named `name`, which holds the SDK daemon `release` where given.
+fn configured(dir: &Path, name: &str, release: Option<(&str, &str)>) -> super::ConfiguredDrive {
+    let path = dir.join(name);
+    let mut bytes = name.as_bytes().to_vec();
+    bytes.resize(2 << 20, 0);
+    fs::write(&path, &bytes).unwrap();
+    let mut text = drive_attestation(&sha256_hex(&bytes), None);
+    if let Some((version, commit)) = release {
+        text = text.replace(
+            "envd_sha256=none\n",
+            &format!(
+                "envd_sha256={}\nguest_envd=/run/agentrun-tools/bin/envd\nenvd_version={version}\n\
+                 envd_commit={commit}\n",
+                "e".repeat(64)
+            ),
+        );
+    }
+    fs::write(dir.join(format!("{name}.manifest")), text).unwrap();
+    super::read_tools_drive(&path, &LINUX).unwrap()
+}
+
+#[test]
+fn a_node_takes_each_of_its_two_drives_only_in_its_own_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let (version, commit) = crate::QUALIFIED_DAEMONS[0];
+    let plain = configured(dir.path(), "plain.erofs", None);
+    let sdk = configured(dir.path(), "sdk.erofs", Some((version, commit)));
+    plain.check_plain().unwrap();
+    sdk.check_sdk().unwrap();
+    // Each in the other's place is refused by its file's name, and so is an untested daemon.
+    let untested = configured(dir.path(), "new.erofs", Some(("0.5.99", commit)));
+    for (refused, file) in [
+        (sdk.check_plain(), "sdk.erofs"),
+        (plain.check_sdk(), "plain.erofs"),
+        (untested.check_sdk(), "new.erofs"),
+    ] {
+        let error = refused.unwrap_err().to_string();
+        assert!(error.contains(file), "{error}");
+    }
+}
+
+#[test]
+fn a_template_boots_the_drive_that_its_start_asks_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let sdk = configured(dir.path(), "sdk.erofs", Some(crate::QUALIFIED_DAEMONS[0]));
+    let registered = |sdk: Option<super::ConfiguredDrive>| {
+        let node = FakeNode::with(TemplateHooks::default(), |settings| {
+            settings.guest = Some(kit(&settings.system_dir).with_sdk(sdk));
+        });
+        let work = node.dir.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let manifest = overlay_root(&work, &work.join("origin"), 1, 0x41);
+        (node, manifest)
+    };
+    let asking = |node: &FakeNode, name: &str, manifest: &Path| {
+        let mut registration = registration(node, name, manifest.to_path_buf());
+        registration.start.as_mut().unwrap()["envd"] = serde_json::json!(true);
+        registration
+    };
+    let (node, manifest) = registered(Some(sdk.clone()));
+    let engine = node.engine();
+    engine
+        .register_template(&registration(&node, "plain", manifest.clone()))
+        .unwrap();
+    engine
+        .register_template(&asking(&node, "sdk", &manifest))
+        .unwrap();
+    let drive_of = |name: &str| node.assembly.resolve_template(name).unwrap().spec.tools;
+    assert_eq!(drive_of("sdk"), sdk.tools);
+    assert_eq!(drive_of("plain"), kit(node.dir.path()).tools);
+    // A template whose start asks for the daemon since then takes the other drive.
+    engine
+        .register_template(&asking(&node, "plain", &manifest))
+        .unwrap();
+    assert_eq!(drive_of("plain"), sdk.tools);
+    let id = sandbox();
+    let options = crate::StartOptions {
+        start: asking(&node, "sdk", &manifest).start,
+        ..crate::StartOptions::default()
+    };
+    engine
+        .create_with_options(node.template_request(id, "sdk"), options)
+        .unwrap();
+
+    // A node without the second drive holds no template that asks for it.
+    let (bare, manifest) = registered(None);
+    let error = bare
+        .engine()
+        .register_template(&asking(&bare, "sdk", &manifest))
+        .unwrap_err();
+    assert_eq!(
+        error.status_code(),
+        StatusCode::Internal(InternalCode::NodeInfeasible)
+    );
+    assert!(
+        error.to_string().contains("vmm.tools_drive_envd"),
+        "{error}"
+    );
 }
 
 #[test]

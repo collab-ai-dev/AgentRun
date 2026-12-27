@@ -121,7 +121,8 @@ pub use register::{
     read_tools_drive, sentry_boot_line, sentry_of,
 };
 pub use registered::{
-    PinnedTools, PoolPin, RegisteredRoot, RegisteredTemplate, read_reference, read_registered,
+    PinnedTools, PoolPin, RegisteredRoot, RegisteredTemplate, daemon_of, read_reference,
+    read_registered,
 };
 pub use relief::{FreeDisk, ReliefReport};
 pub use remote::{ARTIFACT_PLACEHOLDER, CarriedFile, RemoteCheckpoint, RemoteDisk};

@@ -163,6 +163,14 @@ pub enum EngineError {
         location: Location,
     },
 
+    #[snafu(display("the SDK cannot run a command in {sandbox}: {reason}"))]
+    SdkCommand {
+        sandbox: SandboxId,
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("sandbox {sandbox} cannot be captured: {reason}"))]
     NotCapturable {
         sandbox: SandboxId,
@@ -497,7 +505,8 @@ impl ErrorExt for EngineError {
             EngineError::GuestNotReady { .. } => I::GuestNotReady,
             EngineError::StartFailed { .. }
             | EngineError::EnvdNotReady { .. }
-            | EngineError::EnvdRefused { .. } => I::StartFailed,
+            | EngineError::EnvdRefused { .. }
+            | EngineError::SdkCommand { .. } => I::StartFailed,
             EngineError::SnapshotNotReady { .. } => {
                 return StatusCode::Public(PublicCode::SnapshotNotReady.answer());
             }
@@ -578,6 +587,9 @@ impl ErrorExt for EngineError {
             EngineError::EnvdNotReady { reason, .. } => {
                 Some(format!("the SDK daemon did not come up: {reason}"))
             }
+            EngineError::SdkCommand { reason, .. } => Some(format!(
+                "the SDK could run no command in the template: {reason}"
+            )),
             EngineError::Conflict { state, command, .. } => Some(format!(
                 "the sandbox is {} and refuses {command}",
                 state.short_name()

@@ -174,7 +174,12 @@ fill makes no progress for `template.build_fill_stall_secs` (600). Builds over o
 and waits until its readiness probe passes. The node waits for no service the probe does not cover
 ([contracts/api/templates.md](../contracts/api/templates.md)).
 
-   3. **Settle.** The agent runs the read-only commands of `template.startup_settle` (`ls -al /` by default, each within 5,000 ms), then
+   3. **The SDK's command, then settle.** Where the template's start sets `envd: true`, the node runs `/bin/bash -l -c true` through the SDK daemon
+as the SDK does, with the daemon's default user, within 10 s. One that does not end with 0 fails the build with what is wrong: the first of
+`/bin/sh`, `/bin/bash`, `/usr/bin/ionice` and `/usr/bin/nice` that the image lacks, else the daemon's own words (a default user the image does not
+know, a directory that does not exist; [contracts/e2b-facade.md](../contracts/e2b-facade.md#what-the-daemon-needs-from-an-image)). What the command
+read stays in the page cache the checkpoint keeps, so the first command of each sandbox finds the shell, its libraries and its profile in memory.
+Then the agent runs the read-only commands of `template.startup_settle` (`ls -al /` by default, each within 5,000 ms), then
 the node waits a fixed 3,000 ms. A settle command that the guest refuses, that fails or that runs past its time is logged and the
 build goes on (a sentry guest whose tenant has no root refuses these commands, which run as root); a command whose end the node did
 not see fails the build, because the checkpoint could hold it running. Measured (M-60): a restored agent's wait 4.2-7.4 ms to

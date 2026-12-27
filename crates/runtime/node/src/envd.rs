@@ -8,51 +8,59 @@
 //!   rollbacks), the launch the last start was keyed by, the epoch of the SDK route and its
 //!   phase. Its credential leaves the node only for the guest and the owner's SDK route: it
 //!   never prints.
-//! - A bring-up serves the metadata document, starts the daemon by name (which finds the one a
-//!   restored guest already runs), attaches to it, and posts `/init` until it answers `204`
-//!   within 10 s. The run is then `ready` at its next epoch, which opens the route.
-//! - Every initialization carries the sandbox's current defaults: the map a start delivered,
-//!   else the one the guest's agent holds (a restored guest's, a replaced daemon's). A live
-//!   update of the environment initializes a ready daemon again with the complete map, after the
+//! - A bring-up holds one session with the guest's agent: it serves the metadata document,
+//!   starts the daemon by name (which finds the one a restored guest already runs), and posts
+//!   `/init` until it answers `204` within 10 s, or until it ends. The run is then `ready` at its
+//!   next epoch, which opens the route, and the session goes on as the daemon's watch.
+//! - An initialization carries the sandbox's whole map of variables: the one a start delivered,
+//!   else the one the guest's agent holds. A daemon whose variables are not known gets no open
+//!   route. A live update initializes a ready daemon again with the complete map, after the
 //!   agent took it.
 //! - A create whose daemon does not come up fails. A restored run keeps its sandbox with the
 //!   route closed and leaves the replacement to the watch.
-//! - The watch holds a connection attached to each ready daemon on the agent link's runtime,
-//!   with no thread per daemon; the latest watch of a daemon speaks for it. A few workers take
-//!   what is due, each sandbox's by one worker at a time, so a guest that does not answer holds
-//!   one worker and the others serve the rest: on an exit a worker closes the route, waits for
-//!   the owner to drain it, starts one daemon, initializes it with the same credential and opens
-//!   the route again; a failure, or a daemon that exits within 10 s of its start, is retried
-//!   after 1 s, doubled up to 30 s, while the sandbox runs.
+//! - [`releases`] names the daemons this node was tested with, and admits a start that asks for
+//!   one.
+//! - [`watches`] holds what is due of the daemons, and [`replace`] does it.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use agentrun_guest_wire::boot::TOOLS_MOUNT;
+use agentrun_guest_wire::boot::{ENVD_PATH, SDK_CGROUP, TOOLS_MOUNT};
 use agentrun_guest_wire::operations::{
     ExecRequest, HttpLivenessProbe, Liveness, LivenessProbe, RestartPolicy, Supervision,
 };
-use agentrun_identity::{ExecutionGeneration, OperationId, SandboxId};
+use agentrun_identity::{ExecutionId, SandboxId};
 use agentrun_node_channel::net::v1 as wire;
-use agentrun_node_store::{NodeState, SandboxEntry, SandboxRecord, WriterUse};
+use agentrun_node_store::SandboxRecord;
 use agentrun_vmm_driver::Driver;
-use ahash::{AHashMap, AHashSet};
-use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{Core, Engine, section};
+use crate::engine::{Core, section};
 use crate::error::{EngineError, EnvdNotReadySnafu, EnvdRefusedSnafu, Result};
+use crate::metrics::{EnvdPart, EnvdStart, EnvdTimed, METRICS};
 use crate::subsystems::{
-    EnvdLaunch, EnvdWatchEnd, EnvironmentDelivery, EnvironmentMode, GuestAgent, GuestError,
-    GuestTarget,
+    EnvdInit, EnvdLaunch, EnvdSession, EnvironmentDelivery, GuestAgent, GuestEnvironment,
+    GuestError, GuestTarget, HttpAnswer,
 };
 
-/// The daemon's port in the guest.
-pub const SDK_PORT: u16 = 49_983;
+mod captured;
+mod command;
+mod releases;
+mod replace;
+mod watches;
 
-/// The name the daemon runs under: a restored guest's daemon is found by it.
-pub const ENVD_NAME: &str = "e2b-envd";
+pub use agentrun_guest_wire::boot::{ENVD_NAME, SDK_PORT};
+pub use captured::CapturedEnvd;
+pub(crate) use captured::still_up;
+pub use command::CommandAnswer;
+pub(crate) use command::{ANSWER_MAX, answer_of, check_command, start_request};
+pub(crate) use releases::admit;
+pub use releases::{QUALIFIED_DAEMONS, check_release};
+pub(crate) use replace::after_running;
+#[cfg(test)]
+pub use watches::DueKind;
+pub use watches::{EnvdWatches, WORKERS};
 
 /// The `PATH` the daemon starts with, which it gives the SDK's processes that name none.
 const BASE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -76,21 +84,7 @@ const INIT_RETRY: Duration = Duration::from_millis(100);
 const LAUNCH_BOUND: Duration = Duration::from_secs(5);
 
 /// How many starts one bring-up makes of a daemon that ends before its attach.
-const MAX_START_ATTEMPTS: u32 = 3;
-
-/// The first and the longest pause before a replacement is tried again.
-const RETRY_FIRST: Duration = Duration::from_secs(1);
-const RETRY_MAX: Duration = Duration::from_secs(30);
-
-/// A daemon that exits within this of its start is replaced only after a pause.
-const EARLY_EXIT: Duration = Duration::from_secs(10);
-
-/// How long a replacement waits for the owner to drain the closed route.
-const DRAIN_WAIT: Duration = Duration::from_secs(10);
-
-/// The workers that serve the daemons' dues: a replacement that waits on a guest that does not
-/// answer (up to the drain, a start and an initialization: about 25 s) holds one of them.
-pub const WORKERS: usize = 4;
+const MAX_START_ATTEMPTS: usize = 3;
 
 /// The bytes of a credential.
 const CREDENTIAL_BYTES: usize = 32;
@@ -196,6 +190,11 @@ impl fmt::Debug for EnvdRun {
     }
 }
 
+/// Whether a start in the template start's shape asks for the daemon (`envd: true`).
+pub(crate) fn asked(start: Option<&serde_json::Value>) -> bool {
+    start.and_then(|start| start.get("envd")) == Some(&serde_json::Value::Bool(true))
+}
+
 impl EnvdRun {
     /// The run a start in the template start's shape asks for: a fresh credential where it
     /// sets `envd: true`, with its user and directory; none otherwise.
@@ -203,12 +202,9 @@ impl EnvdRun {
         sandbox: SandboxId,
         start: Option<&serde_json::Value>,
     ) -> Result<Option<Self>> {
-        let Some(start) = start else {
+        let Some(start) = start.filter(|start| asked(Some(start))) else {
             return Ok(None);
         };
-        if start.get("envd").and_then(serde_json::Value::as_bool) != Some(true) {
-            return Ok(None);
-        }
         let text = |field: &str| {
             start
                 .get(field)
@@ -244,7 +240,8 @@ impl EnvdRun {
         }
     }
 
-    /// The run a row records; none for a row whose template runs no daemon.
+    /// The run a row records; none for a row whose template runs no daemon, or whose section
+    /// this build cannot read ([`sdk_route`] keeps the port of the latter closed).
     pub fn of(record: &SandboxRecord) -> Option<Self> {
         record.envd.as_ref()?.decode().ok()
     }
@@ -298,7 +295,14 @@ pub fn launch_request() -> ExecRequest {
         argv: vec![
             format!("{TOOLS_MOUNT}/bin/sh"),
             "-c".to_owned(),
-            format!("exec {TOOLS_MOUNT}/bin/envd -port {SDK_PORT} >/dev/null"),
+            // It moves itself into its cgroup first; where the guest's programs see none, it runs
+            // on. A cgroup root that is no cgroup file system keeps the daemon from managing any:
+            // it would write its own limits into the workload's group, which a resize of the guest
+            // then leaves behind, and run terminals outside of it.
+            format!(
+                "{{ echo $$ >{SDK_CGROUP}/cgroup.procs; }} 2>/dev/null; \
+                 exec {ENVD_PATH} -port {SDK_PORT} -cgroup-root {TOOLS_MOUNT} >/dev/null"
+            ),
         ],
         cwd: None,
         env: Some(BTreeMap::from([("PATH".to_owned(), BASE_PATH.to_owned())])),
@@ -323,8 +327,9 @@ pub fn launch_request() -> ExecRequest {
 }
 
 /// The body of the daemon's initialization: the credential, the template's user and directory,
-/// and the sandbox's defaults where the node knows them; never a timestamp, which the daemon
-/// would compare to the last it took and skip the whole initialization for if older.
+/// and the sandbox's whole map of variables, unless the daemon keeps the one it holds; never a
+/// timestamp, which the daemon would compare to the last it took and skip the whole
+/// initialization for if older.
 pub fn init_body(run: &EnvdRun, defaults: Option<&BTreeMap<String, String>>) -> String {
     let mut body = serde_json::Map::new();
     body.insert(
@@ -343,7 +348,8 @@ pub fn init_body(run: &EnvdRun, defaults: Option<&BTreeMap<String, String>>) -> 
             serde_json::Value::from(workdir.as_str()),
         );
     }
-    if let Some(defaults) = defaults.filter(|defaults| !defaults.is_empty()) {
+    // Sent even when empty: the daemon keeps the map it holds where the key is absent.
+    if let Some(defaults) = defaults {
         let vars = defaults
             .iter()
             .map(|(name, value)| (name.clone(), serde_json::Value::from(value.as_str())))
@@ -353,28 +359,29 @@ pub fn init_body(run: &EnvdRun, defaults: Option<&BTreeMap<String, String>>) -> 
     serde_json::Value::Object(body).to_string()
 }
 
-/// The key of a start of the run of `generation`: one per launch, so a retried exchange is
-/// answered as it was and the next launch starts afresh.
-fn launch_key(sandbox: SandboxId, generation: ExecutionGeneration, launch: u32) -> String {
-    format!("{sandbox}:{}:envd:{launch}", generation.0)
-}
-
-/// The key of the read of the guest's defaults a bring-up after `launch` makes.
-fn defaults_key(target: &GuestTarget, launch: u32) -> String {
-    format!(
-        "{}:defaults",
-        launch_key(
-            target.sandbox_id,
-            target.generation,
-            launch.saturating_add(1)
-        )
-    )
+/// The key of a start in the run `execution`: one per launch, so a retried exchange is answered
+/// as it was and the next launch starts afresh. No other run of the sandbox, on this node or on
+/// one before it, ever used it.
+fn launch_key(execution: ExecutionId, launch: u32) -> String {
+    format!("{execution}:envd:{launch}")
 }
 
 /// The SDK route a row's run gives its owner: open with the credential while the daemon is
-/// ready, closed otherwise; none for a row whose template runs no daemon.
+/// ready, closed otherwise; none for a row whose template runs no daemon. A section that cannot
+/// be read is a daemon all the same: its port stays closed, and is no port like the others.
 pub fn sdk_route(record: &SandboxRecord) -> Option<wire::SdkRoute> {
-    let run = EnvdRun::of(record)?;
+    let section = record.envd.as_ref()?;
+    let run: EnvdRun = match section.decode() {
+        Ok(run) => run,
+        Err(error) => {
+            tracing::warn!(%error, "a sandbox's SDK daemon is recorded in a form this build does not read: its route stays closed");
+            return Some(wire::SdkRoute {
+                port: u32::from(SDK_PORT),
+                epoch: 0,
+                credential: None,
+            });
+        }
+    };
     Some(wire::SdkRoute {
         port: u32::from(run.port),
         epoch: run.epoch,
@@ -382,425 +389,359 @@ pub fn sdk_route(record: &SandboxRecord) -> Option<wire::SdkRoute> {
     })
 }
 
-/// Brings up the daemon of `run` in the guest `target` names, before `deadline`: the metadata
-/// document served, the daemon started or found by name, then initialized. On success the run
-/// is ready at its next epoch; on failure it is as it was but for the launches it took.
+/// The variables a bring-up initializes the daemon with.
+#[derive(Clone, Copy, Debug)]
+pub enum Defaults<'a> {
+    /// The whole map the start delivered to the guest.
+    Given(&'a BTreeMap<String, String>),
+    /// The map the guest's agent holds, read once the daemon runs.
+    Held {
+        /// The execution of a daemon that holds this map already: it came out of one memory with
+        /// the agent, had missed nothing, and no start delivered anything since. Where the start
+        /// finds this one running, nothing is read or sent.
+        complete: Option<u64>,
+    },
+}
+
+/// What a bring-up is asked for.
+#[derive(Clone, Copy, Debug)]
+pub struct BringUp<'a> {
+    /// The template the run started from, as the metadata document names it.
+    pub template: &'a str,
+    /// The variables.
+    pub defaults: Defaults<'a>,
+    /// What it is brought up for.
+    pub start: EnvdStart,
+    /// Whether no start of this run was ever asked before. The agent may answer any other start
+    /// from its memory.
+    pub fresh: bool,
+    /// When it is given up.
+    pub deadline: Instant,
+}
+
+impl BringUp<'_> {
+    /// Records the time since `from` as `phase` of this bring-up.
+    fn timed(&self, phase: EnvdPart, from: Instant) {
+        let start = self.start;
+        METRICS
+            .envd_phase_seconds
+            .with(EnvdTimed { phase, start })
+            .observe_duration(from.elapsed());
+    }
+}
+
+/// A daemon that a bring-up left ready.
+pub struct Up {
+    /// The session that watches it from its start on.
+    pub session: Box<dyn EnvdSession>,
+    /// The epoch and the revision of the variables that were read for it.
+    pub given: Option<(String, u64)>,
+}
+
+impl fmt::Debug for Up {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Up")
+            .field("given", &self.given)
+            .finish_non_exhaustive()
+    }
+}
+
+fn not_ready(sandbox: SandboxId, reason: String) -> EngineError {
+    EnvdNotReadySnafu { sandbox, reason }.build()
+}
+
+/// The time left until `deadline`, of at most `most`; an error once none is.
+fn left(sandbox: SandboxId, deadline: Instant, most: Duration) -> Result<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now()).min(most);
+    if left.is_zero() {
+        return Err(not_ready(sandbox, "its time is over".to_owned()));
+    }
+    Ok(left)
+}
+
+/// Brings up the daemon of `run` in the guest `target` names: the metadata document served, the
+/// daemon started or found by name, then initialized. On success the run is ready at its next
+/// epoch; on failure it is as it was but for the launches it took. A session that breaks on the
+/// way is opened once more, and the start asked again under its key: the agent remembers it.
 pub fn bring_up(
     guest: &dyn GuestAgent,
     target: &GuestTarget,
     run: &mut EnvdRun,
-    template: &str,
-    defaults: Option<&BTreeMap<String, String>>,
-    deadline: Instant,
-) -> Result<()> {
+    ask: &BringUp<'_>,
+) -> Result<Up> {
     let sandbox = target.sandbox_id;
-    let document = metadata_document(&sandbox.to_string(), template, &run.credential);
+    let failed = |what: &str, error: GuestError| not_ready(sandbox, format!("{what}: {error}"));
+    let open = || -> Result<Box<dyn EnvdSession>> {
+        guest
+            .open_envd(target, left(sandbox, ask.deadline, LAUNCH_BOUND)?)
+            .map_err(|error| failed("its session", error))
+    };
+    let document = metadata_document(&sandbox.to_string(), ask.template, &run.credential);
     let request = launch_request();
-    let first = run.launch.saturating_add(1);
-    let mut found = None;
-    for launch in first..first.saturating_add(MAX_START_ATTEMPTS) {
-        let bound = deadline
-            .saturating_duration_since(Instant::now())
-            .min(LAUNCH_BOUND);
-        if bound.is_zero() {
-            break;
-        }
-        let key = launch_key(sandbox, target.generation, launch);
+    let mut session = open()?;
+    let mut broken = false;
+    let mut again = !ask.fresh;
+    let mut launch = run.launch.saturating_add(1);
+    let mut ended = Vec::new();
+    while ended.len() < MAX_START_ATTEMPTS {
         run.launch = launch;
-        match guest.launch_envd(target, &key, &document, &request, bound) {
-            Ok(EnvdLaunch::Running(execution)) => {
-                found = Some(execution);
-                break;
+        METRICS.envd_starts_total.inc();
+        let asked = Instant::now();
+        let launched = session.launch(
+            &launch_key(target.execution_id, launch),
+            again,
+            &document,
+            &request,
+            left(sandbox, ask.deadline, LAUNCH_BOUND)?,
+        );
+        let said = match launched {
+            Ok(EnvdLaunch::Running { execution, started }) => {
+                ask.timed(EnvdPart::Launch, asked);
+                run.execution = Some(execution);
+                let found = (!started).then_some(execution);
+                let variables = variables_of(session.as_mut(), sandbox, found, ask)?;
+                let body = init_body(run, variables.map(ask.defaults));
+                let posted = Instant::now();
+                match initialize(session.as_mut(), sandbox, run.port, &body, ask.deadline)? {
+                    EnvdInit::Answered(_) => {
+                        ask.timed(EnvdPart::Init, posted);
+                        run.phase = EnvdPhase::Ready;
+                        run.epoch = run.epoch.saturating_add(1);
+                        return Ok(Up {
+                            session,
+                            given: variables.version(),
+                        });
+                    }
+                    EnvdInit::Ended(said) => Some(said),
+                    EnvdInit::Lost => None,
+                }
             }
             // Ended a moment after the agent answered: the next launch starts it again.
-            Ok(EnvdLaunch::Ended) => {}
-            Err(error) => {
-                return EnvdNotReadySnafu {
-                    sandbox,
-                    reason: format!("its start: {error}"),
-                }
-                .fail();
+            Ok(EnvdLaunch::Ended) => Some(String::new()),
+            Err(GuestError::Unanswered { reason }) if broken => {
+                return Err(not_ready(sandbox, format!("its start: {reason}")));
+            }
+            Err(GuestError::Unanswered { .. }) => None,
+            Err(error) => return Err(failed("its start", error)),
+        };
+        match said {
+            Some(said) => {
+                ended.push(said);
+                launch = launch.saturating_add(1);
+                again = !ask.fresh;
+            }
+            None if broken => {
+                return Err(not_ready(sandbox, "its session broke twice".to_owned()));
+            }
+            None => {
+                broken = true;
+                again = true;
+                session = open()?;
             }
         }
     }
-    let Some(execution) = found else {
-        return EnvdNotReadySnafu {
-            sandbox,
-            reason: format!("no daemon stayed up through {MAX_START_ATTEMPTS} starts"),
-        }
-        .fail();
-    };
-    run.execution = Some(execution);
-    initialize(guest, target, run, defaults, deadline)?;
-    run.phase = EnvdPhase::Ready;
-    run.epoch = run.epoch.saturating_add(1);
-    Ok(())
+    let said = ended.into_iter().rfind(|said| !said.trim().is_empty());
+    Err(not_ready(
+        sandbox,
+        match said {
+            Some(said) => format!(
+                "no daemon stayed up through {MAX_START_ATTEMPTS} starts; the last said: {}",
+                said.trim()
+            ),
+            None => format!("no daemon stayed up through {MAX_START_ATTEMPTS} starts"),
+        },
+    ))
 }
 
-/// Posts the run's initialization until the daemon answers `204`, for up to 10 s within
-/// `deadline`. Another status fails at once, with the status and the start of the body.
+/// The variables of one initialization.
+enum Variables {
+    /// The map the start delivered.
+    Given,
+    /// The map the guest's agent holds.
+    Read(GuestEnvironment),
+    /// None are sent: the daemon keeps its own.
+    Kept,
+}
+
+impl Variables {
+    fn map<'a>(&'a self, defaults: Defaults<'a>) -> Option<&'a BTreeMap<String, String>> {
+        match (self, defaults) {
+            (Variables::Read(held), _) => Some(&held.entries),
+            (Variables::Given, Defaults::Given(map)) => Some(map),
+            _ => None,
+        }
+    }
+
+    fn version(self) -> Option<(String, u64)> {
+        match self {
+            Variables::Read(held) => Some((held.epoch, held.revision)),
+            _ => None,
+        }
+    }
+}
+
+/// The variables to initialize the daemon of `session` with, whose execution is `found` where
+/// the guest already ran it; an error where nobody can say whether what it holds is right.
+fn variables_of(
+    session: &mut dyn EnvdSession,
+    sandbox: SandboxId,
+    found: Option<u64>,
+    ask: &BringUp<'_>,
+) -> Result<Variables> {
+    let Defaults::Held { complete } = ask.defaults else {
+        return Ok(Variables::Given);
+    };
+    if found.is_some() && found == complete {
+        return Ok(Variables::Kept);
+    }
+    let asked = Instant::now();
+    session
+        .environment(left(sandbox, ask.deadline, LAUNCH_BOUND)?)
+        .inspect(|_| ask.timed(EnvdPart::Defaults, asked))
+        .map(Variables::Read)
+        .map_err(|error| {
+            not_ready(
+                sandbox,
+                format!("the guest's variables were not read for it: {error}"),
+            )
+        })
+}
+
+/// Posts `body` until the daemon answers it with `204`, for up to 10 s within `deadline`: then
+/// the answer, or how the wait for one ended. Another status fails at once, with the status and
+/// the start of the body.
 fn initialize(
-    guest: &dyn GuestAgent,
-    target: &GuestTarget,
-    run: &EnvdRun,
-    defaults: Option<&BTreeMap<String, String>>,
+    session: &mut dyn EnvdSession,
+    sandbox: SandboxId,
+    port: u16,
+    body: &str,
     deadline: Instant,
-) -> Result<()> {
-    let sandbox = target.sandbox_id;
-    let body = init_body(run, defaults);
+) -> Result<EnvdInit> {
+    initialize_until(sandbox, deadline, |bound| {
+        session.initialize(port, body, bound)
+    })
+}
+
+fn initialize_until(
+    sandbox: SandboxId,
+    deadline: Instant,
+    mut post: impl FnMut(Duration) -> std::result::Result<EnvdInit, GuestError>,
+) -> Result<EnvdInit> {
     let until = deadline.min(Instant::now() + INIT_BUDGET);
     let mut last = String::from("no try ran");
     loop {
         let bound = until.saturating_duration_since(Instant::now());
         if bound.is_zero() {
-            return EnvdNotReadySnafu {
+            return Err(not_ready(
                 sandbox,
-                reason: format!("its initialization was not answered in time: {last}"),
-            }
-            .fail();
+                format!("its initialization was not answered in time: {last}"),
+            ));
         }
-        match guest.initialize_envd(target, run.port, &body, bound) {
-            Ok(answer) if answer.status == 204 => return Ok(()),
-            Ok(answer) => {
+        METRICS.envd_init_tries_total.inc();
+        match post(bound) {
+            Ok(EnvdInit::Answered(HttpAnswer { status, excerpt })) if status != 204 => {
                 return EnvdRefusedSnafu {
                     sandbox,
-                    status: answer.status,
-                    excerpt: answer.excerpt,
+                    status,
+                    excerpt,
                 }
                 .fail();
             }
-            Err(
-                error @ (GuestError::Disqualified { .. }
-                | GuestError::Cancelled
-                | GuestError::Unsupported { .. }),
-            ) => {
-                return EnvdNotReadySnafu {
-                    sandbox,
-                    reason: format!("its initialization: {error}"),
-                }
-                .fail();
+            Ok(answered) => return Ok(answered),
+            Err(GuestError::Unanswered { reason }) => {
+                last = reason;
+                std::thread::sleep(INIT_RETRY.min(until.saturating_duration_since(Instant::now())));
             }
             Err(error) => {
-                last = error.to_string();
-                std::thread::sleep(INIT_RETRY.min(until.saturating_duration_since(Instant::now())));
+                return Err(not_ready(sandbox, format!("its initialization: {error}")));
             }
         }
     }
 }
 
-/// The sandbox's defaults as the guest's agent holds them: its whole map, read under `key`
-/// before `deadline`. None where the agent does not answer: the daemon is then initialized
-/// with none, as a template with no defaults is.
-pub(crate) fn guest_defaults(
+/// Initializes a daemon that runs with `defaults`, the whole map it is to hold.
+fn initialize_running(
     guest: &dyn GuestAgent,
     target: &GuestTarget,
-    key: &str,
+    run: &EnvdRun,
+    defaults: &BTreeMap<String, String>,
     deadline: Instant,
-) -> Option<BTreeMap<String, String>> {
-    let read = guest.set_environment(
-        target,
-        key,
-        &EnvironmentDelivery {
-            mode: EnvironmentMode::Read,
-            entries: BTreeMap::new(),
-            epoch: None,
-            revision: None,
-            reader_gid: None,
-        },
-        deadline,
-    );
-    match read {
-        Ok(held) => Some(held.entries),
-        Err(error) => {
-            tracing::debug!(sandbox = %target.sandbox_id, %error, "the guest's defaults were not read for its SDK daemon");
-            None
-        }
-    }
+) -> Result<()> {
+    let body = init_body(run, Some(defaults));
+    initialize_until(target.sandbox_id, deadline, |bound| {
+        guest
+            .initialize_envd(target, run.port, &body, bound)
+            .map(EnvdInit::Answered)
+    })?;
+    Ok(())
+}
+
+/// Reads the guest's variables and initializes the daemon of `run`, which runs, with them;
+/// answers their epoch and their revision.
+fn initialize_again(
+    guest: &dyn GuestAgent,
+    target: &GuestTarget,
+    run: &EnvdRun,
+    deadline: Instant,
+) -> Result<(String, u64)> {
+    // A key of its own for each read: the agent answers a repeated one from its memory, with the
+    // map of then.
+    let key = format!("envd:read:{}", agentrun_identity::OperationId::new_create());
+    let held = guest
+        .set_environment(
+            target,
+            &key,
+            &EnvironmentDelivery::read(),
+            deadline.min(Instant::now() + LAUNCH_BOUND),
+        )
+        .map_err(|error| {
+            not_ready(
+                target.sandbox_id,
+                format!("the guest's variables were not read for it: {error}"),
+            )
+        })?;
+    initialize_running(guest, target, run, &held.entries, deadline)?;
+    Ok((held.epoch, held.revision))
+}
+
+/// What became of an environment update at the sandbox's SDK daemon.
+#[derive(Debug)]
+pub(crate) enum Delivery {
+    /// The sandbox runs none.
+    NoDaemon,
+    /// Its route is closed: the daemon that opens it takes the whole map first.
+    Pending,
+    /// The ready daemon took it.
+    Taken,
+    /// The ready daemon did not take it.
+    Refused(Box<EngineError>),
 }
 
 /// Initializes the ready daemon of `record`'s run again with `defaults`, the complete map the
-/// agent holds, before `deadline`: none where no daemon of the run is ready (a replacement
-/// initializes it with the map it then reads).
+/// agent holds, before `deadline`.
 pub(crate) fn deliver_defaults(
     guest: &dyn GuestAgent,
     target: &GuestTarget,
     record: &SandboxRecord,
     defaults: &BTreeMap<String, String>,
     deadline: Instant,
-) -> Option<Result<()>> {
-    let run = EnvdRun::of(record).filter(EnvdRun::is_ready)?;
-    Some(initialize(guest, target, &run, Some(defaults), deadline))
+) -> Delivery {
+    if record.envd.is_none() {
+        return Delivery::NoDaemon;
+    }
+    let Some(run) = EnvdRun::of(record).filter(EnvdRun::is_ready) else {
+        return Delivery::Pending;
+    };
+    match initialize_running(guest, target, &run, defaults, deadline) {
+        Ok(()) => Delivery::Taken,
+        Err(error) => Delivery::Refused(Box::new(error)),
+    }
 }
 
 /// The run of `record` with its route closed and its daemon due for a replacement: what a
 /// daemon that did not take the defaults its sandbox was given leaves.
 pub(crate) fn closed_run(record: &SandboxRecord) -> Option<EnvdRun> {
     EnvdRun::of(record).map(|run| run.closed())
-}
-
-/// Why a daemon is due for the worker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DueKind {
-    /// A ready daemon has no watch: attach one.
-    Watch,
-    /// The daemon ended, or did not come up: replace it.
-    Replace,
-}
-
-/// A daemon the worker is due to look at.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Due {
-    /// The sandbox.
-    pub sandbox: SandboxId,
-    /// The run the daemon belongs to.
-    pub generation: ExecutionGeneration,
-    /// What is due.
-    pub kind: DueKind,
-    /// When.
-    pub at: Instant,
-}
-
-#[derive(Debug, Default)]
-struct Watched {
-    /// What is due, by sandbox: one at a time, the latest run's.
-    due: AHashMap<SandboxId, Due>,
-    /// Each sandbox's pause before its next replacement, and when its daemon last became ready.
-    backoff: AHashMap<SandboxId, (ExecutionGeneration, Duration, Option<Instant>)>,
-    /// Each sandbox's latest watch: its run and its number. The end of an earlier watch of the
-    /// same daemon says nothing more.
-    watching: AHashMap<SandboxId, (ExecutionGeneration, u64)>,
-    /// The number of the last watch.
-    watches: u64,
-    /// The sandboxes a worker serves now: no other worker takes one of theirs meanwhile.
-    serving: AHashSet<SandboxId>,
-    stopped: bool,
-}
-
-/// The daemons the node watches and what is due of them; a few workers take it.
-#[derive(Debug, Default)]
-pub struct EnvdWatches {
-    state: Mutex<Watched>,
-    wake: Condvar,
-}
-
-/// A due a worker serves, given back when dropped: its sandbox's next due may then be taken.
-#[derive(Debug)]
-pub struct Serving<'a> {
-    watches: &'a EnvdWatches,
-    /// What is due.
-    pub due: Due,
-}
-
-impl Drop for Serving<'_> {
-    fn drop(&mut self) {
-        self.watches.state.lock().serving.remove(&self.due.sandbox);
-        self.watches.wake.notify_all();
-    }
-}
-
-impl EnvdWatches {
-    /// No daemon watched.
-    pub fn new() -> Self {
-        EnvdWatches::default()
-    }
-
-    fn schedule(
-        &self,
-        sandbox: SandboxId,
-        generation: ExecutionGeneration,
-        kind: DueKind,
-        after: Duration,
-    ) {
-        let mut state = self.state.lock();
-        if state.stopped {
-            return;
-        }
-        // A later run's due stands over an earlier run's.
-        if state
-            .due
-            .get(&sandbox)
-            .is_some_and(|due| due.generation.0 > generation.0)
-        {
-            return;
-        }
-        let at = Instant::now() + after;
-        state.due.insert(
-            sandbox,
-            Due {
-                sandbox,
-                generation,
-                kind,
-                at,
-            },
-        );
-        drop(state);
-        self.wake.notify_one();
-    }
-
-    /// The daemon of `generation` became ready: a watch is due now, and its next exit is paused
-    /// for only if it comes within 10 s.
-    pub fn ready(&self, sandbox: SandboxId, generation: ExecutionGeneration) {
-        {
-            let mut state = self.state.lock();
-            let entry = state
-                .backoff
-                .entry(sandbox)
-                .or_insert((generation, RETRY_FIRST, None));
-            if entry.0 != generation {
-                *entry = (generation, RETRY_FIRST, None);
-            }
-            entry.2 = Some(Instant::now());
-        }
-        self.schedule(sandbox, generation, DueKind::Watch, Duration::ZERO);
-    }
-
-    /// A watch of the daemon of `generation` begins: its number, which its end names. It stands
-    /// over every earlier watch of the sandbox, whose end is then forgotten.
-    pub fn watching(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> u64 {
-        let mut state = self.state.lock();
-        state.watches = state.watches.wrapping_add(1);
-        let watch = state.watches;
-        state.watching.insert(sandbox, (generation, watch));
-        watch
-    }
-
-    /// The watch numbered `watch` ended: an exit is replaced (after a pause where the daemon
-    /// lived less than 10 s), a lost connection is attached again after a pause. The end of a
-    /// watch a later one stands over is forgotten.
-    pub fn ended(
-        &self,
-        sandbox: SandboxId,
-        generation: ExecutionGeneration,
-        watch: u64,
-        end: EnvdWatchEnd,
-    ) {
-        let pause = {
-            let mut state = self.state.lock();
-            if state.watching.get(&sandbox) != Some(&(generation, watch)) {
-                return;
-            }
-            state.watching.remove(&sandbox);
-            if end == EnvdWatchEnd::Lost {
-                RETRY_FIRST
-            } else {
-                let entry = state
-                    .backoff
-                    .entry(sandbox)
-                    .or_insert((generation, RETRY_FIRST, None));
-                if entry.0 != generation {
-                    *entry = (generation, RETRY_FIRST, None);
-                }
-                match entry.2 {
-                    Some(ready) if ready.elapsed() < EARLY_EXIT => {
-                        let pause = entry.1;
-                        entry.1 = (entry.1 * 2).min(RETRY_MAX);
-                        pause
-                    }
-                    _ => {
-                        entry.1 = RETRY_FIRST;
-                        Duration::ZERO
-                    }
-                }
-            }
-        };
-        let kind = match end {
-            EnvdWatchEnd::Exited => DueKind::Replace,
-            EnvdWatchEnd::Lost => DueKind::Watch,
-        };
-        self.schedule(sandbox, generation, kind, pause);
-    }
-
-    /// A replacement, or a watch, failed: it is tried again after the pause, which doubles up
-    /// to 30 s.
-    pub fn failed(&self, sandbox: SandboxId, generation: ExecutionGeneration, kind: DueKind) {
-        let pause = {
-            let mut state = self.state.lock();
-            let entry = state
-                .backoff
-                .entry(sandbox)
-                .or_insert((generation, RETRY_FIRST, None));
-            if entry.0 != generation {
-                *entry = (generation, RETRY_FIRST, None);
-            }
-            let pause = entry.1;
-            entry.1 = (entry.1 * 2).min(RETRY_MAX);
-            pause
-        };
-        self.schedule(sandbox, generation, kind, pause);
-    }
-
-    /// Forgets the sandbox's run of `generation`: it ended, paused or moved on.
-    pub fn forget(&self, sandbox: SandboxId, generation: ExecutionGeneration) {
-        let mut state = self.state.lock();
-        if state
-            .due
-            .get(&sandbox)
-            .is_some_and(|due| due.generation == generation)
-        {
-            state.due.remove(&sandbox);
-        }
-        if state
-            .backoff
-            .get(&sandbox)
-            .is_some_and(|entry| entry.0 == generation)
-        {
-            state.backoff.remove(&sandbox);
-        }
-        if state
-            .watching
-            .get(&sandbox)
-            .is_some_and(|watch| watch.0 == generation)
-        {
-            state.watching.remove(&sandbox);
-        }
-    }
-
-    /// What is due of the sandbox, if anything.
-    #[cfg(test)]
-    pub fn due_of(&self, sandbox: &SandboxId) -> Option<Due> {
-        self.state.lock().due.get(sandbox).copied()
-    }
-
-    /// Takes the next due whose time came of a sandbox no worker serves, waiting up to `wait`;
-    /// none once stopped. The sandbox is served until the answer is dropped.
-    pub fn next(&self, wait: Duration) -> Option<Serving<'_>> {
-        let until = Instant::now() + wait;
-        let mut state = self.state.lock();
-        loop {
-            if state.stopped {
-                return None;
-            }
-            let now = Instant::now();
-            let ripe = state
-                .due
-                .values()
-                .filter(|due| due.at <= now && !state.serving.contains(&due.sandbox))
-                .min_by_key(|due| due.at)
-                .copied();
-            if let Some(due) = ripe {
-                state.due.remove(&due.sandbox);
-                state.serving.insert(due.sandbox);
-                return Some(Serving { watches: self, due });
-            }
-            if now >= until {
-                return None;
-            }
-            let wake = state
-                .due
-                .values()
-                .filter(|due| !state.serving.contains(&due.sandbox))
-                .map(|due| due.at)
-                .min()
-                .map_or(until, |at| at.min(until));
-            self.wake.wait_until(&mut state, wake);
-        }
-    }
-
-    /// Stops the workers: nothing more is due.
-    pub fn stop(&self) {
-        self.state.lock().stopped = true;
-        self.wake.notify_all();
-    }
 }
 
 /// The lowercase hexadecimal text of `bytes`.
@@ -820,8 +761,48 @@ fn template_of(record: &SandboxRecord) -> &str {
 }
 
 /// The bound of a bring-up the node makes outside a create: a start and its initialization.
-fn replacement_deadline() -> Instant {
+pub(crate) fn replacement_deadline() -> Instant {
     Instant::now() + LAUNCH_BOUND + INIT_BUDGET
+}
+
+/// What a start's bring-up leaves for its running commit: the run the row records and, where its
+/// daemon came up, the session it is watched on.
+pub(crate) struct Brought {
+    /// The run.
+    pub run: EnvdRun,
+    /// The session.
+    pub session: Option<Box<dyn EnvdSession>>,
+}
+
+/// Runs `application` and, on a thread of its own beside it, `daemon`: the two need nothing of
+/// each other, so the start takes as long as the slower one. An application that fails ends its
+/// VM before it returns: the daemon's exchanges with the guest break then, and its error is not
+/// heard. Without a thread the two run one after the other.
+pub(crate) fn beside<A, E, B: Send>(
+    daemon: impl FnOnce() -> Option<B> + Send,
+    application: impl FnOnce() -> std::result::Result<A, E>,
+) -> std::result::Result<(A, Option<B>), E> {
+    let waiting = parking_lot::Mutex::new(Some(daemon));
+    let bring_up = || {
+        let daemon = waiting.lock().take();
+        daemon.and_then(|daemon| daemon())
+    };
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new()
+            .name("envd-start".to_owned())
+            .spawn_scoped(scope, bring_up);
+        let applied = application()?;
+        let brought = match thread {
+            Ok(thread) => thread
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            Err(error) => {
+                tracing::debug!(%error, "no thread to bring the SDK daemon up beside the application");
+                bring_up()
+            }
+        };
+        Ok((applied, brought))
+    })
 }
 
 /// Brings up the daemon of a restored run (a resume, a rollback, a boot over a checkpoint's
@@ -832,229 +813,34 @@ pub(crate) fn bring_up_restored<D: Driver + 'static>(
     target: &GuestTarget,
     record: &SandboxRecord,
     defaults: Option<&BTreeMap<String, String>>,
-) -> Option<EnvdRun> {
+    deadline: Instant,
+) -> Option<Brought> {
     let mut run = EnvdRun::of(record)?;
     let before = run.clone();
-    let deadline = replacement_deadline();
-    // A restored guest's defaults are the map its memory kept, which its agent holds.
-    let read;
-    let defaults = match defaults {
-        Some(defaults) => Some(defaults),
-        None => {
-            read = guest_defaults(
-                core.guest.as_ref(),
-                target,
-                &defaults_key(target, run.launch),
-                deadline,
-            );
-            read.as_ref()
-        }
-    };
-    match bring_up(
-        core.guest.as_ref(),
-        target,
-        &mut run,
-        template_of(record),
-        defaults,
+    let ask = BringUp {
+        template: template_of(record),
+        // A restored guest's defaults are the map its memory kept, which its agent holds.
+        defaults: defaults.map_or(Defaults::Held { complete: None }, Defaults::Given),
+        start: EnvdStart::Resume,
+        // A recovery may finish a restore whose bring-up another process began.
+        fresh: false,
         deadline,
-    ) {
-        Ok(()) => Some(run),
-        Err(error) => {
-            tracing::warn!(sandbox = %target.sandbox_id, %error, "a restored run's SDK daemon did not come up: its route stays closed");
-            Some(before.kept_after(&run))
-        }
-    }
-}
-
-/// After a running commit of `entry`: a ready daemon is watched, a closed one is replaced.
-pub(crate) fn after_running<D: Driver + 'static>(core: &Core<D>, entry: &SandboxEntry) {
-    let Some(run) = EnvdRun::of(&entry.record) else {
-        return;
     };
-    let generation = entry.record.execution_generation;
-    if run.is_ready() {
-        core.envd.ready(entry.sandbox_id, generation);
-    } else {
-        core.envd
-            .failed(entry.sandbox_id, generation, DueKind::Replace);
-    }
-}
-
-impl<D: Driver + 'static> Engine<D> {
-    /// Takes the next daemon due, waiting up to `wait`, and serves it; answers whether one was.
-    pub(crate) fn serve_envd(&self, wait: Duration) -> bool {
-        match self.core.envd.next(wait) {
-            // The sandbox is served until its due is given back, when this ends.
-            Some(serving) => {
-                self.envd_due(serving.due);
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Makes due a watch of every ready daemon of a running row: a restart of the control
-    /// process held none.
-    pub(crate) fn watch_envd_rows(&self) {
-        for entry in self.core.store.live_rows() {
-            if entry.state == NodeState::Running {
-                after_running(&self.core, &entry);
-            }
-        }
-    }
-
-    /// Serves one due daemon: a watch attached, or a replacement run.
-    fn envd_due(&self, due: Due) {
-        let core = &self.core;
-        let sandbox = due.sandbox;
-        let Some((entry, target, run)) = self.envd_target(&due) else {
-            core.envd.forget(sandbox, due.generation);
-            return;
-        };
-        if due.kind == DueKind::Watch && run.is_ready() {
-            let Some(execution) = run.execution else {
-                core.envd.failed(sandbox, due.generation, DueKind::Replace);
-                return;
-            };
-            let watches = std::sync::Arc::clone(&core.envd);
-            let generation = due.generation;
-            let watch = watches.watching(sandbox, generation);
-            let ended = Box::new(move |end| watches.ended(sandbox, generation, watch, end));
-            if let Err(error) = core.guest.watch_envd(&target, execution, ended) {
-                tracing::debug!(%sandbox, %error, "the SDK daemon's watch did not attach");
-                core.envd.failed(sandbox, due.generation, DueKind::Watch);
-            }
-            return;
-        }
-        // Close the route where it is open, and let the owner drain it.
-        let closed = if run.is_ready() {
-            let closed = run.closed();
-            match self.commit_envd(&entry, &run, &closed, false) {
-                Ok(true) => {}
-                Ok(false) => {
-                    core.envd.forget(sandbox, due.generation);
-                    return;
-                }
-                Err(error) => {
-                    tracing::warn!(%sandbox, %error, "the SDK route was not closed");
-                    core.envd.failed(sandbox, due.generation, DueKind::Replace);
-                    return;
-                }
-            }
-            if !core
-                .sessions
-                .sdk_drained(sandbox, closed.epoch, Instant::now() + DRAIN_WAIT)
-            {
-                tracing::debug!(%sandbox, "the SDK route's drain was not acknowledged in time");
-            }
-            closed
-        } else {
-            run
-        };
-        let mut next = closed.clone();
-        let deadline = replacement_deadline();
-        // The replacement takes the defaults the guest holds now: every revision delivered to
-        // the agent, a live update's included.
-        let defaults = guest_defaults(
-            core.guest.as_ref(),
-            &target,
-            &defaults_key(&target, next.launch),
-            deadline,
-        );
-        let brought = bring_up(
-            core.guest.as_ref(),
-            &target,
-            &mut next,
-            template_of(&entry.record),
-            defaults.as_ref(),
-            deadline,
-        );
-        let Some(entry) = core.row(&sandbox) else {
-            core.envd.forget(sandbox, due.generation);
-            return;
-        };
-        match brought {
-            Ok(()) => match self.commit_envd(&entry, &closed, &next, defaults.is_some()) {
-                Ok(true) => core.envd.ready(sandbox, due.generation),
-                Ok(false) => core.envd.forget(sandbox, due.generation),
-                Err(error) => {
-                    tracing::warn!(%sandbox, %error, "a ready SDK daemon was not recorded");
-                    core.envd.failed(sandbox, due.generation, DueKind::Replace);
-                }
+    Some(
+        match bring_up(core.guest.as_ref(), target, &mut run, &ask) {
+            Ok(up) => Brought {
+                run,
+                session: Some(up.session),
             },
             Err(error) => {
-                tracing::warn!(%sandbox, %error, "the SDK daemon was not replaced: its route stays closed");
-                let kept = closed.kept_after(&next);
-                if kept != closed {
-                    let _ = self.commit_envd(&entry, &closed, &kept, false);
+                tracing::warn!(sandbox = %target.sandbox_id, %error, "a restored run's SDK daemon did not come up: its route stays closed");
+                Brought {
+                    run: before.kept_after(&run),
+                    session: None,
                 }
-                core.envd.failed(sandbox, due.generation, DueKind::Replace);
             }
-        }
-    }
-
-    /// The row, guest and run a due daemon belongs to, while its run is the one that runs.
-    fn envd_target(
-        &self,
-        due: &Due,
-    ) -> Option<(std::sync::Arc<SandboxEntry>, GuestTarget, EnvdRun)> {
-        let core = &self.core;
-        let entry = core.row(&due.sandbox)?;
-        if entry.state != NodeState::Running || entry.record.execution_generation != due.generation
-        {
-            return None;
-        }
-        let run = EnvdRun::of(&entry.record)?;
-        let (backend, generation) = core
-            .live
-            .filed(&due.sandbox)
-            .filter(|(_, generation)| *generation == due.generation)?;
-        let target = core.target(&entry, backend, generation)?;
-        Some((entry, target, run))
-    }
-
-    /// Commits `next` in place of `expected` in the row's run, under the sandbox's lock, while
-    /// the row runs the same run and holds `expected`; answers whether it did. A daemon that
-    /// `took_defaults` (initialized with the map the guest holds) repairs an environment delivery
-    /// an earlier daemon did not take.
-    fn commit_envd(
-        &self,
-        entry: &SandboxEntry,
-        expected: &EnvdRun,
-        next: &EnvdRun,
-        took_defaults: bool,
-    ) -> Result<bool> {
-        let core = &self.core;
-        let sandbox = entry.sandbox_id;
-        let Some(_lock) = core.locks.try_acquire(sandbox) else {
-            return Err(EngineError::recovering(format!(
-                "sandbox {sandbox} is busy: its SDK daemon's run waits"
-            )));
-        };
-        let Some(current) = core.row(&sandbox) else {
-            return Ok(false);
-        };
-        if current.state != NodeState::Running
-            || current.record.execution_generation != entry.record.execution_generation
-            || EnvdRun::of(&current.record).as_ref() != Some(expected)
-        {
-            return Ok(false);
-        }
-        let mut draft = current.to_draft();
-        next.write(&mut draft.record)?;
-        if took_defaults && next.is_ready() {
-            crate::entry::environment::envd_took_revision(&mut draft.record)?;
-        }
-        core.commit(
-            &OperationId::new_create(),
-            WriterUse::Step,
-            sandbox,
-            Some(draft),
-            &[],
-            None,
-        )?;
-        Ok(true)
-    }
+        },
+    )
 }
 
 #[cfg(test)]

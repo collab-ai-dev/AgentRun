@@ -912,7 +912,17 @@ pub fn guest_kit(
     )
     .map_err(boxed("build the guest kit"))?;
     let read = agentrun_node::read_tools_drive(drive, &base.runtime)
+        .and_then(|read| read.check_plain().map(|()| read))
         .map_err(boxed("read vmm.tools_drive"))?;
+    let sdk = vmm
+        .tools_drive_envd
+        .as_deref()
+        .map(|drive| {
+            agentrun_node::read_tools_drive(drive, &base.runtime)
+                .and_then(|read| read.check_sdk().map(|()| read))
+                .map_err(boxed("read vmm.tools_drive_envd"))
+        })
+        .transpose()?;
     // A UEFI guest boots its firmware: it has no kernel switcher to read.
     let kernel = kernel.filter(|_| base.runtime.boot == agentrun_vmm_ir::GuestBoot::LinuxKernel);
     let switcher = kernel
@@ -932,7 +942,8 @@ pub fn guest_kit(
     }
     let kit = base
         .with_tools(read.tools)
-        .with_sentry(read.sentry_revision, switcher);
+        .with_sentry(read.sentry_revision, switcher)
+        .with_sdk(sdk);
     Ok(Some(kit))
 }
 
@@ -1142,6 +1153,7 @@ impl<B: Backend> ControlProcess<B> {
         // The node's own templates boot from its guest kit: its tools drive and its kernel,
         // read and checked against their attestations once, at start.
         settings.guest = guest_kit(&configuration, B::KIND)?;
+        settings.has_data_plane = !data_plane_address(&configuration).is_empty();
         // A registered template boots the tools and kernel its version pins over the node's
         // own guest base.
         let base = guest_base(&configuration, B::KIND)?;

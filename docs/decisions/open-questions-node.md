@@ -91,7 +91,8 @@ restart are committed with their operation once the agent answered; a retry of o
 recovery has nothing to finish. The row keeps the environment's epoch, revision and names, never its values; a patch that removes names
 reads the guest's map and replaces it. A restored run's environment section is dropped (a reseed renews the epoch) and the next read asks
 the guest. An update's reader group is delivered to the agent, which keeps it for the file from that revision on, and the status answers
-the group the agent states; `envd_applied` is not stated until the SDK daemon's delivery is built.
+the group the agent states. `envd_applied` says whether the SDK daemon holds the revision; while a daemon starts or is replaced the status
+says `envd_pending` instead, since the daemon takes the whole map before its route opens.
 
 ### The operation of the resize after a sized resume
 

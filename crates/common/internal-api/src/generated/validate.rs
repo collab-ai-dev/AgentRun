@@ -1578,7 +1578,7 @@ pub fn patterns_compile() -> bool {
     [
         &RE_0, &RE_1, &RE_2, &RE_3, &RE_4, &RE_5, &RE_6, &RE_7, &RE_8, &RE_9, &RE_10, &RE_11,
         &RE_12, &RE_13, &RE_14, &RE_15, &RE_16, &RE_17, &RE_18, &RE_19, &RE_20, &RE_21, &RE_22,
-        &RE_23, &RE_24, &RE_25, &RE_26, &RE_27, &RE_28, &RE_29,
+        &RE_23, &RE_24, &RE_25, &RE_26, &RE_27, &RE_28, &RE_29, &RE_30,
     ]
     .iter()
     .all(|r| r.is_some())
@@ -5734,10 +5734,11 @@ static RE_25: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^(0|[1-9][0-9]{0,19})$").ok());
 static RE_26: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$").ok());
-static RE_27: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[0-9A-Za-z._+-]+$").ok());
-static RE_28: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{0,63}$").ok());
+static RE_27: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{40}$").ok());
+static RE_28: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[0-9A-Za-z._+-]+$").ok());
 static RE_29: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{0,63}$").ok());
+static RE_30: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{0,62}$").ok());
 
 #[inline]
@@ -8329,6 +8330,9 @@ fn check_environment_status(v: &Value, at: &At<'_>) -> R {
                 refuse(!(x194.is_boolean()), at195, "not boolean")?;
             }
             "envd_applied" => {
+                refuse(!(x194.is_boolean()), at195, "not boolean")?;
+            }
+            "envd_pending" => {
                 refuse(!(x194.is_boolean()), at195, "not boolean")?;
             }
             "operation_id" => {
@@ -24188,6 +24192,14 @@ fn check_tools_image(v: &Value, at: &At<'_>) -> R {
             "envd_version" => {
                 check_envd_version(x1529, at1530)?;
             }
+            "envd_commit" => {
+                refuse(!(x1529.is_string()), at1530, "not string")?;
+                refuse(
+                    !fits(&RE_27, x1529),
+                    at1530,
+                    "does not match ^[0-9a-f]{40}$",
+                )?;
+            }
             "sentry_revision" => {
                 refuse(!(is_integer(x1529)), at1530, "not integer")?;
                 refuse(below(x1529, 1), at1530, "below 1")?;
@@ -24242,7 +24254,7 @@ fn check_tools_kernel(v: &Value, at: &At<'_>) -> R {
                 refuse(chars_below(x1532, 1), at1533, "shorter than 1 characters")?;
                 refuse(chars_above(x1532, 64), at1533, "longer than 64 characters")?;
                 refuse(
-                    !fits(&RE_27, x1532),
+                    !fits(&RE_28, x1532),
                     at1533,
                     "does not match ^[0-9A-Za-z._+-]+$",
                 )?;
@@ -24313,7 +24325,7 @@ fn check_tools_release(v: &Value, at: &At<'_>) -> R {
 fn check_tools_release_name(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_string()), at, "not string")?;
     refuse(
-        !fits(&RE_28, v),
+        !fits(&RE_29, v),
         at,
         "does not match ^[a-z0-9][a-z0-9._-]{0,63}$",
     )?;
@@ -24586,7 +24598,7 @@ fn check_warm_key(v: &Value, at: &At<'_>) -> R {
 fn check_warm_profile_id(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_string()), at, "not string")?;
     refuse(
-        !fits(&RE_29, v),
+        !fits(&RE_30, v),
         at,
         "does not match ^[a-z0-9][a-z0-9._-]{0,62}$",
     )?;

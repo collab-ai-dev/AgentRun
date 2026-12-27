@@ -137,6 +137,25 @@ fn a_node_holds_the_tools_its_guests_boot_and_keeps_every_pushed_one() {
     );
     assert_eq!(set.hold, vec![pool(2), toolkit(7)]);
 
+    // An image with an SDK daemon is fetched only where the node was tested with that daemon.
+    let (version, commit) = agentrun_node::QUALIFIED_DAEMONS[0];
+    let holding = |n: u8, version: &str| internal::ToolsImage {
+        envd_version: Some(version.to_owned()),
+        envd_commit: Some(commit.to_owned()),
+        ..image(n, Image::X8664)
+    };
+    let set = PushedFiles::of(&push(
+        Some(vec![holding(1, version), holding(2, "0.5.99")]),
+        None,
+        None,
+    ))
+    .set(
+        &[],
+        Some(GuestArchitecture::X86_64),
+        internal::NodeBackend::Firecracker,
+    );
+    assert_eq!(set.hold, vec![pool(1)]);
+
     // A node of no architecture the releases build for holds no tools.
     let set = files.set(&[], None, internal::NodeBackend::Simulated);
     assert_eq!(set.hold, vec![toolkit(7)]);

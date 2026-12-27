@@ -1,8 +1,12 @@
 //! The internal route's exchange with a guest port: HTTP/1.1 over the forwarder's stream, or a
 //! WebSocket upgrade relayed byte for byte once the guest answered `101`.
+//!
+//! The request leaves in one write with the dial of its stream, so the exchange first hears what
+//! became of the dial, and then waits for the answer's head.
 
 use std::sync::Arc;
 
+use agentrun_agent_link::{Dialed, EarlyForward};
 use agentrun_relay::{
     BodyProgress, HeadBounds, Heard, HeardIo, NOT_SWITCHED_HEADER, StallBody, Unanswered,
     WatchedBody, await_head,
@@ -27,7 +31,9 @@ use crate::refusal::{Refusal, RefusalReason};
 use crate::relay::{Ends, Liveness, relay};
 use crate::request::{Parsed, WEBSOCKET_UPGRADE};
 use crate::sdk::SdkPass;
-use crate::service::{Ingress, OpenedForwarded, ended, scheme_text, upgrade_response};
+use crate::service::{
+    Ingress, OpenedForwarded, ended, forward_refused, scheme_text, upgrade_response,
+};
 use crate::session::SessionPermit;
 
 /// A guest's answer that the hop to the public ingress would not carry.
@@ -44,12 +50,12 @@ pub(crate) struct Exchange<'a> {
     pub(crate) pass: Option<SdkPass>,
 }
 
-/// Sends `request` to the guest over `guest`, the forwarder's stream, and answers what the
-/// guest answers, its headers filtered.
+/// Sends `request` to the guest over `guest`, the forwarder's stream with its dial still to be
+/// sent, and answers what the guest answers, its headers filtered.
 pub(crate) async fn exchange<D, B, S>(
     ingress: &Arc<Ingress<D>>,
     mut request: Request<B>,
-    guest: S,
+    mut guest: EarlyForward<S>,
     permit: SessionPermit,
     exchange: Exchange<'_>,
 ) -> Result<Response<Body>, Refusal>
@@ -64,6 +70,7 @@ where
     let client_upgrade = upgrade.then(|| hyper::upgrade::on(&mut request));
 
     let heard = Arc::new(Heard::default());
+    let dialed = guest.dialed();
     let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
         .max_headers(HEAD_HEADERS)
         .max_buf_size(HOP_HEAD_BYTES as usize)
@@ -87,7 +94,7 @@ where
         body_idle: ingress.config.stream_idle_timeout,
         head: ingress.config.response_header_timeout,
     };
-    tokio::spawn({
+    let driver = {
         let (session, own, pass) = (Arc::clone(&session), own.clone(), exchange.pass);
         async move {
             let closed = pass.as_ref().map(SdkPass::closed);
@@ -105,7 +112,7 @@ where
             drop(pass);
             drop(session);
         }
-    });
+    };
 
     let (mut head, body) = request.into_parts();
     let basic = sdk
@@ -164,7 +171,28 @@ where
     // Once the request went, the guest may have acted on it: only a request that comes back whole
     // was never sent.
     let method = &exchange.parsed.method;
-    let mut response = await_head(sender.try_send_request(outbound), &progress, bounds)
+    // The request waits in the client before the task that drives the connection starts, so the
+    // first write takes it along with the dial.
+    let answer = sender.try_send_request(outbound);
+    tokio::spawn(driver);
+    match tokio::time::timeout(ingress.config.handshake_timeout, dialed).await {
+        Ok(Ok(Dialed::Open)) => {}
+        Ok(Ok(Dialed::Refused(refusal))) => return Err(forward_refused(refusal)),
+        Ok(Ok(Dialed::Unreached(_))) => {
+            return Err(Refusal::unavailable(
+                RefusalReason::Guest,
+                "the guest's agent cannot be reached",
+            ));
+        }
+        // The guest has the request, or may still take it: nobody said that its port did not.
+        Ok(Ok(Dialed::Lost(_)) | Err(_)) | Err(_) => {
+            return Err(Refusal::outcome_unknown(
+                method,
+                "the guest's forwarder did not answer",
+            ));
+        }
+    }
+    let mut response = await_head(answer, &progress, bounds)
         .await
         .map_err(|unanswered| {
             let message = match unanswered {

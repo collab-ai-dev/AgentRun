@@ -165,11 +165,16 @@ sdk() { # <label value> <python arguments...>: the SDK's Python under the suite'
     export E2B_COMPAT_RUN="${run}"
     # A guest port other than the daemon's is reached under a ticket the native API mints.
     export AGENTRUN_API_URL="${api}" AGENTRUN_TENANT_TOKEN_FILE="${CELL_TENANT_TOKEN_FILE}"
-    [[ -n "${reach_v4}" ]] && export E2B_COMPAT_REACH_V4="${reach_v4}"
-    [[ -n "${reach_v6}" ]] && export E2B_COMPAT_REACH_V6="${reach_v6}"
+    # What the cell can do: a case that needs more is skipped, and every other one has to pass.
+    E2B_COMPAT_CAPABILITIES=guest,snapshot,native-api,archive
+    [[ -n "${reach_v4}" ]] && export E2B_COMPAT_REACH_V4="${reach_v4}" && E2B_COMPAT_CAPABILITIES+=,ipv4
+    [[ -n "${reach_v6}" ]] && export E2B_COMPAT_REACH_V6="${reach_v6}" && E2B_COMPAT_CAPABILITIES+=,ipv6
     if [[ -n "${CELL_E2B_VOLUME:-}" ]]; then
       export E2B_COMPAT_VOLUME="${CELL_E2B_VOLUME}" E2B_COMPAT_VOLUME_QUERY="${CELL_E2B_VOLUME_QUERY:-}"
+      E2B_COMPAT_CAPABILITIES+=,volume
+      [[ "${CELL_E2B_VOLUME_QUERY:-}" == *access=read_only* ]] || E2B_COMPAT_CAPABILITIES+=,volume-write
     fi
+    export E2B_COMPAT_CAPABILITIES
     exec "${CELL_E2B_PYTHON}" -I -B "$@"
   )
 }
@@ -471,6 +476,8 @@ else
 fi
 if (( rows == 0 )); then
   acc_fail "the conformance suite recorded no case (exit ${suite_status}): $(cat "${dir}/conformance.out" "${dir}/conformance.err" | tail -3 | tr '\n' ' ')"
+elif [[ "$(tail -1 "${dir}/conformance.out")" == "partial run" ]]; then
+  acc_fail "a partial run of the conformance suite qualifies nothing"
 elif (( suite_status != 0 && failed_rows == 0 )); then
   acc_fail "the conformance suite exited ${suite_status} with no failed case: $(cat "${dir}/conformance.out" "${dir}/conformance.err" | tail -2 | tr '\n' ' ')"
 fi

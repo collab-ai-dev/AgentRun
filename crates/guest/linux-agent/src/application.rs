@@ -149,6 +149,51 @@ impl Environment {
     }
 }
 
+/// The environment the agent holds, and the file it publishes for launchers outside it.
+#[derive(Debug)]
+pub struct HeldEnvironment {
+    held: Mutex<Environment>,
+    /// Held over a whole update (the next map, its file, the map kept), so that one never
+    /// undoes another. Who only reads the map does not wait for the file.
+    updating: Mutex<()>,
+    file: std::path::PathBuf,
+}
+
+impl HeldEnvironment {
+    /// `environment`, published in `file` from its next update on.
+    pub fn new(environment: Environment, file: std::path::PathBuf) -> Self {
+        HeldEnvironment {
+            held: Mutex::new(environment),
+            updating: Mutex::new(()),
+            file,
+        }
+    }
+
+    /// What is held now.
+    pub fn get(&self) -> Environment {
+        self.held.lock().clone()
+    }
+
+    /// Takes `request` and answers what is held then: its file is published before the map is
+    /// acknowledged. A request that changes nothing reads the map, and writes nothing.
+    pub fn set(&self, request: &SetEnvironmentRequest) -> Result<EnvironmentSnapshot, AgentError> {
+        let reads = request.mode == EnvironmentApplyMode::Inherit
+            && request.revision.is_none()
+            && request.reader_gid.is_none();
+        if reads {
+            return self.get().apply(request).map(|held| held.snapshot());
+        }
+        let _updating = self.updating.lock();
+        let next = self.get().apply(request)?;
+        crate::env_file::publish(&self.file, &next.file()).map_err(|error| {
+            agentrun_agent_core::internal(format!("cannot publish the environment: {error}"))
+        })?;
+        let snapshot = next.snapshot();
+        *self.held.lock() = next;
+        Ok(snapshot)
+    }
+}
+
 /// A launched process of the application: its execution, how to signal it, and its exit.
 pub struct Launched {
     /// The execution's ID.

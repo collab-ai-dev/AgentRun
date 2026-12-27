@@ -118,15 +118,17 @@ architecture.
 | The image's bytes hash to its digest | Every fetch, before the pool takes it |
 | The agent's wire major is one the node speaks | The same |
 | The filesystem mounts in 4096-byte blocks | Node start |
-| A plain drive carries no SDK daemon; an SDK drive carries one, of a qualified version | Node start |
+| A plain drive carries no SDK daemon; an SDK drive carries one, of a release the node was tested with ([guest/linux-agent.md](linux-agent.md#the-sdk-daemon)) | Node start, which fails by the file's name |
+| The SDK daemon of a pinned image, by the version and the commit its release names, is one the node was tested with | Before any byte is fetched |
+| A start that asks for the SDK daemon has an image that holds one | Each such start, a restore's with the image its guest was booted from |
 | A size of `/dev/shm` is refused on a layout whose init would leave it unbounded | Each start that names one |
 
 ### Tools releases and pins
 
 A **tools release** is an operator's versioned set of tools images (one per system and architecture) and **guest kernels**
 (at most one per backend and architecture, at most 8: `{architecture, backend, digest, size_bytes, release, switcher_revision?}`), staged, made active and retired as a row of the control store. Staging refuses an image that no guest of its system can use: a Linux guest
-takes a `plain` or an `envd` drive in the `tools-erofs` format, every other guest an `agent` disk in `agent-disk-fat32` with no sentry, and an image names an `envd` version
-exactly where it holds one. It refuses a kernel whose switcher
+takes a `plain` or an `envd` drive in the `tools-erofs` format, every other guest an `agent` disk in `agent-disk-fat32` with no sentry, and an image names the version and the
+commit of its SDK daemon exactly where it holds one. It refuses a kernel whose switcher
 revision differs from the sentry revision of a sentry drive of its architecture, and a drive that carries a sentry without its
 revision. **A registered template version pins one image of a release for its life, and, for a Linux guest of Firecracker or
 Cloud Hypervisor, that release's kernel for its backend and architecture**; every boot of the version takes them. A release with
@@ -142,7 +144,8 @@ VMM is given their paths. A node that reads no origin boots only the pins its po
 A node's configuration names two drives that serve only templates of that configuration (which pin nothing): the plain
 drive (`vmm.tools_drive`, required where a Firecracker or Cloud Hypervisor driver is linked) and the SDK drive
 (`vmm.tools_drive_envd`, optional; a node without it refuses a cold boot whose start runs the SDK daemon). A cold boot
-whose start sets `envd: true` takes the SDK drive; every other takes the plain drive. **A sandbox runs one tools image
+whose start sets `envd: true` takes the SDK drive; every other takes the plain drive. A template the node holds is registered again where the
+drive of its start is another one since. **A sandbox runs one tools image
 for its life**: a checkpoint records the image's digest and its agent's wire, and a restore is given this node's copy
 of exactly that image.
 

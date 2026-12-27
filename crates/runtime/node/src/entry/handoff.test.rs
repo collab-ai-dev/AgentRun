@@ -163,8 +163,7 @@ fn a_handoff_rolled_back_to_its_source_watches_its_sdk_daemon_again() {
     node.engine()
         .create_with_options(node.boot_request(id), options)
         .unwrap();
-    // The daemon's first watch attaches.
-    assert!(node.engine().serve_envd(Duration::from_secs(1)));
+    // The daemon is watched from its start on.
     assert_eq!(node.guest.script.lock().envd_watches.len(), 1);
     assert!(node.engine().core.envd.due_of(&id).is_none());
     node.engine()
@@ -199,10 +198,8 @@ fn a_handoff_rolled_back_to_its_source_watches_its_sdk_daemon_again() {
     assert_eq!(*node.assembly.ran_again.lock(), [(id, generation)]);
     // The held VM's daemon, whose watch the hold may have ended, is watched again.
     let due = engine.core.envd.due_of(&id).unwrap();
-    assert_eq!(
-        (due.kind, due.generation),
-        (crate::envd::DueKind::Watch, generation)
-    );
+    assert!(matches!(due.kind, crate::envd::DueKind::Watch), "{due:?}");
+    assert_eq!(due.generation, generation);
     assert!(engine.serve_envd(Duration::from_secs(1)));
     assert_eq!(node.guest.script.lock().envd_watches.len(), 2);
 }

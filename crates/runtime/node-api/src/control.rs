@@ -2220,6 +2220,7 @@ pub(crate) fn environment_status(
         agent_applied: view.agent_applied,
         file_applied: view.file_applied,
         envd_applied: view.envd_applied,
+        envd_pending: view.envd_pending.then_some(true),
         operation_id: view.operation_id.map(|operation| operation.uuid()),
         failure: view.failure.clone(),
         reader_gid: view.reader_gid.map(u64::from),

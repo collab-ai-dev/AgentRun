@@ -45,9 +45,7 @@ use crate::entry::pause::{PauseRun, capture_failed, runs_on, seal_failed, seal_p
 use crate::error::{EngineError, Result};
 use crate::kp;
 use crate::restore::{RestoreFailure, end_after_failure, wait_failure};
-use crate::subsystems::{
-    CancelFlag, EnvironmentDelivery, EnvironmentMode, GuestTarget, ResolvedTemplate,
-};
+use crate::subsystems::{CancelFlag, EnvironmentDelivery, GuestTarget, ResolvedTemplate};
 
 /// The memory form of a checkpoint of the disks alone, as the row records it.
 pub(crate) const FILESYSTEM_ONLY: &str = "filesystem_only";
@@ -115,13 +113,7 @@ pub(crate) fn refresh_boot_record<D: Driver + 'static>(
     match core.guest.set_environment(
         target,
         &format!("{operation}:environment:boot"),
-        &EnvironmentDelivery {
-            mode: EnvironmentMode::Read,
-            entries: BTreeMap::new(),
-            epoch: None,
-            revision: None,
-            reader_gid: None,
-        },
+        &EnvironmentDelivery::read(),
         Instant::now() + ENVIRONMENT_READ_BOUND,
     ) {
         Ok(held) => boot.environment = Some(held.entries),
@@ -496,6 +488,9 @@ pub(crate) struct ColdBoot<'a> {
     pub directory: &'a Path,
     pub execution: ExecutionId,
     pub deadline: Instant,
+    /// Whether the boot brings the row's SDK daemon up too, beside its application; else the
+    /// caller does, once it has delivered what is its own.
+    pub brings_daemon: bool,
 }
 
 /// A cold boot's guest, answered and given its boot record again.
@@ -504,6 +499,8 @@ pub(crate) struct ColdBooted<V> {
     pub live: LiveVm<V>,
     /// The environment the boot delivered, which the running commit records.
     pub environment: Option<EnvironmentView>,
+    /// What the bring-up of the row's SDK daemon left, where the boot made one.
+    pub envd: Option<crate::envd::Brought>,
 }
 
 /// Boots the row's checkpoint of the disks alone at the row's size, waits for its guest, and
@@ -704,18 +701,39 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
     {
         return Err(end_after_failure(core, boot.operation, live, error));
     }
-    if let Some(application) = record.application.as_ref()
-        && let Err(error) = crate::entry::create::start_application(
+    let application = record.application.as_ref();
+    let launch = || match application {
+        None => Ok(live),
+        Some(application) => match crate::entry::create::start_application(
             core,
             &target,
             boot.operation,
             application,
             boot.deadline,
+        ) {
+            Ok(()) => Ok(live),
+            Err(error) => Err(end_after_failure(core, boot.operation, live, error)),
+        },
+    };
+    let daemon = || {
+        crate::envd::bring_up_restored(
+            core,
+            &target,
+            &row.record,
+            record.environment.as_ref(),
+            boot.deadline.min(crate::envd::replacement_deadline()),
         )
-    {
-        return Err(end_after_failure(core, boot.operation, live, error));
-    }
-    Ok(ColdBooted { live, environment })
+    };
+    let (live, envd) = match (boot.brings_daemon, application) {
+        (true, Some(_)) => crate::envd::beside(daemon, launch)?,
+        (true, None) => (launch()?, daemon()),
+        (false, _) => (launch()?, None),
+    };
+    Ok(ColdBooted {
+        live,
+        environment,
+        envd,
+    })
 }
 
 #[cfg(test)]

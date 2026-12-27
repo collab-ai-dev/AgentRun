@@ -84,9 +84,23 @@ fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(*bytes.get(at..)?.first_chunk()?))
 }
 
-/// Reads a program's loadable segments into the page cache with `POSIX_FADV_WILLNEED`, or the
-/// whole file where it is no ELF64 program. Nothing is copied into the caller, and a cached page
-/// keeps its charge.
+/// The bytes of one advice: the kernel cuts a longer one to its read-ahead window, this long by
+/// default, and drops the rest without an error.
+#[cfg(any(target_os = "linux", test))]
+const PIECE_BYTES: u64 = 128 << 10;
+
+/// The pieces of `length` bytes from `offset`, in order: the offset and the length of each advice.
+#[cfg(any(target_os = "linux", test))]
+fn pieces(offset: u64, length: u64) -> impl Iterator<Item = (u64, u64)> {
+    let end = offset.saturating_add(length);
+    std::iter::successors(Some(offset), |at| at.checked_add(PIECE_BYTES))
+        .take_while(move |at| *at < end)
+        .map(move |at| (at, (end - at).min(PIECE_BYTES)))
+}
+
+/// Reads a program's loadable segments into the page cache with `POSIX_FADV_WILLNEED`, piece by
+/// piece, or the whole file where it is no ELF64 program. It starts the reads and waits for none.
+/// Nothing is copied into the caller, and a cached page keeps its charge.
 #[cfg(target_os = "linux")]
 pub fn read_ahead(path: &Path) -> Result<(), Error> {
     use std::io::{Error as IoError, Read};
@@ -107,18 +121,17 @@ pub fn read_ahead(path: &Path) -> Result<(), Error> {
         }
         filled += read;
     }
-    let advise = |offset: u64, length: Option<NonZeroU64>| {
-        fadvise(&file, offset, length, Advice::WillNeed)
-            .map_err(IoError::from)
-            .context(ReadAheadSnafu)
+    let advise = |offset: u64, length: u64| {
+        pieces(offset, length).try_for_each(|(offset, length)| {
+            fadvise(&file, offset, NonZeroU64::new(length), Advice::WillNeed)
+                .map_err(IoError::from)
+                .context(ReadAheadSnafu)
+        })
     };
     match read_ahead_plan(&head[..filled]) {
-        ReadAheadPlan::Whole => advise(0, None),
-        ReadAheadPlan::Segments(segments) => {
-            for (offset, length) in segments {
-                advise(offset, NonZeroU64::new(length))?;
-            }
-            Ok(())
+        ReadAheadPlan::Whole => advise(0, file.metadata().context(ReadAheadSnafu)?.len()),
+        ReadAheadPlan::Segments(mut segments) => {
+            segments.try_for_each(|(offset, length)| advise(offset, length))
         }
     }
 }

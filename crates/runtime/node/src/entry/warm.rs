@@ -748,21 +748,24 @@ impl<D: Driver + 'static> Engine<D> {
         if !crate::envd::EnvdRun::of(&intended.record).is_some_and(|run| run.is_ready()) {
             return Ok(intended);
         }
-        let defaults = crate::envd::guest_defaults(
-            core.guest.as_ref(),
+        let taken = match core.guest.set_environment(
             &target,
             &format!("{operation}:envd:defaults"),
+            &crate::subsystems::EnvironmentDelivery::read(),
             deadline,
-        )
-        .unwrap_or(environment);
-        let taken = crate::envd::deliver_defaults(
-            core.guest.as_ref(),
-            &target,
-            &intended.record,
-            &defaults,
-            deadline,
-        );
-        let Some(Err(error)) = taken else {
+        ) {
+            Ok(held) => crate::envd::deliver_defaults(
+                core.guest.as_ref(),
+                &target,
+                &intended.record,
+                &held.entries,
+                deadline,
+            ),
+            Err(error) => crate::envd::Delivery::Refused(Box::new(EngineError::invalid(format!(
+                "the guest's variables were not read: {error}"
+            )))),
+        };
+        let crate::envd::Delivery::Refused(error) = taken else {
             return Ok(intended);
         };
         // A daemon that did not take it is replaced once the take runs, initialized with the map
@@ -881,7 +884,7 @@ impl<D: Driver + 'static> Engine<D> {
             });
         }
         // The stock's SDK daemon, ready since its build, is watched from the take on.
-        crate::envd::after_running(core, &committed);
+        crate::envd::after_running(core, &committed, None);
         Ok(CreateOutcome {
             sandbox: self.view(committed),
             served_from: ServedFrom::Warm,

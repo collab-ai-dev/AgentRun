@@ -194,6 +194,15 @@ task that owns the connection to the guest holds the pass, and drops it after th
 | A request meets the closed route of a running sandbox | It waits up to 2 s for the next daemon, then looks at the route again from the start; at most 32 wait for one sandbox. Where none came, too many wait, or the route has been closed for 5 s, it gets `503 route_closed`. Nothing of it was sent |
 | A paused sandbox whose route is closed | The call wakes it like any other: the pause says nothing of the run to come |
 
+**One write.** The owner sends the two lines of a forward's dial ([contracts/guest-wire.md](../../contracts/guest-wire.md#port-forwarding)) and the
+request behind them in one write: neither the VMM nor the agent reads past its line, so the request waits in the socket until the port takes it, and
+a call pays one round trip into the guest where it paid three. What became of the dial is known only afterwards, and decides the answer:
+
+| The dial | Answer |
+|---|---|
+| The agent refused the forward, or the VMM gave no connection to the agent | `503 owner_unavailable`: the port got nothing, so the caller may send it again |
+| The guest was reached and then nothing more was heard, or no answer came within `handshake_timeout_ms` | `504 outcome_unknown`: the port may have got the request |
+
 `GET /health` asks whether the sandbox runs and changes nothing: it does not wake a paused one (`409 explicit_resume_required`), and its session is no
 activity for the idle pause.
 
@@ -221,7 +230,11 @@ once the candidate serves, it sends `R` and waits for `A`, all
 within the 15 s; the candidate then tells the service manager `MAINPID=<its pid>` and `READY=1`. A successful candidate refuses another
 upgrade until its predecessor exits: at most one active process and one draining predecessor. **The handoff needs no control
 process**: the control state a candidate receives is its predecessor's, so an upgrade completes while the control process is down
-or restarting, and the control process states the node again on its next dial of the channel, which the candidate now holds. The
+or restarting. Once the candidate serves, the predecessor tells the control process (`HandedOver`), which dials the candidate at once,
+states the node to it, and keeps the old connection as well until the predecessor drained: a wake that a request there began still gets
+its answer, and its sessions still count as activity. **No process says that an SDK route is drained while another one may still hold
+requests of it**: from the moment the predecessor sends its state, neither of the two says `SdkClosed`; the candidate says it for every
+closed route once the predecessor exited, and the predecessor says it again where the upgrade failed. The
 candidate feeds the unit's watchdog from its start, as the main process it becomes: it inherits the watchdog's period without the
 predecessor's `WATCHDOG_PID`, which would name the period another process's. Continuity is best
 effort, not a guarantee for every stream. `SIGHUP` reloads the ticket keys.

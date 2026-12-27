@@ -147,6 +147,11 @@ pub struct CheckpointRecord {
     /// over their bases and its guest mounts again; none where it kept them or had none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scratch: Option<Vec<agentrun_mounts::Declaration>>,
+    /// The SDK daemon that the captured memory holds. None where the template runs none, for a
+    /// checkpoint of the disks alone, and for one that another node captured: a start from it
+    /// brings the daemon up as if nothing were known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envd: Option<crate::envd::CapturedEnvd>,
     /// The closure's files as the seal saw them: each relative name and its length. A
     /// publication lays out and checks the closure against them; none on a record written
     /// before the seal kept them, whose closure is read as it lies.

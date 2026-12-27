@@ -107,7 +107,8 @@ mod fake_agent {
 
     use agentrun_guest_wire::agent::v1::host_envelope;
     use agentrun_guest_wire::operations::{
-        AgentResponse, AttachResponse, BootMarks, ExecAccepted, RootfsState, RootfsTransport,
+        AgentResponse, AttachResponse, BootMarks, EnvironmentSnapshot, ExecAccepted, ExecResult,
+        ExitFrame, RootfsState, RootfsTransport,
     };
     use agentrun_guest_wire::{
         AgentError, AgentErrorCode, ErrorFrame, FRAME_HEADER_BYTES, GuestFrame, GuestWireVersion,
@@ -121,10 +122,15 @@ mod fake_agent {
     /// The execution the fake answers a start with.
     pub const EXECUTION: u64 = 41;
 
+    /// The epoch of the environment it holds.
+    pub const EPOCH: &str = "0123456789abcdef0123456789abcdef";
+
     pub struct Agent {
         wire: GuestWireVersion,
         /// Each request taken: its connection (from 1) and its operation.
         pub taken: Mutex<Vec<(u32, &'static str)>>,
+        /// The execution ends: told once a forward to a port of the guest was asked.
+        exit: tokio::sync::Notify,
     }
 
     /// Serves `wire` at a socket in `dir` on `runtime`; answers the socket and the agent.
@@ -137,6 +143,7 @@ mod fake_agent {
         let agent = Arc::new(Agent {
             wire,
             taken: Mutex::new(Vec::new()),
+            exit: tokio::sync::Notify::new(),
         });
         let listener = runtime
             .block_on(async { UnixListener::bind(&socket) })
@@ -163,12 +170,28 @@ mod fake_agent {
                 line.push(byte[0]);
             }
             if line != b"CONNECT 1024\n" {
-                return;
+                self.exit.notify_one();
+                return std::future::pending().await;
             }
             stream.write_all(b"OK 1073741824\n").await.unwrap();
             loop {
                 let mut header = [0u8; FRAME_HEADER_BYTES];
-                if stream.read_exact(&mut header).await.is_err() {
+                let read = tokio::select! {
+                    read = stream.read_exact(&mut header) => read,
+                    () = self.exit.notified() => {
+                        let exit = GuestFrame::Exit(ExitFrame {
+                            result: ExecResult {
+                                execution_id: EXECUTION,
+                                exit_code: 1,
+                                setup_error: None,
+                                oom_killed: None,
+                            },
+                        });
+                        stream.write_all(&encode_control(&exit).unwrap()).await.unwrap();
+                        continue;
+                    }
+                };
+                if read.is_err() {
                     return;
                 }
                 let Ok(length) = payload_length(header) else {
@@ -231,6 +254,14 @@ mod fake_agent {
                             started: true,
                             execution_id: EXECUTION,
                         }),
+                        Asked::SetEnvironment(_) => {
+                            AgentResponse::EnvironmentSet(EnvironmentSnapshot {
+                                epoch: EPOCH.to_owned(),
+                                revision: 4,
+                                env: std::collections::BTreeMap::new(),
+                                reader_gid: None,
+                            })
+                        }
                         Asked::Attach(attach) => AgentResponse::Attached(AttachResponse {
                             kind: attach.kind,
                             id: attach.id,
@@ -282,7 +313,7 @@ fn target_at(socket: std::path::PathBuf) -> crate::subsystems::GuestTarget {
 }
 
 #[test]
-fn a_daemon_s_start_serves_metadata_then_starts_by_name_then_attaches_on_one_connection() {
+fn a_daemon_s_session_serves_metadata_starts_by_name_and_reads_on_one_connection() {
     use crate::subsystems::{EnvdLaunch, GuestAgent as _};
     let runtime = runtime();
     let dir = tempfile::tempdir().unwrap();
@@ -295,19 +326,52 @@ fn a_daemon_s_start_serves_metadata_then_starts_by_name_then_attaches_on_one_con
         runtime.handle().clone(),
         agentrun_agent_link::LinkConfig::default(),
     );
-    let launched = guest
-        .launch_envd(
-            &target_at(socket),
-            "sandbox:2:envd:1",
-            "{\"instanceID\":\"sandbox\"}",
-            &crate::envd::launch_request(),
-            Duration::from_secs(5),
+    let bound = Duration::from_secs(5);
+    let mut session = guest.open_envd(&target_at(socket), bound).unwrap();
+    let running = EnvdLaunch::Running {
+        execution: fake_agent::EXECUTION,
+        started: true,
+    };
+    let mut launch = |again| {
+        let request = crate::envd::launch_request();
+        session.launch(
+            "run:envd:1",
+            again,
+            "{\"instanceID\":\"s\"}",
+            &request,
+            bound,
         )
-        .unwrap();
-    assert_eq!(launched, EnvdLaunch::Running(fake_agent::EXECUTION));
+    };
+    // The start's own stream tells the end of a daemon that this start made. A start the agent
+    // may have answered before is attached to: that answer says nothing of now.
+    assert_eq!(launch(false).unwrap(), running);
+    assert_eq!(launch(true).unwrap(), running);
+    let held = session.environment(bound).unwrap();
+    assert_eq!((held.epoch.as_str(), held.revision), (fake_agent::EPOCH, 4));
+    assert!(session.attach(fake_agent::EXECUTION, bound).unwrap());
     assert_eq!(
         agent.taken.lock().clone(),
-        vec![(1, "serve_metadata"), (1, "execute"), (1, "attach")]
+        vec![
+            (1, "serve_metadata"),
+            (1, "execute"),
+            (1, "serve_metadata"),
+            (1, "execute"),
+            (1, "attach"),
+            (1, "set_environment"),
+            (1, "attach"),
+        ]
+    );
+    // The daemon ends as its port is asked, which never answers: its exit ends the wait.
+    let started = std::time::Instant::now();
+    let ended = session.initialize(49_983, "{}", bound).unwrap();
+    assert_eq!(ended, crate::subsystems::EnvdInit::Ended(String::new()));
+    assert!(started.elapsed() < bound);
+    // A watch of a session that goes hears that it was lost, and only that.
+    let (told, end) = std::sync::mpsc::channel();
+    session.watch(Box::new(move |end| told.send(end).unwrap()));
+    assert_eq!(
+        end.recv_timeout(bound).unwrap(),
+        crate::subsystems::EnvdWatchEnd::Lost
     );
 }
 

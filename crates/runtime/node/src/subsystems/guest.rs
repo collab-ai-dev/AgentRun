@@ -174,6 +174,19 @@ pub struct EnvironmentDelivery {
     pub reader_gid: Option<u32>,
 }
 
+impl EnvironmentDelivery {
+    /// The delivery that changes nothing: it answers what the guest holds.
+    pub fn read() -> Self {
+        EnvironmentDelivery {
+            mode: EnvironmentMode::Read,
+            entries: std::collections::BTreeMap::new(),
+            epoch: None,
+            revision: None,
+            reader_gid: None,
+        }
+    }
+}
+
 /// The guest's environment once a delivery ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuestEnvironment {
@@ -707,18 +720,13 @@ pub trait GuestAgent: Send + Sync {
         })
     }
 
-    /// One start of the SDK daemon on one connection, bounded by `bound`: the agent is given
-    /// `document` to serve at the guest's metadata address first, then asked to execute
-    /// `request` under `key` (which names it, so it finds a daemon the guest already runs), then
-    /// to attach to the execution, which says whether it still runs.
-    fn launch_envd(
+    /// A session with the guest's agent for its SDK daemon, opened within `bound`: the daemon is
+    /// brought up on it, then watched on it.
+    fn open_envd(
         &self,
         _target: &GuestTarget,
-        _key: &str,
-        _document: &str,
-        _request: &agentrun_guest_wire::operations::ExecRequest,
         _bound: Duration,
-    ) -> Result<EnvdLaunch, GuestError> {
+    ) -> Result<Box<dyn EnvdSession>, GuestError> {
         Err(GuestError::Unanswered {
             reason: "the agent link starts no SDK daemon".to_owned(),
         })
@@ -739,6 +747,21 @@ pub trait GuestAgent: Send + Sync {
         })
     }
 
+    /// Runs `argv` through the SDK daemon on the guest's `port` as the SDK runs a command: with
+    /// the daemon's `credential` and as its default user. Answers how it ended, within `bound`.
+    fn envd_command(
+        &self,
+        _target: &GuestTarget,
+        _port: u16,
+        _credential: &str,
+        _argv: &[&str],
+        _bound: Duration,
+    ) -> Result<crate::envd::CommandAnswer, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link runs no command of an SDK daemon".to_owned(),
+        })
+    }
+
     /// Asks the daemon on the guest's `port` for `/metrics` with its `credential`, bounded by
     /// `bound`; answers the status and the body.
     fn envd_metrics(
@@ -752,27 +775,69 @@ pub trait GuestAgent: Send + Sync {
             reason: "the agent link asks no SDK daemon".to_owned(),
         })
     }
+}
 
-    /// Holds a connection attached to the daemon's `execution` without a thread of its own,
-    /// and calls `ended` once with how the hold ended: the daemon's exit, or the connection's
-    /// loss. An attach that fails calls nothing and answers the error.
-    fn watch_envd(
-        &self,
-        _target: &GuestTarget,
-        _execution: u64,
-        _ended: Box<dyn FnOnce(EnvdWatchEnd) + Send>,
-    ) -> Result<(), GuestError> {
-        Err(GuestError::Unanswered {
-            reason: "the agent link watches no SDK daemon".to_owned(),
-        })
-    }
+/// One session with a guest's agent for its SDK daemon. A launch or an attach that finds the
+/// daemon running holds its execution from then on, so that an end between any two calls is
+/// not missed.
+pub trait EnvdSession: Send {
+    /// One start of the daemon within `bound`: the agent is given `document` to serve at the
+    /// guest's metadata address first, then asked to execute `request` under `key` (whose name
+    /// finds a daemon that the guest already runs). A key that the agent may have seen (`again`)
+    /// is followed by an attach: the agent answers such a key from its memory, with an execution
+    /// that may have ended since.
+    fn launch(
+        &mut self,
+        key: &str,
+        again: bool,
+        document: &str,
+        request: &agentrun_guest_wire::operations::ExecRequest,
+        bound: Duration,
+    ) -> Result<EnvdLaunch, GuestError>;
+
+    /// Attaches to the daemon's `execution` within `bound`; answers whether it still runs.
+    fn attach(&mut self, execution: u64, bound: Duration) -> Result<bool, GuestError>;
+
+    /// The variables the guest's agent holds, read within `bound`.
+    fn environment(&mut self, bound: Duration) -> Result<GuestEnvironment, GuestError>;
+
+    /// Posts `body` to `/init` of the daemon on the guest's `port`, within `bound`. The end of
+    /// the daemon ends the wait, and an answer after it is not the daemon's: another program may
+    /// listen on its port.
+    fn initialize(
+        &mut self,
+        port: u16,
+        body: &str,
+        bound: Duration,
+    ) -> Result<EnvdInit, GuestError>;
+
+    /// Holds the session without a thread of its own, and calls `ended` once with how the hold
+    /// ended: the daemon's exit, or the session's loss.
+    fn watch(self: Box<Self>, ended: Box<dyn FnOnce(EnvdWatchEnd) + Send>);
+}
+
+/// What the daemon made of an initialization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnvdInit {
+    /// It answered.
+    Answered(HttpAnswer),
+    /// It ended first; with the end of what it said on its standard error.
+    Ended(String),
+    /// The session ended first: whether the daemon runs is not known.
+    Lost,
 }
 
 /// What one start of the SDK daemon found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnvdLaunch {
-    /// The daemon runs as this execution: started now, or found under its name.
-    Running(u64),
+    /// The daemon runs.
+    Running {
+        /// Its execution.
+        execution: u64,
+        /// Whether this start made it: false of a daemon found under its name, which holds what
+        /// it was initialized with.
+        started: bool,
+    },
     /// The execution the start answered ended before the attach: it is started again.
     Ended,
 }
@@ -782,6 +847,8 @@ pub enum EnvdLaunch {
 pub enum EnvdWatchEnd {
     /// The daemon's execution ended: its own exit, or its liveness ended it.
     Exited,
+    /// The guest's kernel ended the daemon for memory.
+    OomKilled,
     /// The connection ended first: the guest went, or the link broke.
     Lost,
 }

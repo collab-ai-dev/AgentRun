@@ -28,9 +28,9 @@ use agentrun_internal_api::models as internal;
 use agentrun_vmm_driver::Driver;
 use agentrun_vmm_driver::validate::check_description;
 use agentrun_vmm_ir::{
-    BlockSize, GuestArch, GuestBoot, GuestOs, GuestRuntime, HostPath, HostProofs, ImageFile,
-    OverlayStack, OverlayTransport, Root, RootBacking, RootLayout, ToolsDrive, VmDescription,
-    VmSpec,
+    BlockSize, EnvdRelease, GuestArch, GuestBoot, GuestOs, GuestRuntime, HostPath, HostProofs,
+    ImageFile, OverlayStack, OverlayTransport, Root, RootBacking, RootLayout, ToolsDrive,
+    VmDescription, VmSpec,
 };
 
 use crate::engine::Engine;
@@ -91,6 +91,16 @@ pub struct PinnedTools {
     pub agent_disk: bool,
     /// Its agent's wire.
     pub agent_wire: AgentVersion,
+    /// The SDK daemon it holds, as its release names it.
+    pub envd: Option<EnvdRelease>,
+}
+
+/// The SDK daemon that a tools release says `image` holds.
+pub fn daemon_of(image: &internal::ToolsImage) -> Option<EnvdRelease> {
+    image.envd_version.as_ref().map(|version| EnvdRelease {
+        version: version.clone(),
+        commit: image.envd_commit.clone().unwrap_or_default(),
+    })
 }
 
 /// What a registered template's reference names, as the control plane resolved it.
@@ -206,6 +216,7 @@ impl RegisteredTemplate {
                     agent_disk: image.format == internal::tools_image::Format::AgentDiskFat32,
                     agent_wire: AgentVersion::parse(&image.agent_wire)
                         .map_err(|error| invalid(format!("the tools' agent wire: {error}")))?,
+                    envd: daemon_of(image),
                 })
             })
             .transpose()?;
@@ -506,6 +517,10 @@ impl<D: Driver + 'static> Engine<D> {
             .tools
             .as_ref()
             .ok_or_else(|| unsupported("a registered template that pins no tools image"))?;
+        // No byte of an image is fetched for a daemon that this node was not tested with.
+        if let Some(daemon) = &tools.envd {
+            crate::envd::check_release(daemon, &format!("the tools image {}", tools.file.digest))?;
+        }
         let upper = decode(&root.root)?;
         let upper_path = decoded_path(data_dir, &upper);
         let (runtime, layout, overlay, kernel) = match &upper.root {
@@ -625,6 +640,7 @@ impl<D: Driver + 'static> Engine<D> {
                     size_bytes: tools.file.size,
                 },
                 agent_wire: tools.agent_wire,
+                envd: tools.envd.clone(),
             },
             overlay,
             data_disks: Vec::new(),

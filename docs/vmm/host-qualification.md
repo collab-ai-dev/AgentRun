@@ -148,7 +148,7 @@ guest kernel built for it in user mode.
 | gVisor (test source only) | Abbreviated commit f146ea385 (2026-11-22): its Linux syscall tests and test utilities. Abbreviated commit 9ee2906f5 (2026-11-07): its runtime images' Dockerfiles, the runtime test runner with its exclusion lists, and its benchmark programs | The sentry gate's oracle ([sentry/gates.md](../sentry/gates.md)); the first build of each records its full hash |
 | OverlayBD tools | A `containerd/overlaybd` release pinned with its archive's SHA-256 at M0 | The portable formats' differential ([decisions/open-questions.md](../decisions/open-questions.md#overlaybd-release)) |
 | erofs-utils | 1.9.4 or later | `mkfs.erofs` |
-| E2B envd | 0.5.28 | [contracts/e2b-facade.md](../contracts/e2b-facade.md#the-guest-daemon-envd) |
+| E2B envd | 0.8.0 | [contracts/e2b-facade.md](../contracts/e2b-facade.md#the-guest-daemon-envd) |
 | virtiofsd | The release the mount plane qualifies | [node/mounts.md](../node/mounts.md) |
 
 A change of a pin is a release change: it re-runs the host qualification, the snapshot format check

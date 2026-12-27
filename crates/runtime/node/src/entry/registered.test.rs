@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use agentrun_artifact_format::{AgentVersion, DiskChainDocument, Manifest, RootRole};
 use agentrun_domain::Size;
-use agentrun_error::BoxError;
+use agentrun_error::{BoxError, ErrorExt as _, InternalCode, StatusCode};
 use agentrun_internal_api::models as internal;
 use agentrun_node_store::NodeState;
 use agentrun_vmm_ir::{DiskAtime, GuestArch, GuestBoot, GuestOs, GuestRuntime, Root, RootBacking};
@@ -155,6 +155,9 @@ fn publish(node: &FakeNode, layers: usize) -> Published {
         "1.3".to_owned(),
     );
     tools.copy = Some(tools_copy);
+    let (version, commit) = crate::QUALIFIED_DAEMONS[0];
+    tools.envd_version = Some(version.to_owned());
+    tools.envd_commit = Some(commit.to_owned());
     let kernel_path = node.dir.path().join("vmlinux");
     let kernel_digest = pinned_file(&kernel_path, 4096, 0x6b);
     let kernel_copy = copy_of(901);
@@ -309,6 +312,8 @@ fn a_registered_template_is_pulled_its_vm_built_from_the_pinned_tools_and_booted
     let tools = template.tools.as_ref().unwrap();
     assert_eq!(spec.tools.image.path.as_path(), tools.file.path(data));
     assert_eq!(spec.tools.agent_wire.major, 1);
+    assert_eq!(spec.tools.envd, tools.envd);
+    assert!(tools.envd.is_some());
     assert_eq!(pull.template.agent_wire, 1);
     assert_eq!(
         pull.template.kernel.as_ref().unwrap().as_path(),
@@ -345,6 +350,33 @@ fn a_registered_template_is_pulled_its_vm_built_from_the_pinned_tools_and_booted
     let mode = fs::metadata(&pooled).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o444);
     assert!(template.kernel.as_ref().unwrap().path(data).exists());
+}
+
+#[test]
+fn an_image_whose_daemon_the_node_was_not_tested_with_is_refused_before_any_byte() {
+    let node = node();
+    let published = publish(&node, 1);
+    let (version, commit) = crate::QUALIFIED_DAEMONS[0];
+    let other = "0".repeat(40);
+    for (found, of) in [("0.5.99", commit), (version, other.as_str())] {
+        let mut reference = published.reference.clone();
+        let tools = reference.tools.as_mut().unwrap();
+        tools.envd_version = Some(found.to_owned());
+        tools.envd_commit = Some(of.to_owned());
+        let template = RegisteredTemplate::from_reference(&reference).unwrap();
+        let root = read_registered(&reads(&node), template.clone(), u64::MAX).unwrap();
+        let error = node.engine().registered_pull(root).unwrap_err();
+        assert_eq!(
+            error.status_code(),
+            StatusCode::Internal(InternalCode::Unsupported)
+        );
+        let text = error.to_string();
+        for named in [found, of, version, commit] {
+            assert!(text.contains(named), "{text}");
+        }
+        let pooled = template.tools.as_ref().unwrap().file.path(node.dir.path());
+        assert!(!pooled.exists());
+    }
 }
 
 #[test]
@@ -495,6 +527,7 @@ fn a_restore_boots_the_tools_image_this_node_pools() {
             size_bytes,
         },
         agent_wire: agentrun_artifact_format::AgentVersion { major: 1, minor: 0 },
+        envd: None,
     };
     // The node the checkpoint was captured on pooled it under its own data directory.
     let mut tools = drive(&format!("/var/lib/source/system/tools/{hex}.img"), 4096);

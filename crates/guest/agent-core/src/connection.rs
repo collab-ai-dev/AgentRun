@@ -640,6 +640,7 @@ impl<P: GuestPlatform> Connection<P> {
         let process = self.context.shared.processes.lock().get(execution);
         match process {
             Some(process) => {
+                self.context.shared.rest.signalled(process.pid);
                 process.kill(kill.grace_ms.map(Duration::from_millis));
                 Ok(Flow::Continue)
             }
@@ -1007,6 +1008,7 @@ async fn execute<P: GuestPlatform>(job: &Job<P>, request: ExecRequest) -> Result
         confinement: request.confinement.clone(),
         oom_score_adj: request.oom_score_adj,
     };
+    shared.rest.starting(request.name.as_deref());
     let process = launch(shared, reference, request.name.clone(), spec).await?;
     match (&request.name, request.supervision.is_some()) {
         (Some(_), true) => crate::supervise::adopt(shared, request, Arc::clone(&process)),
