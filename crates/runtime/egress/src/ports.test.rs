@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::*;
 use crate::places::{Counted, WorkerPlaces};
@@ -9,6 +9,8 @@ const COOL: Duration = Duration::from_secs(120);
 #[derive(Default)]
 struct Numbers {
     next: AtomicU32,
+    /// The host has no port more.
+    none: AtomicBool,
     /// The mark whose sessions fail, and how.
     fails: Mutex<Option<(u32, io::ErrorKind)>>,
 }
@@ -17,8 +19,9 @@ impl Sockets for Numbers {
     type Lease = u32;
     type Session = u32;
 
-    fn lease(&self, _v6: bool) -> io::Result<u32> {
-        Ok(self.next.fetch_add(1, Ordering::Relaxed))
+    fn lease(&self, _v6: bool) -> io::Result<Option<u32>> {
+        let none = self.none.load(Ordering::Relaxed);
+        Ok((!none).then(|| self.next.fetch_add(1, Ordering::Relaxed)))
     }
 
     fn session(&self, lease: &u32, _destination: SocketAddr, mark: u32) -> io::Result<u32> {
@@ -182,6 +185,27 @@ fn a_session_that_fails_leaves_no_lease_and_no_place() {
     assert_eq!(pool.held(), (1, 0));
 }
 
+/// A host without a port left refuses a session only where no lease has room for it.
+#[test]
+fn sessions_go_on_with_the_leases_there_are_where_the_host_has_no_port_more() {
+    let (pool, owner) = (pool(MAX_PORTS), owner());
+    let busy = at(1, 443);
+    let (mut tuples, _) = fill(&pool, &owner, busy, 3);
+    // A gap before the last lease.
+    drop(tuples.remove(1));
+    pool.let_cooled_go(Instant::now() + COOL);
+    assert_eq!(pool.held(), (2, 0));
+    pool.sockets.none.store(true, Ordering::Relaxed);
+    let before = METRICS.udp_port_shortages_total.value();
+    let (others, refused) = fill(&pool, &owner, at(2, 443), 10);
+    assert_eq!((others.len(), refused), (2, Some(FlowRefusal::UdpPorts)));
+    assert!(METRICS.udp_port_shortages_total.value() > before);
+    assert_eq!(pool.held(), (2, 0));
+    pool.sockets.none.store(false, Ordering::Relaxed);
+    pool.open(&owner, busy, 1).unwrap().unwrap();
+    assert_eq!(pool.held(), (3, 1));
+}
+
 /// Ports of the host, unmarked: a mark needs a privilege.
 #[cfg(target_os = "linux")]
 #[derive(Default)]
@@ -193,8 +217,8 @@ impl Sockets for Unmarked {
     type Lease = std::net::UdpSocket;
     type Session = std::net::UdpSocket;
 
-    fn lease(&self, v6: bool) -> io::Result<std::net::UdpSocket> {
-        crate::sys::port_lease(v6)
+    fn lease(&self, v6: bool) -> io::Result<Option<std::net::UdpSocket>> {
+        crate::sys::port_lease(v6).map(Some)
     }
 
     fn session(

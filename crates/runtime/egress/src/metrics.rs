@@ -68,6 +68,8 @@ pub struct EgressMetrics {
     pub udp_tuples: Gauge,
     /// The host's UDP ports that the worker holds.
     pub udp_ports_leased: Gauge,
+    /// The times a UDP session wanted a port more and the host had none left for its workers.
+    pub udp_port_shortages_total: Counter,
 }
 
 impl std::fmt::Debug for EgressMetrics {

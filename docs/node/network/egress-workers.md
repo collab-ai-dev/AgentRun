@@ -175,6 +175,14 @@ another remote address and port. A closed tuple (the source port and the remote 
 before a session gets it again, so a late answer never reaches another sandbox; the lease ends with its last tuple. A
 session drops a datagram that its remote end did not send: until its socket is connected it takes any datagram of the port.
 
+**The workers of a host lease at most three quarters of its ports**, of `net.ipv4.ip_local_port_range` as it is when a worker
+starts, so the host's own programs always find one. The number is divided as it is used: a worker claims blocks of 32 ports of a
+family, and gives a block back once it has another to spare. A claim is the name of an abstract Unix socket
+(`agentrun/udp-ports/<4 or 6>/<block>`), which a network namespace has once and frees with the process, so workers of any version
+need not know of one another. The last quarter of the blocks is for workers that hold fewer than 8. A worker that gets no block
+goes on with the leases it has, looks again after 1 s, and counts it (`agentrun_egress_udp_port_shortages_total`); a session that
+no lease has room for is refused with `udp_ports`.
+
 **A DNS query over UDP is no session.** It takes no flow place and no leased port. At most 64 queries of a sandbox wait for an
 answer at once; one more is dropped, and the guest's resolver asks again. So a dead DNS server holds up no other flow.
 Answers leave by a reply socket in the hub for each server address that the guest names, of which the listener keeps 8.
@@ -376,6 +384,7 @@ connection does: a runtime that turns no more is restarted, and a control proces
 | UDP payload buffers | One of the process, into which every datagram is received; a datagram that waits is held at its own length, at most 2 a session |
 | Receive queue of a UDP session | 96 KiB (a 48 KiB option the kernel doubles) |
 | UDP source ports per worker and family | 8,192, with at most 64 sessions on each |
+| UDP source ports per host and family, all workers together | Three quarters of the kernel's range: 21,152 of 28,232 by default |
 | UDP tuples per worker, open and cooling | 32,768, of which each of the 50 executions has a part of 327 for itself |
 | UDP tuples per sandbox, open and cooling | 8,192 |
 | DNS queries over UDP of a sandbox that wait | 64, each of at most 4,096 bytes |

@@ -3,6 +3,9 @@
 //! gets the port, so none gets a late answer to a guest. Sessions share a lease as long as their
 //! destinations differ.
 //!
+//! A lease is one of the ports that all the workers of the host share ([`crate::part`]). Where they
+//! have none left, sessions go on with the leases the worker has.
+//!
 //! The kernel tells connected sockets of one port apart by their remote address. It looks at every
 //! socket of the port for each datagram, so a lease serves [`SESSIONS_A_PORT`] and no more.
 //!
@@ -20,6 +23,7 @@ use ahash::AHashMap;
 use parking_lot::Mutex;
 
 use crate::metrics::METRICS;
+use crate::part::Part;
 use crate::places::{FlowRefusal, Place, SandboxPlaces};
 
 /// The source ports a worker leases of each address family.
@@ -42,8 +46,9 @@ pub trait Sockets: Send + Sync {
     /// A session's socket.
     type Session;
 
-    /// Takes a port of the host that nobody has, of IPv6 where `v6`, and holds it.
-    fn lease(&self, v6: bool) -> io::Result<Self::Lease>;
+    /// Takes a port of the host that nobody has, of IPv6 where `v6`, and holds it; none where the
+    /// host has none left for this worker.
+    fn lease(&self, v6: bool) -> io::Result<Option<Self::Lease>>;
 
     /// A socket on the port of `lease`, connected to `destination` and marked with `mark`.
     fn session(
@@ -54,25 +59,78 @@ pub trait Sockets: Send + Sync {
     ) -> io::Result<Self::Session>;
 }
 
-/// The sockets of the host's namespace.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct HostSockets;
+/// The sockets of the host's namespace, on ports of the workers' part.
+#[derive(Debug)]
+pub struct HostSockets {
+    part: Arc<Part>,
+}
+
+impl HostSockets {
+    /// Sockets on the workers' part of the host's ports as they are now.
+    pub fn new() -> Self {
+        HostSockets {
+            part: Arc::new(Part::of_host()),
+        }
+    }
+}
+
+impl Default for HostSockets {
+    fn default() -> Self {
+        HostSockets::new()
+    }
+}
+
+/// A port of the host, given back with its last holder.
+#[derive(Debug)]
+pub struct HostLease {
+    /// Closed first: the port is the host's again before it counts as such.
+    socket: std::net::UdpSocket,
+    _counted: Counted,
+}
+
+/// One port of a part.
+#[derive(Debug)]
+struct Counted {
+    part: Arc<Part>,
+    v6: bool,
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.part.give_back(self.v6);
+    }
+}
 
 impl Sockets for HostSockets {
-    type Lease = std::net::UdpSocket;
+    type Lease = HostLease;
     type Session = std::net::UdpSocket;
 
-    fn lease(&self, v6: bool) -> io::Result<std::net::UdpSocket> {
-        crate::sys::port_lease(v6)
+    fn lease(&self, v6: bool) -> io::Result<Option<HostLease>> {
+        if !self.part.take(v6, Instant::now())? {
+            return Ok(None);
+        }
+        let counted = Counted {
+            part: Arc::clone(&self.part),
+            v6,
+        };
+        match crate::sys::port_lease(v6) {
+            Ok(socket) => Ok(Some(HostLease {
+                socket,
+                _counted: counted,
+            })),
+            // The host's own programs have the rest.
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     fn session(
         &self,
-        lease: &std::net::UdpSocket,
+        lease: &HostLease,
         destination: SocketAddr,
         mark: u32,
     ) -> io::Result<std::net::UdpSocket> {
-        crate::sys::udp_on(lease, destination, Some(mark))
+        crate::sys::udp_on(&lease.socket, destination, Some(mark))
     }
 }
 
@@ -108,6 +166,8 @@ impl Bits {
 
 struct Family<L> {
     leases: Vec<Option<Lease<L>>>,
+    /// The indexes that have a lease.
+    leased: Bits,
     /// The leases without room.
     full: Bits,
 }
@@ -116,6 +176,7 @@ impl<L> Default for Family<L> {
     fn default() -> Self {
         Family {
             leases: Vec::new(),
+            leased: Bits::default(),
             full: Bits::default(),
         }
     }
@@ -145,6 +206,7 @@ impl<L> Family<L> {
             self.full.remove(index);
             if lease.tuples == 0 {
                 *place = None;
+                self.leased.remove(index);
                 METRICS.udp_ports_leased.dec();
             }
         }
@@ -162,10 +224,13 @@ struct Peer {
 
 impl Peer {
     /// The lowest index below `limit` that the destination has no tuple on and whose lease has
-    /// room, or is yet to be made.
-    fn next<L>(&self, family: &Family<L>, limit: usize) -> Option<usize> {
+    /// room, or is yet to be made where `new`.
+    fn next<L>(&self, family: &Family<L>, limit: usize, new: bool) -> Option<usize> {
         (0..limit.div_ceil(64)).find_map(|at| {
-            let free = !(self.taken.word(at) | family.full.word(at));
+            let mut free = !(self.taken.word(at) | family.full.word(at));
+            if !new {
+                free &= family.leased.word(at);
+            }
             let index = at * 64 + free.trailing_zeros() as usize;
             (free != 0 && index < limit).then_some(index)
         })
@@ -256,12 +321,18 @@ impl<S: Sockets> PortPool<S> {
         let family = &mut families[usize::from(v6)];
         let peer = peers.entry(destination).or_default();
         let mut opened = Ok(Err(FlowRefusal::UdpPorts));
+        let mut new = true;
         for _ in 0..TRIES {
-            let Some(index) = peer.next(family, limit) else {
+            let Some(index) = peer.next(family, limit, new) else {
                 break;
             };
             match self.open_at(family, index, destination, mark) {
-                Ok(session) => {
+                // The host has no port more for this worker: a lease it has may serve.
+                Ok(None) => {
+                    METRICS.udp_port_shortages_total.inc();
+                    new = false;
+                }
+                Ok(Some(session)) => {
                     family.fill(index);
                     peer.fill(index);
                     let tuple = OpenTuple {
@@ -299,28 +370,30 @@ impl<S: Sockets> PortPool<S> {
         opened
     }
 
-    /// A session on the lease `index`, made where nobody holds it. A lease made for a session that
-    /// fails goes with it.
+    /// A session on the lease `index`, made where nobody holds it; none where the host has no port
+    /// for it. A lease made for a session that fails goes with it.
     fn open_at(
         &self,
         family: &mut Family<S::Lease>,
         index: usize,
         destination: SocketAddr,
         mark: u32,
-    ) -> io::Result<S::Session> {
+    ) -> io::Result<Option<S::Session>> {
         if let Some(Some(lease)) = family.leases.get(index) {
-            return self.sockets.session(&lease.held, destination, mark);
+            let session = self.sockets.session(&lease.held, destination, mark)?;
+            return Ok(Some(session));
         }
-        // Another try finds no more ports of the host than this one.
-        let held = (self.sockets.lease(destination.is_ipv6()))
-            .map_err(|error| io::Error::new(io::ErrorKind::AddrNotAvailable, error))?;
+        let Some(held) = self.sockets.lease(destination.is_ipv6())? else {
+            return Ok(None);
+        };
         let session = self.sockets.session(&held, destination, mark)?;
         if family.leases.len() <= index {
             family.leases.resize_with(index + 1, || None);
         }
         family.leases[index] = Some(Lease { held, tuples: 0 });
+        family.leased.insert(index);
         METRICS.udp_ports_leased.inc();
-        Ok(session)
+        Ok(Some(session))
     }
 
     /// Lets the tuples go that have cooled at `now`, and each lease with its last tuple. Answers
