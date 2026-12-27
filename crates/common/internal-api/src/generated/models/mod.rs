@@ -577,6 +577,8 @@ pub mod node_sandbox_record;
 pub use self::node_sandbox_record::NodeSandboxRecord;
 pub mod node_start;
 pub use self::node_start::NodeStart;
+pub mod node_take_lost_stock;
+pub use self::node_take_lost_stock::NodeTakeLostStock;
 pub mod node_take_outcome;
 pub use self::node_take_outcome::NodeTakeOutcome;
 pub mod node_take_request;

@@ -101,7 +101,8 @@ template start's shape: the node fills it from its configuration's template; a r
 names the node and the incarnation; required on the HTTP route), `operation_id`, `tenant_id`, `key` (the warm key), `resources`,
 `effective_lifecycle`, `network`, `labels`; optional `restart_application`, `env`, `budget_ms`, `replica_period_secs`,
 `diagnostics`, `memory_guard`, `mounts` (at most 16), `live_fs`, `toolkit_mounts` (at most 8), `export_path`. Answer: `outcome` (`taken`, `no_warm`,
-`rejected`), `sandbox` (a NodeRecord, or null), `error` (or null).
+`rejected`, `failed`), `sandbox` (a NodeRecord, or null), `stock` (of `failed` alone: the `sandbox_id` of the stock that is gone with the
+take, and `ended`, whether its end is proven), `error` (or null). A repeat of a failed take answers the same and picks no other stock.
 
 **NodeRecord** (at most 128 KiB): `sandbox_id`, `execution_id` (or null), `tenant_id`, `template_ref`, `tools_image?`, `envd?`, `backend`, `cpu_template`, `state`,
 `tenancy`, `owner` (node and incarnation), `seq`, `resources`, `vcpus_max?`, `mem_resize?`, `class`, `limits`, `diagnostics?`, `memory_guard?`, `labels`,

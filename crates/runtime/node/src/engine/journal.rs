@@ -237,6 +237,8 @@ pub enum OperationRequest {
     },
     /// A template publication, recorded only once it ended.
     TemplatePublish,
+    /// A take of warm stock, recorded only where it failed and its stock is gone with it.
+    Take,
     /// A live network policy update: the admission it replaces and its replacement.
     NetworkPolicy {
         /// The binding revision it moves to.
@@ -269,6 +271,7 @@ impl OperationRequest {
             OperationRequest::Environment { .. } => OperationKind::Environment,
             OperationRequest::Application { .. } => OperationKind::Application,
             OperationRequest::TemplatePublish => OperationKind::TemplatePublish,
+            OperationRequest::Take => OperationKind::Take,
             OperationRequest::NetworkPolicy { .. } => OperationKind::NetworkPolicy,
         }
     }

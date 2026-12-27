@@ -221,6 +221,18 @@ pub enum EngineError {
         location: Location,
     },
 
+    #[snafu(display("a take failed and its stock {sandbox} is gone with it: {source}"))]
+    TakeFailed {
+        /// The stock the take picked: no other take gets it.
+        sandbox: SandboxId,
+        /// Whether it ended for certain. One that did not is quarantined, and holds the node's
+        /// memory.
+        ended: bool,
+        source: BoxError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("the VMM failed to {operation}"))]
     Driver {
         operation: &'static str,
@@ -549,10 +561,12 @@ impl ErrorExt for EngineError {
             EngineError::Recorded { code, .. } => *code,
             EngineError::Ambiguous { .. } => I::Ambiguous,
             // Its cause may not know what it did; the row that is gone says it did nothing.
-            EngineError::Undone { source, .. } => match source.status_code() {
-                StatusCode::Internal(I::Ambiguous) => I::VmmFailed,
-                known => return known,
-            },
+            EngineError::Undone { source, .. } | EngineError::TakeFailed { source, .. } => {
+                match source.status_code() {
+                    StatusCode::Internal(I::Ambiguous) => I::VmmFailed,
+                    known => return known,
+                }
+            }
             EngineError::Driver { source, .. } => return source.status_code(),
             EngineError::Store { source, .. } => return source.status_code(),
             EngineError::Launch { source, .. } => return source.status_code(),
@@ -599,7 +613,9 @@ impl ErrorExt for EngineError {
             EngineError::NoWarm { stock_held, .. } => *stock_held,
             EngineError::RemoteRefused { retryable, .. } => *retryable,
             EngineError::Ambiguous { create, .. } => !create,
-            EngineError::Undone { source, .. } => source.is_retryable(),
+            EngineError::Undone { source, .. } | EngineError::TakeFailed { source, .. } => {
+                source.is_retryable()
+            }
             EngineError::Driver { source, .. } => source.disposition() == Disposition::NotApplied,
             _ => self
                 .status_code()
@@ -629,7 +645,9 @@ impl ErrorExt for EngineError {
                 state.short_name()
             )),
             EngineError::Subsystem { error, .. } => error.public_detail(),
-            EngineError::Undone { source, .. } => source.public_detail(),
+            EngineError::Undone { source, .. } | EngineError::TakeFailed { source, .. } => {
+                source.public_detail()
+            }
             _ => None,
         }
     }
@@ -655,9 +673,6 @@ impl ErrorExt for EngineError {
 /// The result of an engine call.
 pub type Result<T, E = EngineError> = std::result::Result<T, E>;
 
-#[cfg(test)]
-#[path = "error.test.rs"]
-mod tests;
 /// The text of `error` and of each cause under it, outermost first: what a row keeps for the
 /// operator who reads why its sandbox stands as it does.
 pub(crate) fn with_causes(error: &dyn std::error::Error) -> String {
@@ -671,3 +686,6 @@ pub(crate) fn with_causes(error: &dyn std::error::Error) -> String {
     text
 }
 
+#[cfg(test)]
+#[path = "error.test.rs"]
+mod tests;

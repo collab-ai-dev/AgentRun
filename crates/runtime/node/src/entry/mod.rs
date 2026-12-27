@@ -141,7 +141,7 @@ pub use warm::{
     WarmProfile, is_stock,
 };
 
-pub(crate) use kill::end_run;
+pub(crate) use kill::{EndRecord, end_run, end_run_as};
 
 use crate::clock::after_secs;
 use crate::engine::{Core, Engine, next_generation};

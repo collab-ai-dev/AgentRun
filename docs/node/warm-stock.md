@@ -59,7 +59,7 @@ A take (`TakeWarm` on the placement channel) has this fixed order:
 1. Check the expected node incarnation.
 
 2. Mark the take's operation running in the warm index. A second delivery in flight gets a retryable refusal; a take
-already committed answers the sandbox it took.
+already committed answers the sandbox it took, and one that failed and lost its stock answers that failure again.
 
 3. Validate the request: tenant and key, shape, policy, the effective network against the node's
 current probe, its DNS servers against the node's boundary, and its live mounts against each provider's room. A
@@ -105,7 +105,9 @@ sandbox whose ID placement cannot carry releases the offer.
 
 **A take of running stock needs no VM capacity admission and works at any pressure.** A take whose live mounts find no
 room, or whose toolkits cannot be checked or fetched, gives the stock back; any other failure after step 4 destroys the
-sandbox it took. An explicit application restart takes a place in the restore gate and a place of the starts lane,
+sandbox it took. The transaction that ends the row records the failed take under its operation, and the answer (`failed`) names the
+sandbox and says whether it ended. Stock whose end is not proven, whether a take, a probe or a warm kill ends it, is
+`quarantined` with the cause: it holds the node's memory still, and nothing looks for it among the stock again. An explicit application restart takes a place in the restore gate and a place of the starts lane,
 keeping readiness waits off the mutation lane; past the gate it is refused as capacity.
 
 ## Frozen stock

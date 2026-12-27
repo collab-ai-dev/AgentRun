@@ -6,7 +6,8 @@
 //! placed create keeps its charge. Any other gives it back: at once where it left no sandbox for
 //! sure, else ([`Charged`]) once what became of every attempt is known, or no node may start one
 //! any more. A kill gives back the charge of the run it ended, unless it ends what a failed create
-//! left here, whose charge went back with the create.
+//! left here, whose charge went back with the create. Warm stock holds the charge of its build,
+//! which a take that failed and ended its stock gives back.
 //!
 //! No caller waits for a charge that goes back: [`QuotaGate::run`] adds up what each tenant's
 //! counter is owed and sends it, and an acquire takes along what its tenant is owed, so a caller
@@ -54,8 +55,8 @@ pub enum Charge {
     },
 }
 
-/// The sandbox IDs of failed creates a replica remembers, the newest: a tenant that ends one of
-/// them gets no second charge back.
+/// The sandbox IDs of failed creates, and of stock that takes lost, that a replica remembers, the
+/// newest: a tenant that ends one of them gets no second charge back.
 const REFUNDED: usize = 4_096;
 
 /// The tenants a round of give-backs tells the derived state of at once.
@@ -124,7 +125,12 @@ impl Drop for Charged {
         if charge == Charge::Nothing {
             return;
         }
-        self.gate.refunded.lock().add(&self.attempts);
+        {
+            let mut refunded = self.gate.refunded.lock();
+            for attempt in &self.attempts {
+                refunded.add(*attempt);
+            }
+        }
         // Past its runtime a replica gives nothing back.
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
@@ -186,7 +192,7 @@ pub struct QuotaGate {
     refunded: Mutex<Refunded>,
 }
 
-/// The newest sandbox IDs of failed creates whose charge went back, or will.
+/// The newest sandbox IDs of failed creates and of lost stock whose charge went back, or will.
 #[derive(Debug, Default)]
 struct Refunded {
     ids: AHashSet<SandboxId>,
@@ -194,17 +200,18 @@ struct Refunded {
 }
 
 impl Refunded {
-    fn add(&mut self, sandboxes: &[SandboxId]) {
-        for sandbox in sandboxes {
-            if self.ids.insert(*sandbox) {
-                self.order.push_back(*sandbox);
-            }
+    /// Remembers `sandbox`; false where it was remembered already.
+    fn add(&mut self, sandbox: SandboxId) -> bool {
+        if !self.ids.insert(sandbox) {
+            return false;
         }
+        self.order.push_back(sandbox);
         while self.order.len() > REFUNDED {
             if let Some(oldest) = self.order.pop_front() {
                 self.ids.remove(&oldest);
             }
         }
+        true
     }
 }
 
@@ -286,6 +293,14 @@ impl QuotaGate {
     /// back, unless it went back with the create that left it.
     pub fn ended(&self, sandbox: SandboxId, policy: &TenantPolicy) {
         if policy.quota_mode == QuotaMode::Approx && !self.refunded.lock().ids.contains(&sandbox) {
+            self.owe(sandbox.tenant(), 1);
+        }
+    }
+
+    /// The stock `sandbox` of a tenant under `policy` ended with the take that picked it: the
+    /// charge of its build goes back, once however often its node says so.
+    pub fn lost(&self, sandbox: SandboxId, policy: &TenantPolicy) {
+        if policy.quota_mode == QuotaMode::Approx && self.refunded.lock().add(sandbox) {
             self.owe(sandbox.tenant(), 1);
         }
     }

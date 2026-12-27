@@ -283,7 +283,7 @@ async fn what_a_failed_create_left_gives_its_charge_back_once() {
 fn the_remembered_attempts_are_the_newest() {
     let mut refunded = Refunded::default();
     for n in 0..=REFUNDED as u64 {
-        refunded.add(&[sandbox(n)]);
+        refunded.add(sandbox(n));
     }
     assert_eq!(refunded.order.len(), REFUNDED);
     assert!(!refunded.ids.contains(&sandbox(0)));

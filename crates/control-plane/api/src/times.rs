@@ -110,6 +110,8 @@ pub enum WarmTake {
     NoStock,
     /// The nodes asked had none left, or refused.
     Refused,
+    /// A node picked a sandbox, and the take failed and lost it.
+    Lost,
     /// A node did not give an answer that can be used.
     Unanswered,
     /// A sandbox came whose application did not start again.

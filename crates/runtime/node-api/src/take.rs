@@ -30,6 +30,15 @@ pub(crate) enum Took {
         /// A probe holds all of the key's idle stock: asked again at once, the node may serve it.
         stock_held: bool,
     },
+    /// It picked stock and failed, and that stock is gone with it.
+    Lost {
+        /// The stock.
+        sandbox: SandboxId,
+        /// Whether it ended for certain.
+        ended: bool,
+        /// Why the take failed.
+        error: Box<NodeApiError>,
+    },
 }
 
 /// Takes idle stock as `take` asks: the `offered` sandbox alone where one is named, and within
@@ -109,6 +118,11 @@ pub(crate) async fn run<D: Driver + 'static>(
                     capacity_revision: engine.capacity_revision(),
                 }),
                 Err(EngineError::NoWarm { stock_held, .. }) => Ok(Took::NoWarm { stock_held }),
+                Err(error @ EngineError::TakeFailed { sandbox, ended, .. }) => Ok(Took::Lost {
+                    sandbox,
+                    ended,
+                    error: Box::new(error.into()),
+                }),
                 Err(error) => Err(error.into()),
             }
         })

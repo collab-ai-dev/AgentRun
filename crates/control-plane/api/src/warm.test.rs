@@ -65,6 +65,7 @@ fn only_a_no_warm_naming_stock_held_is_asked_again() {
     let answer = |outcome, code: Option<internal::InternalErrorCode>| internal::NodeTakeResponse {
         outcome,
         sandbox: None,
+        stock: None,
         error: code.map(|code| internal::InternalError {
             code,
             message: "held".to_owned(),
@@ -141,6 +142,7 @@ mod lost {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use agentrun_cp_derived::{DerivedConfig, MemoryBackend, QuotaCounter};
     use agentrun_cp_placement::board::FaultBoard;
     use agentrun_cp_placement::takes::{Reservation, TakeBoard};
     use agentrun_cp_placement::view::Pulse;
@@ -150,7 +152,10 @@ mod lost {
     use agentrun_internal_api::models as internal;
 
     use super::super::{Ask, Handed, LostTake, handed_over, lost_looks, settle_lost_take};
+    use crate::clock::ManualClock;
+    use crate::derived::AnyBackend;
     use crate::nodes::{NodeAdmissions, NodeClient, NodeEntry, NodeTable};
+    use crate::quota::{Charge, QuotaGate};
     use crate::testkit::{Killed, Scripted};
 
     const ORIGIN: &str = "https://node-a.test:8443";
@@ -197,6 +202,17 @@ mod lost {
             .unwrap()
             .clone();
         (table, client, entry)
+    }
+
+    fn quota() -> Arc<QuotaGate> {
+        Arc::new(QuotaGate::new(
+            QuotaCounter::new(
+                Arc::new(AnyBackend::Memory(MemoryBackend::new(0))),
+                DerivedConfig::api_server("test"),
+            )
+            .unwrap(),
+            Arc::new(ManualClock::new(1_000)),
+        ))
     }
 
     fn tenant() -> TenantId {
@@ -326,6 +342,93 @@ mod lost {
         );
     }
 
+    /// A take that failed at its node names the stock that ended with it.
+    #[tokio::test]
+    async fn a_lost_take_that_failed_names_the_stock_it_ended() {
+        let transport = Arc::new(Scripted::default());
+        let (table, client, entry) = node(&transport);
+        for (state, found) in [("terminal_local", true), ("quarantined", false)] {
+            let operation = OperationId::new_create();
+            let stock = taken(OperationId::new_create());
+            let mut body = disposition(operation, "not_applied", Some(stock));
+            body["sandbox"]["state"] = serde_json::json!(state);
+            transport.answer(ORIGIN, "GET", &disposition_path(operation), 200, body);
+            let expected = match found {
+                true => LostTake::Ended(stock),
+                false => LostTake::NotTaken,
+            };
+            assert_eq!(
+                settle_lost_take(&table, &client, &entry, tenant(), operation, LOOKS).await,
+                expected
+            );
+        }
+    }
+
+    /// The charge of a sandbox that a failed take ended goes back once, however many answers
+    /// name it, and that of one whose end is not proven stays.
+    #[tokio::test]
+    async fn a_failed_take_gives_the_charge_of_its_stock_back_once() {
+        const TAKE: &str = "/internal/v1/warm:take";
+        let transport = Arc::new(Scripted::default());
+        let (table, client, entry) = node(&transport);
+        let policy = Arc::new(internal::TenantPolicy {
+            quota_mode: internal::QuotaMode::Approx,
+            quota_limit: 3,
+            quota_margin: 0,
+            ..internal::TenantPolicy::default()
+        });
+        let foreign = SandboxId::new(
+            TenantId::parse("tenant02").unwrap(),
+            1,
+            NodeTag::parse("node0001").unwrap(),
+        );
+        let own = taken(OperationId::new_create());
+        for (stock, ended, back) in [(own, true, 1), (own, false, 0), (foreign, true, 0)] {
+            let quota = quota();
+            for _ in 0..3 {
+                let charge = quota.acquire(tenant(), &policy, 1).await.unwrap();
+                assert_ne!(charge, Charge::Nothing);
+            }
+            transport.answer(
+                ORIGIN,
+                "POST",
+                TAKE,
+                200,
+                serde_json::json!({
+                    "outcome": "failed",
+                    "sandbox": null,
+                    "stock": {"sandbox_id": stock.to_string(), "ended": ended},
+                    "error": {"code": "internal", "message": "no guest", "retryable": false,
+                        "request_id": instance()},
+                }),
+            );
+            for _ in 0..2 {
+                let operation = OperationId::new_create();
+                let handed = handed_over(Ask {
+                    nodes: Arc::clone(&table),
+                    client: Arc::clone(&client),
+                    placer: Arc::new(crate::placement::NoPlacement),
+                    strays: Arc::new(Killed::default()),
+                    quota: Arc::clone(&quota),
+                    policy: Arc::clone(&policy),
+                    node: Arc::clone(&entry),
+                    tenant: tenant(),
+                    operation,
+                    reserved: reserved(operation),
+                    take: internal::NodeTakeRequest::default(),
+                    deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                })
+                .await;
+                assert!(matches!(handed, Handed::Lost));
+            }
+            let mut admitted = 0;
+            for _ in 0..3 {
+                admitted += usize::from(quota.acquire(tenant(), &policy, 1).await.is_ok());
+            }
+            assert_eq!(admitted, back, "{stock}, ended: {ended}");
+        }
+    }
+
     #[tokio::test]
     async fn a_take_whose_time_is_over_before_it_is_sent_is_not_sent() {
         const TAKE: &str = "/internal/v1/warm:take";
@@ -339,6 +442,8 @@ mod lost {
                 client: Arc::clone(&client),
                 placer: Arc::new(crate::placement::NoPlacement),
                 strays: Arc::new(Killed::default()),
+                quota: quota(),
+                policy: Arc::default(),
                 node: Arc::clone(&entry),
                 tenant: tenant(),
                 operation,
@@ -398,6 +503,8 @@ mod lost {
                 client: Arc::clone(&client),
                 placer: Arc::new(crate::placement::NoPlacement),
                 strays: killed.clone(),
+                quota: quota(),
+                policy: Arc::default(),
                 node: Arc::clone(&entry),
                 tenant: tenant(),
                 operation,
@@ -453,6 +560,8 @@ mod lost {
             client: Arc::clone(&client),
             placer: Arc::new(crate::placement::NoPlacement),
             strays: killed.clone(),
+            quota: quota(),
+            policy: Arc::default(),
             node: Arc::clone(&entry),
             tenant: tenant(),
             operation,
@@ -495,6 +604,8 @@ mod lost {
             client: Arc::clone(&client),
             placer: Arc::new(crate::placement::NoPlacement),
             strays: Arc::new(Killed::default()),
+            quota: quota(),
+            policy: Arc::default(),
             node: Arc::clone(&entry),
             tenant: tenant(),
             operation: refused,
@@ -2511,6 +2622,34 @@ mod restore {
         assert_eq!(asked.len(), 2, "{asked:?}");
         assert!(!asked[0].0 && asked[0].1 <= 2_250, "{asked:?}");
         assert!(asked[1].0 && asked[1].1 > 10_000, "{asked:?}");
+    }
+
+    /// A take that lost its node's stock costs one sandbox: no other node is asked, and the
+    /// create it goes on as finds the room of the charge that came back.
+    #[tokio::test]
+    async fn a_take_that_lost_its_stock_asks_no_other_node_and_leaves_room_for_the_create() {
+        let mut fixture = stocked_cell(3, 1);
+        held_to(&mut fixture, 3);
+        assert_eq!(fixture.admits(3).await, 3, "the stock of three nodes");
+        for n in 0..3 {
+            fixture.transport.answer(
+                &origin_of(n),
+                "POST",
+                TAKE,
+                200,
+                json!({
+                    "outcome": "failed",
+                    "sandbox": null,
+                    "stock": {"sandbox_id": sandbox_on(n, TENANT).to_string(), "ended": true},
+                    "error": {"code": "internal", "message": "no mount",
+                        "retryable": false, "request_id": instance()},
+                }),
+            );
+        }
+        let served = fixture.create().await.unwrap();
+        assert_eq!(served.served_from, Some(public::ServedFrom::Snapshot));
+        assert_eq!(fixture.asked(3).iter().sum::<usize>(), 1);
+        assert_eq!(fixture.admits(1).await, 0, "the create took it");
     }
 
     #[tokio::test]

@@ -390,6 +390,7 @@ pub(crate) async fn run_take<D: Driver + 'static>(
             tracing::debug!(%operation, %error, "a take found no room and gave its stock back");
             Outcome::NoWarm(wire::TakeNoWarm { stock_held: false })
         }
+        Ok(crate::take::Took::Lost { error, .. }) => return reply_of_error(&text, &error, phase),
         Err(error) => return reply_of_error(&text, &error, phase),
     };
     wire::CreateReply {

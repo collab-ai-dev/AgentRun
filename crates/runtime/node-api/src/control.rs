@@ -15,7 +15,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use agentrun_error::{Disposition, OperationKind};
+use agentrun_error::{Disposition, OperationKind, StackError};
 use agentrun_identity::{
     ArtifactId, ExecutionId, InstanceId, OperationId, SandboxId, SemanticDigest, Tenancy, TenantId,
 };
@@ -1528,6 +1528,7 @@ async fn warm_take_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -
         crate::take::Took::Sandbox { record, .. } => internal::NodeTakeResponse {
             outcome: internal::NodeTakeOutcome::Taken,
             sandbox: Some(*record),
+            stock: None,
             error: None,
         },
         // Stock held by a probe is named, so the caller asks this node again at once; a plain
@@ -1535,6 +1536,7 @@ async fn warm_take_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -
         crate::take::Took::NoWarm { stock_held } => internal::NodeTakeResponse {
             outcome: internal::NodeTakeOutcome::NoWarm,
             sandbox: None,
+            stock: None,
             error: stock_held.then(|| internal::InternalError {
                 code: internal::InternalErrorCode::StockHeld,
                 message: "a probe holds the idle stock of the key".to_owned(),
@@ -1543,6 +1545,27 @@ async fn warm_take_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -
                 request_id: crate::answer::request_id(),
             }),
         },
+        // The caller counts what it is charged for: it has to hear which stock went.
+        crate::take::Took::Lost {
+            sandbox,
+            ended,
+            error,
+        } => {
+            tracing::warn!(%sandbox, ended, %error, cause = %StackError::last(&*error),
+                "a take failed and lost its stock");
+            internal::NodeTakeResponse {
+                outcome: internal::NodeTakeOutcome::Failed,
+                sandbox: None,
+                stock: Some(internal::NodeTakeLostStock {
+                    sandbox_id: sandbox.to_string(),
+                    ended,
+                }),
+                error: Some(
+                    crate::answer::node_answer(&*error, OperationKind::Create)
+                        .body(crate::answer::request_id()),
+                ),
+            }
+        }
     };
     Ok(json(StatusCode::OK, &answer))
 }
