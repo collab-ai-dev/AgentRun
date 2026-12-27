@@ -1,5 +1,5 @@
 //! `r1.isolation`: a guest reaches no node address, no other guest, no other agent and no host
-//! vsock listener, and its denies hold under DNS rebinding and ECH. Six parts and a roll-up that
+//! vsock listener, and its denies hold under DNS rebinding and ECH. Seven parts and a roll-up that
 //! passes when every part passed in the run.
 //!
 //! The parts dial a witness: a network namespace beside the host (`ar-witness`) at
@@ -77,16 +77,17 @@ const NAMES: [(&str, &str); 6] = [
 ];
 
 /// The parts, in run order.
-pub const PARTS: [&str; 6] = [
+pub const PARTS: [&str; 7] = [
     "r1.isolation.node-address",
     "r1.isolation.guest-network",
     "r1.isolation.guest-udp",
     "r1.isolation.other-guest",
     "r1.isolation.vsock",
     "r1.isolation.rebinding-ech",
+    "r1.isolation.own-limits",
 ];
 
-/// The isolation scenarios: the six parts and the roll-up.
+/// The isolation scenarios: the seven parts and the roll-up.
 pub fn catalog() -> Vec<Scenario> {
     vec![
         Scenario::run(
@@ -129,6 +130,13 @@ pub fn catalog() -> Vec<Scenario> {
             "R1",
             "Denies hold under DNS rebinding, and an HTTPS record's ECH configuration is withheld",
             rebinding_ech,
+        )
+        .within(Duration::from_secs(300)),
+        Scenario::run(
+            PARTS[6],
+            "R1",
+            "A guest is held to the flows its create named, also in a fork's child and after a pause, while its neighbour has the node's",
+            own_limits,
         )
         .within(Duration::from_secs(300)),
         Scenario::after(
@@ -921,6 +929,97 @@ fn guest_network() -> Outcome {
             faults.push(format!(
                 "a guest whose policy allows only 203.0.113.0/24 read the witness at dial {dial}"
             ));
+        }
+        Ok::<_, String>(())
+    })?;
+    ensure!(faults.is_empty(), "{}", faults.join("; "));
+    Ok(())
+}
+
+// ----------------------------------------------------------------------------------------------
+// own-limits
+
+/// How many of `count` connections the guest opens at once, and holds, the witness echoes on.
+async fn held_at_once(client: &Client, id: &SandboxId, count: u32) -> Result<usize, String> {
+    let script = format!(
+        "rm -f /tmp/held.*; for i in $(seq {count}); do \
+         (echo echoed; sleep 6) | nc -w 6 {WITNESS} {} > /tmp/held.$i 2>/dev/null & done; \
+         sleep 3; cat /tmp/held.* | grep -c echoed; wait",
+        ECHO_PORTS[0]
+    );
+    let (_, out) = sh(client, id, &script).await?;
+    out.trim()
+        .parse()
+        .map_err(|_| format!("{count} connections answered {out:?}"))
+}
+
+/// The sandboxes of a create that names limits hold no more, and nobody else is held to them.
+fn own_limits() -> Outcome {
+    crate::real::needs_real(
+        "a guest's flows are held by the node's kernel and its egress worker; the simulated backend runs no guest network",
+    )?;
+    witness()?;
+    let node = Node::standalone("node-a")?;
+    let client = node.client()?;
+    let limited = |flows: Value| {
+        model(json!({
+            "source": {"kind": "boot", "template": TEMPLATE},
+            "network": network("packet", unrestricted(), None),
+            "limits": {"flows": flows},
+        }))
+    };
+    let mut faults: Vec<String> = Vec::new();
+    node.block_on(async {
+        // Two open at once, in the sandbox, its fork's child and its next run.
+        let two = create(&client, &limited(json!({"open": 2}))?).await?;
+        let forked = client
+            .fork_sandbox(&two, &model(json!({"count": 1}))?)
+            .await
+            .ctx("fork")?;
+        let children =
+            crate::steps::fork_children(&client, forked, Duration::from_secs(60)).await?;
+        let child = *children.first().ok_or("a fork of 1 made no child")?;
+        let free = create(
+            &client,
+            &boot_with(Some(network("packet", unrestricted(), None)))?,
+        )
+        .await?;
+        for (what, id, expected) in [
+            ("the sandbox", &two, 2),
+            ("its child", &child, 2),
+            ("a neighbour", &free, 5),
+        ] {
+            let held = held_at_once(&client, id, 5).await?;
+            if held != expected {
+                faults.push(format!(
+                    "{what} held {held} of 5 connections, not {expected}"
+                ));
+            }
+        }
+        crate::r1::pause(&client, &two, json!({})).await?;
+        client
+            .resume_sandbox(&two, &model(json!({}))?)
+            .await
+            .ctx("resume")?;
+        let held = held_at_once(&client, &two, 5).await?;
+        if held != 2 {
+            faults.push(format!(
+                "after a pause the sandbox held {held} of 5 connections, not 2"
+            ));
+        }
+        // One new flow a second, four of them at once: the kernel drops the rest, and a guest
+        // sends each again.
+        let slow = create(&client, &limited(json!({"new_per_sec": 1}))?).await?;
+        for (what, id, least, most) in [
+            ("a rate of 1", &slow, 4, 8),
+            ("the node's rate", &free, 12, 12),
+        ] {
+            let held = held_at_once(&client, id, 12).await?;
+            if !(least..=most).contains(&held) {
+                faults.push(format!(
+                    "{what} let {held} of 12 connections through in 3 s, not {least} to {most}"
+                ));
+            }
         }
         Ok::<_, String>(())
     })?;

@@ -402,7 +402,8 @@ fn lifecycle_pty() -> Outcome {
     })
 }
 
-async fn pause(
+/// Pauses a sandbox of a standalone node; answers its state.
+pub async fn pause(
     client: &Client,
     id: &agentrun_sdk::SandboxId,
     body: serde_json::Value,
