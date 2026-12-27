@@ -34,7 +34,7 @@ stated again. Where that process does not start, the old one is gone all the sam
 placed in other groups.
 
 - An admission that its worker refused, or that found no place, is offered again after 1 s and then
-twice as long each time, 30 s at most, its policy's content with it. The start it belongs to does not wait for
+twice as long each time, 30 s at most, its policy's documents with it. The start it belongs to does not wait for
 that: only a start whose guest mounts through the worker waits for the worker's answer, and a refusal ends
 its wait.
 
@@ -174,6 +174,44 @@ session drops a datagram that its remote end did not send: until its socket is c
 **A DNS query over UDP is no session.** It takes no flow place and no leased port. At most 64 queries of a sandbox wait for an
 answer at once; one more is dropped, and the guest's resolver asks again. So a dead DNS server holds up no other flow.
 Answers leave by a reply socket in the hub for each server address that the guest names, of which the listener keeps 8.
+
+## The policies of a worker
+
+A connection brings a policy as its documents, then the binding that composes them, then the message that names the
+binding: an `Admit`, or the `PREPARE` of a live update. **A worker holds a policy for as long as an admission runs under it**,
+so a thousand updates of a sandbox leave one policy behind, and two policies that share a document share its memory.
+
+- The last 32 documents and the last 32 bindings that came are held too, since what uses them comes next. The control process
+remembers which documents it sent on a connection and does not send those again. Before there are more than 32 it sends
+`ForgetPolicyContent` and starts anew, so both sides always agree on what the worker has. The small binding goes before every
+message that needs it.
+
+- The documents of all the policies a worker holds take at most 64 MiB, counted as they lie in memory: a document of 1 MiB takes
+several. Past it another binding is refused, and with it the admission or the update that names it; those that run keep theirs. After
+any refusal the control process sends every document again with the next try.
+
+## A live update in the worker
+
+An update is a `PREPARE`, which decides, and a `PUBLISH`, which acts
+([enforcement.md](enforcement.md#live-policy-updates)). Between them stands the kernel's commit, after which the gates pass
+the new mark alone.
+
+1. **`PREPARE` gives marks and cuts nothing.** The worker judges each open flow under the new policy by what the flow proved:
+its destination, and the name that its request, its ClientHello or its DNS answer gave. A flow that passes gets the new mark on both
+its sockets, and so does one that has proved nothing yet; the listeners get it too. A flow that the new policy denies keeps the old
+mark. An inspected HTTP connection between two requests has no name to judge, so it goes on; if its idle upstream connection
+may not be kept, that one connection keeps the old mark. One socket that does not take its mark fails the preparation.
+
+2. **A flow that comes meanwhile waits** for the end of the update before it gets its verdict, `connect_timeout_ms` at most, and
+is judged once by the policy that stands then. What was judged before, and connects only now, gets the mark of its own verdict.
+
+3. **`PUBLISH` cuts the flows that the new policy denies**, closes the idle upstream connections left behind, whose guest's
+next request makes another, and judges by the new policy from then on. An update that is given up puts every mark back, and
+no guest has noticed it. A flow that does not take its old mark back is cut.
+
+A replacement is a later admission of the same execution; a worker refuses any other. The `PREPARE` of another operation takes
+the place of one still open: the control process gave that one up and could not say so. The live mounts and the export server
+that a guest reaches can change while its admission runs, with no listener bound again.
 
 ## DNS judged by answers
 
@@ -329,7 +367,7 @@ connection does: a runtime that turns no more is restarted, and a control proces
 | Executions per group (`workers.max_executions`) | 50 |
 | Worker processes (`workers.max_processes`) | 256 |
 | Flows per worker (`workers.max_flows`) | 12,800, of which each of the 50 executions has a part of 128 for itself |
-| Worker memory (`workers.memory_max_mib`, systemd `MemoryMax`) | 2,560 MiB: every flow at its worst (184 KiB) and 166 MiB for the rest. The owner's decision of 2026-12-27, which replaces 256 MiB (at 8,192 flows it did not hold). It reserves nothing: with the budget below, 50 guests of bulk transfer took 76 MiB at the peak (M-63) |
+| Worker memory (`workers.memory_max_mib`, systemd `MemoryMax`) | 2,560 MiB: every flow at its worst (184 KiB) and 230 MiB for the rest, of which 64 MiB are policies. The owner's decision of 2026-12-27, which replaces 256 MiB (at 8,192 flows it did not hold). It reserves nothing: with the budget below, 50 guests of bulk transfer took 76 MiB at the peak (M-63) |
 | Flows per sandbox (`workers.max_flows_per_sandbox`) | 1,024, or what its create named |
 | UDP payload buffers | One of the process, into which every datagram is received; a datagram that waits is held at its own length, at most 2 a session |
 | Receive queue of a UDP session | 96 KiB (a 48 KiB option the kernel doubles) |
@@ -342,6 +380,8 @@ connection does: a runtime that turns no more is restarted, and a control proces
 | Socket buffer budget per proxied TCP connection | 256 KiB: four socket queues of 32 KiB (a 16 KiB option the kernel doubles) and two pipes of at most 64 KiB, each made at the first long read of its direction; a flow holds 4 descriptors (2 sockets, each once more for a live update) and 4 more for its two pipes. The listener asks for the option before it listens, so the guest's side of a flow has it too; a socket the kernel gives more is refused |
 | HTTP buffer of an inspected connection | 32 KiB on each side, which bounds a request's head (`431` past it). Such a connection takes two of the flow places, which pay for its worst case: about 366 KiB, with an upload and a download that nobody reads |
 | Head of an HTTP request | 60 s from the start of the connection or the end of the last answer, so an idle guest connection ends then too |
+| Policy documents of a worker | 64 MiB in memory; the last 32 documents and the last 32 bindings that came are held for a message still to come |
+| Wait of a new flow for the end of a live update | `connect_timeout_ms` |
 | DNS over TCP | A message of 12 to 4,096 bytes, all of it within 5 s of its length; a connection without a query ends after 10 s, and holds no buffer while it waits |
 
 A worker uses a current-thread runtime and at most six blocking threads (two, plus four for reads of an export
@@ -366,7 +406,7 @@ common half until they did: the total holds at every moment. The refusal says wh
 `worker_flows`. A place stands for 184 KiB, what a relayed connection takes at most when both ends write little by little and
 neither reads (161 KiB, measured on sandbox-lab: the kernel charges a socket for whole buffers). The node refuses
 `max_flows` below twice `max_executions` (a part would be empty) and a `memory_max_mib` below
-`max_flows` × 184 KiB + 166 MiB.
+`max_flows` × 184 KiB + 230 MiB.
 
 `workers.max_executions` (50) is a candidate size: loads of 1, 10 and 50 guests ran, and
 the 51st went to another worker. **Spare groups are measured**: with 2 spare groups, 900 of 1,000 restores of a burst

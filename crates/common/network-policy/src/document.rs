@@ -221,6 +221,13 @@ impl PolicyDocument {
         self.canonical_bytes().digest()
     }
 
+    /// About how many bytes the document holds in memory: several times its canonical ones where
+    /// its names are short, or it lists addresses.
+    pub fn footprint(&self) -> usize {
+        let rules = self.allow.rules().iter().chain(&self.deny);
+        size_of::<PolicyDocument>() + rules.map(MatchRule::footprint).sum::<usize>()
+    }
+
     /// The length of the canonical bytes.
     pub fn encoded_len(&self) -> usize {
         let rules = |rules: &[MatchRule]| -> usize {

@@ -12,7 +12,7 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 
 use super::*;
-use crate::admission::tests::{admit, places};
+use crate::admission::tests::{admission, admit};
 use crate::dns::{build_query, parse_response, rcode, rtype};
 use crate::judge::{Denials, Policy};
 use crate::support::{https_with_ech, policy, response};
@@ -58,9 +58,9 @@ pub(crate) struct FakeUpstream {
 }
 
 /// Counts a connect while its future lives.
-struct Dial<'a>(&'a AtomicUsize);
+struct UnderWay<'a>(&'a AtomicUsize);
 
-impl Drop for Dial<'_> {
+impl Drop for UnderWay<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
@@ -74,12 +74,12 @@ impl Upstream for FakeUpstream {
             || address == "2001:db8::64".parse::<std::net::IpAddr>().unwrap()
     }
 
-    async fn connect(&self, destination: SocketAddr, mark: u32) -> io::Result<DuplexStream> {
+    async fn connect(&self, destination: SocketAddr, dial: Dial) -> io::Result<DuplexStream> {
         self.dialing.fetch_add(1, Ordering::SeqCst);
-        let _dial = Dial(&self.dialing);
+        let _under_way = UnderWay(&self.dialing);
         let turn = {
             let mut connects = self.connects.lock();
-            connects.push((destination, mark));
+            connects.push((destination, dial.mark()));
             connects.len() - 1
         };
         if self.behavior == Behavior::Silent {
@@ -215,7 +215,7 @@ pub(crate) fn flow_context(
         ..WorkerSettings::default()
     };
     FlowContext {
-        admission: Arc::new(Admission::from_admit(&admit(9), judge, places(max_flows), 0).unwrap()),
+        admission: Arc::new(admission(&admit(9), judge, max_flows).unwrap()),
         original: original.parse().unwrap(),
         settings: Arc::new(settings),
         resolver: Arc::new(Resolver::new(
@@ -690,10 +690,7 @@ async fn the_export_port_is_served_by_the_worker_past_every_policy() {
         guests: vec![crate::admission::tests::listener([169, 254, 0, 21], 2_048)],
         entries: Vec::new(),
     });
-    let mut admission =
-        Admission::from_admit(&admit, context.admission.judge.clone(), places(8), 0).unwrap();
-    admission.exports = Some(crate::exports::ExportService::new());
-    let admission = Arc::new(admission);
+    let admission = Arc::new(admission(&admit, context.judge(), 8).unwrap());
     let live = admission
         .sockets
         .register(None, admission.cut.child_token());
@@ -736,9 +733,9 @@ async fn a_forward_proves_the_node_among_the_live_sockets() {
         ),
         "",
     );
-    let tag = |_: &std::os::fd::OwnedFd, _: u32| -> io::Result<()> { Ok(()) };
-    let outcome = admission.sockets.prepare(9, 10, &nothing, &tag).unwrap();
-    assert_eq!(outcome.kept, 1);
+    let next = Arc::new(crate::support::binding(10, nothing));
+    admission.sockets.prepare(next).unwrap();
+    assert_eq!(admission.sockets.publish().unwrap().kept, 1);
     guest.shutdown().await.unwrap();
     assert!(matches!(flow.await.unwrap(), FlowEnd::Relayed { .. }));
     assert!(admission.sockets.is_empty());

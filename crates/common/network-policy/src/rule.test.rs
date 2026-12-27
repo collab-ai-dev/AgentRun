@@ -294,3 +294,22 @@ fn encoded_len_counts_every_entry() {
         1 + 4 + (1 + 4 + 4) + 4 + (1 + 4 + 1) + (1 + 16 + 1) + 4 + 4
     );
 }
+
+#[test]
+fn a_footprint_counts_what_the_entries_hold() {
+    let empty = ok(r#"{"transport": "tcp", "domains": ["a.b"]}"#).footprint();
+    let listed = |entries: usize| {
+        let cidrs: Vec<String> = (0..entries)
+            .map(|at| format!(r#""10.{}.{}.1/32""#, at / 256, at % 256))
+            .collect();
+        ok(&format!(
+            r#"{{"transport": "tcp", "domains": ["a.b"], "cidrs": [{}]}}"#,
+            cidrs.join(",")
+        ))
+    };
+    let rule = listed(1_000);
+    assert_eq!(rule.footprint() - empty, 1_000 * size_of::<Cidr>());
+    assert!(rule.footprint() > 4 * rule.encoded_len());
+    let longer = ok(r#"{"transport": "tcp", "domains": ["a.bcd"]}"#).footprint();
+    assert_eq!(longer - empty, 2);
+}

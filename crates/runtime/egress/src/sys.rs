@@ -10,6 +10,7 @@ use std::os::fd::OwnedFd;
 use tokio::net::TcpStream;
 
 use crate::flow::Upstream;
+use crate::live::Dial;
 
 /// The socket buffer option of a proxied connection: 16 KiB, which the kernel doubles to a
 /// 32 KiB queue, four queues a flow.
@@ -598,14 +599,14 @@ pub struct MarkedUpstream;
 impl Upstream for MarkedUpstream {
     type Stream = TcpStream;
 
-    fn descriptor(stream: &TcpStream) -> Option<OwnedFd> {
-        descriptor_of(stream)
-    }
-
-    async fn connect(&self, destination: SocketAddr, mark: u32) -> io::Result<TcpStream> {
+    async fn connect(&self, destination: SocketAddr, dial: Dial) -> io::Result<TcpStream> {
+        let mark = dial.mark();
         let socket = marked_socket(destination, mark)?;
+        let descriptor = std::os::fd::AsFd::as_fd(&socket).try_clone_to_owned()?;
+        let dialing = dial.hold(Some(descriptor), mark);
         let stream = socket.connect(destination).await?;
         stream.set_nodelay(true)?;
+        dialing.connected();
         Ok(stream)
     }
 

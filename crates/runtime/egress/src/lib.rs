@@ -37,6 +37,7 @@ pub mod live;
 mod metrics;
 pub mod nfs;
 mod places;
+mod policies;
 pub mod ports;
 mod recognize;
 mod relay;
@@ -50,8 +51,8 @@ pub mod udp;
 mod worker;
 
 pub use admission::{
-    Admission, AdmissionKey, AdmitRefusal, Baseline, Budget, Counters, ExecutionKey, Forward,
-    MAX_FORWARDS, QUERIES_PER_SANDBOX,
+    Admission, AdmissionKey, AdmitRefusal, Baseline, Binding, Budget, Counters, ExecutionKey,
+    Forward, MAX_FORWARDS, QUERIES_PER_SANDBOX, Servers,
 };
 pub use audit::{
     AuditDecision, AuditEvent, AuditLog, AuditProtocol, AuditRecord, AuditSubject, DENIAL_BURST,
@@ -65,6 +66,7 @@ pub use error::{EgressError, Result};
 pub use judge::{Denial, Denials, Judge, Policy, content_of, socket_of};
 pub use metrics::{EgressMetrics, METRICS};
 pub use places::{Counted, FlowRefusal, Place, SandboxPlaces, WorkerPlaces};
+pub use policies::DOCUMENTS_IN_WAIT;
 pub use recognize::{RECOGNITION_BOUND, Recognition, recognize};
 pub use relay::{Broken, Moved};
 pub use serve::{HubBinder, MarkedDns, check_jail};

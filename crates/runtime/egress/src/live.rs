@@ -1,27 +1,35 @@
-//! The live sockets of an admission, which a live policy update retags.
+//! What an admission's flows run under, and their live sockets, which a live update moves.
 //!
-//! Every flow an admission serves registers its guest-side socket at its accept, and its
-//! upstream socket once it connects, with what the flow proved: the node's own server (a
-//! forward or the export server), its destination, or its destination and the name it verified.
-//! A flow that proves nothing (still being recognized, an HTTP flow judged request by request, a
-//! DNS flow) stays unproven.
+//! An admission outlives its policy: a live update gives it another [`Binding`], with an identity
+//! of its own and the mark its sockets carry from then on. The binding is here, beside the flows
+//! that run under it, so that one lock keeps the two together. Every flow registers its guest-side
+//! socket at its accept, what it proved at its verdict (the node's own server, its destination, or
+//! its destination and the name it verified), and its upstream socket before that connects.
 //!
-//! At `PREPARE` each proven flow is judged again under the replacement's policy, by what it
-//! proved and with no lookup: one that passes has each of its sockets given the replacement's
-//! mark, so it keeps passing the gates once the commit opens that mark and closes the previous
-//! one; any other flow is cut. A transfer that is given up before the worker published it gives
-//! each retagged socket its previous mark back. A descriptor of each socket is held for this,
-//! the registry's one cost: two descriptors a proxied flow.
+//! An update has three steps, and the kernel's gates change between the first and the last:
+//!
+//! - **Prepare** judges each flow again under the replacement's policy, by what it proved and with
+//!   no lookup, and gives the sockets of those that pass the replacement's mark. Nothing ends, so
+//!   an update that fails, or is given up, puts every mark back and has changed nothing.
+//! - Until the end of the update a flow that has no verdict yet waits for one ([`LiveSockets::ready`]):
+//!   it is judged by the policy that stands then. A flow that began before keeps on, and what it
+//!   sends in between is dropped by the gate and sent again.
+//! - **Publish** puts the replacement in place and cuts the flows it denies.
+//!
+//! A flow that has proved nothing yet is not cut: nothing of its guest went upstream. The
+//! connection it may hold already ([`Proof::Reached`]) goes over where its address alone passes,
+//! and is closed where it does not.
 //!
 //! The admission's listeners are among the sockets, and go first both ways: a listener on a mark
-//! no gate passes answers no guest, so one that does not take its mark fails the whole step, where
-//! a flow's socket costs that flow alone.
+//! no gate passes answers no guest, so one that does not take its mark fails the whole step.
 //!
 //! The end of a flow is here too ([`LiveFlowGuard::close`]): a socket closed with bytes that its
 //! peer did not take lives on in the kernel for minutes, charged to the worker, where no count of
 //! flows sees it. So a flow stays registered, and holds its place, until its peers have taken all.
 
+use std::io;
 use std::net::IpAddr;
+use std::ops::Deref;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,17 +38,27 @@ use std::time::Duration;
 use agentrun_network_policy::{DomainName, FlowTransport};
 use ahash::AHashMap;
 use parking_lot::Mutex;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::admission::Binding;
 use crate::judge::Judge;
 use crate::sys;
 
 /// What a flow proved of where it goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Proof {
-    /// Nothing yet, or nothing a connection keeps: cut at a live update.
+    /// Nothing yet.
     Unproven,
+    /// Nothing yet, or nothing at the moment (an HTTP connection between two requests), and it has
+    /// an upstream connection to its destination on which nothing of the guest is under way.
+    Reached {
+        /// Its transport and port.
+        transport: FlowTransport,
+        /// Its destination.
+        destination: IpAddr,
+    },
     /// A server the node chose (a live mount's forward, the export server): past every policy.
     Node,
     /// Its original destination.
@@ -61,91 +79,336 @@ pub enum Proof {
     },
 }
 
+/// What a live update does with a flow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fate {
+    /// It goes on.
+    GoesOn,
+    /// It goes on without its upstream connection.
+    GoesOnAlone,
+    /// It is cut.
+    Ends,
+}
+
 impl Proof {
-    /// Whether the flow passes under `judge`.
-    pub fn passes(&self, judge: &Judge) -> bool {
-        match self {
-            Proof::Unproven => false,
-            Proof::Node => true,
-            Proof::Address {
+    fn fate(&self, judge: &Judge) -> Fate {
+        let (transport, destination, name) = match self {
+            Proof::Unproven | Proof::Node => return Fate::GoesOn,
+            Proof::Reached {
                 transport,
                 destination,
-            } => judge.established(*transport, *destination, None).is_ok(),
+            }
+            | Proof::Address {
+                transport,
+                destination,
+            } => (*transport, *destination, None),
             Proof::Named {
                 transport,
                 destination,
                 name,
-            } => judge
-                .established(*transport, *destination, Some(name))
-                .is_ok(),
+            } => (*transport, *destination, Some(name)),
+        };
+        match (judge.established(transport, destination, name), self) {
+            (Ok(()), _) => Fate::GoesOn,
+            (Err(_), Proof::Reached { .. }) => Fate::GoesOnAlone,
+            (Err(_), _) => Fate::Ends,
         }
     }
 }
 
+/// A socket and the mark it has.
+#[derive(Debug)]
+pub struct Marked {
+    socket: OwnedFd,
+    mark: u32,
+}
+
+impl Marked {
+    /// `socket`, made with `mark`.
+    pub fn new(socket: OwnedFd, mark: u32) -> Self {
+        Marked { socket, mark }
+    }
+
+    fn take(&mut self, mark: u32, tagger: &SocketTagger) -> io::Result<()> {
+        if self.mark != mark {
+            tagger(&self.socket, mark)?;
+            self.mark = mark;
+        }
+        Ok(())
+    }
+}
+
 struct LiveFlow {
-    /// The guest's side (a listener's one socket), and the upstream's.
-    sockets: [Option<OwnedFd>; 2],
+    /// The guest's side (a listener's one socket).
+    guest: Option<Marked>,
+    upstream: Option<Marked>,
     proof: Proof,
     cut: CancellationToken,
-    /// The mark the flow's sockets had before a prepared transfer retagged them.
-    previous_mark: Option<u32>,
+    /// Its upstream connection was closed by a live update, and it has no other yet.
+    left_behind: bool,
     /// A listener of the admission and no flow.
     listener: bool,
 }
 
 impl LiveFlow {
     fn sockets(&self) -> impl Iterator<Item = &OwnedFd> {
-        self.sockets.iter().flatten()
+        let held = [self.guest.as_ref(), self.upstream.as_ref()];
+        held.into_iter().flatten().map(|held| &held.socket)
     }
 
-    fn tag(&self, mark: u32, tag: Tagger<'_>) -> std::io::Result<()> {
-        self.sockets().try_for_each(|socket| tag(socket, mark))
+    /// Gives the sockets their marks: `guest` and `upstream`.
+    fn mark(&mut self, guest: u32, upstream: u32, tagger: &SocketTagger) -> io::Result<()> {
+        if let Some(held) = &mut self.guest {
+            held.take(guest, tagger)?;
+        }
+        if let Some(held) = &mut self.upstream {
+            held.take(upstream, tagger)?;
+        }
+        Ok(())
+    }
+
+    /// Gives the sockets the marks they have between the steps of an update to `next`, or under
+    /// `standing` alone.
+    fn place(
+        &mut self,
+        standing: u32,
+        next: Option<&Binding>,
+        tagger: &SocketTagger,
+    ) -> io::Result<Fate> {
+        let Some(next) = next else {
+            self.mark(standing, standing, tagger)?;
+            return Ok(Fate::GoesOn);
+        };
+        let fate = self.proof.fate(&next.judge);
+        let mark = next.identity.mark;
+        match fate {
+            Fate::GoesOn => self.mark(mark, mark, tagger)?,
+            Fate::GoesOnAlone => self.mark(mark, standing, tagger)?,
+            Fate::Ends => self.mark(standing, standing, tagger)?,
+        }
+        Ok(fate)
+    }
+
+    /// Lets the upstream connection go: its mark passes no gate any more.
+    fn leave_behind(&mut self) {
+        if let Some(held) = self.upstream.take() {
+            sys::reset_at_close(&held.socket);
+            let _ = rustix::net::shutdown(&held.socket, rustix::net::Shutdown::Both);
+            self.left_behind = true;
+        }
     }
 }
 
 /// Gives a socket a mark.
-pub type Tagger<'a> = &'a dyn Fn(&OwnedFd, u32) -> std::io::Result<()>;
+pub type SocketTagger = dyn Fn(&OwnedFd, u32) -> io::Result<()> + Send + Sync;
 
-/// What a `PREPARE` did.
+/// What an update does with the flows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Retagged {
-    /// Flows that survive, their sockets given the replacement's mark.
+pub struct Judged {
+    /// Flows that go on.
     pub kept: usize,
-    /// Flows cut: unproven, denied, or a socket that would not take the mark.
-    pub cut: usize,
+    /// Flows that the replacement's policy denies, or whose socket does not take its mark: cut at
+    /// the publication.
+    pub denied: usize,
 }
 
-/// A listener did not take a mark, and why: no guest would be answered.
+/// A socket did not take a mark, and why.
 #[derive(Debug)]
-pub struct ListenerUnmarked(pub std::io::Error);
+pub struct Unmarked {
+    listener: bool,
+    error: io::Error,
+}
 
-impl std::fmt::Display for ListenerUnmarked {
+impl std::fmt::Display for Unmarked {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "a listener did not take its mark: {}", self.0)
+        let which = if self.listener { "listener" } else { "flow" };
+        write!(f, "a {which} did not take its mark: {}", self.error)
     }
 }
 
-/// The live flows of one admission (and of the replacements a transfer gives it).
-#[derive(Default)]
+/// What an admission's flows run under, and the flows.
+struct State {
+    binding: Arc<Binding>,
+    /// The replacement of a live update that is prepared and not over.
+    next: Option<Arc<Binding>>,
+    flows: AHashMap<u64, LiveFlow>,
+}
+
+impl State {
+    fn place(&mut self, id: u64, tagger: &SocketTagger) {
+        let Some(flow) = self.flows.get_mut(&id) else {
+            return;
+        };
+        let standing = self.binding.identity.mark;
+        if let Err(error) = flow.place(standing, self.next.as_deref(), tagger) {
+            tracing::warn!(%error, "a flow's socket did not take its mark: the flow ends");
+            flow.cut.cancel();
+        }
+    }
+
+    /// Gives every socket the mark of the binding that stands. A flow whose socket does not take
+    /// it is cut; a listener that does not is an error, once all the others have theirs.
+    fn put_back(&mut self, tagger: &SocketTagger) -> Result<(), Unmarked> {
+        self.next = None;
+        let standing = self.binding.identity.mark;
+        let mut outcome = Ok(());
+        for flow in self.flows.values_mut() {
+            if let Err(error) = flow.mark(standing, standing, tagger) {
+                if flow.listener {
+                    outcome = Err(Unmarked {
+                        listener: true,
+                        error,
+                    });
+                } else {
+                    flow.cut.cancel();
+                }
+            }
+        }
+        outcome
+    }
+}
+
+/// What the flows of one admission run under, and the flows.
 pub struct LiveSockets {
     next: AtomicU64,
-    flows: Mutex<AHashMap<u64, LiveFlow>>,
+    tagger: Arc<SocketTagger>,
+    state: Mutex<State>,
+    /// Told at the end of a live update.
+    over: Notify,
 }
 
 impl std::fmt::Debug for LiveSockets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LiveSockets")
-            .field("flows", &self.flows.lock().len())
+            .field("flows", &self.len())
             .finish()
+    }
+}
+
+/// One flow of the registry, for as long as it is there.
+#[derive(Clone, Debug)]
+pub struct LiveFlowRef {
+    sockets: Arc<LiveSockets>,
+    id: u64,
+}
+
+impl LiveFlowRef {
+    /// Records what the flow proved.
+    pub fn prove(&self, proof: Proof) {
+        self.change(|flow| flow.proof = proof);
+    }
+
+    /// Records the guest-side socket, where it was made after the flow was registered.
+    pub fn hold_guest(&self, socket: Marked) {
+        self.change(|flow| flow.guest = Some(socket));
+    }
+
+    /// Records the upstream socket, in place of the one it had.
+    pub fn hold_upstream(&self, socket: Marked) {
+        self.change(|flow| {
+            flow.left_behind = false;
+            if let Some(earlier) = flow.upstream.replace(socket)
+                && sys::unacknowledged(&earlier.socket) > 0
+            {
+                sys::reset_at_close(&earlier.socket);
+            }
+        });
+    }
+
+    /// Whether a live update closed the flow's upstream connection, which another has to replace.
+    pub fn is_left_behind(&self) -> bool {
+        self.with(|flow| flow.left_behind).unwrap_or(false)
+    }
+
+    /// Whether the guest's connection is over, by a reset: one it only closed its side of is not.
+    pub fn guest_is_gone(&self) -> bool {
+        let gone = self.with(|flow| {
+            let guest = flow.guest.as_ref();
+            guest.is_some_and(|held| sys::is_over(&held.socket))
+        });
+        gone.unwrap_or(false)
+    }
+
+    fn with<R>(&self, look: impl FnOnce(&mut LiveFlow) -> R) -> Option<R> {
+        self.sockets.state.lock().flows.get_mut(&self.id).map(look)
+    }
+
+    /// Changes the flow, and gives its sockets the marks that follow.
+    fn change(&self, change: impl FnOnce(&mut LiveFlow)) {
+        let mut state = self.sockets.state.lock();
+        if let Some(flow) = state.flows.get_mut(&self.id) {
+            change(flow);
+            state.place(self.id, &*self.sockets.tagger);
+        }
+    }
+}
+
+/// With what an upstream socket is made: the mark it has, and the flow it belongs to, which holds
+/// it before it connects. A live update that comes while it connects finds it there.
+#[derive(Clone, Debug)]
+pub struct Dial {
+    mark: u32,
+    flow: Option<LiveFlowRef>,
+}
+
+impl Dial {
+    /// A socket of no registered flow, with `mark`.
+    pub fn alone(mark: u32) -> Self {
+        Dial { mark, flow: None }
+    }
+
+    /// The mark the socket is made with.
+    pub fn mark(&self) -> u32 {
+        match &self.flow {
+            Some(flow) => flow.sockets.binding().identity.mark,
+            None => self.mark,
+        }
+    }
+
+    /// Gives the flow `socket`, made with `mark`, before it connects. The flow lets go of it with
+    /// what this answers, unless it connected: one that nobody waits for any more would go on
+    /// connecting.
+    pub fn hold(&self, socket: Option<OwnedFd>, mark: u32) -> Dialing {
+        let flow = self.flow.clone().zip(socket).map(|(flow, socket)| {
+            flow.hold_upstream(Marked::new(socket, mark));
+            flow
+        });
+        Dialing(flow)
+    }
+}
+
+/// A socket that connects for a flow.
+#[derive(Debug)]
+pub struct Dialing(Option<LiveFlowRef>);
+
+impl Dialing {
+    /// It connected: the flow keeps it.
+    pub fn connected(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Dialing {
+    fn drop(&mut self) {
+        if let Some(flow) = &self.0 {
+            flow.with(|flow| flow.upstream = None);
+        }
     }
 }
 
 /// A flow's place in the registry: dropped at the flow's end, which forgets its sockets.
 #[derive(Debug)]
 pub struct LiveFlowGuard {
-    sockets: Arc<LiveSockets>,
-    id: u64,
+    flow: LiveFlowRef,
     cut: CancellationToken,
+}
+
+impl Deref for LiveFlowGuard {
+    type Target = LiveFlowRef;
+
+    fn deref(&self) -> &LiveFlowRef {
+        &self.flow
+    }
 }
 
 impl LiveFlowGuard {
@@ -154,38 +417,12 @@ impl LiveFlowGuard {
         &self.cut
     }
 
-    /// Records what the flow proved and the upstream socket it connected, if any.
-    pub fn prove(&self, proof: Proof, upstream: Option<OwnedFd>) {
-        self.hold(upstream);
-        self.with(|flow| flow.proof = proof);
-    }
-
-    /// Records the upstream socket the flow connected, in place of the one it had.
-    pub fn hold(&self, upstream: Option<OwnedFd>) {
-        if upstream.is_none() {
-            return;
+    /// With what the flow's upstream sockets are made.
+    pub fn dial(&self) -> Dial {
+        Dial {
+            mark: 0,
+            flow: Some(self.flow.clone()),
         }
-        self.with(|flow| {
-            let [_, held] = &mut flow.sockets;
-            if let Some(earlier) = std::mem::replace(held, upstream)
-                && sys::unacknowledged(&earlier) > 0
-            {
-                sys::reset_at_close(&earlier);
-            }
-        });
-    }
-
-    /// Whether the guest's connection is over, by a reset: one it only closed its side of is not.
-    pub fn guest_is_gone(&self) -> bool {
-        let gone = self.with(|flow| {
-            let [guest, _] = &flow.sockets;
-            guest.as_ref().is_some_and(sys::is_over)
-        });
-        gone.unwrap_or(false)
-    }
-
-    fn with<R>(&self, look: impl FnOnce(&mut LiveFlow) -> R) -> Option<R> {
-        self.sockets.flows.lock().get_mut(&self.id).map(look)
     }
 
     /// Ends the flow's connections, whose streams its caller let go: waits until each peer has
@@ -230,19 +467,33 @@ impl LiveFlowGuard {
 
 impl Drop for LiveFlowGuard {
     fn drop(&mut self) {
-        self.sockets.flows.lock().remove(&self.id);
+        self.flow.sockets.state.lock().flows.remove(&self.flow.id);
     }
 }
 
 impl LiveSockets {
-    /// An empty registry.
-    pub fn new() -> Arc<Self> {
-        Arc::new(LiveSockets::default())
+    /// A registry of no flow under `binding`, whose sockets `tagger` gives their marks.
+    pub fn new(binding: Binding, tagger: Arc<SocketTagger>) -> Arc<Self> {
+        Arc::new(LiveSockets {
+            next: AtomicU64::new(0),
+            tagger,
+            state: Mutex::new(State {
+                binding: Arc::new(binding),
+                next: None,
+                flows: AHashMap::new(),
+            }),
+            over: Notify::new(),
+        })
+    }
+
+    /// What the flows run under now.
+    pub fn binding(&self) -> Arc<Binding> {
+        Arc::clone(&self.state.lock().binding)
     }
 
     /// The flows registered.
     pub fn len(&self) -> usize {
-        self.flows.lock().len()
+        self.state.lock().flows.len()
     }
 
     /// Whether none is.
@@ -250,20 +501,19 @@ impl LiveSockets {
         self.len() == 0
     }
 
-    /// Registers a flow accepted on `client` (a descriptor of its guest-side socket), cut by
-    /// `cut`; unproven until it proves something.
+    /// Registers a flow accepted on `guest` (a descriptor of its guest-side socket), cut by `cut`.
     pub fn register(
         self: &Arc<Self>,
-        client: Option<OwnedFd>,
+        guest: Option<Marked>,
         cut: CancellationToken,
     ) -> LiveFlowGuard {
-        self.insert(client, Proof::Unproven, cut, false)
+        self.insert(guest, Proof::Unproven, cut, false)
     }
 
     /// Registers a listener of the admission, cut by `cut`.
     pub fn register_listener(
         self: &Arc<Self>,
-        listener: OwnedFd,
+        listener: Marked,
         cut: CancellationToken,
     ) -> LiveFlowGuard {
         self.insert(Some(listener), Proof::Node, cut, true)
@@ -271,103 +521,130 @@ impl LiveSockets {
 
     fn insert(
         self: &Arc<Self>,
-        socket: Option<OwnedFd>,
+        guest: Option<Marked>,
         proof: Proof,
         cut: CancellationToken,
         listener: bool,
     ) -> LiveFlowGuard {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        self.flows.lock().insert(
-            id,
-            LiveFlow {
-                sockets: [socket, None],
-                proof,
-                cut: cut.clone(),
-                previous_mark: None,
-                listener,
-            },
-        );
+        let flow = LiveFlow {
+            guest,
+            upstream: None,
+            proof,
+            cut: cut.clone(),
+            left_behind: false,
+            listener,
+        };
+        let mut state = self.state.lock();
+        state.flows.insert(id, flow);
+        // One accepted before a step of an update has the mark its listener had then.
+        state.place(id, &*self.tagger);
+        drop(state);
         LiveFlowGuard {
-            sockets: Arc::clone(self),
-            id,
+            flow: LiveFlowRef {
+                sockets: Arc::clone(self),
+                id,
+            },
             cut,
         }
     }
 
-    /// Prepares a transfer to `next_mark` under `judge`, the replacement's: each flow that
-    /// passes has its sockets retagged (remembering `previous_mark`), every other one is cut.
-    /// Prepared again, it takes the flows that came in between. Where a listener does not take
-    /// the mark, the listeners go back and no flow is touched.
-    pub fn prepare(
-        &self,
-        previous_mark: u32,
-        next_mark: u32,
-        judge: &Judge,
-        tag: Tagger<'_>,
-    ) -> Result<Retagged, ListenerUnmarked> {
-        let mut flows = self.flows.lock();
-        for listener in flows.values_mut().filter(|flow| flow.listener) {
-            // Before it is tried: a listener of two sockets may have one of them retagged.
-            listener.previous_mark.get_or_insert(previous_mark);
-            if let Err(error) = listener.tag(next_mark, tag) {
-                let _ = Self::restore_listeners(&mut flows, tag);
-                return Err(ListenerUnmarked(error));
-            }
+    /// Waits while a live update is under way, for at most `within`: a verdict given now would be
+    /// that of a policy about to go. An update whose end does not come (the control process
+    /// started again) holds nobody for longer: what goes on is judged at its end.
+    pub async fn ready(&self, within: Duration) {
+        let under_way = || self.state.lock().next.is_some();
+        if !under_way() {
+            return;
         }
-        let mut outcome = Retagged::default();
-        for flow in flows.values_mut().filter(|flow| !flow.listener) {
-            if flow.proof.passes(judge) && flow.tag(next_mark, tag).is_ok() {
-                flow.previous_mark.get_or_insert(previous_mark);
-                outcome.kept += 1;
-            } else {
-                flow.cut.cancel();
-                outcome.cut += 1;
+        let over = async {
+            loop {
+                let told = self.over.notified();
+                tokio::pin!(told);
+                told.as_mut().enable();
+                if !under_way() {
+                    return;
+                }
+                told.await;
             }
-        }
-        Ok(outcome)
+        };
+        let _ = tokio::time::timeout(within, over).await;
     }
 
-    /// Gives each socket a prepared transfer retagged its previous mark back: the transfer was
-    /// given up before the worker published it. A flow whose socket does not take it is cut. A
-    /// listener that does not is an error, once all the others have theirs, and is tried again
-    /// at the next call.
-    pub fn restore(&self, tag: Tagger<'_>) -> Result<usize, ListenerUnmarked> {
-        let mut flows = self.flows.lock();
-        let listeners = Self::restore_listeners(&mut flows, tag);
-        let mut restored = 0;
-        for flow in flows.values_mut().filter(|flow| !flow.listener) {
-            if let Some(previous) = flow.previous_mark.take() {
-                if flow.tag(previous, tag).is_ok() {
-                    restored += 1;
-                } else {
-                    flow.cut.cancel();
+    /// Prepares a live update to `next`: each socket that goes over has its mark. Prepared
+    /// again, it takes what came in between. Where a socket does not take the mark, every one
+    /// goes back and the update is not prepared.
+    pub fn prepare(&self, next: Arc<Binding>) -> Result<Judged, Unmarked> {
+        let mut state = self.state.lock();
+        let state = &mut *state;
+        let standing = state.binding.identity.mark;
+        state.next = Some(Arc::clone(&next));
+        let mut judged = Judged::default();
+        let mut failed = None;
+        // The listeners first.
+        for listeners in [true, false] {
+            let flows = state.flows.values_mut();
+            for flow in flows.filter(|flow| flow.listener == listeners) {
+                match flow.place(standing, Some(&next), &*self.tagger) {
+                    Ok(Fate::Ends) => judged.denied += 1,
+                    Ok(_) => judged.kept += usize::from(!listeners),
+                    Err(error) => {
+                        failed = Some(Unmarked {
+                            listener: listeners,
+                            error,
+                        });
+                        break;
+                    }
                 }
             }
+            if failed.is_some() {
+                break;
+            }
         }
-        listeners.map(|()| restored)
+        let Some(error) = failed else {
+            return Ok(judged);
+        };
+        let _ = state.put_back(&*self.tagger);
+        self.over.notify_waiters();
+        Err(error)
     }
 
-    fn restore_listeners(
-        flows: &mut AHashMap<u64, LiveFlow>,
-        tag: Tagger<'_>,
-    ) -> Result<(), ListenerUnmarked> {
-        let mut outcome = Ok(());
-        for listener in flows.values_mut().filter(|flow| flow.listener) {
-            if let Some(previous) = listener.previous_mark {
-                match listener.tag(previous, tag) {
-                    Ok(()) => listener.previous_mark = None,
-                    Err(error) => outcome = Err(ListenerUnmarked(error)),
-                }
-            }
-        }
+    /// Gives up the update that is prepared, if any: every socket has the mark that stands. An
+    /// error where a listener does not take it, which is tried again at the next call.
+    pub fn put_back(&self) -> Result<(), Unmarked> {
+        let outcome = self.state.lock().put_back(&*self.tagger);
+        self.over.notify_waiters();
         outcome
     }
 
-    /// Forgets the previous marks once a transfer is published: the replacement stands.
-    pub fn settle(&self) {
-        for flow in self.flows.lock().values_mut() {
-            flow.previous_mark = None;
+    /// Publishes the update that is prepared: its replacement stands, and the flows it denies are
+    /// cut. `None` where none is prepared.
+    pub fn publish(&self) -> Option<Judged> {
+        let mut state = self.state.lock();
+        let state = &mut *state;
+        let next = state.next.take()?;
+        let standing = state.binding.identity.mark;
+        let mut judged = Judged::default();
+        for flow in state.flows.values_mut() {
+            let placed = flow.place(standing, Some(&next), &*self.tagger);
+            if flow.listener {
+                continue;
+            }
+            match placed {
+                Ok(Fate::GoesOn) => judged.kept += 1,
+                Ok(Fate::GoesOnAlone) => {
+                    flow.leave_behind();
+                    judged.kept += 1;
+                }
+                Ok(Fate::Ends) | Err(_) => {
+                    flow.cut.cancel();
+                    judged.denied += 1;
+                }
+            }
         }
+        state.binding = next;
+        self.over.notify_waiters();
+        Some(judged)
     }
 }
 

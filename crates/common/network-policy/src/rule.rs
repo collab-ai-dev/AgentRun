@@ -338,6 +338,19 @@ impl MatchRule {
             .sum();
         1 + 4 + domains + 4 + cidrs + 4 + 4 * self.ports.len()
     }
+
+    /// The bytes the rule holds in memory.
+    pub(crate) fn footprint(&self) -> usize {
+        /// What the allocator adds to a short name on average.
+        const ROUNDING: usize = 8;
+        let names = self.domains.iter();
+        let names: usize = names.map(|pattern| pattern.name().len() + ROUNDING).sum();
+        size_of::<MatchRule>()
+            + size_of_val(&*self.domains)
+            + names
+            + size_of_val(&*self.cidrs)
+            + size_of_val(&*self.ports)
+    }
 }
 
 fn check_bounds(domains: usize, cidrs: usize, ports: usize) -> Result<()> {

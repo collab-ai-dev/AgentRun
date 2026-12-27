@@ -4,6 +4,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 
 use super::*;
 use crate::flow::tests::{Behavior, FakeDns, FakeUpstream, POLICY, flow_context, run};
+use crate::live::Marked;
 use crate::places::FlowRefusal;
 use crate::support::policy;
 
@@ -215,11 +216,8 @@ async fn an_http_answer_that_breaks_off_does_not_look_whole() {
     let (client, mut guest) = crate::relay::tests::pair().await;
     let admission = Arc::clone(&context.admission);
     let cut = admission.cut.child_token();
-    context.live = Some(
-        admission
-            .sockets
-            .register(crate::sys::descriptor_of(&client), cut),
-    );
+    let side = crate::sys::descriptor_of(&client).map(|socket| Marked::new(socket, 9));
+    context.live = Some(admission.sockets.register(side, cut));
     let flow = tokio::spawn(context.serve_tcp(client, None));
     guest
         .write_all(b"GET / HTTP/1.1\r\nHost: allowed.test\r\n\r\n")
@@ -412,8 +410,8 @@ async fn a_guest_that_is_gone_ends_the_wait_for_its_server() {
     let (client, mut guest) = crate::relay::tests::pair().await;
     let admission = Arc::clone(&context.admission);
     let cut = admission.cut.child_token();
-    let descriptor = crate::sys::descriptor_of(&client);
-    context.live = Some(admission.sockets.register(descriptor, cut));
+    let side = crate::sys::descriptor_of(&client).map(|socket| Marked::new(socket, 9));
+    context.live = Some(admission.sockets.register(side, cut));
     let upstream = Arc::clone(&context.upstream);
     guest.write_all(GET).await.unwrap();
     let flow = tokio::spawn(context.serve_tcp(client, None));

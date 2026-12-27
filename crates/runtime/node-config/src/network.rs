@@ -214,8 +214,9 @@ impl Default for WorkerSettings {
 /// connection whose ends both write little by little and neither reads.
 const FLOW_KIB: u64 = 184;
 
-/// What an egress worker takes beside its flows, in MiB.
-const WORKER_BASE_MIB: u64 = 166;
+/// What an egress worker takes beside its flows, in MiB: 64 of them are the policies of its
+/// sandboxes.
+const WORKER_BASE_MIB: u64 = 230;
 
 impl WorkerSettings {
     /// The flows one execution can have at once at most, whatever it is allowed: its part, and

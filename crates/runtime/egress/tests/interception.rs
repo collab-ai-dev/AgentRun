@@ -15,6 +15,7 @@ async fn a_redirected_flow_reaches_the_hub_listener_with_its_original_destinatio
     use std::process::{Command, Stdio};
 
     use agentrun_egress::flow::Upstream;
+    use agentrun_egress::live::Dial;
     use agentrun_egress::sys::{MarkedUpstream, bind_in_hub, original_destination};
 
     let root = std::fs::read_to_string("/proc/self/status")
@@ -139,7 +140,7 @@ async fn a_redirected_flow_reaches_the_hub_listener_with_its_original_destinatio
     // A marked upstream connect from the host's namespace.
     let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let stream = MarkedUpstream
-        .connect(upstream.local_addr().unwrap(), 0x99)
+        .connect(upstream.local_addr().unwrap(), Dial::alone(0x99))
         .await
         .unwrap();
     assert_eq!(socket2::SockRef::from(&stream).mark().unwrap(), 0x99);

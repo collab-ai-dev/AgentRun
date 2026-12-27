@@ -47,6 +47,17 @@ pub(crate) fn admit(mark: u32) -> wire::Admit {
     }
 }
 
+/// The admission `admit` asks for, whose sockets take no marks.
+pub(crate) fn admission(
+    admit: &wire::Admit,
+    judge: Judge,
+    max_flows: u32,
+) -> Result<Admission, AdmitRefusal> {
+    let exports = crate::exports::ExportService::new();
+    let marks = crate::support::no_marks();
+    Admission::from_admit(admit, judge, places(max_flows), &exports, marks, 1_000)
+}
+
 fn judge() -> Judge {
     Judge {
         denials: Arc::new(Denials::of_lists("", "").unwrap()),
@@ -56,7 +67,7 @@ fn judge() -> Judge {
 
 #[test]
 fn an_admit_becomes_an_admission() {
-    let admission = Admission::from_admit(&admit(7), judge(), places(2), 1_000).unwrap();
+    let admission = admission(&admit(7), judge(), 2).unwrap();
     assert_eq!(
         admission.key(),
         AdmissionKey {
@@ -78,7 +89,7 @@ fn malformed_admits_are_refused() {
     let mut no_identity = admit(1);
     no_identity.identity = None;
     assert_eq!(
-        Admission::from_admit(&no_identity, judge(), places(1), 0).unwrap_err(),
+        admission(&no_identity, judge(), 1).unwrap_err(),
         AdmitRefusal::Identity
     );
     let mut bad = admit(1);
@@ -87,19 +98,19 @@ fn malformed_admits_are_refused() {
         port: 1,
     });
     assert_eq!(
-        Admission::from_admit(&bad, judge(), places(1), 0).unwrap_err(),
+        admission(&bad, judge(), 1).unwrap_err(),
         AdmitRefusal::Address
     );
     let mut many = admit(1);
     many.forwards = (0..17).map(|_| many.forwards[0].clone()).collect();
     assert_eq!(
-        Admission::from_admit(&many, judge(), places(1), 0).unwrap_err(),
+        admission(&many, judge(), 1).unwrap_err(),
         AdmitRefusal::Forwards
     );
     let mut none = admit(1);
     none.open_flows = Some(0);
     assert_eq!(
-        Admission::from_admit(&none, judge(), places(1), 0).unwrap_err(),
+        admission(&none, judge(), 1).unwrap_err(),
         AdmitRefusal::NoFlow
     );
 }

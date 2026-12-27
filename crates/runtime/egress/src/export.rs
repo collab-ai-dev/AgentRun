@@ -403,14 +403,16 @@ impl ExportTables {
         Ok(())
     }
 
-    /// Forgets an admission's table, and every image no table names any more.
+    /// Forgets an admission's table.
     pub fn remove_table(&mut self, key: &AdmissionKey) {
         let key = self.current(key).clone();
         self.aliases
             .retain(|alias, target| *alias != key && *target != key);
-        if self.tables.remove(&key).is_none() {
-            return;
-        }
+        self.tables.remove(&key);
+    }
+
+    /// Forgets every image that no table names.
+    pub fn forget_unnamed(&mut self) {
         let named: std::collections::HashSet<[u8; 32]> = self
             .tables
             .values()
