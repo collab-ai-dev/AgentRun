@@ -370,12 +370,14 @@ pub fn toolkits() -> Outcome {
                 json!({"source": {"kind": "boot", "template": base}})
             };
             take["delivery"] = json!({"warm": "prefer"});
+            let before = cell.nodes[0].metrics()?;
             let asked = Instant::now();
             let taken = client
                 .create_sandbox(&model(take)?)
                 .await
                 .ctx("a take of warm stock")?;
             println!("a take (toolkits: {with_toolkits}) took {:?}", asked.elapsed());
+            println!("  in ms: {}", cell.nodes[0].metrics()?.phases_since(&before));
             let served = serde_json::to_value(taken.served_from).ctx("served_from")?;
             ensure!(served == json!("warm"), "the take was served from {served}");
             let id = id_of(&taken)?;

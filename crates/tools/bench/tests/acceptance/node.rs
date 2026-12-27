@@ -738,6 +738,28 @@ impl Metrics {
             .filter_map(|line| line.rsplit_once(' ')?.1.parse::<f64>().ok())
             .sum()
     }
+
+    /// The phases that ended between `before` and this scrape, each with its mean in
+    /// milliseconds, in the order of the families.
+    pub fn phases_since(&self, before: &Metrics) -> String {
+        const SUM: &str = "agentrun_phase_duration_seconds_sum";
+        let grown = |series: &str| Some(self.value(series)? - before.value(series).unwrap_or(0.0));
+        let mut said = Vec::new();
+        for line in self.0.lines() {
+            let Some((labels, _)) = line.strip_prefix(SUM).and_then(|l| l.rsplit_once(' ')) else {
+                continue;
+            };
+            let count = grown(&format!("agentrun_phase_duration_seconds_count{labels}"));
+            let (Some(spent), Some(count)) = (grown(&format!("{SUM}{labels}")), count) else {
+                continue;
+            };
+            if count >= 1.0 {
+                let name = labels.split('"').nth(1).unwrap_or(labels);
+                said.push(format!("{name} {:.1}", spent * 1_000.0 / count));
+            }
+        }
+        said.join(", ")
+    }
 }
 
 /// The template disk's size.

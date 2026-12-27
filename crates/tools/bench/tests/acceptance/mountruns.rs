@@ -410,8 +410,17 @@ pub fn startup_and_idle() -> Outcome {
             request["delivery"] = json!({"warm": "never"});
             request
         };
+        let before = node.metrics()?;
+        let asked = Instant::now();
         let one = create(&client, restored()).await?;
+        println!("a restore with a live mount took {:?}", asked.elapsed());
+        let first = node.metrics()?;
+        println!("  in ms: {}", first.phases_since(&before));
         let two = create(&client, restored()).await?;
+        println!(
+            "the next of the volume, in ms: {}",
+            node.metrics()?.phases_since(&first)
+        );
         for id in [&one, &two] {
             until_nfs(&client, id, "/mnt/shared").await?;
         }
