@@ -227,10 +227,9 @@ impl MountPlane for PlaneMounts {
             return Ok(());
         };
         if mounted.set.live().next().is_some() {
-            self.plane
-                .release_live(sandbox)
-                .map(drop)
-                .map_err(BoxError::new)?;
+            let asked = std::time::Instant::now();
+            self.plane.release_live(sandbox).map_err(BoxError::new)?;
+            PHASES.observe(PhaseLabel::LiveMountRelease, asked.elapsed());
         }
         Ok(())
     }
@@ -762,6 +761,10 @@ impl MountLedger for StoreLedger {
     fn delete_session(&self, id: &MountSessionId, expected: SessionPhase) -> LedgerResult<bool> {
         self.write(|txn| match txn.mount_session(id.as_str())? {
             Some(stored) if session_of(&stored)?.phase == expected => {
+                let rows = attachments_of(&txn.mount_attachments()?)?;
+                if rows.iter().any(|row| row.stands_on(id, expected)) {
+                    return Ok(false);
+                }
                 txn.delete_mount_session(id.as_str())
             }
             _ => Ok(false),

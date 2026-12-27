@@ -7,6 +7,8 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use agentrun_domain::TOOLKIT_IMAGE_MAX_BYTES;
@@ -474,6 +476,9 @@ const LACK_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
 /// The latest a hold waits for another's fetch: a deadline further away is as good as none.
 const WAIT_AT_MOST: std::time::Duration = std::time::Duration::from_secs(3_600);
 
+/// The images one start fetches at once.
+const FETCHES_AT_ONCE: usize = 8;
+
 /// What `dir` has of an image.
 enum Standing {
     /// The image, whole.
@@ -551,6 +556,48 @@ pub fn hold_image(
             }
         }
     }
+}
+
+/// Holds each of `images`, those the node lacks some at once, and answers the first failure in
+/// their order. What the others brought stays: another try finds it.
+fn hold_each(
+    remote: &dyn RemoteStore,
+    dir: &Path,
+    images: &[ToolkitImageRef],
+    deadline_unix_ms: u64,
+) -> Result<()> {
+    let hold = |image: &ToolkitImageRef| hold_image(remote, dir, image, deadline_unix_ms).map(drop);
+    let is_lacking = |image: &&ToolkitImageRef| {
+        let path = toolkit_path(dir, &image.digest);
+        !path.is_ok_and(|path| matches!(standing(&path, image), Standing::Held(_)))
+    };
+    let (lacking, held): (Vec<_>, Vec<_>) = images.iter().partition(is_lacking);
+    held.into_iter().try_for_each(hold)?;
+    if lacking.len() < 2 {
+        return lacking.into_iter().try_for_each(hold);
+    }
+    let next = AtomicUsize::new(0);
+    let ended: Vec<OnceLock<Result<()>>> = lacking.iter().map(|_| OnceLock::new()).collect();
+    let work = || {
+        while let at = next.fetch_add(1, Ordering::Relaxed)
+            && let (Some(image), Some(end)) = (lacking.get(at), ended.get(at))
+        {
+            let _ = end.set(hold(image));
+        }
+    };
+    std::thread::scope(|scope| {
+        // This thread works too, so an image is held where the host gives no other.
+        for _ in 1..lacking.len().min(FETCHES_AT_ONCE) {
+            let _ = std::thread::Builder::new()
+                .name("toolkit-fetch".to_owned())
+                .spawn_scoped(scope, work);
+        }
+        work();
+    });
+    ended
+        .into_iter()
+        .filter_map(OnceLock::into_inner)
+        .collect::<Result<()>>()
 }
 
 /// The work of a hold whose turn it is: the file of an earlier boot read, else the image fetched.
@@ -839,12 +886,15 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     fn hold_images(&self, images: &[ToolkitImageRef], budget: std::time::Duration) -> Result<()> {
+        self.core.check_alive()?;
         let deadline =
             unix_ms().saturating_add(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX));
-        for image in images {
-            self.hold_toolkit(image, deadline)?;
-        }
-        Ok(())
+        hold_each(
+            self.core.remote.as_ref(),
+            &self.toolkits_dir(),
+            images,
+            deadline,
+        )
     }
 }
 

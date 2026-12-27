@@ -8,8 +8,8 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
 use super::{
-    BOOT, BUILDS, ToolkitImageRef, doubt_from_another_boot, held_images, hold_image, prove_doubted,
-    sweep_unfinished, toolkit_flights, unix_ms,
+    BOOT, BUILDS, ToolkitImageRef, doubt_from_another_boot, held_images, hold_each, hold_image,
+    prove_doubted, sweep_unfinished, toolkit_flights, unix_ms,
 };
 use crate::error::EngineError;
 use crate::metrics::{ImageLoss, METRICS};
@@ -169,6 +169,67 @@ fn a_start_s_images_name_the_copy_a_mount_or_an_export_carries() {
     let decoded: ToolkitMount = serde_json::from_str(old).unwrap();
     assert_eq!(decoded.copy, None);
     assert!(!serde_json::to_string(&decoded).unwrap().contains("copy"));
+}
+
+/// An origin whose fetches wait for each other: none ends before `together` run at once.
+struct Together {
+    objects: Vec<Vec<u8>>,
+    gate: std::sync::Barrier,
+    lacks: Option<String>,
+}
+
+impl RemoteStore for Together {
+    fn fetch(
+        &self,
+        files: &[RemoteFile],
+        into: &Path,
+        _deadline_unix_ms: u64,
+        _reader: Option<TenantId>,
+    ) -> Result<u64, BoxError> {
+        self.gate.wait();
+        let object = self.objects.iter().find(|bytes| {
+            let digest = format!("sha256:{:x}", Sha256::digest(bytes));
+            digest == files[0].digest && self.lacks.as_ref() != Some(&digest)
+        });
+        let Some(bytes) = object else {
+            return Err(BoxError::new(EngineError::RemoteRefused {
+                what: "a fetch".to_owned(),
+                reason: "no such object".to_owned(),
+                retryable: false,
+                location: snafu::location!(),
+            }));
+        };
+        std::fs::write(into.join(&files[0].name), bytes).unwrap();
+        Ok(bytes.len() as u64)
+    }
+}
+
+#[test]
+fn the_images_of_a_start_are_fetched_at_once() {
+    let objects: Vec<Vec<u8>> = (1..=3u8).map(|n| vec![n; 64]).collect();
+    let images: Vec<ToolkitImageRef> = objects
+        .iter()
+        .map(|bytes| ToolkitImageRef {
+            digest: format!("sha256:{:x}", Sha256::digest(bytes)),
+            size_bytes: bytes.len() as u64,
+            copy: None,
+        })
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let mut origin = Together {
+        objects,
+        gate: std::sync::Barrier::new(3),
+        lacks: None,
+    };
+    hold_each(&origin, dir.path(), &images, unix_ms() + 30_000).unwrap();
+    assert_eq!(held_images(dir.path()).len(), 3);
+    // Held already: the origin is not asked. One that is gone fails, and the other two stay.
+    hold_each(&origin, dir.path(), &images, unix_ms() + 30_000).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    origin.lacks = Some(images[1].digest.clone());
+    let error = hold_each(&origin, dir.path(), &images, unix_ms() + 30_000).unwrap_err();
+    assert!(error.to_string().contains(&images[1].digest), "{error}");
+    assert_eq!(held_images(dir.path()).len(), 2);
 }
 
 #[test]

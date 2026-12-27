@@ -1,5 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::BTreeSet;
+
+use proptest::prelude::*;
 use tar::{EntryType, Header};
 
 use super::{ToolkitBounds, ToolkitImage, ToolkitOwner, filter_toolkit, names};
@@ -119,6 +122,10 @@ fn the_filter_refuses_what_could_escape_or_collide() {
         (
             "a whiteout's name",
             source(&[(".wh.x", EntryType::Regular, 0o644, b"")]),
+        ),
+        (
+            "an entry below a whiteout's name",
+            source(&[(".wh.x/a", EntryType::Regular, 0o644, b"")]),
         ),
     ] {
         assert!(filter(&stream).is_err(), "{case} is refused");
@@ -267,4 +274,102 @@ fn an_error_shows_the_start_of_a_name() {
     let error = filter(&builder.into_inner().unwrap()).unwrap_err();
     let text = error.to_string();
     assert!(text.contains("too long") && text.len() < 400, "{text}");
+}
+
+/// Entries of few names, so that they often meet: below each other, twice, as links to each other.
+fn entries() -> impl Strategy<Value = Vec<(String, EntryType, u32, Vec<u8>)>> {
+    let part = prop::sample::select(vec!["a", "b", "c", ".", "..", "", ".wh.a", "d e"]);
+    let path = || prop::collection::vec(part.clone(), 1..4).prop_map(|parts| parts.join("/"));
+    let kind = prop::sample::select(vec![
+        EntryType::Regular,
+        EntryType::Regular,
+        EntryType::Directory,
+        EntryType::Directory,
+        EntryType::Symlink,
+        EntryType::Link,
+        EntryType::Fifo,
+        EntryType::Char,
+    ]);
+    let entry = (path(), kind, 0u32..0o10000, path()).prop_map(|(path, kind, mode, other)| {
+        let is_link = matches!(kind, EntryType::Symlink | EntryType::Link);
+        let data = match kind {
+            // The tar writer of this test takes no empty target.
+            _ if is_link && other.is_empty() => b"a".to_vec(),
+            _ if is_link || kind == EntryType::Regular => other.into_bytes(),
+            _ => Vec::new(),
+        };
+        // Nor a link's name that is empty, absolute or has a `..`.
+        let plain = |part: &&str| !matches!(*part, "" | "..");
+        let path = match path.split('/').filter(plain).collect::<Vec<_>>().join("/") {
+            _ if !is_link => path,
+            plain if plain.is_empty() => "a".to_owned(),
+            plain => plain,
+        };
+        (path, kind, mode, data)
+    });
+    prop::collection::vec(entry, 0..12)
+}
+
+proptest! {
+    /// Whatever a tenant's archive holds, what passes the filter is a tree of its own: each name
+    /// below a directory written before it and once, but for a directory that the filter made and
+    /// the archive names later; no way out, and no right to act as another user.
+    #[test]
+    fn what_passes_the_filter_is_a_plain_tree(
+        entries in entries(),
+        damage in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..3),
+    ) {
+        let entries: Vec<(&str, EntryType, u32, &[u8])> = entries
+            .iter()
+            .map(|(path, kind, mode, data)| (path.as_str(), *kind, *mode, data.as_slice()))
+            .collect();
+        let mut stream = source(&entries);
+        for (at, byte) in damage {
+            let at = at.index(stream.len());
+            stream[at] = byte;
+        }
+        let Ok(out) = filter(&stream) else {
+            return Ok(());
+        };
+        let mut directories = BTreeSet::from([String::new()]);
+        let mut made = BTreeSet::new();
+        let mut others = BTreeSet::new();
+        let mut is_named_again = false;
+        for entry in tar::Archive::new(&out[..]).entries().unwrap() {
+            let entry = entry.unwrap();
+            let header = entry.header();
+            let named = String::from_utf8(entry.path_bytes().into_owned()).unwrap();
+            let path = named.trim_end_matches('/').to_owned();
+            prop_assert!(!path.is_empty() && !path.starts_with('/'), "{:?}", named);
+            prop_assert!(path.split('/').all(|part| !matches!(part, "" | "." | "..")));
+            let is_again = directories.contains(&path);
+            let may_be = header.entry_type() == EntryType::Directory && made.remove(&path);
+            prop_assert!(!others.contains(&path) && (!is_again || may_be), "{} twice", path);
+            is_named_again |= is_again;
+            let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+            prop_assert!(directories.contains(parent), "{} has no directory", path);
+            prop_assert_eq!(header.uid().unwrap(), 1000);
+            prop_assert_eq!(header.mode().unwrap() & !0o1777, 0);
+            match header.entry_type() {
+                EntryType::Directory => {
+                    if header.mode().unwrap() == 0o755 && header.mtime().unwrap() == 0 {
+                        made.insert(path.clone());
+                    }
+                    directories.insert(path);
+                }
+                EntryType::Regular | EntryType::Symlink => drop(others.insert(path)),
+                EntryType::Link => {
+                    let target = entry.link_name_bytes().unwrap().into_owned();
+                    let target = String::from_utf8(target).unwrap();
+                    prop_assert!(others.contains(&target), "{} links to {}", path, target);
+                    others.insert(path);
+                }
+                kind => prop_assert!(false, "{:?} passed", kind),
+            }
+        }
+        // A second pass over a stream that names all of it once changes nothing.
+        if !is_named_again {
+            prop_assert_eq!(filter(&out).unwrap(), out);
+        }
+    }
 }

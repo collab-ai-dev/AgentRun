@@ -37,9 +37,9 @@ fn the_metrics_route_is_read_over_http_only() {
 fn every_create_names_the_native_network_unless_turned_off() {
     let source =
         serde_json::json!({"kind": "boot", "template": "acceptance", "vcpus": 2, "mem_mib": 2048});
-    let request = create_request(source.clone(), "never", true, &[]).unwrap();
+    let request = create_request(source.clone(), "never", true, Default::default()).unwrap();
     assert_eq!(request_json(&request)["network"]["egress_mode"], "native");
-    let request = create_request(source, "never", false, &[]).unwrap();
+    let request = create_request(source, "never", false, Default::default()).unwrap();
     assert!(
         request_json(&request)
             .get("network")

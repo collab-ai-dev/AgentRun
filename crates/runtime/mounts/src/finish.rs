@@ -16,6 +16,7 @@ use crate::credential::Credential;
 use crate::error::{
     CredentialFault, LedgerSnafu, MountError, ProviderFault, QuarantinedSnafu, Result, misplaced,
 };
+use crate::metrics::ReleaseOutcome;
 use crate::plane::{MountPlane, Teardown, provider_error};
 use crate::provider::{AcquireRequest, Provider, Release};
 use crate::reconcile::reconcile_retry_delay;
@@ -212,6 +213,22 @@ impl MountPlane {
     /// `ended` says that the sandbox which held the session has ended: the row records from its
     /// first change that the session keeps the place.
     pub(crate) fn settle_release(
+        &self,
+        session: &SessionRecord,
+        provider: &dyn Provider,
+        deadline: Instant,
+        ended: bool,
+    ) -> Result<()> {
+        let released = self.end_session(session, provider, deadline, ended);
+        self.metrics.released(match &released {
+            Ok(()) => ReleaseOutcome::Done,
+            Err(MountError::Quarantined { .. }) => ReleaseOutcome::Quarantined,
+            Err(_) => ReleaseOutcome::Failed,
+        });
+        released
+    }
+
+    fn end_session(
         &self,
         session: &SessionRecord,
         provider: &dyn Provider,

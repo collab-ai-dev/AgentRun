@@ -477,3 +477,36 @@ fn a_page_with_attributes_holds_a_thousand_names_at_most() {
     }
     assert_eq!(pages, [1_024, 1_024, 452]);
 }
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(64))]
+
+    /// A directory of any size, asked for in pages of any size: each name comes once, in order,
+    /// and what a page ends with is where the next begins. The image's directory names no `.`, so
+    /// the server ends the listing with one.
+    #[test]
+    fn a_listing_in_pages_has_every_name_once(
+        names in proptest::collection::btree_set("[a-z0-9_-]{1,60}", 0..600),
+        count in 1_024u32..70_000,
+    ) {
+        let listed: Vec<Vec<u8>> = names.iter().map(|name| name.clone().into_bytes()).collect();
+        let mut tables = ExportTables::default();
+        let digest = [7u8; 32];
+        tables.add_image_bytes(digest, Box::new(crate::erofs::tests::directory(&listed)));
+        let entry = wire::ExportEntry {
+            index: 0,
+            tree: wire::ExportTree::Mounts as i32,
+            name: "0".into(),
+            digest: digest.to_vec(),
+            toolkit: "tk".into(),
+        };
+        tables.set_table(&key(), &[entry]).unwrap();
+        let root = walk(&tables, 1000, "0").unwrap();
+        for procedure in [READDIR, READDIRPLUS] {
+            let found = list_all(&tables, &root, procedure, count);
+            let found: Vec<&str> = found.iter().map(|(name, _)| name.as_str()).collect();
+            let expected: Vec<&str> = names.iter().map(String::as_str).chain(["."]).collect();
+            proptest::prop_assert_eq!(found, expected);
+        }
+    }
+}

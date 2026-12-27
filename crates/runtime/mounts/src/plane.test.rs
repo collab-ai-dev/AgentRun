@@ -587,9 +587,11 @@ fn a_pause_releases_the_live_servers_and_keeps_the_count() {
     );
 
     // The resume acquires each live mount again from its frozen declaration.
+    let again = MountSet::new(mounts[..1].to_vec()).unwrap();
+    fixture.plane.prepare(sandbox(), &again).unwrap();
     fixture
         .plane
-        .resume_live(sandbox(), &mounts[..1], OperationId::new_create())
+        .acquire(sandbox(), OperationId::new_create())
         .unwrap();
     let after = fixture
         .plane
@@ -605,12 +607,6 @@ fn a_pause_releases_the_live_servers_and_keeps_the_count() {
     );
     assert_eq!(after.forwards[0].gateway_port, 2049);
     assert!(after.guest.live[0].generation > before.guest.live[0].generation);
-    assert!(
-        fixture
-            .plane
-            .resume_live(sandbox(), &mounts[1..], OperationId::new_create())
-            .is_err()
-    );
 }
 
 #[test]

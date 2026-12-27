@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::declaration::{Declaration, MountName};
 use crate::domain::MountDomain;
-use crate::session::Endpoint;
+use crate::session::{Endpoint, SessionPhase};
 
 /// An attachment's phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -98,6 +98,14 @@ pub struct AttachmentRecord {
 }
 
 impl AttachmentRecord {
+    /// Whether a VM may use the mount over session `id`, which was `phase` until now. A session
+    /// that no acquire finished serves none.
+    pub fn stands_on(&self, id: &MountSessionId, phase: SessionPhase) -> bool {
+        self.session == *id
+            && self.phase.may_hold_device()
+            && matches!(phase, SessionPhase::Ready | SessionPhase::Releasing)
+    }
+
     /// A prepared row: the declaration frozen, nothing acquired.
     pub fn prepared(
         sandbox: SandboxId,

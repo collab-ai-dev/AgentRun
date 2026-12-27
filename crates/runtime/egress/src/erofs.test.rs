@@ -192,7 +192,9 @@ pub(crate) fn directory(names: &[Vec<u8>]) -> Vec<u8> {
         blocks.push(block);
         rest = &rest[count..];
     }
-    let size = (blocks.len() - 1) * BLOCK_BYTES + blocks[blocks.len() - 1].len();
+    let size = blocks
+        .last()
+        .map_or(0, |last| (blocks.len() - 1) * BLOCK_BYTES + last.len());
     let mut image = vec![0u8; 2 * BLOCK_BYTES];
     let mut put = |at: usize, bytes: &[u8]| image[at..at + bytes.len()].copy_from_slice(bytes);
     put(1_024, &MAGIC.to_le_bytes());

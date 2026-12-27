@@ -36,7 +36,8 @@ pub trait MountLedger: Send + Sync + fmt::Debug {
     /// no row is stored or another phase is.
     fn swap_session(&self, expected: SessionPhase, record: &SessionRecord) -> LedgerResult<bool>;
 
-    /// Removes a session whose stored phase is `expected`; `false` otherwise.
+    /// Removes a session whose stored phase is `expected`; `false` otherwise, and where the
+    /// mount of a VM stands on it.
     fn delete_session(&self, id: &MountSessionId, expected: SessionPhase) -> LedgerResult<bool>;
 
     /// Every attachment, by sandbox and mount.
@@ -184,7 +185,10 @@ impl MountLedger for MemoryLedger {
 
     fn delete_session(&self, id: &MountSessionId, expected: SessionPhase) -> LedgerResult<bool> {
         let mut tables = self.write("delete a session")?;
-        if tables.sessions.get(id).is_some_and(|s| s.phase == expected) {
+        let stands = |row: &AttachmentRecord| row.stands_on(id, expected);
+        if tables.sessions.get(id).is_some_and(|s| s.phase == expected)
+            && !tables.attachments.values().any(stands)
+        {
             tables.sessions.remove(id);
             return Ok(true);
         }

@@ -329,9 +329,9 @@ fn a_live_mount_is_served_by_the_mount_server_and_its_writes_reach_the_store_at_
         std::time::Duration::from_millis(300)
     ));
     // The resume acquires it again: a fresh server of the same volume.
-    plane
-        .resume_live(sandbox, &[declaration], OperationId::new_create())
-        .unwrap();
+    let again = agentrun_mounts::declaration::MountSet::new(vec![declaration]).unwrap();
+    plane.prepare(sandbox, &again).unwrap();
+    plane.acquire(sandbox, OperationId::new_create()).unwrap();
     let armed = plane
         .arm(
             sandbox,

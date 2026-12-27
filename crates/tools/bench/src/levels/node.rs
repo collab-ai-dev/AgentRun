@@ -450,23 +450,20 @@ pub fn decode_answer(bytes: &[u8]) -> Result<(u16, Vec<u8>), String> {
     }
 }
 
-/// A create request of the level's source: the guest's shape, the native network where asked,
-/// the toolkits it mounts, and no warm stock unless `warm` is `prefer`.
+/// A create request of the level's source: the guest's shape, the native network where asked, no
+/// warm stock unless `warm` is `prefer`, and the further members the run names.
 pub fn create_request(
     source: Value,
     warm: &str,
     network: bool,
-    toolkits: &[String],
+    members: serde_json::Map<String, Value>,
 ) -> Result<CreateSandboxRequest> {
     let mut request = serde_json::json!({"source": source, "delivery": {"warm": warm}});
     if network {
         request["network"] = native_network();
     }
-    if !toolkits.is_empty() {
-        request["toolkits"] = toolkits
-            .iter()
-            .map(|name| serde_json::json!({"name": name}))
-            .collect();
+    for (name, value) in members {
+        request[name] = value;
     }
     serde_json::from_value(request.clone()).map_err(|error| {
         UsageSnafu {

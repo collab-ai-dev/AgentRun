@@ -721,8 +721,12 @@ pub enum PhaseLabel {
     CreateLiveMounts,
     /// The servers of a run's live mounts, acquired: at a start, a take, or after a capture.
     LiveMountAcquire,
-    /// A guest's mount of its live mounts.
+    /// A guest's mount of its live mounts, those of servers that were replaced among them.
     LiveMountGuest,
+    /// A guest's unmount of its live mounts before a capture that keeps none.
+    LiveMountUnmount,
+    /// The end of a run's mount servers: each sends its store what it is owed.
+    LiveMountRelease,
     /// A guest's mount of its toolkits.
     ToolkitMountGuest,
     /// A guest's unmounts of its scratch disks before a capture that drops them.

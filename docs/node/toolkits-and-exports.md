@@ -52,7 +52,7 @@ objects of at most 256 KiB are read 8 at once, a larger one alone as it is writt
 directory it gives to the account `agentrun-build`. The child confines itself as a layer's encoder does
 ([artifacts/template-images.md](../artifacts/template-images.md#the-layer-encoder)), with a heap of 512 MiB, before it reads
 its input; then it unpacks the archive (the control process opens none; a gzipped one is read to its last member) and
-filters the entries into one tar stream: it refuses an absolute path, a `..` component, a device node, a FIFO, a hard
+filters the entries into one tar stream: it refuses an absolute path, a `..` component, a whiteout's name anywhere in a path, a device node, a FIFO, a hard
 link to a name not written before it, a path two entries name, an entry below a name that is no directory, a name that
 is not UTF-8, longer than 4,095 bytes or with a component longer than 255, and an archive that stops without its end
 mark, for a cut one reads as a shorter one. It makes each unnamed parent 0755, which an entry after it may still name,
@@ -82,7 +82,7 @@ the tenant may publish again. Where the build's node left the cell, the worker s
 |---|---|
 | Warm-up | Before a node joins its cell, its warm-up fetches the pushed set (optional) |
 | Push | The template-target push names toolkits; the node fetches each image it lacks, one at a time, and retries a failed one |
-| Start | A create, take, restore and cold boot hold each image before the network admission, one flight per digest |
+| Start | A create, take, restore and cold boot hold each image before the network admission, one flight per digest; of those the node lacks, up to 8 are fetched at once |
 | Resume | The node holds each image the row names before anything of the resume is written, within 10 s: without one the sandbox stays paused, and the caller is told why |
 | Export | The export call fetches the image before it locks the sandbox, so a kill or a pause never waits for a slow origin |
 | Move | The target's hold of room fetches the sandbox's images while the rounds run; the stop fetches none |

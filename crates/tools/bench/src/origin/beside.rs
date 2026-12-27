@@ -73,7 +73,7 @@ pub async fn checkpoint_of(
 /// created, filled, paused and published. Answers how long the pause and publication took.
 pub async fn publish(consumer: Arc<Endpoint>, args: Arc<OriginArgs>) -> Result<Duration> {
     let public = consumer.public()?;
-    let request = create_request(local_source(&args)?, "never", false, &[])
+    let request = create_request(local_source(&args)?, "never", false, Default::default())
         .map_err(|source| error::node("a local create", source))?;
     let created = public
         .create(&request)
@@ -111,7 +111,7 @@ pub async fn outage_creates(consumer: &Endpoint, args: &OriginArgs) -> Result<Ve
         return Err(error::node("the outage creates", "no --remote-kill"));
     };
     let public = consumer.public()?;
-    let request = create_request(local_source(args)?, "never", false, &[])
+    let request = create_request(local_source(args)?, "never", false, Default::default())
         .map_err(|source| error::node("a local create", source))?;
     steps::shell("the remote process's kill", kill).await?;
     let mut spans = Vec::new();

@@ -202,9 +202,10 @@ pub fn filter_toolkit(
             return refuse("a toolkit entry", "a `..` component");
         }
         let components = split_path(&raw)?;
+        // Of a parent too: the entry this filter would make for it reads as a whiteout.
         if components
-            .last()
-            .is_some_and(|name| name.starts_with(crate::apply::WHITEOUT_PREFIX))
+            .iter()
+            .any(|name| name.starts_with(crate::apply::WHITEOUT_PREFIX))
         {
             return refuse("a toolkit entry", "a whiteout's name");
         }

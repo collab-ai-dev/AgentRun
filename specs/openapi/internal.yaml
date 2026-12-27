@@ -5683,10 +5683,6 @@ components:
           maxItems: 8
           items: {$ref: "#/components/schemas/NodeToolkitMount"}
         export_path: {type: string, minLength: 2, maxLength: 4096}
-        mount_placeholders:
-          type: array
-          maxItems: 16
-          items: {type: string, minLength: 2, maxLength: 4096}
         warm: {$ref: "#/components/schemas/NodeWarmSpec"}
         vcpus_max: {type: integer, format: int32, minimum: 1, maximum: 32}
         mem_resize: {$ref: "#/components/schemas/MemResize"}

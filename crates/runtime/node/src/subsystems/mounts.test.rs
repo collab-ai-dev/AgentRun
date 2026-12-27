@@ -402,11 +402,15 @@ fn the_store_ledger_changes_each_row_by_compare_and_set_and_counts_holders() {
             .delete_session(&ready.id, SessionPhase::Acquiring)
             .unwrap()
     );
-    assert!(
-        ledger
-            .delete_session(&ready.id, SessionPhase::Ready)
-            .unwrap()
-    );
+    // A session that a VM's mount stands on stays.
+    let active = b.with_phase(AttachmentPhase::Armed);
+    let swapped = ledger.swap_attachment(AttachmentPhase::Prepared, &active);
+    assert!(swapped.unwrap());
+    let delete = || ledger.delete_session(&ready.id, SessionPhase::Ready);
+    assert!(!delete().unwrap());
+    let ended = ledger.delete_attachment(&first, b.name(), AttachmentPhase::Armed);
+    assert!(ended.unwrap());
+    assert!(delete().unwrap());
     assert!(ledger.session(&ready.id).unwrap().is_none());
 
     // The rows are the node store's: the store's own reads see them.

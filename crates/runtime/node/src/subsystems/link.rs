@@ -335,9 +335,13 @@ impl GuestAgent for LinkedGuest {
         };
         let request = nfs_request(target, first.generation.wire(), mounts, true)?;
         let key = mount_key(target, &format!("mount-nfs-replaced:{key}"));
-        let bound = deadline.saturating_duration_since(Instant::now());
+        let asked = Instant::now();
+        let bound = deadline.saturating_duration_since(asked);
         match self.ask(target, &key, AgentRequest::MountNfs(request), bound)? {
-            AgentResponse::NfsMounted(_) => Ok(()),
+            AgentResponse::NfsMounted(_) => {
+                PHASES.observe(PhaseLabel::LiveMountGuest, asked.elapsed());
+                Ok(())
+            }
             other => Err(unexpected(&other)),
         }
     }
@@ -532,13 +536,17 @@ impl GuestAgent for LinkedGuest {
             return Ok(());
         }
         let key = mount_key(target, &format!("unmount-nfs:{key}"));
-        let bound = deadline.saturating_duration_since(Instant::now());
+        let asked = Instant::now();
+        let bound = deadline.saturating_duration_since(asked);
         let request = UnmountNfsRequest {
             generation,
             names: names.to_vec(),
         };
         match self.ask(target, &key, AgentRequest::UnmountNfs(request), bound)? {
-            AgentResponse::NfsUnmounted(_) => Ok(()),
+            AgentResponse::NfsUnmounted(_) => {
+                PHASES.observe(PhaseLabel::LiveMountUnmount, asked.elapsed());
+                Ok(())
+            }
             other => Err(unexpected(&other)),
         }
     }

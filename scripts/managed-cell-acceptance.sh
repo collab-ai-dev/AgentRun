@@ -5250,7 +5250,7 @@ bench_population() { # <label> <level> [flags...]: one agentrun-bench population
   acc_note "MEASURE toolkit measure: ${label} (exit ${status}): $(python3 - "${out}" <<'PY' 2>/dev/null
 import json, sys
 d = json.load(open(sys.argv[1]))
-print("; ".join("%s p50 %d ms p90 %d ms of %d" % (k, v["p50_us"] // 1000, v["p90_us"] // 1000, v["count"])
+print("; ".join("%s p50 %.1f ms p90 %.1f ms of %d" % (k, v["p50_us"] / 1000, v["p90_us"] / 1000, v["count"])
                 for k, v in d["populations"].items()))
 PY
 )"
@@ -5272,8 +5272,6 @@ section_toolkit_measure() {
   local skill harness id status began k file ids=() i
   bench_population take warm
   bench_population snapshot snapshot
-  acc_unported "the take and snapshot populations with a toolkit mount and an export path" \
-    "agentrun-bench sends each toolkit mount as {name}, which the API refuses (it takes toolkit, path and mode), and reads no --export-path"
   local files=()
   for (( k = 0; k < nodes; k++ )); do
     node_up "$k" || continue
@@ -5296,12 +5294,14 @@ def phase(name):
     return "%s averages %.1f ms over %d" % (name, total * 1000 / count, count) if count else "%s was never recorded" % name
 
 
-print("; ".join(phase(name) for name in ("toolkit_mount_guest", "create_live_mounts")))
+print("; ".join(phase(name) for name in ("network_served", "toolkit_mount_guest", "live_mount_acquire", "live_mount_guest")))
 PY
 )"
 
   skill="$(publish_toolkit "$(toolkit_url skill.tar)" tar)" || { acc_fail "the measured toolkit did not publish"; return; }
   harness="$(publish_toolkit "$(toolkit_url harness.tar.gz)" tar.gz)" || { acc_fail "the exported toolkit did not publish"; return; }
+  bench_population take-toolkit warm --toolkit-mounts "${skill}:/opt/skill:ro" --export-path /mnt/exports
+  bench_population snapshot-toolkit snapshot --toolkit-mounts "${skill}:/opt/skill:ro" --export-path /mnt/exports
   if id="$(new_sandbox "$(boot_body "" "" ",\"toolkits\":[{\"toolkit\":\"${skill}\",\"path\":\"/opt/skill\",\"mode\":\"ro\"}],\"exports\":\"/mnt/exports\"")")"; then
     began="$(acc_now_ms)"
     status="$(export_toolkit "${id}" "${harness}" harness)"

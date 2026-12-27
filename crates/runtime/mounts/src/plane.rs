@@ -41,7 +41,7 @@ use crate::ledger::MountLedger;
 use crate::live::{
     Forward, GuestLiveMount, LiveRoom, RemountGeneration, gateway_port, nfs_options,
 };
-use crate::metrics::{METRICS, MountMetrics};
+use crate::metrics::{AcquireOutcome, METRICS, MountMetrics};
 use crate::provider::{AcquireDisposition, AcquireRequest, Provider, Providers};
 use crate::scratch::{ScratchDeltas, ScratchShape, admit_scratch, scratch_data_disk};
 use crate::session::{Endpoint, SessionIdentity, SessionPhase, SessionRecord};
@@ -389,7 +389,9 @@ impl MountPlane {
         check_create(&set, request.live_fs, &node_local, request.unattended)?;
         // What an earlier start of the same sandbox left is this start's to take up now.
         self.ended.lock().remove(&request.sandbox);
-        self.room.admit(request.sandbox, &providers)?;
+        self.room
+            .admit(request.sandbox, &providers)
+            .inspect_err(|_| self.metrics.no_room())?;
         Ok(Admitted {
             copy_restore: set.forces_copy_restore(),
             domain: MountDomain::of_sandbox(&request.sandbox),
@@ -734,8 +736,22 @@ impl MountPlane {
         &self,
         identity: &SessionIdentity,
         acquire: &Acquire<'_>,
-        mut inner: Option<MutexGuard<'_, ()>>,
+        inner: Option<MutexGuard<'_, ()>>,
     ) -> Result<Endpoint> {
+        let acquired = self.join_or_make(identity, acquire, inner);
+        self.metrics.acquired(match &acquired {
+            Ok((_, outcome)) => *outcome,
+            Err(_) => AcquireOutcome::Failed,
+        });
+        acquired.map(|(endpoint, _)| endpoint)
+    }
+
+    fn join_or_make(
+        &self,
+        identity: &SessionIdentity,
+        acquire: &Acquire<'_>,
+        mut inner: Option<MutexGuard<'_, ()>>,
+    ) -> Result<(Endpoint, AcquireOutcome)> {
         let id = identity.id();
         let Acquire {
             operation,
@@ -753,7 +769,7 @@ impl MountPlane {
                 Some(session) => match session.phase {
                     SessionPhase::Ready => {
                         return match session.endpoint {
-                            Some(endpoint) => Ok(endpoint),
+                            Some(endpoint) => Ok((endpoint, AcquireOutcome::Joined)),
                             None => misplaced(id.to_string(), "a ready session without endpoint"),
                         };
                     }
@@ -769,7 +785,7 @@ impl MountPlane {
                     }
                     SessionPhase::Acquiring => {
                         if let Some(endpoint) = self.settle(&session, &*provider)? {
-                            return Ok(endpoint);
+                            return Ok((endpoint, AcquireOutcome::Made));
                         }
                     }
                 },
@@ -804,13 +820,13 @@ impl MountPlane {
                                 SessionPhase::Acquiring,
                                 &session.ready(endpoint.clone()),
                             )?;
-                            return Ok(endpoint);
+                            return Ok((endpoint, AcquireOutcome::Made));
                         }
                         Err(error) => provider_error(identity, "acquire", &error, credential),
                     };
                     tracing::warn!(session = %id, error = %failure, "an acquire failed; asking its disposition");
                     return match self.settle(&session, &*provider) {
-                        Ok(Some(endpoint)) => Ok(endpoint),
+                        Ok(Some(endpoint)) => Ok((endpoint, AcquireOutcome::Made)),
                         Ok(None) | Err(_) => Err(failure),
                     };
                 }
@@ -1078,25 +1094,6 @@ impl MountPlane {
     /// stops. The sandbox keeps its count, so its resume here finds room.
     pub fn release_live(&self, sandbox: SandboxId) -> Result<Teardown> {
         self.note_owed(self.release(sandbox, ReleaseScope::Live, None))
-    }
-
-    /// Acquires a sandbox's live mounts again from their frozen declarations under the count it
-    /// holds: a resume, before the network. What an interrupted resume left is released first.
-    pub fn resume_live(
-        &self,
-        sandbox: SandboxId,
-        live: &[Declaration],
-        operation: OperationId,
-    ) -> Result<()> {
-        if live.iter().any(|d| d.kind() != SourceKind::Provider) {
-            return misplaced(
-                format!("the live mounts of sandbox {sandbox}"),
-                "a resume acquires live mounts alone",
-            );
-        }
-        self.note_owed(self.release(sandbox, ReleaseScope::Live, None))?;
-        self.prepare(sandbox, &MountSet::new(live.to_vec())?)?;
-        self.acquire(sandbox, operation)
     }
 
     fn release(
