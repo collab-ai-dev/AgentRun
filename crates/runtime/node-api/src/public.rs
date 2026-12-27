@@ -799,8 +799,8 @@ async fn fork<D: Driver + 'static>(
                 size: None,
                 vcpus_resize: None,
                 mem_resize: None,
-                class: agentrun_domain::SandboxClass::LatencySensitive,
-                limits: agentrun_domain::SandboxLimits::UNLIMITED,
+                class: (record.class).unwrap_or(agentrun_domain::SandboxClass::LatencySensitive),
+                limits: record.limits(),
                 lifecycle: LifecyclePolicy {
                     ttl_secs: lifecycle.ttl_secs,
                     on_expiry: lifecycle.on_expiry,

@@ -71,6 +71,8 @@ pub(crate) struct KernelState {
     pub elements: std::collections::BTreeMap<(String, String, Vec<u8>), Option<String>>,
     /// The hub's set elements, by set and key.
     pub hub_elements: BTreeSet<(String, Vec<u8>)>,
+    /// The guests' own rates of new flows, by set and generation mark.
+    pub own_rates: std::collections::BTreeMap<(String, Vec<u8>), u32>,
     next_index: u32,
 }
 
@@ -116,8 +118,17 @@ impl KernelState {
             match command {
                 Command::AddElements { set, items, .. } => {
                     for item in items {
-                        if let Item::Key { key, .. } = item {
-                            self.hub_elements.insert((set.clone(), key.bytes.clone()));
+                        match item {
+                            Item::Key { key, .. } => {
+                                self.hub_elements.insert((set.clone(), key.bytes.clone()));
+                            }
+                            // One that is there keeps its rate.
+                            Item::Limited { key, rate, .. } => {
+                                self.own_rates
+                                    .entry((set.clone(), key.bytes.clone()))
+                                    .or_insert(*rate);
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -125,8 +136,13 @@ impl KernelState {
                     for item in items {
                         if let Item::Key { key, .. } = item {
                             self.hub_elements.remove(&(set.clone(), key.bytes.clone()));
+                            self.own_rates.remove(&(set.clone(), key.bytes.clone()));
                         }
                     }
+                }
+                Command::FlushSet { name, .. } => {
+                    self.hub_elements.retain(|(set, _)| set != name);
+                    self.own_rates.retain(|(set, _), _| set != name);
                 }
                 _ => {}
             }

@@ -25,6 +25,7 @@ slot never makes the kernel re-check the whole table at commit.
 | `steer` | Generation mark | TAP | The slot's build and recycle |
 | `new_tcp`, `new_datagrams` | Input interface index | — | The kernel, from the packets of new flows; 60 s |
 | `refused` | TAP name | — | The kernel, from the packets past the rate of new flows; 60 s |
+| `own_tcp`, `own_datagrams` | Generation mark, each element with a rate of its own | — | The admission's open and close, for a sandbox whose create named a rate |
 
 **The in-process encoder.** The node writes nf_tables from its own process; no `nft` starts on a create's or a release's
 path. Each transaction is held as the statements `nft -f` would read, and goes to the kernel as the nf_tables messages that
@@ -126,6 +127,15 @@ its rate opens connections late and not never. `flow_burst` and four seconds of 
 worker's listener holds, or the settings are refused. The refused packets are counted in the hub's named counters
 `refused_tcp` and `refused_datagrams`, which outlive the node's process, and their TAPs are in `refused` for a minute.
 
+**A sandbox's own rate.** A create may name `limits.flows.new_per_sec`. The rate stands in `own_tcp` and `own_datagrams`, in
+the element of its generation, with a burst of four seconds of it: a packet that finds its element is judged by that one
+alone, and the node's two rules pass over it. A datagram is looked up by its connection's mark, since its packet mark is that
+of the local delivery by then. The elements are written in the transaction that opens the guest's gate and go in the one that
+closes it, for an element that is left behind would hold the next run of its mark, and adding one that exists changes nothing.
+The seal at start empties both sets and writes those of the runs that live, from their rows. The rate is part of the
+sandbox's limits, which its row holds: a resume, a restore elsewhere, a fork's child and a live policy update keep it, no
+resize changes it, and a create that names limits of flows takes no warm stock.
+
 **The table's end.** A rate bounds how fast entries come and not how many there are. Every 5 s the maintenance thread reads
 how full the table is, the two counters and `refused`: three requests that walk no table. It exports them, and names at most
 16 sandboxes a minute in the log. From three quarters of `nf_conntrack_max` on, a thread of its own takes the table back to
@@ -201,7 +211,13 @@ listener ports differ.
 
    - `listen_port` (`type mark : inet_service`);
 
-   - `fragments` (`type iface_index`), `errors` (`type mark`) and `solicitations` (`type iface_index`), each `size 65535; flags dynamic,timeout; timeout 60s`.
+   - `fragments` (`type iface_index`), `errors` (`type mark`) and `solicitations` (`type iface_index`), each `size 65535; flags dynamic,timeout; timeout 60s`;
+
+   - `new_tcp` and `new_datagrams` (`type iface_index`) and `refused` (`type ifname`), as those three;
+
+   - `own_tcp` and `own_datagrams` (`type mark; size 65535; flags dynamic`), whose elements hold a rate of their own and stay until they are removed;
+
+   - the counters `refused_tcp` and `refused_datagrams`.
 
 3. The trusted-route sets:
 
@@ -294,9 +310,11 @@ listener ports differ.
 
    2. `DIRECT return`
 
-   3. `meta mark @intercept_inspected jump inspected`
+   3. for TCP, then for every other protocol: `meta l4proto tcp meta mark @own_tcp update @refused { iifname } counter name refused_tcp drop`, then `meta l4proto tcp meta mark != @own_tcp add @new_tcp { iif limit rate over 500/second burst 2000 packets } update @refused { iifname } counter name refused_tcp drop`; the others with `!= tcp`, `ct mark`, `@own_datagrams`, `@new_datagrams` and `refused_datagrams`
 
-   4. `meta mark @intercept_dns jump dns`
+   4. `meta mark @intercept_inspected jump inspected`
+
+   5. `meta mark @intercept_dns jump dns`
 
 - **inspected:** `jump dns`.
 
@@ -386,13 +404,13 @@ listener ports differ.
 
 - **Bind:** `intercept_inspected[mark]` when inspected, otherwise `intercept_dns[mark]`.
 
-- **Retire:** destroy both intercept elements, `guest_open[mark]`, both `snat` elements, `listen_port[mark]` and `steer[mark]`.
+- **Retire:** destroy both intercept elements, `guest_open[mark]`, `own_tcp[mark]` and `own_datagrams[mark]`, both `snat` elements, `listen_port[mark]` and `steer[mark]`.
 
 - **Regenerate:** in one transaction, remove the TAP's keys, add the TAP's keys under the new generation, build the new generation, retire the old one.
 
 - **Gates:**
 
-   - the hub's open: `open[admission mark]` + `guest_open[generation]` (one batch);
+   - the hub's open: `open[admission mark]` + `guest_open[generation]` (one batch), and before them, for a sandbox with a rate of its own, `own_tcp[generation]` and `own_datagrams[generation]`; the close destroys all four;
 
    - the hub's transfer: destroy the old `open[mark]` and add the new one;
 
@@ -404,9 +422,9 @@ listener ports differ.
 
 - **Seal at start,** in one batch:
 
-   - flush the maps `slot_mark`, `slot_zone`, `snat4`, `snat6`, `listen_port`, the sets `intercept_dns`, `intercept_inspected`, and the steer table's `steer`;
+   - flush the maps `slot_mark`, `slot_zone`, `snat4`, `snat6`, `listen_port`, the sets `intercept_dns`, `intercept_inspected`, `own_tcp`, `own_datagrams`, and the steer table's `steer`;
 
-   - add `build` of every live and stocked slot, and `bind` of every bound one, one set's elements joined, 256
+   - add `build` of every live and stocked slot, and `bind` of every bound one with the rate of its own, one set's elements joined, 256
      a message (4,096 slots are some 100 messages, not 25,000, and as many acknowledgements);
 
    - `guest_open` and `open` are left alone.

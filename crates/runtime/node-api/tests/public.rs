@@ -94,7 +94,7 @@ async fn a_record_answers_the_class_and_limits_its_create_asked_for() {
         Some(json!({
             "source": {"kind": "boot", "template": TEMPLATE, "vcpus": 1, "mem_mib": 512},
             "class": "best_effort",
-            "limits": {"disk": rate},
+            "limits": {"disk": rate, "flows": {"new_per_sec": 5}},
         })),
     )
     .await;
@@ -122,6 +122,21 @@ async fn a_record_answers_the_class_and_limits_its_create_asked_for() {
     valid::<public::Sandbox>(&read.body);
     assert_eq!(read.body["class"], "best_effort");
     assert_eq!(read.body["limits"], answer.body["limits"]);
+    assert_eq!(read.body["limits"]["flows"], json!({"new_per_sec": 5}));
+    // A child is what its parent is.
+    let forked = call(
+        &router,
+        "POST",
+        &format!("/v1/sandboxes/{id}:fork"),
+        Some(TENANT_TOKEN),
+        &[("idempotency-key", &key())],
+        Some(json!({"count": 1})),
+    )
+    .await;
+    assert_eq!(forked.status, StatusCode::CREATED, "{:#}", forked.body);
+    let child = &forked.body["sandboxes"][0];
+    assert_eq!(child["class"], "best_effort");
+    assert_eq!(child["limits"], answer.body["limits"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

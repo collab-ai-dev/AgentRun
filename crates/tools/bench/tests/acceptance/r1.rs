@@ -402,7 +402,8 @@ fn lifecycle_pty() -> Outcome {
     })
 }
 
-async fn pause(
+/// Pauses a sandbox of a standalone node; answers its state.
+pub async fn pause(
     client: &Client,
     id: &agentrun_sdk::SandboxId,
     body: serde_json::Value,
@@ -422,7 +423,8 @@ fn lifecycle_pause_memory() -> Outcome {
         let id = id_of(&created)?;
         let paused = pause(&client, &id, json!({})).await?;
         ensure!(paused == "paused", "the pause answers `{paused}`");
-        ensure!(node.live_vmms() == 0, "a paused sandbox holds no VMM");
+        // The pause answers once its VMM has the signal that ends it.
+        crate::node::until("the pause's VMM is gone", SETTLE, || node.live_vmms() == 0)?;
         let resumed = client
             .resume_sandbox(&id, &model::<ResumeRequest>(json!({}))?)
             .await
@@ -1278,7 +1280,7 @@ fn restart_p3() -> Outcome {
         |client, id| async move { answered(pause(&client, &id, json!({})).await) },
         &["paused"],
     )?;
-    ensure!(node.live_vmms() == 0, "a paused sandbox holds no VMM");
+    crate::node::until("the pause's VMM is gone", SETTLE, || node.live_vmms() == 0)?;
     Ok(())
 }
 

@@ -259,7 +259,7 @@ warning an hour says that they differ.
 |---|---|
 | `api` | `listen`, `transport`, `internal_listen`, `internal_transport`, `platform_certificates`, `body_memory_mib`, `lame_duck_secs`, `stop_drain_secs`, `max_connections`, `max_connections_per_address`, `max_in_flight` |
 | `tls` | The replica's certificate, key and CA |
-| `classes` | Each class's disk and egress limits |
+| `classes` | Each class's limits of disk, egress and flows |
 | `api_server` | Replica ID, public and ingress endpoints, defaults for shape, lifecycle and network, timing bounds, boot snapshot settings |
 | `placement` | Domain, create wait ceiling, return margin, node channel timeouts, `replicas` |
 | `store` | `url`, `token_file` |
@@ -325,7 +325,10 @@ retry sends a build whose send failed. A reload reads the keys again but neither
 
 - `classes.<class>.limits`: `disk_mib_per_sec`, `disk_iops`, `egress_mbit_per_sec`, `egress_packets_per_sec` (each a vCPU; absent is
 unlimited) and `burst_secs` 30. A rate of 0 refuses the start. So does a rate whose bucket (rate × vCPUs × burst) does not fit
-64 bits for the largest sandbox that a tenant may run: saturated, it would read as no limit.
+64 bits for the largest sandbox that a tenant may run: saturated, it would read as no limit. Beside them stand the most a create may
+ask for in `limits.flows`: `new_flows_per_sec` 512 (1 to 512) and `open_flows` 4,096 (at least 1). They do not grow with the vCPUs, since
+a flow costs an entry of a table that all guests of a host share. A create above one is refused with the field's name, never lowered; one
+that names neither carries neither, and has the node's own.
 
 - `nodes`: each `node_id`, `instance_uid`, `identity_token_file`, `control_token_file`; at least one node, one incarnation a node ID.
 

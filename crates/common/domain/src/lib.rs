@@ -30,7 +30,10 @@ mod warm;
 mod test_support;
 
 pub use budget::{Budget, NotAfter, ReturnMargin};
-pub use class::{BURST_SECS_MAX, SandboxClass, SandboxLimits, TokenRate};
+pub use class::{
+    BURST_SECS_MAX, FlowLimits, NEW_FLOWS_PER_SEC_MAX, OPEN_FLOWS_CEILING, SandboxClass,
+    SandboxLimits, TokenRate,
+};
 pub use error::{DomainError, Result};
 pub use idempotency::{IDEMPOTENCY_KEY_MAX_BYTES, IDEMPOTENCY_KEY_MIN_BYTES, IdempotencyKey};
 pub use limits::{

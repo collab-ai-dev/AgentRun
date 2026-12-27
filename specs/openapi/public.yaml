@@ -2180,6 +2180,22 @@ components:
       properties:
         toolkit: {$ref: "#/components/schemas/ArtifactId"}
         as: {type: string, pattern: "^[A-Za-z0-9._-]{1,64}$"}
+    FlowLimits:
+      type: object
+      additionalProperties: false
+      description: The flows of a sandbox's guest. A value left out is the node's own.
+      required: []
+      properties:
+        new_per_sec:
+          type: integer
+          format: int32
+          minimum: 1
+          description: How many new TCP connections it opens a second and, apart from them, how many new flows of any other protocol. Four seconds of it may come at once.
+        open:
+          type: integer
+          format: int32
+          minimum: 1
+          description: How many flows through the node's egress worker it has open at once.
     ForkRequest:
       type: object
       additionalProperties: false
@@ -2447,11 +2463,12 @@ components:
     LimitsRequest:
       type: object
       additionalProperties: false
-      description: Each rate at most the class's ceiling per vCPU times the vCPUs.
+      description: Each rate of disk and egress at most the class's ceiling per vCPU times the vCPUs; each value of `flows` at most the class's ceiling, whatever the vCPUs.
       required: []
       properties:
         disk: {$ref: "#/components/schemas/RateRequest"}
         egress: {$ref: "#/components/schemas/RateRequest"}
+        flows: {$ref: "#/components/schemas/FlowLimits"}
     LiveFs:
       type: object
       additionalProperties: false
@@ -3142,6 +3159,10 @@ components:
         egress:
           oneOf:
             - {$ref: "#/components/schemas/TokenRate"}
+            - {type: "null"}
+        flows:
+          oneOf:
+            - {$ref: "#/components/schemas/FlowLimits"}
             - {type: "null"}
     SandboxList:
       type: object

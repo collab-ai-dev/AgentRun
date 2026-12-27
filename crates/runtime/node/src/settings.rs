@@ -258,6 +258,10 @@ pub struct EngineSettings {
     /// `[classes]`: each class's reclaim age, which a cold boot's line carries and a restored
     /// best-effort guest's hello.
     pub classes: agentrun_node_config::ClassesSettings,
+    /// The most flows open at once that a create may ask for where its class names no ceiling:
+    /// never more than one sandbox can get of an egress worker. On a managed node that alone
+    /// bounds it, since the control plane holds the classes' ceilings.
+    pub open_flows_max: u32,
     /// The artifact root (`artifact_storage.root`): toolkit images live under it; none keeps
     /// them under the data directory.
     pub artifact_root: Option<PathBuf>,
@@ -398,6 +402,7 @@ impl EngineSettings {
             lower_dax: false,
             served_pmem_images: false,
             classes: agentrun_node_config::ClassesSettings::default(),
+            open_flows_max: agentrun_domain::OPEN_FLOWS_CEILING,
             artifact_root: None,
             diagnostics: DiagnosticsSettings::default(),
             memory_object_compression: agentrun_publication::Compression::MEMORY_DEFAULT,
@@ -445,6 +450,11 @@ impl EngineSettings {
         settings.kept_copy_max_age = Duration::from_secs(lifecycle.kept_copy_max_age_secs);
         settings.reclaim_step_budget = Duration::from_millis(control.reclaim.step_budget_ms.max(1));
         settings.classes = *control.classes;
+        let reach = control.network.native.workers.flows_in_reach();
+        settings.open_flows_max = match node.managed {
+            true => reach,
+            false => reach.min(agentrun_domain::OPEN_FLOWS_CEILING),
+        };
         settings.disk_watermarks = crate::flat::DiskWatermarks {
             evict_above_ppm: ppm(capacity.disk.evict_above),
             evict_to_ppm: ppm(capacity.disk.evict_to),

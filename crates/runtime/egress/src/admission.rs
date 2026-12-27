@@ -185,6 +185,8 @@ pub enum AdmitRefusal {
     Address,
     /// More forwards than an admission takes.
     Forwards,
+    /// A limit of no open flow, which is no limit: a guest with no network has no admission.
+    NoFlow,
 }
 
 impl AdmitRefusal {
@@ -194,6 +196,7 @@ impl AdmitRefusal {
             AdmitRefusal::Identity => "the admission names no identity",
             AdmitRefusal::Address => "a listener or forward is not an address and a port",
             AdmitRefusal::Forwards => "more than 16 forwards",
+            AdmitRefusal::NoFlow => "a limit of 0 open flows",
         }
     }
 }
@@ -210,6 +213,9 @@ impl Admission {
         let identity = admit.identity.clone().ok_or(AdmitRefusal::Identity)?;
         if identity.network_epoch.is_empty() {
             return Err(AdmitRefusal::Identity);
+        }
+        if admit.open_flows == Some(0) {
+            return Err(AdmitRefusal::NoFlow);
         }
         let listeners = admit
             .listeners

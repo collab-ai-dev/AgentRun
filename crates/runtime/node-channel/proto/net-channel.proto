@@ -206,6 +206,9 @@ message Admit {
   // admission yet. Absent where they could not be read; the admission's
   // traffic is then not counted.
   optional LinkCounters counters = 7;
+  // How many flows of this sandbox the network process may have open at once;
+  // absent, as many as its own settings give one sandbox.
+  optional uint32 open_flows = 8;
 }
 
 message Forward {

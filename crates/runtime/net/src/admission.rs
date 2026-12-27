@@ -268,6 +268,7 @@ impl AdmitPlan {
                 .collect(),
             exports: self.exports.clone(),
             counters: self.counters.map(Into::into),
+            open_flows: None,
         }
     }
 }

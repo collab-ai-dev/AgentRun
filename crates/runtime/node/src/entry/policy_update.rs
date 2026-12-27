@@ -171,6 +171,7 @@ fn transfer_of(
         policy_digest: digest.to_owned(),
         forwards: standing.forwards.clone(),
         exports: standing.exports.clone(),
+        flows: standing.flows,
     };
     Some(PolicyTransfer {
         operation: *operation.as_bytes(),
@@ -524,6 +525,7 @@ impl<D: Driver + 'static> Engine<D> {
             policy_digest: binding.policy_digest.clone(),
             forwards: previous.forwards.clone(),
             exports: previous.exports.clone(),
+            flows: previous.flows,
         };
         let request = OperationRequest::NetworkPolicy {
             revision: desired,

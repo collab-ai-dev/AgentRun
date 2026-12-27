@@ -430,6 +430,8 @@ fn a_workers_flows_fit_its_memory_and_leave_every_execution_a_part() {
         "two flows for each of 50"
     );
     assert_eq!(refused(99, 99, 256), ["network.native.workers.max_flows"]);
+    // One execution reaches its part of 128 and the common half.
+    assert_eq!(native().workers.flows_in_reach(), 128 + 6_400);
     let sandbox = "network.native.workers.max_flows_per_sandbox";
     assert_eq!(refused(384, 385, 256), [sandbox]);
     assert_eq!(refused(384, 0, 256), [sandbox]);

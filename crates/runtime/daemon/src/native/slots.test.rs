@@ -486,6 +486,7 @@ fn a_restarted_process_states_the_slots_its_runs_hold_again_so_restated_admits_n
         policy_digest: "sha256:00".into(),
         forwards: Vec::new(),
         exports: None,
+        flows: None,
     })
     .unwrap();
     assert!(last_admit().jail.is_none(), "no slot is stated yet");

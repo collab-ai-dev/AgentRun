@@ -121,6 +121,19 @@ fn an_admission_is_served_counted_and_retired() {
 }
 
 #[test]
+fn an_admission_with_a_limit_of_its_own_holds_its_flows_to_it() {
+    let mut worker = worker(50);
+    let mut own = admit(7);
+    own.open_flows = Some(2);
+    for (admit, mark, most) in [(own, 7, 2), (admit(8), 8, 1_024)] {
+        worker.apply(wire::to_net::Message::Admit(admit), None, 0);
+        let served = worker.admission(&AdmissionKey::of(&key(mark))).unwrap();
+        let held: Vec<_> = std::iter::from_fn(|| served.budget.flows.take().ok()).collect();
+        assert_eq!(held.len(), most);
+    }
+}
+
+#[test]
 fn a_served_admission_admitted_again_keeps_its_baseline() {
     let mut worker = worker(50);
     worker.apply(wire::to_net::Message::Admit(admit(7)), None, 1_000);

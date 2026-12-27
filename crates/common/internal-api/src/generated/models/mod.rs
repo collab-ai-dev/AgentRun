@@ -173,6 +173,8 @@ pub mod expired_operation_page;
 pub use self::expired_operation_page::ExpiredOperationPage;
 pub mod expiry_action;
 pub use self::expiry_action::ExpiryAction;
+pub mod flow_limits;
+pub use self::flow_limits::FlowLimits;
 pub mod guest_diagnostic_cpu;
 pub use self::guest_diagnostic_cpu::GuestDiagnosticCpu;
 pub mod guest_diagnostic_guard;

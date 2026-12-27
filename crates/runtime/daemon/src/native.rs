@@ -43,9 +43,9 @@ use agentrun_identity::{
 use agentrun_net::nft::model::Transaction;
 use agentrun_net::{
     AdmissionMark, Binding, FragmentLimits, GATEWAY_MAC, GUEST_MAC, GuestLink, Halved, HostNames,
-    HubLimits, HubPlan, HubSettings, HubTables, Ipam, IpamSettings, MarkRange, PolicyTable,
-    PolicyTableSettings, Refusal, Remnant, SlotGeneration, StockSettings, SweepPass, TrustedDirect,
-    host_gate, in_halves,
+    HubLimits, HubPlan, HubSettings, HubTables, Ipam, IpamSettings, LiveBinding, MarkRange,
+    PolicyTable, PolicyTableSettings, Refusal, Remnant, SlotGeneration, StockSettings, SweepPass,
+    TrustedDirect, host_gate, in_halves,
 };
 use agentrun_network_policy::{CanonicalPolicy, Cidr, PolicyDigest};
 use agentrun_node::egress::{EgressSupervisor, ExecutionKey};
@@ -600,6 +600,7 @@ struct LiveRun {
     bound: Bound,
     binding: Binding,
     inspected: bool,
+    new_flows_per_sec: Option<u32>,
 }
 
 /// The runs of `standing` whose slot is held again and whose policy resolves now.
@@ -625,6 +626,7 @@ fn live_bindings(
             },
             binding: policy.binding(claimed.generation),
             inspected: policy.inspected,
+            new_flows_per_sec: run.new_flows_per_sec,
         })
     });
     live.collect()
@@ -785,7 +787,11 @@ impl NativeNetwork {
         let live = live_bindings(&slots, &*policies, standing);
         let marks: Vec<_> = live
             .iter()
-            .map(|run| (run.bound.generation.mark(), run.inspected))
+            .map(|run| LiveBinding {
+                generation: run.bound.generation.mark(),
+                inspected: run.inspected,
+                new_flows_per_sec: run.new_flows_per_sec,
+            })
             .collect();
         kernel
             .hub(&tables.seal(&taken.elements, &marks), "the hub's seal")
@@ -1227,21 +1233,37 @@ impl NativeNetwork {
         orphans.len()
     }
 
-    /// Opens or closes an admission's gates: the hub's (its mark in `open`, its generation's
-    /// in `guest_open`), then the host's.
-    fn gates(
+    /// Opens an admission's gates: the hub's (its mark in `open`, its generation's in
+    /// `guest_open`, with the guest's own rate of new flows), then the host's.
+    fn open_gates(
+        &self,
+        admission: &EgressAdmission,
+        generation: SlotGeneration,
+    ) -> std::result::Result<(), BoxError> {
+        let mark = AdmissionMark::new(self.marks, admission.mark).map_err(BoxError::new)?;
+        let rate = admission.flows.and_then(|flows| flows.new_per_sec());
+        let hub = self.tables.open(mark, generation.mark(), rate);
+        self.gates(mark, &hub, true)
+    }
+
+    /// Closes an admission's gates, the hub's first.
+    fn close_gates(
         &self,
         mark: u32,
         generation: SlotGeneration,
-        open: bool,
     ) -> std::result::Result<(), BoxError> {
         let mark = AdmissionMark::new(self.marks, mark).map_err(BoxError::new)?;
-        let hub = if open {
-            self.tables.open(mark, generation.mark())
-        } else {
-            self.tables.close(mark, generation.mark())
-        };
-        self.kernel.hub(&hub, "an admission's hub gates")?;
+        let hub = self.tables.close(mark, generation.mark());
+        self.gates(mark, &hub, false)
+    }
+
+    fn gates(
+        &self,
+        mark: AdmissionMark,
+        hub: &Transaction,
+        open: bool,
+    ) -> std::result::Result<(), BoxError> {
+        self.kernel.hub(hub, "an admission's hub gates")?;
         self.kernel.root(
             &host_gate(&self.names, mark, open),
             "an admission's host gate",
@@ -1775,7 +1797,7 @@ impl NetworkPlane for NativeNetwork {
         self.net.admit(admission)?;
         self.slots
             .opened(&sandbox, (admission.epoch, admission.mark));
-        self.gates(admission.mark, claimed.generation, true)
+        self.open_gates(admission, claimed.generation)
             .map_err(component("open an admission's gates"))
     }
 
@@ -1786,7 +1808,7 @@ impl NetworkPlane for NativeNetwork {
         mark: u32,
     ) -> std::result::Result<(), BoxError> {
         let closed = match self.slots.claimed(&sandbox) {
-            Some((_, claimed)) => self.gates(mark, claimed.generation, false),
+            Some((_, claimed)) => self.close_gates(mark, claimed.generation),
             // A close whose elements are absent cuts nothing and still queues the `Retire`.
             None => Ok(()),
         };

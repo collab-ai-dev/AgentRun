@@ -55,7 +55,7 @@ fn the_defaults_are_the_documented_ones_and_valid() {
         (4, 15)
     );
     for f in [
-        (|c: &mut Check| ClassesSettings::default().check(c)) as fn(&mut Check),
+        (|c: &mut Check| ClassesSettings::default().check(6_528, c)) as fn(&mut Check),
         |c| WarmSettings::default().check(c),
         |c| SnapshotSettings::default().check(c),
         |c| ReclaimSettings::default().check(c),
@@ -201,12 +201,12 @@ fn class_limits_take_rates_of_at_least_one_and_a_bounded_burst() {
     let mut classes = ClassesSettings::default();
     classes.best_effort.limits.disk_iops = Some(1);
     classes.best_effort.limits.burst_secs = 3_600;
-    assert!(keys(|c| classes.check(c)).is_empty());
+    assert!(keys(|c| classes.check(6_528, c)).is_empty());
     assert!(classes.sets_a_rate());
     classes.latency_sensitive.limits.egress_mbit_per_sec = Some(0);
     classes.best_effort.limits.burst_secs = 3_601;
     assert_eq!(
-        keys(|c| classes.check(c)),
+        keys(|c| classes.check(6_528, c)),
         [
             "classes.latency_sensitive.limits.egress_mbit_per_sec",
             "classes.best_effort.limits.burst_secs"
@@ -214,7 +214,8 @@ fn class_limits_take_rates_of_at_least_one_and_a_bounded_burst() {
     );
     classes.latency_sensitive.limits.burst_secs = 0;
     assert!(
-        keys(|c| classes.check(c)).contains(&"classes.latency_sensitive.limits.burst_secs".into())
+        keys(|c| classes.check(6_528, c))
+            .contains(&"classes.latency_sensitive.limits.burst_secs".into())
     );
 }
 

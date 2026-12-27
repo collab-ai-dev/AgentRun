@@ -244,7 +244,7 @@ probe feeds the worker's watchdog independently of the control connection.
 | Worker processes (`workers.max_processes`) | 256 |
 | Flows per worker (`workers.max_flows`) | 12,800, of which each of the 50 executions has a part of 128 for itself |
 | Worker memory (`workers.memory_max_mib`, systemd `MemoryMax`) | 2,560 MiB: every flow at its worst (184 KiB) and 166 MiB for the rest. The owner's decision of 2026-12-27, which replaces 256 MiB (at 8,192 flows it did not hold). It reserves nothing: with the budget below, 50 guests of bulk transfer took 76 MiB at the peak (M-63) |
-| Flows per sandbox (`workers.max_flows_per_sandbox`) | 1,024 |
+| Flows per sandbox (`workers.max_flows_per_sandbox`) | 1,024, or what its create named |
 | UDP payload buffers | One of the process, into which every datagram is received; a datagram that waits is held at its own length, at most 2 a session |
 | Receive queue of a UDP session | 96 KiB (a 48 KiB option the kernel doubles) |
 | UDP source ports per worker and family | 8,192, with at most 64 sessions on each |
@@ -272,7 +272,8 @@ have room, and its part is free for the next sandbox.
 **The flow places.** Half of a worker's flows are split into equal parts, one for each execution it may serve; the other half
 goes to whoever asks first, up to the sandbox's own limit. A flow takes a place of its sandbox's part while one is free, so
 nothing one sandbox does refuses another its part, and the part of a sandbox that is not there stays free for one that
-comes. A place comes back when the flow's relay ends. A sandbox admitted while the flows of a retired one still end shares the
+comes. The sandbox's limit is the worker's own, or the one its create named (`limits.flows.open`), which its admission carries
+as `open_flows`. The channel's version does not move for that field: both ends ship in one node release. A place comes back when the flow's relay ends. A sandbox admitted while the flows of a retired one still end shares the
 common half until they did: the total holds at every moment. The refusal says which bound it was: `sandbox_flows` or
 `worker_flows`. A place stands for 184 KiB, what a relayed connection takes at most when both ends write little by little and
 neither reads (161 KiB, measured on sandbox-lab: the kernel charges a socket for whole buffers). The node refuses

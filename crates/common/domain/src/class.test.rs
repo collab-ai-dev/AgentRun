@@ -62,6 +62,17 @@ fn canonical_bytes_are_the_canonical_json() {
             "{limits:?}"
         );
     }
+    let flows = |new, open| Some(FlowLimits::new(new, open).unwrap());
+    let limits = SandboxLimits::UNLIMITED.with_flows(flows(Some(20), Some(64)));
+    assert_eq!(
+        limits.canonical_bytes(),
+        br#"{"flows":{"new_per_sec":20,"open":64}}"#
+    );
+    let limits = SandboxLimits::new(None, Some(egress)).with_flows(flows(None, Some(64)));
+    assert_eq!(
+        limits.canonical_bytes(),
+        br#"{"egress":{"burst_secs":30,"operations_per_sec":10000},"flows":{"open":64}}"#
+    );
     assert_eq!(SandboxLimits::UNLIMITED.canonical_bytes(), b"{}");
     assert_eq!(
         SandboxLimits::new(None, Some(egress)).canonical_bytes(),
@@ -86,4 +97,30 @@ fn serde_goes_through_the_checks() {
     assert!(
         serde_json::from_str::<SandboxLimits>(r#"{"disk":null,"egress":null,"cpu":null}"#).is_err()
     );
+}
+
+#[test]
+fn limits_of_flows_name_a_value_of_at_least_one() {
+    for (new, open, taken) in [
+        (Some(1), None, true),
+        (None, Some(1), true),
+        (Some(512), Some(4_096), true),
+        (None, None, false),
+        (Some(0), Some(8), false),
+        (Some(8), Some(0), false),
+    ] {
+        assert_eq!(
+            FlowLimits::new(new, open).is_ok(),
+            taken,
+            "{new:?} {open:?}"
+        );
+    }
+    // A row written without them reads as the node's own, and is written back as it was.
+    let text = r#"{"disk":null,"egress":null}"#;
+    let limits: SandboxLimits = serde_json::from_str(text).unwrap();
+    assert_eq!(limits.flows(), None);
+    assert_eq!(serde_json::to_string(&limits).unwrap(), text);
+    let own = SandboxLimits::UNLIMITED.with_flows(Some(FlowLimits::new(Some(5), None).unwrap()));
+    let stored = serde_json::to_string(&own).unwrap();
+    assert_eq!(serde_json::from_str::<SandboxLimits>(&stored).unwrap(), own);
 }

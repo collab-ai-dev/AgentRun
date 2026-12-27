@@ -260,7 +260,11 @@ impl<B: Binder> Worker<B> {
             &admit,
             judge,
             Budget::new(
-                self.flows.sandbox(self.settings.max_flows_per_sandbox),
+                self.flows.sandbox(
+                    admit
+                        .open_flows
+                        .unwrap_or(self.settings.max_flows_per_sandbox),
+                ),
                 self.tuples.sandbox(MAX_TUPLES_PER_SANDBOX),
             ),
             now_ms,

@@ -78,7 +78,7 @@ fn the_rulesets_apply_in_a_fresh_namespace() {
         };
         apply_alone(&mut nf, &hub.build(&slot), "a slot's build").unwrap();
         let admission = MarkRange::DEFAULT.mark(1).unwrap();
-        apply_alone(&mut nf, &hub.open(admission, generation.mark()), "a gate").unwrap();
+        apply_alone(&mut nf, &hub.open(admission, generation.mark(), None), "a gate").unwrap();
         apply_alone(&mut nf, &hub.close(admission, generation.mark()), "a gate").unwrap();
         let mut table = PolicyTable::new(policy_settings);
         apply_alone(&mut nf, &table.install(), "the policy table").unwrap();
@@ -353,7 +353,7 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
         let mark = MarkRange::DEFAULT.mark(1).unwrap();
         apply_alone(
             &mut hub_tables,
-            &tables.open(mark, generation.mark()),
+            &tables.open(mark, generation.mark(), Some(5)),
             "gates",
         )
         .unwrap();
@@ -939,7 +939,11 @@ fn a_guest_opens_flows_at_its_rate_and_its_neighbour_does_not_notice() {
         drop(ensure_hub(&plan, &tables).unwrap());
         let threads = HubThreads::new(Arc::clone(&hub));
         let mut hub_tables = NfSocket::hub(hub_path.clone(), hub.identity());
-        let mut slot = |name: &str| -> (TapQueue, SlotGeneration, UdpSocket, socket2::Socket) {
+        let mut next_tables = NfSocket::hub(hub_path.clone(), hub.identity());
+        let hub_rules = tables.clone();
+        let mut slot = |name: &str,
+                        own: Option<u32>|
+         -> (TapQueue, SlotGeneration, UdpSocket, socket2::Socket) {
             let generation = ipam.allocate(Instant::now()).unwrap();
             let tap: IfName = hub_names.stock_tap(name);
             let queue = threads
@@ -957,7 +961,12 @@ fn a_guest_opens_flows_at_its_rate_and_its_neighbour_does_not_notice() {
                 .unwrap();
             apply_alone(&mut hub_tables, &tables.build(&elements), "a build").unwrap();
             apply_alone(&mut hub_tables, &tables.bind(mark, false), "a bind").unwrap();
-            apply_alone(&mut hub_tables, &tables.open(admission, mark), "the gates").unwrap();
+            apply_alone(
+                &mut hub_tables,
+                &tables.open(admission, mark, own),
+                "the gates",
+            )
+            .unwrap();
             // The generation's two listeners, as a worker binds them. A connection nobody takes is
             // answered by a reset, and the hub drops its entry with it.
             let address = SocketAddrV4::new(LISTENER4, generation.listener_port());
@@ -979,8 +988,10 @@ fn a_guest_opens_flows_at_its_rate_and_its_neighbour_does_not_notice() {
             listener.set_nonblocking(true).unwrap();
             (queue, generation, listener, accepts)
         };
-        let (a, a_generation, a_listener, _a_accepts) = slot("rate-a");
-        let (b, b_generation, _b_listener, _b_accepts) = slot("rate-b");
+        let (a, a_generation, a_listener, _a_accepts) = slot("rate-a", None);
+        let (b, b_generation, _b_listener, _b_accepts) = slot("rate-b", None);
+        // C has a rate of its own, below the node's.
+        let (c, c_generation, c_listener, _c_accepts) = slot("rate-c", Some(1));
         let send = |queue: &TapQueue, frame: &[u8]| {
             assert_eq!(rustix::io::write(queue.fd(), frame).unwrap(), frame.len());
         };
@@ -1021,13 +1032,44 @@ fn a_guest_opens_flows_at_its_rate_and_its_neighbour_does_not_notice() {
             send(&b, &syn(port));
         }
         assert_eq!(entries(&b_generation, true), 10);
+        // C gets four seconds of its own rate at once, and no more.
+        for port in 10_000..10_015 {
+            send(&c, &syn(port));
+        }
+        let held = entries(&c_generation, true);
+        assert!((4..=6).contains(&held), "{held} connections");
+        for port in 10_000..10_015 {
+            send(&c, &datagram(port));
+        }
+        let heard = received(&c_listener);
+        assert!((4..=6).contains(&heard), "{heard} datagrams");
 
         let mut looks = threads.run(NetlinkQuery::conntrack).unwrap().unwrap();
         let look = look_at_hub(&mut looks).unwrap();
-        assert_eq!(look.refused_tcp, 40 - opened as u64);
-        assert_eq!(look.refused_datagrams, 40 - passed as u64);
-        assert_eq!(look.refused_taps, [a.name().to_string()]);
+        assert_eq!(look.refused_tcp, (40 - opened + 15 - held) as u64);
+        assert_eq!(look.refused_datagrams, (40 - passed + 15 - heard) as u64);
+        let refused_taps: std::collections::BTreeSet<_> =
+            look.refused_taps.iter().cloned().collect();
+        let expected = [&a, &c].map(|queue| queue.name().to_string());
+        assert_eq!(refused_taps, expected.into());
         assert!(look.fill.entries >= (opened + passed + 11) as u64);
+        // C's slot goes to the next run, whose generation has the same mark: it has the node's
+        // rate, since the close took C's own.
+        let c_mark = c_generation.mark();
+        let c_admission = MarkRange::DEFAULT
+            .mark(c_generation.zone.get().into())
+            .unwrap();
+        let gates = [
+            hub_rules.close(c_admission, c_mark),
+            hub_rules.open(c_admission, c_mark, None),
+        ];
+        for gate in &gates {
+            apply_alone(&mut next_tables, gate, "the next run's gates").unwrap();
+        }
+        for port in 12_000..12_015 {
+            send(&c, &syn(port));
+        }
+        assert_eq!(entries(&c_generation, true), held + 15);
         // A's rate comes back.
         std::thread::sleep(Duration::from_millis(1_100));
         for port in 11_000..11_003 {
@@ -1056,7 +1098,7 @@ fn a_guest_opens_flows_at_its_rate_and_its_neighbour_does_not_notice() {
             })
             .unwrap();
         assert_eq!(read, [30, 30, 30, 120, 60]);
-        for queue in [a, b] {
+        for queue in [a, b, c] {
             threads.run(move || queue.destroy()).unwrap().unwrap();
         }
     });

@@ -191,6 +191,49 @@ async fn a_create_carries_the_class_of_its_tenant_and_that_class_s_limits_narrow
     );
 }
 
+/// The limits of flows are of the whole sandbox, not of a vCPU: carried as asked, or refused.
+#[tokio::test]
+async fn a_create_carries_the_limits_of_flows_it_asks_for_and_none_it_does_not() {
+    let classes = "\n[classes.latency_sensitive.limits]\nnew_flows_per_sec = 100\n";
+    let cell = Cell::with(store_router(), classes).await;
+    let sized = |limits: Value| {
+        json!({"limits": limits, "class": "latency_sensitive",
+            "source": {"kind": "boot", "template": "base", "vcpus": 2, "mem_mib": 1_024}})
+    };
+    for asks in [
+        json!({"new_per_sec": 100, "open": 4_096}),
+        json!({"open": 1}),
+        Value::Null,
+    ] {
+        let mut limits = json!({});
+        if !asks.is_null() {
+            limits["flows"] = asks.clone();
+        }
+        let reply = create(&cell, TENANT_TOKEN, sized(limits)).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+        let carried = &asked(&cell).1["limits"]["flows"];
+        for name in ["new_per_sec", "open"] {
+            assert_eq!(carried[name], asks[name], "{asks}: {carried}");
+        }
+    }
+    let before = placed(&cell);
+    for (flows, said) in [
+        (
+            json!({"new_per_sec": 101}),
+            "limits.flows.new_per_sec 101 is above 100",
+        ),
+        (json!({"open": 4_097}), "limits.flows.open"),
+        (json!({"open": 0}), "limits.flows.open"),
+        (json!({}), "limits.flows"),
+    ] {
+        let reply = create(&cell, TENANT_TOKEN, sized(json!({"flows": flows}))).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+        let message = reply.body["message"].as_str().unwrap();
+        assert!(message.contains(said), "{message}");
+    }
+    assert_eq!(placed(&cell), before);
+}
+
 /// The caller's own time is the request's bound, and its node is told to answer before it.
 #[tokio::test]
 async fn a_create_waits_no_longer_than_its_caller() {

@@ -39,7 +39,8 @@ The disk and egress rates follow the vCPUs, each of the four parts by itself. A 
 ceiling for the old count is the class's: it becomes the ceiling for the new count. A lower rate is
 the sandbox's own: it stays, and it is lowered where the new ceiling is below it. A resume that names
 `vcpus` does the same. A change of memory alone moves no rate. A caller that asked for exactly the
-ceiling is therefore treated as one that asked for nothing.
+ceiling is therefore treated as one that asked for nothing. The limits of flows are of the sandbox and of no
+vCPU: they stay as its create named them, and the node refuses a resize that would change them.
 
 The API server gives the node 30 s and waits 15 s longer, so the caller hears what size a slow
 guest reached.

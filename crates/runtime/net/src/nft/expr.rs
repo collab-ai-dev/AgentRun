@@ -316,6 +316,15 @@ impl Expr {
         attrs.end();
     }
 
+    /// Encodes the name and the data of an expression that an element or a statement holds inside
+    /// an attribute of its own, and that names no anonymous set.
+    pub(crate) fn encode_alone(&self, attrs: &mut Attrs) {
+        attrs.strz(NFTA_EXPR_NAME, self.name());
+        attrs.begin(NFTA_EXPR_DATA);
+        self.encode_data(attrs, &[]);
+        attrs.end();
+    }
+
     fn encode_data(&self, attrs: &mut Attrs, anonymous: &[(String, u32)]) {
         match self {
             Expr::Meta { key, dreg } => {
@@ -492,10 +501,7 @@ impl Expr {
                     .be32(4, *sreg_key);
                 if let Some(expr) = expr {
                     attrs.begin(7);
-                    attrs.strz(NFTA_EXPR_NAME, expr.name());
-                    attrs.begin(NFTA_EXPR_DATA);
-                    expr.encode_data(attrs, anonymous);
-                    attrs.end();
+                    expr.encode_alone(attrs);
                     attrs.end();
                 }
             }

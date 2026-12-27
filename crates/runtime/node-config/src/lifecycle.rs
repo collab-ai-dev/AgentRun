@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use agentrun_domain::SandboxClass;
+use agentrun_domain::{NEW_FLOWS_PER_SEC_MAX, SandboxClass};
 use serde::{Deserialize, Deserializer};
 
 use crate::values::{Check, TextDuration, number};
@@ -194,7 +194,9 @@ fn best_effort<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ClassSettin
     class_with_age(deserializer, BEST_EFFORT_RECLAIM_MIN_AGE_MS)
 }
 
-/// A class's per-vCPU ceilings: n vCPUs get n times each; unset is unlimited.
+/// A class's ceilings. Those of a rate are for each vCPU: n vCPUs get n times each, and unset is
+/// unlimited. Those of flows are for a whole sandbox: a flow costs an entry of a table that all
+/// guests of the host share.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClassLimits {
@@ -208,6 +210,11 @@ pub struct ClassLimits {
     pub egress_packets_per_sec: Option<u64>,
     /// The buckets' burst, in seconds.
     pub burst_secs: u32,
+    /// The most new flows a second that a create may ask for; unset is 512.
+    pub new_flows_per_sec: Option<u32>,
+    /// The most flows open at once that a create may ask for; unset is 4,096, or as many as one
+    /// sandbox can get of an egress worker where that is less.
+    pub open_flows: Option<u32>,
 }
 
 /// The vCPUs a class's rates are checked for: no sandbox has more.
@@ -227,6 +234,8 @@ impl ClassLimits {
         egress_mbit_per_sec: None,
         egress_packets_per_sec: None,
         burst_secs: 30,
+        new_flows_per_sec: None,
+        open_flows: None,
     };
 
     /// Whether a rate is set.
@@ -235,6 +244,11 @@ impl ClassLimits {
             || self.disk_iops.is_some()
             || self.egress_mbit_per_sec.is_some()
             || self.egress_packets_per_sec.is_some()
+    }
+
+    /// Whether a ceiling of flows is set.
+    fn names_flows(&self) -> bool {
+        self.new_flows_per_sec.is_some() || self.open_flows.is_some()
     }
 }
 
@@ -247,11 +261,24 @@ impl ClassesSettings {
         }
     }
 
-    pub(crate) fn check(&self, check: &mut Check) {
+    /// Checks the section; `reach` is the flows one sandbox can get of an egress worker.
+    pub(crate) fn check(&self, reach: u32, check: &mut Check) {
         for (name, class) in [
             ("latency_sensitive", &self.latency_sensitive),
             ("best_effort", &self.best_effort),
         ] {
+            for (flows, value, most) in [
+                (
+                    "new_flows_per_sec",
+                    class.limits.new_flows_per_sec,
+                    NEW_FLOWS_PER_SEC_MAX,
+                ),
+                ("open_flows", class.limits.open_flows, reach),
+            ] {
+                if let Some(value) = value {
+                    check.range(&format!("classes.{name}.limits.{flows}"), value, 1, most);
+                }
+            }
             check.range(
                 &format!("classes.{name}.reclaim_min_age_ms"),
                 class.reclaim_min_age_ms,
@@ -287,6 +314,11 @@ impl ClassesSettings {
                 3_600,
             );
         }
+    }
+
+    /// Whether either class sets a ceiling of flows.
+    pub(crate) fn names_flows(&self) -> bool {
+        self.latency_sensitive.limits.names_flows() || self.best_effort.limits.names_flows()
     }
 
     /// Whether either class sets a rate.

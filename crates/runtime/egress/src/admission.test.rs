@@ -43,6 +43,7 @@ pub(crate) fn admit(mark: u32) -> wire::Admit {
             tx_bytes: 50,
             tx_packets: 1,
         }),
+        open_flows: None,
     }
 }
 
@@ -94,6 +95,12 @@ fn malformed_admits_are_refused() {
     assert_eq!(
         Admission::from_admit(&many, judge(), places(1), 0).unwrap_err(),
         AdmitRefusal::Forwards
+    );
+    let mut none = admit(1);
+    none.open_flows = Some(0);
+    assert_eq!(
+        Admission::from_admit(&none, judge(), places(1), 0).unwrap_err(),
+        AdmitRefusal::NoFlow
     );
 }
 
