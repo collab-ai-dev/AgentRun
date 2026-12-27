@@ -17,13 +17,14 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::task::{Context, Poll, ready};
+use std::time::Instant;
 
 use agentrun_agent_core::{
     BoxFuture, ExitInfo, LaunchKind, LaunchSpec, ProcessControl, ProcessInput, ProcessOutput,
     Signal, SpawnError, SpawnedProcess,
 };
 use agentrun_guest_wire::operations::{Confinement, OutputStream};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
@@ -39,6 +40,40 @@ type Job = Box<dyn FnOnce() + Send>;
 #[derive(Clone, Debug)]
 pub struct Births {
     jobs: mpsc::Sender<Job>,
+    gate: Arc<Gate>,
+}
+
+/// Whether births may begin, and how many run.
+#[derive(Debug, Default)]
+struct Gate {
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct GateState {
+    running: usize,
+    is_shut: bool,
+}
+
+/// One birth that runs.
+struct Birth<'a>(&'a Gate);
+
+impl Gate {
+    /// Begins a birth, once the gate is open.
+    fn begin(&self) -> Birth<'_> {
+        let mut state = self.state.lock();
+        self.changed.wait_while(&mut state, |state| state.is_shut);
+        state.running += 1;
+        Birth(self)
+    }
+}
+
+impl Drop for Birth<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().running -= 1;
+        self.0.changed.notify_all();
+    }
 }
 
 impl Births {
@@ -46,21 +81,55 @@ impl Births {
     pub fn start() -> std::io::Result<Births> {
         let (jobs, queue) = mpsc::channel::<Job>();
         let queue = Arc::new(Mutex::new(queue));
+        let gate = Arc::new(Gate::default());
         for index in 0..BIRTH_THREADS {
             let queue = Arc::clone(&queue);
+            let gate = Arc::clone(&gate);
             std::thread::Builder::new()
                 .name(format!("agentrun-birth-{index}"))
                 .spawn(move || {
                     loop {
                         let job = queue.lock().recv();
                         match job {
-                            Ok(job) => job(),
+                            Ok(job) => {
+                                let _birth = gate.begin();
+                                job();
+                            }
                             Err(_) => return,
                         }
                     }
                 })?;
         }
-        Ok(Births { jobs })
+        Ok(Births { jobs, gate })
+    }
+
+    /// Lets no birth begin and waits until `deadline` for those that run; answers whether they
+    /// ended. Where they did not, births begin again. A birth asked for meanwhile waits.
+    pub fn pause(&self, deadline: Instant) -> bool {
+        let mut state = self.gate.state.lock();
+        state.is_shut = true;
+        while state.running > 0 {
+            if self
+                .gate
+                .changed
+                .wait_until(&mut state, deadline)
+                .timed_out()
+            {
+                break;
+            }
+        }
+        let ended = state.running == 0;
+        if !ended {
+            state.is_shut = false;
+            self.gate.changed.notify_all();
+        }
+        ended
+    }
+
+    /// Lets births begin again.
+    pub fn resume(&self) {
+        self.gate.state.lock().is_shut = false;
+        self.gate.changed.notify_all();
     }
 
     /// Runs `work` on a birth thread; the answer borrows nothing.

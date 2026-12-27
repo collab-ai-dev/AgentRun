@@ -248,6 +248,16 @@ impl Provider for ServerProvider {
         self.acquire(request)
     }
 
+    fn flush(
+        &self,
+        session: &SessionRecord,
+        deadline: std::time::Instant,
+    ) -> std::result::Result<u64, agentrun_error::BoxError> {
+        self.client
+            .flush(&Self::session_name(session)?, deadline)
+            .map_err(agentrun_error::BoxError::new)
+    }
+
     fn release(
         &self,
         session: &SessionRecord,

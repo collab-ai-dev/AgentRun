@@ -43,8 +43,8 @@ pub fn refusal_of(operation: &str) -> Option<&'static str> {
             "a Windows guest reports no Linux metrics; probe answers its health"
         }
         "get_sentry_dumps" => "a Windows guest runs no sentry",
-        "set_memory_guard" | "reclaim_guest" | "quiesce_guest" | "thaw_guest"
-        | "set_online_vcpus" | "set_online_memory" => {
+        "set_memory_guard" | "reclaim_guest" | "quiesce_guest" | "thaw_guest" | "hold_workload"
+        | "release_workload" | "set_online_vcpus" | "set_online_memory" => {
             "a Windows guest has a fixed shape and takes no Linux lifecycle work"
         }
         "mount_filesystems"

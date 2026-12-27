@@ -289,7 +289,9 @@ of every checkpoint.
 | Step | Behavior |
 |---|---|
 | Pause under `detach_on_pause`, before egress closes | The agent unmounts each live mount strictly while the network still reaches the servers; a busy mount answers `live_fs_busy` with the holders and the guest runs on |
-| Pause under `remount_on_resume` | The guest keeps its mounts in the capture: the NFS client writes each write through before it answers, so the server holds every write the guest was answered. A store through a shared mapping makes no call: it reaches the server at the `sync` of the pre-pause reclaim steps, which the pause does not wait for past its budget: the sandbox's `live_fs.hold_budget_ms` (1 to 600,000, one value for the sandbox) where it names one, else `reclaim.step_budget_ms`. The wire bounds a step to 60 s and a request to 8 steps, so a longer hold is that many syncs of at most 60 s each over as many requests (at most 10 syncs); a sync after the writeback ended answers at once, so the hold ends with the writeback. **Limit**: a store through a shared mapping of a file of a live mount is on its server at the capture only where the guest's pre-pause `sync` ended within its budget |
+| Pause under `remount_on_resume`, before egress closes | The guest keeps its mounts in the capture. The NFS client writes each write through before it answers, but a store through a shared mapping makes no call: its page is in the guest's memory alone, and after the resume another server answers, which knows nothing of the file it belongs to. So where the sandbox may write such a mount, the agent **stops the workload** (no new process, then the workload's cgroup frozen) and syncs each of these mounts. The workload stays stopped through the capture; the restore's seed lets it run |
+| A write-back that fails or does not end in its budget | The pause fails as `not_capturable` (`live_fs_not_written_back`), the workload runs on, and nothing is lost. The budget is the sandbox's `live_fs.hold_budget_ms`, else `mounts.workload_hold_budget_ms`. A node refuses a create that asks for more than its `mounts.workload_hold_budget_max_ms` as `node_infeasible`; a sandbox that comes from another node is held within this node's maximum |
+| A capture that may leave the node (an archive, a move) | Each writable mount's server sends its store what it holds: once while the guest runs, and again when it stands still, within the same budget. A store that then still lacks a change refuses the capture (`live_fs_not_stored`) and the guest runs on: the next node's servers read the store alone and would show older files |
 | After the capture | The node releases the live mounts' servers (each uploads what it holds and stops); the sandbox keeps its count. A paused sandbox runs no server |
 | Recovery of a pause that died after its capture | Release the live mounts before sealing the pause |
 | Resume, before the network | Release what an interrupted resume left; acquire each mount again from the frozen declarations under the held count; the admission forwards each port to its new server |
@@ -309,7 +311,7 @@ generation.
 |---|---|
 | Restore on another node, at admission | Admit the specification's live mounts, refuse past a provider's limit before any side effect, take their count, arm no server |
 | Restore, at its launch | Acquire each mount; the network forwards its port; the guest mounts once ready (a paused move starts them at its later resume) |
-| A running move, at its stop | The held VM keeps its servers: a failed move runs again on them |
+| A running move, at its stop | The stores hold every change before the commit is asked. The held VM keeps its servers: a failed move runs again on them, its mounts mounted first and its workload let run last |
 | The commit that ends the sandbox here | Release its live mounts and give the count back |
 | A migration's hold on its target | The hold asks room of each provider; a target without it refuses before the source stops the guest |
 
@@ -430,6 +432,7 @@ charge and no server, and answers so ([contracts/placement.md](../contracts/plac
 | A credential the request names and the node does not hold; a store that refuses the credential or has no such bucket; a declaration no node serves | `invalid_request`: the create fails at once, and no other node is asked |
 | A credential file that is not plain, not the node's, or readable by others; a provider, its server or its store that does not answer; a lost compare-and-set of the ledger | `backing_failed`, a host fault: the create is tried on another node. No server starts from such a file |
 | The egress worker does not serve the run's admission | A create or a take fails as `network_unavailable`, a host fault, with its guest asked for no mount. A resumed guest, or one that runs on after a capture, runs without its live mounts, which the log names |
+| A pause's write-back does not end in time, or a store does not take what a capture that leaves the node owes it | The pause, the archive or the move fails as `not_capturable`; the guest runs on ([pause and resume](#pause-and-resume)) |
 | A release fails at a sandbox's end or pause | The sandbox ends or pauses; the release is finished in the background ([a release that failed](#a-release-that-failed)) |
 | A live mount's server dies under a running guest | Reconciliation reports it degraded; the guest's `hard` mount waits for its server |
 
@@ -440,6 +443,8 @@ charge and no server, and answers so ([contracts/placement.md](../contracts/plac
 | `vmm.virtiofsd` | The virtiofsd binary; absent, no exporter, and a host directory fails closed |
 | `mounts.credentials_dir` | One subdirectory per tenant; absent, a mount naming a `secret_ref` is refused |
 | `mounts.host_paths` | The host's directories and sockets that a sandbox of a standalone node may mount, each named exactly and none below another. Empty by default; a managed node with an entry does not start |
+| `mounts.workload_hold_budget_ms` | How long a pause may take to stop the workload and write back the live mounts it keeps, where the sandbox names no budget (10,000) |
+| `mounts.workload_hold_budget_max_ms` | The most a sandbox may name (60,000; at most 600,000): a drain of the node waits for each such pause |
 | `mounts.providers.<name>` | One live mount provider: `kind = "s3"`, `max_mounts`, the server binary, `endpoint`, `region`, `product`, and `cache_max_bytes`, the bound on one server's cache (10 GiB where unset) |
 
 ## Open work

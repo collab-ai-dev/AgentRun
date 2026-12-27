@@ -85,6 +85,16 @@ pub trait Provider: Send + Sync + fmt::Debug {
     /// Makes a stale or missing endpoint again, where no live device stands on it.
     fn reacquire(&self, request: &AcquireRequest<'_>) -> std::result::Result<Endpoint, BoxError>;
 
+    /// Has the session's server send its store everything it holds, by `deadline`, and serve on;
+    /// answers the changes the store still lacks. A provider that keeps nothing back lacks none.
+    fn flush(
+        &self,
+        _session: &SessionRecord,
+        _deadline: Instant,
+    ) -> std::result::Result<u64, BoxError> {
+        Ok(0)
+    }
+
     /// Releases the session, which no attachment holds and no session stands on, by `deadline`.
     /// It ends what the session's own operation started and nothing of a later one: a call its
     /// caller gave up may be carried out after the session was acquired again.

@@ -349,13 +349,43 @@ pub trait GuestAgent: Send + Sync {
     ) -> Result<HookOutcome, GuestError>;
 
     /// Asks the guest to shed memory before a capture, dropping its clean page cache where
-    /// `drop_page_cache` says; each step of the guest's runs within `step_budget`.
+    /// `drop_page_cache` says; each step of the guest's runs within `step_budget`. Answers each
+    /// step's outcome: one that did not end in time is no error.
     fn prepare_capture(
         &self,
         target: &GuestTarget,
         drop_page_cache: bool,
         step_budget: Duration,
-    ) -> Result<(), GuestError>;
+    ) -> Result<Vec<agentrun_guest_wire::operations::ReclaimStepOutcome>, GuestError>;
+
+    /// Has the guest stop its workload under `key` and write back what it stored in the live
+    /// mounts at `paths`, all of it within `budget`. An error left the workload running, or left
+    /// no answer: the caller then releases it. A link that speaks no hold answers that it has no
+    /// answer.
+    fn hold_workload(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _paths: &[String],
+        _budget: Duration,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link holds no workload".to_owned(),
+        })
+    }
+
+    /// Lets a workload that [`GuestAgent::hold_workload`] stopped run on, bounded by `bound`;
+    /// answers whether a hold stood.
+    fn release_workload(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _bound: Duration,
+    ) -> Result<bool, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link releases no workload".to_owned(),
+        })
+    }
 
     /// Runs the guest reclaim `request` under `key`, bounded by `bound`; answers each step's
     /// outcome in request order. A link that speaks no reclaim answers that it has no answer.

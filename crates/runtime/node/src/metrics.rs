@@ -466,6 +466,9 @@ pub struct EngineMetrics {
     pub envd_routes_closed: Gauge,
     /// How long the longest of them has been closed, as this process saw it.
     pub envd_route_closed_oldest_seconds: Gauge,
+    /// Steps of a guest before its capture (its sync, the drop of its page cache) that did not end
+    /// in time, or had no answer.
+    pub capture_steps_unfinished_total: Counter,
     /// Own pauses that failed and wait for a retry.
     pub own_pause_failures_total: Counter,
     /// Own pauses waiting for their retry.
@@ -707,6 +710,8 @@ pub enum PhaseLabel {
     ToolkitMountGuest,
     /// A guest's unmounts of its scratch disks before a capture that drops them.
     ScratchUnmount,
+    /// A guest's stop of its workload and the write-back of the live mounts a capture keeps.
+    WorkloadHold,
     /// A guest's mounts of its scratch disks again, after such a capture or a restore.
     ScratchMount,
     /// The start's environment delivered with its memory guard, within the guest's setup.

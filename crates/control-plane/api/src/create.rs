@@ -103,12 +103,19 @@ fn check_cache_bounds(request: &public::CreateSandboxRequest) -> Result<()> {
             )));
         }
     }
-    if let Some(budget) = request.live_fs.as_ref().and_then(|l| l.hold_budget_ms)
-        && !(1..=HOLD_BUDGET_MAX_MS).contains(&budget)
+    if let Some(live_fs) = &request.live_fs
+        && let Some(budget) = live_fs.hold_budget_ms
     {
-        return Err(invalid(format!(
-            "live_fs.hold_budget_ms is 1 to {HOLD_BUDGET_MAX_MS}"
-        )));
+        if !(1..=HOLD_BUDGET_MAX_MS).contains(&budget) {
+            return Err(invalid(format!(
+                "live_fs.hold_budget_ms is 1 to {HOLD_BUDGET_MAX_MS}"
+            )));
+        }
+        if live_fs.capture != public::LiveFsCapture::RemountOnResume {
+            return Err(invalid(
+                "live_fs.hold_budget_ms needs capture: remount_on_resume".to_owned(),
+            ));
+        }
     }
     Ok(())
 }

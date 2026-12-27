@@ -1,7 +1,16 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use parking_lot::Mutex;
+
 use super::*;
+
+/// The hold of a workload that nothing stops.
+fn nothing_held() -> Arc<crate::hold::WorkloadHold> {
+    let births = crate::spawn::Births::start().unwrap();
+    let system = crate::hold::KernelHold::of_guest(crate::within::Places::root());
+    Arc::new(crate::hold::WorkloadHold::new(Arc::new(system), births))
+}
 
 #[test]
 fn a_machine_id_is_a_uuids_hex_digits() {
@@ -36,6 +45,7 @@ fn taking_a_seed_releases_the_hold_writes_the_id_and_keeps_the_age() {
         sets_clock: false,
         reclaim_min_age_ms: std::sync::Arc::new(parking_lot::Mutex::new(None)),
         freezer: Arc::new(crate::freeze::Freezer::of_system()),
+        hold: nothing_held(),
     };
     taker
         .take(&SeedPlan {
@@ -61,6 +71,7 @@ fn a_machine_id_that_cannot_be_written_fails_the_seed() {
         sets_clock: false,
         reclaim_min_age_ms: std::sync::Arc::new(parking_lot::Mutex::new(None)),
         freezer: Arc::new(crate::freeze::Freezer::of_system()),
+        hold: nothing_held(),
     };
     let plan = SeedPlan {
         restore: "id".to_string(),
@@ -108,6 +119,7 @@ fn a_seed_thaws_what_a_capture_froze() {
         sets_clock: false,
         reclaim_min_age_ms: std::sync::Arc::new(parking_lot::Mutex::new(None)),
         freezer: Arc::clone(&freezer),
+        hold: nothing_held(),
     };
     freezer.quiesce().unwrap();
     let plan = SeedPlan {
@@ -122,4 +134,81 @@ fn a_seed_thaws_what_a_capture_froze() {
     // A seed taken again (a hello retried) finds nothing frozen.
     taker.take(&plan).unwrap();
     assert_eq!(thaws.load(Ordering::SeqCst), 1);
+}
+
+/// Counts the thaws and the returns of a workload that stops at once.
+#[derive(Default)]
+struct Stopped {
+    ends: Mutex<Vec<(&'static str, bool)>>,
+    machine_id: PathBuf,
+}
+
+impl crate::hold::HoldSystem for Stopped {
+    fn leave(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn enter(&self) -> std::io::Result<()> {
+        self.ends.lock().push(("enter", self.machine_id.exists()));
+        Ok(())
+    }
+
+    fn set_frozen(&self, frozen: bool) -> std::io::Result<()> {
+        if !frozen {
+            self.ends.lock().push(("thaw", self.machine_id.exists()));
+        }
+        Ok(())
+    }
+
+    fn is_frozen(&self) -> std::io::Result<bool> {
+        Ok(true)
+    }
+
+    fn write_back(&self, _path: &str) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The capture was taken with the workload stopped, and nobody else starts it again.
+#[test]
+fn a_seed_lets_a_held_workload_run_once_the_guest_is_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let system = Arc::new(Stopped {
+        machine_id: dir.path().join("machine-id"),
+        ..Stopped::default()
+    });
+    let births = crate::spawn::Births::start().unwrap();
+    let hold = Arc::new(crate::hold::WorkloadHold::new(
+        Arc::clone(&system) as Arc<dyn crate::hold::HoldSystem>,
+        births,
+    ));
+    let mut taker = SeedTaker {
+        machine_id_file: dir.path().join("machine-id"),
+        reclaim_hold: Arc::new(AtomicBool::new(false)),
+        sets_clock: false,
+        reclaim_min_age_ms: Arc::new(Mutex::new(None)),
+        freezer: Arc::new(crate::freeze::Freezer::of_system()),
+        hold: Arc::clone(&hold),
+    };
+    let request = agentrun_guest_wire::operations::HoldWorkloadRequest {
+        generation: 1,
+        sync_paths: Vec::new(),
+        budget_ms: 1_000,
+    };
+    let plan = SeedPlan {
+        restore: "id".to_string(),
+        write_machine_id: Some("id".to_string()),
+        set_clock_unix_nanos: None,
+        reclaim_min_age_ms: None,
+    };
+    hold.hold(&request).unwrap();
+    taker.take(&plan).unwrap();
+    assert!(!hold.is_held());
+    let ends = std::mem::take(&mut *system.ends.lock());
+    assert_eq!(ends, [("thaw", true), ("enter", true)]);
+    // A seed that fails still lets it run: nobody would end the hold of a failed restore.
+    hold.hold(&request).unwrap();
+    taker.machine_id_file = "/proc/no-such-dir/machine-id".into();
+    assert!(taker.take(&plan).is_err());
+    assert!(!hold.is_held());
 }

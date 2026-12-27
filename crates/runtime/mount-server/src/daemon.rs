@@ -296,6 +296,9 @@ impl Daemon {
                     }
                 }
             }
+            Request::Flush { session } => Response::Flushed {
+                owed: self.flush(&session).await,
+            },
             Request::Stop { session, operation } => {
                 let lock = self.lock_of(&session);
                 let _held = lock.lock().await;
@@ -446,6 +449,19 @@ impl Daemon {
         tokio::spawn(write_back(flushing));
         tracing::info!(session = %start.session, port, "a live mount server serves");
         Ok((port, server))
+    }
+
+    /// Has the session's server send the store everything it holds; answers what it still owes. A
+    /// session without a server owes what its cache says.
+    async fn flush(&self, session: &SessionName) -> u64 {
+        let server = self.servers.lock().get(session).cloned();
+        match server {
+            Some(server) => server.volume.flush(true).await.owed,
+            None => match self.status(session) {
+                SessionState::Stopped { pending } => pending,
+                SessionState::Running { .. } | SessionState::Absent => 0,
+            },
+        }
     }
 
     async fn stop(&self, session: &SessionName, operation: &str) -> Response {

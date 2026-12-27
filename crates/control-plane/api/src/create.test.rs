@@ -974,7 +974,7 @@ fn a_cache_bound_on_an_uncached_mount_is_refused() {
     ]);
     refused(&create_with(twice, true), "mounts[1].name");
 
-    // The hold budget is 1 ms to 600 s.
+    // The hold budget is 1 ms to 600 s, of a create whose pauses keep the mounts.
     let mut request = create_with(
         serde_json::json!([volume("exclusive", serde_json::json!({}))]),
         true,
@@ -982,6 +982,8 @@ fn a_cache_bound_on_an_uncached_mount_is_refused() {
     request.live_fs.as_mut().unwrap().hold_budget_ms = Some(600_001);
     refused(&request, "hold_budget_ms");
     request.live_fs.as_mut().unwrap().hold_budget_ms = Some(600_000);
+    refused(&request, "remount_on_resume");
+    request.live_fs.as_mut().unwrap().capture = public::LiveFsCapture::RemountOnResume;
     let mut start = configured_boot();
     bind_mounts(&mut start, &request).unwrap();
     assert_eq!(

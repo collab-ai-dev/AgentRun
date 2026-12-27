@@ -64,12 +64,22 @@ pub struct SeedTaker {
     pub reclaim_min_age_ms: Arc<parking_lot::Mutex<Option<u64>>>,
     /// The freezes a capture took, which a seed thaws.
     pub freezer: Arc<crate::freeze::Freezer>,
+    /// The hold of the workload a capture took, which a seed ends.
+    pub hold: Arc<crate::hold::WorkloadHold>,
 }
 
 impl SeedTaker {
     /// Takes a seed's plan: releases the reclaim hold with one store, thaws what a capture
-    /// froze, sets the clock, writes the machine ID, and keeps the reclaim age.
+    /// froze, sets the clock, writes the machine ID, keeps the reclaim age, and lets a workload
+    /// that a capture held run on.
     pub fn take(&self, plan: &SeedPlan) -> Result<(), AgentError> {
+        let seeded = self.seed(plan);
+        // Last, so that the workload finds the clock and the ID set; and whatever became of them.
+        let released = self.hold.release();
+        seeded.and(released.map(drop))
+    }
+
+    fn seed(&self, plan: &SeedPlan) -> Result<(), AgentError> {
         self.reclaim_hold.store(false, Ordering::Relaxed);
         if self.freezer.holds() {
             self.freezer.thaw()?;

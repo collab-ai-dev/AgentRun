@@ -439,8 +439,8 @@ pub struct LiveMounts {
     /// The `live_fs` capture policy; none takes the plane's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_fs: Option<LiveFsCapture>,
-    /// How long the guest's hold before each pause may take (`live_fs.hold_budget_ms`); none
-    /// takes the node's reclaim step budget.
+    /// How long the workload's hold before each pause may take (`live_fs.hold_budget_ms`); none
+    /// takes the node's budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_budget_ms: Option<u32>,
 }
@@ -556,6 +556,16 @@ pub trait MountPlane: Send + Sync {
         Ok(())
     }
 
+    /// Has the servers of the live mounts that `sandbox` may write send their stores everything
+    /// they hold, by `deadline`, and serve on; answers the changes the stores still lack.
+    fn flush_servers(
+        &self,
+        _sandbox: SandboxId,
+        _deadline: std::time::Instant,
+    ) -> Result<u64, BoxError> {
+        Ok(0)
+    }
+
     /// Starts again the node's daemon of each filesystem of the sandbox whose daemon ended
     /// (one serves a single connection), before a run adds its devices again.
     fn rebind_filesystems(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
@@ -618,6 +628,14 @@ pub trait MountPlane: Send + Sync {
     /// drops them, each scratch disk.
     fn capture_unmounts(&self, _sandbox: SandboxId, _drops_scratch: bool) -> CaptureUnmounts {
         CaptureUnmounts::default()
+    }
+
+    /// The guest paths of the live mounts that a capture of `sandbox` keeps mounted and that its
+    /// guest may write, in name order: what the guest stored there is written back before the
+    /// capture, for another server answers after the restore. None on a backend whose guests
+    /// mount nothing.
+    fn kept_writable(&self, _sandbox: SandboxId) -> Vec<String> {
+        Vec::new()
     }
 
     /// Holds the guest's mounts of the scratch disks a capture's unmount parked, for the guest

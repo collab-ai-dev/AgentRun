@@ -1051,6 +1051,31 @@ impl MountPlane {
         }
     }
 
+    /// Has the server of each live mount that `sandbox` may write send its store everything it
+    /// holds, all of them by `deadline`, and serve on; answers the changes the stores still lack.
+    pub fn flush_live(&self, sandbox: SandboxId, deadline: Instant) -> Result<u64> {
+        let rows = self.ledger.attachments_of(&sandbox).context(LedgerSnafu {
+            verb: "list a sandbox's attachments",
+        })?;
+        let mut owed = 0_u64;
+        for row in rows {
+            if row.declaration.kind() != SourceKind::Provider || row.declaration.read_only() {
+                continue;
+            }
+            let session = self.ledger.session(&row.session).context(LedgerSnafu {
+                verb: "read a session",
+            })?;
+            let Some(session) = session else { continue };
+            let provider = self.provider_of(&session.identity)?;
+            owed = owed.saturating_add(
+                provider
+                    .flush(&session, deadline)
+                    .map_err(|error| provider_error(&session.identity, "flush", &error, None))?,
+            );
+        }
+        Ok(owed)
+    }
+
     /// Releases a sandbox's live mounts after a capture: each server uploads what it holds and
     /// stops. The sandbox keeps its count, so its resume here finds room.
     pub fn release_live(&self, sandbox: SandboxId) -> Result<Teardown> {

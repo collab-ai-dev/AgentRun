@@ -118,6 +118,10 @@ pub enum AgentRequest {
     QuiesceGuest(QuiesceGuestRequest),
     #[serde(rename = "thaw_guest")]
     ThawGuest(ThawGuestRequest),
+    #[serde(rename = "hold_workload")]
+    HoldWorkload(HoldWorkloadRequest),
+    #[serde(rename = "release_workload")]
+    ReleaseWorkload(ReleaseWorkloadRequest),
     #[serde(rename = "set_online_vcpus")]
     SetOnlineVcpus(SetOnlineVcpusRequest),
     #[serde(rename = "set_online_memory")]
@@ -166,7 +170,7 @@ pub enum AgentRequest {
 
 impl AgentRequest {
     /// Every value of `operation`, in the schema's order.
-    pub const OPERATIONS: [&'static str; 42] = [
+    pub const OPERATIONS: [&'static str; 44] = [
         "probe",
         "service_bootstrap",
         "service_resume",
@@ -187,6 +191,8 @@ impl AgentRequest {
         "reclaim_guest",
         "quiesce_guest",
         "thaw_guest",
+        "hold_workload",
+        "release_workload",
         "set_online_vcpus",
         "set_online_memory",
         "set_environment",
@@ -234,6 +240,8 @@ impl AgentRequest {
             AgentRequest::ReclaimGuest(_) => "reclaim_guest",
             AgentRequest::QuiesceGuest(_) => "quiesce_guest",
             AgentRequest::ThawGuest(_) => "thaw_guest",
+            AgentRequest::HoldWorkload(_) => "hold_workload",
+            AgentRequest::ReleaseWorkload(_) => "release_workload",
             AgentRequest::SetOnlineVcpus(_) => "set_online_vcpus",
             AgentRequest::SetOnlineMemory(_) => "set_online_memory",
             AgentRequest::SetEnvironment(_) => "set_environment",
@@ -301,6 +309,10 @@ pub enum AgentResponse {
     GuestQuiesced(QuiesceGuestResponse),
     #[serde(rename = "guest_thawed")]
     GuestThawed(ThawGuestResponse),
+    #[serde(rename = "workload_held")]
+    WorkloadHeld(HoldWorkloadResponse),
+    #[serde(rename = "workload_released")]
+    WorkloadReleased(ReleaseWorkloadResponse),
     #[serde(rename = "online_vcpus_set")]
     OnlineVcpusSet(SetOnlineVcpusResponse),
     #[serde(rename = "online_memory_set")]
@@ -351,7 +363,7 @@ pub enum AgentResponse {
 
 impl AgentResponse {
     /// Every value of `operation`, in the schema's order.
-    pub const OPERATIONS: [&'static str; 42] = [
+    pub const OPERATIONS: [&'static str; 44] = [
         "alive",
         "service_bootstrapped",
         "service_resumed",
@@ -371,6 +383,8 @@ impl AgentResponse {
         "guest_reclaimed",
         "guest_quiesced",
         "guest_thawed",
+        "workload_held",
+        "workload_released",
         "online_vcpus_set",
         "online_memory_set",
         "filesystem_devices_ready",
@@ -418,6 +432,8 @@ impl AgentResponse {
             AgentResponse::GuestReclaimed(_) => "guest_reclaimed",
             AgentResponse::GuestQuiesced(_) => "guest_quiesced",
             AgentResponse::GuestThawed(_) => "guest_thawed",
+            AgentResponse::WorkloadHeld(_) => "workload_held",
+            AgentResponse::WorkloadReleased(_) => "workload_released",
             AgentResponse::OnlineVcpusSet(_) => "online_vcpus_set",
             AgentResponse::OnlineMemorySet(_) => "online_memory_set",
             AgentResponse::FilesystemDevicesReady(_) => "filesystem_devices_ready",
@@ -1545,6 +1561,27 @@ pub struct HelloAck {
     pub agent: String,
 }
 
+/// Stop the workload and write back what it stored in the mounts at `sync_paths`, before a capture that keeps those mounts: a page stored through a shared mapping is on its way to its server until the guest's kernel writes it, and after the restore another server answers. No process of the workload runs from the answer on, so none of it changes a page again. The hold ends with release_workload or with the next restore's seed.
+///
+/// An error leaves the workload running. It starts with its reason. Retryable: births_busy (a process start did not end), not_frozen (a process did not stop), sync_overran (a write-back did not end within the budget). Not retryable: sync_failed (a server refused data), cgroup (the guest cannot stop its workload). A request while a hold stands writes back again and keeps it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HoldWorkloadRequest {
+    pub generation: u64,
+    /// The mount points to write back.
+    pub sync_paths: Vec<String>,
+    /// How long the whole request may take.
+    pub budget_ms: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HoldWorkloadResponse {
+    /// The mount points written back: every one of the request.
+    pub synced: Vec<String>,
+    pub elapsed_ms: u64,
+}
+
 /// Code of the application that the agent runs at one point of the guest's life: what runs, whether the caller waits for it, what its failure does, and how long it may run. A hook runs as the template's start runs: as its user, in its directory, with its environment over the sandbox's. An async hook only ignores a failure.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2464,6 +2501,20 @@ pub struct ReclaimStepOutcome {
         skip_serializing_if = "Option::is_none"
     )]
     pub bytes: Option<u64>,
+}
+
+/// End the hold of the workload: it runs on. Idempotent, so that a host that lost the answer of a hold can always send it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseWorkloadRequest {
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseWorkloadResponse {
+    /// Whether a hold stood.
+    pub released: bool,
 }
 
 /// The `request` member of [`HostFrame`].

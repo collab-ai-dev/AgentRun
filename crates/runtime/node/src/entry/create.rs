@@ -119,6 +119,7 @@ impl<D: Driver + 'static> Engine<D> {
         warm: Option<&WarmSpec>,
         options: &StartOptions,
     ) -> Result<CreateOutcome> {
+        crate::entry::capture_mounts::check_hold_budget(&self.core, &options.mounts)?;
         self.create_in(request, warm, options, None)
     }
 

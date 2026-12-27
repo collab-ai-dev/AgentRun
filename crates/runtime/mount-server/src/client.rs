@@ -257,6 +257,19 @@ impl Client {
         }
     }
 
+    /// Has a session's server send the store everything it holds, by `deadline`, and serve on;
+    /// answers the changes the store still lacks. The daemon goes on with a flush whose caller
+    /// gave up.
+    pub fn flush(&self, session: &SessionName, deadline: Instant) -> Result<u64> {
+        let request = Request::Flush {
+            session: session.clone(),
+        };
+        match self.call(&request, until(deadline))? {
+            Response::Flushed { owed } => Ok(owed),
+            other => unexpected(&other),
+        }
+    }
+
     /// Stops the server that `operation` started for a session, once it sent the store what it
     /// owes. The call, and a second one to a daemon it had to start, end by `deadline`; the
     /// daemon goes on with a stop whose caller gave up.

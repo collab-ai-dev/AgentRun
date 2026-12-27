@@ -166,6 +166,33 @@ fn a_stop_sends_every_write_then_forgets_the_session() {
 }
 
 #[test]
+fn a_flush_sends_every_write_and_the_server_serves_on() {
+    let s3 = FakeS3::start("vol", "AKFLUSH");
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = run_daemon(dir.path());
+    let flush = || daemon.client.flush(&session("prov-f"), within(10)).unwrap();
+    assert_eq!(flush(), 0, "a session nobody knows owes nothing");
+    let (port, _) = daemon
+        .client
+        .start(start_of(&s3, "prov-f"), Duration::from_secs(10))
+        .unwrap();
+    let mut nfs = Nfs::connect(port);
+    let root = nfs.mount_root();
+    let file = nfs.create(&root, "a.txt").unwrap();
+    nfs.write(&file, 0, b"one").unwrap();
+    assert_eq!(flush(), 0);
+    assert_eq!(s3.get("p/a.txt").unwrap(), b"one");
+    // The same connection writes on; what the store does not take stays owed.
+    nfs.write(&file, 3, b" two").unwrap();
+    s3.down.store(true, Ordering::SeqCst);
+    assert_eq!(flush(), 1);
+    s3.down.store(false, Ordering::SeqCst);
+    assert_eq!(flush(), 0);
+    assert_eq!(s3.get("p/a.txt").unwrap(), b"one two");
+    daemon.shutdown.cancel();
+}
+
+#[test]
 fn a_stop_that_cannot_upload_holds_the_session_for_the_next_stop() {
     let s3 = FakeS3::start("vol", "AKDAEMON4");
     let dir = tempfile::tempdir().unwrap();

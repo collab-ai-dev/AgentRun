@@ -214,7 +214,12 @@ impl PauseRun {
     /// memory (an archive, a move, the disks alone). A recovery that seals the capture again
     /// reads it from the journal as the capture chose it.
     pub(crate) fn drops_scratch(&self) -> bool {
-        self.archive.is_some() || self.handoff.is_some() || self.filesystem_only()
+        self.leaves_node() || self.filesystem_only()
+    }
+
+    /// Whether another node may start the next run from the pause's capture.
+    pub(crate) fn leaves_node(&self) -> bool {
+        self.archive.is_some() || self.handoff.is_some()
     }
 
     /// Whether the pause keeps the disks alone.
@@ -262,14 +267,12 @@ pub(crate) fn is_cold(entry: &SandboxEntry) -> bool {
 }
 
 /// Freezes the guest's filesystems before its disks are taken alone. A guest whose agent does
-/// not freeze is synced instead, as a memory pause's shed syncs it, within `hold` (the hold
-/// budget of the sandbox's live filesystem, else the node's), and taken as a power cut after
+/// not freeze is synced instead, as a memory pause's shed syncs it, and taken as a power cut after
 /// the sync would leave it. Answers whether the guest froze.
 pub(crate) fn quiesce<D: Driver + 'static>(
     core: &Core<D>,
     target: &GuestTarget,
     operation: OperationId,
-    hold: Duration,
 ) -> bool {
     let key = operation.to_string();
     match core.guest.freeze_filesystems(target, &key, FREEZE_BOUND) {
@@ -277,9 +280,7 @@ pub(crate) fn quiesce<D: Driver + 'static>(
         Err(error) => {
             tracing::warn!(sandbox = %target.sandbox_id, %error, "the guest did not freeze its filesystems; it is synced instead");
             thaw(core, target, operation);
-            if let Err(error) = core.guest.prepare_capture(target, false, hold) {
-                tracing::warn!(sandbox = %target.sandbox_id, %error, "the guest did not sync before a pause of its disks");
-            }
+            crate::entry::pause::shed(core, target, false);
             false
         }
     }

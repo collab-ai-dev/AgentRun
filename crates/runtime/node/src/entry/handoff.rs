@@ -490,6 +490,9 @@ impl<D: Driver + 'static> Engine<D> {
             &operation,
             true,
         );
+        if let Some(target) = &target {
+            crate::entry::capture_mounts::release(core, target, &operation);
+        }
         let artifact = current.record.snapshot.as_ref().map(|s| s.artifact_id);
         let mut running = current.to_draft();
         running.state = NodeState::Running;

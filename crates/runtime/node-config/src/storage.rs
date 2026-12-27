@@ -14,8 +14,11 @@ const PROVIDERS_MAX: usize = 32;
 /// One MiB.
 const MIB: u64 = 1_024 * 1_024;
 
+/// The longest hold of a workload before a pause that any sandbox may ask, in milliseconds.
+const WORKLOAD_HOLD_MAX_MS: u32 = 600_000;
+
 /// The `[mounts]` section.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MountsSettings {
     /// One subdirectory per tenant; absent, a mount naming a secret is refused.
@@ -23,8 +26,25 @@ pub struct MountsSettings {
     /// The host's directories and sockets that a sandbox of a standalone node may mount, each
     /// named exactly; empty, none. A managed node lists none.
     pub host_paths: Vec<PathBuf>,
+    /// How long a pause may take to stop the workload and write back what it stored in the live
+    /// mounts its checkpoint keeps, where the sandbox names no budget.
+    pub workload_hold_budget_ms: u32,
+    /// The most a sandbox may name for it: a drain of the node waits for each such pause.
+    pub workload_hold_budget_max_ms: u32,
     /// Live mount providers, by name.
     pub providers: BTreeMap<String, MountProvider>,
+}
+
+impl Default for MountsSettings {
+    fn default() -> Self {
+        MountsSettings {
+            credentials_dir: None,
+            host_paths: Vec::new(),
+            workload_hold_budget_ms: 10_000,
+            workload_hold_budget_max_ms: 60_000,
+            providers: BTreeMap::new(),
+        }
+    }
 }
 
 /// The kind of a live mount provider.
@@ -71,6 +91,22 @@ impl MountsSettings {
                     format!("{} is below another entry", path.display()),
                 );
             }
+        }
+        let (budget, most) = (
+            self.workload_hold_budget_ms,
+            self.workload_hold_budget_max_ms,
+        );
+        if !(1..=WORKLOAD_HOLD_MAX_MS).contains(&most) {
+            check.fail(
+                "mounts.workload_hold_budget_max_ms",
+                "is 1 to 600000 milliseconds",
+            );
+        }
+        if budget == 0 || budget > most {
+            check.fail(
+                "mounts.workload_hold_budget_ms",
+                format!("is 1 to {most} milliseconds, the node's maximum"),
+            );
         }
         if self.providers.len() > PROVIDERS_MAX {
             check.fail("mounts.providers", "a node has at most 32 providers");

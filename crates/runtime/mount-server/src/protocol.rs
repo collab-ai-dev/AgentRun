@@ -144,6 +144,8 @@ pub enum Request {
     Start(StartSession),
     /// Whether a session's server runs.
     Status { session: SessionName },
+    /// Uploads what the session's server holds, and has it serve on.
+    Flush { session: SessionName },
     /// Uploads what the session's server holds, stops it and forgets the session. Refused where
     /// the server that runs was not started by `operation`: a stop its caller gave up can come
     /// after the session started again.
@@ -198,6 +200,11 @@ pub enum Response {
         set_aside: bool,
     },
     Status(SessionState),
+    Flushed {
+        /// The changes the store still lacks: what it refused or did not take, and what the guest
+        /// wrote meanwhile.
+        owed: u64,
+    },
     Stopped {
         /// The files and directory markers it sent the store at the stop.
         uploaded: u64,

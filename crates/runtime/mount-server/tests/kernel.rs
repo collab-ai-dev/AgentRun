@@ -179,11 +179,9 @@ fn the_kernel_client_writes_through_a_session_to_the_store_and_reads_it_back() {
             )
             .unwrap()
     };
+    // What was not sent while the mount was written is sent now: the store has it all.
     let stopped = stop("prov-writer");
-    assert!(
-        matches!(stopped, Stopped::Sent(uploaded) if uploaded >= 5),
-        "{stopped:?}"
-    );
+    assert!(matches!(stopped, Stopped::Sent(_)), "{stopped:?}");
     assert_eq!(s3.get("team/work/a.txt").unwrap(), b"one\ntwo\n");
     assert_eq!(s3.get("team/t.txt").unwrap(), b"0123");
     assert_eq!(s3.get("team/moved/hello.txt").unwrap(), b"from the store\n");

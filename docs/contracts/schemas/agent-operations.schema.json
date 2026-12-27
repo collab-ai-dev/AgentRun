@@ -357,6 +357,38 @@
      "additionalProperties": false,
      "properties": {
       "operation": {
+       "const": "hold_workload"
+      },
+      "payload": {
+       "$ref": "#/$defs/HoldWorkloadRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "release_workload"
+      },
+      "payload": {
+       "$ref": "#/$defs/ReleaseWorkloadRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
        "const": "set_online_vcpus"
       },
       "payload": {
@@ -993,6 +1025,38 @@
       },
       "payload": {
        "$ref": "#/$defs/ThawGuestResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "workload_held"
+      },
+      "payload": {
+       "$ref": "#/$defs/HoldWorkloadResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "workload_released"
+      },
+      "payload": {
+       "$ref": "#/$defs/ReleaseWorkloadResponse"
       }
      },
      "required": [
@@ -3049,6 +3113,61 @@
     "wire"
    ]
   },
+  "HoldWorkloadRequest": {
+   "description": "Stop the workload and write back what it stored in the mounts at `sync_paths`, before a capture that keeps those mounts: a page stored through a shared mapping is on its way to its server until the guest's kernel writes it, and after the restore another server answers. No process of the workload runs from the answer on, so none of it changes a page again. The hold ends with release_workload or with the next restore's seed.\n\nAn error leaves the workload running. It starts with its reason. Retryable: births_busy (a process start did not end), not_frozen (a process did not stop), sync_overran (a write-back did not end within the budget). Not retryable: sync_failed (a server refused data), cgroup (the guest cannot stop its workload). A request while a hold stands writes back again and keeps it.",
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "generation",
+    "sync_paths",
+    "budget_ms"
+   ],
+   "properties": {
+    "generation": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1
+    },
+    "sync_paths": {
+     "description": "The mount points to write back.",
+     "type": "array",
+     "maxItems": 64,
+     "items": {
+      "type": "string"
+     }
+    },
+    "budget_ms": {
+     "description": "How long the whole request may take.",
+     "type": "integer",
+     "format": "int32",
+     "minimum": 1,
+     "maximum": 600000
+    }
+   }
+  },
+  "HoldWorkloadResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "synced",
+    "elapsed_ms"
+   ],
+   "properties": {
+    "synced": {
+     "description": "The mount points written back: every one of the request.",
+     "type": "array",
+     "maxItems": 64,
+     "items": {
+      "type": "string"
+     }
+    },
+    "elapsed_ms": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0
+    }
+   }
+  },
   "Hook": {
    "type": "object",
    "additionalProperties": false,
@@ -4103,6 +4222,34 @@
      "type": "integer",
      "format": "int64",
      "minimum": 0
+    }
+   }
+  },
+  "ReleaseWorkloadRequest": {
+   "description": "End the hold of the workload: it runs on. Idempotent, so that a host that lost the answer of a hold can always send it.",
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "generation"
+   ],
+   "properties": {
+    "generation": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1
+    }
+   }
+  },
+  "ReleaseWorkloadResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "released"
+   ],
+   "properties": {
+    "released": {
+     "description": "Whether a hold stood.",
+     "type": "boolean"
     }
    }
   },

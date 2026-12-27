@@ -166,37 +166,35 @@ fn a_guest_that_does_not_freeze_is_synced_and_its_disks_paused() {
 }
 
 #[test]
-fn a_guest_that_does_not_freeze_is_synced_within_its_live_filesystem_s_hold_budget() {
-    let dir = tempfile::tempdir().unwrap();
-    let node = FakeNode::local_with_mounts(live_mounts(dir.path(), 4) as _);
-    let id = sandbox();
-    let mut options = mounted(vec![live_mount("data", "/data", "vol-a")]);
-    options.mounts.hold_budget_ms = Some(12_345);
-    node.engine()
-        .create_with_options(node.boot_request(id), options)
-        .unwrap();
-    node.guest.script.lock().no_freeze.push(id);
-    let paused = node.engine().pause(id, pause_disks()).unwrap();
-    assert_eq!(paused.state(), NodeState::Paused);
-    // The sync that stands for the freeze is bounded by the sandbox's hold budget, not the
-    // node's reclaim step budget, and drops no page cache.
-    assert_eq!(
-        node.guest.script.lock().capture_holds,
-        vec![(id, false, Duration::from_millis(12_345))]
-    );
-}
-
-#[test]
-fn a_guest_that_does_not_freeze_and_names_no_hold_budget_is_synced_within_the_node_s() {
+fn a_guest_that_does_not_freeze_is_synced() {
     let node = FakeNode::local();
     let id = node.create();
     node.guest.script.lock().no_freeze.push(id);
     node.engine().pause(id, pause_disks()).unwrap();
     let budget = node.engine().core.settings.reclaim_step_budget;
+    assert_eq!(node.guest.script.lock().sheds, vec![(id, false, budget)]);
+}
+
+/// The VM ends with its memory: a page that only the guest holds is gone for good.
+#[test]
+fn a_pause_of_the_disks_writes_the_kept_live_mounts_back_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = FakeNode::local_with_mounts(live_mounts(dir.path(), 4) as _);
+    let id = sandbox();
+    let mut options = mounted(vec![live_mount("data", "/data", "vol-a")]);
+    options.mounts.live_fs = Some(agentrun_mounts::LiveFsCapture::RemountOnResume);
+    options.mounts.hold_budget_ms = Some(12_345);
+    node.engine()
+        .create_with_options(node.boot_request(id), options)
+        .unwrap();
+    node.engine().pause(id, pause_disks()).unwrap();
+    let script = node.guest.script.lock();
+    let paths = vec!["/data".to_owned()];
     assert_eq!(
-        node.guest.script.lock().capture_holds,
-        vec![(id, false, budget)]
+        script.holds,
+        vec![(id, paths, Duration::from_millis(12_345), true)]
     );
+    assert_eq!(script.freezes, vec![(id, true)]);
 }
 
 #[test]

@@ -223,6 +223,24 @@ fn mount_providers_are_named_and_bounded() {
     assert_eq!(keys(|c| shares(&["srv"]).check(c)), ["mounts.host_paths"]);
     let nested = shares(&["/srv/a", "/srv/a/b"]);
     assert_eq!(keys(|c| nested.check(c)), ["mounts.host_paths"]);
+    // The hold of a workload before a pause: 10 s, a sandbox names 60 s at most.
+    let holds = |budget: u32, most: u32| MountsSettings {
+        workload_hold_budget_ms: budget,
+        workload_hold_budget_max_ms: most,
+        ..mounts.clone()
+    };
+    assert_eq!(mounts, holds(10_000, 60_000));
+    assert!(keys(|c| holds(600_000, 600_000).check(c)).is_empty());
+    for (budget, most) in [(0, 60_000), (60_001, 60_000)] {
+        assert_eq!(
+            keys(|c| holds(budget, most).check(c)),
+            ["mounts.workload_hold_budget_ms"]
+        );
+    }
+    assert_eq!(
+        keys(|c| holds(1, 600_001).check(c)),
+        ["mounts.workload_hold_budget_max_ms"]
+    );
     let provider = &mounts.providers["s3-main"];
     assert_eq!(provider.kind, ProviderKind::S3);
     let mut bad = mounts.clone();

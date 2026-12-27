@@ -152,7 +152,9 @@ reports `running_on_source`.
 
 ### 5. The stop and hold-before-commit
 
-1. The source closes the guest's egress, detaches its filesystems and unmounts scratch. **After rounds it runs no
+1. The source unmounts scratch, has the guest stop its workload and write back the live mounts it keeps, has their
+servers send the stores all they hold ([node/mounts.md](../node/mounts.md#pause-and-resume)), closes the guest's egress and
+detaches its filesystems. A write-back or a store that fails ends the move, `running_on_source`. **After rounds it runs no
 reclaim step**: the rounds already copied the page cache as memory, and a `sync` would write it again into the stop's
 disk layer. A stop with no rounds asks the guest's reclaim; a reclaim that fails is logged and the capture goes on,
 larger.

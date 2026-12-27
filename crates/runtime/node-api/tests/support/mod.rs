@@ -888,8 +888,8 @@ impl GuestAgent for FakeGuest {
         _target: &GuestTarget,
         _drop_page_cache: bool,
         _bound: Duration,
-    ) -> Result<(), GuestError> {
-        Ok(())
+    ) -> Result<Vec<agentrun_guest_wire::operations::ReclaimStepOutcome>, GuestError> {
+        Ok(Vec::new())
     }
 
     fn reclaim(

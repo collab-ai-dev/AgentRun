@@ -239,6 +239,20 @@ impl MountPlane for PlaneMounts {
         Ok(())
     }
 
+    fn flush_servers(
+        &self,
+        sandbox: SandboxId,
+        deadline: std::time::Instant,
+    ) -> Result<u64, BoxError> {
+        match self.mounted(&sandbox) {
+            Some(mounted) if mounted.set.live().next().is_some() => self
+                .plane
+                .flush_live(sandbox, deadline)
+                .map_err(BoxError::new),
+            _ => Ok(0),
+        }
+    }
+
     fn rebind_filesystems(&self, sandbox: SandboxId) -> Result<(), BoxError> {
         self.plane
             .rebind_filesystems(sandbox)
@@ -521,6 +535,23 @@ impl MountPlane for PlaneMounts {
             Vec::new()
         };
         CaptureUnmounts { live, scratch }
+    }
+
+    fn kept_writable(&self, sandbox: SandboxId) -> Vec<String> {
+        let Some(mounted) = self.mounted(&sandbox) else {
+            return Vec::new();
+        };
+        if mounted.policy != LiveFsCapture::RemountOnResume
+            || self.plane.matrix().backend == Backend::Simulated
+        {
+            return Vec::new();
+        }
+        mounted
+            .set
+            .live()
+            .filter(|mount| mount.kind() == SourceKind::Provider && !mount.read_only())
+            .map(|mount| mount.guest_path().as_str().to_owned())
+            .collect()
     }
 
     fn restore(&self, sandbox: SandboxId, mounts: &LiveMounts) {

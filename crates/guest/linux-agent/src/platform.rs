@@ -97,12 +97,13 @@ impl LinuxGuest {
 
     /// The answer of a request that changes mounts, once the sentry's view of the mounts has
     /// followed it, whether or not it succeeded. A view that did not follow fails a request that
-    /// did, with a retryable error.
+    /// did, with a retryable error. A sentry that is held with the workload is told at the hold's
+    /// end instead.
     fn mounted(
         &self,
         answer: Result<AgentResponse, AgentError>,
     ) -> Result<AgentResponse, AgentError> {
-        let Some(sentry) = &self.sentry else {
+        let Some(sentry) = self.sentry.as_ref().filter(|_| !self.seed.hold.is_held()) else {
             return answer;
         };
         match (sentry.sync_view(), answer) {
@@ -352,6 +353,22 @@ impl GuestPlatform for LinuxGuest {
                 .quiesce()
                 .map(AgentResponse::GuestQuiesced),
             AgentRequest::ThawGuest(_) => self.seed.freezer.thaw().map(AgentResponse::GuestThawed),
+            AgentRequest::HoldWorkload(request) => self
+                .seed
+                .hold
+                .hold(&request)
+                .map(AgentResponse::WorkloadHeld),
+            AgentRequest::ReleaseWorkload(_) => {
+                let released = self
+                    .seed
+                    .hold
+                    .release()
+                    .map(AgentResponse::WorkloadReleased);
+                match released {
+                    Ok(released) => self.mounted(Ok(released)),
+                    Err(error) => Err(error),
+                }
+            }
             AgentRequest::PlaceNfsPlaceholders(request) => self.mounted(
                 self.storage
                     .place_placeholders(&self.mounts(), &request)

@@ -192,6 +192,10 @@ mod linux {
             }
             None => crate::within::Places::root(),
         };
+        let hold = Arc::new(crate::hold::WorkloadHold::new(
+            Arc::new(crate::hold::KernelHold::of_guest(places.clone())),
+            births.clone(),
+        ));
         let guest = Arc::new(LinuxGuest {
             rootfs,
             vm_generation_device: vm_generation_device("/sys/bus/platform/drivers/vmgenid"),
@@ -223,6 +227,7 @@ mod linux {
                 sets_clock: pid1,
                 reclaim_min_age_ms: Arc::clone(&reclaim_age),
                 freezer: Arc::new(crate::freeze::Freezer::of_system()),
+                hold,
             },
             reclaim: crate::reclaim::Reclaim::new(
                 Arc::new(crate::reclaim::KernelReclaim),

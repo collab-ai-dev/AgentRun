@@ -543,3 +543,151 @@ fn a_pause_whose_detach_rollback_fails_quarantines_the_sandbox() {
         NodeState::Quarantined
     );
 }
+
+/// A node with one sandbox that keeps the live mount `/data` through its captures.
+fn keeping(
+    dir: &std::path::Path,
+    provider: &std::sync::Arc<crate::testing::FakeLiveProvider>,
+) -> (FakeNode, agentrun_identity::SandboxId) {
+    let adapter = crate::testing::live_mounts_of(dir, 4, std::sync::Arc::clone(provider));
+    let node = FakeNode::with_mounts(TemplateHooks::default(), adapter as _);
+    let id = sandbox();
+    let mut options = mounted(vec![live_mount("data", "/data", "vol-a")]);
+    options.mounts.live_fs = Some(agentrun_mounts::LiveFsCapture::RemountOnResume);
+    node.engine()
+        .create_with_options(node.boot_request(id), options)
+        .unwrap();
+    (node, id)
+}
+
+/// Pages a process stored through a shared mapping reach the mount's server only while the
+/// network reaches it: the workload stops and writes them back before the network closes.
+#[test]
+fn a_pause_that_keeps_live_mounts_holds_the_workload_while_the_servers_are_reached() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = std::sync::Arc::default();
+    let (node, id) = keeping(dir.path(), &provider);
+    node.engine().pause(id, pause_request()).unwrap();
+    let script = node.guest.script.lock();
+    let budget = node.engine().core.settings.workload_hold_budget;
+    assert_eq!(
+        script.holds,
+        vec![(id, vec!["/data".to_owned()], budget, true)]
+    );
+    assert!(script.held.contains(&id), "the restore's seed lets it run");
+    assert_eq!(script.sheds.len(), 1, "the shed is a step of its own");
+}
+
+#[test]
+fn a_guest_with_no_live_mount_to_write_back_is_not_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = FakeNode::with_mounts(TemplateHooks::default(), live_mounts(dir.path(), 4) as _);
+    // One has none, one unmounts it before the capture.
+    let detaches = sandbox();
+    node.engine()
+        .create_with_options(
+            node.boot_request(detaches),
+            mounted(vec![live_mount("data", "/data", "vol-a")]),
+        )
+        .unwrap();
+    for id in [node.create(), detaches] {
+        node.engine().pause(id, pause_request()).unwrap();
+    }
+    assert!(node.guest.script.lock().holds.is_empty());
+}
+
+#[test]
+fn a_guest_that_does_not_write_back_in_time_is_not_captured_and_runs_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = std::sync::Arc::default();
+    let (node, id) = keeping(dir.path(), &provider);
+    {
+        let mut script = node.guest.script.lock();
+        script.refuses_hold.push(id);
+        // The first answers of the release are lost too.
+        script.lost_releases = 2;
+    }
+    let error = node.engine().pause(id, pause_request()).unwrap_err();
+    assert!(
+        error.to_string().contains("live_fs_not_written_back"),
+        "{error}"
+    );
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
+    assert!(!node.host.calls().contains(&"checkpoint"));
+    let mut script = node.guest.script.lock();
+    assert!(script.held.is_empty(), "its workload runs again");
+    script.refuses_hold.clear();
+    drop(script);
+    assert_eq!(
+        node.engine().pause(id, pause_request()).unwrap().state(),
+        NodeState::Paused
+    );
+}
+
+/// A capture that fails after the hold gives back a guest whose workload runs.
+#[test]
+fn a_capture_that_fails_lets_the_held_workload_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = std::sync::Arc::default();
+    let (node, id) = keeping(dir.path(), &provider);
+    node.host.inject(crate::testing::FakeFault::CaptureFails(
+        agentrun_error::Disposition::NotApplied,
+    ));
+    node.engine().pause(id, pause_request()).unwrap_err();
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
+    let script = node.guest.script.lock();
+    assert_eq!(script.holds.len(), 1);
+    assert!(script.held.is_empty());
+}
+
+/// The next run of an archive starts on any node, whose servers read the store alone.
+#[test]
+fn a_capture_that_may_leave_the_node_waits_until_the_stores_hold_everything() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let provider: std::sync::Arc<crate::testing::FakeLiveProvider> = std::sync::Arc::default();
+    let (node, id) = keeping(dir.path(), &provider);
+    provider.owed.store(3, Ordering::SeqCst);
+    let error = node.engine().pause(id, archived_pause()).unwrap_err();
+    assert!(
+        error.to_string().contains("live_fs_not_stored") && error.to_string().contains("3 changes"),
+        "{error}"
+    );
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
+    assert!(node.guest.script.lock().held.is_empty());
+    // A pause that stays here keeps what is owed on this node's disk.
+    let asked = provider.flushes.load(Ordering::SeqCst);
+    node.engine().pause(id, pause_request()).unwrap();
+    assert_eq!(provider.flushes.load(Ordering::SeqCst), asked);
+    node.engine().resume(id, mutation()).unwrap();
+    provider.owed.store(0, Ordering::SeqCst);
+    node.engine().pause(id, archived_pause()).unwrap();
+    assert_eq!(
+        provider.flushes.load(Ordering::SeqCst),
+        asked + 2,
+        "once while the guest runs, once when it stands still"
+    );
+}
+
+#[test]
+fn a_create_that_asks_a_longer_hold_than_the_node_gives_is_sent_elsewhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = FakeNode::with_mounts(TemplateHooks::default(), live_mounts(dir.path(), 4) as _);
+    let id = sandbox();
+    let options = |ms: u32| {
+        let mut options = mounted(vec![live_mount("data", "/data", "vol-a")]);
+        options.mounts.live_fs = Some(agentrun_mounts::LiveFsCapture::RemountOnResume);
+        options.mounts.hold_budget_ms = Some(ms);
+        options
+    };
+    let error = node
+        .engine()
+        .create_with_options(node.boot_request(id), options(60_001))
+        .unwrap_err();
+    let refusal = error.refusal().unwrap();
+    assert_eq!(refusal.code(), agentrun_launch::RefusalCode::NodeInfeasible);
+    assert_eq!(refusal.subject(), None, "other creates still come here");
+    node.engine()
+        .create_with_options(node.boot_request(id), options(60_000))
+        .unwrap();
+}

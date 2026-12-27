@@ -32,6 +32,7 @@ use crate::entry::{
 };
 use crate::error::{EngineError, NotCapturableSnafu, Result};
 use crate::kp;
+use crate::metrics::METRICS;
 use crate::subsystems::{GuestTarget, HookOutcome, HookPoint};
 
 /// A pause to run: what its journal entry keeps.
@@ -399,6 +400,10 @@ pub(crate) fn run_pause<D: Driver + 'static>(
         });
     }
 
+    if run.leaves_node() {
+        crate::entry::capture_mounts::flush_ahead(core, sandbox);
+    }
+
     // A running handoff's rounds, with the row still `running`.
     let rounds = if run.handoff.as_ref().is_some_and(|handoff| handoff.running) {
         crate::entry::rounds::run_rounds(core, entry, run, &live)
@@ -476,14 +481,19 @@ pub(crate) fn run_pause<D: Driver + 'static>(
         }
     };
 
-    // Step 10: the guest's unmounts while the network still reaches the live mounts' servers,
-    // the admission closed and egress held, mounts detached, memory shed. A capture that may
-    // leave this node or this memory (an archive, a move, the disks alone) drops the scratch
-    // disks.
+    // Step 10: the guest's unmounts and the write-back of its other live mounts, its workload
+    // stopped, while the network still reaches their servers; the admission closed and egress
+    // held, mounts detached, memory shed. A capture that may leave this node or this memory (an
+    // archive, a move, the disks alone) drops the scratch disks.
     let drops_scratch = run.drops_scratch();
-    if let Err(error) =
+    let written =
         crate::entry::capture_mounts::unmount(core, &target, &live.vm, &operation, drops_scratch)
-    {
+            .and_then(|()| crate::entry::capture_mounts::hold(core, &target, &pausing, &operation))
+            .and_then(|()| match run.leaves_node() {
+                true => crate::entry::capture_mounts::flush(core, &pausing),
+                false => Ok(()),
+            });
+    if let Err(error) = written {
         let disposition = crate::entry::capture_mounts::disposition_of(&error);
         return Err(capture_failed(
             core,
@@ -510,18 +520,11 @@ pub(crate) fn run_pause<D: Driver + 'static>(
     // the capture smaller.
     let disks_alone = run.filesystem_only();
     if prepared.is_ok() && disks_alone {
-        crate::entry::disk_pause::quiesce(core, &target, operation, hold_budget(core, &pausing));
-    } else if prepared.is_ok()
+        crate::entry::disk_pause::quiesce(core, &target, operation);
+    } else if prepared.is_ok() && !after_rounds {
         // After rounds no reclaim runs: the rounds copied the page cache already, and a sync
         // would write it again into the stop's disk layer.
-        && !after_rounds
-        && let Err(error) = core.guest.prepare_capture(
-            &target,
-            run.drop_page_cache,
-            hold_budget(core, &pausing),
-        )
-    {
-        tracing::info!(%sandbox, %error, "the guest did not shed memory before its capture");
+        shed(core, &target, run.drop_page_cache);
     }
     if let Err(error) = prepared {
         return Err(runs_on(core, &pausing, &checkpointing, live, error)?);
@@ -749,6 +752,10 @@ pub(crate) fn runs_on<D: Driver + 'static>(
         &operation.operation_id,
         true,
     );
+    // Its workload runs on once its mounts stand again.
+    if let Some(target) = &target {
+        crate::entry::capture_mounts::release(core, target, &operation.operation_id);
+    }
     core.live.file(sandbox, live);
     let mut running = pausing.to_draft();
     running.state = NodeState::Running;
@@ -863,13 +870,30 @@ pub(crate) fn seal_failed<D: Driver + 'static>(
     Ok(error)
 }
 
-/// How long the guest's hold before a capture may take, each of its steps: the budget the
-/// sandbox's live filesystem names (its sync writes back what the workload stored through a
-/// shared mapping of a live mount's file), else the node's reclaim step budget.
-pub(crate) fn hold_budget<D: Driver + 'static>(core: &Core<D>, entry: &SandboxEntry) -> Duration {
-    crate::entry::slots::mounts_of(entry)
-        .and_then(|mounts| mounts.hold_budget_ms)
-        .map_or(core.settings.reclaim_step_budget, |ms| {
-            Duration::from_millis(u64::from(ms))
-        })
+/// Asks the guest to sync its disks and shed its memory before a capture. One that does not, or
+/// not in time, is captured all the same: a memory capture keeps the page cache, and the shed only
+/// makes it smaller.
+pub(crate) fn shed<D: Driver + 'static>(
+    core: &Core<D>,
+    target: &GuestTarget,
+    drop_page_cache: bool,
+) {
+    use agentrun_guest_wire::operations::ReclaimResult;
+    let sandbox = target.sandbox_id;
+    let budget = core.settings.reclaim_step_budget;
+    match core.guest.prepare_capture(target, drop_page_cache, budget) {
+        Ok(steps) => {
+            for step in steps
+                .iter()
+                .filter(|step| step.outcome != ReclaimResult::Ran)
+            {
+                METRICS.capture_steps_unfinished_total.inc();
+                tracing::info!(%sandbox, step = ?step.step, outcome = ?step.outcome, "a step of the guest before its capture did not end");
+            }
+        }
+        Err(error) => {
+            METRICS.capture_steps_unfinished_total.inc();
+            tracing::info!(%sandbox, %error, "the guest did not shed memory before its capture");
+        }
+    }
 }

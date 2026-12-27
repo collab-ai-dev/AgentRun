@@ -3,6 +3,11 @@
 //! - Each live mount under `detach_on_pause` is unmounted strictly while the network still
 //!   reaches its server, before the admission closes; the capture's release then stops the
 //!   servers.
+//! - A capture that keeps live mounts (`remount_on_resume`) has the guest stop its workload and
+//!   write back what it stored in them, also before the admission closes ([`hold`]). The workload
+//!   stays stopped: the seed of the restore lets it run, or [`release`] where the guest runs on.
+//! - Before a capture that may leave this node, the live mounts' servers send their stores all they
+//!   hold ([`flush_ahead`], [`flush`]).
 //! - Each scratch disk a capture drops (an archived pause, a move, a pause of the disks alone, a
 //!   snapshot a fork restores) is unmounted strictly; the guest flushes it and parks its path
 //!   on an empty read-only `tmpfs`, so a write in the gap fails.
@@ -25,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_error::Disposition;
 use agentrun_guest_wire::operations::{BlockFilesystem, MountBlockRequest, UnmountBlockRequest};
-use agentrun_identity::OperationId;
+use agentrun_identity::{OperationId, SandboxId};
 use agentrun_mounts::declaration::ScratchFs;
 use agentrun_mounts::{Declaration, RemountGeneration, ScratchShape, SourceKind};
 use agentrun_node_store::SandboxEntry;
@@ -35,7 +40,7 @@ use agentrun_vmm_ir::VmDescription;
 use crate::engine::Core;
 use crate::error::{EngineError, GuestNotReadySnafu, NotCapturableSnafu, Result};
 use crate::metrics::{PHASES, PhaseLabel};
-use crate::subsystems::{GuestTarget, LiveMounts};
+use crate::subsystems::{GuestTarget, LiveMounts, MountRefusal};
 
 /// The bound on the guest's unmounts before a capture, and on its mounts again after one.
 pub(crate) const MOUNTS_BOUND: Duration = Duration::from_secs(30);
@@ -148,6 +153,132 @@ pub(crate) fn unmount<D: Driver + 'static>(
     }
     core.mounts.hold_remounts(sandbox, parked);
     Ok(())
+}
+
+/// The bound of one request that lets a held workload run on, and how often it is sent.
+const RELEASE_BOUND: Duration = Duration::from_secs(5);
+const RELEASE_TRIES: u32 = 3;
+
+/// Has the guest of `target` stop its workload and write back what it stored in the live mounts
+/// that a capture of `entry` keeps, while the network still reaches their servers: a page that a
+/// process stored through a shared mapping reaches its server only then, and after the restore
+/// another server answers, which cannot take it. A sandbox with no such mount is asked nothing. A
+/// guest that did not write all of it back is not captured: it runs on, and the caller releases
+/// it ([`release`]).
+pub(crate) fn hold<D: Driver + 'static>(
+    core: &Core<D>,
+    target: &GuestTarget,
+    entry: &SandboxEntry,
+    operation: &OperationId,
+) -> Result<()> {
+    let sandbox = target.sandbox_id;
+    let paths = core.mounts.kept_writable(sandbox);
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let asked = Instant::now();
+    let budget = hold_budget(core, entry);
+    let held = core
+        .guest
+        .hold_workload(target, &operation.to_string(), &paths, budget);
+    if let Err(error) = held {
+        return NotCapturableSnafu {
+            sandbox,
+            reason: format!("live_fs_not_written_back: {error}"),
+        }
+        .fail();
+    }
+    PHASES.observe(PhaseLabel::WorkloadHold, asked.elapsed());
+    Ok(())
+}
+
+/// The time the servers have to send their stores what they hold while the guest still runs.
+const FLUSH_AHEAD: Duration = Duration::from_secs(30);
+
+/// Has the live mounts' servers send their stores what they hold before a capture that may leave
+/// this node, while the guest still runs: [`flush`] then finds little left. It may fail: `flush`
+/// judges.
+pub(crate) fn flush_ahead<D: Driver + 'static>(core: &Core<D>, sandbox: SandboxId) {
+    let ahead = core
+        .mounts
+        .flush_servers(sandbox, Instant::now() + FLUSH_AHEAD);
+    if let Err(error) = ahead {
+        tracing::info!(%sandbox, %error, "the live mounts' servers did not send what they hold ahead of a capture");
+    }
+}
+
+/// Has the live mounts' servers send their stores everything they hold, once the guest of a
+/// capture that may leave this node writes no more. The next run may start on another node, whose
+/// servers read the stores alone: a store that lacks a change would show it older files. Such a
+/// capture is refused, and the guest runs on.
+pub(crate) fn flush<D: Driver + 'static>(core: &Core<D>, entry: &SandboxEntry) -> Result<()> {
+    let sandbox = entry.sandbox_id;
+    let deadline = Instant::now() + hold_budget(core, entry);
+    let reason = match core.mounts.flush_servers(sandbox, deadline) {
+        Ok(0) => return Ok(()),
+        Ok(owed) => {
+            format!("live_fs_not_stored: the stores of its live mounts lack {owed} changes")
+        }
+        Err(error) => format!("live_fs_not_stored: {error}"),
+    };
+    NotCapturableSnafu { sandbox, reason }.fail()
+}
+
+/// Lets the workload of a guest that runs on from a capture run again, where [`hold`] may have
+/// stopped it: also where its answer was lost.
+pub(crate) fn release<D: Driver + 'static>(
+    core: &Core<D>,
+    target: &GuestTarget,
+    operation: &OperationId,
+) {
+    let sandbox = target.sandbox_id;
+    if core.mounts.kept_writable(sandbox).is_empty() {
+        return;
+    }
+    for left in (0..RELEASE_TRIES).rev() {
+        // Each try is a request of its own: the agent answers a key it knows from memory.
+        let key = format!("{operation}:{left}");
+        match core.guest.release_workload(target, &key, RELEASE_BOUND) {
+            Ok(_) => return,
+            Err(error) if left > 0 => {
+                tracing::warn!(%sandbox, %error, "a held workload was not released: it is asked again");
+            }
+            Err(error) => {
+                tracing::error!(%sandbox, %error, "the workload of a guest that runs on may stand still: no release was answered");
+            }
+        }
+    }
+}
+
+/// How long the hold of `entry`'s workload may take: the budget its live filesystem names, at
+/// most the node's maximum, else the node's.
+fn hold_budget<D: Driver + 'static>(core: &Core<D>, entry: &SandboxEntry) -> Duration {
+    crate::entry::slots::mounts_of(entry)
+        .and_then(|mounts| mounts.hold_budget_ms)
+        .map_or(core.settings.workload_hold_budget, |ms| {
+            Duration::from_millis(u64::from(ms)).min(core.settings.workload_hold_budget_max)
+        })
+}
+
+/// Refuses a create whose hold may take longer than this node waits: another node may. A run
+/// that started elsewhere is held within this node's maximum instead.
+pub(crate) fn check_hold_budget<D: Driver + 'static>(
+    core: &Core<D>,
+    mounts: &LiveMounts,
+) -> Result<()> {
+    let most = core.settings.workload_hold_budget_max;
+    match mounts.hold_budget_ms {
+        Some(ms) if Duration::from_millis(u64::from(ms)) > most => Err(
+            crate::entry::create::mount_refusal(MountRefusal::Infeasible {
+                provider: None,
+                reason: format!(
+                    "live_fs.hold_budget_ms is {ms}, and this node holds a workload for {} ms at most",
+                    most.as_millis()
+                ),
+            }),
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// The disposition of a capture [`unmount`] refused: `indeterminate` where a live filesystem's

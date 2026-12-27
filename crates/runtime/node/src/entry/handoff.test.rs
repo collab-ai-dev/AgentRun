@@ -2,6 +2,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_domain::ProviderName;
@@ -510,6 +511,45 @@ fn a_node_that_cannot_serve_a_guest_s_mounts_does_not_hold_it_room() {
     std::thread::sleep(Duration::from_millis(5));
     engine.sweep();
     assert_eq!(room.held(&provider(LIVE_PROVIDER)), 0);
+}
+
+/// The target's servers read the stores alone. A store that lacks what the guest wrote would show
+/// it older files there, so the move ends and the guest runs on where its servers hold them.
+#[test]
+fn a_move_whose_stores_lack_a_change_ends_with_the_guest_running_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(crate::testing::FakeLiveProvider::default());
+    let mounts = crate::testing::live_mounts_of(dir.path(), 1, Arc::clone(&provider));
+    let node = FakeNode::with_mounts(TemplateHooks::default(), mounts as _);
+    let id = sandbox();
+    let mut options =
+        crate::testing::mounted(vec![crate::testing::live_mount("data", "/data", "vol-a")]);
+    options.mounts.live_fs = Some(agentrun_mounts::LiveFsCapture::RemountOnResume);
+    node.engine()
+        .create_with_options(node.boot_request(id), options)
+        .unwrap();
+    provider.owed.store(1, std::sync::atomic::Ordering::SeqCst);
+    let error = node
+        .engine()
+        .handoff_pause(id, mutation(), record(true))
+        .unwrap_err();
+    assert!(error.to_string().contains("live_fs_not_stored"), "{error}");
+    assert_eq!(state(&node, id), NodeState::Running);
+    assert!(!node.engine().holds_vm(&id));
+    assert!(node.guest.script.lock().held.is_empty());
+    // A move that did not commit gives the held guest back running.
+    provider.owed.store(0, std::sync::atomic::Ordering::SeqCst);
+    node.engine()
+        .handoff_pause(id, mutation(), record(true))
+        .unwrap();
+    assert!(node.guest.script.lock().held.contains(&id));
+    node.archives
+        .answers
+        .lock()
+        .extend([Some(ArchiveAnswer::Abandoned)]);
+    settle(&node);
+    assert_eq!(state(&node, id), NodeState::Running);
+    assert!(node.guest.script.lock().held.is_empty());
 }
 
 // ---------------------------------------------------------------- a crash at every point
