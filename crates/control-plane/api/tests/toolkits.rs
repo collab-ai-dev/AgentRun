@@ -80,12 +80,16 @@ async fn a_source_that_cannot_be_read_is_refused_before_anything_is_recorded() {
     }
     let bucket = "s3://kits/kit.tar";
     let web = format!("https://{HOST}/kits/?sig=QUERY");
+    let server = format!("https://{HOST}");
     for (n, (url, endpoint, format)) in [
         ("https://other.example.com/kit.tar?sig=QUERY", None, "tar"),
         (bucket, Some("https://other.example.com"), "tar"),
         // Only an object store lists what a directory holds.
         (web.as_str(), None, "directory"),
         (bucket, None, "tar"),
+        // One object has a key, and a key's `%` starts an escape.
+        ("s3://kits/", Some(server.as_str()), "tar"),
+        ("s3://kits/100%.tar", Some(server.as_str()), "tar"),
     ]
     .into_iter()
     .enumerate()
@@ -105,6 +109,12 @@ async fn a_source_that_cannot_be_read_is_refused_before_anything_is_recorded() {
             assert!(!said.contains(secret), "{said}");
         }
     }
+    // Only an archive is unpacked, or not.
+    let mut body = kit("kit");
+    body["format"] = json!("file");
+    body["extract"] = json!(false);
+    let refused = build(&cell, TENANT_TOKEN, body, "extract").await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
     let written: Vec<_> = calls.take().into_iter().collect();
     assert!(!written.iter().any(|c| !c.contains(" GET ")), "{written:?}");
 }

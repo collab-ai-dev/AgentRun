@@ -137,6 +137,10 @@ fn check_source(i: usize, mount: &public::MountDeclaration) -> Result<()> {
                     "mounts[{i}].cache: a shared_write mount is never cached"
                 )));
             }
+            if let Some(subpath) = &source.subpath {
+                agentrun_domain::check_subpath(subpath)
+                    .map_err(|error| invalid(format!("mounts[{i}].source.subpath: {error}")))?;
+            }
             [
                 ("provider", source.provider.is_none()),
                 ("volume", source.volume.is_none()),

@@ -42,6 +42,10 @@ does every managed node, whatever sent the start. A standalone node mounts exact
 lists, none by default: a path below a listed directory is refused, because a guest that writes the directory could put
 a link to anywhere in its place.
 
+**A subpath** is 1 to 512 bytes of UTF-8, relative, with no empty, `.` or `..` component, no control character and no
+backslash: it begins the key of every object below it. The API server and the E2B facade refuse another with `400`, and so does
+the node.
+
 **The mount domain is not a declaration field**: the node mints it from the authenticated tenant. A device
 profile names a cache preset, a DAX setting and a queue shape. Validation refuses: a writeback cache without
 exclusive access; a guest cache of a provider's volume with `shared_write` access; `shared_write` without the

@@ -236,6 +236,8 @@ pub enum AdmitRefusal {
     Forwards,
     /// A forward to a server that is not on the node's loopback.
     ForwardServer,
+    /// Two servers at one address of the guest's.
+    TwoServers,
     /// A limit of no open flow, which is no limit: a guest with no network has no admission.
     NoFlow,
 }
@@ -248,6 +250,7 @@ impl AdmitRefusal {
             AdmitRefusal::Address => "a listener or forward is not an address and a port",
             AdmitRefusal::Forwards => "more than 16 forwards",
             AdmitRefusal::ForwardServer => "a forward's server is not on the node's loopback",
+            AdmitRefusal::TwoServers => "two servers at one of the guest's addresses",
             AdmitRefusal::NoFlow => "a limit of 0 open flows",
         }
     }
@@ -306,6 +309,19 @@ impl Admission {
             .map(socket_of)
             .collect::<Option<Vec<_>>>()
             .ok_or(AdmitRefusal::Address)?;
+        let named = || {
+            forwards
+                .iter()
+                .map(|f| f.guest)
+                .chain(export_guests.iter().copied())
+        };
+        let hosts = forwards.iter().map(|forward| forward.host);
+        if named().chain(hosts).any(|address| address.port() == 0) {
+            return Err(AdmitRefusal::Address);
+        }
+        if (named().enumerate()).any(|(at, guest)| named().take(at).any(|other| other == guest)) {
+            return Err(AdmitRefusal::TwoServers);
+        }
         Ok(Admission {
             listeners,
             interface: admit.interface.clone(),

@@ -2328,6 +2328,8 @@ impl ApiService {
         let invalid = |m: String| ApiError::refused(PublicCode::InvalidRequest, m);
         let server = agentrun_domain::fetch_host(&secret.url, secret.endpoint.as_deref())
             .map_err(|error| invalid(error.to_string()))?;
+        let source = agentrun_domain::SourceUrl::parse(&secret.url)
+            .map_err(|error| invalid(error.to_string()))?;
         let toolkits = self.create.catalog().toolkits();
         let held = toolkits
             .allowing(std::slice::from_ref(&server.host))
@@ -2351,6 +2353,23 @@ impl ApiService {
             return Err(invalid(
                 "a directory source is a prefix of a bucket: an s3 URL with its endpoint"
                     .to_owned(),
+            ));
+        }
+        if request.format != public::ToolkitFormat::Directory
+            && secret.endpoint.is_some()
+            && source.file_name().is_none()
+        {
+            return Err(invalid(
+                "an s3 URL of one object names its key; a prefix is a directory source".to_owned(),
+            ));
+        }
+        let is_archive = !matches!(
+            request.format,
+            public::ToolkitFormat::Directory | public::ToolkitFormat::File
+        );
+        if request.extract.is_some() && !is_archive {
+            return Err(invalid(
+                "extract says whether an archive is unpacked, and this source is none".to_owned(),
             ));
         }
         let operation = OperationId::mutation(caller.tenant, "toolkits", key.as_str());

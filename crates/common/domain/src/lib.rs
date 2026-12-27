@@ -45,8 +45,8 @@ pub use limits::{
 };
 pub use mount::{
     BoundSlot, GUEST_PATH_MAX_BYTES, GuestPath, MOUNT_SLOTS_MAX, MountAccess, MountSlot,
-    MountSlots, ProviderName, RESERVED_GUEST_PATHS, SlotName, SlotRequest, VOLUME_MAX_BYTES,
-    Volume, check_guest_paths,
+    MountSlots, ProviderName, RESERVED_GUEST_PATHS, SUBPATH_MAX_BYTES, SlotName, SlotRequest,
+    VOLUME_MAX_BYTES, Volume, check_guest_paths, check_subpath,
 };
 pub use network::{
     ADAPTER_PROFILE_VERSION, DNS_SERVERS_MAX, GuestNetworkShape, check_dns_servers,
@@ -63,7 +63,7 @@ pub use template::{
 };
 pub use template_start::check_template_start;
 pub use toolkit::{
-    SourceScheme, SourceUrl, TOOLKIT_IMAGE_MAX_BYTES, check_export_name, fetch_host,
+    SourceScheme, SourceUrl, TOOLKIT_IMAGE_MAX_BYTES, check_export_name, fetch_host, host_allowed,
 };
 pub use warm::{
     RunningWarmKey, StartDigest, WARM_KEY_MAX_BYTES, WARM_PROFILE_ID_MAX_BYTES, WarmKey,

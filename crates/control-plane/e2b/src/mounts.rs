@@ -21,9 +21,6 @@ use crate::wire::models::SandboxVolumeMount;
 /// The most volume mounts of a create.
 pub const MAX_VOLUME_MOUNTS: usize = 16;
 
-/// The most bytes of a subpath.
-const SUBPATH_MAX_BYTES: usize = 512;
-
 const FIELD: &str = "volumeMounts";
 
 /// One volume mount's `name`: `<provider>://<volume>[/<subpath>][?<options>]`, the options `secret`, `access`,
@@ -72,27 +69,13 @@ impl VolumeUrl {
             None => (location, None),
         };
         let volume = Volume::parse(volume).context(InvalidFieldSnafu { field: FIELD })?;
-        let subpath = match subpath {
-            None => None,
-            Some(subpath) => {
-                if subpath.len() > SUBPATH_MAX_BYTES {
-                    return invalid(format!("{FIELD}: a subpath is 1 to 512 bytes"));
-                }
-                if subpath
-                    .split('/')
-                    .any(|part| part.is_empty() || part == "." || part == "..")
-                {
-                    return invalid(format!(
-                        "{FIELD}: a subpath has an empty, `.` or `..` component"
-                    ));
-                }
-                Some(subpath.to_owned())
-            }
-        };
+        if let Some(subpath) = subpath {
+            agentrun_domain::check_subpath(subpath).context(InvalidFieldSnafu { field: FIELD })?;
+        }
         let mut url = VolumeUrl {
             provider,
             volume,
-            subpath,
+            subpath: subpath.map(str::to_owned),
             secret: None,
             access: None,
             cache: None,

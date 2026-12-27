@@ -18,6 +18,9 @@ pub const GUEST_PATH_MAX_BYTES: usize = 4_096;
 /// The most bytes of a provider's volume name.
 pub const VOLUME_MAX_BYTES: usize = 256;
 
+/// The most bytes of a subpath of a provider's volume.
+pub const SUBPATH_MAX_BYTES: usize = 512;
+
 /// The guest directories no mount, export or toolkit path may be at, under or above: the
 /// pseudo-filesystems and the agent's own state.
 pub const RESERVED_GUEST_PATHS: &[&str] = &[
@@ -204,6 +207,29 @@ impl Volume {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// Checks a subpath of a provider's volume: 1 to 512 bytes, relative, with no empty, `.` or `..`
+/// component, no control character and no backslash. It begins the key of every object below it
+/// and stands in listings and logs, which a line break or an escape would garble.
+pub fn check_subpath(text: &str) -> Result<()> {
+    const WHAT: &str = "subpath";
+    if text.is_empty() || text.len() > SUBPATH_MAX_BYTES {
+        return invalid(WHAT, "a subpath is 1 to 512 bytes");
+    }
+    if text
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || byte == b'\\')
+    {
+        return invalid(
+            WHAT,
+            "a subpath holds no control character and no backslash",
+        );
+    }
+    if text.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return invalid(WHAT, "a subpath has an empty, `.` or `..` component");
+    }
+    Ok(())
 }
 
 fn is_lower_alnum(c: u8) -> bool {

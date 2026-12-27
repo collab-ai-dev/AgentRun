@@ -62,7 +62,7 @@ impl Toolkits {
 
     /// Whether a build may fetch from `host`.
     pub fn allows(&self, host: &str) -> bool {
-        self.hosts.iter().any(|h| h.eq_ignore_ascii_case(host))
+        agentrun_domain::host_allowed(host, &self.hosts)
     }
 
     /// `tenant`'s toolkit `id`. Another tenant's is none.

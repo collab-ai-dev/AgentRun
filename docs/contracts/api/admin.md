@@ -80,6 +80,8 @@ These are control store routes, under the store's admin role.
 ## Toolkit hosts
 
 `PUT /internal/v1/toolkits/hosts`, a control store route under its admin role, replaces the allow list of the hosts a toolkit publication may fetch from.
+An entry is a lowercase host name or an IPv4 address, and allows that host alone: none below it. Another entry is refused with
+`400`, and the list stays as it was.
 
 ## Warm stock
 
