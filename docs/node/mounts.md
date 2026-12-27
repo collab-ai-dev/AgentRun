@@ -95,7 +95,9 @@ timeout and restarts no external provider.
 A session is a shared host resource; its ID is a SHA-256 of its identity with a kind prefix (`dir-`, `sock-`,
 `exp-`, `prov-`). Two mounts share a session only when their identities are equal, domain included. Each
 provider implements five verbs, idempotent by identity and operation: acquire, disposition, probe, reacquire,
-release.
+release. A release has a deadline, ends what its session's own operation started and nothing of a later one (a call
+whose caller gave up can be carried out after the volume was mounted again), and says so where the server ended with
+changes its store lacks.
 
 | Endpoint | Proof at construction |
 |---|---|
@@ -271,8 +273,8 @@ of every checkpoint.
 | Provider | An `exclusive` mount's session names its holder, so two sandboxes never share its server. A `read_only` or `shared_write` volume is served once per node to every sandbox that names it |
 | Credential | `secret_ref` names `credentials_dir/<tenant>/<ref>`: a plain file of the node's user with no group or world bits, passed in the call that starts the server over a control socket only the node's account reaches. No command line, environment, copy, log or guest holds it; an error answer is scrubbed of every credential value. The endpoint is the operator's, never the tenant's |
 | Server | A verification provider serves drills against an S3-compatible store: one daemon under `<system_dir>/mount-server` serves every live mount of the node, one NFS server per session on a loopback port, with a cache of at most `cache_max_bytes` per server. A file is at most 10,000 upload parts of 16 MiB: a write or truncate past that answers `NFS3ERR_FBIG`, since the store would never take it and its write-back would hold up every other file's. Manifests let a restart adopt both. **It is not a production provider**: it holds every credential, runs in the node's cgroup and has no fence |
-| Limit | At most `max_mounts` live mounts per provider. A sandbox holds its count from admission to its end, paused or running, so its resume here finds room. A create past a limit is `infeasible` naming the provider, which placement remembers |
-| Transport | The guest reaches its `i`-th mount's server, in name order, at its gateway's port `2049 + i`; the egress worker forwards it ([node/network/egress-workers.md](network/egress-workers.md#forwards)) |
+| Limit | At most `max_mounts` live mounts per provider. A sandbox holds its count from admission to its end, paused or running, so its resume here finds room. At its end each place comes back once the mount's server is released, or at once where another sandbox holds the session; until then the session's row says that it keeps the place, so a restart counts it too. A create past a limit is refused `capacity_unavailable` naming the provider, which placement remembers |
+| Transport | The guest reaches its `i`-th mount's server, in name order, at its gateway's port `2049 + i`; the egress worker forwards it ([node/network/egress-workers.md](network/egress-workers.md#forwards)). The agent tries a mount once, so the node asks it for a live mount or a toolkit only when the worker has answered that it serves the run's admission: at a create, a take, a resume, and after a capture the guest runs on from. The wait lasts at most 10 s. A worker that refuses, or a node with no place in a worker, ends it at once; a worker that starts again is stated the admission again, and the wait goes on. A program of the guest that connects by itself may still come too early |
 | Guest | After readiness and scratch disks, the agent mounts an empty read-only `tmpfs` where none is, then the export over it: `vers=3`, `hard`, `nolock`, `noacl`, `nosharecache`, `nodev`, `nosuid`, synchronous (and read-only for a `read_only` mount). Uncached: `noac`, `lookupcache=none`. Cached: `acregmin=3,acregmax=60,acdirmin=30,acdirmax=60`, every lookup cached, `nocto`, so it may see another writer's change up to 60 s late. A cached mount that names `cache_secs` *s* (1 to 3,600) keeps an attribute up to *s*: `acregmin=min(3,s),acregmax=s,acdirmin=min(30,s),acdirmax=s`; one that names `cache_lookups: positive` caches only the names that exist (`lookupcache=positive`), so it asks the server again for a name that was not there. The node sends a bound only where the declaration names one, so an agent that knows none still mounts a mount that names none. The agent mounts as the request says, and refuses a bound of an uncached mount; which mount is cached is the node's rule |
 | Cache | A `read_only` mount is cached unless its declaration says otherwise. An `exclusive` mount is cached only where its declaration asks: its one writer is the tenant's word, which no node checks. A `shared_write` mount that asks is refused at the API server and at the node, as is `cache_secs` or `cache_lookups` on a mount that is not cached. The cache holds attributes and names, never a write: a write reaches the server before the guest is answered on every mount. Evidence (sandbox-lab): historical measurement M-296: on a writable mount, a `find` took 0.074 s cached against 0.401 s uncached, and a re-read of 256 MiB 0.304 against 2.421 s |
 | Superblock | `nosharecache` gives each mount a superblock of its own. Without it the guest kernel gives a mount the superblock of an earlier live mount of the same server and options, with what it cached, and a mount detached at a resume stays alive while a process holds a file of it. So no mount answers from what a mount before a pause cached |
@@ -286,12 +288,14 @@ of every checkpoint.
 | After the capture | The node releases the live mounts' servers (each uploads what it holds and stops); the sandbox keeps its count. A paused sandbox runs no server |
 | Recovery of a pause that died after its capture | Release the live mounts before sealing the pause |
 | Resume, before the network | Release what an interrupted resume left; acquire each mount again from the frozen declarations under the held count; the admission forwards each port to its new server |
-| Resume, after readiness | The guest mounts each live mount at the new **remount generation** |
+| Resume, after readiness and before the `running` commit | Once the egress worker serves the admission, the guest mounts each live mount at the new **remount generation**. A sandbox is called `running` only after that |
+| A resume whose guest cannot have its mounts | The node ends its VM, releases what the resume acquired and leaves the sandbox `paused` on its checkpoint, where the next resume may succeed; quarantined only where the VM's end is not proven |
+| A resume the node's restart interrupted | Finished beside the serving, once this ledger is reconciled ([node/restart-and-adoption.md](restart-and-adoption.md#interrupted-resumes)) |
 
 ### Remount generations
 
 A mount from before a restore is detached with `MNT_FORCE` and `MNT_DETACH` and mounted again, so a file opened
-before the pause fails after it and a new open works; a guest that cannot mount is quarantined. The generation the
+before the pause fails after it and a new open works. The generation the
 node gives the agent is **the run's tenancy above the node's execution generation**: a restore on another node,
 whose execution generations start again, raises the tenancy, so a mount from before it is always of an earlier
 generation.
@@ -314,13 +318,41 @@ The resumed guest sees the volume as it is at the resume: **its data does not ro
 2. When a session has no holder and no dependent session, move it to `releasing`, call the provider's `release`,
 and delete it; repeat for an exporter's inner session.
 
-A failed release is logged and kept; the sandbox still ends.
+The teardown goes through every mount whatever fails, and answers the first failure of the ledger at its end. The
+sandbox ends in any case. A row that another call has deleted meanwhile is done.
+
+### A release that failed
+
+A release that fails stays `releasing` and is finished in the background: a thread that runs 1 s after a failure, then
+after 2 s doubling to 60 s while something is left, and not at all where nothing is. A pass takes
+
+- each attachment that is `releasing` or whose sandbox has ended: its files, then its row;
+- then each session that no attachment holds and no session stands on, 60 s for each of them, the outer session of a
+composed one before the inner one and one session's lock at a time.
+
+Under the session's lock a session without a holder is one that nobody is about to use: the acquire of a mount holds
+the lock until a row names the session, that of a composed mount the inner lock until the outer session's row does.
+The acquire of a session that is `releasing` settles that release first, in the same way.
+
+A server that ended with changes its store lacks (its daemon was killed) needs the session's credential to send them,
+which only a start has: the release starts the session again, whose server takes the changes up from the node's disk,
+and stops it once more.
+
+| What the release meets | The session |
+|---|---|
+| The server stopped and owes nothing | Deleted; its place comes back |
+| The daemon, the store or the disk fails; a credential file that cannot be read now | Stays `releasing`; the next pass |
+| Changes owed, and the credential is gone or refused | `quarantined`, its row naming the reason. The changes are on this node's disk and nowhere else |
+
+**A quarantined session of an ended sandbox needs an operator**, and keeps its place: put the credential file back,
+then restart the control process. No pass is made for it alone.
 
 ## Reconciliation at start
 
 After VMM inventory (a session's outcome depends on whether a VM still holds its device), the node takes each
 session in turn with a 30 s budget each. A session an acquire left `acquiring` or `quarantined` asks its provider
-for the acquire's disposition instead.
+for the acquire's disposition instead. A session that no sandbox holds is neither asked nor started: it is recorded
+`releasing` and left to the background passes, since a release may wait for an upload and the node's start must not.
 
 | Probe | No live attachment | Live attachment |
 |---|---|---|
@@ -351,6 +383,10 @@ create with no device mount is served; the check is one atomic load. A failed pa
 
 ## Failures
 
+An error says whose the failure is, by its code and never by its text: the request's, which fails on every node;
+nobody's, where another node may serve the mount; or the host's. A create that fails at a mount leaves no row, no
+charge and no server, and answers so ([contracts/placement.md](../contracts/placement.md#codes)).
+
 | Failure | Behavior |
 |---|---|
 | A scratch disk whose policy is not `excluded`; a live filesystem on a backend without vhost-user | Refused at admission |
@@ -361,8 +397,12 @@ create with no device mount is served; the check is one atomic load. A failed pa
 | A scratch base cannot be built | The start fails before the VM starts, with `mkfs`'s reason |
 | A kept scratch file is missing at a local resume | The snapshot is refused |
 | A provider mount without `live_fs`, or `live_fs` without a provider mount | `invalid` |
-| A provider the node does not register; a create past `max_mounts` | `infeasible`, naming the provider |
-| A credential missing, not a plain file, not the node's, or readable by others | Acquire refused; no server starts |
+| A provider the node does not register; a node with no exporter | `node_infeasible`, naming the provider or the exporter: placement asks another node, and no fault is counted |
+| A create past `max_mounts` | `capacity_unavailable`, naming the provider |
+| A credential the request names and the node does not hold; a store that refuses the credential or has no such bucket; a declaration no node serves | `invalid_request`: the create fails at once, and no other node is asked |
+| A credential file that is not plain, not the node's, or readable by others; a provider, its server or its store that does not answer; a lost compare-and-set of the ledger | `backing_failed`, a host fault: the create is tried on another node. No server starts from such a file |
+| The egress worker does not serve the run's admission | A create or a take fails as `network_unavailable`, a host fault, with its guest asked for no mount. A resumed guest, or one that runs on after a capture, runs without its live mounts, which the log names |
+| A release fails at a sandbox's end or pause | The sandbox ends or pauses; the release is finished in the background ([a release that failed](#a-release-that-failed)) |
 | A live mount's server dies under a running guest | Reconciliation reports it degraded; the guest's `hard` mount waits for its server |
 
 ## Settings

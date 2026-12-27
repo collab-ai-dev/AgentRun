@@ -72,7 +72,7 @@ fn a_provider_gives_at_most_its_room() {
         .unwrap_err();
     assert_eq!(
         error.status_code(),
-        StatusCode::Internal(InternalCode::Infeasible)
+        StatusCode::Internal(InternalCode::CapacityUnavailable)
     );
     assert!(
         error.to_string().contains("s3"),
@@ -131,7 +131,7 @@ fn an_unregistered_provider_is_infeasible() {
     let error = room.admit(sandbox(), &[provider("gcs")]).unwrap_err();
     assert_eq!(
         error.status_code(),
-        StatusCode::Internal(InternalCode::Infeasible)
+        StatusCode::Internal(InternalCode::NodeInfeasible)
     );
     assert_eq!(room.room(&provider("gcs")), None);
 }

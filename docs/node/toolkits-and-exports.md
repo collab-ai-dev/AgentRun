@@ -128,6 +128,11 @@ The owner fetches the image, writes the export into the sandbox's row, adds the 
 has the agent mount the tree of exports at the export path at the first export. The answer is the export path and
 every export. No call removes an export.
 
+The row is the one source of the table. Every statement of an admission takes it from there: a policy update, a
+resume, a restart, a worker's next connection. The node notes an entry as one to state before it asks the worker, so
+an entry whose answer was lost, or that found no connection, is in the next statement. The worker adds what its table
+lacks and refuses a statement that lacks an entry it serves.
+
 ## Export server
 
 The guest's client connects to port 2048 on its gateway. The worker serves the flow itself; no egress policy applies.

@@ -14,7 +14,7 @@ use agentrun_internal_api::models::{
 };
 use serde_json::Value as Json;
 
-use super::{admitted, anchors, artifacts, from_json, readable, ruled, templates, to_json};
+use super::{Limits, admitted, anchors, artifacts, from_json, readable, ruled, templates, to_json};
 use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
 use crate::error::{Refusal, Result, refuse, tell};
 use crate::schema::Table;
@@ -245,8 +245,12 @@ fn check_open(tx: &mut dyn Tx, tenant_id: &str, max_open: i64) -> Result<()> {
 }
 
 /// Creates an operation, or answers the one this key already made. A replay with another request
-/// digest is an idempotency conflict; a new one past the tenant's `max_open` is refused.
-pub fn create(tx: &mut dyn Tx, request: &OperationCreateRequest, max_open: i64) -> Result<Created> {
+/// digest is an idempotency conflict; a new one past the tenant's `limits` is refused.
+pub fn create(
+    tx: &mut dyn Tx,
+    request: &OperationCreateRequest,
+    limits: &Limits,
+) -> Result<Created> {
     if let Some(stored) = load(tx, &request.operation_id, Lock::Update)? {
         let v = &stored.view;
         if v.tenant_id != request.tenant_id
@@ -271,7 +275,7 @@ pub fn create(tx: &mut dyn Tx, request: &OperationCreateRequest, max_open: i64) 
     }
     ruled(operation::check_create(request))?;
     if asked_by_tenant(request.kind) {
-        check_open(tx, &request.tenant_id, max_open)?;
+        check_open(tx, &request.tenant_id, limits.max_open_operations)?;
     }
     let plan = request.coordinator_plan.as_ref();
     if let Some(plan) = plan.and_then(|plan| plan.template_publish.as_ref()) {
@@ -311,7 +315,7 @@ pub fn create(tx: &mut dyn Tx, request: &OperationCreateRequest, max_open: i64) 
     };
     tx.insert(&row_of(&stored, None)?)?;
     if let Some(stage) = &request.artifact_stage {
-        artifacts::stage(tx, stage)?;
+        artifacts::stage(tx, stage, limits.pushed)?;
     }
     Ok(Created {
         view: stored.view,

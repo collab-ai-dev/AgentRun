@@ -1,9 +1,11 @@
 //! Reconciliation at start, after the VMM inventory: a session's outcome depends on whether a VM
-//! still holds its device. The pass finishes each teardown a crash left, then takes each session
-//! in turn within its budget. Only an unreadable ledger fails the pass; until a pass has read the
+//! still holds its device. The pass deletes the rows of each teardown a crash left, then takes
+//! each session in turn within its budget. A session that no sandbox holds is not asked and not
+//! started: its release is recorded and left to the thread that finishes them, since it may wait
+//! for an upload and the node's start does not. Only an unreadable ledger fails the pass; until a pass has read the
 //! whole ledger, a start that declares a device mount is refused as `mounts_unreconciled`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -17,7 +19,7 @@ use crate::attachment::{AttachmentPhase, AttachmentRecord, Binding};
 use crate::credential::Credential;
 use crate::error::{LedgerSnafu, MountError, Result, TimeoutSnafu};
 use crate::metrics::ReconcileClass;
-use crate::plane::{MountPlane, provider_error};
+use crate::plane::{MountPlane, UNKNOWN_ACQUIRE, provider_error};
 use crate::provider::{AcquireDisposition, AcquireRequest, Health, Provider};
 use crate::session::{Endpoint, SessionIdentity, SessionPhase, SessionRecord};
 
@@ -41,6 +43,8 @@ pub struct ReconcileReport {
     pub sessions: Vec<(MountSessionId, ReconcileClass)>,
     /// The attachments a crash left in `releasing`, now removed.
     pub attachments_removed: usize,
+    /// Whether a release is still to be done, which the node's thread finishes.
+    pub releases_owed: bool,
 }
 
 impl ReconcileReport {
@@ -104,9 +108,10 @@ impl MountPlane {
         {
             match self.finish_attachment(row) {
                 Ok(true) => report.attachments_removed += 1,
-                Ok(false) => {}
+                Ok(false) => report.releases_owed = true,
                 Err(error @ MountError::Ledger { .. }) => return Err(error),
                 Err(error) => {
+                    report.releases_owed = true;
                     tracing::warn!(sandbox = %row.sandbox, mount = %row.name(), %error,
                         "a teardown a crash left could not be finished");
                 }
@@ -122,7 +127,18 @@ impl MountPlane {
         let sessions = self.ledger.sessions().context(LedgerSnafu {
             verb: "list sessions",
         })?;
+        let stood_on: BTreeSet<&MountSessionId> = sessions
+            .iter()
+            .filter_map(|session| session.identity.inner())
+            .collect();
         for session in &sessions {
+            if !by_session.contains_key(&session.id) && !stood_on.contains(&session.id) {
+                let class = self.leave_to_finish(session)?;
+                self.metrics.reconciled(class);
+                report.releases_owed = true;
+                report.sessions.push((session.id.clone(), class));
+                continue;
+            }
             let rows = by_session.get(&session.id).map_or(&[][..], Vec::as_slice);
             let live: Vec<&AttachmentRecord> = rows
                 .iter()
@@ -143,7 +159,40 @@ impl MountPlane {
         self.count_sessions()?;
         self.reconciled.store(true, Ordering::Release);
         self.metrics.ledger_reconciled();
+        if report.releases_owed {
+            self.releases_owed(Duration::ZERO);
+        }
         Ok(report)
+    }
+
+    /// Records the release of a session that no sandbox holds. It counts for its provider's room
+    /// until the release is done, but where its row was `releasing` already and says that it
+    /// keeps no place: its sandbox is paused and holds the place itself.
+    fn leave_to_finish(&self, session: &SessionRecord) -> Result<ReconcileClass> {
+        let lock = self.session_lock(&session.id);
+        let _held = lock.lock();
+        let recorded = matches!(
+            session.phase,
+            SessionPhase::Releasing | SessionPhase::Quarantined
+        );
+        let mut releasing = session.clone();
+        if !recorded {
+            releasing = session.with_phase(SessionPhase::Releasing);
+            releasing.owes_place = session.identity.provider().is_some();
+            self.swap_session(session.phase, &releasing)?;
+        }
+        if let Some(provider) = releasing
+            .identity
+            .provider()
+            .filter(|_| releasing.owes_place)
+        {
+            self.room.owe(None, &session.id, provider);
+        }
+        if self.providers.for_identity(&session.identity).is_none() {
+            tracing::warn!(session = %session.id, "the session's provider is not registered");
+            return Ok(ReconcileClass::Unrecoverable);
+        }
+        Ok(ReconcileClass::Releasing)
     }
 
     fn count_sessions(&self) -> Result<()> {
@@ -181,20 +230,9 @@ impl MountPlane {
                 self.reconcile_disposition(session, rows, live, provider, deadline)
             }
             SessionPhase::Ready => self.reconcile_probe(session, rows, live, provider, deadline),
-            SessionPhase::Releasing => {
-                if !live.is_empty() {
-                    return Ok(ReconcileClass::Unrecoverable);
-                }
-                let releasing = session.clone();
-                let called = Arc::clone(&provider);
-                let released = within(deadline, "a session's release", move || {
-                    called.release(&releasing)
-                })?;
-                released
-                    .map_err(|error| provider_error(&session.identity, "release", &error, None))?;
-                self.delete_session(&session.id, SessionPhase::Releasing)?;
-                Ok(ReconcileClass::Released)
-            }
+            SessionPhase::Releasing if !live.is_empty() => Ok(ReconcileClass::Unrecoverable),
+            // The acquire of the sandbox that names it settles it first, or that one's end.
+            SessionPhase::Releasing => Ok(ReconcileClass::Releasing),
         }
     }
 
@@ -223,10 +261,7 @@ impl MountPlane {
             }
             Ok(AcquireDisposition::NotApplied | AcquireDisposition::Unknown) | Err(_) => {
                 if session.phase != SessionPhase::Quarantined {
-                    self.swap_session(
-                        session.phase,
-                        &session.with_phase(SessionPhase::Quarantined),
-                    )?;
+                    self.swap_session(session.phase, &session.quarantined(UNKNOWN_ACQUIRE))?;
                 }
                 Ok(ReconcileClass::Unrecoverable)
             }
@@ -280,17 +315,6 @@ impl MountPlane {
         self.swap_session(SessionPhase::Ready, &session.ready(endpoint.clone()))?;
         self.record_endpoint(rows, &endpoint)?;
         Ok(ReconcileClass::Reacquired)
-    }
-
-    fn credential_of(&self, identity: &SessionIdentity) -> Result<Option<Credential>> {
-        match identity {
-            SessionIdentity::Provider {
-                credential: Some(secret),
-                domain,
-                ..
-            } => Ok(Some(self.credentials.read(*domain, secret)?)),
-            _ => Ok(None),
-        }
     }
 
     fn inner_endpoint(&self, identity: &SessionIdentity) -> Result<Option<Endpoint>> {

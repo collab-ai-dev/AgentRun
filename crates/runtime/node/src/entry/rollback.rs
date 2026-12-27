@@ -104,6 +104,8 @@ impl<D: Driver + 'static> Engine<D> {
         core.journal(WriterUse::Step, &restoring, Some(rolling))?;
         let rolling = live_row(core, sandbox)?;
 
+        // The refills make way for a rollback.
+        let _hot = crate::entry::HotWork::begin(core);
         // Step 3: egress closed, the running VM ended.
         let _ = core.network.close_egress(sandbox);
         if let Some(live) = core.live.take(&sandbox)

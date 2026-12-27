@@ -351,6 +351,30 @@ fn a_pooled_process_takes_a_ready_slot_beside_the_stock_and_gives_it_back_unused
     assert_eq!(book.ready(), 3);
 }
 
+/// The stock makes way for a start from its begin to its end, whether it claims a slot or gets
+/// one with a pooled process, and for no claim without a start.
+#[test]
+fn the_stock_makes_way_for_the_whole_of_a_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let (book, _kernel) = book(dir.path(), 1, 4, 1);
+    refill(&book);
+    let pooled = book.take_for_pool().unwrap();
+    refill(&book);
+    let waiting = |book: &SlotBook| book.book.lock().stock.may_destroy(Instant::now());
+    // A build of warm stock claims with no start.
+    book.claim(sandbox(0), 1, Instant::now()).unwrap();
+    assert!(waiting(&book));
+    std::thread::sleep(Duration::from_millis(120));
+    book.starts().began();
+    book.take_pooled(sandbox(1), 1, pooled.token).unwrap();
+    assert!(!waiting(&book));
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(!waiting(&book), "it still runs");
+    book.starts().ended();
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(waiting(&book));
+}
+
 #[test]
 fn a_run_takes_its_pooled_processs_slot_unless_it_holds_one_already() {
     let dir = tempfile::tempdir().unwrap();
@@ -492,9 +516,10 @@ fn a_released_slot_waits_for_the_exit_of_the_vmm_launched_for_its_run() {
     assert_eq!(book.exiting(), 1);
     book.vmm_exited(&sandbox(0), 1, vmm(1));
     assert_eq!(book.exiting(), 0);
+    let built = book.ready();
     refill(&book);
     assert_eq!(book.returning().0, 0);
-    assert_eq!(book.ready(), 1, "recycled into the stock");
+    assert_eq!(book.ready(), built + 1, "recycled into the stock");
 }
 
 #[test]

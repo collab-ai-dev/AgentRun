@@ -5,9 +5,11 @@
 
 mod support;
 
-use agentrun_cp_store::backend::{Select, Value as Cell};
-use agentrun_cp_store::logic::{artifacts, toolkits};
+use agentrun_cp_store::backend::{Lock, Select, Value as Cell};
+use agentrun_cp_store::error::Refusal;
+use agentrun_cp_store::logic::{Pushed, artifacts, toolkits};
 use agentrun_cp_store::schema::Table;
+use agentrun_internal_api::models::{StoreToolkitState, ToolkitPushRequest};
 use axum::http::Method;
 use serde_json::{Value, json};
 use support::*;
@@ -121,13 +123,113 @@ async fn the_list_reads_the_toolkits_it_answers_and_no_other_artifact() {
     assert_eq!(reads.statements, 4, "{what}");
 }
 
+/// What a stage of `tenant`'s toolkit `n` answers under the budgets `limits`, the flag `pushed` of
+/// its publication.
+fn publish(h: &Harness, tenant: &str, n: u128, pushed: bool, limits: Pushed) -> Option<Refusal> {
+    let mut body = staging(n);
+    body["artifact_id"] = json!(template_artifact(tenant, n));
+    body["tenant_id"] = json!(tenant);
+    body["toolkit"]["pushed"] = json!(pushed);
+    let stage = serde_json::from_value(body).unwrap();
+    let staged = h.write(|tx| artifacts::stage(tx, &stage, limits).map(drop));
+    staged.err().map(|error| error.refusal().unwrap())
+}
+
+/// Settles `tenant`'s toolkit `n` as built, with the image `digest` of `size` bytes.
+fn built(h: &Harness, tenant: &str, n: u128, digest: &str, size: u64) {
+    h.write(|tx| {
+        let id = template_artifact(tenant, n);
+        let mut kit = artifacts::load(tx, &id, Lock::Update, false)?.unwrap();
+        let body = kit.record.toolkit.as_mut().unwrap();
+        (body.digest, body.size_bytes) = (Some(digest.to_owned()), Some(size));
+        kit.toolkit_state = Some(StoreToolkitState::Ready);
+        artifacts::save(tx, &mut kit, false)
+    })
+    .unwrap();
+}
+
+/// A publication that asks for its image on every node is held to the budgets that hold the flag
+/// of a toolkit that is there.
+#[tokio::test]
+async fn a_publication_that_is_pushed_has_room_in_the_cell_s_budgets_or_is_refused() {
+    const FULL: Option<Refusal> = Some(Refusal::QuotaExceeded);
+    const MIB: u64 = 1 << 20;
+    let h = Harness::new();
+    let tenants = ["t0a1b2c3", "t0a1b2c4", "t0a1b2c5", "t0a1b2c6"];
+    let limits = Pushed {
+        per_tenant: 2,
+        total: 4,
+        total_bytes: 100 * MIB,
+    };
+    let publish = |tenant: usize, n, pushed| publish(&h, tenants[tenant], n, pushed, limits);
+    // Of one tenant: two that are still built take its room, and one that is not pushed needs none.
+    assert_eq!(publish(0, 1, true), None);
+    assert_eq!(publish(0, 2, true), None);
+    assert_eq!(publish(0, 3, true), FULL);
+    assert_eq!(publish(0, 3, false), None);
+    // The flag of that one, set later, has the same answer.
+    let push = |tenant: usize, n, limits| {
+        let request = ToolkitPushRequest {
+            tenant_id: tenants[tenant].to_owned(),
+            pushed: true,
+        };
+        let id = template_artifact(tenants[tenant], n);
+        let answer = h.write(|tx| toolkits::distribute(tx, &id, &request, limits).map(drop));
+        answer.err().map(|error| error.refusal().unwrap())
+    };
+    assert_eq!(push(0, 3, limits), FULL);
+    // Of the cell.
+    assert_eq!(publish(1, 4, true), None);
+    assert_eq!(publish(1, 5, true), None);
+    assert_eq!(publish(2, 6, true), FULL);
+    assert_eq!(publish(2, 6, false), None);
+    // One image counts once, whoever names it: a toolkit with a digest that is pushed already
+    // fits, and what it does not take is room for another.
+    let shared = digest("shared");
+    built(&h, tenants[0], 1, &shared, 4 * MIB);
+    built(&h, tenants[2], 6, &shared, 4 * MIB);
+    assert_eq!(push(2, 6, limits), None);
+    assert_eq!(publish(3, 7, true), FULL);
+    built(&h, tenants[1], 4, &shared, 4 * MIB);
+    assert_eq!(publish(3, 7, true), None);
+    // A build that failed gives its room back, and so does a delete.
+    assert_eq!(publish(3, 8, true), FULL);
+    h.write(|tx| {
+        let id = template_artifact(tenants[3], 7);
+        let mut kit = artifacts::load(tx, &id, Lock::Update, false)?.unwrap();
+        toolkits::settle_failed(tx, &mut kit, "mkfs failed")
+    })
+    .unwrap();
+    assert_eq!(publish(3, 8, true), None);
+    assert_eq!(publish(3, 9, true), FULL);
+    built(&h, tenants[3], 8, &digest("other"), 4 * MIB);
+    h.write(|tx| toolkits::delete(tx, &template_artifact(tenants[3], 8), tenants[3]))
+        .unwrap();
+    assert_eq!(publish(3, 9, true), None);
+
+    // By bytes: one that is still built counts at the largest size, and at its own once built.
+    let h = Harness::new();
+    let limits = Pushed {
+        per_tenant: 8,
+        total: 64,
+        total_bytes: 45 * MIB,
+    };
+    let publish = |tenant: usize, n| self::publish(&h, tenants[tenant], n, true, limits);
+    assert_eq!(publish(0, 1), None);
+    assert_eq!(publish(0, 2), None);
+    assert_eq!(publish(1, 3), FULL);
+    built(&h, tenants[0], 1, &digest("small"), 5 * MIB);
+    assert_eq!(publish(1, 3), None);
+    assert_eq!(publish(1, 4), FULL);
+}
+
 /// Two stages at once each count the toolkits their tenant holds: the bound holds all the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn stages_at_once_do_not_pass_the_tenant_s_bound() {
     let h = Harness::new();
     let answers = h.race(12, |racer, tx| {
         let stage = serde_json::from_value(staging(racer as u128 + 1)).unwrap();
-        artifacts::stage(tx, &stage).map(drop)
+        artifacts::stage(tx, &stage, Pushed::default()).map(drop)
     });
     let staged = answers.iter().filter(|answer| answer.is_ok()).count() as i64;
     assert_eq!(staged, artifacts::TOOLKITS_PER_TENANT);

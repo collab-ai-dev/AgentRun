@@ -259,6 +259,10 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) unrecorded: UnrecordedKills,
     pub(crate) unrecorded_at_start: Mutex<Vec<UnrecordedKill>>,
     pub(crate) phase: Mutex<Phase>,
+    /// The resumes and rollbacks a restart found half done, not finished yet.
+    pub(crate) unfinished: Mutex<Vec<crate::recovery::finish::Unfinished>>,
+    /// Whether this process's recovery ended, which alone leaves such work.
+    pub(crate) recovered: AtomicBool,
     pub(crate) alive: AtomicBool,
     pub(crate) cpu_templates: CpuTemplateSet,
     pub(crate) probes: Mutex<AHashMap<SandboxId, ProbeState>>,
@@ -509,6 +513,8 @@ impl<D: Driver + 'static> Engine<D> {
             unrecorded,
             unrecorded_at_start: Mutex::new(entries),
             phase: Mutex::new(Phase::Inventory),
+            unfinished: Mutex::new(Vec::new()),
+            recovered: AtomicBool::new(false),
             alive: AtomicBool::new(true),
             cpu_templates,
             probes: Mutex::new(AHashMap::new()),

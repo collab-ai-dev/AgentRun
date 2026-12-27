@@ -797,7 +797,9 @@ closes this admission; a close whose elements are absent cuts nothing and still 
 
 2. Queue an `Admit` with the hub's namespace descriptor for the slot's egress worker, and the TAP's
 counters as the control process reads them while it writes the message
-([egress-workers.md](egress-workers.md#usage)); **nothing waits for the answer**.
+([egress-workers.md](egress-workers.md#usage)). **The open waits for no answer.** The answer is kept beside the
+admission's place, and a start whose guest mounts through the worker's listeners waits for it before it asks the
+guest ([node/mounts.md](../mounts.md#live-mounts)).
 
 3. Add the admission's mark to the hub's `open` set and the generation's mark to `guest_open`.
 

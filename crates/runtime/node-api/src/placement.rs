@@ -30,7 +30,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use agentrun_domain::BUSY_RETRY_AFTER_MS;
-use agentrun_error::{Disposition, ErrorExt, InternalCode, StatusCode as Closed};
+use agentrun_error::{
+    Disposition, ErrorExt, InternalCode, PublicCode, StackError, StatusCode as Closed,
+};
 use agentrun_fact_wire::node::v1 as facts;
 use agentrun_fact_wire::{FactPayload, compress};
 use agentrun_identity::{InstanceId, OperationId, SandboxId, SemanticDigest, TenantId};
@@ -643,7 +645,14 @@ fn refusal_of(error: &NodeApiError) -> Option<Refusal> {
 fn code_of(error: &NodeApiError) -> InternalCode {
     match error.status_code() {
         Closed::Internal(code) => code,
-        Closed::Public(_) => InternalCode::VmmFailed,
+        // What is wrong with the request fails on every node; the rest is this host's.
+        Closed::Public(answer) => match answer.code {
+            PublicCode::InvalidRequest => InternalCode::InvalidRequest,
+            PublicCode::UnsupportedCombination => InternalCode::Unsupported,
+            PublicCode::CapacityUnavailable => InternalCode::CapacityUnavailable,
+            PublicCode::ArtifactUnavailable => InternalCode::ArtifactUnavailable,
+            _ => InternalCode::VmmFailed,
+        },
     }
 }
 
@@ -708,6 +717,7 @@ pub(crate) fn reply_of_error(
         class = class.as_str_name(),
         code = code.as_str_name(),
         %error,
+        cause = %error.last(),
         "a placed create failed after its admission"
     );
     failed(operation, class, code, error.to_string())

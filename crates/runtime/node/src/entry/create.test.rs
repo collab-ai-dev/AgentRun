@@ -1,14 +1,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use agentrun_error::Disposition;
+use agentrun_error::{BoxError, Disposition, ErrorExt, HttpStatus, InternalCode, StatusCode};
 use agentrun_launch::{RefusalCode, RefusalSubject};
 use agentrun_node_store::NodeState;
 
-use crate::KillOutcome;
 use crate::subsystems::TemplateHooks;
 use crate::testing::{
-    FakeFault, FakeNode, LIVE_PROVIDER, live_mount, live_mounts, mounted, mutation, sandbox,
+    FakeFault, FakeLiveProvider, FakeNode, LIVE_PROVIDER, host_failure, live_mount,
+    live_mount_with_secret, live_mounts, live_mounts_of, mounted, mutation, sandbox,
 };
+use crate::{EngineError, KillOutcome};
 
 fn node(max: u32) -> FakeNode {
     // Live mounts write no file of the plane's directories.
@@ -85,6 +86,148 @@ fn a_start_that_fails_gives_its_live_mounts_back() {
     node.engine()
         .create_with_options(node.boot_request(again), options)
         .unwrap();
+}
+
+/// A node whose live provider `s3` serves one mount, and the provider.
+fn node_of_one_mount() -> (FakeNode, std::sync::Arc<FakeLiveProvider>) {
+    let provider = std::sync::Arc::new(FakeLiveProvider::default());
+    // Live mounts write no file of the plane's directories.
+    let dir = tempfile::tempdir().unwrap();
+    let mounts = live_mounts_of(dir.path(), 1, std::sync::Arc::clone(&provider));
+    (
+        FakeNode::with_mounts(TemplateHooks::default(), mounts),
+        provider,
+    )
+}
+
+/// A create of `options` that failed left nothing: the answer says so, the node runs nothing of
+/// it and the next create has its room and its charge.
+fn left_nothing(node: &FakeNode, id: agentrun_identity::SandboxId, error: &EngineError) {
+    assert_eq!(error.disposition(), Disposition::NotApplied, "{error}");
+    assert!(node.host.live_of(id).is_empty(), "no VM of the start runs");
+    let again = sandbox();
+    node.engine()
+        .create_with_options(
+            node.boot_request(again),
+            mounted(vec![live_mount("data", "/data", "vol-a")]),
+        )
+        .unwrap();
+}
+
+/// The store of a mount is down: the create fails at once, as the host's, and another node may
+/// start the sandbox.
+#[test]
+fn a_provider_that_fails_ends_the_create_with_nothing_left() {
+    let (node, provider) = node_of_one_mount();
+    provider
+        .failures
+        .lock()
+        .push_back(host_failure("connection refused"));
+    let id = sandbox();
+    let error = node
+        .engine()
+        .create_with_options(
+            node.boot_request(id),
+            mounted(vec![live_mount("data", "/data", "vol-a")]),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.status_code(),
+        StatusCode::Internal(InternalCode::BackingFailed),
+        "{error}"
+    );
+    left_nothing(&node, id, &error);
+}
+
+/// What the request names wrong is answered as the request's, and not as a fault of the host.
+#[test]
+fn a_mount_no_node_can_serve_is_the_request_s_fault() {
+    let (node, provider) = node_of_one_mount();
+    // The provider's store refuses the bucket.
+    provider
+        .failures
+        .lock()
+        .push_back(BoxError::new(EngineError::invalid("no such bucket")));
+    let refused = sandbox();
+    let error = node
+        .engine()
+        .create_with_options(
+            node.boot_request(refused),
+            mounted(vec![live_mount("data", "/data", "vol-a")]),
+        )
+        .unwrap_err();
+    assert_eq!(error.http_status(), HttpStatus::BAD_REQUEST, "{error}");
+    assert!(!error.is_retryable());
+
+    // The credential it names is not there.
+    let id = sandbox();
+    let error = node
+        .engine()
+        .create_with_options(
+            node.boot_request(id),
+            mounted(vec![live_mount_with_secret(
+                "data", "/data", "vol-a", "absent",
+            )]),
+        )
+        .unwrap_err();
+    assert_eq!(error.http_status(), HttpStatus::BAD_REQUEST, "{error}");
+    left_nothing(&node, id, &error);
+}
+
+/// The VM ran and was proven ended: the failure of the step is one with nothing left.
+#[test]
+fn a_step_that_fails_after_the_vm_started_leaves_nothing_once_the_vm_ended() {
+    let node = FakeNode::new();
+    node.network
+        .refuse_hand_over
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let id = sandbox();
+    let error = node.engine().create(node.boot_request(id)).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied, "{error}");
+    assert!(node.host.live_of(id).is_empty());
+    node.network
+        .refuse_hand_over
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    node.engine().create(node.boot_request(sandbox())).unwrap();
+}
+
+/// The VM outlives its kill: whatever ended the start, no other node may start the sandbox.
+#[test]
+fn a_failed_start_whose_vm_would_not_end_is_ambiguous() {
+    let node = FakeNode::new();
+    node.host.inject(FakeFault::GuestSilent);
+    node.host.inject(FakeFault::KillSurvives);
+    let id = sandbox();
+    let error = node.engine().create(node.boot_request(id)).unwrap_err();
+    assert!(matches!(error, EngineError::Ambiguous { create: true, .. }));
+    assert_eq!(error.disposition(), Disposition::Indeterminate);
+    assert!(!error.is_retryable());
+    let row = node.engine().store().row_any(&id).unwrap().unwrap();
+    assert_eq!(row.state, NodeState::Quarantined);
+}
+
+/// The row of an unwound start stays where the store refuses its removal: its effect is open.
+#[test]
+fn a_start_whose_row_cannot_be_removed_stays_indeterminate() {
+    let (node, provider) = node_of_one_mount();
+    provider
+        .failures
+        .lock()
+        .push_back(host_failure("connection refused"));
+    let id = sandbox();
+    agentrun_node_store::testkit::run_beside(
+        node.engine().store().shard_for(&id).path(),
+        "CREATE TRIGGER keep BEFORE DELETE ON sandboxes BEGIN SELECT RAISE(ABORT, 'kept'); END;",
+    )
+    .unwrap();
+    let error = node
+        .engine()
+        .create_with_options(
+            node.boot_request(id),
+            mounted(vec![live_mount("data", "/data", "vol-a")]),
+        )
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::Indeterminate, "{error}");
 }
 
 #[test]
@@ -314,37 +457,75 @@ fn a_cold_boot_takes_its_class_age_and_only_a_restored_best_effort_guest_is_told
     assert_eq!(node.host.boot_lines().len(), 2, "a restore boots no line");
 }
 
+/// Each start that somebody waits for is one, for its whole length and however it ends: the
+/// driver's pool and the network's stock hear of the same ones. A build of stock is none.
 #[test]
-fn a_create_and_a_resume_are_hot_work_and_a_build_of_stock_is_not() {
+fn every_start_but_a_build_of_stock_is_told_to_both_refills_until_it_ends() {
+    const STOCK: &str = "boot:t0a1b2c3:none:2x2048:none.1:latency_sensitive:unlimited";
     let node = FakeNode::new();
     let id = sandbox();
+    let mut begun = 0;
+    let mut told = |what: &str, starts: u64| {
+        begun += starts;
+        assert_eq!(node.host.hot_work(), (begun, begun, begun.min(1)), "{what}");
+        assert_eq!(*node.network.starts.lock(), (begun, begun), "{what}");
+        node.host.starts_hot().last().copied()
+    };
     node.engine().create(node.boot_request(id)).unwrap();
-    assert_eq!(node.host.hot_work(), (1, 1, 1));
-    node.engine()
-        .pause(
-            id,
-            crate::PauseRequest {
-                mutation: mutation(),
-                filesystem_only: false,
-                drop_page_cache: false,
-                hook_timeout_ms: None,
-                archived: false,
-            },
-        )
-        .unwrap();
+    assert_eq!(told("a create", 1), Some(true));
+    let pause = || {
+        let request = crate::PauseRequest {
+            mutation: mutation(),
+            filesystem_only: false,
+            drop_page_cache: false,
+            hook_timeout_ms: None,
+            archived: false,
+        };
+        node.engine().pause(id, request).unwrap();
+    };
+    pause();
+    let failure = FakeFault::RestoreFails(Disposition::NotApplied);
+    node.host.inject(failure);
+    node.engine().resume(id, mutation()).unwrap_err();
+    assert_eq!(told("a resume that fails", 1), Some(true));
     node.engine().resume(id, mutation()).unwrap();
-    assert_eq!(node.host.hot_work(), (2, 2, 1));
-    node.engine()
-        .build_warm(crate::entry::warm::warm_request(
-            node.boot_request(sandbox()),
-            "boot:t0a1b2c3:none:2x2048:none.1:latency_sensitive:unlimited",
-        ))
-        .unwrap();
-    assert_eq!(
-        node.host.hot_work(),
-        (2, 2, 1),
-        "a build of stock is not hot"
-    );
+    assert_eq!(told("a resume", 1), Some(true));
+
+    let snapshot = crate::SnapshotRequest {
+        mutation: mutation(),
+        hook_timeout_ms: None,
+    };
+    let snapshot = node.engine().snapshot(id, snapshot).unwrap();
+    assert_eq!(told("a snapshot starts no VM", 0), Some(true));
+    let rollback = crate::RollbackRequest {
+        mutation: mutation(),
+        artifact_id: snapshot.artifact_id,
+    };
+    node.engine().rollback(id, rollback).unwrap();
+    assert_eq!(told("a rollback", 1), Some(true));
+
+    let stock = || crate::entry::warm::warm_request(node.boot_request(sandbox()), STOCK);
+    node.engine().build_warm(stock()).unwrap();
+    assert_eq!(told("a build of stock", 0), Some(false));
+    let take = || crate::TakeRequest {
+        operation_id: agentrun_identity::OperationId::new_create(),
+        target_instance: None,
+        tenant: crate::testing::tenant(),
+        key: STOCK.to_owned(),
+        offered: None,
+        budget: std::time::Duration::from_secs(5),
+        lifecycle: crate::LifecyclePolicy::default(),
+        labels: Default::default(),
+        metadata: Default::default(),
+        restart_application: false,
+    };
+    node.engine().take(take()).unwrap();
+    assert_eq!(told("a take of running stock", 0), Some(false));
+    node.engine().build_frozen(stock()).unwrap();
+    assert_eq!(told("a build of frozen stock", 0), Some(false));
+    node.engine().run_chores();
+    node.engine().take(take()).unwrap();
+    assert_eq!(told("a take of frozen stock", 1), Some(true));
 }
 
 #[test]

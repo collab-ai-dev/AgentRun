@@ -15,7 +15,7 @@ use agentrun_cp_store::backend::{
     Access, Cond, Database, Horizon, Lock, ManualClock, Row, Select, Tx, Value as Cell,
 };
 use agentrun_cp_store::http::{self, AppState, Tokens};
-use agentrun_cp_store::logic::{artifacts, operations, toolkits};
+use agentrun_cp_store::logic::{Limits, artifacts, operations, toolkits};
 use agentrun_cp_store::schema::Table;
 use agentrun_cp_store::{CallBounds, Store};
 use agentrun_identity::{ArtifactId, ArtifactPurpose, NodeTag, OperationId, SandboxId, TenantId};
@@ -976,7 +976,8 @@ pub async fn made_by_a_publication(h: &Harness, owner: &str, n: u128) -> String 
         ..NodePublishStartup::default()
     });
     plan.template_publish = Some(publish);
-    h.write(|tx| operations::create(tx, &create, 100)).unwrap();
+    h.write(|tx| operations::create(tx, &create, &Limits::default()))
+        .unwrap();
     finish_checkpoint(h, &id, n).await;
     id
 }
@@ -1005,7 +1006,8 @@ pub async fn made_by_a_build(h: &Harness, owner: &str, template: &str, n: u128) 
     boot.registered.artifact_id = template.to_owned();
     request.workload.start = NodeStart::NodeBootRegistered(boot);
     plan.template_prepare_request = Some(request);
-    h.write(|tx| operations::create(tx, &create, 100)).unwrap();
+    h.write(|tx| operations::create(tx, &create, &Limits::default()))
+        .unwrap();
     finish_checkpoint(h, &id, n).await;
     id
 }

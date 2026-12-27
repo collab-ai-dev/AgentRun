@@ -31,6 +31,14 @@ pub enum FlowDecision {
     SandboxFlows,
     /// Refused past the sandbox's part, with the worker's common places taken.
     WorkerFlows,
+    /// Refused at the sandbox's own number of UDP tuples.
+    SandboxUdpTuples,
+    /// Refused past the sandbox's part of the UDP tuples, with the common ones taken.
+    WorkerUdpTuples,
+    /// Refused with every source port to the destination taken.
+    UdpPorts,
+    /// A DNS query dropped past the ones of its sandbox that wait.
+    SandboxDnsQueries,
     /// A datagram dropped because its session's mailbox is full.
     Capacity,
 }
@@ -56,6 +64,10 @@ pub struct EgressMetrics {
     pub admissions: Gauge,
     /// Flows open.
     pub flows_open: Gauge,
+    /// UDP tuples, open or cooling.
+    pub udp_tuples: Gauge,
+    /// The host's UDP ports that the worker holds.
+    pub udp_ports_leased: Gauge,
 }
 
 impl std::fmt::Debug for EgressMetrics {

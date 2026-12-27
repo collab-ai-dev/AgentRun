@@ -110,6 +110,42 @@ fn a_table_resolves_handles_and_refuses_a_stale_one() {
     assert_eq!(tables.list_root(&key(), Tree::Exports, 2, |_| 1).len(), 1);
 }
 
+/// An admission stated again adds to its table and never takes from it: a guest may hold any
+/// entry it was given mounted.
+#[test]
+fn a_table_stated_again_grows_and_never_shrinks() {
+    let mut tables = tables();
+    let first = entry(0, wire::ExportTree::Exports, "a", 1);
+    let second = entry(1, wire::ExportTree::Exports, "b", 2);
+    tables
+        .set_table(&key(), std::slice::from_ref(&first))
+        .unwrap();
+    let both = [first.clone(), second.clone()];
+    tables.restate_table(&key(), &both).unwrap();
+    assert_eq!(tables.table(&key()).len(), 2);
+    tables.restate_table(&key(), &both).unwrap();
+    for (what, lacking) in [
+        ("nothing", vec![]),
+        ("one entry fewer", vec![first.clone()]),
+        (
+            "another image at an entry's index",
+            vec![first.clone(), entry(1, wire::ExportTree::Exports, "b", 1)],
+        ),
+    ] {
+        let refused = tables.restate_table(&key(), &lacking).unwrap_err();
+        assert!(refused.contains("lacks the export entry"), "{refused}");
+        assert_eq!(tables.table(&key()).len(), 2, "{what}");
+    }
+    // One whose image the worker does not hold changes nothing either.
+    let absent = entry(2, wire::ExportTree::Exports, "c", 3);
+    assert!(
+        tables
+            .restate_table(&key(), &[first, second, absent])
+            .is_err()
+    );
+    assert_eq!(tables.table(&key()).len(), 2);
+}
+
 #[test]
 fn a_table_needs_its_images_distinct_names_and_at_most_24_entries() {
     let mut tables = tables();

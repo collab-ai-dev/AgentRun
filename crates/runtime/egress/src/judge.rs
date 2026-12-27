@@ -19,9 +19,9 @@ use agentrun_network_policy::{
 };
 use agentrun_node_channel::net::v1 as wire;
 
-use crate::admission::FlowRefusal;
 use crate::dns::{self, DnsRefusal, Query};
 use crate::http1::{HttpClaim, RequestHost};
+use crate::places::FlowRefusal;
 use crate::settings::WorkerSettings;
 use crate::tls::ClientHello;
 
@@ -214,8 +214,7 @@ impl Denial {
             Denial::Port => "port_mismatch",
             Denial::Resolution => "resolution_mismatch",
             Denial::Unrecognized => "unrecognized",
-            Denial::Flows(FlowRefusal::SandboxFlows) => "sandbox_flows",
-            Denial::Flows(FlowRefusal::WorkerFlows) => "worker_flows",
+            Denial::Flows(refusal) => refusal.as_str(),
             Denial::Protocol(reason) => reason,
             Denial::NodeAddress => "node_address",
         }

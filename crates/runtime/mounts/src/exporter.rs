@@ -29,9 +29,9 @@ use snafu::ResultExt;
 
 use crate::declaration::{CachePreset, MAX_SOCKET_PATH_BYTES};
 use crate::error::{
-    ConflictSnafu, DescriptionSnafu, EndpointSnafu, IoSnafu, Result, SocketPathSnafu, TimeoutSnafu,
+    DescriptionSnafu, EndpointSnafu, IoSnafu, MisplacedSnafu, Result, SocketPathSnafu, TimeoutSnafu,
 };
-use crate::provider::{AcquireDisposition, AcquireRequest, Health, Provider, wrong_kind};
+use crate::provider::{AcquireDisposition, AcquireRequest, Health, Provider, Release, wrong_kind};
 use crate::session::{Endpoint, SessionIdentity, SessionRecord, prove_socket};
 
 /// The longest an acquire waits for the daemon's socket, within the sandbox's budget.
@@ -268,7 +268,7 @@ impl Exporter {
             return Ok(endpoint);
         }
         if self.taken_by_another(session) {
-            return ConflictSnafu {
+            return MisplacedSnafu {
                 what: session.to_string(),
                 reason: "another session's daemon holds the files of the exporter's name",
             }
@@ -276,7 +276,7 @@ impl Exporter {
         }
         self.stop(session)?;
         if !cfg!(target_os = "linux") {
-            return crate::error::unsupported(
+            return crate::error::node_infeasible(
                 "an exporter",
                 "a node-owned virtiofsd runs on Linux alone",
             );
@@ -374,7 +374,7 @@ impl Provider for Exporter {
         let (access, cache) = Exporter::identity(request.session)?;
         let Some(Endpoint::Directory { path }) = request.inner else {
             return Err(BoxError::new(
-                ConflictSnafu {
+                MisplacedSnafu {
                     what: request.session.id.to_string(),
                     reason: "an exporter stands on a directory session's endpoint",
                 }
@@ -422,9 +422,14 @@ impl Provider for Exporter {
         self.acquire(request)
     }
 
-    fn release(&self, session: &SessionRecord) -> std::result::Result<(), BoxError> {
+    fn release(
+        &self,
+        session: &SessionRecord,
+        _deadline: Instant,
+    ) -> std::result::Result<Release, BoxError> {
         Exporter::identity(session)?;
-        self.stop(&session.id).map_err(BoxError::new)
+        self.stop(&session.id).map_err(BoxError::new)?;
+        Ok(Release::Done)
     }
 }
 

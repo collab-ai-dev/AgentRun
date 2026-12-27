@@ -1,7 +1,7 @@
 use std::sync::atomic::Ordering;
 
 use super::*;
-use crate::client::{Client, probe};
+use crate::client::{Client, Stopped, probe};
 use crate::fake_s3::FakeS3;
 use crate::protocol::StoreSpec;
 use crate::test_nfs::Nfs;
@@ -10,6 +10,18 @@ struct Running {
     runtime: tokio::runtime::Runtime,
     shutdown: CancellationToken,
     client: Client,
+}
+
+/// The operation of every start but a later one's.
+const OPERATION: &str = "op-1";
+
+/// A stop by the operation of [`start_of`]'s starts.
+fn stop(client: &Client, name: &str) -> Result<Stopped> {
+    client.stop(&session(name), OPERATION, within(10))
+}
+
+fn within(secs: u64) -> std::time::Instant {
+    std::time::Instant::now() + Duration::from_secs(secs)
 }
 
 fn run_daemon(dir: &Path) -> Running {
@@ -39,6 +51,7 @@ fn run_daemon(dir: &Path) -> Running {
 fn start_of(s3: &FakeS3, session: &str) -> StartSession {
     StartSession {
         session: SessionName::parse(session).unwrap(),
+        operation: OPERATION.into(),
         store: StoreSpec {
             endpoint: s3.endpoint(),
             region: None,
@@ -103,8 +116,9 @@ fn a_refused_credential_is_never_echoed() {
     let error = daemon
         .client
         .start(start, Duration::from_secs(10))
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
+    assert_eq!(error.fault(), Fault::Request, "{error}");
+    let error = error.to_string();
     assert!(
         !error.contains("AKWRONGWRONG") && !error.contains("very-secret-value"),
         "{error}"
@@ -137,8 +151,7 @@ fn a_stop_sends_every_write_then_forgets_the_session() {
     let file = nfs.create(&root, "note.txt").unwrap();
     nfs.write(&file, 0, b"to the store at the stop").unwrap();
     assert_eq!(s3.get("p/note.txt"), None, "a write waits its quiet spell");
-    let uploaded = daemon.client.stop(&session("prov-c")).unwrap();
-    assert_eq!(uploaded, 1);
+    assert_eq!(stop(&daemon.client, "prov-c").unwrap(), Stopped::Sent(1));
     assert_eq!(s3.get("p/note.txt").unwrap(), b"to the store at the stop");
     assert!(!dir.path().join("sessions/prov-c.json").exists());
     assert!(!dir.path().join("cache/prov-c").exists());
@@ -148,7 +161,7 @@ fn a_stop_sends_every_write_then_forgets_the_session() {
     );
     assert!(!probe(port, Duration::from_millis(500)));
     // A stop again finds nothing to do.
-    assert_eq!(daemon.client.stop(&session("prov-c")).unwrap(), 0);
+    assert_eq!(stop(&daemon.client, "prov-c").unwrap(), Stopped::Sent(0));
     daemon.shutdown.cancel();
 }
 
@@ -166,14 +179,107 @@ fn a_stop_that_cannot_upload_holds_the_session_for_the_next_stop() {
     let file = nfs.create(&root, "late.txt").unwrap();
     nfs.write(&file, 0, b"late").unwrap();
     s3.down.store(true, Ordering::SeqCst);
-    assert!(daemon.client.stop(&session("prov-d")).is_err());
+    let error = stop(&daemon.client, "prov-d").unwrap_err();
+    assert_eq!(error.fault(), Fault::Host, "{error}");
     assert_eq!(
         daemon.client.status(&session("prov-d")).unwrap(),
         SessionState::Stopped { pending: 1 }
     );
     s3.down.store(false, Ordering::SeqCst);
-    assert_eq!(daemon.client.stop(&session("prov-d")).unwrap(), 1);
+    assert_eq!(stop(&daemon.client, "prov-d").unwrap(), Stopped::Sent(1));
     assert_eq!(s3.get("p/late.txt").unwrap(), b"late");
+    daemon.shutdown.cancel();
+}
+
+#[test]
+fn a_stop_of_an_earlier_start_ends_nothing() {
+    let s3 = FakeS3::start("vol", "AKDAEMON6");
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = run_daemon(dir.path());
+    let client = &daemon.client;
+    client
+        .start(start_of(&s3, "prov-f"), Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(stop(client, "prov-f").unwrap(), Stopped::Sent(0));
+    // The same volume, mounted again by the same sandbox: the session has the same name.
+    let mut later = start_of(&s3, "prov-f");
+    later.operation = "op-2".into();
+    let (port, _) = client.start(later, Duration::from_secs(10)).unwrap();
+    let mut nfs = Nfs::connect(port);
+    let root = nfs.mount_root();
+    let file = nfs.create(&root, "later.txt").unwrap();
+    nfs.write(&file, 0, b"of the later mount").unwrap();
+    let error = stop(client, "prov-f").unwrap_err();
+    assert!(error.to_string().contains("a later start"), "{error}");
+    assert_eq!(
+        nfs.read(&file, 0, 100).unwrap(),
+        b"of the later mount",
+        "the later mount still serves what it holds"
+    );
+    // A start whose answer was lost, sent again under another operation, is ended by either.
+    let mut again = start_of(&s3, "prov-f");
+    again.operation = "op-3".into();
+    assert_eq!(
+        client.start(again, Duration::from_secs(10)).unwrap().0,
+        port
+    );
+    assert_eq!(
+        client.stop(&session("prov-f"), "op-2", within(10)).unwrap(),
+        Stopped::Sent(1)
+    );
+    assert_eq!(s3.get("p/later.txt").unwrap(), b"of the later mount");
+    daemon.shutdown.cancel();
+}
+
+#[test]
+fn a_stop_ends_by_its_deadline_and_the_daemon_goes_on_with_it() {
+    let s3 = FakeS3::start("vol", "AKDAEMON7");
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = run_daemon(dir.path());
+    let client = &daemon.client;
+    let (port, _) = client
+        .start(start_of(&s3, "prov-g"), Duration::from_secs(10))
+        .unwrap();
+    let mut nfs = Nfs::connect(port);
+    let root = nfs.mount_root();
+    let file = nfs.create(&root, "slow.txt").unwrap();
+    nfs.write(&file, 0, b"slow").unwrap();
+    s3.first_byte_ms.store(1_500, Ordering::SeqCst);
+    let asked = std::time::Instant::now();
+    let bound = asked + Duration::from_millis(300);
+    assert!(client.stop(&session("prov-g"), OPERATION, bound).is_err());
+    assert!(
+        asked.elapsed() < Duration::from_millis(1_200),
+        "the call ended {:?} after it began",
+        asked.elapsed()
+    );
+    // The next stop waits for the first one and finds nothing left.
+    assert_eq!(stop(client, "prov-g").unwrap(), Stopped::Sent(0));
+    assert_eq!(s3.get("p/slow.txt").unwrap(), b"slow");
+    daemon.shutdown.cancel();
+}
+
+#[test]
+fn a_stop_whose_changes_the_store_refuses_says_whose_the_fault_is() {
+    let s3 = FakeS3::start("vol", "AKDAEMON8");
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = run_daemon(dir.path());
+    let client = &daemon.client;
+    let (port, _) = client
+        .start(start_of(&s3, "prov-h"), Duration::from_secs(10))
+        .unwrap();
+    let mut nfs = Nfs::connect(port);
+    let root = nfs.mount_root();
+    let file = nfs.create(&root, "kept.txt").unwrap();
+    nfs.write(&file, 0, b"kept").unwrap();
+    s3.revoked.store(true, Ordering::SeqCst);
+    let error = stop(client, "prov-h").unwrap_err();
+    assert_eq!(error.fault(), Fault::Request, "{error}");
+    assert_eq!(
+        client.status(&session("prov-h")).unwrap(),
+        SessionState::Stopped { pending: 1 },
+        "the change stays on the disk"
+    );
     daemon.shutdown.cancel();
 }
 
@@ -202,7 +308,7 @@ fn a_daemon_that_died_leaves_its_sessions_for_the_next_one_to_adopt() {
         SessionState::Stopped { pending: 1 }
     );
     // A stop cannot send what it owes without the credential.
-    assert!(second.client.stop(&session("prov-e")).is_err());
+    assert_eq!(stop(&second.client, "prov-e").unwrap(), Stopped::Owes(1));
     // The node's next acquire starts it again: the cache is adopted, on the same port.
     let (again, adopted) = second
         .client
@@ -217,7 +323,7 @@ fn a_daemon_that_died_leaves_its_sessions_for_the_next_one_to_adopt() {
         nfs.read(&file, 0, 100).unwrap(),
         b"held when the daemon died"
     );
-    assert_eq!(second.client.stop(&session("prov-e")).unwrap(), 1);
+    assert_eq!(stop(&second.client, "prov-e").unwrap(), Stopped::Sent(1));
     assert_eq!(
         s3.get("p/survivor.txt").unwrap(),
         b"held when the daemon died"

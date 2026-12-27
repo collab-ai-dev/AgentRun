@@ -13,27 +13,32 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_domain::SandboxClass;
+use agentrun_error::{BoxError, Disposition};
 use agentrun_identity::{
     BackendId, ExecutionId, InstanceId, OperationId, SandboxId, TenantId, Uuid,
 };
 use agentrun_launch::{GateEntry, PressureLevel, Refusal, StartKind as PlanStart};
 use agentrun_node_store::{
-    LifecycleRecord, NodeState, OperationDraft, OperationPhase, SandboxEntry, ServedFrom, WriterUse,
+    LifecycleRecord, NodeState, OperationDraft, OperationKind, OperationPhase, SandboxEntry,
+    ServedFrom, WriterUse,
 };
 use agentrun_vmm_driver::Driver;
 use serde::{Deserialize, Serialize};
-use snafu::ResultExt;
+use snafu::{IntoError, ResultExt};
 
 use crate::engine::{
-    Access, Core, Engine, OperationRequest, Pick, RestorePlace, StartGuard, StockClaim, advance,
-    applied, begin, decode, next_generation, section,
+    Access, Core, Engine, ErrorRecord, OperationRequest, Pick, RestorePlace, StartGuard,
+    StockClaim, advance, applied, begin, decode, failed, next_generation, replay, section,
 };
-use crate::entry::admit::{admission_of, close_admission, network_section, open_admission};
+use crate::entry::admit::{
+    admission_of, await_served, close_admission, network_section, open_admission,
+};
 use crate::entry::resume::settle_failed_restore;
 use crate::entry::{
-    CreateOutcome, CreateRequest, LifecyclePolicy, StartOptions, end_run, running_deadline,
+    CreateOutcome, CreateRequest, EndRecord, LifecyclePolicy, StartOptions, end_run, end_run_as,
+    running_deadline,
 };
-use crate::error::{EngineError, Result, StaleInstanceSnafu, StoreSnafu};
+use crate::error::{EngineError, Result, StaleInstanceSnafu, StoreSnafu, TakeFailedSnafu};
 use crate::kp;
 use crate::metrics::{METRICS, NoWarmReason, OperationLabel, PhaseLabel, Timeline};
 use crate::restore::{RestoreFailure, RestoreInput, describe, guest_failure, restore_vm};
@@ -51,6 +56,11 @@ enum TakeFailure {
     Destroy(EngineError),
     /// The row was settled where it stands (quarantined): the index forgets it.
     Settled(EngineError),
+}
+
+/// The answer to a take whose stock is gone with it.
+fn take_failed(sandbox: SandboxId, ended: bool, error: EngineError) -> EngineError {
+    TakeFailedSnafu { sandbox, ended }.into_error(BoxError::new(error))
 }
 
 /// Counts a take that found no warm stock to serve it.
@@ -392,8 +402,8 @@ impl<D: Driver + 'static> Engine<D> {
             return Err(EngineError::recovering("its inventory"));
         }
         let operation = request.operation_id;
-        // Step 2: a take already committed answers the sandbox it took; a second delivery in
-        // flight is refused, retryably.
+        // Step 2: a take already committed answers the sandbox it took, and one that lost its
+        // stock its failure; a second delivery in flight is refused, retryably.
         if let Some(entry) = self.taken_by(&operation)? {
             return Ok(CreateOutcome {
                 sandbox: self.view(entry),
@@ -414,6 +424,8 @@ impl<D: Driver + 'static> Engine<D> {
                 replayed: true,
             });
         }
+        // One that failed and lost its stock answers that again: it picks no other.
+        self.not_failed(&operation)?;
         // Step 3: validation; a request no stock satisfies costs nothing.
         if request.budget.is_zero() {
             return Err(EngineError::invalid("a take's budget is above 0"));
@@ -524,13 +536,13 @@ impl<D: Driver + 'static> Engine<D> {
             Err(TakeFailure::Destroy(error)) => {
                 METRICS.warm_take_failures_total.inc();
                 let current = core.row(&sandbox).unwrap_or(entry);
-                self.destroy_stock(&current, &operation, "take_failed");
-                Err(error)
+                let ended = self.destroy_stock(&current, &operation, "take_failed", Some(&error));
+                Err(take_failed(sandbox, ended, error))
             }
             Err(TakeFailure::Settled(error)) => {
                 METRICS.warm_take_failures_total.inc();
                 core.stock.remove(&sandbox);
-                Err(error)
+                Err(take_failed(sandbox, false, error))
             }
         }
     }
@@ -644,6 +656,11 @@ impl<D: Driver + 'static> Engine<D> {
         let Some(target) = core.target(entry, backend, generation) else {
             return Err(destroy(EngineError::invalid("stock names no execution")));
         };
+        let toolkit_mounts = options.toolkits.guest_mounts();
+        // What the guest mounts through its network's listeners waits for them.
+        if !mounted.guest.is_empty() || !toolkit_mounts.is_empty() {
+            await_served(core, &operation, sandbox, deadline).map_err(destroy)?;
+        }
         if !mounted.guest.is_empty() {
             core.guest
                 .mount_live(&target, &mounted.guest, deadline)
@@ -657,7 +674,6 @@ impl<D: Driver + 'static> Engine<D> {
             })?;
         }
         // The toolkit mounts after the live mounts, then the export path's placeholder.
-        let toolkit_mounts = options.toolkits.guest_mounts();
         if !toolkit_mounts.is_empty() {
             core.guest
                 .mount_toolkits(
@@ -975,6 +991,8 @@ impl<D: Driver + 'static> Engine<D> {
         let directory = std::path::PathBuf::from(&snapshot.directory);
         let _place = RestorePlace::enter(&core.restore_gate, GateEntry::Take)
             .map_err(|refusal| give_back(EngineError::refused(refusal)))?;
+        // The refills make way for a take that starts a VM.
+        let _hot = crate::entry::HotWork::begin(core);
         let generation = next_generation(entry.record.execution_generation).map_err(give_back)?;
         let journal = begin(
             operation,
@@ -1074,18 +1092,100 @@ impl<D: Driver + 'static> Engine<D> {
         committed
     }
 
-    /// Ends stock a take, a probe or a kill claimed; a failure leaves it to the sweep.
+    /// Ends stock a take, a probe or a kill claimed; answers whether it ended. One whose end is
+    /// not proven holds the node's memory still and is quarantined, since nothing looks for it
+    /// among the stock again. `take` is the failure of the take that ends it, recorded under the
+    /// take's operation in the same transaction.
     fn destroy_stock(
         &self,
-        entry: &std::sync::Arc<SandboxEntry>,
+        entry: &Arc<SandboxEntry>,
         operation: &OperationId,
         reason: &str,
-    ) {
+        take: Option<&EngineError>,
+    ) -> bool {
+        self.try_destroy_stock(entry, operation, reason, take)
+            .is_ok()
+    }
+
+    /// [`Engine::destroy_stock`], answering why the stock did not end.
+    fn try_destroy_stock(
+        &self,
+        entry: &Arc<SandboxEntry>,
+        operation: &OperationId,
+        reason: &str,
+        take: Option<&EngineError>,
+    ) -> Result<()> {
         let core = &self.core;
-        core.stock.remove(&entry.sandbox_id);
-        if let Err(error) = end_run(core, entry, operation, None, Some(reason), false) {
-            tracing::error!(sandbox = %entry.sandbox_id, %error, "stock was not destroyed");
+        let sandbox = entry.sandbox_id;
+        core.stock.remove(&sandbox);
+        let take = take
+            .map(|error| {
+                let draft = begin(*operation, sandbox, &OperationRequest::Take, None)?;
+                Ok::<_, EngineError>((draft, ErrorRecord::of(error)))
+            })
+            .transpose()?;
+        let record = take
+            .as_ref()
+            .map(|(draft, error)| EndRecord::Failed(draft, error));
+        let Err(error) = end_run_as(core, entry, operation, record, Some(reason), false, None)
+        else {
+            return Ok(());
+        };
+        tracing::error!(%sandbox, reason, %error, "stock did not end: quarantined");
+        let mut quarantined = core.row(&sandbox).unwrap_or(Arc::clone(entry)).to_draft();
+        quarantined.state = NodeState::Quarantined;
+        quarantined.updated_at_ms = core.now_ms();
+        quarantined.record.end_reason = Some(format!(
+            "{reason}, and its end is in doubt: {}",
+            crate::error::with_causes(&error)
+        ));
+        let committed = take
+            .as_ref()
+            .map(|(draft, error)| failed(draft, Disposition::NotApplied, error, core.now_ms()))
+            .transpose()
+            .and_then(|record| {
+                core.commit(
+                    operation,
+                    WriterUse::Step,
+                    sandbox,
+                    Some(quarantined),
+                    record.as_slice(),
+                    None,
+                )
+            });
+        if let Err(error) = committed {
+            tracing::error!(%sandbox, %error, "stock that did not end was not quarantined");
         }
+        Err(error)
+    }
+
+    /// Refuses a take of `operation` that failed before and lost its stock, with the failure it
+    /// answered then.
+    fn not_failed(&self, operation: &OperationId) -> Result<()> {
+        for shard in self.core.store.shards() {
+            let Some(entry) = shard.journal().get(operation).context(StoreSnafu)? else {
+                continue;
+            };
+            // A take of frozen stock records its restore: one in doubt lost its stock, any other
+            // failure gave it back.
+            let lost = entry.record.kind == OperationKind::Take
+                || entry.record.disposition == Some(Disposition::Indeterminate);
+            let answer = replay(&entry);
+            if entry.in_flight() {
+                return answer.map(|_| ());
+            }
+            if let Err(error) = answer
+                && lost
+            {
+                let sandbox = entry.record.sandbox_id;
+                let ended = self
+                    .core
+                    .row(&sandbox)
+                    .is_none_or(|row| row.state == NodeState::Ended);
+                return Err(take_failed(sandbox, ended, error));
+            }
+        }
+        Ok(())
     }
 
     /// Whether the operation was cancelled here: its cancel is kept under the sandbox a create
@@ -1150,9 +1250,7 @@ impl<D: Driver + 'static> Engine<D> {
             core.stock.remove(&sandbox);
             return Ok(WarmKillOutcome::NotFound);
         };
-        let operation = OperationId::new_create();
-        core.stock.remove(&sandbox);
-        end_run(core, &entry, &operation, None, Some("warm_retired"), false)?;
+        self.try_destroy_stock(&entry, &OperationId::new_create(), "warm_retired", None)?;
         Ok(WarmKillOutcome::Ended)
     }
 
@@ -1191,10 +1289,14 @@ impl<D: Driver + 'static> Engine<D> {
                 continue;
             };
             let operation = OperationId::new_create();
+            let mut destroy = |reason: &str| {
+                if self.destroy_stock(&entry, &operation, reason, None) {
+                    report.destroyed += 1;
+                    METRICS.warm_probe_destroyed_total.inc();
+                }
+            };
             if high {
-                self.destroy_stock(&entry, &operation, "warm_pressure");
-                report.destroyed += 1;
-                METRICS.warm_probe_destroyed_total.inc();
+                destroy("warm_pressure");
                 continue;
             }
             let answered = core.live.filed(&sandbox).and_then(|(backend, generation)| {
@@ -1209,15 +1311,9 @@ impl<D: Driver + 'static> Engine<D> {
                 }
                 Some(Err(error)) => {
                     tracing::warn!(%sandbox, %error, "a guest of stock failed its probe");
-                    self.destroy_stock(&entry, &operation, "warm_probe_failed");
-                    report.destroyed += 1;
-                    METRICS.warm_probe_destroyed_total.inc();
+                    destroy("warm_probe_failed");
                 }
-                None => {
-                    self.destroy_stock(&entry, &operation, "warm_probe_failed");
-                    report.destroyed += 1;
-                    METRICS.warm_probe_destroyed_total.inc();
-                }
+                None => destroy("warm_probe_failed"),
             }
         }
         report

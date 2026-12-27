@@ -24,7 +24,7 @@ use crate::declaration::{MountSet, ScratchFs, ScratchSpec};
 use crate::error::{
     DescriptionSnafu, IoSnafu, NodeInfeasibleSnafu, Result, ScratchBaseSnafu, invalid, unsupported,
 };
-use crate::provider::{AcquireDisposition, AcquireRequest, Health, Provider, wrong_kind};
+use crate::provider::{AcquireDisposition, AcquireRequest, Health, Provider, Release, wrong_kind};
 use crate::session::{Endpoint, SessionIdentity, SessionRecord, prove_scratch_base};
 
 /// One GiB: admission rounds a scratch disk up to whole GiB.
@@ -432,8 +432,12 @@ impl Provider for ScratchBases {
     }
 
     /// The base stays: the disk guard evicts it once unused.
-    fn release(&self, _session: &SessionRecord) -> std::result::Result<(), BoxError> {
-        Ok(())
+    fn release(
+        &self,
+        _session: &SessionRecord,
+        _deadline: Instant,
+    ) -> std::result::Result<Release, BoxError> {
+        Ok(Release::Done)
     }
 }
 

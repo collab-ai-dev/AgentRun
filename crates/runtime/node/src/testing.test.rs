@@ -161,6 +161,8 @@ struct HostState {
     boot_lines: Vec<agentrun_vmm_driver::BootLine>,
     /// Hot work: begun, ended, and the most at once.
     hot_work: (u64, u64, u64),
+    /// Of each create and each restore asked, in order: whether hot work ran.
+    starts_hot: Vec<bool>,
     /// The slot tokens of the jailed processes the stock holds, oldest first.
     pooled: Vec<u64>,
     /// The pooled processes a start claimed: each one's slot token and backend ID.
@@ -353,6 +355,17 @@ impl FakeHost {
     /// Hot work so far: begun, ended, and the most at once.
     pub fn hot_work(&self) -> (u64, u64, u64) {
         self.state.lock().hot_work
+    }
+
+    /// Of each VM asked to start so far, in order: whether hot work ran then.
+    pub fn starts_hot(&self) -> Vec<bool> {
+        self.state.lock().starts_hot.clone()
+    }
+
+    fn note_start(&self) {
+        let mut state = self.state.lock();
+        let hot = state.hot_work.0 > state.hot_work.1;
+        state.starts_hot.push(hot);
     }
 
     /// The line each create was given after its layout's words, in order.
@@ -870,6 +883,7 @@ impl Driver for FakeDriver {
         request: DriverCreate<'_>,
     ) -> agentrun_vmm_driver::Result<FakeVm> {
         self.call("create");
+        self.host.note_start();
         self.host.state.lock().boot_lines.push(request.boot_line);
         if request.start.description.spec().cpu_template != self.templates.lock().pinned {
             return Err(DriverError::unsupported("create", "another CPU template"));
@@ -906,6 +920,7 @@ impl Driver for FakeDriver {
         request: RestoreRequest<'_>,
     ) -> agentrun_vmm_driver::Result<FakeVm> {
         self.call("restore");
+        self.host.note_start();
         if matches!(
             request.memory,
             agentrun_vmm_driver::MemorySource::Device { .. }
@@ -1583,6 +1598,10 @@ pub struct Script {
     pub disqualify: Vec<SandboxId>,
     /// Every live mount a guest mounted: the sandbox and the mount's gateway port.
     pub mounted: Vec<(SandboxId, u16)>,
+    /// Every ask for live mounts of servers that replaced others: the sandbox and its key.
+    pub replaced: Vec<(SandboxId, String)>,
+    /// How many of the next asks for live mounts each guest fails.
+    pub fail_mounts: BTreeMap<SandboxId, u32>,
     /// Every strict unmount a guest was asked before a capture: the sandbox and the names.
     pub unmounted: Vec<(SandboxId, Vec<String>)>,
     /// Guests whose live mounts a process holds: their strict unmount refuses.
@@ -1634,6 +1653,8 @@ pub struct Script {
     pub drains: Vec<(SandboxId, Option<u64>)>,
     /// Every application a boot launched: the sandbox and its argv.
     pub launched: Vec<(SandboxId, Vec<String>)>,
+    /// How many live mounts the guests had mounted when a boot launched an application.
+    pub mounted_at_launch: Vec<(SandboxId, usize)>,
     /// The map each guest held when a boot launched its application.
     pub launch_environments: Vec<(SandboxId, BTreeMap<String, String>)>,
     /// Applications whose readiness probe never passes, by the first argument of their argv.
@@ -2176,10 +2197,32 @@ impl GuestAgent for FakeGuest {
         _deadline: Instant,
     ) -> Result<(), GuestError> {
         let mut script = self.script.lock();
+        if let Some(left) = script.fail_mounts.get_mut(&target.sandbox_id)
+            && *left > 0
+        {
+            *left -= 1;
+            return Err(GuestError::Unanswered {
+                reason: "the volume's server does not answer".to_owned(),
+            });
+        }
         for mount in mounts {
             script.mounted.push((target.sandbox_id, mount.gateway_port));
         }
         Ok(())
+    }
+
+    fn mount_live_of_new_servers(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        mounts: &[agentrun_mounts::live::GuestLiveMount],
+        deadline: Instant,
+    ) -> Result<(), GuestError> {
+        self.script
+            .lock()
+            .replaced
+            .push((target.sandbox_id, key.to_owned()));
+        self.mount_live(target, mounts, deadline)
     }
 
     fn unmount_live(
@@ -2509,6 +2552,8 @@ impl GuestAgent for FakeGuest {
             .map(|(_, _, map)| map.clone())
             .unwrap_or_default();
         script.launch_environments.push((target.sandbox_id, held));
+        let mounted = script.mounted.len();
+        script.mounted_at_launch.push((target.sandbox_id, mounted));
         script
             .applications
             .insert(target.sandbox_id, (1, "running".to_owned()));
@@ -2817,6 +2862,15 @@ pub struct FakeNetwork {
     pub refuse_exports: std::sync::atomic::AtomicBool,
     /// Whether the kernel refuses an admission's binding or gates.
     pub refuse_admit: std::sync::atomic::AtomicBool,
+    /// Why no admission is served, while it is set.
+    pub unserved: Mutex<Option<String>>,
+    /// The guest whose mounts are counted at each wait for a served admission.
+    pub watched: std::sync::OnceLock<Arc<FakeGuest>>,
+    /// Every wait for a served admission: the sandbox, and the live and toolkit mounts any
+    /// guest had been asked for by then.
+    pub awaited: Mutex<Vec<(SandboxId, usize)>>,
+    /// Whether a started VM's network is not handed over.
+    pub refuse_hand_over: std::sync::atomic::AtomicBool,
     /// Whether the kernel refuses an admission's cut.
     pub refuse_cut: std::sync::atomic::AtomicBool,
     /// UDP sockets of the retiring epoch their holders keep: each fails the epoch's proof.
@@ -2845,6 +2899,8 @@ pub struct FakeNetwork {
     pub lends_slots: std::sync::atomic::AtomicBool,
     /// Whether every slot of an earlier process was lost with it.
     pub lost_slots: std::sync::atomic::AtomicBool,
+    /// The starts told of: begun and ended.
+    pub starts: Mutex<(u64, u64)>,
 }
 
 impl FakeNetwork {
@@ -2856,6 +2912,15 @@ impl FakeNetwork {
             .filter(|admission| admission.sandbox == sandbox)
             .cloned()
             .collect()
+    }
+}
+
+impl FakeGuest {
+    /// The live and toolkit mounts the guests were asked for so far.
+    pub fn mounts_asked(&self) -> usize {
+        let script = self.script.lock();
+        let again: usize = script.mounted_again.iter().map(|(_, live, _)| live).sum();
+        script.mounted.len() + script.toolkits.len() + again
     }
 }
 
@@ -2914,6 +2979,14 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
         is_there.then(|| std::net::IpAddr::from([169, 254, 0, 1]))
     }
 
+    fn start_began(&self) {
+        self.starts.lock().0 += 1;
+    }
+
+    fn start_ended(&self) {
+        self.starts.lock().1 += 1;
+    }
+
     fn take_pooled(&self, sandbox: SandboxId, generation: u64, token: u64) -> bool {
         if self.refuse_pooled.load(Ordering::SeqCst) {
             return false;
@@ -2944,7 +3017,23 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
         Ok(())
     }
 
+    fn await_served(
+        &self,
+        admission: &crate::subsystems::EgressAdmission,
+        _deadline: Instant,
+    ) -> Result<(), String> {
+        let asked = self.watched.get().map_or(0, |guest| guest.mounts_asked());
+        self.awaited.lock().push((admission.sandbox, asked));
+        match self.unserved.lock().clone() {
+            Some(reason) => Err(reason),
+            None => Ok(()),
+        }
+    }
+
     fn hand_over(&self, sandbox: SandboxId) -> Result<(), BoxError> {
+        if self.refuse_hand_over.load(Ordering::SeqCst) {
+            return Err(host_failure("the link is gone"));
+        }
         self.held.lock().remove(&sandbox);
         Ok(())
     }
@@ -5048,10 +5137,17 @@ impl FakeNode {
     }
 }
 
+/// A plane's failure that is the host's and says no more than `reason`.
+pub fn host_failure(reason: &str) -> BoxError {
+    BoxError::new(crate::EngineError::ambiguous(reason))
+}
+
 /// A live mount provider whose servers are ports of the node's loopback.
 #[derive(Debug, Default)]
 pub struct FakeLiveProvider {
     ports: AtomicU64,
+    /// What the next acquires fail with, first first.
+    pub failures: Mutex<VecDeque<BoxError>>,
 }
 
 impl agentrun_mounts::Provider for FakeLiveProvider {
@@ -5059,6 +5155,9 @@ impl agentrun_mounts::Provider for FakeLiveProvider {
         &self,
         _request: &agentrun_mounts::provider::AcquireRequest<'_>,
     ) -> Result<agentrun_mounts::Endpoint, BoxError> {
+        if let Some(error) = self.failures.lock().pop_front() {
+            return Err(error);
+        }
         let port = 20_000 + self.ports.fetch_add(1, Ordering::SeqCst);
         Ok(agentrun_mounts::Endpoint::NfsServer {
             port: u16::try_from(port).unwrap(),
@@ -5091,8 +5190,12 @@ impl agentrun_mounts::Provider for FakeLiveProvider {
         self.acquire(request)
     }
 
-    fn release(&self, _session: &agentrun_mounts::SessionRecord) -> Result<(), BoxError> {
-        Ok(())
+    fn release(
+        &self,
+        _session: &agentrun_mounts::SessionRecord,
+        _deadline: Instant,
+    ) -> Result<agentrun_mounts::provider::Release, BoxError> {
+        Ok(agentrun_mounts::provider::Release::Done)
     }
 }
 
@@ -5114,6 +5217,15 @@ pub const LIVE_PROVIDER: &str = "s3";
 
 /// A mount plane over an in-memory ledger whose live provider `s3` serves at most `max` mounts.
 pub fn live_mounts(dir: &Path, max: u32) -> Arc<crate::subsystems::PlaneMounts> {
+    live_mounts_of(dir, max, Arc::new(FakeLiveProvider::default()))
+}
+
+/// [`live_mounts`] whose live provider is `provider`.
+pub fn live_mounts_of(
+    dir: &Path,
+    max: u32,
+    provider: Arc<FakeLiveProvider>,
+) -> Arc<crate::subsystems::PlaneMounts> {
     let host = |name: &str| HostPath::from_path(&dir.join(name)).unwrap();
     let providers = agentrun_mounts::Providers::new(Arc::new(agentrun_mounts::ScratchBases::new(
         host("scratch-bases"),
@@ -5126,7 +5238,7 @@ pub fn live_mounts(dir: &Path, max: u32) -> Arc<crate::subsystems::PlaneMounts> 
             max_mounts: max,
             node_local: false,
         },
-        Arc::new(FakeLiveProvider::default()),
+        provider,
     );
     // Live mounts are served over the native network, which the node's backend runs.
     let mut matrix = CapabilityMatrix::simulated();
@@ -5181,8 +5293,12 @@ impl agentrun_mounts::Provider for OneSocket {
         self.acquire(request)
     }
 
-    fn release(&self, _session: &agentrun_mounts::SessionRecord) -> Result<(), BoxError> {
-        Ok(())
+    fn release(
+        &self,
+        _session: &agentrun_mounts::SessionRecord,
+        _deadline: Instant,
+    ) -> Result<agentrun_mounts::provider::Release, BoxError> {
+        Ok(agentrun_mounts::provider::Release::Done)
     }
 }
 
@@ -5231,6 +5347,26 @@ pub fn shared_directory(dir: &Path) -> agentrun_mounts::Declaration {
 
 /// A live mount `name` at `path` of the volume `volume` of provider `s3`.
 pub fn live_mount(name: &str, path: &str, volume: &str) -> agentrun_mounts::Declaration {
+    live_mount_of(name, path, volume, None)
+}
+
+/// [`live_mount`] whose credential is `secret`.
+pub fn live_mount_with_secret(
+    name: &str,
+    path: &str,
+    volume: &str,
+    secret: &str,
+) -> agentrun_mounts::Declaration {
+    let secret = agentrun_mounts::declaration::SecretRef::parse(secret).unwrap();
+    live_mount_of(name, path, volume, Some(secret))
+}
+
+fn live_mount_of(
+    name: &str,
+    path: &str,
+    volume: &str,
+    secret_ref: Option<agentrun_mounts::declaration::SecretRef>,
+) -> agentrun_mounts::Declaration {
     agentrun_mounts::Declaration::new(agentrun_mounts::DeclarationFields {
         name: agentrun_mounts::MountName::parse(name).unwrap(),
         guest_path: agentrun_domain::GuestPath::parse(path).unwrap(),
@@ -5238,7 +5374,7 @@ pub fn live_mount(name: &str, path: &str, volume: &str) -> agentrun_mounts::Decl
             provider: agentrun_domain::ProviderName::parse(LIVE_PROVIDER).unwrap(),
             volume: agentrun_domain::Volume::parse(volume).unwrap(),
             subpath: None,
-            secret_ref: None,
+            secret_ref,
             access: agentrun_domain::MountAccess::SharedWrite,
         }),
         snapshot_policy: agentrun_mounts::declaration::SnapshotPolicy::Excluded,

@@ -3,6 +3,7 @@ use super::*;
 fn start() -> StartSession {
     StartSession {
         session: SessionName::parse("prov-0a1b").unwrap(),
+        operation: "op-1".into(),
         store: StoreSpec {
             endpoint: "http://127.0.0.1:9000".into(),
             region: None,
@@ -78,11 +79,30 @@ fn states_and_answers_read_back() {
         Response::Status(SessionState::Stopped { pending: 2 }),
         Response::Status(SessionState::Absent),
         Response::Stopped { uploaded: 3 },
+        Response::Owes { changes: 4 },
         Response::Error {
             message: "no".into(),
+            fault: Fault::Request,
         },
     ] {
         let line = encode(&response).unwrap();
         assert_eq!(serde_json::from_slice::<Response>(&line).unwrap(), response);
+    }
+}
+
+#[test]
+fn an_answer_whose_fault_is_unknown_is_the_host_s() {
+    for line in [
+        r#"{"answer":"error","message":"no"}"#,
+        r#"{"answer":"error","message":"no","fault":"moon"}"#,
+    ] {
+        assert_eq!(
+            serde_json::from_str::<Response>(line).unwrap(),
+            Response::Error {
+                message: "no".into(),
+                fault: Fault::Host,
+            },
+            "{line}"
+        );
     }
 }

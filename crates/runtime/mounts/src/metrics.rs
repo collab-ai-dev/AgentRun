@@ -18,8 +18,9 @@ pub enum ReconcileClass {
     Reacquired,
     /// The endpoint was stale or missing under a live device: degraded, never repaired.
     Degraded,
-    /// A teardown left the session releasing: released now.
-    Released,
+    /// No sandbox holds the session, or a teardown left it releasing: its release is still to be
+    /// done.
+    Releasing,
     /// The provider is missing, cannot say, or its probe or rebuild failed.
     Unrecoverable,
 }
@@ -32,7 +33,7 @@ impl ReconcileClass {
         ReconcileClass::Freed,
         ReconcileClass::Reacquired,
         ReconcileClass::Degraded,
-        ReconcileClass::Released,
+        ReconcileClass::Releasing,
         ReconcileClass::Unrecoverable,
     ];
 }

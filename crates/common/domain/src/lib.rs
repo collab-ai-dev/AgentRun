@@ -59,7 +59,7 @@ pub use template::{
     TemplatePin, template_readable,
 };
 pub use template_start::check_template_start;
-pub use toolkit::{SourceScheme, SourceUrl, fetch_host};
+pub use toolkit::{SourceScheme, SourceUrl, TOOLKIT_IMAGE_MAX_BYTES, fetch_host};
 pub use warm::{
     RunningWarmKey, StartDigest, WARM_KEY_MAX_BYTES, WARM_PROFILE_ID_MAX_BYTES, WarmKey,
     WarmKeyForm, WarmProfileId, WarmScope, WarmSource,

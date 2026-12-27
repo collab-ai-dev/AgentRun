@@ -1563,12 +1563,13 @@ impl NetworkPlane for NativeNetwork {
                     .ok_or_else(|| format!("an export entry's digest `{}`", entry.digest))
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let key = (admission.epoch, admission.mark);
-        self.feeds.add_exports(key, wired, deadline)?;
-        // Restated with them from now on.
+        // Restated with them from now on, before the worker is asked: a worker that took them
+        // and whose answer was lost is stated them by the next connection, as is one that was
+        // not connected.
         self.net
             .add_exports(admission.epoch, admission.mark, entries);
-        Ok(())
+        self.feeds
+            .add_exports((admission.epoch, admission.mark), wired, deadline)
     }
 
     fn policy_step(
@@ -1686,6 +1687,23 @@ impl NetworkPlane for NativeNetwork {
             .map(|_| ())
     }
 
+    fn await_served(
+        &self,
+        admission: &EgressAdmission,
+        deadline: Instant,
+    ) -> std::result::Result<(), String> {
+        self.feeds
+            .await_served((admission.epoch, admission.mark), deadline)
+    }
+
+    fn start_began(&self) {
+        self.slots.starts().began();
+    }
+
+    fn start_ended(&self) {
+        self.slots.starts().ended();
+    }
+
     fn take_pooled(&self, sandbox: SandboxId, generation: u64, token: u64) -> bool {
         match self.slots.take_pooled(sandbox, generation, token) {
             Some(claimed) => {
@@ -1753,7 +1771,7 @@ impl NetworkPlane for NativeNetwork {
                 Instant::now() + LEND_BOUND,
             )
             .map_err(component("claim an admission's slot"))?;
-        // Queued for its worker; nothing waits for the answer.
+        // Queued for its worker: only a start whose guest mounts through it waits for the answer.
         self.net.admit(admission)?;
         self.slots
             .opened(&sandbox, (admission.epoch, admission.mark));

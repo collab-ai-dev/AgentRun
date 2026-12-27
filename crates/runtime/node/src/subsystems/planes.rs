@@ -232,10 +232,21 @@ pub trait NetworkPlane: Send + Sync {
         Ok(())
     }
 
-    /// Queues an admission the node recorded open; nothing waits for it to be served. Its
+    /// Queues an admission the node recorded open, and does not wait until it is served. Its
     /// queueing never fails: an error is the kernel's refusal of the admission's binding or
     /// gates, and the admission does not stand.
     fn admit(&self, _admission: &EgressAdmission) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    /// Waits until the network process serves `admission`, its listeners bound: what the guest
+    /// is asked to mount through them finds them there. An error says why it is not served, or
+    /// that no answer came by `deadline`. A plane that hears of no worker answers at once.
+    fn await_served(
+        &self,
+        _admission: &EgressAdmission,
+        _deadline: std::time::Instant,
+    ) -> std::result::Result<(), String> {
         Ok(())
     }
 
@@ -326,6 +337,13 @@ pub trait NetworkPlane: Send + Sync {
     ) -> Option<NetworkTraffic> {
         None
     }
+
+    /// A start of a VM that somebody waits for began: what builds and destroys slots makes way
+    /// for it. Every one has its [`NetworkPlane::start_ended`], however it ends.
+    fn start_began(&self) {}
+
+    /// A start told of by [`NetworkPlane::start_began`] ended.
+    fn start_ended(&self) {}
 
     /// Run `generation` of `sandbox` takes, as its slot, the slot `token` a pooled VMM process
     /// the start claimed was born holding; the start's lend then finds it. Refused (false) where
@@ -484,6 +502,11 @@ pub enum MountRefusal {
         /// What was refused.
         reason: String,
     },
+    /// The declaration is not one a node could serve.
+    Invalid {
+        /// What was refused.
+        reason: String,
+    },
     /// The plane failed.
     Failed(BoxError),
 }
@@ -494,7 +517,9 @@ impl std::fmt::Display for MountRefusal {
             MountRefusal::NoRoom { provider, reason } => {
                 write!(f, "provider {provider} has no room: {reason}")
             }
-            MountRefusal::Infeasible { reason } => write!(f, "{reason}"),
+            MountRefusal::Infeasible { reason } | MountRefusal::Invalid { reason } => {
+                write!(f, "{reason}")
+            }
             MountRefusal::Failed(error) => write!(f, "the mount plane failed: {error}"),
         }
     }
@@ -631,6 +656,12 @@ pub trait MountPlane: Send + Sync {
     /// were released resumes with them and a capture follows its policy, and the scratch disks
     /// a restore's checkpoint carried, so a capture drops them.
     fn restore(&self, _sandbox: SandboxId, _mounts: &LiveMounts) {}
+
+    /// Whether the plane knows what a previous process left of its mounts, so that a run it held
+    /// can take them up again.
+    fn reconciled(&self) -> bool {
+        true
+    }
 
     /// The sandboxes whose mounts the plane holds (what the ledger read back included).
     fn holders(&self) -> Vec<SandboxId> {

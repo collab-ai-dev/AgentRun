@@ -27,6 +27,9 @@
 //!   and phase on that connection, until the update's deadline; a connection that ends answers
 //!   every transfer waiting on it with a failure.
 //!
+//! - What a worker answers to an `Admit` is kept beside the admission's place until its worker's
+//!   connection ends or the admission is stated again: a start whose guest mounts through the
+//!   worker's listeners waits for it ([`EgressFeeds::await_served`]).
 //! - A guest's traffic is the worker's difference of two readings of its TAP this process makes:
 //!   the writer thread reads the counters as it writes each `Admit`, off the create's path, and
 //!   [`EgressFeeds::usage`] reads them again for its ask.
@@ -50,7 +53,7 @@ use agentrun_node::subsystems::{NetLink, NetPlane};
 use agentrun_node_channel::net::v1 as wire;
 use agentrun_node_channel::{ContractVersion, FRAME_HEADER_BYTES, encode_frame, frame_length};
 use ahash::{AHashMap, AHashSet};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use prost::Message as _;
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
 
@@ -180,9 +183,19 @@ struct Placed {
     group: Uuid,
 }
 
+/// What became of an admission since it was last stated.
+struct Answer {
+    /// The connection whose worker answered; none where no worker had a place for it.
+    connection: Option<u64>,
+    /// The admission is served, its listeners bound; or why it is not.
+    outcome: Result<(), String>,
+}
+
 #[derive(Default)]
 struct FeedState {
     placed: AHashMap<Key, Placed>,
+    /// What each admission's worker answered, until the admission is stated again.
+    answers: AHashMap<Key, Answer>,
     /// What the groups' workers served when this process took them back, until the plane
     /// states or retires each, or recovery ends.
     adopted: AHashMap<Key, Placed>,
@@ -210,6 +223,8 @@ pub struct EgressFeeds {
     policies: Arc<dyn PolicySource>,
     on_retired: OnRetired,
     state: Mutex<FeedState>,
+    /// Told when an admission is answered, retired, or its worker's connection ends.
+    answered: Condvar,
     connections: std::sync::atomic::AtomicU64,
     /// The directory of the toolkit images an export table names.
     images: OnceLock<PathBuf>,
@@ -248,6 +263,7 @@ impl EgressFeeds {
             policies,
             on_retired,
             state: Mutex::new(FeedState::default()),
+            answered: Condvar::new(),
             connections: std::sync::atomic::AtomicU64::new(1),
             images: OnceLock::new(),
             counters: OnceLock::new(),
@@ -690,6 +706,7 @@ impl EgressFeeds {
         };
         let placed = {
             let mut state = self.state.lock();
+            state.answers.remove(&key);
             match state.placed.get(&key).copied() {
                 Some(placed) => Some(placed),
                 // An admission its worker served across the restart: it is the node's again.
@@ -717,6 +734,14 @@ impl EgressFeeds {
                         Ok(group) => group,
                         Err(reason) => {
                             tracing::warn!(%sandbox, mark = key.1, %reason, "an admission has no egress worker: it is not served");
+                            self.state.lock().answers.insert(
+                                key,
+                                Answer {
+                                    connection: None,
+                                    outcome: Err(reason),
+                                },
+                            );
+                            self.answered.notify_all();
                             return;
                         }
                     },
@@ -743,6 +768,8 @@ impl EgressFeeds {
 
     fn retire(&self, key: Key) {
         let mut state = self.state.lock();
+        state.answers.remove(&key);
+        self.answered.notify_all();
         let held = state.placed.remove(&key);
         let Some(placed) = held.or_else(|| state.adopted.remove(&key)) else {
             drop(state);
@@ -856,17 +883,69 @@ impl EgressFeeds {
     }
 
     /// The transfer from `previous` to `next` is published: the execution's place is the
-    /// replacement's from now on.
+    /// replacement's from now on, and so is what its worker answered.
     pub fn transferred(&self, previous: Key, next: Key) {
         let mut state = self.state.lock();
         if let Some(placed) = state.placed.remove(&previous) {
             state.placed.entry(next).or_insert(placed);
         }
+        if let Some(answer) = state.answers.remove(&previous) {
+            state.answers.entry(next).or_insert(answer);
+        }
+        self.answered.notify_all();
     }
 
     /// A transfer to `next` was abandoned: the replacement holds no place.
     pub fn abandoned(&self, next: Key) {
-        self.state.lock().placed.remove(&next);
+        let mut state = self.state.lock();
+        state.placed.remove(&next);
+        state.answers.remove(&next);
+        self.answered.notify_all();
+    }
+
+    /// The worker of connection `connection` answered the admission `key`. An answer of a
+    /// connection its group no longer has says nothing: the next one was stated the admission
+    /// again.
+    fn admission_answered(&self, connection: u64, key: Key, outcome: Result<(), String>) {
+        let mut state = self.state.lock();
+        let current = state
+            .placed
+            .get(&key)
+            .and_then(|placed| state.feeds.get(&placed.group))
+            .and_then(|feed| feed.connection.as_ref())
+            .is_some_and(|current| current.id == connection);
+        if current {
+            state.answers.insert(
+                key,
+                Answer {
+                    connection: Some(connection),
+                    outcome,
+                },
+            );
+            self.answered.notify_all();
+        }
+    }
+
+    /// Waits until the worker of the admission `key` serves it, its listeners bound: at once
+    /// where it said so already. An error says why it is not served: its worker refused it, no
+    /// group has a place for it, or no answer came by `deadline`. A connection that ends takes
+    /// its answers with it, and the wait goes on over the next one, which is stated the
+    /// admission again.
+    pub fn await_served(&self, key: Key, deadline: Instant) -> Result<(), String> {
+        let mut state = self.state.lock();
+        let mut in_time = true;
+        loop {
+            if let Some(answer) = state.answers.get(&key) {
+                return answer.outcome.clone();
+            }
+            if !state.placed.contains_key(&key) && !state.adopted.contains_key(&key) {
+                return Err("no egress worker group serves the admission".to_owned());
+            }
+            if !in_time {
+                return Err("the egress worker did not answer the admission in time".to_owned());
+            }
+            in_time = !self.answered.wait_until(&mut state, deadline).timed_out();
+        }
     }
 
     /// A worker acknowledged a transfer on connection `connection`.
@@ -874,6 +953,11 @@ impl EgressFeeds {
         let Some(key) = ack.key.as_ref().and_then(key_of) else {
             return;
         };
+        // A published replacement is served by the listeners of the admission it replaces, and
+        // its worker says no more of it than this.
+        if ack.error.is_none() && ack.phase == wire::PolicyTransferPhase::Publish as i32 {
+            self.admission_answered(connection, key, Ok(()));
+        }
         let state = self.state.lock();
         if let Some(waiter) = state
             .waiters
@@ -888,9 +972,13 @@ impl EgressFeeds {
     }
 
     /// Connection `connection` ended: every transfer and export addition waiting on it fails,
-    /// and every usage ask is answered with nothing.
+    /// every usage ask is answered with nothing, and what its worker said of its admissions is
+    /// forgotten.
     fn ended(&self, connection: u64) {
-        let state = self.state.lock();
+        let mut state = self.state.lock();
+        state
+            .answers
+            .retain(|_, answer| answer.connection != Some(connection));
         for waiter in state.usage_waiters.values() {
             if waiter.connection == connection {
                 let _ = waiter.answer.try_send(None);
@@ -985,6 +1073,10 @@ impl EgressFeeds {
             .filter(|(_, placed)| placed.group == group)
             .map(|(key, _)| *key)
             .collect();
+        // Each is stated again below, and its worker answers again.
+        for key in &admissions {
+            state.answers.remove(key);
+        }
         // What was taken back with the group is stated as held, so the first state of a
         // restart cuts nothing recovery has yet to restate.
         let first = Self::state_frame(&state, group);
@@ -1072,10 +1164,16 @@ fn read_answers(mut reader: UnixStream, feeds: &std::sync::Weak<EgressFeeds>, co
             Some(wire::from_net::Message::AdmitRefused(refused)) => {
                 let mark = refused.key.as_ref().map(|key| key.mark);
                 tracing::warn!(?mark, reason = %refused.reason, "an egress worker refused an admission");
+                if let Some(key) = refused.key.as_ref().and_then(key_of) {
+                    feeds.admission_answered(connection, key, Err(refused.reason));
+                }
             }
             Some(wire::from_net::Message::Admitted(admitted)) => {
                 let mark = admitted.key.as_ref().map(|key| key.mark);
                 tracing::debug!(?mark, "an egress worker serves an admission");
+                if let Some(key) = admitted.key.as_ref().and_then(key_of) {
+                    feeds.admission_answered(connection, key, Ok(()));
+                }
             }
             Some(wire::from_net::Message::PolicyTransferAck(ack)) => {
                 feeds.acknowledged(connection, &ack);

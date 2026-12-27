@@ -73,6 +73,7 @@ use crate::nodes::NodeClient;
 use crate::placement::Placer;
 use crate::policy::{PolicyHolder, TenantCaller};
 use crate::profiles::{ResolvedProfile, SourceText};
+use crate::quota::QuotaGate;
 use crate::registry::NodeView;
 use crate::times::{CREATE_METRICS, CreateTimes, Refill, WarmTake};
 use crate::transport::BoxFuture;
@@ -179,6 +180,8 @@ enum Handed {
     Foreign,
     /// It refused, or the take never reached it: it took nothing.
     Refused,
+    /// It picked a sandbox of its stock and the take failed: the sandbox is gone with it.
+    Lost,
     /// The take's time was over before it was sent: it took nothing.
     Late,
     /// It forbids the caller what the take asks.
@@ -192,6 +195,8 @@ enum Handed {
 pub(crate) enum LostTake {
     /// The node took this sandbox: it was killed as a stray of the operation.
     Killed(SandboxId),
+    /// The take failed at the node and ended this sandbox of its stock.
+    Ended(SandboxId),
     /// The node took nothing.
     NotTaken,
     /// No look found the take settled.
@@ -251,29 +256,22 @@ pub(crate) async fn settle_lost_take(
                 continue;
             }
         };
-        match answer.disposition {
-            internal::Disposition::Indeterminate => continue,
-            internal::Disposition::NotApplied | internal::Disposition::Gone => {
-                return LostTake::NotTaken;
-            }
-            internal::Disposition::Applied => {}
+        if answer.disposition == internal::Disposition::Indeterminate {
+            continue;
         }
+        let ended = (answer.sandbox.as_ref())
+            .is_some_and(|record| record.state == internal::NodeSandboxLifecycle::TerminalLocal);
         let Some(sandbox) = answer
             .sandbox
-            .and_then(|record| SandboxId::parse(&record.sandbox_id).ok())
+            .and_then(|record| own_stock(tenant, operation, node, &record.sandbox_id))
         else {
             return LostTake::NotTaken;
         };
-        let asked = Asked {
-            tenant,
-            operation,
-            born: Born::Stock,
-            node,
-        };
-        if let Err(field) = fence::own(&asked, sandbox) {
-            let sandbox = sandbox.to_string();
-            fence::refused(&asked, NodeAnswerLabel::Foreign, field, &sandbox);
-            return LostTake::NotTaken;
+        match answer.disposition {
+            internal::Disposition::Applied => {}
+            // A take that failed names the stock it lost.
+            _ if ended => return LostTake::Ended(sandbox),
+            _ => return LostTake::NotTaken,
         }
         let key = agentrun_scheduling::NodeKey::new(
             node.node_id.clone(),
@@ -297,6 +295,27 @@ pub(crate) async fn settle_lost_take(
     }
     tracing::warn!(%operation, node = %node.node_id, "a lost take was not found settled; its sandbox is left to its TTL");
     LostTake::Unsettled
+}
+
+/// The sandbox `text` of the stock that `node` says the take of `operation` had, where it can be:
+/// the tenant's, and the node's own.
+fn own_stock(
+    tenant: TenantId,
+    operation: OperationId,
+    node: &crate::nodes::NodeEntry,
+    text: &str,
+) -> Option<SandboxId> {
+    let asked = Asked {
+        tenant,
+        operation,
+        born: Born::Stock,
+        node,
+    };
+    let own = SandboxId::parse(text)
+        .map_err(|_| "sandbox_id")
+        .and_then(|sandbox| fence::own(&asked, sandbox).map(|()| sandbox));
+    own.inspect_err(|field| fence::refused(&asked, NodeAnswerLabel::Foreign, field, text))
+        .ok()
 }
 
 /// Whether a node answered that a probe holds the stock: asked again at once, it may take it.
@@ -1354,6 +1373,8 @@ impl CreateBoundary {
                 client: Arc::clone(&client),
                 placer: Arc::clone(&self.placer),
                 strays: Arc::clone(&warm.strays),
+                quota: Arc::clone(&self.quota),
+                policy: Arc::clone(&caller.policy),
                 node: Arc::clone(&node),
                 tenant: caller.tenant,
                 operation,
@@ -1386,6 +1407,14 @@ impl CreateBoundary {
                         return TakeEnd::NotTaken(WarmTake::RestartFailed);
                     }
                     continue;
+                }
+                // The cause is often the request, which would cost the next node its stock too:
+                // the create starts a sandbox of its own.
+                Handed::Lost => {
+                    return TakeEnd::NotTaken(match plan.restart {
+                        true => WarmTake::RestartFailed,
+                        false => WarmTake::Lost,
+                    });
                 }
                 Handed::Late => return TakeEnd::NotTaken(WarmTake::Late),
                 Handed::Forbidden(error) => return TakeEnd::Forbidden(error),
@@ -1584,6 +1613,9 @@ struct Ask {
     client: Arc<NodeClient>,
     placer: Arc<dyn Placer>,
     strays: Arc<dyn Strays>,
+    /// What the stock's build was charged to, under the tenant's policy.
+    quota: Arc<QuotaGate>,
+    policy: Arc<internal::TenantPolicy>,
     node: Arc<crate::nodes::NodeEntry>,
     tenant: TenantId,
     operation: OperationId,
@@ -1602,15 +1634,23 @@ fn said(answer: &Result<crate::nodes::NodeAnswer<internal::NodeTakeResponse>>) -
             internal::NodeTakeOutcome::NoWarm if stock_held(&answer.body) => TakeAnswer::Refused,
             internal::NodeTakeOutcome::NoWarm => TakeAnswer::NoneLeft,
             internal::NodeTakeOutcome::Rejected => TakeAnswer::Refused,
+            internal::NodeTakeOutcome::Failed => {
+                refused_for(answer.body.error.as_ref().map(|error| error.code))
+            }
         },
         Err(error) if error.never_began() => TakeAnswer::NotSent,
         Err(error) if error.is_unreachable() => TakeAnswer::Unanswered,
-        Err(error) => match error.peer_code() {
-            Some(internal::InternalErrorCode::NoWarm) => TakeAnswer::NoneLeft,
-            Some(internal::InternalErrorCode::CapacityUnavailable) => TakeAnswer::Busy,
-            Some(internal::InternalErrorCode::Internal) => TakeAnswer::Fault,
-            _ => TakeAnswer::Refused,
-        },
+        Err(error) => refused_for(error.peer_code()),
+    }
+}
+
+/// What a take that a node refused or failed for `code` says of the node.
+fn refused_for(code: Option<internal::InternalErrorCode>) -> TakeAnswer {
+    match code {
+        Some(internal::InternalErrorCode::NoWarm) => TakeAnswer::NoneLeft,
+        Some(internal::InternalErrorCode::CapacityUnavailable) => TakeAnswer::Busy,
+        Some(internal::InternalErrorCode::Internal) => TakeAnswer::Fault,
+        _ => TakeAnswer::Refused,
     }
 }
 
@@ -1618,7 +1658,8 @@ fn said(answer: &Result<crate::nodes::NodeAnswer<internal::NodeTakeResponse>>) -
 /// cancelled at its node, since from its exchange the sandbox is the caller's. Where the caller
 /// left, before the answer came or before it read it, the sandbox the take took is killed.
 /// Where no answer came (a transport error or a timeout, not a refusal), the take is looked for
-/// at its node, and a sandbox it took is killed.
+/// at its node, and a sandbox it took is killed. The charge of stock that ended with the take goes
+/// back before the caller hears of it, so what the create starts next finds the room.
 async fn handed_over(ask: Ask) -> Handed {
     let (answer, received) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
@@ -1627,6 +1668,8 @@ async fn handed_over(ask: Ask) -> Handed {
             client,
             placer,
             strays,
+            quota,
+            policy,
             node,
             tenant,
             operation,
@@ -1678,7 +1721,7 @@ async fn handed_over(ask: Ask) -> Handed {
             Err(error) if error.is_unreachable() && !error.never_began() => {
                 // The caller hears of no answer at once; the take is settled meanwhile.
                 drop(answer);
-                settle_lost_take(
+                let found = settle_lost_take(
                     &nodes,
                     &client,
                     &node,
@@ -1687,27 +1730,63 @@ async fn handed_over(ask: Ask) -> Handed {
                     lost_looks(budget),
                 )
                 .await;
+                if let LostTake::Killed(sandbox) | LostTake::Ended(sandbox) = found {
+                    quota.lost(sandbox, &policy);
+                }
                 return;
             }
             // A refusal, or a take that never left: the node took nothing.
             Err(error) => {
-                let _ = answer.send(
-                    if error.peer_code() == Some(internal::InternalErrorCode::Forbidden) {
-                        Handed::Forbidden(ApiError::refused(
-                            PublicCode::Forbidden,
-                            crate::error::generic_message(PublicCode::Forbidden),
-                        ))
-                    } else {
-                        Handed::Refused
-                    },
-                );
+                let _ = answer.send(match error.peer_code() {
+                    Some(internal::InternalErrorCode::Forbidden) => forbidden(),
+                    _ => Handed::Refused,
+                });
                 return;
             }
         };
+        if taken.body.outcome == internal::NodeTakeOutcome::Failed {
+            let _ = answer.send(lost(&quota, &policy, &node, tenant, operation, &taken.body));
+            return;
+        }
         // What nobody receives is dropped, and killed as it is.
         drop(answer.send(handed(&strays, &node, tenant, operation, taken.body)));
     });
     received.await.unwrap_or(Handed::Unanswered)
+}
+
+fn forbidden() -> Handed {
+    Handed::Forbidden(ApiError::refused(
+        PublicCode::Forbidden,
+        crate::error::generic_message(PublicCode::Forbidden),
+    ))
+}
+
+/// What `node` lost with the take of `operation`, which failed there after it had picked its
+/// stock: one that ended gives back the charge of its build. One whose end is not proven holds
+/// the node's memory still, and keeps its charge.
+fn lost(
+    quota: &QuotaGate,
+    policy: &internal::TenantPolicy,
+    node: &crate::nodes::NodeEntry,
+    tenant: TenantId,
+    operation: OperationId,
+    answer: &internal::NodeTakeResponse,
+) -> Handed {
+    let error = answer.error.as_ref();
+    let code = error.map(|error| error.code);
+    if let Some(stock) = &answer.stock
+        && let Some(sandbox) = own_stock(tenant, operation, node, &stock.sandbox_id)
+    {
+        tracing::warn!(%operation, %sandbox, node = %node.node_id, ended = stock.ended, ?code,
+            error = error.map(|error| error.message.as_str()), "a take failed and lost its stock");
+        if stock.ended {
+            quota.lost(sandbox, policy);
+        }
+    }
+    match code {
+        Some(internal::InternalErrorCode::Forbidden) => forbidden(),
+        _ => Handed::Lost,
+    }
 }
 
 /// What `node` handed over with its answer to the take of `operation`.

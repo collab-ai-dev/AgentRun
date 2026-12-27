@@ -10,6 +10,8 @@ pub struct NodeTakeResponse {
     pub outcome: models::NodeTakeOutcome,
     #[serde(rename = "sandbox", deserialize_with = "Option::deserialize")]
     pub sandbox: Option<models::NodeSandboxRecord>,
+    #[serde(rename = "stock", skip_serializing_if = "Option::is_none")]
+    pub stock: Option<models::NodeTakeLostStock>,
     #[serde(rename = "error", deserialize_with = "Option::deserialize")]
     pub error: Option<models::InternalError>,
 }
@@ -23,6 +25,7 @@ impl NodeTakeResponse {
         NodeTakeResponse {
             outcome,
             sandbox,
+            stock: None,
             error,
         }
     }

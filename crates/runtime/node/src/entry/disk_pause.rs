@@ -503,13 +503,15 @@ pub(crate) struct ColdBooted<V> {
     pub envd: Option<crate::envd::Brought>,
 }
 
-/// Boots the row's checkpoint of the disks alone at the row's size, waits for its guest, and
-/// applies the row's boot record again. A failure carries the handle of a VM that may run.
+/// Boots the row's checkpoint of the disks alone at the row's size, waits for its guest, has
+/// `set_up` give the guest what its run needs, and applies the row's boot record again: the
+/// application starts last. A failure carries the handle of a VM that may run.
 #[allow(clippy::result_large_err)]
 pub(crate) fn cold_boot_vm<D: Driver + 'static>(
     core: &Arc<Core<D>>,
     boot: &ColdBoot<'_>,
     guard: StartGuard<'_, D>,
+    set_up: &dyn Fn(&GuestTarget, &D::Vm) -> Result<()>,
 ) -> std::result::Result<ColdBooted<D::Vm>, RestoreFailure<D::Vm>> {
     let not_started = RestoreFailure::NotStarted;
     let row = boot.row;
@@ -540,6 +542,17 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
     .map_err(not_started)?;
     let saved = VmDescription::new(spec)
         .map_err(|error| not_started(EngineError::invalid(error.to_string())))?;
+    // A filesystem's daemon serves one connection: one the paused run's device ended starts
+    // again before the boot connects to it.
+    if !saved.spec().filesystems.is_empty() {
+        core.mounts.rebind_filesystems(sandbox).map_err(|error| {
+            not_started(Core::<D>::subsystem(
+                "mount plane",
+                "start a filesystem's daemon again",
+                error,
+            ))
+        })?;
+    }
     // A NIC takes a stocked process born holding a slot's TAP queue, with that slot, where the
     // driver keeps one; else its slot's TAP queue and the hub are lent for the start, and the
     // start takes its VMM process with them. The disks are laid out in that process's chain
@@ -679,6 +692,9 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
         return Err(end_after_failure(core, boot.operation, live, error));
     }
     core.driver.guest_answered(&live.vm);
+    if let Err(error) = set_up(&target, &live.vm) {
+        return Err(end_after_failure(core, boot.operation, live, error));
+    }
     // The boot record again: the environment, then the application.
     let environment = match record.environment.as_ref() {
         Some(entries) => {

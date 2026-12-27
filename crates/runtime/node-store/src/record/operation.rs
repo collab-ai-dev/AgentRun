@@ -9,7 +9,7 @@ use crate::record::text::{disposition, text_enum};
 
 text_enum! {
     /// The kinds of operation the journal records. Other commands keep their replay elsewhere:
-    /// a create in its row, a take in its row, a replica round in its replica.
+    /// a create in its row, a take in the row it took, a replica round in its replica.
     OperationKind {
         /// A pause, a node's own pause included.
         Pause => "pause",
@@ -39,6 +39,8 @@ text_enum! {
         Application => "application",
         /// A live network policy update, journaled before its first kernel change.
         NetworkPolicy => "network_policy",
+        /// A take of warm stock that failed and left its stock to nobody, recorded only then.
+        Take => "take",
     }
 }
 

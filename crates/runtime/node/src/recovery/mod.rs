@@ -5,14 +5,18 @@
 //! verifies and names its row's sandbox, tenant and execution generation, finishes or unwinds
 //! every operation a crash interrupted by the evidence each row gives, holds the VMMs no row
 //! accounts for, and rebuilds the launch ledger. A sandbox of role `build` is ended instead,
-//! since the restart forgot its build. The captures and restores that must run again
-//! run next, under recovery access. The settling phase then asks every adopted guest whether it
-//! is usable; only an answer that proves it unusable quarantines. The node serves once every
-//! guest answered once or the settling deadline passed.
+//! since the restart forgot its build. The captures that must run again run next, under recovery
+//! access. The settling phase then asks every adopted guest whether it is usable; only an answer
+//! that proves it unusable quarantines. The node serves once every guest answered once or the
+//! settling deadline passed. The interrupted resumes and rollbacks are finished beside that
+//! ([`finish`]): their guests need the mount ledger and the egress workers.
+
+pub(crate) mod finish;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use agentrun_error::{Disposition, ErrorExt, InternalCode};
@@ -35,10 +39,11 @@ use crate::engine::{
 };
 use crate::entry::capture::{Captured, sealed_on_disk};
 use crate::entry::pause::{PauseRun, run_pause, seal_pause};
-use crate::entry::resume::{OwnRestore, commit_restored, restore_own};
+use crate::entry::resume::{OwnRestore, restore_own};
 use crate::entry::snapshot::{SnapshotRun, run_snapshot, seal_snapshot};
 use crate::entry::{end_run, ended_draft};
 use crate::error::{EngineError, Result, StoreSnafu};
+use crate::recovery::finish::Unfinished;
 use crate::restore::describe;
 use crate::subsystems::{CancelFlag, GuestError};
 
@@ -55,7 +60,9 @@ pub struct InventoryReport {
     pub sealed: usize,
     /// Captures and restores run again.
     pub rerun: usize,
-    /// Restores of an interrupted resume or rollback finalized on their adopted VM.
+    /// Interrupted resumes and rollbacks left to be finished beside the serving.
+    pub unfinished: usize,
+    /// Of those, the runs already committed on their adopted VM.
     pub finalized: usize,
     /// VMMs no row accounts for.
     pub unaccounted: usize,
@@ -87,21 +94,21 @@ pub struct SettleReport {
 enum Deferred {
     Pause(Arc<SandboxEntry>, PauseRun),
     Snapshot(Arc<SandboxEntry>, SnapshotRun),
-    Restore {
-        row: Arc<SandboxEntry>,
-        operation: OperationEntry,
-        directory: PathBuf,
-    },
     Resize(Arc<SandboxEntry>, OperationEntry),
     /// A live network policy update, settled by the kernel's evidence.
     PolicyUpdate(Arc<SandboxEntry>, OperationEntry),
 }
 
 impl<D: Driver + 'static> Engine<D> {
-    /// Recovers and settles: inventory, the work it left, then the settling phase within the
-    /// settling deadline. The node serves afterwards.
+    /// Recovers and settles: inventory, the work it left, the interrupted resumes, then the
+    /// settling phase within the settling deadline. The node serves afterwards. A node with a
+    /// mount plane to reconcile runs the steps itself, and its background loops finish the
+    /// resumes.
     pub fn start(&self) -> Result<(InventoryReport, SettleReport)> {
-        let inventory = self.recover()?;
+        let mut inventory = self.recover()?;
+        let finished = self.finish_resumes();
+        inventory.finalized += finished.finalized;
+        inventory.rerun += finished.rerun;
         let settled = self.settle(self.core.settings.settle_deadline);
         Ok((inventory, settled))
     }
@@ -114,6 +121,8 @@ impl<D: Driver + 'static> Engine<D> {
         *core.phase.lock() = Phase::Inventory;
         core.fence.close(FenceReason::Recovering);
         core.gate.begin_inventory();
+        core.recovered.store(false, Ordering::Release);
+        core.unfinished.lock().clear();
         let mut report = InventoryReport::default();
         // What each row's start admitted of its mounts, before a capture or a resume reads it.
         for entry in core.store.live_rows() {
@@ -158,6 +167,9 @@ impl<D: Driver + 'static> Engine<D> {
         }
         // Once every admission stands as recorded, a spent mark epoch is retired.
         crate::entry::epoch::retire_at_start(core, crate::entry::epoch::RETIRED_WAIT);
+        report.unfinished = core.unfinished.lock().len();
+        // Every step above read the admissions and rows as the previous process left them.
+        core.recovered.store(true, Ordering::Release);
         tracing::info!(?report, "inventory ended");
         Ok(report)
     }
@@ -727,15 +739,13 @@ impl<D: Driver + 'static> Engine<D> {
                                 report,
                             );
                         };
-                        // The restored VM survived: the restore is finalized, and settling
-                        // asks its guest.
-                        core.launched_adopted(sandbox, live.generation, &live.vm);
-                        report.adopted += 1;
-                        let execution = ExecutionId::of_local_resume(operation.operation_id);
-                        let draft = advance(&operation.to_draft(), OperationPhase::Restoring);
-                        commit_restored(core, entry, &draft, execution, live)?;
-                        core.gate.gate(sandbox, GateState::Unsettled);
-                        report.finalized += 1;
+                        // The restored VM survived: its guest gets its mounts, and its run is
+                        // committed after that.
+                        self.hold(sandbox, live, report);
+                        core.leave_unfinished(Unfinished::Adopted {
+                            row: Arc::clone(entry),
+                            operation,
+                        });
                         Ok(())
                     }
                     Some(vm) => {
@@ -753,7 +763,7 @@ impl<D: Driver + 'static> Engine<D> {
                                 report,
                             );
                         }
-                        deferred.push(Deferred::Restore {
+                        core.leave_unfinished(Unfinished::Again {
                             row: Arc::clone(entry),
                             operation,
                             directory,
@@ -761,7 +771,7 @@ impl<D: Driver + 'static> Engine<D> {
                         Ok(())
                     }
                     None => {
-                        deferred.push(Deferred::Restore {
+                        core.leave_unfinished(Unfinished::Again {
                             row: Arc::clone(entry),
                             operation,
                             directory,
@@ -1126,7 +1136,6 @@ impl<D: Driver + 'static> Engine<D> {
             | Deferred::Snapshot(entry, _)
             | Deferred::Resize(entry, _)
             | Deferred::PolicyUpdate(entry, _) => entry.sandbox_id,
-            Deferred::Restore { row, .. } => row.sandbox_id,
         };
         let Ok(_lock) = core.lock(sandbox, Access::Recovery) else {
             return;
@@ -1138,11 +1147,6 @@ impl<D: Driver + 'static> Engine<D> {
             Deferred::PolicyUpdate(entry, operation) => {
                 self.settle_interrupted_update(&entry, &operation)
             }
-            Deferred::Restore {
-                row,
-                operation,
-                directory,
-            } => self.restore_again(&row, &operation, &directory),
         };
         report.rerun += 1;
         match outcome {
@@ -1254,6 +1258,8 @@ impl<D: Driver + 'static> Engine<D> {
                 None,
             )?
             .ok_or_else(|| EngineError::invalid("a restore's commit wrote no row"))?;
+        // The refills make way for it, as for the resume or the rollback it finishes.
+        let _hot = crate::entry::HotWork::begin(core);
         let mut guard = StartGuard::new(core);
         if let Ok(lease) = core.plan_launch(PlanStart::Restore, row.record.size.mem_mib()) {
             guard.hold_lease(lease);
@@ -1298,7 +1304,6 @@ impl<D: Driver + 'static> Engine<D> {
     /// bound. An answer opens its gate; a guest that disqualified itself is quarantined.
     pub fn settle_pass(&self, until: Instant) -> SettleReport {
         let core = &self.core;
-        let mut report = SettleReport::default();
         let gated: Vec<SandboxId> = core
             .gate
             .gated()
@@ -1306,6 +1311,13 @@ impl<D: Driver + 'static> Engine<D> {
             .filter(|(_, state)| *state == GateState::Unsettled)
             .map(|(sandbox, _)| sandbox)
             .collect();
+        self.settle_guests(gated, until)
+    }
+
+    /// Asks each guest of `gated` once, as [`Engine::settle_pass`] does.
+    fn settle_guests(&self, gated: Vec<SandboxId>, until: Instant) -> SettleReport {
+        let core = &self.core;
+        let mut report = SettleReport::default();
         let mut targets = Vec::new();
         for sandbox in gated {
             let target = core.row(&sandbox).and_then(|entry| {

@@ -14,7 +14,7 @@ use agentrun_cp_store::backend::postgres::{
     PostgresDatabase, PostgresSettings, SCRATCH_PREFIX, Transport,
 };
 use agentrun_cp_store::backend::{Access, Database, Lock, Purpose, Row, Tx, Value};
-use agentrun_cp_store::logic::{anchors, archives, nodes, operations};
+use agentrun_cp_store::logic::{Limits, anchors, archives, nodes, operations};
 use agentrun_cp_store::schema::{LAYOUT, Table};
 use agentrun_cp_store::watch::{FeedLag, waiting};
 use agentrun_cp_store::{CallBounds, Refusal, Store, StoreError};
@@ -297,7 +297,10 @@ fn concurrent_creates_of_one_operation_make_it_once() {
             let store = store.clone();
             let request = request.clone();
             std::thread::spawn(move || {
-                write(&store, move |tx| operations::create(tx, &request, 256)).map(|c| c.created)
+                write(&store, move |tx| {
+                    operations::create(tx, &request, &Limits::default())
+                })
+                .map(|c| c.created)
             })
         })
         .collect();
@@ -308,8 +311,10 @@ fn concurrent_creates_of_one_operation_make_it_once() {
     assert_eq!(created.iter().filter(|c| **c).count(), 1, "{created:?}");
     let mut other = request.clone();
     other.request_digest = digest("b");
-    let error: StoreError =
-        write(&store, move |tx| operations::create(tx, &other, 256)).unwrap_err();
+    let error: StoreError = write(&store, move |tx| {
+        operations::create(tx, &other, &Limits::default())
+    })
+    .unwrap_err();
     assert_eq!(error.refusal(), Some(Refusal::IdempotencyConflict));
 }
 
@@ -394,7 +399,7 @@ fn a_commit_whose_answer_was_lost_is_unknown_and_its_body_runs_once() {
         *armed.lock() = Some(heard);
         let lost = write(&store, |tx| {
             runs.fetch_add(1, Ordering::Relaxed);
-            operations::create(tx, &request, 256)
+            operations::create(tx, &request, &Limits::default())
         });
         let error = lost.map(|c| c.created).unwrap_err();
         assert!(
@@ -403,7 +408,9 @@ fn a_commit_whose_answer_was_lost_is_unknown_and_its_body_runs_once() {
         );
         assert_eq!(runs.load(Ordering::Relaxed), 1, "{heard:?}");
         // It was committed: the caller's own repeat finds it.
-        let again = write(&store, |tx| operations::create(tx, &request, 256));
+        let again = write(&store, |tx| {
+            operations::create(tx, &request, &Limits::default())
+        });
         assert!(!again.unwrap().created, "{heard:?}");
         // A read's lost end is asked again.
         *armed.lock() = Some(heard);

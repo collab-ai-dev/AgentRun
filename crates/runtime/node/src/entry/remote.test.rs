@@ -1011,7 +1011,8 @@ fn a_backing_that_cannot_open_unwinds_the_start() {
         .engine()
         .create_from_published(remote_request(&node, id, &remote), remote, vec![disk])
         .unwrap_err();
-    assert!(matches!(error, EngineError::Subsystem { .. }), "{error}");
+    assert!(matches!(error, EngineError::Undone { .. }), "{error}");
+    assert_eq!(error.disposition(), agentrun_error::Disposition::NotApplied);
     assert!(
         node.engine()
             .get(id)

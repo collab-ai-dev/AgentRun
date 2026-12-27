@@ -92,6 +92,10 @@ message ExportEntry {
 
 // What an admission's export server serves: the gateway addresses the guest
 // reaches it at, one of each family, and the table.
+//
+// An admission stated again adds the entries its table lacks. A statement that
+// lacks an entry the admission serves is refused with an AdmitRefused and
+// changes nothing, since a guest may hold that entry mounted.
 message Exports {
   repeated Listener guests = 1;
   repeated ExportEntry entries = 2;

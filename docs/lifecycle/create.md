@@ -170,14 +170,16 @@ it from its queue. A start's timings begin once it holds the place.
 | 14 | File the launch; keep the row (consuming handover of the guards) | — |
 | 15 | Hand the network to the VM; nothing is written | Kill the VM; unwind, or quarantine the row if the kill is not proven, which records the network `active` in the same write |
 | 16 | Wait for the guest agent, bounded by the attempt | As step 15 |
-| 17 | Have the guest mount its live mounts and toolkits; deliver the sandbox environment (a boot's over that of the template's start, a restore's over the map that the checkpoint's guest holds); start the SDK daemon if the start asks, beside the application | As step 15 |
+| 17 | Where the start has live mounts or toolkits, wait until the egress worker serves the admission, for at most 10 s of the attempt's budget; have the guest mount them; deliver the sandbox environment (a boot's over that of the template's start, a restore's over the map that the checkpoint's guest holds); start the SDK daemon if the start asks, beside the application | As step 15 |
 | 18 | Hand the guest the start's hooks; start the template's application and wait for its readiness check | As step 15 |
 | 19 | Check the attempt once more under the lock: budget left, no cancel | As step 15 |
 | 20 | **Commit `running`** and the network `active` in one write, with the business TTL counted from this commit | The handle stays filed; recovery settles the row |
 
 A crash of the egress worker or of the network process during step 11 neither fails nor delays the create: the feed holds
 the admission, and the new connection receives the full state and every admission again. Until then the guest's intercepted
-egress has no listener and is refused, and the gates stand as the control process set them. Step 11 fails, as an unwind, only
+egress has no listener and is refused, and the gates stand as the control process set them. A start with live mounts
+or toolkits waits for the new connection's answer in step 17; one that is refused, has no worker's place or has no
+answer in time fails as `network_unavailable`, a host fault, and never as a guest that did not become ready. Step 11 fails, as an unwind, only
 where the feed refuses at once: no prepared group, or the admission's key still retiring (retryable `network_unavailable`).
 
 The commitment point is step 20. A native create commits three times to its node store shard: its row, its

@@ -2010,6 +2010,13 @@ pub struct MountFilesystemsResponse {
 #[serde(deny_unknown_fields)]
 pub struct MountNfsRequest {
     pub generation: u64,
+    /// Whether other servers than those of an earlier request at this generation answer behind the mounts: the node went away between that request and the end of the resume, and took the volumes up again. A mount the agent made at this generation is then detached and mounted again, as one of an earlier generation is. Absent is false. Added in 1.4.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub servers_replaced: Option<bool>,
     pub mounts: Vec<NfsMount>,
 }
 

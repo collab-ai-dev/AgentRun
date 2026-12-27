@@ -8,7 +8,7 @@ mod support;
 use agentrun_cp_store::backend::Tx;
 use agentrun_cp_store::error::Result;
 use agentrun_cp_store::logic::{
-    anchors, archives, condemnations, nodes, operations, templates, tenures,
+    Limits, anchors, archives, condemnations, nodes, operations, templates, tenures,
 };
 use agentrun_internal_api::models::{CondemnationRecordRequest, ReapLeaseClaim};
 use serde::de::DeserializeOwned;
@@ -43,7 +43,7 @@ async fn a_call_of_a_sandbox_s_life_costs_a_bounded_number_of_statements() {
     let mut pause = operation_of("pause", op(1), TENANT, "k1", "p");
     pause["sandbox_id"] = json!(sb);
     let pause = typed(pause);
-    let created = cost(&h, |tx| operations::create(tx, &pause, 64));
+    let created = cost(&h, |tx| operations::create(tx, &pause, &Limits::default()));
     costs.push(("an operation", created, 5));
 
     let mut commit = Commit::new(&sb, 0, 1);

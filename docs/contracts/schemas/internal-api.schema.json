@@ -11112,7 +11112,8 @@
    "enum": [
     "taken",
     "no_warm",
-    "rejected"
+    "rejected",
+    "failed"
    ]
   },
   "NodeTakeRequest": {
@@ -11212,6 +11213,22 @@
     }
    }
   },
+  "NodeTakeLostStock": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "sandbox_id",
+    "ended"
+   ],
+   "properties": {
+    "sandbox_id": {
+     "$ref": "#/$defs/SandboxId"
+    },
+    "ended": {
+     "type": "boolean"
+    }
+   }
+  },
   "NodeTakeResponse": {
    "type": "object",
    "additionalProperties": false,
@@ -11233,6 +11250,9 @@
        "type": "null"
       }
      ]
+    },
+    "stock": {
+     "$ref": "#/$defs/NodeTakeLostStock"
     },
     "error": {
      "oneOf": [

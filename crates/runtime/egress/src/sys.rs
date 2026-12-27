@@ -286,31 +286,90 @@ pub fn reply_socket_in_hub(
     ))
 }
 
-/// A UDP socket of the host namespace marked with `mark`, connected to `destination`.
+/// Takes a UDP port of the host that no other socket has, and holds it: a socket that takes no
+/// datagram, whose port sockets of [`udp_on`] share.
 #[cfg(target_os = "linux")]
-pub fn marked_udp_to(destination: SocketAddr, mark: u32) -> io::Result<std::net::UdpSocket> {
+pub fn port_lease(v6: bool) -> io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, SockFilter, Socket, Type};
+    /// The program "take nothing of any datagram".
+    const DROP_ALL: &[SockFilter] = &[SockFilter::new(0x06, 0, 0, 0)];
+    let (domain, any): (_, SocketAddr) = match v6 {
+        true => (Domain::IPV6, (std::net::Ipv6Addr::UNSPECIFIED, 0).into()),
+        false => (Domain::IPV4, (std::net::Ipv4Addr::UNSPECIFIED, 0).into()),
+    };
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    if v6 {
+        socket.set_only_v6(true)?;
+    }
+    socket.attach_filter(DROP_ALL)?;
+    // Bound before the address may be shared: the kernel picks a port that nobody has.
+    socket.bind(&any.into())?;
+    socket.set_reuse_address(true)?;
+    Ok(socket.into())
+}
+
+/// A port of the host: only Linux keeps other datagrams from it.
+#[cfg(not(target_os = "linux"))]
+pub fn port_lease(_v6: bool) -> io::Result<std::net::UdpSocket> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "a port lease needs Linux",
+    ))
+}
+
+/// A UDP socket on the port that `lease` holds, connected to `destination`, marked with `mark`.
+#[cfg(target_os = "linux")]
+pub fn udp_on(
+    lease: &std::net::UdpSocket,
+    destination: SocketAddr,
+    mark: Option<u32>,
+) -> io::Result<std::net::UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(
         Domain::for_address(destination),
         Type::DGRAM,
         Some(Protocol::UDP),
     )?;
-    socket.set_mark(mark)?;
+    if let Some(mark) = mark {
+        socket.set_mark(mark)?;
+    }
     socket.set_recv_buffer_size(DATAGRAM_QUEUE_BYTES)?;
     socket.set_nonblocking(true)?;
     // The ICMP errors the destination's path answers are queued for the session to forward.
     if destination.is_ipv6() {
+        socket.set_only_v6(true)?;
         nix::sys::socket::setsockopt(&socket, nix::sys::socket::sockopt::Ipv6RecvErr, &true)?;
     } else {
         nix::sys::socket::setsockopt(&socket, nix::sys::socket::sockopt::Ipv4RecvErr, &true)?;
     }
+    socket.set_reuse_address(true)?;
+    socket.bind(&lease.local_addr()?.into())?;
     socket.connect(&destination.into())?;
     Ok(socket.into())
 }
 
-/// A marked socket: only Linux marks sockets.
+/// A socket on a leased port: only Linux leases one.
 #[cfg(not(target_os = "linux"))]
-pub fn marked_udp_to(_destination: SocketAddr, _mark: u32) -> io::Result<std::net::UdpSocket> {
+pub fn udp_on(
+    _lease: &std::net::UdpSocket,
+    _destination: SocketAddr,
+    _mark: Option<u32>,
+) -> io::Result<std::net::UdpSocket> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "a port lease needs Linux",
+    ))
+}
+
+/// The mark a socket has now: a live update may have given it another.
+#[cfg(target_os = "linux")]
+pub fn mark_of(socket: std::os::fd::BorrowedFd<'_>) -> io::Result<u32> {
+    socket2::SockRef::from(&socket).mark()
+}
+
+/// The mark a socket has: only Linux marks sockets.
+#[cfg(not(target_os = "linux"))]
+pub fn mark_of(_socket: std::os::fd::BorrowedFd<'_>) -> io::Result<u32> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "a marked socket needs Linux",

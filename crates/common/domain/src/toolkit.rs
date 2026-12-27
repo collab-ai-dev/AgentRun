@@ -1,10 +1,14 @@
-//! Where a toolkit's image is read from.
+//! Where a toolkit's image is read from, and how large it may be.
 //!
 //! Sandboxes run programs of the image, and the request may carry a key: so a source is read
 //! over TLS or not at all, from the one host [`fetch_host`] names. The API server asks it before
 //! it accepts a build, and the node asks it again before it connects.
 
 use crate::error::{Result, invalid};
+
+/// The largest toolkit image a build may make. One that is still built counts as this where the
+/// images that every node holds are bounded.
+pub const TOOLKIT_IMAGE_MAX_BYTES: u64 = 20 << 20;
 
 /// The scheme of a source's URL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

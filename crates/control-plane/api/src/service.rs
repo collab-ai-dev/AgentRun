@@ -2270,9 +2270,6 @@ impl ApiService {
     }
 }
 
-/// The largest toolkit image a build may make.
-pub const TOOLKIT_IMAGE_MAX_BYTES: u64 = 20 << 20;
-
 /// How long a toolkit build may run from its operation's acceptance.
 pub const TOOLKIT_BUILD_DEADLINE_MS: i64 = 300_000;
 
@@ -2396,7 +2393,7 @@ impl ApiService {
             format: same_shape("toolkit format", &request.format)?,
             extract: request.extract.unwrap_or(true),
             owner: owner.clone(),
-            max_image_bytes: TOOLKIT_IMAGE_MAX_BYTES,
+            max_image_bytes: agentrun_domain::TOOLKIT_IMAGE_MAX_BYTES,
             deadline_ms: u64::try_from(now.saturating_add(TOOLKIT_BUILD_DEADLINE_MS)).unwrap_or(0),
             allowed_hosts: held.hosts().to_vec(),
         };

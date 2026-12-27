@@ -109,6 +109,7 @@ pub use metrics::{
     RosterWrite, RowState, StartupFillState, TemplateTargetState, Timeline, timeline,
 };
 pub use placement::TicketRequest;
+pub use recovery::finish::FinishReport;
 pub use recovery::{InventoryReport, SettleReport};
 pub use settings::{DiagnosticsSettings, EngineSettings, LaneBounds};
 

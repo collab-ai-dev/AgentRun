@@ -432,6 +432,19 @@ pub trait GuestAgent: Send + Sync {
         Ok(())
     }
 
+    /// Has the guest mount its live mounts under `key`, before `deadline`, where other servers
+    /// answer behind them than those an earlier request of this run named: a mount the guest made
+    /// of those is detached and mounted again.
+    fn mount_live_of_new_servers(
+        &self,
+        target: &GuestTarget,
+        _key: &str,
+        mounts: &[GuestLiveMount],
+        deadline: Instant,
+    ) -> Result<(), GuestError> {
+        self.mount_live(target, mounts, deadline)
+    }
+
     /// Has the guest place a read-only placeholder at each of `paths` where nothing is mounted,
     /// before `deadline`. A link that speaks no mount answers as having placed nothing.
     fn place_placeholders(

@@ -345,16 +345,19 @@ fn a_restart_reconciles_what_a_crash_left_in_the_mount_ledger_before_it_serves()
 
     runtime.block_on(async {
         let process = serve(configuration).await;
-        // The teardown is finished, the acquire that built nothing is freed, the base that
-        // stands is kept.
+        // The teardown is finished. No sandbox holds the two sessions: the node serves, and
+        // their releases are done beside it.
         assert!(attachments(&process, &sandbox).is_empty());
         assert!(!delta(root.path(), &sandbox, "cache").exists());
-        let left = sessions(&process);
-        assert!(
-            left.iter().all(|session| session.id != orphan.id),
-            "{left:?}"
-        );
-        assert_eq!(left.len(), 1, "the ext4 base's session stands: {left:?}");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let left = sessions(&process);
+            if left.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{orphan:?} or {left:?} stands");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
 
         // The ledger is reconciled: a create that declares a device mount is admitted.
         let again = create(&process, json!([scratch_disk("data")])).await;

@@ -425,12 +425,15 @@ more. An explicit application restart has all the time left: the caller asked fo
 is asked, and with less than 1 s left the create ends `capacity_unavailable`, retryable.
 
 7. Send `TakeWarm` with the create's operation ID to the best node that reported within its freshness (traffic served first, fewest recent faults,
-lowest pressure; a key many nodes hold is sampled); on `no_warm` or a refusal ask the next, twice at most.
+lowest pressure; a key many nodes hold is sampled); on `no_warm` or a refusal ask the next, twice at most. A take that `failed`
+lost its node's stock, often for what the create asks, so no other node is asked: the create goes on as an ordinary one. Where the node says
+that the sandbox ended, the charge of its build goes back before that create takes its own, once however often the node says so; one whose
+end is not proven keeps its charge.
 
 8. On success, pass the handover through the [fence](../lifecycle/create.md#the-fence-between-a-nodes-answer-and-the-caller), publish the directory entry, seed a refill, and answer
 `served_from: warm`. Where no node took a sandbox, go on as an ordinary create under the same operation.
 
 A take a node refuses as `forbidden` ends the create with that answer: nothing is placed. A take sent and not answered ends there: no other node and no other tier is asked. The create goes on under **an operation of its own**, and the
-node is asked after 250 ms, 1 s and 3 s what became of the take's; a sandbox it took is killed by ID. With one operation for both, a create that
+node is asked after 250 ms, 1 s and 3 s what became of the take's; a sandbox it took is killed by ID, and its charge goes back, as does that of stock the take ended there. With one operation for both, a create that
 lands on the same node would answer the question with the sandbox its caller was given. A node that did not answer a take is skipped for 2 s. Under pressure, a queued create's wait ticket carries its warm key, and a node may offer an idle sandbox
 of the key instead of capacity; a take won there refunds the quota the create acquired, once, seeds a refill as any take does, and answers `served_from: warm`.

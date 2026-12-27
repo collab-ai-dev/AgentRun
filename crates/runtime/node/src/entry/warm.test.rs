@@ -3,12 +3,13 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use agentrun_error::{Disposition, ErrorExt, InternalCode, StatusCode};
 use agentrun_identity::{OperationId, Uuid};
 use agentrun_node_store::{NodeState, ServedFrom};
 
 use super::{TakeRequest, WarmKillOutcome, warm_request};
 use crate::subsystems::{HookPoint, TemplateHooks};
-use crate::testing::{FakeNode, mutation, sandbox, tenant};
+use crate::testing::{FakeFault, FakeNode, mutation, sandbox, tenant};
 use crate::{EngineError, LifecyclePolicy, SnapshotRequest};
 
 const KEY: &str = "boot:t0a1b2c3:none:2x2048:none.1:latency_sensitive:unlimited";
@@ -1005,6 +1006,116 @@ fn a_take_whose_application_does_not_restart_destroys_the_stock() {
     assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
 }
 
+/// The stock a failed take says it lost, and whether it ended.
+fn lost(error: &EngineError) -> (agentrun_identity::SandboxId, bool) {
+    match error {
+        EngineError::TakeFailed { sandbox, ended, .. } => (*sandbox, *ended),
+        other => panic!("{other}"),
+    }
+}
+
+/// A take that failed spends one sandbox, however often it is delivered: the repeat, by this
+/// process or the next, answers the same and picks no other stock.
+#[test]
+fn a_failed_take_delivered_again_answers_the_same_and_spends_no_other_stock() {
+    for frozen in [false, true] {
+        let mut node = FakeNode::new();
+        let (key, stock) = match frozen {
+            false => (KEY, [build(&node), build(&node)]),
+            true => (FROZEN, [build_frozen(&node), build_frozen(&node)]),
+        };
+        node.guest.script.lock().fail_restart.extend(stock);
+        let mut request = take(key);
+        request.restart_application = true;
+        let error = node.engine().take(request.clone()).unwrap_err();
+        let (gone, ended) = lost(&error);
+        assert!(ended && stock.contains(&gone), "{error}");
+        assert_eq!(node.engine().get(gone).unwrap().state(), NodeState::Ended);
+        node.guest.script.lock().fail_restart.clear();
+        for restarted in [false, true] {
+            if restarted {
+                node.crash();
+                node.restart();
+            }
+            let again = node.engine().take(request.clone()).unwrap_err();
+            assert_eq!(lost(&again), (gone, true));
+            assert_eq!(again.status_code(), error.status_code());
+            assert_eq!(again.is_retryable(), error.is_retryable());
+        }
+        // Another take has the other sandbox.
+        let taken = node.engine().take(take(key)).unwrap();
+        assert_ne!(taken.sandbox.sandbox_id(), gone);
+    }
+}
+
+/// Stock whose VM does not end holds the node's memory still: it is quarantined, whoever ends
+/// it, and a take says that it did not end.
+#[test]
+fn stock_whose_end_is_not_proven_is_quarantined_and_a_take_says_so() {
+    let node = FakeNode::new();
+    let id = build(&node);
+    node.guest.script.lock().fail_restart.push(id);
+    node.host.inject(FakeFault::KillSurvives);
+    let mut request = take(KEY);
+    request.restart_application = true;
+    for _ in 0..2 {
+        let error = node.engine().take(request.clone()).unwrap_err();
+        assert_eq!(lost(&error), (id, false));
+        let row = node.engine().get(id).unwrap();
+        assert_eq!(row.state(), NodeState::Quarantined);
+        let reason = row.end_reason().unwrap();
+        assert!(reason.starts_with("take_failed, and its end"), "{reason}");
+        assert_eq!(node.host.live_of(id).len(), 1);
+    }
+    assert!(node.engine().warm_index().list().is_empty());
+
+    // So do a warm kill and the probe.
+    let killed = build(&node);
+    node.host.inject(FakeFault::KillSurvives);
+    node.engine().kill_warm(tenant(), killed).unwrap_err();
+    let probed = build(&node);
+    let backend = node.engine().get(probed).unwrap().backend_id().unwrap();
+    node.host.set_silent(backend, true);
+    node.host.inject(FakeFault::KillSurvives);
+    node.clock.advance(3_600_000);
+    assert_eq!(node.engine().probe_warm(8).destroyed, 0);
+    for stock in [killed, probed] {
+        assert_eq!(
+            node.engine().get(stock).unwrap().state(),
+            NodeState::Quarantined
+        );
+    }
+}
+
+/// A restore of frozen stock in doubt left its VM, perhaps: the take says that the stock did not
+/// end, and so does its repeat, which picks no other.
+#[test]
+fn a_take_of_frozen_stock_whose_restore_is_in_doubt_has_lost_it() {
+    let node = FakeNode::new();
+    let stock = [build_frozen(&node), build_frozen(&node)];
+    node.host
+        .inject(FakeFault::RestoreFails(Disposition::Indeterminate));
+    let request = take(FROZEN);
+    let (gone, ended) = lost(&node.engine().take(request.clone()).unwrap_err());
+    assert!(!ended && stock.contains(&gone));
+    assert_eq!(
+        node.engine().get(gone).unwrap().state(),
+        NodeState::Quarantined
+    );
+    assert_eq!(
+        lost(&node.engine().take(request).unwrap_err()),
+        (gone, false)
+    );
+    // One that certainly started no VM gives its stock back: the same take may have it.
+    node.host
+        .inject(FakeFault::RestoreFails(Disposition::NotApplied));
+    let request = take(FROZEN);
+    let error = node.engine().take(request.clone()).unwrap_err();
+    assert!(!matches!(error, EngineError::TakeFailed { .. }), "{error}");
+    let taken = node.engine().take(request).unwrap();
+    assert_ne!(taken.sandbox.sandbox_id(), gone);
+}
+
 #[test]
 fn a_take_ready_after_its_time_is_destroyed_and_not_handed_over() {
     let node = FakeNode::new();
@@ -1014,17 +1125,15 @@ fn a_take_ready_after_its_time_is_destroyed_and_not_handed_over() {
         request.restart_application = true;
         request.budget = Duration::from_millis(300);
         let error = node.engine().take(request.clone()).unwrap_err();
-        assert!(
-            matches!(error, EngineError::BudgetExhausted { .. }),
-            "{error}"
+        assert_eq!(lost(&error), (id, true));
+        assert_eq!(
+            error.status_code(),
+            StatusCode::Internal(InternalCode::BudgetExhausted)
         );
         assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
         // Nobody finds a sandbox of the take later.
         node.guest.script.lock().restart_takes = Duration::ZERO;
-        assert!(matches!(
-            node.engine().take(request),
-            Err(EngineError::NoWarm { .. })
-        ));
+        assert_eq!(lost(&node.engine().take(request).unwrap_err()), (id, true));
     }
 }
 
@@ -1062,6 +1171,36 @@ fn a_take_binds_live_mounts_and_one_with_no_room_gives_the_stock_back() {
     let stock = node.engine().warm_index().list();
     assert_eq!(stock.len(), 1);
     assert!(stock[0].claim.is_none());
+}
+
+/// The stock's guest runs already: it is asked for the take's mounts only once the take's network
+/// is served, and a take that is not served says so of the host.
+#[test]
+fn a_take_s_guest_mounts_only_once_its_network_is_served() {
+    const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
+    let dir = tempfile::tempdir().unwrap();
+    let node = FakeNode::with_mounts(
+        TemplateHooks::default(),
+        crate::testing::live_mounts(dir.path(), 2),
+    );
+    node.network
+        .watched
+        .set(std::sync::Arc::clone(&node.guest))
+        .unwrap();
+    build(&node);
+    build(&node);
+    let options = crate::StartOptions {
+        network: crate::testing::networked(DIGEST).network,
+        ..crate::testing::mounted(vec![crate::testing::live_mount("data", "/data", "vol-a")])
+    };
+    let taken = node.engine().take_with(take(KEY), options.clone()).unwrap();
+    let id = taken.sandbox.sandbox_id();
+    assert_eq!(*node.network.awaited.lock(), vec![(id, 0)]);
+    assert_eq!(node.guest.mounts_asked(), 1);
+    *node.network.unserved.lock() = Some("the group is full".to_owned());
+    let error = node.engine().take_with(take(KEY), options).unwrap_err();
+    assert!(error.to_string().contains("the group is full"), "{error}");
+    assert_eq!(node.guest.mounts_asked(), 1);
 }
 
 #[test]

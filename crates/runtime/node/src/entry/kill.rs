@@ -236,6 +236,14 @@ pub(crate) fn end_run<D: Driver + 'static>(
     end_run_timed(core, entry, operation_id, operation, reason, unfiled, None)
 }
 
+/// How the operation that ends a run is recorded, in the transaction that ends it.
+pub(crate) enum EndRecord<'a> {
+    /// It did what it was asked: a kill.
+    Applied(&'a OperationDraft),
+    /// It failed, and the run ends for that.
+    Failed(&'a OperationDraft, &'a ErrorRecord),
+}
+
 /// [`end_run`], lapping a kill's phases on `timeline` where given: the VMM's end, the network
 /// and mounts released, the `ended` commit.
 pub(crate) fn end_run_timed<D: Driver + 'static>(
@@ -243,6 +251,20 @@ pub(crate) fn end_run_timed<D: Driver + 'static>(
     entry: &Arc<SandboxEntry>,
     operation_id: &OperationId,
     operation: Option<&OperationDraft>,
+    reason: Option<&str>,
+    unfiled: bool,
+    timeline: Option<&mut Timeline<'_>>,
+) -> Result<Arc<SandboxEntry>> {
+    let record = operation.map(EndRecord::Applied);
+    end_run_as(core, entry, operation_id, record, reason, unfiled, timeline)
+}
+
+/// [`end_run_timed`], its operation recorded as `record` says.
+pub(crate) fn end_run_as<D: Driver + 'static>(
+    core: &Arc<Core<D>>,
+    entry: &Arc<SandboxEntry>,
+    operation_id: &OperationId,
+    record: Option<EndRecord<'_>>,
     reason: Option<&str>,
     unfiled: bool,
     mut timeline: Option<&mut Timeline<'_>>,
@@ -290,15 +312,18 @@ pub(crate) fn end_run_timed<D: Driver + 'static>(
     lap(PhaseLabel::NetworkRelease);
     let now = core.now_ms();
     let mut draft = ended_draft(entry, reason, reason != Some(SUPERSEDED), now)?;
-    state_end(
-        core,
-        &mut draft,
-        operation.map(|operation| operation.operation_id),
-    );
-    let records: Vec<OperationDraft> = operation
-        .map(|operation| applied(operation, None, now))
-        .into_iter()
-        .collect();
+    let (kill, records) = match record {
+        Some(EndRecord::Applied(operation)) => (
+            Some(operation.operation_id),
+            vec![applied(operation, None, now)],
+        ),
+        Some(EndRecord::Failed(operation, error)) => (
+            None,
+            vec![failed(operation, Disposition::NotApplied, error, now)?],
+        ),
+        None => (None, Vec::new()),
+    };
+    state_end(core, &mut draft, kill);
     let ended = core
         .commit(
             operation_id,

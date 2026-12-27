@@ -6913,7 +6913,25 @@ components:
           restore_snapshot_configured: "#/components/schemas/NodeRestoreSnapshotConfigured"
           restore_snapshot_registered: "#/components/schemas/NodeRestoreSnapshotRegistered"
     NodeTag: {type: string, pattern: "^[a-z0-9]{8}$", minLength: 8, maxLength: 8}
-    NodeTakeOutcome: {type: string, enum: [taken, no_warm, rejected]}
+    NodeTakeOutcome:
+      type: string
+      description: >-
+        `taken`: a sandbox was handed over. `no_warm`: no idle stock of the key served the take.
+        `rejected`: the take was refused, and nothing was picked. `failed`: the take had picked its
+        stock and failed, and that stock is gone with it: `stock` names it and says whether it
+        ended. A repeat of the take answers the same and picks no other.
+      enum: [taken, no_warm, rejected, failed]
+    NodeTakeLostStock:
+      type: object
+      additionalProperties: false
+      required: [sandbox_id, ended]
+      properties:
+        sandbox_id: {$ref: "#/components/schemas/SandboxId"}
+        ended:
+          type: boolean
+          description: >-
+            Whether the sandbox ended for certain, so its tenant's charge for it may go back. One
+            that did not is quarantined, holds the node's memory and keeps its charge.
     NodeTakeRequest:
       type: object
       x-canonical-json: true
@@ -6963,6 +6981,9 @@ components:
           oneOf:
             - {$ref: "#/components/schemas/NodeSandboxRecord"}
             - {type: "null"}
+        stock:
+          description: The stock a `failed` take lost; absent of every other outcome.
+          $ref: "#/components/schemas/NodeTakeLostStock"
         error:
           oneOf:
             - {$ref: "#/components/schemas/InternalError"}

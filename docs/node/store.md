@@ -244,8 +244,8 @@ it, once the cell has heard of an end it is owed. Survives: a process restart; n
 
 The kinds are `pause`, `fork_source`, `resume`, `rollback`, `restore`, `materialize`, `touch`, `kill`, `patch`,
 `template_publish` (recorded only once it ended: a publication runs in memory) and `resize` (a grow is recorded with its charge
-before anything changes). Other commands keep their replay elsewhere: a create in the row's `placement_operation_id` and
-`create_digest`, a take in `take_operation_id`, a node's own pause as a `pause` under its derived ID, a replica round in
+before anything changes), and `take` (only one that failed and lost its stock). Other commands keep their replay elsewhere: a create
+in the row's `placement_operation_id` and `create_digest`, a committed take in `take_operation_id`, a node's own pause as a `pause` under its derived ID, a replica round in
 `replicas`, an environment change in the row's epoch and revision.
 
 Retention: a finished operation stays `terminal_retention_secs`. A replay within that window

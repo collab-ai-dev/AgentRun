@@ -36,25 +36,24 @@ use crate::subsystems::{CaptureUnmounts, LiveMounts, MountPlane, MountRefusal, M
 
 fn refusal(error: MountError) -> MountRefusal {
     match error {
-        MountError::Infeasible {
+        MountError::NoRoom {
             provider, reason, ..
-        } if !reason.contains("does not register") => MountRefusal::NoRoom {
+        } => MountRefusal::NoRoom {
             provider,
             reason: reason.to_owned(),
         },
-        MountError::Infeasible {
-            provider, reason, ..
-        } => MountRefusal::Infeasible {
-            reason: format!("provider {provider}: {reason}"),
-        },
-        MountError::NodeInfeasible { what, reason, .. } => MountRefusal::Infeasible {
-            reason: format!("{what}: {reason}"),
-        },
-        MountError::Invalid { .. }
-        | MountError::Unsupported { .. }
-        | MountError::NotCapturableRefusal { .. } => MountRefusal::Infeasible {
+        // What a backend or a start does not take, another node's may.
+        MountError::Unregistered { .. }
+        | MountError::NodeInfeasible { .. }
+        | MountError::NoExporter { .. }
+        | MountError::Unsupported { .. } => MountRefusal::Infeasible {
             reason: error.to_string(),
         },
+        MountError::Invalid { .. } | MountError::NotCapturableRefusal { .. } => {
+            MountRefusal::Invalid {
+                reason: error.to_string(),
+            }
+        }
         other => MountRefusal::Failed(BoxError::new(other)),
     }
 }
@@ -294,11 +293,12 @@ impl MountPlane for PlaneMounts {
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError> {
         self.remounts.lock().remove(&sandbox);
         self.detached.lock().remove(&sandbox);
-        if self.mounted.lock().remove(&sandbox).is_none() {
+        let Some(mounted) = self.mounted.lock().remove(&sandbox) else {
             return Ok(());
-        }
+        };
+        // What it leaves is finished by the plane's own thread.
         self.plane
-            .teardown(sandbox)
+            .teardown_admitted(sandbox, &mounted.set)
             .map(drop)
             .map_err(BoxError::new)
     }
@@ -408,6 +408,10 @@ impl MountPlane for PlaneMounts {
                 guest_filesystems: armed.guest.filesystems,
             })
             .map_err(BoxError::new)
+    }
+
+    fn reconciled(&self) -> bool {
+        self.plane.is_reconciled()
     }
 
     fn holders(&self) -> Vec<SandboxId> {

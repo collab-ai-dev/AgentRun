@@ -284,6 +284,35 @@ fn mount_key(target: &GuestTarget, what: &str) -> String {
     key
 }
 
+/// The request that has the guest of `target` mount `mounts` at `generation`; `servers_replaced`
+/// says that other servers than an earlier request's answer behind them.
+fn nfs_request(
+    target: &GuestTarget,
+    generation: u64,
+    mounts: &[agentrun_mounts::live::GuestLiveMount],
+    servers_replaced: bool,
+) -> Result<agentrun_guest_wire::operations::MountNfsRequest, GuestError> {
+    use agentrun_guest_wire::operations::{MountNfsRequest, NfsMount};
+    let server = gateway_of(target)?.to_string();
+    Ok(MountNfsRequest {
+        generation,
+        servers_replaced: servers_replaced.then_some(true),
+        mounts: mounts
+            .iter()
+            .map(|mount| NfsMount {
+                name: mount.name.to_string(),
+                guest_path: mount.guest_path.as_str().to_owned(),
+                server: server.clone(),
+                port: u32::from(mount.gateway_port),
+                read_only: mount.read_only,
+                cache: mount.cached,
+                cache_secs: mount.cache_secs,
+                cache_lookups: mount.cache_lookups.map(nfs_lookups),
+            })
+            .collect(),
+    })
+}
+
 impl GuestAgent for LinkedGuest {
     fn mount_live(
         &self,
@@ -291,28 +320,11 @@ impl GuestAgent for LinkedGuest {
         mounts: &[agentrun_mounts::live::GuestLiveMount],
         deadline: Instant,
     ) -> Result<(), GuestError> {
-        use agentrun_guest_wire::operations::{MountNfsRequest, NfsMount};
         let Some(first) = mounts.first() else {
             return Ok(());
         };
-        let server = gateway_of(target)?.to_string();
         let generation = first.generation.wire();
-        let request = MountNfsRequest {
-            generation,
-            mounts: mounts
-                .iter()
-                .map(|mount| NfsMount {
-                    name: mount.name.to_string(),
-                    guest_path: mount.guest_path.as_str().to_owned(),
-                    server: server.clone(),
-                    port: u32::from(mount.gateway_port),
-                    read_only: mount.read_only,
-                    cache: mount.cached,
-                    cache_secs: mount.cache_secs,
-                    cache_lookups: mount.cache_lookups.map(nfs_lookups),
-                })
-                .collect(),
-        };
+        let request = nfs_request(target, generation, mounts, false)?;
         let key = mount_key(target, &format!("mount-nfs:{generation}"));
         let asked = Instant::now();
         let bound = deadline.saturating_duration_since(asked);
@@ -321,6 +333,25 @@ impl GuestAgent for LinkedGuest {
                 PHASES.observe(PhaseLabel::LiveMountGuest, asked.elapsed());
                 Ok(())
             }
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    fn mount_live_of_new_servers(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        mounts: &[agentrun_mounts::live::GuestLiveMount],
+        deadline: Instant,
+    ) -> Result<(), GuestError> {
+        let Some(first) = mounts.first() else {
+            return Ok(());
+        };
+        let request = nfs_request(target, first.generation.wire(), mounts, true)?;
+        let key = mount_key(target, &format!("mount-nfs-replaced:{key}"));
+        let bound = deadline.saturating_duration_since(Instant::now());
+        match self.ask(target, &key, AgentRequest::MountNfs(request), bound)? {
+            AgentResponse::NfsMounted(_) => Ok(()),
             other => Err(unexpected(&other)),
         }
     }
@@ -553,7 +584,6 @@ impl GuestAgent for LinkedGuest {
         blocks: &[agentrun_guest_wire::operations::MountBlockRequest],
         deadline: Instant,
     ) -> Result<(), GuestError> {
-        use agentrun_guest_wire::operations::{MountNfsRequest, NfsMount};
         for block in blocks {
             let block_key = mount_key(target, &format!("mount-block-again:{}:{key}", block.name));
             let bound = deadline.saturating_duration_since(Instant::now());
@@ -570,23 +600,7 @@ impl GuestAgent for LinkedGuest {
         let Some(first) = live.first() else {
             return Ok(());
         };
-        let server = gateway_of(target)?.to_string();
-        let request = MountNfsRequest {
-            generation: first.generation.wire(),
-            mounts: live
-                .iter()
-                .map(|mount| NfsMount {
-                    name: mount.name.to_string(),
-                    guest_path: mount.guest_path.as_str().to_owned(),
-                    server: server.clone(),
-                    port: u32::from(mount.gateway_port),
-                    read_only: mount.read_only,
-                    cache: mount.cached,
-                    cache_secs: mount.cache_secs,
-                    cache_lookups: mount.cache_lookups.map(nfs_lookups),
-                })
-                .collect(),
-        };
+        let request = nfs_request(target, first.generation.wire(), live, false)?;
         let live_key = mount_key(target, &format!("mount-nfs-again:{key}"));
         let bound = deadline.saturating_duration_since(Instant::now());
         match self.ask(target, &live_key, AgentRequest::MountNfs(request), bound)? {

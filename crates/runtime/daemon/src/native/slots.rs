@@ -188,6 +188,8 @@ pub struct SlotBook {
     tables: HubTables,
     kernel: std::sync::Arc<dyn HubKernel>,
     settings: SlotSettings,
+    /// The starts that run: what the stock makes way for.
+    starts: std::sync::Arc<agentrun_net::RunningStarts>,
     book: Mutex<Book>,
     /// A slot was stocked: claims that wait look again.
     stocked: Condvar,
@@ -222,6 +224,7 @@ impl SlotBook {
             tables,
             kernel,
             settings,
+            starts: stock.starts(),
             book: Mutex::new(Book {
                 ipam,
                 stock,
@@ -538,6 +541,12 @@ impl SlotBook {
         }
     }
 
+    /// The starts of VMs that run on the node: whoever starts one says so from its begin to its
+    /// end, and the stock makes way for it.
+    pub fn starts(&self) -> &agentrun_net::RunningStarts {
+        &self.starts
+    }
+
     /// Gives run `run` of `sandbox` a slot: the one it holds, a ready one at once, or the run's
     /// own built under an inline permit; with neither it waits for a refill until `deadline`.
     /// A slot of an earlier run of the sandbox is released first: its VMM is gone.
@@ -559,10 +568,7 @@ impl SlotBook {
                 Self::give_back(&mut book, sandbox, earlier, Instant::now());
             }
         }
-        book.stock.start_began(Instant::now());
-        let claimed = self.take_or_build(&mut book, sandbox, run, deadline);
-        book.stock.start_ended(Instant::now());
-        let slot = claimed?;
+        let slot = self.take_or_build(&mut book, sandbox, run, deadline)?;
         let claimed = Claimed {
             tap: slot.tap.clone(),
             generation: slot.generation,
@@ -661,6 +667,7 @@ impl SlotBook {
             return None;
         }
         let slot = book.pooled.remove(&token)?;
+        book.stock.taken_with_process(Instant::now());
         if let Some(earlier) = book.held.remove(&sandbox) {
             Self::give_back(&mut book, sandbox, earlier, Instant::now());
         }

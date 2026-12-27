@@ -27,7 +27,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::admission::{Admission, FlowPermit, FlowRefusal};
+use crate::admission::Admission;
 use crate::audit::{AuditDecision, AuditEvent, AuditLog, AuditProtocol, AuditRecord, AuditSubject};
 use crate::cache::{DnsTransport, Resolver};
 use crate::dns;
@@ -36,6 +36,7 @@ use crate::http1::{self, RequestHost};
 use crate::judge::{Denial, Judge};
 use crate::live::{LiveFlowGuard, Proof};
 use crate::metrics::{FlowDecision, FlowKind, METRICS, count};
+use crate::places::{FlowRefusal, Place};
 use crate::recognize::{RECOGNITION_BOUND, Recognition, recognize};
 use crate::servers::ask_in_order;
 use crate::settings::WorkerSettings;
@@ -221,6 +222,10 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
             match refusal {
                 FlowRefusal::SandboxFlows => FlowDecision::SandboxFlows,
                 FlowRefusal::WorkerFlows => FlowDecision::WorkerFlows,
+                FlowRefusal::SandboxTuples => FlowDecision::SandboxUdpTuples,
+                FlowRefusal::WorkerTuples => FlowDecision::WorkerUdpTuples,
+                FlowRefusal::UdpPorts => FlowDecision::UdpPorts,
+                FlowRefusal::SandboxQueries => FlowDecision::SandboxDnsQueries,
             },
         );
         let Some(held_back) = self.admission.denial_log.lock().admit(Instant::now()) else {
@@ -308,7 +313,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
 
     /// Serves one TCP flow of the guest to its end, in the flow place `permit` the accept took
     /// (or one it takes now).
-    pub async fn serve_tcp<C>(self, client: C, permit: Option<FlowPermit>) -> FlowEnd
+    pub async fn serve_tcp<C>(self, client: C, permit: Option<Place>) -> FlowEnd
     where
         C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -332,7 +337,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         self.ended(protocol, started, end)
     }
 
-    async fn tcp<C>(&self, mut client: C, permit: Option<FlowPermit>) -> FlowEnd
+    async fn tcp<C>(&self, mut client: C, permit: Option<Place>) -> FlowEnd
     where
         C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -340,7 +345,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         if self.admission.is_listener(original) {
             return self.refused(FlowKind::Opaque, Denial::Protocol("listener"));
         }
-        let _permit = match permit.map_or_else(|| self.admission.flows.take(), Ok) {
+        let _permit = match permit.map_or_else(|| self.admission.budget.flows.take(), Ok) {
             Ok(permit) => permit,
             Err(refusal) => return self.limited(FlowKind::Opaque, refusal),
         };
@@ -642,7 +647,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         // The library's buffers of both sides beside the sockets': twice what a place stands for.
-        let _second = match self.admission.flows.take() {
+        let _second = match self.admission.budget.flows.take() {
             Ok(permit) => permit,
             Err(refusal) => return self.limited(FlowKind::Http, refusal),
         };

@@ -11,6 +11,7 @@
 //! other one is retired.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use agentrun_identity::{OperationId, SandboxId};
 use agentrun_net::{AdmissionPhase, LedgerState, MarkLedger, MarkRange, NetworkEpoch, Take};
@@ -23,6 +24,7 @@ use snafu::ResultExt;
 use crate::engine::Core;
 use crate::error::{EngineError, Result, StoreSnafu};
 use crate::kp;
+use crate::metrics::{PHASES, PhaseLabel};
 use crate::subsystems::{EgressAdmission, ExportTableEntry, HeldSlot};
 
 /// The shard table an admission's record is encoded for.
@@ -159,10 +161,6 @@ pub(crate) struct AdmissionRecord {
     pub(crate) policy_digest: String,
     #[serde(default)]
     pub(crate) forwards: Vec<(u16, u16)>,
-    /// The export table the admission serves; none where the run has neither a toolkit mount
-    /// nor an export path.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) exports: Option<Vec<ExportTableEntry>>,
     /// The slot the run held as the admission opened, which is the run's until it ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) slot: Option<HeldSlot>,
@@ -341,11 +339,14 @@ fn write_admission<D: Driver + 'static>(
     Ok(())
 }
 
+/// The admission `record` keeps, serving the export table `exports`. The record keeps no table:
+/// the sandbox's row is where one is read, or what a take is about to write there.
 pub(crate) fn grant(
     sandbox: SandboxId,
     generation: u64,
     mark: u32,
     record: &AdmissionRecord,
+    exports: Option<Vec<ExportTableEntry>>,
 ) -> EgressAdmission {
     EgressAdmission {
         sandbox,
@@ -355,7 +356,7 @@ pub(crate) fn grant(
         admission: record.admission,
         policy_digest: record.policy_digest.clone(),
         forwards: record.forwards.clone(),
-        exports: record.exports.clone(),
+        exports,
     }
 }
 
@@ -380,7 +381,16 @@ pub(crate) fn admission_of<D: Driver + 'static>(
     }))
 }
 
-/// The admission a sandbox's record holds: its phase and the admission it names.
+/// The export table the row of `sandbox` states now.
+fn table_of<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: &SandboxId,
+) -> Option<Vec<ExportTableEntry>> {
+    crate::entry::toolkits::export_table_of(&*core.row(sandbox)?)
+}
+
+/// The admission a sandbox's record holds: its phase and the admission it names, with the
+/// export table of the sandbox's row.
 pub(crate) fn standing<D: Driver + 'static>(
     core: &Core<D>,
     sandbox: &SandboxId,
@@ -395,7 +405,13 @@ pub(crate) fn standing<D: Driver + 'static>(
         let mark = u32::try_from(row.mark).ok()?;
         Some((
             AdmissionPhase::read(&row.phase),
-            grant(*sandbox, row.generation, mark, &record),
+            grant(
+                *sandbox,
+                row.generation,
+                mark,
+                &record,
+                table_of(core, sandbox),
+            ),
         ))
     }))
 }
@@ -420,7 +436,6 @@ pub(crate) fn record_admission<D: Driver + 'static>(
             admission: admission.admission,
             policy_digest: admission.policy_digest.clone(),
             forwards: admission.forwards.clone(),
-            exports: admission.exports.clone(),
             slot: core
                 .network
                 .held_slot(admission.sandbox, admission.generation),
@@ -473,15 +488,18 @@ pub(crate) fn open_admission<D: Driver + 'static>(
         admission: count,
         policy_digest: binding.policy_digest.clone(),
         forwards: forwards.to_vec(),
-        exports: exports.map(<[ExportTableEntry]>::to_vec),
         slot: core.network.held_slot(sandbox, generation),
     };
+    let admission = grant(
+        sandbox,
+        generation,
+        mark,
+        &record,
+        exports.map(<[ExportTableEntry]>::to_vec),
+    );
     // A place in an egress worker group before anything records the admission open: with
     // none prepared the start is refused, retryably, and the mark taken is never used.
-    if let Err(reason) = core
-        .network
-        .assign(&grant(sandbox, generation, mark, &record))
-    {
+    if let Err(reason) = core.network.assign(&admission) {
         return Err(EngineError::Recorded {
             operation: *operation,
             code: agentrun_error::InternalCode::NetworkUnavailable,
@@ -501,10 +519,7 @@ pub(crate) fn open_admission<D: Driver + 'static>(
     )?;
     // The queueing never fails: an error is the kernel's refusal of the binding or the gates,
     // and the admission does not stand. A create ends its run; a take destroys its stock.
-    if let Err(error) = core
-        .network
-        .admit(&grant(sandbox, generation, mark, &record))
-    {
+    if let Err(error) = core.network.admit(&admission) {
         match close_admission(core, operation, sandbox) {
             Ok(true) => {}
             Ok(false) => {
@@ -523,6 +538,43 @@ pub(crate) fn open_admission<D: Driver + 'static>(
         });
     }
     Ok(mark)
+}
+
+/// The most a start waits until its run's admission is served.
+const SERVED_BOUND: Duration = Duration::from_secs(10);
+
+/// Waits until the egress worker serves the open admission of `sandbox`, before its guest is
+/// asked to mount what it reaches through the worker's listeners (its live mounts, its
+/// toolkits): the agent tries a mount once, and a listener that is not there yet refuses it.
+/// The wait ends at `deadline`, and after 10 seconds. A run with no network waits for nothing.
+///
+/// An admission that is not served is this host's failure, and not the guest's: another node
+/// may start the sandbox.
+pub(crate) fn await_served<D: Driver + 'static>(
+    core: &Core<D>,
+    operation: &OperationId,
+    sandbox: SandboxId,
+    deadline: Instant,
+) -> Result<()> {
+    let asked = Instant::now();
+    let served = match standing(core, &sandbox)? {
+        None => return Ok(()),
+        Some((AdmissionPhase::Open, admission)) => core
+            .network
+            .await_served(&admission, deadline.min(asked + SERVED_BOUND)),
+        Some(_) => Err("its admission is not open".to_owned()),
+    };
+    PHASES.observe(PhaseLabel::NetworkServed, asked.elapsed());
+    served.map_err(|reason| {
+        tracing::warn!(%sandbox, %operation, %reason, "a run's network is not served: its guest is asked for no mount");
+        EngineError::Recorded {
+            operation: *operation,
+            code: agentrun_error::InternalCode::NetworkUnavailable,
+            message: format!("the network of {sandbox} is not served: {reason}"),
+            retryable: true,
+            location: snafu::location!(),
+        }
+    })
 }
 
 /// The NICs of a VM a start boots: the plane's guest NIC where the start binds a network and
@@ -600,8 +652,7 @@ pub(crate) fn reopen_admission_with<D: Driver + 'static>(
             .unwrap_or_default(),
     };
     // The run serves the same export table, its indexes kept: the guest's handles name them.
-    let exports = crate::entry::toolkits::export_table_of(entry)
-        .or_else(|| last.and_then(|record| record.exports));
+    let exports = crate::entry::toolkits::export_table_of(entry);
     open_admission(
         core,
         operation,
@@ -836,15 +887,13 @@ pub(crate) fn reconcile_admissions<D: Driver + 'static>(core: &Core<D>) -> usize
             }) && core.live.filed(&sandbox).is_some();
             match (phase, runs, record_of(&row), u32::try_from(row.mark)) {
                 (AdmissionPhase::Open, true, Some(record), Ok(mark)) => {
-                    let mut admission = grant(sandbox, row.generation, mark, &record);
-                    // The row's exports are the table's: an export recorded there after the
-                    // admission opened is served too.
-                    if let Some(table) = core
-                        .row(&sandbox)
-                        .and_then(|entry| crate::entry::toolkits::export_table_of(&entry))
-                    {
-                        admission.exports = Some(table);
-                    }
+                    let admission = grant(
+                        sandbox,
+                        row.generation,
+                        mark,
+                        &record,
+                        table_of(core, &sandbox),
+                    );
                     if let Err(error) = core.network.admit(&admission) {
                         tracing::warn!(%sandbox, %error, "an admission was not restated");
                     }

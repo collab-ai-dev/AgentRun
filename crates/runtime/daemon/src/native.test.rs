@@ -356,6 +356,40 @@ fn a_start_is_lent_its_slots_queue_and_the_hub_and_the_plane_learns_the_slot() {
     assert!(node.native.lend(sandbox(), 3, 2).is_err());
 }
 
+/// An export asked of a worker that is not connected fails, and is in the next statement of
+/// its admission all the same: a worker may have taken it, and its answer been lost.
+#[test]
+fn an_export_is_stated_from_the_ask_on_whatever_the_worker_answers() {
+    use std::time::{Duration, Instant};
+
+    use agentrun_node::subsystems::{ExportTableEntry, ExportTree};
+
+    let node = node(Arc::new(NoPolicies), 0, false);
+    node.native.lend(sandbox(), 3, 1).unwrap();
+    let mut first = admission(0x8000_0001, 3);
+    first.exports = Some(Vec::new());
+    node.net.admit(&first).unwrap();
+    let entry = ExportTableEntry {
+        index: 0,
+        tree: ExportTree::Exports,
+        name: "data".to_owned(),
+        digest: format!("sha256:{}", "11".repeat(32)),
+        size_bytes: 4096,
+        toolkit: "tk-data".to_owned(),
+    };
+    for _ in 0..2 {
+        NetworkPlane::add_exports(
+            node.native.as_ref(),
+            &first,
+            std::slice::from_ref(&entry),
+            Instant::now() + Duration::from_millis(100),
+        )
+        .unwrap_err();
+        let stated = node.net.admit_of(first.epoch, first.mark).unwrap();
+        assert_eq!(stated.exports.unwrap().entries.len(), 1);
+    }
+}
+
 #[test]
 fn an_admission_is_placed_bound_and_its_gates_open_and_a_close_shuts_them() {
     let node = node(Arc::new(OnePolicy), 0, true);

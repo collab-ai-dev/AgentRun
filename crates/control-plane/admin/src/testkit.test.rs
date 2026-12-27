@@ -4,7 +4,7 @@
 
 use agentrun_cp_store::backend::sqlite::SqliteDatabase;
 use agentrun_cp_store::backend::{Access, Clock as StoreClock, Database, Tx};
-use agentrun_cp_store::logic::{operations, tenures};
+use agentrun_cp_store::logic::{Limits, operations, tenures};
 use agentrun_cp_store::{CallBounds, Store};
 use agentrun_identity::{ArtifactId, ArtifactPurpose};
 use proptest::prelude::*;
@@ -194,7 +194,9 @@ impl Pair {
             let request = asked(operation);
             let created = pair
                 .real
-                .call_blocking(Access::Write, &|tx| operations::create(tx, &request, 100))
+                .call_blocking(Access::Write, &|tx| {
+                    operations::create(tx, &request, &Limits::default())
+                })
                 .unwrap();
             pair.fake.add_operation(created.view);
         }

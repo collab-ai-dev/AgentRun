@@ -1,6 +1,7 @@
 //! Toolkits (a tenant's EROFS images, staged as artifacts with their build operation), the hosts a
 //! toolkit build may fetch from, the images pushed to every node, and tools releases.
 
+use agentrun_domain::TOOLKIT_IMAGE_MAX_BYTES;
 use agentrun_error::bounded;
 use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
@@ -285,6 +286,64 @@ pub fn delete(tx: &mut dyn Tx, id: &str, tenant: &str) -> Result<StoreToolkit> {
     toolkit_of(&a)
 }
 
+/// What a toolkit's image takes of a node's disk: one that is still built counts as the largest.
+fn image_bytes(a: &artifacts::Artifact) -> u64 {
+    let built = a.record.toolkit.as_ref().and_then(|t| t.size_bytes);
+    built.unwrap_or(TOOLKIT_IMAGE_MAX_BYTES)
+}
+
+/// Refuses one more image that every node is to hold, past the budgets of its tenant or of the
+/// cell. An image counts once, however many toolkits name its digest, and one that is still built
+/// counts as the largest, so an accepted build fits when it settles: `digest` is none and `bytes`
+/// the largest for such a one. The caller holds the row every write of a toolkit takes.
+pub fn check_room_to_push(
+    tx: &mut dyn Tx,
+    tenant: &str,
+    digest: Option<&str>,
+    bytes: u64,
+    limits: Pushed,
+) -> Result<()> {
+    // Each image that counts, and whether a toolkit of the tenant is one that names it.
+    let mut images: Vec<(Option<String>, u64, bool)> = Vec::new();
+    for t in listed(tx)? {
+        let Some(body) = t.record.toolkit.as_ref().filter(|body| body.pushed) else {
+            continue;
+        };
+        if t.toolkit_state == Some(StoreToolkitState::Failed) {
+            continue;
+        }
+        let own = t.record.tenant_id == tenant;
+        let same =
+            |(held, ..): &&mut (Option<String>, u64, bool)| held.is_some() && *held == body.digest;
+        match images.iter_mut().find(same) {
+            Some((.., of_tenant)) => *of_tenant |= own,
+            None => images.push((body.digest.clone(), image_bytes(&t), own)),
+        }
+    }
+    let there = digest.and_then(|digest| {
+        let named = |(held, ..): &&(Option<String>, u64, bool)| held.as_deref() == Some(digest);
+        images.iter().find(named)
+    });
+    let of_tenant = images.iter().filter(|(.., own)| *own).count();
+    if !there.is_some_and(|(.., own)| *own) && of_tenant >= limits.per_tenant as usize {
+        return tell(
+            Refusal::QuotaExceeded,
+            format!(
+                "the cell pushes at most {} toolkits of a tenant",
+                limits.per_tenant
+            ),
+        );
+    }
+    let held = (images.iter()).fold(bytes, |sum, (_, bytes, _)| sum.saturating_add(*bytes));
+    if there.is_none() && (images.len() >= limits.total as usize || held > limits.total_bytes) {
+        return tell(
+            Refusal::QuotaExceeded,
+            "the cell pushes as many toolkits as it may",
+        );
+    }
+    Ok(())
+}
+
 /// Sets whether every node holds a toolkit's image, within the budgets of its tenant and the cell.
 pub fn distribute(
     tx: &mut dyn Tx,
@@ -312,35 +371,8 @@ pub fn distribute(
     if request.pushed {
         // Behind the row every write of a toolkit takes, so no two pushes count the same number.
         changed(tx)?;
-        let size = |t: &artifacts::Artifact| {
-            let body = t.record.toolkit.as_ref();
-            body.and_then(|b| b.size_bytes).unwrap_or(0)
-        };
-        let (mut of_tenant, mut total, mut bytes) = (0, 0, size(&a));
-        for t in listed(tx)? {
-            if t.record.toolkit.as_ref().is_some_and(|b| b.pushed)
-                && t.toolkit_state != Some(StoreToolkitState::Failed)
-            {
-                total += 1;
-                of_tenant += u32::from(t.record.tenant_id == a.record.tenant_id);
-                bytes = bytes.saturating_add(size(&t));
-            }
-        }
-        if of_tenant >= limits.per_tenant {
-            return tell(
-                Refusal::QuotaExceeded,
-                format!(
-                    "the cell pushes at most {} toolkits of a tenant",
-                    limits.per_tenant
-                ),
-            );
-        }
-        if total >= limits.total || bytes > limits.total_bytes {
-            return tell(
-                Refusal::QuotaExceeded,
-                "the cell pushes as many toolkits as it may",
-            );
-        }
+        let digest = a.record.toolkit.as_ref().and_then(|t| t.digest.as_deref());
+        check_room_to_push(tx, &a.record.tenant_id, digest, image_bytes(&a), limits)?;
     }
     if let Some(body) = a.record.toolkit.as_mut() {
         body.pushed = request.pushed;

@@ -379,6 +379,141 @@ fn a_lost_feed_is_dialled_again_and_replays_its_admissions() {
     thread.join().unwrap();
 }
 
+/// A worker that takes `takes` between an admission and its listeners, or refuses it.
+#[derive(Clone)]
+struct Slow {
+    takes: Duration,
+    refuses: Option<&'static str>,
+    bound: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Slow {
+    fn new(takes: Duration, refuses: Option<&'static str>) -> Slow {
+        Slow {
+            takes,
+            refuses,
+            bound: Arc::default(),
+        }
+    }
+
+    fn bound(&self) -> usize {
+        self.bound.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Binder for Slow {
+    fn bind(
+        &self,
+        hub: Option<OwnedFd>,
+        _jail: Option<&wire::NamespaceIdentity>,
+        _admission: &Arc<agentrun_egress::Admission>,
+    ) -> Result<Bound, String> {
+        std::thread::sleep(self.takes);
+        if let Some(reason) = self.refuses {
+            return Err(reason.to_owned());
+        }
+        self.bound.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Box::new(hub))
+    }
+}
+
+const SERVED: Key = (4, 0x8000_0001);
+
+/// States the one admission of `setup`, placed in its group.
+fn state_admission(setup: &Setup) {
+    let execution = ExecutionKey {
+        epoch: 4,
+        sandbox: sandbox(),
+        generation: 2,
+    };
+    setup.feeds.assign(SERVED, execution).unwrap();
+    setup.plane.admit(&admission(SERVED.1)).unwrap();
+}
+
+#[test]
+fn a_start_waits_until_its_worker_bound_its_listeners() {
+    let setup = setup();
+    let slow = Slow::new(Duration::from_millis(400), None);
+    let (stop, thread) = worker_as(
+        &management_socket(&setup.run_dir, &setup.group),
+        slow.clone(),
+        vec![1; 16],
+    );
+    // An admission no group holds is refused at once.
+    let far = || Instant::now() + Duration::from_secs(10);
+    assert!(setup.feeds.await_served(SERVED, far()).is_err());
+    state_admission(&setup);
+    // A deadline that comes first ends the wait.
+    let soon = Instant::now() + Duration::from_millis(20);
+    let error = setup.feeds.await_served(SERVED, soon).unwrap_err();
+    assert!(error.contains("in time"), "{error}");
+    setup.feeds.await_served(SERVED, far()).unwrap();
+    assert_eq!(slow.bound(), 1, "its listeners were bound by then");
+    // The answer is kept: a wait that comes later finds it.
+    setup.feeds.await_served(SERVED, Instant::now()).unwrap();
+    // A retired admission is served no more.
+    setup.plane.retire(sandbox(), SERVED.0, SERVED.1).unwrap();
+    assert!(setup.feeds.await_served(SERVED, far()).is_err());
+    stop.cancel();
+    thread.join().unwrap();
+}
+
+#[test]
+fn a_worker_s_refusal_ends_the_wait_with_its_reason() {
+    let setup = setup();
+    let slow = Slow::new(Duration::ZERO, Some("the port is taken"));
+    let (stop, thread) = worker_as(
+        &management_socket(&setup.run_dir, &setup.group),
+        slow,
+        vec![1; 16],
+    );
+    state_admission(&setup);
+    let asked = Instant::now();
+    let error = setup
+        .feeds
+        .await_served(SERVED, asked + Duration::from_secs(10))
+        .unwrap_err();
+    assert!(error.contains("the port is taken"), "{error}");
+    assert!(asked.elapsed() < Duration::from_secs(5));
+    stop.cancel();
+    thread.join().unwrap();
+}
+
+/// The worker ends before it answers: the wait goes on over the next connection, which is stated
+/// the admission again.
+#[test]
+fn a_wait_goes_on_over_a_worker_that_starts_again() {
+    let setup = setup();
+    let socket = management_socket(&setup.run_dir, &setup.group);
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    // A worker that takes the connection and never answers.
+    let silent = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    state_admission(&setup);
+    let (held, _) = silent.accept().unwrap();
+    let feeds = Arc::clone(&setup.feeds);
+    let waiting = std::thread::spawn(move || {
+        feeds.await_served(SERVED, Instant::now() + Duration::from_secs(20))
+    });
+    drop((held, silent));
+    wait("the feed sees the loss", || {
+        !setup.feeds.connected(&setup.group)
+    });
+    let slow = Slow::new(Duration::ZERO, None);
+    let (stop, thread) = worker_as(&socket, slow.clone(), vec![1; 16]);
+    assert_eq!(setup.feeds.maintain(), 1);
+    waiting.join().unwrap().unwrap();
+    assert_eq!(slow.bound(), 1);
+    stop.cancel();
+    thread.join().unwrap();
+    // What a worker that is gone said holds no longer.
+    wait("the feed sees the second loss", || {
+        !setup.feeds.connected(&setup.group)
+    });
+    wait("its answer is forgotten", || {
+        setup.feeds.await_served(SERVED, Instant::now()).is_err()
+    });
+}
+
 #[test]
 fn a_retirement_no_group_holds_is_confirmed_at_once_and_an_unplaced_admission_is_placed() {
     let setup = setup();
@@ -469,6 +604,17 @@ fn a_transfer_waits_for_its_workers_acknowledgement_and_moves_the_execution_s_pl
             .unwrap();
     }
     setup.feeds.transferred((4, 0x8000_0001), (4, 0x8000_0002));
+    // The replacement is served by the listeners of the admission it replaced.
+    setup
+        .feeds
+        .await_served((4, 0x8000_0002), Instant::now())
+        .unwrap();
+    assert!(
+        setup
+            .feeds
+            .await_served((4, 0x8000_0001), deadline())
+            .is_err()
+    );
     // A refusal the worker answers is the transfer's failure: it serves no such admission.
     let unknown = identity(0x8000_0009, 9);
     let refused = setup.feeds.transfer(

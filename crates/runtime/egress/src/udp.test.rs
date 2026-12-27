@@ -89,21 +89,32 @@ fn a_datagram_is_judged_by_the_denials_the_node_and_the_policy() {
 }
 
 #[test]
-fn a_closed_sessions_port_cools_for_its_destination() {
-    let book = PortBook::default();
-    let destination: SocketAddr = "192.0.2.9:7010".parse().unwrap();
-    let elsewhere: SocketAddr = "192.0.2.9:7011".parse().unwrap();
-    let now = Instant::now();
-    let delay = Duration::from_secs(120);
-    book.ended(40_000, destination, now, delay);
-    assert!(book.cooling(40_000, destination, now + Duration::from_secs(1)));
-    // Another destination may take the port at once; another port is not held.
-    assert!(!book.cooling(40_000, elsewhere, now));
-    assert!(!book.cooling(40_001, destination, now));
-    assert!(!book.cooling(40_000, destination, now + Duration::from_secs(121)));
-    // An entry that cooled is forgotten at the next end.
-    book.ended(40_002, elsewhere, now + Duration::from_secs(121), delay);
-    assert_eq!(book.len(), 1);
+fn a_datagram_of_another_server_is_not_the_session_s() {
+    let server: SocketAddr = "192.0.2.9:7010".parse().unwrap();
+    assert!(is_from(server, server));
+    assert!(!is_from("192.0.2.9:7011".parse().unwrap(), server));
+    assert!(!is_from("192.0.2.8:7010".parse().unwrap(), server));
+    // What the kernel adds to an IPv6 sender does not make it another.
+    let scoped = std::net::SocketAddrV6::new("fe80::1".parse().unwrap(), 7_010, 0, 3);
+    assert!(is_from(scoped.into(), "[fe80::1]:7010".parse().unwrap()));
+}
+
+/// The answers of a guest's queries leave by few sockets, however many servers it names.
+#[test]
+fn a_listener_keeps_a_reply_socket_for_each_of_the_last_servers_named() {
+    let server = |n: u8| SocketAddr::from(([192, 0, 2, n], DNS_PORT));
+    let mut replies = Replies::default();
+    let first = replies.of(server(0), 1);
+    assert!(Arc::ptr_eq(&first, &replies.of(server(0), 1)));
+    for n in 1..REPLY_SOCKETS as u8 {
+        replies.of(server(n), 1);
+    }
+    // One more takes the place of the one named longest ago.
+    assert!(Arc::ptr_eq(&first, &replies.of(server(0), 1)));
+    replies.of(server(100), 1);
+    assert_eq!(replies.kept.len(), REPLY_SOCKETS);
+    assert!(replies.kept.contains_key(&server(0)));
+    assert!(!replies.kept.contains_key(&server(1)));
 }
 
 #[test]

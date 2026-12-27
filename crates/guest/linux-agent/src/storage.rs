@@ -406,6 +406,7 @@ impl Storage {
                 port_of(mount.port)?,
             ));
         }
+        let replaced = request.servers_replaced.unwrap_or(false);
         let mut live = self.live.lock();
         for (mount, path, server, port) in checked {
             let at = self.places.at(&path);
@@ -422,7 +423,10 @@ impl Storage {
             }
             match &held {
                 Some(held)
-                    if held.mounted && held.generation == request.generation && on_top_nfs =>
+                    if held.mounted
+                        && held.generation == request.generation
+                        && on_top_nfs
+                        && !replaced =>
                 {
                     continue;
                 }
@@ -435,7 +439,7 @@ impl Storage {
                 _ => {}
             }
             if on_top_nfs {
-                // Made before a restore: its server is gone.
+                // Made before a restore, or of a server that another replaced: its server is gone.
                 self.release(&path, false, &format!("the live mount {}", mount.name))?;
                 sys.unmount(&at, true)
                     .map_err(|error| failed(&format!("cannot detach {path}"), error))?;

@@ -65,3 +65,36 @@ fn a_driver_failure_carries_its_disposition() {
     assert_eq!(error.disposition(), Disposition::StillRunning);
     assert!(!error.is_retryable());
 }
+
+#[test]
+fn a_step_s_failure_that_left_nothing_is_not_applied_and_keeps_its_code() {
+    let step = |error: EngineError, code: InternalCode| {
+        assert_eq!(error.disposition(), Disposition::Indeterminate, "{error}");
+        let undone = error.with_nothing_left();
+        assert_eq!(undone.disposition(), Disposition::NotApplied, "{undone}");
+        assert_eq!(undone.status_code(), StatusCode::Internal(code), "{undone}");
+    };
+    step(
+        EngineError::Subsystem {
+            subsystem: "mount plane",
+            what: "set up live mounts",
+            error: BoxError::new(EngineError::ArtifactUnavailable {
+                what: "a volume".to_owned(),
+                location: snafu::location!(),
+            }),
+            location: snafu::location!(),
+        },
+        InternalCode::ArtifactUnavailable,
+    );
+    step(
+        EngineError::Driver {
+            operation: "attach",
+            source: DriverError::failed("attach", Disposition::Indeterminate, "x"),
+            location: snafu::location!(),
+        },
+        InternalCode::VmmFailed,
+    );
+    // An answer that says a VM may run is not changed.
+    let ambiguous = EngineError::ambiguous("y").with_nothing_left();
+    assert_eq!(ambiguous.disposition(), Disposition::Indeterminate);
+}

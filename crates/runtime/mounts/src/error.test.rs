@@ -23,21 +23,34 @@ fn each_refusal_answers_its_code() {
     assert!(unreconciled.is_retryable());
     assert_eq!(unreconciled.retry_after(), Some(UNRECONCILED_RETRY_AFTER));
 
-    let infeasible = InfeasibleSnafu {
+    let full = NoRoomSnafu {
         provider: "s3".to_string(),
         reason: "full",
     }
     .build();
     assert_eq!(
-        infeasible.status_code(),
-        StatusCode::Internal(InternalCode::Infeasible)
+        full.status_code(),
+        StatusCode::Internal(InternalCode::CapacityUnavailable)
     );
-    assert!(infeasible.to_string().contains("s3"));
+    assert!(full.to_string().contains("s3"));
+    let unknown = UnregisteredSnafu {
+        provider: "gcs".to_string(),
+    }
+    .build();
+    assert_eq!(
+        unknown.status_code(),
+        StatusCode::Internal(InternalCode::NodeInfeasible)
+    );
 
-    let lost = conflict::<()>("a row", "lost").unwrap_err();
+    let clash = conflict::<()>("a mount", "another one").unwrap_err();
+    assert_eq!(
+        clash.status_code(),
+        StatusCode::Internal(InternalCode::Conflict)
+    );
+    let lost = misplaced::<()>("a row", "lost").unwrap_err();
     assert_eq!(
         lost.status_code(),
-        StatusCode::Internal(InternalCode::Conflict)
+        StatusCode::Internal(InternalCode::BackingFailed)
     );
 }
 
@@ -55,18 +68,47 @@ fn a_busy_refusal_is_retryable_and_another_is_not() {
 }
 
 #[test]
-fn a_provider_failure_keeps_its_retryability() {
-    let failure = ProviderSnafu {
-        provider: "s3".to_string(),
-        verb: "acquire",
-        message: "timeout".to_string(),
-        retryable: true,
-    }
-    .build();
-    assert!(failure.is_retryable());
+fn a_provider_failure_keeps_its_retryability_and_whose_it_is() {
+    let failure = |fault| {
+        ProviderSnafu {
+            provider: "s3".to_string(),
+            verb: "acquire",
+            message: "timeout".to_string(),
+            fault,
+            retryable: true,
+        }
+        .build()
+    };
+    assert!(failure(ProviderFault::Host).is_retryable());
     assert_eq!(
-        failure.status_code(),
+        failure(ProviderFault::Host).status_code(),
         StatusCode::Internal(InternalCode::BackingFailed)
+    );
+    assert_eq!(
+        failure(ProviderFault::Node).status_code(),
+        StatusCode::Internal(InternalCode::NodeInfeasible)
+    );
+    assert_eq!(
+        failure(ProviderFault::Request).http_status(),
+        HttpStatus::BAD_REQUEST
+    );
+}
+
+/// The code of the provider's error decides, and its text does not.
+#[test]
+fn whose_a_provider_failure_is_comes_from_its_code() {
+    let of = |error: MountError| ProviderFault::of(&BoxError::new(error));
+    assert_eq!(
+        of(invalid::<()>("a bucket", "the host is down").unwrap_err()),
+        ProviderFault::Request
+    );
+    assert_eq!(
+        of(node_infeasible::<()>("an exporter", "invalid request").unwrap_err()),
+        ProviderFault::Node
+    );
+    assert_eq!(
+        of(misplaced::<()>("a session", "invalid request").unwrap_err()),
+        ProviderFault::Host
     );
 }
 
