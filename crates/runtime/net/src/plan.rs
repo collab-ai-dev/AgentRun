@@ -114,6 +114,9 @@ impl Default for FragmentLimits {
     }
 }
 
+/// How long the hub tracks a TCP connection that is not open yet, or closed, in seconds.
+const UNOPENED_SECONDS: u32 = 30;
+
 /// What the hub is built from.
 #[derive(Clone, Debug)]
 pub struct HubPlan {
@@ -212,20 +215,30 @@ impl HubPlan {
     }
 
     /// The hub's settings that exist only once its tables have loaded connection tracking, written
-    /// after them. Connection tracking reassembles IPv6 in a queue of its own before the stack sees
-    /// a fragment: that queue takes the limits of the stack's. IPv4 has one queue for both.
+    /// after them. A TCP connection that is not open yet or is closed leaves the table after 30 s
+    /// (no other timeout is cut: a connection one end closed still carries the other's answer).
+    /// Connection tracking reassembles IPv6 in a queue of its own before the stack sees a
+    /// fragment: that queue takes the limits of the stack's. IPv4 has one queue for both.
     pub fn conntrack_sysctls(&self) -> Vec<Sysctl> {
-        if !self.has_v6() {
-            return Vec::new();
+        let mut out: Vec<Sysctl> = ["syn_sent", "syn_recv", "time_wait"]
+            .iter()
+            .map(|state| {
+                sysctl(
+                    format!("net/netfilter/nf_conntrack_tcp_timeout_{state}"),
+                    UNOPENED_SECONDS,
+                )
+            })
+            .collect();
+        if self.has_v6() {
+            out.push(sysctl(
+                "net/netfilter/nf_conntrack_frag6_timeout",
+                self.fragments.seconds,
+            ));
+            out.extend(marks(
+                "net/netfilter/nf_conntrack_frag6",
+                self.fragment_bytes(),
+            ));
         }
-        let mut out = vec![sysctl(
-            "net/netfilter/nf_conntrack_frag6_timeout",
-            self.fragments.seconds,
-        )];
-        out.extend(marks(
-            "net/netfilter/nf_conntrack_frag6",
-            self.fragment_bytes(),
-        ));
         out
     }
 

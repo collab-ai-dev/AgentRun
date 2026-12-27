@@ -221,6 +221,11 @@ pub struct HubLimits {
     pub errors_per_second: u64,
     /// Their burst.
     pub error_burst: u32,
+    /// New TCP connections a second a TAP may open, and as many new flows of every other
+    /// protocol beside them.
+    pub flows_per_second: u64,
+    /// The burst of each of the two.
+    pub flow_burst: u32,
 }
 
 impl Default for HubLimits {
@@ -230,6 +235,8 @@ impl Default for HubLimits {
             fragment_burst: 200,
             errors_per_second: 50,
             error_burst: 20,
+            flows_per_second: 500,
+            flow_burst: 2_000,
         }
     }
 }
@@ -261,6 +268,13 @@ pub struct SlotElements {
     /// The slot's generation.
     pub generation: SlotGeneration,
 }
+
+/// The set of the TAPs whose new flows were refused in the last minute.
+pub const REFUSED_TAPS: &str = "refused";
+/// The counter of the packets that would have opened a TCP connection past the rate.
+pub const REFUSED_TCP: &str = "refused_tcp";
+/// The counter of the packets that would have opened any other flow past the rate.
+pub const REFUSED_DATAGRAMS: &str = "refused_datagrams";
 
 /// The hub's tables.
 #[derive(Clone, Debug)]
@@ -373,6 +387,22 @@ impl HubTables {
             table: hub.clone(),
             set: dynamic("solicitations", DataType::IfIndex, "iface_index"),
         });
+        for (name, key, text) in [
+            ("new_tcp", DataType::IfIndex, "iface_index"),
+            ("new_datagrams", DataType::IfIndex, "iface_index"),
+            (REFUSED_TAPS, DataType::IfName, "ifname"),
+        ] {
+            tx.push(Command::AddSet {
+                table: hub.clone(),
+                set: dynamic(name, key, text),
+            });
+        }
+        for name in [REFUSED_TCP, REFUSED_DATAGRAMS] {
+            tx.push(Command::AddCounter {
+                table: hub.clone(),
+                name: name.into(),
+            });
+        }
         for (name, family, key) in [
             ("direct_tcp4", Family::V4, DataType::Ipv4),
             ("direct_tcp6", Family::V6, DataType::Ipv6),
@@ -910,6 +940,33 @@ impl HubTables {
                     .build(),
             ),
         );
+        // A guest's new flows, before anything is made for one: a nat chain sees the first packet
+        // of each flow alone, and a packet dropped here leaves no entry. A filter chain would see
+        // every packet of a flow nobody answers. TCP has a rate of its own, so a guest that spent
+        // it still resolves names. Keyed by the interface: a datagram's packet mark is that of the
+        // local delivery by now.
+        for (tcp, set, counter) in [
+            (true, "new_tcp", REFUSED_TCP),
+            (false, "new_datagrams", REFUSED_DATAGRAMS),
+        ] {
+            out.push(
+                self.rule(
+                    "interception",
+                    RuleBuilder::new()
+                        .l4proto(PROTO_TCP, tcp)
+                        .limit_over(
+                            set,
+                            MetaKey::Iif,
+                            self.settings.limits.flows_per_second,
+                            self.settings.limits.flow_burst,
+                        )
+                        .note_iifname(REFUSED_TAPS)
+                        .counted(counter)
+                        .verdict(Verdict::Drop)
+                        .build(),
+                ),
+            );
+        }
         out.push(self.rule(
             "interception",
             HubTables::direct().verdict(Verdict::Return).build(),

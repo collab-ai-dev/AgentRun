@@ -665,13 +665,33 @@ impl RuleBuilder {
         .expr(Expr::Dynset {
             set: set.into(),
             sreg_key: REG_1,
-            expr: Box::new(Expr::Limit {
+            update: false,
+            expr: Some(Box::new(Expr::Limit {
                 rate,
                 unit_secs: 1,
                 burst,
                 over: true,
-            }),
+            })),
         })
+    }
+
+    /// `update @<set> { iifname }`: the input interface's name stays in the set for its timeout
+    /// after the last packet.
+    pub fn note_iifname(self, set: &str) -> Self {
+        self.word(format!("update @{set} {{ iifname }}"))
+            .load_meta(MetaKey::IifName)
+            .expr(Expr::Dynset {
+                set: set.into(),
+                sreg_key: REG_1,
+                update: true,
+                expr: None,
+            })
+    }
+
+    /// `counter name "<name>"`: counts the packet in a counter of the table.
+    pub fn counted(self, name: &str) -> Self {
+        self.word(format!("counter name \"{name}\""))
+            .expr(Expr::Counter { name: name.into() })
     }
 
     /// `meta mark set <key> map @<map>`, or `ct original zone set …` for the zone map.

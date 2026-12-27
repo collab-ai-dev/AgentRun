@@ -17,8 +17,16 @@ pub const IPCTNL_MSG_CT_NEW: u16 = 0;
 pub const IPCTNL_MSG_CT_GET: u16 = 1;
 /// `IPCTNL_MSG_CT_DELETE`.
 pub const IPCTNL_MSG_CT_DELETE: u16 = 2;
+/// `IPCTNL_MSG_CT_GET_STATS`: how full the table is.
+pub const IPCTNL_MSG_CT_GET_STATS: u16 = 5;
+
+const CTA_STATS_GLOBAL_ENTRIES: u16 = 1;
+const CTA_STATS_GLOBAL_MAX_ENTRIES: u16 = 2;
 
 const CTA_TUPLE_ORIG: u16 = 1;
+const CTA_PROTOINFO: u16 = 4;
+const CTA_PROTOINFO_TCP: u16 = 1;
+const CTA_PROTOINFO_TCP_STATE: u16 = 1;
 const CTA_MARK: u16 = 8;
 const CTA_ID: u16 = 12;
 const CTA_ZONE: u16 = 18;
@@ -84,11 +92,46 @@ pub struct CtEntry {
     pub zones: CtZones,
     /// The entry's mark.
     pub mark: u32,
+    /// The state of a TCP connection; `None` for an entry with no connection.
+    pub tcp_state: Option<u8>,
     /// The entry's ID, where the kernel gave one.
     pub id: Option<u32>,
     /// The original tuple's attribute as the kernel sent it, its zone included, which a delete
     /// names again.
     pub tuple: Vec<u8>,
+}
+
+/// How full a namespace's connection tracking table is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TableFill {
+    /// Its entries.
+    pub entries: u64,
+    /// The most it holds; 0 where nothing bounds it.
+    pub maximum: u64,
+}
+
+/// A request for the table's [`TableFill`], which walks nothing. The kernel marks the one answer
+/// as a part and ends it with none, so the acknowledgement asked for ends it.
+pub fn ct_stats_request(sequence: u32) -> Vec<u8> {
+    message(
+        NFNL_SUBSYS_CTNETLINK,
+        IPCTNL_MSG_CT_GET_STATS,
+        NLM_F_REQUEST | NLM_F_ACK,
+        sequence,
+        0,
+        0,
+        &[],
+    )
+}
+
+/// Parses the answer to [`ct_stats_request`].
+pub fn parse_ct_stats(payload: &[u8]) -> Option<TableFill> {
+    let top = attrs(payload.get(4..)?)?;
+    let number = |kind| find(&top, kind).and_then(|a| a.be32()).map(u64::from);
+    Some(TableFill {
+        entries: number(CTA_STATS_GLOBAL_ENTRIES)?,
+        maximum: number(CTA_STATS_GLOBAL_MAX_ENTRIES)?,
+    })
 }
 
 /// A conntrack dump request: the whole table of a family, or only the entries whose original
@@ -184,6 +227,10 @@ pub fn parse_ct_entry(payload: &[u8]) -> Option<CtEntry> {
             both: zone(find(&top, CTA_ZONE)),
         },
         mark: find(&top, CTA_MARK).and_then(|a| a.be32()).unwrap_or(0),
+        tcp_state: find(&top, CTA_PROTOINFO)
+            .and_then(|info| find(&attrs(info.value)?, CTA_PROTOINFO_TCP))
+            .and_then(|tcp| find(&attrs(tcp.value)?, CTA_PROTOINFO_TCP_STATE))
+            .and_then(|state| state.u8()),
         id: find(&top, CTA_ID).and_then(|a| a.be32()),
         tuple: raw,
     })

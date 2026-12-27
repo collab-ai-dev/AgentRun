@@ -611,10 +611,13 @@ fn the_sweep_and_the_purge_delete_the_entries_of_a_zone_and_no_other() {
         .map(|_| ipam.allocate(Instant::now()).unwrap())
         .collect();
     let ruleset = format!(
-        "table inet zones {{ chain out {{ type filter hook output priority raw; policy accept;
-            ip daddr 127.0.0.1 udp dport 20000-20199 ct original zone set {}
-            ip daddr 127.0.0.1 udp dport 21000-21002 ct original zone set {} }}
-          chain in {{ type filter hook input priority 0; ct state new accept }} }}",
+        "add table inet zones
+         add chain inet zones out {{ type filter hook output priority -300; policy accept; }}
+         add rule inet zones out ip daddr 127.0.0.1 udp dport 20000-20199 ct original zone set {}
+         add rule inet zones out ip daddr 127.0.0.1 udp dport 21000-21002 ct original zone set {}
+         add chain inet zones in {{ type filter hook input priority 0; policy accept; }}
+         add rule inet zones in ct state new accept
+",
         generations[0].zone.get(),
         generations[1].zone.get(),
     );
@@ -699,5 +702,370 @@ fn the_sweep_and_the_purge_delete_the_entries_of_a_zone_and_no_other() {
     let path = format!("/run/netns/{name}");
     let _ = rustix::mount::unmount(path.as_str(), rustix::mount::UnmountFlags::DETACH);
     let _ = std::fs::remove_file(&path);
+    result.unwrap();
+}
+
+/// Needs Linux (network namespaces, nf_tables, conntrack), `nft` and root: in a throwaway
+/// namespace, one guest holds 900 datagram flows, five open TCP connections and two direct flows,
+/// and another 15 datagram flows. A trim cuts the first to what every guest keeps, from its
+/// datagram flows alone; a second trim finds nothing; and every flow goes on. Skipped where not
+/// root.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_trim_takes_from_the_guest_that_holds_the_most_and_leaves_connections() {
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream, UdpSocket};
+
+    use agentrun_net::sys::{NetNamespace, NetlinkQuery};
+    use agentrun_net::{TRIM_KEEPS, trim_hub};
+    use agentrun_network_policy::Family;
+
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("skipped: the trim test needs root");
+        return;
+    }
+    let ruleset = "add table inet zones
+        add chain inet zones out { type filter hook output priority -300; policy accept; }
+        add rule inet zones out udp dport 20000-20999 ct original zone set 1
+        add rule inet zones out tcp dport 30000 ct original zone set 1
+        add rule inet zones out udp dport 21000-21099 ct original zone set 2
+        add chain inet zones marks { type filter hook output priority -150; policy accept; }
+        add rule inet zones marks udp dport 20998-20999 ct mark set 0x00400000
+";
+    let name = format!("artest-trim-{}", std::process::id());
+    let namespace = NetNamespace::create(&name).unwrap();
+    let result = namespace.run(|| {
+        let up = std::process::Command::new("ip")
+            .args(["link", "set", "lo", "up"])
+            .status()
+            .unwrap();
+        assert!(up.success());
+        let mut nft = std::process::Command::new("nft")
+            .args(["-f", "-"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = nft.stdin.take().unwrap();
+        input.write_all(ruleset.as_bytes()).unwrap();
+        drop(input);
+        assert!(nft.wait().unwrap().success());
+        // One socket takes every datagram: a listener for each port would be a thousand.
+        let sink = UdpSocket::bind("127.0.0.1:19999").unwrap();
+        sink.set_nonblocking(true).unwrap();
+        let guest = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let first = (20_000..20_900).chain(20_998..21_000);
+        let second = 21_000..21_015;
+        for port in first.chain(second.clone()) {
+            let _ = guest.send_to(b"x", ("127.0.0.1", port));
+        }
+        let listener = TcpListener::bind("127.0.0.1:30000").unwrap();
+        let mut connections: Vec<(TcpStream, TcpStream)> = (0..5)
+            .map(|_| {
+                let near = TcpStream::connect("127.0.0.1:30000").unwrap();
+                (near, listener.accept().unwrap().0)
+            })
+            .collect();
+        let held = || {
+            let entries = NetlinkQuery::conntrack()
+                .unwrap()
+                .conntrack_dump(Family::V4, None)
+                .unwrap();
+            let count = |zone: u16, tcp: bool, direct: bool| {
+                entries
+                    .iter()
+                    .filter(|e| {
+                        e.zones.original == zone
+                            && e.tcp_state.is_some() == tcp
+                            && (e.mark == 0x0040_0000) == direct
+                    })
+                    .count() as u64
+            };
+            [
+                count(1, false, false),
+                count(1, true, false),
+                count(1, false, true),
+                count(2, false, false),
+            ]
+        };
+        assert_eq!(held(), [900, 5, 2, 15]);
+        let mut dumps = NetlinkQuery::conntrack().unwrap();
+        let mut deletes = NetlinkQuery::conntrack().unwrap();
+        let trimmed = trim_hub(&mut dumps, &mut deletes, 922).unwrap();
+        assert_eq!(trimmed.deleted, 900 - TRIM_KEEPS);
+        assert_eq!(trimmed.level, TRIM_KEEPS);
+        assert_eq!(trimmed.zones, [(1, 900 - TRIM_KEEPS)]);
+        assert_eq!(held(), [TRIM_KEEPS, 5, 2, 15]);
+        let again = trim_hub(&mut dumps, &mut deletes, 922).unwrap();
+        assert_eq!((again.deleted, again.zones.len()), (0, 0));
+        // The next datagram of a flow makes its entry again, and the connections carry on.
+        for port in 20_000..20_900 {
+            let _ = guest.send_to(b"x", ("127.0.0.1", port));
+        }
+        assert_eq!(held()[0], 900);
+        for (near, far) in &mut connections {
+            near.write_all(b"y").unwrap();
+            let mut byte = [0];
+            std::io::Read::read_exact(far, &mut byte).unwrap();
+        }
+        drop(sink);
+    });
+    let path = format!("/run/netns/{name}");
+    let _ = rustix::mount::unmount(path.as_str(), rustix::mount::UnmountFlags::DETACH);
+    let _ = std::fs::remove_file(&path);
+    result.unwrap();
+}
+
+/// Needs Linux (a TUN driver, network namespaces, nf_tables 6.3 or later) and root: two guests of
+/// one hub, each a TAP that frames are written to as a VMM writes them, under limits a test
+/// reaches. One spends its rates; the hub keeps no entry of what it refused, a flow under way is
+/// never held up, and its neighbour opens what it wants. Skipped where not root.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_guest_opens_flows_at_its_rate_and_its_neighbour_does_not_notice() {
+    use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use agentrun_identity::NodeId;
+    use agentrun_net::sys::{
+        HubThreads, NetNamespace, NetlinkQuery, NfSocket, TapQueue, apply_alone, ensure_hub,
+    };
+    use agentrun_net::{
+        FragmentLimits, GATEWAY_MAC, GUEST_MAC, GuestLink, HostNames, HubLimits, HubPlan,
+        HubSettings, HubTables, IfName, Ipam, IpamSettings, LISTENER4, MarkRange, SlotElements,
+        SlotGeneration, TrustedDirect, look_at_hub,
+    };
+    use agentrun_network_policy::{Cidr, Family};
+
+    /// A frame of a guest with its virtio-net header: `segment` of `protocol` from the guest's
+    /// address to `to`, with checksums.
+    fn frame(protocol: u8, to: Ipv4Addr, segment: &[u8]) -> Vec<u8> {
+        fn sum(parts: &[&[u8]]) -> u16 {
+            let mut total = 0u32;
+            for part in parts {
+                for pair in part.chunks(2) {
+                    let low = pair.get(1).copied().unwrap_or(0);
+                    total += u32::from(u16::from_be_bytes([pair[0], low]));
+                }
+            }
+            while total > 0xffff {
+                total = (total & 0xffff) + (total >> 16);
+            }
+            !(total as u16)
+        }
+        let from = Ipv4Addr::new(169, 254, 0, 21);
+        let mut segment = segment.to_vec();
+        let (place, pseudo) = match protocol {
+            1 => (2, Vec::new()),
+            _ => {
+                let mut pseudo = [from.octets(), to.octets()].concat();
+                pseudo.extend_from_slice(&[0, protocol]);
+                pseudo.extend_from_slice(&(segment.len() as u16).to_be_bytes());
+                (if protocol == 6 { 16 } else { 6 }, pseudo)
+            }
+        };
+        let check = sum(&[&pseudo, &segment]);
+        segment[place..place + 2].copy_from_slice(&check.to_be_bytes());
+        let mut ip = vec![0x45, 0];
+        ip.extend_from_slice(&(20 + segment.len() as u16).to_be_bytes());
+        ip.extend_from_slice(&[0, 0, 0x40, 0, 64, protocol, 0, 0]);
+        ip.extend_from_slice(&from.octets());
+        ip.extend_from_slice(&to.octets());
+        let check = sum(&[&ip]);
+        ip[10..12].copy_from_slice(&check.to_be_bytes());
+        let mut out = vec![0u8; 12];
+        out.extend_from_slice(&GATEWAY_MAC);
+        out.extend_from_slice(&GUEST_MAC);
+        out.extend_from_slice(&[8, 0]);
+        out.extend_from_slice(&ip);
+        out.extend_from_slice(&segment);
+        out
+    }
+    fn syn(from: u16) -> Vec<u8> {
+        let mut segment = [from.to_be_bytes(), 443u16.to_be_bytes()].concat();
+        segment.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0, 0x50, 2, 0xff, 0xff, 0, 0, 0, 0]);
+        frame(6, Ipv4Addr::new(198, 51, 100, 7), &segment)
+    }
+    fn datagram(from: u16) -> Vec<u8> {
+        let mut segment = [from.to_be_bytes(), 53u16.to_be_bytes()].concat();
+        segment.extend_from_slice(&[0, 9, 0, 0, b'x']);
+        frame(17, Ipv4Addr::new(198, 51, 100, 7), &segment)
+    }
+
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("skipped: the rate test needs root");
+        return;
+    }
+    let pid = std::process::id();
+    let scratch_name = format!("artest-rate-{pid}");
+    let scratch = NetNamespace::create(&scratch_name).unwrap();
+    let names = HostNames::new(NodeId::parse(&format!("ratetest{pid}")).unwrap());
+    let hub_path = format!("/run/netns/{}", names.hub());
+    let pool = Cidr::parse("10.240.0.0/16").unwrap();
+    let mut ipam = Ipam::new(&IpamSettings {
+        ipv4_pool: Some(pool),
+        ipv6_pool: None,
+        max_network_slots: 8,
+        pooled_jails: 0,
+        reuse_delay: Duration::from_secs(30),
+    })
+    .unwrap();
+    let ipv4 = Some(GuestLink::of(Cidr::parse("169.254.0.20/30").unwrap()).unwrap());
+    let plan = HubPlan {
+        names: names.clone(),
+        mtu: 1_500,
+        uplink: ipam.uplink(),
+        ipv4,
+        ipv6: None,
+        pools: vec![pool],
+        fragments: FragmentLimits::default(),
+    };
+    let tables = HubTables::new(HubSettings {
+        names: names.clone(),
+        ipv4,
+        ipv6: None,
+        marks: MarkRange::DEFAULT,
+        direct: TrustedDirect::default(),
+        limits: HubLimits {
+            flows_per_second: 5,
+            flow_burst: 20,
+            ..HubLimits::default()
+        },
+    });
+    let hub_names = names.clone();
+    let result = scratch.run(move || {
+        let hub = Arc::new(ensure_hub(&plan, &tables).unwrap());
+        // A second start over a living hub: the sets, the counters and the rules are there.
+        drop(ensure_hub(&plan, &tables).unwrap());
+        let threads = HubThreads::new(Arc::clone(&hub));
+        let mut hub_tables = NfSocket::hub(hub_path.clone(), hub.identity());
+        let mut slot = |name: &str| -> (TapQueue, SlotGeneration, UdpSocket, socket2::Socket) {
+            let generation = ipam.allocate(Instant::now()).unwrap();
+            let tap: IfName = hub_names.stock_tap(name);
+            let queue = threads
+                .run(move || TapQueue::create(&tap, 1_500))
+                .unwrap()
+                .unwrap();
+            let elements = SlotElements {
+                tap: queue.name().clone(),
+                index: queue.index(),
+                generation,
+            };
+            let mark = generation.mark();
+            let admission = MarkRange::DEFAULT
+                .mark(generation.zone.get().into())
+                .unwrap();
+            apply_alone(&mut hub_tables, &tables.build(&elements), "a build").unwrap();
+            apply_alone(&mut hub_tables, &tables.bind(mark, false), "a bind").unwrap();
+            apply_alone(&mut hub_tables, &tables.open(admission, mark), "the gates").unwrap();
+            // The generation's two listeners, as a worker binds them. A connection nobody takes is
+            // answered by a reset, and the hub drops its entry with it.
+            let address = SocketAddrV4::new(LISTENER4, generation.listener_port());
+            let (accepts, listener) = threads
+                .run(move || {
+                    let bound = |kind| {
+                        let socket =
+                            socket2::Socket::new(socket2::Domain::IPV4, kind, None).unwrap();
+                        socket.set_mark(admission.get()).unwrap();
+                        socket.set_ip_transparent_v4(true).unwrap();
+                        socket.bind(&address.into()).unwrap();
+                        socket
+                    };
+                    let accepts = bound(socket2::Type::STREAM);
+                    accepts.listen(64).unwrap();
+                    (accepts, UdpSocket::from(bound(socket2::Type::DGRAM)))
+                })
+                .unwrap();
+            listener.set_nonblocking(true).unwrap();
+            (queue, generation, listener, accepts)
+        };
+        let (a, a_generation, a_listener, _a_accepts) = slot("rate-a");
+        let (b, b_generation, _b_listener, _b_accepts) = slot("rate-b");
+        let send = |queue: &TapQueue, frame: &[u8]| {
+            assert_eq!(rustix::io::write(queue.fd(), frame).unwrap(), frame.len());
+        };
+        let received =
+            |listener: &UdpSocket| std::iter::from_fn(|| listener.recv(&mut [0; 16]).ok()).count();
+        let mut query = threads.run(NetlinkQuery::conntrack).unwrap().unwrap();
+        let mut entries = |generation: &SlotGeneration, tcp: bool| {
+            let zone = generation.zone.get();
+            let all = query.conntrack_dump(Family::V4, None).unwrap();
+            all.iter()
+                .filter(|e| e.zones.original == zone && e.tcp_state.is_some() == tcp)
+                .count()
+        };
+
+        // One flow with no answer sends on: only its first packet is a new flow.
+        for _ in 0..200 {
+            send(&a, &datagram(9_000));
+        }
+        assert_eq!(received(&a_listener), 200);
+        assert_eq!(entries(&a_generation, false), 1);
+        // A opens 40 connections, then sends from 40 ports: each has its own rate.
+        for port in 10_000..10_040 {
+            send(&a, &syn(port));
+        }
+        let opened = entries(&a_generation, true);
+        assert!((20..=30).contains(&opened), "{opened} connections");
+        for port in 10_000..10_040 {
+            send(&a, &datagram(port));
+        }
+        let passed = received(&a_listener);
+        assert!((19..=30).contains(&passed), "{passed} datagrams");
+        assert_eq!(entries(&a_generation, false), 1 + passed);
+        // The flow of before still sends.
+        send(&a, &datagram(9_000));
+        assert_eq!(received(&a_listener), 1);
+        // B opens what it wants.
+        for port in 10_000..10_010 {
+            send(&b, &syn(port));
+        }
+        assert_eq!(entries(&b_generation, true), 10);
+
+        let mut looks = threads.run(NetlinkQuery::conntrack).unwrap().unwrap();
+        let look = look_at_hub(&mut looks).unwrap();
+        assert_eq!(look.refused_tcp, 40 - opened as u64);
+        assert_eq!(look.refused_datagrams, 40 - passed as u64);
+        assert_eq!(look.refused_taps, [a.name().to_string()]);
+        assert!(look.fill.entries >= (opened + passed + 11) as u64);
+        // A's rate comes back.
+        std::thread::sleep(Duration::from_millis(1_100));
+        for port in 11_000..11_003 {
+            send(&a, &syn(port));
+        }
+        assert_eq!(entries(&a_generation, true), opened + 3);
+        assert_eq!(
+            look_at_hub(&mut looks).unwrap().refused_tcp,
+            look.refused_tcp
+        );
+
+        let read = hub
+            .run(|| {
+                [
+                    "syn_sent",
+                    "syn_recv",
+                    "time_wait",
+                    "fin_wait",
+                    "close_wait",
+                ]
+                .map(|state| {
+                    let path = format!("/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_{state}");
+                    let text = std::fs::read_to_string(path).unwrap();
+                    text.trim().parse::<u32>().unwrap()
+                })
+            })
+            .unwrap();
+        assert_eq!(read, [30, 30, 30, 120, 60]);
+        for queue in [a, b] {
+            threads.run(move || queue.destroy()).unwrap().unwrap();
+        }
+    });
+    for path in [
+        format!("/run/netns/{}", names.hub()),
+        format!("/run/netns/{scratch_name}"),
+    ] {
+        let _ = rustix::mount::unmount(path.as_str(), rustix::mount::UnmountFlags::DETACH);
+        let _ = std::fs::remove_file(&path);
+    }
     result.unwrap();
 }

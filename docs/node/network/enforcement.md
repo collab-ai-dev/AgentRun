@@ -23,6 +23,8 @@ slot never makes the kernel re-check the whole table at commit.
 | `snat4`, `snat6` | Generation mark | Transit address | The slot's build and recycle |
 | `listen_port` | Generation mark | Listener port (the zone) | The slot's build and recycle |
 | `steer` | Generation mark | TAP | The slot's build and recycle |
+| `new_tcp`, `new_datagrams` | Input interface index | — | The kernel, from the packets of new flows; 60 s |
+| `refused` | TAP name | — | The kernel, from the packets past the rate of new flows; 60 s |
 
 **The in-process encoder.** The node writes nf_tables from its own process; no `nft` starts on a create's or a release's
 path. Each transaction is held as the statements `nft -f` would read, and goes to the kernel as the nf_tables messages that
@@ -104,8 +106,8 @@ binding, a trusted TCP selector sets the direct-route bit before conntrack confi
 4. `datagrams` (prerouting, -149): send admitted UDP to its generation's transparent listener, keeping
 the original destination; drop UDP mappings with the direct-route bit.
 
-5. `interception` (dstnat): send TCP without a pinned direct route to the generation's listener;
-translate pings of the gateway to the listener address.
+5. `interception` (dstnat): drop the first packet of a flow past its TAP's rate (below); send TCP without a pinned
+direct route to the generation's listener; translate pings of the gateway to the listener address.
 
 6. `input`: accept translated traffic and marked transparent UDP; `udp_source` (input, srcnat)
 translates UDP's source by generation, so identical guest tuples of two slots stay apart.
@@ -114,6 +116,24 @@ translates UDP's source by generation, so identical guest tuples of two slots st
 permitted control protocols and established replies. **No TAP can forward to another TAP.**
 
 8. `translate` (postrouting, srcnat): translate forwarded control and direct traffic by generation.
+
+**New flows.** All guests of a node share the hub's connection tracking table, and a full table drops the new flows of every
+one of them. A TAP opens at most `network.native.hub.flows_per_second` (500) TCP connections a second past a burst of
+`flow_burst` (2,000), and as many flows of every other protocol beside them, so a guest that spent the one still resolves
+names. The rule stands in the nat chain, which sees the first packet of a flow alone: no packet of a flow under way is
+looked at, and a packet dropped there leaves no entry. A dropped SYN is sent again by the guest's kernel, so a guest past
+its rate opens connections late and not never. `flow_burst` and four seconds of the rate fit the 4,096 connections a
+worker's listener holds, or the settings are refused. The refused packets are counted in the hub's named counters
+`refused_tcp` and `refused_datagrams`, which outlive the node's process, and their TAPs are in `refused` for a minute.
+
+**The table's end.** A rate bounds how fast entries come and not how many there are. Every 5 s the maintenance thread reads
+how full the table is, the two counters and `refused`: three requests that walk no table. It exports them, and names at most
+16 sandboxes a minute in the log. From three quarters of `nf_conntrack_max` on, a thread of its own takes the table back to
+half: one dump counts what each guest's zone holds, a second one deletes from those that hold the most down to one level,
+never below the 512 entries each slot has. Only entries that carry no connection go: datagram flows, whose next datagram
+makes the entry again, and TCP connections not open yet or closed. Open connections (bounded by the egress worker), trusted
+direct flows and entries of no zone stay. A trim that found nothing waits 20 s, each further one twice as long, to 5 min.
+A TCP connection not open yet, or closed, leaves the table after 30 s instead of the kernel's 60 to 120 s.
 
 The hub's table `inet` holds these base chains; `direct`, `dns` and `inspected` are regular chains jumped to. A second table, `netdev`, holds one
 chain `egress` on the steer device (priority 0, accept).

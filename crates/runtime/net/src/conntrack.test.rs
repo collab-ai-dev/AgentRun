@@ -197,3 +197,27 @@ fn a_dump_of_a_mark_range_carries_its_condition() {
         IPPROTO_UDP
     );
 }
+
+#[test]
+fn the_fill_of_a_table_is_asked_for_and_read() {
+    let request = ct_stats_request(9);
+    let parsed = split(&request).unwrap();
+    assert_eq!(parsed[0].kind, (1 << 8) | 5);
+    let mut attrs = Attrs::new();
+    attrs.be32(1, 700).be32(2, 2_097_152);
+    let mut payload = vec![0u8; 4];
+    payload.extend_from_slice(&attrs.into_bytes());
+    let fill = parse_ct_stats(&payload).unwrap();
+    assert_eq!((fill.entries, fill.maximum), (700, 2_097_152));
+    assert!(parse_ct_stats(&[0; 4]).is_none());
+}
+
+#[test]
+fn the_state_of_a_tcp_connection_is_read_where_there_is_one() {
+    let mut payload = dumped([10, 240, 0, 3], CtZones::default());
+    assert_eq!(parse_ct_entry(&payload).unwrap().tcp_state, None);
+    let mut attrs = Attrs::new();
+    attrs.begin(4).begin(1).u8(1, 7).u8(2, 7).end().end();
+    payload.extend_from_slice(&attrs.into_bytes());
+    assert_eq!(parse_ct_entry(&payload).unwrap().tcp_state, Some(7));
+}

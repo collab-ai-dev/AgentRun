@@ -84,8 +84,10 @@ unimplemented when a template names it.
 The host probe also reads `/sys/devices/system/cpu/vulnerabilities/meltdown` and reports it in the
 node's CPU label; no check judges it. `--setup-host` turns off KVM's per-VM NX huge page recovery
 thread only on a CPU that reports `itlb_multihit` as `Not affected`, and raises (never lowers) the
-kernel limits the configuration needs: `vm.max_map_count` (1,048,576), `fs.nr_open`, `kernel.pid_max`,
-`kernel.threads-max`, `net.core.somaxconn`, `net.core.rmem_max`, and the `ublk_drv` device limit (8192).
+kernel limits the configuration needs: `vm.max_map_count` (1,048,576), the neighbour tables,
+`net.core.somaxconn`, `net.core.rmem_max`, `net.netfilter.nf_conntrack_max` and the `ublk_drv` device
+limit (8192); `net.ipv4.tcp_tw_reuse` it sets to 1. The start warns of each that is not met. Thread and
+descriptor limits it leaves alone: a node that needs more refuses to start and names the limit.
 
 ## KVM
 

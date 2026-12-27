@@ -535,6 +535,13 @@ policy_directory = "/etc/agentrun/egress-policies"
 # control network.
 trusted_direct = ["10.10.0.0/16"]
 
+# What one guest may take of the connection tracking table all guests share: new TCP connections a
+# second and their burst, and as many new flows of every other protocol. The burst and four seconds
+# of the rate fit the 4,096 connections a worker's listener holds.
+[network.native.hub]
+flows_per_second = 500
+flow_burst = 2000
+
 [network.native.workers]
 # Candidate limits, not measured capacity. Prepared groups keep process startup off admission;
 # running executions retain their group and executable version.

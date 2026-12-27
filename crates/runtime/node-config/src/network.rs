@@ -117,6 +117,8 @@ pub struct NativeSettings {
     pub policy_directory: Option<PathBuf>,
     /// Destinations reached directly, outside egress workers.
     pub trusted_direct: Vec<String>,
+    /// The hub's limits of each guest.
+    pub hub: HubSettings,
     /// Egress workers.
     pub workers: WorkerSettings,
 }
@@ -138,10 +140,37 @@ impl Default for NativeSettings {
             mtu: 1_500,
             policy_directory: None,
             trusted_direct: Vec::new(),
+            hub: HubSettings::default(),
             workers: WorkerSettings::default(),
         }
     }
 }
+
+/// `[network.native.hub]`: what one guest may take of what all guests of the node share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HubSettings {
+    /// New TCP connections a second one guest may open, and as many new flows of every other
+    /// protocol beside them.
+    pub flows_per_second: u64,
+    /// The burst of each of the two.
+    pub flow_burst: u32,
+}
+
+impl Default for HubSettings {
+    fn default() -> Self {
+        HubSettings {
+            flows_per_second: 500,
+            flow_burst: 2_000,
+        }
+    }
+}
+
+/// The connections a worker's listener holds that it did not accept yet.
+const LISTENER_BACKLOG: u64 = 4_096;
+
+/// The seconds of a guest's rate a listener holds beside its burst: how long a worker may be slow.
+const BACKLOG_SECONDS: u64 = 4;
 
 /// `[network.native.workers]`: egress workers.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -258,6 +287,27 @@ impl NativeSettings {
             }
         }
         check.range("network.native.mtu", self.mtu, MTU_MIN, MTU_MAX);
+        // The kernel refuses a rate of 0, and the hub's whole table with it.
+        check.at_least(
+            "network.native.hub.flows_per_second",
+            self.hub.flows_per_second,
+            1,
+        );
+        check.at_least("network.native.hub.flow_burst", self.hub.flow_burst, 1);
+        let waiting = self
+            .hub
+            .flows_per_second
+            .saturating_mul(BACKLOG_SECONDS)
+            .saturating_add(u64::from(self.hub.flow_burst));
+        if waiting > LISTENER_BACKLOG {
+            check.fail(
+                "network.native.hub.flow_burst",
+                format!(
+                    "with {BACKLOG_SECONDS} seconds of network.native.hub.flows_per_second it is \
+                     {waiting}, and a worker's listener holds {LISTENER_BACKLOG} connections that wait"
+                ),
+            );
+        }
         check.at_least(
             "network.native.workers.max_executions",
             self.workers.max_executions,

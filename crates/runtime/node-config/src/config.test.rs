@@ -112,6 +112,7 @@ fn an_unknown_key_is_refused_at_every_level() {
         "[pool.device]\nlow_watermark = 1\n",
         "[pool.ublk.disk]\nhigh_watermark = 1\n",
         "[network.native]\nnat = true\n",
+        "[network.native.hub]\nerror_burst = 1\n",
         "[network.native.workers]\nthreads = 1\n",
         "[network.ingress]\nport = 1\n",
         "[network.audit]\npath = \"/x\"\n",

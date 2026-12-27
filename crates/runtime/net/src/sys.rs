@@ -411,6 +411,12 @@ mod linux {
         Ok(fd)
     }
 
+    /// Has the kernel load connection tracking where it is not loaded: its settings do not exist
+    /// before.
+    pub fn load_conntrack() -> Result<()> {
+        NetlinkQuery::conntrack()?.conntrack_fill().map(drop)
+    }
+
     /// Reads the conntrack table's entries and buckets; `None` where either cannot be read.
     pub fn conntrack_shape() -> (Option<u64>, Option<u64>) {
         (
@@ -443,7 +449,7 @@ mod linux {
     /// one that cannot be there, one that does says it is not.
     pub fn destroys_sockets() -> Result<bool> {
         let nobody = SockEntry {
-            family: Family::V4,
+            family: agentrun_network_policy::Family::V4,
             protocol: IPPROTO_TCP,
             state: 0,
             local: std::net::Ipv4Addr::UNSPECIFIED.into(),

@@ -126,7 +126,13 @@ pub fn cpu_catalog(configuration: &NodeConfiguration) -> Result<Option<CpuTempla
 /// report's text and whether no feature refuses the host.
 pub fn doctor(configuration: Option<&NodeConfiguration>, json: bool) -> (String, bool) {
     let prober = HostProber::new(probe_context(configuration));
-    let report = DoctorReport::run_all(&prober, |_| None);
+    let mut report = DoctorReport::run_all(&prober, |_| None);
+    if let Some(configuration) = configuration.filter(|_| cfg!(target_os = "linux")) {
+        let host = crate::setup::HostState::of_this_host();
+        report
+            .warnings
+            .extend(crate::setup::unmet(configuration, &host));
+    }
     let text = if json {
         report
             .to_json()
@@ -1303,6 +1309,14 @@ impl<B: Backend> ControlProcess<B> {
         progress.enter("claim the node's marks and install the native policy table");
         let native_host =
             crate::native::NativeHost::claim(&configuration, &node_id, settings.native_marks)?;
+        if native_host.is_some() {
+            // Said and not set: a host's settings are the setup's, and a node with few guests
+            // loses nothing by them.
+            let host = crate::setup::HostState::of_this_host();
+            for line in crate::setup::unmet(&configuration, &host) {
+                tracing::warn!("{line}");
+            }
+        }
 
         progress.enter("prepare the VMM driver");
         if real {

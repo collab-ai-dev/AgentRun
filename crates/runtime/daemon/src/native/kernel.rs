@@ -13,7 +13,8 @@ use std::os::fd::OwnedFd;
 use agentrun_error::BoxError;
 use agentrun_net::nft::model::{DumpedElement, TableRef, Transaction};
 use agentrun_net::{
-    EpochProof, IfName, LinkCounters, MarkRange, Purge, Purged, Refusal, SweepPass,
+    EpochProof, HubLook, IfName, LinkCounters, MarkRange, Purge, Purged, Refusal, SweepPass,
+    Trimmed,
 };
 
 /// A slot's TAP queue: the descriptor that made the TAP, held for the slot's whole life.
@@ -58,6 +59,12 @@ pub trait HubKernel: Send + Sync + Debug {
     /// then the root's conntrack entries from their transit addresses. Answers what the kernel
     /// refused to delete; everything else of the pass is gone.
     fn sweep(&self, pass: &SweepPass) -> Result<Vec<Refusal>, BoxError>;
+    /// How full the hub's connection tracking table is and whose new flows were refused: three
+    /// requests that walk no table, over a socket kept for them.
+    fn look(&self) -> Result<HubLook, BoxError>;
+    /// Takes `excess` entries that carry no connection from the hub's table, those of the guests
+    /// that hold the most: seconds for millions of entries, over sockets kept for it.
+    fn trim(&self, excess: u64) -> Result<Trimmed, BoxError>;
     /// A copy of the hub's namespace descriptor.
     fn hub_namespace(&self) -> Result<OwnedFd, BoxError>;
     /// The counters of the TAP `name` of the hub now, as the host counts them: read on the
@@ -83,10 +90,10 @@ mod linux {
 
     use agentrun_error::BoxError;
     use agentrun_net::nft::model::Transaction;
-    use agentrun_net::sys::{HubThreads, NetNamespace, NfSocket, TapQueue};
+    use agentrun_net::sys::{HubThreads, NetNamespace, NetlinkQuery, NfSocket, TapQueue};
     use agentrun_net::{
-        HubPlan, HubTables, IfName, JoinedSocket, LinkCounters, LinkView, Purge, Purged, Refusal,
-        SweepPass,
+        HubLook, HubPlan, HubTables, IfName, JoinedSocket, LinkCounters, LinkView, Purge, Purged,
+        Refusal, SweepPass, Trimmed,
     };
 
     use super::{HubKernel, SlotQueue};
@@ -105,6 +112,11 @@ mod linux {
         root_tables: JoinedSocket<NfSocket>,
         /// The hub's links, taken at the first read of a TAP's counters.
         links: parking_lot::Mutex<Option<Arc<LinkView>>>,
+        /// The socket of the looks at the hub. A socket that failed is closed and made again at
+        /// the next use; a close waits for the hub's nf_tables lock, so none is closed that works.
+        looks: parking_lot::Mutex<Option<NetlinkQuery>>,
+        /// The sockets of a trim: one dumps while the other deletes.
+        trims: parking_lot::Mutex<Option<(NetlinkQuery, NetlinkQuery)>>,
     }
 
     impl std::fmt::Debug for LinuxHub {
@@ -142,9 +154,38 @@ mod linux {
                 ),
                 root_tables: JoinedSocket::new(NfSocket::root(), "the root namespace's tables"),
                 links: parking_lot::Mutex::new(None),
+                looks: parking_lot::Mutex::new(None),
+                trims: parking_lot::Mutex::new(None),
                 hub,
             })
         }
+    }
+
+    impl LinuxHub {
+        /// A netfilter socket of the hub, usable from any thread.
+        fn query(&self) -> Result<NetlinkQuery, BoxError> {
+            self.threads
+                .run(NetlinkQuery::conntrack)
+                .map_err(boxed)?
+                .map_err(boxed)
+        }
+    }
+
+    /// Runs `job` over the kept sockets of `kept`, made where there are none; where the job fails
+    /// they are closed.
+    fn over_kept<S, T>(
+        kept: &parking_lot::Mutex<Option<S>>,
+        make: impl FnOnce() -> Result<S, BoxError>,
+        job: impl FnOnce(&mut S) -> Result<T, agentrun_net::NetError>,
+    ) -> Result<T, BoxError> {
+        let mut kept = kept.lock();
+        let mut sockets = match kept.take() {
+            Some(sockets) => sockets,
+            None => make()?,
+        };
+        let done = job(&mut sockets).map_err(boxed)?;
+        *kept = Some(sockets);
+        Ok(done)
     }
 
     /// A TAP queue whose removal runs in the hub.
@@ -346,6 +387,22 @@ mod linux {
             purged.deleted += root.deleted;
             purged.refused.extend(root.refused);
             Ok(purged)
+        }
+
+        fn look(&self) -> Result<HubLook, BoxError> {
+            let look = over_kept(&self.looks, || self.query(), agentrun_net::look_at_hub)?;
+            Ok(HubLook {
+                root_entries: agentrun_net::sys::conntrack_entries(),
+                ..look
+            })
+        }
+
+        fn trim(&self, excess: u64) -> Result<Trimmed, BoxError> {
+            over_kept(
+                &self.trims,
+                || Ok((self.query()?, self.query()?)),
+                |(dumps, deletes)| agentrun_net::trim_hub(dumps, deletes, excess),
+            )
         }
 
         fn sweep(&self, pass: &SweepPass) -> Result<Vec<Refusal>, BoxError> {

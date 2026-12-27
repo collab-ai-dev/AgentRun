@@ -7,8 +7,9 @@ use agentrun_identity::NodeId;
 use agentrun_node_config::{GuestProfile, NodeConfiguration};
 
 use super::{
-    Change, HostState, KVM_MODPROBE_FILE, LIMITS, NETWORKD, NETWORKD_FILE, SYSCTL_FILE, SYSUSERS,
-    UBLK_MODPROBE, UDEV_RULES, apply, limits, plan, sysctl_file, sysctl_path,
+    CONNTRACK_MAX, Change, HostState, KVM_MODPROBE_FILE, LIMITS, MODULES, MODULES_FILE, NETWORKD,
+    NETWORKD_FILE, SYSCTL_FILE, SYSUSERS, UBLK_MODPROBE, UDEV_RULES, apply, limits, plan,
+    sysctl_file, sysctl_path, unmet,
 };
 
 fn host(value: u64) -> HostState {
@@ -18,15 +19,33 @@ fn host(value: u64) -> HostState {
             .map(|limit| (limit.key, Some(value)))
             .collect(),
         networkd: true,
+        modules_load: true,
         itlb_multihit: Some("Not affected".to_owned()),
     }
 }
 
-fn raised(plan: &super::Plan) -> Vec<&'static str> {
+/// `host` with one setting of its own.
+fn with(mut host: HostState, key: &str, value: Option<u64>) -> HostState {
+    let held = host.sysctls.iter_mut().find(|(held, _)| *held == key);
+    held.unwrap().1 = value;
+    host
+}
+
+/// What the file for the next boot says of a setting.
+fn at_boot(plan: &super::Plan, key: &str) -> u64 {
+    let content = plan.changes.iter().find_map(|change| match change {
+        Change::Install { path, content } if path == Path::new(SYSCTL_FILE) => Some(content),
+        _ => None,
+    });
+    let line = content.unwrap().lines().find(|line| line.starts_with(key));
+    line.unwrap().rsplit(' ').next().unwrap().parse().unwrap()
+}
+
+fn set(plan: &super::Plan) -> Vec<&'static str> {
     plan.changes
         .iter()
         .filter_map(|change| match change {
-            Change::Raise { key, .. } => Some(*key),
+            Change::Set { limit, .. } => Some(limit.key),
             _ => None,
         })
         .collect()
@@ -58,7 +77,7 @@ fn the_limits_follow_the_profile_and_the_slot_stock() {
         .find(|limit| limit.key == "net.ipv4.neigh.default.gc_thresh3")
         .unwrap();
     assert_eq!(
-        hard.least, 101_024,
+        hard.wanted, 101_024,
         "the host's own entries and the whole stock"
     );
 }
@@ -67,17 +86,82 @@ fn the_limits_follow_the_profile_and_the_slot_stock() {
 fn a_host_below_the_limits_is_raised_and_one_above_is_kept() {
     let configuration = NodeConfiguration::default();
     let low = plan(&configuration, &host(10));
-    assert_eq!(raised(&low).len(), LIMITS.len());
-    let high = plan(&configuration, &host(u64::from(u32::MAX)));
-    assert!(raised(&high).is_empty(), "a limit is never lowered");
+    assert_eq!(set(&low).len(), LIMITS.len());
+    assert_eq!(unmet(&configuration, &host(10)).len(), LIMITS.len());
+    let large = with(host(u64::from(u32::MAX)), "net.ipv4.tcp_tw_reuse", Some(1));
+    let high = plan(&configuration, &large);
+    assert!(set(&high).is_empty(), "a limit is never lowered");
+    assert!(unmet(&configuration, &large).is_empty());
     assert_eq!(high.kept.len(), LIMITS.len());
     // The file for the next boot never holds less than the host now.
-    let Some(Change::Install { content, .. }) = high.changes.iter().find(
-        |change| matches!(change, Change::Install { path, .. } if path == Path::new(SYSCTL_FILE)),
-    ) else {
-        panic!("no sysctl file");
+    assert_eq!(at_boot(&high, "vm.max_map_count"), u64::from(u32::MAX));
+}
+
+#[test]
+fn the_connection_table_follows_the_slots_up_to_what_the_hash_carries() {
+    let mut configuration = NodeConfiguration::default();
+    let wanted = |configuration: &NodeConfiguration| {
+        let limits = limits(configuration);
+        let limit = limits.iter().find(|limit| limit.key == CONNTRACK_MAX);
+        limit.unwrap().wanted
     };
-    assert!(content.contains(&format!("vm.max_map_count = {}", u32::MAX)));
+    assert_eq!(wanted(&configuration), 2_097_152);
+    assert!(plan(&configuration, &host(10)).kept.is_empty());
+    configuration.admission.max_network_slots = 8_192;
+    assert_eq!(wanted(&configuration), 2_097_152);
+    let kept = plan(&configuration, &host(10)).kept;
+    assert!(kept[0].contains("8192 network slots"), "{kept:?}");
+    configuration.admission.max_network_slots = 1 << 20;
+    assert_eq!(wanted(&configuration), 2_097_152);
+    configuration.admission.max_network_slots = 100;
+    assert_eq!(wanted(&configuration), 51_200);
+    // The host's larger value stays, and so does 0, which is no limit at all.
+    for held in [262_144, 0] {
+        let host = with(host(10), CONNTRACK_MAX, Some(held));
+        let plan = plan(&configuration, &host);
+        assert!(!set(&plan).contains(&CONNTRACK_MAX));
+        assert_eq!(at_boot(&plan, CONNTRACK_MAX), held);
+        assert!(
+            !unmet(&configuration, &host)
+                .iter()
+                .any(|line| line.starts_with(CONNTRACK_MAX))
+        );
+    }
+    // A table that cannot be read is set, and said to be unread.
+    let unread = with(host(10), CONNTRACK_MAX, None);
+    assert_eq!(
+        at_boot(&plan(&configuration, &unread), CONNTRACK_MAX),
+        51_200
+    );
+    let lines = unmet(&configuration, &unread);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with(CONNTRACK_MAX) && line.contains("cannot be read"))
+    );
+}
+
+#[test]
+fn a_setting_that_is_a_mode_is_set_to_its_value_from_above_too() {
+    const REUSE: &str = "net.ipv4.tcp_tw_reuse";
+    let configuration = NodeConfiguration::default();
+    for held in [0, 2] {
+        let host = with(host(u64::from(u32::MAX)), REUSE, Some(held));
+        let plan = plan(&configuration, &host);
+        assert_eq!(set(&plan), [REUSE]);
+        assert_eq!(at_boot(&plan, REUSE), 1);
+    }
+}
+
+#[test]
+fn the_modules_file_is_installed_where_the_host_reads_one() {
+    let configuration = NodeConfiguration::default();
+    let mut state = host(10);
+    assert!(installed(&plan(&configuration, &state)).contains(&PathBuf::from(MODULES_FILE)));
+    state.modules_load = false;
+    let without = plan(&configuration, &state);
+    assert!(!installed(&without).contains(&PathBuf::from(MODULES_FILE)));
+    assert_eq!(without.kept.len(), 1);
 }
 
 #[test]
@@ -111,6 +195,7 @@ fn a_plan_is_applied_under_a_root_and_never_lowers_a_limit() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "10\n").unwrap();
     }
+    std::fs::create_dir_all(root.path().join("etc/modules-load.d")).unwrap();
     std::fs::create_dir_all(root.path().join("usr/lib/systemd")).unwrap();
     std::fs::write(root.path().join("usr/lib/systemd/systemd-networkd"), "").unwrap();
     let state = HostState::read(root.path());
@@ -119,11 +204,18 @@ fn a_plan_is_applied_under_a_root_and_never_lowers_a_limit() {
     assert_eq!(state.itlb_multihit, None);
     let configuration = NodeConfiguration::default();
     let plan = plan(&configuration, &state);
-    // The host raises one limit meanwhile: it is left as it is.
+    // The host raises one limit meanwhile, and lifts another: they are left as they are.
     let max_map = root.path().join("proc/sys/vm/max_map_count");
     std::fs::write(&max_map, "2000000\n").unwrap();
+    let tracked = root.path().join("proc/sys/net/netfilter/nf_conntrack_max");
+    std::fs::write(&tracked, "0\n").unwrap();
     let applied = apply(&plan, root.path()).unwrap();
     assert_eq!(std::fs::read_to_string(&max_map).unwrap(), "2000000\n");
+    assert_eq!(std::fs::read_to_string(&tracked).unwrap(), "0\n");
+    let reuse = root.path().join("proc/sys/net/ipv4/tcp_tw_reuse");
+    assert_eq!(std::fs::read_to_string(reuse).unwrap(), "1\n");
+    let modules = root.path().join("etc/modules-load.d/agentrun.conf");
+    assert_eq!(std::fs::read_to_string(modules).unwrap(), MODULES);
     assert_eq!(
         std::fs::read_to_string(root.path().join("proc/sys/net/core/somaxconn")).unwrap(),
         "4096\n"
@@ -169,9 +261,10 @@ fn shipped(name: &str) -> String {
 fn the_shipped_host_files_are_the_ones_setup_installs() {
     let values: Vec<(&str, u64)> = LIMITS
         .iter()
-        .map(|limit| (limit.key, limit.least))
+        .map(|limit| (limit.key, limit.wanted))
         .collect();
     assert_eq!(shipped("90-agentrun.conf"), sysctl_file(&values));
+    assert_eq!(shipped("agentrun-modules.conf"), MODULES);
     assert_eq!(shipped("agentrun-ublk.conf"), UBLK_MODPROBE);
     assert_eq!(shipped("10-agentrun-uplink.network"), NETWORKD);
     assert_eq!(shipped("59-agentrun.rules"), UDEV_RULES);

@@ -21,6 +21,13 @@ fn the_families_encode_with_their_labels() {
         },
         (true, false),
     );
+    let fill = crate::conntrack::TableFill {
+        entries: 700,
+        maximum: 1_000,
+    };
+    METRICS.connections(&fill, Some(9));
+    METRICS.refused_flows(3, 0);
+    METRICS.trimmed(5);
     METRICS.answer(AdmissionOutcome::Admitted);
     let stock: SlotStock<u32> = SlotStock::new(StockSettings::default()).unwrap();
     METRICS.stock(&stock);
@@ -33,6 +40,11 @@ fn the_families_encode_with_their_labels() {
     assert!(
         text.contains("agentrun_native_network_ipam_slots{family=\"ipv6\",state=\"live\"} 0\n")
     );
+    assert!(text.contains("agentrun_native_conntrack_entries{table=\"hub\"} 700\n"));
+    assert!(text.contains("agentrun_native_conntrack_entries{table=\"root\"} 9\n"));
+    assert!(text.contains("agentrun_native_conntrack_maximum 1000\n"));
+    assert!(text.contains("agentrun_native_flows_refused_total{protocol=\"tcp\"} 3\n"));
+    assert!(text.contains("agentrun_native_conntrack_trimmed_total 5\n"));
     assert!(text.contains("agentrun_native_sweep_waiting 2\n"));
     assert!(text.contains("agentrun_native_sweep_apart 1\n"));
     assert!(text.contains("agentrun_native_admission_answers_total{outcome=\"admitted\"} 1\n"));

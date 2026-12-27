@@ -24,6 +24,7 @@
 //!   the slots of runs that no longer have a row.
 
 pub mod feed;
+pub mod flows;
 pub mod kernel;
 pub mod slots;
 
@@ -315,7 +316,11 @@ impl NativeSettings {
             ipv6,
             marks,
             direct: TrustedDirect::default(),
-            limits: HubLimits::default(),
+            limits: HubLimits {
+                flows_per_second: native.hub.flows_per_second,
+                flow_burst: native.hub.flow_burst,
+                ..HubLimits::default()
+            },
         };
         let stock = StockSettings {
             low_watermark: pool.slot.low_watermark as usize,
@@ -690,6 +695,8 @@ pub struct NativeNetwork {
     refill_workers: usize,
     /// The NIC and guest link of this network's VMs.
     guest: NativeGuest,
+    /// What the last look at the hub's connection tracking table found.
+    flows: flows::FlowWatch,
 }
 
 impl std::fmt::Debug for NativeNetwork {
@@ -846,6 +853,7 @@ impl NativeNetwork {
             threads: Mutex::new(Vec::new()),
             refill_workers,
             guest,
+            flows: flows::FlowWatch::default(),
         }))
     }
 
@@ -912,6 +920,7 @@ impl NativeNetwork {
     fn maintain_loop(self: Arc<Self>, released: Option<mpsc::Receiver<SandboxId>>) {
         let mut next_pass = Instant::now();
         let mut next_orphans = Instant::now() + ORPHANS_EVERY;
+        let mut next_look = Instant::now();
         while !self.stopping.load(Ordering::Acquire) {
             let wait = next_pass
                 .saturating_duration_since(Instant::now())
@@ -927,6 +936,10 @@ impl NativeNetwork {
                 self.feeds.maintain();
                 self.slots.observe();
                 next_pass = now + MAINTAIN_EVERY;
+            }
+            if now >= next_look {
+                self.flows.look(&self.kernel, &self.slots);
+                next_look = now + flows::LOOK_EVERY;
             }
             if now >= next_orphans {
                 self.release_orphans();

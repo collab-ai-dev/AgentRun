@@ -300,6 +300,20 @@ impl SlotBook {
         self.book.lock().held.keys().copied().collect()
     }
 
+    /// The sandboxes whose runs hold one of these TAPs or a generation of one of these zones.
+    pub fn holders_of(&self, taps: &[String], zones: &[u16]) -> Vec<SandboxId> {
+        let book = self.book.lock();
+        let named = |held: &&Held| {
+            zones.contains(&held.slot.generation.zone.get())
+                || taps.iter().any(|tap| tap == held.slot.tap.as_str())
+        };
+        book.held
+            .iter()
+            .filter(|(_, held)| named(held))
+            .map(|(sandbox, _)| *sandbox)
+            .collect()
+    }
+
     /// Keeps the slot of `sandbox`'s run with its held VM, or (`kept` false) no longer.
     pub fn keep(&self, sandbox: &SandboxId, kept: bool) {
         if let Some(held) = self.book.lock().held.get_mut(sandbox) {

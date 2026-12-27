@@ -44,10 +44,10 @@ pub use lifecycle::{
 };
 pub use metrics::{METRICS_INTERVAL_MIN_SECS, MetricsSettings, PeriodicMetricsSettings};
 pub use network::{
-    AGENT_KEEPALIVE_SECS, AuditSettings, GuestProfile, IngressSettings, IngressTls, MTU_MAX,
-    MTU_MIN, NativeSettings, NetworkSettings, PoolSettings, ProbeSettings, ProcessPoolSettings,
-    SlotPoolSettings, UBLK_MARK_DIRECTORY, UblkDiskPool, UblkMemoryPool, UblkPoolSettings,
-    WorkerSettings,
+    AGENT_KEEPALIVE_SECS, AuditSettings, GuestProfile, HubSettings, IngressSettings, IngressTls,
+    MTU_MAX, MTU_MIN, NativeSettings, NetworkSettings, PoolSettings, ProbeSettings,
+    ProcessPoolSettings, SlotPoolSettings, UBLK_MARK_DIRECTORY, UblkDiskPool, UblkMemoryPool,
+    UblkPoolSettings, WorkerSettings,
 };
 pub use node::{
     AdmissionSettings, ApiSettings, AuthSettings, CPU_SIZED_MAX, CPU_SIZED_MIN, LaneSettings,

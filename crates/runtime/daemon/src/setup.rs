@@ -1,5 +1,5 @@
 //! `agentrund --setup-host`, run once as root: it makes the host fit the node file and never
-//! lowers a limit. It raises the kernel limits the node needs and installs the files that keep
+//! lowers a limit. It sets the kernel limits the node needs and installs the files that keep
 //! them after a reboot, the ublk device limit, the files that keep networkd and udev's programs
 //! off the node's links and disks, the VMMs' group on `/dev/userfaultfd`, the node's accounts,
 //! and KVM's `nx_huge_pages=never` only where the CPU reports that iTLB multihit cannot occur.
@@ -29,6 +29,15 @@ pub const NETWORKD_FILE: &str = "/etc/systemd/network/10-agentrun-uplink.network
 pub const UDEV_FILE: &str = "/etc/udev/rules.d/59-agentrun.rules";
 /// The node's accounts.
 pub const SYSUSERS_FILE: &str = "/etc/sysusers.d/agentrun.conf";
+/// The modules loaded at boot, before the sysctl files are applied.
+pub const MODULES_FILE: &str = "/etc/modules-load.d/agentrun.conf";
+
+/// The modules loaded at boot: a setting of a module that is not loaded cannot be applied.
+pub const MODULES: &str = "\
+# Installed by agentrund --setup-host: connection tracking is loaded before the sysctl files are
+# applied, or its table would keep the kernel's own size.
+nf_conntrack
+";
 
 /// The ublk module's options: the device limit.
 pub const UBLK_MODPROBE: &str = "\
@@ -77,22 +86,70 @@ u agentrun-net - \"AgentRun network process\" - -
 u agentrun-build - \"AgentRun builds\" - -
 ";
 
-/// A kernel limit the node needs, and its least value.
+/// How a value is compared with the one the node needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rule {
+    /// It is this or more.
+    AtLeast,
+    /// It is this or more, or 0, which the kernel takes as no limit at all.
+    AtLeastOrNone,
+    /// It is this: the value is a mode and no amount.
+    Exactly,
+}
+
+/// A kernel setting the node needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limit {
     /// The sysctl's key.
     pub key: &'static str,
-    /// The least value.
-    pub least: u64,
+    /// The value.
+    pub wanted: u64,
+    /// How the host's own is compared with it.
+    pub rule: Rule,
 }
 
-const fn limit(key: &'static str, least: u64) -> Limit {
-    Limit { key, least }
+impl Limit {
+    /// Whether the host's value `found` is enough.
+    pub fn is_met_by(&self, found: u64) -> bool {
+        match self.rule {
+            Rule::AtLeast => found >= self.wanted,
+            Rule::AtLeastOrNone => found == 0 || found >= self.wanted,
+            Rule::Exactly => found == self.wanted,
+        }
+    }
+
+    /// The value the host has after setup: its own where that is enough.
+    fn settled(&self, now: Option<u64>) -> u64 {
+        now.filter(|now| self.is_met_by(*now))
+            .unwrap_or(self.wanted)
+    }
 }
+
+const fn limit(key: &'static str, wanted: u64) -> Limit {
+    Limit {
+        key,
+        wanted,
+        rule: Rule::AtLeast,
+    }
+}
+
+/// The most connections one namespace's table tracks.
+pub const CONNTRACK_MAX: &str = "net.netfilter.nf_conntrack_max";
+
+/// The entries of the connection tracking table each network slot needs.
+pub const CONNTRACK_PER_SLOT: u64 = 512;
+
+/// The most entries setup asks for. Every namespace shares one hash of 262,144 buckets: past
+/// this many in each of the hub's and the root's tables the kernel drops new connections for the
+/// length of a bucket, whatever the maximum says.
+pub const CONNTRACK_MOST: u64 = 2_097_152;
 
 /// The kernel limits of every node: memory layers map many runs, the hub keeps one neighbour
 /// entry per guest address, every listener asks for a backlog of 4,096, and a connection to an
-/// origin for a receive buffer of 4 MiB, which the kernel cuts to its limit without an error.
+/// origin for a receive buffer of 4 MiB, which the kernel cuts to its limit without an error. Past
+/// the most connections it tracks the kernel drops the new ones of every guest. Without
+/// `tcp_tw_reuse` a closed connection keeps its port a minute, and all guests of a host together
+/// open about 470 a second to one address and port.
 pub const LIMITS: &[Limit] = &[
     limit("vm.max_map_count", 1_048_576),
     limit("net.ipv4.neigh.default.gc_thresh1", 4_096),
@@ -103,16 +160,32 @@ pub const LIMITS: &[Limit] = &[
     limit("net.ipv6.neigh.default.gc_thresh3", 131_072),
     limit("net.core.somaxconn", 4_096),
     limit("net.core.rmem_max", 4_194_304),
+    Limit {
+        key: CONNTRACK_MAX,
+        wanted: CONNTRACK_MOST,
+        rule: Rule::AtLeastOrNone,
+    },
+    Limit {
+        key: "net.ipv4.tcp_tw_reuse",
+        wanted: 1,
+        rule: Rule::Exactly,
+    },
 ];
 
 /// The neighbour entries the host keeps of its own, per family, beside the slot stock's.
 pub const HOST_NEIGHBOURS: u64 = 1_024;
 
 /// The limits `configuration` needs: [`LIMITS`] of the profile's families, each hard neighbour
-/// limit raised to hold the host's own entries and the whole slot stock.
+/// limit raised to hold the host's own entries and the whole slot stock, and the connection
+/// tracking table sized by the node's slots.
 pub fn limits(configuration: &NodeConfiguration) -> Vec<Limit> {
     let profile = configuration.network.native.guest_profile;
     let stock = HOST_NEIGHBOURS + u64::from(configuration.pool.slot.high_watermark);
+    let tracked = configuration
+        .admission
+        .max_network_slots
+        .saturating_mul(CONNTRACK_PER_SLOT)
+        .min(CONNTRACK_MOST);
     LIMITS
         .iter()
         .filter_map(|limit| {
@@ -127,11 +200,38 @@ pub fn limits(configuration: &NodeConfiguration) -> Vec<Limit> {
                 // A family the profile does not carry needs nothing.
                 Some(false) => None,
                 Some(true) if limit.key.ends_with("gc_thresh3") => Some(Limit {
-                    least: limit.least.max(stock),
+                    wanted: limit.wanted.max(stock),
+                    ..*limit
+                }),
+                None if limit.key == CONNTRACK_MAX => Some(Limit {
+                    wanted: tracked,
                     ..*limit
                 }),
                 _ => Some(*limit),
             }
+        })
+        .collect()
+}
+
+/// What the host's settings lack of what `configuration` needs, a line for each: the node runs
+/// on it, and `--setup-host` sets it.
+pub fn unmet(configuration: &NodeConfiguration, host: &HostState) -> Vec<String> {
+    limits(configuration)
+        .into_iter()
+        .filter_map(|limit| {
+            let found = match host.value(limit.key) {
+                Some(found) if limit.is_met_by(found) => return None,
+                Some(found) => format!("is {found}"),
+                None => "cannot be read".to_owned(),
+            };
+            let wanted = match limit.rule {
+                Rule::Exactly => format!("{}", limit.wanted),
+                Rule::AtLeast | Rule::AtLeastOrNone => format!("at least {}", limit.wanted),
+            };
+            Some(format!(
+                "{} {found}; this node wants {wanted} (agentrund --setup-host sets it)",
+                limit.key
+            ))
         })
         .collect()
 }
@@ -143,6 +243,8 @@ pub struct HostState {
     pub sysctls: Vec<(&'static str, Option<u64>)>,
     /// Whether networkd is installed.
     pub networkd: bool,
+    /// Whether the host loads the modules files name at boot.
+    pub modules_load: bool,
     /// What the CPU reports of iTLB multihit; `None` where the kernel does not say.
     pub itlb_multihit: Option<String>,
 }
@@ -182,8 +284,20 @@ impl HostState {
         HostState {
             sysctls,
             networkd,
+            modules_load: under(root, Path::new("/etc/modules-load.d")).is_dir(),
             itlb_multihit,
         }
+    }
+
+    /// Reads this host. Connection tracking is loaded first: the setting of a module that is not
+    /// loaded reads as absent, and the file for the next boot would then lower what the module
+    /// starts with.
+    pub fn of_this_host() -> HostState {
+        #[cfg(target_os = "linux")]
+        if let Err(error) = agentrun_net::sys::load_conntrack() {
+            tracing::warn!(%error, "connection tracking was not loaded: the size of its table cannot be read");
+        }
+        HostState::read(Path::new("/"))
     }
 }
 
@@ -199,14 +313,12 @@ fn under(root: &Path, path: &Path) -> PathBuf {
 /// One change setup makes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
-    /// Raise a kernel limit from `from` to `to`.
-    Raise {
-        /// The sysctl.
-        key: &'static str,
+    /// Set a kernel limit that is not enough.
+    Set {
+        /// The limit, and its value after.
+        limit: Limit,
         /// Its value now; `None` where it could not be read.
         from: Option<u64>,
-        /// Its value after.
-        to: u64,
     },
     /// Install a file (mode 0644).
     Install {
@@ -227,9 +339,9 @@ pub enum Change {
 impl fmt::Display for Change {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Change::Raise { key, from, to } => match from {
-                Some(from) => write!(f, "raise {key} from {from} to {to}"),
-                None => write!(f, "set {key} to {to}"),
+            Change::Set { limit, from } => match from {
+                Some(from) => write!(f, "set {} from {from} to {}", limit.key, limit.wanted),
+                None => write!(f, "set {} to {}", limit.key, limit.wanted),
             },
             Change::Install { path, .. } => write!(f, "install {}", path.display()),
             Change::Run { program, args } => write!(f, "run {program} {}", args.join(" ")),
@@ -246,11 +358,11 @@ pub struct Plan {
     pub kept: Vec<String>,
 }
 
-/// The sysctl file for the next boot: each limit at the larger of what the host holds now and
-/// what the node needs, so a reboot never lowers one.
+/// The sysctl file for the next boot: each limit at what the host holds now where that is enough
+/// and at what the node needs where it is not, so a reboot never lowers one.
 pub fn sysctl_file(values: &[(&str, u64)]) -> String {
     let mut text = String::from(
-        "# Installed by agentrund --setup-host: the kernel limits the node needs. A value is never\n\
+        "# Installed by agentrund --setup-host: the kernel limits the node needs. A limit is never\n\
          # lower than what the host held when it was installed.\n",
     );
     for (key, value) in values {
@@ -270,20 +382,20 @@ pub fn plan(configuration: &NodeConfiguration, host: &HostState) -> Plan {
     let mut file = Vec::new();
     for limit in limits(configuration) {
         let now = host.value(limit.key);
-        file.push((
-            limit.key,
-            now.map_or(limit.least, |now| now.max(limit.least)),
-        ));
+        file.push((limit.key, limit.settled(now)));
         match now {
-            Some(now) if now >= limit.least => plan
-                .kept
-                .push(format!("{} is {now}, at least {}", limit.key, limit.least)),
-            from => plan.changes.push(Change::Raise {
-                key: limit.key,
-                from,
-                to: limit.least,
-            }),
+            Some(now) if limit.is_met_by(now) => plan.kept.push(format!(
+                "{} is {now}, enough for {}",
+                limit.key, limit.wanted
+            )),
+            from => plan.changes.push(Change::Set { limit, from }),
         }
+    }
+    let slots = configuration.admission.max_network_slots;
+    if slots.saturating_mul(CONNTRACK_PER_SLOT) > CONNTRACK_MOST {
+        plan.kept.push(format!(
+            "{CONNTRACK_MAX} is asked for no more than {CONNTRACK_MOST}: {slots} network slots want {CONNTRACK_PER_SLOT} each, which takes more hash buckets than the kernel makes by itself (nf_conntrack.hashsize), to be measured first"
+        ));
     }
     let install = |path: &str, content: &str| Change::Install {
         path: PathBuf::from(path),
@@ -292,6 +404,13 @@ pub fn plan(configuration: &NodeConfiguration, host: &HostState) -> Plan {
     plan.changes.push(install(SYSCTL_FILE, &sysctl_file(&file)));
     plan.changes
         .push(install(UBLK_MODPROBE_FILE, UBLK_MODPROBE));
+    if host.modules_load {
+        plan.changes.push(install(MODULES_FILE, MODULES));
+    } else {
+        plan.kept.push(format!(
+            "this host has no /etc/modules-load.d: load nf_conntrack at boot, before {SYSCTL_FILE} is applied"
+        ));
+    }
     if host.networkd {
         plan.changes.push(install(NETWORKD_FILE, NETWORKD));
     } else {
@@ -331,31 +450,30 @@ pub fn plan(configuration: &NodeConfiguration, host: &HostState) -> Plan {
 pub struct Applied {
     /// The changes made.
     pub made: Vec<String>,
-    /// The changes left: a limit the host raised meanwhile, a program not run under a test root.
+    /// The changes left: a limit the host set meanwhile, a program not run under a test root.
     pub left: Vec<String>,
 }
 
-/// Carries `plan` out under `root`. A limit is written only where it is still below its value
-/// (never lowered); a file is written whole and renamed into place; a program runs only where
+/// Carries `plan` out under `root`. A limit is written only where the host's value is still not
+/// enough (none is lowered); a file is written whole and renamed into place; a program runs only where
 /// `root` is `/`.
 pub fn apply(plan: &Plan, root: &Path) -> Result<Applied> {
     let mut applied = Applied::default();
     let host = root == Path::new("/");
     for change in &plan.changes {
         match change {
-            Change::Raise { key, to, .. } => {
+            Change::Set { limit, .. } => {
+                let Limit { key, wanted, .. } = limit;
                 let path = under(root, &sysctl_path(key));
                 let now = std::fs::read_to_string(&path)
                     .ok()
                     .and_then(|text| text.trim().parse::<u64>().ok());
-                if now.is_some_and(|now| now >= *to) {
-                    applied
-                        .left
-                        .push(format!("{key} is already {}", now.unwrap_or(*to)));
+                if let Some(now) = now.filter(|now| limit.is_met_by(*now)) {
+                    applied.left.push(format!("{key} is already {now}"));
                     continue;
                 }
-                std::fs::write(&path, format!("{to}\n"))
-                    .map_err(|error| DaemonError::io(format!("raise {key} in"), &path, error))?;
+                std::fs::write(&path, format!("{wanted}\n"))
+                    .map_err(|error| DaemonError::io(format!("set {key} in"), &path, error))?;
             }
             Change::Install { path, content } => install(&under(root, path), content)?,
             Change::Run { program, args } => {
@@ -407,7 +525,7 @@ pub fn setup_host(configuration: &NodeConfiguration) -> Result<Applied> {
         return Err(DaemonError::refused("--setup-host runs as root"));
     }
     let root = Path::new("/");
-    let plan = plan(configuration, &HostState::read(root));
+    let plan = plan(configuration, &HostState::of_this_host());
     for kept in &plan.kept {
         tracing::info!("{kept}");
     }

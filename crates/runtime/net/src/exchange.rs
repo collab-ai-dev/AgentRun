@@ -12,14 +12,16 @@ use agentrun_rtnl::{AddressRequest, Datagrams, NetlinkSocket, RouteRequest};
 use snafu::ResultExt;
 
 use crate::conntrack::{
-    CtEntry, DumpPlan, IPPROTO_TCP, SockEntry, TableShape, ct_delete_request, ct_dump_request,
-    ipv4_dump_plan, parse_ct_entry, parse_sock_entry_of, sock_destroy_request,
-    sock_dump_request_of,
+    CtEntry, DumpPlan, IPPROTO_TCP, SockEntry, TableFill, TableShape, ct_delete_request,
+    ct_dump_request, ct_stats_request, ipv4_dump_plan, parse_ct_entry, parse_ct_stats,
+    parse_sock_entry_of, sock_destroy_request, sock_dump_request_of,
 };
 use crate::error::{ChannelSnafu, KernelSnafu, ReplySnafu, Result, RtnlSnafu, SystemSnafu};
 use crate::joined::{BatchError, BatchSender};
 use crate::links::{DeviceRoute, exists, no_device};
-use crate::nft::model::Transaction;
+use crate::nft::model::{
+    TableRef, Transaction, counters_request, elements_request, parse_counter, parse_elements,
+};
 use crate::nft::netlink::{
     NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NLM_F_MULTI, NLMSG_DONE, NLMSG_ERROR,
     batch_delimiter, error_code, set_sequence, split,
@@ -239,17 +241,21 @@ impl NetlinkQuery {
         parse: impl Fn(&[u8]) -> Option<T>,
     ) -> Result<Vec<T>> {
         let mut out = Vec::new();
-        self.dump_each(request, parse, |entry| out.push(entry))?;
+        self.dump_each(request, parse, |entry| {
+            out.push(entry);
+            Ok(())
+        })?;
         Ok(out)
     }
 
     /// As [`NetlinkQuery::dump`], each answer handed to `each` as it comes: a table of millions
-    /// is never held whole.
+    /// is never held whole. Where `each` fails the rest of the answers is not read, and the
+    /// socket takes no further dump.
     pub fn dump_each<T>(
         &mut self,
         request: impl FnOnce(u32) -> Vec<u8>,
         parse: impl Fn(&[u8]) -> Option<T>,
-        mut each: impl FnMut(T),
+        mut each: impl FnMut(T) -> Result<()>,
     ) -> Result<()> {
         let sequence = self.next();
         let message = request(sequence);
@@ -288,7 +294,7 @@ impl NetlinkQuery {
                     }
                     _ => {
                         if let Some(entry) = parse(message.payload) {
-                            each(entry);
+                            each(entry)?;
                         }
                         if message.flags & NLM_F_MULTI == 0 {
                             return Ok(());
@@ -336,6 +342,42 @@ impl NetlinkQuery {
         }
     }
 
+    /// How full the namespace's connection tracking table is. The kernel loads connection
+    /// tracking for the first such question.
+    pub fn conntrack_fill(&mut self) -> Result<TableFill> {
+        self.dump(ct_stats_request, parse_ct_stats)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                ReplySnafu {
+                    reason: "no answer to how full the connection table is",
+                }
+                .build()
+            })
+    }
+
+    /// The named counters of `table`, each with the packets it counted.
+    pub fn counters(&mut self, table: &TableRef) -> Result<Vec<(String, u64)>> {
+        self.dump(|sequence| counters_request(table, sequence), parse_counter)
+    }
+
+    /// The interfaces whose names are in the set `set` of `table`.
+    pub fn interfaces_in(&mut self, table: &TableRef, set: &str) -> Result<Vec<String>> {
+        let answers = self.dump(
+            |sequence| elements_request(table, set, sequence),
+            parse_elements,
+        )?;
+        let name = |key: Vec<u8>| {
+            let end = key.iter().position(|b| *b == 0).unwrap_or(key.len());
+            String::from_utf8_lossy(&key[..end]).into_owned()
+        };
+        Ok(answers
+            .into_iter()
+            .flatten()
+            .map(|element| name(element.key))
+            .collect())
+    }
+
     /// Dumps a family's conntrack table, whole or by one original source.
     pub fn conntrack_dump(
         &mut self,
@@ -364,6 +406,7 @@ impl NetlinkQuery {
                 if let Some(owner) = owner(&entry) {
                     owned.push((entry, owner));
                 }
+                Ok(())
             },
         )?;
         Ok(owned)
@@ -436,7 +479,10 @@ impl NetlinkQuery {
     }
 
     /// Deletes conntrack entries; answers the refused, each by what it belongs to.
-    fn conntrack_delete<T: Copy>(&mut self, entries: &[(CtEntry, T)]) -> Result<Vec<(T, i32)>> {
+    pub(crate) fn conntrack_delete<T: Copy>(
+        &mut self,
+        entries: &[(CtEntry, T)],
+    ) -> Result<Vec<(T, i32)>> {
         // A delete with no tuple would empty the namespace's table.
         if entries.iter().any(|(entry, _)| entry.tuple.is_empty()) {
             return ReplySnafu {

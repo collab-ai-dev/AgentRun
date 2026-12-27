@@ -275,6 +275,11 @@ impl Attr<'_> {
         Some(u32::from_be_bytes(self.value.get(..4)?.try_into().ok()?))
     }
 
+    /// A big-endian u64 value.
+    pub fn be64(&self) -> Option<u64> {
+        Some(u64::from_be_bytes(self.value.get(..8)?.try_into().ok()?))
+    }
+
     /// A host-order u32 value.
     pub fn ne32(&self) -> Option<u32> {
         Some(u32::from_ne_bytes(self.value.get(..4)?.try_into().ok()?))

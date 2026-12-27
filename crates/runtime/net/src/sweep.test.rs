@@ -37,6 +37,7 @@ fn entry(source: &str, zone: u16) -> CtEntry {
             ..CtZones::default()
         },
         mark: 0,
+        tcp_state: None,
         id: None,
         tuple: Vec::new(),
     }

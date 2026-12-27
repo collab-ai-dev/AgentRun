@@ -166,7 +166,8 @@ memory devices.
 
 ### Receive-side limits
 
-A guest's bandwidth has a ceiling on its transmit side only, and neither the rate nor the number of its new flows is limited. **Settled**: as built, with no receive-side limit (one would cost a per-packet check).
+A guest's bandwidth has a ceiling on its transmit side only. **Settled**: as built, with no receive-side limit (one would cost a per-packet check).
+The rate of a guest's new flows was without a limit too. **Settled again on 2026-12-27**: 500 a second past a burst of 2,000, for TCP and for every other protocol, since one guest could fill the connection tracking table all guests of a node share ([node/network/enforcement.md](../node/network/enforcement.md#the-hubs-packet-path)). It is checked at the first packet of a flow and costs no per-packet check.
 
 ### Live mount provider
 
