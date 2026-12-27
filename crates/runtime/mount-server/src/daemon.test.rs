@@ -243,8 +243,11 @@ fn a_flush_sends_every_write_and_the_server_serves_on() {
     nfs.write(&file, 3, b" two").unwrap();
     s3.down.store(true, Ordering::SeqCst);
     assert_eq!(flush(), 1);
+    let owing = daemon.client.owing().unwrap();
+    assert_eq!((owing.changes, owing.bytes), (1, 7));
     s3.down.store(false, Ordering::SeqCst);
     assert_eq!(flush(), 0);
+    assert_eq!(daemon.client.owing(), Some(Owing::default()));
     assert_eq!(s3.get("p/a.txt").unwrap(), b"one two");
     daemon.shutdown.cancel();
 }
@@ -433,11 +436,63 @@ fn a_second_daemon_of_a_directory_refuses_to_start() {
 }
 
 #[test]
+fn a_daemon_is_idle_while_it_serves_no_session_whatever_its_node_asks_of_it() {
+    let s3 = FakeS3::start("vol", "AKIDLE");
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::open(dir.path()).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let ask = |request| runtime.block_on(daemon.answer(request));
+    let begun = daemon.calls.lock().1;
+    ask(Request::Stats);
+    assert_eq!(daemon.calls.lock().1, begun, "the figures are no use of it");
+    assert!(daemon.is_idle(Duration::ZERO) && !daemon.is_idle(IDLE_END));
+    ask(Request::Hello);
+    assert!(daemon.calls.lock().1 > begun);
+    let started = ask(Request::Start(start_of(&s3, "prov-i")));
+    assert!(matches!(started, Response::Started { .. }), "{started:?}");
+    assert!(!daemon.is_idle(Duration::ZERO));
+    let stopped = ask(Request::Stop {
+        session: session("prov-i"),
+        operation: OPERATION.into(),
+    });
+    assert!(matches!(stopped, Response::Stopped { .. }), "{stopped:?}");
+    assert!(daemon.is_idle(Duration::ZERO));
+    let at_work = AtWork::begin(&daemon.calls);
+    assert!(!daemon.is_idle(Duration::ZERO));
+    drop(at_work);
+    assert!(daemon.is_idle(Duration::ZERO));
+}
+
+#[test]
+fn a_long_log_begins_again_and_who_writes_it_writes_on() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("daemon.log");
+    begin_log_again(&path, 4).unwrap();
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .unwrap();
+    log.write_all(b"four").unwrap();
+    begin_log_again(&path, 4).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"four");
+    log.write_all(b" and more").unwrap();
+    begin_log_again(&path, 4).unwrap();
+    log.write_all(b"next").unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"next");
+    let before = std::fs::read(dir.path().join("daemon.log.1")).unwrap();
+    assert_eq!(before, b"four and more");
+}
+
+#[test]
 fn a_client_with_no_daemon_and_no_binary_fails_and_reports_nothing_running() {
     let dir = tempfile::tempdir().unwrap();
     let client = Client::new(dir.path().join("ms"), "/nonexistent/agentrund");
-    assert!(client.hello().is_err());
+    assert!(client.hello().is_err() && client.owing().is_none());
+    assert!(!client.is_away(), "nobody asked for a daemon yet");
     assert!(client.ensure().is_err());
+    assert!(client.is_away());
     assert_eq!(
         client.status(&session("prov-x")).unwrap(),
         SessionState::Absent

@@ -10,6 +10,7 @@ use agentrun_sdk::data_plane::{
 };
 use agentrun_sdk::models::{
     CreateSandboxRequest, NetworkPolicyDocument, Operation, RollbackRequest, TemplateRegistration,
+    Toolkit, ToolkitDistributionRequest, ToolkitRequest,
 };
 use agentrun_sdk::{Client, ClientBuilder, PauseOutcome, RetryPolicy, SnapshotOutcome, Uuid};
 use serde::de::DeserializeOwned;
@@ -18,7 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::cli::{
     Cli, Command, FilesCommand, Global, MetricsArgs, OperationCommand, PolicyCommand,
-    SandboxCommand, SnapshotCommand, TemplateCommand, resume_request,
+    SandboxCommand, SnapshotCommand, TemplateCommand, ToolkitCommand, resume_request,
 };
 use crate::error::{
     CliError, PolicySnafu, ReadFileSnafu, TerminalSnafu, UsageSnafu, WriteFileSnafu,
@@ -137,6 +138,7 @@ pub async fn run(cli: &Cli) -> Result<Outcome, CliError> {
         Command::Policy(command) => policy(&client(global)?, command).await,
         Command::Desktop(command) => crate::desktop::run(&client(global)?, command).await,
         Command::Snapshot(command) => snapshot(&client(global)?, command).await,
+        Command::Toolkit(command) => toolkit(&client(global)?, command).await,
         Command::Operation(command) => operation(&client(global)?, command).await,
         Command::Metrics(args) => metrics(global, args).await,
     }
@@ -701,6 +703,59 @@ async fn snapshot(client: &Client, command: &SnapshotCommand) -> Result<Outcome,
         SnapshotCommand::Delete { artifact_id } => print(Output::Snapshot(Box::new(
             client.delete_snapshot(artifact_id).await?,
         ))),
+    }
+}
+
+async fn toolkit(client: &Client, command: &ToolkitCommand) -> Result<Outcome, CliError> {
+    let one = |toolkit: Toolkit, operation: Option<Operation>| {
+        print(Output::Toolkit {
+            toolkit: Box::new(toolkit),
+            operation: operation.map(Box::new),
+        })
+    };
+    let pushed = |pushed| ToolkitDistributionRequest::new(pushed);
+    match command {
+        ToolkitCommand::Create {
+            file,
+            wait: until_built,
+            wait_secs,
+        } => {
+            let request: ToolkitRequest = read_json(file, "toolkit request")?;
+            let made = client.create_toolkit(&request).await?;
+            let (mut toolkit, mut operation) = (made.toolkit, made.operation);
+            if *until_built {
+                operation = wait(client, &operation, *wait_secs).await?;
+                toolkit = client.get_toolkit(&toolkit.toolkit_id).await?;
+            }
+            one(toolkit, Some(operation))
+        }
+        ToolkitCommand::List(list) if list.all => print(Output::Toolkits {
+            toolkits: client.iter_toolkits(list.page()).collect().await?,
+            next_cursor: None,
+        }),
+        ToolkitCommand::List(list) => {
+            let page = client.list_toolkits(&list.page()).await?;
+            print(Output::Toolkits {
+                toolkits: page.toolkits,
+                next_cursor: page.next_cursor,
+            })
+        }
+        ToolkitCommand::Get { toolkit_id } => one(client.get_toolkit(toolkit_id).await?, None),
+        ToolkitCommand::Push { toolkit_id } => one(
+            client
+                .set_toolkit_distribution(toolkit_id, &pushed(true))
+                .await?,
+            None,
+        ),
+        ToolkitCommand::Unpush { toolkit_id } => one(
+            client
+                .set_toolkit_distribution(toolkit_id, &pushed(false))
+                .await?,
+            None,
+        ),
+        ToolkitCommand::Delete { toolkit_id } => {
+            one(client.delete_toolkit(toolkit_id).await?, None)
+        }
     }
 }
 

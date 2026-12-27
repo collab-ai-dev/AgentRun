@@ -1,5 +1,5 @@
 a61eb692c17929a1d3810ef90f4a985d636aec28f4891cca701e16968104cce4  ../../../package-lock.json
-3a41571ff71f13cb3954178de6482dec3805563e828a045999b5a938b30c9155  ../../../specs/openapi/public.yaml
+8b62d137e60d651ef11764bf3faf4a68ac38fd285ec7ba3333d89b661616c129  ../../../specs/openapi/public.yaml
 eb29365f7d1f9233a876a9799b4c5f1e64b4907151fa9bdbb249782caaa46085  ../../../tools/codegen/lib/checks.mjs
 8c7bcdffdf2b9d7e766b4d9b3780b530538642d4f41efea8c9a86cb1c2a4a9fb  ../../../tools/codegen/lib/document.mjs
 c565ecbf7b93a3a1db75f36c9c5e187fcfed6e349f39e2f2af2446ff5b4995b8  ../../../tools/codegen/lib/generate.mjs
@@ -124,7 +124,7 @@ f2159c2b9fbbe6fbf63eec47a18f11ee7b55a014d546967c3908d0285b49069d  src/generated/
 b30d1725d9d74f520dd882fa49f5edd08073396b8e5b89ac915eefc79e05e334  src/generated/models/resume_request.rs
 94800cf9d37bb1ef0b0cdb0bb9eed73b134ac3f7604b5f16873106443df49ee4  src/generated/models/rollback_request.rs
 9215b577398726cc479d8d28eb0f6aae5540bcde542de0e03437cc525693d498  src/generated/models/rootfs_realization.rs
-9b7091402a246761b14b1b16cb1f97f68405d5a4ed1fcbe98b86cfb493b6da01  src/generated/models/sandbox.rs
+bb6a26d877244cddb0deafb7238bdfcb308041d1a954284367afbc37e6139f38  src/generated/models/sandbox.rs
 77be5a25bee119b38181c52211a563c789e8ec2e5261485210198fb68699df4b  src/generated/models/sandbox_class.rs
 6a1d1834708a1f5fb50f43f01d40fee0c8c45a5fc6cd9d6f8680c090eb1b3984  src/generated/models/sandbox_diagnostics.rs
 d74c8d04f05eb77819a297964511d02c5bd33b3444d03ca03fe752e0ad41d4a3  src/generated/models/sandbox_diagnostics_instance.rs
@@ -211,4 +211,4 @@ af747082ae3548721379c0ee79fd676c4690a61fabd14397b1f934ad2f536dfc  src/generated/
 cc3996d8517102b5154512d07d7a5b2be759a6b5563eecee62216f7fc5abad2b  src/generated/models/warm_profile_request.rs
 5b373d86b1df3b1af3e9fec9841414d5bb268f823458e07ffad672dd4974e914  src/generated/models/warm_restore_start.rs
 2fd3d455d288e5f5e32c41ac3ffba9f50e32be447b6cd6caa05e8945825028cb  src/generated/models/warm_source.rs
-c8d474143e3e65d0556b317198a09ae28f5fa8826b2455352be89b9893bfb379  src/generated/validate.rs
+addfa93de19d78ec428e89d339d9b7fbc176b2f905580730323f6b6426b4d9ca  src/generated/validate.rs

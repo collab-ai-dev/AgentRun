@@ -78,6 +78,8 @@ fn an_admit_becomes_an_admission() {
     );
     assert_eq!(admission.execution().generation, 3);
     assert!(admission.is_listener("10.240.0.1:15001".parse().unwrap()));
+    assert!(admission.is_listener("10.240.0.1:15002".parse().unwrap()));
+    assert!(!admission.is_listener("10.240.0.2:15001".parse().unwrap()));
     let forward = admission
         .forward_of("169.254.0.21:2049".parse().unwrap())
         .unwrap();

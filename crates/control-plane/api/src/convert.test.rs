@@ -55,6 +55,56 @@ fn record_of(node: &internal::NodeSandboxRecord) -> public::Sandbox {
 }
 
 #[test]
+fn a_view_shows_what_the_guest_mounts_running_archived_or_gone() {
+    let instance = agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1));
+    let mut node = record(ID, "node-a", instance);
+    let bare = record_of(&node);
+    assert_eq!(
+        (bare.mounts, bare.toolkits, bare.exports),
+        (None, None, None)
+    );
+
+    let toolkit = "ar1-tenant01-0000000000000000000000002-node0001";
+    let digest = format!("sha256:{}", "0".repeat(64));
+    node.mounts = serde_json::from_value(serde_json::json!([{
+        "name": "work", "guest_path": "/work", "snapshot_policy": "excluded",
+        "source": {"kind": "provider", "provider": "s3", "volume": "team/work",
+            "secret_ref": "store-key", "access": "exclusive"},
+    }]))
+    .unwrap();
+    node.toolkit_mounts = serde_json::from_value(serde_json::json!([{
+        "toolkit": toolkit, "digest": digest, "size_bytes": 4096, "path": "/opt/tools",
+        "mode": "rw", "index": 0, "copy": "0".repeat(32),
+    }]))
+    .unwrap();
+    node.export_path = Some("/exports".to_owned());
+    let shown = |view: &public::Sandbox| {
+        let mounts = view.mounts.as_deref().unwrap();
+        let toolkits = view.toolkits.as_deref().unwrap();
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].name, "work");
+        assert_eq!(mounts[0].guest_path.as_deref(), Some("/work"));
+        assert_eq!(toolkits.len(), 1);
+        assert_eq!(
+            (&*toolkits[0].toolkit, &*toolkits[0].path),
+            (toolkit, "/opt/tools")
+        );
+        assert_eq!(toolkits[0].mode, Some(public::ToolkitMountMode::Rw));
+        assert_eq!(view.exports.as_deref(), Some("/exports"));
+    };
+    shown(&record_of(&node));
+
+    let spec = internal::SandboxRestoreSpec {
+        mounts: node.mounts.clone(),
+        toolkit_mounts: node.toolkit_mounts.clone(),
+        export_path: node.export_path.clone(),
+        effective_network: node.effective_network.clone(),
+        ..Default::default()
+    };
+    shown(&without_a_run(ID, &node.tenant_id, &spec, 1).unwrap());
+}
+
+#[test]
 fn a_record_whose_node_counts_no_deadline_states_no_expiry() {
     let mut node = record(
         ID,

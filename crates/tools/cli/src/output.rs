@@ -6,7 +6,7 @@ use agentrun_sdk::CertificateDescriptor;
 use agentrun_sdk::data_plane::{ExecOutput, FileStat, TransferResult};
 use agentrun_sdk::models::{
     ConnectTicket, NetworkBindingStatus, NetworkPolicyVersion, Operation, Sandbox, Snapshot,
-    Template, TemplateVersion,
+    Template, TemplateVersion, Toolkit,
 };
 use clap::ValueEnum;
 use serde::Serialize;
@@ -54,6 +54,15 @@ pub enum Output {
     Snapshot(Box<Snapshot>),
     Snapshots {
         snapshots: Vec<Snapshot>,
+        next_cursor: Option<String>,
+    },
+    /// A toolkit, with the operation that builds it where this command started one.
+    Toolkit {
+        toolkit: Box<Toolkit>,
+        operation: Option<Box<Operation>>,
+    },
+    Toolkits {
+        toolkits: Vec<Toolkit>,
         next_cursor: Option<String>,
     },
     PolicyVersion {
@@ -282,6 +291,18 @@ impl Output {
                 snapshots,
                 next_cursor,
             } => json!({"snapshots": snapshots, "next_cursor": next_cursor}),
+            Output::Toolkit {
+                toolkit,
+                operation: None,
+            } => value(toolkit.as_ref()),
+            Output::Toolkit {
+                toolkit,
+                operation: Some(operation),
+            } => json!({"toolkit": toolkit, "operation": operation}),
+            Output::Toolkits {
+                toolkits,
+                next_cursor,
+            } => json!({"toolkits": toolkits, "next_cursor": next_cursor}),
             Output::PolicyVersion { version, created } => {
                 let mut value = value(version.as_ref());
                 if let (Some(created), Value::Object(map)) = (created, &mut value) {
@@ -535,6 +556,50 @@ impl Output {
                 let mut out = table(
                     &["ARTIFACT_ID", "STATE", "SANDBOX_ID", "CREATED_AT_MS"],
                     &rows,
+                );
+                next(&mut out, next_cursor);
+                out
+            }
+            Output::Toolkit { toolkit, operation } => {
+                let mut rows = vec![
+                    ("toolkit_id", toolkit.toolkit_id.clone()),
+                    ("state", wire(&toolkit.state)),
+                    ("digest", or_dash(toolkit.digest.clone())),
+                    ("size_bytes", or_dash(toolkit.size_bytes)),
+                    ("pushed", toolkit.pushed.to_string()),
+                    ("created_at_ms", toolkit.created_at_ms.to_string()),
+                ];
+                if let Some(operation) = operation {
+                    rows.push(("operation_id", operation.operation_id.to_string()));
+                    rows.push(("operation", wire(&operation.state)));
+                    if let Some(error) = &operation.error {
+                        rows.push(("error", format!("{}: {}", error.code, error.message)));
+                    }
+                }
+                pairs(&rows)
+            }
+            Output::Toolkits {
+                toolkits,
+                next_cursor,
+            } => {
+                let row = |toolkit: &Toolkit| {
+                    vec![
+                        toolkit.toolkit_id.clone(),
+                        wire(&toolkit.state),
+                        or_dash(toolkit.size_bytes),
+                        toolkit.pushed.to_string(),
+                        toolkit.created_at_ms.to_string(),
+                    ]
+                };
+                let mut out = table(
+                    &[
+                        "TOOLKIT_ID",
+                        "STATE",
+                        "SIZE_BYTES",
+                        "PUSHED",
+                        "CREATED_AT_MS",
+                    ],
+                    &toolkits.iter().map(row).collect::<Vec<_>>(),
                 );
                 next(&mut out, next_cursor);
                 out

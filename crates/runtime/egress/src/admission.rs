@@ -395,9 +395,11 @@ impl Admission {
             .copied()
     }
 
-    /// Whether `destination` is one of the admission's own listeners, which no flow may reach.
+    /// Whether `destination` is at an address of the admission's own listeners, which no flow may
+    /// reach: the listeners of the other admissions are there too, each at its port.
     pub fn is_listener(&self, destination: SocketAddr) -> bool {
-        self.listeners.contains(&destination)
+        let mut listeners = self.listeners.iter();
+        listeners.any(|listener| listener.ip() == destination.ip())
     }
 }
 

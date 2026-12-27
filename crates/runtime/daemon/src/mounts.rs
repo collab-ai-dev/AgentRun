@@ -89,16 +89,42 @@ impl ServerProviders {
 impl LiveProviders for ServerProviders {
     fn provider(&self, name: &ProviderName, settings: &MountProvider) -> Option<Arc<dyn Provider>> {
         let client = self.client.get_or_init(|| {
-            Arc::new(agentrun_mount_server::client::Client::new(
+            let client = Arc::new(agentrun_mount_server::client::Client::new(
                 self.dir.clone(),
                 settings.server.clone(),
-            ))
+            ));
+            watch_owed(&client);
+            client
         });
         Some(Arc::new(ServerProvider {
             name: name.clone(),
             settings: settings.clone(),
             client: Arc::clone(client),
         }))
+    }
+}
+
+/// How often the node asks its mount server what its live mounts owe their stores.
+const OWED_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Asks the daemon for as long as the node has its client. While none answers, the figures stay
+/// at what the last one owed.
+fn watch_owed(client: &Arc<agentrun_mount_server::client::Client>) {
+    let client = Arc::downgrade(client);
+    let watched = std::thread::Builder::new()
+        .name("mount-server-watch".into())
+        .spawn(move || {
+            while let Some(client) = client.upgrade() {
+                if let Some(owing) = client.owing() {
+                    let metrics = &agentrun_mounts::METRICS;
+                    metrics.set_owed(owing.changes, owing.bytes, owing.oldest_secs);
+                }
+                drop(client);
+                std::thread::sleep(OWED_EVERY);
+            }
+        });
+    if let Err(error) = watched {
+        tracing::warn!(%error, "what the live mounts owe their stores is not measured");
     }
 }
 
@@ -260,6 +286,10 @@ impl Provider for ServerProvider {
         self.client
             .flush(&Self::session_name(session)?, deadline)
             .map_err(agentrun_error::BoxError::new)
+    }
+
+    fn is_away(&self) -> bool {
+        self.client.is_away()
     }
 
     fn release(

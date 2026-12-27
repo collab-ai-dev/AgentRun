@@ -76,6 +76,12 @@ pub struct MountMetrics {
     releases_total: Counter<ReleaseOutcome, { ReleaseOutcome::CARDINALITY }>,
     /// Creates, takes and resumes refused because a provider had no room for their mounts.
     room_refusals_total: Counter,
+    /// The changes of live mounts that the node's mount servers still owe their stores.
+    owed_changes: Gauge,
+    /// The bytes of the files among them.
+    owed_bytes: Gauge,
+    /// How long the oldest of those files is owed.
+    owed_oldest_seconds: Gauge,
     /// Reconciliation passes that could not read the ledger.
     reconciliation_failures_total: Counter,
     /// 1 once a reconciliation pass has read the whole ledger since the process started.
@@ -130,6 +136,14 @@ impl MountMetrics {
     /// Counts a sandbox refused for a provider's room.
     pub(crate) fn no_room(&self) {
         self.room_refusals_total.inc();
+    }
+
+    /// Sets what the node's mount servers owe their stores.
+    pub fn set_owed(&self, changes: u64, bytes: u64, oldest_secs: u64) {
+        let of = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+        self.owed_changes.set(of(changes));
+        self.owed_bytes.set(of(bytes));
+        self.owed_oldest_seconds.set(of(oldest_secs));
     }
 
     /// The acquires that ended as `outcome`.

@@ -115,6 +115,35 @@ pub fn data_plane(address: &str) -> public::DataPlane {
     }
 }
 
+/// The mounts a view shows: none is no field.
+fn mounts(
+    of: Option<&Vec<internal::NodeMountDeclaration>>,
+) -> Result<Option<Vec<public::MountDeclaration>>> {
+    of.filter(|mounts| !mounts.is_empty())
+        .map(|mounts| same_shape("mounts", mounts))
+        .transpose()
+}
+
+/// The toolkits a view shows, as a create names them: none is no field.
+fn toolkits(
+    of: Option<&Vec<internal::NodeToolkitMount>>,
+) -> Result<Option<Vec<public::ToolkitMountRequest>>> {
+    of.filter(|mounts| !mounts.is_empty())
+        .map(|mounts| {
+            mounts
+                .iter()
+                .map(|mount| {
+                    Ok(public::ToolkitMountRequest {
+                        toolkit: mount.toolkit.clone(),
+                        path: mount.path.clone(),
+                        mode: Some(same_shape("toolkit mount mode", &mount.mode)?),
+                    })
+                })
+                .collect()
+        })
+        .transpose()
+}
+
 /// The public record of a node's record. `data_plane` is the owner's address on a single read;
 /// a list leaves it out. Idle warm stock is not found; an ended row is gone.
 pub fn record(
@@ -178,6 +207,9 @@ pub fn record(
             .as_ref()
             .map(|a| same_shape("application start", a))
             .transpose()?,
+        mounts: mounts(node.mounts.as_ref())?,
+        toolkits: toolkits(node.toolkit_mounts.as_ref())?,
+        exports: node.export_path.clone(),
         data_plane: data_plane_address.map(data_plane),
         created_at_ms: millis(node.created_at),
         updated_at_ms: millis(node.updated_at),
@@ -262,6 +294,9 @@ fn without_a_run(
         connect_ticket: None,
         ticket_expires_at: None,
         application_start: None,
+        mounts: mounts(spec.mounts.as_ref())?,
+        toolkits: toolkits(spec.toolkit_mounts.as_ref())?,
+        exports: spec.export_path.clone(),
         data_plane: None,
         created_at_ms: millis(spec.created_at),
         updated_at_ms: millis(updated_at),

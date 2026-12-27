@@ -97,6 +97,12 @@ pub trait Provider: Send + Sync + fmt::Debug {
         Ok(0)
     }
 
+    /// Whether the provider's server just failed to run on this node, whatever a session asks:
+    /// the node then offers it to no start.
+    fn is_away(&self) -> bool {
+        false
+    }
+
     /// Releases the session, which no attachment holds and no session stands on, by `deadline`.
     /// It ends what the session's own operation started and nothing of a later one: a call its
     /// caller gave up may be carried out after the session was acquired again.

@@ -196,7 +196,7 @@ A node is **statically feasible** when: it is active and in the domain; it satis
 memory or a held memory image, root realization, agent wire major, required capabilities, live mount providers with room); it has not refused this workload or a subject
 the operation carries; its catalog agrees with the operation's meanings; its allocatable holds the request and it has not refused the shape as infeasible; the operation
 has not tried it (a tried node counts as feasible but is no candidate); and it is not taking trials only, or its trial is free. A feasible node is **immediate** when its
-free room, less this replica's in-flight claims, holds the request, each provider's limit holds the start's mounts, and it is not **quiet**. The selector keeps the best eight of each set. Where no node
+free room, less this replica's in-flight claims, holds the request, each provider's limit holds the start's mounts beside those reported and claimed, and it is not **quiet**. The selector keeps the best eight of each set. Where no node
 is feasible the create ends `unsupported_combination`, unless a live one that could take it drains, or one only withdrew the memory backend, the root realization or the mount provider it needs while that
 process is down: then it waits.
 

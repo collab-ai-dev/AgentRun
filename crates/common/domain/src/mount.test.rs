@@ -62,6 +62,8 @@ fn a_reserved_directory_is_refused_at_under_and_above() {
         "/sys",
         "/run/agentrun",
         "/run/agentrun-tools/bin",
+        "/boot",
+        "/boot/efi",
         "/run",
     ] {
         assert!(path(reserved).is_reserved(), "{reserved}");
@@ -72,6 +74,7 @@ fn a_reserved_directory_is_refused_at_under_and_above() {
         "/development",
         "/home/agentrun",
         "/run/agentrun2",
+        "/bootstrap",
     ] {
         assert!(!path(allowed).is_reserved(), "{allowed}");
     }

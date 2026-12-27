@@ -15,7 +15,7 @@ use futures_util::{StreamExt, stream};
 use super::state::{Doomed, Retry, State, split_key};
 use super::{Kind, MAX_NAME, Volume, WRITE_BACK_DELAY, WRITE_BACK_LATEST};
 use crate::error::{MountServerError, Result};
-use crate::protocol::Fault;
+use crate::protocol::{Fault, Owing};
 use crate::store::{Replaces, Store, StoredObject, Versioned};
 
 /// The changes of a volume in flight while it serves, and at its stop.
@@ -65,6 +65,18 @@ impl Volume {
     /// What the cache owes the store.
     pub fn owed(&self) -> u64 {
         self.state.lock().owed() as u64
+    }
+
+    /// What the cache owes the store, with its bytes and its age.
+    pub fn owing(&self) -> Owing {
+        let state = self.state.lock();
+        let files = state.owing.iter().filter_map(|id| state.nodes.get(id));
+        let oldest = files.filter_map(|node| node.owed_since).min();
+        Owing {
+            changes: state.owed() as u64,
+            bytes: state.owed_bytes,
+            oldest_secs: oldest.map_or(0, |since| since.elapsed().as_secs()),
+        }
     }
 
     /// How many files met another writer's version since the server began.

@@ -18,8 +18,8 @@ use snafu::ResultExt;
 use crate::error::{AnswerSnafu, InvalidSnafu, MessageSnafu, Result, UnreachableSnafu};
 use crate::manifest::Layout;
 use crate::protocol::{
-    MAX_LINE_BYTES, PROTOCOL_VERSION, Request, Response, SessionName, SessionState, StartSession,
-    encode,
+    MAX_LINE_BYTES, Owing, PROTOCOL_VERSION, Request, Response, SessionName, SessionState,
+    StartSession, encode,
 };
 
 /// How long a daemon the client started has to answer.
@@ -30,6 +30,9 @@ pub const CALL_BOUND: Duration = Duration::from_secs(60);
 
 /// The subcommand of the node's binary that runs the daemon.
 pub const SUBCOMMAND: &str = "mount-server";
+
+/// How long a daemon that did not start counts as away.
+const AWAY: Duration = Duration::from_secs(60);
 
 /// The longest one `hello` waits.
 const HELLO_BOUND: Duration = Duration::from_secs(5);
@@ -57,6 +60,8 @@ pub struct Client {
     layout: Layout,
     server: PathBuf,
     starting: Mutex<()>,
+    /// When a daemon was started last and did not answer; none once one did.
+    failed: Mutex<Option<Instant>>,
 }
 
 impl Client {
@@ -66,6 +71,7 @@ impl Client {
             layout: Layout::new(dir),
             server: server.into(),
             starting: Mutex::new(()),
+            failed: Mutex::new(None),
         }
     }
 
@@ -125,6 +131,12 @@ impl Client {
         self.ensure_by(Instant::now() + START_BOUND + HELLO_BOUND * 2)
     }
 
+    /// Whether the host just failed to run the daemon: a session is better started elsewhere.
+    /// It says so for a minute, after which the next start tries again.
+    pub fn is_away(&self) -> bool {
+        self.failed.lock().is_some_and(|at| at.elapsed() < AWAY)
+    }
+
     /// [`Client::ensure`] that ends by `deadline`.
     fn ensure_by(&self, deadline: Instant) -> Result<DaemonIdentity> {
         if let Ok(identity) = self.hello_within(until(deadline)) {
@@ -145,12 +157,23 @@ impl Client {
             }
             .fail();
         }
-        self.spawn()?;
-        let deadline = deadline.min(Instant::now() + START_BOUND);
+        if let Err(error) = self.spawn() {
+            *self.failed.lock() = Some(Instant::now());
+            return Err(error);
+        }
+        let due = Instant::now() + START_BOUND;
+        let deadline = deadline.min(due);
         loop {
             match self.hello_within(until(deadline)) {
-                Ok(identity) => return Ok(identity),
+                Ok(identity) => {
+                    *self.failed.lock() = None;
+                    return Ok(identity);
+                }
                 Err(error) if Instant::now() >= deadline => {
+                    // A caller with less time than a daemon has to answer proves nothing.
+                    if Instant::now() >= due {
+                        *self.failed.lock() = Some(Instant::now());
+                    }
                     return UnreachableSnafu {
                         reason: format!(
                             "the daemon started from {} did not answer: {error}",
@@ -254,6 +277,14 @@ impl Client {
             Ok(other) => unexpected(&other),
             Err(_) if !self.listening() => Ok(SessionState::Absent),
             Err(error) => Err(error),
+        }
+    }
+
+    /// What the servers of the daemon owe their stores; none where no daemon answers.
+    pub fn owing(&self) -> Option<Owing> {
+        match self.call(&Request::Stats, CALL_BOUND) {
+            Ok(Response::Stats(owing)) => Some(owing),
+            _ => None,
         }
     }
 

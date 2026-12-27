@@ -22,8 +22,10 @@ pub const VOLUME_MAX_BYTES: usize = 256;
 pub const SUBPATH_MAX_BYTES: usize = 512;
 
 /// The guest directories no mount, export or toolkit path may be at, under or above: the
-/// pseudo-filesystems and the agent's own state.
+/// pseudo-filesystems, the agent's own state, and the kernel's files, which a guest that updates
+/// itself writes.
 pub const RESERVED_GUEST_PATHS: &[&str] = &[
+    "/boot",
     "/dev",
     "/proc",
     "/sys",

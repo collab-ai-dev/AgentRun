@@ -21,7 +21,7 @@ use crate::engine::Engine;
 use crate::entry::reads::{ExportEntry, ExportsView};
 use crate::entry::toolkit_flights::{self, Ended, Turn};
 use crate::error::{EngineError, Result};
-use crate::metrics::{ImageLoss, METRICS};
+use crate::metrics::{ImageFetch, ImageLoss, METRICS};
 use crate::subsystems::{ExportTableEntry, ExportTree, RemoteFile, RemoteStore, StatedObject};
 
 /// The port of the export server on the guest's gateway.
@@ -612,7 +612,20 @@ fn bring(
         // Another's work ended between the look and the turn.
         Standing::Held(_) => Ok(()),
         Standing::Doubted if prove(path, &image.digest) => Ok(()),
-        Standing::Doubted | Standing::Absent => fetch(remote, dir, path, image, deadline_unix_ms),
+        Standing::Doubted | Standing::Absent => {
+            let begun = Instant::now();
+            let fetched = fetch(remote, dir, path, image, deadline_unix_ms);
+            let outcome = match &fetched {
+                Ok(()) => {
+                    METRICS.toolkit_fetched_bytes_total.add(image.size_bytes);
+                    ImageFetch::Held
+                }
+                Err(_) => ImageFetch::Failed,
+            };
+            let series = METRICS.toolkit_fetch_seconds.with(outcome);
+            series.observe_duration(begun.elapsed());
+            fetched
+        }
     }
 }
 

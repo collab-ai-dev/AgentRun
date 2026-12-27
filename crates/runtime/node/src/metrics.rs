@@ -336,6 +336,16 @@ pub enum ImageLoss {
     Damaged,
 }
 
+/// How a fetch of a toolkit image ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "outcome")]
+pub enum ImageFetch {
+    /// The node holds it.
+    Held,
+    /// It has not: the origin, the disk or the budget failed.
+    Failed,
+}
+
 /// 12 edges from 1 ms to 60 s.
 pub const HANDOFF_PHASE_EDGES: [f64; 12] = [
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0, 20.0, 60.0,
@@ -539,6 +549,12 @@ pub struct EngineMetrics {
     pub condemned_object_touches_total: Counter,
     /// Toolkit images a start needed that the origin cannot give any more.
     pub toolkit_images_lost_total: Counter<ImageLoss, { ImageLoss::CARDINALITY }>,
+    /// The fetches of toolkit images the node lacked, from the first byte asked to the image
+    /// checked and kept, by how they ended.
+    #[metric(buckets = HANDOFF_PHASE_EDGES)]
+    pub toolkit_fetch_seconds: Histogram<12, ImageFetch, { ImageFetch::CARDINALITY }>,
+    /// The bytes of the images those fetches brought.
+    pub toolkit_fetched_bytes_total: Counter,
     /// The bytes captures' trims had their guests discard.
     pub capture_trim_bytes_total: Counter,
     /// Captures' trims the guest did not run to their end (out of budget, unsupported, failed).

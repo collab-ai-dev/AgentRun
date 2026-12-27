@@ -163,7 +163,11 @@ impl<'a, F: ImageFiles> ExportServer<'a, F> {
         let body = out.len();
         if let Err(status) = self.read_only(call, arguments, out)? {
             out.truncate(body);
-            out.u32(status as u32).u32(0);
+            out.u32(status as u32);
+            // Every other refusal says that it has no attributes to give.
+            if call.procedure != GETATTR {
+                out.u32(0);
+            }
         }
         Ok(())
     }
@@ -236,6 +240,7 @@ impl<'a, F: ImageFiles> ExportServer<'a, F> {
                 self.post_op_root(out, tree);
                 pathconf_body(out);
             }
+            READ => return Err(NfsStatus::IsDir),
             LOOKUP => return self.look_up_in_root(tree, arguments, out),
             READDIR => return self.list_root(false, tree, arguments, out),
             READDIRPLUS => return self.list_root(true, tree, arguments, out),
@@ -250,7 +255,9 @@ impl<'a, F: ImageFiles> ExportServer<'a, F> {
         arguments: &mut Xdr<'_>,
         out: &mut XdrOut,
     ) -> Result<(), NfsStatus> {
-        let name = arguments.string(MAX_NAME).ok_or(NfsStatus::Inval)?;
+        let name = arguments.opaque(MAX_NAME).ok_or(NfsStatus::NameTooLong)?;
+        // No entry has a name that is no text.
+        let name = std::str::from_utf8(name).unwrap_or_default();
         if name == "." || name == ".." {
             out.u32(NfsStatus::Ok as u32)
                 .opaque(&Handle::Root(tree).encode());

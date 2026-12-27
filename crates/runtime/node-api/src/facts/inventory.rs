@@ -32,6 +32,8 @@ pub(crate) struct Standing {
     pub(crate) serves: bool,
     /// The requirements of a sandbox's network the node meets.
     pub(crate) reached: Vec<internal::NodeNetworkRequirement>,
+    /// The live mount providers whose server just failed to run.
+    pub(crate) away: Vec<String>,
 }
 
 /// The capabilities the node states: the settings', its backend's, the guests it boots (none
@@ -147,6 +149,16 @@ pub(crate) fn mount_providers(
         .live_providers()
         .map(|(name, live)| (name.to_string(), live.spec.max_mounts, room.held(name)))
         .collect()
+}
+
+/// The live mount providers whose server just failed to run on this node, by name.
+pub(crate) fn providers_away(plane: Option<&agentrun_mounts::MountPlane>) -> Vec<String> {
+    plane.map_or_else(Vec::new, |plane| {
+        let live = plane.providers().live_providers();
+        live.filter(|(_, live)| live.provider.is_away())
+            .map(|(name, _)| name.to_string())
+            .collect()
+    })
 }
 
 fn memory_backend(backend: internal::RemoteMemoryBackend) -> facts::MemoryBackend {
@@ -300,9 +312,9 @@ pub(crate) fn inventory<D: Driver + 'static>(
         mount_providers: mount_providers(settings.mount_plane.as_deref())
             .into_iter()
             .map(|(name, max_mounts, _)| facts::MountProvider {
+                withdrawn: standing.away.contains(&name),
                 name,
                 max_mounts,
-                withdrawn: false,
             })
             .collect(),
         peer_endpoint_key: settings

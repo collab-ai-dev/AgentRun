@@ -3043,6 +3043,17 @@ components:
         application_start:
           $ref: "#/components/schemas/ApplicationStart"
           description: The outcome of the application's start on a create, a resume or a take.
+        mounts:
+          type: array
+          maxItems: 64
+          items: {$ref: "#/components/schemas/MountDeclaration"}
+          description: The mounts its create declared, as a mount slot completed them. Absent without one.
+        toolkits:
+          type: array
+          maxItems: 8
+          items: {$ref: "#/components/schemas/ToolkitMountRequest"}
+          description: The toolkits it mounts, each with its mode. Absent without one.
+        exports: {type: string, minLength: 2, maxLength: 4096, description: "Its export path, under which an export mounts a toolkit while it runs. Absent without one."}
         data_plane:
           $ref: "#/components/schemas/DataPlane"
           description: "The owner node's data-plane address: on a create, take, resume, restore and rollback answer and a single-sandbox read; a list and an archived record omit it."
@@ -3769,7 +3780,7 @@ components:
       properties:
         toolkit: {$ref: "#/components/schemas/ArtifactId"}
         path: {type: string, minLength: 2, maxLength: 4096}
-        mode: {$ref: "#/components/schemas/ToolkitMountMode"}
+        mode: {$ref: "#/components/schemas/ToolkitMountMode", description: "Absent is ro."}
     ToolkitOwner:
       type: object
       additionalProperties: false

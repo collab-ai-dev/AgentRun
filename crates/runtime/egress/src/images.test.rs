@@ -348,6 +348,108 @@ fn stale_and_foreign_handles_are_refused() {
     );
 }
 
+#[test]
+fn each_refusal_is_the_one_a_client_knows() {
+    let (tables, _) = tables();
+    let root = Handle::Root(Tree::Mounts);
+    let dir = walk(&tables, 1000, "0/bin").unwrap();
+    let file = walk(&tables, 1000, "0/bin/tool").unwrap();
+    let Handle::File { digest_prefix, .. } = file else {
+        panic!("a root");
+    };
+    let gone = Handle::File {
+        index: 7,
+        digest_prefix,
+        inode: 36,
+    };
+    let name = |length: usize| {
+        move |out: &mut XdrOut| {
+            out.opaque(&vec![b'n'; length]);
+        }
+    };
+    let range = |out: &mut XdrOut| {
+        out.u64(0).u32(4_096);
+    };
+    let page = |out: &mut XdrOut| {
+        out.u64(0).u64(0).u32(16);
+    };
+    let attributes_alone = |_: &mut XdrOut| {};
+    let refused: [(&str, u32, Vec<u8>, NfsStatus, usize); 9] = [
+        (
+            "a read of a tree's root",
+            READ,
+            with_handle(&root, range),
+            NfsStatus::IsDir,
+            8,
+        ),
+        (
+            "a read of a directory",
+            READ,
+            with_handle(&dir, range),
+            NfsStatus::IsDir,
+            8,
+        ),
+        (
+            "a long name in a root",
+            LOOKUP,
+            with_handle(&root, name(256)),
+            NfsStatus::NameTooLong,
+            8,
+        ),
+        (
+            "a long name",
+            LOOKUP,
+            with_handle(&dir, name(256)),
+            NfsStatus::NameTooLong,
+            8,
+        ),
+        (
+            "a page for no name in a root",
+            READDIR,
+            with_handle(&root, page),
+            NfsStatus::TooSmall,
+            8,
+        ),
+        (
+            "a page for no name",
+            READDIR,
+            with_handle(&dir, page),
+            NfsStatus::TooSmall,
+            8,
+        ),
+        (
+            "a listing of a file",
+            READDIR,
+            with_handle(&file, page),
+            NfsStatus::NotDir,
+            8,
+        ),
+        (
+            "the target of a file",
+            READLINK,
+            with_handle(&file, attributes_alone),
+            NfsStatus::Inval,
+            8,
+        ),
+        (
+            "attributes of what is gone",
+            GETATTR,
+            with_handle(&gone, attributes_alone),
+            NfsStatus::Stale,
+            4,
+        ),
+    ];
+    for (what, procedure, arguments, status, length) in refused {
+        let reply = ask(&tables, 1000, procedure, &arguments);
+        assert_eq!(
+            u32::from_be_bytes(reply[..4].try_into().unwrap()),
+            status as u32,
+            "{what}"
+        );
+        assert_eq!(reply.len(), length, "{what}: the reply's length");
+    }
+}
+
 /// The words of a root's `fattr3` that say whether a guest lists it again: links, size and the
 /// three times.
 fn root_state(attributes: &[u8]) -> (u32, u64, Vec<u32>) {

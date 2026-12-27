@@ -12,6 +12,8 @@
 //! finds the same one of the nodes that build toolkits, by the operation's ID, and a build that
 //! two of them run makes the same bytes.
 
+use std::time::Duration;
+
 use agentrun_domain::{NodeCapability, turn_of};
 use agentrun_error::{PUBLIC_DETAIL_MAX, bounded};
 use agentrun_internal_api::models::{
@@ -21,6 +23,7 @@ use agentrun_internal_api::models::{
 
 use crate::context::{Context, Ports};
 use crate::error::{CallError, MalformedSnafu, Result};
+use crate::metrics::{BuildOutcome, METRICS};
 use crate::nodes::{NodeApi, NodeTarget};
 use crate::reconcile::{Lease, Outcome, call, fail_with, untold_error};
 use crate::registry::Registry;
@@ -190,6 +193,13 @@ fn builder(registry: &Registry, view: &InternalOperationView) -> Option<NodeTarg
     })
 }
 
+/// Counts a build that is settled as `outcome`.
+fn settled(view: &InternalOperationView, now_ms: i64, outcome: BuildOutcome) {
+    let took = u64::try_from(now_ms.saturating_sub(view.created_at)).unwrap_or(0);
+    let series = METRICS.toolkit_build_seconds.with(outcome);
+    series.observe_duration(Duration::from_millis(took));
+}
+
 /// Drives one toolkit build.
 pub async fn pass<P: Ports>(
     ctx: &Context<P>,
@@ -250,6 +260,7 @@ pub async fn pass<P: Ports>(
                 .toolkit_ready(&stage.artifact_id, &request)
                 .await
                 .map_err(call("settle a toolkit ready"))?;
+            settled(&view, ctx.now_ms(), BuildOutcome::Ready);
             Ok(Outcome::Done)
         }
         Verdict::Failed(message) => {
@@ -259,9 +270,9 @@ pub async fn pass<P: Ports>(
                 public_detail: Some(bounded(&message, PUBLIC_DETAIL_MAX).to_owned()),
                 ..untold_error(code, message, false)
             };
-            fail_with(&ctx.store, lease, &view, error)
-                .await
-                .map(|_| Outcome::Done)
+            fail_with(&ctx.store, lease, &view, error).await?;
+            settled(&view, ctx.now_ms(), BuildOutcome::Failed);
+            Ok(Outcome::Done)
         }
     }
 }

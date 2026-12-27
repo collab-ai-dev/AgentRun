@@ -408,6 +408,16 @@ fn a_lost_acquire_answer_is_settled_by_its_disposition() {
         .acquire(sibling(), OperationId::new_create())
         .unwrap_err();
     assert!(matches!(error, MountError::Quarantined { .. }), "{error:?}");
+    // It is asked again at each mount: once it can say, the server it made is taken.
+    *fixture.live.disposition.lock() = None;
+    let acquires = fixture.live.acquires.load(Ordering::SeqCst);
+    fixture
+        .plane
+        .acquire(sibling(), OperationId::new_create())
+        .unwrap();
+    assert_eq!(fixture.live.acquires.load(Ordering::SeqCst), acquires);
+    let sessions = fixture.ledger.sessions().unwrap();
+    assert_eq!(sessions[0].phase, SessionPhase::Ready);
 }
 
 #[test]

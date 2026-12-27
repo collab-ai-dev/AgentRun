@@ -363,6 +363,12 @@ file whole into its cache on the first use, and writes back.
 | How large may a volume be? | 1,000,000 files and directories, all in the daemon's memory. A larger prefix is refused as `invalid_request`; a create past it answers `ENOSPC` |
 | What does the store not keep? | A file's mode, owner and times, which hold until the server ends: a new server shows every file with the provider's `file_mode` (0666), owned by root. Symbolic and hard links are refused as `EPERM`, what Linux says of a file system without them |
 
+One daemon runs all servers of the node. It ends 10 minutes after its last session, so a node's new release runs its own
+server from then on, and a node that starts one while it runs keeps it. Its log (`daemon.log`) begins again past 16 MiB,
+with the part before beside it. Where the node cannot run it, **the node withdraws its providers for a minute**: creates
+that name one wait or go to another node, and the next one after that tries again. The node reads every 15 s what the
+servers owe their stores (`agentrun_mount_owed_*`): a store that is down shows there long before a pause fails for it.
+
 The server answers the guest's kernel and trusts it: `ACCESS` alone reads modes. A call that changes a name is answered
 once: a client that sends it again after a broken connection gets the first answer. At most 16 uploads run at once for
 all servers of the node.
@@ -410,7 +416,8 @@ ended while the volume was mounted.
 | Changes owed, and the credential is gone or refused | `quarantined`, its row naming the reason. The changes are on this node's disk and nowhere else |
 
 **A quarantined session of an ended sandbox needs an operator**, and keeps its place: put the credential file back,
-then restart the control process. No pass is made for it alone.
+then restart the control process. No pass is made for it alone; the next mount of the same volume on this node looks at
+it again, and has the volume once the store took what it lacked.
 
 ## Reconciliation at start
 
@@ -456,7 +463,7 @@ charge and no server, and answers so ([contracts/placement.md](../contracts/plac
 |---|---|
 | A scratch disk whose policy is not `excluded`; a live filesystem on a backend without vhost-user | Refused at admission |
 | `vmm.virtiofsd` unset and a host directory declared | Acquire fails: no exporter |
-| An acquire fails | Ask the provider for the disposition: `not_applied` frees the identity; `applied` makes the row `ready`; a provider that cannot say leaves it `quarantined` and refuses the mount |
+| An acquire fails | Ask the provider for the disposition: `not_applied` frees the identity; `applied` makes the row `ready`; a provider that cannot say leaves it `quarantined` and refuses the mount; the next mount of the volume asks again |
 | A backend dies under a live device | The attachment becomes `degraded`; never remounted |
 | A busy mount at a checkpoint; a busy scratch disk at a capture that drops it | The capture fails as a conflict naming the holders; the guest runs on |
 | A scratch base cannot be built | The start fails before the VM starts, with `mkfs`'s reason |

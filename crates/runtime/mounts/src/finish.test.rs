@@ -272,7 +272,11 @@ fn a_pass_ends_no_session_a_mount_has_just_taken() {
 }
 
 fn with_secret() -> [Declaration; 1] {
-    let mut source = live_source("s3", "v", MountAccess::Exclusive);
+    with_secret_as(MountAccess::Exclusive)
+}
+
+fn with_secret_as(access: MountAccess) -> [Declaration; 1] {
+    let mut source = live_source("s3", "v", access);
     if let Source::Provider(live) = &mut source {
         live.secret_ref = Some(SecretRef::parse("key").unwrap());
     }
@@ -369,7 +373,8 @@ fn what_a_store_refused_is_sent_with_the_credential_of_now() {
 #[test]
 fn a_store_that_refuses_the_credential_quarantines_what_it_is_owed() {
     let fixture = Fixture::new(firecracker(), 4);
-    create(&fixture.plane, sandbox(), &with_secret()).unwrap();
+    let shared = with_secret_as(MountAccess::SharedWrite);
+    create(&fixture.plane, sandbox(), &shared).unwrap();
     let session = session_of(&fixture, sandbox(), "data");
     fixture.live.servers.lock().clear();
     fixture.live.owes.lock().insert(session.clone(), 1);
@@ -383,6 +388,18 @@ fn a_store_that_refuses_the_credential_quarantines_what_it_is_owed() {
             .unwrap()
             .contains("the store refuses the credential")
     );
+
+    // The next mount of the volume tries again, and has it once the credential serves.
+    fixture.live.owes.lock().insert(session.clone(), 1);
+    let error = create(&fixture.plane, sibling(), &shared).unwrap_err();
+    assert!(matches!(error, MountError::Quarantined { .. }), "{error:?}");
+    fixture.plane.teardown(sibling()).unwrap();
+    assert_eq!(fixture.live.owes.lock().get(&session), Some(&1));
+    *fixture.live.refuse_credential.lock() = false;
+    create(&fixture.plane, sibling(), &shared).unwrap();
+    assert!(fixture.live.owes.lock().is_empty());
+    let stored = fixture.ledger.session(&session).unwrap().unwrap();
+    assert_eq!(stored.phase, SessionPhase::Ready);
 }
 
 #[test]

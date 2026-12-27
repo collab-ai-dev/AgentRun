@@ -76,6 +76,15 @@ pub struct Sandbox {
     pub ticket_expires_at: Option<u64>,
     #[serde(rename = "application_start", skip_serializing_if = "Option::is_none")]
     pub application_start: Option<models::ApplicationStart>,
+    /// The mounts its create declared, as a mount slot completed them. Absent without one.
+    #[serde(rename = "mounts", skip_serializing_if = "Option::is_none")]
+    pub mounts: Option<Vec<models::MountDeclaration>>,
+    /// The toolkits it mounts, each with its mode. Absent without one.
+    #[serde(rename = "toolkits", skip_serializing_if = "Option::is_none")]
+    pub toolkits: Option<Vec<models::ToolkitMountRequest>>,
+    /// Its export path, under which an export mounts a toolkit while it runs. Absent without one.
+    #[serde(rename = "exports", skip_serializing_if = "Option::is_none")]
+    pub exports: Option<String>,
     #[serde(rename = "data_plane", skip_serializing_if = "Option::is_none")]
     pub data_plane: Option<models::DataPlane>,
     #[serde(rename = "created_at_ms")]
@@ -121,6 +130,9 @@ impl std::fmt::Debug for Sandbox {
             )
             .field("ticket_expires_at", &self.ticket_expires_at)
             .field("application_start", &self.application_start)
+            .field("mounts", &self.mounts)
+            .field("toolkits", &self.toolkits)
+            .field("exports", &self.exports)
             .field("data_plane", &self.data_plane)
             .field("created_at_ms", &self.created_at_ms)
             .field("updated_at_ms", &self.updated_at_ms)
@@ -187,6 +199,9 @@ impl Sandbox {
             connect_ticket: None,
             ticket_expires_at: None,
             application_start: None,
+            mounts: None,
+            toolkits: None,
+            exports: None,
             data_plane: None,
             created_at_ms,
             updated_at_ms,

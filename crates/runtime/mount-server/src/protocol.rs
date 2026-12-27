@@ -148,6 +148,8 @@ pub enum Request {
     /// Starts a session's server, or answers the one that runs. A session the daemon knows only
     /// by its manifest (a daemon that restarted) adopts its cache and what it owes the store.
     Start(StartSession),
+    /// What all its servers owe their stores now.
+    Stats,
     /// Whether a session's server runs.
     Status { session: SessionName },
     /// Uploads what the session's server holds, and has it serve on.
@@ -159,6 +161,29 @@ pub enum Request {
         session: SessionName,
         operation: String,
     },
+}
+
+/// What the servers of a daemon owe their stores.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Owing {
+    /// The changes: files to send, markers to store and objects to delete.
+    pub changes: u64,
+    /// The bytes of those files.
+    pub bytes: u64,
+    /// How long the oldest of those files is owed, in seconds.
+    pub oldest_secs: u64,
+}
+
+impl Owing {
+    /// What both owe together.
+    pub fn and(self, other: Owing) -> Owing {
+        Owing {
+            changes: self.changes.saturating_add(other.changes),
+            bytes: self.bytes.saturating_add(other.bytes),
+            oldest_secs: self.oldest_secs.max(other.oldest_secs),
+        }
+    }
 }
 
 /// Where a session stands in the daemon.
@@ -208,6 +233,7 @@ pub enum Response {
         set_aside: bool,
     },
     Status(SessionState),
+    Stats(Owing),
     Flushed {
         /// The changes the store still lacks: what it refused or did not take, and what the guest
         /// wrote meanwhile.

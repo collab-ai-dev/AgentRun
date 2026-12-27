@@ -80,7 +80,10 @@ pub enum FlowKind {
     Opaque,
     Udp,
     Icmp,
+    /// To a server of the node's own, one of a live mount.
     Forward,
+    /// To the worker's own server of toolkits and exports.
+    Export,
 }
 
 /// How a flow's decision went.

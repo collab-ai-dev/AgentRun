@@ -6,7 +6,6 @@ use proptest::prelude::*;
 use super::*;
 use crate::catalog::standard_catalog;
 use crate::refusal::{Refusal, RejectionCode, Subject};
-use crate::ticket::MountDemand;
 
 fn vector(entries: &[(&str, u64)]) -> ResourceVector {
     ResourceVector::of(entries).unwrap()
@@ -122,6 +121,7 @@ impl Demand {
 
 struct Context {
     claims: ResourceVector,
+    mounts_claimed: Vec<MountDemand>,
     refusals: RefusalMemory,
     band: FaultBand,
     gate: Gate,
@@ -132,6 +132,7 @@ impl Context {
     fn new() -> Self {
         Context {
             claims: ResourceVector::new(),
+            mounts_claimed: Vec::new(),
             refusals: RefusalMemory::new(),
             band: FaultBand::CLEAR,
             gate: Gate::Open,
@@ -143,6 +144,7 @@ impl Context {
         NodeContext {
             now: UnixMs(1_000),
             claims: &self.claims,
+            mounts_claimed: &self.mounts_claimed,
             refusals: &self.refusals,
             band: self.band,
             gate: self.gate,
@@ -403,6 +405,21 @@ fn tried_shut_and_capacity_refused_nodes_stand_apart() {
         standing(&assess_with(&node, &Context::new(), &demand)),
         Some(Standing::Feasible)
     );
+    // So do the claims in flight on its places; those at another provider do not.
+    node.mounts_held = vec![2];
+    for (provider, count, room) in [
+        ("fuse", 1, Standing::Immediate),
+        ("fuse", 2, Standing::Feasible),
+        ("other", 9, Standing::Immediate),
+    ] {
+        let mut context = Context::new();
+        context.mounts_claimed = vec![MountDemand {
+            provider: provider.to_owned(),
+            count,
+        }];
+        let assessed = assess_with(&node, &context, &demand);
+        assert_eq!(standing(&assessed), Some(room), "{provider} {count}");
+    }
 }
 
 #[test]

@@ -22,7 +22,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -41,8 +41,8 @@ use crate::manifest::{
 };
 use crate::nfs::DataPlaces;
 use crate::protocol::{
-    Fault, MAX_LINE_BYTES, PROTOCOL_VERSION, Request, Response, Secret, SessionName, SessionState,
-    StartSession, encode, scrub,
+    Fault, MAX_LINE_BYTES, Owing, PROTOCOL_VERSION, Request, Response, Secret, SessionName,
+    SessionState, StartSession, encode, scrub,
 };
 use crate::replay::Replays;
 use crate::rpc::RecordReader;
@@ -70,6 +70,16 @@ const SMALL_CALL_BYTES: usize = 64 << 10;
 /// The uploads the daemon has in flight for all its sessions.
 pub const UPLOADS_AT_ONCE: usize = 16;
 
+/// How long a daemon that serves no session waits for the next one. Then it ends: the next start
+/// runs the server its node has by then.
+const IDLE_END: Duration = Duration::from_secs(600);
+
+/// How often the daemon looks at its log and whether it is still of use.
+const LOOK_EVERY: Duration = Duration::from_secs(60);
+
+/// The most bytes of the daemon's log before it begins again; the one before it is kept.
+const LOG_MAX_BYTES: u64 = 16 << 20;
+
 /// How long a stop waits for its connections to end.
 pub const DRAIN_BOUND: Duration = Duration::from_secs(5);
 
@@ -96,6 +106,8 @@ pub struct Daemon {
     /// The host's boot: a cache of another one is not trusted.
     boot: String,
     uploads: Arc<Semaphore>,
+    /// The calls at work, and when the last one that serves a session came or ended.
+    calls: Mutex<(usize, Instant)>,
     _lock: std::fs::File,
 }
 
@@ -167,6 +179,7 @@ impl Daemon {
             start_time,
             boot: journal::boot_id(),
             uploads: Arc::new(Semaphore::new(UPLOADS_AT_ONCE)),
+            calls: Mutex::new((0, Instant::now())),
             _lock: lock,
         };
         daemon.sweep()?;
@@ -207,8 +220,8 @@ impl Daemon {
         &self.layout
     }
 
-    /// Serves the control socket until `shutdown`, then stops serving every session and sends
-    /// the store what each owes.
+    /// Serves the control socket until `shutdown` or until no session needed it for
+    /// [`IDLE_END`], then stops serving every session and sends the store what each owes.
     pub async fn serve(self: Arc<Self>, shutdown: CancellationToken) -> Result<()> {
         let socket = self.layout.socket();
         remove_file(&socket)?;
@@ -218,9 +231,25 @@ impl Daemon {
         })?;
         set_mode(&socket, 0o600)?;
         tracing::info!(dir = %self.layout.dir().display(), "the mount server serves");
+        let mut look = tokio::time::interval(LOOK_EVERY);
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => break,
+                _ = look.tick() => {
+                    let log = self.layout.log();
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(error) = begin_log_again(&log, LOG_MAX_BYTES) {
+                            tracing::warn!(%error, "the mount server's log is not begun again");
+                        }
+                    });
+                    if self.is_idle(IDLE_END) {
+                        tracing::info!("the mount server serves no session and ends");
+                        // Whoever connects from now on finds nobody and starts the next one.
+                        drop(listener);
+                        remove_file(&socket)?;
+                        break;
+                    }
+                }
                 accepted = listener.accept() => {
                     let Ok((stream, _)) = accepted else { continue };
                     if !peer_is_ours(&stream) {
@@ -234,6 +263,12 @@ impl Daemon {
         }
         self.shut_down().await;
         Ok(())
+    }
+
+    /// Whether no session was served and nobody asked for one for `bound`.
+    fn is_idle(&self, bound: Duration) -> bool {
+        let (at_work, last) = *self.calls.lock();
+        at_work == 0 && last.elapsed() >= bound && self.servers.lock().is_empty()
     }
 
     async fn shut_down(&self) {
@@ -277,7 +312,19 @@ impl Daemon {
 
     /// Answers one request.
     pub async fn answer(&self, request: Request) -> Response {
+        // To ask what is owed is no use of the daemon: its node asks that for as long as it runs.
+        if request == Request::Stats {
+            let servers: Vec<Arc<Server>> = self.servers.lock().values().cloned().collect();
+            let owing = servers.iter().map(|server| server.volume.owing());
+            return Response::Stats(owing.fold(Owing::default(), Owing::and));
+        }
+        let _at_work = AtWork::begin(&self.calls);
+        self.serve_call(request).await
+    }
+
+    async fn serve_call(&self, request: Request) -> Response {
         match request {
+            Request::Stats => Response::Stats(Owing::default()),
             Request::Hello => Response::Hello {
                 pid: std::process::id(),
                 start_time: self.start_time,
@@ -583,6 +630,42 @@ impl Daemon {
         remove_tree(&self.layout.cache(session))?;
         remove_file(&self.layout.session(session))
     }
+}
+
+/// A call at work, from its beginning to its end or to where it is given up.
+struct AtWork<'a>(&'a Mutex<(usize, Instant)>);
+
+impl<'a> AtWork<'a> {
+    fn begin(calls: &'a Mutex<(usize, Instant)>) -> Self {
+        let mut held = calls.lock();
+        *held = (held.0 + 1, Instant::now());
+        AtWork(calls)
+    }
+}
+
+impl Drop for AtWork<'_> {
+    fn drop(&mut self) {
+        let mut held = self.0.lock();
+        *held = (held.0.saturating_sub(1), Instant::now());
+    }
+}
+
+/// Begins the log at `path` again where it is longer than `max`: what it held is beside it as
+/// `<name>.1`. The daemon and its node write at the log's end, wherever that is.
+fn begin_log_again(path: &Path, max: u64) -> std::io::Result<()> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() > max => {}
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    let mut before = path.as_os_str().to_owned();
+    before.push(".1");
+    std::fs::copy(path, &before)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_len(0)
 }
 
 /// The answer of a stop that failed.

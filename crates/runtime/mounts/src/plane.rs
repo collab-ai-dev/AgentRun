@@ -773,17 +773,17 @@ impl MountPlane {
                             None => misplaced(id.to_string(), "a ready session without endpoint"),
                         };
                     }
-                    SessionPhase::Quarantined => {
-                        return QuarantinedSnafu {
-                            session: id.to_string(),
-                            reason: session.reason.unwrap_or_else(|| UNKNOWN_ACQUIRE.to_owned()),
-                        }
-                        .fail();
+                    // A quarantine is looked at again by the next mount: what its store lacks goes
+                    // with the credential as it is now.
+                    SessionPhase::Quarantined
+                        if session.reason.as_deref() != Some(UNKNOWN_ACQUIRE) =>
+                    {
+                        self.settle_release(&session, &*provider, deadline, false)?;
                     }
                     SessionPhase::Releasing => {
                         self.settle_release(&session, &*provider, deadline, false)?;
                     }
-                    SessionPhase::Acquiring => {
+                    SessionPhase::Quarantined | SessionPhase::Acquiring => {
                         if let Some(endpoint) = self.settle(&session, &*provider)? {
                             return Ok((endpoint, AcquireOutcome::Made));
                         }

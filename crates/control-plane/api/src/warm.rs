@@ -1291,7 +1291,7 @@ impl CreateBoundary {
         let full = match volumes.mounts.is_empty() {
             true => Vec::new(),
             false => (self.placer.node_facts().iter())
-                .filter(|node| !node.mounts_have_room(&volumes))
+                .filter(|node| node.mount_copies(&volumes, &[]) == 0)
                 .map(|node| node.key.clone())
                 .collect(),
         };

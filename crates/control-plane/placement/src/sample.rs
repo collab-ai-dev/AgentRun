@@ -71,6 +71,11 @@ pub struct Sample {
 pub fn assess_node(node: &NodeSnapshot, probe: &Probe<'_>, lookup: &Lookup<'_>) -> Assessment {
     let nothing = ResourceVector::new();
     let held = lookup.claims.held(&node.key);
+    // Asked only for a create that mounts something: few do.
+    let mounts_claimed = match probe.demand.constraints.mounts.is_empty() {
+        true => Vec::new(),
+        false => lookup.claims.mounts(&node.key),
+    };
     let refusals = &*node.refusals;
     let (gate, band) =
         lookup
@@ -90,6 +95,7 @@ pub fn assess_node(node: &NodeSnapshot, probe: &Probe<'_>, lookup: &Lookup<'_>) 
     let context = NodeContext {
         now: lookup.now,
         claims: held.as_deref().unwrap_or(&nothing),
+        mounts_claimed: &mounts_claimed,
         refusals,
         band,
         gate,
