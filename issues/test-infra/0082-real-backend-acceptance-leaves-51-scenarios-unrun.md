@@ -61,6 +61,17 @@ Progress on this branch: each scenario below now has a real-backend body (`Scena
 | `named.live-policy-update` | FC, CH | `isolation.rs` | the held flow to the allowed port echoes, the other stops, a new flow to a third port is refused, a replay answers the same binding | None |
 | `further.06-mark-epoch-retirement` | FC, CH | `epoch.rs` | a spent range refuses creates, a restart retires it and readmits the kept guests, a held marked socket keeps it retiring | 0088, 0170 |
 
+**Recorded runs of live mounts and toolkits**, 2026-12-28, Firecracker, on Linux 6.8 in a virtual machine of 12 processors with nested KVM that others use too, one run at a time:
+
+| Run | Tree | Result |
+|---|---|---|
+| `further.10-live-mounts`, `r2.toolkits`, `r2.warm-stock.live-mounts`, `r2.live-mounts.mapped-pages`, `r2.live-mounts.server-killed`, `r2.live-mounts.startup-and-idle` | `43ee483c` | Each passed |
+| `r2.archive.disks-live-mounts`, `r2.live-mounts.move` | `571126fa` | Each passed |
+| `scripts/managed-cell-acceptance.sh --migration --live-mounts`, three nodes and one S3 server | `3b191494` | 133 steps passed, none failed, 7 unported: a checkpoint's closure carries no network policy document |
+| `scripts/managed-cell-acceptance.sh --migration --toolkits`, three nodes | `3b191494` | 89 steps passed, none failed |
+
+The two drills ran with a guest kernel of an older recipe, whose check was a note for these runs. They say nothing of Cloud Hypervisor, of a kernel of today's recipe, or of load. `cell-mounts` and `cell-e2b` with live mounts were not run: the second needs port 443, which that host uses.
+
 Still `Scenario::linux`: `named.shared-device-failure` (0163), `r2.cold-restores` (0164), `v13.recorder-network` and the four R4 scenarios.
 
 ## Proposed next steps
