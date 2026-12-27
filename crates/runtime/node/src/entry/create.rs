@@ -119,7 +119,11 @@ impl<D: Driver + 'static> Engine<D> {
         warm: Option<&WarmSpec>,
         options: &StartOptions,
     ) -> Result<CreateOutcome> {
-        crate::entry::capture_mounts::check_hold_budget(&self.core, &options.mounts)?;
+        crate::entry::capture_mounts::check_hold_budget(
+            &self.core,
+            request.sandbox_id,
+            &options.mounts,
+        )?;
         self.create_in(request, warm, options, None)
     }
 
@@ -291,12 +295,13 @@ impl<D: Driver + 'static> Engine<D> {
         &self,
         sandbox: agentrun_identity::SandboxId,
         start: agentrun_mounts::StartKind,
+        lifecycle: &crate::LifecyclePolicy,
         options: &StartOptions,
     ) -> Result<()> {
-        self.core
-            .mounts
-            .admit_live(sandbox, start, &options.mounts)
-            .map_err(mount_refusal)
+        let unattended = lifecycle.unattended(options.replica_period_secs);
+        (self.core.mounts)
+            .admit_live(sandbox, start, &options.mounts, unattended)
+            .map_err(|refusal| mount_refusal(sandbox, refusal))
     }
 
     /// Step 6, for toolkits: the mounts checked again (no warm stock build names one, and the
@@ -1027,7 +1032,7 @@ impl<D: Driver + 'static> Engine<D> {
         if slots.as_slice().is_empty() {
             slots.clone_from(&options.slots);
         }
-        self.admit_mounts(sandbox, start, options)?;
+        self.admit_mounts(sandbox, start, &request.lifecycle, options)?;
         self.admit_toolkits(options, warm.is_some(), &slots, request.budget)?;
 
         let now = core.now_ms();
@@ -1467,7 +1472,8 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let disk_mib = SandboxDemand::root_disk_mib(checkpoint.disk_mib, request.disk_mib)
             .map_err(|error| EngineError::invalid(error.to_string()))?;
-        self.admit_mounts(sandbox, agentrun_mounts::StartKind::Restore, options)?;
+        let start = agentrun_mounts::StartKind::Restore;
+        self.admit_mounts(sandbox, start, &request.lifecycle, options)?;
         self.admit_toolkits(
             options,
             warm.is_some(),
@@ -2564,8 +2570,14 @@ fn in_doubt(sandbox: agentrun_identity::SandboxId, error: &EngineError) -> Engin
 
 /// The typed refusal of mounts. It names a provider only where the node does not serve it to
 /// anyone, or has no room at it: placement keeps every create of that provider away.
-pub(crate) fn mount_refusal(refusal: MountRefusal) -> EngineError {
+pub(crate) fn mount_refusal(
+    sandbox: agentrun_identity::SandboxId,
+    refusal: MountRefusal,
+) -> EngineError {
     match refusal {
+        MountRefusal::NotCapturable { reason } => {
+            crate::error::NotCapturableSnafu { sandbox, reason }.build()
+        }
         MountRefusal::NoRoom { provider, reason } => EngineError::refused(
             Refusal::capacity(format!("a live mount's provider has no room: {reason}"))
                 .with_subject(RefusalSubject::MountProvider(provider)),

@@ -14060,6 +14060,7 @@
     "oom_killed",
     "vmm_exited",
     "hook_aborted",
+    "expiry_pause_refused",
     "backing_lost",
     "host_lost"
    ],

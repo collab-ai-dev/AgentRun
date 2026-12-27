@@ -9,15 +9,27 @@ use agentrun_mounts::credential::Credentials;
 use agentrun_mounts::declaration::{ScratchFs, ScratchSpec, SnapshotPolicy};
 use agentrun_mounts::scratch::{BaseFormatter, ScratchBases, SparseDeltas};
 use agentrun_mounts::{
-    AttachmentPhase, AttachmentRecord, Declaration, DeclarationFields, LiveFsCapture, MemoryLedger,
-    MountDomain, MountLedger, MountName, MountSet, PlaneSettings, Providers, SessionIdentity,
-    SessionPhase, SessionRecord, Source, StartKind,
+    AttachmentPhase, AttachmentRecord, CaptureKind, Declaration, DeclarationFields, LiveFsCapture,
+    MemoryLedger, MountDomain, MountLedger, MountName, MountSet, PlaneSettings, Providers,
+    SessionIdentity, SessionPhase, SessionRecord, Source, StartKind, Unattended,
 };
 use agentrun_vmm_ir::{Backend, CapabilityMatrix, HostPath};
 
 use super::{PlaneMounts, StoreLedger};
-use crate::subsystems::{LiveMounts, MountPlane, MountRefusal};
+use crate::subsystems::{Cut, LiveMounts, MountPlane, MountRefusal};
 use crate::testing::FakeNode;
+
+/// A lifecycle that captures nothing with no user present.
+const NONE: Unattended = Unattended {
+    expiry_pause: false,
+    idle_pause: false,
+    replicas: false,
+};
+
+/// A pause whose checkpoint keeps the scratch disks.
+const HERE: Cut = Cut::Pause {
+    drops_scratch: false,
+};
 
 #[derive(Debug)]
 struct NoFormat;
@@ -95,7 +107,7 @@ fn a_sandbox_with_no_mount_is_captured_and_released_with_nothing_to_do() {
     let dir = tempfile::tempdir().unwrap();
     let mounts = plane(dir.path());
     let sandbox = crate::testing::sandbox();
-    assert!(mounts.capturable(sandbox).is_ok());
+    assert!(mounts.capturable(sandbox, CaptureKind::UserPause).is_ok());
     mounts.release(sandbox).unwrap();
 }
 
@@ -105,7 +117,10 @@ fn a_sandbox_whose_mounts_hold_no_live_mount_is_capturable_and_torn_down() {
     let mounts = plane(dir.path());
     let sandbox = crate::testing::sandbox();
     mounts.attach(sandbox, MountSet::default(), LiveFsCapture::NoCapture);
-    assert!(mounts.capturable(sandbox).is_ok(), "no live mount: allowed");
+    assert!(
+        mounts.capturable(sandbox, CaptureKind::UserPause).is_ok(),
+        "no live mount: allowed"
+    );
     mounts.release(sandbox).unwrap();
     // A second release finds nothing told of the sandbox.
     mounts.release(sandbox).unwrap();
@@ -118,16 +133,16 @@ fn a_boot_and_a_restore_carry_a_scratch_disk_that_a_take_and_stock_refuse() {
     let disk = requested(vec![scratch("cache")]);
     let booted = crate::testing::sandbox();
     mounts
-        .admit_live(booted, StartKind::Boot, &disk)
+        .admit_live(booted, StartKind::Boot, &disk, NONE)
         .expect("a boot carries the request's scratch disk");
     for start in [StartKind::Restore, StartKind::MovedRestore] {
         mounts
-            .admit_live(crate::testing::sandbox(), start, &disk)
+            .admit_live(crate::testing::sandbox(), start, &disk, NONE)
             .expect("a restore carries its checkpoint's scratch disk");
     }
     for start in [StartKind::Take, StartKind::WarmStockBuild] {
         let refused = mounts
-            .admit_live(crate::testing::sandbox(), start, &disk)
+            .admit_live(crate::testing::sandbox(), start, &disk, NONE)
             .unwrap_err();
         assert!(
             matches!(refused, MountRefusal::Infeasible { .. }),
@@ -146,7 +161,7 @@ fn a_device_mount_waits_for_the_ledger_s_reconciliation() {
     );
     let disk = requested(vec![scratch("cache")]);
     let refused = mounts
-        .admit_live(crate::testing::sandbox(), StartKind::Boot, &disk)
+        .admit_live(crate::testing::sandbox(), StartKind::Boot, &disk, NONE)
         .unwrap_err();
     let MountRefusal::Failed(error) = refused else {
         panic!("{refused}");
@@ -154,7 +169,7 @@ fn a_device_mount_waits_for_the_ledger_s_reconciliation() {
     assert!(agentrun_error::ErrorExt::is_retryable(&error), "{error}");
     mounts.plane().reconcile(&|_| false).unwrap();
     mounts
-        .admit_live(crate::testing::sandbox(), StartKind::Boot, &disk)
+        .admit_live(crate::testing::sandbox(), StartKind::Boot, &disk, NONE)
         .unwrap();
 }
 
@@ -169,7 +184,12 @@ fn a_firecracker_boot_takes_a_scratch_disk_whose_drive_names_the_shared_base() {
     mounts.plane().reconcile(&|_| false).unwrap();
     let sandbox = crate::testing::sandbox();
     mounts
-        .admit_live(sandbox, StartKind::Boot, &requested(vec![scratch("cache")]))
+        .admit_live(
+            sandbox,
+            StartKind::Boot,
+            &requested(vec![scratch("cache")]),
+            NONE,
+        )
         .unwrap();
     let mounted = mounts
         .set_up_live(
@@ -210,6 +230,7 @@ fn a_firecracker_boot_takes_a_scratch_disk_whose_drive_names_the_shared_base() {
             restored,
             StartKind::Restore,
             &requested(vec![scratch("cache")]),
+            NONE,
         )
         .unwrap();
     let mounted = mounts
@@ -229,7 +250,7 @@ fn a_firecracker_boot_takes_a_scratch_disk_whose_drive_names_the_shared_base() {
             .unwrap()
             .is_empty()
     );
-    let dropped = mounts.capture_unmounts(restored, true).scratch;
+    let dropped = mounts.capture_unmounts(restored, Cut::Source).scratch;
     assert_eq!(dropped.len(), 1);
     assert_eq!(dropped[0].data_disk, 0);
     mounts.release(restored).unwrap();
@@ -246,7 +267,10 @@ fn a_restarted_process_knows_the_scratch_disks_a_restore_s_checkpoint_carried() 
     let sandbox = crate::testing::sandbox();
     // The row keeps the disk; the ledger holds no row of it.
     mounts.restore(sandbox, &requested(vec![scratch("cache")]));
-    assert_eq!(mounts.capture_unmounts(sandbox, true).scratch.len(), 1);
+    assert_eq!(
+        mounts.capture_unmounts(sandbox, Cut::Source).scratch.len(),
+        1
+    );
     mounts.plane().reconcile(&|_| false).unwrap();
     let mounted = mounts
         .set_up_live(
@@ -412,6 +436,7 @@ fn a_restarted_adapter_reads_its_sandboxes_back_from_the_store_and_tears_them_do
             sandbox,
             StartKind::Boot,
             &requested(vec![scratch("cache"), scratch("data")]),
+            NONE,
         )
         .unwrap();
     let operation = OperationId::new_create();
@@ -465,11 +490,12 @@ fn a_capture_that_drops_scratch_disks_has_the_guest_unmount_each_in_name_order()
             sandbox,
             StartKind::Boot,
             &requested(vec![scratch("data"), scratch("cache")]),
+            NONE,
         )
         .unwrap();
     // A memory pause that stays here keeps them.
-    assert!(mounts.capture_unmounts(sandbox, false).is_empty());
-    let dropped = mounts.capture_unmounts(sandbox, true);
+    assert!(mounts.capture_unmounts(sandbox, HERE).is_empty());
+    let dropped = mounts.capture_unmounts(sandbox, Cut::Source);
     assert!(dropped.live.is_empty());
     let names: Vec<_> = dropped.scratch.iter().map(|d| d.name.to_string()).collect();
     assert_eq!(names, ["cache", "data"]);
@@ -495,9 +521,14 @@ fn a_simulated_guest_unmounts_nothing_before_a_capture() {
     let mounts = plane(dir.path());
     let sandbox = crate::testing::sandbox();
     mounts
-        .admit_live(sandbox, StartKind::Boot, &requested(vec![scratch("cache")]))
+        .admit_live(
+            sandbox,
+            StartKind::Boot,
+            &requested(vec![scratch("cache")]),
+            NONE,
+        )
         .unwrap();
-    assert!(mounts.capture_unmounts(sandbox, true).is_empty());
+    assert!(mounts.capture_unmounts(sandbox, Cut::Source).is_empty());
 }
 
 /// An exporter that answers one socket for every directory, as a virtiofsd it started would.
@@ -588,6 +619,7 @@ fn a_cloud_hypervisor_boot_joins_a_host_directory_as_a_virtio_fs_device_detached
             sandbox,
             StartKind::Boot,
             &requested(vec![directory.clone()]),
+            NONE,
         )
         .expect("a boot carries a live filesystem");
     let mounted = mounts
@@ -611,7 +643,7 @@ fn a_cloud_hypervisor_boot_joins_a_host_directory_as_a_virtio_fs_device_detached
     );
     // A checkpoint detaches its device around the capture: the sandbox is captured, and the
     // plane names the device and where the guest mounts it.
-    mounts.capturable(sandbox).unwrap();
+    mounts.capturable(sandbox, CaptureKind::UserPause).unwrap();
     let filesystems = mounts.checkpoint_filesystems(sandbox);
     assert_eq!(filesystems.len(), 1);
     assert_eq!(filesystems[0].device.tag, "work");
@@ -623,7 +655,7 @@ fn a_cloud_hypervisor_boot_joins_a_host_directory_as_a_virtio_fs_device_detached
     // A restore keeps its checkpoint's devices: refused before any room.
     let other = crate::testing::sandbox();
     assert!(matches!(
-        mounts.admit_live(other, StartKind::Restore, &requested(vec![directory])),
+        mounts.admit_live(other, StartKind::Restore, &requested(vec![directory]), NONE),
         Err(MountRefusal::Infeasible { .. })
     ));
     mounts.release(sandbox).unwrap();
@@ -668,8 +700,10 @@ fn a_live_filesystem_on_a_backend_without_hotplug_refuses_the_capture() {
     .unwrap();
     let sandbox = crate::testing::sandbox();
     mounts
-        .admit_live(sandbox, StartKind::Boot, &requested(vec![directory]))
+        .admit_live(sandbox, StartKind::Boot, &requested(vec![directory]), NONE)
         .unwrap();
-    let refused = mounts.capturable(sandbox).unwrap_err();
+    let refused = mounts
+        .capturable(sandbox, CaptureKind::UserPause)
+        .unwrap_err();
     assert!(refused.contains("live_fs_checkpoint"), "{refused}");
 }

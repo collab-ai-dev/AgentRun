@@ -512,7 +512,7 @@ impl<D: Driver + 'static> Engine<D> {
         // From here the sandbox is the caller's: a failure destroys it, but for a room or a
         // capacity failure, which gives the stock back.
         let sandbox = entry.sandbox_id;
-        let admitted = self.admit_take_mounts(sandbox, &options);
+        let admitted = self.admit_take_mounts(sandbox, &request.lifecycle, &options);
         let handed = admitted.and_then(|()| match is_frozen_stock(&entry) {
             true => self.thaw_stock(&entry, &request, &options, deadline, &mut timeline),
             false => self.hand_over_stock(&entry, &request, &options, deadline, &mut timeline),
@@ -557,21 +557,27 @@ impl<D: Driver + 'static> Engine<D> {
     fn admit_take_mounts(
         &self,
         sandbox: SandboxId,
+        lifecycle: &LifecyclePolicy,
         options: &StartOptions,
     ) -> std::result::Result<(), TakeFailure> {
         if options.mounts.is_empty() {
             return Ok(());
         }
-        let admitted =
-            self.core
-                .mounts
-                .admit_live(sandbox, agentrun_mounts::StartKind::Take, &options.mounts);
+        let admitted = self.core.mounts.admit_live(
+            sandbox,
+            agentrun_mounts::StartKind::Take,
+            &options.mounts,
+            lifecycle.unattended(options.replica_period_secs),
+        );
         admitted.map_err(|refusal| match refusal {
             MountRefusal::Failed(error) => TakeFailure::Destroy(Core::<D>::subsystem(
                 "mount plane",
                 "admit a take's live mounts",
                 error,
             )),
+            MountRefusal::NotCapturable { reason } => {
+                TakeFailure::NoRoom(crate::error::NotCapturableSnafu { sandbox, reason }.build())
+            }
             refusal => TakeFailure::NoRoom(EngineError::refused(Refusal::capacity(format!(
                 "a take's live mounts: {refusal}"
             )))),

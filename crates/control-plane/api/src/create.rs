@@ -158,6 +158,45 @@ fn check_source(i: usize, mount: &public::MountDeclaration) -> Result<()> {
     }
 }
 
+/// Refuses a create whose lifecycle asks a capture that its live mounts' policy never allows, as
+/// its node would once it was placed: a pause at its expiry or once it is idle, and the replica
+/// rounds the tenant's policy names.
+fn check_captures(
+    request: &public::CreateSandboxRequest,
+    replica_period_secs: Option<u64>,
+) -> Result<()> {
+    let Some(live_fs) = &request.live_fs else {
+        return Ok(());
+    };
+    let lifecycle = request.lifecycle.as_ref();
+    let expires = lifecycle.and_then(|l| l.on_expiry) == Some(public::ExpiryAction::Pause);
+    let idles = lifecycle
+        .and_then(|l| l.idle_timeout_secs)
+        .is_some_and(|secs| secs > 0);
+    let asked = match live_fs.capture {
+        // The guest keeps its mounts through a pause; no replica round has it let them go.
+        public::LiveFsCapture::RemountOnResume => None,
+        _ if expires => Some("lifecycle.on_expiry: pause"),
+        _ if idles => Some("lifecycle.idle_timeout_secs"),
+        _ => None,
+    };
+    let asked = asked.or(replica_period_secs.map(|_| "the replication of the tenant's sandboxes"));
+    let Some(asked) = asked else {
+        return Ok(());
+    };
+    let reason = match live_fs.capture {
+        public::LiveFsCapture::NoCapture => "live_fs_no_capture",
+        _ => "live_fs_unattended",
+    };
+    Err(ApiError::refused(
+        PublicCode::NotCapturable,
+        format!(
+            "{reason}: live_fs.capture {} forbids {asked}",
+            live_fs.capture
+        ),
+    ))
+}
+
 /// Binds a create's live mounts to its start, and asks placement for a node with room for each
 /// provider's mounts. A start that restores a startup checkpoint takes them as a boot does.
 /// `live_fs` is named exactly when a mount is a provider's: a scratch disk or a filesystem
@@ -888,6 +927,7 @@ impl CreateBoundary {
     ) -> Result<Created> {
         let policy = &caller.policy;
         check_request(&request)?;
+        check_captures(&request, policy.replica_period_secs)?;
         let arrival_ms = self.clock.unix_ms();
         let asked = request.timeout_secs.map(Duration::from_secs);
         let ceiling = Duration::from_secs(self.settings.wait_ceiling_secs);

@@ -37,8 +37,7 @@ fn admit(plane: &MountPlane, sandbox: SandboxId, mounts: &[Declaration]) -> Resu
                 .then_some(LiveFsCapture::DetachOnPause),
             os: GuestOs::Linux,
             networked: true,
-            on_expiry_pause: false,
-            replication: false,
+            unattended: crate::Unattended::default(),
         })?
         .set)
 }

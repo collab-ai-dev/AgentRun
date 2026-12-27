@@ -2014,7 +2014,7 @@ async fn fork_source<D: Driver + 'static>(
     };
     shared
         .run(LaneKind::Mutations, move |engine| {
-            engine.snapshot(sandbox, snapshot)?;
+            engine.fork_source(sandbox, snapshot)?;
             Ok(())
         })
         .await?;

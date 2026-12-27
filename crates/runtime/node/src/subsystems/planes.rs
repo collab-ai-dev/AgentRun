@@ -4,7 +4,7 @@
 use agentrun_error::BoxError;
 use agentrun_identity::{ArtifactId, BackendId, OperationId, SandboxId, Tenancy};
 use agentrun_mounts::live::GuestLiveMount;
-use agentrun_mounts::{Declaration, LiveFsCapture};
+use agentrun_mounts::{CaptureKind, Declaration, LiveFsCapture, Unattended};
 
 /// An admission the network plane serves: one lifetime of one run's permission to use the
 /// network, named by its mark within its epoch.
@@ -514,6 +514,11 @@ pub enum MountRefusal {
         /// What was refused.
         reason: String,
     },
+    /// The sandbox's lifecycle asks a capture its mounts' policy never allows: no node takes it.
+    NotCapturable {
+        /// The reason, and what it names.
+        reason: String,
+    },
     /// The declaration is not one a node could serve.
     Invalid {
         /// What was refused.
@@ -529,7 +534,9 @@ impl std::fmt::Display for MountRefusal {
             MountRefusal::NoRoom { provider, reason } => {
                 write!(f, "provider {provider} has no room: {reason}")
             }
-            MountRefusal::Infeasible { reason, .. } | MountRefusal::Invalid { reason } => {
+            MountRefusal::Infeasible { reason, .. }
+            | MountRefusal::NotCapturable { reason }
+            | MountRefusal::Invalid { reason } => {
                 write!(f, "{reason}")
             }
             MountRefusal::Failed(error) => write!(f, "the mount plane failed: {error}"),
@@ -537,11 +544,32 @@ impl std::fmt::Display for MountRefusal {
     }
 }
 
+/// What a capture leaves out of a guest's mounts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cut {
+    /// A pause: the live mounts under `detach_on_pause`, and the scratch disks where it drops
+    /// them.
+    Pause {
+        /// Whether the checkpoint drops the scratch disks.
+        drops_scratch: bool,
+    },
+    /// A snapshot, which another sandbox may start from: every live mount, whose server is this
+    /// sandbox's, and every scratch disk.
+    Source,
+}
+
 /// The mount plane as the lifecycle drives it: whether a sandbox can be captured, what
 /// its guest unmounts for that, and the servers of its live mounts.
 pub trait MountPlane: Send + Sync {
-    /// Refuses a capture of a sandbox whose mounts cannot be captured.
-    fn capturable(&self, sandbox: SandboxId) -> Result<(), String>;
+    /// Refuses a capture of `sandbox` that its mounts' policy forbids, with the reason.
+    fn capturable(&self, sandbox: SandboxId, capture: CaptureKind) -> Result<(), String>;
+
+    /// Refuses a lifecycle of `sandbox` that asks a capture its mounts' policy forbids.
+    fn check_unattended(&self, sandbox: SandboxId, unattended: Unattended) -> Result<(), String> {
+        unattended
+            .kinds()
+            .try_for_each(|capture| self.capturable(sandbox, capture))
+    }
     /// Releases the sandbox's mount sessions after its run ended.
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError>;
 
@@ -590,12 +618,13 @@ pub trait MountPlane: Send + Sync {
 
     /// Admits a start's or a take's mounts before anything is written, as what `start` may
     /// carry: each provider is registered and has room, which the sandbox holds until its
-    /// release.
+    /// release, and its policy allows the captures its lifecycle asks (`unattended`).
     fn admit_live(
         &self,
         _sandbox: SandboxId,
         _start: agentrun_mounts::StartKind,
         mounts: &LiveMounts,
+        _unattended: Unattended,
     ) -> Result<(), MountRefusal> {
         if mounts.is_empty() {
             Ok(())
@@ -620,9 +649,8 @@ pub trait MountPlane: Send + Sync {
     }
 
     /// What a capture has the guest unmount before it, while the network still reaches the
-    /// live mounts' servers: each live mount under `detach_on_pause`, and, where the capture
-    /// drops them, each scratch disk.
-    fn capture_unmounts(&self, _sandbox: SandboxId, _drops_scratch: bool) -> CaptureUnmounts {
+    /// live mounts' servers.
+    fn capture_unmounts(&self, _sandbox: SandboxId, _cut: Cut) -> CaptureUnmounts {
         CaptureUnmounts::default()
     }
 
@@ -706,7 +734,7 @@ pub trait MountPlane: Send + Sync {
 pub struct NoMounts;
 
 impl MountPlane for NoMounts {
-    fn capturable(&self, _sandbox: SandboxId) -> Result<(), String> {
+    fn capturable(&self, _sandbox: SandboxId, _capture: CaptureKind) -> Result<(), String> {
         Ok(())
     }
 

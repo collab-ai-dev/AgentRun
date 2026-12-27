@@ -174,6 +174,9 @@ pub struct EngineSettings {
     pub own_pause_retry_first: Duration,
     /// The longest wait between two tries of an own pause.
     pub own_pause_retry_max: Duration,
+    /// How long past its deadline a sandbox whose expiry pauses it may refuse the pause (a
+    /// process holds a mount that the pause leaves out): it is ended then.
+    pub expiry_pause_grace: Duration,
     /// Threads that release launches after their VMM exits.
     pub launch_release_workers: usize,
     /// The bound of a resize.
@@ -368,6 +371,7 @@ impl EngineSettings {
             own_pause_hook_wait: Duration::from_millis(30_000),
             own_pause_retry_first: Duration::from_secs(10),
             own_pause_retry_max: Duration::from_secs(300),
+            expiry_pause_grace: Duration::from_secs(600),
             launch_release_workers: 32,
             resize_bound: Duration::from_secs(60),
             kill_exit_bound: Duration::from_secs(2),

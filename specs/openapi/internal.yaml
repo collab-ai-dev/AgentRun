@@ -8000,8 +8000,8 @@ components:
         sample: {$ref: "#/components/schemas/GuestDiagnosticSample"}
     SandboxEndReason:
       type: string
-      enum: [disk_pressure, oom_killed, vmm_exited, hook_aborted, backing_lost, host_lost]
-      description: "Why a node or the cell ended a sandbox. backing_lost: the memory or disk backing the VM read through ended or stopped answering while its remote process served (written by the keepers). host_lost: the admin worker's retirement round tombstoned an unprotected sandbox of a retired incarnation."
+      enum: [disk_pressure, oom_killed, vmm_exited, hook_aborted, expiry_pause_refused, backing_lost, host_lost]
+      description: "Why a node or the cell ended a sandbox. expiry_pause_refused: its mounts refused the pause its expiry asks, for good or for too long. backing_lost: the memory or disk backing the VM read through ended or stopped answering while its remote process served (written by the keepers). host_lost: the admin worker's retirement round tombstoned an unprotected sandbox of a retired incarnation."
     SandboxEnvdUsage:
       type: object
       additionalProperties: false

@@ -152,8 +152,48 @@ pub trait MountSys: Send + Sync {
 struct Live {
     generation: u64,
     path: String,
+    /// Where it was mounted from, and how.
+    from: Origin,
     mounted: bool,
+    /// The guest was restored since: the server is gone, and another sandbox may run in this
+    /// memory now, whose generations count from the start.
+    stale: bool,
 }
+
+/// What one live mount is mounted from, and how.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Origin {
+    server: IpAddr,
+    port: u16,
+    read_only: bool,
+    options: String,
+}
+
+impl Origin {
+    /// Mounts it at `at`.
+    fn mount(&self, sys: &dyn MountSys, at: &str) -> io::Result<()> {
+        let flags = Flags {
+            read_only: self.read_only,
+            nodev: true,
+            nosuid: true,
+            noexec: false,
+            synchronous: true,
+            noatime: false,
+        };
+        let data = nfs_data(self.server, self.port, &self.options);
+        sys.mount(&nfs_source(self.server, "/"), at, "nfs", flags, &data)
+    }
+}
+
+impl std::fmt::Display for Origin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let access = if self.read_only { "ro" } else { "rw" };
+        write!(f, "{}:{} {access},{}", self.server, self.port, self.options)
+    }
+}
+
+/// The longest a cached live mount may keep an attribute, in seconds.
+const CACHE_SECS_MAX: u32 = 3_600;
 
 /// A scratch disk the agent mounted.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -233,6 +273,31 @@ pub fn nfs_data(server: IpAddr, port: u16, options: &str) -> String {
     format!(
         "vers=3,addr={server},proto={proto},port={port},mountaddr={server},mountvers=3,mountproto={proto},mountport={port},{options}"
     )
+}
+
+/// What `mount` is mounted from, checked: an address, a port, and a cache bound of a cached mount
+/// alone.
+fn origin_of(mount: &NfsMount) -> Result<Origin, AgentError> {
+    if !mount.cache && (mount.cache_secs.is_some() || mount.cache_lookups.is_some()) {
+        return Err(invalid(format!(
+            "the live mount {} names a cache bound and is not cached",
+            mount.name
+        )));
+    }
+    if let Some(secs) = mount.cache_secs
+        && !(1..=CACHE_SECS_MAX).contains(&secs)
+    {
+        return Err(invalid(format!(
+            "the live mount {} is cached for {secs} s, and 1 to {CACHE_SECS_MAX} are allowed",
+            mount.name
+        )));
+    }
+    Ok(Origin {
+        server: server_of(&mount.server)?,
+        port: port_of(mount.port)?,
+        read_only: mount.read_only,
+        options: live_options(mount),
+    })
 }
 
 /// The source of an NFS mount of `path` on `server`.
@@ -385,98 +450,103 @@ impl Storage {
             .map_err(|error| failed(&format!("a placeholder at {path}"), error))
     }
 
-    /// Answers `mount_nfs`.
+    /// A restore took place: every live mount the memory holds is one of the run it was captured
+    /// from. Each is mounted again when it is asked for, whatever its generation is.
+    pub fn restored(&self) {
+        for held in self.live.lock().values_mut() {
+            held.stale = true;
+        }
+    }
+
+    /// Answers `mount_nfs`. The whole request is checked before anything is mounted: one that is
+    /// refused leaves the guest's mounts as they were.
     pub fn mount_nfs(
         &self,
         sys: &dyn MountSys,
         request: &MountNfsRequest,
     ) -> Result<MountNfsResponse, AgentError> {
-        let mut checked = Vec::with_capacity(request.mounts.len());
-        for mount in &request.mounts {
-            if !mount.cache && (mount.cache_secs.is_some() || mount.cache_lookups.is_some()) {
-                return Err(invalid(format!(
-                    "the live mount {} names a cache bound and is not cached",
-                    mount.name
-                )));
-            }
-            checked.push((
-                mount,
-                path_of(&mount.guest_path)?,
-                server_of(&mount.server)?,
-                port_of(mount.port)?,
-            ));
+        if request.generation == 0 {
+            return Err(invalid("a live mount's generation is above 0"));
         }
-        let replaced = request.servers_replaced.unwrap_or(false);
         let mut live = self.live.lock();
-        for (mount, path, server, port) in checked {
-            let at = self.places.at(&path);
-            let mounts = self.mounts(sys)?;
-            let held = live.get(&mount.name).cloned();
-            let on_top_nfs = top(&mounts, &at).is_some_and(is_nfs);
-            if let Some(held) = &held
-                && held.path != path
-            {
-                return Err(invalid(format!(
-                    "the live mount {} is mounted at {}",
-                    mount.name, held.path
-                )));
+        let mounts = self.mounts(sys)?;
+        let replaced = request.servers_replaced.unwrap_or(false);
+        let mut wanted: Vec<(&NfsMount, String, Origin)> = Vec::with_capacity(request.mounts.len());
+        for mount in &request.mounts {
+            let path = path_of(&mount.guest_path)?;
+            let from = origin_of(mount)?;
+            if wanted.iter().any(|(other, ..)| other.name == mount.name) {
+                return Err(invalid(format!("two live mounts named {}", mount.name)));
             }
-            match &held {
-                Some(held)
-                    if held.mounted
-                        && held.generation == request.generation
-                        && on_top_nfs
-                        && !replaced =>
-                {
-                    continue;
+            if wanted.iter().any(|(_, other, _)| *other == path) {
+                return Err(invalid(format!("two live mounts at {path}")));
+            }
+            let on_top = top(&mounts, &self.places.at(&path));
+            let held = live.get(&mount.name);
+            if let Some(held) = held.filter(|held| !held.stale) {
+                if held.path != path {
+                    return Err(agentrun_agent_core::conflict(format!(
+                        "the live mount {} is mounted at {}, not at {path}",
+                        mount.name, held.path
+                    )));
                 }
-                Some(held) if held.generation > request.generation && held.mounted => {
+                if held.mounted && held.generation > request.generation {
                     return Err(agentrun_agent_core::conflict(format!(
                         "the live mount {} is mounted at a later generation",
                         mount.name
                     )));
                 }
-                _ => {}
+                let current = held.mounted
+                    && held.generation == request.generation
+                    && on_top.is_some_and(is_nfs);
+                if current && !replaced {
+                    if held.from != from {
+                        return Err(agentrun_agent_core::conflict(format!(
+                            "the live mount {} is mounted from {}, not from {from}",
+                            mount.name, held.from
+                        )));
+                    }
+                    continue;
+                }
             }
-            if on_top_nfs {
-                // Made before a restore, or of a server that another replaced: its server is gone.
-                self.release(&path, false, &format!("the live mount {}", mount.name))?;
-                sys.unmount(&at, true)
-                    .map_err(|error| failed(&format!("cannot detach {path}"), error))?;
+            // A path that was a live mount's before is one again, whatever was put over it since.
+            if held.is_none()
+                && let Some(other) = on_top.filter(|top| !is_nfs(top) && top.filesystem != "tmpfs")
+            {
+                return Err(agentrun_agent_core::conflict(format!(
+                    "{path} holds a filesystem of type {}: the live mount {} would hide it",
+                    other.filesystem, mount.name
+                )));
             }
-            let mounts = self.mounts(sys)?;
-            if !holds_placeholder(&mounts, &at) {
+            wanted.push((mount, path, from));
+        }
+        for (mount, path, from) in wanted {
+            let at = self.places.at(&path);
+            let what = format!("the live mount {}", mount.name);
+            // Another run's mount of the name, where this one has it elsewhere.
+            let elsewhere = live.get(&mount.name).filter(|held| held.path != path);
+            if let Some(held) = elsewhere {
+                self.detach_nfs(sys, &mounts, &held.path, &what)?;
+            }
+            // Made before a restore, or of a server that another replaced: its server is gone.
+            let below = if self.detach_nfs(sys, &mounts, &path, &what)? {
+                &self.mounts(sys)?
+            } else {
+                &mounts
+            };
+            if !holds_placeholder(below, &at) {
                 self.place(sys, &path, PLACEHOLDER_SOURCE)?;
             }
-            let flags = Flags {
-                read_only: mount.read_only,
-                nodev: true,
-                nosuid: true,
-                noexec: false,
-                synchronous: true,
-                noatime: false,
+            from.mount(sys, &at)
+                .map_err(|error| failed(&format!("cannot mount {what}"), error))?;
+            let mounted = Live {
+                generation: request.generation,
+                path,
+                from,
+                mounted: true,
+                stale: false,
             };
-            sys.mount(
-                &nfs_source(server, "/"),
-                &at,
-                "nfs",
-                flags,
-                &nfs_data(server, port, &live_options(mount)),
-            )
-            .map_err(|error| {
-                failed(
-                    &format!("cannot mount the live mount {}", mount.name),
-                    error,
-                )
-            })?;
-            live.insert(
-                mount.name.clone(),
-                Live {
-                    generation: request.generation,
-                    path,
-                    mounted: true,
-                },
-            );
+            live.insert(mount.name.clone(), mounted);
         }
         Ok(MountNfsResponse {
             names: request
@@ -487,35 +557,76 @@ impl Storage {
         })
     }
 
-    /// Answers `unmount_nfs`: each mount unmounted strictly, its placeholder left in place; a
-    /// busy one refuses, naming its holders, and what was unmounted before it stays unmounted
-    /// (the guest runs on; a later `mount_nfs` mounts it again).
+    /// Detaches the NFS mount that `mounts` shows on top at the tenant path `path`, waiting for
+    /// no server and no holder; answers whether there was one.
+    fn detach_nfs(
+        &self,
+        sys: &dyn MountSys,
+        mounts: &[MountLine],
+        path: &str,
+        what: &str,
+    ) -> Result<bool, AgentError> {
+        let at = self.places.at(path);
+        if !top(mounts, &at).is_some_and(is_nfs) {
+            return Ok(false);
+        }
+        self.release(path, false, what)?;
+        sys.unmount(&at, true)
+            .map_err(|error| failed(&format!("cannot detach {path}"), error))?;
+        Ok(true)
+    }
+
+    /// Answers `unmount_nfs`: each mount unmounted strictly, its placeholder left in place. A
+    /// busy one refuses, naming its holders, and what this request unmounted before it is mounted
+    /// again: the guest runs on with the mounts it had. One of the run before a restore is
+    /// detached, for no server answers it.
     pub fn unmount_nfs(
         &self,
         sys: &dyn MountSys,
         request: &UnmountNfsRequest,
     ) -> Result<UnmountNfsResponse, AgentError> {
         let mut live = self.live.lock();
+        let mounts = self.mounts(sys)?;
+        let mut unmounted: Vec<&String> = Vec::with_capacity(request.names.len());
         for name in &request.names {
-            let Some(held) = live.get_mut(name) else {
+            let Some(held) = live.get_mut(name).filter(|held| held.mounted) else {
                 continue;
             };
-            if !held.mounted {
-                continue;
-            }
             let at = self.places.at(&held.path);
-            let mounts = self.mounts(sys)?;
             if top(&mounts, &at).is_some_and(is_nfs) {
                 let what = format!("the live mount {name}");
-                self.release(&held.path, true, &what)?;
-                sys.unmount(&at, false)
-                    .map_err(|error| busy_or_failed(sys, &at, &what, error))?;
+                let gone = self.release(&held.path, !held.stale, &what).and_then(|()| {
+                    sys.unmount(&at, held.stale)
+                        .map_err(|error| busy_or_failed(sys, &at, &what, error))
+                });
+                if let Err(refused) = gone {
+                    self.take_back(sys, &mut live, &unmounted);
+                    return Err(refused);
+                }
+                unmounted.push(name);
             }
             held.mounted = false;
         }
         Ok(UnmountNfsResponse {
             names: request.names.clone(),
         })
+    }
+
+    /// Mounts again the live mounts `names`, which a refused request had unmounted. One that is
+    /// not mounted is left to the node, which asks for it again.
+    fn take_back(&self, sys: &dyn MountSys, live: &mut HashMap<String, Live>, names: &[&String]) {
+        for name in names {
+            if let Some(held) = live.get_mut(*name).filter(|held| !held.stale) {
+                match held.from.mount(sys, &self.places.at(&held.path)) {
+                    Ok(()) => held.mounted = true,
+                    Err(error) => {
+                        crate::log::line(&format!(
+                            "the live mount {name} was not mounted again: {error}"
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     /// Answers `mount_toolkits`.
@@ -1175,12 +1286,40 @@ fn unsupported() -> io::Error {
 }
 
 /// Up to [`MAX_HOLDERS`] processes under `proc` whose working directory, root or an open file is
-/// at or under `path`, as `<pid> (<command>)`.
+/// at or under `path`, as `<pid> (<command>)`; where there is none, those that map a file of it,
+/// which holds a mount too once the file is closed.
 pub fn holders_in(proc: &str, path: &str) -> Vec<String> {
-    let under = |target: &std::path::Path| {
-        let target = target.to_string_lossy();
-        target == path || target.starts_with(&format!("{path}/"))
-    };
+    let holders = processes_in(proc, |dir| {
+        let mut links: Vec<std::path::PathBuf> = vec![dir.join("cwd"), dir.join("root")];
+        if let Ok(fds) = std::fs::read_dir(dir.join("fd")) {
+            links.extend(fds.flatten().map(|fd| fd.path()));
+        }
+        links
+            .iter()
+            .filter_map(|link| std::fs::read_link(link).ok())
+            .any(|target| is_under(&target.to_string_lossy(), path))
+    });
+    if !holders.is_empty() {
+        return holders;
+    }
+    processes_in(proc, |dir| {
+        std::fs::read_to_string(dir.join("maps")).is_ok_and(|maps| {
+            maps.lines()
+                .filter_map(|line| line.find('/').map(|at| &line[at..]))
+                .any(|file| is_under(file, path))
+        })
+    })
+}
+
+/// Whether `target` is `path` or lies under it.
+fn is_under(target: &str, path: &str) -> bool {
+    target
+        .strip_prefix(path)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Up to [`MAX_HOLDERS`] processes under `proc` whose directory `holds` accepts.
+fn processes_in(proc: &str, holds: impl Fn(&std::path::Path) -> bool) -> Vec<String> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(proc) else {
         return out;
@@ -1194,15 +1333,7 @@ pub fn holders_in(proc: &str, path: &str) -> Vec<String> {
             continue;
         };
         let dir = entry.path();
-        let mut links: Vec<std::path::PathBuf> = vec![dir.join("cwd"), dir.join("root")];
-        if let Ok(fds) = std::fs::read_dir(dir.join("fd")) {
-            links.extend(fds.flatten().map(|fd| fd.path()));
-        }
-        let holds = links
-            .iter()
-            .filter_map(|link| std::fs::read_link(link).ok())
-            .any(|target| under(&target));
-        if holds {
+        if holds(&dir) {
             let command = std::fs::read_to_string(dir.join("comm")).unwrap_or_default();
             out.push(format!("{pid} ({})", command.trim()));
             if out.len() == MAX_HOLDERS {

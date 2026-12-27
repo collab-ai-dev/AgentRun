@@ -245,6 +245,8 @@ impl GuestPlatform for LinuxGuest {
     fn take_seed(&self, plan: &SeedPlan) -> Result<(), AgentError> {
         self.seed.take(plan)?;
         if plan.write_machine_id.is_some() {
+            // Its live mounts are the captured run's: the servers of this one are others.
+            self.storage.restored();
             // A new restore forgets the recording.
             self.diagnostics.forget();
         }

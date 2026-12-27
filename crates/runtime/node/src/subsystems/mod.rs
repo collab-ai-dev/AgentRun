@@ -62,9 +62,9 @@ pub use net::{
     ResumeAnswer, SlotFacts, TABLET, digest_bytes, export_entry, route_of,
 };
 pub use planes::{
-    ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, CaptureUnmounts, EgressAdmission, EndedRun,
-    ExportTableEntry, ExportTree, FailedCommit, HeldSlot, LentNetwork, LiveMounts, MountPlane,
-    MountRefusal, MountedLive, NET_BEAT_BOUND, NET_GRACE, NativeGuest, NetworkPlane,
+    ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, CaptureUnmounts, Cut, EgressAdmission,
+    EndedRun, ExportTableEntry, ExportTree, FailedCommit, HeldSlot, LentNetwork, LiveMounts,
+    MountPlane, MountRefusal, MountedLive, NET_BEAT_BOUND, NET_GRACE, NativeGuest, NetworkPlane,
     NetworkTraffic, NoArchives, NoMounts, NoNetwork, NoPublication, NoSessions, PolicyEvidence,
     PolicyStep, PolicyTransfer, Publication, ReplicaAnswer, ReplicaRound, SessionActivity,
 };

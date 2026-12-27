@@ -79,6 +79,7 @@ use agentrun_identity::{
     ArtifactId, BackendId, ExecutionGeneration, ExecutionId, InstanceId, OperationId, SandboxId,
     SemanticDigest,
 };
+use agentrun_mounts::Unattended;
 use agentrun_node_store::{ExpiryAction, NodeState, SandboxEntry, ServedFrom};
 use agentrun_vmm_driver::Driver;
 
@@ -261,6 +262,19 @@ pub struct LifecyclePolicy {
     pub auto_resume: bool,
     /// The idle time after which the node pauses the sandbox; 0 disables it.
     pub idle_timeout_secs: Option<u64>,
+}
+
+impl LifecyclePolicy {
+    /// The captures it asks of a sandbox with no user present, its replica rounds of
+    /// `replica_period_secs` beside. The idle pause a node adds by its own default is none of
+    /// them: the node leaves out a sandbox that it may not capture so.
+    pub(crate) fn unattended(&self, replica_period_secs: Option<u64>) -> Unattended {
+        Unattended {
+            expiry_pause: self.on_expiry == ExpiryAction::Pause,
+            idle_pause: self.idle_timeout_secs.is_some_and(|secs| secs > 0),
+            replicas: replica_period_secs.is_some(),
+        }
+    }
 }
 
 impl Default for LifecyclePolicy {

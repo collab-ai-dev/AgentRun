@@ -285,8 +285,7 @@ fn a_live_mount_is_served_by_the_mount_server_and_its_writes_reach_the_store_at_
             live_fs: Some(LiveFsCapture::DetachOnPause),
             os: GuestOs::Linux,
             networked: true,
-            on_expiry_pause: false,
-            replication: false,
+            unattended: agentrun_mounts::Unattended::default(),
         })
         .unwrap();
     plane.prepare(sandbox, &admitted.set).unwrap();

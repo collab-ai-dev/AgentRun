@@ -39,12 +39,11 @@ fn no_capture_refuses_every_capture() {
 
 #[test]
 fn an_unattended_capture_needs_remount_on_resume() {
-    for capture in [
-        C::IdlePause,
-        C::ExpiryPause,
-        C::ReplicaRound,
-        C::RunningMove,
-    ] {
+    assert_eq!(
+        verdict(P::RemountOnResume, &[READ], C::ReplicaRound),
+        Verdict::Refused(R::LiveFsUnattended)
+    );
+    for capture in [C::IdlePause, C::ExpiryPause, C::RunningMove] {
         assert_eq!(
             verdict(P::DetachOnPause, &[READ], capture),
             Verdict::Refused(R::LiveFsUnattended),
@@ -84,6 +83,17 @@ fn the_first_rule_that_matches_decides() {
         verdict(P::DetachOnPause, &[LOCAL], C::RunningMove),
         Verdict::Refused(R::LiveFsUnattended)
     );
+    assert_eq!(
+        verdict(P::DetachOnPause, &[LOCAL], C::Archive),
+        Verdict::Refused(R::LiveFsNodeLocal)
+    );
+    // What another sandbox starts from holds no live mount, whatever the policy.
+    for capture in [C::Snapshot, C::Fork] {
+        assert_eq!(
+            verdict(P::RemountOnResume, &[READ], capture),
+            Verdict::AllowedOnceUnheld
+        );
+    }
     assert_eq!(
         verdict(P::DetachOnPause, &[READ], C::Archive),
         Verdict::Allowed
@@ -145,37 +155,64 @@ fn not_local(_: &agentrun_domain::ProviderName) -> bool {
 #[test]
 fn a_live_mount_and_a_policy_go_together() {
     let set = set_with(MountAccess::ReadOnly);
-    let error = check_create(&set, None, &not_local, false, false).unwrap_err();
+    let error = check_create(&set, None, &not_local, Unattended::default()).unwrap_err();
     assert_eq!(error.http_status(), HttpStatus::BAD_REQUEST);
     let none = MountSet::new(vec![scratch("tmp", "/tmp2", 1)]).unwrap();
-    let error = check_create(&none, Some(P::DetachOnPause), &not_local, false, false).unwrap_err();
+    let error = check_create(
+        &none,
+        Some(P::DetachOnPause),
+        &not_local,
+        Unattended::default(),
+    )
+    .unwrap_err();
     assert_eq!(error.http_status(), HttpStatus::BAD_REQUEST);
-    assert!(check_create(&none, None, &not_local, true, true).is_ok());
-    assert!(check_create(&set, Some(P::DetachOnPause), &not_local, false, false).is_ok());
+    let all = Unattended {
+        expiry_pause: true,
+        idle_pause: true,
+        replicas: true,
+    };
+    assert!(check_create(&none, None, &not_local, all).is_ok());
+    assert!(
+        check_create(
+            &set,
+            Some(P::DetachOnPause),
+            &not_local,
+            Unattended::default()
+        )
+        .is_ok()
+    );
 }
 
 #[test]
 fn a_create_refuses_a_lifecycle_its_policy_cannot_capture() {
     let set = set_with(MountAccess::ReadOnly);
-    let reason = |policy, expiry, replication| {
-        check_create(&set, Some(policy), &not_local, expiry, replication)
+    let reason = |policy, unattended| {
+        check_create(&set, Some(policy), &not_local, unattended)
             .err()
             .map(|e| e.not_capturable().unwrap().reason())
     };
+    let expiry = Unattended {
+        expiry_pause: true,
+        ..Unattended::default()
+    };
+    let idle = Unattended {
+        idle_pause: true,
+        ..Unattended::default()
+    };
+    let replicas = Unattended {
+        replicas: true,
+        ..Unattended::default()
+    };
+    for asked in [expiry, idle, replicas] {
+        assert_eq!(reason(P::DetachOnPause, asked), Some(R::LiveFsUnattended));
+        assert_eq!(reason(P::NoCapture, asked), Some(R::LiveFsNoCapture));
+    }
+    assert_eq!(reason(P::RemountOnResume, expiry), None);
+    assert_eq!(reason(P::RemountOnResume, idle), None);
     assert_eq!(
-        reason(P::DetachOnPause, true, false),
-        Some(R::LiveFsUnattended)
-    );
-    assert_eq!(reason(P::NoCapture, true, false), Some(R::LiveFsNoCapture));
-    assert_eq!(reason(P::RemountOnResume, true, false), None);
-    assert_eq!(
-        reason(P::DetachOnPause, false, true),
-        Some(R::LiveFsUnattended)
-    );
-    assert_eq!(
-        reason(P::RemountOnResume, false, true),
+        reason(P::RemountOnResume, replicas),
         Some(R::LiveFsUnattended),
-        "remount_on_resume also refuses a replication period"
+        "no policy has a replica round capture a live mount"
     );
 }
 

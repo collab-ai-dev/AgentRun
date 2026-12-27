@@ -2,8 +2,9 @@
 //!
 //! - Each live mount under `detach_on_pause` is unmounted strictly while the network still
 //!   reaches its server, before the admission closes; the capture's release then stops the
-//!   servers.
-//! - A capture that keeps live mounts (`remount_on_resume`) has the guest stop its workload and
+//!   servers. A snapshot has every live mount unmounted so, whatever its policy: another sandbox
+//!   may start from it, which these servers do not answer.
+//! - A pause that keeps live mounts (`remount_on_resume`) has the guest stop its workload and
 //!   write back what it stored in them, also before the admission closes ([`hold`]). The workload
 //!   stays stopped: the seed of the restore lets it run, or [`release`] where the guest runs on.
 //! - Before a capture that may leave this node, the live mounts' servers send their stores all they
@@ -42,13 +43,13 @@ use crate::entry::admit::{Forwards, reopen_admission_with};
 use crate::entry::network_mend::OwedMounts;
 use crate::error::{EngineError, GuestNotReadySnafu, NotCapturableSnafu, Result};
 use crate::metrics::{PHASES, PhaseLabel};
-use crate::subsystems::{GuestError, GuestTarget, LiveMounts, MountRefusal, MountedLive};
+use crate::subsystems::{Cut, GuestError, GuestTarget, LiveMounts, MountRefusal, MountedLive};
 
 /// The bound on the guest's unmounts before a capture, and on its mounts again after one.
 pub(crate) const MOUNTS_BOUND: Duration = Duration::from_secs(30);
 
-/// Has the guest unmount, before a capture of `target`, each live mount under
-/// `detach_on_pause` and, where `drops_scratch`, each scratch disk. A refusal mounts again what
+/// Has the guest unmount, before a capture of `target`, each live mount and scratch disk that
+/// `cut` leaves out of it. A refusal mounts again what
 /// was unmounted and answers `not_capturable`; the guest runs on. The scratch disks' mounts
 /// are held for [`mount_again`].
 pub(crate) fn unmount<D: Driver + 'static>(
@@ -56,10 +57,10 @@ pub(crate) fn unmount<D: Driver + 'static>(
     target: &GuestTarget,
     vm: &D::Vm,
     operation: &OperationId,
-    drops_scratch: bool,
+    cut: Cut,
 ) -> Result<()> {
     let sandbox = target.sandbox_id;
-    let plan = core.mounts.capture_unmounts(sandbox, drops_scratch);
+    let plan = core.mounts.capture_unmounts(sandbox, cut);
     let filesystems = core.mounts.checkpoint_filesystems(sandbox);
     if plan.is_empty() && filesystems.is_empty() {
         return Ok(());
@@ -279,19 +280,20 @@ fn hold_budget<D: Driver + 'static>(core: &Core<D>, entry: &SandboxEntry) -> Dur
 /// that started elsewhere is held within this node's maximum instead.
 pub(crate) fn check_hold_budget<D: Driver + 'static>(
     core: &Core<D>,
+    sandbox: SandboxId,
     mounts: &LiveMounts,
 ) -> Result<()> {
     let most = core.settings.workload_hold_budget_max;
     match mounts.hold_budget_ms {
-        Some(ms) if Duration::from_millis(u64::from(ms)) > most => Err(
-            crate::entry::create::mount_refusal(MountRefusal::Infeasible {
-                provider: None,
-                reason: format!(
-                    "live_fs.hold_budget_ms is {ms}, and this node holds a workload for {} ms at most",
-                    most.as_millis()
-                ),
-            }),
-        ),
+        Some(ms) if Duration::from_millis(u64::from(ms)) > most => {
+            let reason = format!(
+                "live_fs.hold_budget_ms is {ms}, and this node holds a workload for {} ms at most",
+                most.as_millis()
+            );
+            let provider = None;
+            let refusal = MountRefusal::Infeasible { provider, reason };
+            Err(crate::entry::create::mount_refusal(sandbox, refusal))
+        }
         _ => Ok(()),
     }
 }
@@ -467,9 +469,9 @@ pub(crate) fn mount_again<D: Driver + 'static>(
     }
 }
 
-/// The mounts a capture of `sandbox` that drops its scratch disks has its guest unmount.
+/// The mounts a snapshot of `sandbox` has its guest unmount.
 pub(crate) fn cut_from<D: Driver + 'static>(core: &Core<D>, sandbox: SandboxId) -> OwedMounts {
-    let plan = core.mounts.capture_unmounts(sandbox, true);
+    let plan = core.mounts.capture_unmounts(sandbox, Cut::Source);
     OwedMounts {
         live: !plan.live.is_empty(),
         scratch: !plan.scratch.is_empty(),
@@ -632,7 +634,7 @@ pub(crate) fn mount_restored_scratch<D: Driver + 'static>(
     let sandbox = target.sandbox_id;
     // The devices a capture's unmount named belong to the VM that ended.
     core.mounts.take_remounts(sandbox);
-    let scratch = core.mounts.capture_unmounts(sandbox, true).scratch;
+    let scratch = core.mounts.capture_unmounts(sandbox, Cut::Source).scratch;
     let blocks = restored_scratch(core, sandbox, vm, &scratch, target.generation.0);
     if blocks.len() != scratch.len() {
         return GuestNotReadySnafu {
@@ -758,7 +760,7 @@ pub(crate) fn restored_blocks<D: Driver + 'static>(
     vm: &D::Vm,
     generation: u64,
 ) -> Vec<MountBlockRequest> {
-    let scratch = core.mounts.capture_unmounts(sandbox, true).scratch;
+    let scratch = core.mounts.capture_unmounts(sandbox, Cut::Source).scratch;
     restored_scratch(core, sandbox, vm, &scratch, generation)
 }
 

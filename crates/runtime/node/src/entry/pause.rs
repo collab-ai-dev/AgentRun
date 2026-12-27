@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_error::{Disposition, ErrorExt, InternalCode};
 use agentrun_identity::{ArtifactId, OperationId, SandboxId};
+use agentrun_mounts::CaptureKind;
 use agentrun_node_store::{
     NodeState, OperationDraft, OperationPhase, SandboxEntry, SnapshotRecord, WriterUse,
 };
@@ -33,7 +34,7 @@ use crate::entry::{
 use crate::error::{EngineError, NotCapturableSnafu, Result};
 use crate::kp;
 use crate::metrics::METRICS;
-use crate::subsystems::{GuestTarget, HookOutcome, HookPoint};
+use crate::subsystems::{Cut, GuestTarget, HookOutcome, HookPoint};
 
 /// A pause to run: what its journal entry keeps.
 #[derive(Clone, Debug)]
@@ -156,6 +157,9 @@ impl<D: Driver + 'static> Engine<D> {
             if let (Some(plan), Some(snapshot)) = (plan, &entry.record.snapshot)
                 && !crate::entry::archive::taken_over(core, sandbox, &plan, mutation.operation_id)?
             {
+                if let Err(reason) = core.mounts.capturable(sandbox, CaptureKind::Archive) {
+                    return NotCapturableSnafu { sandbox, reason }.fail();
+                }
                 let row = crate::entry::archive::archive_row(
                     sandbox,
                     snapshot.artifact_id,
@@ -185,6 +189,7 @@ impl<D: Driver + 'static> Engine<D> {
         let mut run = prepare_pause(
             core,
             &entry,
+            CaptureKind::UserPause,
             mutation.operation_id,
             Some(mutation.digest),
             request.drop_page_cache,
@@ -212,6 +217,7 @@ impl<D: Driver + 'static> Engine<D> {
 pub(crate) fn prepare_pause<D: Driver + 'static>(
     core: &Core<D>,
     entry: &SandboxEntry,
+    capture: CaptureKind,
     operation: OperationId,
     digest: Option<agentrun_identity::SemanticDigest>,
     drop_page_cache: bool,
@@ -224,8 +230,12 @@ pub(crate) fn prepare_pause<D: Driver + 'static>(
     if entry.state != NodeState::Running {
         return Err(EngineError::conflict(sandbox, entry.state, "pause"));
     }
-    if let Err(reason) = core.mounts.capturable(sandbox) {
-        return NotCapturableSnafu { sandbox, reason }.fail();
+    // A checkpoint that is archived leaves this node, whoever asked the pause.
+    let archived = archive.is_some().then_some(CaptureKind::Archive);
+    for capture in std::iter::once(capture).chain(archived) {
+        if let Err(reason) = core.mounts.capturable(sandbox, capture) {
+            return NotCapturableSnafu { sandbox, reason }.fail();
+        }
     }
     let Some((backend, _)) = core.live.filed(&sandbox) else {
         return Err(EngineError::recovering(format!(
@@ -485,14 +495,15 @@ pub(crate) fn run_pause<D: Driver + 'static>(
     // stopped, while the network still reaches their servers; the admission closed and egress
     // held, memory shed. A capture that may leave this node or this memory (an
     // archive, a move, the disks alone) drops the scratch disks.
-    let drops_scratch = run.drops_scratch();
-    let written =
-        crate::entry::capture_mounts::unmount(core, &target, &live.vm, &operation, drops_scratch)
-            .and_then(|()| crate::entry::capture_mounts::hold(core, &target, &pausing, &operation))
-            .and_then(|()| match run.leaves_node() {
-                true => crate::entry::capture_mounts::flush(core, &pausing),
-                false => Ok(()),
-            });
+    let cut = Cut::Pause {
+        drops_scratch: run.drops_scratch(),
+    };
+    let written = crate::entry::capture_mounts::unmount(core, &target, &live.vm, &operation, cut)
+        .and_then(|()| crate::entry::capture_mounts::hold(core, &target, &pausing, &operation))
+        .and_then(|()| match run.leaves_node() {
+            true => crate::entry::capture_mounts::flush(core, &pausing),
+            false => Ok(()),
+        });
     if let Err(error) = written {
         let disposition = crate::entry::capture_mounts::disposition_of(&error);
         return Err(capture_failed(
@@ -562,7 +573,7 @@ pub(crate) fn run_pause<D: Driver + 'static>(
             kp::kp_p3(&operation);
             let mut capture = checkpointed.capture;
             capture.dir = run.directory.clone();
-            capture.drops_scratch = drops_scratch;
+            capture.drops_scratch = run.drops_scratch();
             Captured {
                 capture,
                 directory: run.directory.clone(),

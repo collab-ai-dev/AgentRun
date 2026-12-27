@@ -305,6 +305,10 @@ impl<D: Driver + 'static> Engine<D> {
         let Some(snapshot) = entry.record.snapshot.clone() else {
             return Err(EngineError::conflict(sandbox, entry.state, "handoff"));
         };
+        let moved = agentrun_mounts::CaptureKind::PausedMove;
+        if let Err(reason) = core.mounts.capturable(sandbox, moved) {
+            return crate::error::NotCapturableSnafu { sandbox, reason }.fail();
+        }
         let existing = self.archive_stage(&sandbox)?;
         match existing {
             Some((_, Some(record))) if record.migration == handoff.migration => {
@@ -366,6 +370,7 @@ impl<D: Driver + 'static> Engine<D> {
         let run = crate::entry::pause::prepare_pause(
             core,
             &entry,
+            agentrun_mounts::CaptureKind::RunningMove,
             mutation.operation_id,
             Some(mutation.digest),
             false,
@@ -601,7 +606,7 @@ impl<D: Driver + 'static> Engine<D> {
         }
         core.mounts
             .await_live(sandbox, &needs.mounts)
-            .map_err(mount_refusal)?;
+            .map_err(|refusal| mount_refusal(sandbox, refusal))?;
         let conditions = core.conditions();
         let operation = OperationId::from_uuid(migration);
         let reserved = core.with_book(|book| {

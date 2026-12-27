@@ -71,7 +71,8 @@ impl<D: Driver + 'static> Engine<D> {
                 mutation: derived(operation, "startup-capture"),
                 hook_timeout_ms: None,
             };
-            self.snapshot_as(sandbox, request, artifact, hooks)
+            let capture = agentrun_mounts::CaptureKind::TemplatePublication;
+            self.snapshot_as(sandbox, request, artifact, hooks, capture)
         });
         self.end_build(sandbox, operation);
         let captured = captured?.artifact_id;

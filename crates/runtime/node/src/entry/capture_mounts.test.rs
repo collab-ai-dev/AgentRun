@@ -9,7 +9,9 @@ use agentrun_node_store::NodeState;
 use crate::kp::{Point, hook};
 use crate::metrics::{PHASES, PhaseLabel};
 use crate::subsystems::TemplateHooks;
-use crate::testing::{FakeNode, live_mount, live_mounts, mounted, mutation, sandbox};
+use crate::testing::{
+    FakeNode, live_mount, live_mounts, mounted, mutation, sandbox, scratch_disk as scratch,
+};
 
 fn pause_request() -> crate::PauseRequest {
     crate::PauseRequest {
@@ -111,26 +113,6 @@ fn a_snapshot_has_the_guest_unmount_and_mount_again_and_keeps_the_servers() {
     assert_eq!(script.mounted_again, vec![(id, 1, 0)]);
     drop(script);
     assert_eq!(adapter.plane().ledger().attachments().unwrap().len(), 1);
-}
-
-fn scratch(name: &str) -> agentrun_mounts::Declaration {
-    use agentrun_mounts::declaration::{ScratchFs, ScratchSpec, SnapshotPolicy};
-    agentrun_mounts::Declaration::new(agentrun_mounts::DeclarationFields {
-        name: agentrun_mounts::MountName::parse(name).unwrap(),
-        guest_path: agentrun_domain::GuestPath::parse(&format!("/{name}")).unwrap(),
-        source: agentrun_mounts::Source::Ephemeral(ScratchSpec {
-            size_bytes: 1 << 30,
-            fs: ScratchFs::Ext4,
-            owner: None,
-            mode: None,
-        }),
-        snapshot_policy: SnapshotPolicy::Excluded,
-        device_profile: None,
-        cache: None,
-        cache_secs: None,
-        cache_lookups: None,
-    })
-    .unwrap()
 }
 
 #[test]
@@ -721,4 +703,110 @@ fn a_create_that_asks_a_longer_hold_than_the_node_gives_is_sent_elsewhere() {
     node.engine()
         .create_with_options(node.boot_request(id), options(60_000))
         .unwrap();
+}
+
+/// Another sandbox may start from it, which the servers of this one do not answer: whatever the
+/// policy keeps through a pause, a snapshot and a fork's source hold no live mount.
+#[test]
+fn what_another_sandbox_starts_from_holds_no_live_mount() {
+    let dir = tempfile::tempdir().unwrap();
+    let (node, id) = keeping(dir.path(), &std::sync::Arc::default());
+    let unmounted = || std::mem::take(&mut node.guest.script.lock().unmounted);
+    node.engine().snapshot(id, snapshot_request()).unwrap();
+    assert_eq!(unmounted(), [(id, vec!["data".to_owned()])]);
+    assert_eq!(node.guest.script.lock().mounted_again, [(id, 1, 0)]);
+    let request = crate::entry::fork::ForkRequest {
+        mutation: mutation(),
+        count: 1,
+        hook_timeout_ms: None,
+        child: node.boot_request(sandbox()),
+    };
+    let forked = node.engine().fork(id, request.clone()).unwrap();
+    assert!(forked.failure.is_none(), "{:?}", forked.failure);
+    assert_eq!(unmounted(), [(id, vec!["data".to_owned()])]);
+
+    // A process holds it: nothing is captured, and the guest keeps its mount and runs on.
+    node.guest.script.lock().busy.push(id);
+    let request = crate::entry::fork::ForkRequest {
+        mutation: mutation(),
+        ..request
+    };
+    let error = node.engine().fork(id, request).unwrap_err();
+    assert!(error.to_string().contains("live_fs_busy"), "{error}");
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
+    // Its pause keeps the mount, which nobody has to let go.
+    node.engine().pause(id, pause_request()).unwrap();
+}
+
+#[test]
+fn a_template_is_not_published_from_a_sandbox_with_a_live_mount() {
+    let dir = tempfile::tempdir().unwrap();
+    let (node, id) = keeping(dir.path(), &std::sync::Arc::default());
+    let artifact = agentrun_identity::ArtifactId::of_operation(
+        false,
+        id.tenant(),
+        mutation().operation_id,
+        agentrun_identity::ArtifactPurpose::ForkSource,
+    );
+    let error = (node.engine())
+        .snapshot_named(id, snapshot_request(), artifact)
+        .unwrap_err();
+    assert!(error.to_string().contains("live_fs_template"), "{error}");
+}
+
+/// A create names all of it: the refusal costs nothing, and a pause nobody could take back is
+/// not found out at the deadline.
+#[test]
+fn a_lifecycle_whose_captures_the_mounts_forbid_is_refused_at_the_create_and_at_a_change() {
+    use agentrun_mounts::LiveFsCapture;
+    use agentrun_node_store::ExpiryAction;
+    let dir = tempfile::tempdir().unwrap();
+    let node = FakeNode::with_mounts(TemplateHooks::default(), live_mounts(dir.path(), 9) as _);
+    let options = |policy| {
+        let mut options = mounted(vec![live_mount("data", "/data", "vol-a")]);
+        options.mounts.live_fs = Some(policy);
+        options
+    };
+    let refused = |request: crate::CreateRequest, options: crate::StartOptions, why: &str| {
+        let id = request.sandbox_id;
+        let error = (node.engine())
+            .create_with_options(request, options)
+            .unwrap_err();
+        assert!(
+            matches!(&error, crate::EngineError::NotCapturable { reason, .. } if reason == why),
+            "{error}"
+        );
+        assert!(node.engine().core.row_any(&id).unwrap().is_none(), "no row");
+    };
+    let mut pauses = node.boot_request(sandbox());
+    pauses.lifecycle.on_expiry = ExpiryAction::Pause;
+    let (none, detach) = (LiveFsCapture::NoCapture, LiveFsCapture::DetachOnPause);
+    refused(pauses.clone(), options(none), "live_fs_no_capture");
+    refused(pauses.clone(), options(detach), "live_fs_unattended");
+    let mut idles = node.boot_request(sandbox());
+    idles.lifecycle.idle_timeout_secs = Some(60);
+    refused(idles, options(detach), "live_fs_unattended");
+    let mut replicated = options(LiveFsCapture::RemountOnResume);
+    replicated.replica_period_secs = Some(60);
+    let request = node.boot_request(sandbox());
+    refused(request, replicated, "live_fs_unattended");
+    let kept = options(LiveFsCapture::RemountOnResume);
+    node.engine().create_with_options(pauses, kept).unwrap();
+
+    // One that asked nothing of the kind is not changed to.
+    let id = sandbox();
+    let request = node.boot_request(id);
+    (node.engine())
+        .create_with_options(request, options(detach))
+        .unwrap();
+    let patch = crate::PatchRequest {
+        mutation: mutation(),
+        labels: None,
+        lifecycle: Some(crate::LifecyclePatch {
+            on_expiry: Some(ExpiryAction::Pause),
+            ..crate::LifecyclePatch::default()
+        }),
+    };
+    let error = node.engine().patch(id, patch).unwrap_err();
+    assert!(error.to_string().contains("live_fs_unattended"), "{error}");
 }

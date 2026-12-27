@@ -5460,6 +5460,27 @@ pub fn shared_directory(dir: &Path) -> agentrun_mounts::Declaration {
     .unwrap()
 }
 
+/// A scratch disk of one GiB at `/<name>`.
+pub fn scratch_disk(name: &str) -> agentrun_mounts::Declaration {
+    use agentrun_mounts::declaration::{ScratchFs, ScratchSpec, SnapshotPolicy};
+    agentrun_mounts::Declaration::new(agentrun_mounts::DeclarationFields {
+        name: agentrun_mounts::MountName::parse(name).unwrap(),
+        guest_path: agentrun_domain::GuestPath::parse(&format!("/{name}")).unwrap(),
+        source: agentrun_mounts::Source::Ephemeral(ScratchSpec {
+            size_bytes: 1 << 30,
+            fs: ScratchFs::Ext4,
+            owner: None,
+            mode: None,
+        }),
+        snapshot_policy: SnapshotPolicy::Excluded,
+        device_profile: None,
+        cache: None,
+        cache_secs: None,
+        cache_lookups: None,
+    })
+    .unwrap()
+}
+
 /// A live mount `name` at `path` of the volume `volume` of provider `s3`.
 pub fn live_mount(name: &str, path: &str, volume: &str) -> agentrun_mounts::Declaration {
     live_mount_of(name, path, volume, None)

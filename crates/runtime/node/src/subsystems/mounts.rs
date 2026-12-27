@@ -17,7 +17,7 @@ use agentrun_identity::{ExecutionGeneration, MountSessionId, OperationId, Sandbo
 use agentrun_mounts::{
     AdmissionRequest, AttachmentPhase, AttachmentRecord, CaptureKind, Declaration, LedgerResult,
     LiveFsCapture, MountError, MountLedger, MountName, MountSet, RemountGeneration, SessionPhase,
-    SessionRecord, SourceKind, StartKind, Verdict,
+    SessionRecord, SourceKind, StartKind, Unattended,
 };
 use agentrun_node_store::{
     BodyCodec, MountAttachmentRow, MountSessionRow, NodeDatabase, NodeTxn, NodeView, WriterUse,
@@ -32,7 +32,7 @@ use crate::engine::{Core, Engine};
 use crate::error::{HaltedSnafu, StoreSnafu};
 use crate::metrics::{PHASES, PhaseLabel};
 use crate::subsystems::planes::DEFAULT_LIVE_FS;
-use crate::subsystems::{CaptureUnmounts, LiveMounts, MountPlane, MountRefusal, MountedLive};
+use crate::subsystems::{CaptureUnmounts, Cut, LiveMounts, MountPlane, MountRefusal, MountedLive};
 
 fn refusal(error: MountError) -> MountRefusal {
     match error {
@@ -53,11 +53,12 @@ fn refusal(error: MountError) -> MountRefusal {
             provider: None,
             reason: error.to_string(),
         },
-        MountError::Invalid { .. } | MountError::NotCapturableRefusal { .. } => {
-            MountRefusal::Invalid {
-                reason: error.to_string(),
-            }
-        }
+        MountError::NotCapturableRefusal { refusal, .. } => MountRefusal::NotCapturable {
+            reason: refusal.to_string(),
+        },
+        MountError::Invalid { .. } => MountRefusal::Invalid {
+            reason: error.to_string(),
+        },
         other => MountRefusal::Failed(BoxError::new(other)),
     }
 }
@@ -255,7 +256,7 @@ impl MountPlane for PlaneMounts {
             .map_err(BoxError::new)
     }
 
-    fn capturable(&self, sandbox: SandboxId) -> Result<(), String> {
+    fn capturable(&self, sandbox: SandboxId, capture: CaptureKind) -> Result<(), String> {
         let Some(mounted) = self.mounted(&sandbox) else {
             return Ok(());
         };
@@ -270,14 +271,15 @@ impl MountPlane for PlaneMounts {
         {
             return Err(format!("live_fs_checkpoint: {error}"));
         }
-        match self
+        let checked = self
             .plane
-            .check_capture(&mounted.set, mounted.policy, CaptureKind::UserPause)
-        {
-            Ok(Verdict::Allowed | Verdict::AllowedOnceUnheld) => Ok(()),
-            Ok(Verdict::Refused(reason)) => Err(reason.as_str().to_owned()),
-            Err(error) => Err(error.to_string()),
-        }
+            .check_capture(&mounted.set, mounted.policy, capture);
+        checked
+            .map(drop)
+            .map_err(|error| match error.not_capturable() {
+                Some(refusal) => refusal.to_string(),
+                None => error.to_string(),
+            })
     }
 
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError> {
@@ -312,6 +314,7 @@ impl MountPlane for PlaneMounts {
         sandbox: SandboxId,
         start: StartKind,
         mounts: &LiveMounts,
+        unattended: Unattended,
     ) -> Result<(), MountRefusal> {
         if mounts.is_empty() {
             return Ok(());
@@ -352,8 +355,7 @@ impl MountPlane for PlaneMounts {
                 live_fs,
                 os: GuestOs::Linux,
                 networked: true,
-                on_expiry_pause: false,
-                replication: false,
+                unattended,
             })
             .map_err(refusal)?;
         self.attach_carrying(
@@ -468,7 +470,7 @@ impl MountPlane for PlaneMounts {
         self.detached.lock().remove(&sandbox).unwrap_or_default()
     }
 
-    fn capture_unmounts(&self, sandbox: SandboxId, drops_scratch: bool) -> CaptureUnmounts {
+    fn capture_unmounts(&self, sandbox: SandboxId, cut: Cut) -> CaptureUnmounts {
         let Some(mounted) = self.mounted(&sandbox) else {
             return CaptureUnmounts::default();
         };
@@ -476,7 +478,14 @@ impl MountPlane for PlaneMounts {
         if self.plane.matrix().backend == Backend::Simulated {
             return CaptureUnmounts::default();
         }
-        let live = if mounted.policy == LiveFsCapture::DetachOnPause {
+        let (cuts_live, drops_scratch) = match cut {
+            Cut::Pause { drops_scratch } => (
+                mounted.policy == LiveFsCapture::DetachOnPause,
+                drops_scratch,
+            ),
+            Cut::Source => (true, true),
+        };
+        let live = if cuts_live {
             mounted
                 .set
                 .live()

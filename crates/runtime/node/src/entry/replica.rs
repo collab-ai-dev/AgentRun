@@ -426,6 +426,7 @@ impl<D: Driver + 'static> Engine<D> {
             },
             Some(artifact),
             false,
+            agentrun_mounts::CaptureKind::ReplicaRound,
         )
         .map(|_| ())
     }

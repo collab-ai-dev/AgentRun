@@ -37,8 +37,7 @@ fn admission<'a>(
             .then_some(LiveFsCapture::DetachOnPause),
         os: GuestOs::Linux,
         networked: true,
-        on_expiry_pause: false,
-        replication: false,
+        unattended: crate::Unattended::default(),
     }
 }
 
@@ -130,7 +129,7 @@ fn admission_refuses_before_any_side_effect() {
     );
     // An expiry pause the policy cannot capture.
     let mut expiry = admission(sandbox(), &[], &live_only);
-    expiry.on_expiry_pause = true;
+    expiry.unattended.expiry_pause = true;
     assert_eq!(
         fixture.plane.admit(&expiry).unwrap_err().http_status(),
         HttpStatus::CONFLICT

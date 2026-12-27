@@ -114,8 +114,7 @@ fn set_up(plane: &MountPlane) -> u16 {
             live_fs: Some(LiveFsCapture::DetachOnPause),
             os: GuestOs::Linux,
             networked: true,
-            on_expiry_pause: false,
-            replication: false,
+            unattended: agentrun_mounts::Unattended::default(),
         })
         .unwrap();
     plane.prepare(sandbox(), &admitted.set).unwrap();

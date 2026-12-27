@@ -136,7 +136,7 @@ their deadline in the states `creating`, `restoring`, `running`, `snapshotting`,
 reservation.
 
 4. Otherwise close egress and kill the VM; commit `ended` with no end reason (`hook_aborted` where an aborting
-hook ended it), marked "ended here" unless an archive commit may name it.
+hook ended it, `expiry_pause_refused` where its mounts refused the pause), marked "ended here" unless an archive commit may name it.
 
 5. Leave a sandbox whose kill was ambiguous for the next sweep.
 

@@ -1530,6 +1530,7 @@ pub const ENUMERATIONS: &[(&str, &[&str])] = &[
             "oom_killed",
             "vmm_exited",
             "hook_aborted",
+            "expiry_pause_refused",
             "backing_lost",
             "host_lost",
         ],
@@ -20732,6 +20733,7 @@ fn check_sandbox_end_reason(v: &Value, at: &At<'_>) -> R {
                     | "oom_killed"
                     | "vmm_exited"
                     | "hook_aborted"
+                    | "expiry_pause_refused"
                     | "backing_lost"
                     | "host_lost"
             )

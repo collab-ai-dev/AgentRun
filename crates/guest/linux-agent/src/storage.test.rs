@@ -20,6 +20,8 @@ struct FakeSys {
     table: Mutex<Vec<Mounted>>,
     calls: Mutex<Vec<String>>,
     busy: Mutex<Vec<String>>,
+    /// Targets no NFS mount succeeds at.
+    unreachable: Mutex<Vec<String>>,
     present: Mutex<Vec<String>>,
     attributes: Mutex<HashMap<String, Given>>,
     reads: Mutex<Vec<String>>,
@@ -68,6 +70,9 @@ impl MountSys for FakeSys {
         flags: Flags,
         data: &str,
     ) -> io::Result<()> {
+        if fstype == "nfs" && self.unreachable.lock().iter().any(|at| at == target) {
+            return Err(io::Error::from_raw_os_error(110));
+        }
         self.calls
             .lock()
             .push(format!("mount {fstype} {source} {target} {flags:?} {data}"));
@@ -306,6 +311,169 @@ fn a_strict_unmount_names_its_holders_and_a_later_mount_comes_back() {
     let calls = sys.calls();
     assert_eq!(calls.len(), 1, "{calls:#?}");
     assert!(calls[0].starts_with("mount nfs"));
+}
+
+fn request_of(generation: u64, mounts: Vec<NfsMount>) -> MountNfsRequest {
+    MountNfsRequest {
+        generation,
+        servers_replaced: None,
+        mounts,
+    }
+}
+
+/// A request that cannot be carried out whole is not begun.
+#[test]
+fn a_request_with_one_bad_live_mount_mounts_none() {
+    let sys = FakeSys::default();
+    let storage = Storage::new(Places::root(), None);
+    let good = || live("data", "/data", 2049, true, true);
+    let cached = |secs| NfsMount {
+        cache_secs: Some(secs),
+        ..live("work", "/work", 2050, true, false)
+    };
+    // A scratch disk is mounted at /disk.
+    sys.mount("/dev/vdc", "/disk", "ext4", EMPTY_TMPFS, "")
+        .unwrap();
+    sys.calls();
+    let bad = [
+        live("data", "/work", 2050, false, false),
+        live("work", "/data", 2050, false, false),
+        live("work", "/disk", 2050, false, false),
+        live("work", "/work", 0, false, false),
+        cached(0),
+        cached(CACHE_SECS_MAX + 1),
+    ];
+    for bad in bad {
+        let label = format!("{bad:?}");
+        let request = request_of(7, vec![good(), bad]);
+        assert!(storage.mount_nfs(&sys, &request).is_err(), "{label}");
+        assert!(sys.calls().is_empty(), "{label}");
+    }
+    let unnumbered = request_of(0, vec![good()]);
+    assert!(storage.mount_nfs(&sys, &unnumbered).is_err());
+    assert_eq!(sys.top("/disk").unwrap().fstype, "ext4");
+}
+
+#[test]
+fn a_live_mount_from_elsewhere_at_the_same_generation_is_a_conflict() {
+    let sys = FakeSys::default();
+    let storage = Storage::new(Places::root(), None);
+    let request = |mount| request_of(7, vec![mount]);
+    let data = |port, cache, read_only| live("data", "/data", port, cache, read_only);
+    storage
+        .mount_nfs(&sys, &request(data(2049, true, true)))
+        .unwrap();
+    sys.calls();
+    for other in [
+        data(2050, true, true),
+        data(2049, false, true),
+        data(2049, true, false),
+        live("data", "/elsewhere", 2049, true, true),
+    ] {
+        let refused = storage.mount_nfs(&sys, &request(other)).unwrap_err();
+        assert!(
+            format!("{refused:?}").contains("data is mounted"),
+            "{refused:?}"
+        );
+        assert!(sys.calls().is_empty());
+    }
+}
+
+/// The memory of one sandbox starts another, whose generations count from the start and whose
+/// volume of the same name is another one: nothing of the first is kept, nor held against it.
+#[test]
+fn a_live_mount_of_the_run_before_a_restore_is_made_again_whatever_its_generation_was() {
+    let sys = FakeSys::default();
+    let storage = Storage::new(Places::root(), None);
+    let mounted = |generation, path, port| {
+        let request = request_of(generation, vec![live("data", path, port, false, false)]);
+        storage.mount_nfs(&sys, &request).map(|_| sys.calls())
+    };
+    mounted(3, "/data", 2049).unwrap();
+    storage.restored();
+    let calls = mounted(1, "/data", 2051).unwrap();
+    assert_eq!(calls[0], "unmount /data force=true");
+    assert!(calls[1].contains("port=2051"), "{calls:#?}");
+    // The restored run is held to its own generations from here on.
+    assert!(mounted(1, "/data", 2052).is_err());
+
+    // Elsewhere: the first one goes, and its placeholder stays.
+    storage.restored();
+    let calls = mounted(1, "/volume", 2053).unwrap();
+    assert_eq!(calls[0], "unmount /data force=true");
+    assert_eq!(sys.top("/data").unwrap().source, PLACEHOLDER_SOURCE);
+    assert_eq!(sys.top("/volume").unwrap().fstype, "nfs");
+
+    // A pause before it was asked for again: no server answers a strict unmount.
+    storage.restored();
+    let unmount = UnmountNfsRequest {
+        generation: 2,
+        names: vec!["data".into()],
+    };
+    storage.unmount_nfs(&sys, &unmount).unwrap();
+    assert_eq!(sys.calls(), ["unmount /volume force=true"]);
+}
+
+/// The guest runs on after a refused capture: it has the mounts it had, with no request between.
+#[test]
+fn a_busy_live_mount_gives_back_those_unmounted_before_it() {
+    let sys = FakeSys::default();
+    let storage = Storage::new(Places::root(), None);
+    let names = ["a", "b", "c"];
+    let mounts = || {
+        let mount = |(i, name): (usize, &&str)| {
+            let port = 2049 + u32::try_from(i).unwrap();
+            live(name, &format!("/{name}"), port, false, false)
+        };
+        names.iter().enumerate().map(mount).collect()
+    };
+    storage.mount_nfs(&sys, &request_of(1, mounts())).unwrap();
+    sys.calls();
+    sys.busy.lock().push("/c".into());
+    // The server of one of them does not answer: that one is asked for again.
+    sys.unreachable.lock().push("/b".into());
+    let unmount = UnmountNfsRequest {
+        generation: 1,
+        names: names.map(String::from).to_vec(),
+    };
+    let refused = storage.unmount_nfs(&sys, &unmount).unwrap_err();
+    assert!(format!("{refused:?}").contains("42 (python3)"));
+    let calls = sys.calls();
+    assert_eq!(calls.len(), 3, "{calls:#?}");
+    assert!(calls[2].starts_with("mount nfs 169.254.0.21:/ /a"));
+    sys.unreachable.lock().clear();
+    storage.mount_nfs(&sys, &request_of(1, mounts())).unwrap();
+    let calls = sys.calls();
+    assert_eq!(calls.len(), 1, "{calls:#?}");
+    assert!(calls[0].starts_with("mount nfs 169.254.0.21:/ /b"));
+}
+
+#[test]
+fn a_process_that_only_maps_a_file_of_a_mount_is_named() {
+    let proc = tempfile::tempdir().unwrap();
+    let process = |pid: &str, command: &str, maps: &str| {
+        let dir = proc.path().join(pid);
+        std::fs::create_dir_all(dir.join("fd")).unwrap();
+        std::fs::write(dir.join("comm"), command).unwrap();
+        std::fs::write(dir.join("maps"), maps).unwrap();
+        dir
+    };
+    process(
+        "12",
+        "sqlite3\n",
+        "7f00-7f10 rw-s 00000000 00:2a 9 /data/a file.db\n7f20-7f30 r-xp 00000000 08:01 3 /lib/libc.so\n",
+    );
+    process(
+        "13",
+        "cat\n",
+        "7f00-7f10 r--p 00000000 08:01 4 /database/x\n",
+    );
+    let proc_path = proc.path().to_str().unwrap();
+    assert_eq!(holders_in(proc_path, "/data"), ["12 (sqlite3)"]);
+    // One that holds a file open is named alone.
+    let open = process("14", "vi\n", "");
+    std::os::unix::fs::symlink("/data/b", open.join("fd/3")).unwrap();
+    assert_eq!(holders_in(proc_path, "/data"), ["14 (vi)"]);
 }
 
 #[test]

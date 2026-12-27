@@ -36,8 +36,7 @@ fn create(fixture: &Fixture, sandbox: SandboxId, mounts: &[Declaration]) {
                 .then_some(crate::capture::LiveFsCapture::DetachOnPause),
             os: agentrun_vmm_ir::GuestOs::Linux,
             networked: true,
-            on_expiry_pause: false,
-            replication: false,
+            unattended: crate::Unattended::default(),
         })
         .unwrap();
     fixture.plane.prepare(sandbox, &admitted.set).unwrap();

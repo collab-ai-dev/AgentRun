@@ -24,7 +24,7 @@ use snafu::ResultExt;
 
 use crate::attachment::{AttachmentPhase, AttachmentRecord, Binding};
 use crate::capture::{
-    CaptureKind, LiveFsCapture, Verdict, check_capture, check_create, live_facts,
+    CaptureKind, LiveFsCapture, Unattended, Verdict, check_capture, check_create, live_facts,
 };
 use crate::credential::{Credential, Credentials};
 use crate::declaration::{
@@ -105,10 +105,8 @@ pub struct AdmissionRequest<'a> {
     pub os: GuestOs,
     /// Whether the VM has the native network a live mount is served over.
     pub networked: bool,
-    /// Whether the create asks `on_expiry: pause`.
-    pub on_expiry_pause: bool,
-    /// Whether the create asks a replication period.
-    pub replication: bool,
+    /// The captures its lifecycle asks with no user present.
+    pub unattended: Unattended,
 }
 
 /// The mounts a start was admitted with.
@@ -388,13 +386,7 @@ impl MountPlane {
                 .live(name)
                 .is_some_and(|live| live.spec.node_local)
         };
-        check_create(
-            &set,
-            request.live_fs,
-            &node_local,
-            request.on_expiry_pause,
-            request.replication,
-        )?;
+        check_create(&set, request.live_fs, &node_local, request.unattended)?;
         // What an earlier start of the same sandbox left is this start's to take up now.
         self.ended.lock().remove(&request.sandbox);
         self.room.admit(request.sandbox, &providers)?;

@@ -196,17 +196,24 @@ A create that names a live mount names its `live_fs` capture: `no_capture`, `det
 | Rule | Verdict |
 |---|---|
 | `no_capture` | Refused: `live_fs_no_capture` |
-| An operation with no user present (idle or expiry pause, replica round, running move), unless `remount_on_resume` | Refused: `live_fs_unattended` |
+| A replica round | Refused: `live_fs_unattended` |
+| An operation with no user present (idle or expiry pause, running move), unless `remount_on_resume` | Refused: `live_fs_unattended` |
 | A template publication | Refused: `live_fs_template` |
 | A fork of a sandbox with an `exclusive` writable live mount | Refused: `live_fs_exclusive` |
-| A move of a sandbox whose mount lives on this node alone | Refused: `live_fs_node_local` |
-| An archive or a move of a paused sandbox, or `remount_on_resume` | Allowed |
-| Any other | Allowed once no guest process holds a live mount |
+| A move or an archive (an archived pause included) of a sandbox whose mount lives on this node alone | Refused: `live_fs_node_local` |
+| A pause under `remount_on_resume`, or an archive or a move of a paused sandbox | Allowed |
+| Any other, a snapshot and a fork under `remount_on_resume` among them | Allowed once no guest process holds a live mount |
 
-A create refuses `on_expiry: pause` or a replication period with a policy the verdict refuses for it; under
-`remount_on_resume` it also refuses a replication period. A refusal is a `409 not_capturable` that names its
-reason, before any side effect. A fork of a sandbox with live mounts fails closed: its children restore their
-template's mounts, not their parent's.
+A create, a take and a change of the lifecycle refuse `on_expiry: pause`, an `idle_timeout_secs` above 0 or a
+replication period where the policy refuses its capture. The API server refuses the first create itself, before it
+places one. A refusal is a `409 not_capturable` that names its reason, before any side effect. A sandbox whose
+policy forbids an idle pause is left alone by the idle time a node sets by itself.
+
+**What another sandbox may start from holds no live mount**, whatever the policy: a snapshot and a fork's source
+have the guest unmount every one strictly, and mount it again after the capture. The server belongs to the sandbox
+that was captured, and an `exclusive` volume has one writer. A child finds an empty read-only directory at each of its
+parent's paths, and has the live mounts its own create names. A process that holds a mount refuses the snapshot
+(`live_fs_busy`), and the sandbox runs on with its mounts.
 
 ### A checkpoint with live filesystems
 
@@ -301,10 +308,23 @@ of every checkpoint.
 | A resume whose guest cannot have its mounts | The node ends its VM, releases what the resume acquired and leaves the sandbox `paused` on its checkpoint, where the next resume may succeed; quarantined only where the VM's end is not proven |
 | A resume the node's restart interrupted | Finished beside the serving, once this ledger is reconciled ([node/restart-and-adoption.md](restart-and-adoption.md#interrupted-resumes)) |
 
+### What the agent checks
+
+The agent checks a whole request before it mounts anything, so a refused one leaves the guest as it was:
+
+| Case | Answer |
+|---|---|
+| A generation of 0, a name or a path twice, a server that is no address, a port out of range, a cache bound on a mount that is not cached or outside 1 to 3,600 s | `invalid` |
+| A mount of this run asked at another path, at an earlier generation, or at its generation from another server, port, access or cache setting | A conflict that names both |
+| A path that holds a filesystem of another kind than `tmpfs` (a scratch disk, a toolkit), for a name the agent never mounted | A conflict that names the type |
+| The same mount again at its generation | Kept |
+| A strict unmount that finds one of several mounts busy | The conflict names up to 8 holders, those that only map a file included; those it had unmounted are mounted again before it answers |
+
 ### Remount generations
 
 A mount from before a restore is detached with `MNT_FORCE` and `MNT_DETACH` and mounted again, so a file opened
-before the pause fails after it and a new open works. The generation the
+before the pause fails after it and a new open works. The agent marks every live mount of its memory at the seed of
+a restore: none of them is kept, and no generation of theirs is held against the run that asks. The generation the
 node gives the agent is **the run's tenancy above the node's execution generation**: a restore on another node,
 whose execution generations start again, raises the tenancy, so a mount from before it is always of an earlier
 generation.

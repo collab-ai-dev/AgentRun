@@ -102,8 +102,11 @@ An own pause is a local pause under an operation derived from the cause, its anc
 sandbox went quiet) and the attempt number ([contracts/identity.md](../contracts/identity.md#operations)). It carries the
 row's archive target, and its archive delay where the guest profile admits an archive. Rules:
 
-1. An own pause never ends the sandbox. A failure that leaves the VM running is tried again after
-10 s, doubling to 300 s, without end. A failure that loses the VM quarantines the row.
+1. A failure that leaves the VM running is tried again after 10 s, doubling to 300 s, without end: the
+host's faults never end a sandbox. A failure that loses the VM quarantines the row. **An expiry's pause that the
+sandbox's own mounts refuse does end it**, with `end_reason: expiry_pause_refused`, because it would run on past its
+time without end: at once where the policy of its live mounts never allows the pause ([node/mounts.md](../node/mounts.md#captures)),
+and at the first try 10 minutes after its deadline where a process still holds a mount that the pause leaves out.
 
 2. A pause that the `before_checkpoint` hook aborts is not tried again. At an expiry the hook's
 `on_expiry_abort` decides: `kill` (default) ends the sandbox with `end_reason: hook_aborted`;
