@@ -53,6 +53,7 @@ pub(crate) mod replica;
 pub(crate) mod replica_tasks;
 mod resize;
 pub(crate) mod resume;
+pub(crate) mod resume_mounts;
 mod rollback;
 pub(crate) mod rootfs_cut;
 pub(crate) mod round_part;

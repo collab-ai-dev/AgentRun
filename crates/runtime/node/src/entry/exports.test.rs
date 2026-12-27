@@ -17,6 +17,7 @@ use crate::subsystems::ExportTree;
 use crate::testing::{FakeNode, networked, sandbox, tenant};
 
 const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
+const OTHER: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000002";
 
 /// Publishes an image of `bytes` in the node's fake origin; answers its digest and size.
 fn publish(node: &FakeNode, bytes: &[u8]) -> (String, u64) {
@@ -187,6 +188,86 @@ fn a_start_with_toolkits_is_refused_before_any_side_effect_where_it_cannot_serve
     start.mounts[1].digest =
         "sha256:00000000000000000000000000000000000000000000000000000000000000ff".to_owned();
     assert!(create(&node, start).is_err());
+}
+
+/// The table is the row's at every statement: an export added after the admission opened is in
+/// the admission a policy update opens, in the one a further update opens, and in what a
+/// restarted node states.
+#[test]
+fn an_export_added_later_is_in_every_later_admission() {
+    let mut node = FakeNode::new();
+    node.network
+        .transfers
+        .store(true, std::sync::atomic::Ordering::Release);
+    let id = create(&node, toolkit_start(&node)).unwrap();
+    node.engine()
+        .export(id, export(&node, "tk-data", "data"))
+        .unwrap();
+    // What the network plane was told of the admission that stands.
+    let names = |node: &FakeNode| -> Vec<String> {
+        let (_, admission) = standing(&node.engine().core, &id).unwrap().unwrap();
+        let open = node.network.open.lock();
+        let told = &open[&(admission.epoch, admission.mark)];
+        assert_eq!(told, &admission);
+        let table = admission.exports.unwrap();
+        table.into_iter().map(|entry| entry.name).collect()
+    };
+    let expected = ["0", "1", "data"];
+    for (revision, digest) in [(1, OTHER), (2, DIGEST)] {
+        node.engine()
+            .update_network_policy(
+                id,
+                crate::PolicyUpdate {
+                    mutation: crate::testing::mutation(),
+                    expected_revision: revision,
+                    binding: crate::NetworkBinding {
+                        policy_digest: digest.to_owned(),
+                        stated: None,
+                    },
+                    budget: Duration::from_secs(5),
+                },
+            )
+            .unwrap();
+        assert_eq!(names(&node), expected, "revision {revision}");
+    }
+    node.crash();
+    node.network.open.lock().clear();
+    node.restart();
+    assert_eq!(names(&node), expected);
+}
+
+/// A kernel that booted over a checkpoint's disks holds no mount: a resume from a pause of the
+/// disks alone has the guest mount its toolkits again, once its network is served. One from
+/// memory holds them, and is asked for none.
+#[test]
+fn a_resume_that_boots_mounts_the_toolkits_again_and_one_from_memory_does_not() {
+    for (filesystem_only, asked) in [(true, 2), (false, 0)] {
+        let node = FakeNode::local();
+        let id = create(&node, toolkit_start(&node)).unwrap();
+        let pause = crate::PauseRequest {
+            mutation: crate::testing::mutation(),
+            filesystem_only,
+            drop_page_cache: false,
+            hook_timeout_ms: None,
+            archived: false,
+        };
+        node.engine().pause(id, pause).unwrap();
+        {
+            let mut script = node.guest.script.lock();
+            script.toolkits.clear();
+            script.placeholders.clear();
+        }
+        node.engine()
+            .resume(id, crate::testing::mutation())
+            .unwrap();
+        let script = node.guest.script.lock();
+        assert_eq!(script.toolkits.len(), asked, "{filesystem_only}");
+        assert_eq!(
+            script.placeholders.len(),
+            usize::from(filesystem_only),
+            "the export path's"
+        );
+    }
 }
 
 fn status(error: &EngineError) -> StatusCode {

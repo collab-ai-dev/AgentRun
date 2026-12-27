@@ -1563,12 +1563,13 @@ impl NetworkPlane for NativeNetwork {
                     .ok_or_else(|| format!("an export entry's digest `{}`", entry.digest))
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let key = (admission.epoch, admission.mark);
-        self.feeds.add_exports(key, wired, deadline)?;
-        // Restated with them from now on.
+        // Restated with them from now on, before the worker is asked: a worker that took them
+        // and whose answer was lost is stated them by the next connection, as is one that was
+        // not connected.
         self.net
             .add_exports(admission.epoch, admission.mark, entries);
-        Ok(())
+        self.feeds
+            .add_exports((admission.epoch, admission.mark), wired, deadline)
     }
 
     fn policy_step(

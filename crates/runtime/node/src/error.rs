@@ -658,3 +658,16 @@ pub type Result<T, E = EngineError> = std::result::Result<T, E>;
 #[cfg(test)]
 #[path = "error.test.rs"]
 mod tests;
+/// The text of `error` and of each cause under it, outermost first: what a row keeps for the
+/// operator who reads why its sandbox stands as it does.
+pub(crate) fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(under) = cause {
+        text.push_str(": ");
+        text.push_str(&under.to_string());
+        cause = under.source();
+    }
+    text
+}
+

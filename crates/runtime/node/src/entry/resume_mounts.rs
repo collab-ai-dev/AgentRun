@@ -1,0 +1,132 @@
+//! What the guest of a resumed run gets before the run is announced.
+//!
+//! A resume, a rollback's restore and a restart's finish of either all go this way, in this
+//! order: the devices of the guest's live filesystems; its scratch disks; its live mounts'
+//! servers; the network admission that forwards to them; and, once the egress worker serves that
+//! admission, the guest's live mounts and, where it may lack them, its toolkit mounts. The run is
+//! committed `running` after that and never before, so a caller that is told of it finds its
+//! volumes there. A failure announces nothing: the VM of a resume made now is ended and its
+//! sandbox stays paused on its checkpoint ([`give_back`]); that of a run a restart adopted is
+//! quarantined, since its guest may have written for as long as the node was down.
+
+use std::time::Instant;
+
+use agentrun_identity::{OperationId, SandboxId};
+use agentrun_mounts::MountError;
+use agentrun_node_store::SandboxEntry;
+use agentrun_vmm_driver::Driver;
+
+use crate::engine::Core;
+use crate::entry::admit::{await_served, close_admission, reopen_admission_with};
+use crate::entry::capture_mounts::{MOUNTS_BOUND, attach_filesystems, mount_restored_scratch};
+use crate::entry::toolkits::{EXPORT_PORT, ToolkitStart, row_toolkits};
+use crate::error::{GuestNotReadySnafu, Result};
+use crate::restore::guest_failure;
+use crate::subsystems::GuestTarget;
+
+/// Where the guest of a resumed run comes from, which says what it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Resumed<'a> {
+    /// Its memory was restored now: it holds the toolkit mounts of its capture, and live mounts
+    /// of servers that are gone at an earlier generation.
+    Restored,
+    /// It booted over its checkpoint's disks: it holds no mount.
+    Booted,
+    /// A restart adopted it: the process that restored it may have had it mount some, or none.
+    /// Its live mounts are asked for under this key, which no earlier process used.
+    Adopted(&'a str),
+}
+
+/// Gives the guest of `target`, which runs in `vm` for `row`, what its run needs.
+pub(crate) fn set_up<D: Driver + 'static>(
+    core: &Core<D>,
+    row: &SandboxEntry,
+    operation: &OperationId,
+    target: &GuestTarget,
+    vm: &D::Vm,
+    resumed: Resumed<'_>,
+) -> Result<()> {
+    let sandbox = row.sandbox_id;
+    // A restored VM may hold none of its live filesystems' devices: its capture detached them.
+    attach_filesystems(core, target, vm, operation)
+        .map_err(|error| filesystem_failure(sandbox, &error))?;
+    mount_restored_scratch(core, target, vm)?;
+    // The servers, released after the capture, are acquired again before the network, at the
+    // run's remount generation.
+    let mounted = core
+        .mounts
+        .set_up_live(sandbox, *operation, row.record.tenancy, target.generation)
+        .map_err(|error| Core::<D>::subsystem("mount plane", "set up live mounts", error))?;
+    let toolkits = match resumed {
+        Resumed::Restored => ToolkitStart::default(),
+        Resumed::Booted | Resumed::Adopted(_) => row_toolkits(row).unwrap_or_default(),
+    };
+    let toolkit_mounts = toolkits.guest_mounts();
+    let asks = !mounted.guest.is_empty() || !toolkit_mounts.is_empty();
+    let forwards = (!mounted.forwards.is_empty()).then_some(mounted.forwards.as_slice());
+    if let Err(error) = reopen_admission_with(core, operation, row, target.generation.0, forwards) {
+        if asks {
+            return Err(error);
+        }
+        tracing::warn!(%sandbox, %error, "a resumed run was not admitted");
+    }
+    if asks {
+        let deadline = Instant::now() + MOUNTS_BOUND;
+        await_served(core, operation, sandbox, deadline)?;
+        if !mounted.guest.is_empty() {
+            match resumed {
+                Resumed::Adopted(key) => {
+                    core.guest
+                        .mount_live_of_new_servers(target, key, &mounted.guest, deadline)
+                }
+                Resumed::Restored | Resumed::Booted => {
+                    core.guest.mount_live(target, &mounted.guest, deadline)
+                }
+            }
+            .map_err(|error| guest_failure(sandbox, error))?;
+            core.mounts.activate(sandbox).map_err(|error| {
+                Core::<D>::subsystem("mount plane", "activate live mounts", error)
+            })?;
+        }
+        if !toolkit_mounts.is_empty() {
+            core.guest
+                .mount_toolkits(target, EXPORT_PORT, &toolkit_mounts, deadline)
+                .map_err(|error| guest_failure(sandbox, error))?;
+        }
+    }
+    if let Some(path) = &toolkits.export_path {
+        let deadline = Instant::now() + MOUNTS_BOUND;
+        core.guest
+            .place_placeholders(target, std::slice::from_ref(path), deadline)
+            .map_err(|error| guest_failure(sandbox, error))?;
+    }
+    Ok(())
+}
+
+/// A live filesystem the guest does not have: with its VM still to be ended or quarantined by the
+/// caller, it is the start that failed, and another may succeed.
+fn filesystem_failure(sandbox: SandboxId, error: &MountError) -> crate::EngineError {
+    GuestNotReadySnafu {
+        sandbox,
+        reason: format!("its live filesystems were not attached: {error}"),
+    }
+    .build()
+}
+
+/// Gives back what [`set_up`] took for a run that did not start and whose VM ended: its live
+/// mounts' servers and its admission. The paused sandbox keeps its count of live mounts, and the
+/// next resume acquires them again.
+pub(crate) fn give_back<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: SandboxId,
+    operation: &OperationId,
+) {
+    if let Err(error) = close_admission(core, operation, sandbox) {
+        tracing::warn!(%sandbox, %error, "the admission of a run that did not start was not closed");
+    }
+    crate::entry::pause::release_servers(core, sandbox);
+}
+
+#[cfg(test)]
+#[path = "resume_mounts.test.rs"]
+mod tests;

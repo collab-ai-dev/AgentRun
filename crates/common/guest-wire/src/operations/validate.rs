@@ -7014,6 +7014,9 @@ fn check_mount_nfs_request(v: &Value, at: &At<'_>) -> R {
                 refuse(!(is_integer(x518)), at519, "not integer")?;
                 refuse(below(x518, 1), at519, "below 1")?;
             }
+            "servers_replaced" => {
+                refuse(!(x518.is_boolean()), at519, "not boolean")?;
+            }
             "mounts" => {
                 refuse(!(x518.is_array()), at519, "not array")?;
                 refuse(items_below(x518, 1), at519, "fewer than 1 items")?;

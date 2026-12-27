@@ -33,7 +33,7 @@ use agentrun_vmm_driver::{Capture, Driver};
 use agentrun_vmm_ir::VmDescription;
 
 use crate::engine::Core;
-use crate::error::{EngineError, NotCapturableSnafu, Result};
+use crate::error::{EngineError, GuestNotReadySnafu, NotCapturableSnafu, Result};
 use crate::metrics::{PHASES, PhaseLabel};
 use crate::subsystems::{GuestTarget, LiveMounts};
 
@@ -412,28 +412,47 @@ pub(crate) fn restored_scratch<D: Driver + 'static>(
 
 /// After a restore of the run's own checkpoint: the guest of `target` mounts each scratch disk
 /// from the restored VM's drive (what a capture parked is no longer held), before its live
-/// mounts.
+/// mounts. A disk it does not mount fails the run: its path would stay parked, empty and
+/// read-only, with nothing to say so.
 pub(crate) fn mount_restored_scratch<D: Driver + 'static>(
     core: &Core<D>,
     target: &GuestTarget,
     vm: &D::Vm,
-) {
+) -> Result<()> {
     let sandbox = target.sandbox_id;
     // The devices a capture's unmount named belong to the VM that ended.
     core.mounts.take_remounts(sandbox);
     let scratch = core.mounts.capture_unmounts(sandbox, true).scratch;
     let blocks = restored_scratch(core, sandbox, vm, &scratch, target.generation.0);
+    if blocks.len() != scratch.len() {
+        return GuestNotReadySnafu {
+            sandbox,
+            reason: format!(
+                "its VM describes {} drives of its {} scratch disks",
+                blocks.len(),
+                scratch.len()
+            ),
+        }
+        .fail();
+    }
     if blocks.is_empty() {
-        return;
+        return Ok(());
     }
     let asked = Instant::now();
     let deadline = asked + MOUNTS_BOUND;
     for block in &blocks {
-        if let Err(error) = core.guest.mount_block(target, block, deadline) {
-            tracing::warn!(%sandbox, disk = %block.name, %error, "a restored guest did not mount a scratch disk");
-        }
+        core.guest
+            .mount_block(target, block, deadline)
+            .map_err(|error| {
+                GuestNotReadySnafu {
+                    sandbox,
+                    reason: format!("scratch disk `{}`: {error}", block.name),
+                }
+                .build()
+            })?;
     }
     PHASES.observe(PhaseLabel::ScratchMount, asked.elapsed());
+    Ok(())
 }
 
 /// The scratch disks a capture of `entry` dropped, which its checkpoint names: none where it

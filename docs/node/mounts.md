@@ -288,12 +288,14 @@ of every checkpoint.
 | After the capture | The node releases the live mounts' servers (each uploads what it holds and stops); the sandbox keeps its count. A paused sandbox runs no server |
 | Recovery of a pause that died after its capture | Release the live mounts before sealing the pause |
 | Resume, before the network | Release what an interrupted resume left; acquire each mount again from the frozen declarations under the held count; the admission forwards each port to its new server |
-| Resume, after readiness | The guest mounts each live mount at the new **remount generation** |
+| Resume, after readiness and before the `running` commit | Once the egress worker serves the admission, the guest mounts each live mount at the new **remount generation**. A sandbox is called `running` only after that |
+| A resume whose guest cannot have its mounts | The node ends its VM, releases what the resume acquired and leaves the sandbox `paused` on its checkpoint, where the next resume may succeed; quarantined only where the VM's end is not proven |
+| A resume the node's restart interrupted | Finished beside the serving, once this ledger is reconciled ([node/restart-and-adoption.md](restart-and-adoption.md#interrupted-resumes)) |
 
 ### Remount generations
 
 A mount from before a restore is detached with `MNT_FORCE` and `MNT_DETACH` and mounted again, so a file opened
-before the pause fails after it and a new open works; a guest that cannot mount is quarantined. The generation the
+before the pause fails after it and a new open works. The generation the
 node gives the agent is **the run's tenancy above the node's execution generation**: a restore on another node,
 whose execution generations start again, raises the tenancy, so a mount from before it is always of an earlier
 generation.

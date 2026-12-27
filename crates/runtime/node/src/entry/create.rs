@@ -1550,7 +1550,9 @@ impl<D: Driver + 'static> Engine<D> {
                     deadline: attempt.deadline(),
                     brings_daemon: false,
                 };
-                let booted = crate::entry::disk_pause::cold_boot_vm(core, &boot, guard);
+                // The start binds the guest's mounts and network after this.
+                let booted =
+                    crate::entry::disk_pause::cold_boot_vm(core, &boot, guard, &|_, _| Ok(()));
                 timeline.lap(PhaseLabel::Boot);
                 booted.map(|booted| {
                     *admitted.environment.lock() = booted.environment;

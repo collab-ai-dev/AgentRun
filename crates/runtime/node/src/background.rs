@@ -23,6 +23,9 @@ pub const MEMORY_SAMPLE_PERIOD: Duration = Duration::from_secs(1);
 /// The tick of the stock probe and refill.
 pub const WARM_TICK: Duration = Duration::from_secs(1);
 
+/// How often an interrupted resume that waits for the mount ledger is looked at again.
+const FINISH_POLL: Duration = Duration::from_millis(100);
+
 /// The longest the hydration loop waits before it looks at the stop again.
 const HYDRATION_SLICE: Duration = Duration::from_millis(250);
 
@@ -331,6 +334,18 @@ impl<D: Driver + 'static> Engine<D> {
                 } else {
                     (wait * 2).min(Duration::from_secs(300))
                 };
+            }
+        })?);
+
+        // The resumes a restart interrupted, until none is left. No stop waits for it: a provider
+        // or a worker may take its whole bound to answer, and what is not finished the next
+        // start finds again.
+        drop(self.spawn("engine-finish", &stopper, |engine, stopper| {
+            while engine.is_alive() && !engine.resumes_finished() {
+                engine.finish_resumes();
+                if stopper.wait(FINISH_POLL) {
+                    return;
+                }
             }
         })?);
 

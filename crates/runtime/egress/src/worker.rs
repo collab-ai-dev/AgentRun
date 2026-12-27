@@ -264,7 +264,7 @@ impl<B: Binder> Worker<B> {
         let admission_key = admission.key();
         // An admission stated again as it is served (a new connection's replay, a control
         // process that started again) goes on as it is: its flows, its listeners and its
-        // baseline stay, and nothing is bound.
+        // baseline stay, and nothing is bound. Its table takes each entry it lacked.
         if let Some(served) = self.served.get(&admission_key)
             && served.admission.identity == admission.identity
             && served.admission.listeners == admission.listeners
@@ -276,7 +276,7 @@ impl<B: Binder> Worker<B> {
                 && let Err(reason) = self
                     .exports
                     .write()
-                    .set_table(&admission_key, &exports.entries)
+                    .restate_table(&admission_key, &exports.entries)
             {
                 return refused(reason);
             }

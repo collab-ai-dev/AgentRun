@@ -440,6 +440,54 @@ fn export_entries_need_a_served_admission_and_a_held_image() {
     );
 }
 
+/// An admission stated again with a longer table goes on as it is and serves the new entry; one
+/// with a shorter table is refused, and goes on as it is too.
+#[test]
+fn a_restated_admission_adds_the_exports_it_lacked_and_keeps_those_it_has() {
+    let mut worker = worker(50);
+    let export = |index: u32, name: &str| wire::ExportEntry {
+        index,
+        tree: wire::ExportTree::Exports as i32,
+        name: name.into(),
+        digest: vec![9; 32],
+        toolkit: "tk".into(),
+    };
+    let stated = |entries: Vec<wire::ExportEntry>| {
+        let mut admit = admit(1);
+        admit.exports = Some(wire::Exports {
+            guests: vec![crate::admission::tests::listener([169, 254, 0, 21], 2_048)],
+            entries,
+        });
+        wire::to_net::Message::Admit(admit)
+    };
+    worker.apply(
+        wire::to_net::Message::ExportImage(wire::ExportImage {
+            digest: vec![9; 32],
+            length: 4_096,
+        }),
+        None,
+        0,
+    );
+    let served = AdmissionKey::of(&key(1));
+    assert!(admitted(&worker.apply(
+        stated(vec![export(0, "a")]),
+        None,
+        0
+    )));
+    let admission = Arc::clone(worker.admission(&served).unwrap());
+    let both = vec![export(0, "a"), export(1, "b")];
+    assert!(admitted(&worker.apply(stated(both), None, 0)));
+    assert_eq!(worker.exports.read().table(&served).len(), 2);
+    let refused = worker.apply(stated(vec![export(0, "a")]), None, 0);
+    assert!(
+        matches!(&refused[..], [wire::from_net::Message::AdmitRefused(refused)] if refused.reason.contains("lacks the export entry")),
+        "{refused:?}"
+    );
+    assert_eq!(worker.exports.read().table(&served).len(), 2);
+    assert!(Arc::ptr_eq(&admission, worker.admission(&served).unwrap()));
+    assert_eq!(worker.binder.binds.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn a_prepare_retags_live_flows_a_close_gives_them_back_and_a_publish_keeps_the_exports() {
     let tagged = Arc::new(parking_lot::Mutex::new(Vec::new()));

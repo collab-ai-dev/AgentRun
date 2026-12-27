@@ -196,6 +196,7 @@ fn a_live_mount_goes_over_its_placeholder_and_is_kept_at_its_generation() {
     let storage = Storage::new(Places::root(), None);
     let request = MountNfsRequest {
         generation: 7,
+        servers_replaced: None,
         mounts: vec![
             live("data", "/data", 2049, true, true),
             live("work", "/work", 2050, false, false),
@@ -236,11 +237,48 @@ fn a_live_mount_goes_over_its_placeholder_and_is_kept_at_its_generation() {
 }
 
 #[test]
+fn a_live_mount_whose_server_was_replaced_is_mounted_again_at_the_same_generation() {
+    let sys = FakeSys::default();
+    let storage = Storage::new(Places::root(), None);
+    let request = MountNfsRequest {
+        generation: 7,
+        servers_replaced: None,
+        mounts: vec![live("data", "/data", 2049, true, true)],
+    };
+    storage.mount_nfs(&sys, &request).unwrap();
+    sys.calls();
+
+    // A file is open on the mount of the server that is gone: the detach does not wait for it.
+    sys.busy.lock().push("/data".into());
+    let replaced = MountNfsRequest {
+        servers_replaced: Some(true),
+        ..request.clone()
+    };
+    storage.mount_nfs(&sys, &replaced).unwrap();
+    let calls = sys.calls();
+    assert_eq!(calls.len(), 2, "{calls:#?}");
+    assert_eq!(calls[0], "unmount /data force=true");
+    assert!(calls[1].starts_with("mount nfs 169.254.0.21:/ /data"));
+
+    // One the guest never mounted is mounted as any other.
+    let first = MountNfsRequest {
+        generation: 7,
+        servers_replaced: Some(true),
+        mounts: vec![live("work", "/work", 2050, false, false)],
+    };
+    storage.mount_nfs(&sys, &first).unwrap();
+    let calls = sys.calls();
+    assert_eq!(calls.len(), 2, "{calls:#?}");
+    assert!(calls[0].starts_with("mount tmpfs agentrun-placeholder /work"));
+}
+
+#[test]
 fn a_strict_unmount_names_its_holders_and_a_later_mount_comes_back() {
     let sys = FakeSys::default();
     let storage = Storage::new(Places::root(), None);
     let request = MountNfsRequest {
         generation: 1,
+        servers_replaced: None,
         mounts: vec![live("data", "/data", 2049, true, false)],
     };
     storage.mount_nfs(&sys, &request).unwrap();
@@ -620,6 +658,7 @@ fn a_sentry_guests_live_mount_and_placeholders_land_in_the_tree() {
 
     let mount = MountNfsRequest {
         generation: 1,
+        servers_replaced: None,
         mounts: vec![live("vol", "/data", 2049, true, false)],
     };
     storage.mount_nfs(&sys, &mount).unwrap();
@@ -835,6 +874,7 @@ fn a_cached_mount_s_options_follow_its_bound() {
     uncached.cache_secs = Some(60);
     let request = MountNfsRequest {
         generation: 1,
+        servers_replaced: None,
         mounts: vec![uncached],
     };
     assert!(storage.mount_nfs(&sys, &request).is_err());

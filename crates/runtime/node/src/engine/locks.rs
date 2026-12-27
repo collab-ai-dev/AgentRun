@@ -34,6 +34,9 @@ pub enum GateState {
     Unheld,
     /// The node holds the VM; its guest has not answered since the restart.
     Unsettled,
+    /// A resume or a rollback that a previous process had under way is not finished yet: its
+    /// guest may lack its mounts. Its row is not `running` until it is.
+    Unfinished,
 }
 
 /// The recovery gate.
@@ -119,6 +122,11 @@ impl RecoveryGate {
             (Some(GateState::Unsettled), Access::Mutate) => {
                 return Err(EngineError::recovering(format!(
                     "sandbox {sandbox}: its guest has not answered since the restart"
+                )));
+            }
+            (Some(GateState::Unfinished), Access::Mutate) => {
+                return Err(EngineError::recovering(format!(
+                    "sandbox {sandbox}: its resume, which the restart interrupted, is not finished"
                 )));
             }
             _ => {}

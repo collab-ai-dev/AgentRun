@@ -68,8 +68,34 @@ tail never becomes double ownership.
 | Phase | What runs | What the node answers |
 |---|---|---|
 | Inventory | Rows matched to live VMMs, operations replayed, native network rebuilt, orphans reaped, launch ledger rebuilt, disk cuts finished, mount sessions reconciled | `/livez` and `/readyz` only; every other route `503` with `Retry-After: 1` |
-| Settling | Every adopted `running` guest is asked, 16 at a time, because adoption proves the process, not that the guest is usable. The question is the readiness handshake, bound to the sandbox, tenancy and execution and checked against the template's lower images, with no time bound; a pending environment is delivered after it. Only an answer that proves the guest unusable quarantines; anything else is asked again, 1 s doubling to 300 s | Every sandbox that owes nothing. A gated sandbox refuses mutations `503`; a kill passes. Admission stays closed (`recovering`). |
+| Settling | The interrupted resumes begin ([below](#interrupted-resumes)). Every adopted `running` guest is asked, 16 at a time, because adoption proves the process, not that the guest is usable. The question is the readiness handshake, bound to the sandbox, tenancy and execution and checked against the template's lower images, with no time bound; a pending environment is delivered after it. Only an answer that proves the guest unusable quarantines; anything else is asked again, 1 s doubling to 300 s | Every sandbox that owes nothing. A gated sandbox refuses mutations `503`; a kill passes. Admission stays closed (`recovering`). |
 | Serving | Every queued guest answered once, or `recovery.settle_deadline_secs` (30) passed | Everything. A sandbox whose guest has not answered stays gated on its own. |
+
+### Interrupted resumes
+
+A resume or a rollback's restore that the restart interrupted is not finished in the inventory: its guest needs its
+live mounts, and those need the mount ledger and an egress worker. Its row stays `resuming` or `rolling_back`, its
+sandbox has a gate of its own (mutations answer `503`), and the rest of the node starts without it. At most four are
+finished at once, in this order:
+
+1. Wait until the mount ledger is reconciled, where the sandbox has mounts.
+
+2. Release the live mounts that the interrupted process left: their servers hold ports that it alone knew.
+
+3. With no VM adopted, restore the checkpoint again at the next generation.
+
+4. Attach the live filesystems and mount the scratch disks; acquire the live mounts; open the admission; wait until
+the worker serves it; have the guest mount its live mounts and toolkits.
+
+5. Commit `running`, then ask the guest as in the settling phase, which opens the gate.
+
+An adopted guest may have mounted a volume from a server that is gone, at the same remount generation. The node says
+so in the request (`servers_replaced`), and the agent detaches such a mount and mounts it again.
+
+| What fails | The sandbox |
+|---|---|
+| Step 4 on an adopted VM | Tried three times, 1 s then 2 s apart, where another try may pass; then `quarantined`, its row naming the reason. It does not go back to its checkpoint: its guest may have run and written for as long as the node was down |
+| The restore of step 3, or step 4 after it | As for every resume: the VM is ended and the sandbox is `paused` again |
 
 **What reopens admission**: the end of the settling phase clears `recovering`. Admission also
 needs every other fence reason cleared: `unreserved` once each reservation is rebuilt,
@@ -125,6 +151,7 @@ that fails leaves the row as it was, and the next inventory pass ends it again.
 | A `running` row whose pager or immutable root base failed permanently | The VM is ended. A temporary remote restart waits for takeover; the disk's acknowledged writes remain in its local writer. |
 | A `warm` row with no VMM | Unwound |
 | A `creating` or `restoring` row | Ended, not recovered; a create's attempt is recorded cancelled |
+| A `resuming` or `rolling_back` row with its journal | [Finished beside the serving](#interrupted-resumes), on the adopted VM or by another restore |
 | A guest that did not answer, a driver call that failed, an origin or helper that failed | Kept unserved and asked again, 1 s doubling to 300 s, with no time limit |
 | A capture in flight of an adopted guest whose memory its launch serves (a memory device, a remote part, a decoded base image) | Refused `recovering` (retry after 1 s) until the node's launch registry holds the sandbox's launch again, which the restart rebuilds after every inventory; then taken again at once. A capture sealed on disk is sealed; otherwise the node runs the guest again and repeats the capture under the same operation, with recovery access. With no VMM adopted, the operation fails |
 

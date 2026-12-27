@@ -650,6 +650,12 @@ pub trait MountPlane: Send + Sync {
     /// a restore's checkpoint carried, so a capture drops them.
     fn restore(&self, _sandbox: SandboxId, _mounts: &LiveMounts) {}
 
+    /// Whether the plane knows what a previous process left of its mounts, so that a run it held
+    /// can take them up again.
+    fn reconciled(&self) -> bool {
+        true
+    }
+
     /// The sandboxes whose mounts the plane holds (what the ledger read back included).
     fn holders(&self) -> Vec<SandboxId> {
         Vec::new()

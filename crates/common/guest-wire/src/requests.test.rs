@@ -70,7 +70,7 @@ fn a_reclaim_stop_needs_wire_1_3() {
 }
 
 #[test]
-fn a_cached_mount_s_bounds_need_wire_1_4() {
+fn a_cached_mount_s_bounds_and_replaced_servers_need_wire_1_4() {
     let mount = |cache_secs: Option<u32>, cache_lookups: Option<NfsCacheLookups>| NfsMount {
         name: "vol0".to_owned(),
         guest_path: "/mnt/vol0".to_owned(),
@@ -84,6 +84,7 @@ fn a_cached_mount_s_bounds_need_wire_1_4() {
     let request = |mounts: Vec<NfsMount>| {
         AgentRequest::MountNfs(MountNfsRequest {
             generation: 1,
+            servers_replaced: None,
             mounts,
         })
     };
@@ -101,6 +102,13 @@ fn a_cached_mount_s_bounds_need_wire_1_4() {
         request(vec![mount(None, Some(NfsCacheLookups::Positive))]).required_wire(),
         four
     );
+    // A guest that does not know that its servers were replaced would keep its old mounts.
+    let replaced = AgentRequest::MountNfs(MountNfsRequest {
+        generation: 1,
+        servers_replaced: Some(true),
+        mounts: vec![mount(None, None)],
+    });
+    assert_eq!(replaced.required_wire(), four);
     assert_eq!(four, GuestWireVersion::CURRENT);
     assert!(
         GuestWireVersion { major: 1, minor: 3 }

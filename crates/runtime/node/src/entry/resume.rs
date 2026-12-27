@@ -2,7 +2,7 @@
 //!
 //! The restore is planned before anything is written; the `resuming` commit admits what the
 //! resume adds to the row's charge and journals the operation; the VM is restored and its guest
-//! answers; the `running` commit decides the step. A resume that fails where the node proves no
+//! answers and gets its mounts; the `running` commit decides the step. A resume that fails where the node proves no
 //! VM of it runs leaves the row `paused` on the same checkpoint; one whose VM may run is
 //! quarantined. A failed resume never deletes its checkpoint.
 
@@ -22,14 +22,15 @@ use crate::engine::{
     applied, begin, failed, next_generation, replay, section,
 };
 use crate::entry::memory_start::MemoryStart;
+use crate::entry::resume_mounts::{self, Resumed};
 use crate::entry::{
     Command, Mutation, NO_DEADLINE, SandboxView, check_accepts, check_run, live_row,
     running_deadline,
 };
 use crate::error::{EngineError, Result};
 use crate::kp;
-use crate::restore::{RestoreFailure, RestoreInput, describe, restore_vm};
-use crate::subsystems::CancelFlag;
+use crate::restore::{RestoreFailure, RestoreInput, describe, end_after_failure, restore_vm};
+use crate::subsystems::{CancelFlag, GuestTarget};
 
 /// The restore of a sandbox's own checkpoint into a new run: a resume, a rollback, and their
 /// recovery all run it. The row is `resuming` or `rolling_back`, at the generation the new VM's
@@ -514,26 +515,14 @@ pub(crate) fn restore_own<D: Driver + 'static>(
             deadline: restore.deadline,
             brings_daemon: true,
         };
-        let booted = match crate::entry::disk_pause::cold_boot_vm(core, &boot, guard) {
-            Ok(booted) => booted,
-            Err(failure) => {
-                return Err(settle_failed_restore(
-                    core,
-                    row,
-                    restore.operation,
-                    failure,
-                )?);
-            }
+        // The application a boot launches finds its volumes there.
+        let set_up = |target: &GuestTarget, vm: &D::Vm| {
+            resume_mounts::set_up(core, row, &operation_id, target, vm, Resumed::Booted)
         };
-        // The booted guest mounts each scratch disk, fresh over its base.
-        let target = core.run_target(
-            sandbox,
-            row.record.tenancy,
-            restore.execution,
-            booted.live.backend_id,
-            booted.live.generation,
-        );
-        crate::entry::capture_mounts::mount_restored_scratch(core, &target, &booted.live.vm);
+        let booted = match crate::entry::disk_pause::cold_boot_vm(core, &boot, guard, &set_up) {
+            Ok(booted) => booted,
+            Err(failure) => return Err(settle_own(core, row, restore.operation, failure)?),
+        };
         return commit_running(
             core,
             row,
@@ -566,22 +555,52 @@ pub(crate) fn restore_own<D: Driver + 'static>(
     let mut timeline = crate::metrics::timeline(crate::metrics::OperationLabel::SandboxRestore);
     let live = match restore_vm(core, &input, guard, &mut timeline) {
         Ok(live) => live,
-        Err(failure) => {
-            return Err(settle_failed_restore(
-                core,
-                row,
-                restore.operation,
-                failure,
-            )?);
-        }
+        Err(failure) => return Err(settle_own(core, row, restore.operation, failure)?),
     };
+    let target = core.run_target(
+        sandbox,
+        row.record.tenancy,
+        restore.execution,
+        live.backend_id,
+        live.generation,
+    );
+    if let Err(error) = resume_mounts::set_up(
+        core,
+        row,
+        &operation_id,
+        &target,
+        &live.vm,
+        Resumed::Restored,
+    ) {
+        let failure = end_after_failure(core, operation_id, live, error);
+        return Err(settle_own(core, row, restore.operation, failure)?);
+    }
     timeline.lap(crate::metrics::PhaseLabel::CreateGuestSetup);
     let committed = commit_restored(core, row, restore.operation, restore.execution, live);
     timeline.lap(crate::metrics::PhaseLabel::RunningCommit);
     committed
 }
 
-/// The `running` commit of a restored run, with its new execution, and the handle filed.
+/// Settles a restore of the row's own checkpoint that failed: one whose VM ended gives back what
+/// it took for its guest first, and its failure is one with no effect, whichever step it was.
+fn settle_own<D: Driver + 'static>(
+    core: &Core<D>,
+    row: &Arc<SandboxEntry>,
+    operation: &OperationDraft,
+    failure: RestoreFailure<D::Vm>,
+) -> Result<EngineError> {
+    let failure = match failure {
+        RestoreFailure::NotStarted(error) => {
+            resume_mounts::give_back(core, row.sandbox_id, &operation.operation_id);
+            RestoreFailure::NotStarted(error.with_nothing_left())
+        }
+        in_doubt => in_doubt,
+    };
+    settle_failed_restore(core, row, operation, failure)
+}
+
+/// The `running` commit of a restored run whose guest has its mounts, with its new execution and
+/// its SDK daemon, and the handle filed.
 pub(crate) fn commit_restored<D: Driver + 'static>(
     core: &Core<D>,
     row: &Arc<SandboxEntry>,
@@ -589,8 +608,6 @@ pub(crate) fn commit_restored<D: Driver + 'static>(
     execution: ExecutionId,
     live: LiveVm<D::Vm>,
 ) -> Result<Arc<SandboxEntry>> {
-    // The live filesystems its capture detached: the restored VM holds none of their devices,
-    // so each is attached and the guest mounts it again.
     let target = core.run_target(
         row.sandbox_id,
         row.record.tenancy,
@@ -598,17 +615,6 @@ pub(crate) fn commit_restored<D: Driver + 'static>(
         live.backend_id,
         live.generation,
     );
-    if let Err(error) = crate::entry::capture_mounts::attach_filesystems(
-        core,
-        &target,
-        &live.vm,
-        &operation.operation_id,
-    ) {
-        tracing::error!(sandbox = %row.sandbox_id, %error, "a restored guest's live filesystems were not attached");
-    }
-    // Then each scratch disk, from the restored VM's drive: fresh over its base where the
-    // capture dropped it.
-    crate::entry::capture_mounts::mount_restored_scratch(core, &target, &live.vm);
     let snapshot = row.record.snapshot.as_ref();
     let memory = snapshot.map(|snapshot| MemoryStart::restored(snapshot.artifact_id));
     let envd = restored_daemon(core, row, &target);
@@ -679,31 +685,6 @@ fn commit_running<D: Driver + 'static>(
         None => running.record.memory = None,
     }
     let backend = live.backend_id;
-    let generation = live.generation;
-    // The live mounts' servers, released after the capture, are acquired again before the
-    // network, at the run's remount generation.
-    let mounted = core
-        .mounts
-        .set_up_live(
-            sandbox,
-            operation.operation_id,
-            row.record.tenancy,
-            generation,
-        )
-        .unwrap_or_else(|error| {
-            tracing::warn!(%sandbox, %error, "a restored run's live mounts were not set up");
-            crate::subsystems::MountedLive::default()
-        });
-    let forwards = (!mounted.forwards.is_empty()).then_some(mounted.forwards.as_slice());
-    if let Err(error) = crate::entry::admit::reopen_admission_with(
-        core,
-        &operation.operation_id,
-        row,
-        generation.0,
-        forwards,
-    ) {
-        tracing::warn!(%sandbox, %error, "a restored run was not admitted");
-    }
     let mut session = None;
     if let Some(brought) = envd {
         brought.run.write(&mut running.record)?;
@@ -731,31 +712,6 @@ fn commit_running<D: Driver + 'static>(
         }
     });
     crate::envd::after_running(core, &running, session);
-    if !mounted.guest.is_empty() {
-        // The guest mounts each live mount at the new generation once it runs.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let remounted = core
-            .target(&running, backend, generation)
-            .ok_or_else(|| "a running row names no execution".to_owned())
-            .and_then(|target| {
-                crate::entry::admit::await_served(core, &operation.operation_id, sandbox, deadline)
-                    .map(|()| target)
-                    .map_err(|error| error.to_string())
-            })
-            .and_then(|target| {
-                core.guest
-                    .mount_live(&target, &mounted.guest, deadline)
-                    .map_err(|error| error.to_string())
-            })
-            .and_then(|()| {
-                core.mounts
-                    .activate(sandbox)
-                    .map_err(|error| error.to_string())
-            });
-        if let Err(error) = remounted {
-            tracing::warn!(%sandbox, %error, "a restored guest did not mount its live mounts");
-        }
-    }
     Ok(running)
 }
 
@@ -802,6 +758,10 @@ pub(crate) fn settle_failed_restore<D: Driver + 'static>(
             quarantined.state = NodeState::Quarantined;
             quarantined.updated_at_ms = now;
             quarantined.record.backend_id = backend;
+            quarantined.record.end_reason = Some(format!(
+                "a restore in doubt: {}",
+                crate::error::with_causes(&error)
+            ));
             let record = failed(
                 operation,
                 Disposition::Indeterminate,

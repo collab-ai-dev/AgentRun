@@ -360,3 +360,4 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0269](feature/0269-drill-steps-wait-for-something-the-node-does-not-say.md) | feature | Drill steps wait for something the node does not say | closed | p2 | none |
 | [0270](feature/0270-the-collector-does-not-delete-yet.md) | feature | The collector's configuration refuses to delete until a cell has observed under load | open | p1 | none |
 | [0271](bug/0271-a-node-starts-on-a-filesystem-it-cannot-pause-on.md) | bug | A node starts on a filesystem without FS_IOC_FIEMAP and loses a sandbox at its pause | open | p2 | none |
+| [0272](bug/0272-a-create-from-a-disk-only-checkpoint-starts-its-application-before-its-mounts.md) | bug | A create from a disk-only checkpoint starts its application before its mounts | open | p2 | none |

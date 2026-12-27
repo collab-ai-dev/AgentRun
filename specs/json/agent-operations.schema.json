@@ -3664,6 +3664,11 @@
      "format": "int64",
      "minimum": 1
     },
+    "servers_replaced": {
+     "type": "boolean",
+     "default": false,
+     "description": "Whether other servers than those of an earlier request at this generation answer behind the mounts: the node went away between that request and the end of the resume, and took the volumes up again. A mount the agent made at this generation is then detached and mounted again, as one of an earlier generation is. Absent is false. Added in 1.4."
+    },
     "mounts": {
      "type": "array",
      "minItems": 1,

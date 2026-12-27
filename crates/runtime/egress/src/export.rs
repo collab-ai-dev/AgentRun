@@ -336,6 +336,30 @@ impl ExportTables {
         Ok(())
     }
 
+    /// Takes the table of an admission stated again: each entry the served table lacks is
+    /// added. A statement that lacks an entry of it is refused and changes nothing, since a
+    /// guest may hold that entry mounted; entries leave with their admission.
+    pub fn restate_table(
+        &mut self,
+        key: &AdmissionKey,
+        entries: &[wire::ExportEntry],
+    ) -> Result<(), String> {
+        let stated = entries
+            .iter()
+            .map(ExportEntry::of)
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(served) = self.table(key).iter().find(|held| !stated.contains(held)) {
+            return Err(format!(
+                "the statement lacks the export entry {} (`{}`), which the admission serves",
+                served.index, served.name
+            ));
+        }
+        self.check(&stated)?;
+        let key = self.current(key).clone();
+        self.tables.insert(key, stated);
+        Ok(())
+    }
+
     /// Adds entries to a served admission's table.
     pub fn add_entries(
         &mut self,

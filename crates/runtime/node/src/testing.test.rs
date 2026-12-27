@@ -1583,6 +1583,10 @@ pub struct Script {
     pub disqualify: Vec<SandboxId>,
     /// Every live mount a guest mounted: the sandbox and the mount's gateway port.
     pub mounted: Vec<(SandboxId, u16)>,
+    /// Every ask for live mounts of servers that replaced others: the sandbox and its key.
+    pub replaced: Vec<(SandboxId, String)>,
+    /// How many of the next asks for live mounts each guest fails.
+    pub fail_mounts: BTreeMap<SandboxId, u32>,
     /// Every strict unmount a guest was asked before a capture: the sandbox and the names.
     pub unmounted: Vec<(SandboxId, Vec<String>)>,
     /// Guests whose live mounts a process holds: their strict unmount refuses.
@@ -1634,6 +1638,8 @@ pub struct Script {
     pub drains: Vec<(SandboxId, Option<u64>)>,
     /// Every application a boot launched: the sandbox and its argv.
     pub launched: Vec<(SandboxId, Vec<String>)>,
+    /// How many live mounts the guests had mounted when a boot launched an application.
+    pub mounted_at_launch: Vec<(SandboxId, usize)>,
     /// The map each guest held when a boot launched its application.
     pub launch_environments: Vec<(SandboxId, BTreeMap<String, String>)>,
     /// Applications whose readiness probe never passes, by the first argument of their argv.
@@ -2176,10 +2182,32 @@ impl GuestAgent for FakeGuest {
         _deadline: Instant,
     ) -> Result<(), GuestError> {
         let mut script = self.script.lock();
+        if let Some(left) = script.fail_mounts.get_mut(&target.sandbox_id)
+            && *left > 0
+        {
+            *left -= 1;
+            return Err(GuestError::Unanswered {
+                reason: "the volume's server does not answer".to_owned(),
+            });
+        }
         for mount in mounts {
             script.mounted.push((target.sandbox_id, mount.gateway_port));
         }
         Ok(())
+    }
+
+    fn mount_live_of_new_servers(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        mounts: &[agentrun_mounts::live::GuestLiveMount],
+        deadline: Instant,
+    ) -> Result<(), GuestError> {
+        self.script
+            .lock()
+            .replaced
+            .push((target.sandbox_id, key.to_owned()));
+        self.mount_live(target, mounts, deadline)
     }
 
     fn unmount_live(
@@ -2509,6 +2537,8 @@ impl GuestAgent for FakeGuest {
             .map(|(_, _, map)| map.clone())
             .unwrap_or_default();
         script.launch_environments.push((target.sandbox_id, held));
+        let mounted = script.mounted.len();
+        script.mounted_at_launch.push((target.sandbox_id, mounted));
         script
             .applications
             .insert(target.sandbox_id, (1, "running".to_owned()));

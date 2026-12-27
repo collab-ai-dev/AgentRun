@@ -410,6 +410,10 @@ impl MountPlane for PlaneMounts {
             .map_err(BoxError::new)
     }
 
+    fn reconciled(&self) -> bool {
+        self.plane.is_reconciled()
+    }
+
     fn holders(&self) -> Vec<SandboxId> {
         self.mounted.lock().keys().copied().collect()
     }

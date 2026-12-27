@@ -1,0 +1,180 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::Path;
+use std::sync::Arc;
+
+use agentrun_error::{Disposition, ErrorExt};
+use agentrun_identity::SandboxId;
+use agentrun_net::AdmissionPhase;
+use agentrun_node_store::NodeState;
+
+use crate::PauseRequest;
+use crate::entry::admit::admission_of;
+use crate::subsystems::{PlaneMounts, TemplateHooks};
+use crate::testing::{
+    FakeFault, FakeLiveProvider, FakeNode, host_failure, live_mount, live_mounts, live_mounts_of,
+    mounted, mutation, networked, sandbox,
+};
+
+const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
+
+fn pause(filesystem_only: bool) -> PauseRequest {
+    PauseRequest {
+        mutation: mutation(),
+        filesystem_only,
+        drop_page_cache: false,
+        hook_timeout_ms: None,
+        archived: false,
+    }
+}
+
+/// A node whose live provider is `provider`, and a paused sandbox of it with one live mount.
+fn paused(dir: &Path, provider: &Arc<FakeLiveProvider>) -> (FakeNode, SandboxId, Arc<PlaneMounts>) {
+    let adapter = live_mounts_of(dir, 4, Arc::clone(provider));
+    let node = FakeNode::with_mounts(TemplateHooks::default(), adapter.clone() as _);
+    let id = sandbox();
+    let options = crate::StartOptions {
+        network: networked(DIGEST).network,
+        ..mounted(vec![live_mount("data", "/data", "vol-a")])
+    };
+    node.engine()
+        .create_with_options(node.boot_request(id), options)
+        .unwrap();
+    node.engine().pause(id, pause(false)).unwrap();
+    node.guest.script.lock().mounted.clear();
+    (node, id, adapter)
+}
+
+/// What a resume that failed leaves: the sandbox paused on its checkpoint, no VM, no server and
+/// no admission.
+fn is_paused_again(node: &FakeNode, id: SandboxId, adapter: &PlaneMounts, what: &str) {
+    let row = node.engine().get(id).unwrap();
+    assert_eq!(row.state(), NodeState::Paused, "{what}");
+    assert!(row.checkpoint().is_some(), "{what}");
+    assert!(node.host.live_of(id).is_empty(), "{what}");
+    assert!(
+        adapter.plane().ledger().attachments().unwrap().is_empty(),
+        "{what}"
+    );
+    let admission = admission_of(&node.engine().core, &id).unwrap();
+    assert!(
+        admission.is_none_or(|(phase, ..)| phase == AdmissionPhase::Retired),
+        "{what}"
+    );
+}
+
+/// A resume whose guest cannot have its volume announces nothing: whoever is at fault, the
+/// sandbox is paused again, and the next resume finds the volume.
+#[test]
+fn a_resume_whose_guest_has_not_its_volume_goes_back_to_its_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(FakeLiveProvider::default());
+    let (node, id, adapter) = paused(dir.path(), &provider);
+    type Break<'a> = &'a dyn Fn();
+    let cases: [(&str, Break<'_>, Break<'_>); 3] = [
+        (
+            "the provider fails",
+            &|| {
+                provider
+                    .failures
+                    .lock()
+                    .push_back(host_failure("the store does not answer"));
+            },
+            &|| {},
+        ),
+        (
+            "the worker does not serve",
+            &|| *node.network.unserved.lock() = Some("the group is full".to_owned()),
+            &|| *node.network.unserved.lock() = None,
+        ),
+        (
+            "the guest does not mount",
+            &|| {
+                node.guest.script.lock().fail_mounts.insert(id, 1);
+            },
+            &|| {},
+        ),
+    ];
+    for (what, break_it, mend) in cases {
+        break_it();
+        let error = node.engine().resume(id, mutation()).unwrap_err();
+        assert_eq!(error.disposition(), Disposition::NotApplied, "{what}");
+        is_paused_again(&node, id, &adapter, what);
+        assert!(node.guest.script.lock().mounted.is_empty(), "{what}");
+        mend();
+        node.engine().resume(id, mutation()).unwrap();
+        assert_eq!(
+            node.engine().get(id).unwrap().state(),
+            NodeState::Running,
+            "{what}"
+        );
+        assert_eq!(node.guest.script.lock().mounted.len(), 1, "{what}");
+        node.engine().pause(id, pause(false)).unwrap();
+        node.guest.script.lock().mounted.clear();
+    }
+}
+
+/// The same request answers the same: the failure is recorded under its operation.
+#[test]
+fn a_resume_that_failed_for_its_volume_replays_its_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(FakeLiveProvider::default());
+    let (node, id, _adapter) = paused(dir.path(), &provider);
+    provider.failures.lock().push_back(host_failure("away"));
+    let request = mutation();
+    let error = node.engine().resume(id, request).unwrap_err();
+    let replayed = node.engine().resume(id, request).unwrap_err();
+    assert_eq!(replayed.disposition(), Disposition::NotApplied);
+    assert_eq!(replayed.is_retryable(), error.is_retryable());
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Paused);
+}
+
+/// A VM that does not end after such a failure may still run: the sandbox is quarantined, and
+/// its row says why.
+#[test]
+fn a_resume_whose_vm_does_not_end_after_the_failure_is_quarantined_with_its_cause() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(FakeLiveProvider::default());
+    let (node, id, _adapter) = paused(dir.path(), &provider);
+    node.guest.script.lock().fail_mounts.insert(id, 1);
+    node.host.inject(FakeFault::KillSurvives);
+    node.engine().resume(id, mutation()).unwrap_err();
+    let row = node.engine().get(id).unwrap();
+    assert_eq!(row.state(), NodeState::Quarantined);
+    let reason = row.end_reason().unwrap();
+    assert!(reason.contains("does not answer"), "{reason}");
+}
+
+/// A boot over the checkpoint's disks gives the guest its volume before it launches the
+/// application, which finds it there.
+#[test]
+fn a_cold_boot_mounts_the_volumes_before_the_application_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = FakeNode::local_with_mounts(live_mounts(dir.path(), 4) as _);
+    let id = sandbox();
+    let options = crate::StartOptions {
+        start: Some(serde_json::json!({
+            "argv": ["server"],
+            "readiness": {
+                "probe": {"kind": "exec", "argv": ["/bin/true"]},
+                "period_ms": 100,
+                "timeout_secs": 5,
+            },
+        })),
+        ..mounted(vec![live_mount("data", "/data", "vol-a")])
+    };
+    node.engine()
+        .create_with_options(node.boot_request(id), options)
+        .unwrap();
+    node.engine().pause(id, pause(true)).unwrap();
+    let launched = {
+        let mut script = node.guest.script.lock();
+        script.mounted.clear();
+        script.launched.len()
+    };
+    node.engine().resume(id, mutation()).unwrap();
+    let script = node.guest.script.lock();
+    assert_eq!(script.launched.len(), launched + 1);
+    assert_eq!(script.mounted.len(), 1);
+    assert_eq!(script.mounted_at_launch.last(), Some(&(id, 1)));
+}

@@ -498,8 +498,9 @@ impl NetPlane {
     }
 
     /// Adds `entries` to the export table of the admission keyed `(epoch, mark)`, as the plane
-    /// restates it from now on; an entry it holds already is kept once. Sends nothing: the
-    /// caller added them to the serving worker's table itself.
+    /// restates it from now on; an entry it holds already is kept once. Sends nothing. The
+    /// caller asks the serving worker for them after this: whether or not that answer arrives,
+    /// the next statement carries them.
     pub fn add_exports(
         &self,
         epoch: u64,
