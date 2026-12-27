@@ -151,7 +151,9 @@ it. A local resume writes nothing to the control store.
 A checkpoint sealed with `resume_mode = cold_boot` (a filesystem-only pause) is booted, not
 restored: the launch is a boot whose disk is a new local writer over the checkpoint's sealed chain.
 The node checks the checkpoint's boot fingerprint against its own boot of the template, and starts
-the application from the row's boot record.
+the application from the row's boot record. Where that chain lies over a device of the remote
+process, as it does after a move or a restore of a published checkpoint, the boot opens the device
+again as a restore does; it opens no memory device, and its run's record names none.
 
 **Every connection of the guest ends with a resume**, those to other hosts and those from the ingress alike: the run has a new
 network slot. The guest is not told as it wakes. Its first write to an old connection still succeeds, because its kernel only

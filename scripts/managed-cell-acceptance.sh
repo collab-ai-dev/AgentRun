@@ -5093,6 +5093,8 @@ section_toolkits() {
   out="$(guest "${id}" 'echo changed > /opt/harness/lib/data.txt && rm /opt/harness/many/f0.txt && mkdir /opt/harness/made &&
     [ "$(cat /opt/harness/lib/data.txt)" = changed ] && [ ! -e /opt/harness/many/f0.txt ] && [ -d /opt/harness/made ] && echo taken' | tr -d '\r')"
   acc_expect "the rw mount takes a change, a deletion and a mkdir" taken "${out}"
+  # The agent runs a command as a user the image lists, and a root image may list no uid 1000.
+  guest "${id}" 'grep -q "^[^:]*:[^:]*:1000:" /etc/passwd || echo "drill:x:1000:1000::/:/bin/sh" >> /etc/passwd' > /dev/null
   out="$(guest_as "${id}" 1000 'touch /opt/harness/by-user && stat -c %u /opt/harness/by-user' | tr -d '\r')"
   acc_expect "uid 1000 creates a file at the rw mount's top" 1000 "${out}"
 

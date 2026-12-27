@@ -1079,6 +1079,30 @@ acc_kill_on_scratch() {
   (( ${#left[@]} == 0 )) || acc_fail "processes on the scratch outlived SIGKILL: ${left[*]}"
 }
 
+# Ends the mount servers of the nodes on the scratch: each outlives its node by design and holds its
+# directory. The node's own record names one by its pid and its start time, so a pid that another
+# process has since is left alone.
+_acc_end_mount_servers() {
+  local record pid started stat
+  local -a found=() left=() fields=()
+  while IFS= read -r record; do
+    pid="$(sed -nE 's/^[[:space:]]*"pid": *([0-9]+),?$/\1/p' "${record}")"
+    started="$(sed -nE 's/^[[:space:]]*"start_time": *([0-9]+),?$/\1/p' "${record}")"
+    [[ -n "${pid}" && -n "${started}" ]] || continue
+    stat="$(cat "/proc/${pid}/stat" 2>/dev/null)" || continue
+    # The fields after the command's name, which may hold spaces: the start time is the 22nd of all.
+    read -r -a fields <<< "${stat##*) }"
+    [[ "${fields[19]:-}" == "${started}" ]] && found+=("${pid}")
+  done < <(find "${ACC_SCRATCH_MOUNT}" -xdev -path '*/mount-server/daemon.json' -type f 2>/dev/null)
+  (( ${#found[@]} > 0 )) || return 0
+  acc_note "${#found[@]} mount server(s) still run from the scratch: ${found[*]}; ending them"
+  mapfile -t left < <(_acc_signal_wait TERM 10 "${found[@]}")
+  if (( ${#left[@]} > 0 )); then
+    mapfile -t left < <(_acc_signal_wait KILL 10 "${left[@]}")
+  fi
+  (( ${#left[@]} == 0 )) || acc_fail "mount servers on the scratch outlived SIGKILL: ${left[*]}"
+}
+
 # Ends every process this run recorded a pid file for that still runs, and takes its units off.
 _acc_end_recorded() {
   [[ -d "${ACC_RUN_DIR:-}" ]] || return 0
@@ -1129,7 +1153,7 @@ acc_stop_egress_workers() {
 }
 
 # acc_scratch_destroy <vmm-binary> [helper...]: kills what is left on the scratch (VMMs and
-# helpers naming it, and every process this run recorded), stops this run's egress worker units,
+# helpers naming it, the nodes' mount servers, and every process this run recorded), stops this run's egress worker units,
 # undoes this run's binds, then unmounts; a busy mount fails the run and is left mounted rather
 # than detached lazily. The image is removed once unmounted.
 acc_scratch_destroy() {
@@ -1139,6 +1163,7 @@ acc_scratch_destroy() {
     return 0
   fi
   acc_kill_on_scratch "$@"
+  _acc_end_mount_servers
   _acc_end_recorded
   acc_stop_egress_workers
   local index

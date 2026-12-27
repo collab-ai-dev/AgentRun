@@ -137,10 +137,6 @@ document and where its objects are; the launch planner is told the realizations 
 layout opens the backing, stands the writer over the device and records the served closure; and startup builds, the settle of a
 served disk, publication and adoption take a boot's served root as they take a restore's.
 
-A cold boot over a served disk is the same gap from the other side: a checkpoint of the disks alone, taken of a guest whose disk is
-still served, names layers a cold boot opens no device of. **Meanwhile**: that resume is refused, and the checkpoint resumes once
-its disk is laid out.
-
 ### A sentry start of a node-configured template
 
 [sentry/integration.md](../sentry/integration.md#the-node) checks the backend, the guest and the tools pairing at create. **Meanwhile**: a
