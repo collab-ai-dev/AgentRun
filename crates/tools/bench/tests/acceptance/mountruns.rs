@@ -116,6 +116,19 @@ fn holds_all(store: &FakeS3, key: &str, size: usize) -> Outcome {
     Ok(())
 }
 
+/// Reads `file` of the mount at `at` from the start in pieces of 64 KiB, three times and nothing of
+/// it cached in the guest, under a read-ahead window of `kib` (0: the window the mount has), and
+/// says how long that took and how many calls it was.
+fn read_through(at: &str, file: &str, kib: u32) -> String {
+    format!(
+        "w=/sys/class/bdi/$(awk '$5 == \"{at}\" {{d=$3}} END {{print d}}' /proc/self/mountinfo)/read_ahead_kb; h=$(cat $w); [ {kib} = 0 ] || echo {kib} > $w; \
+         reads() {{ sed -n '\\| {at} |,/^device/p' /proc/self/mountstats | awk '$1 == \"READ:\" {{print $2; exit}}'; }}; \
+         echo $(cat $w) KiB; b=$(reads); \
+         for i in 1 2 3; do echo 3 > /proc/sys/vm/drop_caches; s=$(date +%s%N); dd if={at}/{file} of=/dev/null bs=64k 2>/dev/null; \
+         echo $(( ($(date +%s%N) - s) / 1000000 )) ms; done; echo $(( $(reads) - b )) calls; echo $h > $w"
+    )
+}
+
 async fn resume(client: &Client, id: &SandboxId) -> Outcome {
     let resumed = client
         .resume_sandbox(id, &model(json!({}))?)
@@ -206,6 +219,10 @@ pub fn mapped_pages() -> Outcome {
             ensure!(on > at, "{name}: the writer stands at {at} after the resume");
         }
         sh(&client, &id, "kill $(cat /tmp/writer.pid); sync").await?;
+        for kib in [0, 128, 512, 1024, 4096] {
+            let (_, said) = sh(&client, &id, &read_through("/mnt/work", "large.bin", kib)).await?;
+            println!("read-ahead of {}", said.trim().replace('\n', ", "));
+        }
         let at = written(&client, &id).await?;
         client.delete_sandbox(&id).await.ctx("the kill")?;
         server.until_sessions(0, Duration::from_secs(15))?;

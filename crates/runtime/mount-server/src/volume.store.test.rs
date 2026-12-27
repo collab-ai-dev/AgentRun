@@ -1,0 +1,165 @@
+//! A volume over a real S3 server, which the caller starts: what it signs, how it pages, tags and
+//! judges a condition is its own, and the other tests' store is this crate's.
+
+use super::*;
+
+fn real(name: &str) -> String {
+    let name = format!("AGENTRUN_TEST_S3_{name}");
+    std::env::var(&name).unwrap_or_else(|_| panic!("{name} is not set"))
+}
+
+fn real_store() -> Store {
+    let spec = StoreSpec {
+        endpoint: real("ENDPOINT"),
+        region: None,
+        product: None,
+        bucket: real("BUCKET"),
+        prefix: "team/".into(),
+    };
+    let credential = format!(
+        "access_key_id={}\nsecret_access_key={}\n",
+        real("ACCESS_KEY"),
+        real("SECRET_KEY")
+    );
+    Store::open(&spec, Some(&Secret::new(credential))).unwrap()
+}
+
+/// A server of the volume, with a cache of its own.
+async fn server(dir: &tempfile::TempDir, session: &str) -> Volume {
+    let settings = VolumeSettings {
+        boot: "boot-1".into(),
+        cookie: Some(1),
+        fsid: 9,
+        session: session.into(),
+        keep_free_bytes: Some(0),
+        uploads: Arc::new(Semaphore::new(16)),
+        ..VolumeSettings::new(dir.path().join(session), dir.path().join("lost"))
+    };
+    Volume::open(real_store(), settings).await.unwrap().0
+}
+
+async fn put(volume: &Volume, dir: u64, name: &str, bytes: &[u8]) -> u64 {
+    let how = CreateHow::Unchecked(cut_to(0));
+    let id = volume.create(dir, name, how, ROOT_CALLER).await.unwrap();
+    for (at, piece) in bytes.chunks(1 << 20).enumerate() {
+        volume.write(id, (at as u64) << 20, piece).await.unwrap();
+    }
+    id
+}
+
+async fn stored(volume: &Volume) {
+    let flushed = volume.flush(true).await;
+    assert_eq!(flushed.owed, 0, "the store took everything");
+}
+
+fn names(volume: &Volume, dir: u64) -> BTreeSet<String> {
+    let (entries, eof) = volume.read_dir(dir, 2, usize::MAX).unwrap();
+    assert!(eof);
+    entries.into_iter().map(|entry| entry.name).collect()
+}
+
+#[tokio::test]
+#[ignore = "needs an S3 server and an empty bucket of it, named by AGENTRUN_TEST_S3_ENDPOINT, _BUCKET, _ACCESS_KEY and _SECRET_KEY"]
+async fn a_real_store_gives_back_what_two_servers_wrote() {
+    // More than one page of a listing, and more than one part of an upload.
+    const MANY: usize = 1_100;
+    const LARGE: usize = 20 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    let one = server(&dir, "one").await;
+    assert!(names(&one, ROOT).is_empty(), "the bucket is not empty");
+    let many = one.mkdir(ROOT, "many", set(), ROOT_CALLER).unwrap();
+    for at in 0..MANY {
+        put(&one, many, &format!("f{at:04}"), at.to_string().as_bytes()).await;
+    }
+    let large: Vec<u8> = (0..LARGE as u32 / 4)
+        .flat_map(|word| word.wrapping_mul(0x9e37_79b9).to_le_bytes())
+        .collect();
+    put(&one, ROOT, "large.bin", &large).await;
+    one.mkdir(ROOT, "empty", set(), ROOT_CALLER).unwrap();
+    // Names that a signature must spell as the store does.
+    let odd = ["ä b+c%2F&=.txt", "'(q)*~!$,;:@", "nul\u{1}l?#[x]"];
+    for name in odd {
+        put(&one, ROOT, name, name.as_bytes()).await;
+    }
+    stored(&one).await;
+    assert_eq!(
+        one.refresh().await.unwrap(),
+        0,
+        "its own uploads are no news"
+    );
+
+    let two = server(&dir, "two").await;
+    assert_eq!(names(&two, path(&two, "many").unwrap()).len(), MANY);
+    assert_eq!(names(&two, ROOT), names(&one, ROOT));
+    for at in [0, 999, MANY - 1] {
+        let id = path(&two, &format!("many/f{at:04}")).unwrap();
+        assert_eq!(read_all(&two, id).await, at.to_string().as_bytes());
+    }
+    for name in odd {
+        let id = two.lookup(ROOT, name).unwrap();
+        assert_eq!(read_all(&two, id).await, name.as_bytes(), "{name}");
+    }
+    let id = path(&two, "large.bin").unwrap();
+    for offset in [0, 9 << 20, LARGE - 4_096] {
+        let (read, _) = two.read(id, offset as u64, 4_096).await.unwrap();
+        assert_eq!(read, large[offset..offset + 4_096]);
+    }
+
+    // A rename, a cut and a removal, as another server sees them.
+    one.rename(ROOT, "large.bin", many, "moved.bin")
+        .await
+        .unwrap();
+    let moved = path(&one, "many/moved.bin").unwrap();
+    one.set_attributes(moved, cut_to(5 << 20), None)
+        .await
+        .unwrap();
+    one.remove(many, "f0000").unwrap();
+    one.rmdir(ROOT, "empty").unwrap();
+    stored(&one).await;
+    two.refresh().await.unwrap();
+    assert_eq!(path(&two, "large.bin"), Err(Status::NoEnt));
+    assert_eq!(path(&two, "empty"), Err(Status::NoEnt));
+    assert_eq!(path(&two, "many/f0000"), Err(Status::NoEnt));
+    let moved = path(&two, "many/moved.bin").unwrap();
+    assert_eq!(two.attributes(moved).unwrap().size, 5 << 20);
+    let (read, _) = two.read(moved, 4 << 20, 4_096).await.unwrap();
+    assert_eq!(read, large[4 << 20..(4 << 20) + 4_096]);
+
+    // Both change one file: the store's version stays, and the later one is beside it.
+    let theirs = path(&two, "many/f0001").unwrap();
+    put(&one, many, "f0001", b"first").await;
+    stored(&one).await;
+    two.write(theirs, 0, b"second").await.unwrap();
+    stored(&two).await;
+    assert_eq!(two.conflicts(), 1, "the store judges a condition");
+    one.refresh().await.unwrap();
+    let kept = path(&one, "many/f0001").unwrap();
+    assert_eq!(read_all(&one, kept).await, b"first");
+    let beside = path(&one, "many/f0001.conflict-two").unwrap();
+    assert_eq!(read_all(&one, beside).await, b"second");
+
+    // A removal by a server that never saw the newer version leaves it.
+    put(&two, path(&two, "many").unwrap(), "f0002", b"newer").await;
+    stored(&two).await;
+    one.remove(many, "f0002").unwrap();
+    stored(&one).await;
+    let after = server(&dir, "after").await;
+    let left = path(&after, "many/f0002");
+    println!(
+        "a removal of a file that another server changed since leaves it: {}",
+        left.is_ok()
+    );
+
+    // The bucket is as it was found.
+    let many = path(&after, "many").unwrap();
+    for name in names(&after, many) {
+        after.remove(many, &name).unwrap();
+    }
+    after.rmdir(ROOT, "many").unwrap();
+    for name in names(&after, ROOT) {
+        after.remove(ROOT, &name).unwrap();
+    }
+    stored(&after).await;
+    let last = server(&dir, "last").await;
+    assert!(names(&last, ROOT).is_empty(), "{:?}", names(&last, ROOT));
+}

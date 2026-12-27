@@ -130,7 +130,10 @@ async fn publish(client: &Client, url: &str, format: &str) -> Result<String, Str
             Some("building") if Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            _ => return Err(format!("{url} ends as {read}")),
+            _ => {
+                let operation = client.get_operation(&accepted.operation.operation_id).await;
+                return Err(format!("{url} ends as {read}: {operation:?}"));
+            }
         }
     }
 }

@@ -10,6 +10,9 @@ use crate::fake_s3::{Failure, FakeS3};
 use crate::journal::FILE as JOURNAL;
 use crate::protocol::{Secret, StoreSpec};
 
+#[path = "volume.store.test.rs"]
+mod store;
+
 const ROOT_CALLER: Caller = Caller { uid: 0, gid: 0 };
 
 impl Volume {
