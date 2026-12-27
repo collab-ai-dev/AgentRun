@@ -1655,6 +1655,8 @@ pub struct Script {
     pub launched: Vec<(SandboxId, Vec<String>)>,
     /// How many live mounts the guests had mounted when a boot launched an application.
     pub mounted_at_launch: Vec<(SandboxId, usize)>,
+    /// How many toolkit mounts the guests had when a boot launched an application.
+    pub toolkits_at_launch: Vec<(SandboxId, usize)>,
     /// The map each guest held when a boot launched its application.
     pub launch_environments: Vec<(SandboxId, BTreeMap<String, String>)>,
     /// Applications whose readiness probe never passes, by the first argument of their argv.
@@ -2554,6 +2556,10 @@ impl GuestAgent for FakeGuest {
         script.launch_environments.push((target.sandbox_id, held));
         let mounted = script.mounted.len();
         script.mounted_at_launch.push((target.sandbox_id, mounted));
+        let toolkits = script.toolkits.len();
+        script
+            .toolkits_at_launch
+            .push((target.sandbox_id, toolkits));
         script
             .applications
             .insert(target.sandbox_id, (1, "running".to_owned()));

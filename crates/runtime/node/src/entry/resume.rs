@@ -513,7 +513,6 @@ pub(crate) fn restore_own<D: Driver + 'static>(
             directory: &restore.directory,
             execution: restore.execution,
             deadline: restore.deadline,
-            brings_daemon: true,
         };
         // The application a boot launches finds its volumes there.
         let set_up = |target: &GuestTarget, vm: &D::Vm| {

@@ -204,7 +204,7 @@ What a crash or a lost answer leaves is found by the next resume, at any replica
 | 3 | **Take the restore on**, in one transaction of the sandbox's shard that reads its row, the last attempt and the restore refusals, and writes the attempt (`restore_attempts`: the tenancy and the request's semantic digest). A refused tenancy, a passed lease or a live run of a lower tenancy is recorded `failed` with no other effect | A failed attempt answers every later delivery at its tenancy with its recorded end |
 | 4 | Resolve the checkpoint (a kept copy of this artifact before the origin), fetch its closure, plan the restore. A cancel is seen between objects and ends the remote process's fetch | The attempt is recorded `failed`. One refused as `artifact_unavailable`, retryably (it waits for an image this node builds), is forgotten instead: its caller asks again at the same tenancy |
 | 5 | Write a `restoring` row at the given tenancy; the attempt's record goes in the same transaction | — |
-| 6 | Restore the VM; wait for the guest, bounded by the request | After the VM may exist: end the VM and record the attempt `failed`; an unprovable end quarantines the row and the attempt stays in doubt |
+| 6 | Restore the VM; wait for the guest, bounded by the request; give it its scratch disks, live mounts, toolkits and environment. A checkpoint of the disks alone is booted: its guest gets all of that, and the hooks of its boot record, before it starts the record's application | After the VM may exist: end the VM and record the attempt `failed`; an unprovable end quarantines the row and the attempt stays in doubt |
 | 7 | **Commit `running`**, the network active and an adopted kept copy, in one transaction. The execution is the derived execution of the attempt. | Recovery settles |
 
 **Admission of the restore**, after the journal, in this order:
@@ -219,8 +219,9 @@ could outlive the refusal kept for it; the same bound is the `keep_until` of eve
 
 4. The template must be registered on the node already; nothing is pulled (`infeasible`, the template as subject).
 
-5. `restart_application: true` needs a guest profile that allows a template start; every live mount must be a provider's
-volume.
+5. `restart_application: true` needs a guest profile that allows a template start, and of a checkpoint of the disks alone a
+boot record that holds an application (`invalid` otherwise): its boot's own launch is the restart. Every live mount must be a
+provider's volume.
 
 6. The restore's own deadline is `now + min(lifecycle.max_create_budget_secs, lease end - now)`.
 

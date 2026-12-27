@@ -1,7 +1,8 @@
-//! further.10-live-mounts and r2.warm-stock.live-mounts: an S3 prefix a provider serves over
-//! NFSv3 from the node's own mount server. The provider's mount limit holds, the mount's options
-//! are right, the credential never reaches the guest, pause and resume detach and remount it,
-//! a kill cleans it up, and running warm stock serves a take with one through a cell.
+//! further.10-live-mounts, r2.warm-stock.live-mounts and r2.archive.disks-live-mounts: an S3
+//! prefix a provider serves over NFSv3 from the node's own mount server. The provider's mount
+//! limit holds, the mount's options are right, the credential never reaches the guest, pause and
+//! resume detach and remount it, a kill cleans it up, running warm stock serves a take with one
+//! through a cell, and a guest booted over archived disks has it before its application starts.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -523,6 +524,90 @@ pub fn warm_take() -> Outcome {
         until_stored(&store, "runs/warm/warm.txt", "warm", UPLOAD_BOUND)?;
         no_secret(&client, &id).await?;
         client.delete_sandbox(&id).await.ctx("end the take")?;
+        server.until_sessions(0, Duration::from_secs(15))
+    })
+}
+
+/// A template whose application writes, each time it starts, whether its live mount is there.
+const WITNESSING: &str = "witnessing";
+/// Where that application writes, a line for each start.
+const STARTS: &str = "/var/lib/starts";
+
+/// r2.archive.disks-live-mounts: a sandbox archived by its disks alone is booted at its resume,
+/// and its application starts once its live mount is there.
+pub fn archived_disks() -> Outcome {
+    crate::real::needs_real(
+        "a live mount is an NFS mount a real guest makes from the node's mount server",
+    )?;
+    crate::real::refused_on(
+        &[crate::real::Backend::CloudHypervisor],
+        "the live mount's guest transport is Firecracker's",
+    )?;
+    let store = FakeS3::start(BUCKET, ACCESS_KEY);
+    let dir = crate::node::short_dir("lm")?;
+    let creds = dir.path().join("credentials");
+    let cell = Cell::new(&CellSetup {
+        nodes: 1,
+        replicas: 1,
+        node: mount_lines(&creds, &store)?,
+        ..CellSetup::default()
+    })?;
+    let tenant = cell.tenant.ok_or("no tenant")?;
+    credentials(&creds, tenant.as_str(), &store)?;
+    let server = MountServer::of(&cell.nodes[0]);
+    let start = json!({
+        "argv": ["/bin/sh", "-c", format!(
+            "if grep -q ' /mnt/work nfs' /proc/mounts; then echo mounted; else echo bare; fi \
+             >> {STARTS}; exec sleep 2147483647"
+        )],
+        "env": {},
+        "readiness": {
+            "probe": {"kind": "exec", "argv": ["test", "-s", STARTS]},
+            "period_ms": 100, "timeout_secs": 30
+        },
+        "envd": false
+    });
+    cell.register_root_template(WITNESSING, &crate::real::kit()?.root_manifest, Some(start))?;
+    let client = cell.client(0)?;
+    cell.block_on(async {
+        let mut request = create_request(
+            vec![provider_mount("work", "/mnt/work", "exclusive", None)],
+            "detach_on_pause",
+        );
+        request["source"]["template"] = json!(format!("{}/{WITNESSING}", tenant.as_str()));
+        let id = create(&client, request).await?;
+        let (_, first) = sh(&client, &id, &format!("cat {STARTS}")).await?;
+        ensure!(
+            first == "mounted\n",
+            "the boot's application found {first:?}"
+        );
+        sh(&client, &id, "echo kept > /mnt/work/kept.txt && sync").await?;
+
+        let request = json!({"kind": "filesystem_only", "retention": "archived"});
+        client
+            .pause_sandbox(&id, &model(request)?)
+            .await
+            .ctx("an archived pause of the disks")?;
+        crate::steps::until_archived(&client, &id, Duration::from_secs(120)).await?;
+        server.until_sessions(0, Duration::from_secs(15))?;
+
+        let resumed = client
+            .resume_sandbox(&id, &model(json!({}))?)
+            .await
+            .ctx("the archived resume")?;
+        ensure!(
+            state(&resumed) == "running",
+            "the archived resume answers `{}`",
+            state(&resumed)
+        );
+        let (_, starts) = sh(&client, &id, &format!("cat {STARTS}")).await?;
+        ensure!(
+            starts == "mounted\nmounted\n",
+            "the applications of the boot and of the resume found {starts:?}"
+        );
+        let (_, kept) = sh(&client, &id, "cat /mnt/work/kept.txt").await?;
+        ensure!(kept == "kept\n", "the resumed guest reads {kept:?}");
+        client.delete_sandbox(&id).await.ctx("the kill")?;
         server.until_sessions(0, Duration::from_secs(15))
     })
 }
