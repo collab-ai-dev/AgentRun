@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 use agentrun_network_policy::Cidr;
@@ -135,9 +135,6 @@ fn a_restart_holds_recorded_generations_first() {
     let later: Vec<u32> = (0..4).map(|_| ipam.allocate(now).unwrap().subnet).collect();
     assert_eq!(later, vec![12, 13, 14, 15]);
     assert!(ipam.held_zones().any(|zone| zone.get() == 9));
-    let addresses = ipam.held_addresses();
-    assert!(addresses.contains(&IpAddr::V4(Ipv4Addr::new(10, 240, 0, 11))));
-    assert_eq!(addresses.len(), 2 * 11);
 }
 
 #[test]
@@ -196,7 +193,7 @@ fn a_generation_that_fails_alone_is_set_apart_and_comes_back_when_a_sweep_goes_t
     let pass = ipam.apart_pass(later).unwrap();
     assert_eq!(pass.generations(), [batch[1]]);
     // It is kept as long as one of its objects is.
-    let kept = BTreeSet::from([Remnant::Source(IpAddr::V4(batch[1].transit_v4.unwrap()))]);
+    let kept = BTreeSet::from([batch[1].zone.get()]);
     assert_eq!(ipam.apart_ended(&kept, later), 0);
     assert!(ipam.apart_pass(later).is_none());
     assert!(ipam.held_zones().any(|zone| zone == batch[1].zone));
@@ -210,50 +207,27 @@ fn a_generation_that_fails_alone_is_set_apart_and_comes_back_when_a_sweep_goes_t
 }
 
 #[test]
-fn what_the_purge_could_not_delete_holds_back_its_zone_or_its_subnet_alone() {
+fn what_the_purge_could_not_delete_holds_back_its_zone_alone() {
     let mut ipam = Ipam::new(&settings("10.240.0.0/28", "fd42::/48", 1)).unwrap();
     let now = Instant::now();
     let held = ipam.hold(Zone::new(9).unwrap(), 5).unwrap();
-    assert!(ipam.hold_back(Remnant::Zone(1), now));
-    assert!(!ipam.hold_back(Remnant::Zone(1), now), "once");
-    assert!(ipam.hold_back(Remnant::Source("10.240.0.7".parse().unwrap()), now));
-    // Another object of the same subnet, a held generation's, one no generation is given, and
-    // one outside the pools.
-    for (address, held) in [
-        ("fd42::d", false),
-        ("10.240.0.11", false),
-        ("10.240.0.6", false),
-        ("10.240.0.1", false),
-        ("192.168.1.1", false),
-        ("fd42::5", true),
-    ] {
-        let remnant = Remnant::Source(address.parse().unwrap());
-        assert_eq!(ipam.hold_back(remnant, now), held, "{address}");
-    }
-    assert_eq!(ipam.set_apart(), 3);
-    let counts = ipam.counts();
-    assert_eq!((counts.live, counts.sweeping, counts.free), (1, 2, 4));
-    let given: Vec<_> = (0..4).map(|_| ipam.allocate(now).unwrap()).collect();
-    let subnets: Vec<u32> = given.iter().map(|g| g.subnet).collect();
-    assert!(!subnets.contains(&1) && !subnets.contains(&3) && !subnets.contains(&held.subnet));
+    assert!(ipam.hold_back(1, now));
+    assert!(!ipam.hold_back(1, now), "once");
+    assert!(!ipam.hold_back(0, now), "no guest's");
+    assert!(
+        !ipam.hold_back(held.zone.get(), now),
+        "a generation holds it"
+    );
+    assert_eq!(ipam.set_apart(), 1);
+    let given: Vec<_> = (0..6).map(|_| ipam.allocate(now).unwrap()).collect();
     assert!(given.iter().all(|g| g.zone.get() != 1));
-    assert!(ipam.allocate(now).is_err());
     let later = now + SWEEP_APART;
     let pass = ipam.apart_pass(later).unwrap();
     assert!(pass.generations().is_empty() && !pass.is_empty());
-    assert_eq!(pass.remnants().count(), 1 + 2 * 2);
-    // The kernel lets go of one of them, then of all.
-    let kept = BTreeSet::from([
-        Remnant::Zone(1),
-        Remnant::Source("10.240.0.7".parse().unwrap()),
-    ]);
-    assert_eq!(ipam.apart_ended(&kept, later), 1);
+    assert_eq!(pass.zones().collect::<Vec<_>>(), [1]);
+    // The kernel keeps it, then lets it go.
+    assert_eq!(ipam.apart_ended(&BTreeSet::from([1]), later), 0);
     let last = later + SWEEP_APART;
-    assert_eq!(ipam.apart_ended(&BTreeSet::new(), last), 2);
-    let cooled = last + Duration::from_secs(30);
-    let mut back: Vec<u32> = (0..2)
-        .map(|_| ipam.allocate(cooled).unwrap().subnet)
-        .collect();
-    back.sort_unstable();
-    assert_eq!(back, [1, 3]);
+    assert_eq!(ipam.apart_ended(&BTreeSet::new(), last), 1);
+    assert!(!ipam.held_zones().any(|zone| zone.get() == 1));
 }

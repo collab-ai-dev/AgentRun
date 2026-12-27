@@ -4,11 +4,11 @@
 
 use std::net::IpAddr;
 
-use agentrun_network_policy::{Cidr, Family, PortRange};
+use agentrun_network_policy::{Cidr, Family};
 
 use crate::deny::AddressRange;
 use crate::nft::expr::{
-    CT_ORIGINAL, CmpOp, CtKey, Expr, MetaKey, PayloadBase, REG_1, REG_VERDICT, Reg, SetRef, Verdict,
+    CT_ORIGINAL, CmpOp, CtKey, Expr, MetaKey, PayloadBase, REG_1, SetRef, Verdict,
 };
 use crate::nft::model::{AnonymousSet, DataType, Item, Rule};
 
@@ -68,15 +68,13 @@ pub fn family_keyword(family: Family) -> &'static str {
     }
 }
 
-/// Where a destination address is read from.
+/// Which address of a packet a match reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddressSource {
     /// The packet's source address.
     PacketSource,
     /// The packet's destination address.
     PacketDestination,
-    /// The connection's original destination.
-    CtOriginalDestination,
 }
 
 /// A rule under construction.
@@ -313,27 +311,6 @@ impl RuleBuilder {
             .cmp(CmpOp::Eq, vec![direction])
     }
 
-    /// `ct mark & <bit> != 0` (or `== 0`).
-    pub fn ct_mark_bit(self, bit: u32, set: bool) -> Self {
-        let op = if set { CmpOp::Neq } else { CmpOp::Eq };
-        self.word(format!(
-            "ct mark & {bit:#010x} {} 0x00000000",
-            if set { "!=" } else { "==" }
-        ))
-        .expr(Expr::Ct {
-            key: CtKey::Mark,
-            direction: None,
-            dreg: REG_1,
-        })
-        .expr(Expr::Bitwise {
-            sreg: REG_1,
-            dreg: REG_1,
-            mask: bit.to_ne_bytes().to_vec(),
-            xor: vec![0; 4],
-        })
-        .cmp(op, vec![0; 4])
-    }
-
     /// `ct mark <value>`.
     pub fn ct_mark_is(self, mark: u32) -> Self {
         self.word(format!("ct mark {mark:#010x}"))
@@ -345,40 +322,14 @@ impl RuleBuilder {
             .cmp(CmpOp::Eq, mark.to_ne_bytes().to_vec())
     }
 
-    /// `ct original protocol <proto>`.
-    pub fn ct_original_protocol(self, proto: u8) -> Self {
-        let name = match proto {
-            PROTO_ICMPV6 => "icmpv6",
-            other => proto_name(other),
-        };
-        self.word(format!("ct original protocol {name}"))
-            .expr(Expr::Ct {
-                key: CtKey::Protocol,
-                direction: Some(CT_ORIGINAL),
-                dreg: REG_1,
-            })
-            .cmp(CmpOp::Eq, vec![proto])
-    }
-
     fn load_address(self, source: AddressSource, family: Family) -> Self {
         let len = family.address_len() as u32;
-        let expr = match source {
-            AddressSource::PacketSource | AddressSource::PacketDestination => Expr::Payload {
-                base: PayloadBase::Network,
-                offset: payload_offset(family, source == AddressSource::PacketDestination),
-                len,
-                dreg: REG_1,
-            },
-            AddressSource::CtOriginalDestination => Expr::Ct {
-                key: match family {
-                    Family::V4 => CtKey::DstIp,
-                    Family::V6 => CtKey::DstIp6,
-                },
-                direction: Some(CT_ORIGINAL),
-                dreg: REG_1,
-            },
-        };
-        self.expr(expr)
+        self.expr(Expr::Payload {
+            base: PayloadBase::Network,
+            offset: payload_offset(family, source == AddressSource::PacketDestination),
+            len,
+            dreg: REG_1,
+        })
     }
 
     fn address_text(source: AddressSource, family: Family) -> String {
@@ -386,7 +337,6 @@ impl RuleBuilder {
         match source {
             AddressSource::PacketSource => format!("{keyword} saddr"),
             AddressSource::PacketDestination => format!("{keyword} daddr"),
-            AddressSource::CtOriginalDestination => format!("ct original {keyword} daddr"),
         }
     }
 
@@ -453,26 +403,20 @@ impl RuleBuilder {
         if prefix == 0 {
             return builder;
         }
-        let ct = source == AddressSource::CtOriginalDestination;
-        // A conntrack key loads the whole address; a payload only the bytes the prefix covers.
-        let loaded = if ct { bytes.len() } else { covered };
-        let builder = if ct {
-            builder.load_address(source, family)
-        } else {
-            builder.expr(Expr::Payload {
-                base: PayloadBase::Network,
-                offset: payload_offset(family, source == AddressSource::PacketDestination),
-                // At most 16.
-                len: loaded as u32,
-                dreg: REG_1,
-            })
-        };
-        let mut mask = vec![0u8; loaded];
+        // Only the bytes the prefix covers are loaded.
+        let builder = builder.expr(Expr::Payload {
+            base: PayloadBase::Network,
+            offset: payload_offset(family, source == AddressSource::PacketDestination),
+            // At most 16.
+            len: covered as u32,
+            dreg: REG_1,
+        });
+        let mut mask = vec![0u8; covered];
         for (index, byte) in mask.iter_mut().enumerate() {
             let bits = prefix.saturating_sub(index * 8).min(8);
             *byte = if bits == 0 { 0 } else { 0xffu8 << (8 - bits) };
         }
-        let value: Vec<u8> = bytes[..loaded]
+        let value: Vec<u8> = bytes[..covered]
             .iter()
             .zip(&mask)
             .map(|(byte, mask)| byte & mask)
@@ -484,52 +428,10 @@ impl RuleBuilder {
                 sreg: REG_1,
                 dreg: REG_1,
                 mask: mask.clone(),
-                xor: vec![0; loaded],
+                xor: vec![0; covered],
             })
         };
         builder.cmp(op, value)
-    }
-
-    /// `ct original proto-dst <ports>`: a comparison for one port, an anonymous interval set
-    /// otherwise.
-    pub fn ct_original_ports(mut self, ports: &[PortRange]) -> Self {
-        let load = Expr::Ct {
-            key: CtKey::ProtoDst,
-            direction: Some(CT_ORIGINAL),
-            dreg: REG_1,
-        };
-        if let [range] = ports
-            && range.first() == range.last()
-        {
-            return self
-                .word(format!("ct original proto-dst {}", range.first()))
-                .expr(load)
-                .cmp(CmpOp::Eq, range.first().to_be_bytes().to_vec());
-        }
-        let texts: Vec<String> = ports.iter().map(port_text).collect();
-        let index = self.anonymous(AnonymousSet {
-            key: vec![DataType::InetService],
-            interval: true,
-            items: ports
-                .iter()
-                .map(|range| Item::Range {
-                    first: range.first().to_be_bytes().to_vec(),
-                    end: range
-                        .last()
-                        .checked_add(1)
-                        .map(|end| end.to_be_bytes().to_vec()),
-                    text: port_text(range),
-                })
-                .collect(),
-        });
-        self.word(format!("ct original proto-dst {{ {} }}", texts.join(", ")))
-            .expr(load)
-            .expr(Expr::Lookup {
-                set: SetRef::Anonymous(index),
-                sreg: REG_1,
-                dreg: None,
-                invert: false,
-            })
     }
 
     /// `th dport <port>`, behind a match of the protocol.
@@ -543,38 +445,6 @@ impl RuleBuilder {
         self.word(format!("th dport {port}"))
             .expr(load)
             .cmp(CmpOp::Eq, port.to_be_bytes().to_vec())
-    }
-
-    /// `<family> saddr vmap @<map>` or `daddr`.
-    pub fn address_vmap(self, source: AddressSource, family: Family, map: &str) -> Self {
-        let label = RuleBuilder::address_text(source, family);
-        self.word(format!("{label} vmap @{map}"))
-            .load_address(source, family)
-            .expr(Expr::Lookup {
-                set: SetRef::Named(map.into()),
-                sreg: REG_1,
-                dreg: Some(REG_VERDICT),
-                invert: false,
-            })
-    }
-
-    /// `<family> saddr @<set>` or `!= @<set>`.
-    pub fn address_in_set(
-        self,
-        source: AddressSource,
-        family: Family,
-        set: &str,
-        member: bool,
-    ) -> Self {
-        let label = RuleBuilder::address_text(source, family);
-        self.word(format!("{label} {}@{set}", if member { "" } else { "!= " }))
-            .load_address(source, family)
-            .expr(Expr::Lookup {
-                set: SetRef::Named(set.into()),
-                sreg: REG_1,
-                dreg: None,
-                invert: !member,
-            })
     }
 
     /// `icmp type …` or `icmpv6 type …`: a comparison for one type, an anonymous set for
@@ -618,28 +488,6 @@ impl RuleBuilder {
                 dreg: None,
                 invert: false,
             })
-    }
-
-    /// `iifname . <family> saddr != @<set>` (or a member).
-    pub fn iifname_saddr_in(self, family: Family, set: &str, member: bool) -> Self {
-        let keyword = family_keyword(family);
-        self.word(format!(
-            "iifname . {keyword} saddr {}@{set}",
-            if member { "" } else { "!= " }
-        ))
-        .load_meta(MetaKey::IifName)
-        .expr(Expr::Payload {
-            base: PayloadBase::Network,
-            offset: payload_offset(family, false),
-            len: family.address_len() as u32,
-            dreg: crate::nft::expr::reg32(4),
-        })
-        .expr(Expr::Lookup {
-            set: SetRef::Named(set.into()),
-            sreg: REG_1,
-            dreg: None,
-            invert: !member,
-        })
     }
 
     /// `<family> saddr != { a, b }` over single addresses: a comparison for one, an anonymous
@@ -781,11 +629,6 @@ impl RuleBuilder {
     pub fn load(self, expr: Expr) -> Self {
         self.expr(expr)
     }
-
-    /// The register after `n` 4-byte units of the first register.
-    pub fn reg(units: u32) -> Reg {
-        crate::nft::expr::reg32(units)
-    }
 }
 
 /// The offset of an address in its network header.
@@ -823,14 +666,6 @@ pub fn range_text(range: &AddressRange) -> String {
         [cidr] if cidr.prefix() == cidr.family().width() => cidr.network().to_string(),
         [cidr] => cidr.to_string(),
         _ => format!("{}-{}", range.first_address(), range.last_address()),
-    }
-}
-
-fn port_text(range: &PortRange) -> String {
-    if range.first() == range.last() {
-        range.first().to_string()
-    } else {
-        format!("{}-{}", range.first(), range.last())
     }
 }
 

@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::nft::expr::{Expr, NFT_OBJECT_COUNTER, Verdict, encode_value};
+use crate::nft::expr::{Expr, NFT_OBJECT_COUNTER, encode_value};
 use crate::nft::netlink::{
     Attrs, NFNL_SUBSYS_NFTABLES, NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, NLM_F_REQUEST, message,
 };
@@ -33,8 +33,6 @@ pub const MSG_DELSETELEM: u16 = 14;
 pub const MSG_NEWOBJ: u16 = 18;
 /// `NFT_MSG_GETOBJ`.
 pub const MSG_GETOBJ: u16 = 19;
-/// `NFT_MSG_DESTROYCHAIN` (Linux 6.3).
-pub const MSG_DESTROYCHAIN: u16 = 27;
 /// `NFT_MSG_DESTROYSETELEM` (Linux 6.3).
 pub const MSG_DESTROYSETELEM: u16 = 30;
 
@@ -84,7 +82,6 @@ const NFTA_SET_ELEM_DATA: u16 = 2;
 const NFTA_SET_ELEM_FLAGS: u16 = 3;
 const NFTA_SET_ELEM_USERDATA: u16 = 6;
 const NFTA_SET_ELEM_EXPR: u16 = 7;
-const NFTA_SET_ELEM_KEY_END: u16 = 10;
 
 const NFT_SET_ANONYMOUS: u32 = 0x1;
 const NFT_SET_CONSTANT: u32 = 0x2;
@@ -94,7 +91,6 @@ const NFT_SET_TIMEOUT: u32 = 0x10;
 const NFT_SET_EVAL: u32 = 0x20;
 const NFT_SET_CONCAT: u32 = 0x80;
 const NFT_SET_ELEM_INTERVAL_END: u32 = 0x1;
-const NFT_DATA_VERDICT: u32 = 0xffff_ff00;
 
 const UDATA_TABLE_COMMENT: u8 = 0;
 const UDATA_SET_KEYBYTEORDER: u8 = 0;
@@ -273,14 +269,11 @@ pub enum DataType {
     IcmpType,
     /// `icmpv6_type`: 1 byte.
     Icmpv6Type,
-    /// `verdict`, as a map's data.
-    Verdict,
 }
 
 impl DataType {
     const fn id(self) -> u32 {
         match self {
-            DataType::Verdict => 1,
             DataType::Zone => 4,
             DataType::InetProto => 12,
             DataType::IcmpType => 14,
@@ -302,7 +295,6 @@ impl DataType {
             DataType::IfName | DataType::Ipv6 => 16,
             DataType::InetService | DataType::Zone => 2,
             DataType::InetProto | DataType::IcmpType | DataType::Icmpv6Type => 1,
-            DataType::Verdict => 0,
         }
     }
 
@@ -384,15 +376,6 @@ impl Value {
     }
 }
 
-/// A map element's data.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum ElementData {
-    /// A value.
-    Value(Value),
-    /// A verdict.
-    Verdict(Verdict),
-}
-
 /// An element of a set or map.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Item {
@@ -401,7 +384,7 @@ pub enum Item {
         /// The key.
         key: Value,
         /// The data, for a map.
-        data: Option<ElementData>,
+        data: Option<Value>,
         /// A comment.
         comment: Option<String>,
     },
@@ -425,15 +408,6 @@ pub enum Item {
         /// The interval as nft writes it.
         text: String,
     },
-    /// An interval of a concatenated interval set: its first and last values, inclusive.
-    ConcatRange {
-        /// The first value.
-        first: Vec<u8>,
-        /// The last value.
-        last: Vec<u8>,
-        /// The interval as nft writes it.
-        text: String,
-    },
 }
 
 impl Item {
@@ -447,7 +421,7 @@ impl Item {
     }
 
     /// A map element.
-    pub fn entry(key: Value, data: ElementData) -> Self {
+    pub fn entry(key: Value, data: Value) -> Self {
         Item::Key {
             key,
             data: Some(data),
@@ -463,8 +437,7 @@ impl Item {
                     let _ = write!(text, " comment \"{comment}\"");
                 }
                 match data {
-                    Some(ElementData::Value(value)) => format!("{text} : {}", value.text),
-                    Some(ElementData::Verdict(verdict)) => format!("{text} : {}", verdict.text()),
+                    Some(value) => format!("{text} : {}", value.text),
                     None => text,
                 }
             }
@@ -472,7 +445,7 @@ impl Item {
                 "{} limit rate over {rate}/second burst {burst} packets",
                 key.text
             ),
-            Item::Range { text, .. } | Item::ConcatRange { text, .. } => text.clone(),
+            Item::Range { text, .. } => text.clone(),
         }
     }
 
@@ -483,18 +456,10 @@ impl Item {
                 attrs.begin(NFTA_SET_ELEM_KEY);
                 encode_value(attrs, &key.bytes);
                 attrs.end();
-                match data {
-                    Some(ElementData::Value(value)) => {
-                        attrs.begin(NFTA_SET_ELEM_DATA);
-                        encode_value(attrs, &value.bytes);
-                        attrs.end();
-                    }
-                    Some(ElementData::Verdict(verdict)) => {
-                        attrs.begin(NFTA_SET_ELEM_DATA);
-                        verdict.encode(attrs);
-                        attrs.end();
-                    }
-                    None => {}
+                if let Some(value) = data {
+                    attrs.begin(NFTA_SET_ELEM_DATA);
+                    encode_value(attrs, &value.bytes);
+                    attrs.end();
                 }
                 if let Some(comment) = comment {
                     attrs.bytes(
@@ -534,16 +499,6 @@ impl Item {
                     attrs.be32(NFTA_SET_ELEM_FLAGS, NFT_SET_ELEM_INTERVAL_END);
                     attrs.end();
                 }
-            }
-            Item::ConcatRange { first, last, .. } => {
-                attrs.begin(NFTA_LIST_ELEM);
-                attrs.begin(NFTA_SET_ELEM_KEY);
-                encode_value(attrs, first);
-                attrs.end();
-                attrs.begin(NFTA_SET_ELEM_KEY_END);
-                encode_value(attrs, last);
-                attrs.end();
-                attrs.end();
             }
         }
     }
@@ -623,13 +578,6 @@ pub enum Command {
     },
     /// `delete chain`: refused where an element or rule still jumps to it.
     DeleteChain {
-        /// The table.
-        table: TableRef,
-        /// The chain.
-        name: String,
-    },
-    /// `destroy chain`: an absent chain is no error.
-    DestroyChain {
         /// The table.
         table: TableRef,
         /// The chain.
@@ -716,9 +664,6 @@ impl Command {
             },
             Command::FlushChain { table, name } => format!("flush chain {} {name}", table.text()),
             Command::DeleteChain { table, name } => format!("delete chain {} {name}", table.text()),
-            Command::DestroyChain { table, name } => {
-                format!("destroy chain {} {name}", table.text())
-            }
             Command::AddCounter { table, name } => format!("add counter {} {name}", table.text()),
             Command::AddSet { table, set } => format!(
                 "add {} {} {} {{ {} }}",
@@ -795,16 +740,11 @@ impl Command {
                 attrs.strz(NFTA_RULE_CHAIN, name);
                 out.push(nft(MSG_DELRULE, plain, table.family, &attrs));
             }
-            Command::DeleteChain { table, name } | Command::DestroyChain { table, name } => {
+            Command::DeleteChain { table, name } => {
                 let mut attrs = Attrs::new();
                 attrs.strz(NFTA_CHAIN_TABLE, &table.name);
                 attrs.strz(NFTA_CHAIN_NAME, name);
-                let kind = if matches!(self, Command::DeleteChain { .. }) {
-                    MSG_DELCHAIN
-                } else {
-                    MSG_DESTROYCHAIN
-                };
-                out.push(nft(kind, plain, table.family, &attrs));
+                out.push(nft(MSG_DELCHAIN, plain, table.family, &attrs));
             }
             Command::AddCounter { table, name } => {
                 let mut attrs = Attrs::new();
@@ -945,12 +885,8 @@ fn encode_set(table: &TableRef, set: &SetDecl, anonymous_id: Option<u32>) -> Vec
     attrs.be32(NFTA_SET_KEY_TYPE, key_type);
     attrs.be32(NFTA_SET_KEY_LEN, key_len);
     if let Some(data) = set.data {
-        if data == DataType::Verdict {
-            attrs.be32(NFTA_SET_DATA_TYPE, NFT_DATA_VERDICT);
-        } else {
-            attrs.be32(NFTA_SET_DATA_TYPE, data.id());
-            attrs.be32(NFTA_SET_DATA_LEN, data.len());
-        }
+        attrs.be32(NFTA_SET_DATA_TYPE, data.id());
+        attrs.be32(NFTA_SET_DATA_LEN, data.len());
     }
     if let Some((_, Some(timeout_ms))) = set.dynamic {
         attrs.be64(NFTA_SET_TIMEOUT, timeout_ms);
@@ -981,9 +917,7 @@ fn encode_set(table: &TableRef, set: &SetDecl, anonymous_id: Option<u32>) -> Vec
         .first()
         .map_or(BYTEORDER_HOST, |field| field.byteorder());
     udata_u32(&mut udata, UDATA_SET_KEYBYTEORDER, key_order);
-    if let Some(data) = set.data
-        && data != DataType::Verdict
-    {
+    if let Some(data) = set.data {
         udata_u32(&mut udata, UDATA_SET_DATABYTEORDER, data.byteorder());
     }
     attrs.bytes(NFTA_SET_USERDATA, &udata);

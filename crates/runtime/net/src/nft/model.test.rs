@@ -65,7 +65,7 @@ fn statements_render_as_nft_reads_them() {
             name: "snat4".into(),
             map: true,
         })
-        .push(Command::DestroyChain {
+        .push(Command::DeleteChain {
             table: table(),
             name: "x".into(),
         });
@@ -87,7 +87,7 @@ fn statements_render_as_nft_reads_them() {
         "add element inet ar_hub guest_open { 0x00100001 }"
     );
     assert_eq!(lines[6], "flush map inet ar_hub snat4");
-    assert_eq!(lines[7], "destroy chain inet ar_hub x");
+    assert_eq!(lines[7], "delete chain inet ar_hub x");
 }
 
 #[test]
@@ -119,7 +119,7 @@ fn a_concatenated_map_declares_its_fields() {
         set: SetDecl {
             interval: true,
             ..SetDecl::set(
-                "direct_tcp4",
+                "pairs",
                 &[DataType::Ipv4, DataType::InetService],
                 "type ipv4_addr . inet_service; flags interval;",
             )
@@ -136,15 +136,15 @@ fn a_concatenated_map_declares_its_fields() {
 }
 
 #[test]
-fn a_verdict_map_element_and_a_comment_encode() {
+fn a_map_element_and_a_comment_encode() {
     let mut transaction = Transaction::new();
     transaction.push(Command::AddElements {
         table: table(),
-        set: "dispatch4".into(),
+        set: "snat4".into(),
         items: vec![
             Item::entry(
+                Value::mark(0x0010_0002),
                 Value::new([10, 240, 0, 3], "10.240.0.3"),
-                ElementData::Verdict(Verdict::Jump("f_ab".into())),
             ),
             Item::Key {
                 key: Value::mark(0x0010_0001),
@@ -155,7 +155,7 @@ fn a_verdict_map_element_and_a_comment_encode() {
     });
     assert_eq!(
         transaction.render(),
-        "add element inet ar_hub dispatch4 { 10.240.0.3 : jump f_ab, 0x00100001 comment \"2:aa:bb\" }\n"
+        "add element inet ar_hub snat4 { 0x00100002 : 10.240.0.3, 0x00100001 comment \"2:aa:bb\" }\n"
     );
     let encoded = messages(&transaction);
     assert_eq!(encoded[0].0, MSG_NEWSETELEM);

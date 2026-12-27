@@ -177,9 +177,9 @@ and lost, so that nobody tries it again without new evidence.
 
 | Optimization | Mechanism | Evidence |
 |---|---|---|
-| Slot stock; a recycle is one transaction; one sweep dump for many zones; a whole-table dump where cheaper | [node/network/topology.md](../node/network/topology.md) | M-10, M-46, M-47 |
+| Slot stock; a recycle is one transaction; one sweep dump for many zones | [node/network/topology.md](../node/network/topology.md) | M-10, M-46, M-47 |
 | Shared conntrack deletes | [node/network/topology.md](../node/network/topology.md) | M-62 |
-| Kernel gates as set elements; no chain per slot; component chains shared by digest and written once per process | [node/network/enforcement.md](../node/network/enforcement.md) | M-342 |
+| Kernel gates and bindings as set elements; no chain per slot or policy; the policy table written once, at the start | [node/network/enforcement.md](../node/network/enforcement.md) | M-342 |
 | Transactions waiting for one kept netfilter socket joined into one batch; an in-process nf_tables encoder | [node/network/enforcement.md](../node/network/enforcement.md) | M-278 |
 | A TAP's counters read by the control process from a sysfs view | [node/network/topology.md](../node/network/topology.md) | M-279 |
 | A request waits for a route on its way to running | [node/network/ingress.md](../node/network/ingress.md) | M-280 |

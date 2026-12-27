@@ -201,12 +201,11 @@ mod linux {
         ANSWER_TIMEOUT, NETFILTER_RECEIVE_BUFFER, NetNamespace, TapQueue, VNET_HEADER_BYTES,
     };
     use crate::admission::NamespaceIdentity;
-    use crate::conntrack::{IPPROTO_TCP, SockEntry, TableShape, sock_destroy_request};
+    use crate::conntrack::{IPPROTO_TCP, SockEntry, sock_destroy_request};
     use crate::error::{ChannelSnafu, NetError, Result, RtnlSnafu, SettingSnafu, SystemSnafu};
     use crate::exchange::{
         EOPNOTSUPP, NetlinkQuery, NfSocket, Socket, add_addresses, add_routes, apply_alone,
-        ignore_exists, link_named, purge_hub_conntrack, purge_root_conntrack, sweep_hub_conntrack,
-        sweep_hub_sockets, sweep_root_over,
+        ignore_exists, link_named, purge_hub_conntrack, sweep_hub_conntrack, sweep_hub_sockets,
     };
     use crate::hub::{GATEWAY_MAC, HubTables, UPLINK_HUB_MAC, UPLINK_ROOT_MAC};
     use crate::links::{DeleteLink, FwmarkRule, LinkSetup, NewDummy, NewVeth, VethPeer, no_device};
@@ -426,26 +425,14 @@ mod linux {
         NetlinkQuery::conntrack()?.conntrack_fill().map(drop)
     }
 
-    /// Reads the conntrack table's entries and buckets; `None` where either cannot be read.
-    pub fn conntrack_shape() -> (Option<u64>, Option<u64>) {
-        (
-            conntrack_entries(),
-            number_in("/proc/sys/net/netfilter/nf_conntrack_buckets"),
-        )
-    }
-
     /// The conntrack entries of the calling thread's namespace.
     pub fn conntrack_entries() -> Option<u64> {
-        number_in("/proc/sys/net/netfilter/nf_conntrack_count")
-    }
-
-    fn number_in(path: &str) -> Option<u64> {
-        std::fs::read_to_string(path)
+        std::fs::read_to_string("/proc/sys/net/netfilter/nf_conntrack_count")
             .ok()
             .and_then(|text| text.trim().parse().ok())
     }
 
-    /// The hub's part of a sweep pass, over the hub's sockets `diag` and `conntrack`: the TCP
+    /// A sweep pass, over the hub's sockets `diag` and `conntrack`: the TCP
     /// sockets on the pass's listener ports, then the conntrack entries of its zones. Answers
     /// what the kernel refused.
     pub fn sweep_hub(
@@ -519,35 +506,9 @@ mod linux {
         NetlinkQuery::over(netfilter()?).element(table, set, key)
     }
 
-    /// The root's part of a sweep pass, over the root namespace's conntrack table, beside the
-    /// `hub_entries` of the hub: the host has one hash table for every namespace.
-    pub fn sweep_root(
-        conntrack: &mut NetlinkQuery,
-        pass: &SweepPass,
-        hub_entries: u64,
-    ) -> Result<Vec<Refusal>> {
-        sweep_root_over(
-            conntrack,
-            || {
-                let (entries, buckets) = conntrack_shape();
-                TableShape {
-                    entries,
-                    others: hub_entries,
-                    buckets,
-                }
-            },
-            pass,
-        )
-    }
-
-    /// The hub's part of the purge at start, run on a hub thread.
+    /// The purge at start, run on a hub thread.
     pub fn purge_hub(purge: &Purge) -> Result<Purged> {
         purge_hub_conntrack(&mut NetlinkQuery::conntrack()?, purge)
-    }
-
-    /// The root's part of the purge at start.
-    pub fn purge_root(purge: &Purge, uplink: &[std::net::IpAddr]) -> Result<Purged> {
-        purge_root_conntrack(&mut NetlinkQuery::conntrack()?, purge, uplink)
     }
 
     /// Writes one sysctl under `/proc/sys` of the calling thread's namespace.

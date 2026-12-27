@@ -125,7 +125,7 @@ for its exit from here.
 
 7. Reap unpublished claims; hold VMMs that no row accounts for (`unaccounted`).
 
-8. Seal the native policy table; settle decoded memory images.
+8. Settle decoded memory images.
 
 9. Rebuild the launch ledger from the surviving executions.
 

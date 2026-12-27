@@ -7,7 +7,6 @@
 //! node sends itself: no slot's build, recycle, release or sweep starts a program.
 
 use std::fmt::Debug;
-use std::net::IpAddr;
 use std::os::fd::OwnedFd;
 
 use agentrun_error::BoxError;
@@ -52,12 +51,10 @@ pub trait HubKernel: Send + Sync + Debug {
     fn root(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError>;
     /// The names of the hub's links.
     fn links(&self) -> Result<Vec<IfName>, BoxError>;
-    /// Deletes the conntrack entries `purge` names, the hub's and the root's, those of the
-    /// `uplink` addresses kept. Answers how many went.
-    fn purge(&self, purge: &Purge, uplink: &[IpAddr]) -> Result<Purged, BoxError>;
-    /// Deletes what a sweep pass's generations left: the hub's sockets and conntrack entries,
-    /// then the root's conntrack entries from their transit addresses. Answers what the kernel
-    /// refused to delete; everything else of the pass is gone.
+    /// Deletes the conntrack entries `purge` names. Answers how many went.
+    fn purge(&self, purge: &Purge) -> Result<Purged, BoxError>;
+    /// Deletes what a sweep pass's generations left: the hub's sockets and conntrack entries.
+    /// Answers what the kernel refused to delete; everything else of the pass is gone.
     fn sweep(&self, pass: &SweepPass) -> Result<Vec<Refusal>, BoxError>;
     /// How full the hub's connection tracking table is and whose new flows were refused: three
     /// requests that walk no table, over a socket kept for them.
@@ -89,7 +86,6 @@ pub use linux::LinuxHub;
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::net::IpAddr;
     use std::os::fd::OwnedFd;
     use std::sync::Arc;
 
@@ -125,9 +121,8 @@ mod linux {
         policy_table: TableRef,
         /// The sockets of a trim: one dumps while the other deletes.
         trims: parking_lot::Mutex<Option<(NetlinkQuery, NetlinkQuery)>>,
-        /// The sockets of a sweep: the hub's for its connections and for its table, and the root
-        /// namespace's for its table.
-        sweeps: parking_lot::Mutex<Option<(NetlinkQuery, NetlinkQuery, NetlinkQuery)>>,
+        /// The hub's sockets of a sweep: for its connections, and for its table.
+        sweeps: parking_lot::Mutex<Option<(NetlinkQuery, NetlinkQuery)>>,
     }
 
     impl std::fmt::Debug for LinuxHub {
@@ -410,17 +405,12 @@ mod linux {
             self.link_view()?.names().map_err(boxed)
         }
 
-        fn purge(&self, purge: &Purge, uplink: &[IpAddr]) -> Result<Purged, BoxError> {
+        fn purge(&self, purge: &Purge) -> Result<Purged, BoxError> {
             let owned = purge.clone();
-            let mut purged = self
-                .threads
+            self.threads
                 .run(move || agentrun_net::sys::purge_hub(&owned))
                 .map_err(boxed)?
-                .map_err(boxed)?;
-            let root = agentrun_net::sys::purge_root(purge, uplink).map_err(boxed)?;
-            purged.deleted += root.deleted;
-            purged.refused.extend(root.refused);
-            Ok(purged)
+                .map_err(boxed)
         }
 
         fn look(&self) -> Result<HubLook, BoxError> {
@@ -460,15 +450,10 @@ mod linux {
             // create of the node for each close, a few times a second in a burst of kills.
             let make = || {
                 let diag = self.threads.run(NetlinkQuery::sock_diag).map_err(boxed)?;
-                let root = NetlinkQuery::conntrack().map_err(boxed)?;
-                Ok((diag.map_err(boxed)?, self.query()?, root))
+                Ok((diag.map_err(boxed)?, self.query()?))
             };
-            let entries = self.threads.run(agentrun_net::sys::conntrack_entries);
-            let entries = entries.map_err(boxed)?.unwrap_or(0);
-            over_kept(&self.sweeps, make, |(diag, hub, root)| {
-                let mut refused = agentrun_net::sys::sweep_hub(diag, hub, pass)?;
-                refused.extend(agentrun_net::sys::sweep_root(root, pass, entries)?);
-                Ok(refused)
+            over_kept(&self.sweeps, make, |(diag, hub)| {
+                agentrun_net::sys::sweep_hub(diag, hub, pass)
             })
         }
 

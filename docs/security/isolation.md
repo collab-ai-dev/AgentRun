@@ -20,8 +20,8 @@ front of the guest kernel; until the sentry and its patch have had a security re
 | Descriptors and environment | Standard descriptors on `/dev/null` and only what the node gives it (its slot's TAP queue, its vCPU cgroup); an empty environment |
 | Namespace | The node's one empty network namespace, never the host's and never the hub; a copy of its slot's TAP queue is its one way out; its seccomp filter allows only the TUN commands a VMM needs on that descriptor |
 | Gates | The guest's frames pass only while its generation is in the hub's `guest_open`; a socket's reply only while its mark is in `open` |
-| Anti-spoof | In the hub, a frame from a TAP carries the guest MAC and address; in the root namespace, a packet from the uplink carries a transit address the policy table binds |
-| Policy table | Forwarded packets meet the policy digest's chains; an unbound transit address meets a terminal drop |
+| Anti-spoof | In the hub, a frame from a TAP carries the guest MAC and address |
+| Policy table | Nothing is forwarded from the hub or to it, nothing of it reaches the node, and no egress worker sends to a denied address, whatever process runs and whatever a policy says |
 | Host gate | A packet with an admission mark leaves the host only while the mark is open; the network account sends nothing upstream without a mark |
 | Userspace policy | Intercepted DNS, HTTP, TLS and TCP are judged before any upstream byte |
 | cgroups | Each VMM in a leaf held to its memory and CPU |
@@ -52,7 +52,7 @@ tenant code, and with them off the switcher's return stack buffer fill does noth
 1. TCP, UDP and pings are proxied from the host namespace, and before it dials the proxy asks the kernel whether the node holds the destination and refuses if it does.
 Behind the proxy's verdict the kernel drops what it sends to the ranges of rule 3.
 
-2. The hub forwards no guest's UDP or ICMP. A packet that left it for a node address all the same would take the input hook, where the policy table's `from_jail` chain drops it
+2. The hub forwards nothing. A packet that left it for a node address all the same would take the input hook, where the policy table's `from_hub` chain drops it
 (but established or related state and IPv6 neighbour discovery).
 
 3. The deny set always holds the unspecified, loopback and link-local ranges (the metadata address among them), and the private ranges unless the operator opens a part by name

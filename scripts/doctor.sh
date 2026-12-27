@@ -296,25 +296,6 @@ if [ "${os}" = Linux ]; then
         record PASS kvm-pvm "no kvm_pvm; KVM is ${kvm_module} (meltdown: ${meltdown})"
     fi
 
-    # A forward chain of another table whose policy drops: a packet must pass every base chain of
-    # its hook, so it drops guest traffic the hub's own chains accept, unless a rule of that table
-    # admits the uplink's root end (av...) in both directions.
-    if command -v nft > /dev/null 2>&1 && nft list tables > /dev/null 2>&1; then
-        dropping=$(nft list ruleset 2>/dev/null | awk '
-            /^table / { table = $2 " " $3 }
-            /^[[:space:]]*chain / { chain = $2 }
-            /hook forward/ && /policy drop/ { if (table !~ / ar_/) drops[table] = table "/" chain }
-            /^[[:space:]]*iifname "av[^ ]*" (counter packets [0-9]+ bytes [0-9]+ )?accept/ { from[table] = 1 }
-            /^[[:space:]]*oifname "av[^ ]*" (counter packets [0-9]+ bytes [0-9]+ )?accept/ { to[table] = 1 }
-            END { for (table in drops) if (!(from[table] && to[table])) print drops[table] }
-        ' | sort | paste -sd ' ' - || true)
-        if [ -n "${dropping}" ]; then
-            record WARN foreign-forward "a forward chain of another table drops by policy: ${dropping}; guest traffic forwarded by this host stops there until it admits the uplink's root end in both directions (beside Docker: iptables -I DOCKER-USER -i av+ -j ACCEPT and iptables -I DOCKER-USER -o av+ -j ACCEPT; ip6tables for IPv6)"
-        else
-            record PASS foreign-forward "no foreign forward chain drops the uplink's traffic by policy"
-        fi
-    fi
-
     # The kernel limits agentrund --setup-host raises and keeps (its sysctl file): a node meets
     # the kernel's own below them. A warning, not a failure: the node checks what its
     # configuration needs at its start.

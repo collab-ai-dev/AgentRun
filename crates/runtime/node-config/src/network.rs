@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use agentrun_network_policy::{Cidr, Family, Nat64Prefix, overlaps};
+use agentrun_network_policy::{Cidr, Family, Nat64Prefix};
 use serde::Deserialize;
 
 use crate::values::{Check, Choice, Listen, Transport, socket_address};
@@ -119,7 +119,8 @@ pub struct NativeSettings {
     pub mtu: u32,
     /// The directory of compiled policy objects; `<system_dir>/network-policies` where unset.
     pub policy_directory: Option<PathBuf>,
-    /// Destinations reached directly, outside egress workers.
+    /// Destinations reached directly, outside the egress workers: none, for no route of the kind is
+    /// built, and a node that names one does not start.
     pub trusted_direct: Vec<String>,
     /// The hub's limits of each guest.
     pub hub: HubSettings,
@@ -396,13 +397,11 @@ impl NativeSettings {
                 check.absolute(key, path);
             }
         }
-        for destination in &self.trusted_direct {
-            if Cidr::parse(destination).is_err() {
-                check.fail(
-                    "network.native.trusted_direct",
-                    format!("{destination:?} is not a CIDR"),
-                );
-            }
+        if !self.trusted_direct.is_empty() {
+            check.fail(
+                "network.native.trusted_direct",
+                "direct routes are not available in this version",
+            );
         }
         if self.enabled {
             if self.net_uid.is_none() {
@@ -658,22 +657,8 @@ impl NetworkSettings {
                 check.absolute(key, path);
             }
         }
-        match Nat64Prefix::with_well_known(&self.nat64) {
-            Err(error) => check.fail("network.nat64", error.to_string()),
-            Ok(prefixes) => {
-                let direct = self.native.trusted_direct.iter();
-                for network in direct.filter_map(|text| Cidr::parse(text).ok()) {
-                    if prefixes
-                        .iter()
-                        .any(|prefix| overlaps(prefix.cidr(), network))
-                    {
-                        check.fail(
-                            "network.native.trusted_direct",
-                            format!("{network} overlaps a NAT64 prefix"),
-                        );
-                    }
-                }
-            }
+        if let Err(error) = Nat64Prefix::with_well_known(&self.nat64) {
+            check.fail("network.nat64", error.to_string());
         }
         if let Some(endpoint) = self.probes.ipv4_endpoint
             && !endpoint.is_ipv4()

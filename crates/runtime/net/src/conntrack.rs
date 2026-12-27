@@ -33,12 +33,9 @@ const CTA_ZONE: u16 = 18;
 const CTA_TUPLE_REPLY: u16 = 2;
 /// Inside a tuple: the zone of its direction.
 const CTA_TUPLE_ZONE: u16 = 3;
-const CTA_FILTER: u16 = 25;
 const CTA_TUPLE_IP: u16 = 1;
 const CTA_IP_V4_SRC: u16 = 1;
 const CTA_IP_V6_SRC: u16 = 3;
-const CTA_FILTER_ORIG_FLAGS: u16 = 1;
-const CTA_FILTER_FLAG_IP_SRC: u32 = 1 << 0;
 
 /// `SOCK_DIAG_BY_FAMILY`.
 pub const SOCK_DIAG_BY_FAMILY: u16 = 20;
@@ -134,24 +131,9 @@ pub fn parse_ct_stats(payload: &[u8]) -> Option<TableFill> {
     })
 }
 
-/// A conntrack dump request: the whole table of `family`, or of both with none, which costs one
-/// walk of the table as each family alone does; or only the entries whose original source is
-/// `source`.
-pub fn ct_dump_request(family: Option<Family>, source: Option<IpAddr>, sequence: u32) -> Vec<u8> {
-    let mut attrs = Attrs::new();
-    if let Some(source) = source {
-        attrs.begin(CTA_TUPLE_ORIG);
-        attrs.begin(CTA_TUPLE_IP);
-        match source {
-            IpAddr::V4(v4) => attrs.bytes(CTA_IP_V4_SRC, &v4.octets()),
-            IpAddr::V6(v6) => attrs.bytes(CTA_IP_V6_SRC, &v6.octets()),
-        };
-        attrs.end();
-        attrs.end();
-        attrs.begin(CTA_FILTER);
-        attrs.ne32(CTA_FILTER_ORIG_FLAGS, CTA_FILTER_FLAG_IP_SRC);
-        attrs.end();
-    }
+/// A conntrack dump request: the table of `family`, or of both with none, which costs one walk of
+/// the table as each family alone does.
+pub fn ct_dump_request(family: Option<Family>, sequence: u32) -> Vec<u8> {
     message(
         NFNL_SUBSYS_CTNETLINK,
         IPCTNL_MSG_CT_GET,
@@ -159,7 +141,7 @@ pub fn ct_dump_request(family: Option<Family>, source: Option<IpAddr>, sequence:
         sequence,
         family.map_or(0, family_number),
         0,
-        &attrs.into_bytes(),
+        &[],
     )
 }
 
@@ -235,62 +217,6 @@ pub fn parse_ct_entry(payload: &[u8]) -> Option<CtEntry> {
         id: find(&top, CTA_ID).and_then(|a| a.be32()),
         tuple: raw,
     })
-}
-
-/// How the sources of one IPv4 sweep read the root's table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DumpPlan {
-    /// One dump of the whole table, filtered here.
-    Whole,
-    /// A filtered dump for each source.
-    PerSource,
-}
-
-/// The conntrack table a dump walks: one hash table holds the entries of every namespace of the
-/// host.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TableShape {
-    /// The entries of the namespace the dump is of; `None` where they cannot be counted.
-    pub entries: Option<u64>,
-    /// The entries known of other namespaces.
-    pub others: u64,
-    /// The table's buckets; `None` where they cannot be read.
-    pub buckets: Option<u64>,
-}
-
-/// What an entry costs that a dump returns, in walked buckets (Linux 6.8: about 1.1 µs, where
-/// 262,144 buckets take 2.9 ms).
-const RETURNED: u128 = 96;
-
-/// What an entry costs that a dump passes over (about 50 ns).
-const PASSED: u128 = 5;
-
-/// The plan of an IPv4 dump for `sources` sources: the cheaper of one dump of the whole table and
-/// one filtered dump for each source. Every dump walks every bucket and every entry of the host;
-/// the whole dump returns what is the namespace's, a filtered one passes it over. From 20 sources
-/// on the whole dump is cheaper whatever the table holds, which decides where its shape cannot be
-/// read.
-pub fn ipv4_dump_plan(sources: usize, shape: TableShape) -> DumpPlan {
-    let sources = sources as u128;
-    let whole = match (shape.entries, shape.buckets) {
-        (Some(entries), Some(buckets)) => {
-            let [entries, others, buckets] = [entries, shape.others, buckets].map(u128::from);
-            let walk = buckets + others * PASSED;
-            walk + entries * RETURNED < sources * (walk + entries * PASSED)
-        }
-        _ => sources * PASSED > RETURNED,
-    };
-    if whole {
-        DumpPlan::Whole
-    } else {
-        DumpPlan::PerSource
-    }
-}
-
-/// The plan of an IPv6 dump: always the whole table, since Linux 6.8 inverts the IPv6 address
-/// match of a filtered dump; the executor checks each entry's source itself.
-pub fn ipv6_dump_plan() -> DumpPlan {
-    DumpPlan::Whole
 }
 
 /// A TCP or UDP socket as sock_diag gives it.

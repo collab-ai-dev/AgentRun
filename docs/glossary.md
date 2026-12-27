@@ -220,7 +220,7 @@ Each term has one meaning on every page. A page that needs a new term adds it he
 | slot (network) | One guest's TAP in the hub, its addresses and its generation | [node/network/topology.md](node/network/topology.md#slots) |
 | admission (network) | One lifetime of one run's permission to use the network, named by a mark | [node/network/enforcement.md](node/network/enforcement.md) |
 | mark | A 32-bit socket mark, unique within a network epoch, that names an admission | [node/network/enforcement.md](node/network/enforcement.md) |
-| policy table | The node's one root-namespace `nf_tables` table that enforces egress policy | [node/network/enforcement.md](node/network/enforcement.md) |
+| policy table | The node's one static `nf_tables` table in the host's own namespace: nothing of the hub passes the host, and no egress worker sends to a denied address | [node/network/enforcement.md](node/network/enforcement.md) |
 | deny set | The addresses a node denies every guest, which no policy overrides | [node/network/enforcement.md](node/network/enforcement.md) |
 | egress worker | A process, under the network account, that owns the intercepted TCP and UDP flows of a bounded group of VM executions | [node/network/egress-workers.md](node/network/egress-workers.md) |
 | owner ingress | The data-plane listener of the network process; the final authority on whether the node holds a sandbox | [node/network/ingress.md](node/network/ingress.md) |

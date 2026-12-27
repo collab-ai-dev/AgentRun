@@ -144,16 +144,8 @@ pub enum CtKey {
     Status = 2,
     /// `mark`.
     Mark = 3,
-    /// `protocol` (of a direction).
-    Protocol = 10,
-    /// `proto-dst` (of a direction).
-    ProtoDst = 12,
     /// `zone`.
     Zone = 17,
-    /// `ip daddr` (of a direction).
-    DstIp = 20,
-    /// `ip6 daddr` (of a direction).
-    DstIp6 = 22,
 }
 
 /// A conntrack direction.
@@ -252,8 +244,6 @@ pub enum Expr {
         proto: Option<Reg>,
         flags: u32,
     },
-    /// Masquerades.
-    Masq { flags: u32 },
     /// Diverts to a local socket.
     Tproxy {
         family: u8,
@@ -295,7 +285,6 @@ impl Expr {
             Expr::Immediate { .. } | Expr::Verdict(_) => "immediate",
             Expr::Ct { .. } | Expr::CtSet { .. } => "ct",
             Expr::Nat { .. } => "nat",
-            Expr::Masq { .. } => "masq",
             Expr::Tproxy { .. } => "tproxy",
             Expr::Limit { .. } => "limit",
             Expr::Dynset { .. } => "dynset",
@@ -460,11 +449,6 @@ impl Expr {
                 }
                 if *flags != 0 {
                     attrs.be32(7, *flags);
-                }
-            }
-            Expr::Masq { flags } => {
-                if *flags != 0 {
-                    attrs.be32(1, *flags);
                 }
             }
             Expr::Tproxy { family, addr, port } => {

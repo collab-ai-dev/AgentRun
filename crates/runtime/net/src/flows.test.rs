@@ -38,7 +38,6 @@ fn only_entries_that_carry_no_connection_may_go() {
     for state in 3..=5 {
         assert_eq!(may_go(&entry(7, Some(state), 1)), None, "state {state}");
     }
-    assert_eq!(may_go(&entry(7, None, DIRECT_ROUTE | 1)), None);
     assert_eq!(may_go(&entry(0, None, 1)), None, "no guest's");
 }
 

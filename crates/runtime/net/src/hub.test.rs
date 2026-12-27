@@ -2,7 +2,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 use agentrun_identity::NodeId;
-use agentrun_network_policy::{Cidr, Family};
+use agentrun_network_policy::Cidr;
 
 use super::*;
 use crate::ipam::{Ipam, IpamSettings};
@@ -19,20 +19,6 @@ fn settings(v6: bool) -> HubSettings {
         ipv4: Some(GuestLink::of(Cidr::parse("169.254.0.20/30").unwrap()).unwrap()),
         ipv6: v6.then(|| GuestLink::of(Cidr::parse("fd42:7362:6e62:ffff::/126").unwrap()).unwrap()),
         marks: MarkRange::DEFAULT,
-        direct: TrustedDirect::new(
-            vec![
-                DirectSelector {
-                    network: Cidr::parse("192.0.2.0/24").unwrap(),
-                    ports: vec![443, 22],
-                },
-                DirectSelector {
-                    network: Cidr::parse("192.0.3.0/24").unwrap(),
-                    ports: vec![443],
-                },
-            ],
-            &[],
-        )
-        .unwrap(),
         limits: HubLimits::default(),
     }
 }
@@ -73,38 +59,6 @@ fn the_guest_link_and_link_local_addresses_derive() {
 }
 
 #[test]
-fn trusted_selectors_group_by_port() {
-    let direct = settings(true).direct;
-    let items = direct.items(Family::V4);
-    let texts: Vec<String> = items
-        .iter()
-        .map(|item| match item {
-            crate::nft::model::Item::ConcatRange { text, .. } => text.clone(),
-            _ => String::new(),
-        })
-        .collect();
-    // Port 443's two networks aggregate into one.
-    assert_eq!(texts, vec!["192.0.2.0/24 . 22", "192.0.2.0/23 . 443"]);
-    let crate::nft::model::Item::ConcatRange { first, last, .. } = &items[0] else {
-        panic!("a concatenated interval");
-    };
-    assert_eq!(first, &vec![192, 0, 2, 0, 0, 22, 0, 0]);
-    assert_eq!(last, &vec![192, 0, 2, 255, 0, 22, 0, 0]);
-    assert!(direct.items(Family::V6).is_empty());
-    let nat64 = [crate::deny::Nat64Prefix::new(Cidr::parse("64:ff9b::/96").unwrap()).unwrap()];
-    assert!(
-        TrustedDirect::new(
-            vec![DirectSelector {
-                network: Cidr::parse("64:ff9b::/120").unwrap(),
-                ports: vec![443]
-            }],
-            &nat64
-        )
-        .is_err()
-    );
-}
-
-#[test]
 fn the_install_holds_every_chain_in_order() {
     let tables = HubTables::new(settings(true));
     let tx = tables.install();
@@ -115,7 +69,6 @@ fn the_install_holds_every_chain_in_order() {
         "add table inet ar_hub".to_string(),
         "add map inet ar_hub slot_zone { typeof iifname : ct zone; }".to_string(),
         "add set inet ar_hub fragments { type iface_index; size 65535; flags dynamic,timeout; timeout 60s; }".to_string(),
-        "add element inet ar_hub direct_tcp4 { 192.0.2.0/24 . 22, 192.0.2.0/23 . 443 }".to_string(),
         "add chain inet ar_hub bounds { type filter hook prerouting priority -460; policy accept; }".to_string(),
         "add chain inet ar_hub input { type filter hook input priority 0; policy drop; }".to_string(),
         format!("add rule inet ar_hub bounds iifname != \"{t}\" return"),
@@ -135,7 +88,6 @@ fn the_install_holds_every_chain_in_order() {
         "add rule inet ar_hub interception meta l4proto != tcp ct mark @own_datagrams update @refused { iifname } counter name \"refused_datagrams\" drop".to_string(),
         "add rule inet ar_hub interception meta l4proto tcp meta mark != @own_tcp add @new_tcp { iif limit rate over 500/second burst 2000 packets } update @refused { iifname } counter name \"refused_tcp\" drop".to_string(),
         "add rule inet ar_hub interception meta l4proto != tcp ct mark != @own_datagrams add @new_datagrams { iif limit rate over 500/second burst 2000 packets } update @refused { iifname } counter name \"refused_datagrams\" drop".to_string(),
-        "add rule inet ar_hub direct ct status confirmed return".to_string(),
         "add rule inet ar_hub datagrams meta nfproto ipv4 meta l4proto udp meta mark @intercept_dns tproxy ip to 192.0.0.8 : meta mark map @listen_port meta mark set 0x00200000 accept".to_string(),
         // A guest's ping goes to the hub's own stack at a rate; none of its ICMP is forwarded.
         "add rule inet ar_hub datagrams meta l4proto { icmp, ipv6-icmp } jump guest_icmp".to_string(),
@@ -147,18 +99,20 @@ fn the_install_holds_every_chain_in_order() {
         "add rule inet ar_hub guest_ping meta mark @intercept_inspected meta mark set 0x00200000 accept".to_string(),
         format!("add rule inet ar_hub input iifname \"{t}\" meta l4proto {{ udp, icmp, ipv6-icmp }} meta mark 0x00200000 accept"),
         format!("add rule inet ar_hub local_source iifname \"{t}\" meta nfproto ipv4 meta l4proto {{ udp, icmp }} meta mark 0x00200000 snat ip to ct mark map @snat4"),
-        format!("add rule inet ar_hub forward iifname \"{t}\" drop"),
+        "add chain inet ar_hub forward { type filter hook forward priority 0; policy drop; }".to_string(),
         "add rule inet ar_hub output meta mark 0x00200000 meta l4proto { icmp, ipv6-icmp } drop".to_string(),
         "add rule inet ar_hub dns meta nfproto ipv6 meta l4proto tcp dnat ip6 to [100::1] : meta mark map @listen_port".to_string(),
         "add rule inet ar_hub dns meta nfproto ipv4 ip daddr 169.254.0.22 icmp type echo-request dnat ip to 192.0.0.8".to_string(),
         "add rule inet ar_hub output meta mark & 0x80000000 == 0x80000000 meta mark != @open drop".to_string(),
-        format!("add rule inet ar_hub translate iifname \"{t}\" oifname \"hup\" meta nfproto ipv4 snat ip to meta mark map @snat4"),
+        "add rule inet ar_hub toguest oifname \"steer0\" ct mark != 0x00000000 meta mark set ct mark".to_string(),
         "add rule inet ar_hub toguest oifname \"steer0\" meta mark != @guest_open drop".to_string(),
         "add chain netdev ar_steer egress { type filter hook egress device \"steer0\" priority 0; policy accept; }".to_string(),
         "add rule netdev ar_steer egress ether saddr set 02:53:42:00:00:01 ether daddr set 02:53:42:00:00:02 fwd to meta mark map @steer".to_string(),
     ] {
         assert!(text.lines().any(|l| l == line), "missing: {line}\n{text}");
     }
+    // Nothing is forwarded, a guest's packet no more than another's: the chain has no rule.
+    assert!(!text.contains("add rule inet ar_hub forward"));
     // The base chains come before their rules and every statement encodes.
     let encoded = tx.encode();
     assert!(encoded.len() > 100);
@@ -320,6 +274,13 @@ fn the_claim_table_installs_its_gates() {
     assert!(text.contains(
         "add rule inet ar_marks_node-a role meta skuid 990 ct direction original meta mark & 0x80000000 != 0x80000000 drop"
     ));
+    // The evidence of live updates outlives an install, as the open admissions do.
+    for set in ["open", "binding_fences", "binding_states"] {
+        assert!(text.contains(&format!(
+            "add set inet ar_marks_node-a {set} {{ type mark; }}\n"
+        )));
+        assert!(!text.contains(&format!("flush set inet ar_marks_node-a {set}")));
+    }
     let gate = host_gate(&names(), MarkRange::DEFAULT.mark(1).unwrap(), true).render();
     assert_eq!(
         gate,

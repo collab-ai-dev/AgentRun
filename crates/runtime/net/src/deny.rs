@@ -4,9 +4,7 @@
 
 use std::path::Path;
 
-pub use agentrun_network_policy::{
-    AddressRange, DenySet, Nat64Prefix, address_bits as bits, merge_ranges as merge, overlaps,
-};
+pub use agentrun_network_policy::{AddressRange, DenySet, address_bits as bits};
 use agentrun_network_policy::{Cidr, parse_list};
 use snafu::ResultExt;
 

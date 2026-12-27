@@ -23,15 +23,14 @@
 //!   each run's admission ([`SlotBook::held_slot`]), and its stock is reclaimed.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use agentrun_error::BoxError;
 use agentrun_identity::{BackendId, SandboxId, Uuid};
 use agentrun_net::{
-    Halved, HostNames, HubTables, IfName, Ipam, Purge, Refusal, ReleaseTicket, Remnant,
-    SlotElements, SlotGeneration, SlotStock, StockSettings, SweepPass, Work, Zone,
+    Halved, HostNames, HubTables, IfName, Ipam, Purge, Refusal, ReleaseTicket, SlotElements,
+    SlotGeneration, SlotStock, StockSettings, SweepPass, Work, Zone,
 };
 use agentrun_node::StandingSlot;
 use agentrun_node::subsystems::HeldSlot;
@@ -823,20 +822,19 @@ impl SlotBook {
         self.book.lock().ipam.apart_pass(Instant::now())
     }
 
-    /// The pass of [`SlotBook::apart_pass`] ended: what `kept` names stays apart. Answers how
+    /// The pass of [`SlotBook::apart_pass`] ended: the zones of `kept` stay apart. Answers how
     /// much is given out again.
-    pub fn apart_ended(&self, kept: &BTreeSet<Remnant>) -> usize {
+    pub fn apart_ended(&self, kept: &BTreeSet<u16>) -> usize {
         self.book.lock().ipam.apart_ended(kept, Instant::now())
     }
 
-    /// Holds back what the objects the purge at start could not delete belong to. Answers how
-    /// much.
+    /// Holds back the zones of the objects the purge at start could not delete. Answers how many.
     pub fn hold_back(&self, refused: &[Refusal]) -> usize {
         let mut book = self.book.lock();
         let now = Instant::now();
         refused
             .iter()
-            .filter(|refusal| book.ipam.hold_back(refusal.remnant, now))
+            .filter(|refusal| book.ipam.hold_back(refusal.zone, now))
             .count()
     }
 
@@ -1016,23 +1014,10 @@ impl SlotBook {
         count
     }
 
-    /// The purge at start, over what the takeover holds, with the uplink's addresses, which no
-    /// generation holds and the purge keeps. It is asked before any generation is given out: one
-    /// given out later would be purged with the stale ones.
-    pub fn purge(&self) -> (Purge, Vec<IpAddr>) {
-        let book = self.book.lock();
-        let uplink = book.ipam.uplink();
-        let v4 = uplink.v4.into_iter().flat_map(|(root, hub)| [root, hub]);
-        let v6 = uplink.v6.into_iter().flat_map(|(root, hub)| [root, hub]);
-        let purge = Purge::new(
-            book.ipam.held_zones().map(|zone| zone.get()),
-            book.ipam.held_addresses(),
-            book.ipam.pools().collect(),
-        );
-        (
-            purge,
-            v4.map(IpAddr::V4).chain(v6.map(IpAddr::V6)).collect(),
-        )
+    /// The purge at start, over what the takeover holds. It is asked before any generation is
+    /// given out: one given out later would be purged with the stale ones.
+    pub fn purge(&self) -> Purge {
+        Purge::new(self.book.lock().ipam.held_zones().map(|zone| zone.get()))
     }
 
     /// The slots the stopped process recorded, each with whether this process builds by the

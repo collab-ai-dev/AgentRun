@@ -95,52 +95,14 @@ fn an_entry_is_found_by_any_of_its_zones_and_never_by_none() {
 }
 
 #[test]
-fn a_filtered_dump_names_its_source() {
-    let whole = ct_dump_request(Some(Family::V6), None, 1);
-    let parsed = split(&whole).unwrap();
-    assert_eq!(parsed[0].flags & NLM_F_DUMP, NLM_F_DUMP);
-    assert_eq!(parsed[0].payload[0], 10);
-    assert_eq!(parsed[0].payload.len(), 4);
-    let filtered = ct_dump_request(Some(Family::V4), Some(ip("10.240.0.3")), 2);
-    let parsed = split(&filtered).unwrap();
-    let attrs = crate::nft::netlink::attrs(&parsed[0].payload[4..]).unwrap();
-    assert_eq!(attrs.len(), 2);
-    assert_eq!(attrs[1].kind, 25);
-}
-
-#[test]
-fn the_dump_plan_takes_the_cheaper_dumps() {
-    use DumpPlan::{PerSource, Whole};
-    let hub = 2_097_152;
-    for (sources, entries, others, plan) in [
-        (1, 0, 0, PerSource),
-        (4, 1_000, 0, Whole),
-        (4, 200_000, 0, PerSource),
-        // Each filtered dump walks the hub's entries again.
-        (4, 200_000, hub, Whole),
-        (16, 400_000, 0, PerSource),
-        (16, 400_000, hub, Whole),
-        (64, 0, 0, Whole),
-        (64, 30_000, 0, Whole),
-        (64, 200_000, 0, Whole),
-        (64, hub, 0, Whole),
-        (64, u64::MAX, u64::MAX, Whole),
-    ] {
-        let shape = TableShape {
-            entries: Some(entries),
-            others,
-            buckets: Some(262_144),
-        };
-        assert_eq!(
-            ipv4_dump_plan(sources, shape),
-            plan,
-            "{sources} sources over {shape:?}"
-        );
+fn a_dump_is_of_one_family_or_of_both() {
+    for (family, number) in [(Some(Family::V6), 10), (Some(Family::V4), 2), (None, 0)] {
+        let request = ct_dump_request(family, 1);
+        let parsed = split(&request).unwrap();
+        assert_eq!(parsed[0].flags & NLM_F_DUMP, NLM_F_DUMP);
+        assert_eq!(parsed[0].payload[0], number);
+        assert_eq!(parsed[0].payload.len(), 4);
     }
-    let unread = TableShape::default();
-    assert_eq!(ipv4_dump_plan(4, unread), PerSource);
-    assert_eq!(ipv4_dump_plan(64, unread), Whole);
-    assert_eq!(ipv6_dump_plan(), Whole);
 }
 
 #[test]

@@ -72,8 +72,8 @@ digest, while the node's interfaces named a start's binding by the semantic dige
 back to content and which does not change with the inspection profile, the DNS servers or the deny set. **Meanwhile**: a native start binds
 its network in the node's policy catalog: the pins resolve to content the tenant's scope still binds (the ceiling and inline content
 intersect as restrictions), the composition is checked against the profile, and the binding is kept under its effective digest
-(`bindings/<digest>.json` beside the catalog's contents), which the native network's policy source resolves for the policy table and the
-egress workers. A standalone node binds the inline document alone. A native node opens the catalog whether or not a cell fills it.
+(`bindings/<digest>.json` beside the catalog's contents), which the native network's policy source resolves for the hub's interception and
+the egress workers. A standalone node binds the inline document alone. A native node opens the catalog whether or not a cell fills it.
 
 ### A lifecycle patch and the running deadline
 
@@ -410,15 +410,14 @@ whose admissions no worker serves (no native network) refuses an update `unsuppo
 
 [node/network/enforcement.md](../node/network/enforcement.md#live-policy-updates) has "a failed transfer" close both marks. **Reading
 taken**, for availability: an update the kernel did not commit (a refused stage, a worker that does not prepare, a commit whose evidence
-reads back uncommitted) is abandoned: the worker is sent `CLOSE`, the replacement's mark is cut in both gates, the hold chain goes and the
+reads back uncommitted) is abandoned: the worker is sent `CLOSE`, the replacement's mark is cut in both gates, and the
 evidence is written again stating the binding that stands, which keeps its revision; the update fails `network_unavailable`, retryable,
 and the binding reads `applied` with the failure. Only a failure after the commit (a publication the worker does not acknowledge, or a
 commit whose evidence does not read) closes both marks; a later update of a closed binding is a repair, a fresh admission under its digest.
 
 ### The fields a live update leaves open
 
-**Reading taken**: the run fence of the evidence is the SHA-256 of `<sandbox ID>:<execution ID>`; the hold chain's serial is the revision
-the update moves to; an update to the digest that stands moves the revision alone, with no kernel change; at most 32 updates prepare at
+**Reading taken**: the run fence of the evidence is the SHA-256 of `<sandbox ID>:<execution ID>`; an update to the digest that stands moves the revision alone, with no kernel change; at most 32 updates prepare at
 once on a node, one past them refused `capacity_unavailable`, retryable; the update's kill points are `NP1` (staged), `NP2` (committed,
 before the replacement is recorded) and `NP3` (published, before the outcome). A restart settles an update it finds in flight by the
 kernel's evidence: a commit of its operation and replacement mark is applied, a close of its operation stays closed, anything else is

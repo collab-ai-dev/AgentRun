@@ -12,9 +12,9 @@ use agentrun_rtnl::{AddressRequest, Datagrams, NetlinkSocket, RouteRequest};
 use snafu::ResultExt;
 
 use crate::conntrack::{
-    CtEntry, DumpPlan, IPPROTO_TCP, SockEntry, TableFill, TableShape, ct_delete_request,
-    ct_dump_request, ct_stats_request, ipv4_dump_plan, parse_ct_entry, parse_ct_stats,
-    parse_sock_entry_of, sock_destroy_request, sock_dump_request_of,
+    CtEntry, IPPROTO_TCP, SockEntry, TableFill, ct_delete_request, ct_dump_request,
+    ct_stats_request, parse_ct_entry, parse_ct_stats, parse_sock_entry_of, sock_destroy_request,
+    sock_dump_request_of,
 };
 use crate::error::{ChannelSnafu, KernelSnafu, ReplySnafu, Result, RtnlSnafu, SystemSnafu};
 use crate::joined::{BatchError, BatchSender};
@@ -28,7 +28,7 @@ use crate::nft::netlink::{
     batch_delimiter, error_code, set_sequence, split,
 };
 use crate::plan::{PlannedAddress, PlannedRoute, RouteTarget};
-use crate::sweep::{Purge, Purged, Refusal, Remnant, SweepPass};
+use crate::sweep::{Purge, Purged, Refusal, SweepPass};
 
 /// The deletes one datagram carries: each is acknowledged alone, about 2 µs an entry.
 pub const DELETES_JOINED: usize = 64;
@@ -399,29 +399,20 @@ impl NetlinkQuery {
             .collect())
     }
 
-    /// Dumps the conntrack table of a family, or of both, whole or by one original source.
-    pub fn conntrack_dump(
-        &mut self,
-        family: Option<Family>,
-        source: Option<std::net::IpAddr>,
-    ) -> Result<Vec<CtEntry>> {
-        self.dump(
-            |sequence| ct_dump_request(family, source, sequence),
-            parse_ct_entry,
-        )
+    /// Dumps the conntrack table of a family, or of both.
+    pub fn conntrack_dump(&mut self, family: Option<Family>) -> Result<Vec<CtEntry>> {
+        self.dump(|sequence| ct_dump_request(family, sequence), parse_ct_entry)
     }
 
-    /// The entries of the conntrack table of a family, or of both, whole or by one original
-    /// source, that belong to something of the caller's, each with what it belongs to.
+    /// The entries of the conntrack table, of both families, that belong to something of the
+    /// caller's, each with what it belongs to.
     pub fn conntrack_owned<T>(
         &mut self,
-        family: Option<Family>,
-        source: Option<std::net::IpAddr>,
         owner: impl Fn(&CtEntry) -> Option<T>,
     ) -> Result<Vec<(CtEntry, T)>> {
         let mut owned = Vec::new();
         self.dump_each(
-            |sequence| ct_dump_request(family, source, sequence),
+            |sequence| ct_dump_request(None, sequence),
             parse_ct_entry,
             |entry| {
                 if let Some(owner) = owner(&entry) {
@@ -550,14 +541,9 @@ impl NetlinkQuery {
     }
 }
 
-fn refusals<T>(
-    refused: Vec<(T, i32)>,
-    remnant: impl Fn(T) -> Remnant,
-) -> impl Iterator<Item = Refusal> {
-    refused.into_iter().map(move |(owner, errno)| Refusal {
-        remnant: remnant(owner),
-        errno,
-    })
+fn refusals(refused: Vec<(u16, i32)>) -> impl Iterator<Item = Refusal> {
+    let refused = refused.into_iter();
+    refused.map(|(zone, errno)| Refusal { zone, errno })
 }
 
 /// The first half of the hub's part of a sweep pass: the TCP sockets on the pass's listener
@@ -573,7 +559,7 @@ pub fn sweep_hub_sockets(diag: &mut NetlinkQuery, pass: &SweepPass) -> Result<Ve
             diag.delete_all(&sockets, sock_destroy_request, "a socket's destroy")?
         {
             refused.push(Refusal {
-                remnant: Remnant::Zone(sockets[index].local_port),
+                zone: sockets[index].local_port,
                 errno,
             });
         }
@@ -585,100 +571,20 @@ pub fn sweep_hub_sockets(diag: &mut NetlinkQuery, pass: &SweepPass) -> Result<Ve
 /// Answers those the kernel refused to delete.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn sweep_hub_conntrack(conntrack: &mut NetlinkQuery, pass: &SweepPass) -> Result<Vec<Refusal>> {
-    let entries = conntrack.conntrack_owned(None, None, |entry| pass.zone_of(entry))?;
+    let entries = conntrack.conntrack_owned(|entry| pass.zone_of(entry))?;
     let refused = conntrack.conntrack_delete(&entries)?;
-    Ok(refusals(refused, Remnant::Zone).collect())
+    Ok(refusals(refused).collect())
 }
 
-/// The root's part of a sweep pass: the conntrack entries from its transit addresses. One dump of
-/// the whole table finds those of both families; a filtered dump for each IPv4 source is taken
-/// where the table's `shape` (read only where IPv4 sources wait) says it is cheaper, with one
-/// whole dump for IPv6, which is always checked here. Answers those the kernel refused to delete.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn sweep_root_over(
-    conntrack: &mut NetlinkQuery,
-    shape: impl FnOnce() -> TableShape,
-    pass: &SweepPass,
-) -> Result<Vec<Refusal>> {
-    let owner = |entry: &CtEntry| pass.owns_root_entry(entry).then_some(entry.source);
-    let sources = pass.sources(Family::V4);
-    let v6 = !pass.sources(Family::V6).is_empty();
-    let mut dumps: Vec<(Option<Family>, Option<std::net::IpAddr>)> = Vec::new();
-    if sources.is_empty() {
-        dumps.extend(v6.then_some((Some(Family::V6), None)));
-    } else {
-        match ipv4_dump_plan(sources.len(), shape()) {
-            DumpPlan::Whole => dumps.push(((!v6).then_some(Family::V4), None)),
-            DumpPlan::PerSource => {
-                let filtered = sources.into_iter().map(|s| (Some(Family::V4), Some(s)));
-                dumps.extend(filtered);
-                dumps.extend(v6.then_some((Some(Family::V6), None)));
-            }
-        }
-    }
-    let mut refused = Vec::new();
-    for (family, source) in dumps {
-        let entries = conntrack.conntrack_owned(family, source, owner)?;
-        refused.extend(refusals(
-            conntrack.conntrack_delete(&entries)?,
-            Remnant::Source,
-        ));
-    }
-    Ok(refused)
-}
-
-/// A part of the purge at start, over one family's table or both: the entries `owner` names
-/// something of are deleted.
-fn purge_owned<T: Copy>(
-    conntrack: &mut NetlinkQuery,
-    family: Option<Family>,
-    owner: impl Fn(&CtEntry) -> Option<T>,
-    remnant: impl Fn(T) -> Remnant,
-    purged: &mut Purged,
-) -> Result<()> {
-    let entries = conntrack.conntrack_owned(family, None, owner)?;
-    let refused = conntrack.conntrack_delete(&entries)?;
-    purged.deleted += entries.len() - refused.len();
-    purged.refused.extend(refusals(refused, remnant));
-    Ok(())
-}
-
-/// The hub's part of the purge at start: the conntrack entries of every zone no held generation
-/// accounts for.
+/// The purge at start: the hub's conntrack entries of every zone no held generation accounts for.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn purge_hub_conntrack(conntrack: &mut NetlinkQuery, purge: &Purge) -> Result<Purged> {
-    let mut purged = Purged::default();
-    let owner = |entry: &CtEntry| purge.stale_zone(entry);
-    purge_owned(conntrack, None, owner, Remnant::Zone, &mut purged)?;
-    Ok(purged)
-}
-
-/// The root's part of the purge at start: the conntrack entries from every pool address no held
-/// generation accounts for, `uplink`'s kept. A family with no pool is not read.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn purge_root_conntrack(
-    conntrack: &mut NetlinkQuery,
-    purge: &Purge,
-    uplink: &[std::net::IpAddr],
-) -> Result<Purged> {
-    let mut purged = Purged::default();
-    for family in [Family::V4, Family::V6] {
-        if !purge.has_pool(family) {
-            continue;
-        }
-        purge_owned(
-            conntrack,
-            Some(family),
-            |entry| {
-                purge
-                    .purges_root_entry(entry, uplink)
-                    .then_some(entry.source)
-            },
-            Remnant::Source,
-            &mut purged,
-        )?;
-    }
-    Ok(purged)
+    let entries = conntrack.conntrack_owned(|entry| purge.stale_zone(entry))?;
+    let refused = conntrack.conntrack_delete(&entries)?;
+    Ok(Purged {
+        deleted: entries.len() - refused.len(),
+        refused: refusals(refused).collect(),
+    })
 }
 
 /// An rtnetlink step whose object is there already counts as done.

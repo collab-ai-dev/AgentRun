@@ -1,4 +1,4 @@
-use agentrun_network_policy::{Cidr, Family, PortRange};
+use agentrun_network_policy::{Cidr, Family};
 
 use super::*;
 use crate::deny::AddressRange;
@@ -81,20 +81,6 @@ fn a_network_compares_the_bytes_its_prefix_covers() {
             data: vec![172, 16]
         }
     );
-    // A conntrack address loads the whole address.
-    let rule = RuleBuilder::new()
-        .address_in(
-            AddressSource::CtOriginalDestination,
-            Family::V6,
-            &[range("2001:db8::/32")],
-            true,
-        )
-        .build();
-    assert_eq!(
-        rule.text,
-        "meta nfproto ipv6 ct original ip6 daddr 2001:db8::/32"
-    );
-    assert!(matches!(&rule.exprs[3], Expr::Bitwise { mask, .. } if mask.len() == 16));
 }
 
 #[test]
@@ -115,33 +101,6 @@ fn several_networks_become_an_interval_set() {
     assert_eq!(rule.sets.len(), 1);
     assert!(rule.sets[0].interval);
     assert_eq!(rule.sets[0].items.len(), 2);
-}
-
-#[test]
-fn ports_are_a_comparison_or_an_interval_set() {
-    let one = RuleBuilder::new()
-        .ct_original_ports(&[PortRange::single(443).unwrap()])
-        .build();
-    assert_eq!(one.text, "ct original proto-dst 443");
-    assert_eq!(
-        one.exprs[1],
-        Expr::Cmp {
-            op: CmpOp::Eq,
-            sreg: 1,
-            data: vec![1, 187]
-        }
-    );
-    let many = RuleBuilder::new()
-        .ct_original_ports(&[
-            PortRange::single(80).unwrap(),
-            PortRange::new(8000, 65535).unwrap(),
-        ])
-        .build();
-    assert_eq!(many.text, "ct original proto-dst { 80, 8000-65535 }");
-    let crate::nft::model::Item::Range { end, .. } = &many.sets[0].items[1] else {
-        panic!("an interval");
-    };
-    assert_eq!(*end, None);
 }
 
 #[test]

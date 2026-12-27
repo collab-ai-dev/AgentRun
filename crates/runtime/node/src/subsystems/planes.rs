@@ -75,8 +75,6 @@ pub struct PolicyTransfer {
     pub revision: u64,
     /// The binding revision that stands, which an abandoned update states again.
     pub previous_revision: u64,
-    /// The serial of the update's hold chain.
-    pub serial: u64,
     /// The admission that stands.
     pub previous: EgressAdmission,
     /// The admission that replaces it.
@@ -88,7 +86,7 @@ pub struct PolicyTransfer {
 /// A step of a live policy update.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PolicyStep {
-    /// Write the next digest's chains where absent, the hold chain, and the evidence `staged`.
+    /// Write the evidence `staged`.
     Stage,
     /// Have the worker prepare the transfer, and wait for its acknowledgement.
     Prepare,
@@ -97,10 +95,8 @@ pub enum PolicyStep {
     Commit,
     /// Have the worker publish the replacement, and wait for its acknowledgement.
     Publish,
-    /// Release the hold once the update settled.
-    Settle,
-    /// Undo an update the kernel did not commit: the next mark cut, the hold released, the
-    /// worker told to close the transfer, the evidence restating the binding that stands.
+    /// Undo an update the kernel did not commit: the next mark cut, the worker told to close the
+    /// transfer, the evidence restating the binding that stands.
     Abandon,
     /// Cut both marks (the hub's and the host's gates) and record the evidence `closed`.
     Close,

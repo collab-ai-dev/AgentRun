@@ -187,7 +187,6 @@ fn transfer_of(
         fence: fence_of(entry),
         revision: *revision,
         previous_revision: *previous_revision,
-        serial: *revision,
         previous: admission(*previous, previous_digest),
         next: admission(*next, next_digest),
         deadline,
@@ -577,7 +576,6 @@ impl<D: Driver + 'static> Engine<D> {
             fence: fence_of(entry),
             revision: desired,
             previous_revision: revision,
-            serial: desired,
             previous,
             next,
             deadline,
@@ -658,12 +656,7 @@ impl<D: Driver + 'static> Engine<D> {
             ));
         }
         crate::kp::kp_np3(&operation);
-        let view = self.committed(&entry, &draft, &transfer, BindingPhase::Applied)?;
-        if let Err(error) = step(PolicyStep::Settle) {
-            // A start removes the holds a process left.
-            tracing::warn!(%sandbox, %error, "an update's hold was not released");
-        }
-        Ok(view)
+        self.committed(&entry, &draft, &transfer, BindingPhase::Applied)
     }
 
     /// Records the transfer the kernel committed: the new digest at its revision, where it

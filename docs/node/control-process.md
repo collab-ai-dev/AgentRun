@@ -103,7 +103,7 @@ or later, outside the development backend.
 
 10. Read the credentials, resolve the instance, load the owner lease key.
 
-11. Claim the node's marks and install the native policy table ([node/network/enforcement.md](network/enforcement.md)).
+11. Claim the node's marks and write the native policy table ([node/network/enforcement.md](network/enforcement.md)).
 
 12. Establish the cgroup tree. Claim each data directory's decoded store and the first data directory's
 scratch bases for this host incarnation, and remove, on a thread of its own, decoded disks an artifact root
