@@ -87,6 +87,10 @@ impl Drop for OwnDatabase {
 /// Scans from end to end and rows fetched, by table.
 type Counts = BTreeMap<String, (i64, i64)>;
 
+/// How old the counts may be that a server before 15 answers with: a process of its own collects
+/// them, and writes them down for its readers no more often than this.
+const COLLECTED: Duration = Duration::from_millis(500);
+
 /// What the server counted so far. A session tells its counts when it ends, so the store's end
 /// first.
 fn counts(h: &Harness, client: &mut Client) -> Counts {
@@ -97,6 +101,10 @@ fn counts(h: &Harness, client: &mut Client) -> Counts {
     while client.query_one(others, &[]).unwrap().get::<_, i64>(0) > 0 {
         assert!(Instant::now() < until, "a session of the store stays open");
         std::thread::sleep(Duration::from_millis(5));
+    }
+    let version = "SELECT current_setting('server_version_num')::int";
+    if client.query_one(version, &[]).unwrap().get::<_, i32>(0) < 150_000 {
+        std::thread::sleep(COLLECTED + Duration::from_millis(100));
     }
     let sql = "SELECT relname::text, seq_scan, seq_tup_read + coalesce(idx_tup_fetch, 0) \
                FROM pg_stat_user_tables";
