@@ -149,6 +149,9 @@ pub struct Socket {
     pub made: bool,
     /// A datagram socket shut for reading.
     pub shut_read: AtomicBool,
+    /// A `connect` was refused by an ICMP report, which the guest kernel left in the error queue
+    /// too, whether the program asked for such reports or not.
+    pub refusal_queued: AtomicBool,
     pub state: Lock<SockState>,
     registry: Option<Arc<Registry>>,
 }
@@ -166,6 +169,7 @@ impl Socket {
             half,
             made,
             shut_read: AtomicBool::new(false),
+            refusal_queued: AtomicBool::new(false),
             state: Lock::new(SockState::default()),
             registry: None,
         }

@@ -99,7 +99,7 @@ fn random_steps_keep_the_lowest_free_number() {
                 let f = pipe();
                 files.push(Arc::clone(&f));
                 let before = t.stripe(n);
-                let old = t.set(n, f, false);
+                let old = t.set(n, f, false).unwrap();
                 assert_eq!(old.is_some(), model.contains_key(&n));
                 // A replace counts a change; an insert into a free number counts none.
                 assert_eq!(t.stripe(n) != before, old.is_some());
@@ -126,7 +126,7 @@ fn steps_around_4096_keep_fdsize_and_the_shrink() {
         } else {
             let f = pipe();
             files.push(Arc::clone(&f));
-            t.set(n, f, false);
+            t.set(n, f, false).unwrap();
             model.insert(n, files.len() - 1);
         }
         let want = match model.keys().last() {
@@ -155,11 +155,76 @@ fn an_install_at_the_limit_answers_emfile() {
 }
 
 #[test]
+fn a_held_number_is_nobody_elses_until_it_goes_back() {
+    let t = FdTable::default();
+    for n in 0..3 {
+        t.set(n, pipe(), false).unwrap();
+    }
+    assert_eq!(t.hold(5), Ok(3));
+    assert!(t.get(3).is_none(), "it names no file");
+    assert!(t.remove(3).is_none());
+    assert_eq!(t.set(3, pipe(), false).map(|_| ()), Err(Errno::EBUSY));
+    assert_eq!(t.insert(pipe(), 0, false, 5).map(|x| x.0), Ok(4));
+    assert!(!t.has_free(0, 5));
+    assert_eq!(t.hold(5), Err(Errno::EMFILE));
+    // A copy holds nothing: it gives the number out.
+    let copy = t.copy();
+    assert_eq!(copy.insert(pipe(), 0, false, 5).map(|x| x.0), Ok(3));
+    // Back, it is the lowest again; filled, it is a number as any other.
+    t.let_go(3);
+    assert_eq!(t.hold(5), Ok(3));
+    t.fill(3, pipe(), true);
+    assert_eq!(t.cloexec(3), Ok(true));
+    assert_eq!(t.insert(pipe(), 0, false, 9).map(|x| x.0), Ok(5));
+}
+
+#[test]
+fn threads_that_hold_fill_and_open_share_no_number_and_leave_no_hole() {
+    let t = FdTable::default();
+    let mut taken: Vec<i32> = std::thread::scope(|scope| {
+        let work = |me| {
+            let t = &t;
+            scope.spawn(move || {
+                let mut mine = Vec::new();
+                for step in 0..200 {
+                    let n = t.hold(u64::MAX).unwrap();
+                    match (step + me) % 3 {
+                        0 => t.let_go(n),
+                        1 => {
+                            t.fill(n, pipe(), false);
+                            mine.push(n);
+                        }
+                        _ => {
+                            mine.push(t.insert(pipe(), 0, false, u64::MAX).unwrap().0);
+                            t.fill(n, pipe(), false);
+                            mine.push(n);
+                        }
+                    }
+                }
+                mine
+            })
+        };
+        let threads: Vec<_> = (0..4).map(work).collect();
+        threads
+            .into_iter()
+            .flat_map(|thread| thread.join().unwrap())
+            .collect()
+    });
+    let count = taken.len();
+    taken.sort_unstable();
+    taken.dedup();
+    assert_eq!(taken.len(), count, "no number was given twice");
+    assert_eq!(t.numbers(), taken);
+    let hole = (0..).find(|n| !taken.contains(n)).unwrap();
+    assert_eq!(t.insert(pipe(), 0, false, u64::MAX).map(|x| x.0), Ok(hole));
+}
+
+#[test]
 fn a_copy_shares_the_files_with_fresh_counts_and_owner() {
     let t = FdTable::default();
     let f = pipe();
-    t.set(3, Arc::clone(&f), true);
-    t.set(3, Arc::clone(&f), true);
+    t.set(3, Arc::clone(&f), true).unwrap();
+    t.set(3, Arc::clone(&f), true).unwrap();
     let c = t.copy();
     assert_ne!(c.owner(), t.owner());
     assert_eq!(c.stripe(3), 0);

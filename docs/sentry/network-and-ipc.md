@@ -359,16 +359,34 @@ and every option at `SOL_PACKET`, `SOL_TLS` and `SOL_ALG`.
 ### connect, accept, send and receive
 
 A blocking wait on a socket uses the thread's primitive on one poll entry: with no timeout it answers `ERESTARTSYS` when interrupted;
-with `SO_RCVTIMEO` or `SO_SNDTIMEO` it answers `EINTR`, and expiry `EAGAIN`.
+with `SO_RCVTIMEO` or `SO_SNDTIMEO` it answers `EINTR`, and expiry `EAGAIN`. The timeout is read at the first wait of the call and
+ends them all; a send on a Unix stream counts it anew after each part that went, as the kernel does.
+
+**An unread entry of the error queue.** `poll` reports `POLLERR` for as long as an entry waits in the socket's error queue: an ICMP
+error on a socket with `IP_RECVERR` or `IPV6_RECVERR`, or the one that refused a TCP `connect`, which needs no option. The entry is the
+program's and the sentry never takes it. A blocking call sleeps beside it (receive, `read`, send, `write`, `connect`, `accept`,
+`sendfile`, `splice`):
+
+1. Wait with `poll`. Where it reports the wanted event or `POLLHUP`, try again.
+2. Where it reports `POLLERR` alone, try once: an error of the socket itself looks the same, and the try takes it and answers it.
+3. The try found nothing: make an `epoll` of the call's own with the wanted event and `EPOLLET`, take the first edge, which tells the
+state of now, and try once more. No memory for the `epoll` answers `ENOMEM`.
+4. From then on: look at the socket without waiting (one change may stand for two datagrams), else sleep on the `epoll`, which wakes
+at a change alone. The `epoll` ends with the call.
+
+**Whose the error is.** Where a call has moved bytes, `POLLERR` ends it only if the error is the socket's. For a socket that is not TCP
+it always is. For TCP the sentry asks `FIONREAD`, which takes the socket's lock, so that what was under way is settled, then the state
+of `TCP_INFO`: a closed connection has the error; an open one has it only where the program set `IP_RECVERR` or `IPV6_RECVERR`, and not
+where the entry is that of a refused `connect`, which the sentry marks at the `connect`.
 
 | Call | Rule |
 |---|---|
 | `bind` | The address rules above; a device-event socket and a route socket as [Route netlink](#route-netlink) says; a shared port of a made namespace as above |
-| `connect` (no registered listener) | Call the guest; while blocking and the answer is `EINPROGRESS` or `EALREADY`, wait for `POLLOUT` (expiry of `SO_SNDTIMEO` answers `EINPROGRESS`) and call again for the final answer |
-| `accept`, `accept4` | Flags other than `SOCK_NONBLOCK` and `SOCK_CLOEXEC` `EINVAL` (before the descriptor); the identity rule above. The address length is read after the connection is taken: a negative length, or a fault of the address, closes the new socket and answers the error (`EINVAL`, `EFAULT`) |
+| `connect` (no registered listener) | Call the guest; while blocking and the answer is `EINPROGRESS` or `EALREADY`, wait for `POLLOUT` (expiry of `SO_SNDTIMEO` answers `EINPROGRESS`) and call again, until the answer is another one; `EISCONN` after a wait is success |
+| `accept`, `accept4` | In this order: the descriptor (`EBADF`); flags other than `SOCK_NONBLOCK` and `SOCK_CLOEXEC` `EINVAL`; the lowest free number, held for the whole call ([files-and-paths.md](files-and-paths.md#the-processs-table)), `EMFILE` where there is none, before the wait and with the connection left in the queue; no socket `ENOTSOCK`; the identity rule above. The address length is read after the connection is taken: a negative length, or a fault of the address, closes the new socket and answers the error (`EINVAL`, `EFAULT`) |
 | `getsockname`, `getpeername` | The guest's answer with the given name of a bound path and without the tag of the socket's own namespace; a device-event socket shows the sentry's groups; a negative length `EINVAL`; the name is cut to the length, and the full length is answered |
 | Send | A non-blocking `sendto` of one range with no address and no credential token is carried by the enter ([platform.md](platform.md#carried-calls)). Otherwise, in pieces of at most 64 ranges and 1 MiB from the process's pages (the address and control with the first piece), or one copy of at most 8 MiB for a message that does not fit one request (`sendmsg` above 8 MiB `EMSGSIZE`); `sendto` cuts its length at `2^31 - 4,096`; a blocking send that meets `EAGAIN` or `EINPROGRESS` (a Fast Open connect) waits for `POLLOUT`; `EFAULT` with nothing sent answers `EMSGSIZE` for an ICMP or IPv4 UDP datagram above 65,535 bytes, `EINVAL` for an echo below 8 bytes, else `EFAULT`; an error after a partial send answers the count |
-| Receive | The guest gets `MSG_DONTWAIT` (and not `MSG_NOSIGNAL` or `MSG_WAITALL`). Blocking unless non-blocking, `MSG_DONTWAIT`, `MSG_ERRQUEUE` or `MSG_OOB`. A `recvfrom` of one range with no address, no control and only `MSG_DONTWAIT` or `MSG_NOSIGNAL` is carried by the enter; for a blocking socket its `EAGAIN` comes back to the sentry, which waits. A blocking `EAGAIN` waits for `POLLIN` (a datagram socket shut for reading answers 0). `MSG_WAITALL` on a blocking stream reads until full, end of file, an error or a failed wait. A message that does not fit one request is read into a buffer of at most 8 MiB. A part the space receives straight into the application's ranges stays there: each later part goes after the bytes already there, bytes the sentry holds are written after the part that landed, and the count is their sum |
+| Receive | The guest gets `MSG_DONTWAIT` (and not `MSG_NOSIGNAL` or `MSG_WAITALL`). Blocking unless non-blocking, `MSG_DONTWAIT`, `MSG_ERRQUEUE` or `MSG_OOB`. A `recvfrom` of one range with no address, no control and only `MSG_DONTWAIT` or `MSG_NOSIGNAL` is carried by the enter; for a blocking socket its `EAGAIN` comes back to the sentry, which waits. A blocking `EAGAIN` waits for `POLLIN` (a datagram socket shut for reading answers 0). `MSG_WAITALL` on a blocking stream reads until full, end of file, an error or a failed wait; on TCP a receive that has a part asks again only where bytes wait (`FIONREAD`) or the stream has ended, so an error that ends the stream (`ECONNRESET`) stays for the next call and `SO_ERROR`. With `MSG_PEEK` it answers the bytes there are. A message that does not fit one request is read into a buffer of at most 8 MiB. A part the space receives straight into the application's ranges stays there: each later part goes after the bytes already there, bytes the sentry holds are written after the part that landed, and the count is their sum |
 | `shutdown` | A datagram socket shut for reading marks itself before the guest call (so a blocked receive wakes) and unmarks on a guest error other than `ENOTCONN` |
 | `sendmmsg`, `recvmmsg` | `MSG_CMSG_COMPAT` first, then (`recvmmsg`) the timeout's errors (`EFAULT`; a negative second count or nanoseconds outside 0 to 999,999,999 `EINVAL`), then the descriptor. One message at a time; an error after the first, a failed write of a message's length included, answers the count. `MSG_WAITFORONE` adds `MSG_DONTWAIT` after the first; the timeout is checked after each message |
 | Device-event socket | A send is dropped and answers its length |
@@ -379,9 +397,9 @@ call. The sentry sends in several calls of the guest, so it keeps two rules, in 
 1. `EPIPE` raises `SIGPIPE` (unless `MSG_NOSIGNAL`) **only where no byte went**. After a partial send the call answers its count, and
 the next call meets the closed stream. A pipe signals whatever went before.
 
-2. A send that moved bytes **looks at its socket before it goes on**: one `poll` for `POLLOUT` that does not wait. `POLLERR` ends the
-send with its count, so the socket's error (`ECONNRESET` after a reset) stays for the next call and `SO_ERROR`. A wait for room
-gives the same answer from its own poll, with no second look. Without the look, the sentry's second send would take the error and
+2. A send that moved bytes **looks at its socket before it goes on**: one `poll` for `POLLOUT` that does not wait. `POLLERR` that is
+the socket's own ends the send with its count, so the socket's error (`ECONNRESET` after a reset) stays for the next call and `SO_ERROR`. A wait for room
+is followed by the same look. Without it, the sentry's second send would take the error and
 drop it, and the process's next write would answer `EPIPE` with a signal where Linux answers the error.
 
 The look costs one call of the guest before each further send of a blocking send that already moved bytes (design goal, not
@@ -790,6 +808,8 @@ A queue's eventfd holds 0 when empty, 1 when not empty, and `2^64 - 2` when full
 | Difference | Reason |
 |---|---|
 | A message to a `SO_PASSCRED` end holds at most 252 descriptors (Linux 253) | The credential token travels as one more descriptor |
+| A TCP receive with `MSG_PEEK` and `MSG_WAITALL` answers the bytes there are (Linux waits for the whole length) | The sentry makes each receive without waiting, and a peek leaves its bytes where the next look finds them again: only a second threshold of the socket, which the program owns, would tell more bytes from the same ones |
+| On an open TCP connection whose program set `IP_RECVERR`, a blocking send that moved bytes and meets an ICMP error in its next step may take that error, and answers its count | The look before the step and the step are two calls of the guest |
 | `NETLINK_SOCK_DIAG` answers `EPROTONOSUPPORT`; a made namespace has no `/proc/net`; no `/sys/class/net` | `ss` reads `/proc/net`; a helper's procfs let magic links escape |
 | Raw IP, UDP-Lite, MPTCP, SCTP, vsock and packet sockets; `SIOCDEVPRIVATE`; device events | Not served (the known-failure lists of [gates.md](gates.md) name the tests) |
 | `SIGEV_THREAD` notification of a message queue answers `EOPNOTSUPP` | It needs a netlink socket of the kernel's queues |

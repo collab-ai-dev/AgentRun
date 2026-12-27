@@ -15,10 +15,11 @@ use crate::io::SentryKind;
 use crate::io::file::{
     FileRef, O_APPEND, Sink, lookup, nonblocking, pipe_like, sentry_kind, sentry_of,
 };
+use crate::io::ready::{ReadyWait, look_at, timeout_of};
 use crate::io::rw::{PIECE, fatal_pending, fsize_allowed, wait_fd};
 use crate::io::sig::raise_thread;
 use crate::io::user::{MAX_RW_COUNT, read_u64, write};
-use crate::platform::{Errno, POLLIN, POLLOUT, PollEntry, SysResult};
+use crate::platform::{Errno, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollEntry, SysResult};
 use crate::signals::{SIGPIPE, SIGXFSZ};
 use crate::sys::{CallTable, nr};
 use crate::task::rlimit::RLIM_INFINITY;
@@ -149,6 +150,7 @@ fn guest_sendfile(
         return Err(Errno::EINVAL);
     };
     let host = Arc::clone(ctx.kernel.host());
+    let mut room = ReadyWait::of(output, POLLOUT);
     let mut done = 0usize;
     loop {
         if done > 0 && (ctx.thread.interrupted() || fatal_pending(ctx)) {
@@ -166,16 +168,11 @@ fn guest_sendfile(
             }
             Err(e) if e == Errno::EAGAIN => {
                 // `EAGAIN` while the output has room is the input's.
-                let mut p = [PollEntry {
-                    fd: out_fd,
-                    events: POLLOUT,
-                    revents: 0,
-                }];
-                let room = host.poll(&mut p, Some(0)).is_ok() && p[0].revents & POLLOUT != 0;
-                if room || nonblocking(output) {
+                let has_room = look_at(ctx, out_fd, POLLOUT) & POLLOUT != 0;
+                if has_room || nonblocking(output) {
                     return if done > 0 { Ok(done as u64) } else { Err(e) };
                 }
-                if let Err(w) = wait_fd(ctx, out_fd, POLLOUT, None) {
+                if let Err(w) = room.wait(ctx, out_fd, || timeout_of(output, POLLOUT)) {
                     return if done > 0 { Ok(done as u64) } else { Err(w) };
                 }
             }
@@ -219,10 +216,11 @@ fn write_piece(ctx: &mut ThreadContext, output: &FileRef, data: &[u8]) -> SysRes
         return crate::net::calls::send_bytes(ctx, output, data).map(|n| n as usize);
     }
     if let Some(fd) = output.raw() {
+        let mut room = ReadyWait::of(output, POLLOUT);
         loop {
             match ctx.kernel.host().io_write(fd, data, None) {
                 Err(e) if e == Errno::EAGAIN && !nonblocking(output) => {
-                    wait_fd(ctx, fd, POLLOUT, None)?;
+                    room.wait(ctx, fd, || timeout_of(output, POLLOUT))?;
                 }
                 Err(e) if e == Errno::EPIPE => {
                     raise_thread(ctx, SIGPIPE);
@@ -349,7 +347,7 @@ fn sys_splice(ctx: &mut ThreadContext) -> SysResult<u64> {
 
 /// The guest's `splice` with `SPLICE_F_NONBLOCK`, bounded by `RLIMIT_FSIZE` of a regular
 /// output; a blocking call that meets `EAGAIN` polls both sides once and waits on the one not
-/// ready.
+/// ready, for a socket no longer than its timeout.
 #[allow(clippy::too_many_arguments)]
 fn guest_splice(
     ctx: &mut ThreadContext,
@@ -367,6 +365,8 @@ fn guest_splice(
     let mut oout = read_offset(ctx, off_out)?;
     let len = fsize_allowed(ctx, output, oout, len as u64)? as usize;
     let host = Arc::clone(ctx.kernel.host());
+    let mut bytes = ReadyWait::of(input, POLLIN);
+    let mut room = ReadyWait::of(output, POLLOUT);
     let answer = loop {
         match host.io_splice(
             in_fd,
@@ -377,38 +377,22 @@ fn guest_splice(
             SPLICE_F_NONBLOCK,
         ) {
             Err(e) if e == Errno::EAGAIN && !nonblock => {
-                let mut p = [
-                    PollEntry {
-                        fd: in_fd,
-                        events: POLLIN,
-                        revents: 0,
-                    },
-                    PollEntry {
-                        fd: out_fd,
-                        events: POLLOUT,
-                        revents: 0,
-                    },
-                ];
-                let _ = host.poll(&mut p, Some(0));
-                let waits = if p[0].revents == 0 {
-                    Some((in_fd, POLLIN))
-                } else if p[1].revents == 0 {
-                    Some((out_fd, POLLOUT))
+                // A side is ready where it reports what the call needs, or its end: an unread
+                // entry of a socket's error queue is neither.
+                let ready =
+                    |fd, events| look_at(ctx, fd, events) & (events | POLLHUP | POLLNVAL) != 0;
+                let waited = if !ready(in_fd, POLLIN) {
+                    bytes.wait(ctx, in_fd, || timeout_of(input, POLLIN))
+                } else if !ready(out_fd, POLLOUT) {
+                    room.wait(ctx, out_fd, || timeout_of(output, POLLOUT))
+                } else if ctx.thread.interrupted() {
+                    Err(Errno::ERESTARTSYS)
                 } else {
-                    None
+                    std::thread::yield_now();
+                    Ok(())
                 };
-                match waits {
-                    Some((fd, ev)) => {
-                        if let Err(w) = wait_fd(ctx, fd, ev, None) {
-                            break Err(w);
-                        }
-                    }
-                    None => {
-                        if ctx.thread.interrupted() {
-                            break Err(Errno::ERESTARTSYS);
-                        }
-                        std::thread::yield_now();
-                    }
+                if let Err(w) = waited {
+                    break Err(w);
                 }
             }
             Err(e) if e == Errno::EPIPE => {
@@ -455,7 +439,7 @@ fn splice_into_send(
     let n = loop {
         match ctx.kernel.host().io_read(in_fd, &mut buf, None) {
             Err(e) if e == Errno::EAGAIN && !nonblock => {
-                wait_fd(ctx, in_fd, POLLIN, None)?;
+                wait_fd(ctx, in_fd, POLLIN)?;
             }
             other => break other?,
         }
@@ -552,7 +536,7 @@ fn sentry_splice(
             let n = loop {
                 match ctx.kernel.host().io_read(in_fd, &mut buf, None) {
                     Err(e) if e == Errno::EAGAIN && !nonblock => {
-                        wait_fd(ctx, in_fd, POLLIN, None)?;
+                        wait_fd(ctx, in_fd, POLLIN)?;
                     }
                     other => break other?,
                 }
@@ -586,7 +570,7 @@ fn sentry_splice(
         if nonblock {
             return Err(Errno::EAGAIN);
         }
-        wait_fd(ctx, out_fd, POLLOUT, None)?;
+        wait_fd(ctx, out_fd, POLLOUT)?;
     }
     let mut sink = PipeSink {
         host: Arc::clone(&host),
@@ -641,7 +625,7 @@ fn splice_through_tee(
     let teed = loop {
         match host.io_tee(in_fd, w.raw(), len, SPLICE_F_NONBLOCK) {
             Err(e) if e == Errno::EAGAIN && !nonblock => {
-                wait_fd(ctx, in_fd, POLLIN, None)?;
+                wait_fd(ctx, in_fd, POLLIN)?;
             }
             other => break other?,
         }
@@ -701,7 +685,7 @@ fn sys_tee(ctx: &mut ThreadContext) -> SysResult<u64> {
                 } else {
                     (o, POLLOUT)
                 };
-                wait_fd(ctx, fd, ev, None)?;
+                wait_fd(ctx, fd, ev)?;
             }
             Err(e) if e == Errno::EPIPE => {
                 raise_thread(ctx, SIGPIPE);

@@ -481,8 +481,10 @@ impl Entry {
 struct Entries {
     dense: Vec<Option<Entry>>,
     sparse: BTreeMap<i32, Entry>,
-    /// Every number below it is taken.
+    /// Every number below it is taken or held.
     taken_below: i32,
+    /// The numbers that calls hold for a file they have yet to get; nearly always none.
+    held: Vec<i32>,
     /// The pages of numbers the table writes and its entries' slots.
     slots: TableSlots,
 }
@@ -495,13 +497,18 @@ impl Drop for Entries {
 }
 
 impl Entries {
-    /// A copy: the same open files, no pages, no flag set; naming off where `off`.
+    /// A copy: the same open files, no pages, no flag set; naming off where `off`. A number that a
+    /// call holds is free in it.
     fn copied(&self, off: bool) -> Entries {
         let clean = |e: &Entry| Entry::new(Arc::clone(&e.file), e.cloexec);
         Entries {
             dense: self.dense.iter().map(|e| e.as_ref().map(clean)).collect(),
             sparse: self.sparse.iter().map(|(&n, e)| (n, clean(e))).collect(),
-            taken_below: self.taken_below,
+            taken_below: self
+                .held
+                .iter()
+                .fold(self.taken_below, |low, &n| low.min(n)),
+            held: Vec::new(),
             slots: TableSlots {
                 off,
                 ..TableSlots::default()
@@ -646,8 +653,17 @@ impl Entries {
         }
     }
 
-    /// The first free number from `from`.
+    /// The first number from `from` that holds no file and that no call holds.
     fn first_free(&self, from: i32) -> i32 {
+        let mut n = self.first_empty(from);
+        while self.held.contains(&n) {
+            n = self.first_empty(n + 1);
+        }
+        n
+    }
+
+    /// The first number from `from` that holds no file.
+    fn first_empty(&self, from: i32) -> i32 {
         let mut n = from;
         while n < DENSE {
             match self.dense.get(n as usize) {
@@ -977,16 +993,51 @@ impl FdTable {
         u64::try_from(n).is_ok_and(|n| n < limit) && n < NR_OPEN_MAX
     }
 
-    /// Puts `file` at `fd` (`dup2`, `dup3`); answers the entry it replaced, to end with the lock
-    /// released. A replace counts a change.
+    /// Holds the lowest free number below `limit` (and [`NR_OPEN_MAX`]) for a call that installs
+    /// its file later; else `EMFILE`. Until [`FdTable::fill`] or [`FdTable::let_go`] no other call
+    /// is given the number, and it names no file.
     #[track_caller]
-    pub fn set(&self, fd: i32, file: Arc<OpenFile>, cloexec: bool) -> Option<Entry> {
+    fn hold(&self, limit: u64) -> SysResult<i32> {
         let mut e = self.entries.lock();
+        let n = e.first_free(e.taken_below);
+        if u64::try_from(n).map_or(true, |n| n >= limit) || n >= NR_OPEN_MAX {
+            return Err(Errno::EMFILE);
+        }
+        e.held.push(n);
+        e.taken_below = n + 1;
+        Ok(n)
+    }
+
+    /// Puts `file` at the held number `n`; answers its stripe count.
+    #[track_caller]
+    fn fill(&self, n: i32, file: Arc<OpenFile>, cloexec: bool) -> u64 {
+        let mut e = self.entries.lock();
+        e.held.retain(|&held| held != n);
+        e.put(n, Entry::new(file, cloexec));
+        self.stripe(n)
+    }
+
+    /// Gives the held number `n` back.
+    #[track_caller]
+    fn let_go(&self, n: i32) {
+        let mut e = self.entries.lock();
+        e.held.retain(|&held| held != n);
+        e.taken_below = e.taken_below.min(n);
+    }
+
+    /// Puts `file` at `fd` (`dup2`, `dup3`); answers the entry it replaced, to end with the lock
+    /// released. A replace counts a change. A number that a call holds answers `EBUSY`.
+    #[track_caller]
+    pub fn set(&self, fd: i32, file: Arc<OpenFile>, cloexec: bool) -> SysResult<Option<Entry>> {
+        let mut e = self.entries.lock();
+        if e.held.contains(&fd) {
+            return Err(Errno::EBUSY);
+        }
         let old = e.put(fd, Entry::new(file, cloexec));
         if old.is_some() {
             self.bump(fd);
         }
-        old
+        Ok(old)
     }
 
     /// Takes the file out of `fd`; answers the entry, to end with the lock released.
@@ -1318,6 +1369,48 @@ pub fn install_naming(
         table.insert_naming(file, 0, cloexec, limit, &ctx.space, real, direct)?;
     cache.remember_weak(n, weak, seen);
     Ok((n, naming))
+}
+
+/// A number that a call holds in its table before it takes what it will install there, so that a
+/// full table answers before anything is taken. It goes back at the drop.
+#[derive(Debug)]
+pub struct HeldNumber {
+    table: Arc<FdTable>,
+    number: Option<i32>,
+}
+
+impl Drop for HeldNumber {
+    fn drop(&mut self) {
+        if let Some(n) = self.number.take() {
+            self.table.let_go(n);
+        }
+    }
+}
+
+/// Holds the lowest free number of the calling thread's table within the soft `RLIMIT_NOFILE`;
+/// else `EMFILE`.
+pub fn hold_number(ctx: &mut ThreadContext) -> SysResult<HeldNumber> {
+    let limit = ctx.process.nofile_limit();
+    let table = Arc::clone(cached_table(ctx));
+    let number = Some(table.hold(limit)?);
+    Ok(HeldNumber { table, number })
+}
+
+/// [`install`] at a held number.
+pub fn install_held(
+    ctx: &mut ThreadContext,
+    mut held: HeldNumber,
+    file: Arc<OpenFile>,
+    cloexec: bool,
+) -> SysResult<i32> {
+    let n = held.number.take().ok_or(Errno::EBADF)?;
+    file.record_opener(ctx.thread.creds.id());
+    let weak = Arc::downgrade(&file);
+    let seen = held.table.fill(n, file, cloexec);
+    if Arc::ptr_eq(cached_table(ctx), &held.table) {
+        ctx.fs.cache.remember_weak(n, weak, seen);
+    }
+    Ok(n)
 }
 
 /// Whether the calling thread's table has a free number below the soft `RLIMIT_NOFILE`.

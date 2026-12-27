@@ -15,6 +15,7 @@ use crate::io::file::{
     BufSink, Device, FileRef, O_APPEND, SentryKind, SliceSink, direct as direct_kind, has_read,
     has_write, lookup, nonblocking, pipe_like, positioned, sentry_kind, sentry_of,
 };
+use crate::io::ready::{ReadyWait, timeout_of};
 use crate::io::sig::raise_thread;
 use crate::io::user::{MAX_RW_COUNT, Vectors, check_range, read_vectors};
 use crate::platform::{Errno, POLLERR, POLLIN, POLLOUT, SysResult};
@@ -22,7 +23,7 @@ use crate::signals::{SIGKILL, SIGPIPE, SIGXFSZ};
 use crate::sys::{CallTable, nr};
 use crate::task::pending::bit;
 use crate::task::rlimit::RLIM_INFINITY;
-use crate::wait::{Deadline, WaitEnd, Watch};
+use crate::wait::WaitEnd;
 use agentrun_aspace_sys::abi::{
     IO_MAX_BYTES, IO_MAX_RANGES, IO_PREAD, IO_PWRITE, IO_READ, IO_WRITE,
 };
@@ -282,52 +283,11 @@ pub fn fatal_pending(ctx: &ThreadContext) -> bool {
     ctx.process.attention() && ctx.process.state.lock().exiting.is_some()
 }
 
-thread_local! {
-    /// The poll list of the thread's blocking waits, kept between them.
-    static WAIT_LIST: std::cell::Cell<Vec<crate::platform::PollEntry>> =
-        const { std::cell::Cell::new(Vec::new()) };
-}
-
-/// The kept list's room: eight entries make 64 bytes, an allocation on a line of its own, which
-/// no other thread's small allocation shares.
-const WAIT_LIST_ROOM: usize = 8;
-
-/// Waits until real descriptor `fd` is ready for `events`, the deadline passes (`EAGAIN`) or
-/// the thread is interrupted (`ERESTARTSYS`).
-pub fn wait_fd(
-    ctx: &ThreadContext,
-    fd: i32,
-    events: i16,
-    deadline: Option<Deadline>,
-) -> SysResult<()> {
-    wait_fd_events(ctx, fd, events, deadline).map(|_| ())
-}
-
-/// [`wait_fd`], answering the events the poll that ended the wait reported: `POLLERR`, `POLLHUP`
-/// and `POLLNVAL` among them, whatever `events` asked.
-fn wait_fd_events(
-    ctx: &ThreadContext,
-    fd: i32,
-    events: i16,
-    deadline: Option<Deadline>,
-) -> SysResult<i16> {
-    // The thread's kept list: a nested wait, if one ever came, would take an empty one.
-    let mut fds = WAIT_LIST.take();
-    fds.clear();
-    fds.reserve(WAIT_LIST_ROOM);
-    fds.push(crate::platform::PollEntry {
-        fd,
-        events,
-        revents: 0,
-    });
-    let answer =
-        ctx.thread
-            .block_until(ctx.kernel.host(), deadline, Watch::Fds(&mut fds), |seen| {
-                seen.first().map(|e| e.revents).filter(|&r| r != 0)
-            });
-    WAIT_LIST.set(fds);
-    match answer {
-        Ok(revents) => Ok(revents),
+/// Waits until real descriptor `fd` is ready for `events`, or the thread is interrupted
+/// (`ERESTARTSYS`).
+pub fn wait_fd(ctx: &ThreadContext, fd: i32, events: i16) -> SysResult<()> {
+    match super::ready::sleep_on(ctx, fd, events, None) {
+        Ok(_) => Ok(()),
         Err(WaitEnd::Interrupted) => Err(Errno::ERESTARTSYS),
         Err(WaitEnd::Timeout) => Err(Errno::EAGAIN),
         Err(WaitEnd::Error(e)) => Err(e),
@@ -462,28 +422,7 @@ fn direct(
     };
     let nonblocking = nonblocking(f);
     // A socket's wait ends at its receive or send timeout (`EAGAIN`), read at the first wait.
-    let deadline_of = |ctx: &ThreadContext| {
-        let timeout = if kind == FileKind::Socket {
-            crate::net::tokens::socket_of(f).and_then(|s| match dir {
-                Dir::Read => s.rcvtimeo(),
-                Dir::Write => s.sndtimeo(),
-            })
-        } else {
-            None
-        };
-        match timeout {
-            None => None,
-            Some(crate::net::Timeout::Now) => Some(Deadline {
-                at_ns: 0,
-                slack: false,
-            }),
-            Some(crate::net::Timeout::After(ns)) => Some(Deadline {
-                at_ns: crate::platform::monotonic_ns(&**ctx.kernel.host()).saturating_add(ns),
-                slack: false,
-            }),
-        }
-    };
-    let mut deadline = None;
+    let mut ready = ReadyWait::of(f, poll_for);
     let base = offset.unwrap_or(0);
     let mut first = standing(ctx);
     let mut done = 0u64;
@@ -532,7 +471,7 @@ fn direct(
                 }
                 // A socket write that moved bytes looks at its socket before it goes on: an
                 // error there stays for the next call.
-                if kind == FileKind::Socket && dir == Dir::Write && socket_failed(ctx, fd) {
+                if kind == FileKind::Socket && dir == Dir::Write && socket_failed(ctx, f, fd) {
                     break;
                 }
             }
@@ -540,22 +479,20 @@ fn direct(
                 if done > 0 && dir == Dir::Read {
                     break;
                 }
-                if deadline.is_none() {
-                    deadline = Some(deadline_of(ctx));
-                }
-                match wait_fd_events(ctx, fd, poll_for, deadline.flatten()) {
+                match ready.wait(ctx, fd, || timeout_of(f, poll_for)) {
                     // A socket write that moved bytes and then waited for room looks again
                     // before its next request: an error that came in the wait (a reset) stays for
-                    // the next call. The poll that ended the wait already answered the look.
-                    Ok(revents)
+                    // the next call.
+                    Ok(()) => {
                         if done > 0
                             && kind == FileKind::Socket
                             && dir == Dir::Write
-                            && revents & POLLERR != 0 =>
-                    {
-                        break;
+                            && ready.found() & POLLERR != 0
+                            && socket_failed(ctx, f, fd)
+                        {
+                            break;
+                        }
                     }
-                    Ok(_) => {}
                     Err(w) => return if done > 0 { Ok(done) } else { Err(w) },
                 }
             }
@@ -574,14 +511,9 @@ fn direct(
     Ok(done)
 }
 
-/// Whether a socket reports an error now: one poll that does not wait.
-fn socket_failed(ctx: &ThreadContext, fd: i32) -> bool {
-    let mut e = [crate::platform::PollEntry {
-        fd,
-        events: POLLOUT,
-        revents: 0,
-    }];
-    ctx.kernel.host().poll(&mut e, Some(0)).is_ok() && e[0].revents & POLLERR != 0
+/// Whether the socket of `f` has an error now.
+fn socket_failed(ctx: &ThreadContext, f: &OpenFile, fd: i32) -> bool {
+    crate::net::calls::reports_error(ctx, crate::net::tokens::socket_of(f), fd)
 }
 
 /// An eventfd's or a timerfd's 8-byte count, through the sentry: a buffer below 8 bytes is the
@@ -601,7 +533,7 @@ fn counter_read(ctx: &mut ThreadContext, f: &OpenFile, vectors: &Vectors) -> Sys
         match ctx.kernel.host().io_read(fd, &mut count, None) {
             Ok(_) => break,
             Err(e) if e == Errno::EAGAIN && !nonblocking(f) => {
-                wait_fd(ctx, fd, POLLIN, None)?;
+                wait_fd(ctx, fd, POLLIN)?;
             }
             Err(e) => return Err(e),
         }
@@ -631,7 +563,7 @@ fn counter_write(ctx: &mut ThreadContext, f: &OpenFile, vectors: &Vectors) -> Sy
         match ctx.kernel.host().io_write(fd, &buf, None) {
             Ok(_) => return Ok(8),
             Err(e) if e == Errno::EAGAIN && !nonblocking(f) => {
-                wait_fd(ctx, fd, POLLOUT, None)?;
+                wait_fd(ctx, fd, POLLOUT)?;
             }
             Err(e) => return Err(e),
         }
@@ -678,7 +610,7 @@ fn real_copy_read(
     let answer = loop {
         match ctx.kernel.host().io_read(fd, &mut buf, offset) {
             Err(e) if e == Errno::EAGAIN && !nonblocking(f) => {
-                if let Err(w) = wait_fd(ctx, fd, POLLIN, None) {
+                if let Err(w) = wait_fd(ctx, fd, POLLIN) {
                     break Err(w);
                 }
             }
