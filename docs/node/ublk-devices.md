@@ -96,8 +96,10 @@ taken, which proves the holder gone, and deletes under that lock. It removes the
 device of the mark is gone. A device whose mark has no file is never touched; a started device is
 never the sweep's.
 
-4. Each deletion waits while a start runs, as a refill does: the driver takes deletions one at a time
-host-wide.
+4. Each deletion waits while a start runs and for 100 ms after the last, as a refill does: the driver takes deletions one at a
+time host-wide. A pass waits 5 s for that in all; where the starts never pause, each device left then waits 100 ms at most and is
+deleted beside them, since dead devices count against the host's limit (design goals, not measured). The refill deletes a surplus
+by the same rule.
 
 5. Nothing waits for a lock. While a predecessor's mark is still held (a release of a block device's
 last open can wait for reads only a successor answers), the sweep runs again up to 8 times, 15 s

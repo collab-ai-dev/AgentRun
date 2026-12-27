@@ -29,6 +29,7 @@ archives and guests' disks.
 | Change | Why |
 |---|---|
 | Raise `vm.max_map_count` (1,048,576) and the neighbour table limits to at least the profile's need: `gc_thresh1..3` 4,096, 16,384 and 32,768 for IPv4, 4,096, 65,536 and 131,072 for IPv6 ([node/network/topology.md](../node/network/topology.md)) | Memory layers map many runs; the hub keeps one neighbour entry per guest address |
+| Raise `net.core.somaxconn` (4,096) and `net.core.rmem_max` (4,194,304) | Every listener asks for a backlog of 4,096; a connection to an origin asks for a receive buffer of 4 MiB, which the kernel cuts to its limit without an error ([artifacts/remote-reads.md](../artifacts/remote-reads.md#the-origins-http-client)) |
 | Install the sysctl file for the next boot | The same values after a reboot |
 | Install the modprobe file `options ublk_drv ublks_max=8192` | The ublk device limit ([node/README.md](../node/README.md)); takes effect the next time the module loads |
 | Install a networkd file that leaves the uplink's root end alone (where networkd is installed) | networkd would configure it |
