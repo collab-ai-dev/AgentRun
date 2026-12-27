@@ -390,7 +390,21 @@ pub(crate) async fn run_take<D: Driver + 'static>(
             tracing::debug!(%operation, %error, "a take found no room and gave its stock back");
             Outcome::NoWarm(wire::TakeNoWarm { stock_held: false })
         }
-        Ok(crate::take::Took::Lost { error, .. }) => return reply_of_error(&text, &error, phase),
+        // The caller counts what it is charged for: it has to hear which stock went.
+        Ok(crate::take::Took::Lost {
+            sandbox,
+            ended,
+            error,
+        }) => {
+            let mut reply = reply_of_error(&text, &error, phase);
+            if let Some(Outcome::Failed(failed)) = &mut reply.outcome {
+                failed.lost_stock = Some(wire::LostStock {
+                    sandbox_id: sandbox.to_string(),
+                    ended,
+                });
+            }
+            return reply;
+        }
         Err(error) => return reply_of_error(&text, &error, phase),
     };
     wire::CreateReply {

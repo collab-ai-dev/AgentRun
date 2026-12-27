@@ -251,8 +251,7 @@ fn failures_keep_their_class_and_an_unknown_one_is_ambiguous() {
         outcome: Some(wire::create_reply::Outcome::Failed(wire::CreateFailed {
             class,
             code: wire::NodeErrorCode::VmmFailed as i32,
-            phase: 0,
-            detail: String::new(),
+            ..wire::CreateFailed::default()
         })),
     };
     let read = |class| reply(&failed(class), operation(), RejectionPhase::DirectCreate).unwrap();
@@ -261,7 +260,8 @@ fn failures_keep_their_class_and_an_unknown_one_is_ambiguous() {
         NodeReply::Failed {
             class: FailureClass::HostFault,
             code: NodeErrorCode::VmmFailed,
-            detail: String::new()
+            detail: String::new(),
+            stock: None,
         }
     );
     assert!(matches!(
@@ -276,6 +276,45 @@ fn failures_keep_their_class_and_an_unknown_one_is_ambiguous() {
         outcome: None,
     };
     assert!(reply(&none, operation(), RejectionPhase::DirectCreate).is_err());
+}
+
+/// A failed take names the idle sandbox that went with it; a name that is no sandbox's leaves the
+/// failure as it is.
+#[test]
+fn a_failed_take_names_its_lost_stock() {
+    let own = SandboxId::new(
+        agentrun_identity::TenantId::parse("tenant01").unwrap(),
+        1,
+        agentrun_identity::NodeTag::parse("node0001").unwrap(),
+    );
+    let read = |sandbox_id: String, ended| {
+        let failed = wire::CreateReply {
+            operation_id: operation().to_string(),
+            outcome: Some(wire::create_reply::Outcome::Failed(wire::CreateFailed {
+                class: wire::FailureClass::GuestFault as i32,
+                lost_stock: Some(wire::LostStock { sandbox_id, ended }),
+                ..wire::CreateFailed::default()
+            })),
+        };
+        match reply(&failed, operation(), RejectionPhase::CreateWithOffer).unwrap() {
+            NodeReply::Failed { class, stock, .. } => (class, stock),
+            other => panic!("not a failure: {other:?}"),
+        }
+    };
+    for ended in [true, false] {
+        let named = LostStock {
+            sandbox: own,
+            ended,
+        };
+        assert_eq!(
+            read(own.to_string(), ended),
+            (FailureClass::GuestFault, Some(named))
+        );
+    }
+    assert_eq!(
+        read("sandbox-1".to_owned(), true),
+        (FailureClass::GuestFault, None)
+    );
 }
 
 /// Each class and each code the wire has a name for is read as the one of the same name; what it

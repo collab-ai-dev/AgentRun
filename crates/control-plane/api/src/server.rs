@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use agentrun_cp_derived::{DerivedConfig, QuotaCounter};
 use agentrun_cp_e2b::{E2bKey, FacadeConfig, KEYS_PER_TENANT_MAX, PathPrefix, SdkDomain};
+use agentrun_cp_placement::worker::StockEnds;
 use agentrun_domain::ReturnMargin;
 use agentrun_error::{OperationKind, PublicCode};
 use agentrun_identity::{NodeId, TenantId};
@@ -58,7 +59,7 @@ use crate::placement::{Placer, StrayReaper};
 use crate::policy::PolicyHolder;
 use crate::proofs::ObjectProofs;
 use crate::push::{AT_ONCE, PolicyPush, Wanted, each, goes_back};
-use crate::quota::QuotaGate;
+use crate::quota::{QuotaGate, StockCharges};
 use crate::rate::TenantRate;
 use crate::registry::{NodeRegistry, ReadStart};
 use crate::releases::SnapshotReleases;
@@ -142,9 +143,12 @@ impl SecretSource for MapSecrets {
     }
 }
 
-/// Builds the placement step once the node table and the node client exist.
-pub type PlacerFactory =
-    Box<dyn FnOnce(&Arc<NodeTable>, &Arc<NodeClient>) -> Result<Arc<dyn Placer>> + Send>;
+/// Builds the placement step once the node table, the node client and what gives back the charge
+/// of stock that ended with its take exist.
+pub type PlacerFactory = Box<
+    dyn FnOnce(&Arc<NodeTable>, &Arc<NodeClient>, Arc<dyn StockEnds>) -> Result<Arc<dyn Placer>>
+        + Send,
+>;
 
 /// What a replica runs over besides its configuration.
 pub struct Parts {
@@ -682,7 +686,8 @@ impl ApiServer {
             Arc::clone(&derived),
             Arc::clone(&parts.clock),
         ));
-        let placer = (parts.placer)(&nodes, &client)?;
+        let stock_ends = StockCharges::new(Arc::clone(&quota), Arc::clone(&policies));
+        let placer = (parts.placer)(&nodes, &client, Arc::new(stock_ends))?;
         let strays = Arc::new(StrayReaper::new(Arc::clone(&nodes), Arc::clone(&client))?);
         placer.set_terms(&all_terms(&config, &ids)?)?;
         let tickets = Arc::new(

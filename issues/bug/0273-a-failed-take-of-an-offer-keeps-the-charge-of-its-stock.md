@@ -3,9 +3,11 @@ id: 273
 title: "A failed take of an offer keeps the charge of its stock until the next count"
 type: bug
 labels: [type/bug, area/control-plane, priority/p3]
-status: open
+status: closed
 opened: 2026-12-27
 milestone: none
+closed: 2026-12-27
+resolution: "fixed: the failed reply of a take names its stock and whether it ended, and the replica gives that charge back once"
 ---
 
 ## Summary
@@ -20,9 +22,9 @@ The reply of a failed take names its stock and whether it ended, and the replica
 
 ## Acceptance criteria
 
-- [ ] `CreateReply` of a take that failed names the stock and says whether it ended.
-- [ ] The charge goes back once, before the create's next attempt.
-- [ ] Stock whose end is not proven keeps its charge.
+- [x] `CreateReply` of a take that failed names the stock and says whether it ended.
+- [x] The charge goes back once, before the create's next attempt.
+- [x] Stock whose end is not proven keeps its charge.
 
 ## References
 

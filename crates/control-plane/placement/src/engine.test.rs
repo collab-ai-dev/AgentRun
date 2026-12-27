@@ -213,8 +213,7 @@ fn failed(op: OperationId, class: wire::FailureClass) -> wire::CreateReply {
         outcome: Some(wire::create_reply::Outcome::Failed(wire::CreateFailed {
             class: class as i32,
             code: wire::NodeErrorCode::VmmFailed as i32,
-            phase: 0,
-            detail: String::new(),
+            ..wire::CreateFailed::default()
         })),
     }
 }
@@ -230,8 +229,8 @@ fn failed_with(
         outcome: Some(wire::create_reply::Outcome::Failed(wire::CreateFailed {
             class: class as i32,
             code: code as i32,
-            phase: 0,
             detail: "no egress worker version is active".to_owned(),
+            ..wire::CreateFailed::default()
         })),
     }
 }
@@ -783,6 +782,110 @@ fn a_take_that_finds_no_sandbox_spends_nothing_and_its_node_may_be_asked_again()
         assert_eq!(tickets[0].parts().node, node);
         assert_eq!(tickets[0].parts().generation.get(), 2);
     }
+}
+
+/// The answer of a take that failed with `class` and names `sandbox` as the stock it had picked.
+fn failed_losing(
+    op: OperationId,
+    class: wire::FailureClass,
+    sandbox: SandboxId,
+    ended: bool,
+) -> wire::CreateReply {
+    let mut reply = failed(op, class);
+    if let Some(wire::create_reply::Outcome::Failed(failed)) = &mut reply.outcome {
+        failed.lost_stock = Some(wire::LostStock {
+            sandbox_id: sandbox.to_string(),
+            ended,
+        });
+    }
+    reply
+}
+
+/// The stock `effects` say ended, each with its node and operation.
+fn stock_ends(effects: &[Effect]) -> Vec<(NodeKey, OperationId, SandboxId)> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::StockEnded {
+                node,
+                operation,
+                sandbox,
+            } => Some((node.clone(), *operation, *sandbox)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_stock_that_ended_with_a_failed_take_is_told_of_as_the_create_goes_on() {
+    use wire::FailureClass::{GuestFault, HostFault};
+    let other = SandboxId::new(tenant(0), 78, idle().tag());
+    let foreign = SandboxId::new(tenant(1), 9, idle().tag());
+    for (class, named, ended, told) in [
+        (GuestFault, idle(), true, true),
+        (HostFault, idle(), true, true),
+        // It may still run: its charge stays.
+        (GuestFault, idle(), false, false),
+        // A node speaks of the sandbox it offered and of no other.
+        (GuestFault, other, true, false),
+        (GuestFault, foreign, true, false),
+    ] {
+        let mut harness = lone_ticketing();
+        let op = operation(1);
+        harness
+            .engine
+            .submit(takes_stock(1, "k1"), UnixMs(0))
+            .unwrap();
+        let (dispatch, tickets, _) = tickets_of(&harness.round(10));
+        let node = tickets[0].parts().node.clone();
+        let reply = CallOutcome::Answered(failed_losing(op, class, named, ended));
+        let effects = harness.result(took(op, dispatch, &node, reply), 20);
+        assert!(settled(&effects).is_none(), "{effects:?}");
+        let expected: Vec<_> = told.then_some((node, op, idle())).into_iter().collect();
+        assert_eq!(stock_ends(&effects), expected, "{named}, ended: {ended}");
+    }
+}
+
+#[test]
+fn the_stock_of_a_take_heard_of_after_its_caller_left_is_told_of_too() {
+    let mut harness = lone_ticketing();
+    let op = operation(1);
+    harness
+        .engine
+        .submit(takes_stock(1, "k1"), UnixMs(0))
+        .unwrap();
+    let (dispatch, tickets, _) = tickets_of(&harness.round(10));
+    let node = tickets[0].parts().node.clone();
+    let silent = CallOutcome::Unknown(TimeoutSnafu { what: "take" }.build());
+    harness.result(took(op, dispatch, &node, silent), 20);
+    harness.engine.expire(op, UnixMs(3_000));
+    let effects = harness.round(3_000);
+    assert!(matches!(settled(&effects), Some(Err(_))), "{effects:?}");
+    let effects = harness.event(
+        NodeEvent::Query {
+            node: node.clone(),
+            operation: op,
+            answer: Ok(Some(failed_losing(
+                op,
+                wire::FailureClass::GuestFault,
+                idle(),
+                true,
+            ))),
+        },
+        3_100,
+    );
+    assert_eq!(stock_ends(&effects), [(node, op, idle())]);
+}
+
+/// A create that starts a sandbox of its own lost no stock, whatever its node says.
+#[test]
+fn a_failed_create_that_took_no_stock_ends_none() {
+    let mut harness = Harness::new(1);
+    let (op, dispatch, node) = harness.sends(1, 10);
+    let own = harness.derived(op, &node);
+    let reply = failed_losing(op, wire::FailureClass::HostFault, own, true);
+    let effects = harness.result(answered(op, dispatch, node, reply), 20);
+    assert_eq!(stock_ends(&effects), []);
 }
 
 #[test]

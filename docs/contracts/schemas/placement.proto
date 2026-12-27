@@ -251,6 +251,13 @@ message CreateFailed {
   NodeErrorCode code = 2;
   RejectionPhase phase = 3;
   string detail = 4;                  // for logs only
+  LostStock lost_stock = 5;           // a failed take's alone: the idle sandbox it had picked
+}
+
+// The idle sandbox that a take picked and failed with: no other take gets it.
+message LostStock {
+  string sandbox_id = 1;
+  bool ended = 2;                     // its end is proven: its charge goes back
 }
 
 message Rejection {

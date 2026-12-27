@@ -19,7 +19,7 @@ use agentrun_scheduling::{
 };
 
 use support::{
-    FakeDialer, FakeMembership, FakeNode, NodeTokens, OnCreate, OnTicket, StrayLog, clock,
+    EndLog, FakeDialer, FakeMembership, FakeNode, NodeTokens, OnCreate, OnTicket, StrayLog, clock,
     eventually, now, tenant, token_of,
 };
 
@@ -66,12 +66,14 @@ struct Cell {
     nodes: Vec<FakeNode>,
     membership: Arc<FakeMembership>,
     strays: Arc<StrayLog>,
+    stock_ends: Arc<EndLog>,
 }
 
 async fn cell(nodes: &[(&str, u64)], settings: PlacementSettings) -> Cell {
     let dialer = FakeDialer::default();
     let membership = Arc::new(FakeMembership::default());
     let strays = Arc::new(StrayLog::default());
+    let stock_ends = Arc::new(EndLog::default());
     let nodes: Vec<FakeNode> = nodes
         .iter()
         .map(|(name, committed)| FakeNode::new(name, *committed))
@@ -92,6 +94,7 @@ async fn cell(nodes: &[(&str, u64)], settings: PlacementSettings) -> Cell {
                 as Arc<dyn agentrun_cp_placement::worker::Membership>,
             clock: clock(),
             strays: Some(Arc::clone(&strays) as Arc<dyn agentrun_cp_placement::worker::Strays>),
+            stock_ends: Some(Arc::clone(&stock_ends) as Arc<_>),
         },
     )
     .unwrap();
@@ -103,6 +106,7 @@ async fn cell(nodes: &[(&str, u64)], settings: PlacementSettings) -> Cell {
         nodes,
         membership,
         strays,
+        stock_ends,
     }
 }
 
@@ -323,6 +327,33 @@ async fn an_offer_of_idle_stock_is_redeemed_by_one_take_of_the_sandbox_it_names(
     assert!(take.budget_ms > 0);
 }
 
+/// A node whose take of its own offer fails says which sandbox ended with it: whoever charged the
+/// tenant for it hears so, and the create goes on.
+#[tokio::test]
+async fn the_stock_that_ends_with_a_failed_take_is_told_of_and_the_create_goes_on() {
+    let cell = cell_with_room_but_fragmented().await;
+    for node in &cell.nodes {
+        node.on_ticket(OnTicket::OfferFailing);
+    }
+    let mut request = request(2, 64);
+    request.kind = CreateKind::Create {
+        stock: Some(StockTake {
+            key: agentrun_scheduling::WarmKeyText::parse("k1").unwrap(),
+            take: b"take".to_vec(),
+        }),
+    };
+    let served = async {
+        eventually(|| !cell.stock_ends.0.lock().is_empty()).await;
+        for node in &cell.nodes {
+            node.on_ticket(OnTicket::OfferStock);
+        }
+    };
+    let (placed, ()) = tokio::join!(cell.worker.place(request), served);
+    assert_eq!(placed.unwrap().born, Born::Stock);
+    let ends = cell.stock_ends.0.lock();
+    assert!(ends.iter().all(|ended| *ended == support::idle_stock()));
+}
+
 async fn cell_with_room_but_fragmented() -> Cell {
     // 200 of 256 committed: 56 free each, 224 in all; a 64 request fits no node now.
     cell(
@@ -512,6 +543,7 @@ async fn a_replica_that_starts_dials_a_bounded_number_at_once_and_the_unreachabl
             membership,
             clock: clock(),
             strays: None,
+            stock_ends: None,
         },
     )
     .unwrap();

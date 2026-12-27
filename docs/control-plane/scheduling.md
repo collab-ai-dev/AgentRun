@@ -377,6 +377,9 @@ it was received is skipped. The engine is told of a redeem before its call leave
 An offer of stock for an operation that takes none is declined at once, and its ticket with it. A take that answers `no_warm`, whose stock's guest does not serve, or that has no time left leaves the create as it was:
 it returns to the queue with no retry spent, and the node may be asked again. A take with no answer is an unknown attempt like any other, and an ambiguous end names the sandbox it asked for.
 
+A take that fails after it picked its sandbox names it (`lost_stock`). Where the node says that it ended, the replica gives the charge of its build back, once however often it is told and before the create's next attempt, also where the create went on without the take; a sandbox whose end is
+not proven keeps its charge. So does one whose failed take was answered and the answer lost: a node keeps no record of a failed take to be asked about, and the next count corrects the charge. A node is believed only about the sandbox it offered, and only of the create's own tenant.
+
 ## Attempts and retries
 
 An operation keeps a ledger of attempts (node, `not_after`, admission knowledge: `sent`, `unknown`, `admitted`, `refused`, moving only forward).
@@ -433,6 +436,7 @@ Quota is approximate with an O(1) acquire. The counter of a tenant (`{prefix}:qu
 | A fork | Takes one charge for each child that has a node to start on, all or none; one that does not fit is refused whole, before its operation exists. A retry of a fork the store holds takes none |
 | A create that is not placed | Gives its charge back: at once where it left no sandbox for sure, else when its attempts have ended at their nodes |
 | A kill, an archived delete, a kill of idle stock | Gives one charge back for the run it ended. A repeat gives none, and neither does a delete of what a failed create named |
+| A take that failed and ended its stock, of an offer or sent by the API server itself | Gives the charge of the stock's build back, once however often the node says so. Stock whose end is not proven keeps its charge |
 | An expiry, or a give-back that was lost | Corrected by the reconcile |
 
 A kill does not wait for the counter. The replica adds up what each counter is owed and sends it, and a create or a fork takes along what

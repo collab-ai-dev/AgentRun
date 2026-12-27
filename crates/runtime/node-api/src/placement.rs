@@ -499,6 +499,7 @@ fn failed(
             code: code as i32,
             phase: wire::RejectionPhase::DirectCreate as i32,
             detail,
+            lost_stock: None,
         })),
     }
 }
@@ -519,6 +520,7 @@ fn ended_outcome(
             code: code as i32,
             phase: wire::RejectionPhase::DirectCreate as i32,
             detail: detail.to_owned(),
+            lost_stock: None,
         })
     };
     match (end_reason, restart_end) {

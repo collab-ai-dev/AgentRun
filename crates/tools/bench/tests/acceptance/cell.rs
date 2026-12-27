@@ -598,30 +598,32 @@ async fn serve_replica(
     .map_err(|e| format!("placement settings: {e}"))?;
     let worker_identity = identity.clone();
     let node_connections = config.placement.connector();
-    let placer: agentrun_cp_api::server::PlacerFactory = Box::new(move |nodes, client| {
-        let pool = PooledConnector::<tonic::body::Body>::new(worker_identity, node_connections);
-        let strays = Arc::new(agentrun_cp_api::placement::StrayReaper::new(
-            Arc::clone(nodes),
-            Arc::clone(client),
-        )?);
-        let worker = PlacementWorker::start(
-            WorkerConfig {
-                settings: placement_settings,
-                ..WorkerConfig::new(SchedulerInstanceId::new_v7(), domain)
-            },
-            WorkerParts {
-                dialer: TlsDialer::new(pool),
-                keyring: Arc::new(AdmittedTokens::new(Arc::clone(client))),
-                membership: Arc::new(TableMembership::new(Arc::clone(nodes))),
-                clock: Arc::new(WorkerClock),
-                strays: Some(Arc::clone(&strays) as Arc<_>),
-            },
-        )
-        .map_err(|source| {
-            agentrun_cp_api::ApiError::config(format!("the placement worker: {source}"))
-        })?;
-        Ok(Arc::new(WorkerPlacer::new(worker, strays)) as Arc<dyn Placer>)
-    });
+    let placer: agentrun_cp_api::server::PlacerFactory =
+        Box::new(move |nodes, client, stock_ends| {
+            let pool = PooledConnector::<tonic::body::Body>::new(worker_identity, node_connections);
+            let strays = Arc::new(agentrun_cp_api::placement::StrayReaper::new(
+                Arc::clone(nodes),
+                Arc::clone(client),
+            )?);
+            let worker = PlacementWorker::start(
+                WorkerConfig {
+                    settings: placement_settings,
+                    ..WorkerConfig::new(SchedulerInstanceId::new_v7(), domain)
+                },
+                WorkerParts {
+                    dialer: TlsDialer::new(pool),
+                    keyring: Arc::new(AdmittedTokens::new(Arc::clone(client))),
+                    membership: Arc::new(TableMembership::new(Arc::clone(nodes))),
+                    clock: Arc::new(WorkerClock),
+                    strays: Some(Arc::clone(&strays) as Arc<_>),
+                    stock_ends: Some(stock_ends),
+                },
+            )
+            .map_err(|source| {
+                agentrun_cp_api::ApiError::config(format!("the placement worker: {source}"))
+            })?;
+            Ok(Arc::new(WorkerPlacer::new(worker, strays)) as Arc<dyn Placer>)
+        });
     let facts =
         PooledConnector::<tonic::body::Body>::new(identity.clone(), ConnectorSettings::default());
     let mode = config.transport().map_err(|e| e.to_string())?;

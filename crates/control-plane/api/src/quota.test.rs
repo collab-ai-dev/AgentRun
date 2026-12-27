@@ -279,6 +279,31 @@ async fn what_a_failed_create_left_gives_its_charge_back_once() {
     assert_eq!(used(&memory), 0);
 }
 
+/// The charge of stock that ended with the take of an offer goes back once, however often its
+/// node says so and whoever kills it after; a tenant this replica holds no policy of is left to
+/// the reconcile.
+#[tokio::test]
+async fn stock_that_ended_with_its_take_gives_its_charge_back_once() {
+    let (memory, _, gate) = gate();
+    let gate = Arc::new(gate);
+    let terms = approx(9, 0, RedisDegradeMode::FailClosed);
+    let policies = Arc::new(PolicyHolder::new());
+    let ends = StockCharges::new(Arc::clone(&gate), Arc::clone(&policies));
+    let _ = gate.acquire(tenant(), &terms, 3).await.unwrap();
+    ends.stock_ended(sandbox(1));
+    gate.settle().await;
+    assert_eq!(used(&memory), 3);
+    assert!(policies.install(crate::testkit::snapshot(1, vec![terms.clone()])));
+    for _ in 0..2 {
+        ends.stock_ended(sandbox(1));
+        gate.settle().await;
+        assert_eq!(used(&memory), 2);
+    }
+    gate.ended(sandbox(1), &terms);
+    gate.settle().await;
+    assert_eq!(used(&memory), 2);
+}
+
 #[test]
 fn the_remembered_attempts_are_the_newest() {
     let mut refunded = Refunded::default();

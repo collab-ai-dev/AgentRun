@@ -106,6 +106,13 @@ pub trait Strays: Send + Sync + 'static {
     fn stray(&self, node: &NodeKey, operation: OperationId, sandbox: agentrun_identity::SandboxId);
 }
 
+/// What the worker is told of idle stock that ended with the take that picked it: the charge of
+/// its build is to go back. The same sandbox may be told of again.
+pub trait StockEnds: Send + Sync + 'static {
+    /// The idle sandbox `sandbox` ended at its node.
+    fn stock_ended(&self, sandbox: agentrun_identity::SandboxId);
+}
+
 /// The worker's configuration.
 #[derive(Clone, Debug)]
 pub struct WorkerConfig {
@@ -431,6 +438,7 @@ struct Shared<D: NodeDialer> {
     membership: Arc<dyn Membership>,
     clock: Arc<dyn Clock>,
     strays: Option<Arc<dyn Strays>>,
+    stock_ends: Option<Arc<dyn StockEnds>>,
     connections: Mutex<BTreeMap<NodeKey, Connection<D::Service>>>,
     /// The way to each node whose channel the supervisor closed, and since when: the engine learns
     /// afterwards that the node left, and the last cancels it orders still have to go there.
@@ -474,6 +482,7 @@ impl<D: NodeDialer> Shared<D> {
             membership: parts.membership,
             clock: parts.clock,
             strays: parts.strays,
+            stock_ends: parts.stock_ends,
             connections: Mutex::new(BTreeMap::new()),
             leaving: Mutex::new(BTreeMap::new()),
             dials: Dials::new(config.supervise_every),
@@ -525,6 +534,9 @@ pub struct WorkerParts<D> {
     pub clock: Arc<dyn Clock>,
     /// Where strays go; `None` logs them.
     pub strays: Option<Arc<dyn Strays>>,
+    /// Who gives back the charge of stock that ended with its take; `None` leaves it to the next
+    /// count.
+    pub stock_ends: Option<Arc<dyn StockEnds>>,
 }
 
 impl<D> std::fmt::Debug for WorkerParts<D> {
@@ -1608,6 +1620,16 @@ fn carry_out<D: NodeDialer>(shared: &Arc<Shared<D>>, effect: Effect) {
                 tracing::warn!(node = %node, operation = %operation, sandbox = %sandbox, "a stray sandbox to kill");
             }
         },
+        Effect::StockEnded {
+            node,
+            operation,
+            sandbox,
+        } => {
+            tracing::info!(%node, %operation, %sandbox, "the take of an offer failed and ended its stock");
+            if let Some(ends) = &shared.stock_ends {
+                ends.stock_ended(sandbox);
+            }
+        }
     }
 }
 

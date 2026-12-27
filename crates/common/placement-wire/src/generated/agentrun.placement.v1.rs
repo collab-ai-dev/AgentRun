@@ -425,6 +425,18 @@ pub struct CreateFailed {
     /// for logs only
     #[prost(string, tag = "4")]
     pub detail: ::prost::alloc::string::String,
+    /// a failed take's alone: the idle sandbox it had picked
+    #[prost(message, optional, tag = "5")]
+    pub lost_stock: ::core::option::Option<LostStock>,
+}
+/// The idle sandbox that a take picked and failed with: no other take gets it.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LostStock {
+    #[prost(string, tag = "1")]
+    pub sandbox_id: ::prost::alloc::string::String,
+    /// its end is proven: its charge goes back
+    #[prost(bool, tag = "2")]
+    pub ended: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Rejection {

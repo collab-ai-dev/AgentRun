@@ -199,6 +199,8 @@ impl Simulation {
                 operation,
                 sandbox,
             } => self.stray(&node, operation, sandbox),
+            // The simulated tenants have no quota of sandboxes.
+            Effect::StockEnded { .. } => {}
         }
     }
 

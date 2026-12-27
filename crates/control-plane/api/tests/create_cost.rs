@@ -94,7 +94,7 @@ async fn replica(cell: &Cell, nodes: usize, held_ns: &Arc<AtomicU64>) -> Router 
         derived: AnyBackend::Memory(cell.derived.clone()),
         facts: None,
         nodes: Arc::default(),
-        placer: Box::new(move |_, _| Ok(Arc::new(placer) as Arc<dyn Placer>)),
+        placer: Box::new(move |_, _, _| Ok(Arc::new(placer) as Arc<dyn Placer>)),
     };
     let server = ApiServer::boot(config, parts).await.unwrap();
     for node in &cell.nodes {
