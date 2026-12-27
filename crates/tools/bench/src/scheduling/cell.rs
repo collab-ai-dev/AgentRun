@@ -485,6 +485,7 @@ pub(crate) async fn run(args: &CellArgs, grounds: &Grounds) -> Result<Ran> {
             membership: Arc::clone(&roll) as Arc<dyn Membership>,
             clock: Arc::clone(&clock) as Arc<dyn agentrun_cp_placement::worker::Clock>,
             strays: None,
+            stock_ends: None,
         };
         // What a replica starts belongs to its runtime.
         let worker = {

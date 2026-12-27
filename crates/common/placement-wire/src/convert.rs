@@ -499,12 +499,32 @@ pub enum NodeReply {
         code: NodeErrorCode,
         /// For logs only.
         detail: String,
+        /// The idle sandbox a failed take had picked, which no other take gets.
+        stock: Option<LostStock>,
     },
     /// A take found no idle stock.
     NoWarm {
         /// Idle stock exists, but a probe holds all of it.
         stock_held: bool,
     },
+}
+
+/// The idle sandbox that a take picked and failed with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LostStock {
+    /// The sandbox.
+    pub sandbox: SandboxId,
+    /// Its end is proven. One that may still run holds its node's memory.
+    pub ended: bool,
+}
+
+/// The lost stock a node names. A name that does not parse is none: the failure stands without
+/// it, and the next count of the tenant's sandboxes finds what it cost.
+fn lost_stock(wire: &wire::LostStock) -> Option<LostStock> {
+    Some(LostStock {
+        sandbox: SandboxId::parse(&wire.sandbox_id).ok()?,
+        ended: wire.ended,
+    })
 }
 
 fn failure_class(value: i32) -> FailureClass {
@@ -579,6 +599,7 @@ pub fn reply(
             class: failure_class(failed.class),
             code: node_error_code(failed.code),
             detail: failed.detail.clone(),
+            stock: failed.lost_stock.as_ref().and_then(lost_stock),
         },
         Outcome::NoWarm(no_warm) => NodeReply::NoWarm {
             stock_held: no_warm.stock_held,

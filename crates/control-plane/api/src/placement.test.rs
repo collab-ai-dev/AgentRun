@@ -107,6 +107,7 @@ async fn the_terms_of_all_tenants_are_installed_or_of_none() {
             membership: Arc::new(TableMembership::new(Arc::clone(&table))),
             clock: Arc::new(SystemClock),
             strays: None,
+            stock_ends: None,
         },
     )
     .unwrap();

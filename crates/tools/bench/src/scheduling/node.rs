@@ -710,7 +710,7 @@ impl Node {
                     } as i32,
                     code: code as i32,
                     phase: wire::RejectionPhase::DirectCreate as i32,
-                    detail: String::new(),
+                    ..wire::CreateFailed::default()
                 }),
             }),
         }

@@ -128,6 +128,7 @@ async fn a_create_is_placed_over_mutual_tls_on_a_local_socket() {
             membership: Arc::clone(&membership) as Arc<dyn Membership>,
             clock: clock(),
             strays: None,
+            stock_ends: None,
         },
     )
     .unwrap();

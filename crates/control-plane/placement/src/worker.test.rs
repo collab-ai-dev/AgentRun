@@ -288,6 +288,7 @@ fn parts() -> (WorkerConfig, WorkerParts<Nowhere>) {
         membership: Arc::new(Nobody),
         clock: Arc::new(SystemClock),
         strays: None,
+        stock_ends: None,
     };
     (
         WorkerConfig::new(scheduler(), DomainId::default_domain()),

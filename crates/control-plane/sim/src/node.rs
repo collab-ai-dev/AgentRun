@@ -565,8 +565,7 @@ fn failed(
         wire::create_reply::Outcome::Failed(wire::CreateFailed {
             class: class as i32,
             code: code as i32,
-            phase: 0,
-            detail: String::new(),
+            ..wire::CreateFailed::default()
         }),
     )
 }

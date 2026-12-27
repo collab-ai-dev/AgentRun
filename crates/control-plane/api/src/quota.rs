@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agentrun_cp_derived::{Acquire, QuotaCounter};
+use agentrun_cp_placement::worker::StockEnds;
 use agentrun_error::PublicCode;
 use agentrun_identity::{OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models::{QuotaMode, RedisDegradeMode, TenantPolicy};
@@ -37,6 +38,7 @@ use crate::derived::AnyBackend;
 use crate::error::{ApiError, Result};
 use crate::metrics::API_METRICS;
 use crate::placement::Placer;
+use crate::policy::PolicyHolder;
 
 const NANOS_PER_SEC: f64 = 1_000_000_000.0;
 
@@ -297,8 +299,9 @@ impl QuotaGate {
         }
     }
 
-    /// The stock `sandbox` of a tenant under `policy` ended with the take that picked it: the
-    /// charge of its build goes back, once however often its node says so.
+    /// The stock `sandbox` of a tenant under `policy` ended with the take that picked it, whether
+    /// the replica sent that take itself or for an offer: the charge of its build goes back, once
+    /// however often its node says so.
     pub fn lost(&self, sandbox: SandboxId, policy: &TenantPolicy) {
         if policy.quota_mode == QuotaMode::Approx && self.refunded.lock().add(sandbox) {
             self.owe(sandbox.tenant(), 1);
@@ -353,6 +356,30 @@ impl QuotaGate {
             true
         } else {
             false
+        }
+    }
+}
+
+/// Gives back the charge of the stock that ended with the take of an offer, under the policy its
+/// tenant has as it ends. A tenant whose policy the replica does not hold gets it back with the
+/// next reconcile.
+#[derive(Debug)]
+pub struct StockCharges {
+    gate: Arc<QuotaGate>,
+    policies: Arc<PolicyHolder>,
+}
+
+impl StockCharges {
+    /// The charges `gate` counts of the tenants in `policies`.
+    pub fn new(gate: Arc<QuotaGate>, policies: Arc<PolicyHolder>) -> Self {
+        StockCharges { gate, policies }
+    }
+}
+
+impl StockEnds for StockCharges {
+    fn stock_ended(&self, sandbox: SandboxId) {
+        if let Some(policy) = self.policies.get(sandbox.tenant()) {
+            self.gate.lost(sandbox, &policy);
         }
     }
 }

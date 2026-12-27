@@ -512,6 +512,13 @@ impl Driver for FakeDriver {
     }
 
     fn end(&self, _op: OperationId, vm: &FakeVm) -> agentrun_vmm_driver::Result<()> {
+        if self
+            .host
+            .take(|fault| *fault == FakeFault::KillSurvives)
+            .is_some()
+        {
+            return Err(failed("end", Disposition::Indeterminate));
+        }
         self.host.exit(vm.backend_id);
         Ok(())
     }
@@ -790,6 +797,8 @@ pub struct Script {
     pub seeds: Vec<(SandboxId, String)>,
     /// Guests that disqualify themselves at their next answer.
     pub disqualify: Vec<SandboxId>,
+    /// Guests that do not answer when an environment is delivered.
+    pub no_environment: Vec<SandboxId>,
     /// Each guest's environment: its epoch, revision and map.
     pub environments: BTreeMap<SandboxId, (String, u64, BTreeMap<String, String>)>,
     /// Each guest's application generation.
@@ -926,6 +935,11 @@ impl GuestAgent for FakeGuest {
         use agentrun_node::subsystems::EnvironmentMode;
         let epoch = format!("{:032x}", target.generation.0);
         let mut script = self.script.lock();
+        if script.no_environment.contains(&target.sandbox_id) {
+            return Err(GuestError::Unanswered {
+                reason: "the script takes no environment".into(),
+            });
+        }
         let held = script
             .environments
             .get(&target.sandbox_id)

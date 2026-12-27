@@ -2202,6 +2202,65 @@ async fn a_take_of_an_offered_sandbox_that_is_gone_answers_no_warm() {
     );
 }
 
+/// The take of an offer that fails after it picked its sandbox names it, and says whether it
+/// ended for certain; so does its repeat.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_take_of_an_offer_names_the_stock_it_lost() {
+    for ended in [true, false] {
+        let node = TestNode::new();
+        let replica = scheduler();
+        let mut channel = Channel::open(&node, hello(&node, &replica, 1))
+            .await
+            .unwrap();
+        let stock = stocked(&node, &mut channel, &replica).await;
+        let own = agentrun_identity::SandboxId::parse(&stock).unwrap();
+        node.guest.script.lock().no_environment.push(own);
+        if !ended {
+            node.host.inject(FakeFault::KillSurvives);
+        }
+        let mut request = taking(
+            &node,
+            &wire::ReadyOffer {
+                operation_id: OperationId::from_uuid(Uuid::now_v7()).to_string(),
+                warm_sandbox_id: stock.clone(),
+                ..wire::ReadyOffer::default()
+            },
+        );
+        let mut take: serde_json::Value = serde_json::from_slice(&request.take).unwrap();
+        take["env"] = json!({"A": "1"});
+        request.take = canon(&take).unwrap();
+        let failed = client(&node)
+            .take_warm(authorized(request.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        let Some(wire::create_reply::Outcome::Failed(failure)) = &failed.outcome else {
+            panic!("the take fails: {failed:?}");
+        };
+        assert_eq!(failure.class, wire::FailureClass::GuestFault as i32);
+        assert_eq!(
+            failure.lost_stock,
+            Some(wire::LostStock {
+                sandbox_id: stock,
+                ended,
+            })
+        );
+        let again = client(&node)
+            .take_warm(authorized(request))
+            .await
+            .unwrap()
+            .into_inner();
+        let Some(wire::create_reply::Outcome::Failed(repeated)) = &again.outcome else {
+            panic!("the repeat fails too: {again:?}");
+        };
+        // The words may say more; what a program reads is the same.
+        assert_eq!(
+            (repeated.class, repeated.code, &repeated.lost_stock),
+            (failure.class, failure.code, &failure.lost_stock)
+        );
+    }
+}
+
 /// A scheduler that reads slowly while the node has much to tell it: the state is told in between,
 /// at most a bounded number of frames late, and no frame is lost.
 #[tokio::test(flavor = "multi_thread")]

@@ -423,6 +423,16 @@ pub enum Effect {
         /// The sandbox.
         sandbox: SandboxId,
     },
+    /// The idle sandbox a take picked ended with the take: what its tenant was charged for it
+    /// goes back, once however often it is told.
+    StockEnded {
+        /// The node.
+        node: NodeKey,
+        /// The operation.
+        operation: OperationId,
+        /// The sandbox.
+        sandbox: SandboxId,
+    },
     /// Answer the caller.
     Settle {
         /// The operation.
@@ -2181,6 +2191,24 @@ impl PlacementEngine {
         // The caller has its answer, or the operation went on without this attempt: what the
         // attempt made is a stray, and its answer moves the operation no further.
         let went_on = !op.waits_on(node) && !placed_here;
+        if let NodeReply::Failed {
+            stock: Some(stock), ..
+        } = &reply
+            && takes_stock
+        {
+            let own = names_its_own(Some(op), operation, node, stock.sandbox)
+                && stock.sandbox.tenant() == create.tenant;
+            match (own, stock.ended) {
+                (true, true) => self.effects.push(Effect::StockEnded {
+                    node: node.clone(),
+                    operation,
+                    sandbox: stock.sandbox,
+                }),
+                // It may still run, and hold its node's memory: its charge stays.
+                (true, false) => {}
+                (false, _) => foreign_answer(operation, node, stock.sandbox),
+            }
+        }
         let reply = match reply {
             NodeReply::Ready(accepted) if went_on => {
                 self.went_on_accepted(operation, node, accepted, false, ctx, now);

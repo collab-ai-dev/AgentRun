@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agentrun_cp_placement::client::{Keyring, NodeDialer, NodeTarget};
-use agentrun_cp_placement::worker::{Clock, Membership, Strays, SystemClock};
+use agentrun_cp_placement::worker::{Clock, Membership, StockEnds, Strays, SystemClock};
 use agentrun_error::BoxError;
 use agentrun_fact_wire::common::v1::ContractVersion;
 use agentrun_fact_wire::node::v1 as facts;
@@ -70,6 +70,8 @@ pub enum OnTicket {
     Offer(Duration),
     /// Acknowledge it and offer the idle sandbox [`idle_stock`].
     OfferStock,
+    /// As [`OnTicket::OfferStock`], and the take of it fails and ends it.
+    OfferFailing,
     /// Refuse it.
     Reject(wire::RejectionCode),
     /// Acknowledge it and never offer.
@@ -443,7 +445,7 @@ impl NodePlacement for FakeNode {
                                 ))
                                 .await;
                             }
-                            OnTicket::Offer(_) | OnTicket::OfferStock => {
+                            OnTicket::Offer(_) | OnTicket::OfferStock | OnTicket::OfferFailing => {
                                 let (delay, stock) = match behavior {
                                     OnTicket::Offer(delay) => (delay, String::new()),
                                     _ => (Duration::ZERO, idle_stock().to_string()),
@@ -549,6 +551,7 @@ impl NodePlacement for FakeNode {
                             code: wire::NodeErrorCode::BudgetExhausted as i32,
                             phase: wire::RejectionPhase::DirectCreate as i32,
                             detail: "scripted".to_owned(),
+                            lost_stock: None,
                         })),
                     };
                     node.record(OperationId::parse(&settled).unwrap(), reply.clone());
@@ -580,6 +583,7 @@ impl NodePlacement for FakeNode {
                     code: wire::NodeErrorCode::VmmFailed as i32,
                     phase: wire::RejectionPhase::DirectCreate as i32,
                     detail: "scripted".to_owned(),
+                    lost_stock: None,
                 })),
             },
             OnCreate::Slow(delay) => {
@@ -626,6 +630,20 @@ impl NodePlacement for FakeNode {
         self.bound("take_warm", &request);
         let request = request.into_inner();
         self.state.seen.lock().takes.push(request.clone());
+        if matches!(*self.state.on_ticket.lock(), OnTicket::OfferFailing) {
+            return Ok(Response::new(wire::CreateReply {
+                operation_id: request.operation_id,
+                outcome: Some(wire::create_reply::Outcome::Failed(wire::CreateFailed {
+                    class: wire::FailureClass::GuestFault as i32,
+                    code: wire::NodeErrorCode::GuestNotReady as i32,
+                    lost_stock: Some(wire::LostStock {
+                        sandbox_id: request.sandbox_id,
+                        ended: true,
+                    }),
+                    ..wire::CreateFailed::default()
+                })),
+            }));
+        }
         if request.sandbox_id == idle_stock().to_string() {
             let mut reply = self.ready(&request.operation_id);
             if let Some(wire::create_reply::Outcome::Ready(ready)) = &mut reply.outcome {
@@ -787,6 +805,16 @@ pub struct StrayLog {
 impl Strays for StrayLog {
     fn stray(&self, node: &NodeKey, operation: OperationId, sandbox: SandboxId) {
         self.strays.lock().push((node.clone(), operation, sandbox));
+    }
+}
+
+/// The stock that ended with its take, as a test reads it.
+#[derive(Default)]
+pub struct EndLog(pub Mutex<Vec<SandboxId>>);
+
+impl StockEnds for EndLog {
+    fn stock_ended(&self, sandbox: SandboxId) {
+        self.0.lock().push(sandbox);
     }
 }
 

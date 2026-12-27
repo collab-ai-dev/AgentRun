@@ -308,34 +308,37 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
     });
     let node_connections = config.placement.connector();
     let dials = guarded();
-    let placer: agentrun_cp_api::server::PlacerFactory = Box::new(move |nodes, client| {
-        let Some(identity) = grpc_identity else {
-            tracing::warn!(
-                "no [tls]: the placement channels cannot be dialed and no create is placed"
-            );
-            return Ok(Arc::new(NoPlacement) as Arc<dyn Placer>);
-        };
-        let pool = PooledConnector::<tonic::body::Body>::guarded(identity, node_connections, dials);
-        let strays = Arc::new(StrayReaper::new(Arc::clone(nodes), Arc::clone(client))?);
-        let worker = PlacementWorker::start(
-            WorkerConfig {
-                settings: placement_settings,
-                planner,
-                ..WorkerConfig::new(SchedulerInstanceId::new_v7(), domain)
-            },
-            WorkerParts {
-                dialer: TlsDialer::new(pool),
-                keyring: Arc::new(AdmittedTokens::new(Arc::clone(client))),
-                membership: Arc::new(TableMembership::new(Arc::clone(nodes))),
-                clock: Arc::new(WorkerClock),
-                strays: Some(Arc::clone(&strays) as Arc<_>),
-            },
-        )
-        .map_err(|source| {
-            agentrun_cp_api::ApiError::config(format!("the placement worker: {source}"))
-        })?;
-        Ok(Arc::new(WorkerPlacer::new(worker, strays)) as Arc<dyn Placer>)
-    });
+    let placer: agentrun_cp_api::server::PlacerFactory =
+        Box::new(move |nodes, client, stock_ends| {
+            let Some(identity) = grpc_identity else {
+                tracing::warn!(
+                    "no [tls]: the placement channels cannot be dialed and no create is placed"
+                );
+                return Ok(Arc::new(NoPlacement) as Arc<dyn Placer>);
+            };
+            let pool =
+                PooledConnector::<tonic::body::Body>::guarded(identity, node_connections, dials);
+            let strays = Arc::new(StrayReaper::new(Arc::clone(nodes), Arc::clone(client))?);
+            let worker = PlacementWorker::start(
+                WorkerConfig {
+                    settings: placement_settings,
+                    planner,
+                    ..WorkerConfig::new(SchedulerInstanceId::new_v7(), domain)
+                },
+                WorkerParts {
+                    dialer: TlsDialer::new(pool),
+                    keyring: Arc::new(AdmittedTokens::new(Arc::clone(client))),
+                    membership: Arc::new(TableMembership::new(Arc::clone(nodes))),
+                    clock: Arc::new(WorkerClock),
+                    strays: Some(Arc::clone(&strays) as Arc<_>),
+                    stock_ends: Some(stock_ends),
+                },
+            )
+            .map_err(|source| {
+                agentrun_cp_api::ApiError::config(format!("the placement worker: {source}"))
+            })?;
+            Ok(Arc::new(WorkerPlacer::new(worker, strays)) as Arc<dyn Placer>)
+        });
     let listen = config.api.listen;
     let bounds = ConnectionBounds {
         connections: config.api.max_connections,

@@ -67,6 +67,7 @@ async fn cell(names: &[&str], committed: u64) -> Cell {
             membership: Arc::clone(&membership) as Arc<dyn Membership>,
             clock: clock(),
             strays: Some(Arc::new(StrayLog::default()) as Arc<dyn Strays>),
+            stock_ends: None,
         },
     )
     .unwrap();
