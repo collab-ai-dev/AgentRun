@@ -136,15 +136,16 @@ pub struct HubBinder {
 }
 
 impl HubBinder {
-    /// A binder serving on the runtime it is made on, auditing to `audit` where the worker has a
-    /// file.
+    /// A binder serving on the runtime it is made on, its UDP sessions on ports of `sockets`,
+    /// auditing to `audit` where the worker has a file.
     pub fn new(
         settings: Arc<WorkerSettings>,
         resolver: Arc<Resolver>,
         audit: Option<Arc<AuditLog>>,
+        sockets: HostSockets,
     ) -> Self {
         let cooldown = std::time::Duration::from_secs(settings.udp_reuse_delay_secs);
-        let ports = PortPool::new(HostSockets, MAX_PORTS, cooldown);
+        let ports = PortPool::new(sockets, MAX_PORTS, cooldown);
         tokio::spawn(crate::ports::keep(Arc::downgrade(&ports)));
         HubBinder {
             settings,

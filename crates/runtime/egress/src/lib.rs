@@ -37,6 +37,7 @@ mod judge;
 pub mod live;
 mod metrics;
 pub mod nfs;
+pub mod part;
 mod places;
 mod policies;
 pub mod ports;

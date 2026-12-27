@@ -3,9 +3,11 @@ id: 274
 title: "The workers of a host may lease more UDP ports than the host has"
 type: feature
 labels: [type/feature, area/node, priority/p3]
-status: open
+status: closed
 opened: 2026-12-27
+closed: 2026-12-27
 milestone: none
+resolution: "fixed: the workers of a host claim blocks of 32 ports of three quarters of its range, a quarter of them for workers that hold few"
 ---
 
 ## Summary
@@ -33,9 +35,9 @@ Let the node divide the host's range: each worker's number of ports follows from
 
 ## Acceptance criteria
 
-- [ ] With every worker of a node at its bound, a program of the host still gets a UDP port.
-- [ ] A unit test covers the rule that divides the ports.
-- [ ] A lease that finds no port is counted in a metric.
+- [x] With every worker of a node at its bound, a program of the host still gets a UDP port.
+- [x] A unit test covers the rule that divides the ports.
+- [x] A lease that finds no port is counted in a metric.
 
 ## References
 

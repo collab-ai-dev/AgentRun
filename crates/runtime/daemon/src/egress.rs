@@ -202,6 +202,8 @@ pub fn run(
     progress.enter("read the address denials");
     let denials = Denials::read(&settings)
         .map_err(|reason| DaemonError::refused(format!("the address denials: {reason}")))?;
+    // The host's range is not to be read later.
+    let sockets = agentrun_egress::ports::HostSockets::new();
 
     if mode.qualify_host {
         progress.enter(LANDLOCK);
@@ -241,7 +243,7 @@ pub fn run(
             None => None,
         };
         let resolver = Arc::new(Resolver::new(settings.dns_resolver, settings.dns_timeout()));
-        let binder = HubBinder::new(Arc::new(settings.clone()), resolver, audit);
+        let binder = HubBinder::new(Arc::new(settings.clone()), resolver, audit, sockets);
         let identity = WorkerIdentity {
             id: id.as_bytes().to_vec(),
             version,
