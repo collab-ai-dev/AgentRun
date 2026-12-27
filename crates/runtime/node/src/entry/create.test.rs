@@ -457,37 +457,75 @@ fn a_cold_boot_takes_its_class_age_and_only_a_restored_best_effort_guest_is_told
     assert_eq!(node.host.boot_lines().len(), 2, "a restore boots no line");
 }
 
+/// Each start that somebody waits for is one, for its whole length and however it ends: the
+/// driver's pool and the network's stock hear of the same ones. A build of stock is none.
 #[test]
-fn a_create_and_a_resume_are_hot_work_and_a_build_of_stock_is_not() {
+fn every_start_but_a_build_of_stock_is_told_to_both_refills_until_it_ends() {
+    const STOCK: &str = "boot:t0a1b2c3:none:2x2048:none.1:latency_sensitive:unlimited";
     let node = FakeNode::new();
     let id = sandbox();
+    let mut begun = 0;
+    let mut told = |what: &str, starts: u64| {
+        begun += starts;
+        assert_eq!(node.host.hot_work(), (begun, begun, begun.min(1)), "{what}");
+        assert_eq!(*node.network.starts.lock(), (begun, begun), "{what}");
+        node.host.starts_hot().last().copied()
+    };
     node.engine().create(node.boot_request(id)).unwrap();
-    assert_eq!(node.host.hot_work(), (1, 1, 1));
-    node.engine()
-        .pause(
-            id,
-            crate::PauseRequest {
-                mutation: mutation(),
-                filesystem_only: false,
-                drop_page_cache: false,
-                hook_timeout_ms: None,
-                archived: false,
-            },
-        )
-        .unwrap();
+    assert_eq!(told("a create", 1), Some(true));
+    let pause = || {
+        let request = crate::PauseRequest {
+            mutation: mutation(),
+            filesystem_only: false,
+            drop_page_cache: false,
+            hook_timeout_ms: None,
+            archived: false,
+        };
+        node.engine().pause(id, request).unwrap();
+    };
+    pause();
+    let failure = FakeFault::RestoreFails(Disposition::NotApplied);
+    node.host.inject(failure);
+    node.engine().resume(id, mutation()).unwrap_err();
+    assert_eq!(told("a resume that fails", 1), Some(true));
     node.engine().resume(id, mutation()).unwrap();
-    assert_eq!(node.host.hot_work(), (2, 2, 1));
-    node.engine()
-        .build_warm(crate::entry::warm::warm_request(
-            node.boot_request(sandbox()),
-            "boot:t0a1b2c3:none:2x2048:none.1:latency_sensitive:unlimited",
-        ))
-        .unwrap();
-    assert_eq!(
-        node.host.hot_work(),
-        (2, 2, 1),
-        "a build of stock is not hot"
-    );
+    assert_eq!(told("a resume", 1), Some(true));
+
+    let snapshot = crate::SnapshotRequest {
+        mutation: mutation(),
+        hook_timeout_ms: None,
+    };
+    let snapshot = node.engine().snapshot(id, snapshot).unwrap();
+    assert_eq!(told("a snapshot starts no VM", 0), Some(true));
+    let rollback = crate::RollbackRequest {
+        mutation: mutation(),
+        artifact_id: snapshot.artifact_id,
+    };
+    node.engine().rollback(id, rollback).unwrap();
+    assert_eq!(told("a rollback", 1), Some(true));
+
+    let stock = || crate::entry::warm::warm_request(node.boot_request(sandbox()), STOCK);
+    node.engine().build_warm(stock()).unwrap();
+    assert_eq!(told("a build of stock", 0), Some(false));
+    let take = || crate::TakeRequest {
+        operation_id: agentrun_identity::OperationId::new_create(),
+        target_instance: None,
+        tenant: crate::testing::tenant(),
+        key: STOCK.to_owned(),
+        offered: None,
+        budget: std::time::Duration::from_secs(5),
+        lifecycle: crate::LifecyclePolicy::default(),
+        labels: Default::default(),
+        metadata: Default::default(),
+        restart_application: false,
+    };
+    node.engine().take(take()).unwrap();
+    assert_eq!(told("a take of running stock", 0), Some(false));
+    node.engine().build_frozen(stock()).unwrap();
+    assert_eq!(told("a build of frozen stock", 0), Some(false));
+    node.engine().run_chores();
+    node.engine().take(take()).unwrap();
+    assert_eq!(told("a take of frozen stock", 1), Some(true));
 }
 
 #[test]

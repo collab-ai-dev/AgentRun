@@ -991,6 +991,8 @@ impl<D: Driver + 'static> Engine<D> {
         let directory = std::path::PathBuf::from(&snapshot.directory);
         let _place = RestorePlace::enter(&core.restore_gate, GateEntry::Take)
             .map_err(|refusal| give_back(EngineError::refused(refusal)))?;
+        // The refills make way for a take that starts a VM.
+        let _hot = crate::entry::HotWork::begin(core);
         let generation = next_generation(entry.record.execution_generation).map_err(give_back)?;
         let journal = begin(
             operation,

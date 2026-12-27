@@ -65,7 +65,8 @@ fn starts_keep_refills_to_one_build_unless_the_stock_is_urgent() {
     let mut stock: SlotStock<u32> = SlotStock::new(settings(32, 64, 8)).unwrap();
     let now = Instant::now();
     // Below the urgent floor (2): every allowed build runs.
-    stock.start_began(now);
+    let starts = stock.starts();
+    starts.began();
     for slot in 0..2 {
         assert_eq!(stock.next_work(now), Work::Build);
         stock.built(slot, Duration::from_millis(1), now);
@@ -73,7 +74,7 @@ fn starts_keep_refills_to_one_build_unless_the_stock_is_urgent() {
     assert_eq!(stock.next_work(now), Work::Build);
     assert!(matches!(stock.next_work(now), Work::Wait(_)));
     stock.built(2, Duration::from_millis(1), now);
-    stock.start_ended(now);
+    starts.ended();
     assert_eq!(
         stock.next_work(now + Duration::from_millis(50)),
         Work::Build
@@ -86,6 +87,82 @@ fn starts_keep_refills_to_one_build_unless_the_stock_is_urgent() {
     let later = now + START_QUIET;
     assert_eq!(stock.next_work(later), Work::Build);
     assert_eq!(stock.next_work(later), Work::Build);
+}
+
+/// What a release brings back is what the next create needs: it stays, past the target too, and
+/// nothing is built for it and nothing destroyed.
+#[test]
+fn creates_and_releases_that_keep_pace_build_and_destroy_nothing() {
+    let mut stock: SlotStock<u32> = SlotStock::new(settings(3, 8, 1)).unwrap();
+    let now = Instant::now();
+    for slot in 0..3 {
+        assert_eq!(stock.next_work(now), Work::Build);
+        stock.built(slot, Duration::from_millis(1), now);
+    }
+    let (mut builds, mut destroys, mut next) = (0, 0, 3);
+    let mut work = |stock: &mut SlotStock<u32>, now: Instant| match stock.next_work(now) {
+        Work::Build => {
+            builds += 1;
+            stock.built(next, Duration::from_millis(1), now);
+            next += 1;
+        }
+        Work::Recycle(slot) => stock.recycled(slot),
+        Work::Destroy(_) => destroys += 1,
+        Work::Wait(_) => {}
+    };
+    for turn in 1..=8 {
+        let now = now + DESTROY_PACE * turn;
+        let slot = stock.take(now).unwrap();
+        work(&mut stock, now);
+        let ticket = stock.release(slot, now);
+        stock.retired(ticket);
+        stock.exited(ticket);
+        work(&mut stock, now);
+    }
+    assert_eq!((builds, destroys), (1, 0), "the first turn's build");
+    assert_eq!((stock.ready(), stock.target()), (4, 3));
+}
+
+/// The slots a restarted process takes over are the depth its stock had grown to: they stay for
+/// a whole quiet spell, which begins with the process and ends only with a demand.
+#[test]
+fn what_a_restart_takes_over_stays_until_a_quiet_spell_is_over() {
+    let taken_over = || {
+        let mut stock: SlotStock<u32> = SlotStock::new(settings(3, 8, 1)).unwrap();
+        assert!((0..8).all(|slot| stock.adopt(slot)));
+        stock
+    };
+    let begin = Instant::now();
+    let mut stock = taken_over();
+    assert!(matches!(stock.next_work(begin), Work::Wait(_)));
+    let almost = begin + TARGET_RELAX - Duration::from_millis(1);
+    assert!(matches!(stock.next_work(almost), Work::Wait(_)));
+    assert_eq!((stock.ready(), stock.doomed()), (8, 0));
+    assert_eq!(stock.next_work(begin + TARGET_RELAX), Work::Destroy(0));
+    assert_eq!((stock.ready(), stock.doomed()), (3, 4));
+
+    // Starts that all find a pooled process ask the stock for nothing, and are demand as well.
+    let mut stock = taken_over();
+    for minute in 0..20u32 {
+        let now = begin + Duration::from_secs(60) * minute;
+        assert!(matches!(stock.next_work(now), Work::Wait(_)));
+        stock.taken_with_process(now);
+    }
+    assert_eq!((stock.ready(), stock.doomed()), (8, 0));
+
+    // A slot given back unused, or lent to a process of the pool, is none.
+    let mut stock = taken_over();
+    for minute in 0..5u32 {
+        let now = begin + Duration::from_secs(60) * minute;
+        assert!(matches!(stock.next_work(now), Work::Wait(_)));
+        let slot = stock.take_for_pool().unwrap();
+        assert!(stock.returned_unused(slot));
+    }
+    assert!(matches!(
+        stock.next_work(begin + TARGET_RELAX),
+        Work::Destroy(_)
+    ));
+    assert_eq!((stock.ready(), stock.doomed()), (3, 4));
 }
 
 #[test]
@@ -142,9 +219,10 @@ fn destruction_is_paced_and_yields_to_starts() {
     stock.doom(2);
     assert_eq!(stock.next_work(now), Work::Destroy(1));
     assert!(matches!(stock.next_work(now), Work::Wait(_)));
-    stock.start_began(now);
+    let starts = stock.starts();
+    starts.began();
     assert!(matches!(stock.next_work(now + DESTROY_PACE), Work::Wait(_)));
-    stock.start_ended(now + DESTROY_PACE);
+    starts.ended();
     assert_eq!(
         stock.next_work(now + DESTROY_PACE + START_QUIET),
         Work::Destroy(2)
@@ -152,8 +230,74 @@ fn destruction_is_paced_and_yields_to_starts() {
     for slot in 0..=DESTROY_URGENT as u32 {
         stock.doom(slot);
     }
-    stock.start_began(now);
+    starts.began();
     assert!(matches!(stock.next_work(now), Work::Destroy(_)));
+}
+
+/// A busy node has a start nearly always: the stock makes way for a while, then goes on at its
+/// pace beside them, until a quiet time lets it make way again.
+#[test]
+fn starts_that_follow_each_other_hold_the_stock_up_for_a_while_alone() {
+    let mut stock: SlotStock<u32> = SlotStock::new(settings(0, 0, 1)).unwrap();
+    let begin = Instant::now();
+    let starts = stock.starts();
+    for slot in 0..20 {
+        stock.doom(slot);
+    }
+    let (mut destroyed, mut first, mut stray) = (0, None, None);
+    // Each start runs into the next for a minute; a worker looks every 100 ms.
+    starts.began();
+    for tick in 1..=600u32 {
+        let now = begin + DESTROY_PACE * tick;
+        starts.began();
+        starts.ended();
+        if matches!(stock.next_work(now), Work::Destroy(_)) {
+            destroyed += 1;
+            first.get_or_insert(now);
+        } else if stock.may_destroy(now) {
+            stray.get_or_insert(now);
+        }
+    }
+    assert_eq!(destroyed, 20);
+    assert!(first.unwrap() - begin >= YIELD_MOST);
+    assert!(first.unwrap() - begin <= YIELD_MOST + 2 * DESTROY_PACE);
+    assert!(stray.is_some(), "what no slot accounts for goes as well");
+    // After a quiet time it makes way for the next start again.
+    starts.ended();
+    assert_eq!(starts.running(), 0);
+    let quiet = begin + Duration::from_secs(70);
+    assert!(matches!(stock.next_work(quiet), Work::Wait(_)));
+    stock.doom(20);
+    starts.began();
+    let next = quiet + START_QUIET;
+    assert!(matches!(stock.next_work(next), Work::Wait(_)));
+    // The builds too are back at their allowance after the while, not at one for good.
+    let mut stock: SlotStock<u32> = SlotStock::new(settings(32, 64, 4)).unwrap();
+    stock.starts().began();
+    let built = |stock: &mut SlotStock<u32>, now| {
+        std::iter::from_fn(|| (stock.next_work(now) == Work::Build).then_some(())).count()
+    };
+    for slot in 0..4 {
+        stock.recycled(slot);
+    }
+    assert_eq!(built(&mut stock, begin), 1);
+    assert_eq!(built(&mut stock, begin + YIELD_MOST), 3);
+}
+
+/// A start that began and ended between two looks of the workers counts from the look.
+#[test]
+fn a_start_between_two_looks_is_seen() {
+    let mut stock: SlotStock<u32> = SlotStock::new(settings(0, 0, 1)).unwrap();
+    let now = Instant::now();
+    stock.doom(1);
+    let starts = stock.starts();
+    starts.began();
+    starts.ended();
+    assert!(matches!(stock.next_work(now), Work::Wait(_)));
+    assert_eq!(stock.next_work(now + START_QUIET), Work::Destroy(1));
+    // An end with no begin counts nothing below zero.
+    starts.ended();
+    assert_eq!(starts.running(), 0);
 }
 
 #[test]
@@ -191,9 +335,10 @@ fn what_no_slot_accounts_for_goes_at_the_doomed_slots_pace_and_after_them() {
     assert!(stock.may_destroy(now));
     assert!(!stock.may_destroy(now), "one a pace");
     let later = now + DESTROY_PACE;
-    stock.start_began(later);
+    let starts = stock.starts();
+    starts.began();
     assert!(!stock.may_destroy(later), "yields to a start");
-    stock.start_ended(later);
+    starts.ended();
     stock.doom(1);
     let quiet = later + START_QUIET;
     assert!(!stock.may_destroy(quiet), "a slot's destruction is first");

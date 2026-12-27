@@ -338,6 +338,13 @@ pub trait NetworkPlane: Send + Sync {
         None
     }
 
+    /// A start of a VM that somebody waits for began: what builds and destroys slots makes way
+    /// for it. Every one has its [`NetworkPlane::start_ended`], however it ends.
+    fn start_began(&self) {}
+
+    /// A start told of by [`NetworkPlane::start_began`] ended.
+    fn start_ended(&self) {}
+
     /// Run `generation` of `sandbox` takes, as its slot, the slot `token` a pooled VMM process
     /// the start claimed was born holding; the start's lend then finds it. Refused (false) where
     /// the run holds a slot already or the plane keeps no such slot: the start sends the process

@@ -279,9 +279,15 @@ fn a_resume_restored_again_that_fails_is_paused_again() {
         .failures
         .lock()
         .push_back(host_failure("the store does not answer"));
+    let (before, _, _) = node.host.hot_work();
+    let (began, ended) = *node.network.starts.lock();
     node.boot();
     assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Paused);
     assert!(node.host.live_of(id).is_empty());
+    // The restore the restarted node made is a start as the resume was.
+    assert_eq!(node.host.hot_work(), (before + 1, before + 1, 1));
+    assert_eq!(*node.network.starts.lock(), (began + 1, ended + 1));
+    assert_eq!(node.host.starts_hot().last(), Some(&true));
     node.engine().resume(id, mutation()).unwrap();
     assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
     assert_eq!(node.guest.script.lock().mounted.len(), 1);

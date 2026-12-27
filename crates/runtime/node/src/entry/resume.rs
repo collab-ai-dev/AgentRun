@@ -239,8 +239,8 @@ impl<D: Driver + 'static> Engine<D> {
             }
             return Ok(self.view(entry));
         }
-        // A resume is hot work the pool's refill yields to.
-        let _hot = crate::entry::HotWork::begin(&core.driver);
+        // The refills make way for a resume.
+        let _hot = crate::entry::HotWork::begin(core);
         // The archive is settled first, on the node.
         self.settle_archive_for_resume(&entry)?;
         let entry = live_row(core, sandbox)?;

@@ -1696,6 +1696,14 @@ impl NetworkPlane for NativeNetwork {
             .await_served((admission.epoch, admission.mark), deadline)
     }
 
+    fn start_began(&self) {
+        self.slots.starts().began();
+    }
+
+    fn start_ended(&self) {
+        self.slots.starts().ended();
+    }
+
     fn take_pooled(&self, sandbox: SandboxId, generation: u64, token: u64) -> bool {
         match self.slots.take_pooled(sandbox, generation, token) {
             Some(claimed) => {

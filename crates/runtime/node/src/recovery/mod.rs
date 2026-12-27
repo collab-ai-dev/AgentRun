@@ -1258,6 +1258,8 @@ impl<D: Driver + 'static> Engine<D> {
                 None,
             )?
             .ok_or_else(|| EngineError::invalid("a restore's commit wrote no row"))?;
+        // The refills make way for it, as for the resume or the rollback it finishes.
+        let _hot = crate::entry::HotWork::begin(core);
         let mut guard = StartGuard::new(core);
         if let Ok(lease) = core.plan_launch(PlanStart::Restore, row.record.size.mem_mib()) {
             guard.hold_lease(lease);

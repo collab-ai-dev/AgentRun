@@ -90,8 +90,8 @@ pub use policy::{
 };
 pub use statistics::LinkView;
 pub use stock::{
-    DESTROY_PACE, DESTROY_URGENT, RELEASE_READY, ReleaseTicket, SLOW_BUILD, START_QUIET, SlotStock,
-    StockSettings, TARGET_RELAX, Work,
+    DESTROY_PACE, DESTROY_URGENT, RELEASE_READY, ReleaseTicket, RunningStarts, SLOW_BUILD,
+    START_QUIET, SlotStock, StockSettings, TARGET_RELAX, Work, YIELD_MOST,
 };
 pub use sweep::{
     Halved, Purge, Purged, Refusal, Remnant, SWEEP_AGE, SWEEP_APART, SWEEP_BATCH, SWEEP_RETRY,

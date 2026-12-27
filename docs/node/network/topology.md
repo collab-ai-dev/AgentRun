@@ -76,8 +76,11 @@ hub over rtnetlink (`RTM_GETLINK` by name, answered `ENODEV` for a free name) th
 name: resolving a missing name through the socket interface makes the kernel start a module load, one
 `modprobe` for each build. The check that an adopted slot's TAP is there resolves the name, which takes no
 `rtnl`. **Refills yield to starts**: they build
-one slot at a time while a restore or a create runs and for 100 ms after the last, unless the stock is
-below its urgent floor (a sixteenth of the low watermark, 1 to 64): a TAP's build takes `rtnl`. A build
+one slot at a time while a start runs and for 100 ms after the last, unless the stock is
+below its urgent floor (a sixteenth of the low watermark, 1 to 64): a TAP's build takes `rtnl`. A start counts from its begin
+to its end, however it ends: a create, a resume, a rollback, a take of frozen stock and the restore a restarted node makes; a build of warm
+stock is none. **The stock makes way for 5 s at most** where starts follow each other with no quiet 100 ms between them: a busy
+node has one nearly always, and slots would neither be built nor destroyed as they should. A build
 is slow only above 20 ms and four times the fast baseline (which drifts a sixty-fourth of the difference
 toward each slower build): a slow build sets the allowed builds to half of those running (at least 1) and
 holds new builds back for its lateness; every other build raises the allowance by one. The stock's
@@ -127,15 +130,15 @@ after the sweep, and its addresses only after `REUSE_DELAY` more.
 
 A destroy removes the TAP's mark and zone and its generation's elements in one transaction, then the TAP,
 and closes the queue: one detach under `rtnl`. Every slot the stock does not keep waits in a queue that
-the refill workers destroy from one at a time, 100 ms apart, and not while a restore or create runs or
-within 100 ms of the last, unless more than 256 wait.
+the refill workers destroy from one at a time, 100 ms apart, and not while a start runs or
+within 100 ms of the last (5 s at most, as the refills), unless more than 256 wait.
 
 ### The slot stock
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `pool.slot.low_watermark` | 1,024 | Slots kept ready |
-| `pool.slot.high_watermark` | 2,048 | The most the stock grows to |
+| `pool.slot.low_watermark` | 1,024 | Slots the refill builds up to: the target of a quiet node |
+| `pool.slot.high_watermark` | 2,048 | Slots the stock keeps, and the most its target grows to |
 | `pool.slot.refill_workers` | 8 | Build, recycle and destroy; at most 256. Measured: 1, 8 and 64 workers built 392, 2,242 and 2,111 slots a second beside 256 slots, so 8 is the peak (M-47) |
 | `pool.slot.inline_builds` | 8 | Creates that may build their own slot at once |
 
@@ -145,9 +148,14 @@ within 100 ms of the last, unless more than 256 wait.
 | The VMM process pool's refill takes a slot | None; the process pool grows its own target |
 | No take for 300 s | Back to the low watermark; ready slots past it are destroyed, oldest first |
 
+**The target says what the refill builds; the high watermark says what the stock keeps.** A slot that comes back past the target stays,
+since the next create needs it: a node whose creates and releases keep pace builds and destroys nothing. A start that gets a pooled
+process with its slot is a take as well; a slot that the process pool gives back unused is none. The first 300 s begin when the workers of the process
+start, so the slots a restart takes over stay as long.
+
 The stock serves a create with a ready slot at once. A create that finds none waits for the first of: a
 slot a refill stocks, or an inline build permit. A create that gets neither by its deadline is
-`unavailable`; a resume waits 10 s. Nothing the stock holds idle passes its target.
+`unavailable`; a resume waits 10 s. What the stock holds idle never passes its high watermark, and falls to the low one on a quiet node.
 
 ## The TAP queue
 

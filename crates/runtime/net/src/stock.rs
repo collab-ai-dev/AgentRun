@@ -5,6 +5,8 @@
 //! Everything here decides; the refill workers carry the decisions out and report back.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use snafu::ensure;
@@ -14,7 +16,12 @@ use crate::error::{InvalidSettingSnafu, Result};
 /// How long a start keeps refills to one build after it ends.
 pub const START_QUIET: Duration = Duration::from_millis(100);
 
-/// How long a stock with no take keeps a raised target.
+/// The longest the stock makes way for starts that follow each other: a busy node has one
+/// nearly always, and what waits for a quiet moment would wait without end.
+pub const YIELD_MOST: Duration = Duration::from_secs(5);
+
+/// How long a stock with no take keeps a raised target, and the ready slots past its low
+/// watermark.
 pub const TARGET_RELAX: Duration = Duration::from_secs(300);
 
 /// How long a released slot may wait for its retirement and its VMM's exit.
@@ -32,9 +39,9 @@ pub const SLOW_BUILD: Duration = Duration::from_millis(20);
 /// The settings of the stock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StockSettings {
-    /// Slots kept ready.
+    /// Slots the refill builds up to; a create that finds none ready raises that target.
     pub low_watermark: usize,
-    /// The most the stock grows to.
+    /// Slots the stock keeps, and the most its target grows to.
     pub high_watermark: usize,
     /// Refill workers: build, recycle and destroy; 1 to 256.
     pub refill_workers: usize,
@@ -104,10 +111,40 @@ struct Released<T> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ReleaseTicket(u64);
 
+/// The starts of VMs that run now, each from its begin to its end: what the stock makes way
+/// for. Counted beside the stock, so a start takes no lock of it.
+#[derive(Debug, Default)]
+pub struct RunningStarts {
+    running: AtomicUsize,
+    begun: AtomicU64,
+}
+
+impl RunningStarts {
+    /// A start began.
+    pub fn began(&self) {
+        self.running.fetch_add(1, Ordering::Relaxed);
+        self.begun.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A start ended, however it did.
+    pub fn ended(&self) {
+        let less = |running: usize| running.checked_sub(1);
+        let _ = self
+            .running
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, less);
+    }
+
+    /// Starts that run now.
+    pub fn running(&self) -> usize {
+        self.running.load(Ordering::Relaxed)
+    }
+}
+
 /// The slot stock of a node.
 #[derive(Debug)]
 pub struct SlotStock<T> {
     settings: StockSettings,
+    /// Slots the refill builds up to; the stock keeps more that come back.
     target: usize,
     ready: VecDeque<T>,
     building: usize,
@@ -115,9 +152,15 @@ pub struct SlotStock<T> {
     allowance: usize,
     held_until: Option<Instant>,
     baseline: Option<Duration>,
-    starts: usize,
+    starts: Arc<RunningStarts>,
+    /// The starts begun by the last look.
+    starts_seen: u64,
+    /// The last look that found a start running, or one begun since the look before.
     last_start: Option<Instant>,
-    last_take: Option<Instant>,
+    /// Since when starts follow each other with no quiet time between them.
+    busy_since: Option<Instant>,
+    /// The last demand: a take, or the first step of a worker, which begins the first quiet spell.
+    moved: Option<Instant>,
     released: VecDeque<Released<T>>,
     next_ticket: u64,
     doomed: VecDeque<T>,
@@ -137,9 +180,11 @@ impl<T> SlotStock<T> {
             allowance: settings.refill_workers,
             held_until: None,
             baseline: None,
-            starts: 0,
+            starts: Arc::default(),
+            starts_seen: 0,
             last_start: None,
-            last_take: None,
+            busy_since: None,
+            moved: None,
             released: VecDeque::new(),
             next_ticket: 0,
             doomed: VecDeque::new(),
@@ -177,29 +222,40 @@ impl<T> SlotStock<T> {
         self.doomed.len()
     }
 
-    /// A restore or a create began: refills yield to it.
-    pub fn start_began(&mut self, now: Instant) {
-        self.starts += 1;
-        self.last_start = Some(now);
+    /// The starts the stock makes way for.
+    pub fn starts(&self) -> Arc<RunningStarts> {
+        Arc::clone(&self.starts)
     }
 
-    /// A restore or a create ended.
-    pub fn start_ended(&mut self, now: Instant) {
-        self.starts = self.starts.saturating_sub(1);
-        self.last_start = Some(now);
+    /// Looks at the starts: one that began and ended since the last look counts as well.
+    fn look(&mut self, now: Instant) {
+        let begun = self.starts.begun.load(Ordering::Relaxed);
+        if self.starts.running() > 0 || begun != self.starts_seen {
+            self.starts_seen = begun;
+            self.last_start = Some(now);
+            self.busy_since.get_or_insert(now);
+        } else if self
+            .last_start
+            .is_none_or(|at| now.saturating_duration_since(at) >= START_QUIET)
+        {
+            self.busy_since = None;
+        }
     }
 
-    fn starts_active(&self, now: Instant) -> bool {
-        self.starts > 0
-            || self
-                .last_start
-                .is_some_and(|at| now.saturating_duration_since(at) < START_QUIET)
+    /// How long the stock still makes way for starts: until [`START_QUIET`] after the last, and
+    /// [`YIELD_MOST`] at most.
+    fn yields(&self, now: Instant) -> Option<Duration> {
+        let left = |since: Instant, most: Duration| {
+            most.saturating_sub(now.saturating_duration_since(since))
+        };
+        let wait = left(self.last_start?, START_QUIET).min(left(self.busy_since?, YIELD_MOST));
+        (!wait.is_zero()).then_some(wait)
     }
 
     /// A create takes a ready slot, oldest first. Finding none raises the target by one, up to
     /// the high watermark; the create then waits for a refill or an inline permit.
     pub fn take(&mut self, now: Instant) -> Option<T> {
-        self.last_take = Some(now);
+        self.moved = Some(now);
         let slot = self.ready.pop_front();
         if slot.is_none() {
             self.target = (self.target + 1).min(self.settings.high_watermark);
@@ -214,9 +270,15 @@ impl<T> SlotStock<T> {
         self.ready.pop_front()
     }
 
+    /// A start took a pooled process with the slot it held: demand as any take's, though the
+    /// stock gave the slot out before.
+    pub fn taken_with_process(&mut self, now: Instant) {
+        self.moved = Some(now);
+    }
+
     /// A slot a pooled process gave back unused (no run took it, no guest used it): ready again
     /// as it was, up to the high watermark; past it the slot is queued for destruction. Answers
-    /// whether it was kept.
+    /// whether it was kept. It is no demand.
     pub fn returned_unused(&mut self, slot: T) -> bool {
         self.adopt(slot)
     }
@@ -284,6 +346,7 @@ impl<T> SlotStock<T> {
 
     /// What a refill worker does next.
     pub fn next_work(&mut self, now: Instant) -> Work<T> {
+        self.look(now);
         self.relax(now);
         // Released slots: destroy the late, and the oldest past the waiting bound.
         let waiting_bound = self.settings.high_watermark.max(64);
@@ -317,7 +380,7 @@ impl<T> SlotStock<T> {
         if stocked < self.target {
             let urgent = self.ready.len() < self.settings.urgent_floor();
             let held = self.held_until.is_some_and(|until| now < until) && !urgent;
-            let limit = if self.starts_active(now) && !urgent {
+            let limit = if self.yields(now).is_some() && !urgent {
                 1
             } else {
                 self.allowance
@@ -341,6 +404,7 @@ impl<T> SlotStock<T> {
     /// Whether something of the stock's kind that no slot accounts for may be destroyed now, at
     /// the pace of the slots queued for destruction and after them; a yes counts as one.
     pub fn may_destroy(&mut self, now: Instant) -> bool {
+        self.look(now);
         let due = self.doomed.is_empty() && self.pace_wait(now).is_none();
         if due {
             self.last_destroy = Some(now);
@@ -356,13 +420,7 @@ impl<T> SlotStock<T> {
     }
 
     fn pace_wait(&self, now: Instant) -> Option<Duration> {
-        if self.starts > 0 {
-            return Some(START_QUIET);
-        }
-        let after_start = self
-            .last_start
-            .map(|at| START_QUIET.saturating_sub(now.saturating_duration_since(at)))
-            .unwrap_or_default();
+        let after_start = self.yields(now).unwrap_or_default();
         let after_destroy = self
             .last_destroy
             .map(|at| DESTROY_PACE.saturating_sub(now.saturating_duration_since(at)))
@@ -385,14 +443,14 @@ impl<T> SlotStock<T> {
     }
 
     /// After no take for [`TARGET_RELAX`], the target returns to the low watermark and ready
-    /// slots past it are destroyed, oldest first.
+    /// slots past it are destroyed, oldest first. Until then what came back stays, up to the
+    /// high watermark: the next create needs it.
     fn relax(&mut self, now: Instant) {
-        let idle = self
-            .last_take
-            .is_none_or(|at| now.saturating_duration_since(at) >= TARGET_RELAX);
-        if idle && self.target > self.settings.low_watermark {
-            self.target = self.settings.low_watermark;
+        let moved = *self.moved.get_or_insert(now);
+        if now.saturating_duration_since(moved) < TARGET_RELAX {
+            return;
         }
+        self.target = self.settings.low_watermark;
         while self.ready.len() > self.target {
             match self.ready.pop_front() {
                 Some(slot) => self.doomed.push_back(slot),

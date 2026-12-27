@@ -213,10 +213,8 @@ impl<D: Driver + 'static> Engine<D> {
         let _lock = core.lock(sandbox, Access::Mutate)?;
         // While a create runs, hydration passes gather the sandboxes that start.
         let _running = core.hydration.create_running();
-        // A create is hot work the pool's refill yields to; a build of stock is not.
-        let _hot = warm
-            .is_none()
-            .then(|| crate::entry::HotWork::begin(&core.driver));
+        // The refills make way for a create, and not for a build of stock.
+        let _hot = warm.is_none().then(|| crate::entry::HotWork::begin(core));
         if let Some(outcome) = self.dedup(request, options)? {
             return Ok(outcome);
         }

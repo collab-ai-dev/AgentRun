@@ -161,6 +161,8 @@ struct HostState {
     boot_lines: Vec<agentrun_vmm_driver::BootLine>,
     /// Hot work: begun, ended, and the most at once.
     hot_work: (u64, u64, u64),
+    /// Of each create and each restore asked, in order: whether hot work ran.
+    starts_hot: Vec<bool>,
     /// The slot tokens of the jailed processes the stock holds, oldest first.
     pooled: Vec<u64>,
     /// The pooled processes a start claimed: each one's slot token and backend ID.
@@ -353,6 +355,17 @@ impl FakeHost {
     /// Hot work so far: begun, ended, and the most at once.
     pub fn hot_work(&self) -> (u64, u64, u64) {
         self.state.lock().hot_work
+    }
+
+    /// Of each VM asked to start so far, in order: whether hot work ran then.
+    pub fn starts_hot(&self) -> Vec<bool> {
+        self.state.lock().starts_hot.clone()
+    }
+
+    fn note_start(&self) {
+        let mut state = self.state.lock();
+        let hot = state.hot_work.0 > state.hot_work.1;
+        state.starts_hot.push(hot);
     }
 
     /// The line each create was given after its layout's words, in order.
@@ -870,6 +883,7 @@ impl Driver for FakeDriver {
         request: DriverCreate<'_>,
     ) -> agentrun_vmm_driver::Result<FakeVm> {
         self.call("create");
+        self.host.note_start();
         self.host.state.lock().boot_lines.push(request.boot_line);
         if request.start.description.spec().cpu_template != self.templates.lock().pinned {
             return Err(DriverError::unsupported("create", "another CPU template"));
@@ -906,6 +920,7 @@ impl Driver for FakeDriver {
         request: RestoreRequest<'_>,
     ) -> agentrun_vmm_driver::Result<FakeVm> {
         self.call("restore");
+        self.host.note_start();
         if matches!(
             request.memory,
             agentrun_vmm_driver::MemorySource::Device { .. }
@@ -2884,6 +2899,8 @@ pub struct FakeNetwork {
     pub lends_slots: std::sync::atomic::AtomicBool,
     /// Whether every slot of an earlier process was lost with it.
     pub lost_slots: std::sync::atomic::AtomicBool,
+    /// The starts told of: begun and ended.
+    pub starts: Mutex<(u64, u64)>,
 }
 
 impl FakeNetwork {
@@ -2960,6 +2977,14 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
     fn gateway(&self) -> Option<std::net::IpAddr> {
         let is_there = !self.no_gateway.load(Ordering::SeqCst);
         is_there.then(|| std::net::IpAddr::from([169, 254, 0, 1]))
+    }
+
+    fn start_began(&self) {
+        self.starts.lock().0 += 1;
+    }
+
+    fn start_ended(&self) {
+        self.starts.lock().1 += 1;
     }
 
     fn take_pooled(&self, sandbox: SandboxId, generation: u64, token: u64) -> bool {

@@ -310,23 +310,30 @@ pub struct CreateRequest {
     pub disk_mib: Option<u64>,
 }
 
-/// Hot work the VMM pool's refill yields to while it runs: begun at [`HotWork::begin`], ended
-/// once when dropped.
+/// A start of a VM that somebody waits for: a create, a resume, a rollback, a take of frozen
+/// stock or a restore that a restarted node makes. The VMM pool's refill and the network's slot
+/// stock make way for it from [`HotWork::begin`] to its drop. A build of warm stock takes none.
 pub(crate) struct HotWork<'a, D: agentrun_vmm_driver::Driver> {
     driver: &'a D,
+    network: &'a dyn crate::subsystems::NetworkPlane,
 }
 
 impl<'a, D: agentrun_vmm_driver::Driver> HotWork<'a, D> {
-    /// Begins hot work on `driver`.
-    pub(crate) fn begin(driver: &'a D) -> Self {
-        driver.begin_hot_work();
-        HotWork { driver }
+    /// Begins a start on `core`'s driver and network.
+    pub(crate) fn begin(core: &'a crate::engine::Core<D>) -> Self {
+        core.driver.begin_hot_work();
+        core.network.start_began();
+        HotWork {
+            driver: &core.driver,
+            network: &*core.network,
+        }
     }
 }
 
 impl<D: agentrun_vmm_driver::Driver> Drop for HotWork<'_, D> {
     fn drop(&mut self) {
         self.driver.end_hot_work();
+        self.network.start_ended();
     }
 }
 
