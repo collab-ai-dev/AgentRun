@@ -55,7 +55,8 @@ pub use origin::{
     Addressing, CompleteOutcome, ConditionalCreate, CredentialsConfig, DEFAULT_CONCURRENT_PARTS,
     DEFAULT_PART_BYTES, DEFAULT_REQUEST_TIMEOUT, DeleteOutcome, FilesystemConfig, ListFrom,
     ListPage, ListedObject, MAX_PARTS, MIN_PART_BYTES, ObjectMeta, Origin, OriginConfig, PartInfo,
-    PutOutcome, RangeStream, ReadBounds, S3Config, UploadSettings,
+    PutOutcome, RangeStream, ReadBounds, S3Config, UploadSettings, WriteCondition, WriteOutcome,
+    is_bucket_name,
 };
 pub use s3::{ATTEMPTS, RETRY_DELAYS, S3Origin, SigV4Authorizer, parse_http_date};
 pub use upload::{

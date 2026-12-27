@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
-use http::header::{CONTENT_LENGTH, ETAG, HeaderName, IF_MATCH, LAST_MODIFIED};
+use http::header::{CONTENT_LENGTH, ETAG, HeaderName, IF_MATCH, IF_NONE_MATCH, LAST_MODIFIED};
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use sha2::{Digest, Sha256};
 
@@ -22,7 +22,7 @@ use crate::metrics::{METRICS, RequestOutcome};
 use crate::origin::{
     Addressing, CompleteOutcome, ConditionalCreate, DeleteOutcome, ListFrom, ListPage,
     ListedObject, ObjectMeta, PartInfo, PutOutcome, RangeStream, ReadBounds, S3Config,
-    UploadSettings,
+    UploadSettings, WriteCondition, WriteOutcome,
 };
 use crate::sigv4::{self, AmzDate, EMPTY_PAYLOAD_SHA256, Scope, SigningInput, UNSIGNED_PAYLOAD};
 use crate::xml;
@@ -221,6 +221,34 @@ impl Answer {
             code: self.error_code(),
         }
         .fail()
+    }
+}
+
+fn tag_value(tag: &str) -> Result<HeaderValue> {
+    HeaderValue::from_str(tag).map_err(|_| {
+        RequestSnafu {
+            reason: "an entity tag that is not a header value",
+        }
+        .build()
+    })
+}
+
+fn condition_header(condition: WriteCondition<'_>) -> Result<Option<(HeaderName, HeaderValue)>> {
+    Ok(match condition {
+        WriteCondition::Always => None,
+        WriteCondition::Absent => Some((IF_NONE_MATCH, HeaderValue::from_static("*"))),
+        WriteCondition::Matches(tag) => Some((IF_MATCH, tag_value(tag)?)),
+    })
+}
+
+/// Whether `answer` says that `condition` does not hold: a write over an object that is gone is
+/// answered as one of a key that does not exist.
+fn refuses(condition: WriteCondition<'_>, answer: &Answer) -> bool {
+    match (condition, answer.status.as_u16()) {
+        (WriteCondition::Always, _) => false,
+        (_, 412) => true,
+        (WriteCondition::Matches(_), 404) => answer.error_code().as_deref() == Some("NoSuchKey"),
+        _ => false,
     }
 }
 
@@ -438,10 +466,26 @@ impl S3Origin {
         length: u64,
         bounds: ReadBounds,
     ) -> Result<RangeStream> {
+        self.read_range_if(key, offset, length, bounds, None).await
+    }
+
+    /// [`S3Origin::read_range`] of the object of this tag alone: where the key holds another by
+    /// now, the store answers `412`.
+    pub async fn read_range_if(
+        &self,
+        key: &str,
+        offset: u64,
+        length: u64,
+        bounds: ReadBounds,
+        if_match: Option<&str>,
+    ) -> Result<RangeStream> {
         let auth = self.authorizer()?;
         let mut request = self.request(Method::GET, self.object_uri(key, "")?, "a ranged read");
         request.timeout = bounds.timeout;
         request.deadline = bounds.deadline;
+        if let Some(tag) = if_match {
+            request.headers.insert(IF_MATCH, tag_value(tag)?);
+        }
         match self
             .inner
             .client
@@ -460,25 +504,57 @@ impl S3Origin {
 
     /// Stores `body` under `key` in one request.
     pub async fn put(&self, key: &str, body: Bytes) -> Result<PutOutcome> {
+        let fixed = self.inner.conditional.as_ref();
+        let header = fixed.map(|(name, value, _)| (name.clone(), value.clone()));
+        let answer = self.send_put(key, body, header).await?;
+        match answer.status.as_u16() {
+            200..=299 => Ok(PutOutcome::Stored),
+            412 if fixed.is_some() => Ok(PutOutcome::AlreadyPresent),
+            _ => answer.fail("a put"),
+        }
+    }
+
+    /// Stores `body` under `key` in one request where `condition` holds. A store that knows no
+    /// such condition answers `501`, or stores the bytes as if there were none.
+    pub async fn put_if(
+        &self,
+        key: &str,
+        body: Bytes,
+        condition: WriteCondition<'_>,
+    ) -> Result<WriteOutcome> {
+        let answer = self
+            .send_put(key, body, condition_header(condition)?)
+            .await?;
+        match answer.status.as_u16() {
+            200..=299 => Ok(WriteOutcome::Stored {
+                etag: answer.header(ETAG).map(str::to_owned),
+            }),
+            _ if refuses(condition, &answer) => Ok(WriteOutcome::Refused),
+            _ => answer.fail("a put"),
+        }
+    }
+
+    async fn send_put(
+        &self,
+        key: &str,
+        body: Bytes,
+        header: Option<(HeaderName, HeaderValue)>,
+    ) -> Result<Answer> {
         let uri = self.object_uri(key, "")?;
         let answer = self
             .execute("a put", || {
                 let mut request = self.request(Method::PUT, uri.clone(), "a put");
                 request.body = body.clone();
-                if let Some((name, value, _)) = &self.inner.conditional {
+                if let Some((name, value)) = &header {
                     request.headers.insert(name.clone(), value.clone());
                 }
                 Ok(request)
             })
             .await?;
-        match answer.status.as_u16() {
-            200..=299 => {
-                METRICS.uploaded_bytes_total.add(body.len() as u64);
-                Ok(PutOutcome::Stored)
-            }
-            412 if self.inner.conditional.is_some() => Ok(PutOutcome::AlreadyPresent),
-            _ => answer.fail("a put"),
+        if answer.status.is_success() {
+            METRICS.uploaded_bytes_total.add(body.len() as u64);
         }
+        Ok(answer)
     }
 
     /// Opens a multipart upload of `key`.
@@ -582,6 +658,47 @@ impl S3Origin {
         upload: &str,
         parts: &[(u32, String)],
     ) -> Result<CompleteOutcome> {
+        let fixed = match &self.inner.conditional {
+            Some((name, value, true)) => Some((name.clone(), value.clone())),
+            _ => None,
+        };
+        let answer = self.send_completion(key, upload, parts, fixed).await?;
+        match answer.status.as_u16() {
+            200 => Ok(CompleteOutcome::Stored),
+            404 => Ok(CompleteOutcome::Vanished),
+            412 if self.inner.conditional.is_some() => Ok(CompleteOutcome::AlreadyPresent),
+            _ => answer.fail("an upload's completion"),
+        }
+    }
+
+    /// Completes an upload where `condition` holds of its key.
+    pub async fn complete_upload_if(
+        &self,
+        key: &str,
+        upload: &str,
+        parts: &[(u32, String)],
+        condition: WriteCondition<'_>,
+    ) -> Result<WriteOutcome> {
+        let answer = self
+            .send_completion(key, upload, parts, condition_header(condition)?)
+            .await?;
+        match answer.status.as_u16() {
+            200 => Ok(WriteOutcome::Stored {
+                etag: xml::text(answer.text(), "ETag").map(|tag| tag.into_owned()),
+            }),
+            _ if refuses(condition, &answer) => Ok(WriteOutcome::Refused),
+            404 => Ok(WriteOutcome::Vanished),
+            _ => answer.fail("an upload's completion"),
+        }
+    }
+
+    async fn send_completion(
+        &self,
+        key: &str,
+        upload: &str,
+        parts: &[(u32, String)],
+        header: Option<(HeaderName, HeaderValue)>,
+    ) -> Result<Answer> {
         let mut document = String::from("<CompleteMultipartUpload>");
         for (number, tag) in parts {
             let _ = write!(
@@ -604,35 +721,28 @@ impl S3Origin {
                     let mut request =
                         self.request(Method::POST, uri.clone(), "an upload's completion");
                     request.body = body.clone();
-                    if let Some((name, value, true)) = &self.inner.conditional {
+                    if let Some((name, value)) = &header {
                         request.headers.insert(name.clone(), value.clone());
                     }
                     Ok(request)
                 })
                 .await?;
-            match answer.status.as_u16() {
-                200 if xml::elements(answer.text(), "Error").next().is_some() => {
-                    if attempt >= ATTEMPTS {
-                        return StatusSnafu {
-                            what: "an upload's completion",
-                            status: 500u16,
-                            code: answer.error_code(),
-                        }
-                        .fail();
-                    }
-                    METRICS.retries_total.inc();
-                    tokio::time::sleep(
-                        RETRY_DELAYS[(attempt as usize - 1).min(RETRY_DELAYS.len() - 1)],
-                    )
-                    .await;
-                }
-                200 => return Ok(CompleteOutcome::Stored),
-                404 => return Ok(CompleteOutcome::Vanished),
-                412 if self.inner.conditional.is_some() => {
-                    return Ok(CompleteOutcome::AlreadyPresent);
-                }
-                _ => return answer.fail("an upload's completion"),
+            let broken = answer.status.as_u16() == 200
+                && xml::elements(answer.text(), "Error").next().is_some();
+            if !broken {
+                return Ok(answer);
             }
+            if attempt >= ATTEMPTS {
+                return StatusSnafu {
+                    what: "an upload's completion",
+                    status: 500u16,
+                    code: answer.error_code(),
+                }
+                .fail();
+            }
+            METRICS.retries_total.inc();
+            tokio::time::sleep(RETRY_DELAYS[(attempt as usize - 1).min(RETRY_DELAYS.len() - 1)])
+                .await;
         }
     }
 
@@ -656,15 +766,7 @@ impl S3Origin {
     /// Deletes `key`; with `if_match`, only while its tag is that one.
     pub async fn delete(&self, key: &str, if_match: Option<&str>) -> Result<DeleteOutcome> {
         let uri = self.object_uri(key, "")?;
-        let condition = match if_match {
-            Some(tag) => Some(HeaderValue::from_str(tag).map_err(|_| {
-                RequestSnafu {
-                    reason: "an entity tag that is not a header value",
-                }
-                .build()
-            })?),
-            None => None,
-        };
+        let condition = if_match.map(tag_value).transpose()?;
         let answer = self
             .execute("a delete", || {
                 let mut request = self.request(Method::DELETE, uri.clone(), "a delete");

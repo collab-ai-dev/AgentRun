@@ -16,6 +16,7 @@ use agentrun_origin::{
     Addressing, ClientSettings, CompleteOutcome, ConditionalCreate, Credentials, CredentialsConfig,
     CredentialsProvider, DeleteOutcome, Fault, ListFrom, NoPermits, ObjectName, Origin,
     OriginClient, PhysicalCopy, PutOutcome, ReadBounds, S3Config, S3Origin, Upload, UploadOutcome,
+    WriteCondition, WriteOutcome,
 };
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -103,6 +104,22 @@ fn verify(request: &Request) -> bool {
 
 fn error(status: u16, code: &str) -> Response {
     Response::new(status).body(format!("<Error><Code>{code}</Code></Error>"))
+}
+
+/// The refusal of a write whose condition does not hold.
+fn refused(store: &Store, request: &Request, key: &str) -> Option<Response> {
+    let held = store.objects.get(key);
+    if !store.conditional {
+        return None;
+    }
+    if request.header("if-none-match") == Some("*") && held.is_some() {
+        return Some(error(412, "PreconditionFailed"));
+    }
+    match (request.header("if-match"), held) {
+        (Some(_), None) => Some(error(404, "NoSuchKey")),
+        (Some(tag), Some(body)) if tag != etag(body) => Some(error(412, "PreconditionFailed")),
+        _ => None,
+    }
 }
 
 fn handle(store: &Mutex<Store>, request: &Request) -> Response {
@@ -208,11 +225,8 @@ fn handle(store: &Mutex<Store>, request: &Request) -> Response {
             let Some((_, parts)) = store.uploads.get(&id).cloned() else {
                 return error(404, "NoSuchUpload");
             };
-            if store.conditional
-                && request.header("if-none-match") == Some("*")
-                && store.objects.contains_key(&key)
-            {
-                return error(412, "PreconditionFailed");
+            if let Some(refusal) = refused(&store, request, &key) {
+                return refusal;
             }
             let text = String::from_utf8(request.body.clone()).unwrap();
             let mut whole = Vec::new();
@@ -231,12 +245,14 @@ fn handle(store: &Mutex<Store>, request: &Request) -> Response {
                 whole.extend_from_slice(body);
             }
             store.uploads.remove(&id);
+            let tag = etag(&whole);
             store.objects.insert(key, whole);
             if std::mem::take(&mut store.lose_completion_reply) {
                 return error(404, "NoSuchUpload");
             }
-            Response::new(200)
-                .body("<CompleteMultipartUploadResult></CompleteMultipartUploadResult>")
+            Response::new(200).body(format!(
+                "<CompleteMultipartUploadResult><ETag>{tag}</ETag></CompleteMultipartUploadResult>"
+            ))
         }
         ("DELETE", Some(id)) => {
             if store.uploads.remove(&id).is_none() {
@@ -245,11 +261,8 @@ fn handle(store: &Mutex<Store>, request: &Request) -> Response {
             Response::new(204)
         }
         ("PUT", None) => {
-            if store.conditional
-                && request.header("if-none-match") == Some("*")
-                && store.objects.contains_key(&key)
-            {
-                return error(412, "PreconditionFailed");
+            if let Some(refusal) = refused(&store, request, &key) {
+                return refusal;
             }
             store.objects.insert(key, request.body.clone());
             Response::new(200).header("etag", etag(&request.body))
@@ -265,6 +278,12 @@ fn handle(store: &Mutex<Store>, request: &Request) -> Response {
             let Some(body) = store.objects.get(&key) else {
                 return error(404, "NoSuchKey");
             };
+            if request
+                .header("if-match")
+                .is_some_and(|tag| tag != etag(body))
+            {
+                return error(412, "PreconditionFailed");
+            }
             let range = request
                 .header("range")
                 .unwrap()
@@ -574,6 +593,73 @@ async fn a_conditional_create_answers_already_present() {
             .unwrap(),
         CompleteOutcome::AlreadyPresent
     );
+}
+
+#[tokio::test]
+async fn a_write_lands_only_where_its_condition_holds() {
+    let fake = fake().await;
+    fake.store.lock().conditional = true;
+    let Origin::S3(origin) = open(&config(&fake, "")) else {
+        panic!("not an S3 origin");
+    };
+    let stored = |outcome: WriteOutcome| match outcome {
+        WriteOutcome::Stored { etag: Some(tag) } => tag,
+        other => panic!("{other:?}"),
+    };
+    let put = |body: &'static [u8], condition: WriteCondition<'static>| {
+        let origin = origin.clone();
+        async move {
+            let body = Bytes::from_static(body);
+            origin.put_if("k", body, condition).await.unwrap()
+        }
+    };
+    // Over an object that is gone, and as a new one where another is.
+    let missing = WriteCondition::Matches("\"none\"");
+    assert_eq!(put(b"zero", missing).await, WriteOutcome::Refused);
+    let first = stored(put(b"one", WriteCondition::Absent).await);
+    assert_eq!(first, etag(b"one"));
+    assert_eq!(
+        put(b"two", WriteCondition::Absent).await,
+        WriteOutcome::Refused
+    );
+    let second = stored(
+        origin
+            .put_if(
+                "k",
+                Bytes::from_static(b"two"),
+                WriteCondition::Matches(&first),
+            )
+            .await
+            .unwrap(),
+    );
+    // Whoever read the first version writes nothing over the second.
+    let stale = WriteCondition::Matches(&first);
+    let late = origin.put_if("k", Bytes::from_static(b"late"), stale);
+    assert_eq!(late.await.unwrap(), WriteOutcome::Refused);
+    // The completion of a multipart upload takes the same conditions.
+    let upload = origin.create_upload("k").await.unwrap();
+    let tag = origin
+        .upload_part("k", &upload, 1, Bytes::from_static(b"three"))
+        .await
+        .unwrap();
+    let parts = [(1, tag)];
+    let complete = |condition| origin.complete_upload_if("k", &upload, &parts, condition);
+    assert_eq!(complete(stale).await.unwrap(), WriteOutcome::Refused);
+    let third = stored(complete(WriteCondition::Matches(&second)).await.unwrap());
+    assert_eq!(
+        complete(WriteCondition::Matches(&third)).await.unwrap(),
+        WriteOutcome::Vanished
+    );
+    // A read of one version never answers another's bytes.
+    let bounds = ReadBounds {
+        timeout: Duration::from_secs(5),
+        deadline: None,
+    };
+    let read = |tag| origin.read_range_if("k", 0, 5, bounds, Some(tag));
+    let whole = read(&third).await.unwrap().collect().await.unwrap();
+    assert_eq!(whole, b"three"[..]);
+    let error = read(&second).await.unwrap_err();
+    assert_eq!(error.http_status(), Some(412));
 }
 
 #[tokio::test]
