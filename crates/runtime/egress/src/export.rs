@@ -188,7 +188,8 @@ impl ExportEntry {
             .as_slice()
             .try_into()
             .map_err(|_| "an entry's digest is not 32 bytes".to_owned())?;
-        if entry.name.is_empty() || entry.name.len() > 255 || entry.name.contains('/') {
+        let is_component = !matches!(entry.name.as_str(), "" | "." | "..");
+        if !is_component || entry.name.len() > 255 || entry.name.contains(['/', '\0']) {
             return Err("an entry's name is not one component".into());
         }
         Ok(ExportEntry {
