@@ -10,7 +10,7 @@ use agentrun_vmm_ir::HostPath;
 use super::{Exporter, ExporterManifest, virtiofsd_args};
 use crate::declaration::CachePreset;
 use crate::domain::MountDomain;
-use crate::provider::{AcquireDisposition, AcquireRequest, Health, Provider};
+use crate::provider::{AcquireDisposition, AcquireRequest, Health, Provider, Release};
 #[cfg(target_os = "linux")]
 use crate::session::Endpoint;
 use crate::session::{SessionIdentity, SessionRecord};
@@ -95,7 +95,7 @@ fn a_session_without_a_daemon_is_missing_not_applied_and_released() {
         exporter.disposition(&record).unwrap(),
         AcquireDisposition::NotApplied
     );
-    exporter.release(&record).unwrap();
+    assert_eq!(exporter.release(&record, soon()).unwrap(), Release::Done);
     assert!(exporter.manifest(&record.id).is_none());
 }
 
@@ -315,7 +315,7 @@ fn a_daemon_is_started_adopted_by_its_manifest_probed_and_stopped() {
     assert_eq!(exporter.probe(&record).unwrap(), Health::Healthy);
 
     // The release stops it and removes its files.
-    exporter.release(&record).unwrap();
+    assert_eq!(exporter.release(&record, soon()).unwrap(), Release::Done);
     assert!(!super::runs(manifest.pid, manifest.start_ticks));
     assert!(exporter.manifest(&record.id).is_none());
     assert!(!manifest.socket.as_path().exists());
@@ -420,6 +420,10 @@ fn the_shipped_virtiofsd_serves_a_directory_where_the_host_has_it() {
         exporter.probe(&record.ready(endpoint)).unwrap(),
         Health::Healthy
     );
-    exporter.release(&record).unwrap();
+    assert_eq!(exporter.release(&record, soon()).unwrap(), Release::Done);
     assert!(exporter.manifest(&record.id).is_none());
+}
+
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(5)
 }

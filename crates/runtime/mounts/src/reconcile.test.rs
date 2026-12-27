@@ -52,6 +52,20 @@ fn data() -> [Declaration; 1] {
     [live("data", "/data", "v", MountAccess::ReadOnly)]
 }
 
+/// A session a crash left in `acquiring`, named by the row of the sandbox that asked for it.
+fn interrupted_acquire(fixture: &Fixture) -> SessionRecord {
+    let set = MountSet::new(data().to_vec()).unwrap();
+    fixture.plane.prepare(sandbox(), &set).unwrap();
+    let (identity, _) = fixture
+        .plane
+        .session_identities(sandbox(), &data()[0])
+        .unwrap()
+        .unwrap();
+    let acquiring = SessionRecord::acquiring(identity, OperationId::new_create(), 0);
+    fixture.ledger.insert_session(&acquiring).unwrap();
+    acquiring
+}
+
 fn only_session(fixture: &Fixture) -> SessionRecord {
     let sessions = fixture.ledger.sessions().unwrap();
     assert_eq!(sessions.len(), 1, "{sessions:?}");
@@ -192,13 +206,7 @@ fn an_acquire_a_crash_interrupted_asks_its_disposition() {
 #[test]
 fn an_acquire_that_did_not_apply_frees_its_identity() {
     let fixture = Fixture::new(firecracker(), 4);
-    let (identity, _) = fixture
-        .plane
-        .session_identities(sandbox(), &data()[0])
-        .unwrap()
-        .unwrap();
-    let acquiring = SessionRecord::acquiring(identity, OperationId::new_create(), 0);
-    fixture.ledger.insert_session(&acquiring).unwrap();
+    let acquiring = interrupted_acquire(&fixture);
     let report = fixture.plane.reconcile(&|_| false).unwrap();
     assert_eq!(report.class_of(&acquiring.id), Some(ReconcileClass::Freed));
     assert!(fixture.ledger.sessions().unwrap().is_empty());
@@ -207,13 +215,7 @@ fn an_acquire_that_did_not_apply_frees_its_identity() {
 #[test]
 fn a_provider_that_cannot_say_leaves_the_session_quarantined() {
     let fixture = Fixture::new(firecracker(), 4);
-    let (identity, _) = fixture
-        .plane
-        .session_identities(sandbox(), &data()[0])
-        .unwrap()
-        .unwrap();
-    let acquiring = SessionRecord::acquiring(identity, OperationId::new_create(), 0);
-    fixture.ledger.insert_session(&acquiring).unwrap();
+    let acquiring = interrupted_acquire(&fixture);
     *fixture.live.disposition.lock() = Some(AcquireDisposition::Unknown);
     let report = fixture.plane.reconcile(&|_| false).unwrap();
     assert_eq!(
@@ -284,9 +286,19 @@ fn a_teardown_a_crash_left_is_finished() {
     let report = fixture.plane.reconcile(&|_| false).unwrap();
     assert_eq!(report.attachments_removed, 1);
     assert!(!delta.as_path().exists());
-    assert_eq!(report.class_of(&session.id), Some(ReconcileClass::Released));
+    assert_eq!(
+        report.class_of(&session.id),
+        Some(ReconcileClass::Releasing)
+    );
+    assert!(report.releases_owed);
+    assert_eq!(
+        fixture.live.release_calls.load(AtomicOrdering::SeqCst),
+        0,
+        "the node's start waits for no upload"
+    );
+    assert!(fixture.plane.finish_releases().unwrap().is_empty());
     assert_eq!(fixture.live.running(), 0);
-    assert!(fixture.ledger.session(&session.id).unwrap().is_none());
+    assert!(fixture.ledger.sessions().unwrap().is_empty());
 }
 
 #[test]

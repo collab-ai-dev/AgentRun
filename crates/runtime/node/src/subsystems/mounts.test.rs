@@ -536,8 +536,12 @@ impl agentrun_mounts::Provider for OneSocket {
         self.acquire(request)
     }
 
-    fn release(&self, _session: &SessionRecord) -> Result<(), agentrun_error::BoxError> {
-        Ok(())
+    fn release(
+        &self,
+        _session: &SessionRecord,
+        _deadline: std::time::Instant,
+    ) -> Result<agentrun_mounts::provider::Release, agentrun_error::BoxError> {
+        Ok(agentrun_mounts::provider::Release::Done)
     }
 }
 

@@ -5135,8 +5135,12 @@ impl agentrun_mounts::Provider for FakeLiveProvider {
         self.acquire(request)
     }
 
-    fn release(&self, _session: &agentrun_mounts::SessionRecord) -> Result<(), BoxError> {
-        Ok(())
+    fn release(
+        &self,
+        _session: &agentrun_mounts::SessionRecord,
+        _deadline: Instant,
+    ) -> Result<agentrun_mounts::provider::Release, BoxError> {
+        Ok(agentrun_mounts::provider::Release::Done)
     }
 }
 
@@ -5234,8 +5238,12 @@ impl agentrun_mounts::Provider for OneSocket {
         self.acquire(request)
     }
 
-    fn release(&self, _session: &agentrun_mounts::SessionRecord) -> Result<(), BoxError> {
-        Ok(())
+    fn release(
+        &self,
+        _session: &agentrun_mounts::SessionRecord,
+        _deadline: Instant,
+    ) -> Result<agentrun_mounts::provider::Release, BoxError> {
+        Ok(agentrun_mounts::provider::Release::Done)
     }
 }
 

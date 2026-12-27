@@ -120,6 +120,8 @@ impl fmt::Debug for Secret {
 #[serde(deny_unknown_fields)]
 pub struct StartSession {
     pub session: SessionName,
+    /// The operation the start belongs to: a stop names it, and ends no server of another.
+    pub operation: String,
     pub store: StoreSpec,
     /// Every write procedure answers `NFS3ERR_ROFS`.
     pub read_only: bool,
@@ -142,8 +144,13 @@ pub enum Request {
     Start(StartSession),
     /// Whether a session's server runs.
     Status { session: SessionName },
-    /// Uploads what the session's server holds, stops it and forgets the session.
-    Stop { session: SessionName },
+    /// Uploads what the session's server holds, stops it and forgets the session. Refused where
+    /// the server that runs was not started by `operation`: a stop its caller gave up can come
+    /// after the session started again.
+    Stop {
+        session: SessionName,
+        operation: String,
+    },
 }
 
 /// Where a session stands in the daemon.
@@ -191,6 +198,12 @@ pub enum Response {
     Stopped {
         /// The files and directory markers it sent the store at the stop.
         uploaded: u64,
+    },
+    /// A stop found no server and a cache that owes the store: nothing holds the session's
+    /// credential, so a start of the session has to adopt the cache first.
+    Owes {
+        /// The changes the store lacks.
+        changes: u64,
     },
     /// The request failed; the text is scrubbed of the session's credential.
     Error {

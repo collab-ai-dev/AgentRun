@@ -31,6 +31,19 @@ pub const CALL_BOUND: Duration = Duration::from_secs(60);
 /// The subcommand of the node's binary that runs the daemon.
 pub const SUBCOMMAND: &str = "mount-server";
 
+/// The longest one `hello` waits.
+const HELLO_BOUND: Duration = Duration::from_secs(5);
+
+/// What a session's stop did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stopped {
+    /// The session is gone, after it sent the store this many files and markers.
+    Sent(u64),
+    /// No server runs and the session's cache owes the store this many changes: a start of the
+    /// session with its credential adopts them, and a stop then sends them.
+    Owes(u64),
+}
+
 /// The daemon as it answered `hello`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DaemonIdentity {
@@ -93,7 +106,11 @@ impl Client {
 
     /// Who the daemon is, where one answers.
     pub fn hello(&self) -> Result<DaemonIdentity> {
-        match self.call(&Request::Hello, Duration::from_secs(5))? {
+        self.hello_within(HELLO_BOUND)
+    }
+
+    fn hello_within(&self, bound: Duration) -> Result<DaemonIdentity> {
+        match self.call(&Request::Hello, bound.min(HELLO_BOUND))? {
             Response::Hello {
                 pid,
                 start_time,
@@ -105,17 +122,33 @@ impl Client {
 
     /// The daemon that answers, started where none does.
     pub fn ensure(&self) -> Result<DaemonIdentity> {
-        if let Ok(identity) = self.hello() {
+        self.ensure_by(Instant::now() + START_BOUND + HELLO_BOUND * 2)
+    }
+
+    /// [`Client::ensure`] that ends by `deadline`.
+    fn ensure_by(&self, deadline: Instant) -> Result<DaemonIdentity> {
+        if let Ok(identity) = self.hello_within(until(deadline)) {
             return Ok(identity);
         }
-        let _one = self.starting.lock();
-        if let Ok(identity) = self.hello() {
+        let Some(_one) = self.starting.try_lock_until(deadline) else {
+            return UnreachableSnafu {
+                reason: "another call still starts the daemon",
+            }
+            .fail();
+        };
+        if let Ok(identity) = self.hello_within(until(deadline)) {
             return Ok(identity);
+        }
+        if Instant::now() >= deadline {
+            return UnreachableSnafu {
+                reason: "the call's time ended before the daemon answered",
+            }
+            .fail();
         }
         self.spawn()?;
-        let deadline = Instant::now() + START_BOUND;
+        let deadline = deadline.min(Instant::now() + START_BOUND);
         loop {
-            match self.hello() {
+            match self.hello_within(until(deadline)) {
                 Ok(identity) => return Ok(identity),
                 Err(error) if Instant::now() >= deadline => {
                     return UnreachableSnafu {
@@ -175,11 +208,12 @@ impl Client {
         Ok(())
     }
 
-    /// Starts a session's server (the daemon too, where none answers); answers its port and
-    /// whether its cache was adopted.
+    /// Starts a session's server (the daemon too, where none answers) within `bound`; answers its
+    /// port and whether its cache was adopted.
     pub fn start(&self, start: StartSession, bound: Duration) -> Result<(u16, bool)> {
-        self.ensure()?;
-        match self.call(&Request::Start(start), bound)? {
+        let deadline = Instant::now() + bound;
+        self.ensure_by(deadline)?;
+        match self.call(&Request::Start(start), until(deadline))? {
             Response::Started { port, adopted } if port != 0 => Ok((port, adopted)),
             other => unexpected(&other),
         }
@@ -213,32 +247,39 @@ impl Client {
         }
     }
 
-    /// Stops a session's server once it sent the store what it owes; answers what it sent.
-    pub fn stop(&self, session: &SessionName) -> Result<u64> {
-        let answer = match self.call(
-            &Request::Stop {
-                session: session.clone(),
-            },
-            CALL_BOUND,
-        ) {
+    /// Stops the server that `operation` started for a session, once it sent the store what it
+    /// owes. The call, and a second one to a daemon it had to start, end by `deadline`; the
+    /// daemon goes on with a stop whose caller gave up.
+    pub fn stop(
+        &self,
+        session: &SessionName,
+        operation: &str,
+        deadline: Instant,
+    ) -> Result<Stopped> {
+        let request = Request::Stop {
+            session: session.clone(),
+            operation: operation.to_owned(),
+        };
+        let answer = match self.call(&request, until(deadline)) {
             Ok(answer) => answer,
-            Err(error) => {
+            Err(error) if Instant::now() >= deadline => return Err(error),
+            Err(_) => {
                 // A daemon that is not running holds no server, but maybe a session's journal.
-                self.ensure()?;
-                let _ = error;
-                self.call(
-                    &Request::Stop {
-                        session: session.clone(),
-                    },
-                    CALL_BOUND,
-                )?
+                self.ensure_by(deadline)?;
+                self.call(&request, until(deadline))?
             }
         };
         match answer {
-            Response::Stopped { uploaded } => Ok(uploaded),
+            Response::Stopped { uploaded } => Ok(Stopped::Sent(uploaded)),
+            Response::Owes { changes } => Ok(Stopped::Owes(changes)),
             other => unexpected(&other),
         }
     }
+}
+
+/// The time left until `deadline`.
+fn until(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
 }
 
 fn unexpected<T>(response: &Response) -> Result<T> {

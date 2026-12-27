@@ -27,6 +27,8 @@ pub struct FakeS3 {
     pub objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     uploads: Arc<Mutex<Uploads>>,
     pub down: Arc<AtomicBool>,
+    /// Every key is refused from now on, the expected one too.
+    pub revoked: Arc<AtomicBool>,
     /// How long each answer waits before its first byte, in milliseconds.
     pub first_byte_ms: Arc<AtomicU64>,
     pub requests: Arc<AtomicUsize>,
@@ -44,6 +46,7 @@ impl FakeS3 {
             objects: Arc::default(),
             uploads: Arc::default(),
             down: Arc::default(),
+            revoked: Arc::default(),
             first_byte_ms: Arc::default(),
             requests: Arc::default(),
             refused: Arc::default(),
@@ -154,7 +157,7 @@ impl FakeS3 {
         let signed = headers
             .get("authorization")
             .is_some_and(|auth| auth.contains(&format!("Credential={}/", self.access_key)));
-        if !signed {
+        if !signed || self.revoked.load(Ordering::SeqCst) {
             self.refused.fetch_add(1, Ordering::SeqCst);
             return (
                 403,

@@ -31,7 +31,7 @@ use crate::declaration::{CachePreset, MAX_SOCKET_PATH_BYTES};
 use crate::error::{
     DescriptionSnafu, EndpointSnafu, IoSnafu, MisplacedSnafu, Result, SocketPathSnafu, TimeoutSnafu,
 };
-use crate::provider::{AcquireDisposition, AcquireRequest, Health, Provider, wrong_kind};
+use crate::provider::{AcquireDisposition, AcquireRequest, Health, Provider, Release, wrong_kind};
 use crate::session::{Endpoint, SessionIdentity, SessionRecord, prove_socket};
 
 /// The longest an acquire waits for the daemon's socket, within the sandbox's budget.
@@ -422,9 +422,14 @@ impl Provider for Exporter {
         self.acquire(request)
     }
 
-    fn release(&self, session: &SessionRecord) -> std::result::Result<(), BoxError> {
+    fn release(
+        &self,
+        session: &SessionRecord,
+        _deadline: Instant,
+    ) -> std::result::Result<Release, BoxError> {
         Exporter::identity(session)?;
-        self.stop(&session.id).map_err(BoxError::new)
+        self.stop(&session.id).map_err(BoxError::new)?;
+        Ok(Release::Done)
     }
 }
 

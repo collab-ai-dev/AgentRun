@@ -272,11 +272,12 @@ pub enum MountError {
         location: Location,
     },
 
-    /// A session whose outcome is unknown: the mount is refused until reconciliation decides.
+    /// A session whose outcome is unknown, or whose changes no store takes: the mount is refused
+    /// until it is settled.
     #[snafu(display("mount session {session} is quarantined: {reason}"))]
     Quarantined {
         session: String,
-        reason: &'static str,
+        reason: String,
         #[snafu(implicit)]
         location: Location,
     },

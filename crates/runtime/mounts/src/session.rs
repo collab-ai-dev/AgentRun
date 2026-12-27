@@ -231,10 +231,18 @@ pub struct SessionRecord {
     /// The proved endpoint, from `ready` on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<Endpoint>,
-    /// The operation whose acquire the row records: a replay of it builds nothing.
+    /// The operation whose acquire the row records: a replay of it builds nothing, and its
+    /// release ends no server of a later one.
     pub operation: OperationId,
     /// When the session was first acquired, Unix milliseconds.
     pub opened_at_ms: i64,
+    /// Whether the session keeps a place of its provider's room: the sandbox that held it has
+    /// ended, and the server is still to be released.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owes_place: bool,
+    /// Why the session is quarantined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl SessionRecord {
@@ -247,6 +255,8 @@ impl SessionRecord {
             endpoint: None,
             operation,
             opened_at_ms: now_ms,
+            owes_place: false,
+            reason: None,
         }
     }
 
@@ -254,6 +264,16 @@ impl SessionRecord {
     pub fn with_phase(&self, phase: SessionPhase) -> Self {
         SessionRecord {
             phase,
+            reason: None,
+            ..self.clone()
+        }
+    }
+
+    /// The same session, quarantined for `reason`.
+    pub fn quarantined(&self, reason: impl Into<String>) -> Self {
+        SessionRecord {
+            phase: SessionPhase::Quarantined,
+            reason: Some(reason.into()),
             ..self.clone()
         }
     }
@@ -263,6 +283,8 @@ impl SessionRecord {
         SessionRecord {
             phase: SessionPhase::Ready,
             endpoint: Some(endpoint),
+            owes_place: false,
+            reason: None,
             ..self.clone()
         }
     }

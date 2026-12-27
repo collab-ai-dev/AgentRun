@@ -11,7 +11,8 @@
 //! - [`ledger`]: the mount ledger port the node store implements, and an in-memory ledger.
 //! - [`exporter`]: the node-owned virtiofsd that serves a host directory.
 //! - [`plane`]: the orchestrator: admission, the create flow, teardown, the pause and resume of
-//!   live mounts; [`reconcile`]: reconciliation at start.
+//!   live mounts; [`finish`]: the end of a release that failed; [`reconcile`]: reconciliation at
+//!   start.
 //! - [`scratch`]: scratch disks, their shared bases and per-sandbox deltas.
 //! - [`live`]: live mounts: provider room, guest mount options, remount generations.
 //! - [`capture`]: capture eligibility (`not_capturable` and its reasons).
@@ -30,6 +31,7 @@ pub mod declaration;
 mod domain;
 mod error;
 pub mod exporter;
+pub mod finish;
 pub mod ledger;
 pub mod live;
 mod metrics;

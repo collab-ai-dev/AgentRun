@@ -56,6 +56,16 @@ pub enum Health {
     Missing,
 }
 
+/// What a release did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Release {
+    /// Nothing of the session is left.
+    Done,
+    /// The session's server ended with this many changes its store lacks. An acquire of the
+    /// session with its credential takes them up, and a release then sends them.
+    Owes { changes: u64 },
+}
+
 /// A provider of sessions. Errors cross the boundary boxed; the plane scrubs every credential
 /// from their text before it answers.
 pub trait Provider: Send + Sync + fmt::Debug {
@@ -75,8 +85,14 @@ pub trait Provider: Send + Sync + fmt::Debug {
     /// Makes a stale or missing endpoint again, where no live device stands on it.
     fn reacquire(&self, request: &AcquireRequest<'_>) -> std::result::Result<Endpoint, BoxError>;
 
-    /// Releases the session: no attachment holds it and no session stands on it.
-    fn release(&self, session: &SessionRecord) -> std::result::Result<(), BoxError>;
+    /// Releases the session, which no attachment holds and no session stands on, by `deadline`.
+    /// It ends what the session's own operation started and nothing of a later one: a call its
+    /// caller gave up may be carried out after the session was acquired again.
+    fn release(
+        &self,
+        session: &SessionRecord,
+        deadline: Instant,
+    ) -> std::result::Result<Release, BoxError>;
 }
 
 fn probe_by_proof(proof: Result<Endpoint>, recorded: Option<&Endpoint>) -> Health {
@@ -134,8 +150,12 @@ impl Provider for DirectoryProvider {
         self.acquire(request)
     }
 
-    fn release(&self, _session: &SessionRecord) -> std::result::Result<(), BoxError> {
-        Ok(())
+    fn release(
+        &self,
+        _session: &SessionRecord,
+        _deadline: Instant,
+    ) -> std::result::Result<Release, BoxError> {
+        Ok(Release::Done)
     }
 }
 
@@ -179,8 +199,12 @@ impl Provider for SocketProvider {
         self.acquire(request)
     }
 
-    fn release(&self, _session: &SessionRecord) -> std::result::Result<(), BoxError> {
-        Ok(())
+    fn release(
+        &self,
+        _session: &SessionRecord,
+        _deadline: Instant,
+    ) -> std::result::Result<Release, BoxError> {
+        Ok(Release::Done)
     }
 }
 

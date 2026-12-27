@@ -30,6 +30,7 @@ use parking_lot::Mutex;
 
 use crate::error::{FileSnafu, Result};
 use crate::manifest::{Journal, read_json, remove_tree, write_json};
+use crate::protocol::Fault;
 use crate::store::{MAX_FILE_BYTES, Store, StoredObject};
 use snafu::ResultExt;
 
@@ -243,6 +244,9 @@ pub struct Flushed {
     pub sent: u64,
     /// What the cache still owes the store.
     pub owed: u64,
+    /// Whether the store refused a change for the session's credential or bucket: no later pass
+    /// with the same ones sends it.
+    pub refused: bool,
 }
 
 /// A session's volume.
@@ -1515,6 +1519,7 @@ impl Volume {
     pub async fn flush(&self, all: bool) -> Flushed {
         let _one = self.flushing.lock().await;
         let mut sent = 0u64;
+        let mut refused = false;
         let deletes: Vec<String> = self.state.lock().deletes.iter().cloned().collect();
         for key in deletes {
             match self.store.delete(&key).await {
@@ -1524,7 +1529,10 @@ impl Volume {
                     self.save_journal(&mut state);
                     sent += 1;
                 }
-                Err(error) => tracing::warn!(%key, %error, "a delete from the store failed"),
+                Err(error) => {
+                    refused |= error.fault() == Fault::Request;
+                    tracing::warn!(%key, %error, "a delete from the store failed");
+                }
             }
         }
         let markers: Vec<String> = self.state.lock().markers.iter().cloned().collect();
@@ -1541,7 +1549,10 @@ impl Volume {
                     self.save_journal(&mut state);
                     sent += 1;
                 }
-                Err(error) => tracing::warn!(%key, %error, "a marker's put failed"),
+                Err(error) => {
+                    refused |= error.fault() == Fault::Request;
+                    tracing::warn!(%key, %error, "a marker's put failed");
+                }
             }
         }
         let uploads: Vec<(u64, String, u64, PathBuf)> = {
@@ -1590,12 +1601,16 @@ impl Volume {
                     self.evict(&mut state, None);
                     self.save_journal(&mut state);
                 }
-                Err(error) => tracing::warn!(%key, %error, "an upload to the store failed"),
+                Err(error) => {
+                    refused |= error.fault() == Fault::Request;
+                    tracing::warn!(%key, %error, "an upload to the store failed");
+                }
             }
         }
         Flushed {
             sent,
             owed: self.owed(),
+            refused,
         }
     }
 

@@ -135,7 +135,7 @@ use std::collections::BTreeMap as Map;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentrun_error::BoxError;
 use agentrun_vmm_ir::CapabilityMatrix;
@@ -147,7 +147,7 @@ use crate::ledger::MemoryLedger;
 use crate::metrics::MountMetrics;
 use crate::plane::{MountPlane, PlaneSettings};
 use crate::provider::{
-    AcquireDisposition, AcquireRequest, Health, LiveProviderSpec, Provider, Providers,
+    AcquireDisposition, AcquireRequest, Health, LiveProviderSpec, Provider, Providers, Release,
 };
 use crate::scratch::{BaseFormatter, GIB, ScratchBases, SparseDeltas};
 use crate::session::{Endpoint, SessionRecord};
@@ -186,6 +186,15 @@ pub(crate) struct FakeLive {
     pub(crate) health: Mutex<Option<Health>>,
     pub(crate) probe_delay: Mutex<Option<Duration>>,
     pub(crate) fail_release: Mutex<bool>,
+    /// The sessions whose release alone fails.
+    pub(crate) fail_release_of: Mutex<Vec<MountSessionId>>,
+    /// Each acquire fails, and says that the request is at fault.
+    pub(crate) refuse_credential: Mutex<bool>,
+    /// What each session's store lacks where no server runs: a release answers it, and an
+    /// acquire takes it up.
+    pub(crate) owes: Mutex<Map<MountSessionId, u64>>,
+    /// The calls of release, whatever they answered.
+    pub(crate) release_calls: AtomicUsize,
 }
 
 impl Default for FakeLive {
@@ -201,6 +210,10 @@ impl Default for FakeLive {
             health: Mutex::new(None),
             probe_delay: Mutex::new(None),
             fail_release: Mutex::new(false),
+            fail_release_of: Mutex::new(Vec::new()),
+            refuse_credential: Mutex::new(false),
+            owes: Mutex::new(Map::new()),
+            release_calls: AtomicUsize::new(0),
         }
     }
 }
@@ -229,6 +242,10 @@ impl Provider for FakeLive {
             }
             return Err(fake_error(message));
         }
+        if *self.refuse_credential.lock() {
+            return Err(fake_error("the store refuses the credential".to_string()));
+        }
+        self.owes.lock().remove(&id);
         let mut servers = self.servers.lock();
         let port = match servers.get(&id) {
             Some(port) => *port,
@@ -279,13 +296,21 @@ impl Provider for FakeLive {
         Ok(Endpoint::NfsServer { port })
     }
 
-    fn release(&self, session: &SessionRecord) -> std::result::Result<(), BoxError> {
-        if *self.fail_release.lock() {
+    fn release(
+        &self,
+        session: &SessionRecord,
+        _deadline: Instant,
+    ) -> std::result::Result<Release, BoxError> {
+        self.release_calls.fetch_add(1, Ordering::SeqCst);
+        if *self.fail_release.lock() || self.fail_release_of.lock().contains(&session.id) {
             return Err(fake_error("the upload failed".to_string()));
+        }
+        if let Some(changes) = self.owes.lock().get(&session.id) {
+            return Ok(Release::Owes { changes: *changes });
         }
         self.servers.lock().remove(&session.id);
         self.releases.lock().push(session.id.clone());
-        Ok(())
+        Ok(Release::Done)
     }
 }
 
@@ -330,9 +355,13 @@ impl Provider for FakeExporter {
         Ok(endpoint)
     }
 
-    fn release(&self, _: &SessionRecord) -> std::result::Result<(), BoxError> {
+    fn release(
+        &self,
+        _: &SessionRecord,
+        _deadline: Instant,
+    ) -> std::result::Result<Release, BoxError> {
         self.releases.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        Ok(Release::Done)
     }
 }
 
@@ -365,21 +394,6 @@ impl Fixture {
             ended: std::sync::atomic::AtomicBool::new(false),
             reacquires: AtomicUsize::new(0),
         });
-        let bases = Arc::new(ScratchBases::new(
-            HostPath::from_path(&dir.path().join("scratch-bases")).unwrap(),
-            Arc::new(NoFormat),
-        ));
-        let providers = Providers::new(bases)
-            .with_exporter(Arc::clone(&exporter) as Arc<dyn Provider>)
-            .with_live(
-                provider("s3"),
-                LiveProviderSpec {
-                    driver: "s3".to_string(),
-                    max_mounts,
-                    node_local,
-                },
-                Arc::clone(&live) as Arc<dyn Provider>,
-            );
         let credentials = dir.path().join("credentials");
         let tenant = credentials.join(sandbox().tenant().as_str());
         std::fs::create_dir_all(&tenant).unwrap();
@@ -387,28 +401,76 @@ impl Fixture {
         std::fs::write(&key, b"secret=hunter2-hunter2\n").unwrap();
         std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .unwrap();
-        let metrics: &'static MountMetrics = Box::leak(Box::new(MountMetrics::new()));
-        let mut settings = PlaneSettings::new(
-            HostPath::from_path(&dir.path().join("deltas")).unwrap(),
-            100 * GIB,
-        );
-        settings.reconcile_budget = Duration::from_secs(2);
-        let plane = MountPlane::new(
-            Arc::clone(&ledger) as Arc<dyn crate::ledger::MountLedger>,
-            providers,
-            Credentials::new(Some(credentials)),
-            Arc::new(SparseDeltas),
-            matrix,
-            settings,
-        )
-        .with_metrics(metrics);
-        Fixture {
+        let mut fixture = Fixture {
+            plane: Fixture::plane(
+                dir.path(),
+                &ledger,
+                &live,
+                &exporter,
+                &matrix,
+                max_mounts,
+                node_local,
+            ),
             dir,
             ledger,
             live,
             exporter,
-            plane,
-            metrics,
-        }
+            metrics: &crate::metrics::METRICS,
+        };
+        fixture.metrics = fixture.plane.metrics;
+        fixture
+    }
+
+    /// A plane of a node that started again: the same ledger and servers, and nothing in
+    /// memory.
+    pub(crate) fn restarted(&self, max_mounts: u32) -> MountPlane {
+        Fixture::plane(
+            self.dir.path(),
+            &self.ledger,
+            &self.live,
+            &self.exporter,
+            self.plane.matrix(),
+            max_mounts,
+            false,
+        )
+    }
+
+    fn plane(
+        dir: &Path,
+        ledger: &Arc<MemoryLedger>,
+        live: &Arc<FakeLive>,
+        exporter: &Arc<FakeExporter>,
+        matrix: &CapabilityMatrix,
+        max_mounts: u32,
+        node_local: bool,
+    ) -> MountPlane {
+        let bases = Arc::new(ScratchBases::new(
+            HostPath::from_path(&dir.join("scratch-bases")).unwrap(),
+            Arc::new(NoFormat),
+        ));
+        let providers = Providers::new(bases)
+            .with_exporter(Arc::clone(exporter) as Arc<dyn Provider>)
+            .with_live(
+                provider("s3"),
+                LiveProviderSpec {
+                    driver: "s3".to_string(),
+                    max_mounts,
+                    node_local,
+                },
+                Arc::clone(live) as Arc<dyn Provider>,
+            );
+        let metrics: &'static MountMetrics = Box::leak(Box::new(MountMetrics::new()));
+        let mut settings =
+            PlaneSettings::new(HostPath::from_path(&dir.join("deltas")).unwrap(), 100 * GIB);
+        settings.reconcile_budget = Duration::from_secs(2);
+        MountPlane::new(
+            Arc::clone(ledger) as Arc<dyn crate::ledger::MountLedger>,
+            providers,
+            Credentials::new(Some(dir.join("credentials"))),
+            Arc::new(SparseDeltas),
+            matrix.clone(),
+            settings,
+        )
+        .with_metrics(metrics)
     }
 }

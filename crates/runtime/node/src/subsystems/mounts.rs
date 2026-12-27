@@ -293,11 +293,12 @@ impl MountPlane for PlaneMounts {
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError> {
         self.remounts.lock().remove(&sandbox);
         self.detached.lock().remove(&sandbox);
-        if self.mounted.lock().remove(&sandbox).is_none() {
+        let Some(mounted) = self.mounted.lock().remove(&sandbox) else {
             return Ok(());
-        }
+        };
+        // What it leaves is finished by the plane's own thread.
         self.plane
-            .teardown(sandbox)
+            .teardown_admitted(sandbox, &mounted.set)
             .map(drop)
             .map_err(BoxError::new)
     }

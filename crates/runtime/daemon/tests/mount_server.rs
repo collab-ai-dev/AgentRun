@@ -2,7 +2,8 @@
 //! and a fake S3 store: the plane's first acquire starts the daemon; a restarted node adopts the
 //! daemon and its sessions as they run; a daemon killed with a write its store never saw leaves its
 //! session's journal, which the reconciliation's reacquire adopts, and the write reaches the store
-//! at the release.
+//! at the release. A sandbox that ends while the daemon is dead or stopped loses no write, and
+//! leaves no server.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -29,6 +30,9 @@ use agentrun_vmm_ir::{CapabilityMatrix, GuestOs, HostPath};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_agentrund");
 
+/// The time one release has here: long enough to start the daemon again and to upload a line.
+const RELEASE_BUDGET: Duration = Duration::from_secs(5);
+
 fn sandbox() -> SandboxId {
     SandboxId::parse("ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6").unwrap()
 }
@@ -51,6 +55,9 @@ fn plane(root: &Path, s3: &FakeS3, ledger: Arc<MemoryLedger>) -> MountPlane {
     let provider = ServerProviders::new(mount_server_dir(&root.join("system")))
         .provider(&lake, &settings(s3))
         .unwrap();
+    let mut plane_settings =
+        PlaneSettings::new(HostPath::from_path(&root.join("deltas")).unwrap(), 8 << 30);
+    plane_settings.release_budget = RELEASE_BUDGET;
     let mut matrix = CapabilityMatrix::simulated();
     matrix.backend = agentrun_vmm_ir::Backend::Firecracker;
     MountPlane::new(
@@ -71,7 +78,7 @@ fn plane(root: &Path, s3: &FakeS3, ledger: Arc<MemoryLedger>) -> MountPlane {
         Credentials::new(Some(root.join("credentials"))),
         Arc::new(SparseDeltas),
         matrix,
-        PlaneSettings::new(HostPath::from_path(&root.join("deltas")).unwrap(), 8 << 30),
+        plane_settings,
     )
 }
 
@@ -123,11 +130,47 @@ fn set_up(plane: &MountPlane) -> u16 {
 }
 
 fn kill(pid: u32) {
+    signal(pid, "-KILL");
+}
+
+fn signal(pid: u32, signal: &str) {
     let status = std::process::Command::new("kill")
-        .args(["-9", &pid.to_string()])
+        .args([signal, &pid.to_string()])
         .status()
         .unwrap();
     assert!(status.success());
+}
+
+/// Waits until `done`, for at most 20 s.
+fn wait(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "{what}: not in time");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Writes the credential file of [`declaration`]'s reference.
+fn give_credential(root: &Path, s3: &FakeS3) {
+    let tenant = root.join("credentials").join(sandbox().tenant().as_str());
+    std::fs::create_dir_all(&tenant).unwrap();
+    std::fs::write(tenant.join("key"), s3.credential()).unwrap();
+    std::fs::set_permissions(
+        tenant.join("key"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+}
+
+fn write_through(port: u16, name: &str, bytes: &[u8]) {
+    let mut nfs = Nfs::connect(port);
+    let root = nfs.mount_root();
+    let file = nfs.create(&root, name).unwrap();
+    nfs.write(&file, 0, bytes).unwrap();
+}
+
+fn places(plane: &MountPlane) -> u32 {
+    plane.room().held(&ProviderName::parse("lake").unwrap())
 }
 
 /// A short root: the control socket's path is bounded.
@@ -142,17 +185,7 @@ fn short_root() -> tempfile::TempDir {
 fn the_provider_starts_the_daemon_a_restart_adopts_it_and_a_killed_daemon_s_writes_are_adopted() {
     let root = short_root();
     let s3 = FakeS3::start("lake-volume", "AKBINARYTEST");
-    let tenant = root
-        .path()
-        .join("credentials")
-        .join(sandbox().tenant().as_str());
-    std::fs::create_dir_all(&tenant).unwrap();
-    std::fs::write(tenant.join("key"), s3.credential()).unwrap();
-    std::fs::set_permissions(
-        tenant.join("key"),
-        std::os::unix::fs::PermissionsExt::from_mode(0o600),
-    )
-    .unwrap();
+    give_credential(root.path(), &s3);
     let ledger = Arc::new(MemoryLedger::new());
     let first = plane(root.path(), &s3, Arc::clone(&ledger));
     first.reconcile(&|_| false).unwrap();
@@ -181,14 +214,7 @@ fn the_provider_starts_the_daemon_a_restart_adopts_it_and_a_killed_daemon_s_writ
         .unwrap();
     drop(nfs);
     kill(daemon.pid);
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while client.hello().is_ok() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the daemon outlived its kill"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait("the daemon's end", || client.hello().is_err());
     assert_eq!(s3.get("second.txt"), None);
 
     // The reconciliation finds the server missing with no VM holding it, and reacquires it: the
@@ -230,4 +256,72 @@ fn the_provider_starts_the_daemon_a_restart_adopts_it_and_a_killed_daemon_s_writ
     .into_owned();
     assert!(text.is_empty(), "{text}");
     kill(restarted.pid);
+}
+
+#[test]
+fn a_sandbox_that_ends_while_the_daemon_is_dead_loses_no_write_and_leaves_no_server() {
+    let root = short_root();
+    let s3 = FakeS3::start("lake-volume", "AKDEADTEST");
+    give_credential(root.path(), &s3);
+    let ledger = Arc::new(MemoryLedger::new());
+    let plane = plane(root.path(), &s3, Arc::clone(&ledger));
+    plane.reconcile(&|_| false).unwrap();
+    let port = set_up(&plane);
+    write_through(port, "owed.txt", b"held when the daemon was killed");
+    let client = Client::new(mount_server_dir(&root.path().join("system")), BINARY);
+    let daemon = client.hello().unwrap();
+    kill(daemon.pid);
+    wait("the daemon's end", || client.hello().is_err());
+    assert_eq!(s3.get("owed.txt"), None);
+
+    // The sandbox's end starts a daemon, whose server takes the write up, sends it and stops.
+    let teardown = plane.teardown(sandbox()).unwrap();
+    assert_eq!(teardown.released.len(), 1, "{teardown:?}");
+    assert_eq!(
+        s3.get("owed.txt").unwrap(),
+        b"held when the daemon was killed"
+    );
+    assert!(ledger.sessions().unwrap().is_empty());
+    assert_eq!(places(&plane), 0);
+    let restarted = client.hello().unwrap();
+    assert_ne!(restarted.pid, daemon.pid);
+    kill(restarted.pid);
+}
+
+#[test]
+fn a_sandbox_that_ends_while_the_daemon_is_stopped_is_released_once_it_goes_on() {
+    let root = short_root();
+    let s3 = FakeS3::start("lake-volume", "AKSTOPTEST");
+    give_credential(root.path(), &s3);
+    let ledger = Arc::new(MemoryLedger::new());
+    let plane = Arc::new(plane(root.path(), &s3, Arc::clone(&ledger)));
+    plane.finish_in_background();
+    plane.reconcile(&|_| false).unwrap();
+    let port = set_up(&plane);
+    write_through(port, "late.txt", b"written before the daemon stopped");
+    let client = Client::new(mount_server_dir(&root.path().join("system")), BINARY);
+    let daemon = client.hello().unwrap();
+    signal(daemon.pid, "-STOP");
+    let asked = std::time::Instant::now();
+    let teardown = plane.teardown(sandbox()).unwrap();
+    assert!(
+        asked.elapsed() < RELEASE_BUDGET + Duration::from_secs(2),
+        "the teardown took {:?}",
+        asked.elapsed()
+    );
+    assert_eq!(teardown.failed.len(), 1, "{teardown:?}");
+    assert_eq!(places(&plane), 1, "its server is still there");
+    assert!(plane.is_finishing());
+
+    signal(daemon.pid, "-CONT");
+    wait("the end of the owed release", || !plane.is_finishing());
+    assert_eq!(
+        s3.get("late.txt").unwrap(),
+        b"written before the daemon stopped"
+    );
+    assert!(!probe(port, Duration::from_millis(300)));
+    assert!(ledger.sessions().unwrap().is_empty());
+    assert_eq!(places(&plane), 0);
+    assert_eq!(client.hello().unwrap(), daemon, "the same daemon serves on");
+    kill(daemon.pid);
 }

@@ -254,7 +254,10 @@ fn the_bases_answer_the_provider_verbs() {
         AcquireDisposition::Applied(endpoint.clone())
     );
     assert_eq!(bases.probe(&session).unwrap(), Health::Healthy);
-    bases.release(&session).unwrap();
+    assert_eq!(
+        bases.release(&session, request.deadline).unwrap(),
+        Release::Done
+    );
     assert!(
         endpoint.path().unwrap().as_path().exists(),
         "no teardown deletes a base"

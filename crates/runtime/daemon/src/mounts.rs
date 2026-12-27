@@ -14,6 +14,8 @@
 //!   a session's outcome depends on whether a VM still holds its device. A failed pass runs again
 //!   after 1 s doubling to 60 s; until one reads the whole ledger, a start that declares a device
 //!   mount is refused, retryable.
+//! - A release that failed, and the sessions reconciliation finds no sandbox for, are finished
+//!   by a thread of the plane that runs while something is left.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -23,7 +25,7 @@ use agentrun_domain::ProviderName;
 use agentrun_identity::SandboxId;
 use agentrun_mounts::credential::Credentials;
 use agentrun_mounts::declaration::ScratchFs;
-use agentrun_mounts::provider::{AcquireDisposition, AcquireRequest, Health};
+use agentrun_mounts::provider::{AcquireDisposition, AcquireRequest, Health, Release};
 use agentrun_mounts::reconcile::{ReconcileReport, reconcile_retry_delay};
 use agentrun_mounts::scratch::{
     BaseFormatter, MkfsFormatter, SCRATCH_BASES_DIR, ScratchBases, SparseDeltas,
@@ -158,6 +160,7 @@ impl ServerProvider {
         };
         Ok(agentrun_mount_server::protocol::StartSession {
             session: Self::session_name(request.session)?,
+            operation: request.operation.to_string(),
             store: agentrun_mount_server::protocol::StoreSpec {
                 endpoint: self.settings.endpoint.clone(),
                 region: self.settings.region.clone(),
@@ -248,13 +251,24 @@ impl Provider for ServerProvider {
     fn release(
         &self,
         session: &SessionRecord,
-    ) -> std::result::Result<(), agentrun_error::BoxError> {
-        let uploaded = self
+        deadline: std::time::Instant,
+    ) -> std::result::Result<Release, agentrun_error::BoxError> {
+        use agentrun_mount_server::client::Stopped;
+        let stopped = self
             .client
-            .stop(&Self::session_name(session)?)
+            .stop(
+                &Self::session_name(session)?,
+                &session.operation.to_string(),
+                deadline,
+            )
             .map_err(agentrun_error::BoxError::new)?;
-        tracing::info!(provider = %self.name, session = %session.id, uploaded, "a live mount server stopped");
-        Ok(())
+        Ok(match stopped {
+            Stopped::Sent(uploaded) => {
+                tracing::info!(provider = %self.name, session = %session.id, uploaded, "a live mount server stopped");
+                Release::Done
+            }
+            Stopped::Owes(changes) => Release::Owes { changes },
+        })
     }
 }
 
@@ -379,6 +393,7 @@ impl NodeMounts {
             inputs.matrix.clone(),
             plane_settings,
         ));
+        plane.finish_in_background();
         let adapter = Arc::new(PlaneMounts::new(Arc::clone(&plane)));
         Ok(NodeMounts {
             plane,

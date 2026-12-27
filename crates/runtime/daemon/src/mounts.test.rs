@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use agentrun_domain::ProviderName;
 use agentrun_error::BoxError;
-use agentrun_mounts::provider::{AcquireDisposition, AcquireRequest, Health};
+use agentrun_mounts::provider::{AcquireDisposition, AcquireRequest, Health, Release};
 use agentrun_mounts::{Endpoint, Provider, SessionRecord};
 use agentrun_node_config::{MountProvider, NodeConfiguration, ProviderKind};
 use agentrun_vmm_ir::{Backend, CapabilityMatrix};
@@ -35,8 +35,12 @@ impl Provider for Idle {
         self.acquire(request)
     }
 
-    fn release(&self, _session: &SessionRecord) -> Result<(), BoxError> {
-        Ok(())
+    fn release(
+        &self,
+        _session: &SessionRecord,
+        _deadline: std::time::Instant,
+    ) -> Result<Release, BoxError> {
+        Ok(Release::Done)
     }
 }
 

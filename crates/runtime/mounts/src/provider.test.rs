@@ -32,13 +32,17 @@ fn record(identity: SessionIdentity) -> SessionRecord {
     SessionRecord::acquiring(identity, OperationId::new_create(), 0)
 }
 
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+
 fn request(session: &SessionRecord) -> AcquireRequest<'_> {
     AcquireRequest {
         session,
         operation: session.operation,
         credential: None,
         inner: None,
-        deadline: Instant::now() + Duration::from_secs(5),
+        deadline: soon(),
     }
 }
 
@@ -60,7 +64,7 @@ fn a_directory_provider_proves_and_probes_its_directory() {
     );
     let ready = session.ready(endpoint);
     assert_eq!(provider.probe(&ready).unwrap(), Health::Healthy);
-    provider.release(&ready).unwrap();
+    assert_eq!(provider.release(&ready, soon()).unwrap(), Release::Done);
     drop(dir);
     assert_eq!(provider.probe(&ready).unwrap(), Health::Missing);
     assert_eq!(
@@ -85,7 +89,12 @@ fn a_socket_provider_never_owns_the_daemon() {
     let provider = SocketProvider;
     let endpoint = provider.acquire(&request(&session)).unwrap();
     assert_eq!(endpoint, Endpoint::Socket { path: host_path });
-    provider.release(&session.ready(endpoint.clone())).unwrap();
+    assert_eq!(
+        provider
+            .release(&session.ready(endpoint.clone()), soon())
+            .unwrap(),
+        Release::Done
+    );
     assert!(path.exists(), "a release leaves someone else's socket");
     drop(listener);
     std::fs::remove_file(&path).unwrap();
@@ -120,8 +129,8 @@ impl Provider for Fixed {
     fn reacquire(&self, _: &AcquireRequest<'_>) -> std::result::Result<Endpoint, BoxError> {
         Ok(Endpoint::NfsServer { port: 1 })
     }
-    fn release(&self, _: &SessionRecord) -> std::result::Result<(), BoxError> {
-        Ok(())
+    fn release(&self, _: &SessionRecord, _: Instant) -> std::result::Result<Release, BoxError> {
+        Ok(Release::Done)
     }
 }
 

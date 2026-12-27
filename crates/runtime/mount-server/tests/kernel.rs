@@ -62,7 +62,7 @@ fn the_kernel_client_writes_through_a_session_to_the_store_and_reads_it_back() {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use agentrun_mount_server::client::Client;
+    use agentrun_mount_server::client::{Client, Stopped};
     use agentrun_mount_server::daemon::Daemon;
     use agentrun_mount_server::protocol::{Secret, SessionName, StartSession, StoreSpec};
     use support::s3::FakeS3;
@@ -94,6 +94,7 @@ fn the_kernel_client_writes_through_a_session_to_the_store_and_reads_it_back() {
     }
     let start = |name: &str, read_only: bool| StartSession {
         session: SessionName::parse(name).unwrap(),
+        operation: "op-1".into(),
         store: StoreSpec {
             endpoint: s3.endpoint(),
             region: None,
@@ -153,10 +154,20 @@ fn the_kernel_client_writes_through_a_session_to_the_store_and_reads_it_back() {
             .replace(' ', "\n")
     );
     drop(unmount);
-    let uploaded = client
-        .stop(&SessionName::parse("prov-writer").unwrap())
-        .unwrap();
-    assert!(uploaded >= 5, "{uploaded}");
+    let stop = |name: &str| {
+        client
+            .stop(
+                &SessionName::parse(name).unwrap(),
+                "op-1",
+                std::time::Instant::now() + Duration::from_secs(60),
+            )
+            .unwrap()
+    };
+    let stopped = stop("prov-writer");
+    assert!(
+        matches!(stopped, Stopped::Sent(uploaded) if uploaded >= 5),
+        "{stopped:?}"
+    );
     assert_eq!(s3.get("team/work/a.txt").unwrap(), b"one\ntwo\n");
     assert_eq!(s3.get("team/t.txt").unwrap(), b"0123");
     assert_eq!(s3.get("team/moved/hello.txt").unwrap(), b"from the store\n");
@@ -186,9 +197,7 @@ fn the_kernel_client_writes_through_a_session_to_the_store_and_reads_it_back() {
     let (wrote, text) = sh(&format!("echo x > {mnt}/new.txt"));
     assert!(!wrote, "a read-only mount refused the write: {text}");
     drop(unmount);
-    client
-        .stop(&SessionName::parse("prov-reader").unwrap())
-        .unwrap();
+    assert_eq!(stop("prov-reader"), Stopped::Sent(0));
     shutdown.cancel();
     assert_eq!(s3.refused.load(std::sync::atomic::Ordering::SeqCst), 0);
 }

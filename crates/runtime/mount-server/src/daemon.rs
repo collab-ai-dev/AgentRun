@@ -15,7 +15,7 @@
 //!   and a daemon that dies first leaves the journal for the next start of the session.
 //! - **Shutdown** stops serving and sends what is owed, keeping each manifest.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
@@ -64,6 +64,9 @@ struct Server {
     tasks: TaskTracker,
     /// Whether the port still serves; a stop whose upload failed holds the volume unserved.
     serving: Mutex<bool>,
+    /// The operations of the starts it answered, one but for a start that was sent again: the
+    /// stops of these alone end it.
+    starts: Mutex<BTreeSet<String>>,
 }
 
 /// The daemon's state.
@@ -238,10 +241,10 @@ impl Daemon {
                     },
                 }
             }
-            Request::Stop { session } => {
+            Request::Stop { session, operation } => {
                 let lock = self.lock_of(&session);
                 let _held = lock.lock().await;
-                self.stop(&session).await
+                self.stop(&session, &operation).await
             }
         }
     }
@@ -295,6 +298,7 @@ impl Daemon {
                 .fail();
             }
             if *server.serving.lock() {
+                server.starts.lock().insert(start.operation);
                 return Ok((server.manifest.port, false));
             }
             // A stop that failed held it: it serves again.
@@ -367,6 +371,7 @@ impl Daemon {
             stop: CancellationToken::new(),
             tasks: TaskTracker::new(),
             serving: Mutex::new(true),
+            starts: Mutex::new(BTreeSet::from([start.operation.clone()])),
         });
         self.servers
             .lock()
@@ -379,7 +384,7 @@ impl Daemon {
         Ok((port, server))
     }
 
-    async fn stop(&self, session: &SessionName) -> Response {
+    async fn stop(&self, session: &SessionName, operation: &str) -> Response {
         let server = self.servers.lock().get(session).cloned();
         let Some(server) = server else {
             let manifest = read_json::<SessionManifest>(&self.layout.session(session))
@@ -390,12 +395,7 @@ impl Daemon {
             }
             let owed = self.journal_of(session).pending();
             if owed > 0 {
-                return Response::Error {
-                    message: format!(
-                        "session {session} owes the store {owed} changes and no server holds its credential; a start of the session adopts them"
-                    ),
-                    fault: Fault::Host,
-                };
+                return Response::Owes { changes: owed };
             }
             return match self.forget(session) {
                 Ok(()) => Response::Stopped { uploaded: 0 },
@@ -405,6 +405,14 @@ impl Daemon {
                 },
             };
         };
+        if !server.starts.lock().contains(operation) {
+            return Response::Error {
+                message: format!(
+                    "session {session} serves a later start than the one of operation {operation}"
+                ),
+                fault: Fault::Host,
+            };
+        }
         *server.serving.lock() = false;
         server.stop.cancel();
         server.tasks.close();
@@ -424,7 +432,11 @@ impl Daemon {
                     ),
                     server.credential.as_ref(),
                 ),
-                fault: Fault::Host,
+                fault: if flushed.refused {
+                    Fault::Request
+                } else {
+                    Fault::Host
+                },
             };
         }
         self.servers.lock().remove(session);

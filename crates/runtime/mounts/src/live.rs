@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use agentrun_domain::{GuestPath, ProviderName};
-use agentrun_identity::{ExecutionGeneration, SandboxId, Tenancy};
+use agentrun_identity::{ExecutionGeneration, MountSessionId, SandboxId, Tenancy};
 use parking_lot::Mutex;
 
 use crate::declaration::{CacheLookups, LiveCache, MountName};
@@ -126,6 +126,9 @@ struct Places {
 struct RoomState {
     counts: BTreeMap<ProviderName, u32>,
     held: HashMap<SandboxId, Places>,
+    /// The places sessions keep: their sandboxes ended and their servers are still to be
+    /// released.
+    owed: BTreeMap<MountSessionId, ProviderName>,
 }
 
 impl RoomState {
@@ -139,20 +142,26 @@ impl RoomState {
     fn give_back(&mut self, sandbox: &SandboxId) -> Option<Places> {
         let places = self.held.remove(sandbox)?;
         for provider in &places.providers {
-            if let Some(count) = self.counts.get_mut(provider) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    self.counts.remove(provider);
-                }
-            }
+            self.free(provider);
         }
         Some(places)
+    }
+
+    fn free(&mut self, provider: &ProviderName) {
+        if let Some(count) = self.counts.get_mut(provider) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.counts.remove(provider);
+            }
+        }
     }
 }
 
 /// The room each live mount provider gives on this node: at most `max_mounts` live mounts. A
 /// sandbox holds its count from admission to its end, paused or running, so its resume here
-/// finds room. The engine rebuilds the counts from the sandbox rows after a restart.
+/// finds room. Where the server of a sandbox that ended is still to be released, its session
+/// keeps the place ([`LiveRoom::owe`]). The engine rebuilds the counts from the sandbox rows
+/// after a restart, and reconciliation the places that sessions keep.
 #[derive(Debug)]
 pub struct LiveRoom {
     limits: BTreeMap<ProviderName, u32>,
@@ -270,7 +279,47 @@ impl LiveRoom {
         self.state.lock().give_back(sandbox).is_some()
     }
 
-    /// The live mounts a provider serves on this node.
+    /// Has `session` keep a place of `provider`: one of those that `sandbox` holds, so the count
+    /// stays as it is, or one more where it names none. A session keeps one place at most.
+    pub fn owe(
+        &self,
+        sandbox: Option<&SandboxId>,
+        session: &MountSessionId,
+        provider: &ProviderName,
+    ) {
+        let mut state = self.state.lock();
+        if state.owed.contains_key(session) {
+            return;
+        }
+        let taken = sandbox
+            .and_then(|sandbox| state.held.get_mut(sandbox))
+            .and_then(|places| {
+                let at = places.providers.iter().position(|held| held == provider)?;
+                Some(places.providers.remove(at))
+            });
+        if taken.is_none() {
+            *state.counts.entry(provider.clone()).or_default() += 1;
+        }
+        state.owed.insert(session.clone(), provider.clone());
+    }
+
+    /// Gives back the place `session` keeps; `false` where it keeps none.
+    pub fn settled(&self, session: &MountSessionId) -> bool {
+        let mut state = self.state.lock();
+        let Some(provider) = state.owed.remove(session) else {
+            return false;
+        };
+        state.free(&provider);
+        true
+    }
+
+    /// The sessions that keep a place.
+    pub fn owed(&self) -> Vec<MountSessionId> {
+        self.state.lock().owed.keys().cloned().collect()
+    }
+
+    /// The places of a provider taken on this node: one for each live mount of a sandbox, and
+    /// one for each session that keeps one.
     pub fn held(&self, provider: &ProviderName) -> u32 {
         self.state.lock().counts.get(provider).copied().unwrap_or(0)
     }

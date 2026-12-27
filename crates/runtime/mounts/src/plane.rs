@@ -8,9 +8,9 @@
 //! to `armed` and answers the drives, devices, forwards and guest mounts; and
 //! [`MountPlane::activate`] records that the guest proved them.
 
-use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agentrun_domain::{GuestPath, MountAccess, ProviderName};
@@ -19,7 +19,7 @@ use agentrun_identity::{MountSessionId, OperationId, SandboxId};
 use agentrun_vmm_ir::{
     Backend, CapabilityMatrix, DataDisk, FsAttachment, GuestOs, HostPath, VmDescription, VmSpec,
 };
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use snafu::ResultExt;
 
 use crate::attachment::{AttachmentPhase, AttachmentRecord, Binding};
@@ -36,6 +36,7 @@ use crate::error::{
     ProviderSnafu, QuarantinedSnafu, Result, TimeoutSnafu, UnreconciledSnafu, UnregisteredSnafu,
     conflict, misplaced,
 };
+use crate::finish::{FINISH_FIRST, Finisher};
 use crate::ledger::MountLedger;
 use crate::live::{
     Forward, GuestLiveMount, LiveRoom, RemountGeneration, gateway_port, nfs_options,
@@ -54,6 +55,8 @@ pub const PROVIDER_WORKERS: usize = 32;
 pub const ACQUIRE_BUDGET: Duration = Duration::from_secs(30);
 /// The time reconciliation gives each session.
 pub const RECONCILE_BUDGET: Duration = Duration::from_secs(30);
+/// The time one session's release has: the upload of what its server holds is in it.
+pub const RELEASE_BUDGET: Duration = Duration::from_secs(60);
 
 /// The plane's settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +69,7 @@ pub struct PlaneSettings {
     pub provider_workers: usize,
     pub acquire_budget: Duration,
     pub reconcile_budget: Duration,
+    pub release_budget: Duration,
 }
 
 impl PlaneSettings {
@@ -78,6 +82,7 @@ impl PlaneSettings {
             provider_workers: PROVIDER_WORKERS,
             acquire_budget: ACQUIRE_BUDGET,
             reconcile_budget: RECONCILE_BUDGET,
+            release_budget: RELEASE_BUDGET,
         }
     }
 }
@@ -182,12 +187,27 @@ pub enum ReleaseScope {
 pub struct Teardown {
     /// The attachments removed.
     pub detached: Vec<MountName>,
-    /// The attachments kept in `releasing`: a per-sandbox file could not be removed.
+    /// The attachments whose rows are left: a per-sandbox file could not be removed, or the row
+    /// could not be changed.
     pub kept: Vec<MountName>,
     /// The sessions released.
     pub released: Vec<MountSessionId>,
-    /// The sessions whose release failed: kept in `releasing` for reconciliation.
+    /// The sessions whose release failed: a later pass finishes them
+    /// ([`MountPlane::finish_releases`]).
     pub failed: Vec<MountSessionId>,
+}
+
+/// Why a session is quarantined whose provider lost an acquire.
+pub(crate) const UNKNOWN_ACQUIRE: &str = "its provider could not say what an acquire did";
+
+/// What the acquire of one mount asks of each session it takes.
+#[derive(Clone, Copy)]
+struct Acquire<'a> {
+    operation: OperationId,
+    credential: Option<&'a Credential>,
+    /// The endpoint of the session this one stands on.
+    inner: Option<&'a Endpoint>,
+    deadline: Instant,
 }
 
 struct Workers {
@@ -229,6 +249,11 @@ pub struct MountPlane {
     pub(crate) room: LiveRoom,
     workers: Workers,
     session_locks: Mutex<HashMap<MountSessionId, Arc<Mutex<()>>>>,
+    /// The sandboxes whose teardown left a row.
+    pub(crate) ended: Mutex<HashSet<SandboxId>>,
+    pub(crate) finisher: Arc<Finisher>,
+    /// The plane itself, for the thread that finishes its releases, once the node asks for one.
+    pub(crate) background: OnceLock<Weak<MountPlane>>,
     pub(crate) metrics: &'static MountMetrics,
 }
 
@@ -282,6 +307,9 @@ impl MountPlane {
             room,
             workers,
             session_locks: Mutex::new(HashMap::new()),
+            ended: Mutex::new(HashSet::new()),
+            finisher: Arc::new(Finisher::default()),
+            background: OnceLock::new(),
             metrics: &METRICS,
         }
     }
@@ -363,6 +391,8 @@ impl MountPlane {
             request.on_expiry_pause,
             request.replication,
         )?;
+        // What an earlier start of the same sandbox left is this start's to take up now.
+        self.ended.lock().remove(&request.sandbox);
         self.room.admit(request.sandbox, &providers)?;
         Ok(Admitted {
             copy_restore: set.forces_copy_restore(),
@@ -561,6 +591,12 @@ impl MountPlane {
             );
         }
         let mut row = row.clone();
+        let plain = Acquire {
+            operation,
+            credential: None,
+            inner: None,
+            deadline,
+        };
         let (endpoint, binding) = match declaration.source() {
             Source::HostDirectory(_) => {
                 if !self.providers.has_exporter() {
@@ -569,20 +605,29 @@ impl MountPlane {
                 let Some(inner) = inner else {
                     return misplaced(declaration.name().to_string(), "no directory session");
                 };
-                let directory = self.session_ready(&inner, operation, None, None, deadline)?;
-                let endpoint =
-                    self.session_ready(&identity, operation, None, Some(&directory), deadline)?;
+                // Until a row names the directory session, nothing but its lock holds it.
+                let lock = self.session_lock(&inner.id());
+                let held = lock.lock();
+                let directory = self.session_ready_locked(&inner, &plain, None)?;
+                let endpoint = self.session_ready(
+                    &identity,
+                    &Acquire {
+                        inner: Some(&directory),
+                        ..plain
+                    },
+                    Some(held),
+                )?;
                 let binding = filesystem_binding(declaration, &endpoint)?;
                 (endpoint, binding)
             }
             Source::ExternalSocket(_) => {
-                let endpoint = self.session_ready(&identity, operation, None, None, deadline)?;
+                let endpoint = self.session_ready(&identity, &plain, None)?;
                 let binding = filesystem_binding(declaration, &endpoint)?;
                 (endpoint, binding)
             }
             Source::Ephemeral(spec) => {
                 let shape = ScratchShape::of(spec)?;
-                let endpoint = self.session_ready(&identity, operation, None, None, deadline)?;
+                let endpoint = self.session_ready(&identity, &plain, None)?;
                 let Endpoint::ScratchBase { path: base, .. } = &endpoint else {
                     return misplaced(declaration.name().to_string(), "not a scratch base");
                 };
@@ -624,8 +669,14 @@ impl MountPlane {
                     Some(secret) => Some(self.credentials.read(row.domain, secret)?),
                     None => None,
                 };
-                let endpoint =
-                    self.session_ready(&identity, operation, credential.as_ref(), None, deadline)?;
+                let endpoint = self.session_ready(
+                    &identity,
+                    &Acquire {
+                        credential: credential.as_ref(),
+                        ..plain
+                    },
+                    None,
+                )?;
                 let Endpoint::NfsServer { port } = endpoint else {
                     return misplaced(declaration.name().to_string(), "not an NFS server");
                 };
@@ -670,18 +721,32 @@ impl MountPlane {
     }
 
     /// The endpoint of a ready session, acquiring it first where the ledger holds none. Under
-    /// the session's lock, so two sandboxes that share it acquire it once.
+    /// the session's lock, so two sandboxes that share it acquire it once. `inner` is the lock
+    /// of the session it stands on, held until its row names that one.
     fn session_ready(
         &self,
         identity: &SessionIdentity,
-        operation: OperationId,
-        credential: Option<&Credential>,
-        inner: Option<&Endpoint>,
-        deadline: Instant,
+        acquire: &Acquire<'_>,
+        inner: Option<MutexGuard<'_, ()>>,
+    ) -> Result<Endpoint> {
+        let lock = self.session_lock(&identity.id());
+        let _held = lock.lock();
+        self.session_ready_locked(identity, acquire, inner)
+    }
+
+    fn session_ready_locked(
+        &self,
+        identity: &SessionIdentity,
+        acquire: &Acquire<'_>,
+        mut inner: Option<MutexGuard<'_, ()>>,
     ) -> Result<Endpoint> {
         let id = identity.id();
-        let lock = self.session_lock(&id);
-        let _held = lock.lock();
+        let Acquire {
+            operation,
+            credential,
+            deadline,
+            ..
+        } = *acquire;
         let provider = self.provider_of(identity)?;
         // A releasing or freed session is gone after one turn, so two turns decide.
         for _ in 0..2 {
@@ -699,11 +764,13 @@ impl MountPlane {
                     SessionPhase::Quarantined => {
                         return QuarantinedSnafu {
                             session: id.to_string(),
-                            reason: "its provider could not say what an acquire did",
+                            reason: session.reason.unwrap_or_else(|| UNKNOWN_ACQUIRE.to_owned()),
                         }
                         .fail();
                     }
-                    SessionPhase::Releasing => self.finish_release(&session, &*provider)?,
+                    SessionPhase::Releasing => {
+                        self.settle_release(&session, &*provider, deadline, false)?;
+                    }
                     SessionPhase::Acquiring => {
                         if let Some(endpoint) = self.settle(&session, &*provider)? {
                             return Ok(endpoint);
@@ -727,11 +794,12 @@ impl MountPlane {
                     };
                     let session = SessionRecord::acquiring(identity.clone(), operation, now_ms());
                     self.insert_session(&session)?;
+                    drop(inner.take());
                     let request = AcquireRequest {
                         session: &session,
                         operation,
                         credential,
-                        inner,
+                        inner: acquire.inner,
                         deadline,
                     };
                     let failure = match provider.acquire(&request) {
@@ -774,14 +842,11 @@ impl MountPlane {
             }
             Ok(AcquireDisposition::Unknown) | Err(_) => {
                 if session.phase != SessionPhase::Quarantined {
-                    self.swap_session(
-                        session.phase,
-                        &session.with_phase(SessionPhase::Quarantined),
-                    )?;
+                    self.swap_session(session.phase, &session.quarantined(UNKNOWN_ACQUIRE))?;
                 }
                 QuarantinedSnafu {
                     session: session.id.to_string(),
-                    reason: "its provider could not say what an acquire did",
+                    reason: UNKNOWN_ACQUIRE,
                 }
                 .fail()
             }
@@ -931,18 +996,61 @@ impl MountPlane {
 
     /// Ends a sandbox's mounts: each attachment moves to `releasing`, its per-sandbox files are
     /// deleted, and its row is deleted; then each session with no holder and no dependent
-    /// session is released and deleted, an exporter's directory session after it. The sandbox
-    /// gives its live mount count back. A failed release is logged and kept.
+    /// session is released and deleted, an exporter's directory session after it. It goes
+    /// through every mount whatever fails: a release that failed is kept for the thread that
+    /// finishes them, and the first failure of the ledger is answered at the end. The sandbox
+    /// gives its live mount count back, but for the place that a session keeps whose server is
+    /// still to be released.
     pub fn teardown(&self, sandbox: SandboxId) -> Result<Teardown> {
-        let teardown = self.release(sandbox, ReleaseScope::All)?;
-        self.room.give_back(&sandbox);
-        Ok(teardown)
+        self.end(sandbox, None)
+    }
+
+    /// [`MountPlane::teardown`] of a sandbox that was admitted with `set`: the live mounts that
+    /// a capture released, and whose rows are gone, are ended too where their release failed.
+    pub fn teardown_admitted(&self, sandbox: SandboxId, set: &MountSet) -> Result<Teardown> {
+        self.end(sandbox, Some(set))
+    }
+
+    fn end(&self, sandbox: SandboxId, set: Option<&MountSet>) -> Result<Teardown> {
+        let result = self.release(sandbox, ReleaseScope::All, set);
+        let rows_left = match &result {
+            Ok(teardown) => !teardown.kept.is_empty(),
+            Err(_) => !self
+                .ledger
+                .attachments_of(&sandbox)
+                .is_ok_and(|rows| rows.is_empty()),
+        };
+        if rows_left {
+            // The pass that finishes the rows gives the places back.
+            self.ended.lock().insert(sandbox);
+        } else {
+            self.room.give_back(&sandbox);
+        }
+        self.note_owed(result)
+    }
+
+    /// Has what a release left finished later, and answers the release.
+    fn note_owed(&self, released: Result<Teardown>) -> Result<Teardown> {
+        let done = matches!(&released, Ok(done) if done.failed.is_empty() && done.kept.is_empty());
+        if !done {
+            self.releases_owed(FINISH_FIRST);
+        }
+        released
+    }
+
+    /// Gives back the places of a sandbox whose last rows a pass finished, unless a new start of
+    /// the sandbox took them over.
+    pub(crate) fn give_back_ended(&self, sandbox: &SandboxId) {
+        let mut ended = self.ended.lock();
+        if ended.remove(sandbox) {
+            self.room.give_back(sandbox);
+        }
     }
 
     /// Releases a sandbox's live mounts after a capture: each server uploads what it holds and
     /// stops. The sandbox keeps its count, so its resume here finds room.
     pub fn release_live(&self, sandbox: SandboxId) -> Result<Teardown> {
-        self.release(sandbox, ReleaseScope::Live)
+        self.note_owed(self.release(sandbox, ReleaseScope::Live, None))
     }
 
     /// Acquires a sandbox's live mounts again from their frozen declarations under the count it
@@ -959,40 +1067,73 @@ impl MountPlane {
                 "a resume acquires live mounts alone",
             );
         }
-        self.release(sandbox, ReleaseScope::Live)?;
+        self.note_owed(self.release(sandbox, ReleaseScope::Live, None))?;
         self.prepare(sandbox, &MountSet::new(live.to_vec())?)?;
         self.acquire(sandbox, operation)
     }
 
-    fn release(&self, sandbox: SandboxId, scope: ReleaseScope) -> Result<Teardown> {
+    fn release(
+        &self,
+        sandbox: SandboxId,
+        scope: ReleaseScope,
+        set: Option<&MountSet>,
+    ) -> Result<Teardown> {
         let rows = self.ledger.attachments_of(&sandbox).context(LedgerSnafu {
             verb: "list a sandbox's attachments",
         })?;
         let mut teardown = Teardown::default();
+        let mut first: Option<MountError> = None;
         let mut sessions: BTreeSet<MountSessionId> = BTreeSet::new();
         for row in rows {
             if scope == ReleaseScope::Live && row.declaration.kind() != SourceKind::Provider {
                 continue;
             }
             sessions.insert(row.session.clone());
-            if self.finish_attachment(&row)? {
-                teardown.detached.push(row.name().clone());
-            } else {
-                teardown.kept.push(row.name().clone());
+            match self.finish_attachment(&row) {
+                Ok(true) => teardown.detached.push(row.name().clone()),
+                Ok(false) => teardown.kept.push(row.name().clone()),
+                Err(error) => {
+                    tracing::warn!(%sandbox, mount = %row.name(), %error,
+                        "a mount's row could not be ended; the teardown goes on with the others");
+                    teardown.kept.push(row.name().clone());
+                    first.get_or_insert(error);
+                }
             }
         }
-        for session in sessions {
-            self.release_if_unheld(&session, &mut teardown)?;
+        for declaration in set.into_iter().flat_map(MountSet::live) {
+            if let Ok(Some((identity, _))) = self.session_identities(sandbox, declaration) {
+                sessions.insert(identity.id());
+            }
         }
-        Ok(teardown)
+        let ended = (scope == ReleaseScope::All).then_some(sandbox);
+        for session in sessions {
+            if let Err(error) = self.release_if_unheld(&session, ended, &mut teardown) {
+                tracing::warn!(%session, %error,
+                    "a session could not be released; the teardown goes on with the others");
+                teardown.failed.push(session);
+                first.get_or_insert(error);
+            }
+        }
+        match first {
+            Some(error) => Err(error),
+            None => Ok(teardown),
+        }
     }
 
     /// Moves a row to `releasing`, deletes its files and the row; `false` where a file could
-    /// not be deleted and the row is kept in `releasing`.
+    /// not be deleted and the row is kept in `releasing`. No lock covers a row: one that another
+    /// call finished meanwhile is done.
     pub(crate) fn finish_attachment(&self, row: &AttachmentRecord) -> Result<bool> {
-        let releasing = row.with_phase(AttachmentPhase::Releasing);
+        let mut row = row.clone();
         if row.phase != AttachmentPhase::Releasing {
-            self.swap_attachment(row.phase, &releasing)?;
+            let releasing = row.with_phase(AttachmentPhase::Releasing);
+            if let Err(error) = self.swap_attachment(row.phase, &releasing) {
+                match self.attachment_now(&row)? {
+                    None => return Ok(true),
+                    Some(now) if now.phase == AttachmentPhase::Releasing => row = now,
+                    Some(_) => return Err(error),
+                }
+            }
         }
         for file in &row.files {
             if let Err(error) = self.deltas.remove(file) {
@@ -1001,22 +1142,43 @@ impl MountPlane {
                 return Ok(false);
             }
         }
-        if !self
+        let deleted = self
             .ledger
             .delete_attachment(&row.sandbox, row.name(), AttachmentPhase::Releasing)
             .context(LedgerSnafu {
                 verb: "delete an attachment",
-            })?
+            })?;
+        // A row in another phase is a later start's of the same mount: this one is gone.
+        if !deleted
+            && self
+                .attachment_now(&row)?
+                .is_some_and(|now| now.phase == AttachmentPhase::Releasing)
         {
             return misplaced(
                 format!("mount `{}` of sandbox {}", row.name(), row.sandbox),
-                "the row left `releasing` under the teardown",
+                "the row stayed `releasing` under its delete",
             );
         }
         Ok(true)
     }
 
-    fn release_if_unheld(&self, id: &MountSessionId, teardown: &mut Teardown) -> Result<()> {
+    fn attachment_now(&self, row: &AttachmentRecord) -> Result<Option<AttachmentRecord>> {
+        self.ledger
+            .attachment(&row.sandbox, row.name())
+            .context(LedgerSnafu {
+                verb: "read an attachment",
+            })
+    }
+
+    /// Releases a session that no attachment holds and no session stands on, and then the one
+    /// it stood on; one session's lock at a time. `ended` is the sandbox whose end it is: where
+    /// the release fails, the session keeps that sandbox's place.
+    pub(crate) fn release_if_unheld(
+        &self,
+        id: &MountSessionId,
+        ended: Option<SandboxId>,
+        teardown: &mut Teardown,
+    ) -> Result<()> {
         let lock = self.session_lock(id);
         let inner = {
             let _held = lock.lock();
@@ -1024,40 +1186,42 @@ impl MountPlane {
                 verb: "read a session",
             })?
             else {
+                self.room.settled(id);
                 return Ok(());
             };
-            if self.ledger.holders(id).context(LedgerSnafu {
-                verb: "count a session's holders",
-            })? > 0
-                || self.has_dependents(id)?
-            {
+            if self.is_held(id)? {
                 return Ok(());
             }
-            let provider = match self.provider_of(&session.identity) {
-                Ok(provider) => provider,
-                Err(error) => {
-                    tracing::warn!(session = %id, %error, "a session's provider is missing; its release waits");
-                    teardown.failed.push(id.clone());
-                    return Ok(());
+            let released = self.provider_of(&session.identity).and_then(|provider| {
+                let deadline = Instant::now() + self.settings.release_budget;
+                self.settle_release(&session, &*provider, deadline, ended.is_some())
+            });
+            if let Err(error) = released {
+                tracing::warn!(session = %id, %error, "a session's release failed; it is kept");
+                if let (Some(sandbox), Some(provider)) = (&ended, session.identity.provider()) {
+                    self.room.owe(Some(sandbox), id, provider);
                 }
-            };
-            match self.finish_release(&session, &*provider) {
-                Ok(()) => teardown.released.push(id.clone()),
-                Err(error) => {
-                    tracing::warn!(session = %id, %error, "a session's release failed; it is kept");
-                    teardown.failed.push(id.clone());
-                    return Ok(());
-                }
+                teardown.failed.push(id.clone());
+                return Ok(());
             }
+            teardown.released.push(id.clone());
             session.identity.inner().cloned()
         };
         if let Some(inner) = inner {
-            self.release_if_unheld(&inner, teardown)?;
+            self.release_if_unheld(&inner, ended, teardown)?;
         }
         Ok(())
     }
 
-    pub(crate) fn has_dependents(&self, id: &MountSessionId) -> Result<bool> {
+    /// Whether an attachment names the session or another session stands on it.
+    pub(crate) fn is_held(&self, id: &MountSessionId) -> Result<bool> {
+        Ok(self.ledger.holders(id).context(LedgerSnafu {
+            verb: "count a session's holders",
+        })? > 0
+            || self.has_dependents(id)?)
+    }
+
+    fn has_dependents(&self, id: &MountSessionId) -> Result<bool> {
         Ok(self
             .ledger
             .sessions()
@@ -1066,23 +1230,6 @@ impl MountPlane {
             })?
             .iter()
             .any(|s| s.identity.inner() == Some(id)))
-    }
-
-    /// Moves a session to `releasing`, calls its provider's release, and deletes it. A failed
-    /// release keeps the row in `releasing`.
-    pub(crate) fn finish_release(
-        &self,
-        session: &SessionRecord,
-        provider: &dyn Provider,
-    ) -> Result<()> {
-        let releasing = session.with_phase(SessionPhase::Releasing);
-        if session.phase != SessionPhase::Releasing {
-            self.swap_session(session.phase, &releasing)?;
-        }
-        provider
-            .release(&releasing)
-            .map_err(|error| provider_error(&session.identity, "release", &error, None))?;
-        self.delete_session(&session.id, SessionPhase::Releasing)
     }
 
     // ---------------------------------------------------------------- compare-and-set

@@ -123,7 +123,14 @@ async fn a_write_is_held_then_uploaded_after_a_quiet_spell_or_at_the_stop() {
     assert_eq!(flushed.owed, 1);
     assert_eq!(f.s3.get("team/new.txt"), None);
     let flushed = volume.flush(true).await;
-    assert_eq!(flushed, Flushed { sent: 1, owed: 0 });
+    assert_eq!(
+        flushed,
+        Flushed {
+            sent: 1,
+            owed: 0,
+            refused: false
+        }
+    );
     assert_eq!(f.s3.get("team/new.txt").unwrap(), b"hello world");
     assert!(!f.dir.path().join("cache").join(Journal::FILE).exists());
 }
@@ -358,7 +365,14 @@ async fn a_store_outage_leaves_the_writes_owed_until_it_answers() {
     f.s3.down.store(true, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(volume.flush(true).await.owed, 1);
     f.s3.down.store(false, std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(volume.flush(true).await, Flushed { sent: 1, owed: 0 });
+    assert_eq!(
+        volume.flush(true).await,
+        Flushed {
+            sent: 1,
+            owed: 0,
+            refused: false
+        }
+    );
     assert_eq!(f.s3.get("team/o.txt").unwrap(), b"during the outage");
 }
 
