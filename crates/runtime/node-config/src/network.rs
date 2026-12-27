@@ -218,6 +218,13 @@ const FLOW_KIB: u64 = 184;
 const WORKER_BASE_MIB: u64 = 166;
 
 impl WorkerSettings {
+    /// The flows one execution can have at once at most, whatever it is allowed: its part, and
+    /// the half of the worker's flows that is nobody's.
+    pub fn flows_in_reach(&self) -> u32 {
+        let part = self.max_flows / 2 / self.max_executions.max(1);
+        self.max_flows - part * self.max_executions.saturating_sub(1)
+    }
+
     fn check(&self, check: &mut Check) {
         check.at_least(
             "network.native.workers.max_flows",

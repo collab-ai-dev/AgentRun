@@ -652,6 +652,7 @@ fn a_ceiling_fills_only_the_rates_a_create_leaves_out() {
         egress_mbit_per_sec: Some(8),
         egress_packets_per_sec: None,
         burst_secs: 5,
+        ..agentrun_node_config::ClassLimits::DEFAULT
     };
     let asked = agentrun_domain::SandboxLimits::new(Some(rate(Some(1 << 20), None, 30)), None);
     let limits = super::capped_limits(&ceiling, 2, &asked).unwrap();
@@ -721,6 +722,113 @@ fn a_class_s_ceilings_limit_a_create_per_vcpu_and_refuse_a_rate_above_them() {
     // A latency-sensitive create, whose class sets no ceiling, keeps its own.
     let free = node.engine().create(node.boot_request(sandbox())).unwrap();
     assert_eq!(free.sandbox.entry().record.limits().disk(), None);
+}
+
+fn flows(new_per_sec: u32, open: u32) -> agentrun_domain::SandboxLimits {
+    let flows = agentrun_domain::FlowLimits::new(Some(new_per_sec), Some(open)).unwrap();
+    agentrun_domain::SandboxLimits::UNLIMITED.with_flows(Some(flows))
+}
+
+#[test]
+fn a_create_s_limits_of_flows_are_kept_as_asked_or_refused() {
+    let node = FakeNode::with(TemplateHooks::default(), |settings| {
+        settings.open_flows_max = 1_000;
+        let class = &mut settings.classes.best_effort.limits;
+        class.new_flows_per_sec = Some(20);
+        class.open_flows = Some(1_500);
+        class.disk_iops = Some(100);
+    });
+    use agentrun_domain::SandboxClass::{BestEffort, LatencySensitive};
+    for (class, limits, refused) in [
+        (LatencySensitive, flows(512, 1_000), None),
+        (
+            LatencySensitive,
+            flows(512, 1_001),
+            Some("limits.flows.open 1001 is above 1000"),
+        ),
+        (
+            LatencySensitive,
+            flows(513, 1),
+            Some("limits.flows.new_per_sec 513 is above 512"),
+        ),
+        (BestEffort, flows(20, 1_500), None),
+        (
+            BestEffort,
+            flows(21, 1),
+            Some("limits.flows.new_per_sec 21 is above 20"),
+        ),
+    ] {
+        let mut request = node.boot_request(sandbox());
+        request.class = class;
+        request.limits = limits;
+        match (node.engine().create(request), refused) {
+            // The rates a class fills beside them take nothing away.
+            (Ok(created), None) => {
+                let kept = created.sandbox.entry().record.limits();
+                assert_eq!(kept.flows(), limits.flows());
+                assert_eq!(kept.disk().is_some(), class == BestEffort);
+            }
+            (Err(error), Some(said)) => assert!(error.to_string().contains(said), "{error}"),
+            (done, _) => panic!("{limits:?}: {:?}", done.map(|_| ())),
+        }
+    }
+}
+
+#[test]
+fn a_run_is_admitted_under_its_sandbox_s_limits_of_flows_and_no_resize_changes_them() {
+    let node = FakeNode::new();
+    let id = sandbox();
+    let mut request = node.boot_request(id);
+    request.limits = flows(5, 64);
+    let own = request.limits.flows();
+    let network = || crate::StartOptions {
+        network: Some(crate::NetworkBinding {
+            policy_digest: "sha256:aa".to_owned(),
+            stated: None,
+        }),
+        ..crate::StartOptions::default()
+    };
+    node.engine()
+        .create_with_options(request, network())
+        .unwrap();
+    let plain = node.boot_request(sandbox());
+    node.engine().create_with_options(plain, network()).unwrap();
+    let admitted = || -> Vec<_> {
+        node.network
+            .admitted
+            .lock()
+            .iter()
+            .map(|a| a.flows)
+            .collect()
+    };
+    assert_eq!(admitted(), [own, None]);
+    // Its row states them, whatever starts it again.
+    let pause = crate::PauseRequest {
+        mutation: mutation(),
+        filesystem_only: false,
+        drop_page_cache: false,
+        hook_timeout_ms: None,
+        archived: false,
+    };
+    node.engine().pause(id, pause).unwrap();
+    node.engine().resume(id, mutation()).unwrap();
+    assert_eq!(admitted(), [own, None, own]);
+    let standing = crate::standing_bindings(&node.engine().core.store);
+    let rate = standing.iter().find(|run| run.sandbox == id).unwrap();
+    assert_eq!(rate.new_flows_per_sec, Some(5));
+
+    let resize = |limits| crate::ResizeRequest {
+        mutation: mutation(),
+        vcpus: None,
+        mem_mib: None,
+        limits: Some(limits),
+        budget: None,
+    };
+    for changed in [flows(6, 64), agentrun_domain::SandboxLimits::UNLIMITED] {
+        let error = node.engine().resize(id, resize(changed)).unwrap_err();
+        assert!(error.to_string().contains("no limit of flows"), "{error}");
+    }
+    node.engine().resize(id, resize(flows(5, 64))).unwrap();
 }
 
 #[test]

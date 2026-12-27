@@ -48,6 +48,13 @@ impl<D: Driver + 'static> Engine<D> {
         let entry = live_row(core, sandbox)?;
         check_accepts(&entry, Command::Resize)?;
         check_run(&entry, mutation.run)?;
+        if let Some(limits) = request.limits
+            && limits.flows() != entry.record.limits().flows()
+        {
+            return Err(EngineError::invalid(
+                "a resize changes no limit of flows: they are the create's, and no vCPU's",
+            ));
+        }
         let current = entry.record.size;
         let target = Size::new(
             request.vcpus.unwrap_or(current.vcpus()),

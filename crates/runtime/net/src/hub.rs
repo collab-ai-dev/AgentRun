@@ -276,6 +276,24 @@ pub const REFUSED_TCP: &str = "refused_tcp";
 /// The counter of the packets that would have opened any other flow past the rate.
 pub const REFUSED_DATAGRAMS: &str = "refused_datagrams";
 
+/// The generations whose guest has a rate of its own for new TCP connections, and for new flows of
+/// any other protocol: each element holds the rate.
+const OWN_RATES: [&str; 2] = ["own_tcp", "own_datagrams"];
+
+/// The seconds of a rate of new flows that may come at once.
+const FLOW_BURST_SECS: u32 = 4;
+
+/// A live binding, as the seal at start writes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveBinding {
+    /// The generation of the slot its run holds.
+    pub generation: GenerationMark,
+    /// Whether it is inspected.
+    pub inspected: bool,
+    /// The new flows a second of its sandbox's own, where it has them.
+    pub new_flows_per_sec: Option<u32>,
+}
+
 /// The hub's tables.
 #[derive(Clone, Debug)]
 pub struct HubTables {
@@ -287,7 +305,7 @@ pub struct HubTables {
 /// A base chain's type, hook, priority and whether its policy drops.
 type ChainSpec = (ChainType, Hook, i32, bool);
 
-const SLOT_MAPS: [(&str, bool); 8] = [
+const SLOT_MAPS: [(&str, bool); 10] = [
     ("slot_mark", true),
     ("slot_zone", true),
     ("snat4", true),
@@ -295,6 +313,8 @@ const SLOT_MAPS: [(&str, bool); 8] = [
     ("listen_port", true),
     ("intercept_dns", false),
     ("intercept_inspected", false),
+    (OWN_RATES[0], false),
+    (OWN_RATES[1], false),
     ("steer", true),
 ];
 
@@ -395,6 +415,19 @@ impl HubTables {
             tx.push(Command::AddSet {
                 table: hub.clone(),
                 set: dynamic(name, key, text),
+            });
+        }
+        for name in OWN_RATES {
+            tx.push(Command::AddSet {
+                table: hub.clone(),
+                set: SetDecl {
+                    dynamic: Some((DYNAMIC_SIZE, None)),
+                    ..SetDecl::set(
+                        name,
+                        &[DataType::Mark],
+                        &format!("type mark; size {DYNAMIC_SIZE}; flags dynamic;"),
+                    )
+                },
             });
         }
         for name in [REFUSED_TCP, REFUSED_DATAGRAMS] {
@@ -943,29 +976,35 @@ impl HubTables {
         // A guest's new flows, before anything is made for one: a nat chain sees the first packet
         // of each flow alone, and a packet dropped here leaves no entry. A filter chain would see
         // every packet of a flow nobody answers. TCP has a rate of its own, so a guest that spent
-        // it still resolves names. Keyed by the interface: a datagram's packet mark is that of the
-        // local delivery by now.
-        for (tcp, set, counter) in [
-            (true, "new_tcp", REFUSED_TCP),
-            (false, "new_datagrams", REFUSED_DATAGRAMS),
+        // it still resolves names. The node's rate is keyed by the interface. A generation with a
+        // rate of its own is judged by its element alone, and is looked up by the connection's
+        // mark where the flow is no TCP: a datagram's packet mark is that of the local delivery by
+        // now.
+        for (tcp, own, set, counter) in [
+            (true, OWN_RATES[0], "new_tcp", REFUSED_TCP),
+            (false, OWN_RATES[1], "new_datagrams", REFUSED_DATAGRAMS),
         ] {
-            out.push(
-                self.rule(
-                    "interception",
-                    RuleBuilder::new()
-                        .l4proto(PROTO_TCP, tcp)
-                        .limit_over(
-                            set,
-                            MetaKey::Iif,
-                            self.settings.limits.flows_per_second,
-                            self.settings.limits.flow_burst,
-                        )
-                        .note_iifname(REFUSED_TAPS)
-                        .counted(counter)
-                        .verdict(Verdict::Drop)
-                        .build(),
-                ),
+            let of = |own_rate: bool| {
+                let rule = RuleBuilder::new().l4proto(PROTO_TCP, tcp);
+                match tcp {
+                    true => rule.mark_in(own, own_rate),
+                    false => rule.ct_mark_in(own, own_rate),
+                }
+            };
+            let refuse = |rule: RuleBuilder| {
+                rule.note_iifname(REFUSED_TAPS)
+                    .counted(counter)
+                    .verdict(Verdict::Drop)
+                    .build()
+            };
+            out.push(self.rule("interception", refuse(of(true))));
+            let of_node = of(false).limit_over(
+                set,
+                MetaKey::Iif,
+                self.settings.limits.flows_per_second,
+                self.settings.limits.flow_burst,
             );
+            out.push(self.rule("interception", refuse(of_node)));
         }
         out.push(self.rule(
             "interception",
@@ -1431,6 +1470,7 @@ impl HubTables {
             "listen_port",
         ]
         .into_iter()
+        .chain(OWN_RATES)
         .map(|set| self.destroy(set, mark.clone()))
         .collect();
         if generation.transit_v4.is_some() {
@@ -1481,10 +1521,34 @@ impl HubTables {
         transaction(commands)
     }
 
-    /// The hub's open: the admission's mark in `open` and its generation in `guest_open`, one
-    /// batch.
-    pub fn open(&self, admission: AdmissionMark, generation: GenerationMark) -> Transaction {
-        transaction(vec![
+    /// The elements that hold a generation to `rate` new flows a second, four seconds of them at
+    /// once.
+    fn own_rate(&self, generation: GenerationMark, rate: u32) -> Vec<Command> {
+        let limited = |set: &str| Command::AddElements {
+            table: self.hub.clone(),
+            set: set.into(),
+            items: vec![Item::Limited {
+                key: Value::mark(generation.get()),
+                rate,
+                burst: rate.saturating_mul(FLOW_BURST_SECS),
+            }],
+        };
+        OWN_RATES.map(limited).into()
+    }
+
+    /// The hub's open, one batch: the admission's mark in `open` and its generation in
+    /// `guest_open`, with the rate of its own that the guest is held to, where it has one.
+    pub fn open(
+        &self,
+        admission: AdmissionMark,
+        generation: GenerationMark,
+        new_flows_per_sec: Option<u32>,
+    ) -> Transaction {
+        let mut commands = match new_flows_per_sec {
+            Some(rate) => self.own_rate(generation, rate),
+            None => Vec::new(),
+        };
+        commands.extend([
             Command::AddElements {
                 table: self.hub.clone(),
                 set: "open".into(),
@@ -1495,15 +1559,19 @@ impl HubTables {
                 set: "guest_open".into(),
                 items: vec![Item::key(Value::mark(generation.get()))],
             },
-        ])
+        ]);
+        transaction(commands)
     }
 
-    /// The hub's close: both elements destroyed.
+    /// The hub's close: both elements destroyed, and then the generation's own rate.
     pub fn close(&self, admission: AdmissionMark, generation: GenerationMark) -> Transaction {
-        transaction(vec![
+        let own = OWN_RATES.map(|set| self.destroy(set, Value::mark(generation.get())));
+        let mut commands = vec![
             self.destroy("open", Value::mark(admission.get())),
             self.destroy("guest_open", Value::mark(generation.get())),
-        ])
+        ];
+        commands.extend(own);
+        transaction(commands)
     }
 
     /// The hub's transfer of a live update: the old admission mark destroyed, the new added.
@@ -1518,10 +1586,12 @@ impl HubTables {
         ])
     }
 
-    /// The seal at start, one batch: the slot maps and interception sets flushed, then the
-    /// build of every live and stocked slot and the binding of every bound one, the elements of
-    /// one set in one command. `guest_open` and `open` are left alone.
-    pub fn seal(&self, slots: &[SlotElements], bound: &[(GenerationMark, bool)]) -> Transaction {
+    /// The seal at start, one batch: the slot maps, the interception sets and the rates of single
+    /// guests flushed, then the build of every live and stocked slot and the binding of every
+    /// bound one with its rate, the elements of one set in one command. `guest_open` and `open`
+    /// are left alone. A rate that a run left behind which ended meanwhile would hold the next
+    /// one of its generation.
+    pub fn seal(&self, slots: &[SlotElements], bound: &[LiveBinding]) -> Transaction {
         let mut tx = Transaction::new();
         for (name, map) in SLOT_MAPS {
             let table = if name == "steer" {
@@ -1536,8 +1606,15 @@ impl HubTables {
             });
         }
         let builds = slots.iter().flat_map(|slot| self.build_slot(slot));
-        let binds = bound.iter().flat_map(|(generation, inspected)| {
-            self.bind(*generation, *inspected).commands().to_vec()
+        let binds = bound.iter().flat_map(|live| {
+            let mut commands = self
+                .bind(live.generation, live.inspected)
+                .commands()
+                .to_vec();
+            if let Some(rate) = live.new_flows_per_sec {
+                commands.extend(self.own_rate(live.generation, rate));
+            }
+            commands
         });
         for command in join_elements(builds.chain(binds)) {
             tx.push(command);
@@ -1651,10 +1728,13 @@ fn transaction(commands: Vec<Command>) -> Transaction {
     tx
 }
 
+/// The most elements of a set whose elements hold an expression.
+const DYNAMIC_SIZE: u32 = 65_535;
+
 fn dynamic(name: &str, key: DataType, key_text: &str) -> SetDecl {
     SetDecl {
-        dynamic: Some((65_535, 60_000)),
-        text: format!("type {key_text}; size 65535; flags dynamic,timeout; timeout 60s;"),
+        dynamic: Some((DYNAMIC_SIZE, Some(60_000))),
+        text: format!("type {key_text}; size {DYNAMIC_SIZE}; flags dynamic,timeout; timeout 60s;"),
         ..SetDecl::set(name, &[key], "")
     }
 }

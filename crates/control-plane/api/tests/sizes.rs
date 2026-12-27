@@ -114,12 +114,22 @@ fn with_own_disk(vcpus: u64) -> Value {
     limits
 }
 
+/// The class's limits for `vcpus`, with limits of flows of the sandbox's own.
+fn with_own_flows(vcpus: u64) -> Value {
+    let mut limits = of_class(vcpus);
+    limits["flows"] = json!({"new_per_sec": 5, "open": 64});
+    limits
+}
+
 /// The limits the last `verb` sent to the first node.
 fn sent(cell: &Cell, verb: &str) -> Value {
     let verbs = cell.nodes[0].verbs.lock();
     let (_, body) = verbs.iter().rev().find(|(name, _)| name == verb).unwrap();
     let mut limits = body["limits"].clone();
     // What is not limited is left out or null.
+    if limits["flows"].is_null() {
+        limits.as_object_mut().unwrap().remove("flows");
+    }
     for part in ["disk", "egress"] {
         if let Some(rate) = limits[part].as_object_mut() {
             rate.retain(|_, value| !value.is_null());
@@ -205,6 +215,8 @@ async fn the_rates_follow_the_vcpus_and_a_sandbox_s_own_rate_stays() {
         (2, 4, of_class(2), of_class(4)),
         (4, 1, of_class(4), of_class(1)),
         (2, 4, with_own_disk(2), with_own_disk(4)),
+        // The limits of flows are of no vCPU.
+        (2, 4, with_own_flows(2), with_own_flows(4)),
         // An own rate that the smaller size does not allow is lowered, not refused.
         (
             4,
@@ -241,7 +253,7 @@ async fn the_rates_follow_the_vcpus_and_a_sandbox_s_own_rate_stays() {
 async fn a_memory_resize_moves_no_rate_and_a_node_answers_before_its_caller_gives_up() {
     let cell = cell().await;
     // More than the class gives now: the operator lowered the class since.
-    let own = of_class(9);
+    let own = with_own_flows(9);
     let id = running(&cell, 2, own.clone()).await;
     cell.nodes[0].records.lock().get_mut(&id).unwrap().vcpus_max = Some(4);
     let resize = format!("/v1/sandboxes/{id}:resize");

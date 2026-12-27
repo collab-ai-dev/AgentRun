@@ -326,7 +326,7 @@ pub struct CreateSettings {
     pub resizable_vcpus_max: u32,
     /// The network of a create that names none and that no profile of its tenant gives one.
     pub default_network: public::NetworkInput,
-    /// Each class's limits per vCPU.
+    /// Each class's limits.
     pub classes: BTreeMap<String, ClassLimits>,
     /// How far a node's clock may be from this replica's: how long past its budget a create may
     /// still start at a node.
@@ -1740,6 +1740,8 @@ impl CreateBoundary {
                 was.egress.as_ref(),
                 will.egress.as_ref(),
             ),
+            // The limits of flows are of no vCPU: they stay the sandbox's own.
+            flows: now.flows.clone(),
         })
     }
 
@@ -1810,7 +1812,34 @@ impl CreateBoundary {
                 }),
             )
         };
+        let flows = requested.and_then(|r| r.flows.as_ref());
+        if flows.is_some_and(|flows| flows.new_per_sec.is_none() && flows.open.is_none()) {
+            return Err(invalid("limits.flows names neither new_per_sec nor open"));
+        }
+        for (name, ask, cap) in [
+            (
+                "new_per_sec",
+                flows.and_then(|flows| flows.new_per_sec),
+                ceiling.new_flows_per_sec,
+            ),
+            (
+                "open",
+                flows.and_then(|flows| flows.open),
+                ceiling.open_flows,
+            ),
+        ] {
+            if let Some(ask) = ask.filter(|ask| *ask > cap) {
+                return Err(invalid(format!(
+                    "limits.flows.{name} {ask} is above {cap}, the class's ceiling"
+                )));
+            }
+        }
         Ok(internal::SandboxLimits {
+            // A value left out is the node's own, which this server need not know.
+            flows: flows.map(|flows| internal::FlowLimits {
+                new_per_sec: flows.new_per_sec,
+                open: flows.open,
+            }),
             disk: rate(
                 "disk",
                 requested.and_then(|r| r.disk.as_ref()),

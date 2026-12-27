@@ -90,6 +90,7 @@ fn admit_message(admission: &EgressAdmission, slot: Option<&SlotFacts>) -> wire:
             mark: admission.mark,
             policy_digest: admission.policy_digest.clone(),
         }),
+        open_flows: admission.flows.and_then(|flows| flows.open()),
         jail: slot.map(|slot| slot.jail),
         interface: slot.map(|slot| slot.interface.clone()).unwrap_or_default(),
         listeners: slot.map(|slot| slot.listeners.clone()).unwrap_or_default(),

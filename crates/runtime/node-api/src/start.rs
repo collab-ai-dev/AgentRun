@@ -17,7 +17,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_api::models as public;
-use agentrun_domain::{MemResize, SandboxClass, SandboxLimits, Size, TokenRate, VcpusResize};
+use agentrun_domain::{
+    FlowLimits, MemResize, SandboxClass, SandboxLimits, Size, TokenRate, VcpusResize,
+};
 use agentrun_error::{ErrorExt as _, InternalCode};
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, SemanticDigest, TenantId, canon};
 use agentrun_internal_api::models as internal;
@@ -1300,10 +1302,11 @@ pub(crate) fn public_limits(asked: Option<&public::LimitsRequest>) -> Result<San
             _ => Ok(None),
         }
     };
-    Ok(SandboxLimits::new(
-        rate(asked.disk.as_ref())?,
-        rate(asked.egress.as_ref())?,
-    ))
+    let flows = |flows: &public::FlowLimits| {
+        FlowLimits::new(flows.new_per_sec, flows.open).context(DomainSnafu)
+    };
+    let rates = SandboxLimits::new(rate(asked.disk.as_ref())?, rate(asked.egress.as_ref())?);
+    Ok(rates.with_flows(asked.flows.as_ref().map(flows).transpose()?))
 }
 
 /// The network a public create's egress is admitted under: only a node with native networking

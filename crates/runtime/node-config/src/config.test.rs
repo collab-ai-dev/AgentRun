@@ -195,6 +195,9 @@ fn a_managed_node_names_its_control_plane_and_signs_nothing() {
     let mut c = managed();
     c.classes.best_effort.limits.disk_iops = Some(100);
     assert_eq!(violations(&c), ["classes"]);
+    c.classes.best_effort.limits.disk_iops = None;
+    c.classes.best_effort.limits.open_flows = Some(100);
+    assert_eq!(violations(&c), ["classes"]);
 
     let mut c = managed();
     c.api.listen = Some("/run/agentrun/control.sock".parse().unwrap());
@@ -597,4 +600,21 @@ fn kernel_features_are_off_unless_named_and_selinux_and_debugfs_may_be_unset() {
     assert!(violations(&c).is_empty());
     let typo = format!("{STANDALONE}\n[vmm.cloud_hv.kernel_features]\nselinux = \"no\"\n");
     assert!(NodeConfiguration::parse(&typo).is_err());
+}
+
+#[test]
+fn a_class_s_ceilings_of_flows_are_what_one_sandbox_can_get() {
+    let refused = |new_flows_per_sec, open_flows| {
+        let mut c = NodeConfiguration::parse(STANDALONE).unwrap();
+        c.classes.best_effort.limits.new_flows_per_sec = new_flows_per_sec;
+        c.classes.best_effort.limits.open_flows = open_flows;
+        violations(&c)
+    };
+    assert!(refused(Some(512), Some(6_528)).is_empty());
+    let new = "classes.best_effort.limits.new_flows_per_sec";
+    assert_eq!(refused(Some(513), None), [new]);
+    assert_eq!(refused(Some(0), None), [new]);
+    let open = "classes.best_effort.limits.open_flows";
+    assert_eq!(refused(None, Some(6_529)), [open]);
+    assert_eq!(refused(None, Some(0)), [open]);
 }

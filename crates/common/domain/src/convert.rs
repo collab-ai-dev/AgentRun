@@ -5,7 +5,7 @@ use agentrun_api::models;
 use agentrun_network_policy::EgressMode;
 use snafu::ResultExt;
 
-use crate::class::{SandboxClass, SandboxLimits, TokenRate};
+use crate::class::{FlowLimits, SandboxClass, SandboxLimits, TokenRate};
 use crate::error::{DomainError, EncodeSnafu, Result};
 use crate::mount::{GuestPath, MountAccess, MountSlot, MountSlots, ProviderName, SlotName, Volume};
 use crate::network::GuestNetworkShape;
@@ -206,14 +206,16 @@ impl TryFrom<&models::SandboxLimits> for SandboxLimits {
     type Error = DomainError;
 
     fn try_from(limits: &models::SandboxLimits) -> Result<Self> {
-        Ok(SandboxLimits::new(
+        let rates = SandboxLimits::new(
             limits.disk.as_ref().map(TokenRate::try_from).transpose()?,
             limits
                 .egress
                 .as_ref()
                 .map(TokenRate::try_from)
                 .transpose()?,
-        ))
+        );
+        let flows = limits.flows.as_ref().map(FlowLimits::try_from);
+        Ok(rates.with_flows(flows.transpose()?))
     }
 }
 
@@ -222,7 +224,19 @@ impl From<SandboxLimits> for models::SandboxLimits {
         models::SandboxLimits {
             disk: limits.disk().map(Into::into),
             egress: limits.egress().map(Into::into),
+            flows: limits.flows().map(|flows| models::FlowLimits {
+                new_per_sec: flows.new_per_sec(),
+                open: flows.open(),
+            }),
         }
+    }
+}
+
+impl TryFrom<&models::FlowLimits> for FlowLimits {
+    type Error = DomainError;
+
+    fn try_from(flows: &models::FlowLimits) -> Result<Self> {
+        FlowLimits::new(flows.new_per_sec, flows.open)
     }
 }
 

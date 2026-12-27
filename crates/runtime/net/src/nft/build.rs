@@ -219,6 +219,27 @@ impl RuleBuilder {
         })
     }
 
+    /// `ct mark @<set>` or `ct mark != @<set>`.
+    pub fn ct_mark_in(self, set: &str, member: bool) -> Self {
+        let text = if member {
+            format!("ct mark @{set}")
+        } else {
+            format!("ct mark != @{set}")
+        };
+        self.word(text)
+            .expr(Expr::Ct {
+                key: CtKey::Mark,
+                direction: None,
+                dreg: REG_1,
+            })
+            .expr(Expr::Lookup {
+                set: SetRef::Named(set.into()),
+                sreg: REG_1,
+                dreg: None,
+                invert: !member,
+            })
+    }
+
     /// `meta mark <value>`.
     pub fn mark_is(self, mark: u32) -> Self {
         self.word(format!("meta mark {mark:#010x}"))

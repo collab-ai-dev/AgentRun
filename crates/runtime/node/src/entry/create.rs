@@ -931,6 +931,7 @@ impl<D: Driver + 'static> Engine<D> {
             ));
         }
         let size = request.size.unwrap_or(template.spec.size);
+        check_flows(core, request)?;
         // The class's ceilings fill the rates the create left out, and refuse one above them;
         // the row records the result, so a pause and a resume keep it.
         let limited;
@@ -1243,6 +1244,9 @@ impl<D: Driver + 'static> Engine<D> {
         }
         .map_err(EngineError::refused)?;
         let checkpoint = load_checkpoint(core, &artifact_id)?;
+        if options.created_at_ms.is_none() {
+            check_flows(core, request)?;
+        }
         let limited;
         let request = match class_limits(core, request, checkpoint.size.vcpus())? {
             Some(limits) => {
@@ -2258,6 +2262,29 @@ fn class_limits<D: Driver + 'static>(
         .map_err(EngineError::invalid)
 }
 
+/// Refuses the limits of flows of a sandbox that `request` creates where one is above its class's
+/// ceiling, or above what one sandbox can get of an egress worker: it would be promised what
+/// nobody serves. A sandbox that was created before and starts here again keeps its own.
+fn check_flows<D: Driver + 'static>(core: &Core<D>, request: &CreateRequest) -> Result<()> {
+    let Some(asked) = request.limits.flows() else {
+        return Ok(());
+    };
+    let class = &core.settings.classes.of(request.class).limits;
+    let new = (class.new_flows_per_sec).unwrap_or(agentrun_domain::NEW_FLOWS_PER_SEC_MAX);
+    let open = (class.open_flows).unwrap_or(core.settings.open_flows_max);
+    for (name, asked, most) in [
+        ("new_per_sec", asked.new_per_sec(), new),
+        ("open", asked.open(), open),
+    ] {
+        if let Some(asked) = asked.filter(|asked| *asked > most) {
+            return Err(EngineError::invalid(format!(
+                "limits.flows.{name} {asked} is above {most}, the most on this node"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The limits of a create that asked `asked` under the class ceiling `ceiling`, at `vcpus`: each
 /// cap is the ceiling's rate times the vCPUs (at least one); an asked rate above its cap is
 /// refused; each rate left out takes its cap. An asked rate keeps its bucket; a filled one takes
@@ -2315,7 +2342,7 @@ pub(crate) fn capped_limits(
         cap(ceiling.egress_mbit_per_sec, MBIT)?,
         cap(ceiling.egress_packets_per_sec, 1)?,
     )?;
-    Ok(SandboxLimits::new(disk, egress))
+    Ok(SandboxLimits::new(disk, egress).with_flows(asked.flows()))
 }
 
 /// What a create's start carries beside its request.

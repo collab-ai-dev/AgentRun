@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use agentrun_api::models as public;
 use agentrun_cp_placement::planner::PlannerSettings;
+use agentrun_domain::{NEW_FLOWS_PER_SEC_MAX, OPEN_FLOWS_CEILING};
 use agentrun_http_server::TrustedProxies;
 use agentrun_internal_api::models::{
     ArchiveTarget, ArtifactSharing, NetworkPolicyReference, QuotaMode, RedisDegradeMode,
@@ -224,13 +225,15 @@ pub struct TlsSection {
 #[derive(Clone, Debug, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClassSection {
-    /// The class's limits, each per vCPU; absent is unlimited.
+    /// The class's limits.
     #[serde(default)]
     pub limits: ClassLimits,
 }
 
-/// A class's limits, each per vCPU.
-#[derive(Clone, Debug, PartialEq, Eq, Default, Deserialize, Serialize)]
+/// A class's limits: its rates are for each vCPU, and an absent one is unlimited. Those of flows
+/// are for a whole sandbox, however many vCPUs it has: a flow costs an entry of a table that all
+/// guests of a host share.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClassLimits {
     /// Disk bandwidth.
@@ -244,10 +247,38 @@ pub struct ClassLimits {
     /// The burst, in seconds.
     #[serde(default = "default_burst_secs")]
     pub burst_secs: u32,
+    /// The most new flows a second that a create may ask for.
+    #[serde(default = "default_new_flows_per_sec")]
+    pub new_flows_per_sec: u32,
+    /// The most flows open at once that a create may ask for.
+    #[serde(default = "default_open_flows")]
+    pub open_flows: u32,
+}
+
+impl Default for ClassLimits {
+    fn default() -> Self {
+        ClassLimits {
+            disk_mib_per_sec: None,
+            disk_iops: None,
+            egress_mbit_per_sec: None,
+            egress_packets_per_sec: None,
+            burst_secs: default_burst_secs(),
+            new_flows_per_sec: default_new_flows_per_sec(),
+            open_flows: default_open_flows(),
+        }
+    }
 }
 
 fn default_burst_secs() -> u32 {
     30
+}
+
+fn default_new_flows_per_sec() -> u32 {
+    NEW_FLOWS_PER_SEC_MAX
+}
+
+fn default_open_flows() -> u32 {
+    OPEN_FLOWS_CEILING
 }
 
 /// One of a class's rates.
@@ -290,6 +321,16 @@ impl ClassLimits {
         if !(1..=3_600).contains(&self.burst_secs) {
             return Err(ApiError::config(format!(
                 "classes.{class}.limits.burst_secs is not 1 to 3600"
+            )));
+        }
+        if !(1..=NEW_FLOWS_PER_SEC_MAX).contains(&self.new_flows_per_sec) {
+            return Err(ApiError::config(format!(
+                "classes.{class}.limits.new_flows_per_sec is not 1 to {NEW_FLOWS_PER_SEC_MAX}"
+            )));
+        }
+        if self.open_flows == 0 {
+            return Err(ApiError::config(format!(
+                "classes.{class}.limits.open_flows is 0"
             )));
         }
         for (name, given, rate) in [

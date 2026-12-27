@@ -217,6 +217,9 @@ fn the_rules_of_a_start_refuse() {
         (with("[classes.gold.limits]\ndisk_iops = 1\n"), "names no class"),
         (with("[classes.best_effort.limits]\ndisk_iops = 0\n"), "classes.best_effort.limits.disk_iops"),
         (with("[classes.best_effort.limits]\nburst_secs = 0\n"), "burst_secs"),
+        (with("[classes.best_effort.limits]\nnew_flows_per_sec = 513\n"), "new_flows_per_sec is not 1 to 512"),
+        (with("[classes.best_effort.limits]\nnew_flows_per_sec = 0\n"), "new_flows_per_sec is not 1 to 512"),
+        (with("[classes.best_effort.limits]\nopen_flows = 0\n"), "open_flows"),
         // Saturated it would read as no limit: the largest sandbox and its burst must fit.
         (with("[classes.latency_sensitive.limits]\ndisk_mib_per_sec = 1152921504606846976\n"), "classes.latency_sensitive.limits.disk_mib_per_sec"),
         (with("[classes.latency_sensitive.limits]\negress_packets_per_sec = 576460752303423488\nburst_secs = 1\n"), "egress_packets_per_sec"),

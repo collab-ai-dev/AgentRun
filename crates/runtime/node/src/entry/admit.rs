@@ -13,6 +13,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use agentrun_domain::FlowLimits;
 use agentrun_identity::{OperationId, SandboxId};
 use agentrun_net::{AdmissionPhase, LedgerState, MarkLedger, MarkRange, NetworkEpoch, Take};
 use agentrun_node_store::{BodyCodec, NativeAdmission, NativeMarks, NodeState, WriterUse};
@@ -339,14 +340,16 @@ fn write_admission<D: Driver + 'static>(
     Ok(())
 }
 
-/// The admission `record` keeps, serving the export table `exports`. The record keeps no table:
-/// the sandbox's row is where one is read, or what a take is about to write there.
+/// The admission `record` keeps, serving the export table `exports` and holding the guest to
+/// `flows`. The record keeps neither: the sandbox's row is where they are read, or, for a table,
+/// what a take is about to write there.
 pub(crate) fn grant(
     sandbox: SandboxId,
     generation: u64,
     mark: u32,
     record: &AdmissionRecord,
     exports: Option<Vec<ExportTableEntry>>,
+    flows: Option<FlowLimits>,
 ) -> EgressAdmission {
     EgressAdmission {
         sandbox,
@@ -357,7 +360,13 @@ pub(crate) fn grant(
         policy_digest: record.policy_digest.clone(),
         forwards: record.forwards.clone(),
         exports,
+        flows,
     }
+}
+
+/// The limits of flows that the row of `sandbox` states.
+fn flows_of<D: Driver + 'static>(core: &Core<D>, sandbox: &SandboxId) -> Option<FlowLimits> {
+    core.row(sandbox)?.record.limits().flows()
 }
 
 /// The admission of a sandbox as its record holds it: its phase, mark and digest.
@@ -411,6 +420,7 @@ pub(crate) fn standing<D: Driver + 'static>(
                 mark,
                 &record,
                 table_of(core, sandbox),
+                flows_of(core, sandbox),
             ),
         ))
     }))
@@ -496,6 +506,7 @@ pub(crate) fn open_admission<D: Driver + 'static>(
         mark,
         &record,
         exports.map(<[ExportTableEntry]>::to_vec),
+        flows_of(core, &sandbox),
     );
     // A place in an egress worker group before anything records the admission open: with
     // none prepared the start is refused, retryably, and the mark taken is never used.
@@ -778,6 +789,8 @@ pub struct StandingBinding {
     pub generation: u64,
     /// The effective policy digest it is admitted under.
     pub policy_digest: String,
+    /// The new flows a second of the sandbox's own, where it has them.
+    pub new_flows_per_sec: Option<u32>,
 }
 
 /// The bindings the runs of an earlier process left standing in `store`: each open admission of
@@ -814,6 +827,7 @@ fn standing_binding(
         sandbox: row.sandbox_id,
         generation: row.generation,
         policy_digest,
+        new_flows_per_sec: (entry.record.limits().flows()).and_then(|flows| flows.new_per_sec()),
     })
 }
 
@@ -893,6 +907,7 @@ pub(crate) fn reconcile_admissions<D: Driver + 'static>(core: &Core<D>) -> usize
                         mark,
                         &record,
                         table_of(core, &sandbox),
+                        flows_of(core, &sandbox),
                     );
                     if let Err(error) = core.network.admit(&admission) {
                         tracing::warn!(%sandbox, %error, "an admission was not restated");

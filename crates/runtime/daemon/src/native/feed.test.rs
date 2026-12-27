@@ -148,6 +148,7 @@ fn admission(mark: u32) -> EgressAdmission {
         policy_digest: DIGEST.to_owned(),
         forwards: Vec::new(),
         exports: None,
+        flows: None,
     }
 }
 

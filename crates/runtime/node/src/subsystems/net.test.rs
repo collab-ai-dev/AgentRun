@@ -227,6 +227,7 @@ fn admission(
         policy_digest: "sha256:aa".to_owned(),
         forwards: vec![(2_049, 20_001)],
         exports: None,
+        flows: None,
     }
 }
 
@@ -237,7 +238,9 @@ fn admissions_are_admitted_retired_and_stated_whole_to_a_new_connection() {
     let plane = NetPlane::new(dir.path(), Arc::clone(&link) as _);
     let sandbox = crate::testing::sandbox();
     plane.admit(&admission(sandbox, 0x8000_0001)).unwrap();
-    plane.admit(&admission(sandbox, 0x8000_0002)).unwrap();
+    let mut own = admission(sandbox, 0x8000_0002);
+    own.flows = Some(agentrun_domain::FlowLimits::new(None, Some(64)).unwrap());
+    plane.admit(&own).unwrap();
     let sent = routes(&link.take());
     let admits: Vec<wire::Admit> = sent
         .into_iter()
@@ -247,6 +250,10 @@ fn admissions_are_admitted_retired_and_stated_whole_to_a_new_connection() {
         })
         .collect();
     assert_eq!(admits.len(), 2);
+    assert_eq!(
+        (admits[0].open_flows, admits[1].open_flows),
+        (None, Some(64))
+    );
     let identity = admits[0].identity.clone().unwrap();
     assert_eq!(identity.network_epoch, "e3");
     assert_eq!(identity.sandbox_id, sandbox.to_string());

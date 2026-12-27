@@ -4511,6 +4511,22 @@ components:
       description: >-
         `settled`: no anchor names the run any more. `pending`: a restore of the sandbox is
         assigned and decides first; the node asks again.
+    FlowLimits:
+      type: object
+      additionalProperties: false
+      description: The flows of a sandbox's guest. A value left out is the node's own.
+      required: []
+      properties:
+        new_per_sec:
+          type: integer
+          format: int32
+          minimum: 1
+          description: How many new TCP connections it opens a second and, apart from them, how many new flows of any other protocol. Four seconds of it may come at once.
+        open:
+          type: integer
+          format: int32
+          minimum: 1
+          description: How many flows through the node's egress worker it has open at once.
     KeptCopyQuery:
       type: object
       additionalProperties: false
@@ -8042,6 +8058,10 @@ components:
         egress:
           oneOf:
             - {$ref: "#/components/schemas/TokenRate"}
+            - {type: "null"}
+        flows:
+          oneOf:
+            - {$ref: "#/components/schemas/FlowLimits"}
             - {type: "null"}
     SandboxMemoryGuardRequest:
       type: object

@@ -51,9 +51,9 @@ pub use flows::{
 };
 pub use hub::{
     DirectSelector, GATEWAY_MAC, GUEST_MAC, GuestLink, HUB_TABLE, HubLimits, HubSettings,
-    HubTables, LISTENER4, LISTENER6, MAX_DIRECT_PORTS, MAX_DIRECT_SELECTORS, STEER_TABLE,
-    SlotElements, TrustedDirect, UPLINK_HUB_MAC, UPLINK_ROOT_MAC, claim_install, host_gate,
-    link_local,
+    HubTables, LISTENER4, LISTENER6, LiveBinding, MAX_DIRECT_PORTS, MAX_DIRECT_SELECTORS,
+    STEER_TABLE, SlotElements, TrustedDirect, UPLINK_HUB_MAC, UPLINK_ROOT_MAC, claim_install,
+    host_gate, link_local,
 };
 pub use ipam::{
     Ipam, IpamCounts, IpamSettings, MAX_SUBNETS, SWEEP_HOLD, SlotGeneration, UplinkAddresses,

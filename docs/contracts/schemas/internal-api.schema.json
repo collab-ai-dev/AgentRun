@@ -14221,6 +14221,22 @@
    "type": "string",
    "pattern": "^ar1-[a-z0-9]{8}-[a-z0-9]{25}-[a-z0-9]{8}$"
   },
+  "FlowLimits": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "new_per_sec": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 1
+    },
+    "open": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 1
+    }
+   }
+  },
   "SandboxLimits": {
    "type": "object",
    "additionalProperties": false,
@@ -14239,6 +14255,16 @@
      "oneOf": [
       {
        "$ref": "#/$defs/TokenRate"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "flows": {
+     "oneOf": [
+      {
+       "$ref": "#/$defs/FlowLimits"
       },
       {
        "type": "null"

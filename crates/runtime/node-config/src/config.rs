@@ -184,7 +184,8 @@ impl NodeConfiguration {
         self.diagnostics
             .check(&mut check, self.capacity.disk.node_reserve_mib);
         self.lifecycle.check(&mut check);
-        self.classes.check(&mut check);
+        self.classes
+            .check(self.network.native.workers.flows_in_reach(), &mut check);
         self.warm.check(&mut check);
         self.hydration.check(&mut check);
         self.publication.check(&mut check);
@@ -243,6 +244,9 @@ impl NodeConfiguration {
             }
             if self.classes.sets_a_rate() {
                 check.fail("classes", "a managed node refuses rates here");
+            }
+            if self.classes.names_flows() {
+                check.fail("classes", "a managed node refuses ceilings of flows here");
             }
             if matches!(self.api.listen, Some(Listen::Unix(_))) {
                 check.fail("api.listen", "a managed node's control listener is TCP");

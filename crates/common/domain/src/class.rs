@@ -1,7 +1,7 @@
-//! A sandbox's class and its disk and egress rate limits.
+//! A sandbox's class, its disk and egress rate limits, and the limits of its flows.
 
 use std::fmt;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -173,24 +173,123 @@ impl From<TokenRate> for RawTokenRate {
     }
 }
 
-/// A sandbox's disk and egress rates; an absent rate is unlimited.
+/// The most new flows a second that a sandbox may be allowed. A worker's listener queues 4,096
+/// connections nobody accepted yet: the four seconds of the rate that may come at once, and four
+/// more while the worker is busy.
+pub const NEW_FLOWS_PER_SEC_MAX: u32 = 512;
+/// The flows open at once that a class allows a sandbox to ask for, where nothing else is set.
+pub const OPEN_FLOWS_CEILING: u32 = 4_096;
+
+/// What the flows of one sandbox are held to: at least one value, and one it leaves out is the
+/// node's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawFlowLimits", into = "RawFlowLimits")]
+pub struct FlowLimits {
+    new_per_sec: Option<NonZeroU32>,
+    open: Option<NonZeroU32>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFlowLimits {
+    new_per_sec: Option<u32>,
+    open: Option<u32>,
+}
+
+impl FlowLimits {
+    /// Limits of these values: at least one, each at least 1.
+    pub fn new(new_per_sec: Option<u32>, open: Option<u32>) -> Result<Self> {
+        if new_per_sec.is_none() && open.is_none() {
+            return invalid("flows", "new_per_sec, open, or both");
+        }
+        let positive = |what, value: Option<u32>| match value.map(NonZeroU32::new) {
+            None => Ok(None),
+            Some(Some(value)) => Ok(Some(value)),
+            Some(None) => invalid(what, "at least 1"),
+        };
+        Ok(FlowLimits {
+            new_per_sec: positive("new_per_sec", new_per_sec)?,
+            open: positive("open", open)?,
+        })
+    }
+
+    /// New TCP connections a second, and apart from them new flows of any other protocol.
+    pub fn new_per_sec(&self) -> Option<u32> {
+        self.new_per_sec.map(NonZeroU32::get)
+    }
+
+    /// Flows open at once.
+    pub fn open(&self) -> Option<u32> {
+        self.open.map(NonZeroU32::get)
+    }
+
+    fn write_canonical(&self, out: &mut Vec<u8>) {
+        out.push(b'{');
+        let values = [("new_per_sec", self.new_per_sec()), ("open", self.open())];
+        let given = values
+            .iter()
+            .filter_map(|(key, value)| Some((key, (*value)?)));
+        for (at, (key, value)) in given.enumerate() {
+            let comma = if at == 0 { "" } else { "," };
+            out.extend_from_slice(format!("{comma}\"{key}\":{value}").as_bytes());
+        }
+        out.push(b'}');
+    }
+}
+
+impl TryFrom<RawFlowLimits> for FlowLimits {
+    type Error = DomainError;
+
+    fn try_from(raw: RawFlowLimits) -> Result<Self> {
+        FlowLimits::new(raw.new_per_sec, raw.open)
+    }
+}
+
+impl From<FlowLimits> for RawFlowLimits {
+    fn from(limits: FlowLimits) -> Self {
+        RawFlowLimits {
+            new_per_sec: limits.new_per_sec(),
+            open: limits.open(),
+        }
+    }
+}
+
+/// A sandbox's disk and egress rates, each unlimited where it is absent, and the limits of its
+/// flows, the node's own where they are absent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxLimits {
     disk: Option<TokenRate>,
     egress: Option<TokenRate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    flows: Option<FlowLimits>,
 }
 
 impl SandboxLimits {
-    /// No limit on either.
+    /// No rate, and the node's own limits of flows.
     pub const UNLIMITED: SandboxLimits = SandboxLimits {
         disk: None,
         egress: None,
+        flows: None,
     };
 
-    /// Limits of these rates.
+    /// Limits of these rates, with the node's own limits of flows.
     pub const fn new(disk: Option<TokenRate>, egress: Option<TokenRate>) -> Self {
-        SandboxLimits { disk, egress }
+        SandboxLimits {
+            disk,
+            egress,
+            flows: None,
+        }
+    }
+
+    /// The same rates with these limits of flows.
+    pub const fn with_flows(self, flows: Option<FlowLimits>) -> Self {
+        SandboxLimits { flows, ..self }
+    }
+
+    /// The sandbox's own limits of flows, where it has any.
+    pub const fn flows(&self) -> Option<FlowLimits> {
+        self.flows
     }
 
     /// The disk rate, where limited.
@@ -219,6 +318,10 @@ impl SandboxLimits {
             out.extend_from_slice(key.as_bytes());
             out.extend_from_slice(b"\":");
             rate.write_canonical(&mut out);
+        }
+        if let Some(flows) = self.flows {
+            out.extend_from_slice(if first { b"\"flows\":" } else { b",\"flows\":" });
+            flows.write_canonical(&mut out);
         }
         out.push(b'}');
         out

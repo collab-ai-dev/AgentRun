@@ -114,9 +114,16 @@ fn classes_and_limits_convert_both_ways() {
             burst_secs: 30,
         }),
         egress: None,
+        flows: Some(models::FlowLimits {
+            new_per_sec: Some(20),
+            open: None,
+        }),
     };
     let limits = SandboxLimits::try_from(&model).unwrap();
     assert_eq!(models::SandboxLimits::from(limits), model);
+    let mut no_flows = model.clone();
+    no_flows.flows = Some(models::FlowLimits::default());
+    assert!(is_invalid(SandboxLimits::try_from(&no_flows)));
     let mut zero = model.clone();
     zero.disk = Some(models::TokenRate {
         bytes_per_sec: Some(0),

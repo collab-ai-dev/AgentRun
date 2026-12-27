@@ -83,6 +83,7 @@ const NFTA_SET_ELEM_KEY: u16 = 1;
 const NFTA_SET_ELEM_DATA: u16 = 2;
 const NFTA_SET_ELEM_FLAGS: u16 = 3;
 const NFTA_SET_ELEM_USERDATA: u16 = 6;
+const NFTA_SET_ELEM_EXPR: u16 = 7;
 const NFTA_SET_ELEM_KEY_END: u16 = 10;
 
 const NFT_SET_ANONYMOUS: u32 = 0x1;
@@ -326,8 +327,9 @@ pub struct SetDecl {
     pub data: Option<DataType>,
     /// Whether it holds intervals.
     pub interval: bool,
-    /// For a dynamic set with a timeout: its size and timeout in milliseconds.
-    pub dynamic: Option<(u32, u64)>,
+    /// For a set whose elements hold an expression of their own: its size, and the timeout in
+    /// milliseconds of the elements that a rule adds; none where they stay until removed.
+    pub dynamic: Option<(u32, Option<u64>)>,
     /// The declaration as nft reads it, between the braces (`type mark;`).
     pub text: String,
 }
@@ -403,6 +405,16 @@ pub enum Item {
         /// A comment.
         comment: Option<String>,
     },
+    /// One key of a dynamic set, with a rate of its own: a lookup that finds the key goes on only
+    /// for a packet past the rate. Adding a key that is there changes nothing, its rate neither.
+    Limited {
+        /// The key.
+        key: Value,
+        /// The packets a second.
+        rate: u32,
+        /// The packets at once.
+        burst: u32,
+    },
     /// An interval of a one-field interval set: its first value, and the value after its last
     /// (`None` where it ends at the largest value).
     Range {
@@ -456,6 +468,10 @@ impl Item {
                     None => text,
                 }
             }
+            Item::Limited { key, rate, burst } => format!(
+                "{} limit rate over {rate}/second burst {burst} packets",
+                key.text
+            ),
             Item::Range { text, .. } | Item::ConcatRange { text, .. } => text.clone(),
         }
     }
@@ -486,6 +502,22 @@ impl Item {
                         &udata_strz(UDATA_ELEM_COMMENT, comment),
                     );
                 }
+                attrs.end();
+            }
+            Item::Limited { key, rate, burst } => {
+                attrs.begin(NFTA_LIST_ELEM);
+                attrs.begin(NFTA_SET_ELEM_KEY);
+                encode_value(attrs, &key.bytes);
+                attrs.end();
+                attrs.begin(NFTA_SET_ELEM_EXPR);
+                let limit = Expr::Limit {
+                    rate: u64::from(*rate),
+                    unit_secs: 1,
+                    burst: *burst,
+                    over: true,
+                };
+                limit.encode_alone(attrs);
+                attrs.end();
                 attrs.end();
             }
             Item::Range { first, end, .. } => {
@@ -886,8 +918,11 @@ fn encode_set(table: &TableRef, set: &SetDecl, anonymous_id: Option<u32>) -> Vec
     if concat {
         flags |= NFT_SET_CONCAT;
     }
-    if set.dynamic.is_some() {
-        flags |= NFT_SET_EVAL | NFT_SET_TIMEOUT;
+    if let Some((_, timeout_ms)) = set.dynamic {
+        flags |= NFT_SET_EVAL;
+        if timeout_ms.is_some() {
+            flags |= NFT_SET_TIMEOUT;
+        }
     }
     let key_type = set
         .key
@@ -917,7 +952,7 @@ fn encode_set(table: &TableRef, set: &SetDecl, anonymous_id: Option<u32>) -> Vec
             attrs.be32(NFTA_SET_DATA_LEN, data.len());
         }
     }
-    if let Some((_, timeout_ms)) = set.dynamic {
+    if let Some((_, Some(timeout_ms))) = set.dynamic {
         attrs.be64(NFTA_SET_TIMEOUT, timeout_ms);
     }
     if set.dynamic.is_some() || concat {

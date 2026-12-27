@@ -169,6 +169,7 @@ fn admission(mark: u32, generation: u64) -> EgressAdmission {
         policy_digest: DIGEST.to_owned(),
         forwards: Vec::new(),
         exports: None,
+        flows: None,
     }
 }
 
@@ -189,6 +190,7 @@ fn standing(generation: u64, digest: &str) -> StandingBinding {
         sandbox: sandbox(),
         generation,
         policy_digest: digest.to_owned(),
+        new_flows_per_sec: None,
     }
 }
 
@@ -247,6 +249,51 @@ fn a_guest_that_outlives_a_restart_is_bound_again_by_the_seals_themselves() {
             .root
             .contains(&"a binding's release")
     );
+}
+
+/// The rates of new flows that the hub holds for single guests.
+fn own_rates(node: &Node) -> Vec<u32> {
+    node.kernel
+        .state
+        .lock()
+        .own_rates
+        .values()
+        .copied()
+        .collect()
+}
+
+#[test]
+fn a_guest_s_own_rate_goes_with_its_gate_and_outlives_a_restart_with_its_run_alone() {
+    let mut own = admission(0x8000_0001, 2);
+    own.flows = Some(agentrun_domain::FlowLimits::new(Some(5), Some(64)).unwrap());
+    let started = || {
+        let node = node(Arc::new(OnePolicy), 0, true);
+        node.native.lend(sandbox(), 2, 1).unwrap();
+        node.native.assign(&own).unwrap();
+        node.native.admit(&own).unwrap();
+        assert_eq!(own_rates(&node), [5, 5]);
+        node
+    };
+    let ended = started();
+    ended.native.retire(sandbox(), 1, 0x8000_0001).unwrap();
+    assert!(own_rates(&ended).is_empty());
+
+    // The process ends, and the run goes on or ends while there is none.
+    for (runs_on, rate) in [(true, Some(5)), (true, None), (false, Some(5))] {
+        let first = started();
+        first.native.stop();
+        let Node { dir, kernel, .. } = first;
+        let mut run = standing(2, DIGEST);
+        run.new_flows_per_sec = rate;
+        let runs: &[StandingBinding] = if runs_on { &[run] } else { &[] };
+        let next = node_over(dir, kernel, Arc::new(OnePolicy), runs, 0, false);
+        let expected = if runs_on && rate.is_some() {
+            vec![5, 5]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(own_rates(&next), expected, "{runs_on} {rate:?}");
+    }
 }
 
 #[test]

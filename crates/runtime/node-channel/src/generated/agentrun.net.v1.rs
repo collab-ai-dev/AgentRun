@@ -245,6 +245,10 @@ pub struct Admit {
     /// traffic is then not counted.
     #[prost(message, optional, tag = "7")]
     pub counters: ::core::option::Option<LinkCounters>,
+    /// How many flows of this sandbox the network process may have open at once;
+    /// absent, as many as its own settings give one sandbox.
+    #[prost(uint32, optional, tag = "8")]
+    pub open_flows: ::core::option::Option<u32>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Forward {

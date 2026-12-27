@@ -130,8 +130,11 @@ fn the_install_holds_every_chain_in_order() {
         "add set inet ar_hub new_tcp { type iface_index; size 65535; flags dynamic,timeout; timeout 60s; }".to_string(),
         "add set inet ar_hub refused { type ifname; size 65535; flags dynamic,timeout; timeout 60s; }".to_string(),
         "add counter inet ar_hub refused_tcp".to_string(),
-        "add rule inet ar_hub interception meta l4proto tcp add @new_tcp { iif limit rate over 500/second burst 2000 packets } update @refused { iifname } counter name \"refused_tcp\" drop".to_string(),
-        "add rule inet ar_hub interception meta l4proto != tcp add @new_datagrams { iif limit rate over 500/second burst 2000 packets } update @refused { iifname } counter name \"refused_datagrams\" drop".to_string(),
+        "add set inet ar_hub own_tcp { type mark; size 65535; flags dynamic; }".to_string(),
+        "add rule inet ar_hub interception meta l4proto tcp meta mark @own_tcp update @refused { iifname } counter name \"refused_tcp\" drop".to_string(),
+        "add rule inet ar_hub interception meta l4proto != tcp ct mark @own_datagrams update @refused { iifname } counter name \"refused_datagrams\" drop".to_string(),
+        "add rule inet ar_hub interception meta l4proto tcp meta mark != @own_tcp add @new_tcp { iif limit rate over 500/second burst 2000 packets } update @refused { iifname } counter name \"refused_tcp\" drop".to_string(),
+        "add rule inet ar_hub interception meta l4proto != tcp ct mark != @own_datagrams add @new_datagrams { iif limit rate over 500/second burst 2000 packets } update @refused { iifname } counter name \"refused_datagrams\" drop".to_string(),
         "add rule inet ar_hub direct ct status confirmed return".to_string(),
         "add rule inet ar_hub datagrams meta nfproto ipv4 meta l4proto udp meta mark @intercept_dns tproxy ip to 192.0.0.8 : meta mark map @listen_port meta mark set 0x00200000 accept".to_string(),
         "add rule inet ar_hub dns meta nfproto ipv6 meta l4proto tcp dnat ip6 to [100::1] : meta mark map @listen_port".to_string(),
@@ -191,14 +194,22 @@ fn gates_bindings_and_the_seal() {
     let admission = MarkRange::DEFAULT.mark(5).unwrap();
     let generation = slot(1).generation.mark();
     assert_eq!(
-        tables.open(admission, generation).render(),
+        tables.open(admission, generation, None).render(),
         "add element inet ar_hub open { 0x80000005 }\nadd element inet ar_hub guest_open { 0x00100001 }\n"
     );
-    assert!(
-        tables
-            .close(admission, generation)
-            .render()
-            .starts_with("destroy element")
+    // A guest's own rate stands before its gate opens, and goes with it.
+    assert_eq!(
+        tables.open(admission, generation, Some(200)).render(),
+        "add element inet ar_hub own_tcp { 0x00100001 limit rate over 200/second burst 800 packets }\n\
+         add element inet ar_hub own_datagrams { 0x00100001 limit rate over 200/second burst 800 packets }\n\
+         add element inet ar_hub open { 0x80000005 }\nadd element inet ar_hub guest_open { 0x00100001 }\n"
+    );
+    assert_eq!(
+        tables.close(admission, generation).render(),
+        "destroy element inet ar_hub open { 0x80000005 }\n\
+         destroy element inet ar_hub guest_open { 0x00100001 }\n\
+         destroy element inet ar_hub own_tcp { 0x00100001 }\n\
+         destroy element inet ar_hub own_datagrams { 0x00100001 }\n"
     );
     assert_eq!(
         tables.bind(generation, true).render(),
@@ -207,11 +218,34 @@ fn gates_bindings_and_the_seal() {
     assert_eq!(tables.unbind(generation).commands().len(), 2);
     let next = MarkRange::DEFAULT.mark(6).unwrap();
     assert_eq!(tables.transfer(admission, next).commands().len(), 2);
-    let seal = tables.seal(&[slot(2)], &[(generation, false)]).render();
+    let live = |new_flows_per_sec| LiveBinding {
+        generation,
+        inspected: false,
+        new_flows_per_sec,
+    };
+    let seal = tables.seal(&[slot(2)], &[live(None)]).render();
     assert!(seal.starts_with("flush map inet ar_hub slot_mark\n"));
     assert!(seal.contains("flush map netdev ar_steer steer"));
     assert!(!seal.contains("flush set inet ar_hub guest_open"));
     assert!(seal.ends_with("add element inet ar_hub intercept_dns { 0x00100001 }\n"));
+    // What a run that ended meanwhile left goes, and a live run's own rate is written again.
+    for set in ["own_tcp", "own_datagrams"] {
+        assert!(
+            seal.contains(&format!("flush set inet ar_hub {set}\n")),
+            "{seal}"
+        );
+        assert!(
+            !seal.contains(&format!("add element inet ar_hub {set} ")),
+            "{seal}"
+        );
+    }
+    let seal = tables.seal(&[slot(2)], &[live(Some(5))]).render();
+    for set in ["own_tcp", "own_datagrams"] {
+        let own = format!(
+            "add element inet ar_hub {set} {{ 0x00100001 limit rate over 5/second burst 20 packets }}\n"
+        );
+        assert!(seal.contains(&own), "{seal}");
+    }
 }
 
 #[test]
@@ -236,14 +270,19 @@ fn a_seal_joins_the_slots_of_a_map_into_few_messages() {
     let live: Vec<_> = elements
         .iter()
         .take(bound)
-        .map(|slot| (slot.generation.mark(), true))
+        .map(|slot| LiveBinding {
+            generation: slot.generation.mark(),
+            inspected: true,
+            new_flows_per_sec: Some(5),
+        })
         .collect();
     let seal = tables.seal(&elements, &live);
-    // Every map's flush, then six maps' elements, 256 a message, and one of the bound slots: the
-    // kernel acknowledges each message, and all of them wait in the socket's buffer.
+    // Every map's flush, then six maps' elements, 256 a message, one of the bound slots and one
+    // for each set of rates: the kernel acknowledges each message, and all of them wait in the
+    // socket's buffer.
     assert_eq!(
         seal.encode().len(),
-        8 + 6 * slots.div_ceil(256) as usize + 1
+        10 + 6 * slots.div_ceil(256) as usize + 1 + 2
     );
     let text = seal.render();
     // Its TAP names a slot in `slot_mark`, `slot_zone` and `steer`.

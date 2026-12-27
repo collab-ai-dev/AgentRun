@@ -35,6 +35,13 @@ fn a_stock_key_names_its_template_size_class_and_scope() {
         stock_key("py", size, class, &limited, None).unwrap(),
         "the limits are in the key"
     );
+    let flows = agentrun_domain::FlowLimits::new(None, Some(64)).unwrap();
+    let own = SandboxLimits::UNLIMITED.with_flows(Some(flows));
+    assert_ne!(
+        plain,
+        stock_key("py", size, class, &own, None).unwrap(),
+        "and so are those of flows: a stock was built without them"
+    );
     let open = stock_key(
         "py",
         size,

@@ -28,6 +28,8 @@ pub struct EgressAdmission {
     /// the run's toolkit mounts and exports. None where the run has neither a toolkit mount nor
     /// an export path.
     pub exports: Option<Vec<ExportTableEntry>>,
+    /// What the guest's flows are held to where the sandbox has limits of its own.
+    pub flows: Option<agentrun_domain::FlowLimits>,
 }
 
 /// The tree of the export server an entry is listed in.
