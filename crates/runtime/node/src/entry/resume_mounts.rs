@@ -4,7 +4,8 @@
 //! order: the devices of the guest's live filesystems; its scratch disks; its live mounts'
 //! servers; the network admission that forwards to them; and, once the egress worker serves that
 //! admission, the guest's live mounts and, where it may lack them, its toolkit mounts and its
-//! exports. The run is
+//! exports; last, for a memory that was restored, its `after_restore` hook, which finds all of
+//! that. The run is
 //! committed `running` after that and never before, so a caller that is told of it finds its
 //! volumes there. A failure announces nothing: the VM of a resume made now is ended and its
 //! sandbox stays paused on its checkpoint ([`give_back`]); that of a run a restart adopted is
@@ -23,7 +24,8 @@ use crate::entry::capture_mounts::{MOUNTS_BOUND, attach_filesystems, mount_resto
 use crate::entry::network_mend::OwedMounts;
 use crate::entry::toolkits::{EXPORT_PORT, ToolkitStart, row_toolkits};
 use crate::error::{GuestNotReadySnafu, Result};
-use crate::restore::guest_failure;
+use crate::metrics::{PHASES, PhaseLabel};
+use crate::restore::{guest_failure, run_after_restore};
 use crate::subsystems::GuestTarget;
 
 /// Where the guest of a resumed run comes from, which says what it holds.
@@ -47,6 +49,7 @@ pub(crate) fn set_up<D: Driver + 'static>(
     target: &GuestTarget,
     vm: &D::Vm,
     resumed: Resumed<'_>,
+    deadline: Instant,
 ) -> Result<()> {
     let sandbox = row.sandbox_id;
     // What an earlier run of it was owed ended with that run.
@@ -98,16 +101,16 @@ pub(crate) fn set_up<D: Driver + 'static>(
         Err(error) => return Err(error),
     }
     if asks && !revoked {
-        let deadline = Instant::now() + MOUNTS_BOUND;
-        await_served(core, operation, sandbox, deadline)?;
+        let by = Instant::now() + MOUNTS_BOUND;
+        await_served(core, operation, sandbox, by)?;
         if !mounted.guest.is_empty() {
             match resumed {
                 Resumed::Adopted(key) => {
                     core.guest
-                        .mount_live_of_new_servers(target, key, &mounted.guest, deadline)
+                        .mount_live_of_new_servers(target, key, &mounted.guest, by)
                 }
                 Resumed::Restored | Resumed::Booted => {
-                    core.guest.mount_live(target, &mounted.guest, deadline)
+                    core.guest.mount_live(target, &mounted.guest, by)
                 }
             }
             .map_err(|error| guest_failure(sandbox, error))?;
@@ -117,14 +120,31 @@ pub(crate) fn set_up<D: Driver + 'static>(
         }
         if !toolkit_mounts.is_empty() {
             core.guest
-                .mount_toolkits(target, EXPORT_PORT, &toolkit_mounts, deadline)
+                .mount_toolkits(target, EXPORT_PORT, &toolkit_mounts, by)
                 .map_err(|error| guest_failure(sandbox, error))?;
         }
     }
     // The exports the sandbox had are there again before it is called running.
-    let deadline = Instant::now() + MOUNTS_BOUND;
+    let by = Instant::now() + MOUNTS_BOUND;
     let key = OperationId::new_create().to_string();
-    crate::entry::exports::place(core, target, &toolkits, &key, !revoked, deadline)
+    crate::entry::exports::place(core, target, &toolkits, &key, !revoked, by)?;
+    let restored = match resumed {
+        Resumed::Restored => true,
+        Resumed::Booted => false,
+        // The guest answers from memory where an earlier process had it run the hook.
+        Resumed::Adopted(_) => !crate::entry::disk_pause::is_cold(row),
+    };
+    if restored && row.record.after_restore {
+        let asked = Instant::now();
+        let bound = core
+            .settings
+            .after_restore_bound
+            .min(deadline.saturating_duration_since(asked));
+        let ran = run_after_restore(core, target, operation, bound);
+        PHASES.observe(PhaseLabel::CreateAfterRestore, asked.elapsed());
+        ran.map_err(|reason| GuestNotReadySnafu { sandbox, reason }.build())?;
+    }
+    Ok(())
 }
 
 /// A live filesystem the guest does not have: with its VM still to be ended or quarantined by the

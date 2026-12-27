@@ -23,6 +23,7 @@ use agentrun_node_store::{
     ServedFrom, WriterUse,
 };
 use agentrun_vmm_driver::Driver;
+use ahash::AHashSet;
 use serde::{Deserialize, Serialize};
 use snafu::{IntoError, ResultExt};
 
@@ -42,9 +43,7 @@ use crate::error::{EngineError, Result, StaleInstanceSnafu, StoreSnafu, TakeFail
 use crate::kp;
 use crate::metrics::{METRICS, NoWarmReason, OperationLabel, PhaseLabel, Timeline};
 use crate::restore::{RestoreFailure, RestoreInput, describe, guest_failure, restore_vm};
-use crate::subsystems::{
-    CancelFlag, EnvironmentMode, HookOutcome, HookPoint, MountRefusal, MountedLive,
-};
+use crate::subsystems::{CancelFlag, EnvironmentMode, MountRefusal, MountedLive};
 
 /// How a take failed once it picked its stock.
 enum TakeFailure {
@@ -513,23 +512,29 @@ impl<D: Driver + 'static> Engine<D> {
         // From here the sandbox is the caller's: a failure destroys it, but for a room or a
         // capacity failure, which gives the stock back.
         let sandbox = entry.sandbox_id;
-        let handed = if is_frozen_stock(&entry) {
-            self.thaw_stock(&entry, &request, &options, deadline, &mut timeline)
-        } else {
-            self.hand_over_stock(&entry, &request, &options, deadline, &mut timeline)
-        };
+        let admitted = self.admit_take_mounts(sandbox, &options);
+        let handed = admitted.and_then(|()| match is_frozen_stock(&entry) {
+            true => self.thaw_stock(&entry, &request, &options, deadline, &mut timeline),
+            false => self.hand_over_stock(&entry, &request, &options, deadline, &mut timeline),
+        });
         match handed {
             Ok(outcome) => {
                 core.stock.remove(&sandbox);
                 METRICS.warm_takes_total.inc();
                 Ok(outcome)
             }
-            Err(TakeFailure::GiveBack(error)) => Err(give_stock_back(
-                core,
-                sandbox,
-                NoWarmReason::Capacity,
-                error,
-            )),
+            Err(TakeFailure::GiveBack(error)) => {
+                // The room its mounts took goes back before another take may claim it.
+                if let Err(error) = core.mounts.release(sandbox) {
+                    tracing::warn!(%sandbox, %error, "the mounts of a take that gave its stock back were not released");
+                }
+                Err(give_stock_back(
+                    core,
+                    sandbox,
+                    NoWarmReason::Capacity,
+                    error,
+                ))
+            }
             Err(TakeFailure::NoRoom(error)) => {
                 Err(give_stock_back(core, sandbox, NoWarmReason::Mounts, error))
             }
@@ -547,7 +552,33 @@ impl<D: Driver + 'static> Engine<D> {
         }
     }
 
-    /// Step 5 for live mounts: each provider's room taken, then the servers acquired.
+    /// Step 5 for live mounts: each provider's room taken, before the stock moves. A take that
+    /// finds none gives the stock back as it was.
+    fn admit_take_mounts(
+        &self,
+        sandbox: SandboxId,
+        options: &StartOptions,
+    ) -> std::result::Result<(), TakeFailure> {
+        if options.mounts.is_empty() {
+            return Ok(());
+        }
+        let admitted =
+            self.core
+                .mounts
+                .admit_live(sandbox, agentrun_mounts::StartKind::Take, &options.mounts);
+        admitted.map_err(|refusal| match refusal {
+            MountRefusal::Failed(error) => TakeFailure::Destroy(Core::<D>::subsystem(
+                "mount plane",
+                "admit a take's live mounts",
+                error,
+            )),
+            refusal => TakeFailure::NoRoom(EngineError::refused(Refusal::capacity(format!(
+                "a take's live mounts: {refusal}"
+            )))),
+        })
+    }
+
+    /// The admitted live mounts' servers acquired, for the run at `generation`.
     fn take_mounts(
         &self,
         entry: &SandboxEntry,
@@ -559,24 +590,6 @@ impl<D: Driver + 'static> Engine<D> {
         let sandbox = entry.sandbox_id;
         if options.mounts.is_empty() {
             return Ok(MountedLive::default());
-        }
-        match core
-            .mounts
-            .admit_live(sandbox, agentrun_mounts::StartKind::Take, &options.mounts)
-        {
-            Ok(()) => {}
-            Err(MountRefusal::Failed(error)) => {
-                return Err(TakeFailure::Destroy(Core::<D>::subsystem(
-                    "mount plane",
-                    "admit a take's live mounts",
-                    error,
-                )));
-            }
-            Err(refusal) => {
-                return Err(TakeFailure::NoRoom(EngineError::refused(
-                    Refusal::capacity(format!("a take's live mounts: {refusal}")),
-                )));
-            }
         }
         core.mounts
             .set_up_live(sandbox, operation, entry.record.tenancy, generation)
@@ -694,27 +707,15 @@ impl<D: Driver + 'static> Engine<D> {
                 .settings
                 .take_hook_bound
                 .min(deadline.saturating_duration_since(Instant::now()));
-            let key = format!("{operation}:{}", HookPoint::AfterRestore.as_str());
-            match core
-                .guest
-                .run_hook(&target, HookPoint::AfterRestore, &key, bound)
-            {
-                Ok(HookOutcome::Aborted { reason, .. }) => {
-                    return Err(destroy(EngineError::WarmNotReady {
+            crate::restore::run_after_restore(core, &target, &operation, bound).map_err(
+                |reason| {
+                    destroy(EngineError::WarmNotReady {
                         sandbox,
-                        reason: format!("its after_restore hook aborted: {reason}"),
+                        reason,
                         location: snafu::location!(),
-                    }));
-                }
-                Ok(outcome) => {
-                    if outcome != HookOutcome::Ran {
-                        tracing::warn!(%sandbox, ?outcome, "a take's after_restore did not pass");
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(%sandbox, %error, "a take's after_restore had no answer");
-                }
-            }
+                    })
+                },
+            )?;
         }
         // A take that names the memory guard tells the guest, which stock built with the
         // guest's default.
@@ -1052,8 +1053,6 @@ impl<D: Driver + 'static> Engine<D> {
             execution,
             deadline,
             cancel: &cancel,
-            // Every restore of stock owes its hook to the take, which runs it below.
-            after_restore: false,
             // Stock is sold as the default class.
             class: Some(SandboxClass::LatencySensitive),
             // The stock's build limits.
@@ -1477,6 +1476,7 @@ impl<D: Driver + 'static> Engine<D> {
     /// under its own network is closed.
     pub(crate) fn rebuild_stock(&self) {
         let core = &self.core;
+        let mounted: AHashSet<SandboxId> = core.mounts.holders().into_iter().collect();
         for entry in core.store.live_rows() {
             let Some(warm) = warm_section(&entry) else {
                 continue;
@@ -1493,8 +1493,10 @@ impl<D: Driver + 'static> Engine<D> {
                 );
                 continue;
             }
-            if entry.state == NodeState::Warm && entry.record.application.is_some() {
-                // A take that restarted the application died before its commit.
+            let mounted = mounted.contains(&entry.sandbox_id);
+            if entry.state == NodeState::Warm && (entry.record.application.is_some() || mounted) {
+                // A take that restarted the application, or acquired its caller's mounts, died
+                // before its commit: the guest may hold what is that caller's.
                 let operation = OperationId::new_create();
                 if let Err(error) = end_run(
                     core,

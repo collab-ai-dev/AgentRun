@@ -1623,6 +1623,9 @@ pub struct Script {
     /// Every mount again after a capture the guest ran on from: the sandbox, its live mounts
     /// and its scratch disks.
     pub mounted_again: Vec<(SandboxId, usize, usize)>,
+    /// How many live and toolkit mounts and exports the guests had been asked for as each hook
+    /// ran.
+    pub mounts_at_hook: Vec<(HookPoint, usize)>,
     /// How many of the next mounts again get no answer.
     pub mount_again_fails: u32,
     /// Every application restart: the sandbox, its key and its environment.
@@ -2096,6 +2099,8 @@ impl GuestAgent for FakeGuest {
         _bound: Duration,
     ) -> Result<HookOutcome, GuestError> {
         let mut script = self.script.lock();
+        let mounts = script.mounted.len() + script.toolkits.len() + script.exported.len();
+        script.mounts_at_hook.push((point, mounts));
         script
             .hooks
             .push((target.sandbox_id, point, key.to_owned()));

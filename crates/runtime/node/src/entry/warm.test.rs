@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 use agentrun_error::{Disposition, ErrorExt, InternalCode, StatusCode};
@@ -8,7 +9,8 @@ use agentrun_identity::{OperationId, Uuid};
 use agentrun_node_store::{NodeState, ServedFrom};
 
 use super::{TakeRequest, WarmKillOutcome, warm_request};
-use crate::subsystems::{HookPoint, TemplateHooks};
+use crate::kp::{Point, hook};
+use crate::subsystems::{HookPoint, MountPlane as _, TemplateHooks};
 use crate::testing::{FakeFault, FakeNode, mutation, sandbox, tenant};
 use crate::{EngineError, LifecyclePolicy, SnapshotRequest};
 
@@ -1319,4 +1321,61 @@ fn a_take_whose_live_mounts_find_no_room_is_a_shortfall_of_mounts() {
     let mounts = no_warm(NoWarmReason::Mounts);
     node.engine().take_with(take(KEY), options).unwrap_err();
     assert!(no_warm(NoWarmReason::Mounts) > mounts);
+}
+
+/// The room is asked for before the stock moves: nothing was restored for a take that finds none.
+#[test]
+fn a_take_of_frozen_stock_with_no_room_for_its_mounts_leaves_it_frozen() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = crate::testing::live_mounts(dir.path(), 1);
+    let node = FakeNode::with_mounts(TemplateHooks::default(), adapter.clone() as _);
+    build(&node);
+    let frozen = build_frozen(&node);
+    let options =
+        crate::testing::mounted(vec![crate::testing::live_mount("data", "/data", "vol-a")]);
+    let holder = node.engine().take_with(take(KEY), options.clone()).unwrap();
+    let error = node
+        .engine()
+        .take_with(take(FROZEN), options.clone())
+        .unwrap_err();
+    assert!(error.refusal().is_some(), "{error}");
+    assert_eq!(
+        node.engine().get(frozen).unwrap().state(),
+        NodeState::Paused
+    );
+    assert!(node.host.live_of(frozen).is_empty(), "no VM was started");
+    // One that finds the room, and that the host refuses, gives the room back with the stock.
+    let holder = holder.sandbox.sandbox_id();
+    node.engine().kill(holder, mutation()).unwrap();
+    node.engine().run_chores();
+    node.host
+        .inject(FakeFault::RestoreFails(Disposition::NotApplied));
+    node.engine()
+        .take_with(take(FROZEN), options.clone())
+        .unwrap_err();
+    assert!(adapter.holders().is_empty(), "{:?}", adapter.holders());
+    let taken = node.engine().take_with(take(FROZEN), options).unwrap();
+    assert_eq!(taken.sandbox.sandbox_id(), frozen);
+}
+
+/// Its guest may hold the volume of whoever asked, and the next take is another's.
+#[test]
+fn stock_whose_take_died_with_its_mounts_acquired_is_not_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = crate::testing::live_mounts(dir.path(), 2);
+    let mut node = FakeNode::with_mounts(TemplateHooks::default(), adapter as _);
+    let id = build(&node);
+    let options =
+        crate::testing::mounted(vec![crate::testing::live_mount("data", "/data", "vol-a")]);
+    hook::arm(|point, _| point == Point::Named("T1"));
+    let crashed = catch_unwind(AssertUnwindSafe(|| {
+        node.engine().take_with(take(KEY), options)
+    }));
+    hook::disarm();
+    assert!(crashed.is_err());
+    assert_eq!(node.guest.script.lock().mounted.len(), 1);
+    node.restart();
+    assert!(node.engine().warm_index().list().is_empty());
+    let row = node.engine().core.store.row_any(&id).unwrap();
+    assert!(row.is_none_or(|row| row.state == NodeState::Ended), "ended");
 }

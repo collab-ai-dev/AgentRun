@@ -238,6 +238,7 @@ impl<D: Driver + 'static> Engine<D> {
                 &target,
                 &live.vm,
                 Resumed::Adopted(&key),
+                Instant::now() + core.settings.after_restore_bound,
             ) {
                 Ok(()) => return Ok(()),
                 Err(error) => error,

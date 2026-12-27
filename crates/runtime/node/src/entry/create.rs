@@ -576,11 +576,31 @@ impl<D: Driver + 'static> Engine<D> {
         // The boot record of a guest that booted over a checkpoint's disks. That guest holds
         // nothing of its run yet, as one that booted its template.
         let brought = admitted.boot.lock().clone();
+        // A restored memory's `after_restore` hook, which finds the network and the mounts. Stock
+        // owes it to its take.
+        let restored = admitted.entry.record.start.kind == agentrun_node_store::StartKind::Restore
+            && brought.is_none();
+        if restored && warm.is_none() && admitted.entry.record.after_restore {
+            let Some(target) = target_of(core, &admitted.entry, &live) else {
+                return Err(self.end_failed(
+                    admitted,
+                    live,
+                    EngineError::invalid("a started row names no execution"),
+                ));
+            };
+            let bound = (core.settings.after_restore_bound)
+                .min(deadline.saturating_duration_since(Instant::now()));
+            let hook = timeline.begin(PhaseLabel::CreateAfterRestore);
+            let ran = crate::restore::run_after_restore(core, &target, &admitted.operation, bound);
+            timeline.end_nested(hook);
+            if let Err(reason) = ran {
+                let error = crate::error::GuestNotReadySnafu { sandbox, reason }.build();
+                return Err(self.end_failed(admitted, live, error));
+            }
+        }
         // A restore that replaces its application does so under the start's environment, which
         // the replacement delivers. A boot over disks launches it once, under that environment.
-        let replaces = options.restart_application
-            && admitted.entry.record.start.kind == agentrun_node_store::StartKind::Restore
-            && brought.is_none();
+        let replaces = options.restart_application && restored;
         // A boot of a template whose start runs a command launches it once the environment is
         // delivered; the start's own environment is every sandbox's defaults beneath the
         // create's, stock's included.
@@ -1575,7 +1595,6 @@ impl<D: Driver + 'static> Engine<D> {
             execution,
             deadline: attempt.deadline(),
             cancel: attempt.cancel_flag(),
-            after_restore: checkpoint.after_restore && warm.is_none(),
             class: Some(request.class),
             limits: Some(request.limits),
             part: template_part,

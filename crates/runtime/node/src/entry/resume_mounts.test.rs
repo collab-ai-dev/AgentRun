@@ -10,7 +10,7 @@ use agentrun_node_store::NodeState;
 
 use crate::PauseRequest;
 use crate::entry::admit::admission_of;
-use crate::subsystems::{PlaneMounts, TemplateHooks};
+use crate::subsystems::{HookPoint, PlaneMounts, TemplateHooks};
 use crate::testing::{
     FakeFault, FakeLiveProvider, FakeNode, host_failure, live_mount, live_mounts, live_mounts_of,
     mounted, mutation, networked, sandbox,
@@ -202,4 +202,55 @@ fn a_cold_boot_mounts_the_volumes_before_the_application_starts() {
     assert_eq!(script.launched.len(), launched + 1);
     assert_eq!(script.mounted.len(), 1);
     assert_eq!(script.mounted_at_launch.last(), Some(&(id, 1)));
+}
+
+/// The hook opens what the application uses: it runs once that is there, in a resume and in a
+/// create from a checkpoint alike.
+#[test]
+fn the_restore_hook_runs_once_the_guest_has_its_volumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let hooks = TemplateHooks {
+        before_checkpoint: false,
+        after_restore: true,
+    };
+    let node = FakeNode::with_mounts(hooks, live_mounts(dir.path(), 4) as _);
+    let volume = |name| mounted(vec![live_mount("data", "/data", name)]);
+    let id = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(id), volume("vol-a"))
+        .unwrap();
+    let artifact = node
+        .engine()
+        .snapshot(
+            id,
+            crate::SnapshotRequest {
+                mutation: mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap()
+        .artifact_id;
+    let pause = crate::PauseRequest {
+        mutation: mutation(),
+        filesystem_only: false,
+        drop_page_cache: false,
+        hook_timeout_ms: None,
+        archived: false,
+    };
+    node.engine().pause(id, pause).unwrap();
+    let mounts_at_hook = || std::mem::take(&mut node.guest.script.lock().mounts_at_hook);
+    mounts_at_hook();
+    node.engine().resume(id, mutation()).unwrap();
+    // The mounts of the create, then those of the resume.
+    assert_eq!(mounts_at_hook(), [(HookPoint::AfterRestore, 2)]);
+
+    let child = sandbox();
+    let mut request = node.boot_request(child);
+    request.source = crate::StartSource::Checkpoint {
+        artifact_id: artifact,
+    };
+    node.engine()
+        .create_with_options(request, volume("vol-b"))
+        .unwrap();
+    assert_eq!(mounts_at_hook(), [(HookPoint::AfterRestore, 3)]);
 }
