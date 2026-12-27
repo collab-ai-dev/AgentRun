@@ -128,6 +128,7 @@ async fn a_real_store_gives_back_what_two_servers_wrote() {
 
     // Both change one file: the store's version stays, and the later one is beside it.
     let theirs = path(&two, "many/f0001").unwrap();
+    assert_eq!(read_all(&two, theirs).await, b"1");
     put(&one, many, "f0001", b"first").await;
     stored(&one, "the changes").await;
     two.write(theirs, 0, b"second").await.unwrap();
@@ -146,10 +147,7 @@ async fn a_real_store_gives_back_what_two_servers_wrote() {
     stored(&one, "the changes").await;
     let after = server(&dir, "after").await;
     let left = path(&after, "many/f0002");
-    println!(
-        "a removal of a file that another server changed since leaves it: {}",
-        left.is_ok()
-    );
+    assert!(left.is_ok(), "the store judges a removal's condition");
 
     // The bucket is as it was found.
     let many = path(&after, "many").unwrap();
