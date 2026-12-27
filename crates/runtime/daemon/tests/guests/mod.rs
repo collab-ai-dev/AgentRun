@@ -437,6 +437,8 @@ pub struct Guests {
     pub ipv6: GuestLink,
     pub tables: HubTables,
     pub rules: NfSocket,
+    /// The name of the hub's namespace.
+    pub hub: String,
     far: Arc<NetNamespace>,
     audit: PathBuf,
 }
@@ -751,6 +753,7 @@ pub fn with(
                 ipv6,
                 tables,
                 rules,
+                hub: hub_names.hub().to_string(),
                 far,
                 audit,
             };

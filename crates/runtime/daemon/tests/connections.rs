@@ -264,3 +264,114 @@ fn a_live_update_leaves_the_connection_it_allows_and_ends_the_other() {
         assert!(connected(&stack, v4).await.is_none());
     });
 }
+
+/// Writes little by little to `stream`, whose other end reads nothing, until it takes no more.
+#[cfg(target_os = "linux")]
+fn fill(stream: &std::net::TcpStream) {
+    use std::io::Write as _;
+    use std::time::{Duration, Instant};
+
+    stream.set_nodelay(true).unwrap();
+    stream.set_nonblocking(true).unwrap();
+    let mut last = Instant::now();
+    while last.elapsed() < Duration::from_millis(500) {
+        let took = { stream }.write(&[0; 700]).unwrap_or(0);
+        if took > 0 {
+            last = Instant::now();
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// What the kernel holds for each open TCP socket that `ss` finds with `options`, in bytes: its
+/// queues both ways, and what it has set aside for more.
+#[cfg(target_os = "linux")]
+fn held(options: &[&str]) -> Vec<u64> {
+    let mut ss = std::process::Command::new("ss");
+    let told = ss.args(["-tmnHO", "state", "established"]).args(options);
+    let told = String::from_utf8(told.output().unwrap().stdout).unwrap();
+    let of = |line: &str| {
+        let (_, memory) = line.split_once("skmem:(").unwrap();
+        let (memory, _) = memory.split_once(')').unwrap();
+        let fields = memory.split(',').map(|field| {
+            let digit = field.find(|c: char| c.is_ascii_digit()).unwrap();
+            let (name, number) = field.split_at(digit);
+            (name, number.parse::<u64>().unwrap())
+        });
+        let counted = fields.filter(|(name, _)| ["r", "f", "w", "bl"].contains(name));
+        counted.map(|(_, bytes)| bytes).sum()
+    };
+    told.lines().map(of).collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn connections_that_nobody_reads_take_what_a_node_counts_for_them() {
+    use std::io::{Read as _, Write as _};
+    use std::net::{SocketAddr, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use agentrun_egress::WorkerSettings;
+    use agentrun_node_config::WORKER_FLOW_KIB;
+    use guests::{FAR, OPEN, Wanted, address, with};
+
+    const FLOWS: usize = 16;
+
+    let wanted = |name| Wanted {
+        name,
+        denied: "",
+        policy: OPEN,
+    };
+    let guests = vec![wanted("full-a"), wanted("full-b")];
+    with("full", WorkerSettings::default(), guests, async |all| {
+        let [full, echo] = [7_008, 7_009].map(|port| SocketAddr::from((address(FAR[0]), port)));
+        let over = Arc::new(AtomicBool::new(false));
+        let until = Arc::clone(&over);
+        all.far_accepts(full, move |stream: TcpStream| {
+            fill(&stream);
+            while !until.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        all.far_accepts(echo, |mut stream: TcpStream| {
+            let mut said = [0; 6];
+            let _ = stream.read_exact(&mut said);
+            let _ = stream.write_all(&said);
+        });
+        let (busy, quiet) = (all.stack(0), all.stack(1));
+        let open = move || {
+            let connect = |_| TcpStream::connect_timeout(&full, Duration::from_secs(2)).unwrap();
+            let streams: Vec<TcpStream> = (0..FLOWS).map(connect).collect();
+            std::thread::scope(|scope| {
+                for stream in &streams {
+                    scope.spawn(|| fill(stream));
+                }
+            });
+            streams
+        };
+        let streams = busy.run(open).await;
+        let (guests, servers) = (held(&["-N", &all.hub]), held(&[]));
+        assert_eq!((guests.len(), servers.len()), (FLOWS, FLOWS));
+        let most = |held: &[u64]| held.iter().max().copied().unwrap();
+        let least = |held: &[u64]| held.iter().min().copied().unwrap();
+        assert!(most(&guests) + most(&servers) <= WORKER_FLOW_KIB * 1_024);
+        // They are full: what a flow takes at the worst is what was measured.
+        assert!(least(&guests).min(least(&servers)) >= 32 * 1_024);
+
+        // Another guest is served as before.
+        let asks = move || {
+            let mut stream = TcpStream::connect_timeout(&echo, Duration::from_secs(2)).ok()?;
+            stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+            let mut heard = [0; 6];
+            stream.write_all(b"quiet\n").ok()?;
+            stream.read_exact(&mut heard).ok()?;
+            Some(heard)
+        };
+        assert_eq!(quiet.run(asks).await.as_ref(), Some(b"quiet\n"));
+        over.store(true, Ordering::Relaxed);
+        drop(streams);
+    });
+}
