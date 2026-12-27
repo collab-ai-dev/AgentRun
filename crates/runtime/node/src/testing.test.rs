@@ -2853,6 +2853,8 @@ pub struct FakeNetwork {
     pub steps: Mutex<Vec<crate::subsystems::PolicyStep>>,
     /// Steps that fail; a commit listed in `lost` applies and answers a failure.
     pub fail_steps: Mutex<Vec<crate::subsystems::PolicyStep>>,
+    /// How long the worker takes to prepare a transfer.
+    pub prepares_for: Mutex<Duration>,
     /// Commits whose answer is lost after they applied.
     pub lost: std::sync::atomic::AtomicBool,
     /// Whether the evidence fails to read.
@@ -3234,7 +3236,8 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
                     .lock()
                     .insert(sandbox, evidence(&transfer.next, transfer.revision, 'c'));
             }
-            PolicyStep::Prepare | PolicyStep::Publish | PolicyStep::Settle => {}
+            PolicyStep::Prepare => std::thread::sleep(*self.prepares_for.lock()),
+            PolicyStep::Publish | PolicyStep::Settle => {}
         }
         Ok(())
     }

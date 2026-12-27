@@ -53,9 +53,6 @@ pub const SWEEP_MOST: usize = 4_096;
 /// How long a worker waits after a build failed.
 const BUILD_BACKOFF: Duration = Duration::from_millis(100);
 
-/// How long a retirement no worker confirmed is remembered.
-const UNCONFIRMED_FOR: Duration = Duration::from_secs(60);
-
 /// One slot: a TAP in the hub serving one generation.
 #[derive(Debug)]
 pub struct Slot {
@@ -85,13 +82,25 @@ pub struct Claimed {
     pub generation: SlotGeneration,
 }
 
+/// The last admission of the run that holds a slot, as far as this process knows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LastAdmission {
+    /// The run opened none.
+    None,
+    /// The run is an earlier process's, and nothing named its admission yet: a socket of it may
+    /// be open.
+    Unknown,
+    /// This one.
+    Key((u64, u32)),
+}
+
 /// A slot a sandbox's run holds.
 #[derive(Debug)]
 struct Held {
     slot: Slot,
     run: u64,
     /// The run's last admission, whose retirement frees the slot.
-    admission: Option<(u64, u32)>,
+    admission: LastAdmission,
     /// The VMMs that hold a copy of the slot's queue: each reported launched for the run (or
     /// adopted at a start) and not reported exited yet. A run has one or two.
     vmms: Vec<BackendId>,
@@ -114,7 +123,7 @@ struct Book {
     stock: SlotStock<Slot>,
     held: AHashMap<SandboxId, Held>,
     /// Admissions whose retirement was queued and no worker confirmed yet.
-    unconfirmed: AHashMap<(u64, u32), Instant>,
+    unconfirmed: AHashSet<(u64, u32)>,
     /// Released slots waiting for their admission's confirmation.
     awaiting: AHashMap<(u64, u32), ReleaseTicket>,
     /// Released slots waiting for the exit of the VMMs that hold their queue, by the sandbox and
@@ -229,7 +238,7 @@ impl SlotBook {
                 ipam,
                 stock,
                 held: AHashMap::new(),
-                unconfirmed: AHashMap::new(),
+                unconfirmed: AHashSet::new(),
                 awaiting: AHashMap::new(),
                 exiting: AHashMap::new(),
                 pool_spent: false,
@@ -476,17 +485,9 @@ impl SlotBook {
         let work = {
             let mut book = self.book.lock();
             let now = Instant::now();
-            let Book {
-                unconfirmed,
-                awaiting,
-                exiting,
-                stock,
-                ..
-            } = &mut *book;
-            unconfirmed.retain(|_, at| now.saturating_duration_since(*at) < UNCONFIRMED_FOR);
-            // A release whose confirmation never came is destroyed by the stock meanwhile.
-            awaiting.retain(|key, _| unconfirmed.contains_key(key));
-            // So is a release whose VMM's exit never came.
+            let Book { exiting, stock, .. } = &mut *book;
+            // A release whose VMM's exit, or whose admission's retirement, was not told in time
+            // is destroyed by the stock meanwhile.
             exiting.retain(|_, entry| {
                 now.saturating_duration_since(entry.at) < agentrun_net::RELEASE_READY
             });
@@ -586,7 +587,7 @@ impl SlotBook {
             Held {
                 slot,
                 run,
-                admission: None,
+                admission: LastAdmission::None,
                 vmms: Vec::new(),
                 kept: false,
             },
@@ -688,7 +689,7 @@ impl SlotBook {
             Held {
                 slot,
                 run,
-                admission: None,
+                admission: LastAdmission::None,
                 vmms: Vec::new(),
                 kept: false,
             },
@@ -699,13 +700,13 @@ impl SlotBook {
     /// The run of `sandbox` opened the admission `key` on its slot.
     pub fn opened(&self, sandbox: &SandboxId, key: (u64, u32)) {
         if let Some(held) = self.book.lock().held.get_mut(sandbox) {
-            held.admission = Some(key);
+            held.admission = LastAdmission::Key(key);
         }
     }
 
     /// The admission `key`'s retirement was queued for its egress worker.
     pub fn retiring(&self, key: (u64, u32)) {
-        self.book.lock().unconfirmed.insert(key, Instant::now());
+        self.book.lock().unconfirmed.insert(key);
     }
 
     /// An egress worker confirmed the admission `key` is retired: a released slot that waited
@@ -790,10 +791,12 @@ impl SlotBook {
             book.exiting.insert((sandbox, held.run), entry);
         }
         match held.admission {
-            Some(key) if book.unconfirmed.contains_key(&key) => {
+            LastAdmission::Key(key) if book.unconfirmed.contains(&key) => {
                 book.awaiting.insert(key, ticket);
             }
-            _ => book.stock.retired(ticket),
+            LastAdmission::Key(_) | LastAdmission::None => book.stock.retired(ticket),
+            // Nobody can say that it is over: the stock destroys the slot at the release bound.
+            LastAdmission::Unknown => {}
         }
     }
 
@@ -966,7 +969,7 @@ impl SlotBook {
                         Held {
                             slot,
                             run,
-                            admission: None,
+                            admission: LastAdmission::Unknown,
                             vmms: Vec::new(),
                             kept: false,
                         },

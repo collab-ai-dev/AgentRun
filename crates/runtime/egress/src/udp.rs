@@ -20,6 +20,7 @@ use ahash::AHashMap;
 use parking_lot::Mutex;
 use tokio::io::Interest;
 use tokio::sync::mpsc;
+use tokio_util::task::TaskTracker;
 
 use crate::admission::Admission;
 use crate::audit::AuditLog;
@@ -76,6 +77,7 @@ impl Scratch {
 /// What forwards a session's ICMP errors to the guest: the raw socket made at the first.
 struct Errors {
     hub: Arc<OwnedFd>,
+    tasks: TaskTracker,
     mark: u32,
     socket: Option<OwnedFd>,
 }
@@ -96,11 +98,10 @@ impl Errors {
             if self.socket.is_none() {
                 let hub = Arc::clone(&self.hub);
                 let (source, mark) = (tuple.destination.ip(), self.mark);
-                match tokio::task::spawn_blocking(move || {
-                    sys::icmp_socket_in_hub(&hub, source, mark)
-                })
-                .await
-                {
+                let made = self
+                    .tasks
+                    .spawn_blocking(move || sys::icmp_socket_in_hub(&hub, source, mark));
+                match made.await {
                     Ok(Ok(socket)) => self.socket = Some(socket),
                     Ok(Err(error)) => {
                         tracing::debug!(%error, "a guest UDP session has no ICMP socket");
@@ -373,7 +374,7 @@ pub(crate) async fn serve(socket: std::net::UdpSocket, shared: Shared) {
             };
             let reply = replies.of(tuple.destination, admission.identity.mark);
             let shared = Arc::clone(&shared);
-            tokio::spawn(async move {
+            bound.tasks.spawn(async move {
                 answer(&shared, admission, tuple, &bytes, &reply).await;
                 drop(place);
             });
@@ -392,7 +393,7 @@ pub(crate) async fn serve(socket: std::net::UdpSocket, shared: Shared) {
                     }
                 };
                 let mailbox = sessions.open(tuple, first);
-                tokio::spawn(session(
+                bound.tasks.spawn(session(
                     Arc::clone(&shared),
                     admission,
                     tuple,
@@ -474,9 +475,10 @@ async fn reply_socket(
     source: SocketAddr,
 ) -> std::io::Result<(tokio::net::UdpSocket, LiveFlowGuard)> {
     let (hub, mark) = (Arc::clone(&shared.hub), admission.identity.mark);
-    let socket =
-        tokio::task::spawn_blocking(move || sys::reply_socket_in_hub(&hub, source, mark)).await;
-    let socket = socket.map_err(std::io::Error::other)??;
+    let socket = admission
+        .tasks
+        .spawn_blocking(move || sys::reply_socket_in_hub(&hub, source, mark));
+    let socket = socket.await.map_err(std::io::Error::other)??;
     let socket = tokio::net::UdpSocket::from_std(socket)?;
     let live = admission
         .sockets
@@ -566,6 +568,7 @@ async fn session(
     let idle = Duration::from_secs(shared.settings.udp_idle_secs.max(1));
     let mut errors = Errors {
         hub: Arc::clone(&shared.hub),
+        tasks: admission.tasks.clone(),
         mark,
         socket: None,
     };

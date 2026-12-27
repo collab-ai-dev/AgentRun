@@ -135,26 +135,30 @@ The control process dials `<run_dir>/net/net.sock` for ingress, and one private 
 replaces the older one; messages buffered on the older one are dropped. **Routes never wait behind egress**: the network
 process applies `Route`, `Unroute`, `Usage` and `Resumed` as it reads them; every other message (admissions, retirements,
 policy changes) goes into one ordered queue per connection, at most 4,096 deep, because an admission enters
-the hub to bind its sockets, and a route held behind it would answer an exec of a started sandbox as not here. A retirement
-shuts the admission's listeners down before it is answered, so the slot's next `Admit` binds the same addresses at once: a bind
-that is refused would leave its guest without a network.
+the hub to bind its sockets, and a route held behind it would answer an exec of a started sandbox as not here.
+
+**A `Retired` is a proof, not a receipt.** It is written once the admission's listeners, flows, datagram sockets and dials ended
+and their sockets closed; the worker reads and answers everything else meanwhile, and one that takes longer than 5 s is logged and
+waited for. An `Admit` at the addresses or under the key of an admission that still ends waits for that end, so its bind is not
+refused, which would leave its guest without a network. A retirement asked for again is answered at the same moment, once for each
+connection that asked. One of an admission the worker does not serve and that has not ended lately is answered at once.
 
 | Direction | Message | Meaning |
 |---|---|---|
 | To net | `Inspect` | Read process identity, worker identity and admission ownership on a separate connection; changes nothing |
-| From net | `Inventory` | The answer to an inspection, with prepared policy-transfer aliases; then the inspection connection closes |
-| To net | `State` | All routes, the permitted admissions and the retiring ones; the first message of a management connection |
+| From net | `Inventory` | The answer to an inspection. An admission with a prepared policy transfer is listed under both keys, its own and the replacement's; then the inspection connection closes |
+| To net | `State` | All routes, the permitted admissions and the retiring ones; the first message of a management connection. A run is served on where it or its prepared replacement is permitted; a prepared transfer whose replacement is not permitted is given up |
 | To net | `Route`, `Unroute` | One row's route changed or went away |
 | To net | `Admit` | Serve one admission on one slot: its TAP, its generation's listeners and their addresses, the ports of its live mounts, its export table, and the TAP's counters as the control process read them just before it sent the message, which become the usage baseline of an admission the worker does not serve yet; carries exactly one descriptor, the hub |
 | To net | `ExportImage` | One toolkit image an admission's export server reads, by digest and length; carries the image opened read-only; sent before the `Admit` or `ExportAdd` that names it |
 | To net | `ExportAdd` / from net `ExportAdded` | Add entries to a served admission's export table; whether it took them |
 | To net | `Retire` | Stop serving one admission |
 | To net | `PolicyContent`, `PolicyBinding`, `ForgetPolicyContent` | Prepare shared content and compositions, or release temporary preparation pins |
-| To net | `PolicyTransfer` / from net `PolicyTransferAck` | Prepare owned sockets, publish the replacement, or close a transfer; the receipt is scoped to the connection, operation and admission pair |
+| To net | `PolicyTransfer` / from net `PolicyTransferAck` | Prepare owned sockets, publish the replacement, or close a transfer; the receipt is scoped to the connection, operation and admission pair. Listeners take the replacement's mark first: where one does not, nothing changed and the step is refused. A close of another operation than the prepared one changes nothing. An `Admit` of exactly the prepared replacement publishes it, and one of the admission that stands gives the transfer up |
 | From net | `Beat` | Every second: status and session activity. An egress worker beats from the first `State` of a connection on, with its status alone; its connection is ended after 5 s without a frame |
 | From net | `Resume` / to net `Resumed` | Resume a paused sandbox a request came for; the outcome |
 | From net | `Admitted`, `AdmitRefused` | Whether an admission's listeners are bound and its export server serves |
-| From net | `Retired` | No socket of the admission is left in the hub |
+| From net | `Retired` | No socket of the admission is left, in the hub or towards its upstreams |
 | From net | `SdkClosed` | Nothing is left in flight on a closed SDK route |
 | From net | `HandedOver` | A process that took over the listeners serves from here on: the control process dials it at once, and keeps this connection until this process drained, for its wakes and its beats |
 | From net | `Refused` | This connection is refused, with a reason |

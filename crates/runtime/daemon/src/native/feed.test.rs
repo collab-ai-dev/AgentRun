@@ -552,6 +552,28 @@ fn a_retirement_no_group_holds_is_confirmed_at_once_and_an_unplaced_admission_is
     assert_eq!(setup.supervisor.executions_of(&setup.group).len(), 1);
 }
 
+#[test]
+fn a_retirement_asked_for_twice_waits_for_its_worker_still() {
+    let setup = setup();
+    setup.plane.admit(&admission(0x8000_0001)).unwrap();
+    for _ in 0..2 {
+        setup.plane.retire(sandbox(), 4, 0x8000_0001).unwrap();
+        assert!(setup.retired.lock().is_empty());
+        assert_eq!(setup.supervisor.executions_of(&setup.group).len(), 1);
+    }
+    let (stop, thread) = worker(
+        &management_socket(&setup.run_dir, &setup.group),
+        Binds::default(),
+    );
+    wait("its worker confirms it", || {
+        setup.feeds.maintain();
+        setup.retired.lock().contains(&(4, 0x8000_0001))
+    });
+    assert!(setup.supervisor.executions_of(&setup.group).is_empty());
+    stop.cancel();
+    thread.join().unwrap();
+}
+
 /// The execution of [`admission`].
 fn execution() -> ExecutionKey {
     ExecutionKey {
@@ -838,6 +860,68 @@ fn a_worker_heard_late_loses_nothing_it_serves() {
     thread.join().unwrap();
 }
 
+/// A run that ended as its node started again, before its worker was heard: the sockets of its
+/// admission are gone once every worker that may hold them says so.
+#[test]
+fn what_a_silent_worker_may_serve_is_retired_once_it_is_heard() {
+    let dir = tempfile::Builder::new()
+        .prefix("fd")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let first = process(dir.path(), false);
+    first.feeds.attach(Arc::clone(&first.supervisor));
+    first.feeds.settle();
+    let group = first.feeds.assign(SERVED, execution()).unwrap();
+    let groups = first.supervisor.groups();
+    let other = groups.iter().map(|g| g.0).find(|id| *id != group).unwrap();
+    let served_by = |group: Uuid, binder: &Tracked| {
+        worker_as(
+            &management_socket(&dir.path().join("run"), &group),
+            binder.clone(),
+            group.as_bytes().to_vec(),
+        )
+    };
+    let (binder, idle) = (Tracked::default(), Tracked::default());
+    let one = served_by(group, &binder);
+    let mut served = admission(SERVED.1);
+    served.group = Some(group);
+    first.plane.admit(&served).unwrap();
+    wait("it is bound", || binder.bound.lock().len() == 1);
+    first.plane.route_admissions(Arc::new(NoLink));
+    drop(first);
+
+    let again = process_that(dir.path(), |supervisor| {
+        supervisor.recover();
+        assert_eq!(supervisor.verify(&|_| false).silent, 2);
+    });
+    again.feeds.attach(Arc::clone(&again.supervisor));
+    for _ in 0..2 {
+        again.plane.retire(sandbox(), SERVED.0, SERVED.1).unwrap();
+        assert!(again.retired.lock().is_empty(), "no worker was asked");
+    }
+    again.feeds.settle();
+    wait("its worker closed it", || {
+        again.feeds.maintain();
+        binder.closed.lock().contains(&SERVED.1)
+    });
+    // The other worker may hold it as well, for all this process knows. Those that this process
+    // prepared since hold nothing.
+    assert!(again.supervisor.groups().len() > 2);
+    assert!(again.retired.lock().is_empty());
+    let two = served_by(other, &idle);
+    wait("the last worker says that it holds nothing of it", || {
+        again.feeds.maintain();
+        again.retired.lock().contains(&SERVED)
+    });
+    // Every worker was heard now: one that nobody serves is gone at once.
+    again.plane.retire(sandbox(), 4, 0x8000_0009).unwrap();
+    assert!(again.retired.lock().contains(&(4, 0x8000_0009)));
+    for (stop, thread) in [one, two] {
+        stop.cancel();
+        thread.join().unwrap();
+    }
+}
+
 /// A worker that is slow as its node starts again may serve what it served: its executions are
 /// placed in its group, and in no other.
 #[test]
@@ -992,6 +1076,26 @@ fn a_transfer_waits_for_its_workers_acknowledgement_and_moves_the_execution_s_pl
             .transfer(&previous, &next, phase, &[3; 16], deadline())
             .unwrap();
     }
+    // The worker of one that is given up and not acknowledged is dialled anew.
+    let connection = || {
+        let state = setup.feeds.state.lock();
+        let feed = &state.feeds[&setup.group];
+        feed.connection.as_ref().map(|connection| connection.id)
+    };
+    let before = connection();
+    assert!(before.is_some());
+    setup.feeds.restate((4, 0x8000_0001));
+    assert!(connection().is_some_and(|now| Some(now) != before));
+    setup
+        .feeds
+        .transfer(
+            &previous,
+            &next,
+            wire::PolicyTransferPhase::Publish,
+            &[3; 16],
+            deadline(),
+        )
+        .unwrap();
     setup.feeds.transferred((4, 0x8000_0001), (4, 0x8000_0002));
     // The replacement is served by the listeners of the admission it replaced.
     setup
@@ -1335,7 +1439,11 @@ fn a_restart_takes_each_admission_back_in_its_group_and_cuts_nothing_before_reco
     wait("the admission nothing holds is retired", || {
         binder(full).closed.lock().contains(&0x8000_0001)
     });
-    assert!(supervisor.executions_of(&full).is_empty());
+    // Its place is free once its worker says that it is gone, and not before.
+    wait("its place is free", || {
+        supervisor.executions_of(&full).is_empty()
+    });
+    assert!(retired.lock().contains(&(4, 0x8000_0001)));
     assert_eq!(supervisor.executions_of(&other), vec![execution(2)]);
     assert!(binder(other).closed.lock().is_empty());
     for (stop, thread) in workers {

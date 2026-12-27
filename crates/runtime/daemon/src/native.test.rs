@@ -581,6 +581,9 @@ fn a_refused_bind_or_gate_fails_the_open_and_a_refused_cut_fails_the_retirement(
     // A refused cut fails the retirement.
     node.kernel.state.lock().fail_hub = Some("an admission's hub gates");
     assert!(node.native.retire(sandbox(), 1, 0x8000_0001).is_err());
+    // The host's gate is cut all the same.
+    assert_eq!(hub_open(&node), vec![0x8000_0001]);
+    assert!(open_marks(&node).is_empty());
 }
 
 #[test]
@@ -988,6 +991,53 @@ fn a_worker_step_with_no_connected_feed_fails_and_a_close_cuts_both_marks() {
     );
     // Both admissions are retiring until their worker confirms.
     assert!(node.net.admissions().is_empty());
+}
+
+#[test]
+fn a_close_that_one_namespace_refuses_cuts_the_other_and_retires_both_admissions() {
+    use agentrun_node::subsystems::PolicyStep;
+    let close = "a live update's close";
+    for (hub, root) in [(Some(close), None), (None, Some(close))] {
+        let (node, first) = admitted();
+        let transfer = transfer(&first, 2);
+        let step = |step| node.native.policy_step(sandbox(), &transfer, step);
+        step(PolicyStep::Stage).unwrap();
+        step(PolicyStep::Commit).unwrap();
+        {
+            let mut state = node.kernel.state.lock();
+            (state.fail_hub, state.fail_root) = (hub, root);
+        }
+        assert!(step(PolicyStep::Close).is_err());
+        // Whichever refused, the host passes neither mark.
+        assert!(open_marks(&node).is_empty());
+        assert_eq!(hub_open(&node).is_empty(), hub.is_none());
+        assert!(node.net.admissions().is_empty());
+        // The close is asked again until both hold it.
+        {
+            let mut state = node.kernel.state.lock();
+            (state.fail_hub, state.fail_root) = (None, None);
+        }
+        step(PolicyStep::Close).unwrap();
+        assert!(hub_open(&node).is_empty());
+        let evidence = node.native.policy_evidence(sandbox()).unwrap().unwrap();
+        assert_eq!(evidence.phase, 'c');
+    }
+}
+
+#[test]
+fn an_abandon_the_hub_refuses_cuts_the_replacement_on_the_host_all_the_same() {
+    use agentrun_node::subsystems::PolicyStep;
+    let (node, first) = admitted();
+    let transfer = transfer(&first, 2);
+    let step = |step| node.native.policy_step(sandbox(), &transfer, step);
+    step(PolicyStep::Stage).unwrap();
+    step(PolicyStep::Commit).unwrap();
+    assert_eq!(open_marks(&node), vec![0x8000_0002]);
+    node.kernel.state.lock().fail_hub = Some("a live update's hub gate");
+    assert!(step(PolicyStep::Abandon).is_err());
+    assert!(!open_marks(&node).contains(&0x8000_0002));
+    let evidence = node.native.policy_evidence(sandbox()).unwrap().unwrap();
+    assert_eq!((evidence.phase, evidence.mark), ('a', 0x8000_0001));
 }
 
 #[test]

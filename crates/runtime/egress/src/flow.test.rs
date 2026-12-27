@@ -775,7 +775,7 @@ async fn a_forward_proves_the_node_among_the_live_sockets() {
         "",
     );
     let tag = |_: &std::os::fd::OwnedFd, _: u32| -> io::Result<()> { Ok(()) };
-    let outcome = admission.sockets.prepare(9, 10, &nothing, &tag);
+    let outcome = admission.sockets.prepare(9, 10, &nothing, &tag).unwrap();
     assert_eq!(outcome.kept, 1);
     guest.shutdown().await.unwrap();
     assert!(matches!(flow.await.unwrap(), FlowEnd::Relayed { .. }));

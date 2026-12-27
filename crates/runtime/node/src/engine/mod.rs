@@ -261,6 +261,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) phase: Mutex<Phase>,
     /// The resumes and rollbacks a restart found half done, not finished yet.
     pub(crate) unfinished: Mutex<Vec<crate::recovery::finish::Unfinished>>,
+    /// The running sandboxes whose network is owed something.
+    pub(crate) network_mends: crate::entry::network_mend::NetworkMends,
     /// Whether this process's recovery ended, which alone leaves such work.
     pub(crate) recovered: AtomicBool,
     pub(crate) alive: AtomicBool,
@@ -514,6 +516,7 @@ impl<D: Driver + 'static> Engine<D> {
             unrecorded_at_start: Mutex::new(entries),
             phase: Mutex::new(Phase::Inventory),
             unfinished: Mutex::new(Vec::new()),
+            network_mends: crate::entry::network_mend::NetworkMends::default(),
             recovered: AtomicBool::new(false),
             alive: AtomicBool::new(true),
             cpu_templates,

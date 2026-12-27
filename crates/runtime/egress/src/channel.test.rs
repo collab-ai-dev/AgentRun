@@ -62,12 +62,11 @@ async fn descriptors_pair_with_their_frames_by_order() {
     send_with(&control, &bytes, &[&files[0], &files[1]]);
 
     let mut reader = FrameReader::default();
-    let served = ServedAdmissions::new();
     let mut session = ServerSession::new();
-    let first = reader.read(&worker, &mut session, &served).await.unwrap();
-    assert!(matches!(first, Delivery::State { .. }));
+    let first = reader.read(&worker, &mut session).await.unwrap();
+    assert!(matches!(first, Delivery::State(_)));
     for _ in 0..2 {
-        let queued = reader.read(&worker, &mut session, &served).await.unwrap();
+        let queued = reader.read(&worker, &mut session).await.unwrap();
         assert!(matches!(queued, Delivery::Queued));
     }
     let second = session.next_ordered().unwrap();
@@ -92,11 +91,10 @@ async fn a_descriptor_frame_without_its_descriptor_breaks_the_rule() {
     bytes.extend_from_slice(&frame(wire::to_net::Message::Admit(admit(1))));
     send_with(&control, &bytes, &[]);
     let mut reader = FrameReader::default();
-    let served = ServedAdmissions::new();
     let mut session = ServerSession::new();
-    let state = reader.read(&worker, &mut session, &served).await.unwrap();
-    assert!(matches!(state, Delivery::State { .. }));
-    let admit = reader.read(&worker, &mut session, &served).await.unwrap();
+    let state = reader.read(&worker, &mut session).await.unwrap();
+    assert!(matches!(state, Delivery::State(_)));
+    let admit = reader.read(&worker, &mut session).await.unwrap();
     assert!(
         matches!(admit, Delivery::End(SessionEnd::Refused(_))),
         "{admit:?}"
@@ -113,11 +111,10 @@ async fn too_many_unclaimed_descriptors_end_the_connection() {
         send_with(&control, &retire, &refs);
     }
     let mut reader = FrameReader::default();
-    let served = ServedAdmissions::new();
     let mut session = ServerSession::new();
     let mut ended = false;
     for _ in 0..5 {
-        if reader.read(&worker, &mut session, &served).await.is_err() {
+        if reader.read(&worker, &mut session).await.is_err() {
             ended = true;
             break;
         }
@@ -134,9 +131,8 @@ async fn an_unknown_change_or_another_major_ends_the_connection() {
     })
     .unwrap();
     send_with(&control, &unknown, &[]);
-    let served = ServedAdmissions::new();
     let delivery = FrameReader::default()
-        .read(&worker, &mut ServerSession::new(), &served)
+        .read(&worker, &mut ServerSession::new())
         .await
         .unwrap();
     assert!(matches!(delivery, Delivery::End(SessionEnd::Unknown)));
@@ -149,7 +145,7 @@ async fn an_unknown_change_or_another_major_ends_the_connection() {
     .unwrap();
     send_with(&control, &other, &[]);
     let delivery = FrameReader::default()
-        .read(&worker, &mut ServerSession::new(), &served)
+        .read(&worker, &mut ServerSession::new())
         .await
         .unwrap();
     assert!(matches!(
@@ -226,6 +222,56 @@ async fn a_served_connection_beats_from_its_first_state_on() {
     }
     assert!(beats[0] < BEAT_EVERY / 2, "the first at once: {beats:?}");
     assert!(beats[1] > BEAT_EVERY / 2, "{beats:?}");
+    drop(control);
+    serving.await.unwrap().unwrap_err();
+}
+
+#[tokio::test]
+async fn a_retirement_is_confirmed_when_it_is_over_and_holds_nothing_up() {
+    let (control, theirs) = pair();
+    let mut worker = idle_worker();
+    let hub = tempfile::tempfile().unwrap();
+    worker.apply(wire::to_net::Message::Admit(admit(3)), Some(hub.into()), 0);
+    let key = crate::AdmissionKey {
+        epoch: "e1".into(),
+        mark: 3,
+    };
+    let tasks = worker.admission(&key).unwrap().tasks.clone();
+    let (end, ended) = tokio::sync::oneshot::channel::<()>();
+    tasks.spawn(ended);
+    let serving =
+        tokio::spawn(async move { serve_management(theirs, &mut worker, None, || 0).await });
+    control.set_nonblocking(true).unwrap();
+    let mut control = UnixStream::from_std(control).unwrap();
+    use tokio::io::AsyncWriteExt as _;
+    // Not among the permitted ones, and stated as retiring.
+    let state = wire::to_net::Message::State(wire::State {
+        retiring: vec![key.to_wire()],
+        ..Default::default()
+    });
+    control.write_all(&frame(state)).await.unwrap();
+    let usage = wire::to_net::Message::Usage(wire::UsageAsk {
+        ask: 9,
+        ..Default::default()
+    });
+    control.write_all(&frame(usage)).await.unwrap();
+    loop {
+        match said(&mut control).await.0 {
+            wire::from_net::Message::Usage(answer) => break assert_eq!(answer.ask, 9),
+            wire::from_net::Message::Beat(_) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    end.send(()).unwrap();
+    loop {
+        match said(&mut control).await.0 {
+            wire::from_net::Message::Retired(retired) => {
+                break assert_eq!(retired.key, Some(key.to_wire()));
+            }
+            wire::from_net::Message::Beat(_) => {}
+            other => panic!("{other:?}"),
+        }
+    }
     drop(control);
     serving.await.unwrap().unwrap_err();
 }

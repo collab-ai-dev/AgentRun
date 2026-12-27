@@ -18,14 +18,17 @@
 //!    the new digest at the new revision, `applied`, with the operation's outcome.
 //!
 //! An update the kernel did not commit is abandoned: the replacement's mark is cut, the worker
-//! closes the transfer and the binding that stood stays, its evidence written again. A transfer
-//! that fails after the commit closes both marks (`closed`); a close the kernel refuses leaves
-//! the binding `closing`, and the next update finishes the close before anything else. An update
-//! of a closed binding is a repair: a fresh admission under the new digest. An update to the
-//! digest that stands moves the revision alone.
+//! closes the transfer and the binding that stood stays, its evidence written again. So is one
+//! whose preparation left too little of its budget for the publication ([`PUBLISH_RESERVE`]). A
+//! transfer that fails after the commit closes both marks (`closed`); a close the kernel refuses
+//! leaves the binding `closing`, and the node closes it again until it is closed, before the next
+//! update at the latest. An update of a closed binding is a repair: a fresh admission under the
+//! new digest. An update to the digest that stands moves the revision alone.
 //!
 //! Recovery reads the kernel's evidence of an update a crash interrupted: a proven commit wins
-//! over the older local records; anything else is abandoned, and the replacement never opens.
+//! over the older local records; anything else is abandoned, and the replacement never opens. A
+//! commit whose publication nobody saw stays `transferring` until the worker serves the
+//! replacement: no restart gives up what the kernel enforces.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -52,6 +55,11 @@ use crate::subsystems::{EgressAdmission, PolicyStep, PolicyTransfer};
 
 /// The most live updates that prepare at once across the node.
 pub const MAX_PREPARATIONS: usize = 32;
+
+/// What the preparation leaves of an update's budget at least, for the publication: this, or a
+/// quarter of the budget where that is less. A commit with no time left for it would end in a
+/// closed network, where the binding that stood can stay.
+pub const PUBLISH_RESERVE: Duration = Duration::from_secs(1);
 
 /// The longest budget an update takes.
 pub const MAX_BUDGET: Duration = Duration::from_secs(30);
@@ -228,6 +236,9 @@ pub(crate) fn view_of<D: Driver + 'static>(
             BindingPhase::Transferring => {
                 view.desired_revision = update.desired_revision;
                 view.prepared_revision = Some(update.desired_revision);
+                // After a restart the row may record the revision already.
+                view.last_applied_revision =
+                    revision.min(update.desired_revision.saturating_sub(1));
                 // The kernel enforces the new revision once the commit stood.
                 view.active_revision = Some(update.desired_revision);
                 view.active_digest = Some(update.digest);
@@ -503,6 +514,7 @@ impl<D: Driver + 'static> Engine<D> {
         let core = &self.core;
         let operation = mutation.operation_id;
         let sandbox = entry.sandbox_id;
+        let budget = deadline.saturating_duration_since(Instant::now());
         let Some(_preparation) = Preparation::take() else {
             return Err(EngineError::Recorded {
                 operation,
@@ -576,6 +588,14 @@ impl<D: Driver + 'static> Engine<D> {
                 format!("the worker's preparation: {error}"),
             ));
         }
+        if deadline.saturating_duration_since(Instant::now()) < PUBLISH_RESERVE.min(budget / 4) {
+            return Err(self.abandon(
+                &entry,
+                &draft,
+                &transfer,
+                "the worker's preparation left too little time for its publication".to_owned(),
+            ));
+        }
         if let Err(error) = step(PolicyStep::Commit) {
             // A lost or refused answer is read back: a lost acknowledgement is never a rollback.
             match core.network.policy_evidence(sandbox) {
@@ -615,7 +635,7 @@ impl<D: Driver + 'static> Engine<D> {
             ));
         }
         crate::kp::kp_np3(&operation);
-        let view = self.applied(&entry, &draft, &transfer)?;
+        let view = self.committed(&entry, &draft, &transfer, BindingPhase::Applied)?;
         if let Err(error) = step(PolicyStep::Settle) {
             // A start removes the holds a process left.
             tracing::warn!(%sandbox, %error, "an update's hold was not released");
@@ -623,12 +643,14 @@ impl<D: Driver + 'static> Engine<D> {
         Ok(view)
     }
 
-    /// Records the transfer applied: the new digest at its revision, and the outcome.
-    fn applied(
+    /// Records the transfer the kernel committed: the new digest at its revision, where it
+    /// stands, and the outcome.
+    fn committed(
         &self,
         entry: &SandboxEntry,
         draft: &agentrun_node_store::OperationDraft,
         transfer: &PolicyTransfer,
+        phase: BindingPhase,
     ) -> Result<BindingView> {
         let core = &self.core;
         let network = settled(
@@ -636,7 +658,7 @@ impl<D: Driver + 'static> Engine<D> {
             stated_of(entry, &transfer.next.policy_digest),
             transfer.revision,
             draft.operation_id,
-            BindingPhase::Applied,
+            phase,
             None,
         );
         let mut view_entry = entry.clone();
@@ -702,17 +724,18 @@ impl<D: Driver + 'static> Engine<D> {
         let core = &self.core;
         let sandbox = entry.sandbox_id;
         let operation = draft.operation_id;
-        let (phase, admission_phase) =
-            match core
-                .network
-                .policy_step(sandbox, transfer, PolicyStep::Close)
-            {
-                Ok(()) => (BindingPhase::Closed, AdmissionPhase::Retired),
-                Err(error) => {
-                    tracing::warn!(%sandbox, %error, "a failed transfer's close was refused");
-                    (BindingPhase::Closing, AdmissionPhase::Closing)
-                }
-            };
+        let (phase, admission_phase) = match core.network.policy_step(
+            sandbox,
+            transfer,
+            PolicyStep::Close,
+        ) {
+            Ok(()) => (BindingPhase::Closed, AdmissionPhase::Retired),
+            Err(error) => {
+                tracing::warn!(%sandbox, %error, "a failed transfer's close was refused: it is tried again");
+                core.network_mends.owe(sandbox);
+                (BindingPhase::Closing, AdmissionPhase::Closing)
+            }
+        };
         if let Err(error) = record_admission(core, &operation, &transfer.next, admission_phase) {
             return error;
         }
@@ -744,8 +767,10 @@ impl<D: Driver + 'static> Engine<D> {
         refused(operation, message)
     }
 
-    /// Finishes a close the kernel refused before: answers the row once it is `closed`.
-    fn finish_close(
+    /// Finishes a close the kernel refused before: answers the row once it is `closed`. Where the
+    /// run stopped and was resumed since, neither mark of the update is its own any more, and
+    /// the binding stands as recorded.
+    pub(crate) fn finish_close(
         &self,
         entry: &SandboxEntry,
         network: &NetworkSection,
@@ -761,11 +786,18 @@ impl<D: Driver + 'static> Engine<D> {
             .operation(&sandbox, &operation)?
             .ok_or_else(|| EngineError::invalid("a closing binding's operation is gone"))?;
         let request = OperationRequest::of(&journaled)?;
-        let Some((_, standing)) = standing(core, &sandbox)? else {
+        let Some((phase, standing)) = standing(core, &sandbox)? else {
             return Err(EngineError::invalid("a closing binding names no admission"));
         };
         let transfer = transfer_of(entry, operation, &request, &standing, deadline)
             .ok_or_else(|| EngineError::invalid("a closing binding's operation is no update"))?;
+        if phase == AdmissionPhase::Open
+            && ![&transfer.previous, &transfer.next]
+                .into_iter()
+                .any(|named| (named.epoch, named.mark) == (standing.epoch, standing.mark))
+        {
+            return self.stands(entry, network);
+        }
         if let Err(error) = core
             .network
             .policy_step(sandbox, &transfer, PolicyStep::Close)
@@ -781,6 +813,24 @@ impl<D: Driver + 'static> Engine<D> {
             update.phase = BindingPhase::Closed;
         }
         commit_section(core, &operation, entry, &closed, &[])
+    }
+
+    /// Records that the binding the row names stands: its worker serves it, or a resume opened
+    /// it again after a failed update had closed it.
+    pub(crate) fn stands(
+        &self,
+        entry: &SandboxEntry,
+        network: &NetworkSection,
+    ) -> Result<std::sync::Arc<SandboxEntry>> {
+        let mut stands = network.clone();
+        if let Some(update) = stands.update.as_mut() {
+            update.phase = BindingPhase::Applied;
+            update.failure = update.failure.is_some().then(|| {
+                "the network policy update did not apply; the binding that stood stands again"
+                    .to_owned()
+            });
+        }
+        commit_section(&self.core, &OperationId::new_create(), entry, &stands, &[])
     }
 
     /// Settles an update a crash interrupted, by the kernel's evidence: a proven commit wins
@@ -826,8 +876,10 @@ impl<D: Driver + 'static> Engine<D> {
                 None
             });
         if committed(evidence.as_ref(), &transfer) {
+            // The worker may serve the one that stood still: it is stated the replacement, and
+            // says when it serves it.
             record_admission(core, &operation, &transfer.next, AdmissionPhase::Open)?;
-            self.applied(entry, &draft, &transfer)?;
+            self.committed(entry, &draft, &transfer, BindingPhase::Transferring)?;
             return Ok(());
         }
         if evidence.as_ref().is_some_and(|evidence| {

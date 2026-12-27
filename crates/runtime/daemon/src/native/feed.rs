@@ -195,6 +195,13 @@ struct Retiring {
     since: Instant,
 }
 
+/// An admission to retire that nothing here knows the group of.
+struct Owed {
+    /// The groups whose worker may serve it, and did not say yet that it does not.
+    by: AHashSet<Uuid>,
+    since: Instant,
+}
+
 /// The feed of one group.
 struct Feed {
     socket: PathBuf,
@@ -262,6 +269,12 @@ struct FeedState {
     retiring: AHashMap<Key, Retiring>,
     /// The groups taken back whose worker did not say what it serves, until recovery ended.
     unasked: AHashSet<Uuid>,
+    /// The groups an earlier process prepared, until their worker was first heard: it may serve
+    /// what nothing here names.
+    unheard: AHashSet<Uuid>,
+    /// Admissions to retire that no group is known to serve, by the unheard groups whose worker
+    /// may: each is asked, and the last answer confirms the retirement.
+    owed: AHashMap<Key, Owed>,
     /// Admissions of the plane that no worker serves, offered again as they fall due.
     unserved: AHashMap<Key, Unserved>,
     feeds: AHashMap<Uuid, Feed>,
@@ -544,8 +557,13 @@ impl EgressFeeds {
     fn adopt(&self, supervisor: &EgressSupervisor) {
         let mut workers = 0usize;
         let mut adopted = 0usize;
-        let groups = supervisor.groups();
-        self.state.lock().unasked = groups.into_iter().map(|(group, ..)| group).collect();
+        let groups: AHashSet<Uuid> = supervisor.groups().iter().map(|(id, ..)| *id).collect();
+        {
+            let mut state = self.state.lock();
+            state.unasked = groups;
+            // A group this process prepared serves nothing yet.
+            state.unheard = supervisor.taken_back().into_iter().collect();
+        }
         for some in supervisor.ready_groups().chunks(ASKED_AT_ONCE) {
             let inventories: Vec<Option<wire::Inventory>> = std::thread::scope(|scope| {
                 let asked: Vec<_> = some
@@ -572,6 +590,7 @@ impl EgressFeeds {
                 };
                 workers += 1;
                 state.unasked.remove(&group.id);
+                state.unheard.remove(&group.id);
                 for held in &inventory.admissions {
                     let (Some(key), Ok(sandbox)) = (
                         held.key.as_ref().and_then(key_of),
@@ -602,8 +621,8 @@ impl EgressFeeds {
     }
 
     /// Recovery has restated every admission the node holds: an admission a worker still
-    /// serves beyond them is none of the node's. Its place is freed, and its worker is stated
-    /// its admissions again, which retires the rest. Answers the admissions let go.
+    /// serves beyond them is none of the node's, and its worker is told to retire it. Its place
+    /// is free once that is confirmed. Answers the admissions let go.
     pub fn settle(&self) -> usize {
         let Some(supervisor) = self.supervisor.get() else {
             return 0;
@@ -611,11 +630,13 @@ impl EgressFeeds {
         let left = {
             let mut state = self.state.lock();
             state.unasked.clear();
-            let left: Vec<Placed> = state.adopted.drain().map(|(_, placed)| placed).collect();
-            for gone in &left {
-                self.vacated(&state, &gone.execution);
-            }
-            let groups: AHashSet<Uuid> = left.iter().map(|gone| gone.group).collect();
+            let since = Instant::now();
+            let left: Vec<(Key, Placed)> = state.adopted.drain().collect();
+            let groups: AHashSet<Uuid> = left.iter().map(|(_, gone)| gone.group).collect();
+            let leaving = left.iter().copied();
+            state
+                .retiring
+                .extend(leaving.map(|(key, placed)| (key, Retiring { placed, since })));
             for group in groups {
                 let frame = Self::state_frame(&state, group);
                 let feed = self.feed(&mut state, group);
@@ -636,18 +657,23 @@ impl EgressFeeds {
     }
 
     /// The `State` of group `group`: the admissions placed in it and the ones taken back with
-    /// it, and the ones it is retiring.
+    /// it, and the ones it is retiring or may have to.
     fn state_frame(state: &FeedState, group: Uuid) -> std::io::Result<Outgoing> {
         let of_group = |(key, placed): (&Key, &Placed)| -> Option<wire::AdmissionKey> {
             (placed.group == group).then(|| wire_key(*key))
         };
         let served = state.placed.iter().chain(&state.adopted);
         let retiring = state.retiring.iter();
+        let owed = state
+            .owed
+            .iter()
+            .filter(|(_, owed)| owed.by.contains(&group));
         let message = wire::to_net::Message::State(wire::State {
             routes: Vec::new(),
             admissions: served.filter_map(of_group).collect(),
             retiring: retiring
                 .filter_map(|(key, retiring)| of_group((key, &retiring.placed)))
+                .chain(owed.map(|(key, _)| wire_key(*key)))
                 .collect(),
         });
         encode_frame(&envelope(message))
@@ -857,6 +883,19 @@ impl EgressFeeds {
         self.answered.notify_all();
         let held = state.placed.remove(&key);
         let Some(placed) = held.or_else(|| state.adopted.remove(&key)) else {
+            // Told already: its worker's answer is waited for.
+            if state.retiring.contains_key(&key) || state.owed.contains_key(&key) {
+                return;
+            }
+            if !state.unheard.is_empty() {
+                let by = state.unheard.clone();
+                for group in &by {
+                    self.queue_retire(&mut state, *group, key);
+                }
+                let since = Instant::now();
+                state.owed.insert(key, Owed { by, since });
+                return;
+            }
             drop(state);
             // No group serves it: nothing of it is left in the hub.
             self.confirm(key);
@@ -864,13 +903,18 @@ impl EgressFeeds {
         };
         let since = Instant::now();
         state.retiring.insert(key, Retiring { placed, since });
-        let feed = self.feed(&mut state, placed.group);
+        self.queue_retire(&mut state, placed.group, key);
+    }
+
+    /// Tells the worker of `group` to retire `key`, where it is connected: a later connection
+    /// states it.
+    fn queue_retire(&self, state: &mut FeedState, group: Uuid, key: Key) {
         let message = wire::to_net::Message::Retire(wire::Retire {
             key: Some(wire_key(key)),
         });
         if let Ok(frame) = encode_frame(&envelope(message)) {
             Self::queue(
-                feed,
+                self.feed(state, group),
                 vec![Outgoing {
                     frame: Frame::Encoded(frame),
                     descriptor: None,
@@ -879,8 +923,24 @@ impl EgressFeeds {
         }
     }
 
-    /// A worker confirmed the admission `key` is retired: its execution's place is free where
-    /// it was the execution's last, and the plane and the slot stock are told.
+    /// The worker of `group` says that nothing of the admission `key` is left with it.
+    fn retired_by(&self, group: Uuid, key: Key) {
+        {
+            let mut state = self.state.lock();
+            if let Some(owed) = state.owed.get_mut(&key) {
+                owed.by.remove(&group);
+                if !owed.by.is_empty() {
+                    return;
+                }
+                state.owed.remove(&key);
+            }
+        }
+        self.confirm(key);
+    }
+
+    /// The admission `key` is retired, as its worker confirmed or as no worker serves it: its
+    /// execution's place is free where it was the execution's last, and the plane and the slot
+    /// stock are told.
     pub fn confirm(&self, key: Key) {
         {
             let mut state = self.state.lock();
@@ -890,6 +950,29 @@ impl EgressFeeds {
         }
         self.plane.retired(&wire_key(key));
         (self.on_retired)(key);
+    }
+
+    /// Ends the connection of the group that serves `key` and dials its worker anew, which
+    /// states what the node permits: a worker that did not acknowledge that a live update was
+    /// given up gives its sockets their marks back then.
+    pub fn restate(self: &Arc<Self>, key: Key) {
+        let group = {
+            let mut state = self.state.lock();
+            let held = state.placed.get(&key).or_else(|| state.adopted.get(&key));
+            let Some(placed) = held.copied() else {
+                return;
+            };
+            if let Some(feed) = state.feeds.get_mut(&placed.group)
+                && let Some(connection) = feed.connection.take()
+            {
+                // Its writer ends with the last sender, and shuts the stream down.
+                connection.ended.store(true, Ordering::Release);
+            }
+            placed.group
+        };
+        if let Err(error) = self.dial(group) {
+            tracing::debug!(%group, %error, "an egress worker is not connected again yet");
+        }
     }
 
     /// Sends a live update's `phase` of the transfer from `previous` to `next` to the worker
@@ -920,6 +1003,7 @@ impl EgressFeeds {
                 .placed
                 .get(&previous_key)
                 .or_else(|| state.placed.get(&next_key))
+                .or_else(|| state.adopted.get(&previous_key))
                 .copied()
                 .ok_or_else(|| "no egress worker group serves the admission".to_owned())?;
             if phase == wire::PolicyTransferPhase::Prepare {
@@ -988,6 +1072,7 @@ impl EgressFeeds {
     pub fn abandoned(&self, next: Key) {
         let mut state = self.state.lock();
         state.placed.remove(&next);
+        state.adopted.remove(&next);
         state.answers.remove(&next);
         self.answered.notify_all();
     }
@@ -1079,10 +1164,12 @@ impl EgressFeeds {
 
     /// A frame came over connection `connection` of group `group`: its worker is heard.
     fn heard(&self, connection: u64, group: Uuid) {
-        let state = self.state.lock();
-        if state.is_current(connection, group)
-            && let Some(supervisor) = self.supervisor.get()
-        {
+        let mut state = self.state.lock();
+        if !state.is_current(connection, group) {
+            return;
+        }
+        state.unheard.remove(&group);
+        if let Some(supervisor) = self.supervisor.get() {
             supervisor.set_ready(&group, true);
         }
     }
@@ -1162,10 +1249,18 @@ impl EgressFeeds {
                 state.placed.remove(key);
             }
             let retiring = state.retiring.iter();
-            let retired: Vec<Key> = retiring
+            let mut retired: Vec<Key> = retiring
                 .filter(|(_, retiring)| gone(&retiring.placed))
                 .map(|(key, _)| *key)
                 .collect();
+            state.unheard.retain(|group| held.contains(group));
+            state.owed.retain(|key, owed| {
+                owed.by.retain(|group| held.contains(group));
+                if owed.by.is_empty() {
+                    retired.push(*key);
+                }
+                !owed.by.is_empty()
+            });
             (moved, retired)
         };
         for key in retired {
@@ -1212,10 +1307,12 @@ impl EgressFeeds {
     fn observe(&self, supervisor: &EgressSupervisor) {
         let (open, retiring, oldest, unserved) = {
             let state = self.state.lock();
+            let retiring = state.retiring.values().map(|retiring| retiring.since);
+            let owed = state.owed.values().map(|owed| owed.since);
             (
                 state.placed.len() + state.adopted.len(),
-                state.retiring.len(),
-                state.retiring.values().map(|retiring| retiring.since).min(),
+                state.retiring.len() + state.owed.len(),
+                retiring.chain(owed).min(),
                 state.unserved.len(),
             )
         };
@@ -1466,7 +1563,7 @@ fn read_answers(
             Some(wire::from_net::Message::Retired(retired)) => {
                 NET_METRICS.answer(AdmissionOutcome::Retired);
                 if let Some(key) = retired.key.as_ref().and_then(key_of) {
-                    feeds.confirm(key);
+                    feeds.retired_by(group, key);
                 }
             }
             Some(wire::from_net::Message::AdmitRefused(refused)) => {

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use agentrun_node_channel::net::v1 as wire;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::audit::DenialLog;
 use crate::exports::{ExportService, READS_PER_EXECUTION};
@@ -171,6 +172,9 @@ pub struct Admission {
     pub exports: Option<Arc<ExportService>>,
     /// The bound of the execution's export reads.
     pub export_reads: Arc<tokio::sync::Semaphore>,
+    /// Everything that runs for the admission: its listeners, its flows and what they started.
+    /// Once it is cut and the last of them ended, no socket of it is left.
+    pub tasks: TaskTracker,
     /// The admission a live update replaced this one with: the listeners bound for this one
     /// serve each new flow under the latest.
     pub successor: std::sync::OnceLock<Arc<Admission>>,
@@ -260,6 +264,7 @@ impl Admission {
             export_guests,
             exports: None,
             export_reads: Arc::new(tokio::sync::Semaphore::new(READS_PER_EXECUTION)),
+            tasks: TaskTracker::new(),
             successor: std::sync::OnceLock::new(),
         })
     }

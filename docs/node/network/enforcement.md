@@ -811,7 +811,9 @@ builds its slot writes it alone once the slot is armed. A record replaces only a
 The record names the run's slot, its TAP, generation and plan digest, which a control process that was
 killed leaves nowhere else ([topology.md](topology.md#restart)); it costs a start no write of its own.
 "Recorded `open`" means the gates may be open. A failure before step 3 releases the network, which
-closes this admission; a close whose elements are absent cuts nothing and still queues the `Retire`.
+closes this admission; a close whose elements are absent cuts nothing and still queues the `Retire`. A close cuts the
+host's gate whatever the hub answered, since either alone stops the guest's traffic to the outside, and it is done
+when both are cut.
 
 2. Queue an `Admit` with the hub's namespace descriptor for the slot's egress worker, and the TAP's
 counters as the control process reads them while it writes the message
@@ -888,14 +890,17 @@ permission has changed yet.
 2. **Prepare the worker.** Send `PolicyTransfer` with phase `PREPARE` and wait for its acknowledgement: the egress worker
 freezes the old admission, closes unproven or denied work, and retags proven surviving sockets; pending DNS and connect
 work belongs to the old admission until the transfer. A repair (the old admission is not open) instead cuts the old
-admission and prepares a closed one.
+admission and prepares a closed one. **A preparation that leaves less than 1 s of the update's budget, or a quarter of it
+where that is less, ends the update here**: the binding that stood stays, where a commit with no time for its publication
+would end in a closed network.
 
 3. **Commit, under the sandbox's gate.** Transfer the hub gate of the slot's generation; then, in one root transaction,
 destroy the old dispatch and identity elements, add the new ones, `destroy` the old mark and `add` the new mark in the
 marks table's `open` set, and write the evidence `committed`.
 
 4. **Publish.** Record the update `transferring`, send `PolicyTransfer` with phase `PUBLISH`, and report `applied` once the
-worker acknowledges; local records settle afterward.
+worker acknowledges; local records settle afterward. The acknowledgement of a publication, or of an update given up, is
+waited for at least 1 s, whatever the budget left.
 
 **The evidence** is two elements keyed by the generation mark (`0x%08x`), in the sets `binding_fences` and
 `binding_states`, each written destroy-then-add and never by a flush of the set. The fence element's comment is
@@ -905,11 +910,19 @@ commit transaction whose answer is lost or refused reads the evidence back: evid
 stands, because a lost acknowledgement must never be read as a rollback. A close destroys both marks from the `open` set and
 writes the evidence `c`.
 
-A failed transfer closes both marks; a later update can repair the binding with a fresh admission. A failed
+A failed transfer closes both marks; a later update can repair the binding with a fresh admission. The host's gate is
+cut first, since which of the two marks the hub passes is not known; each step of a close is tried whatever became of
+the one before it, and both admissions are retired. A failed
 kernel close reports `closing` and refuses later updates until the close succeeds; only confirmed cuts report
-`closed`. Repeated operation IDs return the recorded outcome; a changed request with the same ID is refused.
+`closed`. **The node finishes a refused close itself**: it tries again after 1 s, then after twice as long up to 30 s, at
+most 8 sandboxes a second, and goes on after a restart. A resume of the sandbox meanwhile opens an admission of its own,
+which such a close does not touch, and the binding then stands as recorded. An update that is given up and whose worker
+does not acknowledge it costs that group's connection: the worker is dialled again at once, and the state it is sent
+gives its sockets their marks back. Repeated operation IDs return the recorded outcome; a changed request with the same ID is refused.
 Recovery reads kernel evidence before rebuilding dispatch: a proven commit wins over an older local row; an
-unproven activation stays closed. An update rechecks each established connection's actual target and aliases
+unproven activation stays closed. A commit whose publication nobody saw is recorded under its digest and revision and
+reported `transferring`, with `last_applied_revision` the one before, until the worker serves the replacement; no
+missing answer of a worker closes it, and a further restart binds it as any other run. An update rechecks each established connection's actual target and aliases
 without another DNS lookup. A live update keeps the DNS servers; a node refuses an update that changes them.
 
 ## Trusted direct routes

@@ -261,6 +261,18 @@ impl<D: Driver + 'static> Engine<D> {
             }
         })?);
 
+        threads.push(self.spawn("engine-networks", &stopper, |engine, stopper| {
+            while !stopper.wait(crate::entry::network_mend::EVERY) {
+                let mended = engine.mend_networks();
+                if mended > 0 {
+                    tracing::info!(
+                        mended,
+                        "the networks of running sandboxes are as they should be again"
+                    );
+                }
+            }
+        })?);
+
         // The build of flat memory images, one decode at a time, the most wanted first; then the
         // settling of served disks, one lay-out at a time.
         threads.push(self.spawn("engine-flat", &stopper, |engine, stopper| {

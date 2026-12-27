@@ -92,6 +92,10 @@ pub const ORPHANS_EVERY: Duration = Duration::from_secs(5);
 /// The longest a refill worker sleeps between steps.
 const WORKER_NAP: Duration = Duration::from_millis(100);
 
+/// How long a worker's acknowledgement is waited for at least once a live update is committed or
+/// given up, whatever its caller's budget left: the other way out of a commit is a closed network.
+const SETTLING_WAIT: Duration = Duration::from_secs(1);
+
 /// A policy the node can enforce: the composition an admission's digest names, its effective
 /// digest (which names its kernel chains) and what its worker judges with.
 #[derive(Clone, Debug)]
@@ -1285,11 +1289,18 @@ impl NativeNetwork {
         hub: &Transaction,
         open: bool,
     ) -> std::result::Result<(), BoxError> {
-        self.kernel.hub(hub, "an admission's hub gates")?;
-        self.kernel.root(
+        let guest = self.kernel.hub(hub, "an admission's hub gates");
+        // A close cuts the host's gate whatever the hub answered: either stops the guest's
+        // traffic to the outside. The hub's goes first, so that the guest is silent before its
+        // connections end.
+        if open && guest.is_err() {
+            return guest;
+        }
+        let host = self.kernel.root(
             &host_gate(&self.names, mark, open),
             "an admission's host gate",
-        )
+        );
+        guest.and(host)
     }
 }
 
@@ -1370,13 +1381,19 @@ impl NativeNetwork {
             AdmissionMark::new(self.marks, transfer.next.mark).map_err(BoxError::new)?;
         let claim = agentrun_net::nft::model::TableRef::inet(self.names.claim_table());
         let worker = |phase| {
+            // What was prepared is published or given up in a time of its own: the transfer's
+            // may be over by then.
+            let deadline = match phase {
+                wire::PolicyTransferPhase::Prepare => transfer.deadline,
+                _ => transfer.deadline.max(Instant::now() + SETTLING_WAIT),
+            };
             self.feeds
                 .transfer(
                     &identity_of(&transfer.previous),
                     &identity_of(&transfer.next),
                     phase,
                     &transfer.operation,
-                    transfer.deadline,
+                    deadline,
                 )
                 .map_err(refusal)
         };
@@ -1471,11 +1488,20 @@ impl NativeNetwork {
                 "a live update's hold",
             ),
             PolicyStep::Abandon => {
-                if let Err(error) = worker(wire::PolicyTransferPhase::Close) {
-                    tracing::debug!(%sandbox, %error, "an abandoned transfer's close was not acknowledged");
-                }
+                let closed = worker(wire::PolicyTransferPhase::Close);
                 self.feeds
                     .abandoned((transfer.next.epoch, transfer.next.mark));
+                if let Err(error) = closed {
+                    tracing::info!(%sandbox, %error, "an abandoned transfer's close was not acknowledged: its worker is stated its admissions again");
+                    self.feeds
+                        .restate((transfer.previous.epoch, transfer.previous.mark));
+                }
+                // The hub gate goes back to the admission that stands where a commit moved it.
+                let guest = self.kernel.hub(
+                    &self.tables.transfer(next_mark, previous_mark),
+                    "a live update's hub gate",
+                );
+                // And the replacement's mark is cut on the host whatever the hub answered.
                 let digest = self.effective(&transfer.previous.policy_digest)?;
                 let restored = self.evidence(
                     transfer,
@@ -1484,11 +1510,6 @@ impl NativeNetwork {
                     digest,
                     EvidencePhase::Committed,
                 )?;
-                // The hub gate goes back to the admission that stands where a commit moved it.
-                self.kernel.hub(
-                    &self.tables.transfer(next_mark, previous_mark),
-                    "a live update's hub gate",
-                )?;
                 let abandon = self.policy.lock().abandon_update(
                     &claim,
                     generation.mark(),
@@ -1496,35 +1517,57 @@ impl NativeNetwork {
                     transfer.serial,
                     &restored,
                 );
-                self.kernel.root(&abandon, "a live update's abandon")
+                let host = self.kernel.root(&abandon, "a live update's abandon");
+                guest.and(host)
             }
             PolicyStep::Close => {
-                let digest = self.effective(&transfer.next.policy_digest)?;
-                let closed = self.evidence(
-                    transfer,
-                    &transfer.next,
-                    transfer.revision,
-                    digest,
-                    EvidencePhase::Closed,
-                )?;
+                // Which of the two marks the hub passes is not known here, and the host's gate
+                // alone stops both: it goes first. Each barrier is tried whatever became of the
+                // one before it, and the first refusal is the answer.
+                let marks = [previous_mark, next_mark];
+                let evidence = self
+                    .effective(&transfer.next.policy_digest)
+                    .and_then(|digest| {
+                        self.evidence(
+                            transfer,
+                            &transfer.next,
+                            transfer.revision,
+                            digest,
+                            EvidencePhase::Closed,
+                        )
+                    });
+                let host = match evidence {
+                    Ok(closed) => {
+                        let close = self.policy.lock().close_update(
+                            &claim,
+                            generation.mark(),
+                            &marks,
+                            transfer.serial,
+                            &closed,
+                        );
+                        self.kernel.root(&close, "a live update's close")
+                    }
+                    Err(error) => Err(error),
+                };
+                if host.is_err() {
+                    // Its evidence, or an element that is gone, may be what was refused.
+                    for mark in marks {
+                        let _ = self.kernel.root(
+                            &host_gate(&self.names, mark, false),
+                            "a closed admission's host gate",
+                        );
+                    }
+                }
                 let mut hub = self.tables.close(previous_mark, generation.mark());
                 hub.append(self.tables.close(next_mark, generation.mark()));
-                self.kernel.hub(&hub, "a live update's close")?;
-                let close = self.policy.lock().close_update(
-                    &claim,
-                    generation.mark(),
-                    &[previous_mark, next_mark],
-                    transfer.serial,
-                    &closed,
-                );
-                self.kernel.root(&close, "a live update's close")?;
+                let guest = self.kernel.hub(&hub, "a live update's close");
                 for admission in [&transfer.previous, &transfer.next] {
                     self.slots.retiring((admission.epoch, admission.mark));
                     if let Err(error) = self.net.retire(sandbox, admission.epoch, admission.mark) {
                         tracing::warn!(%sandbox, %error, "a closed transfer's retirement was not queued");
                     }
                 }
-                Ok(())
+                host.and(guest)
             }
         }
     }

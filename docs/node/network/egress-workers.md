@@ -45,7 +45,9 @@ the other spares to the background; a start whose first group does not start is 
 ([node/control-process.md](../control-process.md#start-order), step 17).
 
 - An execution's place is released when its worker answers the retirement of its last admission, by the link
-that reads the answer; no periodic pass holds places. An admission that closed and opened again in one run
+that reads the answer; no periodic pass holds places. The answer says that the admission's last socket closed
+([contracts/node-channels.md](../../contracts/node-channels.md#the-network-channel)), and nothing takes its place: a retirement
+is not confirmed by being asked for again, nor by time. An admission that closed and opened again in one run
 leaves two for a while, and one place. A place taken for an admission that was then not recorded goes back
 at once, since nothing retires it.
 
@@ -277,6 +279,9 @@ state that retires unlisted admissions. An admission that no inventory names is 
 worker is heard or not, so no second worker binds the addresses a silent one may hold; it goes to another group
 only where the recorded one is gone. A group whose worker gave no inventory is not dialled before recovery has restated
 every admission: a state that names less than the worker serves would end the rest. Its silence counts from then.
+5. A retirement of an admission that no inventory names is asked of every group whose worker was not heard yet, and is
+confirmed once each of them answered it or is gone. What an inventory names and recovery did not restate is retired like any
+other admission, its place held until the answer.
 
 A worker holds a lock beside its socket (`management.lock`) as long as it serves: a second process of a group ends as it
 starts, and takes the socket from no one. A lost management connection
@@ -288,7 +293,8 @@ restart of the control process keeps each worker's baselines: an admission sent 
 keeps each execution in the group whose worker serves it, whatever version is active, and the flows and
 listeners the worker has: an admission stated again as it is served binds nothing, the first state a
 worker is sent names what its inventory held, and what a worker serves beyond the admissions recovery
-restated is retired once inventory ends. The worker's watchdog is fed by its runtime, whatever its control
+restated is retired once inventory ends. A live policy update that the restart interrupted goes on or is given up by what the
+kernel committed ([enforcement.md](enforcement.md#live-policy-updates)). The worker's watchdog is fed by its runtime, whatever its control
 connection does: a runtime that turns no more is restarted, and a control process that reads nothing ends no flow.
 
 ## Resource limits
