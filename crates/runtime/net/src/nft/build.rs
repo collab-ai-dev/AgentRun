@@ -532,6 +532,19 @@ impl RuleBuilder {
             })
     }
 
+    /// `th dport <port>`, behind a match of the protocol.
+    pub fn destination_port(self, port: u16) -> Self {
+        let load = Expr::Payload {
+            base: PayloadBase::Transport,
+            offset: 2,
+            len: 2,
+            dreg: REG_1,
+        };
+        self.word(format!("th dport {port}"))
+            .expr(load)
+            .cmp(CmpOp::Eq, port.to_be_bytes().to_vec())
+    }
+
     /// `<family> saddr vmap @<map>` or `daddr`.
     pub fn address_vmap(self, source: AddressSource, family: Family, map: &str) -> Self {
         let label = RuleBuilder::address_text(source, family);

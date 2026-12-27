@@ -41,6 +41,24 @@ fn a_label_is_letters_digits_and_interior_hyphens() {
     assert!(DomainName::parse("123.com").is_ok());
 }
 
+/// Such a rule would match nothing: a flow to an address proves no name.
+#[test]
+fn an_address_is_no_name() {
+    for text in [
+        "203.0.113.10",
+        "203.0.113.10.",
+        "*.10.0.0.1",
+        "::1",
+        "\u{ff11}0.0.0.1",
+    ] {
+        let refused = DomainPattern::parse(text).unwrap_err().to_string();
+        assert!(refused.contains("an IP address is no name"), "{refused}");
+    }
+    for text in ["1password.com", "0.pool.ntp.org", "1.2.3", "1.2.3.4.5"] {
+        assert!(DomainName::parse(text).is_ok(), "{text:?}");
+    }
+}
+
 #[test]
 fn a_wildcard_is_only_a_whole_leading_label() {
     for text in ["*", "a.*.com", "**.a.com", "*a.com", "*.*.a.com", "a.*"] {

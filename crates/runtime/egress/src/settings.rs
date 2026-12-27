@@ -11,6 +11,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use agentrun_network_policy::Cidr;
 use agentrun_node_config::{Choice, NetworkSettings};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -51,6 +52,8 @@ pub struct WorkerSettings {
     pub deny_files: Vec<PathBuf>,
     /// The internal allow file, which opens parts of the private ranges, named likewise.
     pub internal_allow_file: Option<PathBuf>,
+    /// The NAT64 prefixes the node names, beside the well-known one.
+    pub nat64: Vec<Cidr>,
     /// The memory the unit bounds the worker to, in MiB.
     pub memory_max_mib: u64,
     /// Whether the worker holds itself to a Landlock ruleset (`node.landlock`).
@@ -74,6 +77,7 @@ impl Default for WorkerSettings {
             audit_queue_records: 8_192,
             deny_files: Vec::new(),
             internal_allow_file: None,
+            nat64: Vec::new(),
             memory_max_mib: 2_560,
             landlock: Choice::Off,
         }
@@ -94,6 +98,7 @@ impl WorkerSettings {
             audit_queue_records: network.audit.queue_records,
             deny_files: network.deny_always_file.iter().cloned().collect(),
             internal_allow_file: network.internal_allow_file.clone(),
+            nat64: network.nat64.clone(),
             memory_max_mib: network.native.workers.memory_max_mib,
             ..WorkerSettings::default()
         }

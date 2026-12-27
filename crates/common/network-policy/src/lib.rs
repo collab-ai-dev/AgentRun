@@ -31,8 +31,8 @@ pub use canonical::{CanonicalBytes, CanonicalPolicy, HEADER, PolicyDigest};
 pub use cidr::{Cidr, Family, canonical_address};
 pub use composition::Composition;
 pub use deny::{
-    AddressRange, DenySet, Destination, MULTICAST_RANGES, NODE_RANGES, Nat64Prefix, PRIVATE_RANGES,
-    bits as address_bits, merge as merge_ranges, overlaps, parse_list,
+    AddressRange, DenySet, Destination, FORWARD_SOURCE, MULTICAST_RANGES, NODE_RANGES, Nat64Prefix,
+    PRIVATE_RANGES, bits as address_bits, merge as merge_ranges, overlaps, parse_list,
 };
 pub use document::{
     Allow, AllowMode, Audit, MAX_DOCUMENT_BYTES, MAX_RULES, PolicyDocument, Verdict,

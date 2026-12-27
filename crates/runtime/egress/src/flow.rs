@@ -463,7 +463,11 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         if let Some(forward) = self.admission.forward_of(original) {
             self.allowed(FlowKind::Forward, |_| {});
             self.prove(Proof::Node);
-            return self.relay_to(client, None, forward.host, Vec::new()).await;
+            let dial = self.dial().to_own_server();
+            return match self.reach_with(dial, forward.host).await {
+                Ok(upstream) => self.relay(client, upstream, Vec::new()).await,
+                Err(_) => FlowEnd::Unreachable,
+            };
         }
         // A DNS flow is judged by its query and answers, whatever address the guest asked: the
         // worker asks the network's servers, never that address.
@@ -770,7 +774,11 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
 
     /// Connects to `destination`, within the bound of a connect.
     pub(crate) async fn reach(&self, destination: SocketAddr) -> io::Result<U::Stream> {
-        let connect = self.upstream.connect(destination, self.dial());
+        self.reach_with(self.dial(), destination).await
+    }
+
+    async fn reach_with(&self, dial: Dial, destination: SocketAddr) -> io::Result<U::Stream> {
+        let connect = self.upstream.connect(destination, dial);
         tokio::time::timeout(self.settings.connect_timeout(), connect).await?
     }
 

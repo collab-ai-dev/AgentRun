@@ -168,6 +168,9 @@ pub struct NetMetrics {
     native_conntrack_maximum: Gauge,
     /// Packets that would have opened a flow past their guest's rate.
     native_flows_refused_total: Counter<RefusedFlow, { RefusedFlow::CARDINALITY }>,
+    /// Packets of egress workers to destinations the node denies, dropped by the kernel behind the
+    /// worker's own verdict.
+    native_denied_dials_total: Counter,
     /// Entries deleted from the hub's table because it filled.
     native_conntrack_trimmed_total: Counter,
 }
@@ -258,6 +261,12 @@ impl NetMetrics {
         self.native_flows_refused_total
             .with(RefusedFlow::Datagrams)
             .add(datagrams);
+    }
+
+    /// Counts the egress workers' packets to denied destinations that the kernel dropped since the
+    /// last look.
+    pub fn denied_dials(&self, packets: u64) {
+        self.native_denied_dials_total.add(packets);
     }
 
     /// Counts the entries a trim deleted.

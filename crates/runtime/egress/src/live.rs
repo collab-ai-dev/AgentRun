@@ -28,14 +28,14 @@
 //! flows sees it. So a flow stays registered, and holds its place, until its peers have taken all.
 
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::ops::Deref;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use agentrun_network_policy::FlowTransport;
+use agentrun_network_policy::{FORWARD_SOURCE, FlowTransport};
 use ahash::AHashMap;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
@@ -349,12 +349,31 @@ impl LiveFlowRef {
 pub struct Dial {
     mark: u32,
     flow: Option<LiveFlowRef>,
+    to_own_server: bool,
 }
 
 impl Dial {
     /// A socket of no registered flow, with `mark`.
     pub fn alone(mark: u32) -> Self {
-        Dial { mark, flow: None }
+        Dial {
+            mark,
+            flow: None,
+            to_own_server: false,
+        }
+    }
+
+    /// To a server of the node's own on its loopback, a live mount's: no flow that a policy
+    /// judges dials so.
+    pub fn to_own_server(self) -> Self {
+        Dial {
+            to_own_server: true,
+            ..self
+        }
+    }
+
+    /// The source address the socket has to have, if any.
+    pub fn source(&self) -> Option<Ipv4Addr> {
+        self.to_own_server.then_some(FORWARD_SOURCE)
     }
 
     /// The mark the socket is made with.
@@ -422,6 +441,7 @@ impl LiveFlowGuard {
         Dial {
             mark: 0,
             flow: Some(self.flow.clone()),
+            to_own_server: false,
         }
     }
 

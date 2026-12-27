@@ -564,6 +564,9 @@ impl Upstream for MarkedUpstream {
     async fn connect(&self, destination: SocketAddr, dial: Dial) -> io::Result<TcpStream> {
         let mark = dial.mark();
         let socket = marked_socket(destination, mark)?;
+        if let Some(source) = dial.source() {
+            socket.bind((source, 0).into())?;
+        }
         let descriptor = std::os::fd::AsFd::as_fd(&socket).try_clone_to_owned()?;
         let dialing = dial.hold(Some(descriptor), mark);
         let stream = socket.connect(destination).await?;

@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use agentrun_network_policy::{CanonicalPolicy, FlowTransport};
+use agentrun_network_policy::{CanonicalPolicy, DenySet, FlowTransport};
 use futures_util::FutureExt;
 
 use super::*;
@@ -54,7 +54,7 @@ fn worker(max_executions: u32) -> Worker<FakeBinder> {
     Worker::new(
         settings,
         identity,
-        Arc::new(Denials::of_lists("", "").unwrap()),
+        Arc::new(DenySet::of_lists("", "", &[]).unwrap()),
         FakeBinder::default(),
     )
 }
@@ -445,7 +445,7 @@ fn a_bind_failure_is_an_admit_refusal() {
             start_time: 0,
             started_at: 0,
         },
-        Arc::new(Denials::of_lists("", "").unwrap()),
+        Arc::new(DenySet::of_lists("", "", &[]).unwrap()),
         FakeBinder {
             binds: AtomicUsize::new(0),
             refuse: true,

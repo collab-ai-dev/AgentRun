@@ -19,8 +19,9 @@ fn settings() -> PolicyTableSettings {
         ],
         masquerade_v4: true,
         masquerade_v6: true,
-        nat64: vec![crate::deny::Nat64Prefix::new(Cidr::parse("64:ff9b::/96").unwrap()).unwrap()],
-        deny: Arc::new(DenySet::new(&[], &[]).unwrap()),
+        deny: Arc::new(DenySet::new(&[], &[], &[]).unwrap()),
+        marks: MarkRange::DEFAULT,
+        resolver: "1.1.1.1:53".parse().unwrap(),
     }
 }
 
@@ -98,6 +99,47 @@ fn the_install_holds_every_base_chain_and_set() {
     assert!(fresh.starts_with(
         "add table inet ar_policy_node-a\ndelete table inet ar_policy_node-a\nadd table"
     ));
+}
+
+/// What a marked packet meets on its way out, whatever the worker that sent it judged.
+#[test]
+fn a_worker_reaches_no_denied_destination_but_the_resolver_and_the_servers_of_live_mounts() {
+    let output = |settings: PolicyTableSettings| {
+        let text = PolicyTable::new(settings).install().render();
+        let start = "add rule inet ar_policy_node-a output ";
+        let rules = text.lines().filter_map(|line| line.strip_prefix(start));
+        rules.map(str::to_owned).collect::<Vec<String>>()
+    };
+    let rules = output(settings());
+    assert_eq!(
+        rules[0], "meta mark & 0x80000000 != 0x80000000 return",
+        "the only rule the host's own packets pay"
+    );
+    let [_, v4, v6] = &rules[..] else {
+        panic!("{rules:?}")
+    };
+    assert!(v4.starts_with("meta nfproto ipv4 ip daddr { "), "{v4}");
+    assert!(v4.contains(" 127.0.0.0/8, "), "{v4}");
+    let from = "ip saddr != 127.77.0.2 counter name \"denied_dials\" drop";
+    assert!(v4.ends_with(from), "{v4}");
+    // The well-known form of 169.254.0.0/16 and of 10.0.0.0/8 lie in one range each.
+    assert!(v6.contains(" 64:ff9b::a9fe:0/112, "), "{v6}");
+    assert!(v6.contains(" 64:ff9b::a00:0/104, "), "{v6}");
+    assert!(v6.ends_with("} counter name \"denied_dials\" drop"), "{v6}");
+
+    let own = PolicyTableSettings {
+        marks: MarkRange::new(0x8001_0000, 0xffff_0000).unwrap(),
+        resolver: "127.0.0.53:5353".parse().unwrap(),
+        ..settings()
+    };
+    let rules = output(own.clone());
+    assert_eq!(rules[0], "meta mark & 0xffff0000 != 0x80010000 return");
+    assert_eq!(
+        rules[1],
+        "meta nfproto ipv4 ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 5353 accept"
+    );
+    assert_eq!(rules.len(), 4);
+    assert!(PolicyTable::new(own).install().encode().len() > 40);
 }
 
 #[test]

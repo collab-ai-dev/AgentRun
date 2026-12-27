@@ -300,6 +300,7 @@ impl NativeSettings {
         let deny = agentrun_net::deny_set_from_files(
             network.internal_allow_file.as_deref(),
             network.deny_always_file.as_deref(),
+            &network.nat64,
         )
         .map_err(|error| invalid("network.deny_always_file", error))?;
         let policy = PolicyTableSettings {
@@ -307,8 +308,9 @@ impl NativeSettings {
             pools: pools.clone(),
             masquerade_v4: true,
             masquerade_v6: true,
-            nat64: Vec::new(),
             deny: Arc::new(deny),
+            marks,
+            resolver: native.dns_resolver,
         };
         let hub = HubSettings {
             names: names.clone(),
@@ -342,7 +344,9 @@ impl NativeSettings {
             ipam,
             slots,
             marks,
-            net_uid: native.net_uid.unwrap_or(0),
+            net_uid: native
+                .net_uid
+                .ok_or_else(|| invalid("network.native.net_uid", "required"))?,
             claim_directory: native
                 .claim_directory
                 .clone()
@@ -458,25 +462,18 @@ impl NativeHost {
         self.settings.policy.deny.digest()
     }
 
-    /// The node's check of a network's DNS servers: none inside its deny set (judged under the
-    /// well-known NAT64 prefix), none an address the node holds.
-    pub fn server_check(&self) -> Result<agentrun_node::policies::ServerCheck> {
-        let nat64 =
-            agentrun_network_policy::Cidr::parse(agentrun_network_policy::Nat64Prefix::WELL_KNOWN)
-                .and_then(agentrun_network_policy::Nat64Prefix::new)
-                .map_err(|error| DaemonError::refused(format!("the NAT64 prefix: {error}")))?;
-        let denials =
-            agentrun_egress::Denials::new((*self.settings.policy.deny).clone(), vec![nat64]);
-        Ok(agentrun_node::policies::ServerCheck(Arc::new(
-            move |servers: &[std::net::SocketAddr]| {
-                agentrun_egress::servers::check_servers(
-                    servers,
-                    &denials,
-                    agentrun_egress::sys::node_holds,
-                )
-                .map_err(|(server, refusal)| format!("{server}: {}", refusal.as_str()))
-            },
-        )))
+    /// The node's check of a network's DNS servers: none inside its deny set, none an address the
+    /// node holds.
+    pub fn server_check(&self) -> agentrun_node::policies::ServerCheck {
+        let denials = Arc::clone(&self.settings.policy.deny);
+        agentrun_node::policies::ServerCheck(Arc::new(move |servers: &[std::net::SocketAddr]| {
+            agentrun_egress::servers::check_servers(
+                servers,
+                &denials,
+                agentrun_egress::sys::node_holds,
+            )
+            .map_err(|(server, refusal)| format!("{server}: {}", refusal.as_str()))
+        }))
     }
 }
 

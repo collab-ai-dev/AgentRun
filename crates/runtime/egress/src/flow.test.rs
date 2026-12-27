@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use agentrun_network_policy::{DenySet, FORWARD_SOURCE};
 use parking_lot::Mutex;
 use tokio::io::{DuplexStream, duplex};
 
@@ -14,7 +15,7 @@ use hyper_util::rt::TokioIo;
 use super::*;
 use crate::admission::tests::{admission, admit};
 use crate::dns::{build_query, parse_response, rcode, rtype};
-use crate::judge::{Denials, Policy};
+use crate::judge::Policy;
 use crate::support::{https_with_ech, policy, response};
 use crate::tls::tests::client_hello;
 
@@ -51,6 +52,8 @@ pub(crate) struct FakeUpstream {
     behavior: Behavior,
     pub(crate) script: Option<Script>,
     pub(crate) connects: Mutex<Vec<(SocketAddr, u32)>>,
+    /// The source address each connect asked for.
+    sources: Mutex<Vec<Option<std::net::Ipv4Addr>>>,
     /// The connects under way.
     dialing: AtomicUsize,
     /// The connections of a server that stopped reading which the worker still holds.
@@ -77,6 +80,7 @@ impl Upstream for FakeUpstream {
     async fn connect(&self, destination: SocketAddr, dial: Dial) -> io::Result<DuplexStream> {
         self.dialing.fetch_add(1, Ordering::SeqCst);
         let _under_way = UnderWay(&self.dialing);
+        self.sources.lock().push(dial.source());
         let turn = {
             let mut connects = self.connects.lock();
             connects.push((destination, dial.mark()));
@@ -211,7 +215,7 @@ pub(crate) fn flow_context(
     max_flows: u32,
 ) -> FlowContext<FakeUpstream, FakeDns> {
     let judge = Judge {
-        denials: Arc::new(Denials::of_lists("", "203.0.113.0/24").unwrap()),
+        denials: Arc::new(DenySet::of_lists("", "203.0.113.0/24", &[]).unwrap()),
         policy: Arc::new(policy),
     };
     let settings = WorkerSettings {
@@ -230,6 +234,7 @@ pub(crate) fn flow_context(
             behavior,
             script: None,
             connects: Mutex::new(Vec::new()),
+            sources: Mutex::default(),
             dialing: AtomicUsize::new(0),
             stalled: Arc::new(AtomicUsize::new(0)),
         }),
@@ -448,6 +453,12 @@ async fn forwards_listeners_capacity_and_packet_bindings() {
         upstream.connects.lock()[0].0,
         "127.0.0.1:40000".parse().unwrap()
     );
+    // The kernel lets a worker reach loopback from this address alone, and no other flow has it.
+    assert_eq!(upstream.sources.lock()[..], [Some(FORWARD_SOURCE)]);
+    let guests = flow_context(Policy::allow_all(), Behavior::Echo, "192.0.2.100:22", 8);
+    let upstream = Arc::clone(&guests.upstream);
+    run(guests, b"x").await;
+    assert_eq!(upstream.sources.lock()[..], [None]);
 
     let listener = flow_context(Policy::allow_all(), Behavior::Echo, "10.240.0.1:15001", 8);
     assert_eq!(

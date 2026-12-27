@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 
-use agentrun_network_policy::FlowTransport;
+use agentrun_network_policy::{DenySet, FlowTransport};
 
 use super::*;
 use crate::dns::{build_query, parse_query, rcode, rtype};
@@ -30,14 +30,14 @@ fn resolved(addresses: &[&str], aliases: &[&str]) -> Resolution {
 
 #[test]
 fn denials_cover_nat64_and_mapped_addresses() {
-    let denials = Denials::of_lists("", "# the deny set\n203.0.113.0/24\n10.0.0.1\n").unwrap();
+    let denials = DenySet::of_lists("", "# the deny set\n203.0.113.0/24\n10.0.0.1\n", &[]).unwrap();
     assert!(denials.denies(address("203.0.113.9")));
     assert!(denials.denies(address("::ffff:203.0.113.9")));
     assert!(denials.denies(address("64:ff9b::cb00:7109")));
     assert!(denials.denies(address("10.0.0.1")));
     assert!(!denials.denies(address("192.0.2.1")));
-    assert!(Denials::of_lists("", "not a cidr").is_err());
-    assert!(Denials::of_lists("8.8.8.0/24", "").is_err());
+    assert!(DenySet::of_lists("", "not a cidr", &[]).is_err());
+    assert!(DenySet::of_lists("8.8.8.0/24", "", &[]).is_err());
     assert_eq!(
         denials.destination(address("64:ff9b::c000:0201")).embedded,
         Some("192.0.2.1".parse().unwrap())
@@ -46,7 +46,7 @@ fn denials_cover_nat64_and_mapped_addresses() {
     // the private ones.
     assert!(denials.denies(address("127.0.0.1")));
     assert!(denials.denies(address("10.9.9.9")));
-    let lab = Denials::of_lists("10.9.0.0/16", "").unwrap();
+    let lab = DenySet::of_lists("10.9.0.0/16", "", &[]).unwrap();
     assert!(!lab.denies(address("10.9.9.9")));
     assert!(lab.denies(address("169.254.169.254")));
 }
@@ -345,9 +345,14 @@ fn a_worker_reads_its_denials_from_the_files_its_settings_name() {
     let settings = crate::settings::WorkerSettings {
         deny_files: vec![deny],
         internal_allow_file: Some(allow),
+        nat64: vec!["2001:db8:64::/96".parse().unwrap()],
         ..Default::default()
     };
-    let denials = Denials::read(&settings).unwrap();
+    let denials = read_denials(&settings).unwrap();
+    // 169.254.169.254, 10.8.0.1 and 10.9.0.1 behind the node's own translator.
+    assert!(denials.denies(address("2001:db8:64::a9fe:a9fe")));
+    assert!(denials.denies(address("2001:db8:64::a08:1")));
+    assert!(!denials.denies(address("2001:db8:64::a09:1")));
     assert!(denials.denies(address("203.0.113.1")));
     assert!(!denials.denies(address("10.9.0.1")));
     assert!(denials.denies(address("10.8.0.1")));
@@ -355,5 +360,5 @@ fn a_worker_reads_its_denials_from_the_files_its_settings_name() {
         deny_files: vec![dir.path().join("missing")],
         ..Default::default()
     };
-    assert!(Denials::read(&missing).is_err());
+    assert!(read_denials(&missing).is_err());
 }

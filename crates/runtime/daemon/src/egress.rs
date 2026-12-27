@@ -21,7 +21,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agentrun_egress::{
-    AuditLog, Denials, HubBinder, Resolver, Worker, WorkerIdentity, WorkerSettings, version_digest,
+    AuditLog, HubBinder, Resolver, Worker, WorkerIdentity, WorkerSettings, read_denials,
+    version_digest,
 };
 use agentrun_identity::Uuid;
 use agentrun_node::egress::WorkerVersion;
@@ -200,7 +201,7 @@ pub fn run(
     let version = version_of(settings_path, &json);
 
     progress.enter("read the address denials");
-    let denials = Denials::read(&settings)
+    let denials = read_denials(&settings)
         .map_err(|reason| DaemonError::refused(format!("the address denials: {reason}")))?;
     // The host's range is not to be read later.
     let sockets = agentrun_egress::ports::HostSockets::new();

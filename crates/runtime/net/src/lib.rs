@@ -79,9 +79,9 @@ pub use plan::{
     TPROXY_RULE_PRIORITY, TPROXY_TABLE,
 };
 pub use policy::{
-    BindPlan, Binding, CT_ESTABLISHED_RELATED, CT_INVALID_UNTRACKED, Evidence, EvidencePhase,
-    IDLE_DIGESTS, PURGE_BATCH, PolicyTable, PolicyTableSettings, compile_rule, component_chain,
-    deny_chain, filter_chain, hold_chain, read_evidence,
+    BindPlan, Binding, CT_ESTABLISHED_RELATED, CT_INVALID_UNTRACKED, DENIED_DIALS, Evidence,
+    EvidencePhase, IDLE_DIGESTS, PURGE_BATCH, PolicyTable, PolicyTableSettings, compile_rule,
+    component_chain, deny_chain, filter_chain, hold_chain, read_evidence,
 };
 pub use statistics::LinkView;
 pub use stock::{

@@ -1421,12 +1421,7 @@ impl<B: Backend> ControlProcess<B> {
                 let policies: Arc<dyn crate::native::PolicySource> = match &policies {
                     Some(catalog) => {
                         catalog.set_deny_set(host.deny_set_digest());
-                        match host.server_check() {
-                            Ok(check) => catalog.set_server_check(check),
-                            Err(error) => {
-                                tracing::warn!(%error, "a network's DNS servers are checked only for their form");
-                            }
-                        }
+                        catalog.set_server_check(host.server_check());
                         Arc::new(crate::native::CatalogPolicies::new(catalog.clone()))
                     }
                     None => Arc::new(crate::native::NoPolicies),
@@ -1586,6 +1581,7 @@ impl<B: Backend> ControlProcess<B> {
             let deny = agentrun_net::deny_set_from_files(
                 network.internal_allow_file.as_deref(),
                 network.deny_always_file.as_deref(),
+                &network.nat64,
             )
             .map_err(boxed("read the node's deny lists"))?;
             let deny = Arc::new(deny);

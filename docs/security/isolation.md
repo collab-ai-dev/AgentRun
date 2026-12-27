@@ -50,6 +50,7 @@ tenant code, and with them off the switcher's return stack buffer fill does noth
 **A guest cannot reach an address of its own node, whatever its policy allows.** Three rules hold it, none depending on the operator's deny file:
 
 1. An intercepted flow is proxied from the host namespace, and before it dials the proxy asks the kernel whether the node holds the destination and refuses if it does.
+Behind the proxy's verdict the kernel drops what it sends to the ranges of rule 3.
 
 2. A guest's UDP or ICMP packet to a node address takes the input hook, where the policy table's `from_jail` chain drops it (but established or related state and IPv6
 neighbour discovery).

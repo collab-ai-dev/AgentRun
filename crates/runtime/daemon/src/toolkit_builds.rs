@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_domain::{SourceUrl, fetch_host};
 use agentrun_internal_api::models as internal;
-use agentrun_network_policy::{Cidr, DenySet, Destination, Nat64Prefix};
+use agentrun_network_policy::DenySet;
 use agentrun_node::subsystems::RemoteChannel;
 use agentrun_node_api::toolkits::{BuiltToolkit, ToolkitBuilder};
 use agentrun_origin::AddressFilter;
@@ -173,11 +173,7 @@ pub fn host_allowed(host: &str, allowed: &[String]) -> bool {
 /// The addresses a build reads its source from: those a guest of this node could be allowed, so
 /// never the node itself, the instance's metadata, or a private range the operator did not open.
 pub fn reachable(deny: Arc<DenySet>) -> AddressFilter {
-    let nat64: Vec<Nat64Prefix> = Cidr::parse(Nat64Prefix::WELL_KNOWN)
-        .and_then(Nat64Prefix::new)
-        .into_iter()
-        .collect();
-    AddressFilter::new(move |address| !deny.denies(&Destination::of(address, &nat64)))
+    AddressFilter::new(move |address| !deny.denies(address))
 }
 
 /// What the fetched bytes of `request` are, for the child that reads them. A source kept as it is

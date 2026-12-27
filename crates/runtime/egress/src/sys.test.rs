@@ -38,6 +38,23 @@ async fn a_marked_connect_is_a_kernel_call_on_linux() {
     }
 }
 
+/// Linux: every address of 127.0.0.0/8 is the host's there. The mark needs CAP_NET_ADMIN, so it
+/// says nothing where the runner has none.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_server_of_the_node_s_own_is_dialed_from_the_source_kept_for_it() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let dial = Dial::alone(1).to_own_server();
+    match MarkedUpstream.connect(address, dial).await {
+        Ok(stream) => {
+            let source = agentrun_network_policy::FORWARD_SOURCE;
+            assert_eq!(stream.local_addr().unwrap().ip(), source);
+        }
+        Err(error) => assert_eq!(error.kind(), io::ErrorKind::PermissionDenied),
+    }
+}
+
 // Linux only: the bind probe answers there; elsewhere every address counts as held.
 #[cfg(target_os = "linux")]
 #[test]

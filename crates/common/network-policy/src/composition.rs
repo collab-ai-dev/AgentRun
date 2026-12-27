@@ -38,14 +38,27 @@ impl Composition {
         inline: Option<Arc<CanonicalPolicy>>,
         ceiling: Option<Arc<CanonicalPolicy>>,
     ) -> Result<Self> {
+        Self::bounded(restrictions, grants, inline, ceiling, MAX_REFERENCES)
+    }
+
+    /// A composition as the process that resolved it sends it: its inline content and its
+    /// ceiling are among the restrictions, beside at most [`MAX_REFERENCES`] references.
+    pub fn folded(
+        restrictions: Vec<Arc<CanonicalPolicy>>,
+        grants: Option<Vec<Arc<CanonicalPolicy>>>,
+    ) -> Result<Self> {
+        Self::bounded(restrictions, grants, None, None, MAX_REFERENCES + 2)
+    }
+
+    fn bounded(
+        restrictions: Vec<Arc<CanonicalPolicy>>,
+        grants: Option<Vec<Arc<CanonicalPolicy>>>,
+        inline: Option<Arc<CanonicalPolicy>>,
+        ceiling: Option<Arc<CanonicalPolicy>>,
+        limit: usize,
+    ) -> Result<Self> {
         let count = restrictions.len() + grants.as_ref().map_or(0, Vec::len);
-        ensure!(
-            count <= MAX_REFERENCES,
-            TooManyReferencesSnafu {
-                count,
-                limit: MAX_REFERENCES
-            }
-        );
+        ensure!(count <= limit, TooManyReferencesSnafu { count, limit });
         let mut composition = Composition {
             restrictions,
             grants,

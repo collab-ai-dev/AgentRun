@@ -488,6 +488,12 @@ def norm_rule(r):
         labels = name.split(".")
         if not all(l and all(c.isalnum() or c == "-" for c in l) and l[0] != "-" and l[-1] != "-" for l in labels):
             raise ValueError("bad domain label")
+        try:
+            ipaddress.ip_address(name)
+        except ValueError:
+            pass
+        else:
+            raise ValueError("an IP address is no domain")
         doms.add((kind, name))
     nets = []
     for c in r.get("cidrs", []):
@@ -558,6 +564,7 @@ def policy_vectors():
         {"document": {"allow": {"mode": "rules", "rules": [{"transport": "tcp"}]}, "deny": []}, "expect": "refused"},
         {"document": {"allow": {"mode": "rules", "rules": [{"transport": "icmp", "cidrs": ["0.0.0.0/0"], "ports": [{"first": 1, "last": 2}]}]}, "deny": []}, "expect": "refused"},
         {"document": {"allow": {"mode": "rules", "rules": [{"transport": "tcp", "domains": ["a..b"]}]}, "deny": []}, "expect": "refused"},
+        {"document": {"allow": {"mode": "none"}, "deny": [{"transport": "any", "domains": ["203.0.113.10"]}]}, "expect": "refused"},
         {"document": {"allow": {"mode": "rules", "rules": [{"transport": "tcp", "cidrs": ["10.0.0.0/33"]}]}, "deny": []}, "expect": "refused"},
         {"document": {"allow": {"mode": "rules", "rules": [{"transport": "tcp", "cidrs": [f"10.{i // 256}.{i % 256}.0/24"]} for i in range(1025)]}, "deny": []}, "expect": "refused"},
     ]

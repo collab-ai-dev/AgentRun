@@ -322,7 +322,8 @@ server at (from 2049, one per mount in name order, at most 16) and the server's 
 export server's address for its toolkits ([node/toolkits-and-exports.md](../toolkits-and-exports.md#export-server)).
 A TCP flow to a forward's port is relayed to the server on a socket that carries the admission's mark, as every socket of an admission does, so the
 host's output gate ends the forward when the admission closes; it skips the egress policy and the deny
-set (the node chose the server) and counts against the flow budgets. A reopened admission keeps its forwards; a
+set (the node chose the server) and counts against the flow budgets. The socket's source is `127.77.0.2`, the one address from which
+the kernel lets a worker reach the node's loopback ([enforcement.md](enforcement.md#the-policy-table)). A reopened admission keeps its forwards; a
 resume admits the forwards of its new servers.
 
 ## Usage

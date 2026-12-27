@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 use crate::dns::{build_query, rcode};
+use agentrun_network_policy::DenySet;
 
 #[test]
 fn budgets_are_the_shorter_of_700_ms_and_a_share_and_the_last_takes_the_rest() {
@@ -26,7 +27,7 @@ fn budgets_are_the_shorter_of_700_ms_and_a_share_and_the_last_takes_the_rest() {
 
 #[test]
 fn servers_inside_the_deny_set_or_of_the_node_are_refused() {
-    let denials = Denials::of_lists("10.1.0.0/16", "203.0.113.0/24").unwrap();
+    let denials = DenySet::of_lists("10.1.0.0/16", "203.0.113.0/24", &[]).unwrap();
     let node: IpAddr = "10.1.1.1".parse().unwrap();
     let holds = |address: IpAddr| address == node;
     let ok: SocketAddr = "192.0.2.53:53".parse().unwrap();

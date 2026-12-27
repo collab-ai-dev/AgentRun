@@ -11,7 +11,7 @@ fn only_allowed_hosts_and_reachable_addresses_are_fetched() {
     assert!(host_allowed("TOOLS.example", &allowed));
     assert!(!host_allowed("other.example", &allowed));
     let admits = |filter: &AddressFilter, address: &str| filter.admits(address.parse().unwrap());
-    let closed = reachable(Arc::new(DenySet::new(&[], &[]).unwrap()));
+    let closed = reachable(Arc::new(DenySet::new(&[], &[], &[]).unwrap()));
     assert!(admits(&closed, "203.0.113.7") && admits(&closed, "2001:db8::7"));
     for denied in [
         "127.0.0.1",
@@ -32,8 +32,8 @@ fn only_allowed_hosts_and_reachable_addresses_are_fetched() {
         assert!(!admits(&closed, denied), "{denied}");
     }
     // A registry inside a private range that the operator opened, and an address it closed.
-    let cidr = |text: &str| Cidr::parse(text).unwrap();
-    let opened = DenySet::new(&[cidr("10.9.0.0/16")], &[cidr("203.0.113.0/24")]).unwrap();
+    let cidr = |text: &str| agentrun_network_policy::Cidr::parse(text).unwrap();
+    let opened = DenySet::new(&[cidr("10.9.0.0/16")], &[cidr("203.0.113.0/24")], &[]).unwrap();
     let opened = reachable(Arc::new(opened));
     assert!(admits(&opened, "10.9.1.1") && !admits(&opened, "10.8.1.1"));
     assert!(!admits(&opened, "203.0.113.7"));
@@ -41,7 +41,7 @@ fn only_allowed_hosts_and_reachable_addresses_are_fetched() {
 
 #[test]
 fn a_source_at_a_private_address_is_refused_before_a_dial() {
-    let fetch = HttpSourceFetch::new(Arc::new(DenySet::new(&[], &[]).unwrap()));
+    let fetch = HttpSourceFetch::new(Arc::new(DenySet::new(&[], &[], &[]).unwrap()));
     let deadline = Instant::now() + Duration::from_secs(20);
     for url in [
         "https://10.0.0.5/kit.tar",

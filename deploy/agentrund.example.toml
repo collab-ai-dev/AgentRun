@@ -503,6 +503,10 @@ resizable_percent = 10
 # Destinations no policy may open: see `deny.always.example`.
 deny_always_file = "/etc/agentrun/deny-always.list"
 internal_allow_file = "/etc/agentrun/internal-allow.list"
+# The prefixes of this site's own NAT64 translators (IPv6, /32 to /96): a guest reaches the IPv4
+# networks behind one, so an address under it is judged by the IPv4 address it holds too.
+# `64:ff9b::/96` always is one.
+nat64 = ["2001:db8:64::/96"]
 serving_threads = 16
 metrics_listen = "127.0.0.1:2676"
 # metrics_token_file = "/etc/agentrun/net-metrics.token"

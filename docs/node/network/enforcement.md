@@ -439,6 +439,7 @@ listener ports differ.
 | `input` | Send every packet from the uplink to `from_jail`; drop a packet claiming a transit address from another interface; drop a packet to the transit pools arriving on any interface but `lo` |
 | `from_jail` | For a packet from the hub to the node itself: accept established or related state and IPv6 neighbour discovery; drop the rest |
 | `forward` | Check established replies against the original tuple and dispatch by destination; drop unsolicited replies, invalid state and direct NAT64 traffic; dispatch by source through `dispatch4`/`dispatch6`; terminal drop |
+| `output` | Return every packet without a mark of the node's range; drop what an egress worker sends to the deny set, and count it |
 | `postrouting` | Masquerade forwarded TCP and control protocols with `fully-random` |
 
 | Element set | Key | Value |
@@ -494,6 +495,22 @@ stocked slot, a released sandbox and a topology no create has taken send nothing
 proxy dials. Before it dials a destination policy allowed, a worker asks the kernel whether the node
 holds the address (by binding it) and refuses the flow if it does.
 
+**The kernel keeps a worker's sockets out of the deny set too**, as a second line behind the worker's own verdict: a TCP, UDP
+or DNS packet with an admission mark whose destination is in the set is dropped in `output` and counted
+(`agentrun_native_denied_dials_total`). The worker parses what guests send, and this rule bounds what an error in it opens.
+
+- The set in the kernel is that of the control process's last start, also for a worker that started under earlier lists.
+
+- Two exceptions: the node's own resolver (`network.native.dns_resolver`) by address and port, written only where the set holds it, and
+what is sent from `127.77.0.2`. A worker binds that source for the server of a live mount and for no other connection, so a wrong
+verdict reaches no mount server; it refuses an admission whose forward does not lead to `127.0.0.0/8`.
+
+- An IPv4 network of the set is also dropped under each NAT64 prefix. Behind a prefix of /40 to /64 the reserved octet lies between
+the bits of the address: the kernel holds the form with that octet zero, as a translator writes it, and the worker judges the others.
+
+- It holds no tenant's rule, and it is no sandbox for a worker: the process holds `CAP_SYS_ADMIN` to enter the hub, and code that
+runs with it can do more than open a socket.
+
 ### Rules and install
 
 `W` is `"av<tag>*"`, the uplink root end's prefix.
@@ -510,6 +527,8 @@ holds the address (by binding it) and refuses the flow if it does.
 
       - `forward`: filter forward **−500**, accept;
 
+      - `output`: filter output **−300**, accept;
+
       - `postrouting`: nat postrouting srcnat, accept.
 
    3. The regular chain `from_jail`.
@@ -523,6 +542,8 @@ holds the address (by binding it) and refuses the flow if it does.
       - `src4` and `src6`;
 
       - `binding_fences` and `binding_states` (`type mark`).
+
+   6. The counter `denied_dials`, which keeps what it counted.
 
 - **Rules:**
 
@@ -575,6 +596,16 @@ holds the address (by binding it) and refuses the flow if it does.
       8. the IPv6 rule with `@dispatch6`
 
       9. `drop`
+
+   - **output**
+
+      1. `meta mark & <mask> != <prefix> return` (the only rule the host's own packets pay)
+
+      2. where the deny set holds the node's resolver: `<ip|ip6> daddr <address> meta l4proto { tcp, udp } th dport <port> accept`
+
+      3. `ip daddr { <the deny set> } ip saddr != 127.77.0.2 counter name "denied_dials" drop`
+
+      4. `ip6 daddr { <the deny set, and its IPv4 part under each NAT64 prefix> } counter name "denied_dials" drop`
 
    - **postrouting**
 
@@ -638,24 +669,29 @@ guest keeps its digest, its binding revision, its admission and its egress worke
 cuts none of its flows.
 
 - The kernel's rules hold the new set for every guest from that start: the seal writes the chains of
-each live digest again from the set the control process read, under the name the digest has.
+each live digest again from the set the control process read, under the name the digest has, and
+`output` drops what any worker sends to it. **A range that was added is closed to every running guest at once**,
+its open flows too: their packets are dropped, and they end by their own timeouts.
 
 - An egress worker judges under the contents its version snapshotted
-([egress-workers.md](egress-workers.md#groups-and-versions)), so the TCP and UDP flows of an execution
-are judged under the contents of the group that serves it until the execution ends. The new contents
+([egress-workers.md](egress-workers.md#groups-and-versions)) until the execution ends: a range that was taken out of the
+lists opens for a running guest with its next worker. Its audit records an allowed flow to a range that was
+added, under the digest of the earlier set; the flow then reaches nobody. The new contents
 judge the executions placed once a group of the new version is prepared, which the control process
 logs; an execution placed in the first moments of the start, before that, a new epoch's readmission
 among them, is placed in a group of the earlier version.
 
-- A guest that must leave a range at once is killed, or its policy is updated to deny the range
+- A guest whose flows must end at once, with a reset and a record, is killed, or its policy is updated to deny the range
 ([live policy updates](#live-policy-updates)).
 
 **Canonical form of a destination.** Before a worker judges a destination against the deny set or a policy, it reduces an IPv4-mapped IPv6 address
 (`::ffff:a.b.c.d`) to the IPv4 address, for every flow, DNS answer and policy or deny CIDR (a mapped network becomes IPv4; a mapped prefix shorter than
-/96 is refused). Under a configured NAT64 prefix (`network.nat64`: a list of `{prefix, resolver}`, each prefix of length 32, 40, 48, 56, 64 or 96, none
-overlapping another or a trusted direct route), it also extracts the embedded IPv4 address (RFC 6052): **a deny of either address wins**, and an allow
-may match either. The policy table drops a NAT64 prefix as a destination of forwarded traffic. Link-local and loopback are denied by range. The kernel
-rules match the raw destination; the canonical form is the worker's, which judges every TCP and UDP flow.
+/96 is refused). Under a NAT64 prefix it also extracts the embedded IPv4 address (RFC 6052), whatever the reserved octet holds: **a deny of either
+address wins**, and an allow may match either. The prefixes are `64:ff9b::/96`, always, and those of `network.nat64`, a list of IPv6 prefixes of length 32,
+40, 48, 56, 64 or 96, none overlapping another or a trusted direct route. **A site whose translator has a prefix of its own names it there**: without it
+the metadata service and the private networks behind the translator are public IPv6 addresses to the node. The prefixes are part of the deny set, so of
+its digest and of a worker's version. The policy table drops them as a destination of forwarded traffic. Link-local and loopback are denied by range. The
+kernel rules match the raw destination; the canonical form is the worker's, which judges every TCP and UDP flow.
 
 ## Policy representation
 

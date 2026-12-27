@@ -22,13 +22,14 @@ use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
+use agentrun_network_policy::DenySet;
 use agentrun_node_channel::net::v1 as wire;
 use futures_util::future::BoxFuture;
 use tokio_util::task::TaskTracker;
 
 use crate::admission::{Admission, AdmissionKey, Binding, Budget, Counters};
 use crate::exports::ExportService;
-use crate::judge::{Denials, Judge};
+use crate::judge::Judge;
 use crate::live::{SocketTagger, Unmarked};
 use crate::metrics::METRICS;
 use crate::places::{Counted, WorkerPlaces};
@@ -203,7 +204,7 @@ pub struct Worker<B> {
     flows: Arc<WorkerPlaces>,
     tuples: Arc<WorkerPlaces>,
     identity: WorkerIdentity,
-    denials: Arc<Denials>,
+    denials: Arc<DenySet>,
     binder: B,
     policies: Policies,
     served: HashMap<AdmissionKey, Served>,
@@ -233,7 +234,7 @@ impl<B: Binder> Worker<B> {
     pub fn new(
         settings: WorkerSettings,
         identity: WorkerIdentity,
-        denials: Arc<Denials>,
+        denials: Arc<DenySet>,
         binder: B,
     ) -> Self {
         Worker {
