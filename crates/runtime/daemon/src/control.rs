@@ -463,7 +463,9 @@ fn derive_sellable_over(
         disk_refuse_above_ppm: refuse_above_ppm,
         disk_node_reserve_mib: capacity.disk.node_reserve_mib,
         components: ComponentRequests {
-            memory_mib: components.memory_mib(),
+            memory_mib: components
+                .memory_mib()
+                .saturating_add(configuration.mounts.held_memory_mib()),
             cpu_millicores: components.cpu_millicores(),
         },
     };

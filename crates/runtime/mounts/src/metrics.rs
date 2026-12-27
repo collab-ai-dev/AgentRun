@@ -76,6 +76,10 @@ pub struct MountMetrics {
     releases_total: Counter<ReleaseOutcome, { ReleaseOutcome::CARDINALITY }>,
     /// Creates, takes and resumes refused because a provider had no room for their mounts.
     room_refusals_total: Counter,
+    /// Servers of live mounts that ended under their guests and were started again.
+    servers_restarted_total: Counter,
+    /// The servers of live mounts that did not serve at the last look, nor start again.
+    servers_down: Gauge,
     /// The changes of live mounts that the node's mount servers still owe their stores.
     owed_changes: Gauge,
     /// The bytes of the files among them.
@@ -136,6 +140,27 @@ impl MountMetrics {
     /// Counts a sandbox refused for a provider's room.
     pub(crate) fn no_room(&self) {
         self.room_refusals_total.inc();
+    }
+
+    /// Counts a server that was started again under its guests.
+    pub(crate) fn server_restarted(&self) {
+        self.servers_restarted_total.inc();
+    }
+
+    /// Sets the servers that do not serve.
+    pub(crate) fn set_servers_down(&self, down: usize) {
+        self.servers_down
+            .set(i64::try_from(down).unwrap_or(i64::MAX));
+    }
+
+    /// The servers that were started again under their guests.
+    pub fn servers_restarted(&self) -> u64 {
+        self.servers_restarted_total.value()
+    }
+
+    /// The servers that did not serve at the last look.
+    pub fn servers_down(&self) -> i64 {
+        self.servers_down.value()
     }
 
     /// Sets what the node's mount servers owe their stores.

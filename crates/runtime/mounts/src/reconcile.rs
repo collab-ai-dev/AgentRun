@@ -11,12 +11,10 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use agentrun_error::BoxError;
 use agentrun_identity::{MountSessionId, SandboxId};
 use snafu::ResultExt;
 
 use crate::attachment::{AttachmentPhase, AttachmentRecord, Binding};
-use crate::credential::Credential;
 use crate::error::{LedgerSnafu, MountError, Result, TimeoutSnafu};
 use crate::metrics::ReconcileClass;
 use crate::plane::{MountPlane, UNKNOWN_ACQUIRE, provider_error};
@@ -57,7 +55,7 @@ impl ReconcileReport {
     }
 }
 
-fn within<T: Send + 'static>(
+pub(crate) fn within<T: Send + 'static>(
     deadline: Instant,
     what: &str,
     call: impl FnOnce() -> T + Send + 'static,
@@ -88,7 +86,8 @@ fn within<T: Send + 'static>(
 impl MountPlane {
     /// Runs one reconciliation pass. `vm_holds` answers whether a sandbox's VM still runs after
     /// the VMM inventory: an attachment whose device such a VM may hold is live, and no session
-    /// under a live attachment is reacquired.
+    /// under a live device is reacquired. A live mount is no device: its server is started again
+    /// under its guests.
     pub fn reconcile(&self, vm_holds: &dyn Fn(&SandboxId) -> bool) -> Result<ReconcileReport> {
         let result = self.reconcile_pass(vm_holds);
         if result.is_err() {
@@ -287,14 +286,10 @@ impl MountPlane {
         provider: Arc<dyn Provider>,
         deadline: Instant,
     ) -> Result<ReconcileClass> {
-        let probed = session.clone();
-        let called = Arc::clone(&provider);
-        let health = within(deadline, "a session's probe", move || called.probe(&probed))?
-            .map_err(|error| provider_error(&session.identity, "probe", &error, None))?;
-        if health == Health::Healthy {
+        if self.serves(session, &provider, deadline)? {
             return Ok(ReconcileClass::Healthy);
         }
-        if !live.is_empty() {
+        if !live.is_empty() && session.identity.provider().is_none() {
             // vhost-user-fs has no transparent reconnect: a live device is never repaired.
             for row in live {
                 if row.phase != AttachmentPhase::Degraded {
@@ -303,32 +298,11 @@ impl MountPlane {
             }
             return Ok(ReconcileClass::Degraded);
         }
-        let credential = self.credential_of(&session.identity)?;
-        let inner = self.inner_endpoint(&session.identity)?;
-        let asked = session.clone();
-        let operation = session.operation;
-        let rebuilt: std::result::Result<Endpoint, (BoxError, Option<Credential>)> =
-            within(deadline, "a session's rebuild", move || {
-                let request = AcquireRequest {
-                    session: &asked,
-                    operation,
-                    credential: credential.as_ref(),
-                    inner: inner.as_ref(),
-                    deadline,
-                };
-                provider
-                    .reacquire(&request)
-                    .map_err(|error| (error, credential))
-            })?;
-        let endpoint = rebuilt.map_err(|(error, credential)| {
-            provider_error(&session.identity, "reacquire", &error, credential.as_ref())
-        })?;
-        self.swap_session(SessionPhase::Ready, &session.ready(endpoint.clone()))?;
-        self.record_endpoint(rows, &endpoint)?;
+        self.make_again(session, rows, provider, deadline)?;
         Ok(ReconcileClass::Reacquired)
     }
 
-    fn inner_endpoint(&self, identity: &SessionIdentity) -> Result<Option<Endpoint>> {
+    pub(crate) fn inner_endpoint(&self, identity: &SessionIdentity) -> Result<Option<Endpoint>> {
         let Some(inner) = identity.inner() else {
             return Ok(None);
         };
@@ -341,9 +315,13 @@ impl MountPlane {
             .and_then(|session| session.endpoint))
     }
 
-    /// Records a session's new endpoint in the rows that recorded the old one; none of them
-    /// holds a live device.
-    fn record_endpoint(&self, rows: &[AttachmentRecord], endpoint: &Endpoint) -> Result<()> {
+    /// Records a session's new endpoint in the rows that recorded the old one. The live device of
+    /// none of them stands on it: a live mount's guest reaches its server through its network.
+    pub(crate) fn record_endpoint(
+        &self,
+        rows: &[AttachmentRecord],
+        endpoint: &Endpoint,
+    ) -> Result<()> {
         for row in rows.iter().filter(|row| row.endpoint.is_some()) {
             if row.endpoint.as_ref() == Some(endpoint) {
                 continue;

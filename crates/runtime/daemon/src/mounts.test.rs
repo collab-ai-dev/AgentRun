@@ -11,7 +11,8 @@ use agentrun_node_config::{MountProvider, NodeConfiguration, ProviderKind};
 use agentrun_vmm_ir::{Backend, CapabilityMatrix};
 
 use super::{
-    LiveProviders, MountInputs, NoLiveProviders, NodeMounts, SCRATCH_DELTAS_DIR, exporter_dir,
+    LOOK_EVERY, LiveProviders, MountInputs, NoLiveProviders, NodeMounts, Pace, SCRATCH_DELTAS_DIR,
+    STEADY, exporter_dir,
 };
 
 /// A provider that serves nothing: the composition only registers it.
@@ -55,6 +56,37 @@ impl LiveProviders for Every {
     ) -> Option<Arc<dyn Provider>> {
         Some(Arc::new(Idle))
     }
+}
+
+/// A mount server that ends once is started at once; one that ends as soon as it serves, or
+/// whose store is away, is tried at growing distances.
+#[test]
+fn a_mount_server_in_trouble_is_started_at_growing_distances() {
+    use std::time::{Duration, Instant};
+    let secs = Duration::from_secs;
+    let mut pace = Pace::default();
+    let mut now = Instant::now();
+    assert_eq!(pace.look(), LOOK_EVERY);
+    let mut waits = Vec::new();
+    for _ in 0..6 {
+        waits.push(pace.ended(now).as_secs());
+        pace.looked(0, now);
+        now += secs(5);
+    }
+    assert_eq!(waits, [0, 1, 2, 4, 8, 15]);
+    // It serves for a while: the next end is a first one again.
+    now += STEADY;
+    pace.looked(0, now);
+    assert_eq!((pace.look(), pace.ended(now)), (LOOK_EVERY, secs(0)));
+    now += STEADY;
+    let mut looks = Vec::new();
+    for _ in 0..6 {
+        pace.looked(1, now);
+        looks.push(pace.look().as_secs());
+    }
+    assert_eq!(looks, [1, 2, 4, 8, 15, 15]);
+    pace.looked(0, now);
+    assert_eq!(pace.look(), LOOK_EVERY);
 }
 
 fn configuration(root: &std::path::Path) -> NodeConfiguration {

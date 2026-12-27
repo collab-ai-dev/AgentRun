@@ -8,7 +8,9 @@
 //! - **A session's start** opens its volume (adopting the cache's journal where one is owed),
 //!   binds its port (the manifest's port again where it is free), then **writes the session's
 //!   manifest: the commit point**. A daemon that dies before it answers leaves the manifest, and
-//!   a node asking the status finds the server running or, after a restart, stopped.
+//!   a node asking the status finds the server running or, after a restart, stopped. A session
+//!   that starts again after its daemon died serves its running clients on: the port is the same
+//!   where it is free, and their handles name what they named ([`crate::nodes`]).
 //! - **A session's stop** closes the port and every connection, so no write lands after it,
 //!   then sends the store everything owed. Only then are the manifest and the cache removed: a
 //!   stop whose upload fails keeps the volume, and the credential, in memory for the next stop,
@@ -22,7 +24,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -35,6 +37,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::error::{ConflictSnafu, FileSnafu, IoSnafu, MountServerError, Result};
 use crate::journal::{self, Found};
+use crate::log;
 use crate::manifest::{
     DaemonManifest, LOST_KEPT, Layout, SessionManifest, process_start_time, read_json, remove_file,
     remove_tree, set_aside, set_mode, sweep_lost, write_json,
@@ -119,21 +122,6 @@ impl std::fmt::Debug for Daemon {
     }
 }
 
-fn cookie_of(session: &SessionName) -> u64 {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let digest = Sha256::new()
-        .chain_update(session.as_str())
-        .chain_update(std::process::id().to_be_bytes())
-        .chain_update(now.to_be_bytes())
-        .finalize();
-    let mut head = [0u8; 8];
-    head.copy_from_slice(&digest[..8]);
-    u64::from_be_bytes(head)
-}
-
 fn fsid_of(session: &SessionName) -> u64 {
     let digest = Sha256::digest(session.as_str().as_bytes());
     let mut head = [0u8; 8];
@@ -177,7 +165,7 @@ impl Daemon {
             servers: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
             start_time,
-            boot: journal::boot_id(),
+            boot: log::boot_id(),
             uploads: Arc::new(Semaphore::new(UPLOADS_AT_ONCE)),
             calls: Mutex::new((0, Instant::now())),
             _lock: lock,
@@ -198,8 +186,8 @@ impl Daemon {
                 .as_ref()
                 .is_some_and(|session| self.layout.session(session).exists());
             let owes = match journal::read(&entry.path(), &self.boot)? {
-                Found::Owes(_) if named => continue,
-                Found::Owes(entries) => !entries.is_empty(),
+                Found::Whole(_) if named => continue,
+                Found::Whole(entries) => !entries.is_empty(),
                 Found::Distrusted(_) => true,
             };
             if owes {
@@ -411,7 +399,7 @@ impl Daemon {
             Ok(Some(_)) => SessionState::Stopped {
                 // One that does not read owes what no one can tell.
                 pending: match journal::read(&self.layout.cache(session), &self.boot) {
-                    Ok(Found::Owes(entries)) => entries.len() as u64,
+                    Ok(Found::Whole(entries)) => entries.len() as u64,
                     Ok(Found::Distrusted(_)) | Err(_) => 1,
                 },
             },
@@ -450,11 +438,11 @@ impl Daemon {
             };
             return Ok((port, adopted));
         }
-        let hint = read_json::<SessionManifest>(&self.layout.session(&start.session))
+        let before = read_json::<SessionManifest>(&self.layout.session(&start.session))
             .ok()
             .flatten()
-            .filter(|manifest| manifest.store == start.store)
-            .map_or(0, |manifest| manifest.port);
+            .filter(|manifest| manifest.store == start.store);
+        let hint = before.as_ref().map_or(0, |manifest| manifest.port);
         let store = Store::open(&start.store, start.credential.as_ref())?;
         let (volume, inherited) = Volume::open(
             store,
@@ -464,7 +452,7 @@ impl Daemon {
                 exclusive: start.exclusive,
                 cache_max_bytes: start.cache_max_bytes,
                 file_mode: start.file_mode.unwrap_or(FILE_MODE),
-                cookie: cookie_of(&start.session),
+                cookie: before.map(|manifest| manifest.cookie),
                 fsid: fsid_of(&start.session),
                 session: start.session.to_string(),
                 uploads: Arc::clone(&self.uploads),
@@ -505,6 +493,7 @@ impl Daemon {
         let manifest = SessionManifest {
             session: start.session.clone(),
             port,
+            cookie: volume.cookie(),
             store: start.store.clone(),
             read_only: start.read_only,
             cache_max_bytes: start.cache_max_bytes,
@@ -562,12 +551,12 @@ impl Daemon {
             let cache = self.layout.cache(session);
             let ended = journal::read(&cache, &self.boot).and_then(|found| {
                 match found {
-                    Found::Owes(entries) if !entries.is_empty() => {
+                    Found::Whole(entries) if !entries.is_empty() => {
                         return Ok(Response::Owes {
                             changes: entries.len() as u64,
                         });
                     }
-                    Found::Owes(_) => {}
+                    Found::Whole(_) => {}
                     Found::Distrusted(why) => {
                         let to = set_aside(&cache, &self.layout.lost())?;
                         tracing::error!(%session, %why, to = %to.display(), "a cache's journal cannot be trusted: the cache is set aside, and what it owed the store is not sent");

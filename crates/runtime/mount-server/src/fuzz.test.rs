@@ -40,7 +40,7 @@ fn shared() -> &'static Shared {
         )
         .unwrap();
         let settings = VolumeSettings {
-            cookie: 77,
+            cookie: Some(77),
             fsid: 5,
             ..VolumeSettings::new(dir.path().join("cache"), dir.path().join("lost"))
         };

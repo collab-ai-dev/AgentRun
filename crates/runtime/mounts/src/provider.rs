@@ -84,7 +84,9 @@ pub trait Provider: Send + Sync + fmt::Debug {
     /// Whether a ready session's endpoint still serves.
     fn probe(&self, session: &SessionRecord) -> std::result::Result<Health, BoxError>;
 
-    /// Makes a stale or missing endpoint again, where no live device stands on it.
+    /// Makes a stale or missing endpoint again, where no live device stands on it. A live
+    /// mount's server is started again under its guests too: each file handle they hold names
+    /// what it named, and what they wrote is there.
     fn reacquire(&self, request: &AcquireRequest<'_>) -> std::result::Result<Endpoint, BoxError>;
 
     /// Has the session's server send its store everything it holds, by `deadline`, and serve on;

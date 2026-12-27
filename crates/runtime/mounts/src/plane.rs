@@ -211,15 +211,15 @@ struct Acquire<'a> {
     deadline: Instant,
 }
 
-struct Workers {
+pub(crate) struct Workers {
     free: Mutex<usize>,
     freed: Condvar,
 }
 
-struct Permit<'a>(&'a Workers);
+pub(crate) struct Permit<'a>(&'a Workers);
 
 impl Workers {
-    fn take(&self, deadline: Instant) -> Option<Permit<'_>> {
+    pub(crate) fn take(&self, deadline: Instant) -> Option<Permit<'_>> {
         let mut free = self.free.lock();
         while *free == 0 {
             if self.freed.wait_until(&mut free, deadline).timed_out() && *free == 0 {
@@ -248,10 +248,12 @@ pub struct MountPlane {
     pub(crate) settings: PlaneSettings,
     pub(crate) reconciled: AtomicBool,
     pub(crate) room: LiveRoom,
-    workers: Workers,
+    pub(crate) workers: Workers,
     session_locks: Mutex<HashMap<MountSessionId, Arc<Mutex<()>>>>,
     /// The sandboxes whose teardown left a row.
     pub(crate) ended: Mutex<HashSet<SandboxId>>,
+    /// The sandboxes one of whose servers listens on another port than when they started.
+    pub(crate) moved: Mutex<BTreeSet<SandboxId>>,
     pub(crate) finisher: Arc<Finisher>,
     /// The plane itself, for the thread that finishes its releases, once the node asks for one.
     pub(crate) background: OnceLock<Weak<MountPlane>>,
@@ -309,6 +311,7 @@ impl MountPlane {
             workers,
             session_locks: Mutex::new(HashMap::new()),
             ended: Mutex::new(HashSet::new()),
+            moved: Mutex::new(BTreeSet::new()),
             finisher: Arc::new(Finisher::default()),
             background: OnceLock::new(),
             metrics: &METRICS,
@@ -767,6 +770,14 @@ impl MountPlane {
             })?;
             match stored {
                 Some(session) => match session.phase {
+                    // A mount of a server that is gone would wait for it with no end.
+                    SessionPhase::Ready
+                        if session.identity.provider().is_some()
+                            && !self.serves(&session, &provider, deadline)? =>
+                    {
+                        let endpoint = self.serve_again(&session, provider, deadline)?;
+                        return Ok((endpoint, AcquireOutcome::Made));
+                    }
                     SessionPhase::Ready => {
                         return match session.endpoint {
                             Some(endpoint) => Ok((endpoint, AcquireOutcome::Joined)),

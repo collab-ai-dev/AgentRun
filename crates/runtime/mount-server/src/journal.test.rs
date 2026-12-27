@@ -1,3 +1,5 @@
+use std::fs;
+
 use super::*;
 
 fn upload(blob: u64) -> Entry {
@@ -12,7 +14,7 @@ fn upload(blob: u64) -> Entry {
 
 fn owes(cache: &Path) -> Entries {
     match read(cache, "boot-1").unwrap() {
-        Found::Owes(entries) => entries,
+        Found::Whole(entries) => entries,
         Found::Distrusted(why) => panic!("{why}"),
     }
 }
@@ -28,7 +30,7 @@ fn whole(entries: &Entries) -> Vec<(String, Entry)> {
 fn the_last_line_of_a_key_is_its_entry_and_an_empty_journal_is_no_file() {
     let dir = tempfile::tempdir().unwrap();
     assert!(owes(dir.path()).is_empty());
-    let mut journal = Journal::new(dir.path(), "boot-1");
+    let mut journal = open(dir.path(), "boot-1");
     let mut entries = Entries::new();
     let mut set = |entries: &mut Entries, key: &str, entry: Option<Entry>| {
         match &entry {
@@ -59,37 +61,10 @@ fn the_last_line_of_a_key_is_its_entry_and_an_empty_journal_is_no_file() {
 }
 
 #[test]
-fn a_journal_that_outgrew_its_entries_is_written_again() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut journal = Journal::new(dir.path(), "boot-1");
-    let mut entries = Entries::new();
-    let mut longest = 0;
-    for blob in 0..5 * SPARE_LINES as u64 {
-        entries.insert("k".into(), upload(blob));
-        journal
-            .record(&whole(&entries).map_some(), 1, || whole(&entries))
-            .unwrap();
-        longest = longest.max(journal.lines);
-    }
-    assert_eq!(owes(dir.path()), entries);
-    assert!(longest <= SPARE_LINES + 2, "{longest}");
-}
-
-trait MapSome {
-    fn map_some(self) -> Vec<(String, Option<Entry>)>;
-}
-
-impl MapSome for Vec<(String, Entry)> {
-    fn map_some(self) -> Vec<(String, Option<Entry>)> {
-        self.into_iter().map(|(k, e)| (k, Some(e))).collect()
-    }
-}
-
-#[test]
 fn a_torn_end_is_dropped_and_any_other_damage_or_boot_is_distrusted() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(FILE);
-    let mut journal = Journal::new(dir.path(), "boot-1");
+    let mut journal = open(dir.path(), "boot-1");
     let entries: Entries = [("a".into(), upload(1)), ("b".into(), upload(2))].into();
     journal.record(&[], 2, || whole(&entries)).unwrap();
     let good = fs::read(&path).unwrap();
@@ -116,7 +91,7 @@ fn a_torn_end_is_dropped_and_any_other_damage_or_boot_is_distrusted() {
 fn a_write_that_fails_says_so_and_the_next_one_writes_the_whole() {
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path().join("cache");
-    let mut journal = Journal::new(&cache, "boot-1");
+    let mut journal = open(&cache, "boot-1");
     let entries: Entries = [("a".into(), upload(1))].into();
     assert!(journal.record(&[], 1, || whole(&entries)).is_err());
     fs::create_dir(&cache).unwrap();

@@ -317,6 +317,7 @@ impl Volume {
             node.shows(object, now);
             (node.mode, node.uid, node.gid) = (mode, uid, gid);
         }
+        state.relog(id);
         state.touch_dir(parent, now);
         state.conflicts += 1;
         state.unsaved.insert(upload.key.clone());

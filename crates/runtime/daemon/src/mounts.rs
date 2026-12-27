@@ -16,13 +16,17 @@
 //!   mount is refused, retryable.
 //! - A release that failed, and the sessions reconciliation finds no sandbox for, are finished
 //!   by a thread of the plane that runs while something is left.
+//! - A thread waits for the end of the mount server ([`NodeMounts::watch_server`]) and starts it
+//!   again with the live mounts of every sandbox that runs.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use agentrun_domain::ProviderName;
 use agentrun_identity::SandboxId;
+use agentrun_mount_server::client::{Client, Watched};
 use agentrun_mounts::credential::Credentials;
 use agentrun_mounts::declaration::ScratchFs;
 use agentrun_mounts::provider::{AcquireDisposition, AcquireRequest, Health, Release};
@@ -50,6 +54,12 @@ pub trait LiveProviders: Send + Sync {
     /// The provider `name` that `settings` configure; none where this build serves no provider
     /// of its kind.
     fn provider(&self, name: &ProviderName, settings: &MountProvider) -> Option<Arc<dyn Provider>>;
+
+    /// The client of the mount server that serves the providers built so far; none where no
+    /// server does.
+    fn server(&self) -> Option<Arc<Client>> {
+        None
+    }
 }
 
 /// No live mount provider: a provider the node file names is not registered, and a start that
@@ -73,7 +83,8 @@ impl LiveProviders for NoLiveProviders {
 #[derive(Debug)]
 pub struct ServerProviders {
     dir: PathBuf,
-    client: std::sync::OnceLock<Arc<agentrun_mount_server::client::Client>>,
+    group: Option<PathBuf>,
+    client: std::sync::OnceLock<Arc<Client>>,
 }
 
 impl ServerProviders {
@@ -81,20 +92,24 @@ impl ServerProviders {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         ServerProviders {
             dir: dir.into(),
+            group: None,
             client: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Has the daemon run in the cgroup at `group`.
+    #[must_use]
+    pub fn in_group(mut self, group: Option<PathBuf>) -> Self {
+        self.group = group;
+        self
     }
 }
 
 impl LiveProviders for ServerProviders {
     fn provider(&self, name: &ProviderName, settings: &MountProvider) -> Option<Arc<dyn Provider>> {
         let client = self.client.get_or_init(|| {
-            let client = Arc::new(agentrun_mount_server::client::Client::new(
-                self.dir.clone(),
-                settings.server.clone(),
-            ));
-            watch_owed(&client);
-            client
+            let client = Client::new(self.dir.clone(), settings.server.clone());
+            Arc::new(client.in_group(self.group.clone()))
         });
         Some(Arc::new(ServerProvider {
             name: name.clone(),
@@ -102,29 +117,59 @@ impl LiveProviders for ServerProviders {
             client: Arc::clone(client),
         }))
     }
+
+    fn server(&self) -> Option<Arc<Client>> {
+        self.client.get().cloned()
+    }
 }
 
-/// How often the node asks its mount server what its live mounts owe their stores.
-const OWED_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+/// How often the node asks its mount server whether each live mount is served, and what they owe
+/// their stores. The server's end is seen at once.
+const LOOK_EVERY: Duration = Duration::from_secs(15);
 
-/// Asks the daemon for as long as the node has its client. While none answers, the figures stay
-/// at what the last one owed.
-fn watch_owed(client: &Arc<agentrun_mount_server::client::Client>) {
-    let client = Arc::downgrade(client);
-    let watched = std::thread::Builder::new()
-        .name("mount-server-watch".into())
-        .spawn(move || {
-            while let Some(client) = client.upgrade() {
-                if let Some(owing) = client.owing() {
-                    let metrics = &agentrun_mounts::METRICS;
-                    metrics.set_owed(owing.changes, owing.bytes, owing.oldest_secs);
-                }
-                drop(client);
-                std::thread::sleep(OWED_EVERY);
-            }
-        });
-    if let Err(error) = watched {
-        tracing::warn!(%error, "what the live mounts owe their stores is not measured");
+/// The wait before a mount server that ends soon after its start, or a server in it that did not
+/// start, is started once more: at first, and at most.
+const START_AGAIN: (Duration, Duration) = (Duration::from_secs(1), LOOK_EVERY);
+
+/// How long a mount server serves before its end is no more the last one's trouble.
+const STEADY: Duration = Duration::from_secs(60);
+
+/// How the node paces the starts of a mount server that is in trouble.
+#[derive(Debug, Default)]
+struct Pace {
+    /// The looks in a row that found trouble.
+    troubled: u32,
+    /// When the mount server ended last.
+    ended: Option<Instant>,
+}
+
+impl Pace {
+    /// How long the next look waits for the mount server's end.
+    fn look(&self) -> Duration {
+        match self.troubled {
+            0 => LOOK_EVERY,
+            looks => (START_AGAIN.0 * 2u32.saturating_pow(looks.min(16) - 1)).min(START_AGAIN.1),
+        }
+    }
+
+    /// The mount server ended at `now`: how long its start waits. The first one does not.
+    fn ended(&mut self, now: Instant) -> Duration {
+        let soon = self.ended.replace(now);
+        if soon.is_none_or(|last| now.duration_since(last) >= STEADY) {
+            return Duration::ZERO;
+        }
+        self.troubled += 1;
+        self.look()
+    }
+
+    /// A look at every live mount left `down` of them unserved.
+    fn looked(&mut self, down: usize, now: Instant) {
+        let unsteady = (self.ended).is_some_and(|last| now.duration_since(last) < STEADY);
+        if down > 0 {
+            self.troubled += 1;
+        } else if !unsteady {
+            self.troubled = 0;
+        }
     }
 }
 
@@ -135,7 +180,7 @@ pub fn mount_server_dir(system_dir: &Path) -> PathBuf {
 }
 
 /// The bound on one probe of a session's server.
-const SERVER_PROBE_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+const SERVER_PROBE_BOUND: Duration = Duration::from_secs(2);
 
 /// One live mount provider over the node's mount server: a session is one NFS server of the
 /// daemon, named by the session's ID; its store is the provider's endpoint, the volume its
@@ -144,7 +189,7 @@ const SERVER_PROBE_BOUND: std::time::Duration = std::time::Duration::from_secs(2
 pub struct ServerProvider {
     name: ProviderName,
     settings: MountProvider,
-    client: Arc<agentrun_mount_server::client::Client>,
+    client: Arc<Client>,
 }
 
 fn provider_failure(reason: impl std::fmt::Display) -> agentrun_error::BoxError {
@@ -346,6 +391,29 @@ pub struct NodeMounts {
     plane: Arc<agentrun_mounts::MountPlane>,
     ledger: Arc<StoreLedger>,
     adapter: Arc<PlaneMounts>,
+    /// The mount server of the live mounts, where the node has a provider of them.
+    server: Option<Arc<Client>>,
+}
+
+/// The cgroup of the mount server, beside the VMMs' under the node's: it has a memory limit of its
+/// own, so a large volume ends neither the control process nor, ended itself, its guests. None
+/// where no provider needs a server or the node keeps no cgroups.
+fn server_group(configuration: &NodeConfiguration, backend: Backend) -> Option<PathBuf> {
+    let mib = configuration.mounts.held_memory_mib();
+    if mib == 0 || backend == Backend::Simulated || !cfg!(target_os = "linux") {
+        return None;
+    }
+    let node = &configuration.node;
+    let tree = agentrun_vmm_driver::jail::cgroup::CgroupTree::new(
+        Path::new(crate::backend::CGROUP_MOUNT),
+        &node.node_id,
+        &node.system_dir,
+    );
+    tree.make_beside("mount-server", mib.saturating_mul(1 << 20))
+        .inspect_err(|error| {
+            tracing::warn!(%error, "the mount server gets no memory limit of its own");
+        })
+        .ok()
 }
 
 fn host_path(path: &Path) -> Result<HostPath> {
@@ -367,7 +435,8 @@ impl NodeMounts {
                 data_dir,
                 sellable_disk_bytes: settings.ceiling.disk_mib().saturating_mul(1 << 20),
             },
-            &ServerProviders::new(mount_server_dir(&configuration.node.system_dir)),
+            &ServerProviders::new(mount_server_dir(&configuration.node.system_dir))
+                .in_group(server_group(configuration, driver.capabilities().backend)),
         )
     }
 
@@ -446,6 +515,7 @@ impl NodeMounts {
             plane,
             ledger,
             adapter,
+            server: live.server(),
         })
     }
 
@@ -534,6 +604,53 @@ impl NodeMounts {
         false
     }
 
+    /// Has the live mounts of the node served for as long as `engine` lives. When the mount server
+    /// ends, by a crash or by the host's hand, each session that a sandbox holds is started again
+    /// at once: the guests' calls wait meanwhile and then go on. Where a server listens on another
+    /// port then, the networks of its guests are to follow.
+    pub fn watch_server<D: Driver + 'static>(self: &Arc<Self>, engine: &Engine<D>) {
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        let (mounts, engine) = (Arc::clone(self), engine.clone());
+        let watched = std::thread::Builder::new()
+            .name("mount-server-watch".into())
+            .spawn(move || {
+                let mut pace = Pace::default();
+                while engine.is_alive() {
+                    let watched = server.await_end(pace.look());
+                    if watched == Watched::Ended {
+                        std::thread::sleep(pace.ended(Instant::now()));
+                    }
+                    pace.looked(mounts.serve_all(&engine), Instant::now());
+                    match server.owing() {
+                        Some(owing) => {
+                            let metrics = &agentrun_mounts::METRICS;
+                            metrics.set_owed(owing.changes, owing.bytes, owing.oldest_secs);
+                        }
+                        // No live mount needs one, or it does not start.
+                        None => std::thread::sleep(pace.look()),
+                    }
+                }
+            });
+        if let Err(error) = watched {
+            tracing::error!(%error, "nothing starts the mount server again should it end");
+        }
+    }
+
+    /// Starts each live mount's server that does not serve again; how many still do not.
+    fn serve_all<D: Driver + 'static>(&self, engine: &Engine<D>) -> usize {
+        let down = match self.plane.revive_servers() {
+            Ok(revival) => revival.down,
+            Err(error) => {
+                tracing::warn!(%error, "the live mounts' servers were not looked at");
+                1
+            }
+        };
+        engine.live_servers_moved(self.plane.take_moved());
+        down
+    }
+
     /// The engine's recovery with the mount plane's reconciliation in its place: inventory
     /// (which takes back the stock a previous process left), the reconciliation of the mount
     /// sessions, the VMM pool's refill, then the settling phase within its deadline.
@@ -543,6 +660,7 @@ impl NodeMounts {
     ) -> agentrun_node::Result<(InventoryReport, SettleReport)> {
         let inventory = engine.recover()?;
         self.reconcile_at_start(engine);
+        self.watch_server(engine);
         refill_started(engine.driver().start_pool_refill());
         let settled = engine.settle(engine.settings().settle_deadline);
         Ok((inventory, settled))

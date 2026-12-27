@@ -1,9 +1,11 @@
 //! A session's volume: the namespace of its store's prefix, held in memory, and its cache.
 //!
 //! - **The namespace** is built from one listing at the start: each key a file, each directory
-//!   implied by the keys under it or kept by a marker (`dir/`). A node's ID is its file ID and
-//!   the tail of its handle; the handle's head is the server's cookie, so a handle of an earlier
-//!   server is stale (a remount generation mounts again after every restore).
+//!   implied by the keys under it or kept by a marker (`dir/`). A node's ID is its file ID, its
+//!   place in a listing and the tail of its handle; the handle's head is the session's cookie.
+//!   A server that starts again for the session has the same cookie and gives each node the ID it
+//!   had ([`crate::nodes`]), so a client's mount, its open files and its listings go on. The
+//!   handles of another session, and those of before a crash of the host, are stale.
 //! - **The cache** holds whole files: a read of a file it lacks fetches the object first. A write
 //!   lands in the cache before the guest is answered (`FILE_SYNC`: the server holds it) and makes
 //!   the file owed to the store; the write-back uploads an owed file once it has been quiet for
@@ -23,7 +25,7 @@
 //! - A file is never longer than the store takes ([`MAX_FILE_BYTES`]): a sparse one past that
 //!   would hold up the write-back of every other file and never be stored.
 //! - The store keeps no mode or owner: a file is `0666` and a directory `0777`, owned by root,
-//!   until a `SETATTR` changes them for the server's life. No symlink, hard link or device is
+//!   until a `SETATTR` changes them for the session's life. No symlink, hard link or device is
 //!   made (`NFS3ERR_NOTSUPP`). A key that is no path (`a//b`, a name that is not UTF-8 or is
 //!   longer than [`MAX_NAME`]) is not shown.
 
@@ -35,18 +37,20 @@ use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{StreamExt, TryStreamExt, stream};
 use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
 use snafu::ResultExt;
 use tokio::sync::{Notify, Semaphore};
 
 use crate::error::{FileSnafu, MountServerError, Result};
 use crate::journal::{self, Entries, Found, Journal};
-use crate::manifest::{remove_tree, set_aside};
+use crate::manifest::{remove_file, remove_tree, set_aside};
+use crate::nodes::{self, Nodes, NodesLog};
 use crate::store::{MAX_FILE_BYTES, Store, Versioned};
 use state::State;
 pub use state::{Before, valid_name};
@@ -95,7 +99,7 @@ pub const DIR_MODE: u32 = 0o777;
 /// The longest name.
 pub const MAX_NAME: usize = 255;
 
-/// The length of a handle: the server's cookie, then the node ID.
+/// The length of a handle: the session's cookie, then the node ID.
 pub const HANDLE_BYTES: usize = 16;
 
 /// An NFSv3 status other than `NFS3_OK`.
@@ -247,8 +251,8 @@ pub struct VolumeSettings {
     pub file_mode: u32,
     /// The free space kept on the cache's disk; `None` takes a twentieth of it, 10 GiB at most.
     pub keep_free_bytes: Option<u64>,
-    /// The head of every handle and the write verifier: a new server's differs.
-    pub cookie: u64,
+    /// The cookie of the session's server before this one, whose handles clients may hold.
+    pub cookie: Option<u64>,
     /// The file system ID the attributes carry.
     pub fsid: u64,
     /// What a file that met another writer's names this server by.
@@ -269,7 +273,7 @@ impl VolumeSettings {
             cache_max_bytes: None,
             file_mode: FILE_MODE,
             keep_free_bytes: None,
-            cookie: 0,
+            cookie: None,
             fsid: 0,
             session: String::new(),
             uploads: Arc::new(Semaphore::new(1)),
@@ -304,12 +308,14 @@ pub struct Volume {
     asked: AtomicBool,
     cache_max: u64,
     keep_free: Option<u64>,
+    /// The head of every handle, and the verifier of writes and listings.
     cookie: u64,
     fsid: u64,
     session: String,
     state: Mutex<State>,
-    /// Taken under the state's lock alone.
+    /// Both taken under the state's lock alone.
     journal: Mutex<Journal>,
+    nodes: Mutex<NodesLog>,
     disk: Mutex<Disk>,
     fetching: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
     flushing: tokio::sync::Mutex<()>,
@@ -387,31 +393,66 @@ fn status_of(error: &MountServerError) -> Status {
     }
 }
 
+/// A number no other call answers.
+fn unique(session: &str) -> u64 {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let digest = Sha256::new()
+        .chain_update(session)
+        .chain_update(std::process::id().to_be_bytes())
+        .chain_update(now.as_nanos().to_be_bytes())
+        .chain_update(CALLS.fetch_add(1, Ordering::Relaxed).to_be_bytes())
+        .finalize();
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&digest[..8]);
+    u64::from_be_bytes(head)
+}
+
 impl Volume {
     /// Opens the volume of `store`: lists it, then lays over the namespace what the cache's
     /// journal says the store is owed (a daemon that restarted adopts it).
     pub async fn open(store: Store, settings: VolumeSettings) -> Result<(Volume, Inherited)> {
         let mut inherited = Inherited::default();
+        let mut cookie = settings.cookie;
+        let mut kept = match nodes::read(&settings.cache, &settings.boot)? {
+            nodes::Found::Whole(kept) => kept,
+            nodes::Found::Distrusted(why) => {
+                tracing::warn!(session = %settings.session, %why, "what a cache kept of its nodes cannot be trusted: every handle of theirs is stale");
+                cookie = None;
+                Nodes::new()
+            }
+        };
         let entries = match journal::read(&settings.cache, &settings.boot)? {
-            Found::Owes(entries) => entries,
+            Found::Whole(entries) => entries,
             Found::Distrusted(why) => {
                 let to = set_aside(&settings.cache, &settings.lost)?;
                 tracing::error!(session = %settings.session, %why, to = %to.display(), "a cache's journal cannot be trusted: the cache is set aside, and what it owed the store is not sent");
                 inherited.set_aside = Some(to);
+                cookie = None;
                 Entries::new()
             }
         };
-        inherited.adopted = !entries.is_empty();
-        if !inherited.adopted {
-            remove_tree(&settings.cache)?;
+        // Without a client that holds a handle, nothing is to find its node again.
+        if cookie.is_none() {
+            kept = Nodes::new();
+            remove_file(&settings.cache.join(nodes::FILE))?;
         }
         let blobs = settings.cache.join("blobs");
+        inherited.adopted = !entries.is_empty();
+        if !inherited.adopted {
+            remove_tree(&blobs)?;
+            remove_file(&settings.cache.join(journal::FILE))?;
+        }
         fs::create_dir_all(&blobs).context(FileSnafu {
             what: "make",
             path: &blobs,
         })?;
         let listed = store.list(MAX_NODES).await?;
-        let journal = Journal::new(&settings.cache, &settings.boot);
+        let journal = journal::open(&settings.cache, &settings.boot);
+        let nodes = nodes::open(&settings.cache, &settings.boot);
+        let seed = unique(&settings.session);
         let volume = Volume {
             store: RwLock::new(store),
             cache: settings.cache,
@@ -420,11 +461,12 @@ impl Volume {
             asked: AtomicBool::new(false),
             cache_max: settings.cache_max_bytes.unwrap_or(DEFAULT_CACHE_BYTES),
             keep_free: settings.keep_free_bytes,
-            cookie: settings.cookie,
+            cookie: cookie.unwrap_or_else(|| unique(&settings.session)),
             fsid: settings.fsid,
             session: settings.session,
-            state: Mutex::new(State::new(settings.file_mode)),
+            state: Mutex::new(State::new(settings.file_mode, seed, kept)),
             journal: Mutex::new(journal),
+            nodes: Mutex::new(nodes),
             disk: Mutex::new(Disk::default()),
             fetching: Mutex::new(HashMap::new()),
             flushing: tokio::sync::Mutex::new(()),
@@ -445,10 +487,9 @@ impl Volume {
             for key in state.adopt(&entries, length) {
                 tracing::error!(session = %volume.session, %key, "an owed file's cache file is gone");
             }
-            if inherited.adopted {
-                state.unsaved.extend(entries.into_keys());
-                volume.record(&mut state)?;
-            }
+            state.opened();
+            state.unsaved.extend(entries.into_keys());
+            volume.record(&mut state)?;
             // Cache files that no node names are an earlier server's.
             let kept: std::collections::BTreeSet<String> = state
                 .nodes
@@ -494,8 +535,8 @@ impl Volume {
         self.cache.join("blobs").join(blob.to_string())
     }
 
-    /// Writes what the journal does not say yet, then removes the cache files no node has. The
-    /// call that changed it fails where that fails.
+    /// Writes what the journal and the log of the nodes do not say yet, then removes the cache
+    /// files no node has. The call that changed it fails where that fails.
     fn record(&self, state: &mut State) -> Result<()> {
         if !state.unsaved.is_empty() {
             if let Some(touched) = &mut state.touched {
@@ -510,6 +551,13 @@ impl Volume {
                 .lock()
                 .record(&changed, state.owed(), || state.entries())?;
             state.unsaved.clear();
+        }
+        if !state.is_logged() {
+            let lines = state.node_lines();
+            self.nodes
+                .lock()
+                .record(&lines, state.logged, || state.all_node_lines())?;
+            state.node_lines_written();
         }
         for blob in state.unlinked.drain(..) {
             let _ = fs::remove_file(self.blob_path(blob));
@@ -535,7 +583,7 @@ impl Volume {
     }
 
     /// The node a handle names: `BADHANDLE` where it is not one of this server's shape,
-    /// `STALE` where it is an earlier server's or its node is gone.
+    /// `STALE` where it is another session's or its node is gone.
     pub fn node_of(&self, handle: &[u8]) -> Answer<u64> {
         let Ok(handle) = <[u8; HANDLE_BYTES]>::try_from(handle) else {
             return Err(Status::BadHandle);
@@ -549,8 +597,13 @@ impl Volume {
         Ok(id)
     }
 
-    /// The write verifier, and the one of every listing: an entry's cookie holds for the
-    /// server's life.
+    /// The head of every handle, which the session's next server is told.
+    pub fn cookie(&self) -> u64 {
+        self.cookie
+    }
+
+    /// The write verifier, and the one of every listing: what a write was answered, and an
+    /// entry's cookie, hold for the session's life.
     pub fn verifier(&self) -> [u8; 8] {
         self.cookie.to_be_bytes()
     }
@@ -647,8 +700,9 @@ impl Volume {
     }
 
     /// The entries of `dir` after `cookie` (0 from the start; `.` is 1 and `..` 2), at most
-    /// `count`; and whether the listing ended. An entry keeps its cookie while it has its name,
-    /// so a listing in parts neither skips nor repeats one, whatever is removed between them.
+    /// `count`; and whether the listing ended. An entry's cookie is its ID, so a listing in parts
+    /// neither skips nor repeats one that stays, whatever is removed, made or renamed between
+    /// them. The order says nothing of the names.
     pub fn read_dir(&self, dir: u64, cookie: u64, count: usize) -> Answer<(Vec<DirEntry>, bool)> {
         let state = self.state.lock();
         let node = state.nodes.get(&dir).ok_or(Status::Stale)?;
@@ -667,9 +721,9 @@ impl Volume {
         let dots = [(1, dir, "."), (2, node.parent, "..")];
         let dots = dots.into_iter().filter(|(at, ..)| *at > cookie);
         let own = node
-            .by_cookie
+            .listed
             .range(cookie.saturating_add(1)..)
-            .filter_map(|(at, id)| Some((*at, *id, state.nodes.get(id)?.name.as_str())));
+            .filter_map(|id| Some((*id, *id, state.nodes.get(id)?.name.as_str())));
         let mut left = dots
             .chain(own)
             .filter_map(|(at, id, name)| entry(at, id, name));
@@ -1015,7 +1069,6 @@ impl Volume {
                 state.set_held(id, held);
             }
             state.owe(id, Some(Instant::now()));
-            self.save(&mut state)?;
         } else if changes {
             let mtime = node.mtime;
             node.change(now);
@@ -1034,6 +1087,11 @@ impl Volume {
                 SetTime::Client(time) => *at = time,
             }
         }
+        if set.mode.is_some() || set.uid.is_some() || set.gid.is_some() {
+            state.relog(id);
+        }
+        self.save(&mut state)?;
+        let node = state.nodes.get(&id).ok_or(Status::Stale)?;
         Ok(node.attributes(id))
     }
 
@@ -1120,7 +1178,7 @@ impl Volume {
         Volume::check_count(state)?;
         self.check_key(state, dir, name)?;
         let now = state.now();
-        let id = state.insert(dir, name, Kind::File, now);
+        let id = state.insert_new(dir, name, Kind::File, now);
         if let Err(status) = self.hold_empty(state, id, 0) {
             state.unlink(id);
             return Err(status);
@@ -1155,7 +1213,7 @@ impl Volume {
         Volume::check_count(&state)?;
         self.check_key(&state, dir, name)?;
         let now = state.now();
-        let id = state.insert(dir, name, Kind::Dir, now);
+        let id = state.insert_new(dir, name, Kind::Dir, now);
         if let Some(node) = state.nodes.get_mut(&id) {
             node.apply_new(caller, &set);
         }

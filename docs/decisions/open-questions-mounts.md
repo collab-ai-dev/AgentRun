@@ -84,3 +84,35 @@ which has no name. **Reading taken**: `NFS3ERR_PERM`, since `EPERM` is what `lin
 
 The page called the server unfit for production, and every node accepted it. **Reading taken**: a managed node needs a setting that
 names the reason, and a standalone node does not, whose tenants are its operator's own.
+
+## Found while making the mount server's end harmless
+
+### Whether a server under a running guest is started again
+
+The page said "never repaired" of every session under a live attachment, for the reason of one family: a vhost-user device has no
+way to connect again. An NFS client has. **Reading taken**: a live mount's server is started again under its guests, by the node and
+without asking them; a device's backend stays degraded.
+
+### What makes a handle outlive the daemon
+
+Numbers in the order of the listing changed with each start. **Reading taken**: the number of a file is the head of a hash of its
+name in its directory, so nothing is written for the many files that a guest only reads. What a name does not tell is kept: a file
+that was renamed or made here, a number that another file had already. A file that a client makes never takes the number of the
+name, since a client may still hold that for a file of the same name that was removed.
+
+### A listing without an order of names
+
+A cookie of `READDIRPLUS` must mean the same after a restart. **Reading taken**: it is the file's number, and a listing is in that
+order. A program that wants names in order sorts them, as with every file system whose directories are hashed.
+
+### Another port rather than none
+
+The recorded port may be taken when the server starts again. Waiting for it would hold the guest for as long as another process
+lives. **Reading taken**: the server listens elsewhere and the forward of each guest follows, as after a pause that failed.
+
+### Where the mount server's memory is counted
+
+In the control process's unit, whose limit it shared, a large volume could end both. A unit of its own would be one more thing that
+an operator starts and that the node cannot give a session to before it stands. **Reading taken**: a cgroup of the node's own, with a
+limit that the node does not sell, and one setting. Its default of 1 GiB has room for about a million files in all; it is a design
+goal, not measured under load.

@@ -475,7 +475,7 @@ pub(crate) fn cut_from<D: Driver + 'static>(core: &Core<D>, sandbox: SandboxId) 
     OwedMounts {
         live: !plan.live.is_empty(),
         scratch: !plan.scratch.is_empty(),
-        exports: false,
+        ..OwedMounts::default()
     }
 }
 

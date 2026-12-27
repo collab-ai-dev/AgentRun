@@ -4,6 +4,7 @@ fn manifest(name: &str, port: u16) -> SessionManifest {
     SessionManifest {
         session: SessionName::parse(name).unwrap(),
         port,
+        cookie: u64::MAX,
         store: StoreSpec {
             endpoint: "http://127.0.0.1:9".into(),
             region: Some("r".into()),

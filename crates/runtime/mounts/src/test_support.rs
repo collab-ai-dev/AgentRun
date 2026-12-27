@@ -195,6 +195,8 @@ pub(crate) struct FakeLive {
     /// What each session's store lacks where no server runs: a release answers it, and an
     /// acquire takes it up.
     pub(crate) owes: Mutex<Map<MountSessionId, u64>>,
+    /// A server that starts again listens where the last one did.
+    pub(crate) keeps_port: Mutex<bool>,
     /// The calls of release, whatever they answered.
     pub(crate) release_calls: AtomicUsize,
     /// No acquire answers before this many are inside it at once.
@@ -220,6 +222,7 @@ impl Default for FakeLive {
             ended_credential: Mutex::new(None),
             refuse_credential: Mutex::new(false),
             owes: Mutex::new(Map::new()),
+            keeps_port: Mutex::new(false),
             release_calls: AtomicUsize::new(0),
             together: AtomicUsize::new(1),
             inside: Mutex::new(0),
@@ -317,8 +320,17 @@ impl Provider for FakeLive {
     }
 
     fn reacquire(&self, request: &AcquireRequest<'_>) -> std::result::Result<Endpoint, BoxError> {
+        if let Some((message, _)) = self.fail_next.lock().take() {
+            return Err(fake_error(message));
+        }
+        if let Some(credential) = request.credential {
+            self.credentials.lock().push(credential.expose().to_vec());
+        }
         *self.health.lock() = None;
-        let port = self.port();
+        let port = match &request.session.endpoint {
+            Some(Endpoint::NfsServer { port }) if *self.keeps_port.lock() => *port,
+            _ => self.port(),
+        };
         self.servers.lock().insert(request.session.id.clone(), port);
         Ok(Endpoint::NfsServer { port })
     }

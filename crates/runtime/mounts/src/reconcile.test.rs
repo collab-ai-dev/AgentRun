@@ -12,7 +12,9 @@ use crate::live::RemountGeneration;
 use crate::plane::AdmissionRequest;
 use crate::provider::AcquireDisposition;
 use crate::support::StartKind;
-use crate::test_support::{Fixture, fields, live, live_source, name, sandbox, scratch, sibling};
+use crate::test_support::{
+    Fixture, fields, host_directory, live, live_source, name, sandbox, scratch, sibling,
+};
 
 fn firecracker() -> CapabilityMatrix {
     CapabilityMatrix::firecracker(IoEngine::Async)
@@ -140,25 +142,70 @@ fn a_missing_endpoint_under_no_live_device_is_made_again() {
 
 #[test]
 fn a_missing_endpoint_under_a_live_device_is_degraded_and_never_repaired() {
+    let fixture = Fixture::new(CapabilityMatrix::cloud_hypervisor(), 4);
+    fixture.plane.reconcile(&|_| false).unwrap();
+    let dir = fixture.shared();
+    create(
+        &fixture,
+        sandbox(),
+        &[host_directory(
+            "home",
+            "/home/dev",
+            &dir,
+            MountAccess::Exclusive,
+        )],
+    );
+    fixture.plane.activate(sandbox()).unwrap();
+    fixture.exporter.ended.store(true, AtomicOrdering::SeqCst);
+    let before = fixture.ledger.sessions().unwrap();
+    let report = fixture.plane.reconcile(&|s| *s == sandbox()).unwrap();
+    let exporter = before
+        .iter()
+        .find(|s| s.id.kind() == agentrun_identity::MountSessionKind::Exporter)
+        .unwrap();
+    assert_eq!(
+        report.class_of(&exporter.id),
+        Some(ReconcileClass::Degraded)
+    );
+    assert_eq!(fixture.ledger.sessions().unwrap(), before);
+    assert_eq!(fixture.exporter.reacquires.load(AtomicOrdering::SeqCst), 0);
+    let row = fixture
+        .ledger
+        .attachment(&sandbox(), &name("home"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.phase, AttachmentPhase::Degraded);
+}
+
+/// The node and the mount server died together: the guests that run on get their servers back.
+#[test]
+fn a_live_mount_s_server_is_started_again_under_its_guest() {
     let fixture = Fixture::new(firecracker(), 4);
     create(&fixture, sandbox(), &data());
     fixture.plane.activate(sandbox()).unwrap();
     let before = only_session(&fixture);
     fixture.live.servers.lock().clear();
     let report = fixture.plane.reconcile(&|s| *s == sandbox()).unwrap();
-    assert_eq!(report.class_of(&before.id), Some(ReconcileClass::Degraded));
     assert_eq!(
-        only_session(&fixture),
-        before,
-        "no session under a live attachment is reacquired"
+        report.class_of(&before.id),
+        Some(ReconcileClass::Reacquired)
     );
+    let after = only_session(&fixture);
     let row = fixture
         .ledger
         .attachment(&sandbox(), &name("data"))
         .unwrap()
         .unwrap();
-    assert_eq!(row.phase, AttachmentPhase::Degraded);
-    assert_eq!(fixture.live.running(), 0);
+    assert_eq!(
+        row.phase,
+        AttachmentPhase::Active,
+        "the guest's mount stays"
+    );
+    assert_eq!(row.endpoint, after.endpoint);
+    // It listens elsewhere: the network of the run is to follow it, once.
+    assert_ne!(after.endpoint, before.endpoint);
+    assert_eq!(fixture.plane.take_moved(), [sandbox()]);
+    assert!(fixture.plane.take_moved().is_empty());
 }
 
 #[test]

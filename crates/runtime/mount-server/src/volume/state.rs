@@ -1,17 +1,15 @@
 //! The namespace of a volume and its books: which node holds which cache file, what the cache
-//! owes the store, and what the journal still has to say.
+//! owes the store, and what the cache's logs still have to say.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 
 use super::{Attributes, DIR_MODE, Kind, MAX_NAME, ROOT, Time};
 use crate::journal::{Entries, Entry};
+use crate::nodes::{Kept, Nodes, Place, id_of};
 use crate::store::{Replaces, StoredObject};
-
-/// The cookie of a directory's first entry after `.` and `..`.
-const FIRST_COOKIE: u64 = 3;
 
 /// The wait after a change's first failure; each further one doubles it.
 const FIRST_RETRY: Duration = Duration::from_secs(5);
@@ -64,12 +62,13 @@ pub(super) struct Node {
     pub(super) parent: u64,
     pub(super) name: String,
     pub(super) kind: Kind,
-    /// The node's place in its directory's listing: it never changes while the name stays.
-    cookie: u64,
     pub(super) children: BTreeMap<String, u64>,
-    pub(super) by_cookie: BTreeMap<u64, u64>,
-    next_cookie: u64,
+    /// The entries in the order a listing answers them, each one's ID its cookie: an entry
+    /// keeps its place in the listing, under any name and after a restart of the server.
+    pub(super) listed: BTreeSet<u64>,
     subdirectories: u32,
+    /// The log of the nodes has a line for the node at its place.
+    logged: bool,
     pub(super) size: u64,
     pub(super) mode: u32,
     pub(super) uid: u32,
@@ -115,11 +114,10 @@ impl Node {
             parent: ROOT,
             name: String::new(),
             kind,
-            cookie: 0,
             children: BTreeMap::new(),
-            by_cookie: BTreeMap::new(),
-            next_cookie: FIRST_COOKIE,
+            listed: BTreeSet::new(),
             subdirectories: 0,
+            logged: false,
             size: 0,
             mode,
             uid: 0,
@@ -213,7 +211,13 @@ pub(super) struct State {
     pub(super) nodes: AHashMap<u64, Node>,
     /// The mode of a file that the store tells of.
     file_mode: u32,
-    next_id: u64,
+    /// What the IDs of the nodes that clients make are taken from.
+    seed: u64,
+    made: u64,
+    /// What an earlier server of the session kept of its nodes, while the volume opens, and the
+    /// IDs in it: each belongs to its node, whether that one is found yet or not.
+    kept: Nodes,
+    reserved: AHashSet<u64>,
     next_blob: u64,
     tick: u64,
     generation: u64,
@@ -229,6 +233,11 @@ pub(super) struct State {
     pub(super) markers: BTreeMap<String, Retry>,
     /// The keys whose entry the journal does not say yet.
     pub(super) unsaved: BTreeSet<String>,
+    /// The nodes whose line the log of the nodes does not have yet, the places it has a line for
+    /// that no node has any more, and how many lines it needs.
+    unlogged: BTreeSet<u64>,
+    left: Vec<Place>,
+    pub(super) logged: usize,
     /// While the store is listed, the keys whose entry changed since the listing began: what it
     /// says of them may be older than what this server knows.
     pub(super) touched: Option<BTreeSet<String>>,
@@ -239,17 +248,35 @@ pub(super) struct State {
 }
 
 impl State {
-    /// An empty namespace: the root alone.
-    pub(super) fn new(file_mode: u32) -> State {
+    /// An empty namespace: the root alone. What is then found of it gets back what `kept` says,
+    /// until [`State::opened`].
+    pub(super) fn new(file_mode: u32, seed: u64, kept: Nodes) -> State {
         let mut state = State {
             file_mode,
-            next_id: ROOT + 1,
+            seed,
+            reserved: kept.values().map(|kept| kept.id).collect(),
+            kept,
             ..State::default()
         };
         let mut root = Node::new(Kind::Dir, DIR_MODE, Time::now());
         root.stored = true;
         state.nodes.insert(ROOT, root);
+        // No entry has an empty name: the place in itself is the root's own.
+        state.take_kept(ROOT, &(ROOT, String::new()));
         state
+    }
+
+    /// Every node that an earlier server knew is found by now, or it is gone and its line with it.
+    pub(super) fn opened(&mut self) {
+        self.reserved = AHashSet::new();
+        for (place, _) in std::mem::take(&mut self.kept) {
+            let dir = self.nodes.get(&place.0);
+            let id = dir.and_then(|dir| dir.children.get(&place.1));
+            let node = id.and_then(|id| self.nodes.get(id));
+            if !place.1.is_empty() && node.is_none_or(|node| !node.logged) {
+                self.left.push(place);
+            }
+        }
     }
 
     /// The time of a change: later than every earlier change's, so a client that compares two
@@ -271,47 +298,103 @@ impl State {
 
     // ---- the tree
 
+    /// Adds the entry `name` of `parent` that the store or the journal tells of. It has the ID an
+    /// earlier server gave it, so a client that holds its handle finds it.
     pub(super) fn insert(&mut self, parent: u64, name: &str, kind: Kind, at: Time) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
+        let place = (parent, name.to_owned());
+        let kept = self.kept.get(&place).copied();
+        let kept = kept
+            .filter(|kept| kept.dir == (kind == Kind::Dir) && !self.nodes.contains_key(&kept.id));
+        let usual = id_of(parent, name);
+        let id = match kept {
+            Some(kept) => kept.id,
+            None if self.nodes.contains_key(&usual) || self.reserved.contains(&usual) => {
+                self.new_id()
+            }
+            None => usual,
+        };
+        self.add(id, parent, name, kind, at);
+        if kept.is_some() {
+            self.take_kept(id, &place);
+        } else if id != usual {
+            self.unlogged.insert(id);
+        }
+        id
+    }
+
+    /// Adds the entry `name` of `parent` that a client makes: no handle of an earlier node of the
+    /// name is its own.
+    pub(super) fn insert_new(&mut self, parent: u64, name: &str, kind: Kind, at: Time) -> u64 {
+        let id = self.new_id();
+        self.add(id, parent, name, kind, at);
+        self.unlogged.insert(id);
+        id
+    }
+
+    fn new_id(&mut self) -> u64 {
+        loop {
+            self.made += 1;
+            let id = id_of(self.seed, &self.made.to_string());
+            if !self.nodes.contains_key(&id) && !self.reserved.contains(&id) {
+                return id;
+            }
+        }
+    }
+
+    fn add(&mut self, id: u64, parent: u64, name: &str, kind: Kind, at: Time) {
         let mode = match kind {
             Kind::Dir => DIR_MODE,
             Kind::File => self.file_mode,
         };
         self.nodes.insert(id, Node::new(kind, mode, at));
-        self.attach(id, parent, name);
-        id
+        self.place(id, parent, name);
     }
 
-    /// Gives node `id` the name `name` in `parent`, at the end of its listing.
+    /// Gives node `id` back what an earlier server kept of the node at `place`.
+    fn take_kept(&mut self, id: u64, place: &Place) {
+        if let Some(kept) = self.kept.get(place)
+            && let Some(node) = self.nodes.get_mut(&id)
+        {
+            (node.mode, node.uid, node.gid) = (kept.mode, kept.uid, kept.gid);
+            node.logged = true;
+            self.logged += 1;
+        }
+    }
+
+    /// Gives node `id` the name `name` in `parent`.
     pub(super) fn attach(&mut self, id: u64, parent: u64, name: &str) {
+        self.place(id, parent, name);
+        self.unlogged.insert(id);
+    }
+
+    fn place(&mut self, id: u64, parent: u64, name: &str) {
         let is_dir = self.nodes.get(&id).is_some_and(|n| n.kind == Kind::Dir);
-        let mut cookie = 0;
         if let Some(dir) = self.nodes.get_mut(&parent) {
-            cookie = dir.next_cookie;
-            dir.next_cookie += 1;
             dir.children.insert(name.to_owned(), id);
-            dir.by_cookie.insert(cookie, id);
+            dir.listed.insert(id);
             dir.subdirectories += u32::from(is_dir);
         }
         if let Some(node) = self.nodes.get_mut(&id) {
             node.parent = parent;
-            node.cookie = cookie;
             name.clone_into(&mut node.name);
         }
     }
 
     /// Takes node `id` out of its directory.
     pub(super) fn detach(&mut self, id: u64) {
-        let Some(node) = self.nodes.get(&id) else {
+        let Some(node) = self.nodes.get_mut(&id) else {
             return;
         };
-        let (parent, cookie, name) = (node.parent, node.cookie, node.name.clone());
+        let place = (node.parent, node.name.clone());
         let is_dir = node.kind == Kind::Dir;
-        if let Some(dir) = self.nodes.get_mut(&parent)
-            && dir.by_cookie.remove(&cookie).is_some()
+        if std::mem::take(&mut node.logged) {
+            self.logged -= 1;
+            self.left.push(place.clone());
+        }
+        if let Some(dir) = self.nodes.get_mut(&place.0)
+            && dir.listed.remove(&id)
         {
-            dir.children.remove(&name);
+            dir.children.remove(&place.1);
             dir.subdirectories -= u32::from(is_dir);
         }
     }
@@ -323,10 +406,64 @@ impl State {
         while let Some(id) = left.pop() {
             self.drop_blob(id);
             self.owing.remove(&id);
+            self.unlogged.remove(&id);
             if let Some(node) = self.nodes.remove(&id) {
                 left.extend(node.children.into_values());
+                if node.logged {
+                    self.logged -= 1;
+                    self.left.push((node.parent, node.name));
+                }
             }
         }
+    }
+
+    // ---- the log of the nodes
+
+    /// The mode or the owner of node `id` changed.
+    pub(super) fn relog(&mut self, id: u64) {
+        self.unlogged.insert(id);
+    }
+
+    /// Whether the log of the nodes has all it is to say.
+    pub(super) fn is_logged(&self) -> bool {
+        self.unlogged.is_empty() && self.left.is_empty()
+    }
+
+    /// The lines the log of the nodes lacks, in the order in which they hold.
+    pub(super) fn node_lines(&mut self) -> Vec<(Place, Option<Kept>)> {
+        let mut lines: Vec<_> = self.left.iter().map(|at| (at.clone(), None)).collect();
+        for id in &self.unlogged {
+            let Some(node) = self.nodes.get(id) else {
+                continue;
+            };
+            let line = kept_of(*id, node, self.file_mode);
+            let (was, is) = (node.logged, line.is_some());
+            if was || is {
+                lines.push(((node.parent, node.name.clone()), line));
+            }
+            self.logged = self.logged + usize::from(is) - usize::from(was);
+            if let Some(node) = self.nodes.get_mut(id) {
+                node.logged = is;
+            }
+        }
+        lines
+    }
+
+    /// The log of the nodes says what [`State::node_lines`] answered.
+    pub(super) fn node_lines_written(&mut self) {
+        self.unlogged.clear();
+        self.left.clear();
+    }
+
+    /// Every line of the log of the nodes.
+    pub(super) fn all_node_lines(&self) -> Vec<(Place, Kept)> {
+        let logged = self.nodes.iter().filter(|(_, node)| node.logged);
+        logged
+            .filter_map(|(id, node)| {
+                let kept = kept_of(*id, node, self.file_mode)?;
+                Some(((node.parent, node.name.clone()), kept))
+            })
+            .collect()
     }
 
     /// The directory at `path` (`a/b`), made where missing; `None` where a file is in the way.
@@ -774,6 +911,21 @@ impl State {
         }
         lost
     }
+}
+
+/// What no server could tell of node `id` from the store alone.
+fn kept_of(id: u64, node: &Node, file_mode: u32) -> Option<Kept> {
+    let dir = node.kind == Kind::Dir;
+    let mode = if dir { DIR_MODE } else { file_mode };
+    let usual = (node.mode, node.uid, node.gid) == (mode, 0, 0)
+        && (id == ROOT || id == id_of(node.parent, &node.name));
+    (!usual).then_some(Kept {
+        id,
+        dir,
+        mode: node.mode,
+        uid: node.uid,
+        gid: node.gid,
+    })
 }
 
 /// A key's directories and its last name.

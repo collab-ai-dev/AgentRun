@@ -5338,9 +5338,13 @@ impl agentrun_mounts::Provider for FakeLiveProvider {
 
     fn probe(
         &self,
-        _session: &agentrun_mounts::SessionRecord,
+        session: &agentrun_mounts::SessionRecord,
     ) -> Result<agentrun_mounts::provider::Health, BoxError> {
-        Ok(agentrun_mounts::provider::Health::Healthy)
+        Ok(if self.serving.lock().contains(&session.id) {
+            agentrun_mounts::provider::Health::Healthy
+        } else {
+            agentrun_mounts::provider::Health::Missing
+        })
     }
 
     fn reacquire(

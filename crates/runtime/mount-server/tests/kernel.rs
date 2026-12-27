@@ -4,7 +4,8 @@
 //! A session's server against Linux's kernel NFS client: the client mounts it from a loopback
 //! port with the options a guest mounts a live mount with (NFS and MOUNT on that one port), and
 //! files, directories, renames, removes, truncates and a large file go through it to a fake S3
-//! store; a second server of the same store, as after a pause, serves them back.
+//! store; a second server of the same store, as after a pause, serves them back. A daemon that
+//! is gone from one moment to the next and serves again leaves a program that writes unharmed.
 //!
 //! Needs Linux with an NFSv3 client in its kernel, and root. The options name everything that the
 //! kernel needs, so no `mount.nfs` is asked for. Skipped, saying why, where one is missing.
@@ -19,6 +20,23 @@ fn root() -> bool {
         .find_map(|l| l.strip_prefix("Uid:"))
         .and_then(|ids| ids.split_whitespace().nth(1).map(|id| id == "0"))
         .unwrap_or(false)
+}
+
+/// Whether this host can run the tests; says why not.
+#[cfg(target_os = "linux")]
+fn can_mount() -> bool {
+    if !root() {
+        eprintln!("skipped: mounting needs root");
+        return false;
+    }
+    // Whoever runs the test loads the client (`modprobe nfsv3`): a test changes no host's kernel.
+    let client = std::fs::read_to_string("/proc/filesystems")
+        .unwrap()
+        .contains("\tnfs\n");
+    if !client {
+        eprintln!("skipped: this kernel has no NFS client");
+    }
+    client
 }
 
 #[cfg(target_os = "linux")]
@@ -72,16 +90,7 @@ fn the_kernel_client_writes_through_a_session_to_the_store_and_reads_it_back() {
     use support::s3::FakeS3;
     use tokio_util::sync::CancellationToken;
 
-    if !root() {
-        eprintln!("skipped: mounting needs root");
-        return;
-    }
-    // Whoever runs the test loads the client (`modprobe nfsv3`): a test changes no host's kernel.
-    if !std::fs::read_to_string("/proc/filesystems")
-        .unwrap()
-        .contains("\tnfs\n")
-    {
-        eprintln!("skipped: this kernel has no NFS client");
+    if !can_mount() {
         return;
     }
     let s3 = FakeS3::start("volume", "AKKERNEL");
@@ -262,4 +271,105 @@ impl Drop for Unmount {
 #[cfg(target_os = "linux")]
 fn scopeguard(path: &str) -> Unmount {
     Unmount(path.to_owned())
+}
+
+/// A daemon over `dir` in a runtime of its own: ending the runtime ends the daemon between two
+/// of its steps, with nothing sent and nothing closed in order.
+#[cfg(target_os = "linux")]
+fn serving(dir: &std::path::Path) -> tokio::runtime::Runtime {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let daemon = std::sync::Arc::new(agentrun_mount_server::daemon::Daemon::open(dir).unwrap());
+    runtime.spawn(daemon.serve(tokio_util::sync::CancellationToken::new()));
+    let client = agentrun_mount_server::client::Client::new(dir, "/nonexistent");
+    while client.hello().is_err() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    runtime
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_that_writes_goes_on_after_the_server_was_gone() {
+    use std::time::{Duration, Instant};
+
+    use agentrun_mount_server::client::Client;
+    use agentrun_mount_server::protocol::{Secret, SessionName, StartSession, StoreSpec};
+    use support::s3::FakeS3;
+
+    if !can_mount() {
+        return;
+    }
+    let s3 = FakeS3::start("volume", "AKGONE");
+    s3.put("team/seed.txt", b"of the store");
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join("mount-server");
+    let client = Client::new(&dir, "/nonexistent");
+    let session = SessionName::parse("prov-writer").unwrap();
+    let start = || {
+        let start = StartSession {
+            session: session.clone(),
+            operation: "op-1".into(),
+            store: StoreSpec {
+                endpoint: s3.endpoint(),
+                region: None,
+                product: None,
+                bucket: "volume".into(),
+                prefix: "team/".into(),
+            },
+            read_only: false,
+            exclusive: false,
+            cache_max_bytes: None,
+            file_mode: None,
+            credential: Some(Secret::new(s3.credential())),
+        };
+        client.start(start, Duration::from_secs(10)).unwrap().0
+    };
+    let mnt = work.path().join("mnt");
+    std::fs::create_dir_all(&mnt).unwrap();
+    let mnt = mnt.to_str().unwrap().to_owned();
+    let first = serving(&dir);
+    let port = start();
+    ok(&format!(
+        "mount -i -t nfs -o {} 127.0.0.1:/ {mnt}",
+        mount_options(port, false, false)
+    ));
+    let unmount = scopeguard(&mnt);
+    // It keeps its files open: one of the store, one of its own that has another name by now.
+    let program = format!(
+        "cd {mnt} && exec 3>>was && exec 4<seed.txt && mv was log && mkdir d && cd d || exit 1
+         i=0; while [ $i -lt 60 ]; do
+           echo $i >&3 && : > made-$i || exit 1
+           i=$((i+1)); sleep 0.05
+         done
+         cat <&4"
+    );
+    let program = std::process::Command::new("sh")
+        .args(["-c", &program])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    first.shutdown_timeout(Duration::from_secs(5));
+    std::thread::sleep(Duration::from_millis(500));
+    let again = Instant::now();
+    let second = serving(&dir);
+    assert_eq!(start(), port, "it serves where the client looks for it");
+    let done = program.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&done.stderr);
+    assert!(done.status.success(), "{said}");
+    assert_eq!(done.stdout, b"of the store", "{said}");
+    println!("the program ended {:?} after the restart", again.elapsed());
+    let lines: String = (0..60).map(|i| format!("{i}\n")).collect();
+    assert_eq!(ok(&format!("cat {mnt}/log")), lines.trim());
+    assert_eq!(ok(&format!("ls {mnt}/d | wc -l")), "60");
+    drop(unmount);
+    let bound = Instant::now() + Duration::from_secs(60);
+    client.stop(&session, "op-1", bound).unwrap();
+    assert_eq!(s3.get("team/log").unwrap(), lines.as_bytes());
+    second.shutdown_timeout(Duration::from_secs(5));
 }

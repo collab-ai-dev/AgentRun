@@ -606,6 +606,8 @@ credentials_dir = "/etc/agentrun/mount-credentials"
 # One process of the node holds the store credentials of all its tenants. A managed node with a
 # provider starts only where its operator says so:
 # allow_shared_mount_server = true
+# The most memory that process takes. A node with a provider sells that much less.
+server_memory_mib = 1024
 
 [mounts.providers.s3-main]
 kind = "s3"

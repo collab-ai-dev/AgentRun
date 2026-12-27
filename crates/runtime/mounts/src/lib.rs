@@ -38,6 +38,7 @@ mod metrics;
 pub mod plane;
 pub mod provider;
 pub mod reconcile;
+pub mod revive;
 pub mod scratch;
 pub mod session;
 pub mod slots;

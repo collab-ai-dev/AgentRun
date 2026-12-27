@@ -502,8 +502,8 @@ impl<D: Driver + 'static> Engine<D> {
         if let Some(reason) = revoked {
             let owed = crate::entry::network_mend::OwedMounts {
                 live: !mounted.guest.is_empty(),
-                scratch: false,
                 exports: !options.toolkits.exports.is_empty(),
+                ..Default::default()
             };
             core.network_mends.owe_network(sandbox, reason, owed);
             core.revocations.owe(sandbox);

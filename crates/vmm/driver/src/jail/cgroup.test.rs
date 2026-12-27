@@ -415,6 +415,13 @@ fn the_tree_is_made_with_cpu_and_memory_delegated_down_to_the_leaves() {
     tree.make().unwrap();
     tree.write_vms_memory_max(4 << 30).unwrap();
     assert_eq!(fs.read(&tree.vms().join("memory.max")), "4294967296");
+    // A process that is no VMM gets a group beside theirs, with a limit of its own.
+    for bytes in [1 << 30, 1 << 29] {
+        let group = tree.make_beside("mount-server", bytes).unwrap();
+        assert_eq!(group, tree.root().join("mount-server"));
+        assert_eq!(fs.read(&group.join("memory.max")), bytes.to_string());
+    }
+    assert!(tree.leaf_names().unwrap().is_empty());
 }
 
 #[test]

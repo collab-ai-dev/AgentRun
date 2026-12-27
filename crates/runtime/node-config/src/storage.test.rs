@@ -251,6 +251,14 @@ fn mount_providers_are_named_and_bounded() {
         keys(|c| holds(1, 600_001).check(c)),
         ["mounts.workload_hold_budget_max_ms"]
     );
+    // The mount server's memory is kept from what the node sells, where a provider needs one.
+    assert_eq!(mounts.held_memory_mib(), 1_024);
+    assert_eq!(MountsSettings::default().held_memory_mib(), 0);
+    let small = MountsSettings {
+        server_memory_mib: 128,
+        ..mounts.clone()
+    };
+    assert_eq!(keys(|c| small.check(c)), ["mounts.server_memory_mib"]);
     let provider = &mounts.providers["s3-main"];
     assert_eq!(provider.kind, ProviderKind::S3);
     let mut bad = mounts.clone();

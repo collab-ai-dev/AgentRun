@@ -8,7 +8,8 @@
 //! - [`store`]: the store a session serves: its listing, reads, puts and deletes.
 //! - [`volume`]: a session's namespace and its cache: writes land in the cache before the guest
 //!   is answered and reach the store after a quiet spell, and every one of them at the stop.
-//! - [`journal`]: what a session's cache owes the store, for a daemon that starts again.
+//! - [`journal`], [`nodes`]: what a session's cache owes the store, and what the store does not
+//!   know of its files, for a daemon that starts again; each is a [`log`].
 //! - [`rpc`], [`nfs`], [`replay`]: ONC RPC, the NFSv3 and MOUNT programs a session's server
 //!   answers, and its last answers, for a call that comes again.
 //! - [`daemon`]: the daemon: its control socket, its sessions, their start, status and stop.
@@ -23,8 +24,10 @@ pub mod client;
 pub mod daemon;
 mod error;
 pub mod journal;
+pub mod log;
 pub mod manifest;
 pub mod nfs;
+pub mod nodes;
 pub mod protocol;
 pub mod replay;
 pub mod rpc;

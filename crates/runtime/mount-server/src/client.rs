@@ -47,6 +47,17 @@ pub enum Stopped {
     Owes(u64),
 }
 
+/// What a wait for the daemon's end saw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Watched {
+    /// It served all the while.
+    Serves,
+    /// It ended.
+    Ended,
+    /// None answers.
+    Absent,
+}
+
 /// The daemon as it answered `hello`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DaemonIdentity {
@@ -59,6 +70,8 @@ pub struct DaemonIdentity {
 pub struct Client {
     layout: Layout,
     server: PathBuf,
+    /// The cgroup of the daemon; none leaves it in this process's.
+    group: Option<PathBuf>,
     starting: Mutex<()>,
     /// When a daemon was started last and did not answer; none once one did.
     failed: Mutex<Option<Instant>>,
@@ -70,9 +83,18 @@ impl Client {
         Client {
             layout: Layout::new(dir),
             server: server.into(),
+            group: None,
             starting: Mutex::new(()),
             failed: Mutex::new(None),
         }
+    }
+
+    /// Has a daemon that this client starts run in the cgroup at `group`, so what it and its
+    /// files take of memory is not this process's.
+    #[must_use]
+    pub fn in_group(mut self, group: Option<PathBuf>) -> Self {
+        self.group = group;
+        self
     }
 
     /// The directory.
@@ -123,6 +145,28 @@ impl Client {
                 version,
             } if version == PROTOCOL_VERSION => Ok(DaemonIdentity { pid, start_time }),
             other => unexpected(&other),
+        }
+    }
+
+    /// Waits for the daemon's end, at most `bound`, and starts none: a connection that asks
+    /// nothing ends with it.
+    pub fn await_end(&self, bound: Duration) -> Watched {
+        let Ok(mut stream) = UnixStream::connect(self.layout.socket()) else {
+            return Watched::Absent;
+        };
+        let _ = stream.set_read_timeout(Some(bound.max(Duration::from_millis(1))));
+        match std::io::Read::read(&mut stream, &mut [0u8; 1]) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                Watched::Serves
+            }
+            _ => Watched::Ended,
         }
     }
 
@@ -222,6 +266,16 @@ impl Client {
                 }
                 .build()
             })?;
+        if let Some(group) = &self.group {
+            let procs = group.join("cgroup.procs");
+            if let Err(error) = std::fs::write(&procs, child.id().to_string()) {
+                tracing::warn!(
+                    group = %group.display(),
+                    %error,
+                    "the mount server runs within the node process's memory limit"
+                );
+            }
+        }
         // The daemon outlives this process's interest in it; a thread reaps it should it end.
         let _ = std::thread::Builder::new()
             .name("mount-server-reaper".into())

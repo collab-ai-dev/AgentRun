@@ -3,8 +3,8 @@
 //! procedure but the links, symlinks and devices the store cannot keep (`NFS3ERR_NOTSUPP`).
 //!
 //! A `WRITE` answers `FILE_SYNC` once the bytes are in the session's cache, and `COMMIT` has
-//! nothing left to do: the server holds every write it answered. The write verifier is the
-//! server's cookie, so a client of a restarted server sends again what it did not see committed.
+//! nothing left to do: the server holds every write it answered, and the one that starts again
+//! after it for the session does too, under the same write verifier.
 //! Weak cache consistency data carries the attributes from before a node's last change, taken
 //! with that change, so a client keeps what it cached of a node that it alone changed.
 //!
@@ -558,7 +558,7 @@ async fn nfs(
                 Ok(id) => id,
                 Err(status) => return Ok(failed(status, |o| post_op(o, volume, None))),
             };
-            // A cookie of another server's listing names no place in this one's.
+            // A cookie of another session's listing names no place in this one's.
             if cookie != 0 && verifier != volume.verifier() {
                 return Ok(failed(Status::BadCookie, |o| post_op(o, volume, Some(dir))));
             }

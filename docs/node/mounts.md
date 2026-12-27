@@ -288,7 +288,7 @@ of every checkpoint.
 | Take | Before it moves stock, the node admits the create's live mounts and checks each provider's room (`no_warm` without room); after the move it takes the count, acquires the servers, opens the admission with their forwards, has the guest mount them, and commits; a failure destroys the stock |
 | Provider | An `exclusive` mount's session names its holder, so two sandboxes never share its server. A `read_only` or `shared_write` volume is served once per node to every sandbox that names it |
 | Credential | `secret_ref` names `credentials_dir/<tenant>/<ref>`: a plain file of the node's user with no group or world bits, passed in the call that starts the server over a control socket only the node's account reaches. No command line, environment, copy, log or guest holds it; an error answer is scrubbed of every credential value. The endpoint is the operator's, never the tenant's |
-| Server | A verification provider serves drills against an S3-compatible store: one daemon under `<system_dir>/mount-server` serves every live mount of the node, one NFS server per session on a loopback port, with a cache of its own ([the mount server](#the-mount-server)). Manifests let a restart adopt both. **It is not a production provider**: it holds every credential and runs in the node's cgroup, so a managed node takes it only where its operator sets `mounts.allow_shared_mount_server` |
+| Server | A verification provider serves drills against an S3-compatible store: one daemon under `<system_dir>/mount-server` serves every live mount of the node, one NFS server per session on a loopback port, with a cache of its own ([the mount server](#the-mount-server)). Manifests let a restart adopt both. **It is not a production provider**: it holds the credentials of all tenants, so a managed node takes it only where its operator sets `mounts.allow_shared_mount_server` |
 | Limit | At most `max_mounts` live mounts per provider. A sandbox holds its count from admission to its end, paused or running, so its resume here finds room. At its end each place comes back once the mount's server is released, or at once where another sandbox holds the session; until then the session's row says that it keeps the place, so a restart counts it too. A create past a limit is refused `capacity_unavailable` naming the provider, which placement remembers |
 | Transport | The guest reaches its `i`-th mount's server, in name order, at its gateway's port `2049 + i`; the egress worker forwards it ([node/network/egress-workers.md](network/egress-workers.md#forwards)). The agent tries a mount once, so the node asks it for a live mount or a toolkit only when the worker has answered that it serves the run's admission: at a create, a take, a resume, and after a capture the guest runs on from. The wait lasts at most 10 s. A worker that refuses, or a node with no place in a worker, ends it at once; a worker that starts again is stated the admission again, and the wait goes on. A program of the guest that connects by itself may still come too early |
 | Guest | After readiness and scratch disks, the agent mounts an empty read-only `tmpfs` where none is, then the export over it: `vers=3`, `hard`, `nolock`, `noacl`, `nosharecache`, `nodev`, `nosuid`, synchronous (and read-only for a `read_only` mount). Uncached: `noac`, `lookupcache=none`. Cached: `acregmin=3,acregmax=60,acdirmin=30,acdirmax=60`, every lookup cached, `nocto`, so it may see another writer's change up to 60 s late. A cached mount that names `cache_secs` *s* (1 to 3,600) keeps an attribute up to *s*: `acregmin=min(3,s),acregmax=s,acdirmin=min(30,s),acdirmax=s`; one that names `cache_lookups: positive` caches only the names that exist (`lookupcache=positive`), so it asks the server again for a name that was not there. The node sends a bound only where the declaration names one, so an agent that knows none still mounts a mount that names none. The agent mounts as the request says, and refuses a bound of an uncached mount; which mount is cached is the node's rule |
@@ -352,7 +352,7 @@ file whole into its cache on the first use, and writes back.
 | Question | Answer |
 |---|---|
 | When is a write safe? | A write the guest was answered outlives the daemon at once: its bytes are in a cache file, and the session's journal says that the store is owed them. It outlives the host once the store holds it: a file is sent 2 s after its last write, at most 60 s after its first, and everything at a pause, a move or the sandbox's end |
-| What after a crash of the daemon? | The next start of the session takes the cache up where its journal says, in the same order |
+| What after a crash of the daemon? | The node starts it again, and the guests go on ([its end under a guest](#its-end-under-a-guest)). A session takes its cache up where its journal says, in the same order |
 | What after a crash of the host? | No cache of an earlier boot is trusted, nor one whose journal does not read: nothing was synced to the disk, so what it holds may be anything. A cache that owed its store something is moved to `lost/` for 7 days, and the log names it. The guest that wrote it is gone too |
 | What does the store hold in between? | Never less than before. A renamed file's old object is deleted once the new one is stored; a file that takes the name of another waits until that one is stored under its new name |
 | Who else may write the volume? | Anyone. Each upload and each delete names the version it replaces, by the store's entity tag. Where the store holds another version by then, **the store's version stays** and this server's is stored beside it as `<name>.conflict-<session>`; the program that writes on goes on in its own file. This is also the fence for a server that stops late, after a move. A store without conditional writes answers 501 once, and is written without them |
@@ -380,6 +380,30 @@ calls for names and attributes behind it.
 **A start whose caller gave up** goes on in the daemon, which answers `changing` for the session until it ends. The
 node records the session `releasing`: the release waits for the start and stops what it made, so no server is left
 that nobody owns. The next acquire of the session settles that release first.
+
+### Its end under a guest
+
+The node holds a connection to the daemon that asks nothing: its end is the daemon's. The node then starts the daemon,
+and in it the server of every session that is `ready`, each with its credential as the tenant's file holds it now.
+Meanwhile the guest's kernel sends its calls again, as a `hard` mount does: a program waits and sees no error.
+
+| What the guest holds | After the restart |
+|---|---|
+| The way to its server | The same port, which the session's manifest names. Where another process took it meanwhile, the server listens elsewhere, and the node has the networks of the session's running guests forward there |
+| Open files and directories | The same handles. A file's number comes from its name when the store listed it, or was drawn when a client made the file; `nodes.log` beside the journal keeps every number that a guest may hold and its name does not tell, with the file's mode and owner. A listing is in the order of these numbers, so one that was read halfway goes on |
+| Writes that were answered | All of them, as after any crash of the daemon |
+| Files it removed while they were open | Gone: a call on one answers `ESTALE` |
+| A `REMOVE` or `RENAME` sent, not yet answered | Sent again. If the daemon had done it, the answer is `ENOENT`: the answers that were given are not kept |
+| Times it set | The store's again |
+
+A file `nodes.log` that does not read whole, or a cache of another boot, makes every older handle stale: a handle never
+names another file than the one it was given for.
+
+The first start is immediate. A daemon that ends again within a minute, or a server that does not start, is tried after
+1 s doubling to 15 s. Beside this the node looks at every session each 15 s, and a sandbox that mounts a volume asks its
+server first. `agentrun_mount_servers_restarted_total` counts the starts, `agentrun_mount_servers_down` what does not serve.
+The daemon has a cgroup of its own beside the VMMs', held to `mounts.server_memory_mib`, which the node does not sell: a
+volume too large for it ends the daemon and not the control process.
 
 ## Teardown
 
@@ -426,10 +450,10 @@ session in turn with a 30 s budget each. A session an acquire left `acquiring` o
 for the acquire's disposition instead. A session that no sandbox holds is neither asked nor started: it is recorded
 `releasing` and left to the background passes, since a release may wait for an upload and the node's start must not.
 
-| Probe | No live attachment | Live attachment |
-|---|---|---|
-| Healthy | Healthy | Healthy |
-| Stale or missing | Reacquire | Degraded; never repaired |
+| Probe | No live attachment | A live device | A live mount |
+|---|---|---|---|
+| Healthy | Healthy | Healthy | Healthy |
+| Stale or missing | Reacquire | Degraded; never repaired | Reacquire: its server starts under the guest |
 
 A session whose provider is missing, or whose probe or rebuild fails, is reported `unrecoverable`, and the walk goes
 on; only an unreadable ledger fails the pass. **Until a pass has read the whole ledger, a create or restore that
@@ -447,7 +471,7 @@ create with no device mount is served; the check is one atomic load. A failed pa
 
 4. Holder counts are relational; phase changes are compare-and-set.
 
-5. No session under a live attachment is reacquired: vhost-user-fs has no transparent reconnect.
+5. No session under a live device is reacquired: vhost-user-fs has no transparent reconnect. A live mount has one, NFS's.
 
 6. No declaration falls back to another family or snapshot meaning.
 
@@ -477,7 +501,7 @@ charge and no server, and answers so ([contracts/placement.md](../contracts/plac
 | The egress worker does not serve the run's admission | A create or a take fails as `network_unavailable`, a host fault, with its guest asked for no mount. A resumed guest, or one that runs on after a capture, runs without its live mounts, which the log names |
 | A pause's write-back does not end in time, or a store does not take what a capture that leaves the node owes it | The pause, the archive or the move fails as `not_capturable`; the guest runs on ([pause and resume](#pause-and-resume)) |
 | A release fails at a sandbox's end or pause | The sandbox ends or pauses; the release is finished in the background ([a release that failed](#a-release-that-failed)) |
-| A live mount's server dies under a running guest | Reconciliation reports it degraded; the guest's `hard` mount waits for its server |
+| The mount server dies under running guests | Started again at once; their `hard` mounts wait and go on ([its end under a guest](#its-end-under-a-guest)) |
 
 ## Settings
 
@@ -489,6 +513,7 @@ charge and no server, and answers so ([contracts/placement.md](../contracts/plac
 | `mounts.workload_hold_budget_ms` | How long a pause may take to stop the workload and write back the live mounts it keeps, where the sandbox names no budget (10,000) |
 | `mounts.workload_hold_budget_max_ms` | The most a sandbox may name (60,000; at most 600,000): a drain of the node waits for each such pause |
 | `mounts.allow_shared_mount_server` | Has a managed node take a provider of kind `s3` (false): one process of the node holds the credentials of all its tenants. Without it, a managed node with a provider does not start |
+| `mounts.server_memory_mib` | The most memory the mount server takes, the page cache of its files with it (1,024; from 256 to 65,536). A node with a provider sells that much less |
 | `mounts.providers.<name>` | One live mount provider: `kind = "s3"`, `max_mounts`, the server binary, `endpoint`, `region`, `product`, `cache_max_bytes`, the bound on one server's cache (10 GiB where unset), and `file_mode`, the mode of the files a store holds (`0o666` where unset; `0o777` for volumes of programs) |
 
 ## Open work

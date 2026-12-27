@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 
 use proptest::prelude::*;
@@ -52,7 +53,7 @@ impl Fixture {
     fn settings(&self, session: &str) -> VolumeSettings {
         VolumeSettings {
             boot: "boot-1".into(),
-            cookie: 1,
+            cookie: Some(1),
             fsid: 9,
             session: session.into(),
             keep_free_bytes: Some(0),
@@ -69,7 +70,7 @@ impl Fixture {
         let settings = VolumeSettings {
             read_only,
             cache_max_bytes: max,
-            cookie,
+            cookie: Some(cookie),
             ..self.settings("cache")
         };
         let (volume, inherited) = self.open_as(settings).await;
@@ -117,10 +118,12 @@ async fn the_namespace_is_the_listing_of_the_prefix() {
     let (entries, eof) = volume.read_dir(ROOT, 0, 100).unwrap();
     assert!(eof);
     let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(names, [".", "..", "a.txt", "empty", "notes"]);
+    assert_eq!(names[..2], [".", ".."]);
+    let own: BTreeSet<_> = names[2..].iter().copied().collect();
+    assert_eq!(own, ["a.txt", "empty", "notes"].into());
     // A listing goes on from a cookie.
     let (rest, _) = volume.read_dir(ROOT, entries[2].cookie, 100).unwrap();
-    assert_eq!(rest[0].name, "empty");
+    assert_eq!(rest, entries[3..]);
     assert_eq!(read_all(&volume, a).await, b"alpha");
     assert_eq!(volume.owed(), 0);
 }
@@ -1136,7 +1139,7 @@ impl Volume {
                 "{node:?}"
             );
             assert_eq!(node.pins, 0, "{node:?}");
-            assert_eq!(node.children.len(), node.by_cookie.len());
+            assert_eq!(node.children.len(), node.listed.len());
             assert!(node.owed == 0 || node.blob.is_some());
             let dirs = |id: &&u64| state.nodes[*id].kind == Kind::Dir;
             let dirs = node.children.values().filter(dirs).count();
@@ -1151,6 +1154,162 @@ impl Volume {
             }
         }
         assert!(state.unsaved.is_empty() && state.unlinked.is_empty());
+    }
+}
+
+impl Volume {
+    /// Each path with what a client that knows it holds on to: its handle, its mode and its
+    /// owner.
+    fn identities(&self) -> BTreeMap<String, ([u8; HANDLE_BYTES], u32, u32, u32)> {
+        let state = self.state.lock();
+        let of = |(id, node): (&u64, &state::Node)| {
+            let owner = (self.handle(*id), node.mode, node.uid, node.gid);
+            (state.path_of(*id).unwrap(), owner)
+        };
+        state.nodes.iter().map(of).collect()
+    }
+}
+
+/// A server that starts again for the session serves the clients of the one before on: their
+/// handles, a listing in parts, the modes and the owners.
+#[tokio::test]
+async fn a_client_goes_on_with_the_next_server_of_its_session() {
+    let f = Fixture::new();
+    for key in [
+        "listed",
+        "dir/below",
+        "dir/deep/er",
+        "moved",
+        "gone",
+        "swapped",
+    ] {
+        f.s3.put(&format!("team/{key}"), key.as_bytes());
+    }
+    let settings = || VolumeSettings {
+        cookie: Some(1),
+        ..f.settings("cache")
+    };
+    let volume = f.open_as(settings()).await.0;
+    let caller = Caller { uid: 7, gid: 8 };
+    let handle = |volume: &Volume, key: &str| volume.handle(path(volume, key).unwrap());
+    // What a client did to the names: the handles stay with the files.
+    let kept = [
+        ("listed", "listed"),
+        ("moved", "dir2/other"),
+        ("dir/below", "dir2/below"),
+        ("dir/deep/er", "dir2/deep/er"),
+        ("swapped", "listed2"),
+    ]
+    .map(|(from, to)| (handle(&volume, from), to));
+    volume.rename(ROOT, "dir", ROOT, "dir2").await.unwrap();
+    let dir2 = path(&volume, "dir2").unwrap();
+    volume.rename(ROOT, "moved", dir2, "other").await.unwrap();
+    volume
+        .rename(ROOT, "swapped", ROOT, "listed2")
+        .await
+        .unwrap();
+    let new = SetAttributes {
+        mode: Some(0o755),
+        ..set()
+    };
+    let made = volume
+        .create(ROOT, "swapped", CreateHow::Guarded(new), caller)
+        .await
+        .unwrap();
+    volume.write(made, 0, b"another file").await.unwrap();
+    let mode = SetAttributes {
+        mode: Some(0o700),
+        ..set()
+    };
+    volume.set_attributes(dir2, mode, None).await.unwrap();
+    volume.set_attributes(ROOT, mode, None).await.unwrap();
+    // A file that went and came back is another one.
+    let gone = handle(&volume, "gone");
+    volume.remove(ROOT, "gone").unwrap();
+    assert_eq!(volume.node_of(&gone), Err(Status::Stale));
+    volume
+        .create(ROOT, "gone", CreateHow::Unchecked(set()), caller)
+        .await
+        .unwrap();
+    let (page, _) = volume.read_dir(ROOT, 0, 4).unwrap();
+    let (rest, _) = volume.read_dir(ROOT, page[3].cookie, 100).unwrap();
+    let before = volume.identities();
+    for sent in [false, true] {
+        if sent {
+            assert_eq!(volume.flush(true).await.owed, 0);
+        }
+        let next = f.open_as(settings()).await.0;
+        assert_eq!(next.identities(), before, "what was owed is sent: {sent}");
+        assert_eq!((next.cookie(), next.verifier()), (1, volume.verifier()));
+        for (handle, key) in kept {
+            let id = next.node_of(&handle).unwrap();
+            assert_eq!(id, path(&next, key).unwrap(), "{key}");
+        }
+        assert_eq!(next.node_of(&gone), Err(Status::Stale));
+        let again = path(&next, "swapped").unwrap();
+        assert_eq!(read_all(&next, again).await, b"another file");
+        let seen = next.attributes(again).unwrap();
+        assert_eq!((seen.mode, seen.uid, seen.gid), (0o755, 7, 8));
+        assert_eq!(next.attributes(ROOT).unwrap().mode, 0o700);
+        let (again, ended) = next.read_dir(ROOT, page[3].cookie, 100).unwrap();
+        let names = |of: &[DirEntry]| of.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        assert_eq!((names(&again), ended), (names(&rest), true));
+        next.check();
+    }
+}
+
+/// While no server ran, another writer took a name that a client's file had before it moved.
+/// The client's handle names its own file still, not the other writer's.
+#[tokio::test]
+async fn an_id_in_use_is_never_given_to_another_file() {
+    let f = Fixture::new();
+    f.s3.put("team/a", b"mine");
+    let volume = f.open().await;
+    let mine = volume.handle(path(&volume, "a").unwrap());
+    volume.rename(ROOT, "a", ROOT, "z").await.unwrap();
+    assert_eq!(volume.flush(true).await.owed, 0);
+    drop(volume);
+    f.s3.put("team/a", b"of another");
+    let volume = f.open().await;
+    let id = volume.node_of(&mine).unwrap();
+    assert_eq!(id, path(&volume, "z").unwrap());
+    assert_eq!(read_all(&volume, id).await, b"mine");
+    let other = path(&volume, "a").unwrap();
+    assert_eq!(read_all(&volume, other).await, b"of another");
+    let before = volume.identities();
+    drop(volume);
+    assert_eq!(f.open().await.identities(), before);
+}
+
+/// Where the log of the nodes cannot be trusted, no handle of before names anything: it could
+/// name another file.
+#[tokio::test]
+async fn handles_are_stale_where_nothing_tells_what_they_named() {
+    let f = Fixture::new();
+    f.s3.put("team/a", b"mine");
+    for (damage, boot) in [(true, "boot-1"), (false, "boot-2")] {
+        let volume = f.open().await;
+        let handle = volume.handle(path(&volume, "a").unwrap());
+        let mode = SetAttributes {
+            mode: Some(0o600),
+            ..set()
+        };
+        let id = volume.node_of(&handle).unwrap();
+        volume.set_attributes(id, mode, None).await.unwrap();
+        drop(volume);
+        let log = f.dir.path().join("cache").join(nodes::FILE);
+        if damage {
+            fs::write(&log, b"no log\n").unwrap();
+        }
+        let settings = VolumeSettings {
+            boot: boot.into(),
+            ..f.settings("cache")
+        };
+        let volume = f.open_as(settings).await.0;
+        assert_eq!(volume.node_of(&handle), Err(Status::Stale));
+        let a = path(&volume, "a").unwrap();
+        assert_eq!(volume.attributes(a).unwrap().mode, FILE_MODE);
+        assert!(!log.exists(), "the next server does not read it either");
     }
 }
 
@@ -1265,7 +1424,7 @@ async fn run(steps: Vec<Step>) {
     // Small enough that clean files leave it.
     let max = Some(400);
     let mut volume = f.open_with(1, max, false).await.0;
-    for (number, step) in steps.into_iter().enumerate() {
+    for step in steps {
         let name = |n: u8| NAMES[usize::from(n)];
         let dir_of = |n: &str| match parent_of(n) {
             "" => Ok(ROOT),
@@ -1346,8 +1505,14 @@ async fn run(steps: Vec<Step>) {
                 volume.refresh().await.unwrap();
             }
             Step::Restart => {
+                let before = volume.identities();
                 drop(volume);
-                volume = f.open_with(number as u64 + 2, max, false).await.0;
+                volume = f.open_with(1, max, false).await.0;
+                assert_eq!(
+                    volume.identities(),
+                    before,
+                    "every handle names what it named"
+                );
             }
         }
         volume.check();

@@ -21,7 +21,7 @@ async fn volume(s3: &FakeS3, dir: &std::path::Path, read_only: bool) -> Volume {
         store,
         VolumeSettings {
             read_only,
-            cookie: 77,
+            cookie: Some(77),
             fsid: 5,
             ..VolumeSettings::new(dir.join("cache"), dir.join("lost"))
         },
@@ -135,7 +135,8 @@ async fn the_root_mounts_and_a_file_is_made_written_read_and_listed() {
         x.opaque(64).unwrap();
     }
     assert_eq!(x.bool(), Some(true), "the listing ended");
-    assert_eq!(names, [".", "..", "seed.txt", "hello.txt"]);
+    names[2..].sort();
+    assert_eq!(names, [".", "..", "hello.txt", "seed.txt"]);
 
     // LOOKUP of a missing name, and a stale handle.
     let mut lookup = handle_args(&root);
@@ -214,7 +215,7 @@ async fn a_read_waits_for_a_place_and_a_lookup_goes_past_it() {
     assert!(reply.is_some() && second.is_some());
 }
 
-/// A client goes on with a listing only where it began: another server numbers its entries anew.
+/// A client goes on with a listing only where it began: another session has other entries.
 #[tokio::test]
 async fn a_listing_goes_on_with_its_own_servers_cookies_only() {
     const READDIR: u32 = 16;

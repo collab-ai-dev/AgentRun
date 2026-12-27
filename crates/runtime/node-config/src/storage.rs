@@ -34,6 +34,9 @@ pub struct MountsSettings {
     /// Has a managed node take a provider of kind `s3`, whose one process on the node holds the
     /// credentials of every tenant that mounts through it.
     pub allow_shared_mount_server: bool,
+    /// The most memory the mount server takes, the page cache of its files with it. A node with
+    /// a provider sells that much less.
+    pub server_memory_mib: u64,
     /// Live mount providers, by name.
     pub providers: BTreeMap<String, MountProvider>,
 }
@@ -46,6 +49,7 @@ impl Default for MountsSettings {
             workload_hold_budget_ms: 10_000,
             workload_hold_budget_max_ms: 60_000,
             allow_shared_mount_server: false,
+            server_memory_mib: 1_024,
             providers: BTreeMap::new(),
         }
     }
@@ -84,7 +88,22 @@ pub struct MountProvider {
 }
 
 impl MountsSettings {
+    /// The memory the node keeps for its mount server, in MiB: none without a provider.
+    pub fn held_memory_mib(&self) -> u64 {
+        if self.providers.is_empty() {
+            0
+        } else {
+            self.server_memory_mib
+        }
+    }
+
     pub(crate) fn check(&self, check: &mut Check) {
+        check.range(
+            "mounts.server_memory_mib",
+            self.server_memory_mib,
+            256,
+            65_536,
+        );
         if let Some(dir) = &self.credentials_dir {
             check.absolute("mounts.credentials_dir", dir);
         }

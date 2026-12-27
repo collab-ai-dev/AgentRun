@@ -83,8 +83,8 @@ pub(crate) fn set_up<D: Driver + 'static>(
             tracing::info!(%sandbox, %error, "a run goes on with its network closed");
             let owed = OwedMounts {
                 live: !mounted.guest.is_empty(),
-                scratch: false,
                 exports,
+                ..OwedMounts::default()
             };
             core.network_mends
                 .owe_network(sandbox, error.to_string(), owed);

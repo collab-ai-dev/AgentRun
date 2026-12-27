@@ -5,6 +5,8 @@
 //!   that a new mark epoch admits again, and whose admission did not open. Its binding says
 //!   `pending`, with the reason, until one opens; then the guest gets the live mounts it could
 //!   not be asked for without a network.
+//! - An open admission that forwards to a live mount's server where it listened before it ended:
+//!   the server that was started again listens elsewhere. The guest's mount stays as it is.
 //! - An open admission that the network plane did not take back after a restart.
 //! - A binding `closing`: the kernel refused the close of a live update that failed, so a gate of
 //!   it may pass still.
@@ -60,6 +62,8 @@ pub(crate) struct OwedMounts {
     pub(crate) scratch: bool,
     /// The exports under its export path.
     pub(crate) exports: bool,
+    /// The way to its live mounts' servers, one of which moved. The guest is asked nothing.
+    pub(crate) moved: bool,
 }
 
 impl OwedMounts {
@@ -72,6 +76,7 @@ impl OwedMounts {
             live: self.live || other.live,
             scratch: self.scratch || other.scratch,
             exports: self.exports || other.exports,
+            moved: self.moved || other.moved,
         }
     }
 }
@@ -251,6 +256,18 @@ pub(crate) fn owe_at_start<D: Driver + 'static>(core: &Core<D>) {
 }
 
 impl<D: Driver + 'static> Engine<D> {
+    /// The servers of live mounts of `sandboxes` listen on other ports than when their runs were
+    /// given their networks: each network is to forward there.
+    pub fn live_servers_moved(&self, sandboxes: impl IntoIterator<Item = SandboxId>) {
+        for sandbox in sandboxes {
+            let moved = OwedMounts {
+                moved: true,
+                ..OwedMounts::default()
+            };
+            self.core.network_mends.owe_mounts(sandbox, moved);
+        }
+    }
+
     /// One pass over the runs that are owed a network, a step of one or mounts, and are due;
     /// answers those done.
     pub fn mend_networks(&self) -> usize {
@@ -297,7 +314,7 @@ impl<D: Driver + 'static> Engine<D> {
             owed.scratch = false;
             core.network_mends.left(&sandbox, owed);
         }
-        if (owed.live || owed.exports) && !core.mounts.reconciled() {
+        if (owed.live || owed.exports || owed.moved) && !core.mounts.reconciled() {
             return Ok(false);
         }
         let Some(section) = section_of(&entry) else {
@@ -305,8 +322,13 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let missing = core.network_mends.missing(&sandbox).is_some();
         let mut servers = None;
-        if (missing || owed.live) && !section.is_closed() {
-            servers = self.mend_admission(&entry, missing, owed.live)?;
+        if (missing || owed.live || owed.moved) && !section.is_closed() {
+            servers = self.mend_admission(&entry, missing, owed.live || owed.moved)?;
+        }
+        if owed.moved {
+            // A closed network is given the servers as they are when it opens.
+            owed.moved = false;
+            core.network_mends.left(&sandbox, owed);
         }
         let Some(phase) = section.update.as_ref().map(|update| update.phase) else {
             return self.mend_mounts(&entry, owed, servers);

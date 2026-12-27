@@ -259,6 +259,8 @@ pub struct SessionManifest {
     pub session: SessionName,
     /// The loopback port its server listened on; an adoption binds it again where it is free.
     pub port: u16,
+    /// The head of the handles its clients hold, which an adoption gives again.
+    pub cookie: u64,
     pub store: StoreSpec,
     pub read_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

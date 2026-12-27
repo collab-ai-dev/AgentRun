@@ -379,12 +379,13 @@ fn a_daemon_that_died_leaves_its_sessions_for_the_next_one_to_adopt() {
         .client
         .start(start_of(&s3, "prov-e"), Duration::from_secs(10))
         .unwrap();
-    {
+    let file = {
         let mut nfs = Nfs::connect(port);
         let root = nfs.mount_root();
         let file = nfs.create(&root, "survivor.txt").unwrap();
         nfs.write(&file, 0, b"held when the daemon died").unwrap();
-    }
+        file
+    };
     // The daemon dies: no shutdown, no upload.
     drop(first.runtime);
     assert_eq!(s3.get("p/survivor.txt"), None);
@@ -404,12 +405,13 @@ fn a_daemon_that_died_leaves_its_sessions_for_the_next_one_to_adopt() {
     assert!(adopted);
     assert_eq!(again, port);
     let mut nfs = Nfs::connect(again);
-    let root = nfs.mount_root();
-    let file = nfs.lookup(&root, "survivor.txt").unwrap();
+    // A client that has the file open goes on with the handle it holds.
     assert_eq!(
         nfs.read(&file, 0, 100).unwrap(),
         b"held when the daemon died"
     );
+    let root = nfs.mount_root();
+    assert_eq!(nfs.lookup(&root, "survivor.txt").unwrap(), file);
     assert_eq!(stop(&second.client, "prov-e").unwrap(), Stopped::Sent(1));
     assert_eq!(
         s3.get("p/survivor.txt").unwrap(),

@@ -228,9 +228,22 @@ fn a_committed_update_is_applied_once_its_worker_serves_it_however_often_the_nod
 
 /// A networked run with one volume, and what serves it.
 fn with_a_volume(dir: &std::path::Path) -> (FakeNode, SandboxId, Arc<FakeLiveProvider>) {
+    let (node, id, provider, _) = with_a_volume_of_a_plane(dir);
+    (node, id, provider)
+}
+
+fn with_a_volume_of_a_plane(
+    dir: &std::path::Path,
+) -> (
+    FakeNode,
+    SandboxId,
+    Arc<FakeLiveProvider>,
+    Arc<agentrun_mounts::MountPlane>,
+) {
     let provider = Arc::new(FakeLiveProvider::default());
     let adapter = live_mounts_of(dir, 4, provider.clone());
-    adapter.plane().reconcile(&|_| false).unwrap();
+    let plane = Arc::clone(adapter.plane());
+    plane.reconcile(&|_| false).unwrap();
     let node = FakeNode::with_mounts(TemplateHooks::default(), adapter as _);
     let id = sandbox();
     let options = crate::StartOptions {
@@ -240,7 +253,31 @@ fn with_a_volume(dir: &std::path::Path) -> (FakeNode, SandboxId, Arc<FakeLivePro
     node.engine()
         .create_with_options(node.boot_request(id), options)
         .unwrap();
-    (node, id, provider)
+    (node, id, provider, plane)
+}
+
+/// The mount server died and serves again, on another port: the guest's own mount and its open
+/// files stay, and only the way there is another.
+#[test]
+fn the_network_of_a_run_follows_its_volume_s_server_and_the_guest_is_asked_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (node, id, provider, plane) = with_a_volume_of_a_plane(dir.path());
+    let before = forwards(&node, id);
+    provider.serving.lock().clear();
+    assert_eq!(plane.revive_servers().unwrap().started, 1);
+    assert_eq!(forwards(&node, id), before);
+    node.engine().live_servers_moved(plane.take_moved());
+    assert_eq!(node.engine().mend_networks(), 1);
+    let after = forwards(&node, id);
+    assert_eq!((after.len(), after[0].0), (1, before[0].0));
+    assert_ne!(after[0].1, before[0].1);
+    has_its_network(&node, id);
+    assert!(node.guest.script.lock().mounted_again.is_empty());
+    assert_eq!(node.engine().mend_networks(), 0, "once");
+    // A sandbox that ended meanwhile is owed nothing.
+    node.engine().kill(id, mutation()).unwrap();
+    node.engine().live_servers_moved([id]);
+    assert_eq!(node.engine().mend_networks(), 1);
 }
 
 /// What the open admission of the run of `id` forwards.

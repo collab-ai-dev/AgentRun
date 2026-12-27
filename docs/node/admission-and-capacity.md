@@ -356,7 +356,7 @@ its request said.
 | `capacity.memory.overcommit`, `reserved_mib`, `min_available_mib`, `start_reserve_mib` | 8.0, 2,048, 1,024, 256 |
 | `capacity.memory.elevated_used_ratio`, `elevated_stall_percent`, `high_used_ratio` | 0.85, 10, 0.95 |
 | `capacity.disk.overcommit`, `evict_above`, `evict_to`, `high_above`, `refuse_above`, `node_reserve_mib` | 2.0, 0.85, 0.75, 0.90, 0.95, 0 |
-| `capacity.components.*` | Memory 256, 4,096, 256 MiB; CPU 1,000, 2,000, 1,000 millicores (control, remote, network) |
+| `capacity.components.*` | Memory 256, 4,096, 256 MiB; CPU 1,000, 2,000, 1,000 millicores (control, remote, network). A node with a live mount provider keeps `mounts.server_memory_mib` too ([node/mounts.md](mounts.md#settings)) |
 
 `worker_queue_capacity` must be at least `placement_workers`. `event_capacity` is also a term of the frames a channel
 holds unread. One actor turn issues at most 16 offers (a constant). The control process's memory request is 256 MiB,
