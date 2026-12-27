@@ -816,6 +816,7 @@ dependencies = [
  "agentrun-error",
  "agentrun-identity",
  "agentrun-image-builder",
+ "agentrun-kept-threads",
  "agentrun-metrics",
  "agentrun-network-policy",
  "agentrun-node-channel",
@@ -1005,6 +1006,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentrun-kept-threads"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+]
+
+[[package]]
 name = "agentrun-launch"
 version = "0.1.0"
 dependencies = [
@@ -1160,6 +1168,7 @@ version = "0.1.0"
 dependencies = [
  "agentrun-error",
  "agentrun-identity",
+ "agentrun-kept-threads",
  "agentrun-metrics",
  "agentrun-network-policy",
  "agentrun-node-channel",

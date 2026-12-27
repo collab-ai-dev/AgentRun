@@ -16,7 +16,7 @@ async fn a_redirected_flow_reaches_the_hub_listener_with_its_original_destinatio
 
     use agentrun_egress::flow::Upstream;
     use agentrun_egress::live::Dial;
-    use agentrun_egress::sys::{MarkedUpstream, bind_in_hub, original_destination};
+    use agentrun_egress::sys::{MarkedUpstream, enter, listeners, original_destination};
 
     let root = std::fs::read_to_string("/proc/self/status")
         .unwrap()
@@ -84,7 +84,28 @@ async fn a_redirected_flow_reaches_the_hub_listener_with_its_original_destinatio
     // The listeners, marked, in the namespace.
     let hub = std::fs::File::open(format!("/run/netns/{name}")).unwrap();
     let listen: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let listeners = bind_in_hub(hub.into(), &[listen], 0x77).unwrap();
+    let hub = std::sync::Arc::new(std::os::fd::OwnedFd::from(hub));
+    let bind = || {
+        let hub = std::sync::Arc::clone(&hub);
+        let bound = std::thread::spawn(move || {
+            enter(&hub)?;
+            listeners(&[listen], 0x77)
+        });
+        bound.join().unwrap()
+    };
+    let listeners = bind().unwrap();
+    // Nobody else listens there as long as these do, not even beside them.
+    let taken = bind().unwrap_err();
+    assert_eq!(taken.kind(), std::io::ErrorKind::AddrInUse);
+    let second = std::sync::Arc::clone(&hub);
+    let beside = std::thread::spawn(move || {
+        enter(&second)?;
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
+        socket.set_reuse_address(true)?;
+        socket.bind(&listen.into())
+    });
+    let taken = beside.join().unwrap().unwrap_err();
+    assert_eq!(taken.kind(), std::io::ErrorKind::AddrInUse);
     assert_eq!((listeners.tcp.len(), listeners.udp.len()), (1, 1));
     assert_eq!(
         socket2::SockRef::from(&listeners.tcp[0]).mark().unwrap(),

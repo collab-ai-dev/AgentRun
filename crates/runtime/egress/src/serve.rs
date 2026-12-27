@@ -7,19 +7,20 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use agentrun_kept_threads::KeptThreads;
 use agentrun_node_channel::net::v1 as wire;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::task::JoinHandle;
 
 use crate::admission::Admission;
 use crate::audit::AuditLog;
 use crate::cache::{DnsTransport, Resolver};
 use crate::flow::{Course, FlowContext, Upstream};
+use crate::hub::{self, Hub};
 use crate::live::{Dial, Marked};
 use crate::ports::{HostSockets, MAX_PORTS, PortPool};
 use crate::settings::WorkerSettings;
 use crate::sys::{self, MarkedUpstream};
-use crate::worker::{Binder, Bound};
+use crate::worker::{Binder, Binds, Bound};
 
 /// The largest DNS message.
 const MAX_DNS_MESSAGE: usize = 65_535;
@@ -106,6 +107,7 @@ fn marked_udp(server: SocketAddr, mark: u32) -> io::Result<tokio::net::UdpSocket
         Some(Protocol::UDP),
     )?;
     socket.set_mark(mark)?;
+    socket.set_recv_buffer_size(sys::DNS_QUEUE_BYTES)?;
     socket.set_nonblocking(true)?;
     tokio::net::UdpSocket::from_std(socket.into())
 }
@@ -116,26 +118,6 @@ fn marked_udp(_server: SocketAddr, _mark: u32) -> io::Result<tokio::net::UdpSock
         io::ErrorKind::Unsupported,
         "a marked socket needs Linux",
     ))
-}
-
-/// The TCP listeners and the tasks of an admission, ended when it retires.
-struct Tasks {
-    listeners: Vec<Arc<tokio::net::TcpListener>>,
-    tasks: Vec<JoinHandle<()>>,
-}
-
-impl Drop for Tasks {
-    fn drop(&mut self) {
-        for listener in &self.listeners {
-            // A task lets its listener go only once the runtime comes to it. The slot's next
-            // admission binds the same address at once: until then its bind would be refused, and
-            // its guest left without a network.
-            let _ = rustix::net::shutdown(&**listener, rustix::net::Shutdown::Both);
-        }
-        for task in &self.tasks {
-            task.abort();
-        }
-    }
 }
 
 /// Binds admissions in the hub and serves their TCP flows on the runtime.
@@ -149,20 +131,21 @@ pub struct HubBinder {
     ports: Arc<PortPool>,
     /// Where every UDP datagram of the worker is received.
     scratch: Arc<crate::udp::Scratch>,
-    runtime: tokio::runtime::Handle,
+    /// What makes the sockets of the hub.
+    threads: Arc<KeptThreads>,
 }
 
 impl HubBinder {
-    /// A binder serving on `runtime`, auditing to `audit` where the worker has a file.
+    /// A binder serving on the runtime it is made on, auditing to `audit` where the worker has a
+    /// file.
     pub fn new(
         settings: Arc<WorkerSettings>,
         resolver: Arc<Resolver>,
         audit: Option<Arc<AuditLog>>,
-        runtime: tokio::runtime::Handle,
     ) -> Self {
         let cooldown = std::time::Duration::from_secs(settings.udp_reuse_delay_secs);
         let ports = PortPool::new(HostSockets, MAX_PORTS, cooldown);
-        runtime.spawn(crate::ports::keep(Arc::downgrade(&ports)));
+        tokio::spawn(crate::ports::keep(Arc::downgrade(&ports)));
         HubBinder {
             settings,
             resolver,
@@ -170,12 +153,13 @@ impl HubBinder {
             flows: Arc::new(AtomicU64::new(1)),
             ports,
             scratch: Arc::new(crate::udp::Scratch::default()),
-            runtime,
+            threads: hub::threads(),
         }
     }
 }
 
 /// What every flow of an admission's listeners shares.
+#[derive(Clone)]
 struct Shared {
     admission: Arc<Admission>,
     settings: Arc<WorkerSettings>,
@@ -190,83 +174,79 @@ impl Binder for HubBinder {
         hub: Option<OwnedFd>,
         jail: Option<&wire::NamespaceIdentity>,
         admission: &Arc<Admission>,
-    ) -> Result<Bound, String> {
-        let hub = hub.ok_or("the admission came without its hub")?;
-        check_jail(&hub, jail)?;
-        // The UDP sessions make their reply sockets in the hub.
-        let udp_hub = Arc::new(
-            hub.try_clone()
-                .map_err(|error| format!("cannot hold the hub: {error}"))?,
-        );
-        let mark = admission.mark();
-        let listeners = sys::bind_in_hub(hub, &admission.listeners, mark)
-            .map_err(|error| format!("cannot bind the listeners: {error}"))?;
-        // Each listener joins the admission's live sockets: a live update's prepare retags it
-        // with the held flows, and one that is given up restores it; a listener left on another
-        // mark than the gates pass would answer no guest's SYN.
-        let mut guards = Vec::with_capacity(listeners.tcp.len() + listeners.udp.len());
-        let descriptors = listeners
-            .tcp
-            .iter()
-            .map(|listener| std::os::fd::AsFd::as_fd(listener).try_clone_to_owned())
-            .chain(
-                listeners
-                    .udp
-                    .iter()
-                    .map(|socket| std::os::fd::AsFd::as_fd(socket).try_clone_to_owned()),
-            );
-        for descriptor in descriptors {
-            let descriptor =
-                descriptor.map_err(|error| format!("cannot hold a listener: {error}"))?;
-            guards.push(
-                admission
-                    .sockets
-                    .register_listener(Marked::new(descriptor, mark), admission.cut.child_token()),
-            );
-        }
-        let mut serving = Tasks {
-            listeners: Vec::with_capacity(listeners.tcp.len()),
-            tasks: Vec::with_capacity(listeners.tcp.len() + listeners.udp.len()),
+    ) -> Binds {
+        let hub = hub.ok_or_else(|| "the admission came without its hub".to_owned());
+        let hub = hub.and_then(|hub| check_jail(&hub, jail).map(|()| hub));
+        let shared = Shared {
+            admission: Arc::clone(admission),
+            settings: Arc::clone(&self.settings),
+            resolver: Arc::clone(&self.resolver),
+            audit: self.audit.clone(),
+            flows: Arc::clone(&self.flows),
         };
-        let _guard = self.runtime.enter();
-        for listener in listeners.tcp {
-            let listener = tokio::net::TcpListener::from_std(listener)
-                .map_err(|error| format!("cannot serve a listener: {error}"))?;
-            let listener = Arc::new(listener);
-            serving.listeners.push(Arc::clone(&listener));
-            let shared = Shared {
-                admission: Arc::clone(admission),
-                settings: Arc::clone(&self.settings),
-                resolver: Arc::clone(&self.resolver),
-                audit: self.audit.clone(),
-                flows: Arc::clone(&self.flows),
-            };
-            let task = admission
-                .tasks
-                .spawn_on(accept_loop(listener, shared), &self.runtime);
-            serving.tasks.push(task);
-        }
-        for socket in listeners.udp {
-            let shared = crate::udp::Shared {
-                admission: Arc::clone(admission),
-                hub: Arc::clone(&udp_hub),
-                settings: Arc::clone(&self.settings),
-                resolver: Arc::clone(&self.resolver),
-                audit: self.audit.clone(),
-                flows: Arc::clone(&self.flows),
-                ports: Arc::clone(&self.ports),
-                scratch: Arc::clone(&self.scratch),
-            };
-            let task = admission
-                .tasks
-                .spawn_on(crate::udp::serve(socket, shared), &self.runtime);
-            serving.tasks.push(task);
-        }
-        Ok(Box::new((serving, guards)))
+        let (ports, scratch) = (Arc::clone(&self.ports), Arc::clone(&self.scratch));
+        let threads = Arc::clone(&self.threads);
+        Box::pin(async move {
+            let hub = Hub::new(hub?, threads);
+            serve_in(hub, shared, ports, scratch)
+                .await
+                .map_err(|error| format!("cannot bind the listeners: {error}"))
+        })
     }
 }
 
-async fn accept_loop(listener: Arc<tokio::net::TcpListener>, shared: Shared) {
+/// Binds the listeners of an admission in `hub` and serves them until it is cut. The answer keeps
+/// them among its live sockets.
+async fn serve_in(
+    hub: Hub,
+    shared: Shared,
+    ports: Arc<PortPool>,
+    scratch: Arc<crate::udp::Scratch>,
+) -> io::Result<Bound> {
+    let admission = Arc::clone(&shared.admission);
+    let mark = admission.mark();
+    let addresses = admission.listeners.clone();
+    let made = hub.make(&admission.tasks, move || sys::listeners(&addresses, mark));
+    let listeners = made.await?;
+    // Each listener joins the admission's live sockets: a live update's prepare gives it the new
+    // mark with the flows, and one that is given up restores it. A listener left on another mark
+    // than the gates pass would answer no guest's SYN.
+    let tcp = listeners.tcp.iter().map(AsFd::as_fd);
+    let udp = listeners.udp.iter().map(AsFd::as_fd);
+    let mut guards = Vec::with_capacity(listeners.tcp.len() + listeners.udp.len());
+    for listener in tcp.chain(udp) {
+        let listener = Marked::new(listener.try_clone_to_owned()?, mark);
+        let cut = admission.cut.child_token();
+        guards.push(admission.sockets.register_listener(listener, cut));
+    }
+    let tcp = listeners.tcp.into_iter();
+    let tcp: Vec<_> = tcp
+        .map(tokio::net::TcpListener::from_std)
+        .collect::<io::Result<_>>()?;
+    let udp = listeners.udp.into_iter();
+    let udp: Vec<_> = udp
+        .map(tokio::net::UdpSocket::from_std)
+        .collect::<io::Result<_>>()?;
+    for listener in tcp {
+        admission.tasks.spawn(accept_loop(listener, shared.clone()));
+    }
+    for listener in udp {
+        let shared = crate::udp::Shared {
+            admission: Arc::clone(&admission),
+            hub: hub.clone(),
+            settings: Arc::clone(&shared.settings),
+            resolver: Arc::clone(&shared.resolver),
+            audit: shared.audit.clone(),
+            flows: Arc::clone(&shared.flows),
+            ports: Arc::clone(&ports),
+            scratch: Arc::clone(&scratch),
+        };
+        admission.tasks.spawn(crate::udp::serve(listener, shared));
+    }
+    Ok(Box::new(guards))
+}
+
+async fn accept_loop(listener: tokio::net::TcpListener, shared: Shared) {
     let admission = shared.admission;
     let upstream = Arc::new(MarkedUpstream);
     let dns = Arc::new(MarkedDns(Arc::clone(&admission)));
@@ -277,8 +257,6 @@ async fn accept_loop(listener: Arc<tokio::net::TcpListener>, shared: Shared) {
         };
         let stream = match accepted {
             Ok((stream, _)) => stream,
-            // The retirement shut the listener down.
-            Err(_) if admission.cut.is_cancelled() => return,
             Err(error) => {
                 tracing::warn!(%error, "an accept failed");
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;

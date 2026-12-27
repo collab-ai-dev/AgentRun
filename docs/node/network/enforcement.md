@@ -838,8 +838,8 @@ start, recovery closes what a crash left and removes every record whose sandbox 
 table holds no record of a sandbox that ended.
 
 Each gate change is one nf_tables batch the kernel acknowledges; after it no further packet passes. Work in
-the hub runs on kept threads that enter it for one job and return to the process's namespace (up to 32
-kept; past 2, a thread ends after 10 s idle). A pause, a checkpoint and a stop close the admission before
+the hub runs on threads that run nothing else, and each job enters the hub first (32 threads at most;
+past 2, one ends after 10 s idle). A pause, a checkpoint and a stop close the admission before
 the VMM side effect; a failed side effect reopens with another admission.
 
 **Warm stock** holds a topology bound to its create's policy (the binding's elements and its interception

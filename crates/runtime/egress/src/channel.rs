@@ -14,9 +14,11 @@ use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
 use std::time::Duration;
 
-use agentrun_node_channel::net::session::{Delivery, ServerSession};
+use agentrun_node_channel::net::session::{Delivery, MAX_ORDERED, ServerSession};
 use agentrun_node_channel::net::v1 as wire;
 use agentrun_node_channel::{ContractVersion, FRAME_HEADER_BYTES, encode_frame, frame_length};
+use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
 use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
 use snafu::{ResultExt, ensure};
 use tokio::io::{AsyncWriteExt, Interest};
@@ -24,7 +26,7 @@ use tokio::net::UnixStream;
 use tokio::task::JoinSet;
 
 use crate::error::{ChannelFrameSnafu, ChannelIoSnafu, ChannelRuleSnafu, Result};
-use crate::worker::{Binder, Reply, Worker};
+use crate::worker::{Binder, Opened, Reply, Worker};
 
 /// The most descriptors one receive takes.
 pub const DESCRIPTORS_PER_RECEIVE: usize = 4;
@@ -163,6 +165,10 @@ pub const BEAT_EVERY: Duration = Duration::from_secs(1);
 
 /// Serves one management connection: checks its peer, then applies each message and answers. From
 /// its first state on it beats, at once and then every [`BEAT_EVERY`].
+///
+/// Nothing here waits for an admission to open or to end: the loop goes on, and the flows with it.
+/// What changes an admission is applied in the order it came, so it waits behind an admission that
+/// opens; a question is answered as it is read.
 pub async fn serve_management<B: Binder>(
     mut stream: UnixStream,
     worker: &mut Worker<B>,
@@ -187,66 +193,93 @@ pub async fn serve_management<B: Binder>(
             .fail();
         }
     }
+    let mut opening = None;
+    let served = manage(&mut stream, worker, &mut opening, now_ms).await;
+    // An admission that opens as the connection ends is served all the same: the next connection
+    // finds it.
+    if let Some(opening) = opening {
+        worker.opened(opening.await);
+    }
+    served
+}
+
+/// The loop of [`serve_management`]; `opening` is the admission that is being bound, if any.
+async fn manage<B: Binder>(
+    stream: &mut UnixStream,
+    worker: &mut Worker<B>,
+    opening: &mut Option<BoxFuture<'static, Opened>>,
+    now_ms: impl Fn() -> i64,
+) -> Result<()> {
     let mut reader = FrameReader::default();
     let mut session = ServerSession::new();
     let mut beats: Option<tokio::time::Interval> = None;
+    // A state stands for all that came before it: it waits its turn, and nothing is read meanwhile.
+    let mut state = None;
     // The admissions retired whose end this connection waits to hear of.
     let mut ends: JoinSet<wire::AdmissionKey> = JoinSet::new();
     loop {
-        let due = async {
-            match beats.as_mut() {
-                Some(beats) => {
-                    beats.tick().await;
+        while opening.is_none() {
+            let replies = if let Some(next) = session.next_ordered() {
+                worker.apply(next.message, next.descriptor, now_ms())
+            } else if let Some(state) = state.take() {
+                worker.apply(wire::to_net::Message::State(state), None, now_ms())
+            } else {
+                break;
+            };
+            for reply in replies {
+                match reply {
+                    Reply::Now(answer) => write_message(stream, answer).await?,
+                    Reply::Gone(ending) => {
+                        ends.spawn(ending.over());
+                    }
+                    Reply::Opens(admission) => *opening = Some(admission.over().boxed()),
                 }
-                None => std::future::pending().await,
             }
-        };
+        }
+        // The control process waits rather than the worker, where more came than is applied.
+        let reads = state.is_none() && session.queued() < MAX_ORDERED;
         // A read gives its turn away only while it waits for bytes: nothing it took is lost.
         let read = tokio::select! {
-            read = reader.read(&stream, &mut session) => read?,
-            () = due => {
+            read = reader.read(stream, &mut session), if reads => read?,
+            () = due(&mut beats) => {
                 let beat = wire::from_net::Message::Beat(wire::Beat {
                     status: Some(worker.status()),
                     activity: Vec::new(),
                 });
-                write_message(&mut stream, beat).await?;
+                write_message(stream, beat).await?;
                 continue;
             }
             Some(Ok(key)) = ends.join_next(), if !ends.is_empty() => {
                 let retired = wire::from_net::Message::Retired(wire::Retired { key: Some(key) });
-                write_message(&mut stream, retired).await?;
+                write_message(stream, retired).await?;
+                continue;
+            }
+            opened = opened(opening) => {
+                *opening = None;
+                write_message(stream, worker.opened(opened)).await?;
                 continue;
             }
         };
-        let applied = match read {
+        let asked = match read {
             Delivery::Inspect => {
                 let inspect = wire::to_net::Message::Inspect(wire::Inspect {});
-                for reply in worker.apply(inspect, None, now_ms()) {
-                    if let Reply::Now(answer) = reply {
-                        write_message(&mut stream, answer).await?;
-                    }
-                }
+                answer_at_once(stream, worker.apply(inspect, None, now_ms())).await?;
                 return Ok(());
             }
-            Delivery::State(state) => {
+            Delivery::State(stated) => {
                 beats.get_or_insert_with(|| {
                     let mut beats = tokio::time::interval(BEAT_EVERY);
                     beats.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     beats
                 });
-                worker.apply(wire::to_net::Message::State(state), None, now_ms())
+                state = Some(stated);
+                continue;
             }
-            Delivery::Immediate(message) => worker.apply(*message, None, now_ms()),
-            Delivery::Queued => {
-                let mut answers = Vec::new();
-                while let Some(ordered) = session.next_ordered() {
-                    answers.extend(worker.apply(ordered.message, ordered.descriptor, now_ms()));
-                }
-                answers
-            }
+            Delivery::Queued => continue,
+            Delivery::Immediate(message) => *message,
             Delivery::End(end) => {
                 if let Some(refusal) = end.refusal() {
-                    let _ = write_envelope(&mut stream, &refusal).await;
+                    let _ = write_envelope(stream, &refusal).await;
                 }
                 return ChannelRuleSnafu {
                     reason: format!("the connection ended: {end:?}"),
@@ -254,14 +287,33 @@ pub async fn serve_management<B: Binder>(
                 .fail();
             }
         };
-        for reply in applied {
-            match reply {
-                Reply::Now(answer) => write_message(&mut stream, answer).await?,
-                Reply::Gone(ending) => {
-                    ends.spawn(ending.over());
-                }
-            }
+        answer_at_once(stream, worker.apply(asked, None, now_ms())).await?;
+    }
+}
+
+/// Writes the answers of a question, which nothing goes on for.
+async fn answer_at_once(stream: &mut UnixStream, replies: Vec<Reply>) -> Result<()> {
+    for reply in replies {
+        if let Reply::Now(answer) = reply {
+            write_message(stream, answer).await?;
         }
+    }
+    Ok(())
+}
+
+/// The next beat, once the connection has had its first state.
+async fn due(beats: &mut Option<tokio::time::Interval>) {
+    match beats {
+        Some(beats) => drop(beats.tick().await),
+        None => std::future::pending().await,
+    }
+}
+
+/// The outcome of the admission that opens, where one does.
+async fn opened(opening: &mut Option<BoxFuture<'static, Opened>>) -> Opened {
+    match opening {
+        Some(opening) => opening.await,
+        None => std::future::pending().await,
     }
 }
 

@@ -42,6 +42,10 @@ fn bound_queues(socket: &socket2::Socket) -> io::Result<()> {
 /// stays for days.
 pub const LISTEN_BACKLOG: i32 = 4_096;
 
+/// The receive queue option of a socket that asks a DNS server: 8 KiB, which the kernel doubles. It
+/// waits for one answer, and a guest may have many such questions open.
+pub const DNS_QUEUE_BYTES: usize = 8 * 1024;
+
 /// The listeners of an admission, bound in the hub.
 #[derive(Debug)]
 pub struct HubListeners {
@@ -51,77 +55,74 @@ pub struct HubListeners {
     pub udp: Vec<std::net::UdpSocket>,
 }
 
-/// Binds a TCP listener and a UDP socket at each of `addresses` inside the namespace `hub`,
-/// each marked with `mark` before it binds.
+/// Brings the calling thread into the network namespace `hub`: a thread that runs nothing else.
 #[cfg(target_os = "linux")]
-pub fn bind_in_hub(hub: OwnedFd, addresses: &[SocketAddr], mark: u32) -> io::Result<HubListeners> {
-    use socket2::{Domain, Protocol, Socket, Type};
-
-    let addresses = addresses.to_vec();
-    // A socket belongs to the namespace of the thread that makes it: a thread of its own
-    // enters the hub, makes the sockets and ends, so no thread of the runtime moves.
-    std::thread::Builder::new()
-        .name("egress-hub-bind".into())
-        .spawn(move || -> io::Result<HubListeners> {
-            rustix::thread::move_into_link_name_space(
-                std::os::fd::AsFd::as_fd(&hub),
-                Some(rustix::thread::LinkNameSpaceType::Network),
-            )?;
-            let mut listeners = HubListeners {
-                tcp: Vec::with_capacity(addresses.len()),
-                udp: Vec::with_capacity(addresses.len()),
-            };
-            for address in &addresses {
-                let domain = Domain::for_address(*address);
-                let tcp = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-                tcp.set_mark(mark)?;
-                tcp.set_reuse_address(true)?;
-                if address.is_ipv6() {
-                    tcp.set_only_v6(true)?;
-                }
-                bound_queues(&tcp)?;
-                tcp.bind(&(*address).into())?;
-                tcp.listen(LISTEN_BACKLOG)?;
-                tcp.set_nonblocking(true)?;
-                listeners.tcp.push(tcp.into());
-
-                let udp = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-                udp.set_mark(mark)?;
-                udp.set_reuse_address(true)?;
-                // Each datagram comes with the destination the guest named.
-                if address.is_ipv6() {
-                    udp.set_only_v6(true)?;
-                    udp.set_ip_transparent_v6(true)?;
-                    nix::sys::socket::setsockopt(
-                        &udp,
-                        nix::sys::socket::sockopt::Ipv6OrigDstAddr,
-                        &true,
-                    )?;
-                } else {
-                    udp.set_ip_transparent_v4(true)?;
-                    nix::sys::socket::setsockopt(
-                        &udp,
-                        nix::sys::socket::sockopt::Ipv4OrigDstAddr,
-                        &true,
-                    )?;
-                }
-                udp.bind(&(*address).into())?;
-                udp.set_nonblocking(true)?;
-                listeners.udp.push(udp.into());
-            }
-            Ok(listeners)
-        })?
-        .join()
-        .map_err(|_| io::Error::other("the hub bind thread panicked"))?
+pub fn enter(hub: &OwnedFd) -> io::Result<()> {
+    let network = Some(rustix::thread::LinkNameSpaceType::Network);
+    rustix::thread::move_into_link_name_space(std::os::fd::AsFd::as_fd(hub), network)?;
+    Ok(())
 }
 
-/// Binds listeners in the hub: only Linux has one.
+/// Brings a thread into another namespace: only Linux has them.
 #[cfg(not(target_os = "linux"))]
-pub fn bind_in_hub(
-    _hub: OwnedFd,
-    _addresses: &[SocketAddr],
-    _mark: u32,
-) -> io::Result<HubListeners> {
+pub fn enter(_hub: &OwnedFd) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "interception needs Linux",
+    ))
+}
+
+/// Binds a TCP listener and a UDP socket at each of `addresses` in the calling thread's namespace,
+/// each marked with `mark` before it binds. Neither shares its address: a socket that an earlier
+/// admission left there is an error, and takes nothing of what the guest sends.
+#[cfg(target_os = "linux")]
+pub fn listeners(addresses: &[SocketAddr], mark: u32) -> io::Result<HubListeners> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let mut listeners = HubListeners {
+        tcp: Vec::with_capacity(addresses.len()),
+        udp: Vec::with_capacity(addresses.len()),
+    };
+    for address in addresses {
+        let domain = Domain::for_address(*address);
+        let tcp = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+        tcp.set_mark(mark)?;
+        // Connections of an earlier admission may still be known to the kernel; a listener is not
+        // shared by this.
+        tcp.set_reuse_address(true)?;
+        if address.is_ipv6() {
+            tcp.set_only_v6(true)?;
+        }
+        bound_queues(&tcp)?;
+        tcp.bind(&(*address).into())?;
+        tcp.listen(LISTEN_BACKLOG)?;
+        tcp.set_nonblocking(true)?;
+        listeners.tcp.push(tcp.into());
+
+        let udp = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+        udp.set_mark(mark)?;
+        udp.set_recv_buffer_size(DATAGRAM_QUEUE_BYTES)?;
+        // Each datagram comes with the destination the guest named.
+        if address.is_ipv6() {
+            udp.set_only_v6(true)?;
+            udp.set_ip_transparent_v6(true)?;
+            let named = nix::sys::socket::sockopt::Ipv6OrigDstAddr;
+            nix::sys::socket::setsockopt(&udp, named, &true)?;
+        } else {
+            udp.set_ip_transparent_v4(true)?;
+            let named = nix::sys::socket::sockopt::Ipv4OrigDstAddr;
+            nix::sys::socket::setsockopt(&udp, named, &true)?;
+        }
+        udp.bind(&(*address).into())?;
+        udp.set_nonblocking(true)?;
+        listeners.udp.push(udp.into());
+    }
+    Ok(listeners)
+}
+
+/// Binds listeners of the hub: only Linux has one.
+#[cfg(not(target_os = "linux"))]
+pub fn listeners(_addresses: &[SocketAddr], _mark: u32) -> io::Result<HubListeners> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "interception needs Linux",
@@ -233,54 +234,33 @@ pub fn receive_datagram(
     ))
 }
 
-/// A socket in the hub whose answers reach the guest as from `source` (the address and port
-/// the guest named): transparent, marked with `mark`, bound to `source`, unconnected.
+/// A socket in the calling thread's namespace whose answers reach the guest as from `source` (the
+/// address and port the guest named): transparent, marked with `mark`, bound to `source`,
+/// unconnected.
 #[cfg(target_os = "linux")]
-pub fn reply_socket_in_hub(
-    hub: &OwnedFd,
-    source: SocketAddr,
-    mark: u32,
-) -> io::Result<std::net::UdpSocket> {
+pub fn reply_socket(source: SocketAddr, mark: u32) -> io::Result<std::net::UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
-    let hub = hub.try_clone()?;
-    // A socket belongs to the namespace of the thread that makes it.
-    std::thread::Builder::new()
-        .name("egress-hub-reply".into())
-        .spawn(move || -> io::Result<std::net::UdpSocket> {
-            rustix::thread::move_into_link_name_space(
-                std::os::fd::AsFd::as_fd(&hub),
-                Some(rustix::thread::LinkNameSpaceType::Network),
-            )?;
-            let socket = Socket::new(
-                Domain::for_address(source),
-                Type::DGRAM,
-                Some(Protocol::UDP),
-            )?;
-            socket.set_mark(mark)?;
-            socket.set_reuse_address(true)?;
-            // It only sends: the kernel's least queue.
-            socket.set_recv_buffer_size(0)?;
-            if source.is_ipv6() {
-                socket.set_only_v6(true)?;
-                socket.set_ip_transparent_v6(true)?;
-            } else {
-                socket.set_ip_transparent_v4(true)?;
-            }
-            socket.bind(&source.into())?;
-            socket.set_nonblocking(true)?;
-            Ok(socket.into())
-        })?
-        .join()
-        .map_err(|_| io::Error::other("the hub reply thread panicked"))?
+    let domain = Domain::for_address(source);
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_mark(mark)?;
+    // Many guests name one server.
+    socket.set_reuse_address(true)?;
+    // It only sends: the kernel's least queue.
+    socket.set_recv_buffer_size(0)?;
+    if source.is_ipv6() {
+        socket.set_only_v6(true)?;
+        socket.set_ip_transparent_v6(true)?;
+    } else {
+        socket.set_ip_transparent_v4(true)?;
+    }
+    socket.bind(&source.into())?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
 }
 
-/// A reply socket in the hub: only Linux has one.
+/// A reply socket of the hub: only Linux has one.
 #[cfg(not(target_os = "linux"))]
-pub fn reply_socket_in_hub(
-    _hub: &OwnedFd,
-    _source: SocketAddr,
-    _mark: u32,
-) -> io::Result<std::net::UdpSocket> {
+pub fn reply_socket(_source: SocketAddr, _mark: u32) -> io::Result<std::net::UdpSocket> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "interception needs Linux",
@@ -435,51 +415,33 @@ pub fn upstream_error(_socket: std::os::fd::BorrowedFd<'_>) -> io::Result<Option
     Ok(None)
 }
 
-/// A raw ICMP (ICMPv6 for an IPv6 `source`) socket in the hub that sends as from `source`:
-/// transparent, marked with `mark`, non-blocking.
+/// A raw ICMP (ICMPv6 for an IPv6 `source`) socket in the calling thread's namespace that sends as
+/// from `source`: transparent, marked with `mark`, non-blocking.
 #[cfg(target_os = "linux")]
-pub fn icmp_socket_in_hub(
-    hub: &OwnedFd,
-    source: std::net::IpAddr,
-    mark: u32,
-) -> io::Result<OwnedFd> {
+pub fn icmp_socket(source: std::net::IpAddr, mark: u32) -> io::Result<OwnedFd> {
     use socket2::{Domain, Protocol, Socket, Type};
-    let hub = hub.try_clone()?;
-    // A socket belongs to the namespace of the thread that makes it.
-    std::thread::Builder::new()
-        .name("egress-hub-icmp".into())
-        .spawn(move || -> io::Result<OwnedFd> {
-            rustix::thread::move_into_link_name_space(
-                std::os::fd::AsFd::as_fd(&hub),
-                Some(rustix::thread::LinkNameSpaceType::Network),
-            )?;
-            let (domain, protocol) = if source.is_ipv6() {
-                (Domain::IPV6, Protocol::ICMPV6)
-            } else {
-                (Domain::IPV4, Protocol::ICMPV4)
-            };
-            let socket = Socket::new(domain, Type::RAW, Some(protocol))?;
-            socket.set_mark(mark)?;
-            if source.is_ipv6() {
-                socket.set_ip_transparent_v6(true)?;
-            } else {
-                socket.set_ip_transparent_v4(true)?;
-            }
-            socket.bind(&SocketAddr::new(source, 0).into())?;
-            socket.set_nonblocking(true)?;
-            Ok(socket.into())
-        })?
-        .join()
-        .map_err(|_| io::Error::other("the hub ICMP thread panicked"))?
+    let (domain, protocol) = if source.is_ipv6() {
+        (Domain::IPV6, Protocol::ICMPV6)
+    } else {
+        (Domain::IPV4, Protocol::ICMPV4)
+    };
+    let socket = Socket::new(domain, Type::RAW, Some(protocol))?;
+    socket.set_mark(mark)?;
+    // It only sends: the kernel's least queue.
+    socket.set_recv_buffer_size(0)?;
+    if source.is_ipv6() {
+        socket.set_ip_transparent_v6(true)?;
+    } else {
+        socket.set_ip_transparent_v4(true)?;
+    }
+    socket.bind(&SocketAddr::new(source, 0).into())?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
 }
 
-/// An ICMP socket in the hub: only Linux has one.
+/// An ICMP socket of the hub: only Linux has one.
 #[cfg(not(target_os = "linux"))]
-pub fn icmp_socket_in_hub(
-    _hub: &OwnedFd,
-    _source: std::net::IpAddr,
-    _mark: u32,
-) -> io::Result<OwnedFd> {
+pub fn icmp_socket(_source: std::net::IpAddr, _mark: u32) -> io::Result<OwnedFd> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "interception needs Linux",

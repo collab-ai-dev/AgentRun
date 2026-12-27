@@ -30,6 +30,7 @@ pub mod export;
 pub mod exports;
 pub mod flow;
 pub mod http1;
+mod hub;
 pub mod images;
 mod inspected;
 mod judge;
@@ -71,7 +72,7 @@ pub use recognize::{RECOGNITION_BOUND, Recognition, recognize};
 pub use relay::{Broken, Moved};
 pub use serve::{HubBinder, MarkedDns, check_jail};
 pub use settings::{WorkerSettings, version_digest};
-pub use worker::{Binder, Bound, Worker, WorkerIdentity};
+pub use worker::{Binder, Binds, Bound, Worker, WorkerIdentity};
 
 #[cfg(test)]
 #[path = "fuzz.test.rs"]

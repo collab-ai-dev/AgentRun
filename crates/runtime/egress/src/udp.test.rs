@@ -11,6 +11,25 @@ fn tuple(peer: &str, destination: &str) -> Tuple {
     }
 }
 
+/// A session's flow place pays for one datagram of the largest size, and not for two.
+#[test]
+fn a_large_datagram_is_alone_in_its_mailbox() {
+    let mut sessions = Sessions::default();
+    let tuple = tuple("10.0.0.2:5000", "192.0.2.9:7010");
+    let mut mailbox = sessions.open(tuple, vec![0; 8]);
+    assert_eq!(sessions.offer(tuple, vec![0; LARGE + 1]), Offered::Full);
+    assert_eq!(sessions.offer(tuple, vec![0; LARGE]), Offered::Delivered);
+    for length in [8, LARGE] {
+        assert_eq!(mailbox.try_recv().unwrap().len(), length);
+    }
+    let large = vec![0; LARGE + 1];
+    assert_eq!(sessions.offer(tuple, large.clone()), Offered::Delivered);
+    assert_eq!(mailbox.try_recv().unwrap().len(), LARGE + 1);
+    // One whose session ended opens a new one.
+    drop(mailbox);
+    assert_eq!(sessions.offer(tuple, large.clone()), Offered::New(large));
+}
+
 #[test]
 fn a_tuple_has_one_session_whose_mailbox_holds_two_datagrams() {
     let mut sessions = Sessions::default();

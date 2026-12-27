@@ -3,7 +3,7 @@
 //!
 //! An `Admit` carries exactly one descriptor, the hub; the worker checks it is the namespace
 //! the message names, binds the admission's listeners in it ([`Binder`]) and answers `Admitted`
-//! or `AdmitRefused`. A later `Admit` of a served key keeps the usage baseline it has (a slot's
+//! or `AdmitRefused`. The bind goes on beside the flows of the others ([`Reply::Opens`]). A later `Admit` of a served key keeps the usage baseline it has (a slot's
 //! TAP outlives the sandboxes the stock hands it to). A `State` retires every served admission
 //! it does not permit. `Retired` is said of an admission once nothing that ran for it is left,
 //! its sockets closed ([`Reply::Gone`]). A usage ask is answered at once with what crossed since
@@ -18,10 +18,12 @@
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use agentrun_node_channel::net::v1 as wire;
+use futures_util::future::BoxFuture;
 use tokio_util::task::TaskTracker;
 
 use crate::admission::{Admission, AdmissionKey, Binding, Budget, Counters};
@@ -37,19 +39,27 @@ use crate::settings::WorkerSettings;
 /// How long the end of a retired admission takes at most, as a rule: past it a log line says so.
 const ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// What keeps an admission's sockets open: dropped at its retirement, which closes them.
+/// How long an admission waits for the end of an earlier one at its listeners' addresses: what is cut
+/// waits for nobody, so this is long.
+const PREDECESSOR_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What keeps an admission's listeners among its live sockets: dropped at its retirement.
 pub type Bound = Box<dyn Any + Send>;
+
+/// A bind under way.
+pub type Binds = BoxFuture<'static, Result<Bound, String>>;
 
 /// Binds an admission's listeners in the hub and serves them.
 pub trait Binder: Send + Sync {
     /// Binds `admission`'s listeners in the namespace `hub`, which must be `jail`, and starts
-    /// serving them; the answer keeps them open.
+    /// serving them, all of it once the answer is waited for; its outcome keeps them open. What
+    /// holds an address of theirs counts among the admission's tasks.
     fn bind(
         &self,
         hub: Option<OwnedFd>,
         jail: Option<&wire::NamespaceIdentity>,
         admission: &Arc<Admission>,
-    ) -> Result<Bound, String>;
+    ) -> Binds;
 }
 
 struct Served {
@@ -72,6 +82,10 @@ fn key_of(identity: &wire::AdmissionIdentity) -> AdmissionKey {
     }
 }
 
+fn admit_refused(key: Option<wire::AdmissionKey>, reason: String) -> wire::from_net::Message {
+    wire::from_net::Message::AdmitRefused(wire::AdmitRefused { key, reason })
+}
+
 impl Served {
     /// Forgets a prepared transfer, and sees that every socket has the mark of what is served.
     /// Where a listener does not take it no guest is answered: an error, each time it is asked.
@@ -88,6 +102,52 @@ pub enum Reply {
     Now(wire::from_net::Message),
     /// `Retired` of an admission, said once what ran for it has ended.
     Gone(Ending),
+    /// What an admission is answered with, once its listeners are bound. Until
+    /// [`Worker::opened`] has the outcome no other change is applied; a question may be.
+    Opens(Opening),
+}
+
+/// An admission whose listeners are being bound.
+pub struct Opening {
+    admission: Arc<Admission>,
+    key: Option<wire::AdmissionKey>,
+    /// Whether it has an export table.
+    exports: bool,
+    binds: Binds,
+}
+
+impl std::fmt::Debug for Opening {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Opening")
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An admission whose listeners are bound, or could not be.
+pub struct Opened {
+    opening: Opening,
+    outcome: Result<Bound, String>,
+}
+
+impl std::fmt::Debug for Opened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Opened")
+            .field("key", &self.opening.key)
+            .field("refused", &self.outcome.as_ref().err())
+            .finish()
+    }
+}
+
+impl Opening {
+    /// Waits for the bind.
+    pub async fn over(mut self) -> Opened {
+        let outcome = (&mut self.binds).await;
+        Opened {
+            opening: self,
+            outcome,
+        }
+    }
 }
 
 /// A retired admission of which something still runs.
@@ -151,6 +211,8 @@ pub struct Worker<B> {
     aliases: HashMap<AdmissionKey, AdmissionKey>,
     /// What still runs for the admissions retired, by key.
     ending: HashMap<AdmissionKey, Vec<TaskTracker>>,
+    /// The listeners of the admissions of which something still runs: they may be open.
+    leaving: Vec<(Vec<SocketAddr>, TaskTracker)>,
     /// Gives a live socket a mark: the kernel's, or a test's.
     tagger: Arc<SocketTagger>,
     /// The export server: its tables and images.
@@ -185,6 +247,7 @@ impl<B: Binder> Worker<B> {
             served: HashMap::new(),
             aliases: HashMap::new(),
             ending: HashMap::new(),
+            leaving: Vec::new(),
             tagger: Arc::new(crate::sys::set_mark),
             exports: ExportService::new(),
         }
@@ -211,7 +274,7 @@ impl<B: Binder> Worker<B> {
     }
 
     /// Applies one message; `descriptor` is the one its kind carries. Answers what the worker
-    /// sends back, in order.
+    /// sends back, in order. While an admission opens ([`Reply::Opens`]) only a question is applied.
     pub fn apply(
         &mut self,
         message: wire::to_net::Message,
@@ -224,10 +287,11 @@ impl<B: Binder> Worker<B> {
             tasks.retain(|tasks| !tasks.is_empty());
             !tasks.is_empty()
         });
+        self.leaving.retain(|(_, tasks)| !tasks.is_empty());
         let now = |message| vec![Reply::Now(message)];
         match message {
             In::State(state) => self.state(state),
-            In::Admit(admit) => now(self.admit(admit, descriptor, now_ms)),
+            In::Admit(admit) => vec![self.admit(admit, descriptor, now_ms)],
             In::Retire(retire) => vec![self.gone(retire.key.unwrap_or_default())],
             In::PolicyContent(content) => {
                 if let Err(reason) = self.policies.document(content) {
@@ -318,22 +382,12 @@ impl<B: Binder> Worker<B> {
         }
     }
 
-    fn admit(
-        &mut self,
-        admit: wire::Admit,
-        hub: Option<OwnedFd>,
-        now_ms: i64,
-    ) -> wire::from_net::Message {
+    fn admit(&mut self, admit: wire::Admit, hub: Option<OwnedFd>, now_ms: i64) -> Reply {
         let key = admit.identity.as_ref().map(|identity| wire::AdmissionKey {
             network_epoch: identity.network_epoch.clone(),
             mark: identity.mark,
         });
-        let refused = |reason: String| {
-            wire::from_net::Message::AdmitRefused(wire::AdmitRefused {
-                key: key.clone(),
-                reason,
-            })
-        };
+        let refused = |reason: String| Reply::Now(admit_refused(key.clone(), reason));
         let digest = admit
             .identity
             .as_ref()
@@ -410,10 +464,10 @@ impl<B: Binder> Worker<B> {
             {
                 return refused(reason);
             }
-            return wire::from_net::Message::Admitted(wire::Admitted {
+            return Reply::Now(wire::from_net::Message::Admitted(wire::Admitted {
                 key,
                 exports: admit.exports.is_some(),
-            });
+            }));
         }
         // A served admission keeps the baseline it has.
         if let Some(served) = self.served.get(&admission_key) {
@@ -438,11 +492,7 @@ impl<B: Binder> Worker<B> {
         for predecessor in &predecessors {
             self.stop(predecessor);
         }
-        let admission = Arc::new(admission);
-        let bound = match self.binder.bind(hub, admit.jail.as_ref(), &admission) {
-            Ok(bound) => bound,
-            Err(reason) => return refused(reason),
-        };
+        // Its table is there before its first guest is.
         if let Some(exports) = &admit.exports
             && let Err(reason) = self
                 .exports
@@ -453,6 +503,58 @@ impl<B: Binder> Worker<B> {
         }
         // The images that came for this table are named now.
         self.exports.write().forget_unnamed();
+        let admission = Arc::new(admission);
+        // One that is gone from the table may still hold an address.
+        let holds = |listeners: &[SocketAddr]| {
+            let mut asked = admission.listeners.iter();
+            asked.any(|address| listeners.contains(address))
+        };
+        let leaving = self.leaving.iter().filter(|(at, _)| holds(at));
+        let leaving: Vec<_> = leaving.map(|(_, tasks)| tasks.clone()).collect();
+        let binds = self.binder.bind(hub, admit.jail.as_ref(), &admission);
+        let binds = Box::pin(async move {
+            if !leaving.is_empty() {
+                let ended = async {
+                    for tasks in &leaving {
+                        tasks.wait().await;
+                    }
+                };
+                let ended = tokio::time::timeout(PREDECESSOR_WITHIN, ended).await;
+                ended.map_err(|_| "an earlier admission still holds the listeners' addresses")?;
+            }
+            binds.await
+        });
+        Reply::Opens(Opening {
+            admission,
+            key,
+            exports: admit.exports.is_some(),
+            binds,
+        })
+    }
+
+    /// Takes the outcome of a bind: the admission is served from now on, or refused. Answers what
+    /// the control process hears.
+    pub fn opened(&mut self, opened: Opened) -> wire::from_net::Message {
+        let Opened { opening, outcome } = opened;
+        let Opening {
+            admission,
+            key,
+            exports,
+            ..
+        } = opening;
+        let admission_key = admission.key();
+        let bound = match outcome {
+            Ok(bound) => bound,
+            Err(reason) => {
+                // What it had begun ends.
+                admission.cut.cancel();
+                self.leave(&admission);
+                let mut exports = self.exports.write();
+                exports.remove_table(&admission_key);
+                exports.forget_unnamed();
+                return admit_refused(key, reason);
+            }
+        };
         self.served.insert(
             admission_key,
             Served {
@@ -462,10 +564,19 @@ impl<B: Binder> Worker<B> {
             },
         );
         METRICS.admissions.set(self.served.len() as i64);
-        wire::from_net::Message::Admitted(wire::Admitted {
-            key,
-            exports: admit.exports.is_some(),
-        })
+        wire::from_net::Message::Admitted(wire::Admitted { key, exports })
+    }
+
+    /// The admission is served no more: its places go back, and until the last of its tasks has
+    /// ended its listeners may be open.
+    fn leave(&mut self, admission: &Admission) {
+        admission.budget.leave();
+        let tasks = &admission.tasks;
+        tasks.close();
+        if !tasks.is_empty() {
+            let listeners = admission.listeners.clone();
+            self.leaving.push((listeners, tasks.clone()));
+        }
     }
 
     /// Whether what is served under `key` listens where `admission` asks, and has an export table
@@ -507,12 +618,9 @@ impl<B: Binder> Worker<B> {
             .unwrap_or_else(|| key.clone());
         if let Some(served) = self.served.remove(&target) {
             served.admission.cut.cancel();
-            served.admission.budget.leave();
-            // The listeners close here, in this call: another admission may bind their
-            // addresses at once.
             drop(served.bound);
+            self.leave(&served.admission);
             let tasks = &served.admission.tasks;
-            tasks.close();
             if !tasks.is_empty() {
                 let aliases = self.aliases.iter().filter(|(_, named)| **named == target);
                 let keys: Vec<_> = aliases.map(|(alias, _)| alias.clone()).collect();
