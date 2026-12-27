@@ -1,14 +1,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use agentrun_error::Disposition;
+use agentrun_error::{BoxError, Disposition, ErrorExt, HttpStatus, InternalCode, StatusCode};
 use agentrun_launch::{RefusalCode, RefusalSubject};
 use agentrun_node_store::NodeState;
 
-use crate::KillOutcome;
 use crate::subsystems::TemplateHooks;
 use crate::testing::{
-    FakeFault, FakeNode, LIVE_PROVIDER, live_mount, live_mounts, mounted, mutation, sandbox,
+    FakeFault, FakeLiveProvider, FakeNode, LIVE_PROVIDER, host_failure, live_mount,
+    live_mount_with_secret, live_mounts, live_mounts_of, mounted, mutation, sandbox,
 };
+use crate::{EngineError, KillOutcome};
 
 fn node(max: u32) -> FakeNode {
     // Live mounts write no file of the plane's directories.
@@ -85,6 +86,148 @@ fn a_start_that_fails_gives_its_live_mounts_back() {
     node.engine()
         .create_with_options(node.boot_request(again), options)
         .unwrap();
+}
+
+/// A node whose live provider `s3` serves one mount, and the provider.
+fn node_of_one_mount() -> (FakeNode, std::sync::Arc<FakeLiveProvider>) {
+    let provider = std::sync::Arc::new(FakeLiveProvider::default());
+    // Live mounts write no file of the plane's directories.
+    let dir = tempfile::tempdir().unwrap();
+    let mounts = live_mounts_of(dir.path(), 1, std::sync::Arc::clone(&provider));
+    (
+        FakeNode::with_mounts(TemplateHooks::default(), mounts),
+        provider,
+    )
+}
+
+/// A create of `options` that failed left nothing: the answer says so, the node runs nothing of
+/// it and the next create has its room and its charge.
+fn left_nothing(node: &FakeNode, id: agentrun_identity::SandboxId, error: &EngineError) {
+    assert_eq!(error.disposition(), Disposition::NotApplied, "{error}");
+    assert!(node.host.live_of(id).is_empty(), "no VM of the start runs");
+    let again = sandbox();
+    node.engine()
+        .create_with_options(
+            node.boot_request(again),
+            mounted(vec![live_mount("data", "/data", "vol-a")]),
+        )
+        .unwrap();
+}
+
+/// The store of a mount is down: the create fails at once, as the host's, and another node may
+/// start the sandbox.
+#[test]
+fn a_provider_that_fails_ends_the_create_with_nothing_left() {
+    let (node, provider) = node_of_one_mount();
+    provider
+        .failures
+        .lock()
+        .push_back(host_failure("connection refused"));
+    let id = sandbox();
+    let error = node
+        .engine()
+        .create_with_options(
+            node.boot_request(id),
+            mounted(vec![live_mount("data", "/data", "vol-a")]),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.status_code(),
+        StatusCode::Internal(InternalCode::BackingFailed),
+        "{error}"
+    );
+    left_nothing(&node, id, &error);
+}
+
+/// What the request names wrong is answered as the request's, and not as a fault of the host.
+#[test]
+fn a_mount_no_node_can_serve_is_the_request_s_fault() {
+    let (node, provider) = node_of_one_mount();
+    // The provider's store refuses the bucket.
+    provider
+        .failures
+        .lock()
+        .push_back(BoxError::new(EngineError::invalid("no such bucket")));
+    let refused = sandbox();
+    let error = node
+        .engine()
+        .create_with_options(
+            node.boot_request(refused),
+            mounted(vec![live_mount("data", "/data", "vol-a")]),
+        )
+        .unwrap_err();
+    assert_eq!(error.http_status(), HttpStatus::BAD_REQUEST, "{error}");
+    assert!(!error.is_retryable());
+
+    // The credential it names is not there.
+    let id = sandbox();
+    let error = node
+        .engine()
+        .create_with_options(
+            node.boot_request(id),
+            mounted(vec![live_mount_with_secret(
+                "data", "/data", "vol-a", "absent",
+            )]),
+        )
+        .unwrap_err();
+    assert_eq!(error.http_status(), HttpStatus::BAD_REQUEST, "{error}");
+    left_nothing(&node, id, &error);
+}
+
+/// The VM ran and was proven ended: the failure of the step is one with nothing left.
+#[test]
+fn a_step_that_fails_after_the_vm_started_leaves_nothing_once_the_vm_ended() {
+    let node = FakeNode::new();
+    node.network
+        .refuse_hand_over
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let id = sandbox();
+    let error = node.engine().create(node.boot_request(id)).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied, "{error}");
+    assert!(node.host.live_of(id).is_empty());
+    node.network
+        .refuse_hand_over
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    node.engine().create(node.boot_request(sandbox())).unwrap();
+}
+
+/// The VM outlives its kill: whatever ended the start, no other node may start the sandbox.
+#[test]
+fn a_failed_start_whose_vm_would_not_end_is_ambiguous() {
+    let node = FakeNode::new();
+    node.host.inject(FakeFault::GuestSilent);
+    node.host.inject(FakeFault::KillSurvives);
+    let id = sandbox();
+    let error = node.engine().create(node.boot_request(id)).unwrap_err();
+    assert!(matches!(error, EngineError::Ambiguous { create: true, .. }));
+    assert_eq!(error.disposition(), Disposition::Indeterminate);
+    assert!(!error.is_retryable());
+    let row = node.engine().store().row_any(&id).unwrap().unwrap();
+    assert_eq!(row.state, NodeState::Quarantined);
+}
+
+/// The row of an unwound start stays where the store refuses its removal: its effect is open.
+#[test]
+fn a_start_whose_row_cannot_be_removed_stays_indeterminate() {
+    let (node, provider) = node_of_one_mount();
+    provider
+        .failures
+        .lock()
+        .push_back(host_failure("connection refused"));
+    let id = sandbox();
+    agentrun_node_store::testkit::run_beside(
+        node.engine().store().shard_for(&id).path(),
+        "CREATE TRIGGER keep BEFORE DELETE ON sandboxes BEGIN SELECT RAISE(ABORT, 'kept'); END;",
+    )
+    .unwrap();
+    let error = node
+        .engine()
+        .create_with_options(
+            node.boot_request(id),
+            mounted(vec![live_mount("data", "/data", "vol-a")]),
+        )
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::Indeterminate, "{error}");
 }
 
 #[test]

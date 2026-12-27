@@ -103,8 +103,9 @@ fn a_refused_credential_is_never_echoed() {
     let error = daemon
         .client
         .start(start, Duration::from_secs(10))
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
+    assert_eq!(error.fault(), Fault::Request, "{error}");
+    let error = error.to_string();
     assert!(
         !error.contains("AKWRONGWRONG") && !error.contains("very-secret-value"),
         "{error}"

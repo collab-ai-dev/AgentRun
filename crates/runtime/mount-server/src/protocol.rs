@@ -159,6 +159,19 @@ pub enum SessionState {
     Absent,
 }
 
+/// Whose a failure is: what the node answers its caller hangs on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fault {
+    /// The request's: a store that refuses the credential or has no such bucket, or a value that
+    /// is not one. It fails on every node.
+    Request,
+    /// The host's, the daemon's or the store's: another node may serve the same request.
+    #[default]
+    #[serde(other)]
+    Host,
+}
+
 /// The daemon's answer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "answer", rename_all = "snake_case", deny_unknown_fields)]
@@ -182,6 +195,9 @@ pub enum Response {
     /// The request failed; the text is scrubbed of the session's credential.
     Error {
         message: String,
+        /// Whose the failure is.
+        #[serde(default)]
+        fault: Fault,
     },
 }
 

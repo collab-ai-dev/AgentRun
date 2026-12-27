@@ -243,8 +243,9 @@ impl Client {
 
 fn unexpected<T>(response: &Response) -> Result<T> {
     match response {
-        Response::Error { message } => AnswerSnafu {
+        Response::Error { message, fault } => AnswerSnafu {
             message: message.clone(),
+            fault: *fault,
         }
         .fail(),
         other => InvalidSnafu {

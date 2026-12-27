@@ -34,7 +34,8 @@ use crate::engine::{
     RootfsSection, StartGuard, TimingSection, decode, section,
 };
 use crate::entry::admit::{
-    TakenProcess, claim_pooled, end_admission, lend_network, network_section, open_admission,
+    TakenProcess, await_served, claim_pooled, end_admission, lend_network, network_section,
+    open_admission,
 };
 use crate::entry::memory_start::MemoryStart;
 use crate::entry::warm::WarmSpec;
@@ -247,22 +248,32 @@ impl<D: Driver + 'static> Engine<D> {
                 StartSource::Startup { template } => template.clone(),
             });
         }
-        if created.is_err() && !options.is_empty() {
+        let error = match created {
+            Ok(outcome) => return Ok(outcome),
+            Err(error) => error,
+        };
+        let left = core.row_any(&sandbox);
+        let runs_none = |row: &Option<_>| {
+            row.as_ref()
+                .is_none_or(|entry: &Arc<SandboxEntry>| entry.state == NodeState::Ended)
+        };
+        if !options.is_empty() {
             // A start that left no run gives back what it bound; a quarantined one keeps it
             // until its kill.
-            let settled = core
-                .row_any(&sandbox)
-                .ok()
-                .flatten()
-                .is_none_or(|entry| entry.state == NodeState::Ended);
-            if settled {
+            if left.as_ref().map_or(true, runs_none) {
                 let operation = request
                     .placement_operation_id
                     .unwrap_or_else(OperationId::new_create);
                 self.release_bound(sandbox, &operation);
             }
         }
-        created
+        // The row was written before anything of the start: where it is gone or ended, nothing
+        // of it runs, whatever step failed. A row that cannot be read leaves the outcome open.
+        Err(if left.as_ref().is_ok_and(runs_none) {
+            error.with_nothing_left()
+        } else {
+            error
+        })
     }
 
     /// Gives back the live mounts and the admission a start that left no run bound.
@@ -481,6 +492,13 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(self.end_failed(admitted, live, error));
             }
         }
+        let toolkit_mounts = options.toolkits.guest_mounts();
+        // What the guest mounts through its network's listeners waits for them.
+        if (!mounted.guest.is_empty() || !toolkit_mounts.is_empty())
+            && let Err(error) = await_served(core, &admitted.operation, sandbox, deadline)
+        {
+            return Err(self.end_failed(admitted, live, error));
+        }
         if !mounted.guest.is_empty() {
             let Some(target) = target_of(core, &admitted.entry, &live) else {
                 return Err(self.end_failed(
@@ -507,12 +525,11 @@ impl<D: Driver + 'static> Engine<D> {
                     EngineError::invalid("a started row names no execution"),
                 ));
             };
-            let guest_mounts = options.toolkits.guest_mounts();
-            if !guest_mounts.is_empty()
+            if !toolkit_mounts.is_empty()
                 && let Err(error) = core.guest.mount_toolkits(
                     &target,
                     crate::entry::toolkits::EXPORT_PORT,
-                    &guest_mounts,
+                    &toolkit_mounts,
                     deadline,
                 )
             {
@@ -1555,7 +1572,7 @@ impl<D: Driver + 'static> Engine<D> {
                     core.live.file(sandbox, live);
                 }
                 self.quarantine_start(&admitted, backend, "a restore's VM may run")?;
-                return Err(error);
+                return Err(in_doubt(sandbox, &error));
             }
         };
         kp::kp_cr3(&operation);
@@ -1912,7 +1929,7 @@ impl<D: Driver + 'static> Engine<D> {
                     self.core.live.file(admitted.entry.sandbox_id, live);
                 }
                 self.quarantine_start(admitted, backend, "a started VM would not die")?;
-                Ok(error)
+                Ok(in_doubt(admitted.entry.sandbox_id, &error))
             }
         }
     }
@@ -2453,6 +2470,15 @@ pub(crate) fn target_of<D: Driver + 'static>(
     core.target(entry, live.backend_id, live.generation)
 }
 
+/// The answer of a create whose VM may run, whatever ended it: no other node may start it.
+fn in_doubt(sandbox: agentrun_identity::SandboxId, error: &EngineError) -> EngineError {
+    AmbiguousSnafu {
+        what: format!("the create of {sandbox}, whose VM did not end after: {error}"),
+        create: true,
+    }
+    .build()
+}
+
 /// The typed refusal of live mounts, the first of them of `provider`.
 pub(crate) fn mount_refusal(provider: Option<String>, refusal: MountRefusal) -> EngineError {
     match refusal {
@@ -2470,6 +2496,7 @@ pub(crate) fn mount_refusal(provider: Option<String>, refusal: MountRefusal) -> 
                 None => refusal,
             })
         }
+        MountRefusal::Invalid { reason } => EngineError::invalid(reason),
         MountRefusal::Failed(error) => EngineError::Subsystem {
             subsystem: "mount plane",
             what: "admit live mounts",

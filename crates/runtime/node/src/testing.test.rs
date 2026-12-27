@@ -2817,6 +2817,15 @@ pub struct FakeNetwork {
     pub refuse_exports: std::sync::atomic::AtomicBool,
     /// Whether the kernel refuses an admission's binding or gates.
     pub refuse_admit: std::sync::atomic::AtomicBool,
+    /// Why no admission is served, while it is set.
+    pub unserved: Mutex<Option<String>>,
+    /// The guest whose mounts are counted at each wait for a served admission.
+    pub watched: std::sync::OnceLock<Arc<FakeGuest>>,
+    /// Every wait for a served admission: the sandbox, and the live and toolkit mounts any
+    /// guest had been asked for by then.
+    pub awaited: Mutex<Vec<(SandboxId, usize)>>,
+    /// Whether a started VM's network is not handed over.
+    pub refuse_hand_over: std::sync::atomic::AtomicBool,
     /// Whether the kernel refuses an admission's cut.
     pub refuse_cut: std::sync::atomic::AtomicBool,
     /// UDP sockets of the retiring epoch their holders keep: each fails the epoch's proof.
@@ -2856,6 +2865,15 @@ impl FakeNetwork {
             .filter(|admission| admission.sandbox == sandbox)
             .cloned()
             .collect()
+    }
+}
+
+impl FakeGuest {
+    /// The live and toolkit mounts the guests were asked for so far.
+    pub fn mounts_asked(&self) -> usize {
+        let script = self.script.lock();
+        let again: usize = script.mounted_again.iter().map(|(_, live, _)| live).sum();
+        script.mounted.len() + script.toolkits.len() + again
     }
 }
 
@@ -2944,7 +2962,23 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
         Ok(())
     }
 
+    fn await_served(
+        &self,
+        admission: &crate::subsystems::EgressAdmission,
+        _deadline: Instant,
+    ) -> Result<(), String> {
+        let asked = self.watched.get().map_or(0, |guest| guest.mounts_asked());
+        self.awaited.lock().push((admission.sandbox, asked));
+        match self.unserved.lock().clone() {
+            Some(reason) => Err(reason),
+            None => Ok(()),
+        }
+    }
+
     fn hand_over(&self, sandbox: SandboxId) -> Result<(), BoxError> {
+        if self.refuse_hand_over.load(Ordering::SeqCst) {
+            return Err(host_failure("the link is gone"));
+        }
         self.held.lock().remove(&sandbox);
         Ok(())
     }
@@ -5048,10 +5082,17 @@ impl FakeNode {
     }
 }
 
+/// A plane's failure that is the host's and says no more than `reason`.
+pub fn host_failure(reason: &str) -> BoxError {
+    BoxError::new(crate::EngineError::ambiguous(reason))
+}
+
 /// A live mount provider whose servers are ports of the node's loopback.
 #[derive(Debug, Default)]
 pub struct FakeLiveProvider {
     ports: AtomicU64,
+    /// What the next acquires fail with, first first.
+    pub failures: Mutex<VecDeque<BoxError>>,
 }
 
 impl agentrun_mounts::Provider for FakeLiveProvider {
@@ -5059,6 +5100,9 @@ impl agentrun_mounts::Provider for FakeLiveProvider {
         &self,
         _request: &agentrun_mounts::provider::AcquireRequest<'_>,
     ) -> Result<agentrun_mounts::Endpoint, BoxError> {
+        if let Some(error) = self.failures.lock().pop_front() {
+            return Err(error);
+        }
         let port = 20_000 + self.ports.fetch_add(1, Ordering::SeqCst);
         Ok(agentrun_mounts::Endpoint::NfsServer {
             port: u16::try_from(port).unwrap(),
@@ -5114,6 +5158,15 @@ pub const LIVE_PROVIDER: &str = "s3";
 
 /// A mount plane over an in-memory ledger whose live provider `s3` serves at most `max` mounts.
 pub fn live_mounts(dir: &Path, max: u32) -> Arc<crate::subsystems::PlaneMounts> {
+    live_mounts_of(dir, max, Arc::new(FakeLiveProvider::default()))
+}
+
+/// [`live_mounts`] whose live provider is `provider`.
+pub fn live_mounts_of(
+    dir: &Path,
+    max: u32,
+    provider: Arc<FakeLiveProvider>,
+) -> Arc<crate::subsystems::PlaneMounts> {
     let host = |name: &str| HostPath::from_path(&dir.join(name)).unwrap();
     let providers = agentrun_mounts::Providers::new(Arc::new(agentrun_mounts::ScratchBases::new(
         host("scratch-bases"),
@@ -5126,7 +5179,7 @@ pub fn live_mounts(dir: &Path, max: u32) -> Arc<crate::subsystems::PlaneMounts> 
             max_mounts: max,
             node_local: false,
         },
-        Arc::new(FakeLiveProvider::default()),
+        provider,
     );
     // Live mounts are served over the native network, which the node's backend runs.
     let mut matrix = CapabilityMatrix::simulated();
@@ -5231,6 +5284,26 @@ pub fn shared_directory(dir: &Path) -> agentrun_mounts::Declaration {
 
 /// A live mount `name` at `path` of the volume `volume` of provider `s3`.
 pub fn live_mount(name: &str, path: &str, volume: &str) -> agentrun_mounts::Declaration {
+    live_mount_of(name, path, volume, None)
+}
+
+/// [`live_mount`] whose credential is `secret`.
+pub fn live_mount_with_secret(
+    name: &str,
+    path: &str,
+    volume: &str,
+    secret: &str,
+) -> agentrun_mounts::Declaration {
+    let secret = agentrun_mounts::declaration::SecretRef::parse(secret).unwrap();
+    live_mount_of(name, path, volume, Some(secret))
+}
+
+fn live_mount_of(
+    name: &str,
+    path: &str,
+    volume: &str,
+    secret_ref: Option<agentrun_mounts::declaration::SecretRef>,
+) -> agentrun_mounts::Declaration {
     agentrun_mounts::Declaration::new(agentrun_mounts::DeclarationFields {
         name: agentrun_mounts::MountName::parse(name).unwrap(),
         guest_path: agentrun_domain::GuestPath::parse(path).unwrap(),
@@ -5238,7 +5311,7 @@ pub fn live_mount(name: &str, path: &str, volume: &str) -> agentrun_mounts::Decl
             provider: agentrun_domain::ProviderName::parse(LIVE_PROVIDER).unwrap(),
             volume: agentrun_domain::Volume::parse(volume).unwrap(),
             subpath: None,
-            secret_ref: None,
+            secret_ref,
             access: agentrun_domain::MountAccess::SharedWrite,
         }),
         snapshot_policy: agentrun_mounts::declaration::SnapshotPolicy::Excluded,

@@ -105,7 +105,9 @@ node is answered `ended`, since this one admits none of that one's creates.
 `network_unavailable`, `backing_failed`, `store_failed`, `vmm_failed`, `guest_not_ready`, `start_failed`, `budget_exhausted`, `cancelled`, `conflict`,
 `ambiguous`. [contracts/errors.md](errors.md#internal-codes) maps each to a public code.
 
-A create that a node restart ended is `host_fault` when no VM of it was recorded and `ambiguous` when one was
+A failed create whose row is gone or ended is never `ambiguous`: it answers its cause at once, so a mount whose
+store is down is a `host_fault` that the scheduler tries on another node. A create whose VM would not end is
+`ambiguous`, whatever ended it, and so is one whose row the store could not remove. A create that a node restart ended is `host_fault` when no VM of it was recorded and `ambiguous` when one was
 ([lifecycle/create.md](../lifecycle/create.md#dedup-across-a-restart)). The scheduler retries the first and fails the second.
 
 `RejectionCode` with its legal phases (`direct_create`, `ticket_admission`, `create_with_offer`) is the table of

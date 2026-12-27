@@ -11,6 +11,7 @@
 //! other one is retired.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use agentrun_identity::{OperationId, SandboxId};
 use agentrun_net::{AdmissionPhase, LedgerState, MarkLedger, MarkRange, NetworkEpoch, Take};
@@ -23,6 +24,7 @@ use snafu::ResultExt;
 use crate::engine::Core;
 use crate::error::{EngineError, Result, StoreSnafu};
 use crate::kp;
+use crate::metrics::{PHASES, PhaseLabel};
 use crate::subsystems::{EgressAdmission, ExportTableEntry, HeldSlot};
 
 /// The shard table an admission's record is encoded for.
@@ -523,6 +525,43 @@ pub(crate) fn open_admission<D: Driver + 'static>(
         });
     }
     Ok(mark)
+}
+
+/// The most a start waits until its run's admission is served.
+const SERVED_BOUND: Duration = Duration::from_secs(10);
+
+/// Waits until the egress worker serves the open admission of `sandbox`, before its guest is
+/// asked to mount what it reaches through the worker's listeners (its live mounts, its
+/// toolkits): the agent tries a mount once, and a listener that is not there yet refuses it.
+/// The wait ends at `deadline`, and after 10 seconds. A run with no network waits for nothing.
+///
+/// An admission that is not served is this host's failure, and not the guest's: another node
+/// may start the sandbox.
+pub(crate) fn await_served<D: Driver + 'static>(
+    core: &Core<D>,
+    operation: &OperationId,
+    sandbox: SandboxId,
+    deadline: Instant,
+) -> Result<()> {
+    let asked = Instant::now();
+    let served = match standing(core, &sandbox)? {
+        None => return Ok(()),
+        Some((AdmissionPhase::Open, admission)) => core
+            .network
+            .await_served(&admission, deadline.min(asked + SERVED_BOUND)),
+        Some(_) => Err("its admission is not open".to_owned()),
+    };
+    PHASES.observe(PhaseLabel::NetworkServed, asked.elapsed());
+    served.map_err(|reason| {
+        tracing::warn!(%sandbox, %operation, %reason, "a run's network is not served: its guest is asked for no mount");
+        EngineError::Recorded {
+            operation: *operation,
+            code: agentrun_error::InternalCode::NetworkUnavailable,
+            message: format!("the network of {sandbox} is not served: {reason}"),
+            retryable: true,
+            location: snafu::location!(),
+        }
+    })
 }
 
 /// The NICs of a VM a start boots: the plane's guest NIC where the start binds a network and

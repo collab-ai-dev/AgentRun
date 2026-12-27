@@ -32,8 +32,9 @@ use crate::declaration::{
 };
 use crate::domain::MountDomain;
 use crate::error::{
-    DescriptionSnafu, InfeasibleSnafu, IoSnafu, LedgerSnafu, MountError, NoExporterSnafu,
-    ProviderSnafu, QuarantinedSnafu, Result, TimeoutSnafu, UnreconciledSnafu, conflict,
+    DescriptionSnafu, IoSnafu, LedgerSnafu, MountError, NoExporterSnafu, ProviderFault,
+    ProviderSnafu, QuarantinedSnafu, Result, TimeoutSnafu, UnreconciledSnafu, UnregisteredSnafu,
+    conflict, misplaced,
 };
 use crate::ledger::MountLedger;
 use crate::live::{
@@ -343,9 +344,8 @@ impl MountPlane {
         let mut providers: Vec<ProviderName> = Vec::new();
         for live in set.live().filter_map(Declaration::live) {
             if self.providers.live(&live.provider).is_none() {
-                return InfeasibleSnafu {
+                return UnregisteredSnafu {
                     provider: live.provider.to_string(),
-                    reason: "the node does not register the provider",
                 }
                 .fail();
             }
@@ -435,9 +435,8 @@ impl MountPlane {
             ),
             Source::Provider(live) => {
                 let Some(registered) = self.providers.live(&live.provider) else {
-                    return InfeasibleSnafu {
+                    return UnregisteredSnafu {
                         provider: live.provider.to_string(),
-                        reason: "the node does not register the provider",
                     }
                     .fail();
                 };
@@ -556,7 +555,7 @@ impl MountPlane {
             return Ok(());
         };
         if identity.id() != row.session {
-            return conflict(
+            return misplaced(
                 format!("mount `{}` of sandbox {}", declaration.name(), row.sandbox),
                 "the mount's session identity changed since its row was written",
             );
@@ -568,7 +567,7 @@ impl MountPlane {
                     return NoExporterSnafu.fail();
                 }
                 let Some(inner) = inner else {
-                    return conflict(declaration.name().to_string(), "no directory session");
+                    return misplaced(declaration.name().to_string(), "no directory session");
                 };
                 let directory = self.session_ready(&inner, operation, None, None, deadline)?;
                 let endpoint =
@@ -585,7 +584,7 @@ impl MountPlane {
                 let shape = ScratchShape::of(spec)?;
                 let endpoint = self.session_ready(&identity, operation, None, None, deadline)?;
                 let Endpoint::ScratchBase { path: base, .. } = &endpoint else {
-                    return conflict(declaration.name().to_string(), "not a scratch base");
+                    return misplaced(declaration.name().to_string(), "not a scratch base");
                 };
                 if self.matrix.backend != Backend::Simulated {
                     // The drive names the shared base: the VM's local assembly lays the
@@ -628,7 +627,7 @@ impl MountPlane {
                 let endpoint =
                     self.session_ready(&identity, operation, credential.as_ref(), None, deadline)?;
                 let Endpoint::NfsServer { port } = endpoint else {
-                    return conflict(declaration.name().to_string(), "not an NFS server");
+                    return misplaced(declaration.name().to_string(), "not an NFS server");
                 };
                 (endpoint, Binding::LiveMount { server_port: port })
             }
@@ -662,9 +661,8 @@ impl MountPlane {
             Some(provider) => Ok(provider),
             None => match identity {
                 SessionIdentity::Exporter { .. } => NoExporterSnafu.fail(),
-                _ => InfeasibleSnafu {
+                _ => UnregisteredSnafu {
                     provider: Providers::label(identity),
-                    reason: "the node does not register the provider",
                 }
                 .fail(),
             },
@@ -695,7 +693,7 @@ impl MountPlane {
                     SessionPhase::Ready => {
                         return match session.endpoint {
                             Some(endpoint) => Ok(endpoint),
-                            None => conflict(id.to_string(), "a ready session without endpoint"),
+                            None => misplaced(id.to_string(), "a ready session without endpoint"),
                         };
                     }
                     SessionPhase::Quarantined => {
@@ -754,7 +752,7 @@ impl MountPlane {
                 }
             }
         }
-        conflict(id.to_string(), "the session changed under the acquire")
+        misplaced(id.to_string(), "the session changed under the acquire")
     }
 
     /// Settles an acquire whose outcome the ledger does not hold: the endpoint where it was
@@ -805,7 +803,7 @@ impl MountPlane {
         for row in rows {
             let declaration = &row.declaration;
             if row.binding.is_none() {
-                return conflict(
+                return misplaced(
                     format!("mount `{}` of sandbox {sandbox}", declaration.name()),
                     "the mount is not acquired",
                 );
@@ -816,7 +814,7 @@ impl MountPlane {
                 }
                 AttachmentPhase::Armed | AttachmentPhase::Active => {}
                 AttachmentPhase::Releasing | AttachmentPhase::Quarantined => {
-                    return conflict(
+                    return misplaced(
                         format!("mount `{}` of sandbox {sandbox}", declaration.name()),
                         "the mount is being released",
                     );
@@ -877,7 +875,7 @@ impl MountPlane {
                     });
                 }
                 _ => {
-                    return conflict(
+                    return misplaced(
                         format!("mount `{}` of sandbox {sandbox}", declaration.name()),
                         "the row's binding is not its source's",
                     );
@@ -912,7 +910,7 @@ impl MountPlane {
                 verb: "read an attachment",
             })?
         else {
-            return conflict(
+            return misplaced(
                 format!("mount `{mount}` of sandbox {sandbox}"),
                 "no such row",
             );
@@ -922,7 +920,7 @@ impl MountPlane {
             AttachmentPhase::Armed | AttachmentPhase::Active => {
                 self.swap_attachment(row.phase, &row.with_phase(AttachmentPhase::Degraded))
             }
-            _ => conflict(
+            _ => misplaced(
                 format!("mount `{mount}` of sandbox {sandbox}"),
                 "no live device to degrade",
             ),
@@ -956,7 +954,7 @@ impl MountPlane {
         operation: OperationId,
     ) -> Result<()> {
         if live.iter().any(|d| d.kind() != SourceKind::Provider) {
-            return conflict(
+            return misplaced(
                 format!("the live mounts of sandbox {sandbox}"),
                 "a resume acquires live mounts alone",
             );
@@ -1010,7 +1008,7 @@ impl MountPlane {
                 verb: "delete an attachment",
             })?
         {
-            return conflict(
+            return misplaced(
                 format!("mount `{}` of sandbox {}", row.name(), row.sandbox),
                 "the row left `releasing` under the teardown",
             );
@@ -1093,7 +1091,7 @@ impl MountPlane {
         if !self.ledger.insert_session(session).context(LedgerSnafu {
             verb: "write a session",
         })? {
-            return conflict(session.id.to_string(), "the session exists");
+            return misplaced(session.id.to_string(), "the session exists");
         }
         self.metrics.session_entered(session.phase);
         Ok(())
@@ -1105,7 +1103,7 @@ impl MountPlane {
         session: &SessionRecord,
     ) -> Result<()> {
         if expected != session.phase && !expected.can_become(session.phase) {
-            return conflict(session.id.to_string(), "no such phase change of a session");
+            return misplaced(session.id.to_string(), "no such phase change of a session");
         }
         if !self
             .ledger
@@ -1114,7 +1112,7 @@ impl MountPlane {
                 verb: "change a session",
             })?
         {
-            return conflict(
+            return misplaced(
                 session.id.to_string(),
                 "a compare-and-set of the session was lost",
             );
@@ -1134,7 +1132,7 @@ impl MountPlane {
                 verb: "delete a session",
             })?
         {
-            return conflict(
+            return misplaced(
                 id.to_string(),
                 "the session left its phase under the delete",
             );
@@ -1149,7 +1147,7 @@ impl MountPlane {
         row: &AttachmentRecord,
     ) -> Result<()> {
         if expected != row.phase && !expected.can_become(row.phase) {
-            return conflict(
+            return misplaced(
                 format!("mount `{}` of sandbox {}", row.name(), row.sandbox),
                 "no such phase change of an attachment",
             );
@@ -1161,7 +1159,7 @@ impl MountPlane {
                 verb: "change an attachment",
             })?
         {
-            return conflict(
+            return misplaced(
                 format!("mount `{}` of sandbox {}", row.name(), row.sandbox),
                 "a compare-and-set of the attachment was lost",
             );
@@ -1176,7 +1174,7 @@ fn filesystem_binding(declaration: &Declaration, endpoint: &Endpoint) -> Result<
             tag: declaration.name().to_string(),
             socket: path.clone(),
         }),
-        _ => conflict(
+        _ => misplaced(
             declaration.name().to_string(),
             "a filesystem's endpoint is not a vhost-user socket",
         ),
@@ -1199,6 +1197,7 @@ pub(crate) fn provider_error(
         provider: Providers::label(identity),
         verb,
         message,
+        fault: ProviderFault::of(error),
         retryable: error.is_retryable(),
     }
     .build()

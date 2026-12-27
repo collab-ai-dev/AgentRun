@@ -66,7 +66,9 @@ that ended the run by a kill or at its deadline. A timeout, silence or a missing
 `404` or a retryable `503`. A tombstone is dropped 3 days after its write; then the answer is `404`.
 
 4. **Known outcomes keep their cause.** A failure whose outcome is known (`not_applied`) answers its
-cause's own code and retryability. Only a failure whose outcome is unknown answers an
+cause's own code and retryability. A step of a start that by itself cannot say what it did is settled by the
+sandbox's row, written before anything of the start: once the row is gone or ended, the failure is `not_applied`,
+under the step's own cause. Only a failure whose outcome is unknown answers an
 `*_outcome_ambiguous` code.
 
 5. **No internal code leaks.** Internal codes map to public codes by the table below; the public

@@ -185,7 +185,7 @@ impl Provider for SocketProvider {
 }
 
 pub(crate) fn wrong_kind(session: &SessionRecord, expected: MountSessionKind) -> MountError {
-    crate::error::ConflictSnafu {
+    crate::error::MisplacedSnafu {
         what: format!("session {}", session.id),
         reason: match expected {
             MountSessionKind::Directory => "not a directory session",

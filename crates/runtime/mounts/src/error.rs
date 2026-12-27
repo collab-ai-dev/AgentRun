@@ -1,7 +1,8 @@
 //! The errors of the mount plane. Each refusal names what the design calls it: a field rule is
 //! `invalid_request`, valid values that cannot go together `unsupported_combination`, a capture
 //! the live mounts forbid `not_capturable`, a provider without room `infeasible`, a device mount
-//! before reconciliation `mounts_unreconciled`.
+//! before reconciliation `mounts_unreconciled`. A failure says whose it is: the request's, which
+//! fails on every node; nobody's, where another node may serve the mount; or the host's.
 
 use std::any::Any;
 use std::time::Duration;
@@ -46,6 +47,38 @@ impl CredentialFault {
             CredentialFault::NotTheNodes => "not owned by the node's user",
             CredentialFault::OpenToOthers => "readable or writable by the group or the world",
             CredentialFault::Unreadable => "the file cannot be read",
+        }
+    }
+}
+
+/// Whose a provider's failure is, read from its error's code and never from its text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProviderFault {
+    /// The request's: it fails on every node.
+    Request,
+    /// Nobody's: this node cannot serve the mount, and another one may.
+    Node,
+    /// The host's, and whatever an error does not say.
+    Host,
+}
+
+impl ProviderFault {
+    /// The fault an error's code tells.
+    pub(crate) fn of(error: &BoxError) -> ProviderFault {
+        match error.status_code() {
+            StatusCode::Internal(InternalCode::InvalidRequest | InternalCode::Unsupported) => {
+                ProviderFault::Request
+            }
+            StatusCode::Public(answer)
+                if matches!(
+                    answer.code,
+                    PublicCode::InvalidRequest | PublicCode::UnsupportedCombination
+                ) =>
+            {
+                ProviderFault::Request
+            }
+            StatusCode::Internal(InternalCode::NodeInfeasible) => ProviderFault::Node,
+            _ => ProviderFault::Host,
         }
     }
 }
@@ -99,9 +132,19 @@ pub enum MountError {
         location: Location,
     },
 
-    /// A provider this node does not register, or one without room.
-    #[snafu(display("live mount provider {provider} is infeasible here: {reason}"))]
-    Infeasible {
+    /// A provider this node does not register: another node may.
+    #[snafu(display(
+        "live mount provider {provider} is infeasible here: the node does not register the provider"
+    ))]
+    Unregistered {
+        provider: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// A provider that serves its most live mounts here: another node may have room.
+    #[snafu(display("live mount provider {provider} has no room here: {reason}"))]
+    NoRoom {
         provider: String,
         reason: &'static str,
         #[snafu(implicit)]
@@ -136,9 +179,19 @@ pub enum MountError {
         location: Location,
     },
 
-    /// A compare-and-set of the ledger was lost, or a row is not where the call expects it.
+    /// The mount stands against another one, or against what holds it: the request's.
     #[snafu(display("{what}: {reason}"))]
     Conflict {
+        what: String,
+        reason: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// A compare-and-set of the ledger was lost, or a row, a session or its endpoint is not
+    /// where the plane expects it: the host's.
+    #[snafu(display("{what}: {reason}"))]
+    Misplaced {
         what: String,
         reason: &'static str,
         #[snafu(implicit)]
@@ -160,6 +213,7 @@ pub enum MountError {
         provider: String,
         verb: &'static str,
         message: String,
+        fault: ProviderFault,
         retryable: bool,
         #[snafu(implicit)]
         location: Location,
@@ -282,15 +336,24 @@ impl ErrorExt for MountError {
                 };
                 StatusCode::Public(answer)
             }
-            MountError::Infeasible { .. } => StatusCode::Internal(InternalCode::Infeasible),
+            MountError::NoRoom { .. } => StatusCode::Internal(InternalCode::CapacityUnavailable),
             MountError::Unreconciled { .. } => {
                 StatusCode::Internal(InternalCode::MountsUnreconciled)
             }
             MountError::Conflict { .. } => StatusCode::Internal(InternalCode::Conflict),
             MountError::Ledger { source, .. } => source.status_code(),
             MountError::Guest { source, .. } => source.status_code(),
+            MountError::Provider {
+                fault: ProviderFault::Request,
+                ..
+            } => StatusCode::Public(PublicCode::InvalidRequest.answer()),
             // A host fault with a known outcome: a create is tried on another node.
-            MountError::Provider { .. }
+            MountError::Provider {
+                fault: ProviderFault::Host,
+                ..
+            }
+            | MountError::Misplaced { .. }
+            | MountError::Io { .. }
             | MountError::ScratchBase { .. }
             | MountError::Quarantined { .. }
             | MountError::Endpoint { .. } => StatusCode::Internal(InternalCode::BackingFailed),
@@ -301,10 +364,14 @@ impl ErrorExt for MountError {
                 _ => StatusCode::Internal(InternalCode::BackingFailed),
             },
             // This node cannot serve the mount; another node may.
-            MountError::NoExporter { .. }
+            MountError::Provider {
+                fault: ProviderFault::Node,
+                ..
+            }
+            | MountError::Unregistered { .. }
+            | MountError::NoExporter { .. }
             | MountError::NodeInfeasible { .. }
             | MountError::SocketPath { .. } => StatusCode::Internal(InternalCode::NodeInfeasible),
-            MountError::Io { .. } => StatusCode::Public(PublicCode::Internal.answer()),
             MountError::Timeout { .. } => StatusCode::Internal(InternalCode::BudgetExhausted),
             MountError::Driver { source, .. } => source.status_code(),
             MountError::Indeterminate { .. } => StatusCode::Internal(InternalCode::Ambiguous),
@@ -355,6 +422,22 @@ pub(crate) fn unsupported<T>(what: &'static str, reason: impl Into<String>) -> R
     UnsupportedSnafu {
         what,
         reason: reason.into(),
+    }
+    .fail()
+}
+
+pub(crate) fn node_infeasible<T>(what: &'static str, reason: impl Into<String>) -> Result<T> {
+    NodeInfeasibleSnafu {
+        what,
+        reason: reason.into(),
+    }
+    .fail()
+}
+
+pub(crate) fn misplaced<T>(what: impl Into<String>, reason: &'static str) -> Result<T> {
+    MisplacedSnafu {
+        what: what.into(),
+        reason,
     }
     .fail()
 }

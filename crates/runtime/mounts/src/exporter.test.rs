@@ -140,7 +140,7 @@ fn a_manifest_of_another_session_is_not_the_session_s() {
         )
         .unwrap_err();
     assert!(
-        matches!(error, crate::error::MountError::Conflict { .. }),
+        matches!(error, crate::error::MountError::Misplaced { .. }),
         "{error:?}"
     );
 }

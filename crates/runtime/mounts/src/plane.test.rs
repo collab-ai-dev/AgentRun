@@ -118,7 +118,7 @@ fn admission_refuses_before_any_side_effect() {
         .unwrap_err();
     assert_eq!(
         error.status_code(),
-        StatusCode::Internal(InternalCode::Infeasible)
+        StatusCode::Internal(InternalCode::NodeInfeasible)
     );
     // A live mount without a policy.
     let live_only = [live("data", "/data", "v", MountAccess::ReadOnly)];
@@ -161,7 +161,7 @@ fn admission_refuses_before_any_side_effect() {
         .unwrap_err();
     assert_eq!(
         error.status_code(),
-        StatusCode::Internal(InternalCode::Infeasible)
+        StatusCode::Internal(InternalCode::CapacityUnavailable)
     );
     assert!(fixture.ledger.attachments().unwrap().is_empty());
 }
@@ -627,7 +627,7 @@ fn a_failed_release_is_kept_and_the_sandbox_still_ends() {
 }
 
 #[test]
-fn a_lost_compare_and_set_is_a_conflict() {
+fn a_lost_compare_and_set_is_the_host_s_failure() {
     let fixture = Fixture::new(firecracker(), 4);
     let mounts = [live("data", "/data", "v", MountAccess::ReadOnly)];
     create(&fixture, sandbox(), &mounts).unwrap();
@@ -647,7 +647,7 @@ fn a_lost_compare_and_set_is_a_conflict() {
     let error = fixture.plane.arm(sandbox(), generation()).unwrap_err();
     assert_eq!(
         error.status_code(),
-        StatusCode::Internal(InternalCode::Conflict)
+        StatusCode::Internal(InternalCode::BackingFailed)
     );
     let stale = row.with_phase(AttachmentPhase::Active);
     let error = fixture
@@ -656,7 +656,7 @@ fn a_lost_compare_and_set_is_a_conflict() {
         .unwrap_err();
     assert_eq!(
         error.status_code(),
-        StatusCode::Internal(InternalCode::Conflict)
+        StatusCode::Internal(InternalCode::BackingFailed)
     );
     let error = fixture
         .plane

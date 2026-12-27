@@ -28,7 +28,9 @@ use crate::engine::{
     Access, Core, Engine, OperationRequest, Pick, RestorePlace, StartGuard, StockClaim, advance,
     applied, begin, decode, next_generation, section,
 };
-use crate::entry::admit::{admission_of, close_admission, network_section, open_admission};
+use crate::entry::admit::{
+    admission_of, await_served, close_admission, network_section, open_admission,
+};
 use crate::entry::resume::settle_failed_restore;
 use crate::entry::{
     CreateOutcome, CreateRequest, LifecyclePolicy, StartOptions, end_run, running_deadline,
@@ -644,6 +646,11 @@ impl<D: Driver + 'static> Engine<D> {
         let Some(target) = core.target(entry, backend, generation) else {
             return Err(destroy(EngineError::invalid("stock names no execution")));
         };
+        let toolkit_mounts = options.toolkits.guest_mounts();
+        // What the guest mounts through its network's listeners waits for them.
+        if !mounted.guest.is_empty() || !toolkit_mounts.is_empty() {
+            await_served(core, &operation, sandbox, deadline).map_err(destroy)?;
+        }
         if !mounted.guest.is_empty() {
             core.guest
                 .mount_live(&target, &mounted.guest, deadline)
@@ -657,7 +664,6 @@ impl<D: Driver + 'static> Engine<D> {
             })?;
         }
         // The toolkit mounts after the live mounts, then the export path's placeholder.
-        let toolkit_mounts = options.toolkits.guest_mounts();
         if !toolkit_mounts.is_empty() {
             core.guest
                 .mount_toolkits(

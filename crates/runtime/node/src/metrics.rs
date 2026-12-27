@@ -669,6 +669,8 @@ pub enum PhaseLabel {
     Network,
     /// The run's egress admission opened.
     NetworkAdmit,
+    /// The wait until the run's egress worker serves it, before its guest mounts through it.
+    NetworkServed,
     /// The checks before anything is written.
     Preflight,
     /// The row's `creating` commit.

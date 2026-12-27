@@ -738,6 +738,11 @@ fn commit_running<D: Driver + 'static>(
             .target(&running, backend, generation)
             .ok_or_else(|| "a running row names no execution".to_owned())
             .and_then(|target| {
+                crate::entry::admit::await_served(core, &operation.operation_id, sandbox, deadline)
+                    .map(|()| target)
+                    .map_err(|error| error.to_string())
+            })
+            .and_then(|target| {
                 core.guest
                     .mount_live(&target, &mounted.guest, deadline)
                     .map_err(|error| error.to_string())

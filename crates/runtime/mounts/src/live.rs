@@ -9,7 +9,7 @@ use agentrun_identity::{ExecutionGeneration, SandboxId, Tenancy};
 use parking_lot::Mutex;
 
 use crate::declaration::{CacheLookups, LiveCache, MountName};
-use crate::error::{InfeasibleSnafu, Result, conflict, invalid};
+use crate::error::{NoRoomSnafu, Result, UnregisteredSnafu, conflict, invalid};
 
 /// The gateway port of the first live mount; the `i`-th, in name order, is at `2049 + i`.
 pub const NFS_BASE_PORT: u16 = 2049;
@@ -179,15 +179,14 @@ impl LiveRoom {
     fn fits(&self, state: &RoomState, providers: &[ProviderName]) -> Result<()> {
         for (provider, n) in LiveRoom::wanted(providers) {
             let Some(limit) = self.limits.get(provider) else {
-                return InfeasibleSnafu {
+                return UnregisteredSnafu {
                     provider: provider.to_string(),
-                    reason: "the node does not register the provider",
                 }
                 .fail();
             };
             let held = state.counts.get(provider).copied().unwrap_or(0);
             if held.saturating_add(n) > *limit {
-                return InfeasibleSnafu {
+                return NoRoomSnafu {
                     provider: provider.to_string(),
                     reason: "the provider serves its most live mounts here",
                 }

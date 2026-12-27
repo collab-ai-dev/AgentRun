@@ -1,9 +1,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::sync::Arc;
+
+use agentrun_error::{Disposition, ErrorExt, InternalCode, StatusCode};
 use agentrun_net::AdmissionPhase;
 
 use super::admission_of;
-use crate::testing::{FakeFault, FakeNode, mutation, networked, sandbox};
+use crate::subsystems::TemplateHooks;
+use crate::testing::{
+    FakeFault, FakeNode, live_mount, live_mounts, mounted, mutation, networked, sandbox,
+};
 use crate::{PauseRequest, TakeRequest};
 
 const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
@@ -621,4 +627,121 @@ fn a_restart_ends_stock_whose_slot_was_lost_with_the_killed_process() {
         );
         assert_eq!(taken.is_ok(), !lost, "lost: {lost}");
     }
+}
+
+/// A node with one live provider, whose network counts what its guests were asked to mount.
+fn mounting_node() -> FakeNode {
+    // Live mounts write no file of the plane's directories.
+    let dir = tempfile::tempdir().unwrap();
+    let node = FakeNode::with_mounts(TemplateHooks::default(), live_mounts(dir.path(), 4) as _);
+    node.network.watched.set(Arc::clone(&node.guest)).unwrap();
+    node
+}
+
+/// A start's options of one live mount under the network [`DIGEST`].
+fn mounting() -> crate::StartOptions {
+    crate::StartOptions {
+        network: networked(DIGEST).network,
+        ..mounted(vec![live_mount("data", "/data", "vol-a")])
+    }
+}
+
+/// Every path that has a guest mount through its network asks it only once the network's worker
+/// serves the run: at a create, after a capture it runs on from, after one that was refused, and
+/// at a resume.
+#[test]
+fn a_guest_is_asked_for_its_mounts_only_once_its_network_is_served() {
+    let node = mounting_node();
+    let id = sandbox();
+    let waited_first = |what: &str, run: &dyn Fn()| {
+        let before = node.guest.mounts_asked();
+        node.network.awaited.lock().clear();
+        run();
+        assert_eq!(
+            node.network.awaited.lock().first(),
+            Some(&(id, before)),
+            "{what}: the wait comes before the guest is asked"
+        );
+        assert!(node.guest.mounts_asked() > before, "{what}: then it mounts");
+    };
+    waited_first("a create", &|| {
+        node.engine()
+            .create_with_options(node.boot_request(id), mounting())
+            .unwrap();
+    });
+    waited_first("a capture", &|| {
+        node.engine()
+            .snapshot(
+                id,
+                crate::SnapshotRequest {
+                    mutation: mutation(),
+                    hook_timeout_ms: None,
+                },
+            )
+            .unwrap();
+    });
+    waited_first("a refused capture", &|| {
+        node.guest.script.lock().busy.push(id);
+        node.engine().pause(id, pause()).unwrap_err();
+        node.guest.script.lock().busy.clear();
+    });
+    node.engine().pause(id, pause()).unwrap();
+    waited_first("a resume", &|| {
+        node.engine().resume(id, mutation()).unwrap();
+    });
+}
+
+/// A worker that does not serve the run is this host's failure: the create ends with nothing
+/// left, its guest asked for no mount, and another node may start it.
+#[test]
+fn a_run_that_is_not_served_fails_its_create_as_the_host_s() {
+    let node = mounting_node();
+    *node.network.unserved.lock() = Some("the group is full".to_owned());
+    let id = sandbox();
+    let error = node
+        .engine()
+        .create_with_options(node.boot_request(id), mounting())
+        .unwrap_err();
+    assert_eq!(
+        error.status_code(),
+        StatusCode::Internal(InternalCode::NetworkUnavailable)
+    );
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert!(error.is_retryable());
+    assert!(error.to_string().contains("the group is full"), "{error}");
+    assert_eq!(node.guest.mounts_asked(), 0);
+    assert!(node.host.live_of(id).is_empty());
+    // A create with no such mount waits for nothing.
+    node.network.awaited.lock().clear();
+    node.engine()
+        .create_with_options(node.boot_request(sandbox()), networked(DIGEST))
+        .unwrap();
+    assert!(node.network.awaited.lock().is_empty());
+}
+
+/// A guest that runs on after a capture is not asked for mounts its network does not serve, and
+/// runs on.
+#[test]
+fn a_run_that_goes_on_unserved_is_asked_for_no_live_mount() {
+    let node = mounting_node();
+    let id = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(id), mounting())
+        .unwrap();
+    let asked = node.guest.mounts_asked();
+    *node.network.unserved.lock() = Some("no answer".to_owned());
+    node.engine()
+        .snapshot(
+            id,
+            crate::SnapshotRequest {
+                mutation: mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(node.guest.mounts_asked(), asked);
+    assert_eq!(
+        node.engine().get(id).unwrap().state(),
+        agentrun_node_store::NodeState::Running
+    );
 }

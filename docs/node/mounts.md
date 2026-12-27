@@ -271,8 +271,8 @@ of every checkpoint.
 | Provider | An `exclusive` mount's session names its holder, so two sandboxes never share its server. A `read_only` or `shared_write` volume is served once per node to every sandbox that names it |
 | Credential | `secret_ref` names `credentials_dir/<tenant>/<ref>`: a plain file of the node's user with no group or world bits, passed in the call that starts the server over a control socket only the node's account reaches. No command line, environment, copy, log or guest holds it; an error answer is scrubbed of every credential value. The endpoint is the operator's, never the tenant's |
 | Server | A verification provider serves drills against an S3-compatible store: one daemon under `<system_dir>/mount-server` serves every live mount of the node, one NFS server per session on a loopback port, with a cache of at most `cache_max_bytes` per server. A file is at most 10,000 upload parts of 16 MiB: a write or truncate past that answers `NFS3ERR_FBIG`, since the store would never take it and its write-back would hold up every other file's. Manifests let a restart adopt both. **It is not a production provider**: it holds every credential, runs in the node's cgroup and has no fence |
-| Limit | At most `max_mounts` live mounts per provider. A sandbox holds its count from admission to its end, paused or running, so its resume here finds room. A create past a limit is `infeasible` naming the provider, which placement remembers |
-| Transport | The guest reaches its `i`-th mount's server, in name order, at its gateway's port `2049 + i`; the egress worker forwards it ([node/network/egress-workers.md](network/egress-workers.md#forwards)) |
+| Limit | At most `max_mounts` live mounts per provider. A sandbox holds its count from admission to its end, paused or running, so its resume here finds room. A create past a limit is refused `capacity_unavailable` naming the provider, which placement remembers |
+| Transport | The guest reaches its `i`-th mount's server, in name order, at its gateway's port `2049 + i`; the egress worker forwards it ([node/network/egress-workers.md](network/egress-workers.md#forwards)). The agent tries a mount once, so the node asks it for a live mount or a toolkit only when the worker has answered that it serves the run's admission: at a create, a take, a resume, and after a capture the guest runs on from. The wait lasts at most 10 s. A worker that refuses, or a node with no place in a worker, ends it at once; a worker that starts again is stated the admission again, and the wait goes on. A program of the guest that connects by itself may still come too early |
 | Guest | After readiness and scratch disks, the agent mounts an empty read-only `tmpfs` where none is, then the export over it: `vers=3`, `hard`, `nolock`, `noacl`, `nosharecache`, `nodev`, `nosuid`, synchronous (and read-only for a `read_only` mount). Uncached: `noac`, `lookupcache=none`. Cached: `acregmin=3,acregmax=60,acdirmin=30,acdirmax=60`, every lookup cached, `nocto`, so it may see another writer's change up to 60 s late. A cached mount that names `cache_secs` *s* (1 to 3,600) keeps an attribute up to *s*: `acregmin=min(3,s),acregmax=s,acdirmin=min(30,s),acdirmax=s`; one that names `cache_lookups: positive` caches only the names that exist (`lookupcache=positive`), so it asks the server again for a name that was not there. The node sends a bound only where the declaration names one, so an agent that knows none still mounts a mount that names none. The agent mounts as the request says, and refuses a bound of an uncached mount; which mount is cached is the node's rule |
 | Cache | A `read_only` mount is cached unless its declaration says otherwise. An `exclusive` mount is cached only where its declaration asks: its one writer is the tenant's word, which no node checks. A `shared_write` mount that asks is refused at the API server and at the node, as is `cache_secs` or `cache_lookups` on a mount that is not cached. The cache holds attributes and names, never a write: a write reaches the server before the guest is answered on every mount. Evidence (sandbox-lab): historical measurement M-296: on a writable mount, a `find` took 0.074 s cached against 0.401 s uncached, and a re-read of 256 MiB 0.304 against 2.421 s |
 | Superblock | `nosharecache` gives each mount a superblock of its own. Without it the guest kernel gives a mount the superblock of an earlier live mount of the same server and options, with what it cached, and a mount detached at a resume stays alive while a process holds a file of it. So no mount answers from what a mount before a pause cached |
@@ -351,6 +351,10 @@ create with no device mount is served; the check is one atomic load. A failed pa
 
 ## Failures
 
+An error says whose the failure is, by its code and never by its text: the request's, which fails on every node;
+nobody's, where another node may serve the mount; or the host's. A create that fails at a mount leaves no row, no
+charge and no server, and answers so ([contracts/placement.md](../contracts/placement.md#codes)).
+
 | Failure | Behavior |
 |---|---|
 | A scratch disk whose policy is not `excluded`; a live filesystem on a backend without vhost-user | Refused at admission |
@@ -361,8 +365,11 @@ create with no device mount is served; the check is one atomic load. A failed pa
 | A scratch base cannot be built | The start fails before the VM starts, with `mkfs`'s reason |
 | A kept scratch file is missing at a local resume | The snapshot is refused |
 | A provider mount without `live_fs`, or `live_fs` without a provider mount | `invalid` |
-| A provider the node does not register; a create past `max_mounts` | `infeasible`, naming the provider |
-| A credential missing, not a plain file, not the node's, or readable by others | Acquire refused; no server starts |
+| A provider the node does not register; a node with no exporter | `node_infeasible`, naming the provider or the exporter: placement asks another node, and no fault is counted |
+| A create past `max_mounts` | `capacity_unavailable`, naming the provider |
+| A credential the request names and the node does not hold; a store that refuses the credential or has no such bucket; a declaration no node serves | `invalid_request`: the create fails at once, and no other node is asked |
+| A credential file that is not plain, not the node's, or readable by others; a provider, its server or its store that does not answer; a lost compare-and-set of the ledger | `backing_failed`, a host fault: the create is tried on another node. No server starts from such a file |
+| The egress worker does not serve the run's admission | A create or a take fails as `network_unavailable`, a host fault, with its guest asked for no mount. A resumed guest, or one that runs on after a capture, runs without its live mounts, which the log names |
 | A live mount's server dies under a running guest | Reconciliation reports it degraded; the guest's `hard` mount waits for its server |
 
 ## Settings

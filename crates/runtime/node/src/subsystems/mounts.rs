@@ -36,25 +36,24 @@ use crate::subsystems::{CaptureUnmounts, LiveMounts, MountPlane, MountRefusal, M
 
 fn refusal(error: MountError) -> MountRefusal {
     match error {
-        MountError::Infeasible {
+        MountError::NoRoom {
             provider, reason, ..
-        } if !reason.contains("does not register") => MountRefusal::NoRoom {
+        } => MountRefusal::NoRoom {
             provider,
             reason: reason.to_owned(),
         },
-        MountError::Infeasible {
-            provider, reason, ..
-        } => MountRefusal::Infeasible {
-            reason: format!("provider {provider}: {reason}"),
-        },
-        MountError::NodeInfeasible { what, reason, .. } => MountRefusal::Infeasible {
-            reason: format!("{what}: {reason}"),
-        },
-        MountError::Invalid { .. }
-        | MountError::Unsupported { .. }
-        | MountError::NotCapturableRefusal { .. } => MountRefusal::Infeasible {
+        // What a backend or a start does not take, another node's may.
+        MountError::Unregistered { .. }
+        | MountError::NodeInfeasible { .. }
+        | MountError::NoExporter { .. }
+        | MountError::Unsupported { .. } => MountRefusal::Infeasible {
             reason: error.to_string(),
         },
+        MountError::Invalid { .. } | MountError::NotCapturableRefusal { .. } => {
+            MountRefusal::Invalid {
+                reason: error.to_string(),
+            }
+        }
         other => MountRefusal::Failed(BoxError::new(other)),
     }
 }

@@ -1064,6 +1064,36 @@ fn a_take_binds_live_mounts_and_one_with_no_room_gives_the_stock_back() {
     assert!(stock[0].claim.is_none());
 }
 
+/// The stock's guest runs already: it is asked for the take's mounts only once the take's network
+/// is served, and a take that is not served says so of the host.
+#[test]
+fn a_take_s_guest_mounts_only_once_its_network_is_served() {
+    const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
+    let dir = tempfile::tempdir().unwrap();
+    let node = FakeNode::with_mounts(
+        TemplateHooks::default(),
+        crate::testing::live_mounts(dir.path(), 2),
+    );
+    node.network
+        .watched
+        .set(std::sync::Arc::clone(&node.guest))
+        .unwrap();
+    build(&node);
+    build(&node);
+    let options = crate::StartOptions {
+        network: crate::testing::networked(DIGEST).network,
+        ..crate::testing::mounted(vec![crate::testing::live_mount("data", "/data", "vol-a")])
+    };
+    let taken = node.engine().take_with(take(KEY), options.clone()).unwrap();
+    let id = taken.sandbox.sandbox_id();
+    assert_eq!(*node.network.awaited.lock(), vec![(id, 0)]);
+    assert_eq!(node.guest.mounts_asked(), 1);
+    *node.network.unserved.lock() = Some("the group is full".to_owned());
+    let error = node.engine().take_with(take(KEY), options).unwrap_err();
+    assert!(error.to_string().contains("the group is full"), "{error}");
+    assert_eq!(node.guest.mounts_asked(), 1);
+}
+
 #[test]
 fn a_take_binds_its_guard_replicas_and_recording() {
     let node = FakeNode::new();

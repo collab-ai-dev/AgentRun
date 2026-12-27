@@ -178,6 +178,47 @@ fn failures_after_admission_carry_their_class() {
             wire::NodeErrorCode::StartFailed
         )
     );
+    // A step that failed with nothing left behind answers its cause's code.
+    let undone = |cause: EngineError| {
+        engine(EngineError::Undone {
+            source: agentrun_error::BoxError::new(cause),
+            location: snafu::location!(),
+        })
+    };
+    let step = |code: InternalCode| {
+        undone(EngineError::Subsystem {
+            subsystem: "mount plane",
+            what: "set up live mounts",
+            error: agentrun_error::BoxError::new(NodeApiError::refused(code, "the bucket")),
+            location: snafu::location!(),
+        })
+    };
+    assert_eq!(
+        failure(step(InternalCode::BackingFailed)),
+        (
+            wire::FailureClass::HostFault,
+            wire::NodeErrorCode::BackingFailed
+        )
+    );
+    assert_eq!(
+        failure(step(InternalCode::InvalidRequest)),
+        (
+            wire::FailureClass::Invalid,
+            wire::NodeErrorCode::InvalidRequest
+        )
+    );
+    // The cause itself could not say what it did; the row that is gone does.
+    assert_eq!(
+        failure(undone(EngineError::Ambiguous {
+            what: "a kill's answer".to_owned(),
+            create: false,
+            location: snafu::location!(),
+        })),
+        (
+            wire::FailureClass::HostFault,
+            wire::NodeErrorCode::VmmFailed
+        )
+    );
     let ambiguous = engine(EngineError::Ambiguous {
         what: "x".to_owned(),
         create: true,

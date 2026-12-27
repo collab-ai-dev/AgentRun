@@ -36,7 +36,7 @@ use crate::manifest::{
     remove_tree, set_mode, write_json,
 };
 use crate::protocol::{
-    MAX_LINE_BYTES, PROTOCOL_VERSION, Request, Response, Secret, SessionName, SessionState,
+    Fault, MAX_LINE_BYTES, PROTOCOL_VERSION, Request, Response, Secret, SessionName, SessionState,
     StartSession, encode, scrub,
 };
 use crate::rpc::RecordReader;
@@ -207,6 +207,7 @@ impl Daemon {
                 Ok(request) => self.answer(request).await,
                 Err(error) => Response::Error {
                     message: format!("a request that does not parse: {error}"),
+                    fault: Fault::Host,
                 },
             };
             let Ok(bytes) = encode(&response) else { return };
@@ -233,6 +234,7 @@ impl Daemon {
                     Ok((port, adopted)) => Response::Started { port, adopted },
                     Err(error) => Response::Error {
                         message: scrub(&error.to_string(), credential.as_ref()),
+                        fault: error.fault(),
                     },
                 }
             }
@@ -392,12 +394,14 @@ impl Daemon {
                     message: format!(
                         "session {session} owes the store {owed} changes and no server holds its credential; a start of the session adopts them"
                     ),
+                    fault: Fault::Host,
                 };
             }
             return match self.forget(session) {
                 Ok(()) => Response::Stopped { uploaded: 0 },
                 Err(error) => Response::Error {
                     message: error.to_string(),
+                    fault: error.fault(),
                 },
             };
         };
@@ -420,6 +424,7 @@ impl Daemon {
                     ),
                     server.credential.as_ref(),
                 ),
+                fault: Fault::Host,
             };
         }
         self.servers.lock().remove(session);
@@ -432,6 +437,7 @@ impl Daemon {
             }
             Err(error) => Response::Error {
                 message: error.to_string(),
+                fault: error.fault(),
             },
         }
     }

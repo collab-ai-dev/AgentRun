@@ -184,12 +184,38 @@ fn mount_again_now<D: Driver + 'static>(
     if live.is_empty() && blocks.is_empty() {
         return;
     }
+    let live = served_mounts(core, target.sandbox_id, operation, &live);
+    if live.is_empty() && blocks.is_empty() {
+        return;
+    }
     let deadline = Instant::now() + MOUNTS_BOUND;
     if let Err(error) =
         core.guest
-            .mount_again(target, &operation.to_string(), &live, &blocks, deadline)
+            .mount_again(target, &operation.to_string(), live, &blocks, deadline)
     {
         tracing::warn!(sandbox = %target.sandbox_id, %error, "a guest did not mount again what a refused capture unmounted");
+    }
+}
+
+/// The live mounts of `live` the guest can be asked for now: all of them once the run's network
+/// serves them, and none where it does not, which the log names. Its scratch disks do not hang
+/// on that.
+fn served_mounts<'a, D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: agentrun_identity::SandboxId,
+    operation: &OperationId,
+    live: &'a [agentrun_mounts::live::GuestLiveMount],
+) -> &'a [agentrun_mounts::live::GuestLiveMount] {
+    if live.is_empty() {
+        return live;
+    }
+    let deadline = Instant::now() + MOUNTS_BOUND;
+    match crate::entry::admit::await_served(core, operation, sandbox, deadline) {
+        Ok(()) => live,
+        Err(error) => {
+            tracing::warn!(%sandbox, %error, "a guest that runs on is not asked for its live mounts");
+            &[]
+        }
     }
 }
 
@@ -242,19 +268,21 @@ pub(crate) fn mount_again<D: Driver + 'static>(
         tracing::warn!(%sandbox, "a run that goes on names no execution: its guest keeps its mounts parked");
         return;
     };
+    let live = served_mounts(core, sandbox, operation, &mounted.guest);
+    if live.is_empty() && blocks.is_empty() {
+        return;
+    }
     let asked = Instant::now();
     let deadline = asked + MOUNTS_BOUND;
     let mounted_again = core
         .guest
-        .mount_again(
-            target,
-            &operation.to_string(),
-            &mounted.guest,
-            &blocks,
-            deadline,
-        )
+        .mount_again(target, &operation.to_string(), live, &blocks, deadline)
         .map_err(|error| error.to_string())
         .and_then(|()| {
+            // Live mounts the guest was not asked for are not its mounts yet.
+            if live.len() != mounted.guest.len() {
+                return Ok(());
+            }
             core.mounts
                 .activate(sandbox)
                 .map_err(|error| error.to_string())
