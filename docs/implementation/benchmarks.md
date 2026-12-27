@@ -234,8 +234,8 @@ source's runs, and AgentRun's own where a row names its commit.
 |---|---|---|---|
 | Slot churn, conntrack, TAP datapath, hub hop | A slot's build, recycle and sweep; a rule a slot against a map; a hop's round trip | root, nf_tables, conntrack | The hub (M-10, M-46, M-47), shared conntrack deletes (M-62) |
 | Egress load | Worker endpoint timings by family at 1, 10 and 50 guests | A real guest | The worker memory and the TCP budget (M-63), spare groups (M-64), Cloud Hypervisor offloads (M-93) |
-| TCP relay | Splice against copy | Exclusive (refuses beside a VMM) | The relay path |
-| Egress policy and runtime | Policy compile and lookup | — | The lookup's cost |
+| TCP relay | Splice against copy | Exclusive (refuses beside a VMM) | The relay path. In this repository the ignored test `the_cost_of_a_relayed_byte` of `agentrun-egress` reads the processor time of both |
+| Policy (`agentrun-bench-policy`) | A document compiled from its JSON at 1, 32, 5,000 and 16,384 selectors; one connection judged by each, and by 1,024 rules of one selector; 1 to 64 threads | — | A rule is searched and not walked: a test holds 5,000 selectors to less than five times the cost of 32 |
 | Spawn, cgroup spawn, VMM credentials, host command | A spawn beside held descriptors; a spawn into a leaf; credentials and Landlock; a command's deadline runner | root | Spawn into the leaf and its costs (M-51), the leaf's memory limit (M-48) |
 
 ### Disks, memory and remote reads

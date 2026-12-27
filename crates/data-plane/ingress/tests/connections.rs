@@ -168,13 +168,18 @@ async fn a_sandbox_at_its_bound_leaves_room_for_another() {
 
 #[tokio::test]
 async fn a_client_that_stops_reading_gives_its_permit_back() {
-    let h = cell(Behavior::Flood, 10_000, 10_000, Some(400)).await;
+    // Long enough that a host which stands still for a moment is not taken for the client.
+    let h = cell(Behavior::Flood, 10_000, 10_000, Some(1_500)).await;
     let mut stopped = TcpStream::connect(h.address).await.unwrap();
     stopped.write_all(head("").as_bytes()).await.unwrap();
     stopped.read_exact(&mut [0; 64 * 1024]).await.unwrap();
     let started = Instant::now();
     permit_is_free(&h).await;
-    assert!(started.elapsed() >= millis(300), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() >= millis(1_000),
+        "{:?}",
+        started.elapsed()
+    );
     drop(stopped);
 }
 

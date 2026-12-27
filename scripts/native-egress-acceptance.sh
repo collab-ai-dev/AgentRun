@@ -160,13 +160,6 @@ if (( load_only )); then
     exit 2
   fi
 fi
-if [[ -n "${AGENTRUN_EGRESS_LOAD_MEMORY_MIB:-}" ]]; then
-  if ! (( load_only )) || ! [[ "${AGENTRUN_EGRESS_LOAD_MEMORY_MIB}" =~ ^[0-9]+$ ]] \
-    || (( 10#${AGENTRUN_EGRESS_LOAD_MEMORY_MIB} < 256 || 10#${AGENTRUN_EGRESS_LOAD_MEMORY_MIB} > 2048 )); then
-    echo "AGENTRUN_EGRESS_LOAD_MEMORY_MIB requires --load-only and a cap from 256 through 2048 MiB" >&2
-    exit 2
-  fi
-fi
 acc_args_checked
 
 report_dir="${report_dir:-$(mktemp -d /tmp/native-egress-acceptance.XXXXXX)}"
@@ -396,9 +389,6 @@ if (( worker_probes )); then
   install -m 0755 "${bin}/agentrund" "${worker_binary}" \
     || acc_die "the egress worker executable could not be installed as ${worker_binary}"
   acc_toml_set "${node_config}" network.native.workers binary "\"${worker_binary}\""
-  if [[ -n "${AGENTRUN_EGRESS_LOAD_MEMORY_MIB:-}" ]]; then
-    acc_toml_set "${node_config}" network.native.workers memory_max_mib "$(( 10#${AGENTRUN_EGRESS_LOAD_MEMORY_MIB} ))"
-  fi
 fi
 cat >> "${node_config}" <<'EOF'
 

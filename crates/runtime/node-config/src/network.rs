@@ -217,7 +217,7 @@ impl Default for WorkerSettings {
 
 /// What one flow of an egress worker takes of its memory at the worst, in KiB: a relayed
 /// connection whose ends both write little by little and neither reads.
-const FLOW_KIB: u64 = 184;
+pub const WORKER_FLOW_KIB: u64 = 184;
 
 /// What an egress worker takes beside its flows, in MiB: 64 of them are the policies of its
 /// sandboxes.
@@ -247,13 +247,14 @@ impl WorkerSettings {
             self.max_flows_per_sandbox,
             self.max_flows,
         );
-        let needed = (u64::from(self.max_flows) * FLOW_KIB).div_ceil(1_024) + WORKER_BASE_MIB;
+        let needed =
+            (u64::from(self.max_flows) * WORKER_FLOW_KIB).div_ceil(1_024) + WORKER_BASE_MIB;
         if self.memory_max_mib < needed {
             check.fail(
                 "network.native.workers.memory_max_mib",
                 format!(
                     "is at least {needed} for network.native.workers.max_flows = {}: one flow \
-                     takes up to {FLOW_KIB} KiB, and the worker {WORKER_BASE_MIB} MiB beside them",
+                     takes up to {WORKER_FLOW_KIB} KiB, and the worker {WORKER_BASE_MIB} MiB beside them",
                     self.max_flows
                 ),
             );

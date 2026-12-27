@@ -1107,3 +1107,87 @@ fn a_marked_socket_reaches_no_denied_address_but_the_two_that_workers_need() {
     let _ = std::fs::remove_file(&path);
     result.unwrap();
 }
+
+/// Needs Linux (network namespaces, nf_tables, socket marks) and root: in a namespace of its own,
+/// what leaves the host under the claim table. Skipped where not root.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_s_packets_leave_the_host_by_an_open_mark_alone() {
+    use std::net::UdpSocket;
+    use std::time::Duration;
+
+    use agentrun_identity::NodeId;
+    use agentrun_net::sys::{NetNamespace, NfSocket, apply_alone};
+    use agentrun_net::{HostNames, MarkRange, host_gate};
+    use agentrun_rtnl::{LinkRequest, NetlinkSocket};
+
+    const WORKER: u32 = 991;
+
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("skipped: the kernel test needs root");
+        return;
+    }
+    let name = format!("artest-claim-{}", std::process::id());
+    let namespace = NetNamespace::create(&name).unwrap();
+    let names = HostNames::new(NodeId::parse("kernel-claim").unwrap());
+    let result = namespace.run(move || {
+        NetlinkSocket::open()
+            .unwrap()
+            .execute(&LinkRequest {
+                index: 1,
+                up: Some(true),
+                mtu: None,
+                ipv6_addr_gen_mode: None,
+            })
+            .unwrap();
+        let claim = agentrun_net::Claim {
+            node: names.node().clone(),
+            range: MarkRange::DEFAULT,
+            net_uid: WORKER,
+        };
+        let mut nf = NfSocket::root();
+        let install = agentrun_net::claim_install(&names, &claim);
+        apply_alone(&mut nf, &install, "the claim table").unwrap();
+        let [open, closed] = [1, 2].map(|index| MarkRange::DEFAULT.mark(index).unwrap());
+        apply_alone(&mut nf, &host_gate(&names, open, true), "the gate").unwrap();
+
+        // A socket is of the account of the thread that made it.
+        let socket = |account: u32, mark: u32| {
+            let bind = move || {
+                let account = rustix::process::Uid::from_raw(account);
+                rustix::thread::set_thread_res_uid(account, account, account).unwrap();
+                UdpSocket::bind("127.0.0.1:0").unwrap()
+            };
+            let socket = std::thread::spawn(bind).join().unwrap();
+            let wait = Some(Duration::from_millis(200));
+            socket.set_read_timeout(wait).unwrap();
+            socket2::SockRef::from(&socket).set_mark(mark).unwrap();
+            socket
+        };
+        let arrives = |account: u32, mark: u32| {
+            let server = socket(0, 0);
+            let client = socket(account, mark);
+            let _ = client.send_to(b"x", server.local_addr().unwrap());
+            server.recv(&mut [0; 8]).is_ok()
+        };
+        assert!(arrives(WORKER, open.get()));
+        assert!(!arrives(WORKER, closed.get()));
+        assert!(!arrives(WORKER, 0));
+        // The mark decides, whoever sends with it; what other accounts send without one is theirs.
+        assert!(!arrives(0, closed.get()));
+        assert!(arrives(0, 0));
+        // The worker's account answers what it was asked, as on its metrics' port.
+        let (server, client) = (socket(WORKER, 0), socket(0, 0));
+        client.send_to(b"?", server.local_addr().unwrap()).unwrap();
+        let (_, asked) = server.recv_from(&mut [0; 8]).unwrap();
+        server.send_to(b"!", asked).unwrap();
+        assert!(client.recv(&mut [0; 8]).is_ok());
+
+        apply_alone(&mut nf, &host_gate(&names, open, false), "the gate").unwrap();
+        assert!(!arrives(WORKER, open.get()));
+    });
+    let path = format!("/run/netns/{name}");
+    let _ = rustix::mount::unmount(path.as_str(), rustix::mount::UnmountFlags::DETACH);
+    let _ = std::fs::remove_file(&path);
+    result.unwrap();
+}

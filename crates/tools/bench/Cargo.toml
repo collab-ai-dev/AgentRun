@@ -57,6 +57,11 @@ path = "src/public_path/ticket_verify.rs"
 name = "agentrun-bench-credential-lookup"
 path = "src/public_path/credential_lookup.rs"
 
+# What a network policy costs to compile and to judge by, by how much it selects.
+[[bin]]
+name = "agentrun-bench-policy"
+path = "src/policy.rs"
+
 # What a relay's place in a replica costs, by threads.
 [[bin]]
 name = "agentrun-bench-admission"
@@ -112,6 +117,8 @@ agentrun-internal-api.workspace = true
 # reports.
 agentrun-launch.workspace = true
 agentrun-metrics.workspace = true
+# The policy bench compiles and judges as an egress worker does.
+agentrun-network-policy.workspace = true
 agentrun-node.workspace = true
 agentrun-node-api.workspace = true
 # The public path's bench: the node's owner ingress, fed as its control process feeds it.

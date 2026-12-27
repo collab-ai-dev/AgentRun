@@ -3,9 +3,11 @@ id: 170
 title: "A control process that is killed leaves its running guests without egress: only a graceful stop records their slots"
 type: bug
 labels: [type/bug, area/node, priority/p1]
-status: open
+status: closed
 opened: 2026-12-11
 milestone: M8
+closed: 2026-12-27
+resolution: "fixed: a new control process takes over the slots of its running guests also after a kill"
 ---
 
 ## Summary
@@ -34,7 +36,7 @@ None: the evidence is the code path the summary names.
 
 ## Analysis
 
-Inferred from code reading; marked as a hypothesis until a run confirms it. Not yet fixed.
+Inferred from code reading; marked as a hypothesis until a run confirms it. Fixed since: the next process takes the slots of the running guests over from the hub and restates their admissions. `r1.isolation.workers-gone` kills the control process and every egress worker under a running guest; on 2026-12-27, over Firecracker, the guest read its witness again 0.9 s after the kill.
 
 ## Proposed next steps
 
@@ -43,8 +45,8 @@ Inferred from code reading; marked as a hypothesis until a run confirms it. Not 
 
 ## Acceptance criteria
 
-- [ ] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
-- [ ] Workspace tests and `python3 scripts/verify.py` stay green.
+- [x] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
+- [x] Workspace tests and `python3 scripts/verify.py` stay green.
 
 ## References
 

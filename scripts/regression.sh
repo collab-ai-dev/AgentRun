@@ -222,6 +222,10 @@ reg_drills_of() {
     crates/control-plane/placement/* | crates/control-plane/placement-actor/*) echo cell cell-warm cell-fault cell-burst ;;
     crates/control-plane/*) echo cell cell-lifecycle cell-replicas cell-fault cell-migration cell-warm cell-e2b ;;
     crates/data-plane/ingress/*) echo cell cell-e2b ;;
+    crates/runtime/egress/* | crates/runtime/net/*)
+      # A guest's network: its policy and restarts, a joined node, a fork and an image with a
+      # workload of its own.
+      echo linux-kvm linux-kvm-cloudhv native-egress native-epoch cell cell-e2b cell-lifecycle aio ;;
     crates/sentry/*) echo sentry sentry-cloudhv ;;
     scripts/acceptance-lib.sh | scripts/acceptance-env.sh | scripts/regression.sh) echo all ;;
     scripts/managed-cell-warm-acceptance.sh) echo cell-warm cell-join ;;

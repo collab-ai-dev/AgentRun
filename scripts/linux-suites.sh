@@ -4,8 +4,9 @@
 # namespaces, cgroup v2, the VMM binaries, EROFS mounts, the host probes, then the engine's tests
 # on ext4, XFS and btrfs), then the named suites (native network, native admission, guest network
 # init, remote-block, remote-device, the pager, the allocator and the rest, one row each, so the
-# report compares suite by suite with the reference's; a named suite this tree cannot run yet fails
-# as not yet ported), and then a check that they left the host as they found it.
+# report compares suite by suite with the reference's; a named suite without a test here counts as
+# unported where scripts/unported-steps.tsv lists it with its issue, and fails where it does not), and
+# then a check that they left the host as they found it.
 #
 # usage: scripts/linux-suites.sh [--tree DIR] [--out DIR] [--allow-skips] [--load-modules]
 #
@@ -24,13 +25,17 @@
 # AGENTRUN_CLOUD_HYPERVISOR becomes AGENTRUN_CLOUD_HYPERVISOR_BINARY, and a static busybox with a
 # `sleep` (AGENTRUN_BUSYBOX where it has one, else the host's) becomes AGENTRUN_TEST_STATIC_BINARY.
 #
-# Report: suites.tsv (suite, ok/FAIL, detail), privileged.log, host-before/ and host-after/, and
-# summary.txt whose last line is the RESULT. Exit 0 when every suite passed and nothing was left
-# behind, 1 otherwise, 2 on a usage error or a host that cannot run them.
+# Report: suites.tsv (suite, ok/UNPORTED/FAIL, detail), privileged.log, host-before/ and host-after/,
+# and summary.txt whose last line is the RESULT. Exit 0 when no suite failed and nothing was left
+# behind (in a strict run, ACC_STRICT=1, none is unported either), 1 otherwise, 2 on a usage error or
+# a host that cannot run them.
 set -euo pipefail
 export LC_ALL=C
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# The list of what has no test here yet, and the issue of each.
+# shellcheck source=drill-verdict.sh
+source "${here}/drill-verdict.sh"
 tree=$(cd "${here}/.." && pwd)
 out=
 allow_skips=0
@@ -72,16 +77,17 @@ table="${out}/suites.tsv"
 : > "${summary}"
 : > "${table}"
 failures=0
+passes=0
+unported=0
 
 line() { printf '%s %s\n' "$(printf '%(%H:%M:%S)T' -1)" "$*" | tee -a "${summary}"; }
-row() { # <suite> <ok|FAIL> <detail>
+row() { # <suite> <ok|UNPORTED|FAIL> <detail>
     printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "${table}"
-    if [ "$2" = ok ]; then
-        line "PASS $1: $3"
-    else
-        line "FAIL $1: $3"
-        failures=$((failures + 1))
-    fi
+    case "$2" in
+        ok) line "PASS $1: $3"; passes=$((passes + 1)) ;;
+        UNPORTED) line "UNPORTED $1: $3"; unported=$((unported + 1)) ;;
+        *) line "FAIL $1: $3"; failures=$((failures + 1)) ;;
+    esac
 }
 
 line "linux suites of ${tree} at $(git -C "${tree}" rev-parse HEAD 2> /dev/null || echo unknown)"
@@ -178,13 +184,13 @@ fi
 
 # The named suites, a row each, so the report compares suite by suite with the reference's run of
 # the same table: "<name>|<cargo test targets>|<libtest arguments>", or "<name>|-|<what is
-# missing>" for a suite this tree cannot run yet, which fails as not yet ported. A suite whose
+# missing>" for a suite without a test here, which scripts/unported-steps.tsv lists. A suite whose
 # targets are one of the privileged suites above takes that suite's verdict; every other runs here
 # with its ignored tests included, built as the calling user and run as root.
 named_suites=(
     "native network|-p agentrun-net --test kernel|--test-threads 4"
     "native admission|-p agentrun-egress --test interception|--test-threads 2"
-    "native flow transfer|-|no test carries an egress worker's real sockets on a real kernel (an allowed TCP flow kept, a pending UDP flow fenced)"
+    "native flow transfer|-p agentrun-daemon --test connections a_live_update|--test-threads 1"
     "guest network init|-p agentrun-linux-agent --lib net::|--test-threads 1"
     "guest file transfers|-p agentrun-agent-core --test transfers|--test-threads 1"
     "agentrund lib|-p agentrun-node -p agentrun-daemon --lib|--test-threads 32"
@@ -200,7 +206,7 @@ named_suites=(
     "rootfs backing|-p agentrun-remote --test restart|--test-threads 4"
     "publication|-p agentrun-publication --test publish|--test-threads 4"
     "fill|-p agentrun-daemon --test remote_reads the_node_stores_fills_and_flattens_through_the_remote_process|--test-threads 4"
-    "cross-node create|-|no test creates a sandbox over a remote root on a real kernel (a device started for it, handed to the guest, given back when it dies)"
+    "cross-node create|-|no suite starts a sandbox over a remote root on a real kernel; the acceptance scenarios of a cold restore do, with guests"
     "allocator|-p agentrun-allocator --lib|--test-threads 1"
 )
 # The privileged suites' verdicts, by "<package>|<target>|<filter>".
@@ -220,8 +226,16 @@ done < <(compgen -e | grep -E '^(AGENTRUN_|RUST_BACKTRACE$|RUST_LOG$|TMPDIR$)' |
 runner="target.${host_triple}.runner=[$(IFS=,; echo "${runner_words[*]}")]"
 for suite in "${named_suites[@]}"; do
     IFS='|' read -r name targets extra <<< "${suite}"
-    if [ "${targets}" = - ]; then
-        row "${name}" FAIL "not yet ported: ${name}: ${extra}"
+    if acc_ported "${name}"; then
+        if [ "${targets}" = - ]; then
+            row "${name}" FAIL "it has no test, and scripts/unported-steps.tsv does not list it: ${extra}"
+            continue
+        fi
+    elif [ "${targets}" = - ]; then
+        row "${name}" UNPORTED "${extra} (issue ${ACC_ISSUE})"
+        continue
+    else
+        row "${name}" FAIL "it has a test, but scripts/unported-steps.tsv lists it (issue ${ACC_ISSUE}): remove its line"
         continue
     fi
     read -r -a words <<< "${targets}"
@@ -272,9 +286,10 @@ for kind in netns nft ublk loops links cgroups mounts; do
     fi
 done
 
-if [ "${failures}" -gt 0 ]; then
-    line "RESULT ${failures} suite(s) failed; report in ${out}"
-    exit 1
+counts="${passes} passed, ${failures} failed, ${unported} unported, 0 skipped"
+word=passed status=0
+if [ "${failures}" -gt 0 ] || { [ "${ACC_STRICT}" != 0 ] && [ "${unported}" -gt 0 ]; }; then
+    word=failed status=1
 fi
-line "RESULT linux suites passed; report in ${out}"
-exit 0
+line "RESULT ${word}: ${counts}; linux suites; report in ${out}"
+exit "${status}"

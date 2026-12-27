@@ -249,9 +249,8 @@ fn an_acquire_needs_the_directory_session_s_endpoint() {
 /// A stand-in daemon: it binds the socket its `--socket-path` names and waits.
 #[cfg(target_os = "linux")]
 fn fake_daemon(dir: &Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join("fake-virtiofsd");
-    std::fs::write(
+    crate::test_support::write_program(
         &path,
         "#!/bin/sh\n\
          for arg; do case \"$arg\" in --socket-path=*) sock=\"${arg#--socket-path=}\";; esac; done\n\
@@ -260,9 +259,7 @@ s = socket.socket(socket.AF_UNIX)\n\
 s.bind(sys.argv[1])\n\
 s.listen(1)\n\
 time.sleep(600)' \"$sock\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     path
 }
 

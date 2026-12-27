@@ -6,7 +6,7 @@ use super::*;
 async fn interception_is_refused_as_unsupported_off_linux() {
     let file: OwnedFd = tempfile::tempfile().unwrap().into();
     let entered = enter(&file).unwrap_err();
-    let bound = listeners(&["127.0.0.1:0".parse().unwrap()], "tap0", 1).unwrap_err();
+    let bound = listeners(&["127.0.0.1:0".parse().unwrap()], "tap0", 1, false).unwrap_err();
     for refused in [entered, bound] {
         assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
     }

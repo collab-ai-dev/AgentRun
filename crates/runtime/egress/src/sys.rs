@@ -87,9 +87,15 @@ pub fn enter(_hub: &OwnedFd) -> io::Result<()> {
 /// Binds a TCP listener and a UDP socket at each of `addresses` in the calling thread's namespace,
 /// each marked with `mark` before it binds. Neither shares its address: a socket that an earlier
 /// admission left there is an error, and takes nothing of what the guest sends. Beside them, what
-/// takes the echo requests that come in by `interface`.
+/// takes the echo requests that come in by `interface`, and its router solicitations with
+/// `solicited`.
 #[cfg(target_os = "linux")]
-pub fn listeners(addresses: &[SocketAddr], interface: &str, mark: u32) -> io::Result<HubListeners> {
+pub fn listeners(
+    addresses: &[SocketAddr],
+    interface: &str,
+    mark: u32,
+    solicited: bool,
+) -> io::Result<HubListeners> {
     use socket2::{Domain, Protocol, Socket, Type};
 
     let mut listeners = HubListeners {
@@ -130,15 +136,16 @@ pub fn listeners(addresses: &[SocketAddr], interface: &str, mark: u32) -> io::Re
         udp.bind(&(*address).into())?;
         udp.set_nonblocking(true)?;
         listeners.udp.push(udp.into());
-        listeners.echo.push(echo_listener(address.ip(), interface)?);
+        let echo = echo_listener(address.ip(), interface, solicited)?;
+        listeners.echo.push(echo);
     }
     Ok(listeners)
 }
 
 /// The socket filter program that takes an echo request to any address but `listener`, whose own
-/// pings the hub answers.
+/// pings the hub answers, and a router solicitation with `solicited`.
 #[cfg(target_os = "linux")]
-fn echo_requests(listener: IpAddr) -> Vec<socket2::SockFilter> {
+fn echo_requests(listener: IpAddr, solicited: bool) -> Vec<socket2::SockFilter> {
     use socket2::SockFilter;
     const LOAD_BYTE: u16 = 0x30;
     const LOAD_BYTE_PAST_HEADER: u16 = 0x50;
@@ -164,8 +171,15 @@ fn echo_requests(listener: IpAddr) -> Vec<socket2::SockFilter> {
             let bits = u128::from(listener);
             let word = |at: u32| ((bits >> (96 - 32 * at)) & 0xffff_ffff) as u32;
             let load = |at: u32| step(LOAD_WORD, 0, 0, FROM_HEADER + 24 + 4 * at);
+            let solicitation = u32::from(crate::advert::SOLICITATION);
             vec![
                 step(LOAD_BYTE, 0, 0, 0),
+                step(
+                    JUMP_IF_EQUAL,
+                    if solicited { 9 } else { 10 },
+                    0,
+                    solicitation,
+                ),
                 step(JUMP_IF_EQUAL, 0, 9, 128),
                 load(0),
                 step(JUMP_IF_EQUAL, 0, 6, word(0)),
@@ -183,23 +197,32 @@ fn echo_requests(listener: IpAddr) -> Vec<socket2::SockFilter> {
 }
 
 /// A raw socket that takes the echo requests of the guest on `interface`, of the family of
-/// `listener`, with the destination it named. The kernel looks at the interface before it makes a
+/// `listener`, with the destination it named, and its router solicitations with `solicited`. The
+/// kernel looks at the interface before it makes a
 /// copy of a packet, so no guest's pings cost another's worker anything.
 #[cfg(target_os = "linux")]
-fn echo_listener(listener: IpAddr, interface: &str) -> io::Result<std::net::UdpSocket> {
+fn echo_listener(
+    listener: IpAddr,
+    interface: &str,
+    solicited: bool,
+) -> io::Result<std::net::UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let (domain, protocol) = match listener {
         IpAddr::V4(_) => (Domain::IPV4, Protocol::ICMPV4),
         IpAddr::V6(_) => (Domain::IPV6, Protocol::ICMPV6),
     };
     let socket = Socket::new(domain, Type::RAW, Some(protocol))?;
-    socket.attach_filter(&echo_requests(listener))?;
+    socket.attach_filter(&echo_requests(listener, solicited))?;
     socket.set_recv_buffer_size(PING_QUEUE_BYTES)?;
     socket.bind_device(Some(interface.as_bytes()))?;
     if listener.is_ipv6() {
         let destination = nix::sys::socket::sockopt::Ipv6RecvPacketInfo;
         nix::sys::socket::setsockopt(&socket, destination, &true)?;
         socket.set_recv_hoplimit_v6(true)?;
+        if solicited {
+            let index = nix::net::if_::if_nametoindex(interface)?;
+            socket.join_multicast_v6(&crate::advert::ALL_ROUTERS, index)?;
+        }
     }
     socket.set_nonblocking(true)?;
     // It took everything from its first moment to its filter and its interface.
@@ -214,6 +237,7 @@ pub fn listeners(
     _addresses: &[SocketAddr],
     _interface: &str,
     _mark: u32,
+    _solicited: bool,
 ) -> io::Result<HubListeners> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -687,6 +711,32 @@ pub fn icmp_socket(source: IpAddr, guest: IpAddr, mark: u32) -> io::Result<Owned
 /// An ICMP socket of the hub: only Linux has one.
 #[cfg(not(target_os = "linux"))]
 pub fn icmp_socket(_source: IpAddr, _guest: IpAddr, _mark: u32) -> io::Result<OwnedFd> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "interception needs Linux",
+    ))
+}
+
+/// Sends the router advertisement `message` out of `interface` of the calling thread's namespace, as
+/// from the gateway to every node of the link.
+#[cfg(target_os = "linux")]
+pub fn advertise(interface: &str, message: &[u8]) -> io::Result<()> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::IPV6, Type::RAW, Some(Protocol::ICMPV6))?;
+    socket.attach_filter(DROP_ALL)?;
+    socket.set_recv_buffer_size(0)?;
+    socket.set_ip_transparent_v6(true)?;
+    socket.bind_device(Some(interface.as_bytes()))?;
+    socket.set_multicast_hops_v6(u32::from(crate::advert::HOPS))?;
+    socket.set_multicast_loop_v6(false)?;
+    socket.bind(&SocketAddr::new(crate::advert::GATEWAY.into(), 0).into())?;
+    socket.set_nonblocking(true)?;
+    send_icmp(&socket.into(), message, crate::advert::ALL_NODES.into())
+}
+
+/// Sends a router advertisement: only Linux has the socket.
+#[cfg(not(target_os = "linux"))]
+pub fn advertise(_interface: &str, _message: &[u8]) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "interception needs Linux",

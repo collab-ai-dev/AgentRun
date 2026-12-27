@@ -24,3 +24,11 @@ fn sharing_the_processors_is_no_disturbance_and_waiting_in_turn_is() {
     assert_eq!(found[..2], [("apart", 1.0), ("in turn", 4.0)]);
     assert!(!found[2].1.le(&1e9));
 }
+
+#[test]
+fn a_long_step_is_not_told_short_by_the_steps_taken_after_the_end() {
+    let long = Duration::from_millis(2);
+    let time = Duration::from_millis(10);
+    let ns = repeat(2, time, |_| (), |()| std::thread::sleep(long));
+    assert!(ns >= long.as_nanos() as f64, "{ns} ns");
+}
