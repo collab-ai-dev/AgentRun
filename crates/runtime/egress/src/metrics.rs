@@ -1,6 +1,6 @@
 //! An egress worker's families. The worker registers [`METRICS`] in its registry.
 
-use agentrun_metrics::{Collection, Counter, Gauge, LabelSet};
+use agentrun_metrics::{Collection, Counter, Gauge, Histogram, LabelSet};
 
 /// How an audit record ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
@@ -113,6 +113,25 @@ pub struct FlowLabel {
     pub decision: FlowDecision,
 }
 
+/// What a guest asked the export server for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+pub enum Procedure {
+    Getattr,
+    Lookup,
+    Access,
+    Readlink,
+    Read,
+    Readdir,
+    Readdirplus,
+    /// A mount's calls, those about the file system as a whole, and those that are refused.
+    Other,
+}
+
+/// From an answer out of the page cache to one that waits for a slow disk.
+const EXPORT_EDGES: [f64; 12] = [
+    0.000_005, 0.000_01, 0.000_025, 0.000_05, 0.000_1, 0.000_25, 0.001, 0.005, 0.025, 0.1, 0.5, 1.0,
+];
+
 /// The worker's families.
 #[derive(Collection)]
 #[metrics(prefix = "agentrun_egress_")]
@@ -138,6 +157,13 @@ pub struct EgressMetrics {
     /// Images of an admission's export table that the node did not hand over: the files of their
     /// entries cannot be read.
     pub export_images_lost_total: Counter,
+    /// The time of each call to the export server, from the call whole to its reply ready, by
+    /// what it asked.
+    #[metric(buckets = EXPORT_EDGES)]
+    pub export_call_seconds: Histogram<12, Procedure, { Procedure::CARDINALITY }>,
+    /// The part of it that the call waited for a place to read.
+    #[metric(buckets = EXPORT_EDGES)]
+    pub export_wait_seconds: Histogram<12>,
     /// Admissions served.
     pub admissions: Gauge,
     /// Flows open.

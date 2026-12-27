@@ -190,6 +190,38 @@ fn a_stop_sends_every_write_then_forgets_the_session() {
     daemon.shutdown.cancel();
 }
 
+/// One process serves the volumes of every tenant of the node: the end of one is its own.
+#[test]
+fn a_stop_ends_its_own_session_and_the_others_serve_on() {
+    let s3 = FakeS3::start("vol", "AKNEIGHBOR");
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = run_daemon(dir.path());
+    let mut other = start_of(&s3, "prov-two");
+    other.store.prefix = "q/".into();
+    let start = |of| daemon.client.start(of, Duration::from_secs(10)).unwrap().0;
+    let (one, two) = (start(start_of(&s3, "prov-one")), start(other));
+    let mut writers = [one, two].map(Nfs::connect);
+    let files: Vec<_> = writers
+        .iter_mut()
+        .map(|nfs| {
+            let root = nfs.mount_root();
+            let file = nfs.create(&root, "a.txt").unwrap();
+            nfs.write(&file, 0, b"first").unwrap();
+            file
+        })
+        .collect();
+    assert_eq!(stop(&daemon.client, "prov-one").unwrap(), Stopped::Sent(1));
+    assert_eq!(s3.get("p/a.txt").unwrap(), b"first");
+    assert_eq!(s3.get("q/a.txt"), None, "the other's write waits its time");
+    // The connection of the other lives, and so does what it was not asked to send yet.
+    writers[1].write(&files[1], 5, b" and second").unwrap();
+    assert!(!probe(one, Duration::from_millis(500)));
+    assert!(probe(two, Duration::from_millis(500)));
+    assert_eq!(stop(&daemon.client, "prov-two").unwrap(), Stopped::Sent(1));
+    assert_eq!(s3.get("q/a.txt").unwrap(), b"first and second");
+    daemon.shutdown.cancel();
+}
+
 #[test]
 fn a_flush_sends_every_write_and_the_server_serves_on() {
     let s3 = FakeS3::start("vol", "AKFLUSH");

@@ -6,6 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
 use super::*;
 use crate::export::{Handle, Tree};
+use crate::metrics::Procedure;
 use crate::rpc::XdrOut;
 use crate::rpc::tests::call;
 use crate::support::sample_toolkit;
@@ -219,6 +220,20 @@ async fn guests_that_take_no_reply_hold_up_their_own_reads_alone() {
         sending.await.unwrap();
     }
     assert_eq!(service.reads.available_permits(), READS_PER_PROCESS);
+}
+
+#[test]
+fn a_call_is_timed_by_what_it_asks() {
+    let service = service();
+    let read = || METRICS.export_call_seconds.count_of(Procedure::Read);
+    let before = read();
+    // The largest call, less its marker.
+    assert!(
+        service
+            .answer(&key(), &reads(&service, 1..2)[4..])
+            .is_some()
+    );
+    assert!(read() > before);
 }
 
 /// Calls on the export port that ask for the start of the toolkit's large file.

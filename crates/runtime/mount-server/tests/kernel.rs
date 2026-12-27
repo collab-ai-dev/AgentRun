@@ -7,7 +7,7 @@
 //! store; a second server of the same store, as after a pause, serves them back.
 //!
 //! Needs Linux with an NFSv3 client in its kernel, and root. The options name everything that the
-//! kernel needs, so no `mount.nfs` is asked for. Skipped, saying why, where the user is not root.
+//! kernel needs, so no `mount.nfs` is asked for. Skipped, saying why, where one is missing.
 
 mod support;
 
@@ -40,19 +40,23 @@ fn ok(command: &str) -> String {
     text
 }
 
-// A guest's live mount: NFSv3 and MOUNT on the server's one port, hard, no locks or ACLs, a
-// superblock of its own, synchronous; cached or not as the node's rule says.
+// A guest's live mount as its agent makes it, cached or not as the node's rule says.
 #[cfg(target_os = "linux")]
-fn mount_options(port: u16, read_only: bool, cached: bool) -> String {
-    format!(
-        "vers=3,addr=127.0.0.1,proto=tcp,port={port},mountaddr=127.0.0.1,mountvers=3,mountproto=tcp,mountport={port},hard,nolock,noacl,nosharecache,nodev,nosuid,sync{}{}",
-        if read_only { ",ro" } else { "" },
-        if cached {
-            ",acregmin=3,acregmax=60,acdirmin=30,acdirmax=60,lookupcache=all,nocto"
-        } else {
-            ",noac,lookupcache=none"
-        }
-    )
+fn mount_options(port: u16, read_only: bool, cache: bool) -> String {
+    let mount = agentrun_guest_wire::operations::NfsMount {
+        name: "work".into(),
+        guest_path: "/work".into(),
+        server: "127.0.0.1".into(),
+        port: port.into(),
+        read_only,
+        cache,
+        cache_secs: None,
+        cache_lookups: None,
+    };
+    let options = agentrun_guest_wire::nfs::live_options(&mount);
+    let data = agentrun_guest_wire::nfs::nfs_data([127, 0, 0, 1].into(), port, &options);
+    let access = if read_only { "ro" } else { "rw" };
+    format!("{data},nodev,nosuid,sync,{access}")
 }
 
 #[cfg(target_os = "linux")]
@@ -70,6 +74,14 @@ fn the_kernel_client_writes_through_a_session_to_the_store_and_reads_it_back() {
 
     if !root() {
         eprintln!("skipped: mounting needs root");
+        return;
+    }
+    // Whoever runs the test loads the client (`modprobe nfsv3`): a test changes no host's kernel.
+    if !std::fs::read_to_string("/proc/filesystems")
+        .unwrap()
+        .contains("\tnfs\n")
+    {
+        eprintln!("skipped: this kernel has no NFS client");
         return;
     }
     let s3 = FakeS3::start("volume", "AKKERNEL");

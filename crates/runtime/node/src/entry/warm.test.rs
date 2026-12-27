@@ -1379,3 +1379,58 @@ fn stock_whose_take_died_with_its_mounts_acquired_is_not_kept() {
     let row = node.engine().core.store.row_any(&id).unwrap();
     assert!(row.is_none_or(|row| row.state == NodeState::Ended), "ended");
 }
+
+/// Whatever point of a take the node dies at, a server runs for the sandbox that runs, and none
+/// for stock or for one that ended.
+#[test]
+fn a_crash_at_every_point_of_a_take_leaves_no_server_without_its_sandbox() {
+    use std::sync::Arc;
+
+    use crate::kp::Crash;
+    use crate::testing::{FakeLiveProvider, live_mount, live_mounts_of, mounted};
+    let mut left = std::collections::BTreeSet::new();
+    let mut index = 0;
+    loop {
+        let dir = tempfile::tempdir().unwrap();
+        let provider: Arc<FakeLiveProvider> = Arc::default();
+        let adapter = live_mounts_of(dir.path(), 4, Arc::clone(&provider));
+        let mut node = FakeNode::with_mounts(TemplateHooks::default(), adapter.clone() as _);
+        let id = build(&node);
+        let mut seen = 0;
+        hook::arm(move |_, _| {
+            seen += 1;
+            seen == index + 1
+        });
+        let options = mounted(vec![live_mount("data", "/data", "vol-a")]);
+        let take = || node.engine().take_with(take(KEY), options);
+        let outcome = catch_unwind(AssertUnwindSafe(take));
+        hook::disarm();
+        let Err(payload) = outcome else {
+            break;
+        };
+        assert!(payload.downcast_ref::<Crash>().is_some());
+        node.crash();
+        node.boot();
+        let label = format!("died at point {index}");
+        let engine = node.engine();
+        let live: Vec<_> = engine.live_vms().into_iter().map(|(id, ..)| id).collect();
+        adapter
+            .plane()
+            .reconcile(&|sandbox| live.contains(sandbox))
+            .unwrap();
+        engine.run_chores();
+        let state = engine.get(id).ok().map(|row| row.state());
+        let count = usize::from(state == Some(NodeState::Running));
+        let ledger = adapter.plane().ledger();
+        assert_eq!(
+            ledger.attachments().unwrap().len(),
+            count,
+            "{label}: {state:?}"
+        );
+        assert_eq!(ledger.sessions().unwrap().len(), count, "{label}");
+        assert_eq!(provider.serving.lock().len(), count, "{label}");
+        left.insert(format!("{state:?}"));
+        index += 1;
+    }
+    assert!(index > 3 && left.len() > 1, "{index} points: {left:?}");
+}

@@ -68,6 +68,7 @@ suites=(
     "agentrun-vmm-cloud-hypervisor|--test resize_proof|real::"
     "agentrun-egress|--test interception|"
     "agentrun-egress|--test export_nfs|"
+    "agentrun-mount-server|--test kernel|"
     "agentrun-dp-ingress|--test vanished|"
     "agentrun-image-builder|--lib|kernel"
     "agentrun-image-builder|--lib|an_image_of_a_recipe_passes_fsck_and_mounts"

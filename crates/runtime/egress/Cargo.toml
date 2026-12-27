@@ -39,6 +39,7 @@ nix.workspace = true
 socket2.workspace = true
 
 [dev-dependencies]
+agentrun-guest-wire.workspace = true
 agentrun-image-builder.workspace = true
 prost.workspace = true
 proptest.workspace = true

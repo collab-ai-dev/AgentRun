@@ -274,6 +274,38 @@ fn sandboxes_share_a_session_only_where_their_identities_are_equal() {
     assert_eq!(fixture.live.running(), 0);
 }
 
+/// Two sandboxes that come at once for one shared volume: a server for each would be two caches
+/// of one prefix, and one of them would lose its writes.
+#[test]
+fn two_first_users_of_a_session_start_one_server() {
+    let fixture = Fixture::new(firecracker(), 8);
+    let shared = [live("data", "/data", "v", MountAccess::SharedWrite)];
+    // The first acquire answers once the test counts itself in, when the second is on its way.
+    fixture.live.together.store(2, Ordering::SeqCst);
+    let ports: Vec<u16> = std::thread::scope(|scope| {
+        let (fixture, shared) = (&fixture, &shared);
+        let start = |who| scope.spawn(move || create(fixture, who, shared).unwrap());
+        let one = start(sandbox());
+        while fixture.live.acquires.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let two = start(sibling());
+        std::thread::sleep(Duration::from_millis(50));
+        fixture.live.together.store(1, Ordering::SeqCst);
+        assert!(fixture.live.wait_for_the_others());
+        [one, two]
+            .map(|start| start.join().unwrap().forwards[0].server_port)
+            .to_vec()
+    });
+    assert_eq!(ports[0], ports[1]);
+    assert_eq!(fixture.live.acquires.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.live.running(), 1);
+    fixture.plane.teardown(sandbox()).unwrap();
+    assert_eq!(fixture.live.running(), 1, "the other one uses it");
+    fixture.plane.teardown(sibling()).unwrap();
+    assert_eq!(fixture.live.running(), 0);
+}
+
 #[test]
 fn a_replay_builds_nothing() {
     let fixture = Fixture::new(firecracker(), 4);
@@ -734,6 +766,11 @@ fn an_unwritable_ledger_fails_the_flow() {
 #[test]
 fn many_mounts_are_acquired_at_once_within_the_workers() {
     let fixture = Fixture::new(firecracker(), 64);
+    // One after another would never end.
+    fixture
+        .live
+        .together
+        .store(ACQUIRE_PARALLELISM, Ordering::SeqCst);
     let mounts: Vec<Declaration> = (0..20)
         .map(|i| {
             live(

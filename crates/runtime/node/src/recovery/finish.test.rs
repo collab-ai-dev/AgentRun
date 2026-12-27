@@ -91,6 +91,60 @@ fn resuming(points: &[Point]) -> usize {
         .unwrap()
 }
 
+/// A sandbox that ended while the node was down or in the middle of its create holds no server,
+/// and one that runs holds its own: whatever point of a create the node dies at.
+#[test]
+fn a_crash_at_every_point_of_a_create_leaves_no_server_without_its_sandbox() {
+    let options = || crate::StartOptions {
+        network: networked(DIGEST).network,
+        ..mounted(vec![live_mount("data", "/data", "vol-a")])
+    };
+    let mut left = std::collections::BTreeSet::new();
+    let mut index = 0;
+    loop {
+        let dir = tempfile::tempdir().unwrap();
+        let provider: Arc<FakeLiveProvider> = Arc::default();
+        let adapter = live_mounts_of(dir.path(), 4, Arc::clone(&provider));
+        let mut node = FakeNode::with_mounts(TemplateHooks::default(), adapter.clone() as _);
+        let id = sandbox();
+        let mut seen = 0;
+        hook::arm(move |_, _| {
+            seen += 1;
+            seen == index + 1
+        });
+        let request = node.boot_request(id);
+        let create = || node.engine().create_with_options(request, options());
+        let outcome = catch_unwind(AssertUnwindSafe(create));
+        hook::disarm();
+        let Err(payload) = outcome else {
+            break;
+        };
+        assert!(payload.downcast_ref::<Crash>().is_some());
+        node.crash();
+        node.boot();
+        let label = format!("died at point {index}");
+        // As the daemon does at its start, with what the engine found.
+        let engine = node.engine();
+        let live: Vec<SandboxId> = engine.live_vms().into_iter().map(|(id, ..)| id).collect();
+        adapter
+            .plane()
+            .reconcile(&|sandbox| live.contains(sandbox))
+            .unwrap();
+        engine.run_chores();
+        let state = engine.get(id).ok().map(|row| row.state());
+        let runs = state == Some(NodeState::Running);
+        assert_eq!(live.contains(&id), runs, "{label}: {state:?}");
+        let ledger = adapter.plane().ledger();
+        let count = usize::from(runs);
+        assert_eq!(ledger.attachments().unwrap().len(), count, "{label}");
+        assert_eq!(ledger.sessions().unwrap().len(), count, "{label}");
+        assert_eq!(provider.serving.lock().len(), count, "{label}");
+        left.insert(format!("{state:?}"));
+        index += 1;
+    }
+    assert!(index > 5 && left.len() > 1, "{index} points: {left:?}");
+}
+
 /// Whatever point the node dies at, the sandbox it calls running has its volume, from the
 /// servers of the process that says so.
 #[test]

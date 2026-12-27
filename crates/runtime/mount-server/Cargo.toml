@@ -29,6 +29,7 @@ tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 
 [dev-dependencies]
+agentrun-guest-wire.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 

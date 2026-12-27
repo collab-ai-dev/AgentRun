@@ -16,7 +16,7 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -26,7 +26,8 @@ use tokio_util::sync::CancellationToken;
 use crate::admission::AdmissionKey;
 use crate::export::ExportTables;
 use crate::images::TableImages;
-use crate::nfs::ExportServer;
+use crate::metrics::METRICS;
+use crate::nfs::{ExportServer, procedure_of};
 use crate::relay::{Broken, Moved};
 use crate::rpc::{RecordReader, denied, parse_call};
 
@@ -80,10 +81,19 @@ impl ExportService {
     /// Answers one call record of the admission `key`: the record-marked reply, or none for a
     /// record that names no call.
     pub fn answer(&self, key: &AdmissionKey, record: &[u8]) -> Option<Vec<u8>> {
+        self.answer_since(key, record, Instant::now())
+    }
+
+    /// [`ExportService::answer`] of a call that came at `asked`.
+    fn answer_since(&self, key: &AdmissionKey, record: &[u8], asked: Instant) -> Option<Vec<u8>> {
         match parse_call(record) {
             Ok(call) => {
                 let table = self.read().table(key);
-                Some(ExportServer::new(&table, &TableImages::new(&table)).dispatch(&call))
+                let images = TableImages::new(&table);
+                let reply = ExportServer::new(&table, &images).dispatch(&call);
+                let series = METRICS.export_call_seconds.with(procedure_of(&call));
+                series.observe_duration(asked.elapsed());
+                Some(reply)
             }
             Err(refusal) => denied(refusal),
         }
@@ -163,6 +173,7 @@ impl ExportConnection {
     where
         W: AsyncWrite + Unpin,
     {
+        let asked = Instant::now();
         // The execution's place first: one that waits for its own guest holds none of the
         // process's.
         let (Ok(execution), Ok(process)) = (
@@ -171,9 +182,12 @@ impl ExportConnection {
         ) else {
             return Err(Broken::Reset);
         };
+        METRICS
+            .export_wait_seconds
+            .observe_duration(asked.elapsed());
         let (service, key) = (Arc::clone(&self.service), self.key.clone());
         let answered = tokio::task::spawn_blocking(move || {
-            let reply = service.answer(&key, &record);
+            let reply = service.answer_since(&key, &record, asked);
             // The process's place is the read's, which goes on where the connection is dropped;
             // the execution's is the reply's.
             drop(process);

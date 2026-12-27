@@ -139,7 +139,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_error::BoxError;
 use agentrun_vmm_ir::CapabilityMatrix;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use crate::credential::Credentials;
 use crate::declaration::ScratchFs as Fs;
@@ -197,6 +197,10 @@ pub(crate) struct FakeLive {
     pub(crate) owes: Mutex<Map<MountSessionId, u64>>,
     /// The calls of release, whatever they answered.
     pub(crate) release_calls: AtomicUsize,
+    /// No acquire answers before this many are inside it at once.
+    pub(crate) together: AtomicUsize,
+    inside: Mutex<usize>,
+    arrived: Condvar,
 }
 
 impl Default for FakeLive {
@@ -217,6 +221,9 @@ impl Default for FakeLive {
             refuse_credential: Mutex::new(false),
             owes: Mutex::new(Map::new()),
             release_calls: AtomicUsize::new(0),
+            together: AtomicUsize::new(1),
+            inside: Mutex::new(0),
+            arrived: Condvar::new(),
         }
     }
 }
@@ -224,6 +231,20 @@ impl Default for FakeLive {
 impl FakeLive {
     fn port(&self) -> u16 {
         self.next_port.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// Waits until as many acquires are inside as have to be: `false` where they did not come.
+    pub(crate) fn wait_for_the_others(&self) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut inside = self.inside.lock();
+        *inside += 1;
+        self.arrived.notify_all();
+        while *inside < self.together.load(Ordering::SeqCst) {
+            if self.arrived.wait_until(&mut inside, deadline).timed_out() {
+                return false;
+            }
+        }
+        true
     }
 
     pub(crate) fn running(&self) -> usize {
@@ -236,6 +257,9 @@ impl Provider for FakeLive {
         self.acquires.fetch_add(1, Ordering::SeqCst);
         if let Some(credential) = request.credential {
             self.credentials.lock().push(credential.expose().to_vec());
+        }
+        if !self.wait_for_the_others() {
+            return Err(fake_error("the other acquires never came".to_string()));
         }
         let id = request.session.id.clone();
         if let Some((message, applied)) = self.fail_next.lock().take() {

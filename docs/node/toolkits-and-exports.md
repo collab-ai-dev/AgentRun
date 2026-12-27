@@ -50,15 +50,16 @@ objects of at most 256 KiB are read 8 at once, a larger one alone as it is writt
 
 3. It starts `agentrund toolkit-build` with the bytes as they were fetched as standard input and no key, in a work
 directory it gives to the account `agentrun-build`. The child confines itself as a layer's encoder does
-([artifacts/template-images.md](../artifacts/template-images.md#the-layer-encoder)), with a heap of 512 MiB, before it reads
-its input; then it unpacks the archive (the control process opens none; a gzipped one is read to its last member) and
-filters the entries into one tar stream: it refuses an absolute path, a `..` component, a whiteout's name anywhere in a path, a device node, a FIFO, a hard
-link to a name not written before it, a path two entries name, an entry below a name that is no directory, a name that
-is not UTF-8, longer than 4,095 bytes or with a component longer than 255, and an archive that stops without its end
-mark, for a cut one reads as a shorter one. It makes each unnamed parent 0755, which an entry after it may still name,
-clears setuid and setgid, writes the publication's owner, and stops at the bounds. The child is ended at the build's
-deadline. An attempt has a directory of its own, `<artifact_root>/toolkits/.builds/<operation>.<attempt>`; what a
-killed control process left of builds and fetches goes when the next one starts.
+([artifacts/template-images.md](../artifacts/template-images.md#the-layer-encoder)), with a heap of 512 MiB, before it
+reads its input; then it unpacks the archive (the control process opens none; a gzipped one is read to its last member)
+and filters the entries into one tar stream: it refuses an absolute path, a `..` component, a whiteout's name anywhere
+in a path, a device node, a FIFO, a hard link to a name not written before it, a path two entries name, an entry below a
+name that is no directory, a name that is not UTF-8, longer than 4,095 bytes or with a component longer than 255, and an
+archive that stops without its end mark, for a cut one reads as a shorter one. It makes each unnamed parent 0755, which
+an entry after it may still name, clears setuid and setgid, writes the publication's owner, and stops at the bounds. The
+child is ended at the build's deadline. An attempt has a directory of its own,
+`<artifact_root>/toolkits/.builds/<operation>.<attempt>`; what a killed control process left of builds and fetches goes
+when the next one starts.
 
 4. The child writes the EROFS image of the stream itself: blocks of 4,096 bytes, no inline data, all times of the image
 0, and as its UUID the UUIDv5 of the operation's UUID bytes in the OID namespace, so a build again makes the same bytes;

@@ -254,3 +254,171 @@ fn the_restore_hook_runs_once_the_guest_has_its_volumes() {
         .unwrap();
     assert_eq!(mounts_at_hook(), [(HookPoint::AfterRestore, 3)]);
 }
+
+/// Each step of a sandbox's life with a live mount, in the order in which the guest, the network,
+/// the VMM and the mount's server saw them. A swap of two of them loses a write or shows an
+/// application an empty directory.
+#[test]
+fn the_steps_of_guest_network_and_servers_keep_their_order() {
+    use agentrun_mounts::LiveFsCapture::{DetachOnPause, RemountOnResume};
+    const SERVED: [&str; 3] = ["network: admit", "network: served", "guest: mount"];
+    const CUT: [&str; 2] = ["network: retire", "network: close"];
+    let probe = serde_json::json!({"kind": "exec", "argv": ["/bin/true"]});
+    let server = serde_json::json!({
+        "argv": ["server"],
+        "readiness": {"probe": probe, "period_ms": 100, "timeout_secs": 5},
+    });
+    for (capture, first) in [
+        // A shared mapping's pages go to the server before the network closes.
+        (RemountOnResume, "guest: hold"),
+        (DetachOnPause, "guest: unmount"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(FakeLiveProvider::default());
+        let adapter = live_mounts_of(dir.path(), 4, Arc::clone(&provider));
+        let node = FakeNode::local_with_mounts(adapter as _);
+        let journal = node.host.journal.clone();
+        provider.journal.set(journal.clone()).unwrap();
+        let id = sandbox();
+        let mut options = crate::StartOptions {
+            network: networked(DIGEST).network,
+            start: Some(server.clone()),
+            ..mounted(vec![live_mount("data", "/data", "vol-a")])
+        };
+        options.mounts.live_fs = Some(capture);
+        let engine = node.engine();
+        engine
+            .create_with_options(node.boot_request(id), options)
+            .unwrap();
+        let booted = |start: [&'static str; 2]| [&start[..], &SERVED, &["guest: launch"]].concat();
+        assert_eq!(journal.take(), booted(["server: start", "create"]));
+
+        let request = crate::SnapshotRequest {
+            mutation: mutation(),
+            hook_timeout_ms: None,
+        };
+        engine.snapshot(id, request).unwrap();
+        let around = ["network: served", "guest: mount again"];
+        assert_eq!(
+            journal.take(),
+            [&["guest: unmount", "snapshot"][..], &around].concat()
+        );
+
+        engine.pause(id, pause(false)).unwrap();
+        let captured = |by: &[&'static str]| [&[first], &CUT[..], by, &["server: stop"]].concat();
+        assert_eq!(journal.take(), captured(&["checkpoint"]));
+        engine.resume(id, mutation()).unwrap();
+        let restored = ["restore", "resume_restored", "server: start"];
+        assert_eq!(journal.take(), [&restored[..], &SERVED].concat());
+
+        // The disks alone: the guest boots again, and its application starts last.
+        engine.pause(id, pause(true)).unwrap();
+        assert_eq!(journal.take(), captured(&["end_keeping_disks", "kill"]));
+        engine.resume(id, mutation()).unwrap();
+        assert_eq!(journal.take(), booted(["create", "server: start"]));
+
+        engine.kill(id, mutation()).unwrap();
+        assert_eq!(
+            journal.take(),
+            ["network: close", "kill", "network: retire", "server: stop"]
+        );
+    }
+}
+
+/// Whichever step of a create fails, the answer says that nothing was applied, and the mount's
+/// row, its session, its server and its place at the provider are gone.
+#[test]
+fn a_create_that_fails_at_any_step_keeps_nothing_of_its_live_mount() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(FakeLiveProvider::default());
+    let adapter = live_mounts_of(dir.path(), 1, Arc::clone(&provider));
+    let node = FakeNode::with_mounts(TemplateHooks::default(), adapter.clone() as _);
+    let probe = serde_json::json!({"kind": "exec", "argv": ["/bin/true"]});
+    let server = serde_json::json!({
+        "argv": ["server"],
+        "readiness": {"probe": probe, "period_ms": 100, "timeout_secs": 5},
+    });
+    let options = crate::StartOptions {
+        network: networked(DIGEST).network,
+        start: Some(server),
+        ..mounted(vec![live_mount("data", "/data", "vol-a")])
+    };
+    let network = &node.network;
+    let guest =
+        |change: &dyn Fn(&mut crate::testing::Script)| change(&mut node.guest.script.lock());
+    type Break<'a> = &'a dyn Fn(SandboxId);
+    let cases: [(&str, Break<'_>, Break<'_>); 8] = [
+        (
+            "the provider fails",
+            &|_| provider.failures.lock().push_back(host_failure("no store")),
+            &|_| {},
+        ),
+        (
+            "the VM does not start",
+            &|_| {
+                node.host
+                    .inject(FakeFault::CreateFails(Disposition::NotApplied))
+            },
+            &|_| {},
+        ),
+        (
+            "the network is not handed over",
+            &|_| network.refuse_hand_over.store(true, SeqCst),
+            &|_| network.refuse_hand_over.store(false, SeqCst),
+        ),
+        (
+            "the network is refused",
+            &|_| network.refuse_admit.store(true, SeqCst),
+            &|_| network.refuse_admit.store(false, SeqCst),
+        ),
+        (
+            "the worker does not serve",
+            &|_| *network.unserved.lock() = Some("the group is full".to_owned()),
+            &|_| *network.unserved.lock() = None,
+        ),
+        (
+            "the guest never answers",
+            &|_| node.host.inject(FakeFault::GuestSilent),
+            &|_| {},
+        ),
+        (
+            "the guest does not mount",
+            &|id| guest(&|script| script.fail_mounts.extend([(id, 1)])),
+            &|_| {},
+        ),
+        (
+            "the application is never ready",
+            &|_| guest(&|script| script.never_ready.push("server".to_owned())),
+            &|_| guest(&|script| script.never_ready.clear()),
+        ),
+    ];
+    for (what, break_it, mend) in cases {
+        let id = sandbox();
+        break_it(id);
+        let create = || {
+            let mut request = node.boot_request(id);
+            request.budget = std::time::Duration::from_secs(1);
+            node.engine().create_with_options(request, options.clone())
+        };
+        let error = create().expect_err(what);
+        assert_eq!(
+            error.disposition(),
+            Disposition::NotApplied,
+            "{what}: {error}"
+        );
+        assert!(node.host.live_of(id).is_empty(), "{what}");
+        let ledger = adapter.plane().ledger();
+        assert!(ledger.attachments().unwrap().is_empty(), "{what}");
+        assert!(ledger.sessions().unwrap().is_empty(), "{what}");
+        assert!(provider.serving.lock().is_empty(), "{what}");
+        assert!(!adapter.plane().room().holds(&id), "{what}");
+        mend(id);
+    }
+    let id = sandbox();
+    let request = node.boot_request(id);
+    node.engine()
+        .create_with_options(request, options.clone())
+        .unwrap();
+    assert_eq!(provider.serving.lock().len(), 1);
+}

@@ -5,6 +5,7 @@
 //! verifier is always 0.
 
 use crate::export::{ExportEntry, ExportTable, HANDLE_BYTES, Handle, Tree};
+use crate::metrics::Procedure;
 use crate::rpc::{AUTH_SYS, Accept, AuthSys, Call, Xdr, XdrOut, accepted};
 
 /// The MOUNT program.
@@ -21,6 +22,20 @@ pub const MAX_NAME: usize = 255;
 pub const MAX_HANDLE_WIRE: usize = 64;
 /// The largest READ.
 pub const MAX_READ: u32 = 1 << 20;
+
+/// What `call` asks, as the metrics name it.
+pub(crate) fn procedure_of(call: &Call<'_>) -> Procedure {
+    match (call.program, call.procedure) {
+        (NFS_PROGRAM, GETATTR) => Procedure::Getattr,
+        (NFS_PROGRAM, LOOKUP) => Procedure::Lookup,
+        (NFS_PROGRAM, ACCESS) => Procedure::Access,
+        (NFS_PROGRAM, READLINK) => Procedure::Readlink,
+        (NFS_PROGRAM, READ) => Procedure::Read,
+        (NFS_PROGRAM, READDIR) => Procedure::Readdir,
+        (NFS_PROGRAM, READDIRPLUS) => Procedure::Readdirplus,
+        _ => Procedure::Other,
+    }
+}
 
 /// An NFSv3 status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
