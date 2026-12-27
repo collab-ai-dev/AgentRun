@@ -155,3 +155,88 @@ fn a_listener_goes_first_and_one_that_takes_no_mark_fails_the_step() {
     assert_eq!(sockets.restore(&tag).unwrap(), 0);
     assert_eq!(last_of(one), Some((one, 1)));
 }
+
+/// The end of a flow's connections: Linux counts what a peer did not acknowledge.
+#[cfg(target_os = "linux")]
+mod ends {
+    use std::time::{Duration, Instant};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    use super::*;
+    use crate::relay::tests::pair;
+
+    const LONG: Duration = Duration::from_secs(30);
+
+    /// A flow whose guest was sent `length` bytes that it did not read, its own streams let go.
+    async fn sent(sockets: &Arc<LiveSockets>, length: usize) -> (LiveFlowGuard, TcpStream) {
+        let (mut client, guest) = pair().await;
+        let flow = sockets.register(crate::sys::descriptor_of(&client), CancellationToken::new());
+        // As much as the two queues take, where that is less.
+        let sent = vec![9; length];
+        let written = client.write_all(&sent);
+        let _ = tokio::time::timeout(Duration::from_millis(300), written).await;
+        (flow, guest)
+    }
+
+    #[tokio::test]
+    async fn a_flow_ends_once_a_slow_reader_has_all() {
+        let sockets = LiveSockets::new();
+        let (flow, mut guest) = sent(&sockets, 8 << 20).await;
+        let ending = tokio::spawn(flow.close(true, LONG));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(sockets.len(), 1, "its bytes wait for the guest");
+        let mut got = Vec::new();
+        guest.read_to_end(&mut got).await.unwrap();
+        assert!(got.len() > 1 << 16);
+        ending.await.unwrap();
+        assert!(sockets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_flow_whose_peer_takes_nothing_ends_with_a_reset() {
+        let sockets = LiveSockets::new();
+        let (flow, mut guest) = sent(&sockets, 8 << 20).await;
+        let began = Instant::now();
+        let still = Duration::from_millis(400);
+        flow.close(true, still).await;
+        assert!(began.elapsed() >= still && began.elapsed() < LONG / 2);
+        assert!(sockets.is_empty());
+        let mut got = Vec::new();
+        assert!(guest.read_to_end(&mut got).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_broken_flow_gives_what_it_has_and_then_a_reset() {
+        let sockets = LiveSockets::new();
+        let (flow, mut guest) = sent(&sockets, 5_000).await;
+        flow.close(false, LONG).await;
+        let mut got = vec![0; 5_000];
+        guest.read_exact(&mut got).await.unwrap();
+        assert!(guest.read(&mut got).await.is_err(), "no clean end");
+    }
+
+    #[tokio::test]
+    async fn a_cut_flow_waits_for_nobody() {
+        let sockets = LiveSockets::new();
+        let (flow, _guest) = sent(&sockets, 8 << 20).await;
+        flow.cut().cancel();
+        let began = Instant::now();
+        flow.close(true, LONG).await;
+        assert!(began.elapsed() < Duration::from_secs(1));
+        assert!(sockets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_flow_that_is_over_ends_at_once() {
+        let sockets = LiveSockets::new();
+        let (flow, mut guest) = sent(&sockets, 0).await;
+        let ending = tokio::spawn(flow.close(true, LONG));
+        assert_eq!(guest.read(&mut [0; 1]).await.unwrap(), 0);
+        tokio::time::timeout(Duration::from_secs(1), ending)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}

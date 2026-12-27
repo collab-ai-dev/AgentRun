@@ -1,0 +1,402 @@
+//! The inspected HTTP/1 connection of a guest: each request judged by its host, and sent on over
+//! an upstream connection that is kept between them.
+//!
+//! - The guest's connection waits [`HEAD_WITHIN`] for the head of a request, from its start or from
+//!   the end of the last answer: past it a head that never ends and a connection that nobody uses
+//!   give their places back.
+//! - A denied request is answered at once, whether or not the connect that its flow began with has
+//!   an answer. Where that connect fails, the request that needs it gets one `502`.
+//! - A kept upstream connection may end as a request goes out on it. A request that was not
+//!   written is sent again over a new one, and so is one that was, where its method may be repeated
+//!   and it has no body; no request is sent three times.
+//! - A server may answer before it has read the request's body. The library reads the guest's next
+//!   request only past that body, so an upstream connection that does not take the rest within
+//!   [`UNREAD`] ends, and the guest's ends with it, once its answer is whole.
+
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use agentrun_network_policy::Audit;
+use bytes::Bytes;
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::BodyExt;
+use http_body_util::combinators::BoxBody;
+use hyper::body::Incoming;
+use hyper::client::conn::http1::SendRequest;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use parking_lot::Mutex;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::Notify;
+use tokio::time::Instant;
+use tokio_util::task::AbortOnDropHandle;
+
+use crate::cache::DnsTransport;
+use crate::flow::{Connecting, FlowContext, FlowEnd, Prefixed, Upstream};
+use crate::http1::{self, RequestHost};
+use crate::judge::Denial;
+use crate::metrics::FlowKind;
+
+/// The most bytes the HTTP library buffers on each side of a connection, and so the longest head of
+/// a request: with it a connection whose two ends read nothing stays within its two places.
+pub const HTTP_BUFFER_BYTES: usize = 32 * 1024;
+
+/// How long the head of a request may take: also how long a connection stays that nobody uses.
+pub const HEAD_WITHIN: Duration = Duration::from_secs(60);
+
+/// How long a kept upstream connection may be unused before the next request takes a new one:
+/// shorter than the usual limits of servers, which end it at that moment.
+const KEPT: Duration = Duration::from_secs(4);
+
+/// How long an upstream connection has to take what is left of a request's body once its answer has
+/// ended, or once another request waits for it.
+const UNREAD: Duration = Duration::from_secs(1);
+
+/// How often a guest's connection is looked at: the library does not read it, and so does not see
+/// its reset, while the request before waits for its server.
+const LOOK_EVERY: Duration = Duration::from_secs(5);
+
+type Body = BoxBody<Bytes, hyper::Error>;
+
+/// The upstream side of a guest's connection.
+struct Kept<S> {
+    /// The connect the flow began with, until a request needs it.
+    early: Option<Connecting<S>>,
+    sender: Option<SendRequest<Body>>,
+}
+
+/// What of a guest's connection is seen beside its present request.
+#[derive(Default)]
+struct Exchange {
+    /// The task that carries the upstream connection. It ends with the guest's connection, whatever
+    /// the upstream does: a server that stops reading would keep it, its socket and its buffers,
+    /// while the flow's places are free again.
+    driver: Mutex<Option<AbortOnDropHandle<Result<(), hyper::Error>>>>,
+    /// Whether the body of the last request that went upstream is still to be read.
+    unread: Mutex<Arc<AtomicBool>>,
+    /// When the last answer ended.
+    ended: Mutex<Option<Instant>>,
+    answered: Notify,
+}
+
+impl Exchange {
+    /// Ends each upstream connection that does not take the rest of a request whose answer ended.
+    async fn end_unread(&self) {
+        loop {
+            self.answered.notified().await;
+            let unread = Arc::clone(&self.unread.lock());
+            if unread.load(Ordering::Acquire) {
+                tokio::time::sleep(UNREAD).await;
+                if unread.load(Ordering::Acquire) {
+                    self.driver.lock().take();
+                }
+            }
+        }
+    }
+}
+
+/// The body of a request, its trailers discarded.
+struct Upload {
+    body: Incoming,
+    unread: Arc<AtomicBool>,
+}
+
+impl hyper::body::Body for Upload {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, hyper::Error>>> {
+        loop {
+            match Pin::new(&mut self.body).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) if !frame.is_data() => continue,
+                Poll::Ready(Some(Ok(frame))) => return Poll::Ready(Some(Ok(frame))),
+                Poll::Ready(ended) => {
+                    self.unread.store(false, Ordering::Release);
+                    return Poll::Ready(ended);
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        self.unread.store(false, Ordering::Release);
+    }
+}
+
+/// The body of an answer: its end is told, and whether it broke off.
+struct Answer {
+    body: Incoming,
+    exchange: Arc<Exchange>,
+    broken: Arc<AtomicBool>,
+}
+
+impl hyper::body::Body for Answer {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, hyper::Error>>> {
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        if matches!(frame, Poll::Ready(Some(Err(_)))) {
+            self.broken.store(true, Ordering::Relaxed);
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        *self.exchange.ended.lock() = Some(Instant::now());
+        self.exchange.answered.notify_one();
+    }
+}
+
+impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
+    /// Serves a connection recognized as HTTP, whose first bytes are `prefix`, to its end.
+    pub(crate) async fn http<C>(
+        &self,
+        client: C,
+        prefix: Vec<u8>,
+        early: Option<Connecting<U::Stream>>,
+    ) -> FlowEnd
+    where
+        C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        // The library's buffers of both sides beside the sockets': twice what a place stands for.
+        let _second = match self.admission.budget.flows.take() {
+            Ok(permit) => permit,
+            Err(refusal) => return self.limited(FlowKind::Http, refusal),
+        };
+        let exchange = Arc::new(Exchange::default());
+        let kept = tokio::sync::Mutex::new(Kept {
+            early,
+            sender: None,
+        });
+        let service = hyper::service::service_fn(|request: Request<Incoming>| async {
+            let mut kept = kept.lock().await;
+            let answer = self.request(request, &mut kept, &exchange).await;
+            Ok::<_, std::convert::Infallible>(answer)
+        });
+        let serving = hyper::server::conn::http1::Builder::new()
+            .half_close(true)
+            .timer(TokioTimer::new())
+            .header_read_timeout(HEAD_WITHIN)
+            .max_buf_size(HTTP_BUFFER_BYTES)
+            .serve_connection(TokioIo::new(Prefixed::new(prefix, client)), service);
+        tokio::select! {
+            _ = serving => {}
+            () = exchange.end_unread() => {}
+            () = self.guest_is_gone() => self.course.broken.store(true, Ordering::Relaxed),
+        }
+        FlowEnd::Http
+    }
+
+    /// Waits until the guest's connection was reset.
+    async fn guest_is_gone(&self) {
+        let Some(live) = &self.live else {
+            return std::future::pending().await;
+        };
+        while !live.guest_is_gone() {
+            tokio::time::sleep(LOOK_EVERY).await;
+        }
+    }
+
+    async fn request(
+        &self,
+        request: Request<Incoming>,
+        kept: &mut Kept<U::Stream>,
+        exchange: &Arc<Exchange>,
+    ) -> Response<Body> {
+        let (mut head, body) = request.into_parts();
+        let claim =
+            match http1::check_request(&head.method, &head.uri, head.version, &mut head.headers) {
+                Ok(claim) => claim,
+                Err(refusal) => {
+                    self.refused(FlowKind::Http, Denial::Protocol(refusal.as_str()));
+                    return answer(StatusCode::BAD_REQUEST, refusal.as_str());
+                }
+            };
+        let resolved = match &claim.host {
+            RequestHost::Name(name) => self.resolve(name.as_str()).await,
+            RequestHost::Address(_) => Vec::new(),
+        };
+        // The name a request's record carries is its normalized host; an address literal is
+        // the record's address and no name.
+        let host = match &claim.host {
+            RequestHost::Name(name) => Some(name.as_str().to_owned()),
+            RequestHost::Address(_) => None,
+        };
+        let (method, path) = (head.method.to_string(), head.uri.path().to_owned());
+        if let Err(denial) = self.judge().http(&claim, self.original, &resolved) {
+            self.refused_of(FlowKind::Http, denial, |record| {
+                record.name = host;
+                record.method = Some(method);
+                record.path = Some(path);
+            });
+            return answer(StatusCode::FORBIDDEN, denial.as_str());
+        }
+        let full = self.judge().policy.audit() == Audit::Full;
+        let names: Option<Vec<String>> = full.then(|| {
+            head.headers
+                .keys()
+                .map(|name| name.as_str().to_owned())
+                .collect()
+        });
+        self.allowed(FlowKind::Http, |record| {
+            record.name = host;
+            record.method = Some(method);
+            record.path = Some(path);
+            record.headers = names;
+        });
+        head.uri = match claim.target.parse() {
+            Ok(uri) => uri,
+            Err(_) => return answer(StatusCode::BAD_REQUEST, "http_target"),
+        };
+        let unread = Arc::new(AtomicBool::new(!hyper::body::Body::is_end_stream(&body)));
+        // A request without a body whose method changes nothing, or the same thing once more.
+        let mut repeat = (!unread.load(Ordering::Acquire) && may_repeat(&head.method))
+            .then(|| (head.clone(), empty()));
+        *exchange.unread.lock() = Arc::clone(&unread);
+        let mut outbound = Request::from_parts(head, Upload { body, unread }.boxed());
+        let failed = loop {
+            let was_kept = match self.upstream_of(kept, exchange).await {
+                Ok(was_kept) => was_kept,
+                Err(_) => break "upstream_unreachable",
+            };
+            let Some(sender) = kept.sender.as_mut() else {
+                break "upstream_unreachable";
+            };
+            let mut error = match sender.try_send_request(outbound).await {
+                Ok(response) => return self.answered(response, exchange),
+                Err(error) => error,
+            };
+            kept.sender = None;
+            exchange.driver.lock().take();
+            let unsent = error.take_message();
+            let again = unsent.or_else(|| {
+                let (head, body) = repeat.take()?;
+                Some(Request::from_parts(head, body))
+            });
+            // A new connection that fails is the server's answer, and so is a second failure: that
+            // one's connection is new.
+            match again.filter(|_| was_kept) {
+                Some(again) => outbound = again,
+                None => break "upstream_failed",
+            }
+        };
+        answer(StatusCode::BAD_GATEWAY, failed)
+    }
+
+    /// Sees that `kept` holds an upstream connection that takes a request; answers whether it is
+    /// the one of the request before.
+    async fn upstream_of(
+        &self,
+        kept: &mut Kept<U::Stream>,
+        exchange: &Exchange,
+    ) -> io::Result<bool> {
+        let ended = *exchange.ended.lock();
+        let unused = ended.is_some_and(|ended| ended.elapsed() >= KEPT);
+        if let Some(sender) = kept.sender.as_mut()
+            && !unused
+        {
+            // A connection that its upstream ends after an answer may not be known to be closed
+            // yet: it says so once it is asked to take a request.
+            let ready = tokio::time::timeout(UNREAD, sender.ready()).await;
+            if ready.is_ok_and(|ready| ready.is_ok()) {
+                return Ok(true);
+            }
+        }
+        kept.sender = None;
+        exchange.driver.lock().take();
+        let within = self.settings.connect_timeout();
+        let stream = match kept.early.take() {
+            // It has its own limit.
+            Some(connect) => connect.await.map_err(io::Error::other)??,
+            None => {
+                let mark = self.admission.identity.mark;
+                let connect = self.upstream.connect(self.original, mark);
+                tokio::time::timeout(within, connect).await??
+            }
+        };
+        if let Some(live) = &self.live {
+            live.hold(U::descriptor(&stream));
+        }
+        let (sender, connection) = hyper::client::conn::http1::Builder::new()
+            .max_buf_size(HTTP_BUFFER_BYTES)
+            .handshake(TokioIo::new(stream))
+            .await
+            .map_err(io::Error::other)?;
+        let driver = AbortOnDropHandle::new(self.admission.tasks.spawn(connection));
+        *exchange.driver.lock() = Some(driver);
+        kept.sender = Some(sender);
+        Ok(false)
+    }
+
+    fn answered(&self, response: Response<Incoming>, exchange: &Arc<Exchange>) -> Response<Body> {
+        let (mut head, body) = response.into_parts();
+        // The version is this hop's: an upstream's HTTP/1.0 would end the guest's connection.
+        head.version = http::Version::HTTP_11;
+        http1::response_headers(&mut head.headers);
+        let body = Answer {
+            body,
+            exchange: Arc::clone(exchange),
+            broken: Arc::clone(&self.course.broken),
+        };
+        Response::from_parts(head, body.boxed())
+    }
+}
+
+/// Whether a request of `method` that may have been carried out may be sent again.
+fn may_repeat(method: &Method) -> bool {
+    [
+        Method::GET,
+        Method::HEAD,
+        Method::OPTIONS,
+        Method::TRACE,
+        Method::PUT,
+        Method::DELETE,
+    ]
+    .contains(method)
+}
+
+fn empty() -> Body {
+    http_body_util::Empty::new()
+        .map_err(|never| match never {})
+        .boxed()
+}
+
+fn answer(status: StatusCode, reason: &'static str) -> Response<Body> {
+    let body = http_body_util::Full::new(Bytes::from_static(reason.as_bytes()))
+        .map_err(|never| match never {})
+        .boxed();
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    response
+}
+
+#[cfg(test)]
+#[path = "inspected.test.rs"]
+mod tests;

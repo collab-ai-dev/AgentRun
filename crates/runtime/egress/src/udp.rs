@@ -12,7 +12,7 @@
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use agentrun_network_policy::FlowTransport;
@@ -25,7 +25,7 @@ use tokio_util::task::TaskTracker;
 use crate::admission::Admission;
 use crate::audit::AuditLog;
 use crate::cache::Resolver;
-use crate::flow::{DNS_PORT, FlowContext, Upstream};
+use crate::flow::{Course, DNS_PORT, FlowContext, Upstream};
 use crate::judge::{Denial, Judge};
 use crate::live::{LiveFlowGuard, Proof};
 use crate::metrics::{FlowDecision, FlowKind, count};
@@ -419,7 +419,7 @@ fn context(shared: &Shared, admission: &Arc<Admission>, tuple: Tuple) -> UdpCont
         }),
         audit: shared.audit.clone(),
         flow: shared.flows.fetch_add(1, Ordering::Relaxed),
-        recognized_tls: AtomicBool::new(false),
+        course: Course::default(),
         live: None,
     }
 }

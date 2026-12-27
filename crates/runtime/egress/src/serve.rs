@@ -5,7 +5,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use agentrun_node_channel::net::v1 as wire;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 use crate::admission::Admission;
 use crate::audit::AuditLog;
 use crate::cache::{DnsTransport, Resolver};
-use crate::flow::{FlowContext, Upstream};
+use crate::flow::{Course, FlowContext, Upstream};
 use crate::ports::{HostSockets, MAX_PORTS, PortPool};
 use crate::settings::WorkerSettings;
 use crate::sys::{self, MarkedUpstream};
@@ -56,12 +56,15 @@ impl DnsTransport for MarkedDns {
 
     async fn tcp(&self, server: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
         let mut stream = MarkedUpstream.connect(server, self.mark).await?;
+        // An exchange that is given up leaves nothing in the kernel.
+        stream.set_zero_linger()?;
         let length = u16::try_from(query.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
         stream.write_all(&length.to_be_bytes()).await?;
         stream.write_all(query).await?;
         let length = stream.read_u16().await?;
         let mut answer = vec![0u8; usize::from(length)];
         stream.read_exact(&mut answer).await?;
+        rustix::net::sockopt::set_socket_linger(&stream, None)?;
         Ok(answer)
     }
 }
@@ -303,7 +306,7 @@ async fn accept_loop(listener: Arc<tokio::net::TcpListener>, shared: Shared) {
             dns: Arc::clone(&dns),
             audit: shared.audit.clone(),
             flow: shared.flows.fetch_add(1, Ordering::Relaxed),
-            recognized_tls: AtomicBool::new(false),
+            course: Course::default(),
             live: None,
         };
         // The flow bound refuses before a task is spent on the flow.
