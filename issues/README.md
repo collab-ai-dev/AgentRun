@@ -368,3 +368,4 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0277](feature/0277-a-live-mount-lists-its-whole-prefix-at-its-start.md) | feature | A live mount lists its whole prefix before it serves | open | p2 | none |
 | [0278](feature/0278-a-live-mount-reads-a-file-whole-on-its-first-use.md) | feature | A live mount fetches a whole file at its first read or write | open | p2 | none |
 | [0279](feature/0279-a-live-mount-keeps-no-mode-owner-time-or-link.md) | feature | A live mount keeps no mode, owner, time or link past its server | open | p3 | none |
+| [0280](feature/0280-a-rename-in-a-live-mount-sends-every-byte-again.md) | feature | A rename in a live mount sends every byte of the file to the store again | open | p2 | none |

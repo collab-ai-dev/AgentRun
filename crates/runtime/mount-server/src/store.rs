@@ -416,7 +416,8 @@ impl Store {
 
     /// Stores the bytes of `file` under `key` where the key holds what they replace; answers the
     /// new object's tag. Where the key holds these bytes already, an earlier upload stored them
-    /// and its answer was lost.
+    /// and its answer was lost. A failed upload looks for that too: a file that is renamed next
+    /// leaves the object that it is known to have, and no other.
     pub async fn put_file(
         &self,
         key: &str,
@@ -448,7 +449,7 @@ impl Store {
                 .conditioned(replaces, &what, |condition| {
                     self.origin.put_if(key, body.clone(), condition)
                 })
-                .await?;
+                .await;
             let ours = |at: u64, bytes: &[u8]| {
                 let at = usize::try_from(at).unwrap_or(usize::MAX);
                 Ok(body.get(at..at.saturating_add(bytes.len())) == Some(bytes))
@@ -493,7 +494,7 @@ impl Store {
             source.read_exact_at(&mut own, at).context(reading)?;
             Ok(own == bytes)
         };
-        self.settled(key, size, sent?, &ours).await
+        self.settled(key, size, sent, &ours).await
     }
 
     /// Sends a write under the condition of what it replaces, and once more without one where
@@ -527,21 +528,30 @@ impl Store {
         sent.context(StoreSnafu { what })
     }
 
-    /// What became of a write: one the store refused looks at what the key holds.
+    /// What became of a write: one the store refused, or whose answer never came, looks at what
+    /// the key holds.
     async fn settled<F>(
         &self,
         key: &str,
         size: u64,
-        sent: WriteOutcome,
+        sent: Result<WriteOutcome>,
         ours: &F,
     ) -> Result<Versioned<Option<String>>>
     where
         F: Fn(u64, &[u8]) -> Result<bool> + Sync,
     {
-        match sent {
-            WriteOutcome::Stored { etag } => return Ok(Versioned::Done(etag.map(quoted))),
-            WriteOutcome::Refused | WriteOutcome::Vanished => {}
-        }
+        let sent = match sent {
+            Ok(WriteOutcome::Stored { etag }) => return Ok(Versioned::Done(etag.map(quoted))),
+            Ok(sent) => sent,
+            Err(error) => {
+                return match self.head(key).await {
+                    Ok(Some(object)) if self.holds(&object, size, ours).await.unwrap_or(false) => {
+                        Ok(Versioned::Done(object.etag))
+                    }
+                    _ => Err(error),
+                };
+            }
+        };
         let held = self.head(key).await?;
         if let Some(object) = &held
             && self.holds(object, size, ours).await?
@@ -558,15 +568,16 @@ impl Store {
         Ok(Versioned::Changed(held))
     }
 
-    /// Stores a directory's marker.
+    /// Stores a directory's marker. One that fails looks whether the store has it all the same.
     pub async fn put_marker(&self, key: &str) -> Result<()> {
-        self.origin
-            .put(key, Bytes::new())
-            .await
-            .context(StoreSnafu {
-                what: format!("a put of {key}"),
-            })
-            .map(drop)
+        let put = self.origin.put(key, Bytes::new()).await;
+        let put = put.context(StoreSnafu {
+            what: format!("a put of {key}"),
+        });
+        match put {
+            Err(error) if !matches!(self.head(key).await, Ok(Some(_))) => Err(error),
+            _ => Ok(()),
+        }
     }
 
     /// Deletes the version `etag` of `key`, or whatever it holds where that is `None`; `false`

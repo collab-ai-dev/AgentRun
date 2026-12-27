@@ -741,6 +741,29 @@ async fn an_upload_whose_answer_was_lost_met_no_other_writer() {
 }
 
 #[tokio::test]
+async fn a_name_that_was_left_while_its_upload_was_in_doubt_does_not_come_back() {
+    let f = Fixture::new();
+    let volume = f.open().await;
+    let id = make(&volume, "a", b"bytes").await;
+    volume.mkdir(ROOT, "made", set(), ROOT_CALLER).unwrap();
+    // The store takes each, and says so to nobody: the client asks again and is refused.
+    for name in ["a", "made/"] {
+        f.s3.fail("PUT", name, 1, Failure::AnswerLost);
+        f.s3.fail("PUT", name, 1, Failure::Refused(400, "Nope"));
+    }
+    volume.flush(true).await;
+    assert_eq!(volume.owed(), 0, "it looked, and the store has them");
+    volume.rename(ROOT, "a", ROOT, "b").await.unwrap();
+    volume.rmdir(ROOT, "made").unwrap();
+    volume.flush(true).await;
+    assert_eq!(f.s3.keys(), ["team/b"]);
+    volume.refresh().await.unwrap();
+    assert_eq!(path(&volume, "b"), Ok(id));
+    assert_eq!(path(&volume, "a"), Err(Status::NoEnt));
+    assert_eq!(path(&volume, "made"), Err(Status::NoEnt));
+}
+
+#[tokio::test]
 async fn a_store_without_conditional_writes_still_takes_every_change() {
     let f = Fixture::new();
     f.s3.conditions.store(false, Ordering::SeqCst);
