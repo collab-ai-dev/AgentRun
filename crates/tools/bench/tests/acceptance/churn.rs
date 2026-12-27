@@ -129,6 +129,8 @@ struct Tally {
     /// When each create began, in seconds since the load did, and how long it took in ms.
     creates: Mutex<Vec<(f64, f64)>>,
     failures: Mutex<BTreeMap<String, u64>>,
+    /// The sandboxes whose delete failed. A paused one has no deadline: nothing else ends it.
+    to_end: Mutex<Vec<SandboxId>>,
     leaked: Mutex<Vec<Vec<u8>>>,
 }
 
@@ -157,6 +159,7 @@ pub fn churn() -> Outcome {
         lives: AtomicU64::new(0),
         creates: Mutex::default(),
         failures: Mutex::default(),
+        to_end: Mutex::default(),
         leaked: Mutex::default(),
     });
     let is_over = Arc::new(AtomicBool::new(false));
@@ -212,8 +215,8 @@ pub fn churn() -> Outcome {
     // The answer to a fork is lost with the replica that restarts under it, and its children live
     // an hour: their caller ends them by their label. After any other fork each has been ended.
     let is_fork = |failure: &String| failure.starts_with("fork:");
-    let to_end = tally.failures.lock().keys().any(is_fork);
-    let mut left = drained(&cell, &before, &plan, to_end.then_some(&clients[0]));
+    let forks_failed = tally.failures.lock().keys().any(is_fork);
+    let mut left = drained(&cell, &before, &plan, &clients[0], &tally, forks_failed);
     if !left.is_empty() {
         left.push(still_there(&cell, &clients[0]));
     }
@@ -246,7 +249,7 @@ pub fn churn() -> Outcome {
     );
     ensure!(
         left.is_empty(),
-        "{DRAIN:?} after the end: {}",
+        "{DRAIN:?} after the end: {}; the steps that failed: {failures:?}",
         left.join("; ")
     );
     ensure!(
@@ -367,6 +370,7 @@ async fn live_once(clients: &[Client; 2], turn: u64, plan: &Plan, tally: &Tally)
     for id in &ends {
         if let Err(error) = client.delete_sandbox(id).await {
             tally.failed("delete", &code_of(&error));
+            tally.to_end.lock().push(*id);
         }
     }
     tally.lives.fetch_add(1, Ordering::Relaxed);
@@ -446,16 +450,20 @@ fn sizes_now(cell: &Cell, plan: &Plan) -> Result<BTreeMap<String, (Rule, f64)>, 
 }
 
 /// What is still above its size before the load once everything had the time to end.
-/// `ends` ends the children of forks that it still finds.
+/// The caller asks again for each delete that failed, and where a fork failed for the end of the
+/// children that it still finds. What a delete was answered for and is still there is a leak.
 fn drained(
     cell: &Cell,
     before: &BTreeMap<String, (Rule, f64)>,
     plan: &Plan,
-    ends: Option<&Client>,
+    client: &Client,
+    tally: &Tally,
+    forks_failed: bool,
 ) -> Vec<String> {
     let until = Instant::now() + DRAIN;
     loop {
-        if let Some(client) = ends {
+        cell.block_on(end_again(client, tally));
+        if forks_failed {
             cell.block_on(end_children(client));
         }
         let left = match sizes_now(cell, plan) {
@@ -466,6 +474,15 @@ fn drained(
             return left;
         }
         std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+async fn end_again(client: &Client, tally: &Tally) {
+    let to_end = std::mem::take(&mut *tally.to_end.lock());
+    for id in to_end {
+        if client.delete_sandbox(&id).await.is_err() {
+            tally.to_end.lock().push(id);
+        }
     }
 }
 
