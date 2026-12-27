@@ -663,7 +663,7 @@ unit_of_pid() { # <pid>: the systemd service a process runs in, from its cgroup
 }
 
 mc_log_has() { # <log> <fixed text>
-  acc_log_plain "$1" 2>/dev/null | grep -qF -- "$2"
+  acc_log_plain "$1" 2>/dev/null | acc_input_has "$2"
 }
 node_lines() { # <index> <fixed text> [another]: the lines of the node's control log that hold each
   acc_log_plain "$(node_log "$1")" 2>/dev/null | grep -F -- "$2" | grep -F -- "${3-}"
@@ -2661,7 +2661,7 @@ live_record() { # <node id>: the live record of a node, from the store's registr
 }
 
 api_log_names() { # <fixed text> <name>: a line of the first replica's log holds both
-  acc_log_plain "$(api_log 1)" 2>/dev/null | grep -F -- "$1" | grep -qF -- "$2"
+  acc_log_plain "$(api_log 1)" 2>/dev/null | grep -F -- "$1" | acc_input_has "$2"
 }
 
 section_silent_node() {
@@ -4231,7 +4231,7 @@ section_migration() {
   acc_expect "it ends running on the target" running_on_target "${outcome}"
   acc_expect "the view names the source" "${node_ids[k]}" "$(field source_node_id)"
   acc_expect "the view names the target" "${node_ids[t]}" "$(field target_node_id)"
-  if tail -c +"$(( api_log_size + 1 ))" "$(api_log)" | grep -qF "a handoff's target holds its closure"; then
+  if tail -c +"$(( api_log_size + 1 ))" "$(api_log)" | acc_input_has "a handoff's target holds its closure"; then
     acc_pass "the target held the closure before the commit"
   else
     acc_fail "the API server logged no a handoff's target holds its closure"
@@ -4299,7 +4299,7 @@ section_migration() {
   acc_expect "the anchor is back at the first node" "${node_ids[k]}" "$(field owner.node_id)"
   acc_expect "the anchor's tenancy is 2" 2 "$(field tenancy)"
   if [[ "${ACC_MIGRATION_ROUNDS:-}" == 0 ]]; then
-    if grep -F "a handoff's rounds ended" "$(node_log "${t}")" | grep -qF "${id}"; then
+    if grep -F "a handoff's rounds ended" "$(node_log "${t}")" | acc_input_has "${id}"; then
       acc_fail "with no rounds asked, the source logged rounds for the move back"
     else
       acc_pass "with no rounds asked, the source logged no rounds"

@@ -1844,6 +1844,14 @@ acc_log_plain() {
   sed -E $'s/\x1b\\[[0-9;?]*[A-Za-z]//g; s/\x1b\\][^\x07]*\x07//g' "$1"
 }
 
+# acc_input_has <fixed text>: standard input holds it. It reads to the end: under `pipefail` a
+# `grep -q` that stops at its match fails the check it answers, where its writer still writes.
+acc_input_has() {
+  local lines
+  lines="$(grep -cF -- "$1")"
+  (( ${lines:-0} > 0 ))
+}
+
 # acc_node_dirs <file> <dir> [more...]: the node's system directory and first data directory,
 # then each further data directory (one per disk).
 acc_node_dirs() {

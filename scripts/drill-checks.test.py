@@ -86,7 +86,7 @@ class Checks(unittest.TestCase):
 
     def verdicts(self, script, names, stubs, body):
         """Runs `body` over the named functions and the stand-ins; answers its verdict lines."""
-        library = [function("acceptance-lib.sh", "acc_expect")]
+        library = [function("acceptance-lib.sh", name) for name in ("acc_expect", "acc_input_has")]
         library += [function(CELL, name) for name in ("jv", "jpy", "check", "status_is")]
         library.append('field() { jv "${last}" "$1"; }')
         taken = [function(script, name) for name in names]
@@ -211,6 +211,18 @@ api_metric() {
         return self.verdicts(
             CELL, ["api_log_names", "section_silent_node"], self.SILENT + broken, "section_silent_node"
         )
+
+    def test_a_log_check_reads_to_the_end_of_a_long_log(self):
+        """A match in the first line, and a writer that has much more to write."""
+        body = """
+        set -o pipefail
+        long() { echo "the line"; seq 1 200000; }
+        missed=0
+        for (( i = 0; i < 20; i++ )); do long | acc_input_has "the line" || missed=$(( missed + 1 )); done
+        acc_expect "found each time" 0 "${missed}"
+        if long | acc_input_has "another line"; then acc_fail "found what is not there"; fi
+        """
+        self.assertEqual(self.verdicts(CELL, [], "", body), ["PASS found each time (0)"])
 
     def test_a_silent_node_nobody_noticed_does_not_pass(self):
         self.sound(self.silent())
