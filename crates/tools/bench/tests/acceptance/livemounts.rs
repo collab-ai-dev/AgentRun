@@ -18,20 +18,20 @@ use crate::node::{Node, NodeSetup, TEMPLATE};
 use crate::runner::Outcome;
 use crate::steps::{Ctx, id_of, model, state};
 
-const BUCKET: &str = "livemount";
-const PROVIDER: &str = "s3";
+pub(crate) const BUCKET: &str = "livemount";
+pub(crate) const PROVIDER: &str = "s3";
 const SECRET_REF: &str = "acme-s3";
-const ACCESS_KEY: &str = "livemountaccess";
+pub(crate) const ACCESS_KEY: &str = "livemountaccess";
 const MAX_MOUNTS: u32 = 2;
 /// How soon a write reaches the store.
-const UPLOAD_BOUND: Duration = Duration::from_secs(30);
+pub(crate) const UPLOAD_BOUND: Duration = Duration::from_secs(30);
 
 fn secret() -> String {
     format!("fake-secret-{ACCESS_KEY}")
 }
 
 /// Writes the provider's credential for `tenant` under `dir`.
-fn credentials(dir: &Path, tenant: &str, store: &FakeS3) -> Outcome {
+pub(crate) fn credentials(dir: &Path, tenant: &str, store: &FakeS3) -> Outcome {
     use std::os::unix::fs::PermissionsExt as _;
     let at = dir.join(tenant);
     std::fs::create_dir_all(&at).ctx("the credentials directory")?;
@@ -42,7 +42,7 @@ fn credentials(dir: &Path, tenant: &str, store: &FakeS3) -> Outcome {
     crate::node::secret(&at.join(SECRET_REF), &store.credential())
 }
 
-fn mount_lines(dir: &Path, store: &FakeS3) -> Result<String, String> {
+pub(crate) fn mount_lines(dir: &Path, store: &FakeS3) -> Result<String, String> {
     Ok(format!(
         "\n[mounts]\ncredentials_dir = {:?}\n[mounts.providers.{PROVIDER}]\nkind = \"s3\"\nmax_mounts = {MAX_MOUNTS}\nserver = {:?}\nendpoint = {:?}\ncache_max_bytes = 268435456\n",
         dir.display().to_string(),
@@ -51,7 +51,12 @@ fn mount_lines(dir: &Path, store: &FakeS3) -> Result<String, String> {
     ))
 }
 
-fn provider_mount(name: &str, guest_path: &str, access: &str, cache: Option<bool>) -> Value {
+pub(crate) fn provider_mount(
+    name: &str,
+    guest_path: &str,
+    access: &str,
+    cache: Option<bool>,
+) -> Value {
     let mut mount = json!({
         "name": name,
         "guest_path": guest_path,
@@ -71,7 +76,7 @@ fn provider_mount(name: &str, guest_path: &str, access: &str, cache: Option<bool
     mount
 }
 
-fn create_request(mounts: Vec<Value>, capture: &str) -> Value {
+pub(crate) fn create_request(mounts: Vec<Value>, capture: &str) -> Value {
     json!({
         "source": {"kind": "boot", "template": TEMPLATE},
         "mounts": mounts,
@@ -86,12 +91,12 @@ fn create_request(mounts: Vec<Value>, capture: &str) -> Value {
 }
 
 /// The node's mount server, as its directory shows it.
-struct MountServer {
+pub(crate) struct MountServer {
     dir: PathBuf,
 }
 
 impl MountServer {
-    fn of(node: &Node) -> MountServer {
+    pub(crate) fn of(node: &Node) -> MountServer {
         MountServer {
             dir: node.configuration.node.system_dir.join("mount-server"),
         }
@@ -107,15 +112,15 @@ impl MountServer {
             .unwrap_or(0)
     }
 
-    fn sessions(&self) -> usize {
+    pub(crate) fn sessions(&self) -> usize {
         self.count("sessions", ".json")
     }
 
-    fn caches(&self) -> usize {
+    pub(crate) fn caches(&self) -> usize {
         self.count("cache", "")
     }
 
-    fn daemons(&self) -> Vec<u32> {
+    pub(crate) fn daemons(&self) -> Vec<u32> {
         let dir = self.dir.display().to_string();
         std::fs::read_dir("/proc")
             .map(|entries| {
@@ -137,7 +142,7 @@ impl MountServer {
             .unwrap_or_default()
     }
 
-    fn until_sessions(&self, wanted: usize, bound: Duration) -> Outcome {
+    pub(crate) fn until_sessions(&self, wanted: usize, bound: Duration) -> Outcome {
         crate::node::until(&format!("{wanted} mount sessions"), bound, || {
             self.sessions() == wanted
         })
@@ -182,7 +187,11 @@ async fn mount_at(
     ))
 }
 
-async fn until_nfs(client: &Client, id: &SandboxId, path: &str) -> Result<Vec<String>, String> {
+pub(crate) async fn until_nfs(
+    client: &Client,
+    id: &SandboxId,
+    path: &str,
+) -> Result<Vec<String>, String> {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Ok((kind, options, _)) = mount_at(client, id, path).await
@@ -243,7 +252,7 @@ async fn no_secret(client: &Client, id: &SandboxId) -> Outcome {
     Ok(())
 }
 
-fn until_stored(store: &FakeS3, key: &str, wanted: &str, bound: Duration) -> Outcome {
+pub(crate) fn until_stored(store: &FakeS3, key: &str, wanted: &str, bound: Duration) -> Outcome {
     crate::node::until(&format!("the store holds {key}"), bound, || {
         store
             .get(key)
@@ -252,7 +261,7 @@ fn until_stored(store: &FakeS3, key: &str, wanted: &str, bound: Duration) -> Out
     .map_err(|e| format!("{e}; its keys: {:?}", store.keys()))
 }
 
-async fn create(client: &Client, body: Value) -> Result<SandboxId, String> {
+pub(crate) async fn create(client: &Client, body: Value) -> Result<SandboxId, String> {
     id_of(
         &client
             .create_sandbox(&model(body)?)

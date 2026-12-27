@@ -238,6 +238,8 @@ pub struct NodeSetup {
     /// Lines merged over the node file: a table of them sets keys of the harness's table of the
     /// same name, and adds the table where the harness writes none.
     pub extra: String,
+    /// The CA that its control process trusts for what it fetches, instead of the host's.
+    pub trusts: Option<PathBuf>,
 }
 
 /// What a managed node holds of its cell.
@@ -267,6 +269,7 @@ impl NodeSetup {
             name: crate::slot::node_name(name),
             cell: None,
             extra: String::new(),
+            trusts: None,
         }
     }
 }
@@ -945,6 +948,7 @@ impl Node {
                 &["remote", "--config", &self.node_file()],
                 &log_path(&self.root, "remote"),
                 None,
+                None,
             )?;
             let waited = until(
                 "the remote process listens",
@@ -1105,7 +1109,10 @@ impl Node {
             let at_start = host.take_kill_point_at_start();
             let mut process = match &at_start {
                 Some(_) => Proc::spawn_stopped(&args, &log, Some(&notify.path))?,
-                None => Proc::spawn(&args, &log, Some(&notify.path))?,
+                None => {
+                    let trusts = self.setup.trusts.as_deref();
+                    Proc::spawn(&args, &log, Some(&notify.path), trusts)?
+                }
             };
             host.control
                 .store(process.pid(), std::sync::atomic::Ordering::SeqCst);

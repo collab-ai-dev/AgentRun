@@ -53,7 +53,7 @@ pub const ACME_TOKEN: &str = "acme-cell-token-0123456789";
 pub const GLOBEX_TOKEN: &str = "globex-cell-token-0123456789";
 pub const E2B_KEY: &str = "e2b_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const STORE_API_TOKEN: &str = "store-api-server-token-0123456789";
-const STORE_ADMIN_TOKEN: &str = "store-admin-worker-token-0123456789";
+pub(crate) const STORE_ADMIN_TOKEN: &str = "store-admin-worker-token-0123456789";
 const STORE_COLLECTOR_TOKEN: &str = "store-collector-token-0123456789";
 const STORE_SCRAPER_TOKEN: &str = "store-scraper-token-0123456789";
 /// The data-plane service's bearer on the API servers.
@@ -258,6 +258,7 @@ pub struct Cell {
     pub tenant: Option<agentrun_identity::TenantId>,
     /// Each node's links, where the cell was set up with them.
     pub links: Vec<NodeLinks>,
+    own_sources: bool,
 }
 
 /// The links between one node and its cell: its calls to the cell, and the cell's calls and
@@ -310,6 +311,9 @@ pub struct CellSetup {
     /// Of the cell's nodes, the last ones that do not start with it: the replicas know them, and
     /// [`Cell::join`] starts the next one.
     pub later: usize,
+    /// The nodes fetch what a request names from servers whose certificates the cell's CA signed
+    /// ([`Cell::identity_for`]), and from no other.
+    pub own_sources: bool,
 }
 
 impl Default for CellSetup {
@@ -327,6 +331,7 @@ impl Default for CellSetup {
             tenant: String::new(),
             node: String::new(),
             later: 0,
+            own_sources: false,
         }
     }
 }
@@ -758,6 +763,7 @@ impl Cell {
             admin: None,
             tenant: None,
             links: Vec::new(),
+            own_sources: setup.own_sources,
         };
         for index in 0..cell.replicas.len() {
             cell.start_replica(index)?;
@@ -1300,6 +1306,7 @@ impl Cell {
             name: name.clone(),
             cell: Some(cell),
             extra,
+            trusts: self.own_sources.then(|| files.ca.clone()),
         };
         let mut node = Node::managed(
             setup,

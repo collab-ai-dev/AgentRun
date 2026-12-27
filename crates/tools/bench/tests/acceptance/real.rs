@@ -675,9 +675,10 @@ pub fn remove_network_names(node: &str) {
 
 /// How a node's process is started.
 #[derive(Clone, Copy, Debug)]
-enum Launch {
-    /// As root, as the control and remote processes' units start them.
-    Root,
+enum Launch<'a> {
+    /// As root, as the control and remote processes' units start them, trusting the CA of this
+    /// file where one is given.
+    Root(Option<&'a Path>),
     /// As root, stopped before its `exec` until a debugger continues it.
     Stopped,
     /// As the network account of this UID.
@@ -695,9 +696,14 @@ pub struct Proc {
 
 impl Proc {
     /// Starts `agentrund` with `args`, its log appended to `log`, the service manager's socket at
-    /// `notify` where one is given.
-    pub fn spawn(args: &[&str], log: &Path, notify: Option<&Path>) -> Result<Proc, String> {
-        Proc::spawn_as(args, log, notify, Launch::Root)
+    /// `notify` where one is given. It trusts the CA of the file `trusts` instead of the host's.
+    pub fn spawn(
+        args: &[&str],
+        log: &Path,
+        notify: Option<&Path>,
+        trusts: Option<&Path>,
+    ) -> Result<Proc, String> {
+        Proc::spawn_as(args, log, notify, Launch::Root(trusts))
     }
 
     /// Starts `agentrund` with `args` as [`Proc::spawn`] does, through a shell that stops itself
@@ -717,7 +723,7 @@ impl Proc {
         args: &[&str],
         log: &Path,
         notify: Option<&Path>,
-        launch: Launch,
+        launch: Launch<'_>,
     ) -> Result<Proc, String> {
         // A worker that takes the slot back stops the slot's nodes next: a process this start
         // makes is one that stop finds, and none starts after it.
@@ -728,7 +734,7 @@ impl Proc {
         args: &[&str],
         log: &Path,
         notify: Option<&Path>,
-        launch: Launch,
+        launch: Launch<'_>,
     ) -> Result<Proc, String> {
         let kit = kit()?;
         let file = std::fs::OpenOptions::new()
@@ -759,7 +765,11 @@ impl Proc {
                 command.arg(&kit.agentrund);
                 command
             }
-            Launch::Root => Command::new(&kit.agentrund),
+            Launch::Root(trusts) => {
+                let mut command = Command::new(&kit.agentrund);
+                command.envs(trusts.map(|ca| ("SSL_CERT_FILE", ca)));
+                command
+            }
         };
         command
             .args(args)
