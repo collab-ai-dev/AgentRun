@@ -414,9 +414,7 @@ impl<D: Driver + 'static> Engine<D> {
                 Err(error) => return Err(self.end_failed(admitted, live, error)),
             }
         } else if let Some(binding) = &options.network
-            && let Err(error) =
-                core.network
-                    .bind(sandbox, live.generation.0, &binding.policy_digest)
+            && let Err(error) = core.bind_withheld(sandbox, live.generation.0, binding)
         {
             // Stock whose egress is withheld: its slot is bound to its create's policy with no
             // admission, so no gate opens and a take under that policy finds its chains

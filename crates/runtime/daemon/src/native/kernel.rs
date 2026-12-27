@@ -125,6 +125,9 @@ mod linux {
         policy_table: TableRef,
         /// The sockets of a trim: one dumps while the other deletes.
         trims: parking_lot::Mutex<Option<(NetlinkQuery, NetlinkQuery)>>,
+        /// The sockets of a sweep: the hub's for its connections and for its table, and the root
+        /// namespace's for its table.
+        sweeps: parking_lot::Mutex<Option<(NetlinkQuery, NetlinkQuery, NetlinkQuery)>>,
     }
 
     impl std::fmt::Debug for LinuxHub {
@@ -166,6 +169,7 @@ mod linux {
                 root_looks: parking_lot::Mutex::new(None),
                 policy_table: TableRef::inet(plan.names.policy_table()),
                 trims: parking_lot::Mutex::new(None),
+                sweeps: parking_lot::Mutex::new(None),
                 hub,
             })
         }
@@ -182,8 +186,8 @@ mod linux {
     }
 
     /// Runs `job` over the kept sockets of `kept`, made where there are none; where the job fails
-    /// they are closed.
-    fn over_kept<S, T>(
+    /// they are closed, on a thread of its own.
+    fn over_kept<S: Send + 'static, T>(
         kept: &parking_lot::Mutex<Option<S>>,
         make: impl FnOnce() -> Result<S, BoxError>,
         job: impl FnOnce(&mut S) -> Result<T, agentrun_net::NetError>,
@@ -193,9 +197,27 @@ mod linux {
             Some(sockets) => sockets,
             None => make()?,
         };
-        let done = job(&mut sockets).map_err(boxed)?;
-        *kept = Some(sockets);
-        Ok(done)
+        match job(&mut sockets) {
+            Ok(done) => {
+                *kept = Some(sockets);
+                Ok(done)
+            }
+            Err(error) => {
+                agentrun_net::close_aside(sockets);
+                Err(boxed(error))
+            }
+        }
+    }
+
+    /// Counts a change of `table` that the kernel or its socket refused.
+    fn told<T>(
+        table: agentrun_net::ConnectionTable,
+        done: Result<T, agentrun_net::NetError>,
+    ) -> Result<T, BoxError> {
+        done.map_err(|error| {
+            agentrun_net::NET_METRICS.refused_transaction(table);
+            boxed(error)
+        })
     }
 
     /// A TAP queue whose removal runs in the hub.
@@ -375,11 +397,13 @@ mod linux {
         }
 
         fn hub(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError> {
-            self.hub_tables.apply_as(transaction, what).map_err(boxed)
+            let done = self.hub_tables.apply_as(transaction, what);
+            told(agentrun_net::ConnectionTable::Hub, done)
         }
 
         fn root(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError> {
-            self.root_tables.apply_as(transaction, what).map_err(boxed)
+            let done = self.root_tables.apply_as(transaction, what);
+            told(agentrun_net::ConnectionTable::Root, done)
         }
 
         fn links(&self) -> Result<Vec<IfName>, BoxError> {
@@ -432,16 +456,20 @@ mod linux {
         }
 
         fn sweep(&self, pass: &SweepPass) -> Result<Vec<Refusal>, BoxError> {
-            let owned = pass.clone();
-            let (mut refused, hub_entries) = self
-                .threads
-                .run(move || agentrun_net::sys::sweep_hub(&owned))
-                .map_err(boxed)?
-                .map_err(boxed)?;
-            let root =
-                agentrun_net::sys::sweep_root(pass, hub_entries.unwrap_or(0)).map_err(boxed)?;
-            refused.extend(root);
-            Ok(refused)
+            // Kept over the passes: a pass that opened and closed its sockets held up every
+            // create of the node for each close, a few times a second in a burst of kills.
+            let make = || {
+                let diag = self.threads.run(NetlinkQuery::sock_diag).map_err(boxed)?;
+                let root = NetlinkQuery::conntrack().map_err(boxed)?;
+                Ok((diag.map_err(boxed)?, self.query()?, root))
+            };
+            let entries = self.threads.run(agentrun_net::sys::conntrack_entries);
+            let entries = entries.map_err(boxed)?.unwrap_or(0);
+            over_kept(&self.sweeps, make, |(diag, hub, root)| {
+                let mut refused = agentrun_net::sys::sweep_hub(diag, hub, pass)?;
+                refused.extend(agentrun_net::sys::sweep_root(root, pass, entries)?);
+                Ok(refused)
+            })
         }
 
         fn root_element(
@@ -450,7 +478,11 @@ mod linux {
             set: &str,
             key: &[u8],
         ) -> Result<Option<agentrun_net::nft::model::DumpedElement>, BoxError> {
-            agentrun_net::sys::set_element(table, set, key).map_err(boxed)
+            over_kept(
+                &self.root_looks,
+                || NetlinkQuery::conntrack().map_err(boxed),
+                |query| query.element(table, set, key),
+            )
         }
 
         fn epoch_sockets(

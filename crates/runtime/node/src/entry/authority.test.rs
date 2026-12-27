@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentrun_error::{ErrorExt as _, InternalCode, StatusCode};
 use agentrun_identity::{SandboxId, Tenancy, TenantId};
@@ -12,8 +12,9 @@ use serde_json::json;
 
 use super::MOST;
 use crate::clock::Clock as _;
-use crate::entry::admit::standing;
+use crate::entry::admit::{name_policies, standing};
 use crate::entry::reads::BindingPhase;
+use crate::policies::{NamedPolicies, PolicyCatalog};
 use crate::subsystems::TemplateHooks;
 use crate::testing::{FakeNode, live_mount, live_mounts, mounted, mutation, sandbox};
 use crate::{
@@ -498,4 +499,70 @@ fn an_archived_sandbox_comes_back_closed_and_a_new_one_is_refused() {
     let other = node.boot_request(sandbox());
     let refused = node.engine().create_with_options(other, options(network));
     is_unavailable(&refused.unwrap_err());
+}
+
+#[test]
+fn a_start_whose_policy_files_are_gone_holds_the_bindings_its_rows_state() {
+    let mut node = node();
+    let id = start(&node, FIRST);
+    let digest = binding(&node, id).active_digest.unwrap();
+    let fresh = PolicyCatalog::in_memory();
+    let lost = crate::restate_bindings(&fresh, &node.engine().core.store);
+    assert!(lost.is_empty(), "the cell has the content: {lost:?}");
+    assert!(
+        fresh.binding(&digest).is_none(),
+        "its content is still to come"
+    );
+    let hints = fresh.take_hints(8);
+    assert_eq!((hints.len(), hints[0].tenant), (1, tenant()));
+    assert_eq!(hints[0].required[0].version, FIRST.0);
+    node.policies = fresh;
+    tell(&node, ACTIVE);
+    assert!(node.policies.binding(&digest).is_some());
+    // With everything held, a start asks for nothing.
+    assert!(crate::restate_bindings(&node.policies, &node.engine().core.store).is_empty());
+    assert_eq!(node.policies.queued_hints(), 0);
+}
+
+#[test]
+fn a_run_whose_inline_document_is_gone_is_named() {
+    let node = node();
+    let id = sandbox();
+    let inline = serde_json::from_value(document("10.0.0.0/8")).unwrap();
+    let packet = internal::NetworkInspectionProfile::Packet;
+    let bound = node
+        .policies
+        .bind_inline(Some(&inline), packet, None)
+        .unwrap();
+    let digest = bound.effective.to_string();
+    let network = NetworkBinding {
+        stated: Some(StatedNetwork(json!({
+            "egress_mode": "native",
+            "policy_digest": digest,
+            "required_capabilities": [],
+            "adapter_profile_version": 1,
+            "inspection": "packet",
+            "policy": {"mandatory_epoch": 0, "restrictions": [],
+                "inline_digest": digest_of("10.0.0.0/8")},
+            "binding_revision": 1,
+        }))),
+        policy_digest: digest,
+    };
+    node.engine()
+        .create_with_options(node.boot_request(id), options(network))
+        .unwrap();
+    let store = &node.engine().core.store;
+    let fresh = PolicyCatalog::in_memory();
+    assert_eq!(crate::restate_bindings(&fresh, store), [id]);
+    assert_eq!(fresh.queued_hints(), 0, "no one else has it");
+    // What a row names is no unused policy, however long ago it was bound.
+    let mut named = NamedPolicies::default();
+    name_policies(store, &mut named);
+    let later = Instant::now() + crate::policies::UNUSED_FOR * 3;
+    let unused = serde_json::from_value(document("10.9.0.0/16")).unwrap();
+    let bound = node.policies.bind_inline(Some(&unused), packet, None);
+    drop(bound.unwrap());
+    let dropped = node.policies.sweep(&named, later);
+    assert_eq!(dropped, 2, "a binding and its content");
+    assert!(crate::restate_bindings(&node.policies, store).is_empty());
 }

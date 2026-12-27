@@ -627,11 +627,13 @@ fn the_sweep_and_the_purge_delete_the_entries_of_a_zone_and_no_other() {
          add chain inet zones out {{ type filter hook output priority -300; policy accept; }}
          add rule inet zones out ip daddr 127.0.0.1 udp dport 20000-20199 ct original zone set {}
          add rule inet zones out ip daddr 127.0.0.1 udp dport 21000-21002 ct original zone set {}
+         add rule inet zones out ip6 daddr ::1 udp dport 20000-20199 ct original zone set {}
          add chain inet zones in {{ type filter hook input priority 0; policy accept; }}
          add rule inet zones in ct state new accept
 ",
         generations[0].zone.get(),
         generations[1].zone.get(),
+        generations[0].zone.get(),
     );
     let run = |program: &str, arguments: &[&str], input: &str| {
         let mut child = std::process::Command::new(program)
@@ -660,6 +662,10 @@ fn the_sweep_and_the_purge_delete_the_entries_of_a_zone_and_no_other() {
         for port in (20_000..20_130).chain(21_000..21_003).chain(22_000..22_002) {
             let _ = guest.send_to(b"x", ("127.0.0.1", port));
         }
+        let guest = UdpSocket::bind("[::1]:0").unwrap();
+        for port in 20_000..20_004 {
+            let _ = guest.send_to(b"x", ("::1", port));
+        }
         // The root's entries, from two generations' transit addresses.
         for generation in &generations[..2] {
             let source = IpAddr::V4(generation.transit_v4.unwrap());
@@ -671,9 +677,10 @@ fn the_sweep_and_the_purge_delete_the_entries_of_a_zone_and_no_other() {
         let entries = || -> Vec<CtEntry> {
             NetlinkQuery::conntrack()
                 .unwrap()
-                .conntrack_dump(Family::V4, None)
+                .conntrack_dump(None, None)
                 .unwrap()
         };
+        let of_v6 = || entries().iter().filter(|e| e.family == Family::V6).count();
         let in_zone = |place: usize| {
             let zone = generations[place].zone.get();
             entries()
@@ -691,15 +698,20 @@ fn the_sweep_and_the_purge_delete_the_entries_of_a_zone_and_no_other() {
                 .filter(|e| e.zones.original == 0 && e.source.is_loopback())
                 .count()
         };
-        assert_eq!((in_zone(0), in_zone(1), in_none()), (130, 3, 2));
+        // One walk of the table finds the entries of both families.
+        assert_eq!((in_zone(0), in_zone(1), in_none()), (134, 3, 2));
+        assert_eq!(of_v6(), 4);
         assert_eq!((from(0), from(1)), (4, 4));
         assert!(destroys_sockets().unwrap());
 
         let pass = SweepPass::new(vec![generations[0]]);
-        let (refused, _) = sweep_hub(&pass).unwrap();
+        let mut diag = NetlinkQuery::sock_diag().unwrap();
+        let mut conntrack = NetlinkQuery::conntrack().unwrap();
+        let refused = sweep_hub(&mut diag, &mut conntrack, &pass).unwrap();
         assert!(refused.is_empty(), "{refused:?}");
         assert_eq!((in_zone(0), in_zone(1), in_none()), (0, 3, 2));
-        assert!(sweep_root(&pass, 0).unwrap().is_empty());
+        assert_eq!(of_v6(), 0);
+        assert!(sweep_root(&mut conntrack, &pass, 0).unwrap().is_empty());
         assert_eq!((from(0), from(1)), (0, 4));
 
         // The start that holds the third generation purges the second's.
@@ -780,7 +792,7 @@ fn a_trim_takes_from_the_guest_that_holds_the_most_and_leaves_connections() {
         let held = || {
             let entries = NetlinkQuery::conntrack()
                 .unwrap()
-                .conntrack_dump(Family::V4, None)
+                .conntrack_dump(Some(Family::V4), None)
                 .unwrap();
             let count = |zone: u16, tcp: bool, direct: bool| {
                 entries
@@ -1012,7 +1024,7 @@ fn a_guest_opens_flows_at_its_rate_and_its_neighbour_does_not_notice() {
         let mut query = threads.run(NetlinkQuery::conntrack).unwrap().unwrap();
         let mut entries = |generation: &SlotGeneration, tcp: bool| {
             let zone = generation.zone.get();
-            let all = query.conntrack_dump(Family::V4, None).unwrap();
+            let all = query.conntrack_dump(Some(Family::V4), None).unwrap();
             all.iter()
                 .filter(|e| e.zones.original == zone && e.tcp_state.is_some() == tcp)
                 .count()

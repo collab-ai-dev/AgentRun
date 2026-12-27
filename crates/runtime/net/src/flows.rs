@@ -9,8 +9,6 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use agentrun_network_policy::Family;
-
 use crate::conntrack::{CtEntry, TableFill, ct_dump_request, parse_ct_entry};
 use crate::error::Result;
 use crate::exchange::{DELETES_JOINED, NetlinkQuery};
@@ -139,18 +137,16 @@ pub fn trim_hub(
     excess: u64,
 ) -> Result<Trimmed> {
     let mut held: HashMap<u16, u64> = HashMap::new();
-    for family in [Family::V4, Family::V6] {
-        dumps.dump_each(
-            |sequence| ct_dump_request(family, None, sequence),
-            parse_ct_entry,
-            |entry| {
-                if let Some(zone) = may_go(&entry) {
-                    *held.entry(zone).or_default() += 1;
-                }
-                Ok(())
-            },
-        )?;
-    }
+    dumps.dump_each(
+        |sequence| ct_dump_request(None, None, sequence),
+        parse_ct_entry,
+        |entry| {
+            if let Some(zone) = may_go(&entry) {
+                *held.entry(zone).or_default() += 1;
+            }
+            Ok(())
+        },
+    )?;
     let (mut surplus, level) = surplus_of(&held, excess);
     let mut trimmed = Trimmed {
         level,
@@ -172,12 +168,9 @@ pub fn trim_hub(
         batch.clear();
         Ok(())
     };
-    for family in [Family::V4, Family::V6] {
-        if surplus.values().all(|left| *left == 0) {
-            break;
-        }
+    if surplus.values().any(|left| *left > 0) {
         dumps.dump_each(
-            |sequence| ct_dump_request(family, None, sequence),
+            |sequence| ct_dump_request(None, None, sequence),
             parse_ct_entry,
             |entry| {
                 let Some(zone) = may_go(&entry) else {

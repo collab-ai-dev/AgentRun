@@ -83,8 +83,8 @@ use agentrun_node_store::{ExpiryAction, NodeState, SandboxEntry, ServedFrom};
 use agentrun_vmm_driver::Driver;
 
 pub use admit::{
-    NetworkBinding, RowNetwork, StandingBinding, StandingSlot, StatedNetwork, row_network,
-    standing_bindings, standing_slots,
+    NetworkBinding, RowNetwork, StandingBinding, StandingSlot, StatedNetwork, restate_bindings,
+    row_network, standing_bindings, standing_slots,
 };
 pub use archive::{ArchiveOwner, ArchivePlan, ArchiveReport, ArchiveStage};
 pub use cancel::CancelOutcome;

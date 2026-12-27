@@ -56,12 +56,6 @@ pub type Socket = Box<dyn Datagrams + Send>;
 /// Opens a netfilter socket.
 pub type Opener = Box<dyn Fn() -> Result<Socket> + Send>;
 
-/// Closes a socket the kernel answered with an error on a thread of its own: the close waits
-/// for the namespace's nf_tables lock.
-fn reap(socket: Socket) {
-    std::thread::spawn(move || drop(socket));
-}
-
 /// A netfilter socket that sends joined batches. A socket the kernel answered with an error is
 /// closed on a reaper thread and a new one made at the next send.
 pub struct NfSocket {
@@ -175,7 +169,7 @@ impl BatchSender for NfSocket {
         if outcome.is_err()
             && let Some(socket) = self.socket.take()
         {
-            reap(socket);
+            close_aside(socket);
         }
         outcome
     }
@@ -205,6 +199,13 @@ pub fn apply_alone(
                 snafu::IntoError::into_error(SystemSnafu { what }, std::io::Error::other(reason))
             }
         })
+}
+
+/// Closes `sockets` on a thread of its own. The close of any netfilter socket that was bound, one
+/// for questions alone included, takes the namespace's nf_tables lock and waits there until the
+/// kernel destroyed what earlier transactions removed: no caller closes one on its own time.
+pub fn close_aside<S: Send + 'static>(sockets: S) {
+    std::thread::spawn(move || drop(sockets));
 }
 
 /// A netlink socket for dumps and single requests (ctnetlink, sock_diag).
@@ -398,10 +399,10 @@ impl NetlinkQuery {
             .collect())
     }
 
-    /// Dumps a family's conntrack table, whole or by one original source.
+    /// Dumps the conntrack table of a family, or of both, whole or by one original source.
     pub fn conntrack_dump(
         &mut self,
-        family: Family,
+        family: Option<Family>,
         source: Option<std::net::IpAddr>,
     ) -> Result<Vec<CtEntry>> {
         self.dump(
@@ -410,11 +411,11 @@ impl NetlinkQuery {
         )
     }
 
-    /// The entries of a family's conntrack table, whole or by one original source, that belong
-    /// to something of the caller's, each with what it belongs to.
+    /// The entries of the conntrack table of a family, or of both, whole or by one original
+    /// source, that belong to something of the caller's, each with what it belongs to.
     pub fn conntrack_owned<T>(
         &mut self,
-        family: Family,
+        family: Option<Family>,
         source: Option<std::net::IpAddr>,
         owner: impl Fn(&CtEntry) -> Option<T>,
     ) -> Result<Vec<(CtEntry, T)>> {
@@ -584,21 +585,15 @@ pub fn sweep_hub_sockets(diag: &mut NetlinkQuery, pass: &SweepPass) -> Result<Ve
 /// Answers those the kernel refused to delete.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn sweep_hub_conntrack(conntrack: &mut NetlinkQuery, pass: &SweepPass) -> Result<Vec<Refusal>> {
-    let mut refused = Vec::new();
-    for family in [Family::V4, Family::V6] {
-        let entries = conntrack.conntrack_owned(family, None, |entry| pass.zone_of(entry))?;
-        refused.extend(refusals(
-            conntrack.conntrack_delete(&entries)?,
-            Remnant::Zone,
-        ));
-    }
-    Ok(refused)
+    let entries = conntrack.conntrack_owned(None, None, |entry| pass.zone_of(entry))?;
+    let refused = conntrack.conntrack_delete(&entries)?;
+    Ok(refusals(refused, Remnant::Zone).collect())
 }
 
-/// The root's part of a sweep pass: the conntrack entries from its transit addresses, one whole
-/// dump or a filtered dump per source for IPv4 as the table's `shape` (read only where IPv4
-/// sources wait) says, and one whole dump for IPv6 checked here. Answers those the kernel refused
-/// to delete.
+/// The root's part of a sweep pass: the conntrack entries from its transit addresses. One dump of
+/// the whole table finds those of both families; a filtered dump for each IPv4 source is taken
+/// where the table's `shape` (read only where IPv4 sources wait) says it is cheaper, with one
+/// whole dump for IPv6, which is always checked here. Answers those the kernel refused to delete.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn sweep_root_over(
     conntrack: &mut NetlinkQuery,
@@ -606,23 +601,24 @@ pub fn sweep_root_over(
     pass: &SweepPass,
 ) -> Result<Vec<Refusal>> {
     let owner = |entry: &CtEntry| pass.owns_root_entry(entry).then_some(entry.source);
-    let mut refused = Vec::new();
     let sources = pass.sources(Family::V4);
-    if !sources.is_empty() {
-        let dumps: Vec<Option<std::net::IpAddr>> = match ipv4_dump_plan(sources.len(), shape()) {
-            DumpPlan::Whole => vec![None],
-            DumpPlan::PerSource => sources.into_iter().map(Some).collect(),
-        };
-        for source in dumps {
-            let entries = conntrack.conntrack_owned(Family::V4, source, owner)?;
-            refused.extend(refusals(
-                conntrack.conntrack_delete(&entries)?,
-                Remnant::Source,
-            ));
+    let v6 = !pass.sources(Family::V6).is_empty();
+    let mut dumps: Vec<(Option<Family>, Option<std::net::IpAddr>)> = Vec::new();
+    if sources.is_empty() {
+        dumps.extend(v6.then_some((Some(Family::V6), None)));
+    } else {
+        match ipv4_dump_plan(sources.len(), shape()) {
+            DumpPlan::Whole => dumps.push(((!v6).then_some(Family::V4), None)),
+            DumpPlan::PerSource => {
+                let filtered = sources.into_iter().map(|s| (Some(Family::V4), Some(s)));
+                dumps.extend(filtered);
+                dumps.extend(v6.then_some((Some(Family::V6), None)));
+            }
         }
     }
-    if !pass.sources(Family::V6).is_empty() {
-        let entries = conntrack.conntrack_owned(Family::V6, None, owner)?;
+    let mut refused = Vec::new();
+    for (family, source) in dumps {
+        let entries = conntrack.conntrack_owned(family, source, owner)?;
         refused.extend(refusals(
             conntrack.conntrack_delete(&entries)?,
             Remnant::Source,
@@ -631,10 +627,11 @@ pub fn sweep_root_over(
     Ok(refused)
 }
 
-/// One family's part of the purge at start: the entries `owner` names something of are deleted.
-fn purge_family<T: Copy>(
+/// A part of the purge at start, over one family's table or both: the entries `owner` names
+/// something of are deleted.
+fn purge_owned<T: Copy>(
     conntrack: &mut NetlinkQuery,
-    family: Family,
+    family: Option<Family>,
     owner: impl Fn(&CtEntry) -> Option<T>,
     remnant: impl Fn(T) -> Remnant,
     purged: &mut Purged,
@@ -651,15 +648,8 @@ fn purge_family<T: Copy>(
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn purge_hub_conntrack(conntrack: &mut NetlinkQuery, purge: &Purge) -> Result<Purged> {
     let mut purged = Purged::default();
-    for family in [Family::V4, Family::V6] {
-        purge_family(
-            conntrack,
-            family,
-            |entry| purge.stale_zone(entry),
-            Remnant::Zone,
-            &mut purged,
-        )?;
-    }
+    let owner = |entry: &CtEntry| purge.stale_zone(entry);
+    purge_owned(conntrack, None, owner, Remnant::Zone, &mut purged)?;
     Ok(purged)
 }
 
@@ -676,9 +666,9 @@ pub fn purge_root_conntrack(
         if !purge.has_pool(family) {
             continue;
         }
-        purge_family(
+        purge_owned(
             conntrack,
-            family,
+            Some(family),
             |entry| {
                 purge
                     .purges_root_entry(entry, uplink)

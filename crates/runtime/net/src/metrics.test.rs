@@ -28,6 +28,7 @@ fn the_families_encode_with_their_labels() {
     METRICS.connections(&fill, Some(9));
     METRICS.refused_flows(3, 0);
     METRICS.trimmed(5);
+    METRICS.refused_transaction(ConnectionTable::Root);
     METRICS.answer(AdmissionOutcome::Admitted);
     METRICS.oldest_retirement(Some(std::time::Duration::from_millis(4_200)));
     METRICS.workers(&WorkerCounts {
@@ -63,6 +64,7 @@ fn the_families_encode_with_their_labels() {
     assert!(text.contains("agentrun_native_conntrack_maximum 1000\n"));
     assert!(text.contains("agentrun_native_flows_refused_total{protocol=\"tcp\"} 3\n"));
     assert!(text.contains("agentrun_native_conntrack_trimmed_total 5\n"));
+    assert!(text.contains("agentrun_native_refused_transactions_total{table=\"root\"} 1\n"));
     assert!(text.contains("agentrun_native_sweep_waiting 2\n"));
     assert!(text.contains("agentrun_native_sweep_apart 1\n"));
     assert!(text.contains("agentrun_native_admission_answers_total{outcome=\"admitted\"} 1\n"));

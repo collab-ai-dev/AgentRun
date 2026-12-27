@@ -728,18 +728,31 @@ cannot record each flow.
 - The audit level is content: a composition records at the highest level of its documents, so a
 restriction or grant can turn audit on and no document can turn it off.
 
-On the node, each content object is compiled once into a binary object (indexed domain names and address
-ranges, conjunctive selectors), restored from the node's policy directory and validated against its
-format and content before reuse. **Every prepared object stays resident for the life of the process;
-nothing is evicted**: a hit performs no I/O, and resident memory grows with the distinct policies the
-process has seen, which the tenant catalog limits bound. An egress worker holds a policy only while an admission
-runs under it ([egress-workers.md](egress-workers.md#the-policies-of-a-worker)). The control process loads all persisted objects on a
-thread of its own at start, serving meanwhile (an object not loaded yet is read on first use).
-A bound holds only for concurrent preparations. A file that cannot be restored is
-counted, left in place, and repaired from its exact source on first use. A bounded background worker polls
-the tenant catalogs and receives preparation hints; a create miss synchronizes within that request's
-deadline; a hit needs no RPC, file write or persistence barrier. Retirement prevents new references;
-revocation also closes affected running bindings.
+On the node, each content object is compiled once into its canonical bytes, held by digest and kept in the node's policy
+directory: `contents/<digest>`, beside the bindings (`bindings/<effective digest>.json`) and the tenants' scopes
+(`scopes/<tenant>.json`). A start whose document the node holds under the digest its binding names compiles nothing. **A hit
+performs no I/O**: no RPC, file write or persistence barrier. A bounded background worker polls the tenant catalogs and receives
+preparation hints; a create miss synchronizes within that request's deadline. Retirement prevents new references; revocation
+also closes affected running bindings. An egress worker holds a policy only while an admission runs under it
+([egress-workers.md](egress-workers.md#the-policies-of-a-worker)).
+
+- **On file before a run names them.** Before an admission is recorded, its binding and the contents it names are on file, each
+written whole by a rename and with no disk sync: the first run of a policy pays two small writes, on a thread that may block, and
+every later one a lookup. A control process that is killed at any moment leaves no run whose policy its successor cannot tell.
+What cannot be written is logged and tried again by the maintenance pass; the start goes on.
+
+- **A start reads names, not policies.** The control process reads the scopes and the names of the other files before it serves. A
+content or a binding is read at its first use, so the start's time does not grow with the policies the node ever saw.
+
+- **A file is judged against its name.** A content's bytes must hash to it. A binding holds all that its effective digest is computed
+from, the digest of the deny set it was bound under included, and that digest must be its name; so must its version and its
+members be known ones, in at most 16 KiB. One that is not is **not held**: a content comes from the tenant's catalog again, and a
+binding from the network that the run's row states. A run whose inline document is lost with its file stays denied until a live update,
+and the start names it in the log.
+
+- **Dropped when unused.** Every 10 minutes the node drops the bindings and contents that no row, warm profile, tenant's scope or
+kept binding names and that nothing used for an hour, on file and in memory; one that is named and unused for an hour leaves the
+memory alone.
 
 A pause writes the inline document its guest ran under into the checkpoint's closure, as the member
 `network-policy`, before the seal; a resume or restore that holds no document of that digest reads it from
@@ -750,11 +763,11 @@ closure carries none.
 
 - **The pass:** every 1 s, with missed ticks skipped, on the blocking lane's `PolicyMaintenance` loop, in this order:
 
-   1. Persist up to 16 pending content documents.
+   1. Persist up to 256 pending contents, those a synchronization fetched and those a start could not write.
 
-   2. Persist up to 16 compiled policies.
+   2. Persist up to 256 pending bindings, each after its contents.
 
-   3. Persist up to 16 dirty tenant scopes, each to `<policy_directory>/scopes/<tenant>.json` by writing `.<tenant>.pending` and renaming it. A failed write is re-queued.
+   3. Persist up to 256 dirty tenant scopes, each to `<policy_directory>/scopes/<tenant>.json` by writing `.<tenant>.pending` and renaming it. A failed write is re-queued. A pass that wrote for 50 ms leaves the rest to the next.
 
    4. If a control-plane source is attached, take up to 4 preparation hints, each synchronized with a 5 s deadline; a failed hint is put back.
 
@@ -764,7 +777,8 @@ closure carries none.
 
 - **Sync gate:** at most 8 tenants synchronize at once, and one sync per tenant. At most 128 waiters; one past that is refused `network_unavailable` ("waiter limit reached"), and so is one whose deadline passes.
 
-- **Preparations at once:** 8, and at most 64 waiters across all keys. No key changes either.
+- **Compiling** runs on the thread of the start that needs it, with no gate of its own: a document at the bound of 1 MiB takes a few
+milliseconds of one CPU, and no start whose document is held compiles.
 
 ## Admissions and marks
 

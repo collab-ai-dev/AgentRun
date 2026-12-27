@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_domain::FlowLimits;
 use agentrun_identity::{OperationId, SandboxId};
+use agentrun_internal_api::models as internal;
 use agentrun_net::{AdmissionPhase, LedgerState, MarkLedger, MarkRange, NetworkEpoch, Take};
 use agentrun_node_store::{BodyCodec, NativeAdmission, NativeMarks, NodeState, WriterUse};
 use agentrun_vmm_driver::Driver;
@@ -23,11 +24,12 @@ use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
 use crate::engine::Core;
-use crate::entry::authority::{lapsed, revocation_of};
+use crate::entry::authority::{lapsed, policy_of, revocation_of};
 use crate::entry::reads::BindingPhase;
 use crate::error::{EngineError, PolicyRevokedSnafu, Result, StoreSnafu};
 use crate::kp;
 use crate::metrics::{PHASES, PhaseLabel};
+use crate::policies::{NamedPolicies, PolicyCatalog};
 use crate::subsystems::{EgressAdmission, ExportTableEntry, HeldSlot};
 
 /// The shard table an admission's record is encoded for.
@@ -372,6 +374,12 @@ fn write_admission<D: Driver + 'static>(
         body: BodyCodec::shard(TABLE, record).context(StoreSnafu)?,
     };
     core.check_alive()?;
+    // On file before the record names it: after a kill the record alone tells the policy.
+    if let Some(catalog) = &core.policies
+        && matches!(phase, AdmissionPhase::Preparing | AdmissionPhase::Open)
+    {
+        catalog.keep_now(&record.policy_digest);
+    }
     kp::before_commit(operation);
     core.store
         .shard_for(&sandbox)
@@ -512,6 +520,14 @@ pub(crate) fn open_admission<D: Driver + 'static>(
     // Judged after the row names the policy: a revocation that comes later finds the row.
     if let Some(why) = revocation_of(core, &sandbox, binding.stated.as_ref()) {
         return PolicyRevokedSnafu { sandbox, why }.fail();
+    }
+    if let Some(catalog) = &core.policies {
+        restate(
+            catalog,
+            &sandbox,
+            &binding.policy_digest,
+            binding.stated.as_ref(),
+        );
     }
     let previous = core
         .store
@@ -889,6 +905,104 @@ fn standing_binding(
         policy_digest,
         new_flows_per_sec: (entry.record.limits().flows()).and_then(|flows| flows.new_per_sec()),
     })
+}
+
+impl<D: Driver + 'static> Core<D> {
+    /// Binds the slot of stock whose egress is withheld to the policy its row names, with no
+    /// admission: no gate opens, and a take under that policy finds it bound.
+    pub(crate) fn bind_withheld(
+        &self,
+        sandbox: SandboxId,
+        generation: u64,
+        binding: &NetworkBinding,
+    ) -> std::result::Result<(), agentrun_error::BoxError> {
+        let digest = &binding.policy_digest;
+        if let Some(catalog) = &self.policies {
+            restate(catalog, &sandbox, digest, binding.stated.as_ref());
+            catalog.keep_now(digest);
+        }
+        self.network.bind(sandbox, generation, digest)
+    }
+}
+
+/// Holds the policy binding `digest` again from the network its caller stated, where its file does
+/// not read, and asks the cell for the contents that are gone with it. Answers whether it
+/// resolves now, or will once the cell answered.
+fn restate(
+    catalog: &PolicyCatalog,
+    sandbox: &SandboxId,
+    digest: &str,
+    stated: Option<&StatedNetwork>,
+) -> bool {
+    if catalog.binding(digest).is_some() {
+        return true;
+    }
+    let network =
+        stated.and_then(|stated| internal::NodeEffectiveNetwork::deserialize(&stated.0).ok());
+    let Some(network) = network.filter(|network| catalog.restate(digest, network)) else {
+        return false;
+    };
+    let missing = catalog.missing_of(&network.policy);
+    if missing.is_empty() {
+        // What is missing without a reference is the inline document, which no one else has.
+        return catalog.binding(digest).is_some();
+    }
+    let tenant = sandbox.tenant();
+    if catalog.hint(tenant, missing).is_err() {
+        tracing::warn!(%tenant, "the queue of policy hints is full: the tenant's visit asks for what is missing");
+    }
+    true
+}
+
+/// Holds again the policy bindings of the runs in `store` that `catalog` does not read from its
+/// own files: before the network plane takes the runs over. Answers the runs whose policy nobody
+/// can tell, which stay denied until their next live update.
+pub fn restate_bindings(
+    catalog: &PolicyCatalog,
+    store: &agentrun_node_store::NodeStore,
+) -> Vec<SandboxId> {
+    let runs = |entry: &agentrun_node_store::SandboxEntry| {
+        let digest_and_statement = |section: NetworkSection| {
+            let updated = section.update.as_ref().filter(|update| update.in_flight());
+            let updated = updated.map(|update| update.digest.clone());
+            let digests = std::iter::once(section.policy_digest.clone()).chain(updated);
+            let named = digests.map(|digest| (section.stated_of(&digest), digest));
+            named.collect::<Vec<_>>()
+        };
+        section_of(entry).map(digest_and_statement)
+    };
+    let live = store.live_rows();
+    let running = live
+        .iter()
+        .filter(|entry| matches!(entry.state, NodeState::Running | NodeState::Warm));
+    let lost = running.filter(|entry| {
+        let mut named = runs(entry).into_iter().flatten();
+        !named.all(|(stated, digest)| restate(catalog, &entry.sandbox_id, &digest, stated.as_ref()))
+    });
+    lost.map(|entry| entry.sandbox_id).collect()
+}
+
+/// What the rows of `store` name of the policy catalog.
+pub(crate) fn name_policies(store: &agentrun_node_store::NodeStore, named: &mut NamedPolicies) {
+    for section in store
+        .live_rows()
+        .iter()
+        .filter_map(|entry| section_of(entry))
+    {
+        named.binding(&section.policy_digest);
+        name_statement(section.stated.as_ref(), named);
+        if let Some(update) = &section.update {
+            named.binding(&update.digest);
+            name_statement(update.stated.as_ref(), named);
+        }
+    }
+}
+
+/// Names the contents of a network as its caller stated it.
+pub(crate) fn name_statement(stated: Option<&StatedNetwork>, named: &mut NamedPolicies) {
+    if let Some(policy) = stated.and_then(policy_of) {
+        named.stated(&policy);
+    }
 }
 
 /// A slot a run of an earlier process holds, as the store names it.

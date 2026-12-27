@@ -445,13 +445,17 @@ mod linux {
             .and_then(|text| text.trim().parse().ok())
     }
 
-    /// The hub's part of a sweep pass, run on a hub thread: the TCP sockets on the pass's
-    /// listener ports, then the conntrack entries of its zones. Answers what the kernel refused,
-    /// and the entries the hub is left with where they can be counted.
-    pub fn sweep_hub(pass: &SweepPass) -> Result<(Vec<Refusal>, Option<u64>)> {
-        let mut refused = sweep_hub_sockets(&mut NetlinkQuery::sock_diag()?, pass)?;
-        refused.extend(sweep_hub_conntrack(&mut NetlinkQuery::conntrack()?, pass)?);
-        Ok((refused, conntrack_entries()))
+    /// The hub's part of a sweep pass, over the hub's sockets `diag` and `conntrack`: the TCP
+    /// sockets on the pass's listener ports, then the conntrack entries of its zones. Answers
+    /// what the kernel refused.
+    pub fn sweep_hub(
+        diag: &mut NetlinkQuery,
+        conntrack: &mut NetlinkQuery,
+        pass: &SweepPass,
+    ) -> Result<Vec<Refusal>> {
+        let mut refused = sweep_hub_sockets(diag, pass)?;
+        refused.extend(sweep_hub_conntrack(conntrack, pass)?);
+        Ok(refused)
     }
 
     /// Whether this kernel destroys a socket when asked (`CONFIG_INET_DIAG_DESTROY`): asked for
@@ -517,9 +521,13 @@ mod linux {
 
     /// The root's part of a sweep pass, over the root namespace's conntrack table, beside the
     /// `hub_entries` of the hub: the host has one hash table for every namespace.
-    pub fn sweep_root(pass: &SweepPass, hub_entries: u64) -> Result<Vec<Refusal>> {
+    pub fn sweep_root(
+        conntrack: &mut NetlinkQuery,
+        pass: &SweepPass,
+        hub_entries: u64,
+    ) -> Result<Vec<Refusal>> {
         sweep_root_over(
-            &mut NetlinkQuery::conntrack()?,
+            conntrack,
             || {
                 let (entries, buckets) = conntrack_shape();
                 TableShape {

@@ -550,18 +550,17 @@ fn the_hub_sweep_destroys_the_pass_sockets_and_deletes_its_zones_entries() {
     let peer: IpAddr = "169.254.0.21".parse().unwrap();
     let mut tables = BTreeMap::new();
     tables.insert(
-        (CT_GET, 2),
+        (CT_GET, 0),
         vec![
             ct_payload(peer, gens[1].zone.get()),
             ct_payload(peer, gens[0].zone.get()),
             ct_payload(peer, 0),
         ],
     );
-    tables.insert((CT_GET, 10), Vec::new());
     let conntrack = table_kernel(tables);
     sweep_hub_conntrack(&mut NetlinkQuery::over(conntrack.socket()), &pass).unwrap();
     let kinds: Vec<u16> = conntrack.sent().iter().map(|m| messages(m)[0].0).collect();
-    assert_eq!(kinds, [CT_GET, CT_DELETE, CT_GET]);
+    assert_eq!(kinds, [CT_GET, CT_DELETE], "one walk for both families");
 }
 
 #[test]
@@ -571,13 +570,12 @@ fn the_root_sweep_dumps_whole_or_per_source_as_the_table_shape_says() {
     let transit = IpAddr::V4(gens[0].transit_v4.unwrap());
     let stranger: IpAddr = "192.168.1.9".parse().unwrap();
     let mut tables = BTreeMap::new();
-    tables.insert(
-        (CT_GET, 2),
-        vec![ct_payload(transit, 0), ct_payload(stranger, 0)],
-    );
+    let rows = vec![ct_payload(transit, 0), ct_payload(stranger, 0)];
+    tables.insert((CT_GET, 0), rows.clone());
+    tables.insert((CT_GET, 2), rows);
     tables.insert((CT_GET, 10), Vec::new());
 
-    // A small table against many buckets: one whole IPv4 dump.
+    // A small table against many buckets: one whole dump, of both families.
     let whole = table_kernel(tables.clone());
     let shape = || TableShape {
         entries: Some(1_000),
@@ -594,11 +592,8 @@ fn the_root_sweep_dumps_whole_or_per_source_as_the_table_shape_says() {
         })
         .collect();
     assert_eq!(sent[0], (CT_GET, 4), "a whole dump names no source");
-    assert_eq!(
-        sent.iter().filter(|(kind, _)| *kind == CT_DELETE).count(),
-        1
-    );
-    assert_eq!(sent.last().map(|s| s.0), Some(CT_GET), "then IPv6, whole");
+    let kinds: Vec<u16> = sent.iter().map(|(kind, _)| *kind).collect();
+    assert_eq!(kinds, [CT_GET, CT_DELETE]);
 
     // A table too large to read whole: one filtered dump a transit source.
     let filtered = table_kernel(tables);
@@ -643,7 +638,7 @@ fn deleting_kernel(
         let asked = messages(request);
         let (kind, sequence, payload) = asked[0].clone();
         if kind == CT_GET {
-            let rows: Vec<Vec<u8>> = if payload[0] == 2 {
+            let rows: Vec<Vec<u8>> = if payload[0] == 0 {
                 zones.iter().map(|zone| ct_payload(peer, *zone)).collect()
             } else {
                 Vec::new()
@@ -747,19 +742,18 @@ fn the_purge_deletes_the_stale_zones_of_the_hub_and_the_stale_pool_addresses_of_
     let peer: IpAddr = "169.254.0.21".parse().unwrap();
     let mut tables = BTreeMap::new();
     tables.insert(
-        (CT_GET, 2),
+        (CT_GET, 0),
         vec![
             ct_payload(peer, gens[0].zone.get()),
             ct_payload(peer, gens[1].zone.get()),
             ct_payload(peer, 0),
         ],
     );
-    tables.insert((CT_GET, 10), Vec::new());
     let hub = table_kernel(tables);
     let purged = purge_hub_conntrack(&mut NetlinkQuery::over(hub.socket()), &purge).unwrap();
     assert_eq!((purged.deleted, purged.refused.len()), (1, 0));
     let kinds: Vec<u16> = hub.sent().iter().map(|m| messages(m)[0].0).collect();
-    assert_eq!(kinds, [CT_GET, CT_DELETE, CT_GET]);
+    assert_eq!(kinds, [CT_GET, CT_DELETE]);
 
     let uplink: IpAddr = "10.240.0.1".parse().unwrap();
     let stranger: IpAddr = "192.168.1.9".parse().unwrap();

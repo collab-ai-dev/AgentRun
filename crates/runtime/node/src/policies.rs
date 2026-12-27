@@ -5,33 +5,40 @@
 //!   version it names (its content digest, state and revision), the mandatory epoch (which never
 //!   moves backwards), whether the tenant's authority is revoked, and its ceiling pin.
 //! - **Content** is held by digest as a canonical policy, checked against the digest its version
-//!   names. Every content object stays resident for the life of the process: a hit performs no
+//!   names. A content that was used stays resident while anything names it: a hit performs no
 //!   I/O. A content object alone grants no authority; a version of the tenant's scope does.
 //! - **Hints** are the cell's preparation hints (`network-policies:prepare`): at most
 //!   [`MAX_QUEUED_TENANTS`] tenants wait, a newer hint of a tenant replaces its older one, and a
 //!   hint whose synchronization failed is queued again unless a newer one came.
 //! - The **sync gate** lets [`MAX_SYNCS`] tenants synchronize at once, one sync per tenant.
 //! - Scopes and contents are kept under the catalog's directory (`scopes/<tenant>.json`,
-//!   `contents/<digest>`), each written whole by a rename, by the maintenance pass; a start loads
-//!   them back, checking each content against the digest that names it.
+//!   `contents/<digest>`), each written whole by a rename, by the maintenance pass. A start reads
+//!   the scopes; a content is read at its first use and checked against the digest that names it.
 //!
 //! - **Bindings** name what a run's egress is judged by: a start resolves its network's pins (its
 //!   restrictions, its grants, the tenant's ceiling) and inline content into a composition, and
 //!   the binding is named by its effective digest (the composition, the inspection profile, the
 //!   node's deny set and the DNS servers). The egress workers and the policy table resolve an
 //!   admission's digest to its binding here; a binding is kept (`bindings/<digest>.json`) so a
-//!   restart restates the admissions of the runs that survive it.
+//!   restart restates the admissions of the runs that survive it. A binding and its contents are
+//!   on file before a run's admission names them ([`PolicyCatalog::keep_now`]), so a process that
+//!   is killed at any moment leaves no run whose policy nobody can tell; one whose file does not
+//!   read comes back from what the run's row states ([`PolicyCatalog::restate`]).
+//! - **Unused** contents and bindings, which no row, warm profile or tenant's scope names and
+//!   nothing used for [`UNUSED_FOR`], are dropped ([`PolicyCatalog::sweep`]).
 //!
 //! The transport is the caller's: [`PolicyCatalog::sync_request`] builds the call of one tenant,
 //! [`PolicyCatalog::apply_sync`] takes its answer, [`PolicyCatalog::missing_contents`] names the
 //! contents to read and [`PolicyCatalog::insert_document`] takes each.
+
+mod kept;
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentrun_error::{ErrorExt, InternalCode, StatusCode, stack_trace_debug};
 use agentrun_identity::TenantId;
@@ -42,6 +49,8 @@ use ahash::{AHashMap, AHashSet};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use snafu::{Location, Snafu};
+
+use self::kept::KeptObjects;
 
 /// The most tenants whose hints wait at once.
 pub const MAX_QUEUED_TENANTS: usize = 1_024;
@@ -71,7 +80,23 @@ pub const TENANTS_PER_PASS: usize = 4;
 pub const CONTENTS_PER_VISIT: usize = 16;
 
 /// The objects of each kind one maintenance pass persists.
-pub const PERSIST_PER_PASS: usize = 16;
+pub const PERSIST_PER_PASS: usize = 256;
+
+/// The time after which a maintenance pass persists no more.
+pub const PERSIST_TIME: Duration = Duration::from_millis(50);
+
+/// How long an object that nothing names is held after its last use: a start names what it bound
+/// in its row long before.
+pub const UNUSED_FOR: Duration = Duration::from_secs(3_600);
+
+/// The time between two sweeps of unused objects.
+pub const SWEEP_EVERY: Duration = Duration::from_secs(600);
+
+/// The format of a kept binding.
+const BINDING_VERSION: u32 = 1;
+
+/// The most bytes of a kept binding's file.
+const MAX_BINDING_BYTES: usize = 16 * 1024;
 
 /// The bound of one tenant's synchronization.
 pub const SYNC_DEADLINE: Duration = Duration::from_secs(5);
@@ -503,16 +528,101 @@ struct State {
     narrowed: BTreeSet<TenantId>,
 }
 
-/// A binding as it is kept: the digests of its components, its profile and its DNS servers.
+/// A binding as it is kept: all that its effective digest is computed from, so a file that says
+/// something else than its name is found out.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeptBinding {
+    version: u32,
     restrictions: Vec<PolicyDigest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     grants: Option<Vec<PolicyDigest>>,
     inspected: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    dns: Vec<SocketAddr>,
+    /// The digest of the deny set the node had as it bound this: a later start may have another.
+    deny_set: PolicyDigest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dns: Option<DnsServers>,
+}
+
+impl KeptBinding {
+    /// The binding's name.
+    fn effective(&self) -> PolicyDigest {
+        let profile = if self.inspected {
+            InspectionProfile::HttpTlsSni
+        } else {
+            InspectionProfile::Packet
+        };
+        let composition =
+            agentrun_net::composition_digest(&self.restrictions, self.grants.as_deref());
+        let deny_set = self.deny_set.as_bytes();
+        agentrun_net::effective_digest(&composition, profile, deny_set, self.dns.as_ref())
+    }
+
+    /// The binding `bytes` keep under the name `digest`.
+    fn read(bytes: &[u8], digest: &PolicyDigest) -> std::result::Result<Self, String> {
+        if bytes.len() > MAX_BINDING_BYTES {
+            return Err(format!("{} bytes", bytes.len()));
+        }
+        let kept: KeptBinding = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+        if kept.version != BINDING_VERSION {
+            return Err(format!("version {}", kept.version));
+        }
+        let effective = kept.effective();
+        if effective != *digest {
+            return Err(format!("it holds the binding {effective}"));
+        }
+        Ok(kept)
+    }
+
+    fn components(&self) -> impl Iterator<Item = &PolicyDigest> {
+        self.restrictions.iter().chain(self.grants.iter().flatten())
+    }
+
+    fn servers(&self) -> &[SocketAddr] {
+        self.dns.as_ref().map_or(&[], DnsServers::servers)
+    }
+}
+
+/// An object in memory and when it was last asked for.
+#[derive(Debug)]
+struct Resident<T> {
+    object: T,
+    used: Instant,
+}
+
+impl<T> Resident<T> {
+    fn new(object: T) -> Self {
+        let used = Instant::now();
+        Resident { object, used }
+    }
+
+    /// The object, asked for now.
+    fn ask(&mut self) -> &T {
+        self.used = Instant::now();
+        &self.object
+    }
+}
+
+/// What the rows and the warm profiles of the node name, which a sweep leaves.
+#[derive(Debug, Default)]
+pub struct NamedPolicies {
+    bindings: AHashSet<PolicyDigest>,
+    contents: AHashSet<PolicyDigest>,
+}
+
+impl NamedPolicies {
+    /// Names the binding of the effective digest `effective`.
+    pub fn binding(&mut self, effective: &str) {
+        self.bindings.extend(PolicyDigest::parse(effective));
+    }
+
+    /// Names every content of a network as its row states it: a resume binds them again.
+    pub fn stated(&mut self, policy: &internal::NetworkPolicyBinding) {
+        let pins = pins_of(policy).map(|pin| pin.content_digest.as_str());
+        let named = pins.chain(policy.inline_digest.as_deref());
+        self.contents
+            .extend(named.filter_map(|digest| PolicyDigest::parse(digest).ok()));
+    }
 }
 
 /// What a binding's effective digest names: the composition a run's egress is judged by.
@@ -534,18 +644,21 @@ pub struct BoundPolicy {
 
 #[derive(Debug)]
 struct CatalogInner {
-    dir: Option<PathBuf>,
+    /// The directory of the scopes; none keeps nothing.
+    scopes: Option<PathBuf>,
     state: Mutex<State>,
-    contents: Mutex<AHashMap<PolicyDigest, Arc<CanonicalPolicy>>>,
-    unpersisted: Mutex<VecDeque<PolicyDigest>>,
+    contents: Mutex<AHashMap<PolicyDigest, Resident<Arc<CanonicalPolicy>>>>,
+    kept_contents: KeptObjects,
     hints: Mutex<Hints>,
     syncing: Mutex<AHashSet<TenantId>>,
     /// Woken whenever a place in the sync gate frees.
     freed: tokio::sync::Notify,
     /// The starts that wait for a place in the sync gate.
     waiters: std::sync::atomic::AtomicUsize,
-    bindings: Mutex<AHashMap<PolicyDigest, KeptBinding>>,
-    unpersisted_bindings: Mutex<VecDeque<PolicyDigest>>,
+    bindings: Mutex<AHashMap<PolicyDigest, Resident<KeptBinding>>>,
+    kept_bindings: KeptObjects,
+    /// When the catalog was opened and when it was swept last.
+    swept: Mutex<(Instant, Instant)>,
     /// The digest of the node's deny set, which every effective digest names.
     deny_set: Mutex<[u8; 32]>,
     /// The node's check of a network's DNS servers; none checks only their form.
@@ -623,22 +736,28 @@ pub fn canonical_of(
 impl PolicyCatalog {
     /// An empty catalog that keeps nothing on disk.
     pub fn in_memory() -> Self {
-        PolicyCatalog::with_dir(None)
+        PolicyCatalog::over(None, KeptObjects::default(), KeptObjects::default())
     }
 
-    fn with_dir(dir: Option<PathBuf>) -> Self {
+    fn over(
+        scopes: Option<PathBuf>,
+        kept_contents: KeptObjects,
+        kept_bindings: KeptObjects,
+    ) -> Self {
+        let now = Instant::now();
         PolicyCatalog {
             inner: Arc::new(CatalogInner {
-                dir,
+                scopes,
                 state: Mutex::new(State::default()),
                 contents: Mutex::new(AHashMap::new()),
-                unpersisted: Mutex::new(VecDeque::new()),
+                kept_contents,
                 hints: Mutex::new(Hints::default()),
                 syncing: Mutex::new(AHashSet::new()),
                 freed: tokio::sync::Notify::new(),
                 waiters: std::sync::atomic::AtomicUsize::new(0),
                 bindings: Mutex::new(AHashMap::new()),
-                unpersisted_bindings: Mutex::new(VecDeque::new()),
+                kept_bindings,
+                swept: Mutex::new((now, now)),
                 deny_set: Mutex::new([0; 32]),
                 server_check: Mutex::new(None),
             }),
@@ -667,41 +786,18 @@ impl PolicyCatalog {
         Ok(servers)
     }
 
-    /// The catalog kept under `dir`, with every scope and content kept there loaded back: a
-    /// content that does not match its digest, or a scope that does not read, is left in place
-    /// and counted; it is fetched again from its source on first use.
+    /// The catalog kept under `dir`: its scopes, and the names of the contents and bindings, each
+    /// of which is read at its first use. A scope that does not read is left in place and
+    /// counted; it is synchronized again.
     pub fn open(dir: &Path) -> Result<(Self, usize)> {
-        let catalog = PolicyCatalog::with_dir(Some(dir.to_path_buf()));
-        let mut skipped = 0;
-        for sub in ["scopes", "contents", "bindings"] {
-            let path = dir.join(sub);
-            std::fs::create_dir_all(&path).map_err(PolicyError::io("create", &path))?;
-        }
-        let contents = dir.join("contents");
-        let entries = std::fs::read_dir(&contents).map_err(PolicyError::io("read", &contents))?;
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
-                continue;
-            }
-            let loaded = PolicyDigest::parse(&format!("sha256:{name}"))
-                .ok()
-                .and_then(|digest| {
-                    let bytes = std::fs::read(entry.path()).ok()?;
-                    CanonicalPolicy::from_canonical_bytes_checked(&bytes, &digest).ok()
-                });
-            match loaded {
-                Some(policy) => {
-                    catalog
-                        .inner
-                        .contents
-                        .lock()
-                        .insert(*policy.digest(), Arc::new(policy));
-                }
-                None => skipped += 1,
-            }
-        }
         let scopes = dir.join("scopes");
+        std::fs::create_dir_all(&scopes).map_err(PolicyError::io("create", &scopes))?;
+        let catalog = PolicyCatalog::over(
+            Some(scopes.clone()),
+            KeptObjects::open(dir.join("contents"), "")?,
+            KeptObjects::open(dir.join("bindings"), ".json")?,
+        );
+        let mut skipped = 0;
         let entries = std::fs::read_dir(&scopes).map_err(PolicyError::io("read", &scopes))?;
         let mut state = catalog.inner.state.lock();
         for entry in entries.flatten() {
@@ -722,37 +818,29 @@ impl PolicyCatalog {
             }
         }
         drop(state);
-        let bindings = dir.join("bindings");
-        let entries = std::fs::read_dir(&bindings).map_err(PolicyError::io("read", &bindings))?;
-        let mut held = catalog.inner.bindings.lock();
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(hex) = name.strip_suffix(".json") else {
-                continue;
-            };
-            let loaded = PolicyDigest::parse(&format!("sha256:{hex}"))
-                .ok()
-                .and_then(|digest| {
-                    let bytes = std::fs::read(entry.path()).ok()?;
-                    let kept: KeptBinding = serde_json::from_slice(&bytes).ok()?;
-                    Some((digest, kept))
-                });
-            match loaded {
-                Some((digest, kept)) => {
-                    held.insert(digest, kept);
-                }
-                None => skipped += 1,
-            }
-        }
-        drop(held);
         Ok((catalog, skipped))
     }
 
     // ---------------------------------------------------------------- reads
 
-    /// The content of a digest, where the node holds it.
+    /// The content of a digest, where the node holds it: read from its file at its first use.
     pub fn content(&self, digest: &PolicyDigest) -> Option<Arc<CanonicalPolicy>> {
-        self.inner.contents.lock().get(digest).cloned()
+        if let Some(held) = self.inner.contents.lock().get_mut(digest) {
+            return Some(Arc::clone(held.ask()));
+        }
+        let policy = self.inner.kept_contents.read(digest, |bytes| {
+            CanonicalPolicy::from_canonical_bytes_checked(bytes, digest)
+                .map_err(|error| error.to_string())
+        })?;
+        Some(self.insert(policy))
+    }
+
+    /// Whether the node holds the content of a digest, in memory or on file.
+    fn holds_content(&self, digest: &str) -> bool {
+        PolicyDigest::parse(digest).is_ok_and(|digest| {
+            self.inner.contents.lock().contains_key(&digest)
+                || self.inner.kept_contents.holds(&digest)
+        })
     }
 
     /// The content of a digest's text, where it parses and the node holds it.
@@ -762,7 +850,7 @@ impl PolicyCatalog {
             .and_then(|digest| self.content(&digest))
     }
 
-    /// The contents held.
+    /// The contents in memory.
     pub fn content_count(&self) -> usize {
         self.inner.contents.lock().len()
     }
@@ -1118,15 +1206,12 @@ impl PolicyCatalog {
                 .chain(ordered.into_iter().map(|view| view.content_digest.clone()))
                 .collect()
         };
-        let contents = self.inner.contents.lock();
         let mut missing: Vec<String> = Vec::new();
         for digest in wanted {
             if missing.len() >= most {
                 break;
             }
-            let held =
-                PolicyDigest::parse(&digest).is_ok_and(|parsed| contents.contains_key(&parsed));
-            if !held && !missing.contains(&digest) {
+            if !self.holds_content(&digest) && !missing.contains(&digest) {
                 missing.push(digest);
             }
         }
@@ -1143,19 +1228,17 @@ impl PolicyCatalog {
         Ok(self.insert(policy))
     }
 
-    /// Holds a content object: resident for the life of the process.
+    /// Holds a content object: resident while anything names it.
     pub fn insert(&self, policy: CanonicalPolicy) -> Arc<CanonicalPolicy> {
         let digest = *policy.digest();
         let mut contents = self.inner.contents.lock();
-        if let Some(held) = contents.get(&digest) {
-            return Arc::clone(held);
+        if let Some(held) = contents.get_mut(&digest) {
+            return Arc::clone(held.ask());
         }
         let policy = Arc::new(policy);
-        contents.insert(digest, Arc::clone(&policy));
+        contents.insert(digest, Resident::new(Arc::clone(&policy)));
         drop(contents);
-        if self.inner.dir.is_some() {
-            self.inner.unpersisted.lock().push_back(digest);
-        }
+        self.inner.kept_contents.owe(digest);
         policy
     }
 
@@ -1223,7 +1306,6 @@ impl PolicyCatalog {
     ) -> Result<BoundPolicy> {
         let profile = inspection(profile);
         let dns = self.servers_of(dns)?;
-        let dns = dns.as_ref();
         if let Some(scope) = self.scope(tenant) {
             if scope.revoked {
                 return Err(PolicyError::unavailable(format!(
@@ -1261,9 +1343,12 @@ impl PolicyCatalog {
             .transpose()?;
         let unbindable = |error: PolicyError| PolicyError::unbindable(error.to_string());
         let inline = match (inline, binding.inline_digest.as_deref()) {
-            (Some(document), Some(digest)) => {
-                Some(self.insert(canonical_of(document, digest).map_err(unbindable)?))
-            }
+            // The digest is the cell's own, of this document: a content held under it is the one
+            // meant, so a burst of starts of one template compiles it once.
+            (Some(document), Some(digest)) => Some(match self.content_of(digest) {
+                Some(held) => held,
+                None => self.insert(canonical_of(document, digest).map_err(unbindable)?),
+            }),
             (Some(document), None) => Some(self.insert(canonical(document).map_err(unbindable)?)),
             (None, Some(digest)) => Some(self.content_of(digest).ok_or_else(|| {
                 PolicyError::unavailable(format!(
@@ -1279,7 +1364,7 @@ impl PolicyCatalog {
             .map_err(|error| PolicyError::unbindable(error.to_string()))?;
         restrictions.extend(composition.inline().cloned());
         restrictions.extend(composition.ceiling().cloned());
-        Ok(self.keep(restrictions, grants, profile, dns))
+        Ok(self.hold(restrictions, grants, profile, dns))
     }
 
     /// Binds a standalone start's network: its inline content alone (a standalone node holds no
@@ -1293,7 +1378,6 @@ impl PolicyCatalog {
     ) -> Result<BoundPolicy> {
         let profile = inspection(profile);
         let dns = self.servers_of(dns)?;
-        let dns = dns.as_ref();
         let inline = inline
             .map(|document| {
                 canonical(document)
@@ -1306,39 +1390,32 @@ impl PolicyCatalog {
         composition
             .check_profile(profile)
             .map_err(|error| PolicyError::unbindable(error.to_string()))?;
-        Ok(self.keep(inline.into_iter().collect(), None, profile, dns))
+        Ok(self.hold(inline.into_iter().collect(), None, profile, dns))
     }
 
-    /// Names a composition by its effective digest and keeps it.
-    fn keep(
+    /// Names a composition by its effective digest and holds it.
+    fn hold(
         &self,
         restrictions: Vec<Arc<CanonicalPolicy>>,
         grants: Option<Vec<Arc<CanonicalPolicy>>>,
         profile: InspectionProfile,
-        dns: Option<&DnsServers>,
+        dns: Option<DnsServers>,
     ) -> BoundPolicy {
-        let restriction_digests: Vec<PolicyDigest> =
-            restrictions.iter().map(|policy| *policy.digest()).collect();
-        let grant_digests: Option<Vec<PolicyDigest>> = grants
-            .as_ref()
-            .map(|grants| grants.iter().map(|policy| *policy.digest()).collect());
-        let composition =
-            agentrun_net::composition_digest(&restriction_digests, grant_digests.as_deref());
-        let deny_set = *self.inner.deny_set.lock();
-        let effective = agentrun_net::effective_digest(&composition, profile, &deny_set, dns);
-        let servers: Vec<SocketAddr> = dns.map(|dns| dns.servers().to_vec()).unwrap_or_default();
-        let kept = KeptBinding {
-            restrictions: restriction_digests,
-            grants: grant_digests,
-            inspected: profile.inspects(),
-            dns: servers.clone(),
+        let digests = |policies: &[Arc<CanonicalPolicy>]| {
+            let digests = policies.iter().map(|policy| *policy.digest());
+            digests.collect::<Vec<_>>()
         };
-        let fresh = self.inner.bindings.lock().insert(effective, kept).is_none();
-        if fresh && self.inner.dir.is_some() {
-            self.inner.unpersisted_bindings.lock().push_back(effective);
-        }
+        let kept = KeptBinding {
+            version: BINDING_VERSION,
+            restrictions: digests(&restrictions),
+            grants: grants.as_deref().map(digests),
+            inspected: profile.inspects(),
+            deny_set: self.deny_set(),
+            dns,
+        };
+        let servers = kept.servers().to_vec();
         BoundPolicy {
-            effective,
+            effective: self.hold_binding(kept),
             restrictions,
             grants,
             inspected: profile.inspects(),
@@ -1346,11 +1423,42 @@ impl PolicyCatalog {
         }
     }
 
+    fn deny_set(&self) -> PolicyDigest {
+        PolicyDigest::from_bytes(*self.inner.deny_set.lock())
+    }
+
+    fn hold_binding(&self, kept: KeptBinding) -> PolicyDigest {
+        let effective = kept.effective();
+        let mut bindings = self.inner.bindings.lock();
+        match bindings.get_mut(&effective) {
+            Some(held) => {
+                held.ask();
+            }
+            None => {
+                bindings.insert(effective, Resident::new(kept));
+                drop(bindings);
+                self.inner.kept_bindings.owe(effective);
+            }
+        }
+        effective
+    }
+
+    /// The binding of an effective digest as it is kept, read from its file at its first use.
+    fn held_binding(&self, digest: &PolicyDigest) -> Option<KeptBinding> {
+        if let Some(held) = self.inner.bindings.lock().get_mut(digest) {
+            return Some(held.ask().clone());
+        }
+        let read = |bytes: &[u8]| KeptBinding::read(bytes, digest);
+        let kept = self.inner.kept_bindings.read(digest, read)?;
+        self.hold_binding(kept.clone());
+        Some(kept)
+    }
+
     /// The binding an admission's effective digest names, where the node bound it and holds
     /// every content it names.
     pub fn binding(&self, effective: &str) -> Option<BoundPolicy> {
         let digest = PolicyDigest::parse(effective).ok()?;
-        let kept = self.inner.bindings.lock().get(&digest).cloned()?;
+        let kept = self.held_binding(&digest)?;
         let contents = |digests: &[PolicyDigest]| -> Option<Vec<Arc<CanonicalPolicy>>> {
             digests.iter().map(|digest| self.content(digest)).collect()
         };
@@ -1362,8 +1470,188 @@ impl PolicyCatalog {
                 None => None,
             },
             inspected: kept.inspected,
-            dns: kept.dns,
+            dns: kept.servers().to_vec(),
         })
+    }
+
+    /// Writes the binding `effective` names and its contents where they are not kept yet: before
+    /// a run's admission names it, on a thread that may block. What cannot be written is logged
+    /// and waits for the maintenance pass; the start goes on.
+    pub fn keep_now(&self, effective: &str) {
+        if let Ok(digest) = PolicyDigest::parse(effective) {
+            self.keep_whole(&digest);
+        }
+    }
+
+    /// Keeps a binding after its contents, so one that is on file has them there.
+    fn keep_whole(&self, digest: &PolicyDigest) -> bool {
+        if self.inner.kept_bindings.holds(digest) {
+            return false;
+        }
+        let Some(kept) = self.held_binding(digest) else {
+            return false;
+        };
+        for content in kept.components() {
+            self.keep_content(content);
+        }
+        let bytes = || serde_json::to_vec(&kept).ok();
+        self.inner.kept_bindings.keep(digest, bytes)
+    }
+
+    fn keep_content(&self, digest: &PolicyDigest) -> bool {
+        let bytes = || Some(self.content(digest)?.canonical_bytes().as_bytes().to_vec());
+        self.inner.kept_contents.keep(digest, bytes)
+    }
+
+    /// Holds the binding `effective` again from the network its run's row states, where its file
+    /// does not read. Answers whether the node holds the binding; its contents may still be
+    /// missing, which [`PolicyCatalog::hint`] asks the cell for.
+    pub fn restate(&self, effective: &str, network: &internal::NodeEffectiveNetwork) -> bool {
+        let Ok(digest) = PolicyDigest::parse(effective) else {
+            return false;
+        };
+        if self.held_binding(&digest).is_some() {
+            return true;
+        }
+        let policy = &network.policy;
+        let components = |digests: Vec<&str>| {
+            let digests = digests.into_iter().map(PolicyDigest::parse);
+            digests.collect::<std::result::Result<Vec<_>, _>>().ok()
+        };
+        let of = |pins: &[internal::NetworkPolicyPin]| {
+            components(pins.iter().map(|pin| pin.content_digest.as_str()).collect())
+        };
+        let restated = || {
+            let mut restrictions = of(&policy.restrictions)?;
+            restrictions.extend(components(
+                policy.inline_digest.as_deref().into_iter().collect(),
+            )?);
+            restrictions.extend(of(policy.ceiling.as_slice())?);
+            let grants = match &policy.grants {
+                Some(grants) => Some(of(grants)?),
+                None => None,
+            };
+            Some(KeptBinding {
+                version: BINDING_VERSION,
+                restrictions,
+                grants,
+                inspected: inspection(network.inspection).inspects(),
+                deny_set: self.deny_set(),
+                dns: dns_servers(network.dns.as_ref()).ok()?,
+            })
+        };
+        // Bound under a deny set of an earlier start, it has a name nobody can compute any more.
+        match restated().filter(|kept| kept.effective() == digest) {
+            Some(kept) => {
+                self.hold_binding(kept);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The references of a stated network whose contents the node does not hold.
+    pub fn missing_of(
+        &self,
+        policy: &internal::NetworkPolicyBinding,
+    ) -> Vec<internal::NetworkPolicyReference> {
+        pins_of(policy)
+            .filter(|pin| !self.holds_content(&pin.content_digest))
+            .map(|pin| pin.reference.clone())
+            .take(MAX_REQUIRED)
+            .collect()
+    }
+
+    // ---------------------------------------------------------------- the sweep
+
+    /// Whether [`SWEEP_EVERY`] passed since the last sweep.
+    pub fn sweep_is_due(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.inner.swept.lock().1) >= SWEEP_EVERY
+    }
+
+    /// Drops every binding and content that nothing in `named`, no tenant's scope and no binding
+    /// that stays names, and that was not used for [`UNUSED_FOR`]; what was not used since the
+    /// catalog was opened counts as used then. A content that is on file and that nothing holds
+    /// leaves the memory alone after that time. Answers what was dropped.
+    pub fn sweep(&self, named: &NamedPolicies, now: Instant) -> usize {
+        let inner = &self.inner;
+        let opened = {
+            let mut swept = inner.swept.lock();
+            swept.1 = now;
+            swept.0
+        };
+        let idle = |used: Instant| now.saturating_duration_since(used) >= UNUSED_FOR;
+        // Read once, whatever the number of sweeps: a binding is a few hundred bytes.
+        for digest in inner.kept_bindings.names() {
+            if inner.bindings.lock().contains_key(&digest) {
+                continue;
+            }
+            let read = |bytes: &[u8]| KeptBinding::read(bytes, &digest);
+            if let Some(object) = inner.kept_bindings.read(&digest, read) {
+                let resident = Resident {
+                    object,
+                    used: opened,
+                };
+                inner.bindings.lock().entry(digest).or_insert(resident);
+            }
+        }
+        let mut wanted = named.contents.clone();
+        let mut dropped = 0;
+        let mut gone = Vec::new();
+        inner.bindings.lock().retain(|digest, held| {
+            let stays = named.bindings.contains(digest) || !idle(held.used);
+            if stays {
+                wanted.extend(held.object.components());
+                return true;
+            }
+            dropped += 1;
+            if inner.kept_bindings.forget(digest) {
+                gone.push(*digest);
+            }
+            false
+        });
+        for digest in gone {
+            inner.kept_bindings.unlink(&digest);
+        }
+        for scope in inner.state.lock().scopes.values() {
+            let versions = scope.versions.values().filter(|view| view.keeps_bindings());
+            let versions = versions.map(|view| view.content_digest.as_str());
+            let ceiling = scope.ceiling.iter().map(|pin| pin.content_digest.as_str());
+            let digests = versions.chain(ceiling);
+            wanted.extend(digests.filter_map(|digest| PolicyDigest::parse(digest).ok()));
+        }
+        let mut gone = Vec::new();
+        {
+            let mut held = inner.contents.lock();
+            held.retain(|digest, content| {
+                if !idle(content.used) {
+                    return true;
+                }
+                if !wanted.contains(digest) {
+                    dropped += 1;
+                    if inner.kept_contents.forget(digest) {
+                        gone.push(*digest);
+                    }
+                    return false;
+                }
+                !inner.kept_contents.holds(digest) || Arc::strong_count(&content.object) > 1
+            });
+            if idle(opened) {
+                for digest in inner.kept_contents.names() {
+                    if !held.contains_key(&digest)
+                        && !wanted.contains(&digest)
+                        && inner.kept_contents.forget(&digest)
+                    {
+                        dropped += 1;
+                        gone.push(digest);
+                    }
+                }
+            }
+        }
+        for digest in gone {
+            inner.kept_contents.unlink(&digest);
+        }
+        dropped
     }
 
     /// Checks a live update from the binding `current` (an effective digest) to `next`: a live
@@ -1373,12 +1661,12 @@ impl PolicyCatalog {
     pub fn check_update(&self, current: &str, next: &BoundPolicy) -> Result<()> {
         let digest = PolicyDigest::parse(current)
             .map_err(|error| PolicyError::unavailable(format!("the binding {current}: {error}")))?;
-        let Some(kept) = self.inner.bindings.lock().get(&digest).cloned() else {
+        let Some(kept) = self.held_binding(&digest) else {
             return Err(PolicyError::unavailable(format!(
                 "the binding {current} the run is admitted under is not held here"
             )));
         };
-        if kept.dns != next.dns {
+        if kept.servers() != next.dns {
             return Err(PolicyError::unbindable(
                 "a live update keeps the DNS servers: this one changes them",
             ));
@@ -1386,41 +1674,42 @@ impl PolicyCatalog {
         Ok(())
     }
 
-    /// The bindings held.
+    /// The bindings in memory.
     pub fn binding_count(&self) -> usize {
         self.inner.bindings.lock().len()
     }
 
     // ---------------------------------------------------------------- persistence
 
-    /// Writes up to `most` contents and up to `most` scopes not yet kept, each whole by a rename;
-    /// one that fails is queued again. Answers what was written.
+    /// Writes up to `most` contents, bindings and scopes not yet kept, each whole by a rename,
+    /// until [`PERSIST_TIME`] is over; one that fails is queued again. Answers what was written.
     pub fn persist(&self, most: usize) -> usize {
-        let Some(dir) = self.inner.dir.as_deref() else {
+        let inner = &self.inner;
+        let Some(dir) = inner.scopes.as_deref() else {
             return 0;
         };
+        let until = Instant::now() + PERSIST_TIME;
         let mut written = 0;
-        let digests: Vec<PolicyDigest> = {
-            let mut pending = self.inner.unpersisted.lock();
-            let take = most.min(pending.len());
-            pending.drain(..take).collect()
-        };
-        for digest in digests {
-            let Some(policy) = self.content(&digest) else {
-                continue;
-            };
-            let name = hex_of(digest.as_bytes());
-            let path = dir.join("contents").join(&name);
-            match write_whole(&path, policy.canonical_bytes().as_bytes()) {
-                Ok(()) => written += 1,
-                Err(error) => {
-                    tracing::warn!(%error, "a policy content was not kept");
-                    self.inner.unpersisted.lock().push_back(digest);
+        for kind in [&inner.kept_contents, &inner.kept_bindings] {
+            let is_content = std::ptr::eq(kind, &inner.kept_contents);
+            let mut owed = kind.take_owed(most).into_iter();
+            for digest in owed.by_ref() {
+                written += usize::from(if is_content {
+                    self.keep_content(&digest)
+                } else {
+                    self.keep_whole(&digest)
+                });
+                if Instant::now() >= until {
+                    break;
                 }
             }
+            owed.for_each(|digest| kind.owe(digest));
+        }
+        if Instant::now() >= until {
+            return written;
         }
         let scopes: Vec<(TenantId, Scope)> = {
-            let mut state = self.inner.state.lock();
+            let mut state = inner.state.lock();
             let take = most.min(state.dirty.len());
             let tenants: Vec<TenantId> = state.dirty.drain(..take).collect();
             tenants
@@ -1428,33 +1717,8 @@ impl PolicyCatalog {
                 .filter_map(|tenant| Some((tenant, state.scopes.get(&tenant)?.clone())))
                 .collect()
         };
-        let bindings: Vec<(PolicyDigest, KeptBinding)> = {
-            let mut pending = self.inner.unpersisted_bindings.lock();
-            let take = most.min(pending.len());
-            let digests: Vec<PolicyDigest> = pending.drain(..take).collect();
-            let held = self.inner.bindings.lock();
-            digests
-                .into_iter()
-                .filter_map(|digest| Some((digest, held.get(&digest)?.clone())))
-                .collect()
-        };
-        for (digest, kept) in bindings {
-            let path = dir
-                .join("bindings")
-                .join(format!("{}.json", hex_of(digest.as_bytes())));
-            let kept_binding = serde_json::to_vec(&kept)
-                .map_err(|error| error.to_string())
-                .and_then(|bytes| write_whole(&path, &bytes).map_err(|error| error.to_string()));
-            match kept_binding {
-                Ok(()) => written += 1,
-                Err(error) => {
-                    tracing::warn!(%error, "a policy binding was not kept");
-                    self.inner.unpersisted_bindings.lock().push_back(digest);
-                }
-            }
-        }
         for (tenant, scope) in scopes {
-            let path = dir.join("scopes").join(format!("{tenant}.json"));
+            let path = dir.join(format!("{tenant}.json"));
             let written_scope = serde_json::to_vec(&scope)
                 .map_err(|error| error.to_string())
                 .and_then(|bytes| write_whole(&path, &bytes).map_err(|error| error.to_string()));
@@ -1474,8 +1738,8 @@ impl PolicyCatalog {
 
     /// Whether every content and scope is kept.
     pub fn is_persisted(&self) -> bool {
-        self.inner.unpersisted.lock().is_empty()
-            && self.inner.unpersisted_bindings.lock().is_empty()
+        !self.inner.kept_contents.owes()
+            && !self.inner.kept_bindings.owes()
             && self.inner.state.lock().dirty.is_empty()
     }
 }

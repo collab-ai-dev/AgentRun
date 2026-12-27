@@ -6,7 +6,7 @@ use crate::conntrack::CtZones;
 
 fn entry(zone: u16, tcp_state: Option<u8>, mark: u32) -> CtEntry {
     CtEntry {
-        family: Family::V4,
+        family: agentrun_network_policy::Family::V4,
         source: "169.254.0.21".parse().unwrap(),
         zones: CtZones {
             original: zone,
