@@ -27,7 +27,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::admission::{Admission, FlowPermit};
+use crate::admission::{Admission, FlowPermit, FlowRefusal};
 use crate::audit::{AuditDecision, AuditEvent, AuditLog, AuditProtocol, AuditRecord, AuditSubject};
 use crate::cache::{DnsTransport, Resolver};
 use crate::dns;
@@ -43,6 +43,10 @@ use crate::tls::{CLIENT_HELLO_BOUND, CLIENT_HELLO_READ, HelloParse, parse_client
 
 /// The DNS port.
 pub const DNS_PORT: u16 = 53;
+
+/// The most bytes the HTTP library buffers on each side of an inspected connection, and so the
+/// longest head of a request: its own default is three times that.
+pub const HTTP_BUFFER_BYTES: usize = 128 * 1024;
 
 /// How the worker opens upstream connections: from the host namespace, each socket carrying
 /// the admission's mark, so it leaves the host only while the host gate is open.
@@ -188,12 +192,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         denial: Denial,
         fill: impl FnOnce(&mut AuditRecord),
     ) -> FlowEnd {
-        let decision = if denial == Denial::Capacity {
-            FlowDecision::Capacity
-        } else {
-            FlowDecision::Denied
-        };
-        count(kind, decision);
+        count(kind, FlowDecision::Denied);
         match self.admission.denial_log.lock().admit(Instant::now()) {
             Some(held_back) => tracing::info!(
                 sandbox = %self.admission.identity.sandbox_id,
@@ -204,20 +203,40 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
             ),
             None => METRICS.denial_log_held_total.inc(),
         }
-        let audit_decision = if denial == Denial::Capacity {
-            AuditDecision::Limited
-        } else {
-            AuditDecision::Deny
-        };
-        let reason = if denial == Denial::Capacity {
-            "capacity"
-        } else {
-            denial.as_str()
-        };
         self.record(AuditEvent::Decision, protocol_of(kind), |record| {
-            record.decision = Some(audit_decision);
-            record.reason = Some(reason.to_owned());
+            record.decision = Some(AuditDecision::Deny);
+            record.reason = Some(denial.as_str().to_owned());
             fill(record);
+        });
+        FlowEnd::Refused(denial)
+    }
+
+    /// Counts a flow that got no place, and logs and audits it within the bound of the
+    /// admission's denial log: a guest tries again as fast as it sends, and its records must not
+    /// push those of the worker's other guests out of the audit's queue.
+    pub(crate) fn limited(&self, kind: FlowKind, refusal: FlowRefusal) -> FlowEnd {
+        let denial = Denial::Flows(refusal);
+        count(
+            kind,
+            match refusal {
+                FlowRefusal::SandboxFlows => FlowDecision::SandboxFlows,
+                FlowRefusal::WorkerFlows => FlowDecision::WorkerFlows,
+            },
+        );
+        let Some(held_back) = self.admission.denial_log.lock().admit(Instant::now()) else {
+            METRICS.denial_log_held_total.inc();
+            return FlowEnd::Refused(denial);
+        };
+        tracing::info!(
+            sandbox = %self.admission.identity.sandbox_id,
+            destination = %self.original,
+            reason = denial.as_str(),
+            held_back,
+            "a flow got no place"
+        );
+        self.record(AuditEvent::Decision, protocol_of(kind), |record| {
+            record.decision = Some(AuditDecision::Limited);
+            record.reason = Some(denial.as_str().to_owned());
         });
         FlowEnd::Refused(denial)
     }
@@ -321,8 +340,9 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         if self.admission.is_listener(original) {
             return self.refused(FlowKind::Opaque, Denial::Protocol("listener"));
         }
-        let Some(_permit) = permit.or_else(|| self.admission.flows.take()) else {
-            return self.refused(FlowKind::Opaque, Denial::Capacity);
+        let _permit = match permit.map_or_else(|| self.admission.flows.take(), Ok) {
+            Ok(permit) => permit,
+            Err(refusal) => return self.limited(FlowKind::Opaque, refusal),
         };
         if self.admission.is_export_server(original)
             && let Some(service) = &self.admission.exports
@@ -621,6 +641,11 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
     where
         C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        // The library's buffers of both sides beside the sockets': twice what a place stands for.
+        let _second = match self.admission.flows.take() {
+            Ok(permit) => permit,
+            Err(refusal) => return self.limited(FlowKind::Http, refusal),
+        };
         let upstream = match early {
             Some(connect) => connect.await.ok().and_then(Result::ok),
             None => None,
@@ -636,6 +661,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         });
         let _ = hyper::server::conn::http1::Builder::new()
             .half_close(true)
+            .max_buf_size(HTTP_BUFFER_BYTES)
             .serve_connection(TokioIo::new(Prefixed::new(prefix, client)), service)
             .await;
         FlowEnd::Http
@@ -732,7 +758,10 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
                     }
                 }
             };
-            match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
+            let connecting = hyper::client::conn::http1::Builder::new()
+                .max_buf_size(HTTP_BUFFER_BYTES)
+                .handshake(TokioIo::new(stream));
+            match connecting.await {
                 Ok((sender, connection)) => {
                     tokio::spawn(connection);
                     upstream.sender = Some(sender);

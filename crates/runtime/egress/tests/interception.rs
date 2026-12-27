@@ -130,6 +130,12 @@ async fn a_redirected_flow_reaches_the_hub_listener_with_its_original_destinatio
         "192.0.2.10:80".parse::<SocketAddr>().unwrap()
     );
 
+    // The accepted socket has the queues its listener asked for, which the kernel doubles: what a
+    // guest leaves unread in the worker is bounded.
+    let queues = socket2::SockRef::from(&accepted);
+    assert_eq!(queues.recv_buffer_size().unwrap(), 32_768);
+    assert_eq!(queues.send_buffer_size().unwrap(), 32_768);
+
     // A marked upstream connect from the host's namespace.
     let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let stream = MarkedUpstream

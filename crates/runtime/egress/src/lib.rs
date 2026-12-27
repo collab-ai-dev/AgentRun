@@ -46,7 +46,7 @@ mod worker;
 
 pub use admission::{
     Admission, AdmissionKey, AdmitRefusal, Baseline, Counters, ExecutionKey, FlowBudget,
-    FlowPermit, Forward, MAX_FORWARDS,
+    FlowPermit, FlowRefusal, Forward, MAX_FORWARDS, WorkerBudget,
 };
 pub use audit::{
     AuditDecision, AuditEvent, AuditLog, AuditProtocol, AuditRecord, AuditSubject, DENIAL_BURST,

@@ -52,7 +52,8 @@ worker keeps them as the admission's usage baseline ([Usage](#usage)).
 The listener reads the pre-NAT destination with `SO_ORIGINAL_DST` and refuses a flow to the listener
 address itself. **Every upstream socket carries the admission's mark and connects from the host
 namespace**, so it leaves the host only while the host gate is open. A flow past
-`network.native.max_connections_per_sandbox` (1,024) is refused before a task is spent on it.
+the sandbox's limit (`workers.max_flows_per_sandbox`, 1,024) or past its part of the worker's places
+([Resource limits](#resource-limits)) is refused before a task is spent on it.
 
 Node-wide address denials are judged before any protocol byte is read. Inspected TCP uses bounded content
 recognition, independent of ports 80 and 443. An address-authorized flow may connect upstream before
@@ -152,7 +153,7 @@ A policy's `audit` is `none` (default), `metadata` or `full`.
 | `decision` | `tcp`, `tls` | `decision`, `reason` of a refusal, `ip`, `port`, `name`, the SNI, `ech` where offered |
 | `decision` | `http` | The same, `method`, `path` without the query; at `full` the request's header names |
 | `decision` | `dns` | `name`, `ip` of each answer address; a refused DNS server's `ip` and `port` |
-| `decision` | Any | `limited` with `reason` `capacity` at the connection bound |
+| `decision` | Any | `limited` with `reason` `sandbox_flows` or `worker_flows` where the flow got no place; as often as the denial log admits, since a guest repeats such a flow as fast as it sends |
 | `end` | `tcp`, `tls` | `bytes_up`, `bytes_down`, `duration` (ms), `reason` of a failure or `cut` |
 | `end` | `http` | `method`, `path`, `status` or `reason`, `duration` to the response head |
 
@@ -233,23 +234,35 @@ probe feeds the worker's watchdog independently of the control connection.
 |---|---|
 | Executions per group (`workers.max_executions`) | 50 |
 | Worker processes (`workers.max_processes`) | 256 |
-| Flows per worker (`workers.max_connections`) | 8,192 |
-| Worker memory (`workers.memory_max_mib`, systemd `MemoryMax`) | 256 MiB (measured: with kernel-autotuned buffers 50 guests of bulk transfer exceeded it; with the 256 KiB budget below, every load case fit with a peak of 76 MiB, M-63; a 1 GiB default was rejected by the owner) |
-| Flows per sandbox (`max_connections_per_sandbox`) | 1,024 |
-| UDP payload buffers per process, per sandbox | 64, 8 |
+| Flows per worker (`workers.max_flows`) | 12,800, of which each of the 50 executions has a part of 128 for itself |
+| Worker memory (`workers.memory_max_mib`, systemd `MemoryMax`) | 2,560 MiB: every flow at its worst (184 KiB) and 166 MiB for the rest. The owner's decision of 2026-12-27, which replaces 256 MiB (at 8,192 flows it did not hold). It reserves nothing: with the budget below, 50 guests of bulk transfer took 76 MiB at the peak (M-63) |
+| Flows per sandbox (`workers.max_flows_per_sandbox`) | 1,024 |
+| UDP payload buffers | One of the process, into which every datagram is received; a datagram that waits is held at its own length, at most 2 a session |
+| Receive queue of a UDP session | 96 KiB (a 48 KiB option the kernel doubles) |
 | UDP source ports per family, active and cooling tuples | 8,192, 32,768 |
 | UDP session idle timeout | 60 s |
 | Connect timeout (`connect_timeout_ms`) | 10,000 ms |
-| Socket buffer budget per proxied TCP connection | 256 KiB: four socket queues of 32 KiB (a 16 KiB option the kernel doubles) and two pipes of at most 64 KiB, made lazily; an established flow holds 6 descriptors (2 sockets, 2 pipes) |
+| Socket buffer budget per proxied TCP connection | 256 KiB: four socket queues of 32 KiB (a 16 KiB option the kernel doubles) and two pipes of at most 64 KiB, made lazily; an established flow holds 6 descriptors (2 sockets, 2 pipes). The listener asks for the option before it listens, so the guest's side of a flow has it too; a socket the kernel gives more is refused |
+| HTTP buffer of an inspected connection | 128 KiB on each side, which bounds a request's head (`431` past it). Such a connection takes two of the flow places |
 
 A worker uses a current-thread runtime and at most six blocking threads (two, plus four for reads of an export
 image); logging and audit have bounded queues of their own; it reserves no core. Its unit restarts always after 200 ms,
 with a 20 s watchdog, 20 s to start, 10 s to stop, `LimitNOFILE` 1,048,576 and `TasksMax` 16. **The buffer budget's
 measured cost** (M-63): bulk throughput with 50 guests about four times below kernel autotuning, and one flow at a
 100 ms round trip about 0.15 MiB/s, because explicit socket buffer options disable TCP autotuning; it is the price of
-fitting 256 MiB, and a reversal candidate where long paths matter. Flow-count limits reserve no memory: many
-simultaneously buffered flows can exhaust the worker's memory bound and affect its group (8,192 flows of 256 KiB are
-2 GiB of configured queues). `workers.max_executions` (50) is a candidate size: loads of 1, 10 and 50 guests ran, and
+bounding a flow's memory, and a reversal candidate where long paths matter.
+
+**The flow places.** Half of a worker's flows are split into equal parts, one for each execution it may serve; the other half
+goes to whoever asks first, up to the sandbox's own limit. A flow takes a place of its sandbox's part while one is free, so
+nothing one sandbox does refuses another its part, and the part of a sandbox that is not there stays free for one that
+comes. A place comes back when the flow's relay ends. A sandbox admitted while the flows of a retired one still end shares the
+common half until they did: the total holds at every moment. The refusal says which bound it was: `sandbox_flows` or
+`worker_flows`. A place stands for 184 KiB, what a relayed connection takes at most when both ends write little by little and
+neither reads (161 KiB, measured on sandbox-lab: the kernel charges a socket for whole buffers). The node refuses
+`max_flows` below twice `max_executions` (a part would be empty) and a `memory_max_mib` below
+`max_flows` × 184 KiB + 166 MiB.
+
+`workers.max_executions` (50) is a candidate size: loads of 1, 10 and 50 guests ran, and
 the 51st went to another worker. **Spare groups are measured**: with 2 spare groups, 900 of 1,000 restores of a burst
 failed (M-64), so the default prepares one group for every 50 restores the node admits at once (21 at the defaults);
 an idle spare is a process of about 10 to 20 MiB, 3 threads and 16 descriptors. The other figures are design goals,
@@ -321,11 +334,11 @@ the extension `metrics` (`management.metrics`).
 | Pre-recognition connect | Started at once for an address-authorized flow, which goes on with it after recognition ("dropping it could send a second SYN"). It ends with its flow and within `connect_timeout`: a guest that is gone, or a client refused, leaves no connect behind |
 | Accept failure | Logged; the loop sleeps 50 ms and goes on |
 | Denial log | Per admission, a token bucket of 20 with 10 a second refill; a held-back denial is counted, and the next written line carries the count. Every denial is still counted in the metrics |
-| HTTP/1 server and client | Default hyper http1 settings. There is no header-read, keep-alive-idle or response-header timeout of the worker's own; a request is bounded only by `connect_timeout`, the admission's cut and the peers. `work.check()` fences are taken after connect, before the request is sent and after the response head |
+| HTTP/1 server and client | Default hyper http1 settings but for the buffer of 128 KiB. There is no header-read, keep-alive-idle or response-header timeout of the worker's own; a request is bounded only by `connect_timeout`, the admission's cut and the peers. `work.check()` fences are taken after connect, before the request is sent and after the response head |
 | Opaque and TLS relay | No idle timeout |
 | Splice relay | Each direction splices socket → its own pipe → socket, `SPLICE_F_NONBLOCK`, at most 64 KiB a call. The pipe is made at the first readiness, with `O_NONBLOCK` and close-on-exec, and shrunk to 64 KiB (never grown). EOF shuts down the other side's write half; an error ends both directions; a splice that writes 0 is an error. **The task yields after every 256 KiB moved** |
-| UDP with no payload buffer | The datagram is consumed by a 1-byte receive (dropped), counted as a capacity rejection, and the task yields |
-| UDP sessions | A sweep every 1 s drops closed sessions. New sessions past `max_connections_per_sandbox` are refused after one retain pass. Each payload buffer is 65,535 bytes; 8 freed buffers are kept for reuse |
+| UDP with a full mailbox | The datagram is dropped and counted with the decision `capacity` |
+| UDP sessions | A sweep every 1 s drops closed sessions. A session takes a flow place for its life |
 | UDP reply path | An unconnected transparent socket in the hub, bound to the guest's original destination with `SO_REUSEADDR` and the admission mark. An ICMP error is re-sent from a raw `IP_TRANSPARENT` ICMP or ICMPv6 socket bound to the destination address |
 | A policy preparation that timed out | Retryable after 1 s |
 | Export RPC auth | Credential and verifier at most 400 bytes; machine name at most 255; at most 16 groups. A name at most 255; a call name at most 1,024; a MOUNT path at most 1,024; a symlink at most 4,096; a handle at most 64 bytes on the wire |

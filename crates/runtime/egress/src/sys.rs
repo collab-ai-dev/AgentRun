@@ -15,6 +15,27 @@ use crate::flow::Upstream;
 /// 32 KiB queue, four queues a flow.
 pub const SOCKET_BUFFER_BYTES: usize = 16 * 1024;
 
+/// The receive queue option of a UDP session's upstream socket: 48 KiB, which the kernel doubles.
+/// It holds about 40 full packets, and with the one datagram more that the kernel takes it stays
+/// within what a flow's place stands for; the host's default is twice that.
+pub const DATAGRAM_QUEUE_BYTES: usize = 48 * 1024;
+
+/// Gives a TCP socket the queues of a proxied connection, before it connects or listens: an
+/// accepted socket has its listener's, and the window's scale is settled in the handshake.
+/// Refused where the kernel gave more: the worker's number of flows follows from the queues.
+#[cfg(target_os = "linux")]
+fn bound_queues(socket: &socket2::Socket) -> io::Result<()> {
+    socket.set_send_buffer_size(SOCKET_BUFFER_BYTES)?;
+    socket.set_recv_buffer_size(SOCKET_BUFFER_BYTES)?;
+    let given = socket.send_buffer_size()?.max(socket.recv_buffer_size()?);
+    if given > 2 * SOCKET_BUFFER_BYTES {
+        return Err(io::Error::other(format!(
+            "the kernel gave a socket a queue of {given} bytes where {SOCKET_BUFFER_BYTES} were asked"
+        )));
+    }
+    Ok(())
+}
+
 /// The backlog a TCP listener asks for, which the hub's `net.core.somaxconn` grants: past it the
 /// kernel drops the end of a handshake that connection tracking took as complete, whose entry then
 /// stays for days.
@@ -57,6 +78,7 @@ pub fn bind_in_hub(hub: OwnedFd, addresses: &[SocketAddr], mark: u32) -> io::Res
                 if address.is_ipv6() {
                     tcp.set_only_v6(true)?;
                 }
+                bound_queues(&tcp)?;
                 tcp.bind(&(*address).into())?;
                 tcp.listen(LISTEN_BACKLOG)?;
                 tcp.set_nonblocking(true)?;
@@ -235,6 +257,8 @@ pub fn reply_socket_in_hub(
             )?;
             socket.set_mark(mark)?;
             socket.set_reuse_address(true)?;
+            // It only sends: the kernel's least queue.
+            socket.set_recv_buffer_size(0)?;
             if source.is_ipv6() {
                 socket.set_only_v6(true)?;
                 socket.set_ip_transparent_v6(true)?;
@@ -272,6 +296,7 @@ pub fn marked_udp_to(destination: SocketAddr, mark: u32) -> io::Result<std::net:
         Some(Protocol::UDP),
     )?;
     socket.set_mark(mark)?;
+    socket.set_recv_buffer_size(DATAGRAM_QUEUE_BYTES)?;
     socket.set_nonblocking(true)?;
     // The ICMP errors the destination's path answers are queued for the session to forward.
     if destination.is_ipv6() {
@@ -532,8 +557,7 @@ fn marked_socket(destination: SocketAddr, mark: u32) -> io::Result<tokio::net::T
         Some(Protocol::TCP),
     )?;
     socket.set_mark(mark)?;
-    socket.set_send_buffer_size(SOCKET_BUFFER_BYTES)?;
-    socket.set_recv_buffer_size(SOCKET_BUFFER_BYTES)?;
+    bound_queues(&socket)?;
     socket.set_nonblocking(true)?;
     Ok(tokio::net::TcpSocket::from_std_stream(socket.into()))
 }

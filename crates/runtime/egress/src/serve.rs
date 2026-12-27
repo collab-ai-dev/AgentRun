@@ -119,6 +119,8 @@ pub struct HubBinder {
     flows: Arc<AtomicU64>,
     /// The worker's cooling UDP ports.
     ports: Arc<crate::udp::PortBook>,
+    /// Where every UDP datagram of the worker is received.
+    scratch: Arc<crate::udp::Scratch>,
     runtime: tokio::runtime::Handle,
 }
 
@@ -136,6 +138,7 @@ impl HubBinder {
             audit,
             flows: Arc::new(AtomicU64::new(1)),
             ports: Arc::new(crate::udp::PortBook::default()),
+            scratch: Arc::new(crate::udp::Scratch::default()),
             runtime,
         }
     }
@@ -218,6 +221,7 @@ impl Binder for HubBinder {
                 audit: self.audit.clone(),
                 flows: Arc::clone(&self.flows),
                 ports: Arc::clone(&self.ports),
+                scratch: Arc::clone(&self.scratch),
             };
             let task = self.runtime.spawn(crate::udp::serve(socket, shared));
             serving.tasks.push(task);
@@ -255,23 +259,10 @@ async fn accept_loop(listener: Arc<tokio::net::TcpListener>, shared: Shared) {
                 continue;
             }
         };
-        // The flow bound refuses before a task is spent on the flow.
-        let Some(permit) = admission.flows.take() else {
-            crate::metrics::count(
-                crate::metrics::FlowKind::Opaque,
-                crate::metrics::FlowDecision::Capacity,
-            );
-            continue;
-        };
         let Ok(original) = sys::original_destination(&stream) else {
             continue;
         };
-        // The flow's guest-side socket joins the admission's live sockets, cut with it or
-        // alone by a live update.
-        let live = admission
-            .sockets
-            .register(sys::descriptor_of(&stream), admission.cut.child_token());
-        let context = FlowContext {
+        let mut context = FlowContext {
             admission: Arc::clone(&admission),
             original,
             settings: Arc::clone(&shared.settings),
@@ -281,8 +272,23 @@ async fn accept_loop(listener: Arc<tokio::net::TcpListener>, shared: Shared) {
             audit: shared.audit.clone(),
             flow: shared.flows.fetch_add(1, Ordering::Relaxed),
             recognized_tls: AtomicBool::new(false),
-            live: Some(live),
+            live: None,
         };
+        // The flow bound refuses before a task is spent on the flow.
+        let permit = match admission.flows.take() {
+            Ok(permit) => permit,
+            Err(refusal) => {
+                context.limited(crate::metrics::FlowKind::Opaque, refusal);
+                continue;
+            }
+        };
+        // The flow's guest-side socket joins the admission's live sockets, cut with it or
+        // alone by a live update.
+        context.live = Some(
+            admission
+                .sockets
+                .register(sys::descriptor_of(&stream), admission.cut.child_token()),
+        );
         tokio::spawn(async move {
             let _ = stream.set_nodelay(true);
             context.serve_tcp(stream, Some(permit)).await;

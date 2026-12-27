@@ -48,7 +48,7 @@ its reservation for the measured peak, about 6 GiB at 1,000 guests.
 | Control, caches of base files | Data runs: at most 4,096 files × 1,024 runs × 16 bytes, 64 MiB by construction, a few KiB a template in practice; base data pages: at most 1,024 files × 65,536 runs × 16 bytes, 1 GiB by construction (Rule; [node/memory/layers.md](../node/memory/layers.md#data-runs-of-the-base)) |
 | Remote | Its thread bound, checked at start against the host's limits |
 | Network | `network.serving_threads` (16) and its blocking threads |
-| Egress workers | 256 processes, 256 MiB each, 50 executions a group |
+| Egress workers | 256 processes, at most 2,560 MiB each (a limit and no reservation; about 27 MiB with 50 idle guests), 50 executions a group |
 
 ## Cell
 

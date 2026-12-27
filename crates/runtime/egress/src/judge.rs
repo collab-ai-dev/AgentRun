@@ -19,6 +19,7 @@ use agentrun_network_policy::{
 };
 use agentrun_node_channel::net::v1 as wire;
 
+use crate::admission::FlowRefusal;
 use crate::dns::{self, DnsRefusal, Query};
 use crate::http1::{HttpClaim, RequestHost};
 use crate::settings::WorkerSettings;
@@ -195,8 +196,8 @@ pub enum Denial {
     Resolution,
     /// A flow that is not address-authorized and was not recognized in time.
     Unrecognized,
-    /// The sandbox's flow bound.
-    Capacity,
+    /// No flow place: of the sandbox, or of the worker.
+    Flows(FlowRefusal),
     /// The request itself (HTTP or TLS checks).
     Protocol(&'static str),
     /// An address the node holds.
@@ -213,7 +214,8 @@ impl Denial {
             Denial::Port => "port_mismatch",
             Denial::Resolution => "resolution_mismatch",
             Denial::Unrecognized => "unrecognized",
-            Denial::Capacity => "capacity",
+            Denial::Flows(FlowRefusal::SandboxFlows) => "sandbox_flows",
+            Denial::Flows(FlowRefusal::WorkerFlows) => "worker_flows",
             Denial::Protocol(reason) => reason,
             Denial::NodeAddress => "node_address",
         }

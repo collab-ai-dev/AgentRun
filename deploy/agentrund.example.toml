@@ -547,8 +547,12 @@ flow_burst = 2000
 # running executions retain their group and executable version.
 max_executions = 50
 max_processes = 256
-max_flows = 8192
-memory_max_mib = 256
+# Half of a worker's flows are parts, one for each of its executions; the rest go to whoever asks
+# first, up to one sandbox's limit. The memory limit reserves nothing and holds every flow at its
+# worst: 184 KiB each and 166 MiB beside them, or the node does not start.
+max_flows = 12800
+max_flows_per_sandbox = 1024
+memory_max_mib = 2560
 # Empty groups kept prepared. An admission is assigned only a prepared group and refused past
 # them, so 0 keeps enough for `node.max_concurrent_restores` at once: 21 groups of 50 for the
 # default 1,024 restores.

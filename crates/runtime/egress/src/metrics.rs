@@ -27,7 +27,11 @@ pub enum FlowKind {
 pub enum FlowDecision {
     Allowed,
     Denied,
-    /// Refused at a flow bound before a task was spent on it.
+    /// Refused at the sandbox's own number of flows.
+    SandboxFlows,
+    /// Refused past the sandbox's part, with the worker's common places taken.
+    WorkerFlows,
+    /// A datagram dropped because its session's mailbox is full.
     Capacity,
 }
 
