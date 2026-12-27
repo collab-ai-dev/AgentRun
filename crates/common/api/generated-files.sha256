@@ -1,5 +1,5 @@
 a61eb692c17929a1d3810ef90f4a985d636aec28f4891cca701e16968104cce4  ../../../package-lock.json
-8b62d137e60d651ef11764bf3faf4a68ac38fd285ec7ba3333d89b661616c129  ../../../specs/openapi/public.yaml
+8467c97e6faa7c9ce53e7d511276c474d1ba60c3e11c5a71ff0440dab0b84714  ../../../specs/openapi/public.yaml
 eb29365f7d1f9233a876a9799b4c5f1e64b4907151fa9bdbb249782caaa46085  ../../../tools/codegen/lib/checks.mjs
 8c7bcdffdf2b9d7e766b4d9b3780b530538642d4f41efea8c9a86cb1c2a4a9fb  ../../../tools/codegen/lib/document.mjs
 c565ecbf7b93a3a1db75f36c9c5e187fcfed6e349f39e2f2af2446ff5b4995b8  ../../../tools/codegen/lib/generate.mjs
@@ -190,7 +190,7 @@ ae9d17b3da7f63a3d5cabbf38a0a5718174cc991004b6c8e7a86b7a1d2d56518  src/generated/
 c638a357412033d98bae6451841524bf6f9a6e2372d61cb34ce77cc02fac1ef7  src/generated/models/template_version_list.rs
 d6bed1c3ed604e0cff962cb68f906cf636b178419fe35e167bad7c8f294adaec  src/generated/models/template_vm_shape.rs
 54a537104eeff532b8426acb5f07ff8e186cea846eef78da118073be41f0befc  src/generated/models/token_rate.rs
-1cf34756e9b6c7ba18a8f8ec5a920b2e7421d0ca0de08c3ae4c9f7feee3ce5a3  src/generated/models/toolkit.rs
+e9a4127cf48ae31c26b02da93bdd6157ceca1c33b78ebe9c1846d259a66afc26  src/generated/models/toolkit.rs
 64fc430cc674b56301a1ae11253b17f9b7fd55cd1814cc01a063a454ab0faa78  src/generated/models/toolkit_accepted.rs
 b9809418608f18656acab6e1ced3257e753fbb01ccbf65318ac826d4b33e2984  src/generated/models/toolkit_distribution_request.rs
 569fb780aedc45321a00578dc3d3350ee53d9f476503acac0c9bf4abdf31f977  src/generated/models/toolkit_format.rs
@@ -211,4 +211,4 @@ af747082ae3548721379c0ee79fd676c4690a61fabd14397b1f934ad2f536dfc  src/generated/
 cc3996d8517102b5154512d07d7a5b2be759a6b5563eecee62216f7fc5abad2b  src/generated/models/warm_profile_request.rs
 5b373d86b1df3b1af3e9fec9841414d5bb268f823458e07ffad672dd4974e914  src/generated/models/warm_restore_start.rs
 2fd3d455d288e5f5e32c41ac3ffba9f50e32be447b6cd6caa05e8945825028cb  src/generated/models/warm_source.rs
-addfa93de19d78ec428e89d339d9b7fbc176b2f905580730323f6b6426b4d9ca  src/generated/validate.rs
+57f47972e4ce8011f041777cfa4a7f6f7bb54549b9bf8d357cd1487854e9c292  src/generated/validate.rs

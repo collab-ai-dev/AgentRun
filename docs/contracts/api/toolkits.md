@@ -11,7 +11,7 @@
 |---|---|---|
 | `POST /v1/toolkits` | `source{url, endpoint?, region?, access_key_id?, secret_access_key?, session_token?}`, `format` (`directory`, `file`, `tar`, `tar.gz`, `zip`), `extract?`, `owner?{uid, gid}`, `pushed?`, `description?`; idempotency key | `202` with the toolkit (`building`) and its build operation |
 | `GET /v1/toolkits` | `cursor`, `limit` | The caller's toolkits, from the replica's catalog |
-| `GET /v1/toolkits/{toolkit_id}` | — | One toolkit: `state` (`building`, `ready`, `failed`), its image digest and size, `pushed`, `description` |
+| `GET /v1/toolkits/{toolkit_id}` | — | One toolkit: `state` (`building`, `ready`, `failed`), its image digest and size, `pushed`, `description`, and for a failed one `error`: why, as its operation says |
 | `DELETE /v1/toolkits/{toolkit_id}` | idempotency key | `200` with the final record; a building toolkit is a retryable `409`; running sandboxes keep the image they hold |
 | `PUT /v1/toolkits/{toolkit_id}/distribution` | `pushed`; idempotency key | `200`: whether nodes hold the image ahead of starts |
 

@@ -276,6 +276,7 @@ pub fn toolkit(stored: &internal::StoreToolkit) -> Option<public::Toolkit> {
         digest: stored.digest.clone(),
         size_bytes: stored.size_bytes,
         pushed: stored.pushed,
+        error: stored.error.clone(),
         description: stored.description.clone(),
         created_at_ms: millis(stored.created_at),
     })

@@ -575,6 +575,8 @@ impl Output {
                     if let Some(error) = &operation.error {
                         rows.push(("error", format!("{}: {}", error.code, error.message)));
                     }
+                } else if let Some(error) = &toolkit.error {
+                    rows.push(("error", error.clone()));
                 }
                 pairs(&rows)
             }

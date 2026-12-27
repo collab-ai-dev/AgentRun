@@ -3749,6 +3749,7 @@ components:
         digest: {$ref: "#/components/schemas/ImageDigest", description: "The image digest, once ready."}
         size_bytes: {type: integer, format: int64, minimum: 1}
         pushed: {type: boolean, description: Whether nodes hold the image ahead of starts.}
+        error: {type: string, maxLength: 4096, description: "Why the build failed, as its operation says; of a failed toolkit only."}
         description: {type: string, maxLength: 1024}
         created_at_ms: {type: integer, format: int64, minimum: 0}
     ToolkitAccepted:

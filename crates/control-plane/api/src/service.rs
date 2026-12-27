@@ -2537,6 +2537,7 @@ impl ApiService {
                 digest: None,
                 size_bytes: None,
                 pushed,
+                error: None,
                 description: request.description.clone(),
                 created_at_ms: u64::try_from(view_op.created_at).unwrap_or(0),
             });

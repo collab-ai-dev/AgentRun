@@ -234,21 +234,29 @@ async fn nfs_null(
     Ok(out.trim().parse().unwrap_or(0))
 }
 
-async fn no_secret(client: &Client, id: &SandboxId) -> Outcome {
+/// The guest's own files and environments that hold `text`.
+async fn holding(client: &Client, id: &SandboxId, text: &str) -> Result<String, String> {
+    // Not the image's disks, which the agent keeps mounted under /run: BusyBox's grep would take
+    // minutes for them.
     let (_, found) = sh(
         client,
         id,
         &format!(
-            "grep -rls {} /proc/*/environ /etc /root /run 2>/dev/null; true",
-            secret()
+            "find /proc/[0-9]*/environ /etc /root /run -xdev -type f -exec grep -lsF {text} {{}} + 2>/dev/null; true"
         ),
     )
     .await?;
+    Ok(found.trim().to_owned())
+}
+
+async fn no_secret(client: &Client, id: &SandboxId) -> Outcome {
+    let found = holding(client, id, "root:").await?;
     ensure!(
-        found.trim().is_empty(),
-        "the guest holds the credential: {}",
-        found.trim()
+        found.contains("/etc/passwd"),
+        "the search finds only {found:?}"
     );
+    let found = holding(client, id, &secret()).await?;
+    ensure!(found.is_empty(), "the guest holds the credential: {found}");
     Ok(())
 }
 

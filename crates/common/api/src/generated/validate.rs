@@ -8429,6 +8429,14 @@ fn check_toolkit(v: &Value, at: &At<'_>) -> R {
             "pushed" => {
                 refuse(!(x490.is_boolean()), at491, "not boolean")?;
             }
+            "error" => {
+                refuse(!(x490.is_string()), at491, "not string")?;
+                refuse(
+                    chars_above(x490, 4096),
+                    at491,
+                    "longer than 4096 characters",
+                )?;
+            }
             "description" => {
                 refuse(!(x490.is_string()), at491, "not string")?;
                 refuse(
