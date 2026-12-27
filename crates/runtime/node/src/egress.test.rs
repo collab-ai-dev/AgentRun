@@ -6,8 +6,8 @@ use agentrun_identity::{SandboxId, Uuid};
 use parking_lot::Mutex;
 
 use super::{
-    AssignRefusal, EgressSupervisor, ExecutionKey, GroupCensus, SILENT_FOR, SupervisorSettings,
-    Verified, WorkerGroup, WorkerLauncher, WorkerVersion,
+    AssignRefusal, BACK_AFTER, EMPTY_FOR, EgressSupervisor, ExecutionKey, GroupCensus, SILENT_FOR,
+    SupervisorSettings, Verified, WAY_BACK, WorkerGroup, WorkerLauncher, WorkerVersion,
 };
 
 #[derive(Default)]
@@ -19,6 +19,8 @@ struct Launches {
     stuck: Mutex<bool>,
     /// The units the service manager says have no process.
     gone: Mutex<Vec<String>>,
+    /// The units the service manager holds of this node.
+    held: Mutex<Vec<String>>,
 }
 
 impl WorkerLauncher for Launches {
@@ -49,6 +51,10 @@ impl WorkerLauncher for Launches {
     fn is_gone(&self, unit: &str) -> bool {
         self.gone.lock().iter().any(|gone| gone == unit)
     }
+
+    fn units(&self) -> Vec<String> {
+        self.held.lock().clone()
+    }
 }
 
 fn version(n: u8) -> WorkerVersion {
@@ -77,16 +83,56 @@ fn in_boot(
     launches: &Arc<Launches>,
     spares: usize,
 ) -> EgressSupervisor {
+    bounded(boot, dir, launches, (spares, 8))
+}
+
+/// With `spares` spare groups within `processes` processes, two executions in a group.
+fn bounded(
+    boot: &str,
+    dir: &std::path::Path,
+    launches: &Arc<Launches>,
+    (spares, processes): (usize, usize),
+) -> EgressSupervisor {
     EgressSupervisor::new(
         dir,
         SupervisorSettings {
             max_executions: 2,
-            max_processes: 8,
+            max_processes: processes,
             spare_groups: spares,
         },
         boot,
         Arc::clone(launches) as Arc<dyn WorkerLauncher>,
     )
+}
+
+/// The feed of every group is up.
+fn hear_all(supervisor: &EgressSupervisor) {
+    for (group, ..) in supervisor.groups() {
+        supervisor.set_ready(&group, true);
+    }
+}
+
+/// Offers `version` and brings its groups up until it is active.
+fn take_over(supervisor: &EgressSupervisor, version: &WorkerVersion) {
+    supervisor.offer_version(version.clone());
+    for _ in 0..16 {
+        supervisor.prepare_all();
+        hear_all(supervisor);
+        supervisor.tend(Instant::now());
+        if supervisor.active().as_ref() == Some(version) {
+            return;
+        }
+    }
+    panic!("{version:?} does not take over");
+}
+
+/// The groups of `version`.
+fn groups_of(supervisor: &EgressSupervisor, version: &WorkerVersion) -> Vec<Uuid> {
+    let groups = supervisor.groups();
+    let of = groups
+        .iter()
+        .filter(|(_, name, ..)| *name == version.version);
+    of.map(|(id, ..)| *id).collect()
 }
 
 #[test]
@@ -147,6 +193,14 @@ fn a_new_version_takes_over_once_prepared_and_old_groups_stop_after_their_last_e
         .unwrap_or_else(|_| unreachable!());
     supervisor.offer_version(version(2));
     assert_eq!(supervisor.prepare_all(), 1);
+    assert_eq!(
+        supervisor.active(),
+        Some(version(1)),
+        "a worker that was not heard yet proves nothing"
+    );
+    assert_eq!(supervisor.census().preparing, 1);
+    hear_all(&supervisor);
+    assert_eq!(supervisor.prepare_all(), 0);
     assert_eq!(supervisor.active(), Some(version(2)));
     let new = supervisor
         .assign(execution(2))
@@ -162,12 +216,231 @@ fn a_new_version_takes_over_once_prepared_and_old_groups_stop_after_their_last_e
         "whoever releases a place waits for no process"
     );
     supervisor.tend(Instant::now());
+    assert!(
+        launches.stopped.lock().is_empty(),
+        "it waits for a way back"
+    );
+    supervisor.tend(Instant::now() + WAY_BACK);
     assert_eq!(
         launches.stopped.lock().len(),
         1,
         "stopped after its last execution"
     );
     assert!(supervisor.groups().iter().all(|(id, ..)| *id != old));
+}
+
+/// An upgrade often changes the executable alone.
+#[test]
+fn another_executable_under_the_same_settings_is_another_version() {
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let launches = Arc::new(Launches::default());
+    let supervisor = supervisor(dir.path(), &launches, 1);
+    let first = version(1);
+    let second = WorkerVersion {
+        binary: "cd".repeat(32),
+        ..first.clone()
+    };
+    take_over(&supervisor, &first);
+    let old = supervisor
+        .assign(execution(1))
+        .unwrap_or_else(|_| unreachable!());
+    take_over(&supervisor, &second);
+    let new = supervisor
+        .assign(execution(2))
+        .unwrap_or_else(|_| unreachable!());
+    assert_ne!(new, old);
+    let started = launches.started.lock().clone();
+    let binary = |id: Uuid| {
+        started
+            .iter()
+            .find(|group| group.id == id)
+            .map(|g| &g.binary)
+    };
+    assert_eq!(binary(new), Some(&second.binary));
+}
+
+#[test]
+fn a_version_change_leaves_no_fewer_places_than_the_spares() {
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let launches = Arc::new(Launches::default());
+    let supervisor = bounded("boot-1", dir.path(), &launches, (4, 16));
+    take_over(&supervisor, &version(1));
+    supervisor.prepare_all();
+    supervisor.offer_version(version(2));
+    let mut looks = 0;
+    while groups_of(&supervisor, &version(1)).len() + looks < 100 {
+        looks += 1;
+        let _ = supervisor.prepare();
+        assert!(supervisor.census().free >= 8, "{:?}", supervisor.census());
+        hear_all(&supervisor);
+        let at = if looks > 10 { WAY_BACK } else { SILENT_FOR };
+        supervisor.tend(Instant::now() + at);
+        if groups_of(&supervisor, &version(1)).is_empty() {
+            break;
+        }
+    }
+    assert_eq!(supervisor.active(), Some(version(2)));
+    assert_eq!(groups_of(&supervisor, &version(1)), Vec::new());
+    assert_eq!(groups_of(&supervisor, &version(2)).len(), 4);
+}
+
+/// With no process to spare, one empty group after another changes its version.
+#[test]
+fn at_the_process_bound_a_version_replaces_the_empty_groups_one_by_one() {
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let launches = Arc::new(Launches::default());
+    let supervisor = bounded("boot-1", dir.path(), &launches, (3, 3));
+    supervisor.offer_version(version(1));
+    assert_eq!(supervisor.prepare_all(), 3);
+    hear_all(&supervisor);
+    supervisor.offer_version(version(2));
+    for _ in 0..12 {
+        supervisor.prepare_all();
+        assert!(supervisor.has_place(), "{:?}", supervisor.census());
+        assert!(supervisor.groups().len() <= 3);
+        hear_all(&supervisor);
+        supervisor.tend(Instant::now());
+    }
+    assert_eq!(supervisor.active(), Some(version(2)));
+    assert_eq!(groups_of(&supervisor, &version(2)).len(), 3);
+
+    // A bound of one process: the one group makes room, and creates wait for the new one.
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let only = bounded("boot-1", dir.path(), &launches, (1, 1));
+    take_over(&only, &version(1));
+    only.assign(execution(1)).unwrap_or_else(|_| unreachable!());
+    only.offer_version(version(2));
+    assert_eq!(only.prepare_all(), 0);
+    assert!(only.census().blocked, "its one process serves an execution");
+    assert_eq!(only.active(), Some(version(1)));
+    only.release(&execution(1));
+    take_over(&only, &version(2));
+    assert!(!only.census().blocked);
+    assert!(only.has_place());
+}
+
+/// The workers of a new version start and say that they serve, and no feed to them comes up.
+#[test]
+fn a_candidate_that_is_never_heard_fails_and_costs_no_place() {
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let launches = Arc::new(Launches::default());
+    let supervisor = bounded("boot-1", dir.path(), &launches, (2, 3));
+    supervisor.offer_version(version(1));
+    assert_eq!(supervisor.prepare_all(), 2);
+    hear_all(&supervisor);
+    supervisor.offer_version(version(2));
+    supervisor.prepare_all();
+    let new = groups_of(&supervisor, &version(2));
+    assert_eq!(new.len(), 1);
+    supervisor.set_ready(&new[0], false);
+    for _ in 0..3 {
+        assert_eq!(supervisor.prepare_all(), 0);
+        supervisor.tend(Instant::now());
+    }
+    assert_eq!(
+        supervisor.census().free,
+        4,
+        "it takes no room from the active one"
+    );
+    supervisor.tend(Instant::now() + SILENT_FOR);
+    assert_eq!(groups_of(&supervisor, &version(2)), Vec::new());
+    supervisor.offer_version(version(2));
+    assert_eq!(supervisor.prepare_all(), 0, "it is not tried again");
+    assert_eq!(supervisor.active(), Some(version(1)));
+}
+
+#[test]
+fn a_version_whose_workers_end_after_the_change_gives_way_to_the_one_before() {
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let launches = Arc::new(Launches::default());
+    let supervisor = supervisor(dir.path(), &launches, 1);
+    take_over(&supervisor, &version(1));
+    take_over(&supervisor, &version(2));
+    for group in groups_of(&supervisor, &version(2)) {
+        supervisor.set_ready(&group, false);
+    }
+    supervisor.tend(Instant::now());
+    assert_eq!(
+        supervisor.active(),
+        Some(version(2)),
+        "a worker may restart"
+    );
+    supervisor.tend(Instant::now() + BACK_AFTER);
+    assert_eq!(supervisor.active(), Some(version(1)));
+    assert!(supervisor.has_place());
+    assert_eq!(groups_of(&supervisor, &version(2)), Vec::new());
+    supervisor.offer_version(version(2));
+    assert_eq!(supervisor.prepare_all(), 0);
+}
+
+#[test]
+fn a_change_taken_back_ends_its_candidate() {
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let launches = Arc::new(Launches::default());
+    let supervisor = supervisor(dir.path(), &launches, 1);
+    take_over(&supervisor, &version(1));
+    supervisor.offer_version(version(2));
+    supervisor.prepare_all();
+    assert_eq!(groups_of(&supervisor, &version(2)).len(), 1);
+    supervisor.offer_version(version(1));
+    assert_eq!(groups_of(&supervisor, &version(2)), Vec::new());
+    let named = supervisor.named();
+    assert!(
+        named.versions.contains(&version(2).version),
+        "its process may live"
+    );
+    supervisor.tend(Instant::now());
+    let named = supervisor.named();
+    assert_eq!(
+        named.versions.into_iter().collect::<Vec<_>>(),
+        [version(1).version]
+    );
+    assert_eq!(
+        named.binaries.into_iter().collect::<Vec<_>>(),
+        [version(1).binary]
+    );
+}
+
+#[test]
+fn the_empty_groups_of_a_burst_go_after_a_while() {
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let launches = Arc::new(Launches::default());
+    let supervisor = supervisor(dir.path(), &launches, 1);
+    supervisor.offer_version(version(1));
+    for generation in 1..=6 {
+        supervisor.prepare_all();
+        assert!(supervisor.assign(execution(generation)).is_ok());
+    }
+    supervisor.prepare_all();
+    assert_eq!(supervisor.groups().len(), 4);
+    for generation in 1..=5 {
+        supervisor.release(&execution(generation));
+    }
+    supervisor.tend(Instant::now());
+    assert_eq!(supervisor.groups().len(), 4, "a burst may come again");
+    supervisor.tend(Instant::now() + EMPTY_FOR);
+    assert_eq!(
+        supervisor.groups().len(),
+        2,
+        "one that serves and one spare"
+    );
+    assert!(supervisor.group_of(&execution(6)).is_some());
+}
+
+/// A unit whose record is gone serves what nobody can name.
+#[test]
+fn a_start_stops_a_unit_that_no_record_names() {
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let launches = Arc::new(Launches::default());
+    take_over(&supervisor(dir.path(), &launches, 1), &version(1));
+    let known = launches.started.lock()[0].unit.clone();
+    *launches.held.lock() = vec![known, "agentrun-egress-lost.service".to_owned()];
+    let again = supervisor(dir.path(), &launches, 1);
+    again.recover();
+    again.verify(&|_| true);
+    again.tend(Instant::now());
+    assert_eq!(*launches.stopped.lock(), ["agentrun-egress-lost.service"]);
+    assert_eq!(again.census().stopping, 0);
 }
 
 #[test]
@@ -243,8 +516,7 @@ fn a_restart_takes_an_execution_back_in_the_group_that_serves_it_whatever_its_ve
         let old = first
             .assign(execution(1))
             .unwrap_or_else(|_| unreachable!());
-        first.offer_version(version(2));
-        first.prepare_all();
+        take_over(&first, &version(2));
         let new = first
             .assign(execution(2))
             .unwrap_or_else(|_| unreachable!());
@@ -304,8 +576,7 @@ fn a_restart_stops_the_older_groups_that_serve_nothing() {
         let old = first
             .assign(execution(1))
             .unwrap_or_else(|_| unreachable!());
-        first.offer_version(version(2));
-        first.prepare_all();
+        take_over(&first, &version(2));
         let new = first
             .assign(execution(2))
             .unwrap_or_else(|_| unreachable!());
@@ -512,12 +783,11 @@ fn a_worker_that_does_not_stop_is_stopped_again() {
     let supervisor = supervisor(dir.path(), &launches, 1);
     supervisor.offer_version(version(1));
     supervisor.prepare_all();
+    take_over(&supervisor, &version(2));
     *launches.stuck.lock() = true;
-    supervisor.offer_version(version(2));
-    supervisor.prepare_all();
     let records = || std::fs::read_dir(dir.path().join("groups")).map_or(0, Iterator::count);
     for _ in 0..2 {
-        supervisor.tend(Instant::now());
+        supervisor.tend(Instant::now() + WAY_BACK);
         assert_eq!((supervisor.census().stopping, records()), (1, 2));
     }
     *launches.stuck.lock() = false;

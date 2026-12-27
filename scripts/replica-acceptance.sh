@@ -227,7 +227,7 @@ end_egress_workers() { # <system dir>: the units its group records name
   for record in "$1"/egress-workers/groups/*.json; do
     [[ -f "${record}" ]] || continue
     unit="$(acc_json "${record}" unit 2>/dev/null)"
-    [[ "${unit}" =~ ^agentrun-egress-[0-9a-f]{32}\.service$ ]] && systemctl stop "${unit}" 2>/dev/null
+    [[ "${unit}" =~ ^agentrun-egress-[0-9a-f]{16}-[0-9a-f]{32}\.service$ ]] && systemctl stop "${unit}" 2>/dev/null
   done
 }
 

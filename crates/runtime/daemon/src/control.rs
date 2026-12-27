@@ -46,6 +46,7 @@ use crate::backend::{
     prove_at_start, vmm_namespace,
 };
 use crate::cell::{AttemptNames, CellArchives, CellClient};
+use crate::egress::versions::Versions;
 use crate::error::{DaemonError, Result, boxed};
 use crate::start::{Progress, Step, not_composed, step};
 use crate::systemd::{Manager, Notice};
@@ -844,8 +845,9 @@ pub const WORKERS_EVERY: Duration = Duration::from_secs(1);
 /// thread: a start and a stop wait for the service manager.
 async fn each_second_over_workers(
     supervisor: Arc<EgressSupervisor>,
+    versions: Arc<Versions>,
     stop: CancellationToken,
-    pass: fn(&EgressSupervisor),
+    pass: fn(&EgressSupervisor, &Versions),
 ) {
     let mut tick = tokio::time::interval(WORKERS_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -854,8 +856,8 @@ async fn each_second_over_workers(
             _ = tick.tick() => {}
             () = stop.cancelled() => return,
         }
-        let supervisor = Arc::clone(&supervisor);
-        let _ = tokio::task::spawn_blocking(move || pass(&supervisor)).await;
+        let (supervisor, versions) = (Arc::clone(&supervisor), Arc::clone(&versions));
+        let _ = tokio::task::spawn_blocking(move || pass(&supervisor, &versions)).await;
     }
 }
 
@@ -1264,7 +1266,9 @@ impl<B: Backend> ControlProcess<B> {
         .map_err(|error| DaemonError::refused(format!("the store's opening ended: {error}")))??;
         // The first egress worker group is prepared while the start goes on: retaining the
         // executable and starting the group overlap the steps up to the one that waits for it.
-        let first_group = worker_source.map(|source| {
+        let versions =
+            worker_source.map(|source| Arc::new(Versions::new(configuration.clone(), source)));
+        let first_group = versions.clone().map(|versions| {
             let configuration = configuration.clone();
             let boot_id = identity.boot_id.clone();
             tokio::task::spawn_blocking(move || {
@@ -1272,7 +1276,7 @@ impl<B: Backend> ControlProcess<B> {
                     configuration.clone(),
                     crate::egress::SystemdRun,
                 );
-                crate::egress::first_group(&configuration, &boot_id, &source, Arc::new(launcher))
+                crate::egress::first_group(&configuration, &boot_id, &versions, Arc::new(launcher))
             })
         });
 
@@ -1730,17 +1734,22 @@ impl<B: Backend> ControlProcess<B> {
             tokio::spawn(probe.keep(configuration.network.probes, draining.clone()));
         }
         // The other spare groups, and a version offered later, are prepared off the start's path.
-        if let Some(supervisor) = &egress {
+        if let (Some(supervisor), Some(versions)) = (&egress, &versions) {
             // Apart: a stop the service manager does not answer holds no spare group back.
-            let passes: [fn(&EgressSupervisor); 2] = [
-                |supervisor| {
+            let passes: [fn(&EgressSupervisor, &Versions); 2] = [
+                |supervisor, versions| {
+                    versions.look(supervisor, std::time::Instant::now());
                     supervisor.prepare_all();
                 },
-                |supervisor| supervisor.tend(std::time::Instant::now()),
+                |supervisor, versions| versions.tend(supervisor, std::time::Instant::now()),
             ];
             for pass in passes {
-                let (supervisor, draining) = (Arc::clone(supervisor), draining.clone());
-                tokio::spawn(each_second_over_workers(supervisor, draining, pass));
+                tokio::spawn(each_second_over_workers(
+                    Arc::clone(supervisor),
+                    Arc::clone(versions),
+                    draining.clone(),
+                    pass,
+                ));
             }
         }
         Ok(ControlProcess {

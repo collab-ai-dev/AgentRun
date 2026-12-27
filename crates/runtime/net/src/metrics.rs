@@ -59,6 +59,8 @@ pub enum GroupState {
     Ready,
     /// Its worker not heard: it takes no new execution.
     Silent,
+    /// Of a version that has not taken over yet.
+    Preparing,
     /// Of an older version, serving on.
     Draining,
     /// Its process still to be stopped.
@@ -82,6 +84,8 @@ pub struct WorkerCounts {
     pub ready: u64,
     /// Groups whose worker is not heard.
     pub silent: u64,
+    /// Groups of a version that has not taken over yet.
+    pub preparing: u64,
     /// Groups of an older version that serve on.
     pub draining: u64,
     /// Groups whose process is still to be stopped.
@@ -90,6 +94,8 @@ pub struct WorkerCounts {
     pub used: u64,
     /// Free places of the ready groups.
     pub free: u64,
+    /// Whether a new version waits because every process serves executions.
+    pub version_blocked: bool,
     /// Admissions no worker serves: refused, or with no place, and offered again.
     pub unserved: u64,
 }
@@ -130,6 +136,8 @@ pub struct NetMetrics {
     native_worker_groups: Gauge<GroupState, { GroupState::CARDINALITY }>,
     /// Places for executions in the egress worker groups, by state.
     native_worker_places: Gauge<PlaceState, { PlaceState::CARDINALITY }>,
+    /// 1 while a new egress worker version waits because every process serves executions.
+    native_worker_version_blocked: Gauge,
     /// Admission marks never handed out in this epoch.
     native_marks_remaining: Gauge,
     /// The transit pools' subnets by family and state.
@@ -242,6 +250,9 @@ impl NetMetrics {
         groups.with(GroupState::Ready).set(gauge(counts.ready));
         groups.with(GroupState::Silent).set(gauge(counts.silent));
         groups
+            .with(GroupState::Preparing)
+            .set(gauge(counts.preparing));
+        groups
             .with(GroupState::Draining)
             .set(gauge(counts.draining));
         groups
@@ -250,6 +261,8 @@ impl NetMetrics {
         let places = &self.native_worker_places;
         places.with(PlaceState::Used).set(gauge(counts.used));
         places.with(PlaceState::Free).set(gauge(counts.free));
+        self.native_worker_version_blocked
+            .set(i64::from(counts.version_blocked));
         self.native_admissions_unserved.set(gauge(counts.unserved));
     }
 

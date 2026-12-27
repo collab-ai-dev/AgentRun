@@ -33,6 +33,8 @@ fn the_families_encode_with_their_labels() {
     METRICS.workers(&WorkerCounts {
         ready: 2,
         silent: 1,
+        preparing: 3,
+        version_blocked: true,
         used: 70,
         free: 30,
         unserved: 4,
@@ -46,7 +48,9 @@ fn the_families_encode_with_their_labels() {
     assert!(text.contains("agentrun_native_admission_retiring_seconds 4\n"));
     assert!(text.contains("agentrun_native_admissions_unserved 4\n"));
     assert!(text.contains("agentrun_native_worker_groups{state=\"silent\"} 1\n"));
+    assert!(text.contains("agentrun_native_worker_groups{state=\"preparing\"} 3\n"));
     assert!(text.contains("agentrun_native_worker_groups{state=\"stopping\"} 0\n"));
+    assert!(text.contains("agentrun_native_worker_version_blocked 1\n"));
     assert!(text.contains("agentrun_native_worker_places{state=\"free\"} 30\n"));
     assert!(
         text.contains("agentrun_native_network_ipam_slots{family=\"ipv4\",state=\"live\"} 5\n")

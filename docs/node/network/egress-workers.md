@@ -49,16 +49,38 @@ that reads the answer; no periodic pass holds places. An admission that closed a
 leaves two for a while, and one place. A place taken for an admission that was then not recorded goes back
 at once, since nothing retires it.
 
-- The supervisor checks the installed executable in the background, retains each executable once by
-digest, and snapshots the worker's settings and address-denial files; a **version** is the executable,
-settings and denial contents together. The active version changes only after a candidate prepared
-capacity, which the control process logs; old groups keep their executions, accept no new ones, and
-stop after their last ends, across a restart of the control process too. A failed
-candidate is stopped and retried only after the installed executable changes or the control process
-starts again. A group whose start is refused has its unit stopped before its record is removed: the
-service manager may have made the unit and be restarting it by its policy, and the record is the only
-thing that names it. A unit that does not stop keeps its record and is stopped again each second. Starts and
+- A **version** is the executable, the worker's settings (its memory bound among them) and the contents of the
+two address lists together. The supervisor keeps the executable once by its digest and the version's settings beside
+its own copies of the lists, which the settings name; a worker that starts again reads these and nothing that an
+operator edits. Each file is written beside its place and then named. What no group, no active version and no
+candidate names is removed as the node starts and whenever a process stopped.
+
+- The supervisor looks at the installed executable each second. One that was replaced and stood still from one look to
+the next is retained and offered as a **candidate**. A changed setting or list is taken as the control process starts,
+since the kernel's sets and the running sandboxes' policies change with it. A change that is taken back ends its candidate.
+
+- A candidate gets as many groups as there are spares while the active version serves on. It takes over, which the
+control process logs, once that many of its workers are heard, or with its first group where the active version has no
+place at all. Old groups keep their executions, accept no new ones, and stop after their last ends, across a restart of
+the control process too. For 60 s the empty ones stay: where no worker of the new version is heard for 10 s in that time,
+the old version is active again.
+
+- A candidate fails where a group of it does not start, or is not heard within 25 s. Its groups are stopped, the active
+version loses no place, and the version is not tried again until the executable changes or the control process starts again.
+
+- With `workers.max_processes` reached, one empty group of the older version makes room for each group of the candidate,
+once the ones before it are heard; the last group with a place goes only where nothing else can, and creates are then refused as
+retryable until the new one is heard. With every process serving executions the candidate waits, which is logged
+and is `native_worker_version_blocked`. An empty group beyond the spares, as a burst leaves them, stops after 300 s.
+
+- A unit's name holds 16 hex digits of the digest of the node's system directory, so several nodes of a host
+tell their units apart. As it starts, a node stops a unit of its own that no record names: nobody could say what it serves.
+A group whose start is refused has its unit stopped before its record is removed: the service manager may have made the
+unit and be restarting it by its policy. A unit that does not stop keeps its record and is stopped again each second. Starts and
 stops run apart from each other and from every feed, and a client of the service manager is ended after 25 s.
+
+- A path that a unit names has no quote, backslash, colon, dollar sign or control character: the service manager reads
+these as its own even in quotes, and a node with such a path is refused at its start. A space or a percent sign is taken as it is.
 
 ## Interception
 
@@ -334,23 +356,25 @@ the extension `metrics` (`management.metrics`).
 
 2. **Retention.**
 
-   - Copy the source in 1 MiB reads into a temporary file while hashing SHA-256.
+   - Hash the source in 1 MiB reads, and copy it into a temporary file only where its digest is not there yet.
 
    - The fingerprint `(ino, len, mtime, mtime_nsec)` must be equal before and after, or the copy fails with "worker executable changed while being retained".
 
-   - Store it at `<system_dir>/egress-workers/objects/<sha256>/agentrund`, mode 0555, with `persist_noclobber`.
+   - Name it `<system_dir>/egress-workers/objects/<sha256>/agentrund`, mode 0555. One of another length there is what a host that went down left, and is replaced.
 
    - Modes: `objects/` and `versions/` 0755; `groups/` 0700.
 
 3. **Version.**
 
-   - Version = SHA-256 over the worker settings JSON, then each deny file as (name bytes, length as big-endian u64, bytes).
+   - Version = SHA-256 over `agentrun-egress-worker-version`, the length of the executable's SHA-256 in hex and that hex, then for `settings.json` and each list its name's length, its own length, its name and its bytes; every length is a big-endian u64.
 
-   - Stored at `versions/<version>/settings.json` plus copies of the deny files.
+   - Stored in `versions/<version>/`, each file with mode 0444: `settings.json`, the deny file as `deny.0` and the internal allow file as `internal-allow`. The settings name the copies by these names, relative to their own directory, so the digest does not depend on it.
+
+   - Lists that do not parse are refused before they become a version.
 
    - Group record `groups/<uuid>.json` = `{schema: 1, id, version (64 hex), binary (64 hex), unit, boot_id}`, validated at recovery.
 
-4. **Command.** `systemd-run --quiet --collect --unit=<per-group unit> --service-type=notify --property=… -- <system_dir>/egress-workers/objects/<binary>/agentrund egress --settings <…/versions/<v>/settings.json> --id <group uuid> --socket <socket>`.
+4. **Command.** `systemd-run --quiet --collect --unit=agentrun-egress-<16 hex of the SHA-256 of system_dir>-<uuid-simple>.service --service-type=notify --property=… -- <system_dir>/egress-workers/objects/<binary>/agentrund egress --settings <…/versions/<v>/settings.json> --id <group uuid> --socket <socket>`.
 
    - The worker directory is `<run_dir>/net/e/<uuid-simple>`, owned by `net_uid`, mode 0700.
 
@@ -361,7 +385,7 @@ the extension `metrics` (`management.metrics`).
 
 5. **Properties:**
 
-   - `User=<net_uid>`, `Restart=always`, `WatchdogSec=20s`, `RestartSec=200ms`, `TimeoutStartSec=20s`, `TimeoutStopSec=10s`, `StartLimitIntervalSec=0`, `LimitNOFILE=1048576`, `TasksMax=32`, `MemoryMax=<memory_max_mib>M`;
+   - `User=<net_uid>`, `Restart=always`, `WatchdogSec=20s`, `RestartSec=200ms`, `TimeoutStartSec=20s`, `TimeoutStopSec=10s`, `StartLimitIntervalSec=0`, `LimitNOFILE=1048576`, `TasksMax=32`, `MemoryMax=<memory_max_mib of the version's settings>M`;
 
    - `CapabilityBoundingSet` and `AmbientCapabilities`: `CAP_NET_RAW CAP_SYS_ADMIN CAP_NET_BIND_SERVICE`;
 
@@ -371,9 +395,9 @@ the extension `metrics` (`management.metrics`).
 
    - `InaccessiblePaths=-<ticket seed> -<admin token> -<control token> -<node token>`;
 
-   - `BindReadOnlyPaths` for the policy directory, deny file and internal-allow file where they lie outside the visible tree;
+   - `BindReadOnlyPaths` for the policy directory where it lies outside the visible tree; no installed list is bound, since the version holds its own;
 
-   - `ReadWritePaths` for the audit file's directory.
+   - `ReadWritePaths` for the audit file's directory; every path in double quotes.
 
 ## Further bounds
 

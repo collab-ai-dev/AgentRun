@@ -1,5 +1,5 @@
 //! `r1.isolation`: a guest reaches no node address, no other guest, no other agent and no host
-//! vsock listener, and its denies hold under DNS rebinding and ECH. Seven parts and a roll-up that
+//! vsock listener, and its denies hold under DNS rebinding and ECH. Nine parts and a roll-up that
 //! passes when every part passed in the run.
 //!
 //! The parts dial a witness: a network namespace beside the host (`ar-witness`) at
@@ -13,6 +13,7 @@
 //! Most probes run the guest program (`agentrun-bench-guest`), uploaded to each guest: set
 //! `AGENTRUN_ACCEPTANCE_GUEST_PROGRAM`, or build it for `<arch>-unknown-linux-musl`.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -22,7 +23,7 @@ use agentrun_sdk::{Client, ForkOutcome, SandboxId};
 use serde_json::{Value, json};
 
 use crate::ensure;
-use crate::node::{Node, TEMPLATE};
+use crate::node::{Node, NodeSetup, TEMPLATE};
 use crate::runner::{Outcome, Run, Scenario, Summary};
 use crate::steps::{Ctx, code_of, id_of, model};
 
@@ -77,7 +78,7 @@ const NAMES: [(&str, &str); 6] = [
 ];
 
 /// The parts, in run order.
-pub const PARTS: [&str; 8] = [
+pub const PARTS: [&str; 9] = [
     "r1.isolation.node-address",
     "r1.isolation.guest-network",
     "r1.isolation.guest-udp",
@@ -86,9 +87,10 @@ pub const PARTS: [&str; 8] = [
     "r1.isolation.rebinding-ech",
     "r1.isolation.own-limits",
     "r1.isolation.workers-gone",
+    "r1.isolation.worker-versions",
 ];
 
-/// The isolation scenarios: the eight parts and the roll-up.
+/// The isolation scenarios: the nine parts and the roll-up.
 pub fn catalog() -> Vec<Scenario> {
     vec![
         Scenario::run(
@@ -145,6 +147,13 @@ pub fn catalog() -> Vec<Scenario> {
             "R1",
             "A node whose egress workers were stopped starts them again, at its own restart and without one: its guests and a new one have their way out",
             workers_gone,
+        )
+        .within(Duration::from_secs(420)),
+        Scenario::run(
+            PARTS[8],
+            "R1",
+            "A worker executable replaced while the node serves: a broken one is refused, a good one takes the new guests and the old one keeps its worker",
+            worker_versions,
         )
         .within(Duration::from_secs(420)),
         Scenario::after(
@@ -1002,6 +1011,134 @@ fn workers_gone() -> Outcome {
         let _ = client.delete_sandbox(&old).await;
     });
     Ok(())
+}
+
+// ----------------------------------------------------------------------------------------------
+// worker-versions
+
+/// The versions the node's egress worker groups run, by the groups' records.
+fn worker_group_versions(system_dir: &std::path::Path) -> Result<BTreeSet<String>, String> {
+    let groups = system_dir.join("egress-workers").join("groups");
+    let mut versions = BTreeSet::new();
+    for entry in std::fs::read_dir(&groups).ctx("list the worker groups")? {
+        let path = entry.ctx("list the worker groups")?.path();
+        // A record that is still written, or that went meanwhile, names nothing.
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let Ok(record) = std::fs::read(&path) else {
+            continue;
+        };
+        let record: Value = serde_json::from_slice(&record).ctx("read a worker group")?;
+        let version = record.get("version").and_then(Value::as_str);
+        versions.insert(
+            version
+                .ok_or("a worker group without a version")?
+                .to_owned(),
+        );
+    }
+    Ok(versions)
+}
+
+/// Replaces the node's worker executable while guests run, as an upgrade does: by rename.
+fn worker_versions() -> Outcome {
+    crate::real::needs_real(
+        "an egress worker is a unit of the host's service manager: the simulated backend starts none",
+    )?;
+    witness()?;
+    let installed = crate::node::short_dir("wv")?;
+    let binary = installed.path().join("agentrund");
+    std::fs::copy(&crate::real::kit()?.agentrund, &binary).ctx("install the worker executable")?;
+    let mut setup = NodeSetup::standalone("node-a");
+    setup.extra = format!(
+        "[network.native.workers]\nbinary = \"{}\"\nspare_groups = 2\n",
+        binary.display()
+    );
+    let mut node = Node::new(setup)?;
+    node.start()?;
+    let client = node.client()?;
+    let system_dir = node.root.join("system");
+    let guest = async || {
+        let boot = boot_with(Some(network("http_tls_sni", unrestricted(), None)))?;
+        let id = create(&client, &boot).await?;
+        ensure!(
+            reach_witness(&client, &id, 30).await?.is_some(),
+            "a guest never reached the witness: {}",
+            links(&client, &id).await
+        );
+        Ok::<_, String>(id)
+    };
+    let takes_over = "an egress worker version takes the executions placed from now on";
+    let old = node.block_on(guest())?;
+    let first = worker_group_versions(&system_dir)?;
+    ensure!(first.len() == 1, "the node runs the versions {first:?}");
+
+    // One that ends as it starts.
+    let next = installed.path().join("next");
+    std::fs::write(&next, "#!/bin/sh\nexit 19\n").ctx("write a broken executable")?;
+    std::fs::rename(&next, &binary).ctx("install a broken executable")?;
+    crate::node::until(
+        "the node refuses an executable that does not run",
+        Duration::from_secs(90),
+        || node.control_log_holds("an egress worker version failed and is not tried again"),
+    )?;
+    let fallback = node.block_on(guest())?;
+    ensure!(
+        node.log_lines("control", takes_over).len() == 1,
+        "the broken executable took over"
+    );
+
+    // Bytes after the end of an executable change its digest and nothing else.
+    std::fs::copy(&crate::real::kit()?.agentrund, &next).ctx("write another executable")?;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&next)
+        .ctx("open the other executable")?;
+    std::io::Write::write_all(&mut file, b"\nanother build\n").ctx("change the executable")?;
+    drop(file);
+    std::fs::rename(&next, &binary).ctx("install another executable")?;
+    crate::node::until(
+        "the other executable takes over",
+        Duration::from_secs(90),
+        || node.log_lines("control", takes_over).len() == 2,
+    )?;
+    let new = node.block_on(guest())?;
+    let both = worker_group_versions(&system_dir)?;
+    ensure!(
+        both.len() == 2 && both.is_superset(&first),
+        "old and new guests run the versions {both:?}, at first {first:?}"
+    );
+    node.block_on(async {
+        ensure!(
+            reach_witness(&client, &old, 5).await?.is_some(),
+            "the old guest lost its way out as the version changed"
+        );
+        for id in [&old, &fallback] {
+            client.delete_sandbox(id).await.ctx("delete a guest")?;
+        }
+        Ok::<_, String>(())
+    })?;
+
+    // The old version ends with its last guest, and what it ran goes with it.
+    let retained = |kind: &str| {
+        std::fs::read_dir(system_dir.join("egress-workers").join(kind)).map_or(0, Iterator::count)
+    };
+    crate::node::until(
+        "the old version and its files are gone",
+        Duration::from_secs(120),
+        || {
+            worker_group_versions(&system_dir).is_ok_and(|left| left.is_disjoint(&first))
+                && (retained("versions"), retained("objects")) == (1, 1)
+        },
+    )?;
+    node.block_on(async {
+        ensure!(
+            reach_witness(&client, &new, 5).await?.is_some(),
+            "the new guest lost its way out as the old version ended"
+        );
+        let _ = client.delete_sandbox(&new).await;
+        Ok::<_, String>(())
+    })
 }
 
 // ----------------------------------------------------------------------------------------------

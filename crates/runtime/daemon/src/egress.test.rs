@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 
 use agentrun_egress::WorkerSettings;
 use agentrun_identity::Uuid;
+use agentrun_node::egress::WorkerVersion;
 use agentrun_node_config::NodeConfiguration;
 use tokio_util::sync::CancellationToken;
 
-use super::{WorkerUnit, metrics_socket, run, version_of};
+use super::{Versions, WorkerUnit, metrics_socket, run, version_of};
 use crate::command::{Command, parse};
 use crate::start::RunMode;
 use crate::testkit::{node_file, notified, short_dir, wait_for};
@@ -30,12 +31,28 @@ fn configuration() -> NodeConfiguration {
     configuration
 }
 
+/// The unit of [`id`]'s group, of a version whose settings `configuration` gave.
+fn unit_of(configuration: &NodeConfiguration) -> crate::Result<WorkerUnit> {
+    let version = WorkerVersion {
+        version: "cd".repeat(32),
+        binary: "ab".repeat(32),
+    };
+    let settings = WorkerSettings::from_network(&configuration.network);
+    WorkerUnit::of(configuration, id(), &version, &settings)
+}
+
+/// What the units of the node of [`configuration`] are named by.
+const NODE: &str = "077311b29f21961a";
+
 #[test]
 fn a_group_s_unit_has_the_worker_s_properties() {
-    let unit = WorkerUnit::of(&configuration(), id(), &"ab".repeat(32), &"cd".repeat(32));
+    let unit = unit_of(&configuration()).unwrap();
     let simple = id().to_string();
     assert_eq!(simple, ID);
-    assert_eq!(unit.unit, format!("agentrun-egress-{simple}.service"));
+    assert_eq!(
+        unit.unit,
+        format!("agentrun-egress-{NODE}-{simple}.service")
+    );
     assert_eq!(
         unit.worker_dir,
         PathBuf::from(format!("/srv/n/run/net/e/{simple}"))
@@ -66,12 +83,10 @@ fn a_group_s_unit_has_the_worker_s_properties() {
         "ProtectSystem=strict",
         "RestrictNamespaces=net",
         "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
-        "TemporaryFileSystem=/srv/n/system:ro /disk2/agentrun:ro",
-        "BindReadOnlyPaths=/srv/n/system/egress-workers/objects /srv/n/system/egress-workers/versions",
-        "InaccessiblePaths=-/srv/n/ticket.seed -/etc/agentrun/admin.token",
-        // Only the deny file lies under a hidden directory.
-        "BindReadOnlyPaths=/srv/n/system/deny.txt",
-        "ReadWritePaths=/var/log/agentrun-net",
+        r#"TemporaryFileSystem="/srv/n/system":ro "/disk2/agentrun":ro"#,
+        r#"BindReadOnlyPaths="/srv/n/system/egress-workers/objects" "/srv/n/system/egress-workers/versions""#,
+        r#"InaccessiblePaths=-"/srv/n/ticket.seed" -"/etc/agentrun/admin.token""#,
+        r#"ReadWritePaths="/var/log/agentrun-net""#,
     ] {
         assert!(
             properties.iter().any(|property| property == wanted),
@@ -81,13 +96,69 @@ fn a_group_s_unit_has_the_worker_s_properties() {
     assert!(
         properties
             .iter()
-            .any(|property| property == &format!("ReadWritePaths=/srv/n/run/net/e/{simple}"))
+            .any(|property| property == &format!("ReadWritePaths=\"/srv/n/run/net/e/{simple}\""))
+    );
+    // A worker reads the lists of its version: the installed ones are not shown to it.
+    let shown = |name: &str| properties.iter().any(|property| property.contains(name));
+    assert!(!shown("deny.txt") && !shown("allow.txt"));
+}
+
+#[test]
+fn a_hidden_policy_directory_is_shown_to_the_worker() {
+    let mut configuration = configuration();
+    let bound = |configuration: &NodeConfiguration| {
+        let properties = unit_of(configuration).unwrap().properties();
+        let binds = properties
+            .iter()
+            .filter(|p| p.starts_with("BindReadOnlyPaths="));
+        binds.count()
+    };
+    configuration.network.native.policy_directory = Some("/etc/agentrun/policies".into());
+    assert_eq!(bound(&configuration), 1);
+    configuration.network.native.policy_directory = Some("/srv/n/system/policies".into());
+    assert_eq!(bound(&configuration), 2);
+}
+
+/// What a service manager made of such paths in quotes was tried: a space and a percent sign
+/// stay as they are, and the refused ones name another path or none.
+#[test]
+fn a_path_that_a_unit_cannot_name_is_refused() {
+    let mut configuration = configuration();
+    let mut with = |dir: &str| {
+        configuration.node.system_dir = dir.into();
+        unit_of(&configuration).map(|unit| unit.properties())
+    };
+    let spaced = with("/srv/a b%n").unwrap();
+    let hidden = r#"TemporaryFileSystem="/srv/a b%n":ro "#;
+    assert!(spaced.iter().any(|p| p.starts_with(hidden)), "{spaced:#?}");
+    for refused in [
+        "/srv/a:b",
+        "/srv/a\"b",
+        "/srv/a'b",
+        "/srv/a\\b",
+        "/srv/${HOME}",
+        "/srv/a\nb",
+    ] {
+        assert!(with(refused).is_err(), "{refused}");
+    }
+}
+
+#[test]
+fn the_units_of_another_node_have_another_name() {
+    let of = |dir: &str| super::unit_prefix(Path::new(dir));
+    assert_eq!(of("/srv/n/system"), format!("agentrun-egress-{NODE}-"));
+    assert_ne!(of("/srv/m/system"), of("/srv/n/system"));
+    assert_eq!(
+        super::units_of(
+            "a.service loaded active running One\nb.service loaded failed failed Two\n"
+        ),
+        ["a.service", "b.service"]
     );
 }
 
 #[test]
 fn the_unit_runs_a_real_command_form_through_systemd_run() {
-    let unit = WorkerUnit::of(&configuration(), id(), &"ab".repeat(32), &"cd".repeat(32));
+    let unit = unit_of(&configuration()).unwrap();
     let args: Vec<String> = unit
         .systemd_run()
         .into_iter()
@@ -123,17 +194,10 @@ fn the_unit_runs_a_real_command_form_through_systemd_run() {
 fn a_version_is_its_directory_or_its_digest() {
     let version = "cd".repeat(32);
     let named = PathBuf::from(format!("/v/versions/{version}/settings.json"));
-    assert_eq!(version_of(&named, b"{}", &[]), version);
-    let loose = version_of(Path::new("/tmp/settings.json"), b"{}", &[]);
+    assert_eq!(version_of(&named, b"{}"), version);
+    let loose = version_of(Path::new("/tmp/settings.json"), b"{}");
     assert_eq!(loose.len(), 64);
-    assert_ne!(
-        loose,
-        version_of(
-            Path::new("/tmp/settings.json"),
-            b"{}",
-            &[("deny".to_owned(), b"10.0.0.0/8".to_vec())]
-        )
-    );
+    assert_ne!(loose, version_of(Path::new("/tmp/settings.json"), b"{} "));
 }
 
 #[test]
@@ -251,6 +315,10 @@ impl super::WorkerLauncher for std::sync::Arc<Recorded> {
     fn is_gone(&self, _unit: &str) -> bool {
         self.gone.load(std::sync::atomic::Ordering::Acquire)
     }
+
+    fn units(&self, _prefix: &str) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// A node's configuration under `dir` with two spare groups, and its installed executable.
@@ -283,7 +351,13 @@ fn first_group_in(
     recorded: &std::sync::Arc<Recorded>,
 ) -> crate::Result<(agentrun_node::egress::EgressSupervisor, super::FirstGroup)> {
     let launcher = super::UnitLauncher::new(configuration.clone(), std::sync::Arc::clone(recorded));
-    super::first_group(configuration, boot, source, std::sync::Arc::new(launcher))
+    let versions = Versions::new(configuration.clone(), source.to_path_buf());
+    super::first_group(
+        configuration,
+        boot,
+        &versions,
+        std::sync::Arc::new(launcher),
+    )
 }
 
 fn execution(generation: u64) -> agentrun_node::egress::ExecutionKey {
@@ -324,7 +398,9 @@ fn a_start_retains_the_executable_and_starts_one_group_as_a_transient_unit_befor
     let started = recorded.started.lock().clone();
     assert_eq!(started.len(), 2);
     for unit in &started {
-        assert_eq!(unit.unit, format!("agentrun-egress-{}.service", unit.id));
+        let prefix = super::unit_prefix(&configuration.node.system_dir);
+        assert_eq!(unit.unit, format!("{prefix}{}.service", unit.id));
+        assert_eq!(unit.memory_max_mib, 128);
         assert!(
             unit.executable
                 .ends_with(format!("objects/{}/agentrund", version.binary))
@@ -346,9 +422,6 @@ fn a_start_retains_the_executable_and_starts_one_group_as_a_transient_unit_befor
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o555);
-    // Retained again, the executable and the version are the same ones.
-    let again = super::retain(&configuration, &source).unwrap();
-    assert_eq!(again, version);
 }
 
 #[test]
@@ -501,7 +574,7 @@ fn a_worker_whose_version_is_gone_is_an_orphan_its_unit_does_not_restart() {
     std::fs::write(&settings, b"{}").unwrap();
     assert!(!super::orphaned(&settings));
     assert!(super::FINAL_EXITS.contains(&super::ORPHANED_EXIT));
-    let unit = WorkerUnit::of(&configuration(), id(), &"ab".repeat(32), &"cd".repeat(32));
+    let unit = unit_of(&configuration()).unwrap();
     assert!(
         unit.properties()
             .contains(&"RestartPreventExitStatus=78 203 226".to_owned())

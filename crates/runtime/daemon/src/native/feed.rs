@@ -1225,10 +1225,12 @@ impl EgressFeeds {
         NET_METRICS.workers(&WorkerCounts {
             ready: census.ready as u64,
             silent: census.silent as u64,
+            preparing: census.preparing as u64,
             draining: census.draining as u64,
             stopping: census.stopping as u64,
             used: census.used as u64,
             free: census.free as u64,
+            version_blocked: census.blocked,
             unserved: unserved as u64,
         });
     }

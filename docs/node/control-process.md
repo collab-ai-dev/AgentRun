@@ -121,7 +121,7 @@ filesystem. Prepare the VMM drivers and CPU templates.
 
 17. Wait for the first egress worker group (native networking only). Right after the store opens, a
 blocking thread takes the groups recorded in this boot of the host back, asks each one's worker, starts those whose
-process is gone again, retains the installed executable and offers it as the candidate version ([node/network/egress-workers.md](network/egress-workers.md#groups-and-versions)).
+process is gone again, stops a unit of the node that no record names, retains the installed executable and offers it as the candidate version ([node/network/egress-workers.md](network/egress-workers.md#groups-and-versions)).
 Where no group taken back is ready with a place, it starts one group of the candidate, which makes the candidate
 active. The thread runs beside steps 8 to 16. This step waits for it, then attaches the supervisor to
 the native network and dials the group's feed, so no networked create is admitted before a group has a

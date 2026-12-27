@@ -196,11 +196,38 @@ if gaps and max(gaps) >= 5:
 print("ok" if not reasons else "; ".join(reasons))
 PY
 
+# A candidate that fails: the installed executable is replaced by rename, the node tries it, and
+# the active version serves on. It leaves the installed executable as it was.
+worker_refused_candidate() {
+  local bad logged=0
+  cp --reflink=auto "${worker_binary}" "${worker_binary}.valid"
+  printf '#!/bin/sh\nexit 19\n' > "${worker_binary}.candidate"
+  chmod 0755 "${worker_binary}.candidate"
+  bad="$(sha256sum "${worker_binary}.candidate" | cut -d' ' -f1)"
+  mv -f "${worker_binary}.candidate" "${worker_binary}"
+  for _ in $(seq 180); do
+    if grep -qF "an egress worker version failed and is not tried again" "${report_dir}/node.log"; then
+      logged=1
+      break
+    fi
+    sleep 0.5
+  done
+  if (( logged )) && ! grep -qF "${bad}" "${mount_dir}"/node/egress-workers/groups/*.json; then
+    acc_pass "failed egress candidate is rejected without replacing the active version"
+  else
+    acc_fail "failed egress candidate is rejected without replacing the active version"
+  fi
+  mv -f "${worker_binary}.valid" "${worker_binary}"
+}
+
 # Crash recovery and version replacement. It leaves the sandbox alive on its original group.
 worker_lifecycle() { # <existing sandbox>
   local guest="$1" before owner id version pid unit recovered_pid fallback fallback_owner new_guest
   local new_owner changed verdict
-  worker_inventory_unported "egress worker crash recovery and version replacement" && return 0
+  if worker_inventory_unported "egress worker crash recovery and version replacement"; then
+    worker_refused_candidate
+    return 0
+  fi
 
   worker_inventory "${report_dir}/workers-before.jsonl"
   if ! before="$(worker_owner "${report_dir}/workers-before.jsonl" "${guest}")"; then
@@ -238,14 +265,7 @@ worker_lifecycle() { # <existing sandbox>
     return 0
   fi
 
-  # A candidate that fails. The installed executable is replaced by rename.
-  cp --reflink=auto "${worker_binary}" "${worker_binary}.valid"
-  printf '#!/bin/sh\nexit 19\n' > "${worker_binary}.candidate"
-  chmod 0755 "${worker_binary}.candidate"
-  mv -f "${worker_binary}.candidate" "${worker_binary}"
-  acc_unported "failed egress candidate is rejected without replacing the active version" \
-    "agentrund offers the installed worker executable to its egress supervisor only at its start: nothing takes a replaced executable as a candidate while the node serves, and no line says a candidate was refused"
-  sleep 3
+  worker_refused_candidate
   worker_inventory "${report_dir}/workers-rejected.jsonl"
   acc_expect "failed candidate preserves the existing execution owner" "${owner}" \
     "$(worker_owner "${report_dir}/workers-rejected.jsonl" "${guest}")"
@@ -260,7 +280,6 @@ worker_lifecycle() { # <existing sandbox>
   fi
 
   # A candidate that works: bytes appended to an ELF file change its digest, not its behaviour.
-  mv -f "${worker_binary}.valid" "${worker_binary}"
   cp --reflink=auto "${worker_binary}" "${worker_binary}.candidate"
   printf '\nworker acceptance candidate\n' >> "${worker_binary}.candidate"
   mv -f "${worker_binary}.candidate" "${worker_binary}"
