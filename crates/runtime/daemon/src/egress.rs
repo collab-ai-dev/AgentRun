@@ -9,9 +9,11 @@
 //! worker's properties), and [`WorkerLauncher`] the way it starts and stops one. The engine's
 //! supervisor ([`agentrun_node::egress::EgressSupervisor`]) starts its groups through
 //! [`UnitLauncher`], which renders each group's unit and starts it with [`SystemdRun`];
-//! [`retain`] keeps the installed executable once by its digest and snapshots the worker's
-//! settings as a version; [`first_group`] gives a starting node a place for a networked create
-//! before it is ready.
+//! [`versions::Versions`] keeps what the workers run, the installed executable with the
+//! worker's settings and lists, and offers it as a version; [`first_group`] gives a starting
+//! node a place for a networked create before it is ready.
+
+pub mod versions;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -22,10 +24,12 @@ use agentrun_egress::{
     AuditLog, Denials, HubBinder, Resolver, Worker, WorkerIdentity, WorkerSettings, version_digest,
 };
 use agentrun_identity::Uuid;
+use agentrun_node::egress::WorkerVersion;
 use agentrun_node_config::NodeConfiguration;
 use snafu::IntoError as _;
 use tokio_util::sync::CancellationToken;
 
+use self::versions::{SETTINGS_FILE, Versions};
 use crate::error::{DaemonError, Result};
 use crate::start::{LANDLOCK, Progress, RunMode, Step, step};
 use crate::systemd::{Manager, without_inherited};
@@ -66,27 +70,18 @@ pub const CONTROL_UID: u32 = 0;
 pub const BLOCKING_THREADS: usize = 6;
 
 /// The version a settings file belongs to: the name of its version directory
-/// (`versions/<version>/settings.json`), else the digest of the settings and denial files.
-pub fn version_of(
-    settings_path: &Path,
-    settings_json: &[u8],
-    deny: &[(String, Vec<u8>)],
-) -> String {
-    let named = settings_path
+/// (`versions/<version>/settings.json`), else, for a worker started by hand, the digest of the
+/// settings alone.
+pub fn version_of(settings_path: &Path, settings_json: &[u8]) -> String {
+    settings_path
         .parent()
         .and_then(Path::file_name)
         .and_then(|name| name.to_str())
-        .filter(|name| name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()));
-    match named {
-        Some(name) => name.to_owned(),
-        None => {
-            let files: Vec<(&str, &[u8])> = deny
-                .iter()
-                .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
-                .collect();
-            version_digest(settings_json, &files)
-        }
-    }
+        .filter(|name| name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map_or_else(
+            || version_digest("", &[(SETTINGS_FILE, settings_json)]),
+            str::to_owned,
+        )
 }
 
 fn unix_millis() -> i64 {
@@ -199,15 +194,8 @@ pub fn run(
         }
         .into_error(agentrun_error::BoxError::new(error))
     })?;
-    let mut deny = Vec::new();
-    for path in &settings.deny_files {
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        deny.push((name, read_file(path)?));
-    }
-    let version = version_of(settings_path, &json, &deny);
+    let settings = settings.in_dir(settings_path.parent().unwrap_or(Path::new("")));
+    let version = version_of(settings_path, &json);
 
     progress.enter("read the address denials");
     let denials = Denials::read(&settings)
@@ -352,8 +340,8 @@ pub struct WorkerUnit {
     pub cache: Vec<PathBuf>,
     /// Secret files made inaccessible.
     pub secrets: Vec<PathBuf>,
-    /// Files and directories the worker reads that a hidden directory would cover.
-    pub read_only: Vec<PathBuf>,
+    /// The directory of the node's policies, where a hidden directory would cover it.
+    pub read_only: Option<PathBuf>,
     /// The audit file's directory, where the worker audits.
     pub audit_dir: Option<PathBuf>,
 }
@@ -363,10 +351,40 @@ pub fn workers_dir(system_dir: &Path) -> PathBuf {
     system_dir.join("egress-workers")
 }
 
+/// What the names of the units begin with of the node whose system directory is `system_dir`:
+/// `agentrun-egress-` and 16 hex digits of the SHA-256 of that directory's path; the group's
+/// identity follows. So a node finds its own units on a host with several, one whose record is
+/// lost among them.
+fn unit_prefix(system_dir: &Path) -> String {
+    use sha2::Digest as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    let node = hex::encode(sha2::Sha256::digest(system_dir.as_os_str().as_bytes()));
+    format!("agentrun-egress-{}-", node.get(..16).unwrap_or(&node))
+}
+
+/// Refuses a path that a property of a unit or its command line cannot name. In quotes the
+/// service manager takes a space and a percent sign as they are; it reads a quote, a backslash,
+/// a colon and a dollar sign as its own whatever stands around them.
+fn nameable(path: &Path) -> Result<()> {
+    let own = |c: char| c.is_control() || matches!(c, '"' | '\'' | '\\' | ':' | '$');
+    match path.to_str() {
+        Some(text) if !text.contains(own) => Ok(()),
+        _ => Err(DaemonError::refused(format!(
+            "{} cannot be a path of an egress worker: it has a quote, a backslash, a colon, a dollar sign or a control character",
+            path.display()
+        ))),
+    }
+}
+
 impl WorkerUnit {
-    /// The unit of group `id`, running the executable retained as `binary` (its SHA-256 in
-    /// hex) with the settings of `version`.
-    pub fn of(configuration: &NodeConfiguration, id: Uuid, binary: &str, version: &str) -> Self {
+    /// The unit of group `id`, running the executable and the settings of `version`, which
+    /// were read as `settings`. A path the service manager cannot be told of is refused.
+    pub fn of(
+        configuration: &NodeConfiguration,
+        id: Uuid,
+        version: &WorkerVersion,
+        settings: &WorkerSettings,
+    ) -> Result<Self> {
         let node = &configuration.node;
         let network = &configuration.network;
         let workers = workers_dir(&node.system_dir);
@@ -389,39 +407,43 @@ impl WorkerUnit {
         .flatten()
         .cloned()
         .collect();
-        let read_only = [
-            network.native.policy_directory.as_ref(),
-            network.deny_always_file.as_ref(),
-            network.internal_allow_file.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|path| hidden.iter().any(|dir| path.starts_with(dir)))
-        .cloned()
-        .collect();
-        WorkerUnit {
+        let policies = network.native.policy_directory.clone();
+        let unit = WorkerUnit {
             id,
-            unit: format!("agentrun-egress-{simple}.service"),
-            executable: workers.join("objects").join(binary).join("agentrund"),
-            settings: workers.join("versions").join(version).join("settings.json"),
+            unit: format!("{}{simple}.service", unit_prefix(&node.system_dir)),
+            executable: workers
+                .join("objects")
+                .join(&version.binary)
+                .join("agentrund"),
+            settings: versions::settings_of(&node.system_dir, version),
             socket: worker_dir.join("management.sock"),
             worker_dir,
             user: network
                 .native
                 .net_uid
                 .map_or_else(|| crate::net::NET_ACCOUNT.to_owned(), |uid| uid.to_string()),
-            memory_max_mib: network.native.workers.memory_max_mib,
+            memory_max_mib: settings.memory_max_mib,
+            read_only: policies.filter(|path| hidden.iter().any(|dir| path.starts_with(dir))),
             hidden,
             cache: vec![workers.join("objects"), workers.join("versions")],
             secrets,
-            read_only,
-            audit_dir: network
-                .audit
-                .file
+            audit_dir: settings
+                .audit_file
                 .as_ref()
                 .and_then(|file| file.parent())
                 .map(Path::to_path_buf),
+        };
+        let lists = [&unit.hidden, &unit.cache, &unit.secrets];
+        for path in lists
+            .into_iter()
+            .flatten()
+            .chain([&unit.worker_dir, &unit.executable, &unit.settings])
+            .chain(&unit.read_only)
+            .chain(&unit.audit_dir)
+        {
+            nameable(path)?;
         }
+        Ok(unit)
     }
 
     /// Makes the worker directory the unit writes (`ReadWritePaths`), which must exist before
@@ -444,13 +466,15 @@ impl WorkerUnit {
 
     /// The unit's properties, as `systemd-run --property` takes them.
     pub fn properties(&self) -> Vec<String> {
+        // In quotes, so that a space in a path ends nothing; `nameable` refused the rest.
         let paths = |paths: &[PathBuf], suffix: &str, prefix: &str| -> String {
             paths
                 .iter()
-                .map(|path| format!("{prefix}{}{suffix}", path.display()))
+                .map(|path| format!("{prefix}\"{}\"{suffix}", path.display()))
                 .collect::<Vec<_>>()
                 .join(" ")
         };
+        let path = |path: &PathBuf| paths(std::slice::from_ref(path), "", "");
         let capabilities = "CAP_NET_RAW CAP_SYS_ADMIN CAP_NET_BIND_SERVICE";
         let mut properties = vec![
             format!("User={}", self.user),
@@ -485,7 +509,7 @@ impl WorkerUnit {
             "LockPersonality=yes".to_owned(),
             format!("TemporaryFileSystem={}", paths(&self.hidden, ":ro", "")),
             format!("BindReadOnlyPaths={}", paths(&self.cache, "", "")),
-            format!("ReadWritePaths={}", self.worker_dir.display()),
+            format!("ReadWritePaths={}", path(&self.worker_dir)),
         ];
         if !self.secrets.is_empty() {
             properties.push(format!(
@@ -493,14 +517,11 @@ impl WorkerUnit {
                 paths(&self.secrets, "", "-")
             ));
         }
-        if !self.read_only.is_empty() {
-            properties.push(format!(
-                "BindReadOnlyPaths={}",
-                paths(&self.read_only, "", "")
-            ));
+        if let Some(dir) = &self.read_only {
+            properties.push(format!("BindReadOnlyPaths={}", path(dir)));
         }
         if let Some(dir) = &self.audit_dir {
-            properties.push(format!("ReadWritePaths={}", dir.display()));
+            properties.push(format!("ReadWritePaths={}", path(dir)));
         }
         properties
     }
@@ -545,6 +566,8 @@ pub trait WorkerLauncher: Send + Sync + std::fmt::Debug {
     /// Whether the unit named `unit` has no process and is started no more. One that cannot be
     /// told of may live.
     fn is_gone(&self, unit: &str) -> bool;
+    /// The names of the units the service manager holds that begin with `prefix`.
+    fn units(&self, prefix: &str) -> Vec<String>;
 }
 
 /// Starts each group as a transient unit through `systemd-run`, stops it through `systemctl`.
@@ -613,6 +636,28 @@ impl WorkerLauncher for SystemdRun {
             .inspect_err(|error| tracing::warn!(unit, %error, "the service manager does not tell of an egress worker's unit"))
             .is_ok_and(|state| is_gone_state(state.trim()))
     }
+
+    fn units(&self, prefix: &str) -> Vec<String> {
+        let pattern = format!("{prefix}*.service");
+        let args = [
+            "list-units",
+            "--all",
+            "--plain",
+            "--no-legend",
+            "--full",
+            &pattern,
+        ];
+        run_for(CLIENT_WAIT, "systemctl", &args.map(OsString::from))
+            .inspect_err(|error| tracing::warn!(%error, "the service manager does not list the egress workers' units"))
+            .map(|listed| units_of(&listed))
+            .unwrap_or_default()
+    }
+}
+
+/// The units a list of the service manager names, each first on its line.
+fn units_of(listed: &str) -> Vec<String> {
+    let first = |line: &str| line.split_whitespace().next().map(str::to_owned);
+    listed.lines().filter_map(first).collect()
 }
 
 /// A stop refused of a unit that has no process is done: the service manager forgets a transient
@@ -646,22 +691,33 @@ impl<L: WorkerLauncher> UnitLauncher<L> {
             launcher,
         }
     }
+
+    /// Starts `group` as its version says, whatever the node's settings are by now.
+    fn start_group(&self, group: &agentrun_node::egress::WorkerGroup) -> Result<()> {
+        let version = WorkerVersion {
+            version: group.version.clone(),
+            binary: group.binary.clone(),
+        };
+        let path = versions::settings_of(&self.configuration.node.system_dir, &version);
+        let settings = WorkerSettings::from_json(&read_file(&path)?)
+            .map_err(|error| DaemonError::refused(format!("{}: {error}", path.display())))?;
+        let unit = WorkerUnit::of(&self.configuration, group.id, &version, &settings)?;
+        unit.prepare(self.configuration.network.native.net_uid)?;
+        self.launcher.start(&unit)
+    }
 }
 
 impl<L: WorkerLauncher> agentrun_node::egress::WorkerLauncher for UnitLauncher<L> {
     fn unit_of(&self, id: &Uuid) -> String {
-        format!("agentrun-egress-{id}.service")
+        let prefix = unit_prefix(&self.configuration.node.system_dir);
+        format!("{prefix}{id}.service")
     }
 
     fn start(
         &self,
         group: &agentrun_node::egress::WorkerGroup,
     ) -> std::result::Result<(), agentrun_error::BoxError> {
-        let unit = WorkerUnit::of(&self.configuration, group.id, &group.binary, &group.version);
-        unit.prepare(self.configuration.network.native.net_uid)
-            .map_err(agentrun_error::BoxError::new)?;
-        self.launcher
-            .start(&unit)
+        self.start_group(group)
             .map_err(agentrun_error::BoxError::new)
     }
 
@@ -674,110 +730,11 @@ impl<L: WorkerLauncher> agentrun_node::egress::WorkerLauncher for UnitLauncher<L
     fn is_gone(&self, unit: &str) -> bool {
         self.launcher.is_gone(unit)
     }
-}
 
-/// The bytes a retention reads at once.
-const RETAIN_CHUNK: usize = 1 << 20;
-
-/// A file's fingerprint: what must not change while it is retained.
-fn fingerprint(path: &Path) -> Result<(u64, u64, i64, i64)> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(path).map_err(|error| DaemonError::io("read", path, error))?;
-    Ok((meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec()))
-}
-
-/// Retains the executable `source` once by its SHA-256 at
-/// `<system_dir>/egress-workers/objects/<sha256>/agentrund` (mode 0555, never replaced) and
-/// snapshots the worker's settings and address-denial files at `versions/<version>/`; answers
-/// the version the supervisor offers.
-pub fn retain(
-    configuration: &NodeConfiguration,
-    source: &Path,
-) -> Result<agentrun_node::egress::WorkerVersion> {
-    use sha2::{Digest, Sha256};
-    use std::io::{Read, Write};
-    use std::os::unix::fs::PermissionsExt;
-    let workers = workers_dir(&configuration.node.system_dir);
-    let objects = workers.join("objects");
-    let versions = workers.join("versions");
-    for dir in [&workers, &objects, &versions] {
-        std::fs::create_dir_all(dir).map_err(|error| DaemonError::io("create", dir, error))?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
-            .map_err(|error| DaemonError::io("restrict", dir, error))?;
+    fn units(&self) -> Vec<String> {
+        self.launcher
+            .units(&unit_prefix(&self.configuration.node.system_dir))
     }
-    let before = fingerprint(source)?;
-    let staged = objects.join(format!(".retain-{}", std::process::id()));
-    let mut input =
-        std::fs::File::open(source).map_err(|error| DaemonError::io("read", source, error))?;
-    let mut output =
-        std::fs::File::create(&staged).map_err(|error| DaemonError::io("stage", &staged, error))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; RETAIN_CHUNK];
-    loop {
-        let read = input
-            .read(&mut buffer)
-            .map_err(|error| DaemonError::io("read", source, error))?;
-        let Some(chunk) = buffer.get(..read).filter(|chunk| !chunk.is_empty()) else {
-            break;
-        };
-        hasher.update(chunk);
-        output
-            .write_all(chunk)
-            .map_err(|error| DaemonError::io("stage", &staged, error))?;
-    }
-    drop(output);
-    if fingerprint(source)? != before {
-        let _ = std::fs::remove_file(&staged);
-        return Err(DaemonError::refused(
-            "worker executable changed while being retained",
-        ));
-    }
-    let binary = hex::encode(hasher.finalize());
-    let held = objects.join(&binary);
-    let target = held.join("agentrund");
-    std::fs::create_dir_all(&held).map_err(|error| DaemonError::io("create", &held, error))?;
-    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o555))
-        .map_err(|error| DaemonError::io("restrict", &staged, error))?;
-    // Never replaced: a link that finds the executable there leaves it.
-    match std::fs::hard_link(&staged, &target) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => {
-            let _ = std::fs::remove_file(&staged);
-            return Err(DaemonError::io("retain the executable at", &target, error));
-        }
-    }
-    let _ = std::fs::remove_file(&staged);
-
-    let settings = WorkerSettings {
-        landlock: configuration.node.landlock,
-        ..WorkerSettings::from_network(&configuration.network)
-    };
-    let json = settings.to_json().map_err(|error| {
-        DaemonError::refused(format!("the worker's settings do not encode: {error}"))
-    })?;
-    let mut deny = Vec::new();
-    for path in &settings.deny_files {
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        deny.push((name, read_file(path)?));
-    }
-    let files: Vec<(&str, &[u8])> = deny
-        .iter()
-        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
-        .collect();
-    let version = version_digest(&json, &files);
-    let dir = versions.join(&version);
-    std::fs::create_dir_all(&dir).map_err(|error| DaemonError::io("create", &dir, error))?;
-    std::fs::write(dir.join("settings.json"), &json)
-        .map_err(|error| DaemonError::io("snapshot the settings in", &dir, error))?;
-    for (name, bytes) in &deny {
-        std::fs::write(dir.join(name), bytes)
-            .map_err(|error| DaemonError::io("snapshot a denial file in", &dir, error))?;
-    }
-    Ok(agentrun_node::egress::WorkerVersion { version, binary })
 }
 
 fn new_supervisor(
@@ -818,7 +775,7 @@ pub struct FirstGroup {
 
 /// The supervisor of a node with native networking, ready for a networked create before the
 /// node is: its groups of the host's boot `boot_id` taken back and their workers asked, each one
-/// whose process is gone started again, the installed executable `source` retained and offered, and,
+/// whose process is gone started again, the installed version of `versions` offered, and,
 /// where no version taken back has a place, one group of the candidate started, which makes the
 /// candidate active. The other spare groups are left to the background, off the start's path.
 ///
@@ -830,7 +787,7 @@ pub struct FirstGroup {
 pub fn first_group(
     configuration: &NodeConfiguration,
     boot_id: &str,
-    source: &Path,
+    versions: &Versions,
     launcher: Arc<dyn agentrun_node::egress::WorkerLauncher>,
 ) -> Result<(agentrun_node::egress::EgressSupervisor, FirstGroup)> {
     let began = Instant::now();
@@ -839,13 +796,7 @@ pub fn first_group(
     let run_dir = &configuration.node.run_dir;
     let found = supervisor.verify(&|group| crate::native::feed::answers(run_dir, group));
     let retaining = Instant::now();
-    let not_retained = match retain(configuration, source) {
-        Ok(version) => {
-            supervisor.offer_version(version);
-            None
-        }
-        Err(error) => Some(error),
-    };
+    let not_retained = versions.offer(&supervisor).err();
     let retained = retaining.elapsed();
     let started = if supervisor.has_place() {
         false

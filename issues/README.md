@@ -349,7 +349,7 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0258](feature/0258-the-node-file-refuses-a-class-rate-on-cloud-hypervisor.md) | feature | The node's file refuses a class disk rate on the Cloud Hypervisor backend | open | p2 | none |
 | [0259](feature/0259-a-standalone-node-keeps-no-immutable-copy-of-its-tools-drive.md) | feature | A standalone node boots its configured tools drive in place and keeps no immutable copy of it | open | p3 | none |
 | [0260](test-infra/0260-the-cloud-hypervisor-driver-is-tested-against-a-fake-api-only.md) | test-infra | The Cloud Hypervisor driver's adoption and TAP attachment are tested against a fake API only | open | p2 | none |
-| [0261](feature/0261-a-replaced-egress-worker-is-taken-only-at-a-node-s-start.md) | feature | A replaced egress worker executable is offered to the supervisor only when the node starts | open | p3 | none |
+| [0261](feature/0261-a-replaced-egress-worker-is-taken-only-at-a-node-s-start.md) | feature | A replaced egress worker executable is offered to the supervisor only when the node starts | closed | p3 | none |
 | [0262](test-infra/0262-the-drills-name-bench-programs-that-are-not-built.md) | test-infra | The drills name bench programs that this repository does not build | open | p2 | none |
 | [0263](test-infra/0263-the-bench-sends-no-inline-policy-toolkit-path-or-confinement.md) | test-infra | The bench cannot send an inline network policy, a toolkit mount with its path, or an export path | open | p3 | none |
 | [0264](test-infra/0264-the-origin-bench-refuses-eleven-options-of-its-populations.md) | test-infra | The origin bench refuses eleven options of its populations: a node's answers name no VMM, image or data directory | open | p3 | none |

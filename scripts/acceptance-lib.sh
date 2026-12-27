@@ -1107,7 +1107,7 @@ acc_stop_egress_workers() {
   local -a units=()
   while IFS= read -r -d '' record; do
     unit="$(acc_json "${record}" unit 2>/dev/null)" || { acc_fail "the egress group record ${record} names no unit"; continue; }
-    if [[ ! "${unit}" =~ ^agentrun-egress-[0-9a-f]{32}\.service$ ]]; then
+    if [[ ! "${unit}" =~ ^agentrun-egress-[0-9a-f]{16}-[0-9a-f]{32}\.service$ ]]; then
       acc_fail "the egress group record ${record} names ${unit}, not an egress worker unit"
       continue
     fi

@@ -76,6 +76,10 @@ impl WorkerLauncher for Launched {
     fn is_gone(&self, _unit: &str) -> bool {
         false
     }
+
+    fn units(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 fn sandbox() -> SandboxId {

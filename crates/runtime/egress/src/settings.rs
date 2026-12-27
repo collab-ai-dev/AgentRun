@@ -1,12 +1,14 @@
 //! An egress worker's settings: the JSON the supervisor snapshots into a version beside the
 //! retained executable, and the version's digest.
 //!
-//! A version is the executable, the settings and the address-denial files together: SHA-256
-//! over the settings JSON, then each deny file as its name's bytes, its length as a big-endian
-//! u64, and its bytes.
+//! A version is the executable, the settings and the address lists together: SHA-256 over
+//! [`VERSION_DOMAIN`], the executable's own SHA-256 in hex, and then the settings JSON and each
+//! list, each as its name's length and its length, two big-endian u64, its name and its bytes.
+//! The settings name the version's copies of the lists by their file names, so a version's
+//! digest does not depend on where it is kept.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agentrun_node_config::{Choice, NetworkSettings};
@@ -44,10 +46,13 @@ pub struct WorkerSettings {
     pub audit_rotate_mib: u64,
     /// Records queued for the audit writer.
     pub audit_queue_records: u32,
-    /// The address-denial files, in the version's copies.
+    /// The address-denial files: a path that is not absolute names a file beside the settings,
+    /// as a version names its copies.
     pub deny_files: Vec<PathBuf>,
-    /// The internal allow file, which opens parts of the private ranges, in the version's copy.
+    /// The internal allow file, which opens parts of the private ranges, named likewise.
     pub internal_allow_file: Option<PathBuf>,
+    /// The memory the unit bounds the worker to, in MiB.
+    pub memory_max_mib: u64,
     /// Whether the worker holds itself to a Landlock ruleset (`node.landlock`).
     pub landlock: Choice,
 }
@@ -69,6 +74,7 @@ impl Default for WorkerSettings {
             audit_queue_records: 8_192,
             deny_files: Vec::new(),
             internal_allow_file: None,
+            memory_max_mib: 2_560,
             landlock: Choice::Off,
         }
     }
@@ -88,6 +94,7 @@ impl WorkerSettings {
             audit_queue_records: network.audit.queue_records,
             deny_files: network.deny_always_file.iter().cloned().collect(),
             internal_allow_file: network.internal_allow_file.clone(),
+            memory_max_mib: network.native.workers.memory_max_mib,
             ..WorkerSettings::default()
         }
     }
@@ -97,6 +104,15 @@ impl WorkerSettings {
         let settings: WorkerSettings = serde_json::from_slice(bytes).context(SettingsJsonSnafu)?;
         settings.check()?;
         Ok(settings)
+    }
+
+    /// The settings read from a file in `dir`: each list named beside it by its full path.
+    pub fn in_dir(mut self, dir: &Path) -> Self {
+        let lists = self.deny_files.iter_mut();
+        for list in lists.chain(self.internal_allow_file.as_mut()) {
+            *list = dir.join(&*list);
+        }
+        self
     }
 
     /// The settings as the JSON a version stores.
@@ -119,6 +135,7 @@ impl WorkerSettings {
             ("udp_idle_secs", self.udp_idle_secs),
             ("audit_rotate_mib", self.audit_rotate_mib),
             ("audit_queue_records", u64::from(self.audit_queue_records)),
+            ("memory_max_mib", self.memory_max_mib),
         ] {
             ensure!(
                 value > 0,
@@ -152,14 +169,20 @@ impl WorkerSettings {
     }
 }
 
-/// The digest of a version: SHA-256 over the settings JSON, then each deny file as (its name's
-/// bytes, its length as a big-endian u64, its bytes), as 64 hex characters.
-pub fn version_digest(settings_json: &[u8], deny_files: &[(&str, &[u8])]) -> String {
+/// What the digest of a version begins with.
+pub const VERSION_DOMAIN: &[u8] = b"agentrun-egress-worker-version";
+
+/// The digest of the version that runs the executable `binary` (its SHA-256 in hex) with
+/// `files`: the settings JSON and each address list, by name. As 64 hex characters.
+pub fn version_digest(binary: &str, files: &[(&str, &[u8])]) -> String {
     let mut hash = Sha256::new();
-    hash.update(settings_json);
-    for (name, bytes) in deny_files {
-        hash.update(name.as_bytes());
+    hash.update(VERSION_DOMAIN);
+    hash.update((binary.len() as u64).to_be_bytes());
+    hash.update(binary.as_bytes());
+    for (name, bytes) in files {
+        hash.update((name.len() as u64).to_be_bytes());
         hash.update((bytes.len() as u64).to_be_bytes());
+        hash.update(name.as_bytes());
         hash.update(bytes);
     }
     hex::encode(hash.finalize())

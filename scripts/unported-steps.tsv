@@ -41,7 +41,6 @@ native-egress-acceptance	the 50-guest worker resource population	0262
 native-egress-acceptance	the transport probes' protocol targets	0262
 native-egress-acceptance	guest SSH, MySQL/TLS and QUIC probes at boot	0262
 native-egress-acceptance	guest SSH, MySQL/TLS and QUIC probes after resume	0262
-native-egress-acceptance	failed egress candidate is rejected without replacing the active version	0261
 origin-populations	--prefault-threads *	0264
 origin-populations	--prefault-threads-node *	0264
 origin-populations	--ublk-copy *	0264

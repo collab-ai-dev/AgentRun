@@ -11,8 +11,8 @@ use agentrun_error::BoxError;
 use agentrun_identity::{SandboxId, Uuid};
 use agentrun_network_policy::CanonicalPolicy;
 use agentrun_node::egress::{
-    EgressSupervisor, ExecutionKey, SILENT_FOR, SupervisorSettings, WorkerGroup, WorkerLauncher,
-    WorkerVersion,
+    EgressSupervisor, ExecutionKey, SILENT_FOR, SupervisorSettings, WAY_BACK, WorkerGroup,
+    WorkerLauncher, WorkerVersion,
 };
 use agentrun_node::subsystems::{EgressAdmission, NetPlane, NetworkPlane, NoLink};
 use agentrun_node_channel::net::v1 as wire;
@@ -50,6 +50,10 @@ impl WorkerLauncher for Launched {
 
     fn is_gone(&self, _unit: &str) -> bool {
         false
+    }
+
+    fn units(&self) -> Vec<String> {
+        Vec::new()
     }
 }
 
@@ -557,13 +561,21 @@ fn execution() -> ExecutionKey {
     }
 }
 
-/// Makes another version than [`setup`]'s active, with one group of it.
-fn offer_another_version(supervisor: &EgressSupervisor) {
-    supervisor.offer_version(WorkerVersion {
+/// Another version than [`setup`]'s takes over, for good.
+fn another_version_takes_over(supervisor: &EgressSupervisor) {
+    let version = WorkerVersion {
         version: "ef".repeat(32),
         binary: "cd".repeat(32),
-    });
-    assert!(supervisor.prepare().unwrap());
+    };
+    supervisor.offer_version(version.clone());
+    assert!(supervisor.prepare_all() > 0);
+    for (group, ..) in supervisor.groups() {
+        supervisor.set_ready(&group, true);
+    }
+    supervisor.prepare_all();
+    assert_eq!(supervisor.active(), Some(version));
+    // The time in which the old one could be taken back is over.
+    supervisor.tend(Instant::now() + WAY_BACK);
 }
 
 /// The execution of another sandbox, by the last digit of its identity.
@@ -876,7 +888,7 @@ fn an_execution_keeps_its_place_until_the_last_of_its_admissions_is_retired() {
     assert_eq!(held(), vec![execution()], "its other admission is served");
 
     // A newer version closes its group meanwhile: it stops with the last admission alone.
-    offer_another_version(&setup.supervisor);
+    another_version_takes_over(&setup.supervisor);
     let stopped = || {
         setup.supervisor.tend(Instant::now());
         setup.launched.stops.load(Ordering::SeqCst)

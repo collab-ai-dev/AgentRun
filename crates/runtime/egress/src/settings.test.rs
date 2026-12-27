@@ -30,15 +30,50 @@ fn the_node_file_fills_what_it_names() {
 }
 
 #[test]
-fn the_version_digest_covers_settings_and_each_deny_file() {
-    let base = version_digest(b"{}", &[("deny", b"10.0.0.0/8")]);
+fn the_version_digest_covers_the_executable_the_settings_and_each_list() {
+    let (binary, other) = ("ab".repeat(32), "cd".repeat(32));
+    let settings: (&str, &[u8]) = ("settings.json", b"{}");
+    let base = version_digest(&binary, &[settings, ("deny.0", b"10.0.0.0/8")]);
     assert_eq!(base.len(), 64);
-    assert_ne!(base, version_digest(b"{} ", &[("deny", b"10.0.0.0/8")]));
-    assert_ne!(base, version_digest(b"{}", &[("deny2", b"10.0.0.0/8")]));
-    assert_ne!(base, version_digest(b"{}", &[("deny", b"10.0.0.0/9")]));
-    // Lengths separate names from contents.
+    let different = [
+        version_digest(&other, &[settings, ("deny.0", b"10.0.0.0/8")]),
+        version_digest(
+            &binary,
+            &[("settings.json", b"{} "), ("deny.0", b"10.0.0.0/8")],
+        ),
+        version_digest(&binary, &[settings, ("internal-allow", b"10.0.0.0/8")]),
+        version_digest(&binary, &[settings, ("deny.0", b"10.0.0.0/9")]),
+        version_digest(&binary, &[settings]),
+    ];
+    assert!(different.iter().all(|digest| *digest != base));
+    // Lengths separate names from contents, and one file from the next.
     assert_ne!(
-        version_digest(b"", &[("ab", b"c")]),
-        version_digest(b"", &[("a", b"bc")])
+        version_digest(&binary, &[("ab", b"c")]),
+        version_digest(&binary, &[("a", b"bc")])
+    );
+    assert_ne!(
+        version_digest(&binary, &[("a", b"b"), ("c", b"d")]),
+        version_digest(&binary, &[("a", b"bcd")])
+    );
+}
+
+#[test]
+fn a_list_beside_the_settings_is_found_in_their_directory() {
+    let settings = WorkerSettings {
+        deny_files: vec!["deny.0".into(), "/etc/agentrun/deny.txt".into()],
+        internal_allow_file: Some("internal-allow".into()),
+        ..WorkerSettings::default()
+    }
+    .in_dir(Path::new("/v/ab"));
+    assert_eq!(
+        settings.deny_files,
+        [
+            Path::new("/v/ab/deny.0"),
+            Path::new("/etc/agentrun/deny.txt")
+        ]
+    );
+    assert_eq!(
+        settings.internal_allow_file.as_deref(),
+        Some(Path::new("/v/ab/internal-allow"))
     );
 }
