@@ -501,14 +501,15 @@ pub trait GuestAgent: Send + Sync {
     }
 
     /// Has the guest mount the tree of exports at `path` where it is not mounted, from the
-    /// export server on `port` of its gateway, and look the export `name` up through it, before
-    /// `deadline`.
+    /// export server on `port` of its gateway, and look the export `name` up through it, under
+    /// `key` and before `deadline`.
     fn mount_export(
         &self,
         _target: &GuestTarget,
         _port: u16,
         _path: &str,
         _name: &str,
+        _key: &str,
         _deadline: Instant,
     ) -> Result<(), GuestError> {
         Err(GuestError::Unanswered {

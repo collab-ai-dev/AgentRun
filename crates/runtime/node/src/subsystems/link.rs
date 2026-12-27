@@ -394,6 +394,7 @@ impl GuestAgent for LinkedGuest {
         port: u16,
         path: &str,
         name: &str,
+        key: &str,
         deadline: Instant,
     ) -> Result<(), GuestError> {
         use agentrun_guest_wire::operations::MountExportRequest;
@@ -403,7 +404,7 @@ impl GuestAgent for LinkedGuest {
             path: path.to_owned(),
             name: name.to_owned(),
         };
-        let key = mount_key(target, &format!("mount-export:{name}"));
+        let key = mount_key(target, &format!("mount-export:{name}:{key}"));
         let bound = deadline.saturating_duration_since(Instant::now());
         match self.ask(target, &key, AgentRequest::MountExport(request), bound)? {
             AgentResponse::ExportMounted(_) => Ok(()),

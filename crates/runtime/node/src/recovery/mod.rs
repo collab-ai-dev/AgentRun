@@ -669,6 +669,12 @@ impl<D: Driver + 'static> Engine<D> {
                         true,
                     )?;
                     seal_snapshot(&self.core, entry, &run, &captured)?;
+                    // Its guest unmounted for the cut, and the process that would have had it
+                    // mount again ended: only that one knew whether it had.
+                    core.network_mends.owe_mounts(
+                        sandbox,
+                        crate::entry::capture_mounts::cut_from(core, sandbox),
+                    );
                     report.sealed += 1;
                     return Ok(());
                 }

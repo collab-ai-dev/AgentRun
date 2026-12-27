@@ -537,15 +537,11 @@ impl std::fmt::Display for MountRefusal {
     }
 }
 
-/// The mount plane as the lifecycle drives it: whether a sandbox can be captured, the detach of
-/// its filesystem mounts around a capture, and their release.
+/// The mount plane as the lifecycle drives it: whether a sandbox can be captured, what
+/// its guest unmounts for that, and the servers of its live mounts.
 pub trait MountPlane: Send + Sync {
     /// Refuses a capture of a sandbox whose mounts cannot be captured.
     fn capturable(&self, sandbox: SandboxId) -> Result<(), String>;
-    /// Detaches the sandbox's filesystem mounts before a capture.
-    fn detach(&self, sandbox: SandboxId) -> Result<(), BoxError>;
-    /// Attaches them again after a capture the guest runs on from.
-    fn reattach(&self, sandbox: SandboxId) -> Result<(), BoxError>;
     /// Releases the sandbox's mount sessions after its run ended.
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError>;
 
@@ -711,14 +707,6 @@ pub struct NoMounts;
 
 impl MountPlane for NoMounts {
     fn capturable(&self, _sandbox: SandboxId) -> Result<(), String> {
-        Ok(())
-    }
-
-    fn detach(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
-        Ok(())
-    }
-
-    fn reattach(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
         Ok(())
     }
 

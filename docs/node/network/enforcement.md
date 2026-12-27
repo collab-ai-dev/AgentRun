@@ -750,7 +750,7 @@ admission does not open fails and gives back what it took; a resumed sandbox sta
 resumed again. A run that goes on already is not ended for one refusal: after a snapshot or a failed pause, after a
 restart that took it back, and as a new mark epoch admits it again. The node opens its network later: after 1 s, then after twice as long up to
 30 s, at most 8 sandboxes a second, and never waiting for a sandbox that another call holds. Its guest then mounts the
-live mounts it could not be asked for without a network. Until then its network status is `pending` with the reason, and
+live mounts and the exports it could not be asked for without a network ([node/mounts.md](../mounts.md#pause-and-resume)). Until then its network status is `pending` with the reason, and
 `native_runs_without_network` counts it. A restart finds such runs by their records. An admission that is recorded open
 and that the network plane did not take back is stated again as it is, so what its worker serves goes on. A binding that a failed policy update
 closed is not opened this way: an update or a resume repairs it.

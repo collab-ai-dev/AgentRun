@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,8 @@ use crate::entry::reads::BindingPhase;
 use crate::kp::{Point, hook};
 use crate::subsystems::{PolicyStep, TemplateHooks};
 use crate::testing::{
-    FakeFault, FakeNode, live_mount, live_mounts, mounted, mutation, networked, sandbox,
+    FakeFault, FakeLiveProvider, FakeNode, live_mount, live_mounts_of, mounted, mutation,
+    networked, sandbox,
 };
 use crate::{NetworkBinding, PauseRequest, PolicyUpdate};
 
@@ -224,10 +226,11 @@ fn a_committed_update_is_applied_once_its_worker_serves_it_however_often_the_nod
     assert_eq!(node.engine().mend_networks(), 1);
 }
 
-#[test]
-fn a_run_that_a_failed_pause_cut_off_gets_its_network_and_then_its_volumes_again() {
-    let dir = tempfile::tempdir().unwrap();
-    let adapter = live_mounts(dir.path(), 4);
+/// A networked run with one volume, and what serves it.
+fn with_a_volume(dir: &std::path::Path) -> (FakeNode, SandboxId, Arc<FakeLiveProvider>) {
+    let provider = Arc::new(FakeLiveProvider::default());
+    let adapter = live_mounts_of(dir, 4, provider.clone());
+    adapter.plane().reconcile(&|_| false).unwrap();
     let node = FakeNode::with_mounts(TemplateHooks::default(), adapter as _);
     let id = sandbox();
     let options = crate::StartOptions {
@@ -237,11 +240,102 @@ fn a_run_that_a_failed_pause_cut_off_gets_its_network_and_then_its_volumes_again
     node.engine()
         .create_with_options(node.boot_request(id), options)
         .unwrap();
-    let forwards = |node: &FakeNode| {
-        let held = standing(&node.engine().core, &id).unwrap().unwrap();
-        held.1.forwards
+    (node, id, provider)
+}
+
+/// What the open admission of the run of `id` forwards.
+fn forwards(node: &FakeNode, id: SandboxId) -> Vec<(u16, u16)> {
+    let (at, admission) = standing(&node.engine().core, &id).unwrap().unwrap();
+    assert_eq!(at, AdmissionPhase::Open);
+    admission.forwards
+}
+
+fn snapshot(node: &FakeNode, id: SandboxId) {
+    let request = crate::SnapshotRequest {
+        mutation: mutation(),
+        hook_timeout_ms: None,
     };
-    let before = forwards(&node);
+    node.engine().snapshot(id, request).unwrap();
+}
+
+/// The pause was refused before anything was closed: a program of the guest that talks to the
+/// world does not hear of it.
+#[test]
+fn a_pause_that_a_busy_volume_refuses_cuts_no_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let (node, id, _) = with_a_volume(dir.path());
+    let before = gates(&node);
+    node.guest.script.lock().busy.push(id);
+    node.engine().pause(id, pause_request()).unwrap_err();
+    assert_eq!(gates(&node), before);
+    has_its_network(&node, id);
+    assert_eq!(node.engine().mend_networks(), 0, "nothing is owed");
+}
+
+#[test]
+fn a_guest_that_did_not_mount_its_volume_again_is_asked_until_it_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let (node, id, _) = with_a_volume(dir.path());
+    let mark = gates(&node);
+    // The capture's own ask and the next pass's get no answer.
+    node.guest.script.lock().mount_again_fails = 2;
+    snapshot(&node, id);
+    let mounted_again = || node.guest.script.lock().mounted_again.clone();
+    let now = Instant::now();
+    assert_eq!(node.engine().mend_networks_at(now), 0);
+    assert!(mounted_again().is_empty());
+    assert_eq!(node.engine().mend_networks_at(now), 0, "not due yet");
+    assert_eq!(node.engine().mend_networks_at(now + AGAIN.0), 1);
+    assert_eq!(mounted_again(), [(id, 1, 0)]);
+    assert_eq!(gates(&node), mark, "its network was never touched");
+    assert_eq!(node.engine().mend_networks_at(now + 2 * AGAIN.1), 0);
+
+    // A run that ended is owed nothing.
+    node.guest.script.lock().mount_again_fails = 1;
+    snapshot(&node, id);
+    node.engine().kill(id, mutation()).unwrap();
+    assert_eq!(node.engine().mend_networks(), 1);
+    assert_eq!(mounted_again().len(), 1);
+}
+
+/// The port of a server that was released may be another sandbox's by now.
+#[test]
+fn a_volume_whose_server_does_not_come_back_is_forwarded_nowhere_until_it_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let (node, id, provider) = with_a_volume(dir.path());
+    let before = forwards(&node, id);
+    let core = &node.engine().core;
+    core.mounts.release_servers(id).unwrap();
+    let fails = || {
+        let error = crate::EngineError::invalid("the store does not answer");
+        agentrun_error::BoxError::new(error)
+    };
+    provider.failures.lock().extend([fails(), fails()]);
+    // The pause closes its network and fails: the run goes on.
+    let capture = FakeFault::CaptureFails(agentrun_vmm_driver::Disposition::NotApplied);
+    node.host.inject(capture);
+    node.engine().pause(id, pause_request()).unwrap_err();
+    assert_eq!(forwards(&node, id), [], "its network opened without");
+    has_its_network(&node, id);
+    let mark = gates(&node);
+
+    let now = Instant::now();
+    assert_eq!(node.engine().mend_networks_at(now), 0, "it fails again");
+    assert_eq!(gates(&node), mark, "and costs the guest no connection");
+    assert_eq!(node.engine().mend_networks_at(now + AGAIN.0), 1);
+    let after = forwards(&node, id);
+    assert_eq!((after.len(), after[0].0), (1, before[0].0));
+    assert_ne!(after[0].1, before[0].1, "another server");
+    has_its_network(&node, id);
+    let script = node.guest.script.lock();
+    assert_eq!(script.mounted_again, [(id, 1, 0)]);
+}
+
+#[test]
+fn a_run_that_a_failed_pause_cut_off_gets_its_network_and_then_its_volumes_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (node, id, _) = with_a_volume(dir.path());
+    let before = forwards(&node, id);
     assert_eq!(before.len(), 1);
     cut_off_by_a_pause(&node, id);
     let mounted_again = || node.guest.script.lock().mounted_again.clone();
@@ -258,10 +352,8 @@ fn a_run_that_a_failed_pause_cut_off_gets_its_network_and_then_its_volumes_again
     drop(held);
     assert_eq!(node.engine().mend_networks_at(at + super::EVERY), 1);
     has_its_network(&node, id);
-    // The volume is served anew, and its forward leads there.
-    let after = forwards(&node);
-    assert_eq!((after.len(), after[0].0), (1, before[0].0));
-    assert_ne!(after[0].1, before[0].1);
+    // Its server stood all the while, and its forward leads there.
+    assert_eq!(forwards(&node, id), before);
     assert_eq!(mounted_again(), vec![(id, 1, 0)]);
     assert_eq!(node.engine().mend_networks_at(at + 2 * AGAIN.1), 0);
 }

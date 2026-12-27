@@ -25,6 +25,7 @@ use snafu::ResultExt;
 
 use crate::engine::Core;
 use crate::entry::authority::{lapsed, policy_of, revocation_of};
+use crate::entry::network_mend::OwedMounts;
 use crate::entry::reads::BindingPhase;
 use crate::error::{EngineError, PolicyRevokedSnafu, Result, StoreSnafu};
 use crate::kp;
@@ -700,33 +701,40 @@ pub(crate) fn lend_network<D: Driver + 'static>(
     }
 }
 
+/// The live mounts' servers that a run's next admission forwards to, as (gateway port, server
+/// port).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Forwards<'a> {
+    /// Those of its last admission: no server was released or acquired since.
+    Unchanged,
+    /// These, which may be none. A port that a released server had may be another sandbox's by
+    /// now, so a run whose servers were not acquired forwards none.
+    To(&'a [(u16, u16)]),
+}
+
 /// Opens another admission of a run that goes on, or starts again, under the binding its row
-/// names, with `forwards` where named (a run whose live mounts' servers were acquired again on
-/// other ports), else the forwards of its last admission: a pause whose capture failed, a
-/// resume, a rollback. A row that names no network opens none, and one whose policy was revoked
-/// is recorded closed soon.
+/// names and with `forwards`: a pause whose capture failed, a resume, a rollback. A row that
+/// names no network opens none, and one whose policy was revoked is recorded closed soon.
 pub(crate) fn reopen_admission_with<D: Driver + 'static>(
     core: &Core<D>,
     operation: &OperationId,
     entry: &agentrun_node_store::SandboxEntry,
     generation: u64,
-    forwards: Option<&[(u16, u16)]>,
+    forwards: Forwards<'_>,
 ) -> Result<Option<u32>> {
     let Some(binding) = binding_of(entry) else {
         return Ok(None);
     };
     let sandbox = entry.sandbox_id;
-    let last = core
-        .store
-        .shard_for(&sandbox)
-        .read(|view| view.admission(&sandbox))
-        .context(StoreSnafu)?
-        .and_then(|row| record_of(&row));
     let forwards = match forwards {
-        Some(forwards) => forwards.to_vec(),
-        None => last
-            .as_ref()
-            .map(|record| record.forwards.clone())
+        Forwards::To(forwards) => forwards.to_vec(),
+        Forwards::Unchanged => core
+            .store
+            .shard_for(&sandbox)
+            .read(|view| view.admission(&sandbox))
+            .context(StoreSnafu)?
+            .and_then(|row| record_of(&row))
+            .map(|record| record.forwards)
             .unwrap_or_default(),
     };
     // The run serves the same export table, its indexes kept: the guest's handles name them.
@@ -745,9 +753,9 @@ pub(crate) fn reopen_admission_with<D: Driver + 'static>(
             core.revocations.owe(sandbox);
         }
     })?;
-    // The run has a network, whatever an earlier one was owed. A binding that a failed live
-    // update closed stands again: its status is to say so.
-    core.network_mends.done(&sandbox);
+    // The run has a network. A binding that a failed live update closed stands again: its status
+    // is to say so.
+    core.network_mends.opened(&sandbox);
     if section_of(entry).is_some_and(|section| section.is_closed()) {
         core.network_mends.owe(sandbox);
     }
@@ -1092,7 +1100,8 @@ pub(crate) fn reconcile_admissions<D: Driver + 'static>(core: &Core<D>) -> usize
                     if let Err(error) = core.network.admit(&admission) {
                         tracing::warn!(%sandbox, %error, "an admission was not restated: it is tried again");
                         let reason = format!("its admission was not taken back: {error}");
-                        core.network_mends.owe_network(sandbox, reason, None);
+                        core.network_mends
+                            .owe_network(sandbox, reason, OwedMounts::default());
                     }
                     told += 1;
                 }

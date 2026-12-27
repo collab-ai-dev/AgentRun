@@ -163,17 +163,46 @@ impl<D: Driver + 'static> Engine<D> {
         let target = core
             .target(&entry, backend, generation)
             .ok_or_else(|| EngineError::invalid("a running row names no execution"))?;
+        // A key of this call alone: the guest answers one it knows as it did then, a refusal too.
+        let key = agentrun_identity::OperationId::new_create().to_string();
         core.guest
             .mount_export(
                 &target,
                 EXPORT_PORT,
                 &path,
                 &request.name,
+                &key,
                 Instant::now() + STEP_BOUND,
             )
             .map_err(|error| crate::restore::guest_failure(sandbox, error))?;
         Ok(view)
     }
+}
+
+/// Has the guest of `target` hold the export path of `start`: the exports a run before this one
+/// had, each looked up through the tree, once the run's admission is `served`; else the empty
+/// placeholder. Each guest mount is asked for under `key`.
+pub(crate) fn place<D: Driver + 'static>(
+    core: &crate::engine::Core<D>,
+    target: &crate::subsystems::GuestTarget,
+    start: &crate::entry::toolkits::ToolkitStart,
+    key: &str,
+    served: bool,
+    deadline: Instant,
+) -> Result<()> {
+    let Some(path) = &start.export_path else {
+        return Ok(());
+    };
+    let placed = match start.exports.as_slice() {
+        exports if served && !exports.is_empty() => exports.iter().try_for_each(|export| {
+            core.guest
+                .mount_export(target, EXPORT_PORT, path, &export.name, key, deadline)
+        }),
+        _ => core
+            .guest
+            .place_placeholders(target, std::slice::from_ref(path), deadline),
+    };
+    placed.map_err(|error| crate::restore::guest_failure(target.sandbox_id, error))
 }
 
 #[cfg(test)]

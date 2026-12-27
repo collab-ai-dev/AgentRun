@@ -2,8 +2,11 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
 use agentrun_node_store::NodeState;
 
+use crate::kp::{Point, hook};
 use crate::metrics::{PHASES, PhaseLabel};
 use crate::subsystems::TemplateHooks;
 use crate::testing::{FakeNode, live_mount, live_mounts, mounted, mutation, sandbox};
@@ -166,6 +169,34 @@ fn a_snapshot_parks_each_scratch_disk_and_the_guest_mounts_it_again_after() {
     assert_eq!(script.mounted_again, vec![(id, 0, 1)]);
     let after = timed();
     assert!(after[0] > before[0] && after[1] > before[1], "{after:?}");
+}
+
+/// Only the process that asked the guest to unmount knew that it had to mount again.
+#[test]
+fn a_snapshot_that_a_restart_finds_sealed_leaves_the_guest_its_scratch_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = live_mounts(dir.path(), 4);
+    adapter.plane().reconcile(&|_| false).unwrap();
+    let mut node = FakeNode::with_mounts(TemplateHooks::default(), adapter.clone() as _);
+    let id = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(id), mounted(vec![scratch("cache")]))
+        .unwrap();
+    // It ends as the capture is written, and the guest never heard of it again.
+    node.guest.script.lock().mount_again_fails = 1;
+    hook::arm(|point, _| point == Point::Named("S2"));
+    let request = crate::SnapshotRequest {
+        mutation: mutation(),
+        hook_timeout_ms: None,
+    };
+    let crashed = catch_unwind(AssertUnwindSafe(|| node.engine().snapshot(id, request)));
+    hook::disarm();
+    assert!(crashed.is_err());
+    node.restart();
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
+    assert!(node.guest.script.lock().mounted_again.is_empty());
+    assert_eq!(node.engine().mend_networks(), 1);
+    assert_eq!(node.guest.script.lock().mounted_again, [(id, 0, 1)]);
 }
 
 #[test]

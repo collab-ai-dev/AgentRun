@@ -536,8 +536,9 @@ capture may leave this memory or this node (an archived pause, a move, a pause o
 in name order); a snapshot (any snapshot may be a fork's source) unmounts both, keeps the live mounts' servers, and has the guest mount
 both again after the capture. A busy mount refuses the capture as `not_capturable` (`live_fs_busy`, with the holders the guest named)
 with the guest running on, after mounting again what was unmounted; a capture that fails after the unmounts sets the live mounts up
-again (their servers acquired again where the capture released them), reopens the admission with their forwards and has the guest
-mount them and the parked disks again, under keys of the operation so a later attempt is not answered from an earlier one.
+again (their servers stand until a capture ended the run), reopens the admission with their forwards and has the guest
+mount them and the parked disks again, under keys of the operation so a later attempt is not answered from an earlier one. What
+the guest does not get then is owed to it, and tried again until it has it.
 **Meanwhile**: a restore of a capture that dropped the disks lays out their checkpointed drives as before and sends no `mount_block`, so
 its guest keeps the parked paths until the disks are mounted again; the devices a capture's unmount named are held in memory alone.
 *(Since, reading taken: the seal of a capture that drops the disks (a pause that archives, moves or takes the disks alone, and every

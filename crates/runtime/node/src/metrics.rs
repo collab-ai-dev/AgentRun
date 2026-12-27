@@ -453,6 +453,9 @@ pub struct EngineMetrics {
     pub agent_checks_total: Counter<CheckOutcome, { CheckOutcome::CARDINALITY }>,
     /// Running guests whose agent is reported unresponsive.
     pub agents_unresponsive: Gauge,
+    /// Running sandboxes whose guest lacks a live mount, a scratch disk or its exports: the node
+    /// tries again.
+    pub runs_without_mounts: Gauge,
     /// The parts of the time the SDK daemons take, by what they are brought up for.
     #[metric(buckets = ENVD_PHASE_EDGES)]
     pub envd_phase_seconds: Histogram<12, EnvdTimed, { EnvdTimed::CARDINALITY }>,

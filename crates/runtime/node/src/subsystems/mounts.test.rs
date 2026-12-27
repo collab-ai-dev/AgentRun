@@ -96,8 +96,6 @@ fn a_sandbox_with_no_mount_is_captured_and_released_with_nothing_to_do() {
     let mounts = plane(dir.path());
     let sandbox = crate::testing::sandbox();
     assert!(mounts.capturable(sandbox).is_ok());
-    mounts.detach(sandbox).unwrap();
-    mounts.reattach(sandbox).unwrap();
     mounts.release(sandbox).unwrap();
 }
 
@@ -108,8 +106,6 @@ fn a_sandbox_whose_mounts_hold_no_live_mount_is_capturable_and_torn_down() {
     let sandbox = crate::testing::sandbox();
     mounts.attach(sandbox, MountSet::default(), LiveFsCapture::NoCapture);
     assert!(mounts.capturable(sandbox).is_ok(), "no live mount: allowed");
-    mounts.detach(sandbox).unwrap();
-    mounts.reattach(sandbox).unwrap();
     mounts.release(sandbox).unwrap();
     // A second release finds nothing told of the sandbox.
     mounts.release(sandbox).unwrap();

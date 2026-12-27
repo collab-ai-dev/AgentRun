@@ -83,7 +83,7 @@ fn create(node: &FakeNode, start: ToolkitStart) -> Result<SandboxId, EngineError
         .map(|_| id)
 }
 
-fn export(node: &FakeNode, toolkit: &str, name: &str) -> ExportRequest {
+pub(crate) fn export(node: &FakeNode, toolkit: &str, name: &str) -> ExportRequest {
     let (digest, size_bytes) = publish(node, format!("the image of {toolkit}").as_bytes());
     ExportRequest {
         tenant: tenant(),
@@ -254,13 +254,18 @@ fn an_export_added_later_is_in_every_later_admission() {
 }
 
 /// A kernel that booted over a checkpoint's disks holds no mount: a resume from a pause of the
-/// disks alone has the guest mount its toolkits again, once its network is served. One from
-/// memory holds them, and is asked for none.
+/// disks alone has the guest mount its toolkits and every export it had again, once its network
+/// is served. One from memory holds them, and is asked for none.
 #[test]
 fn a_resume_that_boots_mounts_the_toolkits_again_and_one_from_memory_does_not() {
     for (filesystem_only, asked) in [(true, 2), (false, 0)] {
         let node = FakeNode::local();
         let id = create(&node, toolkit_start(&node)).unwrap();
+        for (toolkit, name) in [("tk-data", "data"), ("tk-more", "more")] {
+            node.engine()
+                .export(id, export(&node, toolkit, name))
+                .unwrap();
+        }
         let pause = crate::PauseRequest {
             mutation: crate::testing::mutation(),
             filesystem_only,
@@ -273,17 +278,21 @@ fn a_resume_that_boots_mounts_the_toolkits_again_and_one_from_memory_does_not() 
             let mut script = node.guest.script.lock();
             script.toolkits.clear();
             script.placeholders.clear();
+            script.exported.clear();
         }
         node.engine()
             .resume(id, crate::testing::mutation())
             .unwrap();
         let script = node.guest.script.lock();
         assert_eq!(script.toolkits.len(), asked, "{filesystem_only}");
-        assert_eq!(
-            script.placeholders.len(),
-            usize::from(filesystem_only),
-            "the export path's"
-        );
+        let looked_up: Vec<_> = script.exported.iter().map(|(_, _, n)| n.as_str()).collect();
+        let had: &[&str] = if filesystem_only {
+            &["data", "more"]
+        } else {
+            &[]
+        };
+        assert_eq!(looked_up, had);
+        assert!(script.placeholders.is_empty(), "the exports' tree is there");
     }
 }
 

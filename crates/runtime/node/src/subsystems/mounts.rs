@@ -198,10 +198,6 @@ impl PlaneMounts {
             .map(|mounted| mounted.policy)
     }
 
-    fn live(set: &MountSet) -> Vec<Declaration> {
-        set.live().cloned().collect()
-    }
-
     /// The mounts the engine cannot hand a VM of this backend at this start: a live
     /// filesystem's device and a scratch disk join a boot's specification alone. A restore keeps
     /// its checkpoint's drives: the scratch disks it names are the checkpoint's, which the
@@ -229,7 +225,6 @@ impl MountPlane for PlaneMounts {
         let Some(mounted) = self.mounted(&sandbox) else {
             return Ok(());
         };
-        // Under detach_on_pause the detach before the capture released them already.
         if mounted.set.live().next().is_some() {
             self.plane
                 .release_live(sandbox)
@@ -283,29 +278,6 @@ impl MountPlane for PlaneMounts {
             Ok(Verdict::Refused(reason)) => Err(reason.as_str().to_owned()),
             Err(error) => Err(error.to_string()),
         }
-    }
-
-    fn detach(&self, sandbox: SandboxId) -> Result<(), BoxError> {
-        let Some(mounted) = self.mounted(&sandbox) else {
-            return Ok(());
-        };
-        if mounted.policy == LiveFsCapture::DetachOnPause && mounted.set.live().next().is_some() {
-            self.plane.release_live(sandbox).map_err(BoxError::new)?;
-        }
-        Ok(())
-    }
-
-    fn reattach(&self, sandbox: SandboxId) -> Result<(), BoxError> {
-        let Some(mounted) = self.mounted(&sandbox) else {
-            return Ok(());
-        };
-        let live = Self::live(&mounted.set);
-        if mounted.policy == LiveFsCapture::DetachOnPause && !live.is_empty() {
-            self.plane
-                .resume_live(sandbox, &live, OperationId::new_create())
-                .map_err(BoxError::new)?;
-        }
-        Ok(())
     }
 
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError> {

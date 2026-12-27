@@ -1623,6 +1623,8 @@ pub struct Script {
     /// Every mount again after a capture the guest ran on from: the sandbox, its live mounts
     /// and its scratch disks.
     pub mounted_again: Vec<(SandboxId, usize, usize)>,
+    /// How many of the next mounts again get no answer.
+    pub mount_again_fails: u32,
     /// Every application restart: the sandbox, its key and its environment.
     pub restarts: Vec<(SandboxId, String, BTreeMap<String, String>)>,
     /// Guests whose application does not restart.
@@ -2396,8 +2398,14 @@ impl GuestAgent for FakeGuest {
         blocks: &[agentrun_guest_wire::operations::MountBlockRequest],
         _deadline: Instant,
     ) -> Result<(), GuestError> {
-        self.script
-            .lock()
+        let mut script = self.script.lock();
+        if script.mount_again_fails > 0 {
+            script.mount_again_fails -= 1;
+            return Err(GuestError::Unanswered {
+                reason: "the agent mounts nothing now".to_owned(),
+            });
+        }
+        script
             .mounted_again
             .push((target.sandbox_id, live.len(), blocks.len()));
         Ok(())
@@ -2443,6 +2451,7 @@ impl GuestAgent for FakeGuest {
         _port: u16,
         path: &str,
         name: &str,
+        _key: &str,
         _deadline: Instant,
     ) -> Result<(), GuestError> {
         self.script

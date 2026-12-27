@@ -113,7 +113,10 @@ A tree is mounted NFSv3 read-only with `addr=<gateway>,vers=3,proto=tcp|tcp6,por
 `acregmin=3600,acregmax=3600,lookupcache=positive` for `/exports`. Without `nolock` and a `mountport` the client would
 ask for the lock manager and the port mapper, which the server does not serve.
 
-5. Where the sandbox has an export path, the agent places a read-only placeholder there.
+5. Where the sandbox has an export path, the agent places a read-only placeholder there. A sandbox that has exports
+already (its kernel booted over a checkpoint's disks, or it was created from a checkpoint) gets the tree of exports in its
+place: each export is looked up through it before the sandbox is called running. Where the policy was revoked meanwhile, the
+exports wait for the network that an update opens.
 
 **The path check** (one function the API server and the node both call): no two guest paths of a sandbox's toolkit
 mounts, export path, live mounts and mount slots are equal or nested, and none is under a reserved prefix.

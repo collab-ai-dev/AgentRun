@@ -658,7 +658,8 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let toolkit_mounts = options.toolkits.guest_mounts();
         // What the guest mounts through its network's listeners waits for them.
-        if !mounted.guest.is_empty() || !toolkit_mounts.is_empty() {
+        let exports = !options.toolkits.exports.is_empty();
+        if !mounted.guest.is_empty() || !toolkit_mounts.is_empty() || exports {
             await_served(core, &operation, sandbox, deadline).map_err(destroy)?;
         }
         if !mounted.guest.is_empty() {
@@ -673,7 +674,7 @@ impl<D: Driver + 'static> Engine<D> {
                 ))
             })?;
         }
-        // The toolkit mounts after the live mounts, then the export path's placeholder.
+        // The toolkit mounts after the live mounts, then the export path.
         if !toolkit_mounts.is_empty() {
             core.guest
                 .mount_toolkits(
@@ -684,11 +685,9 @@ impl<D: Driver + 'static> Engine<D> {
                 )
                 .map_err(|error| destroy(guest_failure(sandbox, error)))?;
         }
-        if let Some(path) = &options.toolkits.export_path {
-            core.guest
-                .place_placeholders(&target, std::slice::from_ref(path), deadline)
-                .map_err(|error| destroy(guest_failure(sandbox, error)))?;
-        }
+        let key = operation.to_string();
+        crate::entry::exports::place(core, &target, &options.toolkits, &key, true, deadline)
+            .map_err(destroy)?;
         // Step 6: the owed `after_restore` hook.
         if entry.record.after_restore_owed {
             let bound = core

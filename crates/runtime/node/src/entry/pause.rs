@@ -483,7 +483,7 @@ pub(crate) fn run_pause<D: Driver + 'static>(
 
     // Step 10: the guest's unmounts and the write-back of its other live mounts, its workload
     // stopped, while the network still reaches their servers; the admission closed and egress
-    // held, mounts detached, memory shed. A capture that may leave this node or this memory (an
+    // held, memory shed. A capture that may leave this node or this memory (an
     // archive, a move, the disks alone) drops the scratch disks.
     let drops_scratch = run.drops_scratch();
     let written =
@@ -504,17 +504,13 @@ pub(crate) fn run_pause<D: Driver + 'static>(
             error,
         )?);
     }
-    let prepared = crate::entry::admit::close_admission(core, &operation, sandbox)
-        .and_then(|_| {
-            core.network
-                .close_egress(sandbox)
-                .map_err(|error| Core::<D>::subsystem("network", "close egress", error))
-        })
-        .and_then(|()| {
-            core.mounts
-                .detach(sandbox)
-                .map_err(|error| Core::<D>::subsystem("mount plane", "detach mounts", error))
-        });
+    // The live mounts' servers stay until the capture is taken: a guest that runs on from one
+    // that failed finds each where it was.
+    let prepared = crate::entry::admit::close_admission(core, &operation, sandbox).and_then(|_| {
+        core.network
+            .close_egress(sandbox)
+            .map_err(|error| Core::<D>::subsystem("network", "close egress", error))
+    });
     // A pause of the disks alone freezes the guest's filesystems instead: it keeps no page
     // cache. A guest that does not shed its memory is captured as it is: the shed only makes
     // the capture smaller.

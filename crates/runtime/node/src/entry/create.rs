@@ -495,18 +495,19 @@ impl<D: Driver + 'static> Engine<D> {
         let toolkit_mounts = options.toolkits.guest_mounts();
         let closed = revoked.is_some();
         if let Some(reason) = revoked {
-            let unserved =
-                (!mounted.guest.is_empty()).then(|| crate::entry::network_mend::Unserved {
-                    forwards: mounted.forwards.clone(),
-                    mounts: mounted.guest.clone(),
-                    target: target_of(core, &admitted.entry, &live),
-                });
-            core.network_mends.owe_network(sandbox, reason, unserved);
+            let owed = crate::entry::network_mend::OwedMounts {
+                live: !mounted.guest.is_empty(),
+                scratch: false,
+                exports: !options.toolkits.exports.is_empty(),
+            };
+            core.network_mends.owe_network(sandbox, reason, owed);
             core.revocations.owe(sandbox);
         }
         // What the guest mounts through its network's listeners waits for them.
         if !closed
-            && (!mounted.guest.is_empty() || !toolkit_mounts.is_empty())
+            && (!mounted.guest.is_empty()
+                || !toolkit_mounts.is_empty()
+                || !options.toolkits.exports.is_empty())
             && let Err(error) = await_served(core, &admitted.operation, sandbox, deadline)
         {
             return Err(self.end_failed(admitted, live, error));
@@ -528,7 +529,8 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(self.end_failed(admitted, live, error));
             }
         }
-        // After the live mounts: the toolkit mounts, then the export path's placeholder.
+        // After the live mounts: the toolkit mounts, then the export path with the exports that
+        // came with a checkpoint.
         if !options.toolkits.is_empty() {
             let Some(target) = target_of(core, &admitted.entry, &live) else {
                 return Err(self.end_failed(
@@ -548,12 +550,16 @@ impl<D: Driver + 'static> Engine<D> {
                 let error = guest_failure(sandbox, error);
                 return Err(self.end_failed(admitted, live, error));
             }
-            if let Some(path) = &options.toolkits.export_path
-                && let Err(error) =
-                    core.guest
-                        .place_placeholders(&target, std::slice::from_ref(path), deadline)
-            {
-                let error = guest_failure(sandbox, error);
+            let key = admitted.operation.to_string();
+            let placed = crate::entry::exports::place(
+                core,
+                &target,
+                &options.toolkits,
+                &key,
+                !closed,
+                deadline,
+            );
+            if let Err(error) = placed {
                 return Err(self.end_failed(admitted, live, error));
             }
         }

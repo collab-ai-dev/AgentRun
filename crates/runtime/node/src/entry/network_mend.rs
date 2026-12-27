@@ -28,11 +28,14 @@ use ahash::AHashMap;
 use parking_lot::Mutex;
 
 use crate::engine::{Core, Engine};
-use crate::entry::admit::{binding_of, reopen_admission_with, section_of, standing};
-use crate::entry::capture_mounts::MOUNTS_BOUND;
+use crate::entry::admit::{
+    Forwards, binding_of, close_admission, reopen_admission_with, section_of, standing,
+};
 use crate::entry::reads::BindingPhase;
+use crate::entry::toolkits::row_toolkits;
 use crate::error::Result;
-use crate::subsystems::GuestTarget;
+use crate::restore::guest_failure;
+use crate::subsystems::{GuestTarget, MountedLive};
 
 /// The most sandboxes a pass takes.
 const MOST: usize = 8;
@@ -43,14 +46,34 @@ const AGAIN: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs
 /// How often the pass runs.
 pub(crate) const EVERY: Duration = Duration::from_secs(1);
 
-/// The live mounts of a run whose admission did not open: what it forwards, and what its guest
-/// mounts once it is served.
-#[derive(Clone, Debug)]
-pub(crate) struct Unserved {
-    pub(crate) forwards: Vec<(u16, u16)>,
-    pub(crate) mounts: Vec<GuestLiveMount>,
-    /// The guest, where the run names its execution.
-    pub(crate) target: Option<GuestTarget>,
+/// How long the guest has for each mount a pass asks it for.
+const GUEST_BOUND: Duration = Duration::from_secs(10);
+
+/// The mounts a guest that runs should have and may not: a capture had it unmount some, or its
+/// network was not there to mount them through. Each is mounted where it is not yet, so one the
+/// guest has after all is asked for with no harm.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct OwedMounts {
+    /// Its live mounts, whose servers may have to be acquired first.
+    pub(crate) live: bool,
+    /// Its scratch disks, which a capture parked.
+    pub(crate) scratch: bool,
+    /// The exports under its export path.
+    pub(crate) exports: bool,
+}
+
+impl OwedMounts {
+    pub(crate) fn is_none(self) -> bool {
+        self == OwedMounts::default()
+    }
+
+    fn and(self, other: OwedMounts) -> OwedMounts {
+        OwedMounts {
+            live: self.live || other.live,
+            scratch: self.scratch || other.scratch,
+            exports: self.exports || other.exports,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -59,10 +82,10 @@ struct Owed {
     wait: Duration,
     /// Why the run has no network, where that is what is owed.
     missing: Option<String>,
-    unserved: Option<Unserved>,
+    mounts: OwedMounts,
 }
 
-/// The sandboxes whose network is owed something.
+/// The sandboxes whose network is owed something, or whose guest is owed mounts.
 #[derive(Debug, Default)]
 pub(crate) struct NetworkMends {
     owed: Mutex<AHashMap<SandboxId, Owed>>,
@@ -74,18 +97,19 @@ impl NetworkMends {
         self.put(sandbox, |_| {});
     }
 
-    /// The run of `sandbox` goes on with no network, for `reason`, and without what `unserved`
-    /// names.
-    pub(crate) fn owe_network(
-        &self,
-        sandbox: SandboxId,
-        reason: String,
-        unserved: Option<Unserved>,
-    ) {
+    /// The run of `sandbox` goes on with no network, for `reason`, and without `mounts`.
+    pub(crate) fn owe_network(&self, sandbox: SandboxId, reason: String, mounts: OwedMounts) {
         self.put(sandbox, |owed| {
             owed.missing = Some(reason);
-            owed.unserved = unserved;
+            owed.mounts = owed.mounts.and(mounts);
         });
+    }
+
+    /// The guest of `sandbox` runs on without `mounts`.
+    pub(crate) fn owe_mounts(&self, sandbox: SandboxId, mounts: OwedMounts) {
+        if !mounts.is_none() {
+            self.put(sandbox, |owed| owed.mounts = owed.mounts.and(mounts));
+        }
     }
 
     fn put(&self, sandbox: SandboxId, write: impl FnOnce(&mut Owed)) {
@@ -94,7 +118,7 @@ impl NetworkMends {
             due: Instant::now(),
             wait: AGAIN.0,
             missing: None,
-            unserved: None,
+            mounts: OwedMounts::default(),
         });
         (entry.due, entry.wait) = (Instant::now(), AGAIN.0);
         write(entry);
@@ -106,13 +130,46 @@ impl NetworkMends {
         self.owed.lock().get(sandbox)?.missing.clone()
     }
 
-    /// The live mounts the guest of `sandbox` waits for.
-    pub(crate) fn unserved(&self, sandbox: &SandboxId) -> Option<Unserved> {
-        self.owed.lock().get(sandbox)?.unserved.clone()
+    /// The mounts the guest of `sandbox` waits for.
+    pub(crate) fn mounts(&self, sandbox: &SandboxId) -> OwedMounts {
+        let owed = self.owed.lock();
+        owed.get(sandbox)
+            .map(|owed| owed.mounts)
+            .unwrap_or_default()
     }
 
-    /// The network of `sandbox` is owed nothing: a run of it has just opened one, or it has no
-    /// run any more.
+    /// The run of `sandbox`, which is owed something already, has no network for `reason`. Its
+    /// next try comes as it would have.
+    fn lost(&self, sandbox: &SandboxId, reason: String) {
+        let mut owed = self.owed.lock();
+        if let Some(owed) = owed.get_mut(sandbox) {
+            owed.missing = Some(reason);
+        }
+        observe(&owed);
+    }
+
+    /// The guest of `sandbox` has what it was owed but `left`.
+    fn left(&self, sandbox: &SandboxId, left: OwedMounts) {
+        let mut owed = self.owed.lock();
+        if let Some(owed) = owed.get_mut(sandbox) {
+            owed.mounts = left;
+        }
+        observe(&owed);
+    }
+
+    /// The run of `sandbox` has a network. The mounts its guest waits for are owed still.
+    pub(crate) fn opened(&self, sandbox: &SandboxId) {
+        let mut owed = self.owed.lock();
+        if let Some(held) = owed.get_mut(sandbox) {
+            held.missing = None;
+            if held.mounts.is_none() {
+                owed.remove(sandbox);
+            }
+            observe(&owed);
+        }
+    }
+
+    /// The run of `sandbox` is owed nothing, or it has no run any more.
     pub(crate) fn done(&self, sandbox: &SandboxId) {
         let mut owed = self.owed.lock();
         if owed.remove(sandbox).is_some() {
@@ -123,7 +180,7 @@ impl NetworkMends {
     /// The network of `sandbox` was closed by decision. What its guest did not mount waits for
     /// the update that opens another.
     pub(crate) fn closed(&self, sandbox: &SandboxId) {
-        if self.unserved(sandbox).is_none() {
+        if self.mounts(sandbox).is_none() {
             self.done(sandbox);
         }
     }
@@ -155,10 +212,14 @@ impl NetworkMends {
     }
 }
 
-/// Counts the runs with no network.
+/// Counts the runs with no network, and those that lack mounts.
 fn observe(owed: &AHashMap<SandboxId, Owed>) {
     let missing = owed.values().filter(|owed| owed.missing.is_some()).count();
     NET_METRICS.runs_without_network(missing);
+    let unmounted = owed.values().filter(|owed| !owed.mounts.is_none()).count();
+    crate::metrics::METRICS
+        .runs_without_mounts
+        .set(i64::try_from(unmounted).unwrap_or(i64::MAX));
 }
 
 /// At the end of recovery: every running sandbox whose binding an earlier process left closing
@@ -183,13 +244,15 @@ pub(crate) fn owe_at_start<D: Driver + 'static>(core: &Core<D>) {
             .is_ok_and(|held| held.is_some_and(|(phase, _)| phase == AdmissionPhase::Open));
         if !open {
             let reason = "its network was not open as the node started".to_owned();
-            core.network_mends.owe_network(sandbox, reason, None);
+            core.network_mends
+                .owe_network(sandbox, reason, OwedMounts::default());
         }
     }
 }
 
 impl<D: Driver + 'static> Engine<D> {
-    /// One pass over the networks that are owed something and due; answers those done.
+    /// One pass over the runs that are owed a network, a step of one or mounts, and are due;
+    /// answers those done.
     pub fn mend_networks(&self) -> usize {
         self.mend_networks_at(Instant::now())
     }
@@ -209,14 +272,14 @@ impl<D: Driver + 'static> Engine<D> {
                 }
                 Ok(false) => {}
                 Err(error) => {
-                    tracing::warn!(%sandbox, %error, "a running sandbox's network is not as it should be: it is tried again");
+                    tracing::warn!(%sandbox, %error, "a running sandbox lacks its network or a mount: it is tried again");
                 }
             }
         }
         done
     }
 
-    /// Does what the network of `sandbox` is owed, whose lock is held; whether nothing is left.
+    /// Does what the run of `sandbox` is owed, whose lock is held; whether nothing is left.
     fn mend_network(&self, sandbox: SandboxId) -> Result<bool> {
         let core = &self.core;
         // A run that stopped closed its network, and its next one opens it.
@@ -227,14 +290,26 @@ impl<D: Driver + 'static> Engine<D> {
         }) else {
             return Ok(true);
         };
+        let mut owed = core.network_mends.mounts(&sandbox);
+        // The scratch disks first: they hang on no network.
+        if owed.scratch {
+            self.mend_scratch(&entry)?;
+            owed.scratch = false;
+            core.network_mends.left(&sandbox, owed);
+        }
+        if (owed.live || owed.exports) && !core.mounts.reconciled() {
+            return Ok(false);
+        }
         let Some(section) = section_of(&entry) else {
             return Ok(true);
         };
-        if core.network_mends.missing(&sandbox).is_some() && !section.is_closed() {
-            self.mend_admission(&entry)?;
+        let missing = core.network_mends.missing(&sandbox).is_some();
+        let mut servers = None;
+        if (missing || owed.live) && !section.is_closed() {
+            servers = self.mend_admission(&entry, missing, owed.live)?;
         }
         let Some(phase) = section.update.as_ref().map(|update| update.phase) else {
-            return Ok(true);
+            return self.mend_mounts(&entry, owed, servers);
         };
         let open = match standing(core, &sandbox)? {
             Some((AdmissionPhase::Open, admission)) => Some(admission),
@@ -256,46 +331,161 @@ impl<D: Driver + 'static> Engine<D> {
                 self.stands(&entry, &section)?;
             }
             (BindingPhase::Closed, None) => {
-                return Ok(core.network_mends.unserved(&sandbox).is_none());
+                return Ok(owed.is_none());
             }
             _ => {}
         }
-        Ok(true)
+        self.mend_mounts(&entry, owed, servers)
     }
 
-    /// Gives the run of `entry` the network it goes on without: an admission recorded open is
-    /// stated again, and any other is replaced. Then its guest mounts what waited for it.
-    fn mend_admission(&self, entry: &SandboxEntry) -> Result<()> {
+    /// Gives the run of `entry` the network it goes on without, where it is `missing`, and has it
+    /// forward to its live mounts' servers, where its guest waits for them (`live`): they are
+    /// acquired where they are not. An admission that forwards elsewhere is replaced. Answers
+    /// what the guest then mounts.
+    fn mend_admission(
+        &self,
+        entry: &SandboxEntry,
+        missing: bool,
+        live: bool,
+    ) -> Result<Option<MountedLive>> {
         let core = &self.core;
         let sandbox = entry.sandbox_id;
         if binding_of(entry).is_none() {
+            return Ok(None);
+        }
+        let operation = OperationId::new_create();
+        let generation = entry.record.execution_generation;
+        let servers = live.then(|| {
+            core.mounts
+                .set_up_live(sandbox, operation, entry.record.tenancy, generation)
+        });
+        let forwards = match &servers {
+            None => Forwards::Unchanged,
+            Some(Ok(servers)) => Forwards::To(&servers.forwards),
+            // Its network does not wait for a store that does not answer.
+            Some(Err(_)) => Forwards::To(&[]),
+        };
+        let open = match standing(core, &sandbox)? {
+            Some((AdmissionPhase::Open, admission)) => Some(admission),
+            _ => None,
+        };
+        let elsewhere = open.as_ref().is_some_and(|open| match &servers {
+            Some(Ok(servers)) => servers.forwards != open.forwards,
+            _ => false,
+        });
+        match open {
+            Some(admission) if !elsewhere => {
+                if missing {
+                    core.network.admit(&admission).map_err(|error| {
+                        Core::<D>::subsystem("network plane", "state an admission again", error)
+                    })?;
+                }
+            }
+            open => {
+                let reopened = match open {
+                    Some(_) => close_admission(core, &operation, sandbox).map(drop),
+                    None => Ok(()),
+                };
+                reopened
+                    .and_then(|()| {
+                        reopen_admission_with(core, &operation, entry, generation.0, forwards)
+                    })
+                    .inspect_err(|error| {
+                        core.network_mends.lost(&sandbox, error.to_string());
+                    })?;
+            }
+        }
+        core.network_mends.opened(&sandbox);
+        if missing {
+            tracing::info!(%sandbox, "a run that went on without a network has one again");
+        }
+        servers
+            .transpose()
+            .map_err(|error| Core::<D>::subsystem("mount plane", "set up live mounts", error))
+    }
+
+    /// The guest of `entry`, where the node holds its VM.
+    fn guest_of(&self, entry: &SandboxEntry) -> Option<GuestTarget> {
+        let (backend, generation) = self.core.live.filed(&entry.sandbox_id)?;
+        self.core.target(entry, backend, generation)
+    }
+
+    /// Has the guest of `entry` mount the scratch disks a capture parked, from the drives of its
+    /// VM.
+    fn mend_scratch(&self, entry: &SandboxEntry) -> Result<()> {
+        let core = &self.core;
+        let sandbox = entry.sandbox_id;
+        let Some(target) = self.guest_of(entry) else {
+            return Ok(());
+        };
+        let blocks = core.live.with(&sandbox, |live| {
+            crate::entry::capture_mounts::parked_blocks(
+                core,
+                sandbox,
+                &live.vm,
+                target.generation.0,
+            )
+        });
+        let blocks = blocks.unwrap_or_default();
+        if blocks.is_empty() {
             return Ok(());
         }
-        let unserved = core.network_mends.unserved(&sandbox);
-        let operation = OperationId::new_create();
-        match standing(core, &sandbox)? {
-            Some((AdmissionPhase::Open, admission)) => {
-                core.network.admit(&admission).map_err(|error| {
-                    Core::<D>::subsystem("network plane", "state an admission again", error)
-                })?;
-            }
-            _ => {
-                let forwards = unserved
-                    .as_ref()
-                    .map(|unserved| unserved.forwards.as_slice());
-                let generation = entry.record.execution_generation.0;
-                reopen_admission_with(core, &operation, entry, generation, forwards)?;
-            }
-        }
-        tracing::info!(%sandbox, "a run that went on without a network has one again");
-        let mounts = unserved.filter(|unserved| !unserved.mounts.is_empty());
-        if let Some((mounts, target)) = mounts.and_then(|u| Some((u.mounts, u.target?))) {
-            let deadline = Instant::now() + MOUNTS_BOUND;
-            crate::entry::capture_mounts::mount_again_live(
-                core, &target, &operation, &mounts, deadline,
-            );
-        }
+        let key = OperationId::new_create().to_string();
+        let deadline = Instant::now() + GUEST_BOUND;
+        core.guest
+            .mount_again(&target, &key, &[], &blocks, deadline)
+            .map_err(|error| guest_failure(sandbox, error))?;
+        tracing::info!(%sandbox, disks = blocks.len(), "a guest has its scratch disks again");
         Ok(())
+    }
+
+    /// Has the guest of `entry` mount the live mounts and the exports it is `owed`, once its
+    /// network serves them; whether nothing is left.
+    fn mend_mounts(
+        &self,
+        entry: &SandboxEntry,
+        mut owed: OwedMounts,
+        servers: Option<MountedLive>,
+    ) -> Result<bool> {
+        let core = &self.core;
+        let sandbox = entry.sandbox_id;
+        if owed.is_none() {
+            return Ok(true);
+        }
+        // A run that names no execution, or no network, has no guest that could ask for them.
+        let (Some(target), Some(_)) = (self.guest_of(entry), binding_of(entry)) else {
+            return Ok(true);
+        };
+        let Some((AdmissionPhase::Open, admission)) = standing(core, &sandbox)? else {
+            return Ok(false);
+        };
+        let served = core
+            .network
+            .await_served(&admission, Instant::now() + AGAIN.0);
+        if let Err(reason) = served {
+            tracing::debug!(%sandbox, %reason, "a guest's mounts wait for its egress worker");
+            return Ok(false);
+        }
+        let operation = OperationId::new_create();
+        let key = operation.to_string();
+        let live: &[GuestLiveMount] = servers.as_ref().map_or(&[], |servers| &servers.guest);
+        if owed.live && !live.is_empty() {
+            core.guest
+                .mount_again(&target, &key, live, &[], Instant::now() + GUEST_BOUND)
+                .map_err(|error| guest_failure(sandbox, error))?;
+            core.mounts.activate(sandbox).map_err(|error| {
+                Core::<D>::subsystem("mount plane", "activate live mounts", error)
+            })?;
+            tracing::info!(%sandbox, mounts = live.len(), "a guest has its live mounts again");
+        }
+        owed.live = false;
+        core.network_mends.left(&sandbox, owed);
+        if owed.exports {
+            let toolkits = row_toolkits(entry).unwrap_or_default();
+            let deadline = Instant::now() + GUEST_BOUND;
+            crate::entry::exports::place(core, &target, &toolkits, &key, true, deadline)?;
+        }
+        Ok(true)
     }
 }
 
