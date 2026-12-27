@@ -157,6 +157,8 @@ Only the reap tenure holder reconciles approximate quota. Each round:
 3. **Write nothing when that set is empty.**
 
 4. Count unique sandboxes per tenant from the anchor table: every sandbox in the live rosters, plus archived anchors, less deleted anchors.
+   The rosters are those of the moment of the write, read again behind the store's answers: a write replaces the counter, so each sandbox
+   started since an older roster would lose its charge, and each one ended since would keep it.
 
 5. Write the count of **every** tenant with an approximate quota to Redis under the tenure fence, zeros included. A tenant whose
 sandboxes all ended between two rounds appears in no roster, and its counter is what refuses its next create. The tenants come from

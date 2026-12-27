@@ -303,7 +303,7 @@ impl<P: Ports> MasterRound<P> {
         let policies = &self.policies;
         let body = targets::run(ctx, &registry, &facts, policies, &mut memory.targets, held);
         round.step(Step::Targets, budget::TARGETS, body).await?;
-        let body = quota::run(ctx, &registry, &facts, policies, &mut memory.quota, held);
+        let body = quota::run(ctx, &registry, policies, &mut memory.quota, held);
         round.step(Step::Quota, budget::QUOTA, body).await?;
         let body = tombstones::run(ctx, &mut memory.tombstones, held);
         round.step(Step::Prune, budget::PRUNE, body).await?;

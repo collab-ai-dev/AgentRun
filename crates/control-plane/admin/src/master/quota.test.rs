@@ -74,7 +74,6 @@ async fn nothing_is_written_without_a_live_stream() {
     run(
         &rig.ctx,
         &registry,
-        &RoundFacts::of(&rig.ctx),
         &policies(&[("tenant01", QuotaMode::Approx)]),
         &mut QuotaMemory::default(),
         held,
@@ -105,16 +104,9 @@ async fn only_approximate_tenants_are_written_under_the_fence() {
         ("tenant02", QuotaMode::Off),
     ]);
     let mut memory = QuotaMemory::default();
-    run(
-        &rig.ctx,
-        &registry,
-        &RoundFacts::of(&rig.ctx),
-        &policies,
-        &mut memory,
-        held,
-    )
-    .await
-    .unwrap();
+    run(&rig.ctx, &registry, &policies, &mut memory, held)
+        .await
+        .unwrap();
     let written = rig.backend.quota(&rig.quota.key("tenant01")).unwrap();
     assert_eq!(written.fence, held.fence);
     assert_eq!(written.used, 3);
@@ -135,29 +127,15 @@ async fn a_tenant_whose_sandboxes_all_ended_is_written_zero_by_whoever_holds_the
     rig.facts.state.lock().views = vec![v];
     let mut memory = QuotaMemory::default();
     // Without the policies nobody knows whom to count.
-    run(
-        &rig.ctx,
-        &registry,
-        &RoundFacts::of(&rig.ctx),
-        &Policies::default(),
-        &mut memory,
-        held,
-    )
-    .await
-    .unwrap();
+    run(&rig.ctx, &registry, &Policies::default(), &mut memory, held)
+        .await
+        .unwrap();
     assert_eq!(rig.backend.quota(&key).unwrap().used, 10);
 
     let approximate = policies(&[("tenant01", QuotaMode::Approx)]);
-    run(
-        &rig.ctx,
-        &registry,
-        &RoundFacts::of(&rig.ctx),
-        &approximate,
-        &mut memory,
-        held,
-    )
-    .await
-    .unwrap();
+    run(&rig.ctx, &registry, &approximate, &mut memory, held)
+        .await
+        .unwrap();
     assert_eq!(rig.backend.quota(&key).unwrap().used, 0);
     let again = rig.quota.acquire("tenant01", 10, 0, 1, 0).await.unwrap();
     assert_eq!(again, agentrun_cp_derived::Acquire::Granted { used: 1 });
@@ -187,8 +165,7 @@ async fn a_round_that_wrote_nothing_is_counted_by_why() {
         rig.clock.advance(interval);
         rig.backend.advance(interval);
         let held = rig.hold().await;
-        let facts = RoundFacts::of(&rig.ctx);
-        run(&rig.ctx, &registry, &facts, policies, memory, held)
+        run(&rig.ctx, &registry, policies, memory, held)
             .await
             .unwrap();
     };
@@ -258,8 +235,8 @@ async fn the_store_is_asked_about_the_runs_that_may_have_left_and_no_others() {
     let count = async |ended: Vec<String>| {
         rig.store.state.lock().anchor_states.ended = ended;
         let calls = rig.store.state.lock().anchor_calls;
-        let (facts, mut memory) = (RoundFacts::of(&rig.ctx), QuotaMemory::default());
-        run(&rig.ctx, &registry, &facts, &policies, &mut memory, held)
+        let mut memory = QuotaMemory::default();
+        run(&rig.ctx, &registry, &policies, &mut memory, held)
             .await
             .unwrap();
         let used = rig.backend.quota(&rig.quota.key("tenant01")).unwrap().used;
@@ -298,10 +275,9 @@ async fn a_node_counts_while_it_is_admitted_complete_and_heard_within_three_beat
     };
     let used = async |views: Vec<crate::facts::NodeView>| {
         rig.facts.state.lock().views = views;
-        let facts = RoundFacts::of(&rig.ctx);
         let policies = policies(&[("tenant01", QuotaMode::Approx)]);
         let mut memory = QuotaMemory::default();
-        run(&rig.ctx, &registry, &facts, &policies, &mut memory, held)
+        run(&rig.ctx, &registry, &policies, &mut memory, held)
             .await
             .unwrap();
         rig.backend.quota(&rig.quota.key("tenant01")).unwrap().used
@@ -330,11 +306,41 @@ async fn idle_warm_stock_counts_for_its_tenant() {
         let row = |n, state| sandbox(&sid("tenant01", n), "tenant01", state, None);
         v.roster = Some(Arc::new(vec![row(1, RosterState::Running), row(2, idle)]));
         rig.facts.state.lock().views = vec![v];
-        let (facts, mut memory) = (RoundFacts::of(&rig.ctx), QuotaMemory::default());
-        run(&rig.ctx, &registry, &facts, &policies, &mut memory, held)
+        let mut memory = QuotaMemory::default();
+        run(&rig.ctx, &registry, &policies, &mut memory, held)
             .await
             .unwrap();
         let written = rig.backend.quota(&rig.quota.key("tenant01")).unwrap();
         assert_eq!(written.used, 2, "{idle:?}");
+    }
+}
+
+/// The rosters go on while the store answers: a sandbox that started meanwhile has its charge in the
+/// counter, which the write replaces, and one that ended has given its own back.
+#[tokio::test]
+async fn what_is_written_is_what_the_nodes_say_when_the_store_has_answered() {
+    let rig = Rig::new();
+    let held = rig.hold().await;
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let policies = policies(&[("tenant01", QuotaMode::Approx)]);
+    let holds = |sandboxes: std::ops::Range<u128>| {
+        let mut v = view("n1", 1, rig.clock.now_ms());
+        let row = |n| sandbox(&sid("tenant01", n), "tenant01", RosterState::Running, None);
+        v.roster = Some(Arc::new(sandboxes.map(row).collect()));
+        vec![v]
+    };
+    for (before, after, written) in [(0..3, 0..5, 5), (0..5, 4..5, 1)] {
+        rig.facts.state.lock().views = holds(before);
+        rig.store.state.lock().archived_counts_take = Duration::from_millis(50);
+        let mut memory = QuotaMemory::default();
+        let round = run(&rig.ctx, &registry, &policies, &mut memory, held);
+        let meanwhile = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            rig.facts.state.lock().views = holds(after);
+        };
+        let (ran, ()) = tokio::join!(round, meanwhile);
+        ran.unwrap();
+        let counter = rig.backend.quota(&rig.quota.key("tenant01")).unwrap();
+        assert_eq!(counter.used, written);
     }
 }

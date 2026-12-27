@@ -233,6 +233,8 @@ pub struct StoreState {
     /// The calls about sandboxes' anchors.
     pub anchor_calls: usize,
     pub archived_counts: Vec<TenantArchivedCount>,
+    /// How long a read of the archived counts takes.
+    pub archived_counts_take: Duration,
     pub anchor_states: AnchorStates,
     pub prune_answers: Vec<u64>,
     /// How long a prune takes.
@@ -806,6 +808,8 @@ impl StoreApi for FakeStore {
 
     async fn archived_counts(&self) -> CallResult<ArchivedAnchorCounts> {
         self.gate("archived_counts")?;
+        let takes = self.state.lock().archived_counts_take;
+        tokio::time::sleep(takes).await;
         Ok(ArchivedAnchorCounts {
             tenants: self.state.lock().archived_counts.clone(),
         })
