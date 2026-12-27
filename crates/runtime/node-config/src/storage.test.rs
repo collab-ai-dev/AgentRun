@@ -211,10 +211,20 @@ fn mount_providers_are_named_and_bounded() {
         server = "/opt/agentrun/mount-server"
         endpoint = "https://s3.example.net"
         region = "eu-1"
+        file_mode = 0o777
         "#,
     )
     .unwrap();
     assert!(keys(|c| mounts.check(c)).is_empty());
+    for mode in [0o1777, 0o200] {
+        let mut wrong = mounts.clone();
+        let provider = wrong.providers.get_mut("s3-main").unwrap();
+        assert_eq!(provider.file_mode.replace(mode), Some(0o777));
+        assert_eq!(
+            keys(|c| wrong.check(c)),
+            ["mounts.providers.s3-main.file_mode"]
+        );
+    }
     let shares = |paths: &[&str]| MountsSettings {
         host_paths: paths.iter().map(std::path::PathBuf::from).collect(),
         ..mounts.clone()

@@ -241,8 +241,8 @@ impl Store {
         self.prefix_bytes + key.len() <= MAX_KEY_BYTES
     }
 
-    /// Every object of the prefix, in key order.
-    pub async fn list(&self) -> Result<Vec<StoredObject>> {
+    /// Every object of the prefix, in key order; a prefix of more than `most` is refused.
+    pub async fn list(&self, most: usize) -> Result<Vec<StoredObject>> {
         let mut objects = Vec::new();
         let mut token: Option<String> = None;
         loop {
@@ -257,6 +257,13 @@ impl Store {
                 etag: object.etag.map(quoted),
                 modified: object.last_modified,
             }));
+            if objects.len() > most {
+                return InvalidSnafu {
+                    what: "a live mount's volume",
+                    reason: format!("it holds more than {most} objects"),
+                }
+                .fail();
+            }
             match page.next {
                 Some(next) => token = Some(next),
                 None => return Ok(objects),

@@ -125,9 +125,15 @@ pub struct StartSession {
     pub store: StoreSpec,
     /// Every write procedure answers `NFS3ERR_ROFS`.
     pub read_only: bool,
+    /// Nobody else writes the volume while the session holds it: its store is listed once.
+    #[serde(default)]
+    pub exclusive: bool,
     /// The most bytes the session's cache holds of files it does not owe the store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_max_bytes: Option<u64>,
+    /// The mode of a file the store holds; `0o666` where unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_mode: Option<u32>,
     /// The store's credential, as the node's credentials file holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<Secret>,
@@ -164,6 +170,8 @@ pub enum SessionState {
     /// A manifest names it and no server runs: the daemon restarted under it. `pending` counts
     /// what its cache owes the store.
     Stopped { pending: u64 },
+    /// A start or a stop of it is at work: what comes of it is not told yet.
+    Changing,
     /// The daemon knows nothing of it.
     Absent,
 }

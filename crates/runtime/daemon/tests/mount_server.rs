@@ -46,6 +46,7 @@ fn settings(s3: &FakeS3) -> MountProvider {
         region: None,
         product: None,
         cache_max_bytes: Some(16 << 20),
+        file_mode: None,
     }
 }
 

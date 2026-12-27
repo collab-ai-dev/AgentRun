@@ -11,6 +11,10 @@
 //! `ACCESS` alone checks a mode: the guest's kernel holds its own users to it, and the server
 //! trusts the one guest that reaches it.
 
+use std::sync::Arc;
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
 use crate::rpc::{
     Accept, CallRefusal, REPLY_HEAD_BYTES, Xdr, XdrOut, answered, denied, parse_call, unanswered,
 };
@@ -42,8 +46,34 @@ const SHORTEST_ENTRY: usize = 28;
 /// The bytes of an entry's attributes and handle in a listing that carries them.
 const PLUS_BYTES: usize = 4 + 84 + 4 + 4 + 16;
 
-/// Answers one call record with its reply record; `None` where no reply can name it.
-pub async fn dispatch(volume: &Volume, record: &[u8]) -> Option<Vec<u8>> {
+/// A connection's places for calls whose data is in memory: a `WRITE` while it is at work, and
+/// the reply of a `READ` until it is sent. A `READ` that waits for the store holds none yet.
+#[derive(Clone, Debug)]
+pub struct DataPlaces(Arc<Semaphore>);
+
+/// One of them, held.
+pub type DataPlace = Option<OwnedSemaphorePermit>;
+
+impl DataPlaces {
+    /// `count` places.
+    pub fn new(count: usize) -> Self {
+        DataPlaces(Arc::new(Semaphore::new(count)))
+    }
+
+    /// Waits for one.
+    pub async fn take(&self) -> DataPlace {
+        Arc::clone(&self.0).acquire_owned().await.ok()
+    }
+}
+
+/// Answers one call record with its reply record; `None` where no reply can name it. The reply
+/// of a `READ` takes one of `places`, which `held` keeps until the caller sent it.
+pub async fn dispatch(
+    volume: &Volume,
+    record: &[u8],
+    places: &DataPlaces,
+    held: &mut DataPlace,
+) -> Option<Vec<u8>> {
     let call = match parse_call(record) {
         Ok(call) => call,
         Err(refusal @ (CallRefusal::RpcMismatch(_) | CallRefusal::BadCredential(_))) => {
@@ -73,7 +103,12 @@ pub async fn dispatch(volume: &Volume, record: &[u8]) -> Option<Vec<u8>> {
     let body = if program == MOUNT_PROGRAM {
         mount(volume, call.procedure, &mut arguments)
     } else {
-        nfs(volume, call.procedure, &mut arguments, caller, groups).await
+        // The namespace is held as fresh as somebody asks for it.
+        if call.procedure != 0 {
+            volume.is_asked();
+        }
+        let data = (places, held);
+        nfs(volume, call.procedure, &mut arguments, caller, groups, data).await
     };
     Some(match body {
         Ok(body) => answered(call.xid, Accept::Success, body),
@@ -283,6 +318,7 @@ async fn nfs(
     arguments: &mut Xdr<'_>,
     caller: Caller,
     groups: &[u32],
+    (places, held): (&DataPlaces, &mut DataPlace),
 ) -> Result<XdrOut, Accept> {
     let mut a = Args(arguments);
     if procedure == 0 {
@@ -372,6 +408,9 @@ async fn nfs(
             };
             let read = match volume.reading(id, offset, count).await {
                 Ok(reading) => {
+                    if held.is_none() {
+                        *held = places.take().await;
+                    }
                     out.u32(0);
                     post_op(&mut out, volume, Some(id));
                     out.u32(reading.length).bool(reading.eof);
@@ -445,9 +484,11 @@ async fn nfs(
                 Err(status) => return Ok(failed(status, |o| unchanged(o, volume, Some(dir)))),
             }
         }
-        // SYMLINK, MKNOD: the store keeps neither.
+        // SYMLINK, MKNOD: the store keeps neither. A program is told what it is of a file system
+        // without links (`EPERM`), which many take for a sign to copy instead; Linux has no error
+        // of its own for `NOTSUPP`.
         10 | 11 => {
-            return Ok(failed(Status::NotSupp, |o| unchanged(o, volume, node.ok())));
+            return Ok(failed(Status::Perm, |o| unchanged(o, volume, node.ok())));
         }
         // REMOVE, RMDIR
         12 | 13 => {
@@ -502,7 +543,7 @@ async fn nfs(
         }
         // LINK
         15 => {
-            return Ok(failed(Status::NotSupp, |o| {
+            return Ok(failed(Status::Perm, |o| {
                 post_op(o, volume, node.ok());
                 unchanged(o, volume, None);
             }));

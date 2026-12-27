@@ -99,7 +99,9 @@ fn the_kernel_client_writes_through_a_session_to_the_store_and_reads_it_back() {
             prefix: "team/".into(),
         },
         read_only,
+        exclusive: false,
         cache_max_bytes: Some(8 << 20),
+        file_mode: None,
         credential: Some(Secret::new(s3.credential())),
     };
     let mnt = work.path().join("mnt");

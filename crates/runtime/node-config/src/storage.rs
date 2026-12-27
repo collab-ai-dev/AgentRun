@@ -31,6 +31,9 @@ pub struct MountsSettings {
     pub workload_hold_budget_ms: u32,
     /// The most a sandbox may name for it: a drain of the node waits for each such pause.
     pub workload_hold_budget_max_ms: u32,
+    /// Has a managed node take a provider of kind `s3`, whose one process on the node holds the
+    /// credentials of every tenant that mounts through it.
+    pub allow_shared_mount_server: bool,
     /// Live mount providers, by name.
     pub providers: BTreeMap<String, MountProvider>,
 }
@@ -42,6 +45,7 @@ impl Default for MountsSettings {
             host_paths: Vec::new(),
             workload_hold_budget_ms: 10_000,
             workload_hold_budget_max_ms: 60_000,
+            allow_shared_mount_server: false,
             providers: BTreeMap::new(),
         }
     }
@@ -74,6 +78,9 @@ pub struct MountProvider {
     /// The bound on the cache of one mount's server, in bytes; 10 GiB where unset. Files that
     /// the store lacks count too: past the bound, writes wait for the store.
     pub cache_max_bytes: Option<u64>,
+    /// The mode of a file that a server finds in the store, which keeps none: `0o666` where
+    /// unset. `0o777` has a volume of programs run them.
+    pub file_mode: Option<u32>,
 }
 
 impl MountsSettings {
@@ -122,6 +129,15 @@ impl MountsSettings {
             check.at_least(&format!("{key}.max_mounts"), provider.max_mounts, 1);
             check.absolute(&format!("{key}.server"), &provider.server);
             check.not_empty(&format!("{key}.endpoint"), &provider.endpoint);
+            if provider
+                .file_mode
+                .is_some_and(|mode| mode & !0o777 != 0 || mode & 0o400 == 0)
+            {
+                check.fail(
+                    format!("{key}.file_mode"),
+                    "is permission bits (0o400 to 0o777) that let the owner read",
+                );
+            }
         }
     }
 }

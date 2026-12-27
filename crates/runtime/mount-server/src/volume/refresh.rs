@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use super::state::{State, is_servable};
-use super::{Kind, ROOT, Time, Volume};
+use super::{Kind, MAX_NODES, ROOT, Time, Volume};
 use crate::error::Result;
 use crate::store::StoredObject;
 
@@ -14,11 +14,15 @@ impl Volume {
     /// changed gets a new time, by which a client that cached a listing or a name's absence sees
     /// it. Answers how many nodes changed.
     ///
-    /// No write-back runs meanwhile: a file stored after the listing began would look removed.
+    /// The write-back goes on meanwhile. What it settles after the listing began is left as it
+    /// is: a file stored since would look removed.
     pub async fn refresh(&self) -> Result<u64> {
-        let _one = self.flushing.lock().await;
-        let listed = self.store().list().await?;
+        let _one = self.refreshing.lock().await;
+        self.state.lock().touched = Some(BTreeSet::new());
+        let listed = self.store().list(MAX_NODES).await;
         let mut state = self.state.lock();
+        let touched = state.touched.take().unwrap_or_default();
+        let listed = listed?;
         let mut changed = 0u64;
         let mut thinned: BTreeSet<u64> = BTreeSet::new();
         let mut seen: BTreeSet<&str> = BTreeSet::new();
@@ -27,6 +31,9 @@ impl Volume {
                 continue;
             }
             seen.insert(&object.key);
+            if touched.contains(&object.key) {
+                continue;
+            }
             if state.find(&object.key).is_some() {
                 changed += u64::from(state.take_listed(object));
                 continue;
@@ -50,7 +57,7 @@ impl Volume {
             }
             if state
                 .key_of(*id)
-                .is_some_and(|key| !seen.contains(key.as_str()))
+                .is_some_and(|key| !seen.contains(key.as_str()) && !touched.contains(&key))
             {
                 match node.kind {
                     Kind::File => gone.push((*id, node.parent)),

@@ -33,7 +33,7 @@ usage: scripts/managed-cell-acceptance.sh --image FILE --mount DIR --tools IMAGE
          [--firecracker BIN] [--kernel VMLINUX] [--probe-v4 HOST:PORT] [--probe-v6 [ADDR]:PORT]
          [--dns-resolver ADDR:PORT] [--size SIZE] [--scratch-fs ext4|xfs] [--port-base PORT]
          [--report-dir DIR] [--no-build] [--keep] [--nodes 1|2|3]
-         [--collection] [--warm] [--e2b] [--migration] [--live-mounts --rclone BIN] [--toolkits]
+         [--collection] [--warm] [--e2b] [--migration] [--live-mounts] [--toolkits]
          [--handoff-stops MIB:DIRTY[:RATE],...] [--deepest-chain] [--pushed-template]
          [--join-warmed [--join-cold]] [--s3-origin] [--toolkit-measure] [--paused-relief]
          [--memory-burst N] [--fault] [--burst [--placement K=V]...] [--replicas] [--host-loss]
@@ -61,7 +61,7 @@ usage: scripts/managed-cell-acceptance.sh --image FILE --mount DIR --tools IMAGE
                       needs AGENTRUN_E2B_PYTHON and --tools-envd
   --migration         three nodes, an origin and the migrator: moves, losses, evacuation (ends)
   --live-mounts       an S3 store in a container and live mounts (with --migration, --warm or
-                      --e2b); needs --rclone BIN
+                      --e2b)
   --toolkits          an HTTPS source server and the toolkit section (with --migration or --warm)
   --handoff-stops S   a per-move stop table (with --migration); each MIB:DIRTY[:RATE] needs
                       (DIRTY+RATE) x 2 < MIB
@@ -119,7 +119,6 @@ warm=0
 e2b=0
 migration=0
 live_mounts=0
-rclone=""
 toolkits=0
 handoff_stops=""
 deepest_chain=0
@@ -175,7 +174,6 @@ while (( $# > 0 )); do
     --e2b) e2b=1; shift ;;
     --migration) migration=1; shift ;;
     --live-mounts) live_mounts=1; shift ;;
-    --rclone) need "$1" $#; rclone="$2"; shift 2 ;;
     --toolkits) toolkits=1; shift ;;
     --handoff-stops) need "$1" $#; handoff_stops="$2"; shift 2 ;;
     --deepest-chain) deepest_chain=1; shift ;;
@@ -236,11 +234,9 @@ if (( migration )); then
   (( collection )) && refuse "--migration does not run beside the collection"
 fi
 if (( live_mounts )); then
-  [[ -n "${rclone}" ]] || refuse "--live-mounts needs --rclone BIN"
   (( migration || warm || e2b )) || refuse "--live-mounts runs with --migration, --warm or --e2b"
   (( deepest_chain )) && refuse "--live-mounts does not run beside --deepest-chain"
 fi
-[[ -n "${rclone}" ]] && (( ! live_mounts )) && refuse "--rclone is only for --live-mounts"
 if (( toolkits )); then
   (( migration || warm )) || refuse "--toolkits runs with --migration or --warm"
   (( live_mounts )) && refuse "--toolkits does not run beside --live-mounts"
@@ -473,7 +469,6 @@ acc_require_file "--tools manifest" "${tools}.manifest"
 acc_require_file "--rootfs" "${rootfs}"
 acc_require_socket_fit "${mount_dir}"
 [[ -n "${store_postgres}" ]] && acc_require_file "--store-postgres" "${store_postgres}"
-[[ -n "${rclone}" ]] && acc_require_file "--rclone" "${rclone}"
 if [[ -n "${tools_envd}" ]]; then
   acc_require_file "--tools-envd" "${tools_envd}"
   grep -q '^envd_version=' "${tools_envd}.manifest" 2>/dev/null \
@@ -1520,13 +1515,13 @@ node_config() { # <index>: the node's file, from the shipped example by editing 
   fi
   acc_toml_drop "${toml}" mounts
   if (( live_mounts )); then
-    mkdir -p "${secrets}/mount-credentials"
-    printf '{"access_key_id":"acc%s","secret_access_key":"%s"}' "${port_base}" \
-      "$(jv "${secrets}/s3-credentials.json" SecretAccessKey)" > "${secrets}/mount-credentials/livemount"
+    # start_s3 writes the tenant's credential in it, once the tenant has its ID.
+    (umask 077 && mkdir -p "${secrets}/mount-credentials")
     cat >> "${toml}" <<EOF
 
 [mounts]
 credentials_dir = "${secrets}/mount-credentials"
+allow_shared_mount_server = true
 
 [mounts.providers.s3]
 kind = "s3"
@@ -1912,7 +1907,6 @@ stop_admin() { acc_stop_checked admin; }
 node_env() { # <index>: the environment of the node's processes
   local -a envs=()
   (( toolkits )) && envs+=(SSL_CERT_FILE="${work}/ca-bundle.pem")
-  [[ -n "${rclone}" ]] && envs+=(PATH="$(dirname "$(readlink -f "${rclone}")"):${PATH}" AGENTRUN_RCLONE="$(readlink -f "${rclone}")")
   # Nothing at all when it is empty: printf with no argument still prints its newline.
   if (( ${#envs[@]} > 0 )); then printf '%s\n' "${envs[@]}"; fi
 }
@@ -2001,6 +1995,12 @@ start_s3() {
     acc_s3_bucket "http://127.0.0.1:${s3_port}" livemount "acc${port_base}" \
       "$(jv "${secrets}/s3-credentials.json" SecretAccessKey)" us-east-1 \
       || acc_die "the S3 store made no bucket livemount"
+    # The node reads <directory>/<tenant>/<secret_ref>, and refuses what others may read.
+    (umask 077
+      mkdir -p "${secrets}/mount-credentials/${tenant_id}"
+      printf 'access_key_id=acc%s\nsecret_access_key=%s\n' "${port_base}" \
+        "$(jv "${secrets}/s3-credentials.json" SecretAccessKey)" \
+        > "${secrets}/mount-credentials/${tenant_id}/livemount")
   fi
 }
 stop_s3() {
@@ -2273,20 +2273,6 @@ toolkit_url() { echo "https://${host_v4}:${toolkit_port}/$1"; }
 # ---------------------------------------------------------------------------------------------
 # The teardown: the order is the specification.
 
-rclone_stop() { # <index>: a node's rclone outlives it; killed only if it runs this run's binary
-  local daemon pid exe
-  daemon="$(node_data_dir "$1")/rclone/daemon.json"
-  [[ -f "${daemon}" ]] || return 0
-  pid="$(jv "${daemon}" pid)"
-  [[ "${pid}" =~ ^[0-9]+$ ]] || return 0
-  exe="$(readlink -f "/proc/${pid}/exe" 2>/dev/null)"
-  if [[ -n "${rclone}" && "${exe}" == "$(readlink -f "${rclone}")" ]]; then
-    kill -TERM "${pid}" 2>/dev/null
-    sleep 1
-    kill -KILL "${pid}" 2>/dev/null
-  fi
-}
-
 # The processes that write their metrics as they stop, by the names they were started under.
 exit_snapshot_processes() {
   local k
@@ -2360,7 +2346,6 @@ teardown() {
     check_exit_snapshots
     acc_kill_on_scratch "${vmm_binary}"
     (( toolkit_server_started )) && acc_stop toolkit-server
-    for (( k = 0; k < nodes; k++ )); do rclone_stop "$k"; done
     stop_s3
     for (( k = 0; k < nodes; k++ )); do
       # What the lost node's remote process served ended with it.
@@ -4772,8 +4757,13 @@ pushed_startup() { # <name>: the artifact of the template's first startup checkp
 section_live_mounts_migration() {
   # A guest with a shared-write mount of the livemount bucket moves with an
   # open file, and its writes land in the bucket.
-  local id
-  id="$(new_sandbox "$(boot_body "" "" ',"mounts":[{"source":{"kind":"provider","provider":"s3","volume":"livemount","subpath":"users/a","access":"shared_write"}, "path":"/mnt/live"}],"live_fs":{"hold_budget_ms":2000}')")" || return
+  local id mount live
+  mount='{"name":"live","guest_path":"/mnt/live","source":{"kind":"provider","provider":"s3","volume":"livemount","subpath":"users/a","access":"shared_write","secret_ref":"livemount"},"snapshot_policy":"excluded"}'
+  live='{"delivery":"nfs","capture":"remount_on_resume","hold_budget_ms":2000}'
+  if ! id="$(new_sandbox "$(boot_body "" "" ",\"mounts\":[${mount}],\"live_fs\":${live}")")"; then
+    acc_fail "a create with a live mount was not served: $(head -c 300 "${last}")"
+    return
+  fi
   guest "${id}" 'echo before > /mnt/live/moved.txt' > /dev/null
   move "${id}" "$(next_node "$(owner_index "${id}")")" > /dev/null
   acc_expect "the mount follows the move" before "$(guest "${id}" 'cat /mnt/live/moved.txt' | tr -d '\r')"
@@ -6437,7 +6427,7 @@ export_cell() {
   fi
   (( toolkits )) && export CELL_TOOLKIT_SOURCE="$(toolkit_url kit-1.tar)"
   if (( live_mounts )); then
-    export CELL_LIVEMOUNT_STORE="http://127.0.0.1:${s3_port}" CELL_RCLONE_BIN="$(readlink -f "${rclone}")"
+    export CELL_LIVEMOUNT_STORE="http://127.0.0.1:${s3_port}"
     # An e2b volume mount names the provider's volume, and its credential by the file the nodes
     # read it from.
     export CELL_E2B_VOLUME="s3://livemount" CELL_E2B_VOLUME_QUERY="secret=livemount"

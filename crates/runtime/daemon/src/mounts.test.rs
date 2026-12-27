@@ -72,6 +72,7 @@ fn configuration(root: &std::path::Path) -> NodeConfiguration {
             region: None,
             product: None,
             cache_max_bytes: None,
+            file_mode: None,
         },
     );
     configuration

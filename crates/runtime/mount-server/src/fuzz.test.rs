@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use proptest::prelude::*;
 
 use crate::fake_s3::FakeS3;
-use crate::nfs::{MAX_IO, MOUNT_PROGRAM, NFS_PROGRAM, dispatch};
+use crate::nfs::{DataPlaces, MAX_IO, MOUNT_PROGRAM, NFS_PROGRAM, dispatch};
 use crate::protocol::{Secret, StoreSpec};
 use crate::rpc::{CallRefusal, MAX_CALL_BYTES, RecordReader, XdrOut, call, parse_call};
 use crate::store::{MAX_FILE_BYTES, Store};
@@ -203,7 +203,9 @@ proptest! {
                 }
             }
             let nameless = parse_call(&record) == Err(CallRefusal::Garbage);
-            let reply = shared.runtime.block_on(dispatch(&shared.volume, &record));
+            let (places, mut held) = (DataPlaces::new(1), None);
+            let answered = dispatch(&shared.volume, &record, &places, &mut held);
+            let reply = shared.runtime.block_on(answered);
             prop_assert_eq!(reply.is_none(), nameless);
             let bytes = reply.map_or(0, |reply| reply.len());
             prop_assert!(bytes <= MAX_IO as usize + 4_096, "{} bytes", bytes);

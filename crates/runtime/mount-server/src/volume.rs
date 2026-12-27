@@ -35,6 +35,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -81,7 +82,11 @@ const FETCH_TRIES: usize = 4;
 /// The files a rename fetches at once.
 const FETCHES_AT_ONCE: usize = 8;
 
-/// The mode of a file the store holds.
+/// The most files and directories of a volume: all of them are in the memory of the one process
+/// that serves every tenant's.
+pub const MAX_NODES: usize = 1_000_000;
+
+/// The mode of a file the store holds, where the session names none.
 pub const FILE_MODE: u32 = 0o666;
 
 /// The mode of a directory the store holds.
@@ -113,7 +118,6 @@ pub enum Status {
     BadHandle = 10_001,
     NotSync = 10_002,
     BadCookie = 10_003,
-    NotSupp = 10_004,
     TooSmall = 10_005,
     ServerFault = 10_006,
     Jukebox = 10_008,
@@ -235,8 +239,12 @@ pub struct VolumeSettings {
     /// The host's boot: a cache of another one is not trusted.
     pub boot: String,
     pub read_only: bool,
+    /// Nobody else writes the volume: its store is not listed again.
+    pub exclusive: bool,
     /// The most bytes of files the cache keeps; `None` takes [`DEFAULT_CACHE_BYTES`].
     pub cache_max_bytes: Option<u64>,
+    /// The mode of a file the store holds, which keeps none.
+    pub file_mode: u32,
     /// The free space kept on the cache's disk; `None` takes a twentieth of it, 10 GiB at most.
     pub keep_free_bytes: Option<u64>,
     /// The head of every handle and the write verifier: a new server's differs.
@@ -257,7 +265,9 @@ impl VolumeSettings {
             lost,
             boot: String::new(),
             read_only: false,
+            exclusive: false,
             cache_max_bytes: None,
+            file_mode: FILE_MODE,
             keep_free_bytes: None,
             cookie: 0,
             fsid: 0,
@@ -289,6 +299,9 @@ pub struct Volume {
     store: RwLock<Store>,
     cache: PathBuf,
     read_only: bool,
+    exclusive: bool,
+    /// A client asked something since the store was listed last.
+    asked: AtomicBool,
     cache_max: u64,
     keep_free: Option<u64>,
     cookie: u64,
@@ -300,6 +313,7 @@ pub struct Volume {
     disk: Mutex<Disk>,
     fetching: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
     flushing: tokio::sync::Mutex<()>,
+    refreshing: tokio::sync::Mutex<()>,
     uploads: Arc<Semaphore>,
     /// Rung when the store took a change: a write that waits for room looks again.
     progress: Notify,
@@ -396,22 +410,25 @@ impl Volume {
             what: "make",
             path: &blobs,
         })?;
-        let listed = store.list().await?;
+        let listed = store.list(MAX_NODES).await?;
         let journal = Journal::new(&settings.cache, &settings.boot);
         let volume = Volume {
             store: RwLock::new(store),
             cache: settings.cache,
             read_only: settings.read_only,
+            exclusive: settings.exclusive,
+            asked: AtomicBool::new(false),
             cache_max: settings.cache_max_bytes.unwrap_or(DEFAULT_CACHE_BYTES),
             keep_free: settings.keep_free_bytes,
             cookie: settings.cookie,
             fsid: settings.fsid,
             session: settings.session,
-            state: Mutex::new(State::new()),
+            state: Mutex::new(State::new(settings.file_mode)),
             journal: Mutex::new(journal),
             disk: Mutex::new(Disk::default()),
             fetching: Mutex::new(HashMap::new()),
             flushing: tokio::sync::Mutex::new(()),
+            refreshing: tokio::sync::Mutex::new(()),
             uploads: settings.uploads,
             progress: Notify::new(),
         };
@@ -481,6 +498,9 @@ impl Volume {
     /// call that changed it fails where that fails.
     fn record(&self, state: &mut State) -> Result<()> {
         if !state.unsaved.is_empty() {
+            if let Some(touched) = &mut state.touched {
+                touched.extend(state.unsaved.iter().cloned());
+            }
             let changed: Vec<_> = state
                 .unsaved
                 .iter()
@@ -543,6 +563,17 @@ impl Volume {
     /// Whether every write is refused.
     pub fn read_only(&self) -> bool {
         self.read_only
+    }
+
+    /// A client asks something of the volume.
+    pub fn is_asked(&self) {
+        self.asked.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the store is to be listed again: others may have written it, and a client asked
+    /// something since the last time.
+    pub fn is_due(&self) -> bool {
+        !self.exclusive && self.asked.swap(false, Ordering::Relaxed)
     }
 
     /// The attributes of `id`.
@@ -1016,6 +1047,15 @@ impl Volume {
         Ok(())
     }
 
+    /// Whether the volume takes one more file or directory.
+    fn check_count(state: &State) -> Answer<()> {
+        if state.nodes.len() < MAX_NODES {
+            Ok(())
+        } else {
+            Err(Status::NoSpc)
+        }
+    }
+
     /// Whether the store takes the key of `name` in `dir`.
     fn check_key(&self, state: &State, dir: u64, name: &str) -> Answer<()> {
         let path = state.path_of(dir).ok_or(Status::Stale)?;
@@ -1077,6 +1117,7 @@ impl Volume {
         how: CreateHow,
         caller: Caller,
     ) -> Answer<u64> {
+        Volume::check_count(state)?;
         self.check_key(state, dir, name)?;
         let now = state.now();
         let id = state.insert(dir, name, Kind::File, now);
@@ -1111,6 +1152,7 @@ impl Volume {
         if parent.children.contains_key(name) {
             return Err(Status::Exist);
         }
+        Volume::check_count(&state)?;
         self.check_key(&state, dir, name)?;
         let now = state.now();
         let id = state.insert(dir, name, Kind::Dir, now);

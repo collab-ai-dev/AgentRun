@@ -198,7 +198,7 @@ socket's messages or the manifests a restart adopts. **Reading taken** (built; "
 rest): one JSON object a line each way over `<system_dir>/mount-server/control.sock` (mode 0600 in a 0700 directory, a peer of another
 uid refused on Linux): `hello` (pid, start time, version), `start` (the session ID the ledger derived, the store, read-only, the cache
 bound and the credential's text: the one message that carries it), `status` (`running` on a port, `stopped` with what its cache owes,
-or `absent`) and `stop` (sends the store what it owes, then forgets the session). The daemon's manifest (`daemon.json`: pid and start
+`changing` while a start is at work on it, or `absent`) and `stop` (sends the store what it owes, then forgets the session). The daemon's manifest (`daemon.json`: pid and start
 time) lets a restarted node adopt it, and each session's (`sessions/<id>.json`: port and store, never the credential) with the cache's
 journal lets a restarted daemon adopt what a session's cache owes at the session's next start. A provider's `server` is the node's own
 binary: `agentrund mount-server --dir <dir>`.

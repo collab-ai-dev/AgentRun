@@ -41,6 +41,8 @@ pub enum AcquireDisposition {
     Applied(Endpoint),
     /// Nothing exists: the identity is free.
     NotApplied,
+    /// The acquire goes on without its caller: a release waits for it and ends what it made.
+    Underway,
     /// The provider cannot say: the session stays quarantined and refuses its mounts.
     Unknown,
 }

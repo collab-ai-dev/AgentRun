@@ -102,6 +102,7 @@ fn a_drill_s_managed_edit_of_the_example_parses() {
         "placement_domain",
         "heartbeat_interval_secs",
         "consumer_replicas",
+        "allow_shared_mount_server",
     ] {
         text = edit(&text, &format!("# {key} = "), &format!("{key} = "));
     }

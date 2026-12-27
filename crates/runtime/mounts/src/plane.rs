@@ -820,8 +820,8 @@ impl MountPlane {
     }
 
     /// Settles an acquire whose outcome the ledger does not hold: the endpoint where it was
-    /// applied, none where it was not (the identity is free), and a quarantine where the
-    /// provider cannot say.
+    /// applied, none where it was not (the identity is free) or goes on without its caller (a
+    /// release ends it), and a quarantine where the provider cannot say.
     pub(crate) fn settle(
         &self,
         session: &SessionRecord,
@@ -834,6 +834,12 @@ impl MountPlane {
             }
             Ok(AcquireDisposition::NotApplied) => {
                 self.delete_session(&session.id, session.phase)?;
+                Ok(None)
+            }
+            Ok(AcquireDisposition::Underway) => {
+                let releasing = session.with_phase(SessionPhase::Releasing);
+                self.swap_session(session.phase, &releasing)?;
+                self.releases_owed(FINISH_FIRST);
                 Ok(None)
             }
             Ok(AcquireDisposition::Unknown) | Err(_) => {

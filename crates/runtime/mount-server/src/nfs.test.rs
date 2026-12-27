@@ -31,9 +31,15 @@ async fn volume(s3: &FakeS3, dir: &std::path::Path, read_only: bool) -> Volume {
     .0
 }
 
+async fn answer(volume: &Volume, record: &[u8]) -> Vec<u8> {
+    dispatch(volume, record, &DataPlaces::new(1), &mut None)
+        .await
+        .unwrap()
+}
+
 async fn ask(volume: &Volume, program: u32, procedure: u32, args: &[u8]) -> Vec<u8> {
     let record = call(1, program, 3, procedure, 0, 0, args);
-    let reply = dispatch(volume, &record[4..]).await.unwrap();
+    let reply = answer(volume, &record[4..]).await;
     let (xid, body) = reply_body(&reply[4..]).expect("an accepted success");
     assert_eq!(xid, 1);
     body.to_vec()
@@ -147,7 +153,7 @@ async fn the_root_mounts_and_a_file_is_made_written_read_and_listed() {
     no_sattr(&mut symlink);
     symlink.opaque(b"target");
     let body = ask(&volume, NFS_PROGRAM, 10, &symlink.into_bytes()).await;
-    assert_eq!(Xdr::new(&body).u32(), Some(Status::NotSupp as u32));
+    assert_eq!(Xdr::new(&body).u32(), Some(Status::Perm as u32));
 
     volume.flush(true).await;
     assert_eq!(s3.get("hello.txt").unwrap(), b"howdy");
@@ -159,16 +165,53 @@ async fn another_program_or_version_is_refused_by_rpc() {
     let dir = tempfile::tempdir().unwrap();
     let volume = volume(&s3, dir.path(), true).await;
     let record = call(3, 100_021, 4, 0, 0, 0, &[]);
-    let reply = dispatch(&volume, &record[4..]).await.unwrap();
+    let reply = answer(&volume, &record[4..]).await;
     assert!(reply_body(&reply[4..]).is_none());
     let record = call(3, NFS_PROGRAM, 4, 0, 0, 0, &[]);
-    let reply = dispatch(&volume, &record[4..]).await.unwrap();
+    let reply = answer(&volume, &record[4..]).await;
     assert!(reply_body(&reply[4..]).is_none());
     // A read-only volume's WRITE is ROFS.
     let mut write = handle_args(&volume.handle(crate::volume::ROOT));
     write.u64(0).u32(1).u32(2).opaque(b"x");
     let body = ask(&volume, NFS_PROGRAM, 7, &write.into_bytes()).await;
     assert_eq!(Xdr::new(&body).u32(), Some(Status::Rofs as u32));
+}
+
+/// The bytes of a reply stay in memory until they are sent: a read waits for one of the places
+/// of its connection, and what asks for an attribute does not.
+#[tokio::test]
+async fn a_read_waits_for_a_place_and_a_lookup_goes_past_it() {
+    let s3 = FakeS3::start("bkt", "AKNFSPLACE");
+    s3.put("a", b"bytes");
+    let dir = tempfile::tempdir().unwrap();
+    let volume = volume(&s3, dir.path(), false).await;
+    let id = volume.lookup(crate::volume::ROOT, "a").unwrap();
+    let places = DataPlaces::new(1);
+    let mut arguments = handle_args(&volume.handle(id));
+    arguments.u64(0).u32(5);
+    let read = call(1, NFS_PROGRAM, 3, 6, 0, 0, &arguments.into_bytes());
+    let mut first = None;
+    let reply = dispatch(&volume, &read[4..], &places, &mut first).await;
+    assert!(reply.is_some() && first.is_some());
+    let mut second = None;
+    let wait = std::time::Duration::from_millis(100);
+    let waits = dispatch(&volume, &read[4..], &places, &mut second);
+    assert!(tokio::time::timeout(wait, waits).await.is_err());
+    let look = call(
+        2,
+        NFS_PROGRAM,
+        3,
+        1,
+        0,
+        0,
+        &handle_args(&volume.handle(id)).into_bytes(),
+    );
+    let mut none = None;
+    let looked = dispatch(&volume, &look[4..], &places, &mut none).await;
+    assert!(looked.is_some() && none.is_none());
+    drop(first);
+    let reply = dispatch(&volume, &read[4..], &places, &mut second).await;
+    assert!(reply.is_some() && second.is_some());
 }
 
 /// A client goes on with a listing only where it began: another server numbers its entries anew.

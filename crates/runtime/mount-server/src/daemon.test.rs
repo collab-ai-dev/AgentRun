@@ -60,7 +60,9 @@ fn start_of(s3: &FakeS3, session: &str) -> StartSession {
             prefix: "p/".into(),
         },
         read_only: false,
+        exclusive: false,
         cache_max_bytes: Some(1 << 20),
+        file_mode: None,
         credential: Some(Secret::new(s3.credential())),
     }
 }
@@ -101,6 +103,29 @@ fn a_start_is_idempotent_and_its_manifest_names_no_credential() {
         SessionState::Absent
     );
     assert!(s3.refused.load(Ordering::SeqCst) == 0);
+    daemon.shutdown.cancel();
+}
+
+/// A caller that gave up a start asks what became of it. While the daemon is still at it the
+/// answer is neither "nothing" nor a port, and a stop then ends what it made.
+#[test]
+fn a_start_whose_caller_gave_up_is_told_apart_and_ended_by_a_stop() {
+    let s3 = FakeS3::start("vol", "AKDAEMONSLOW");
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = run_daemon(dir.path());
+    s3.first_byte_ms.store(1_500, Ordering::SeqCst);
+    let start = start_of(&s3, "prov-slow");
+    assert!(
+        daemon
+            .client
+            .start(start, Duration::from_millis(300))
+            .is_err()
+    );
+    let name = session("prov-slow");
+    assert_eq!(daemon.client.status(&name).unwrap(), SessionState::Changing);
+    assert_eq!(stop(&daemon.client, "prov-slow").unwrap(), Stopped::Sent(0));
+    assert_eq!(daemon.client.status(&name).unwrap(), SessionState::Absent);
+    assert!(!dir.path().join("sessions/prov-slow.json").exists());
     daemon.shutdown.cancel();
 }
 

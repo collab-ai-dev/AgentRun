@@ -39,6 +39,7 @@ use crate::manifest::{
     DaemonManifest, LOST_KEPT, Layout, SessionManifest, process_start_time, read_json, remove_file,
     remove_tree, set_aside, set_mode, sweep_lost, write_json,
 };
+use crate::nfs::DataPlaces;
 use crate::protocol::{
     Fault, MAX_LINE_BYTES, PROTOCOL_VERSION, Request, Response, Secret, SessionName, SessionState,
     StartSession, encode, scrub,
@@ -46,17 +47,25 @@ use crate::protocol::{
 use crate::replay::Replays;
 use crate::rpc::RecordReader;
 use crate::store::Store;
-use crate::volume::{Inherited, Volume, VolumeSettings};
+use crate::volume::{FILE_MODE, Inherited, Volume, VolumeSettings};
 
 /// How often a server's write-back looks for quiet owed files.
 pub const WRITE_BACK_TICK: Duration = Duration::from_secs(1);
 
-/// How often a server lists its store again for what other writers changed: within it, and the
-/// guest's attribute cache (at most 60 s on a cached mount), a change of another node shows.
+/// How often a server that is asked something lists its store again for what other writers
+/// changed: within it, and the guest's attribute cache (at most 60 s on a cached mount), a
+/// change of another node shows.
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
-/// The most calls one NFS connection has in flight.
-pub const CALLS_PER_CONNECTION: usize = 16;
+/// The most calls one NFS connection has in flight. Most of them wait: a read of a file that is
+/// not cached waits for its fetch, and what asks for a name or an attribute goes past it.
+pub const CALLS_PER_CONNECTION: usize = 256;
+
+/// The most calls of one NFS connection whose data is in memory, 1 MiB each.
+pub const DATA_CALLS_PER_CONNECTION: usize = 16;
+
+/// The largest call record that carries no data.
+const SMALL_CALL_BYTES: usize = 64 << 10;
 
 /// The uploads the daemon has in flight for all its sessions.
 pub const UPLOADS_AT_ONCE: usize = 16;
@@ -301,8 +310,16 @@ impl Daemon {
             },
             Request::Stop { session, operation } => {
                 let lock = self.lock_of(&session);
-                let _held = lock.lock().await;
-                self.stop(&session, &operation).await
+                let stopped = {
+                    let _held = lock.lock().await;
+                    self.stop(&session, &operation).await
+                };
+                drop(lock);
+                // The locks of the sessions that nobody works on are not kept.
+                self.locks
+                    .lock()
+                    .retain(|_, lock| Arc::strong_count(lock) > 1);
+                stopped
             }
         }
     }
@@ -317,6 +334,21 @@ impl Daemon {
     }
 
     fn status(&self, session: &SessionName) -> SessionState {
+        // Looked at first: a start that ends in between has its server in the map by then.
+        let changing = {
+            let locks = self.locks.lock();
+            locks
+                .get(session)
+                .is_some_and(|lock| lock.try_lock().is_err())
+        };
+        if changing && !self.servers.lock().contains_key(session) {
+            return SessionState::Changing;
+        }
+        self.settled_status(session)
+    }
+
+    /// Where a session stands, a start or a stop at work on it left out.
+    fn settled_status(&self, session: &SessionName) -> SessionState {
         if let Some(server) = self.servers.lock().get(session).cloned() {
             return if *server.serving.lock() {
                 SessionState::Running {
@@ -382,7 +414,9 @@ impl Daemon {
             VolumeSettings {
                 boot: self.boot.clone(),
                 read_only: start.read_only,
+                exclusive: start.exclusive,
                 cache_max_bytes: start.cache_max_bytes,
+                file_mode: start.file_mode.unwrap_or(FILE_MODE),
                 cookie: cookie_of(&start.session),
                 fsid: fsid_of(&start.session),
                 session: start.session.to_string(),
@@ -447,6 +481,7 @@ impl Daemon {
         server.tasks.spawn(accept_loop(serving, listener));
         let flushing = Arc::clone(&server);
         tokio::spawn(write_back(flushing));
+        tokio::spawn(refresh(Arc::clone(&server)));
         tracing::info!(session = %start.session, port, "a live mount server serves");
         Ok((port, server))
     }
@@ -457,9 +492,9 @@ impl Daemon {
         let server = self.servers.lock().get(session).cloned();
         match server {
             Some(server) => server.volume.flush(true).await.owed,
-            None => match self.status(session) {
+            None => match self.settled_status(session) {
                 SessionState::Stopped { pending } => pending,
-                SessionState::Running { .. } | SessionState::Absent => 0,
+                SessionState::Running { .. } | SessionState::Changing | SessionState::Absent => 0,
             },
         }
     }
@@ -590,6 +625,7 @@ async fn connection(server: Arc<Server>, stream: TcpStream) {
     let (mut read, write) = stream.into_split();
     let write = Arc::new(tokio::sync::Mutex::new(write));
     let calls = Arc::new(Semaphore::new(CALLS_PER_CONNECTION));
+    let places = DataPlaces::new(DATA_CALLS_PER_CONNECTION);
     let mut records = RecordReader::default();
     loop {
         tokio::select! {
@@ -608,6 +644,11 @@ async fn connection(server: Arc<Server>, stream: TcpStream) {
             let Ok(permit) = Arc::clone(&calls).acquire_owned().await else {
                 return;
             };
+            let mut held = None;
+            if record.len() > SMALL_CALL_BYTES {
+                held = places.take().await;
+            }
+            let places = places.clone();
             let server = Arc::clone(&server);
             let write = Arc::clone(&write);
             let tasks = server.tasks.clone();
@@ -616,7 +657,7 @@ async fn connection(server: Arc<Server>, stream: TcpStream) {
                 if server.stop.is_cancelled() {
                     return;
                 }
-                let work = crate::nfs::dispatch(&server.volume, &record);
+                let work = crate::nfs::dispatch(&server.volume, &record, &places, &mut held);
                 if let Some(reply) = server.replays.answer(&record, work).await {
                     let _ = write.lock().await.write_all(&reply).await;
                 }
@@ -626,17 +667,35 @@ async fn connection(server: Arc<Server>, stream: TcpStream) {
 }
 
 async fn write_back(server: Arc<Server>) {
-    let mut listed = tokio::time::Instant::now();
     loop {
         tokio::select! {
             () = server.stop.cancelled() => return,
             () = tokio::time::sleep(WRITE_BACK_TICK) => {
                 server.volume.flush(false).await;
-                if listed.elapsed() >= REFRESH_INTERVAL {
-                    listed = tokio::time::Instant::now();
-                    if let Err(error) = server.volume.refresh().await {
-                        tracing::warn!(session = %server.manifest.session, error = %error.chain(), "the store's listing failed");
-                    }
+            }
+        }
+    }
+}
+
+/// Lists the store again for what other writers changed, no more often than each
+/// [`REFRESH_INTERVAL`] and only while a client asks something. It is a task of its own: the
+/// listing of a large prefix takes a while, and holds up no upload.
+async fn refresh(server: Arc<Server>) {
+    let mut listed = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            () = server.stop.cancelled() => return,
+            () = tokio::time::sleep(WRITE_BACK_TICK) => {
+                if listed.elapsed() < REFRESH_INTERVAL || !server.volume.is_due() {
+                    continue;
+                }
+                listed = tokio::time::Instant::now();
+                let refreshed = tokio::select! {
+                    () = server.stop.cancelled() => return,
+                    refreshed = server.volume.refresh() => refreshed,
+                };
+                if let Err(error) = refreshed {
+                    tracing::warn!(session = %server.manifest.session, error = %error.chain(), "the store's listing failed");
                 }
             }
         }
@@ -646,7 +705,7 @@ async fn write_back(server: Arc<Server>) {
 /// Runs the daemon of `dir` on a runtime of its own until `shutdown`.
 pub fn run(dir: &Path, shutdown: CancellationToken) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4)))
         .thread_name("mount-server")
         .enable_all()
         .build()

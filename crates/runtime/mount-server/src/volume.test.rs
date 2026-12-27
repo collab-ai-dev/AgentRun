@@ -516,6 +516,42 @@ async fn a_refresh_takes_in_what_another_writer_changed_and_keeps_what_is_owed()
     assert_eq!(volume.owed(), 1);
 }
 
+/// A listing of a large prefix takes a while: an upload does not wait for it, and what is stored
+/// or deleted meanwhile is not taken for another writer's doing.
+#[tokio::test]
+async fn an_upload_does_not_wait_for_a_listing_and_is_not_undone_by_it() {
+    let f = Fixture::new();
+    f.s3.put("team/old.txt", b"old");
+    let volume = f.open().await;
+    volume.remove(ROOT, "old.txt").unwrap();
+    let mine = make(&volume, "mine.txt", b"mine").await;
+    // Two pages, and the store holds each answer for a while.
+    f.s3.put("team/z1", b"z");
+    f.s3.put("team/z2", b"z");
+    f.s3.page.store(2, Ordering::SeqCst);
+    f.s3.first_byte_ms.store(150, Ordering::SeqCst);
+    let (refreshed, flushed) = tokio::join!(volume.refresh(), volume.flush(true));
+    refreshed.unwrap();
+    assert_eq!((flushed.sent, flushed.owed), (2, 0));
+    assert_eq!(path(&volume, "mine.txt"), Ok(mine));
+    assert_eq!(volume.lookup(ROOT, "old.txt"), Err(Status::NoEnt));
+    f.s3.first_byte_ms.store(0, Ordering::SeqCst);
+    volume.refresh().await.unwrap();
+    assert_eq!(path(&volume, "mine.txt"), Ok(mine));
+    assert!(path(&volume, "z2").is_ok());
+}
+
+/// The store is listed again where others may write it, and only while a client asks something.
+#[tokio::test]
+async fn an_idle_volume_and_an_exclusive_one_are_not_listed_again() {
+    let f = Fixture::new();
+    let volume = f.open().await;
+    assert!(!volume.is_due());
+    volume.is_asked();
+    assert!(volume.is_due());
+    assert!(!volume.is_due(), "nobody asked since");
+}
+
 /// Makes file `name` of `bytes` in the root.
 async fn make(volume: &Volume, name: &str, bytes: &[u8]) -> u64 {
     let how = CreateHow::Unchecked(set());

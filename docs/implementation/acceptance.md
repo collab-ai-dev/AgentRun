@@ -475,7 +475,7 @@ Each is a release scenario, run where its milestone ships the behavior; its expe
 
    - Only the mount port of the gateway is reachable.
 
-   - The per-provider limit refuses atomically, and one rclone serves both sandboxes.
+   - The per-provider limit refuses atomically, and one mount server serves both sandboxes.
 
    - `detach_on_pause`: a holder refusal by name, then unmount.
 

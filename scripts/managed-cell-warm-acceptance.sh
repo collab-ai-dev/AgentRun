@@ -28,7 +28,7 @@
 #
 # Optional groups: the DNS witness (CELL_DNS_WITNESS_*, and CELL_DNS_WITNESS_LINES for its TCP
 # loggers' lines, beside its query log by default), a toolkit source (CELL_TOOLKIT_SOURCE), live
-# mounts (CELL_LIVEMOUNT_STORE and CELL_RCLONE_BIN); a section whose group is absent is skipped with
+# mounts (CELL_LIVEMOUNT_STORE); a section whose group is absent is skipped with
 # a note. CELL_CA_FILE names the authority of a cell whose API answers over TLS, and
 # CELL_CLIENT_CERT_FILE with CELL_CLIENT_KEY_FILE the certificate its internal routes ask for.
 #
@@ -1341,7 +1341,7 @@ PY
 # Mount slots.
 
 slot_mount() { # <slot> <guest path> <subpath> <access>: a live mount binding the slot
-  printf '{"name":"%s","guest_path":"%s","source":{"kind":"provider","provider":"s3","volume":"livemount","subpath":"%s","access":"%s"},"snapshot_policy":"excluded"}' \
+  printf '{"name":"%s","guest_path":"%s","source":{"kind":"provider","provider":"s3","volume":"livemount","subpath":"%s","access":"%s","secret_ref":"livemount"},"snapshot_policy":"excluded"}' \
     "$1" "$2" "$3" "$4"
 }
 
@@ -1363,8 +1363,8 @@ slot_writes_kept() { # <source> <live>: a third sandbox reads both users' writes
 section_mount_slots() {
   acc_note "mount slots"
   local source live seed seeded sessions0 sessions1 alice bob user id line types options deadline
-  if [[ -z "${CELL_LIVEMOUNT_STORE:-}" || -z "${CELL_RCLONE_BIN:-}" ]]; then
-    acc_skip "mount slots: the cell runs no live-mount store (CELL_LIVEMOUNT_STORE, CELL_RCLONE_BIN)"
+  if [[ -z "${CELL_LIVEMOUNT_STORE:-}" ]]; then
+    acc_skip "mount slots: the cell runs no live-mount store (CELL_LIVEMOUNT_STORE)"
     return
   fi
   # Where a version declares slots every live mount binds one, so the read-only mount beside the
@@ -1376,12 +1376,15 @@ section_mount_slots() {
   live='{"live_fs":{"delivery":"nfs","capture":"detach_on_pause"}}'
 
   create "{\"source\":${source}}"
-  if [[ "${status}" =~ ^4[0-9][0-9]$ ]]; then
-    acc_pass "a create leaving the slot work unbound is refused (${status} $(field 'd.get("code")'))"
+  if [[ "${status} $(field 'd.get("code")')" == "400 invalid_request" ]] && grep -q "slot is left unbound" "${out}"; then
+    acc_pass "a create leaving the slot work unbound is refused by its name"
   else
-    acc_fail "a create leaving the slot work unbound answered ${status}"
+    acc_fail "a create leaving the slot work unbound answered ${status}: $(head -c 300 "${out}")"
     end_sandbox "${sid}"
   fi
+  create "$(merge "{\"source\":${source},\"mounts\":[$(slot_mount work /mnt/work users shared_write | sed 's/"secret_ref":"livemount"/"secret_ref":"nobody-s"/')]}" "${live}")"
+  acc_expect "a create whose credential no node holds is refused" "400 invalid_request" "${status} $(field 'd.get("code")')"
+  end_sandbox "${sid}"
   create "$(merge "{\"source\":${source},\"mounts\":[$(slot_mount work /mnt/work users shared_write)]}" "${live}")"
   seed="${sid}"
   [[ -n "${seed}" ]] || { acc_fail "a create binding the slot to users answered ${status}: $(head -c 300 "${out}")"; return; }

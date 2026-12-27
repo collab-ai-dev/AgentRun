@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use ahash::AHashMap;
 
-use super::{Attributes, DIR_MODE, FILE_MODE, Kind, MAX_NAME, ROOT, Time};
+use super::{Attributes, DIR_MODE, Kind, MAX_NAME, ROOT, Time};
 use crate::journal::{Entries, Entry};
 use crate::store::{Replaces, StoredObject};
 
@@ -110,7 +110,7 @@ pub(super) struct Node {
 }
 
 impl Node {
-    fn new(kind: Kind, at: Time) -> Node {
+    fn new(kind: Kind, mode: u32, at: Time) -> Node {
         Node {
             parent: ROOT,
             name: String::new(),
@@ -121,11 +121,7 @@ impl Node {
             next_cookie: FIRST_COOKIE,
             subdirectories: 0,
             size: 0,
-            mode: if kind == Kind::Dir {
-                DIR_MODE
-            } else {
-                FILE_MODE
-            },
+            mode,
             uid: 0,
             gid: 0,
             atime: at,
@@ -215,6 +211,8 @@ impl Node {
 #[derive(Debug, Default)]
 pub(super) struct State {
     pub(super) nodes: AHashMap<u64, Node>,
+    /// The mode of a file that the store tells of.
+    file_mode: u32,
     next_id: u64,
     next_blob: u64,
     tick: u64,
@@ -231,6 +229,9 @@ pub(super) struct State {
     pub(super) markers: BTreeMap<String, Retry>,
     /// The keys whose entry the journal does not say yet.
     pub(super) unsaved: BTreeSet<String>,
+    /// While the store is listed, the keys whose entry changed since the listing began: what it
+    /// says of them may be older than what this server knows.
+    pub(super) touched: Option<BTreeSet<String>>,
     /// The cache files no node names, which the journal may still name.
     pub(super) unlinked: Vec<u64>,
     /// How many files gave way to another writer's version of them.
@@ -239,12 +240,13 @@ pub(super) struct State {
 
 impl State {
     /// An empty namespace: the root alone.
-    pub(super) fn new() -> State {
+    pub(super) fn new(file_mode: u32) -> State {
         let mut state = State {
+            file_mode,
             next_id: ROOT + 1,
             ..State::default()
         };
-        let mut root = Node::new(Kind::Dir, Time::now());
+        let mut root = Node::new(Kind::Dir, DIR_MODE, Time::now());
         root.stored = true;
         state.nodes.insert(ROOT, root);
         state
@@ -272,7 +274,11 @@ impl State {
     pub(super) fn insert(&mut self, parent: u64, name: &str, kind: Kind, at: Time) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        self.nodes.insert(id, Node::new(kind, at));
+        let mode = match kind {
+            Kind::Dir => DIR_MODE,
+            Kind::File => self.file_mode,
+        };
+        self.nodes.insert(id, Node::new(kind, mode, at));
         self.attach(id, parent, name);
         id
     }

@@ -65,3 +65,22 @@ new boot of the host, in the background, or by the first start that needs it.
 
 A `READDIRPLUS` names a bound for the names alone beside the bound of the reply. **Reading taken**: only the reply's bound is kept.
 The client has room for the whole reply, and a page that ended earlier would cost it more calls.
+
+## Found while bounding the mount server
+
+### A start that outlives its caller
+
+An acquire that ran out of its 30 s asked the daemon what became of it, was told "nothing", and freed the session, while the daemon
+listed on and then served a volume that no row named. **Reading taken**: a disposition of its own, "underway", which records the
+session `releasing`. A quarantine was the other choice: it would have closed a shared volume to every sandbox of the node until
+the control process starts again.
+
+### What a client is told of a link
+
+`NFS3ERR_NOTSUPP` is what the protocol names for a server without links, and the Linux client hands it to the program as error 524,
+which has no name. **Reading taken**: `NFS3ERR_PERM`, since `EPERM` is what `link(2)` and `symlink(2)` say of a file system without them.
+
+### Whether a cell takes the shared mount server
+
+The page called the server unfit for production, and every node accepted it. **Reading taken**: a managed node needs a setting that
+names the reason, and a standalone node does not, whose tenants are its operator's own.

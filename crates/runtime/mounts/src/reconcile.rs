@@ -259,7 +259,18 @@ impl MountPlane {
                 self.forget_endpoint(rows)?;
                 Ok(ReconcileClass::Freed)
             }
-            Ok(AcquireDisposition::NotApplied | AcquireDisposition::Unknown) | Err(_) => {
+            Ok(AcquireDisposition::Underway) if live.is_empty() => {
+                let releasing = session.with_phase(SessionPhase::Releasing);
+                self.swap_session(session.phase, &releasing)?;
+                self.forget_endpoint(rows)?;
+                Ok(ReconcileClass::Releasing)
+            }
+            Ok(
+                AcquireDisposition::NotApplied
+                | AcquireDisposition::Underway
+                | AcquireDisposition::Unknown,
+            )
+            | Err(_) => {
                 if session.phase != SessionPhase::Quarantined {
                     self.swap_session(session.phase, &session.quarantined(UNKNOWN_ACQUIRE))?;
                 }

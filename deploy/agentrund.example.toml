@@ -603,6 +603,9 @@ ipv6_endpoint = "[2001:db8::10]:443"
 
 [mounts]
 credentials_dir = "/etc/agentrun/mount-credentials"
+# One process of the node holds the store credentials of all its tenants. A managed node with a
+# provider starts only where its operator says so:
+# allow_shared_mount_server = true
 
 [mounts.providers.s3-main]
 kind = "s3"
@@ -611,6 +614,8 @@ server = "/opt/agentrun/bin/mount-server"
 endpoint = "https://s3.eu-west.example.net"
 region = "eu-west"
 cache_max_bytes = 1073741824
+# The mode of the files a store holds, which keeps none (0o666); 0o777 for volumes of programs.
+# file_mode = 0o777
 
 [artifact_storage]
 root = "/srv/agentrun/artifacts"

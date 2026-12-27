@@ -365,3 +365,6 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0274](feature/0274-the-workers-of-a-host-may-lease-more-udp-ports-than-it-has.md) | feature | The workers of a host may lease more UDP ports than the host has | closed | p3 | none |
 | [0275](feature/0275-no-trusted-direct-route-is-built.md) | feature | No trusted direct route is built | open | p3 | none |
 | [0276](test-infra/0276-three-named-suites-have-no-test.md) | test-infra | Three of the named Linux suites have no test | open | p3 | none |
+| [0277](feature/0277-a-live-mount-lists-its-whole-prefix-at-its-start.md) | feature | A live mount lists its whole prefix before it serves | open | p2 | none |
+| [0278](feature/0278-a-live-mount-reads-a-file-whole-on-its-first-use.md) | feature | A live mount fetches a whole file at its first read or write | open | p2 | none |
+| [0279](feature/0279-a-live-mount-keeps-no-mode-owner-time-or-link.md) | feature | A live mount keeps no mode, owner, time or link past its server | open | p3 | none |

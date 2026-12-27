@@ -172,7 +172,9 @@ impl ServerProvider {
                     .unwrap_or_default(),
             },
             read_only: *access == agentrun_domain::MountAccess::ReadOnly,
+            exclusive: *access == agentrun_domain::MountAccess::Exclusive,
             cache_max_bytes: self.settings.cache_max_bytes,
+            file_mode: self.settings.file_mode,
             credential,
         })
     }
@@ -210,6 +212,8 @@ impl Provider for ServerProvider {
             Ok(SessionState::Stopped { .. } | SessionState::Absent) => {
                 AcquireDisposition::NotApplied
             }
+            // The start whose caller gave up goes on in the daemon.
+            Ok(SessionState::Changing) => AcquireDisposition::Underway,
             Err(error) => {
                 tracing::warn!(provider = %self.name, %error, "the mount server cannot say what an acquire did");
                 AcquireDisposition::Unknown
@@ -236,7 +240,7 @@ impl Provider for ServerProvider {
                     Health::Stale
                 }
             }
-            (SessionState::Running { .. }, _) => Health::Stale,
+            (SessionState::Running { .. } | SessionState::Changing, _) => Health::Stale,
             (SessionState::Stopped { .. } | SessionState::Absent, _) => Health::Missing,
         })
     }

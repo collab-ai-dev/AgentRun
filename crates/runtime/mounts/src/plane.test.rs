@@ -340,6 +340,21 @@ fn a_lost_acquire_answer_is_settled_by_its_disposition() {
     assert_eq!(armed.forwards.len(), 1);
     fixture.plane.teardown(sandbox()).unwrap();
 
+    // It goes on without its caller: the row stays until a release ended what it made.
+    *fixture.live.fail_next.lock() = Some(("timed out".to_string(), true));
+    *fixture.live.disposition.lock() = Some(AcquireDisposition::Underway);
+    let releases = fixture.live.releases.lock().len();
+    assert!(create(&fixture, sandbox(), &mounts).is_err());
+    let sessions = fixture.ledger.sessions().unwrap();
+    assert_eq!(sessions[0].phase, SessionPhase::Releasing);
+    *fixture.live.disposition.lock() = None;
+    fixture
+        .plane
+        .acquire(sandbox(), OperationId::new_create())
+        .unwrap();
+    assert_eq!(fixture.live.releases.lock().len(), releases + 1);
+    fixture.plane.teardown(sandbox()).unwrap();
+
     // The provider cannot say: the session is quarantined and refuses the mount.
     *fixture.live.fail_next.lock() = Some(("crashed".to_string(), true));
     *fixture.live.disposition.lock() = Some(AcquireDisposition::Unknown);
