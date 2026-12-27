@@ -948,3 +948,11 @@ pub fn valid_name(name: &str) -> bool {
         && name.len() <= MAX_NAME
         && !name.bytes().any(|b| b == b'/' || b == 0)
 }
+
+/// Whether a store that lists `name` can say it: its listing is XML, which has no spelling for a
+/// control character. Some stores refuse the key, and others answer a listing nobody can read.
+pub(super) fn is_listable(name: &str) -> bool {
+    !name
+        .chars()
+        .any(|c| matches!(c, '\0'..='\x1f' | '\x7f' | '\u{fffe}' | '\u{ffff}'))
+}

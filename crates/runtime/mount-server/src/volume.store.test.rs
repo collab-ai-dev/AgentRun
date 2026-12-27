@@ -77,7 +77,7 @@ async fn a_real_store_gives_back_what_two_servers_wrote() {
     put(&one, ROOT, "large.bin", &large).await;
     one.mkdir(ROOT, "empty", set(), ROOT_CALLER).unwrap();
     // Names that a signature must spell as the store does.
-    let odd = ["ä b+c%2F&=.txt", "'(q)*~!$,;:@", "nul\u{1}l?#[x]"];
+    let odd = ["ä b+c%2F&=.txt", "'(q)*~!$,;:@", "what?#[x]\\", "<&\">"];
     stored(&one, "the files").await;
     for name in odd {
         put(&one, ROOT, name, name.as_bytes()).await;

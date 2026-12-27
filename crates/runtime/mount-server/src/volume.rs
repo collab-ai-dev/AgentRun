@@ -1099,7 +1099,7 @@ impl Volume {
         if name.len() > MAX_NAME {
             return Err(Status::NameTooLong);
         }
-        if !valid_name(name) {
+        if !valid_name(name) || !state::is_listable(name) {
             return Err(Status::Inval);
         }
         Ok(())

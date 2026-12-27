@@ -104,6 +104,33 @@ fn path(volume: &Volume, key: &str) -> Answer<u64> {
 }
 
 #[tokio::test]
+async fn a_name_that_no_listing_can_say_is_refused_at_once() {
+    let f = Fixture::new();
+    f.s3.put("team/tab\there.txt", b"another client's");
+    let volume = f.open().await;
+    let how = CreateHow::Unchecked(set());
+    for name in ["bell\u{7}", "two\nlines", "\u{7f}", "\u{ffff}"] {
+        let made = volume.create(ROOT, name, how, ROOT_CALLER).await;
+        assert_eq!(made, Err(Status::Inval), "{name:?}");
+        let made = volume.mkdir(ROOT, name, set(), ROOT_CALLER);
+        assert_eq!(made, Err(Status::Inval), "{name:?}");
+    }
+    volume
+        .create(ROOT, "plain", how, ROOT_CALLER)
+        .await
+        .unwrap();
+    let moved = volume.rename(ROOT, "plain", ROOT, "bell\u{7}").await;
+    assert_eq!(moved, Err(Status::Inval));
+    // One that the store did list is read, and can be given another name.
+    volume
+        .rename(ROOT, "tab\there.txt", ROOT, "tab here.txt")
+        .await
+        .unwrap();
+    assert_eq!(volume.flush(true).await.owed, 0);
+    assert_eq!(f.s3.keys(), vec!["team/plain", "team/tab here.txt"]);
+}
+
+#[tokio::test]
 async fn the_namespace_is_the_listing_of_the_prefix() {
     let f = Fixture::new();
     f.s3.put("team/a.txt", b"alpha");
