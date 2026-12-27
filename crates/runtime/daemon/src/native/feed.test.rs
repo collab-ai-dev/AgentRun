@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use agentrun_egress::{
-    Binder, Bound, DOCUMENTS_IN_WAIT, Denials, Worker, WorkerIdentity, WorkerSettings,
+    Binder, Binds as Binding, Bound, DOCUMENTS_IN_WAIT, Denials, Worker, WorkerIdentity,
+    WorkerSettings,
 };
 use agentrun_error::BoxError;
 use agentrun_identity::{SandboxId, Uuid};
@@ -73,13 +74,18 @@ impl Binder for Binds {
         hub: Option<OwnedFd>,
         _jail: Option<&wire::NamespaceIdentity>,
         admission: &Arc<agentrun_egress::Admission>,
-    ) -> Result<Bound, String> {
+    ) -> Binding {
         self.0.lock().push((hub.is_some(), admission.mark()));
         if let Some(service) = &admission.servers().exports {
             *self.1.lock() = Some(Arc::clone(service));
         }
-        Ok(Box::new(hub))
+        bound(hub)
     }
+}
+
+/// A bind that is done, and keeps `held`.
+fn bound(held: impl Send + 'static) -> Binding {
+    Box::pin(std::future::ready(Ok(Box::new(held) as Bound)))
 }
 
 struct OnePolicy;
@@ -459,13 +465,16 @@ impl Binder for Slow {
         hub: Option<OwnedFd>,
         _jail: Option<&wire::NamespaceIdentity>,
         _admission: &Arc<agentrun_egress::Admission>,
-    ) -> Result<Bound, String> {
-        std::thread::sleep(self.takes);
-        if let Some(reason) = self.refuses {
-            return Err(reason.to_owned());
-        }
-        self.bound.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(Box::new(hub))
+    ) -> Binding {
+        let slow = self.clone();
+        Box::pin(async move {
+            tokio::time::sleep(slow.takes).await;
+            if let Some(reason) = slow.refuses {
+                return Err(reason.to_owned());
+            }
+            slow.bound.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Box::new(hub) as Bound)
+        })
     }
 }
 
@@ -718,14 +727,15 @@ impl Binder for RefusesFirst {
         hub: Option<OwnedFd>,
         jail: Option<&wire::NamespaceIdentity>,
         admission: &Arc<agentrun_egress::Admission>,
-    ) -> Result<Bound, String> {
+    ) -> Binding {
         let left = self
             .0
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                 left.checked_sub(1)
             });
         if left.is_ok() {
-            return Err("the address is taken".to_owned());
+            let refused = Err("the address is taken".to_owned());
+            return Box::pin(std::future::ready(refused));
         }
         self.1.bind(hub, jail, admission)
     }
@@ -1469,10 +1479,10 @@ impl Binder for Tracked {
         _hub: Option<OwnedFd>,
         _jail: Option<&wire::NamespaceIdentity>,
         admission: &Arc<agentrun_egress::Admission>,
-    ) -> Result<Bound, String> {
+    ) -> Binding {
         let mark = admission.mark();
         self.bound.lock().push(mark);
-        Ok(Box::new(Closes(mark, Arc::clone(&self.closed))))
+        bound(Closes(mark, Arc::clone(&self.closed)))
     }
 }
 

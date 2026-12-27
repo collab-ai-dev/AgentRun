@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 agentrun-error.workspace = true
 agentrun-identity.workspace = true
+agentrun-kept-threads.workspace = true
 agentrun-metrics.workspace = true
 agentrun-network-policy.workspace = true
 agentrun-node-channel.workspace = true

@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agentrun_network_policy::{CanonicalPolicy, FlowTransport};
+use futures_util::FutureExt;
 
 use super::*;
 use crate::admission::tests::admit;
@@ -20,17 +21,17 @@ impl Binder for FakeBinder {
         _hub: Option<OwnedFd>,
         _jail: Option<&wire::NamespaceIdentity>,
         admission: &Arc<Admission>,
-    ) -> Result<Bound, String> {
+    ) -> Binds {
         self.binds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut outcome: Result<Bound, String> = Ok(Box::new(()));
         if self.refuse {
-            return Err("cannot bind".into());
-        }
-        if self.listens {
+            outcome = Err("cannot bind".into());
+        } else if self.listens {
             let cut = admission.cut.child_token();
             let listener = Marked::new(socket(), admission.mark());
-            return Ok(Box::new(admission.sockets.register_listener(listener, cut)));
+            outcome = Ok(Box::new(admission.sockets.register_listener(listener, cut)));
         }
-        Ok(Box::new(()))
+        Box::pin(std::future::ready(outcome))
     }
 }
 
@@ -65,7 +66,7 @@ fn key(mark: u32) -> wire::AdmissionKey {
     }
 }
 
-/// What the worker answers to `message`, all of it said at once.
+/// What the worker answers to `message`, all of it said at once, or as soon as listeners are bound.
 fn said(
     worker: &mut Worker<FakeBinder>,
     message: wire::to_net::Message,
@@ -83,8 +84,19 @@ fn said_at(
         .map(|reply| match reply {
             Reply::Now(message) => message,
             Reply::Gone(ending) => panic!("{ending:?} is waited for"),
+            Reply::Opens(opening) => worker.opened(opening.over().now_or_never().unwrap()),
         })
         .collect()
+}
+
+/// What the worker answers to `admit`, however long its bind takes.
+async fn answered(worker: &mut Worker<FakeBinder>, admit: wire::Admit) -> wire::from_net::Message {
+    let admit = wire::to_net::Message::Admit(admit);
+    let mut replies = worker.apply(admit, None, 0);
+    match (replies.pop(), replies.pop()) {
+        (Some(Reply::Opens(opening)), None) => worker.opened(opening.over().await),
+        other => panic!("{other:?}"),
+    }
 }
 
 fn admitted(answers: &[wire::from_net::Message]) -> bool {
@@ -163,7 +175,7 @@ fn an_admission_with_a_limit_of_its_own_holds_its_flows_to_it() {
     let mut own = admit(7);
     own.open_flows = Some(2);
     for (admit, mark, most) in [(own, 7, 2), (at(15_002, admit(8)), 8, 1_024)] {
-        worker.apply(wire::to_net::Message::Admit(admit), None, 0);
+        said_at(&mut worker, wire::to_net::Message::Admit(admit), 0);
         let served = worker.admission(&AdmissionKey::of(&key(mark))).unwrap();
         let held: Vec<_> = std::iter::from_fn(|| served.budget.flows.take().ok()).collect();
         assert_eq!(held.len(), most);
@@ -173,7 +185,7 @@ fn an_admission_with_a_limit_of_its_own_holds_its_flows_to_it() {
 #[test]
 fn a_served_admission_admitted_again_keeps_its_baseline() {
     let mut worker = worker(50);
-    worker.apply(wire::to_net::Message::Admit(admit(7)), None, 1_000);
+    said_at(&mut worker, wire::to_net::Message::Admit(admit(7)), 1_000);
     let mut again = admit(7);
     again.counters = Some(wire::LinkCounters {
         rx_bytes: 999,
@@ -198,7 +210,7 @@ fn a_served_admission_admitted_again_keeps_its_baseline() {
 #[test]
 fn a_served_admission_admitted_again_as_it_is_keeps_its_flows_and_binds_nothing() {
     let mut worker = worker(50);
-    worker.apply(wire::to_net::Message::Admit(admit(7)), None, 1_000);
+    said_at(&mut worker, wire::to_net::Message::Admit(admit(7)), 1_000);
     let served = Arc::clone(worker.admission(&AdmissionKey::of(&key(7))).unwrap());
     // A new connection's replay, or a restarted control process, states it as it is served.
     assert!(admitted(&said_at(
@@ -241,8 +253,12 @@ fn a_served_admission_admitted_again_as_it_is_keeps_its_flows_and_binds_nothing(
 #[test]
 fn a_state_retires_unlisted_admissions_and_answers_the_retiring() {
     let mut worker = worker(50);
-    worker.apply(wire::to_net::Message::Admit(admit(1)), None, 0);
-    worker.apply(wire::to_net::Message::Admit(at(15_002, admit(2))), None, 0);
+    said_at(&mut worker, wire::to_net::Message::Admit(admit(1)), 0);
+    said_at(
+        &mut worker,
+        wire::to_net::Message::Admit(at(15_002, admit(2))),
+        0,
+    );
     assert_eq!(worker.served(), 2);
     let answers = said(
         &mut worker,
@@ -290,15 +306,16 @@ fn prepared_content_and_a_binding_judge_the_admission_and_a_transfer_replaces_it
     let document =
         CanonicalPolicy::from_json(br#"{"allow": {"mode": "none"}, "deny": []}"#).unwrap();
     let digest = document.digest().to_string();
-    worker.apply(
+    said_at(
+        &mut worker,
         wire::to_net::Message::PolicyContent(wire::PolicyContent {
             digest: digest.clone(),
             canonical: document.canonical_bytes().into_bytes(),
         }),
-        None,
         0,
     );
-    worker.apply(
+    said_at(
+        &mut worker,
         wire::to_net::Message::PolicyBinding(wire::PolicyBinding {
             digest: "binding-none".into(),
             restrictions: vec![digest],
@@ -307,7 +324,6 @@ fn prepared_content_and_a_binding_judge_the_admission_and_a_transfer_replaces_it
             inspection: true,
             dns: vec![],
         }),
-        None,
         0,
     );
     let mut bound = admit(5);
@@ -378,21 +394,21 @@ fn prepared_content_and_a_binding_judge_the_admission_and_a_transfer_replaces_it
     );
     let cut = replaced.cut.clone();
     // A State that permits the replacement keeps it.
-    worker.apply(
+    said_at(
+        &mut worker,
         wire::to_net::Message::State(wire::State {
             routes: vec![],
             admissions: vec![key(6)],
             retiring: vec![],
         }),
-        None,
         0,
     );
     assert_eq!(worker.served(), 1);
     assert!(!cut.is_cancelled());
     // Retiring the replacement's key ends what it serves.
-    worker.apply(
+    said_at(
+        &mut worker,
         wire::to_net::Message::Retire(wire::Retire { key: Some(key(6)) }),
-        None,
         0,
     );
     assert_eq!(worker.served(), 0);
@@ -402,7 +418,7 @@ fn prepared_content_and_a_binding_judge_the_admission_and_a_transfer_replaces_it
 #[test]
 fn an_inventory_names_the_worker_and_its_admissions() {
     let mut worker = worker(50);
-    worker.apply(wire::to_net::Message::Admit(admit(1)), None, 0);
+    said_at(&mut worker, wire::to_net::Message::Admit(admit(1)), 0);
     let answers = said(
         &mut worker,
         wire::to_net::Message::Inspect(wire::Inspect {}),
@@ -464,17 +480,17 @@ fn export_entries_need_a_served_admission_and_a_held_image() {
     assert!(
         matches!(&refused[..], [wire::from_net::Message::ExportAdded(added)] if added.refused.is_some())
     );
-    worker.apply(wire::to_net::Message::Admit(admit(1)), None, 0);
+    said_at(&mut worker, wire::to_net::Message::Admit(admit(1)), 0);
     let no_image = said(&mut worker, add(vec![entry.clone()]));
     assert!(
         matches!(&no_image[..], [wire::from_net::Message::ExportAdded(added)] if added.refused.is_some())
     );
-    worker.apply(
+    said_at(
+        &mut worker,
         wire::to_net::Message::ExportImage(wire::ExportImage {
             digest: vec![9; 32],
             length: 4_096,
         }),
-        None,
         0,
     );
     let added = said(&mut worker, add(vec![entry]));
@@ -511,12 +527,12 @@ fn a_restated_admission_adds_the_exports_it_lacked_and_keeps_those_it_has() {
         });
         wire::to_net::Message::Admit(admit)
     };
-    worker.apply(
+    said_at(
+        &mut worker,
         wire::to_net::Message::ExportImage(wire::ExportImage {
             digest: vec![9; 32],
             length: 4_096,
         }),
-        None,
         0,
     );
     let served = AdmissionKey::of(&key(1));
@@ -1041,7 +1057,7 @@ fn a_thousand_updates_leave_one_policy() {
     assert_eq!(worker.served(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_admission_is_gone_once_what_ran_for_it_ended() {
     let mut worker = worker(50);
     said(&mut worker, wire::to_net::Message::Admit(admit(5)));
@@ -1059,15 +1075,27 @@ async fn an_admission_is_gone_once_what_ran_for_it_ended() {
     };
     let first = tokio::spawn(gone(worker.apply(retire(), None, 0)).over());
     assert_eq!(worker.served(), 0);
-    // A new connection asks again, and the slot's next admission is served beside what ends.
+    // A new connection asks again. Another slot's admission is served beside what ends; the one
+    // that comes to the slot waits for its addresses, and not for ever.
     let again = tokio::spawn(gone(worker.apply(state(vec![], vec![key(6)]), None, 0)).over());
-    assert!(admitted(&said(
-        &mut worker,
-        wire::to_net::Message::Admit(admit(7))
-    )));
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let other = answered(&mut worker, at(15_002, admit(8))).await;
+    assert!(admitted(&[other]));
+    let began = tokio::time::Instant::now();
+    match answered(&mut worker, admit(7)).await {
+        wire::from_net::Message::AdmitRefused(refused) => {
+            assert!(refused.reason.contains("earlier admission"), "{refused:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(began.elapsed(), PREDECESSOR_WITHIN);
     assert!(!first.is_finished() && !again.is_finished());
-    end.send(()).unwrap();
+    let binds = worker.binder.binds.load(Ordering::SeqCst);
+    tokio::spawn(async move {
+        tokio::time::sleep(PREDECESSOR_WITHIN / 2).await;
+        end.send(()).unwrap();
+    });
+    assert!(admitted(&[answered(&mut worker, admit(7)).await]));
+    assert_eq!(worker.binder.binds.load(Ordering::SeqCst), binds + 1);
     assert_eq!(
         (first.await.unwrap(), again.await.unwrap()),
         (key(6), key(6))

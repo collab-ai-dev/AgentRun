@@ -3,7 +3,8 @@
 //! asked: it is judged by its name and answered by the network's servers, and takes a place among
 //! the queries of its sandbox that wait, and no flow's.
 //!
-//! Of any other datagram, each (sender, destination) tuple is one session with a mailbox of two.
+//! Of any other datagram, each (sender, destination) tuple is one session with a mailbox of two, or
+//! of one large datagram.
 //! It is judged by its destination (the deny set, the node's own addresses, then the policy by
 //! address) and relayed over a marked socket of the host namespace, on a port the worker leases,
 //! its answers sent back from the address the guest named. The ICMP errors its path answers go
@@ -25,6 +26,7 @@ use crate::admission::Admission;
 use crate::audit::AuditLog;
 use crate::cache::Resolver;
 use crate::flow::{Course, DNS_PORT, FlowContext, Upstream};
+use crate::hub::Hub;
 use crate::judge::{Denial, Judge};
 use crate::live::{LiveFlowGuard, Marked, Proof};
 use crate::metrics::{FlowDecision, FlowKind, count};
@@ -38,6 +40,9 @@ use crate::sys::{self, IcmpError, MarkedUpstream};
 pub const MAX_DATAGRAM: usize = 65_535;
 /// The datagrams a session's mailbox holds.
 pub const MAILBOX: usize = 2;
+/// A datagram of more bytes is not kept beside another one: a session's flow place pays for one
+/// datagram of the largest size, and not for two.
+pub const LARGE: usize = 16 * 1024;
 /// The longest DNS query taken: one question and some options are far shorter.
 pub const MAX_QUERY: usize = 4_096;
 /// The reply sockets a listener keeps for its DNS answers, one for each server the guest names.
@@ -75,7 +80,7 @@ impl Scratch {
 
 /// What forwards a session's ICMP errors to the guest: the raw socket made at the first.
 struct Errors {
-    hub: Arc<OwnedFd>,
+    hub: Hub,
     admission: Arc<Admission>,
     /// The socket, and its mark.
     socket: Option<(OwnedFd, u32)>,
@@ -96,19 +101,14 @@ impl Errors {
             };
             let mark = self.admission.mark();
             if self.socket.is_none() {
-                let hub = Arc::clone(&self.hub);
                 let source = tuple.destination.ip();
-                let made = self
-                    .admission
-                    .tasks
-                    .spawn_blocking(move || sys::icmp_socket_in_hub(&hub, source, mark));
-                match made.await {
-                    Ok(Ok(socket)) => self.socket = Some((socket, mark)),
-                    Ok(Err(error)) => {
+                let make = move || sys::icmp_socket(source, mark);
+                match self.hub.make(&self.admission.tasks, make).await {
+                    Ok(socket) => self.socket = Some((socket, mark)),
+                    Err(error) => {
                         tracing::debug!(%error, "a guest UDP session has no ICMP socket");
                         return;
                     }
-                    Err(_) => return,
                 }
             }
             let Some((socket, has)) = &mut self.socket else {
@@ -240,6 +240,9 @@ impl Sessions {
         let Some(mailbox) = self.open.get(&tuple) else {
             return Offered::New(datagram);
         };
+        if datagram.len() > LARGE && mailbox.capacity() < MAILBOX && !mailbox.is_closed() {
+            return Offered::Full;
+        }
         match mailbox.try_send(datagram) {
             Ok(()) => Offered::Delivered,
             Err(mpsc::error::TrySendError::Full(_)) => Offered::Full,
@@ -303,7 +306,7 @@ pub(crate) struct Shared {
     /// The admission the listener was bound for: its cut ends the listener.
     pub admission: Arc<Admission>,
     /// The hub, where each session's reply socket is made.
-    pub hub: Arc<OwnedFd>,
+    pub hub: Hub,
     pub settings: Arc<WorkerSettings>,
     pub resolver: Arc<Resolver>,
     pub audit: Option<Arc<AuditLog>>,
@@ -314,18 +317,11 @@ pub(crate) struct Shared {
     pub scratch: Arc<Scratch>,
 }
 
-/// Serves the admission's UDP listener `socket` until the admission is cut.
-pub(crate) async fn serve(socket: std::net::UdpSocket, shared: Shared) {
+/// Serves the admission's UDP `listener` until the admission is cut.
+pub(crate) async fn serve(listener: tokio::net::UdpSocket, shared: Shared) {
     let shared = Arc::new(shared);
-    let Ok(own) = socket.local_addr() else {
+    let Ok(own) = listener.local_addr() else {
         return;
-    };
-    let listener = match tokio::net::UdpSocket::from_std(socket) {
-        Ok(listener) => listener,
-        Err(error) => {
-            tracing::warn!(%error, "a UDP listener cannot be served");
-            return;
-        }
     };
     let admission = &shared.admission;
     let mut sessions = Sessions::default();
@@ -472,10 +468,9 @@ async fn reply_socket(
     source: SocketAddr,
     live: &LiveFlowGuard,
 ) -> std::io::Result<tokio::net::UdpSocket> {
-    let (hub, mark) = (Arc::clone(&shared.hub), shared.admission.mark());
-    let tasks = &shared.admission.tasks;
-    let socket = tasks.spawn_blocking(move || sys::reply_socket_in_hub(&hub, source, mark));
-    let socket = socket.await.map_err(std::io::Error::other)??;
+    let mark = shared.admission.mark();
+    let make = move || sys::reply_socket(source, mark);
+    let socket = shared.hub.make(&shared.admission.tasks, make).await?;
     let socket = tokio::net::UdpSocket::from_std(socket)?;
     if let Some(descriptor) = sys::descriptor_of_udp(&socket) {
         live.hold_guest(Marked::new(descriptor, mark));
@@ -574,7 +569,7 @@ async fn session(
     };
     let idle = Duration::from_secs(shared.settings.udp_idle_secs.max(1));
     let mut errors = Errors {
-        hub: Arc::clone(&shared.hub),
+        hub: shared.hub.clone(),
         admission: Arc::clone(admission),
         socket: None,
     };

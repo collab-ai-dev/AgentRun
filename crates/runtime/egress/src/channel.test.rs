@@ -154,19 +154,33 @@ async fn an_unknown_change_or_another_major_ends_the_connection() {
     ));
 }
 
-/// A worker that binds nothing.
-fn idle_worker() -> Worker<impl Binder> {
-    struct Nothing;
-    impl Binder for Nothing {
-        fn bind(
-            &self,
-            _hub: Option<OwnedFd>,
-            _jail: Option<&wire::NamespaceIdentity>,
-            _admission: &std::sync::Arc<crate::Admission>,
-        ) -> std::result::Result<crate::Bound, String> {
-            Ok(Box::new(()))
-        }
+/// Binds nothing, once `open` lets it.
+struct Gated {
+    open: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl Binder for Gated {
+    fn bind(
+        &self,
+        _hub: Option<OwnedFd>,
+        _jail: Option<&wire::NamespaceIdentity>,
+        _admission: &std::sync::Arc<crate::Admission>,
+    ) -> crate::Binds {
+        let open = std::sync::Arc::clone(&self.open);
+        Box::pin(async move {
+            open.acquire().await.unwrap().forget();
+            Ok(Box::new(()) as crate::Bound)
+        })
     }
+}
+
+/// A worker that binds nothing, and takes no time for it.
+fn idle_worker() -> Worker<Gated> {
+    gated_worker(&std::sync::Arc::new(tokio::sync::Semaphore::new(1_000)))
+}
+
+/// A worker that is through with an admission for each permit of `open`.
+fn gated_worker(open: &std::sync::Arc<tokio::sync::Semaphore>) -> Worker<Gated> {
     Worker::new(
         crate::WorkerSettings::default(),
         crate::WorkerIdentity {
@@ -177,8 +191,27 @@ fn idle_worker() -> Worker<impl Binder> {
             started_at: 1,
         },
         std::sync::Arc::new(crate::Denials::of_lists("", "").unwrap()),
-        Nothing,
+        Gated {
+            open: std::sync::Arc::clone(open),
+        },
     )
+}
+
+fn key(mark: u32) -> crate::AdmissionKey {
+    crate::AdmissionKey {
+        epoch: "e1".into(),
+        mark,
+    }
+}
+
+/// What the worker says next but for its beats.
+async fn told(control: &mut UnixStream) -> wire::from_net::Message {
+    loop {
+        match said(control).await.0 {
+            wire::from_net::Message::Beat(_) => {}
+            other => return other,
+        }
+    }
 }
 
 /// What the worker says next, and how long it took to.
@@ -230,12 +263,12 @@ async fn a_served_connection_beats_from_its_first_state_on() {
 async fn a_retirement_is_confirmed_when_it_is_over_and_holds_nothing_up() {
     let (control, theirs) = pair();
     let mut worker = idle_worker();
-    let hub = tempfile::tempfile().unwrap();
-    worker.apply(wire::to_net::Message::Admit(admit(3)), Some(hub.into()), 0);
-    let key = crate::AdmissionKey {
-        epoch: "e1".into(),
-        mark: 3,
+    let opening = worker.apply(wire::to_net::Message::Admit(admit(3)), None, 0);
+    let Some(Reply::Opens(opening)) = opening.into_iter().next() else {
+        panic!("the admission opens");
     };
+    worker.opened(opening.over().await);
+    let key = key(3);
     let tasks = worker.admission(&key).unwrap().tasks.clone();
     let (end, ended) = tokio::sync::oneshot::channel::<()>();
     tasks.spawn(ended);
@@ -255,23 +288,106 @@ async fn a_retirement_is_confirmed_when_it_is_over_and_holds_nothing_up() {
         ..Default::default()
     });
     control.write_all(&frame(usage)).await.unwrap();
-    loop {
-        match said(&mut control).await.0 {
-            wire::from_net::Message::Usage(answer) => break assert_eq!(answer.ask, 9),
-            wire::from_net::Message::Beat(_) => {}
-            other => panic!("{other:?}"),
-        }
+    match told(&mut control).await {
+        wire::from_net::Message::Usage(answer) => assert_eq!(answer.ask, 9),
+        other => panic!("{other:?}"),
     }
     end.send(()).unwrap();
-    loop {
-        match said(&mut control).await.0 {
-            wire::from_net::Message::Retired(retired) => {
-                break assert_eq!(retired.key, Some(key.to_wire()));
-            }
-            wire::from_net::Message::Beat(_) => {}
-            other => panic!("{other:?}"),
-        }
+    match told(&mut control).await {
+        wire::from_net::Message::Retired(retired) => assert_eq!(retired.key, Some(key.to_wire())),
+        other => panic!("{other:?}"),
     }
     drop(control);
     serving.await.unwrap().unwrap_err();
+}
+
+/// While an admission opens, the worker beats and answers; what changes an admission waits.
+#[tokio::test]
+async fn an_admission_that_opens_holds_up_the_changes_behind_it_and_nothing_else() {
+    let (control, theirs) = pair();
+    let open = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let mut worker = gated_worker(&open);
+    let hub = tempfile::tempfile().unwrap();
+    let retire = |mark| {
+        frame(wire::to_net::Message::Retire(wire::Retire {
+            key: Some(key(mark).to_wire()),
+        }))
+    };
+    let state = wire::to_net::Message::State(wire::State::default());
+    send_with(&control, &frame(state.clone()), &[]);
+    let admission = frame(wire::to_net::Message::Admit(admit(1)));
+    send_with(&control, &admission, &[&hub]);
+    send_with(&control, &retire(1), &[]);
+    let usage = wire::to_net::Message::Usage(wire::UsageAsk {
+        ask: 9,
+        ..Default::default()
+    });
+    send_with(&control, &frame(usage), &[]);
+    let serving = tokio::spawn(async move {
+        serve_management(theirs, &mut worker, None, || 0)
+            .await
+            .unwrap_err();
+        worker
+    });
+    control.set_nonblocking(true).unwrap();
+    let mut control = UnixStream::from_std(control).unwrap();
+    match told(&mut control).await {
+        wire::from_net::Message::Usage(answer) => assert_eq!(answer.ask, 9),
+        other => panic!("{other:?}"),
+    }
+    let mut beats = 0;
+    while beats < 2 {
+        match said(&mut control).await.0 {
+            wire::from_net::Message::Beat(_) => beats += 1,
+            other => panic!("{other:?}"),
+        }
+    }
+    open.add_permits(1);
+    match told(&mut control).await {
+        wire::from_net::Message::Admitted(admitted) => {
+            assert_eq!(admitted.key, Some(key(1).to_wire()));
+        }
+        other => panic!("{other:?}"),
+    }
+    match told(&mut control).await {
+        wire::from_net::Message::Retired(retired) => {
+            assert_eq!(retired.key, Some(key(1).to_wire()));
+        }
+        other => panic!("{other:?}"),
+    }
+    drop(control);
+    assert_eq!(serving.await.unwrap().served(), 0);
+}
+
+/// The control process may be gone before an admission has opened: the next one finds it served.
+#[tokio::test]
+async fn an_admission_that_opens_as_its_connection_ends_is_served() {
+    let (control, theirs) = pair();
+    let open = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let mut worker = gated_worker(&open);
+    let hub = tempfile::tempfile().unwrap();
+    let state = wire::to_net::Message::State(wire::State::default());
+    send_with(&control, &frame(state), &[]);
+    let admission = frame(wire::to_net::Message::Admit(admit(1)));
+    send_with(&control, &admission, &[&hub]);
+    let serving = tokio::spawn(async move {
+        serve_management(theirs, &mut worker, None, || 0)
+            .await
+            .unwrap_err();
+        worker
+    });
+    // Once its first beat came, the state is applied, and the admission is next.
+    control.set_nonblocking(true).unwrap();
+    let mut control = UnixStream::from_std(control).unwrap();
+    assert!(matches!(
+        said(&mut control).await.0,
+        wire::from_net::Message::Beat(_)
+    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(control);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!serving.is_finished());
+    open.add_permits(1);
+    let worker = serving.await.unwrap();
+    assert!(worker.admission(&key(1)).is_some());
 }

@@ -66,7 +66,9 @@ pub fn orphaned(settings_path: &Path) -> bool {
 /// The control process's account, the one peer the management socket accepts.
 pub const CONTROL_UID: u32 = 0;
 
-/// The blocking threads of a worker: two, and four for reads of an export image.
+/// The blocking threads of a worker: two, and four for reads of an export image. With the runtime's
+/// one, at most four that make sockets in the hub, the audit's and the log's a worker has 13, and
+/// its unit allows 32.
 pub const BLOCKING_THREADS: usize = 6;
 
 /// The version a settings file belongs to: the name of its version directory
@@ -239,12 +241,7 @@ pub fn run(
             None => None,
         };
         let resolver = Arc::new(Resolver::new(settings.dns_resolver, settings.dns_timeout()));
-        let binder = HubBinder::new(
-            Arc::new(settings.clone()),
-            resolver,
-            audit,
-            tokio::runtime::Handle::current(),
-        );
+        let binder = HubBinder::new(Arc::new(settings.clone()), resolver, audit);
         let identity = WorkerIdentity {
             id: id.as_bytes().to_vec(),
             version,

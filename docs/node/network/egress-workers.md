@@ -92,6 +92,10 @@ these as its own even in quotes, and a node with such a path is refused at its s
 On an `Admit`, the owning worker checks the hub descriptor's device and inode, resolves the policy digest,
 and binds a TCP listener and a UDP socket in the hub at each listener address of the generation's port
 (four sockets for dual stack), each marked with `SO_MARK` before `bind`. One slot serves one admission.
+A thread kept for the hub makes the sockets, so no flow waits for an admission that opens. The management loop goes on
+meanwhile: it beats and answers questions, and the messages that change an admission wait in their order behind the one that opens.
+An address is not shared (`SO_REUSEADDR` is not set for UDP, and does not share a TCP listener): the bind waits at most 1 s for the
+end of an earlier admission of the worker at the same address, and is refused where a socket still holds it.
 A listener's backlog is 4,096: a handshake past it loses its end, and its connection tracking entry stays for days.
 The worker reads no link: the `Admit` carries the TAP's counters as the control process read them, and the
 worker keeps them as the admission's usage baseline ([Usage](#usage)).
@@ -160,7 +164,7 @@ retirement, or a live update that denies the flow) waits for nobody, so a confir
 kernel's queues too.
 
 **UDP.** Each datagram is received with its kernel-supplied original destination (missing or truncated
-metadata is refused). Sessions use a two-packet mailbox, connected upstream sockets, payload buffers allocated
+metadata is refused). Sessions use a mailbox of two datagrams (one, where it is larger than 16 KiB), connected upstream sockets, payload buffers allocated
 after readiness, and an idle timeout. ICMP errors read from an upstream socket's error queue go back to the
 translated guest tuple; a PMTU error keeps the mapping. QUIC domain inspection and HTTP/3 termination are not
 built: QUIC is judged by address.
@@ -384,9 +388,10 @@ connection does: a runtime that turns no more is restarted, and a control proces
 | Wait of a new flow for the end of a live update | `connect_timeout_ms` |
 | DNS over TCP | A message of 12 to 4,096 bytes, all of it within 5 s of its length; a connection without a query ends after 10 s, and holds no buffer while it waits |
 
-A worker uses a current-thread runtime and at most six blocking threads (two, plus four for reads of an export
-image); logging and audit have bounded queues of their own; it reserves no core. Its unit restarts always after 200 ms,
-with a 20 s watchdog, 20 s to start, 10 s to stop, `LimitNOFILE` 1,048,576 and `TasksMax` 32, twice the threads it starts. **The buffer budget's
+A worker uses a current-thread runtime, at most six blocking threads (two, plus four for reads of an export
+image) and at most four that make its sockets in the hub, which end 10 s after the last one; logging and audit have a thread and a
+bounded queue each; it reserves no core. Its unit restarts always after 200 ms,
+with a 20 s watchdog, 20 s to start, 10 s to stop, `LimitNOFILE` 1,048,576 and `TasksMax` 32, more than twice the 13 threads it can have. **The buffer budget's
 measured cost** (M-63): bulk throughput with 50 guests about four times below kernel autotuning, and one flow at a
 100 ms round trip about 0.15 MiB/s, because explicit socket buffer options disable TCP autotuning; it is the price of
 bounding a flow's memory, and a reversal candidate where long paths matter.
@@ -484,7 +489,7 @@ the extension `metrics` (`management.metrics`).
 | HTTP/1 server and client | hyper's http1 settings but for the buffer of 32 KiB and the 60 s for a head. No limit on the time to an answer: a request waits as long as its guest and its server do |
 | Opaque and TLS relay | No idle timeout |
 | Relay | A read of less than 4 KiB is written on at once, with no buffer that the flow keeps. After a longer one the direction splices socket → its own pipe → socket, `SPLICE_F_NONBLOCK`, at most 64 KiB a call; the pipe is the kernel's default, `O_NONBLOCK` and close-on-exec, and is empty before the next read. Past the kernel's soft limit of pipe pages for the workers' account (`fs.pipe-user-pages-soft`, 64 MiB) a new pipe has two pages, and a worker that gets none copies. A byte of urgent data is stepped over. EOF shuts down the other side's write half. **The task yields after every 256 KiB moved** |
-| UDP with a full mailbox | The datagram is dropped and counted with the decision `capacity` |
+| UDP with a full mailbox | The datagram is dropped and counted with the decision `capacity`; so is one of more than 16 KiB while another waits |
 | UDP sessions | A sweep every 1 s drops closed sessions. A session takes a flow place for its life |
 | UDP reply path | An unconnected transparent socket in the hub, bound to the guest's original destination with `SO_REUSEADDR` and the admission mark. An ICMP error is re-sent from a raw `IP_TRANSPARENT` ICMP or ICMPv6 socket bound to the destination address |
 | A policy preparation that timed out | Retryable after 1 s |

@@ -5,8 +5,11 @@ use super::*;
 #[tokio::test]
 async fn interception_is_refused_as_unsupported_off_linux() {
     let file: OwnedFd = tempfile::tempfile().unwrap().into();
-    let refused = bind_in_hub(file, &["127.0.0.1:0".parse().unwrap()], 1).unwrap_err();
-    assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
+    let entered = enter(&file).unwrap_err();
+    let bound = listeners(&["127.0.0.1:0".parse().unwrap()], 1).unwrap_err();
+    for refused in [entered, bound] {
+        assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
+    }
     let refused = MarkedUpstream
         .connect("127.0.0.1:9".parse().unwrap(), Dial::alone(1))
         .await

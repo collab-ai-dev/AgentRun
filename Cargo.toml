@@ -49,6 +49,7 @@ agentrun-capability = { path = "crates/common/capability" }
 agentrun-tls = { path = "crates/common/tls" }
 agentrun-relay = { path = "crates/common/relay" }
 agentrun-singleflight = { path = "crates/common/singleflight" }
+agentrun-kept-threads = { path = "crates/common/kept-threads" }
 agentrun-origin = { path = "crates/common/origin" }
 agentrun-vmm-ir = { path = "crates/vmm/ir" }
 agentrun-vmm-driver = { path = "crates/vmm/driver" }
