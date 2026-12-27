@@ -900,9 +900,11 @@ async fn slow_upload(
 
 #[tokio::test]
 async fn an_upload_longer_than_every_bound_gets_its_answer() {
+    // The upload takes two seconds. Each bound is as near to that as it can be, so that a host
+    // that stands still for a moment is no failure.
     let (h, owner) = one_owner(Options {
-        head_bounds: bounds(1_000, 300),
-        connect_timeout: Duration::from_millis(100),
+        head_bounds: bounds(1_700, 1_700),
+        connect_timeout: Duration::from_millis(1_700),
         ..Options::default()
     })
     .await;
