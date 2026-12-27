@@ -276,7 +276,45 @@ async fn a_flow_that_never_stops_leaves_the_others_their_turn() {
     busy.relay.abort();
 }
 
-/// What a relayed byte and a relayed message cost, against the plain copy: read by a person.
+/// The worker's end of a connection that it `accepts` or opens, and the peer's: the worker's has the
+/// queues of a proxied connection from before the handshake, and segments are an Ethernet's. With
+/// queues set after it and the loopback's segments, longer than such a queue, the bulk did not end in
+/// three minutes, not even copied.
+#[cfg(target_os = "linux")]
+async fn proxied(accepts: bool) -> (TcpStream, TcpStream) {
+    let socket = |is_ours: bool| {
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None);
+        let socket = socket.unwrap();
+        socket.set_tcp_mss(1_460).unwrap();
+        if is_ours {
+            let bytes = crate::sys::SOCKET_BUFFER_BYTES;
+            socket.set_send_buffer_size(bytes).unwrap();
+            socket.set_recv_buffer_size(bytes).unwrap();
+        }
+        socket.set_nonblocking(true).unwrap();
+        socket
+    };
+    let (listens, connects) = (socket(accepts), socket(!accepts));
+    let any = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+    listens.bind(&any.into()).unwrap();
+    listens.listen(1).unwrap();
+    let listener = TcpListener::from_std(listens.into()).unwrap();
+    let connects = tokio::net::TcpSocket::from_std_stream(connects.into());
+    let address = listener.local_addr().unwrap();
+    let (connected, accepted) = tokio::join!(connects.connect(address), listener.accept());
+    let (connected, accepted) = (connected.unwrap(), accepted.unwrap().0);
+    connected.set_nodelay(true).unwrap();
+    accepted.set_nodelay(true).unwrap();
+    if accepts {
+        (accepted, connected)
+    } else {
+        (connected, accepted)
+    }
+}
+
+/// What a relayed byte and a relayed message cost, against the plain copy: read by a person. Pages
+/// move through a pipe on Linux alone.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "a measurement, not a check"]
 async fn the_cost_of_a_relayed_byte() {
@@ -294,13 +332,8 @@ async fn the_cost_of_a_relayed_byte() {
         for spliced in [false, true] {
             // The two ends run on a thread of their own, so this one's time is the relay's.
             let (ends, given) = std::sync::mpsc::channel();
-            let (guest, client) = pair().await;
-            let (upstream, server) = pair().await;
-            for socket in [&client, &upstream] {
-                use rustix::net::sockopt;
-                sockopt::set_socket_send_buffer_size(socket, 16 * 1024).unwrap();
-                sockopt::set_socket_recv_buffer_size(socket, 16 * 1024).unwrap();
-            }
+            let (client, guest) = proxied(true).await;
+            let (upstream, server) = proxied(false).await;
             ends.send((guest.into_std().unwrap(), server.into_std().unwrap()))
                 .unwrap();
             let peers = std::thread::spawn(move || {
