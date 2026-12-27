@@ -461,6 +461,31 @@ fn a_refused_open_fails_the_create_and_closes_its_admission() {
 }
 
 #[test]
+fn an_admission_the_store_refuses_leaves_no_place_taken() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let beside = |statements: &str| {
+        for shard in engine.store().shards() {
+            agentrun_node_store::testkit::run_beside(shard.path(), statements).unwrap();
+        }
+    };
+    beside(
+        "CREATE TRIGGER no_admission BEFORE INSERT ON native_admissions
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    );
+    engine
+        .create_with_options(node.boot_request(sandbox()), networked(DIGEST))
+        .unwrap_err();
+    assert!(node.network.places.lock().is_empty());
+    assert!(node.network.admitted.lock().is_empty());
+    beside("DROP TRIGGER no_admission;");
+    engine
+        .create_with_options(node.boot_request(sandbox()), networked(DIGEST))
+        .unwrap();
+    assert_eq!(node.network.places.lock().len(), 1);
+}
+
+#[test]
 fn a_refused_cut_stays_closing_until_the_next_close_finishes_it() {
     let node = FakeNode::new();
     let id = sandbox();

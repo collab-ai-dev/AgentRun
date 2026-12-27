@@ -22,8 +22,9 @@ use crate::native::{PolicySource, ResolvedPolicy};
 
 const DIGEST: &str = "sha256:aa";
 
+/// Counts the units stopped.
 #[derive(Debug, Default)]
-struct Launched;
+struct Launched(std::sync::atomic::AtomicUsize);
 
 impl WorkerLauncher for Launched {
     fn unit_of(&self, id: &Uuid) -> String {
@@ -35,6 +36,7 @@ impl WorkerLauncher for Launched {
     }
 
     fn stop(&self, _unit: &str) -> Result<(), BoxError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 }
@@ -163,6 +165,7 @@ fn wait(what: &str, mut done: impl FnMut() -> bool) {
 struct Setup {
     _dir: tempfile::TempDir,
     run_dir: std::path::PathBuf,
+    launched: Arc<Launched>,
     supervisor: Arc<EgressSupervisor>,
     group: Uuid,
     plane: Arc<NetPlane>,
@@ -176,6 +179,7 @@ fn setup() -> Setup {
         .tempdir_in("/tmp")
         .unwrap();
     let run_dir = dir.path().join("run");
+    let launched = Arc::new(Launched::default());
     let supervisor = Arc::new(EgressSupervisor::new(
         dir.path().join("workers"),
         SupervisorSettings {
@@ -183,7 +187,7 @@ fn setup() -> Setup {
             max_processes: 4,
             spare_groups: 1,
         },
-        Arc::new(Launched),
+        Arc::clone(&launched) as _,
     ));
     supervisor.offer_version(WorkerVersion {
         version: "ab".repeat(32),
@@ -206,6 +210,7 @@ fn setup() -> Setup {
     Setup {
         _dir: dir,
         run_dir,
+        launched,
         supervisor,
         group,
         plane,
@@ -527,6 +532,55 @@ fn a_retirement_no_group_holds_is_confirmed_at_once_and_an_unplaced_admission_is
     assert_eq!(setup.supervisor.executions_of(&setup.group).len(), 1);
 }
 
+/// The execution of [`admission`].
+fn execution() -> ExecutionKey {
+    ExecutionKey {
+        epoch: 4,
+        sandbox: sandbox(),
+        generation: 2,
+    }
+}
+
+#[test]
+fn an_execution_keeps_its_place_until_the_last_of_its_admissions_is_retired() {
+    let setup = setup();
+    let held = || setup.supervisor.executions_of(&setup.group);
+    let (first, second) = ((4, 0x8000_0001), (4, 0x8000_0002));
+    setup.feeds.assign(first, execution()).unwrap();
+    // Closed and opened again in one run: two admissions and one place.
+    setup.plane.admit(&admission(0x8000_0001)).unwrap();
+    setup.plane.retire(sandbox(), 4, 0x8000_0001).unwrap();
+    setup.feeds.assign(second, execution()).unwrap();
+    setup.plane.admit(&admission(0x8000_0002)).unwrap();
+    assert_eq!(held(), vec![execution()]);
+    setup.feeds.confirm(first);
+    assert_eq!(held(), vec![execution()], "its other admission is served");
+
+    // Its group closes to new executions meanwhile: it stops with the last admission alone.
+    setup.supervisor.mark_unhealthy(&setup.group);
+    let stopped = || setup.launched.0.load(std::sync::atomic::Ordering::SeqCst);
+    setup.plane.retire(sandbox(), 4, 0x8000_0002).unwrap();
+    assert_eq!((held().len(), stopped()), (1, 0), "retiring, not retired");
+    setup.feeds.confirm(second);
+    assert_eq!((held().len(), stopped()), (0, 1));
+}
+
+#[test]
+fn an_admission_that_is_not_opened_gives_its_place_back() {
+    let setup = setup();
+    let held = || setup.supervisor.executions_of(&setup.group).len();
+    for mark in 0x8000_0001..0x8000_0009 {
+        setup.feeds.assign((4, mark), execution()).unwrap();
+        setup.feeds.unassign((4, mark));
+        assert_eq!(held(), 0);
+    }
+    // Another admission of the execution keeps the place.
+    setup.feeds.assign((4, 0x8000_0010), execution()).unwrap();
+    setup.feeds.assign((4, 0x8000_0011), execution()).unwrap();
+    setup.feeds.unassign((4, 0x8000_0011));
+    assert_eq!((held(), setup.feeds.counts()), (1, (1, 0)));
+}
+
 #[test]
 fn with_no_place_left_an_assignment_is_refused() {
     let setup = setup();
@@ -802,7 +856,7 @@ fn process(dir: &Path, recover: bool) -> Process {
             max_processes: 4,
             spare_groups: 2,
         },
-        Arc::new(Launched),
+        Arc::new(Launched::default()),
     ));
     if recover {
         assert_eq!(supervisor.recover(), 2);

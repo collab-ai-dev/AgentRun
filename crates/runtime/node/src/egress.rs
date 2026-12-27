@@ -306,25 +306,32 @@ impl EgressSupervisor {
         Ok(chosen)
     }
 
-    /// The worker answered the retirement of `execution`: its place is free. A closed group
-    /// with no execution left is stopped.
+    /// The worker answered the retirement of `execution`'s last admission: its place is free. A
+    /// closed group with no execution left is stopped.
     pub fn release(&self, execution: &ExecutionKey) {
-        let stop = {
-            let mut state = self.state.lock();
-            let Some(id) = state.assigned.remove(execution) else {
-                return;
-            };
-            let Some(group) = state.groups.get_mut(&id) else {
-                return;
-            };
-            group.executions.retain(|held| held != execution);
-            (group.state == GroupState::Closed && group.executions.is_empty())
-                .then(|| state.groups.remove(&id))
-                .flatten()
-        };
-        if let Some(group) = stop {
-            self.retire(&group.record);
+        if let Some(group) = self.vacate(execution) {
+            self.stop(&group);
         }
+    }
+
+    /// Frees the place of `execution` in memory alone, and answers the group that is owed a
+    /// stop for it: a closed one with no execution left, which the supervisor holds no more.
+    /// The caller stops it ([`EgressSupervisor::stop`]) once it holds no lock.
+    #[must_use = "the group answered is owed a stop"]
+    pub fn vacate(&self, execution: &ExecutionKey) -> Option<WorkerGroup> {
+        let mut state = self.state.lock();
+        let id = state.assigned.remove(execution)?;
+        let group = state.groups.get_mut(&id)?;
+        group.executions.retain(|held| held != execution);
+        if group.state != GroupState::Closed || !group.executions.is_empty() {
+            return None;
+        }
+        state.groups.remove(&id).map(|group| group.record)
+    }
+
+    /// Stops the unit of a group [`EgressSupervisor::vacate`] answered, and removes its record.
+    pub fn stop(&self, group: &WorkerGroup) {
+        self.retire(group);
     }
 
     /// Stops every closed group that holds no execution: after a restart, once each execution

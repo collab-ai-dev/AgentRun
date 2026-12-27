@@ -26,6 +26,8 @@ enum Behavior {
     Http,
     /// Answers one request in HTTP/1.0 and ends the connection.
     Http10,
+    /// Answers a request with a body that never ends, and reads nothing after its head.
+    StopsReading,
     /// Answers no connect.
     Silent,
 }
@@ -35,6 +37,8 @@ struct FakeUpstream {
     connects: Mutex<Vec<(SocketAddr, u32)>>,
     /// The connects under way.
     dialing: AtomicUsize,
+    /// The connections of a server that stopped reading which the worker still holds.
+    stalled: Arc<AtomicUsize>,
 }
 
 /// Counts a connect while its future lives.
@@ -63,6 +67,7 @@ impl Upstream for FakeUpstream {
         }
         let (ours, mut theirs) = duplex(64 * 1024);
         let behavior = self.behavior;
+        let stalled = Arc::clone(&self.stalled);
         tokio::spawn(async move {
             match behavior {
                 Behavior::Echo | Behavior::SpeaksFirst => {
@@ -108,6 +113,18 @@ impl Upstream for FakeUpstream {
                         .write_all(b"HTTP/1.0 200 OK\r\nserver: old\r\n\r\nof 1.0")
                         .await
                         .unwrap();
+                }
+                Behavior::StopsReading => {
+                    stalled.fetch_add(1, Ordering::SeqCst);
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(theirs.read_u8().await.unwrap());
+                    }
+                    let _ = theirs
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1000000000\r\n\r\n")
+                        .await;
+                    while theirs.write_all(&[b'x'; 1_024]).await.is_ok() {}
+                    stalled.fetch_sub(1, Ordering::SeqCst);
                 }
                 Behavior::Silent => {}
             }
@@ -171,6 +188,7 @@ fn flow_context(
             behavior,
             connects: Mutex::new(Vec::new()),
             dialing: AtomicUsize::new(0),
+            stalled: Arc::new(AtomicUsize::new(0)),
         }),
         dns: Arc::new(FakeDns {
             asked: AtomicUsize::new(0),
@@ -337,6 +355,45 @@ async fn an_inspected_http_connection_holds_two_places_while_it_is_open() {
     );
     assert!(received.is_empty());
     assert_eq!(flows.taken(), 0);
+}
+
+/// A server that takes no more of an upload keeps nothing of a flow whose guest is gone.
+#[tokio::test]
+async fn the_upstream_connection_of_an_http_flow_ends_with_its_guest() {
+    let context = flow_context(policy(POLICY), Behavior::StopsReading, "192.0.2.10:80", 2);
+    let flows = Arc::clone(&context.admission.budget.flows);
+    let stalled = Arc::clone(&context.upstream.stalled);
+    let (client, guest) = duplex(4096);
+    let flow = tokio::spawn(context.serve_tcp(client, None));
+    let (mut reads, mut writes) = tokio::io::split(guest);
+    writes
+        .write_all(b"POST /x HTTP/1.1\r\nHost: allowed.test\r\nContent-Length: 1000000000\r\n\r\n")
+        .await
+        .unwrap();
+    // It uploads until nothing takes more.
+    let mut blocked = false;
+    for _ in 0..4_096 {
+        let part = writes.write_all(&[b'u'; 1_024]);
+        if tokio::time::timeout(Duration::from_millis(200), part)
+            .await
+            .is_err()
+        {
+            blocked = true;
+            break;
+        }
+    }
+    assert!(blocked);
+    assert_eq!(reads.read_u8().await.unwrap(), b'H');
+    assert_eq!(stalled.load(Ordering::SeqCst), 1);
+    drop((reads, writes));
+    assert_eq!(flow.await.unwrap(), FlowEnd::Http);
+    assert_eq!(flows.taken(), 0);
+    let mut waits = 0;
+    while stalled.load(Ordering::SeqCst) > 0 {
+        assert!(waits < 200, "the worker holds the upstream connection");
+        waits += 1;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test]

@@ -28,8 +28,10 @@ taken back has one, its start prepares one group of the candidate, which makes i
 the other spares to the background; a start whose first group does not start is refused
 ([node/control-process.md](../control-process.md#start-order), step 17).
 
-- An execution's place is released when its worker answers the retirement, by the link that reads the
-answer; no periodic pass holds places.
+- An execution's place is released when its worker answers the retirement of its last admission, by the link
+that reads the answer; no periodic pass holds places. An admission that closed and opened again in one run
+leaves two for a while, and one place. A place taken for an admission that was then not recorded goes back
+at once, since nothing retires it.
 
 - The supervisor checks the installed executable in the background, retains each executable once by
 digest, and snapshots the worker's settings and address-denial files; a **version** is the executable,
@@ -80,6 +82,7 @@ normalized `Host` is regenerated and an origin-form target forwarded; `Connectio
 framing fields or `Upgrade`; hop-by-hop headers go in both directions; request trailers are discarded;
 conflicting `Content-Length` values are refused. The version and the end of the upstream's connection are
 that hop's own: the guest's connection takes the next request, on a new upstream connection where the first ended.
+An upstream connection ends with the guest's, also where its server has stopped reading.
 The worker answers a request that it does not forward itself, the body naming the reason: `400` for one it
 refuses, `403` for one that the policy denies, `502` where the upstream takes no connection or fails.
 

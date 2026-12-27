@@ -266,6 +266,10 @@ pub trait NetworkPlane: Send + Sync {
         Ok(())
     }
 
+    /// Gives back the place [`NetworkPlane::assign`] took for an admission that was not
+    /// recorded, and so never opens.
+    fn unassign(&self, _admission: &EgressAdmission) {}
+
     /// Whether this plane carries a live policy update: a node whose admissions no egress
     /// worker serves refuses one before any side effect.
     fn transfers_policy(&self) -> bool {

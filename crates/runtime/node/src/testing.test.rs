@@ -2844,6 +2844,8 @@ pub struct FakeNetwork {
     pub retired: Mutex<Vec<(u64, u32)>>,
     /// The admissions served now, by epoch and mark.
     pub open: Mutex<BTreeMap<(u64, u32), crate::subsystems::EgressAdmission>>,
+    /// The admissions that hold a place of a worker, by epoch and mark.
+    pub places: Mutex<std::collections::BTreeSet<(u64, u32)>>,
     /// The sandboxes whose data plane is held.
     pub held: Mutex<std::collections::BTreeSet<SandboxId>>,
     /// Whether the plane carries live policy updates.
@@ -3133,6 +3135,17 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
         })
     }
 
+    fn assign(&self, admission: &crate::subsystems::EgressAdmission) -> Result<(), String> {
+        self.places.lock().insert((admission.epoch, admission.mark));
+        Ok(())
+    }
+
+    fn unassign(&self, admission: &crate::subsystems::EgressAdmission) {
+        self.places
+            .lock()
+            .remove(&(admission.epoch, admission.mark));
+    }
+
     fn retire(&self, _sandbox: SandboxId, epoch: u64, mark: u32) -> Result<(), BoxError> {
         if self.refuse_cut.load(Ordering::SeqCst) {
             return Err(BoxError::new(crate::error::EngineError::invalid(
@@ -3140,6 +3153,7 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
             )));
         }
         self.retired.lock().push((epoch, mark));
+        self.places.lock().remove(&(epoch, mark));
         self.open.lock().remove(&(epoch, mark));
         self.gates.lock().remove(&(epoch, mark));
         Ok(())

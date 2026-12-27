@@ -657,6 +657,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         };
         let state = Arc::new(tokio::sync::Mutex::new(HttpUpstream::<U> {
             sender: None,
+            driver: None,
             stream: upstream,
         }));
         let service = hyper::service::service_fn(move |request: Request<Incoming>| {
@@ -751,6 +752,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         };
         if !ready {
             upstream.sender = None;
+            upstream.driver = None;
             let stream = match upstream.stream.take() {
                 Some(stream) => stream,
                 None => {
@@ -768,7 +770,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
                 .handshake(TokioIo::new(stream));
             match connecting.await {
                 Ok((sender, connection)) => {
-                    tokio::spawn(connection);
+                    upstream.driver = Some(AbortOnDropHandle::new(tokio::spawn(connection)));
                     upstream.sender = Some(sender);
                 }
                 Err(_) => return answer(http::StatusCode::BAD_GATEWAY, "upstream_unreachable"),
@@ -944,8 +946,13 @@ impl<B: hyper::body::Body<Data = Bytes> + Unpin> hyper::body::Body for DataOnly<
     }
 }
 
+/// The upstream side of an inspected HTTP connection.
 struct HttpUpstream<U: Upstream> {
     sender: Option<hyper::client::conn::http1::SendRequest<BoxBody<Bytes, hyper::Error>>>,
+    /// The task that carries the connection of `sender`. It ends with the guest's connection,
+    /// whatever the upstream does: a server that stops reading would keep it, its socket and
+    /// its buffers, while the flow's places are free again.
+    driver: Option<AbortOnDropHandle<Result<(), hyper::Error>>>,
     stream: Option<U::Stream>,
 }
 

@@ -121,6 +121,9 @@ than the larger of the high watermark and 64 wait. A row that pauses releases it
 the run's VM is held stopped for a handoff
 ([lifecycle/migration.md](../../lifecycle/migration.md#5-the-stop-and-hold-before-commit)): its VMM does not exit, so the slot
 would be destroyed under a guest that may run on. That run keeps its slot until its VM runs again or ends.
+**A release names its run**: a resume may claim before the release of the paused run is looked at, and that
+claim gives the earlier slot back itself. The late release then changes nothing of the new run, neither its
+slot nor its binding.
 
 7. A refill worker **recycles** a ready slot into a stock below its high watermark, and destroys it
 otherwise.

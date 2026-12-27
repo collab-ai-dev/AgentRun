@@ -519,6 +519,7 @@ pub(crate) fn open_admission<D: Driver + 'static>(
             location: snafu::location!(),
         });
     }
+    // Nothing retires an admission that was not recorded, so its place goes back here.
     write_admission(
         core,
         operation,
@@ -527,7 +528,8 @@ pub(crate) fn open_admission<D: Driver + 'static>(
         mark,
         AdmissionPhase::Open,
         &record,
-    )?;
+    )
+    .inspect_err(|_| core.network.unassign(&admission))?;
     // The queueing never fails: an error is the kernel's refusal of the binding or the gates,
     // and the admission does not stand. A create ends its run; a take destroys its stock.
     if let Err(error) = core.network.admit(&admission) {

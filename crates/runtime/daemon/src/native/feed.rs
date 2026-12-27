@@ -14,9 +14,10 @@
 //!   group, and the admissions are stated to the worker as held until recovery has restated
 //!   the node's own ([`EgressFeeds::settle`]); only then is what a worker serves beyond them
 //!   retired.
-//! - A worker's `Retired` frees the execution's place, tells the slot stock the admission is
-//!   gone, and ends the plane's retirement. A `Retire` for an admission no group holds is
-//!   retired at once.
+//! - A worker's `Retired` tells the slot stock the admission is gone and ends the plane's
+//!   retirement. It frees the execution's place where the execution has no other admission: one
+//!   that closed and opened again in a run has two for a while, and one place. A `Retire` for
+//!   an admission no group holds is retired at once.
 //!
 //! - An `Admit` that carries an export table is preceded by an `ExportImage` for each image it
 //!   names, the image's file attached read-only; an export call's `ExportAdd` likewise, and it
@@ -48,7 +49,7 @@ use std::time::Instant;
 
 use agentrun_error::BoxError;
 use agentrun_identity::{SandboxId, Uuid};
-use agentrun_node::egress::{AssignRefusal, EgressSupervisor, ExecutionKey};
+use agentrun_node::egress::{AssignRefusal, EgressSupervisor, ExecutionKey, WorkerGroup};
 use agentrun_node::subsystems::{NetLink, NetPlane};
 use agentrun_node_channel::net::v1 as wire;
 use agentrun_node_channel::{ContractVersion, FRAME_HEADER_BYTES, encode_frame, frame_length};
@@ -531,19 +532,12 @@ impl EgressFeeds {
         let Some(supervisor) = self.supervisor.get() else {
             return 0;
         };
-        let (left, free) = {
+        let (left, stops) = {
             let mut state = self.state.lock();
             let left: Vec<Placed> = state.adopted.drain().map(|(_, placed)| placed).collect();
-            let free: Vec<ExecutionKey> = left
+            let stops: Vec<WorkerGroup> = left
                 .iter()
-                .filter(|gone| {
-                    !state
-                        .placed
-                        .values()
-                        .chain(state.retiring.values())
-                        .any(|held| held.execution == gone.execution)
-                })
-                .map(|gone| gone.execution)
+                .filter_map(|gone| self.vacated(&state, &gone.execution))
                 .collect();
             let groups: AHashSet<Uuid> = left.iter().map(|gone| gone.group).collect();
             for group in groups {
@@ -553,12 +547,12 @@ impl EgressFeeds {
                     Self::queue(feed, vec![frame]);
                 }
             }
-            (left.len(), free)
+            (left.len(), stops)
         };
         // Outside the feeds' lock: an older group's last place stops its worker, and so does
         // an older group that serves nothing.
-        for execution in free {
-            supervisor.release(&execution);
+        for group in &stops {
+            supervisor.stop(group);
         }
         supervisor.stop_idle();
         if left > 0 {
@@ -594,9 +588,40 @@ impl EgressFeeds {
             .map_err(|error| std::io::Error::other(error.to_string()))
     }
 
-    /// Places `execution` in a prepared group of the active version, in memory alone; the
-    /// refusal says why none has a place.
+    /// Places `execution` in a prepared group of the active version for its admission `key`, in
+    /// memory alone; the refusal says why none has a place.
     pub fn assign(&self, key: Key, execution: ExecutionKey) -> Result<Uuid, String> {
+        self.place(&mut self.state.lock(), key, execution)
+    }
+
+    /// The admission `key` [`EgressFeeds::assign`] placed is not opened after all: its place is
+    /// free again where no other admission of the execution holds it.
+    pub fn unassign(&self, key: Key) {
+        let stop = {
+            let mut state = self.state.lock();
+            let gone = state.placed.remove(&key);
+            gone.and_then(|gone| self.vacated(&state, &gone.execution))
+        };
+        self.stop(stop);
+    }
+
+    /// The group that holds the place of `key`'s execution: the one that has it, or one with
+    /// room. The supervisor is asked under the feeds' lock, so that no confirmation frees the
+    /// place of the execution between the two.
+    fn place(
+        &self,
+        state: &mut FeedState,
+        key: Key,
+        execution: ExecutionKey,
+    ) -> Result<Uuid, String> {
+        if let Some(placed) = state.placed.get(&key) {
+            return Ok(placed.group);
+        }
+        // An admission its worker served across the restart: it is the node's again.
+        if let Some(placed) = state.adopted.remove(&key) {
+            state.placed.insert(key, placed);
+            return Ok(placed.group);
+        }
         let Some(supervisor) = self.supervisor.get() else {
             return Err("the egress worker supervisor is not running yet".to_owned());
         };
@@ -606,11 +631,30 @@ impl EgressFeeds {
                 AssignRefusal::NoPlace => "no prepared egress worker group has a place".to_owned(),
                 AssignRefusal::NoVersion => "no egress worker version is active".to_owned(),
             })?;
-        self.state
-            .lock()
-            .placed
-            .insert(key, Placed { execution, group });
+        state.placed.insert(key, Placed { execution, group });
         Ok(group)
+    }
+
+    /// Frees the place of `execution` where no admission of it is left, served or retiring: an
+    /// execution whose admission closed and opened again has two, and one place. Answers the
+    /// group that is owed a stop.
+    fn vacated(&self, state: &FeedState, execution: &ExecutionKey) -> Option<WorkerGroup> {
+        let held = [&state.placed, &state.adopted, &state.retiring]
+            .into_iter()
+            .flat_map(|admissions| admissions.values())
+            .any(|placed| placed.execution == *execution);
+        if held {
+            return None;
+        }
+        self.supervisor.get()?.vacate(execution)
+    }
+
+    /// Stops the group a vacated place owed a stop, outside the feeds' lock: it waits for the
+    /// service manager.
+    fn stop(&self, group: Option<WorkerGroup>) {
+        if let (Some(group), Some(supervisor)) = (group, self.supervisor.get()) {
+            supervisor.stop(&group);
+        }
     }
 
     /// The admissions placed and the ones retiring.
@@ -704,51 +748,23 @@ impl EgressFeeds {
             sandbox,
             generation: identity.generation,
         };
-        let placed = {
-            let mut state = self.state.lock();
-            state.answers.remove(&key);
-            match state.placed.get(&key).copied() {
-                Some(placed) => Some(placed),
-                // An admission its worker served across the restart: it is the node's again.
-                None => state.adopted.remove(&key).inspect(|placed| {
-                    state.placed.insert(key, *placed);
-                }),
-            }
-        };
-        let group = match placed {
-            Some(placed) => placed.group,
-            None => {
-                let known = self
-                    .supervisor
-                    .get()
-                    .and_then(|supervisor| supervisor.group_of(&execution));
-                match known {
-                    Some(group) => {
-                        self.state
-                            .lock()
-                            .placed
-                            .insert(key, Placed { execution, group });
-                        group
-                    }
-                    None => match self.assign(key, execution) {
-                        Ok(group) => group,
-                        Err(reason) => {
-                            tracing::warn!(%sandbox, mark = key.1, %reason, "an admission has no egress worker: it is not served");
-                            self.state.lock().answers.insert(
-                                key,
-                                Answer {
-                                    connection: None,
-                                    outcome: Err(reason),
-                                },
-                            );
-                            self.answered.notify_all();
-                            return;
-                        }
-                    },
-                }
-            }
-        };
         let mut state = self.state.lock();
+        state.answers.remove(&key);
+        let group = match self.place(&mut state, key, execution) {
+            Ok(group) => group,
+            Err(reason) => {
+                tracing::warn!(%sandbox, mark = key.1, %reason, "an admission has no egress worker: it is not served");
+                state.answers.insert(
+                    key,
+                    Answer {
+                        connection: None,
+                        outcome: Err(reason),
+                    },
+                );
+                self.answered.notify_all();
+                return;
+            }
+        };
         let feed = self.feed(&mut state, group);
         if feed.live().is_some() {
             let frames = self.admit_frames(feed, admit);
@@ -793,13 +809,15 @@ impl EgressFeeds {
         }
     }
 
-    /// A worker confirmed the admission `key` is retired: its execution's place is free, and
-    /// the plane and the slot stock are told.
+    /// A worker confirmed the admission `key` is retired: its execution's place is free where
+    /// it was the execution's last, and the plane and the slot stock are told.
     pub fn confirm(&self, key: Key) {
-        let placed = self.state.lock().retiring.remove(&key);
-        if let (Some(placed), Some(supervisor)) = (placed, self.supervisor.get()) {
-            supervisor.release(&placed.execution);
-        }
+        let stop = {
+            let mut state = self.state.lock();
+            let gone = state.retiring.remove(&key);
+            gone.and_then(|gone| self.vacated(&state, &gone.execution))
+        };
+        self.stop(stop);
         self.plane.retired(&wire_key(key));
         (self.on_retired)(key);
     }
