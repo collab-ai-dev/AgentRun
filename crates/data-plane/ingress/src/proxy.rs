@@ -11,7 +11,8 @@
 //!    every cookie (and `X-Access-Token` on the SDK origin).
 //! 7. Send the request to the next owner candidate's `/internal/v1/ingress/{id}/{port}/{path}`; a
 //!    marked `not_here` or a connection that never opened passes to the next, up to three, while
-//!    none of the body went. Once any of it went, the request is never sent again.
+//!    the body is whole: nothing of it went, or what went is small and still held. A request that an
+//!    owner may have acted on is never sent again.
 //! 8. Any other answer, a guest's own 421 included, goes to the client; a `101` is bridged byte for
 //!    byte.
 //!
@@ -62,7 +63,7 @@ use crate::error::{ConnectionLimitSnafu, RequestError, SdkPortSnafu, TicketSnafu
 use crate::headers::{strip_client, strip_hop_by_hop};
 use crate::metrics::{
     AnswerCode, CutSide, EVENTS, ForwardOutcome, IngressEvent, METRICS, REQUESTS, RequestPhase,
-    count_cut,
+    SdkOutcome, count_cut,
 };
 use crate::owner_client::{OwnerClients, Sent};
 use crate::owners::{Attempts, Candidate, ControlPlane, MAX_CANDIDATES, OwnerLookup};
@@ -390,6 +391,9 @@ impl<C: ControlPlane> PublicIngress<C> {
         let took = started.elapsed();
         let mut response = match served {
             Ok(response) => {
+                if to_sdk {
+                    METRICS.sdk_calls_total.with(SdkOutcome::PassedOn).inc();
+                }
                 self.log.answered(&line, native_status(&response), took);
                 response
             }
@@ -397,6 +401,7 @@ impl<C: ControlPlane> PublicIngress<C> {
                 let code = AnswerCode::from(error.data_plane_code());
                 METRICS.refusals_total.with(code).inc();
                 let answer = if to_sdk {
+                    METRICS.sdk_calls_total.with(code.into()).inc();
                     error.refused().answer(line.port(), request_id)
                 } else {
                     error.answer(request_id)
@@ -718,15 +723,18 @@ impl<C: ControlPlane> PublicIngress<C> {
             }
             let request = self.owner_request(&origin, &forward)?;
             let sent = self.send(&origin, &forward, request).await;
-            if matches!(sent, Ok(Sent::Answered(_))) {
+            if let Ok(Sent::Answered(response)) = &sent {
                 self.owners.peers().answered(&origin);
+                if !is_not_here(response) {
+                    forward.slot.settle();
+                }
             }
             match sent {
                 Ok(Sent::Answered(response)) if is_not_here(&response) => {
                     METRICS.forwards_total.with(ForwardOutcome::NotHere).inc();
                     self.owners.passed(&sandbox, &origin);
                     attempts.not_here(&origin);
-                    if forward.slot.was_sent() {
+                    if !forward.slot.is_whole() {
                         METRICS.body_resend_refused_total.inc();
                         // This request is not sent again. An owner found now serves the client's
                         // retry; a settled refusal spares it one.

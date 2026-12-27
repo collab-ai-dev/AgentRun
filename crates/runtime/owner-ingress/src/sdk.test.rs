@@ -10,6 +10,7 @@ use super::*;
 use crate::body::Body;
 use crate::config::IngressConfig;
 use crate::route::{Lifecycle, SdkRoute};
+use crate::sdk_calls::{SdkOutcome, SdkPart, SdkTime, Woke};
 use crate::service::tests::{
     FakeGuest, Harness, code_of, forwarded_request, harness, harness_with, no_session, state,
 };
@@ -297,6 +298,15 @@ fn resumed(h: &Harness, ask: &wire::Resume) {
 async fn a_call_wakes_a_sandbox_that_paused_with_its_route_closed() {
     let mut h = harness();
     state(&h, vec![paused(route(1, 3, None))]);
+    let counts = || {
+        [SdkOutcome::RefusedCall, SdkOutcome::Answered]
+            .map(|outcome| METRICS.sdk_calls_total.get(outcome))
+    };
+    let owner = SdkTime {
+        part: SdkPart::Owner,
+        woke: Woke::Yes,
+    };
+    let (before, timed) = (counts(), METRICS.sdk_call_seconds.count_of(owner));
 
     let (status, code, _) = code_of(call(&h, "/init", Method::POST).await.unwrap()).await;
     assert_eq!(
@@ -319,6 +329,10 @@ async fn a_call_wakes_a_sandbox_that_paused_with_its_route_closed() {
         *h.ingress.dial.reached.lock(),
         [("/files".to_owned(), "of the new run".to_owned())]
     );
+    // Other tests count too: a count only grows.
+    let after = counts();
+    assert!(after[0] >= before[0] + 2 && after[1] > before[1]);
+    assert!(METRICS.sdk_call_seconds.count_of(owner) > timed);
 }
 
 #[tokio::test(start_paused = true)]
@@ -396,8 +410,10 @@ async fn a_close_waits_for_no_client() {
     while h.ingress.dial.reached.lock().len() < 3 {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
+    let cuts = METRICS.sdk_cuts_total.value();
     apply(&h, route(1, 3, None));
     assert_eq!(next_close(&mut h).await, 3);
+    assert!(METRICS.sdk_cuts_total.value() >= cuts + 3);
     assert!(
         quiet.into_body().collect().await.is_err(),
         "not a clean end"

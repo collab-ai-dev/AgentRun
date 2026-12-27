@@ -299,11 +299,28 @@ impl FactPlane {
     /// Whether `node` may hold a sandbox of `tenant` that is not idle stock: its roster says so,
     /// or this replica has not read its roster yet. A lost stream leaves the last roster.
     pub fn may_hold(&self, node: &NodeEntry, tenant: &TenantId) -> bool {
+        self.may_hold_by(node, tenant, |_| true)
+    }
+
+    /// The same for who must miss nothing: a roster whose stream is lost says nothing of what came
+    /// since.
+    pub fn may_hold_now(&self, node: &NodeEntry, tenant: &TenantId) -> bool {
+        self.may_hold_by(node, tenant, |said| said.live)
+    }
+
+    fn may_hold_by(
+        &self,
+        node: &NodeEntry,
+        tenant: &TenantId,
+        trusts: impl FnOnce(&Said) -> bool,
+    ) -> bool {
         self.node(&node.node_id, &node.instance).is_none_or(|node| {
             let said = node.said.lock();
-            said.roster
-                .as_ref()
-                .is_none_or(|roster| roster.set.holds_beyond_stock(tenant))
+            !trusts(&said)
+                || said
+                    .roster
+                    .as_ref()
+                    .is_none_or(|roster| roster.set.holds_beyond_stock(tenant))
         })
     }
 

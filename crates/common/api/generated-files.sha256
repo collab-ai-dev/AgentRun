@@ -1,5 +1,5 @@
 a61eb692c17929a1d3810ef90f4a985d636aec28f4891cca701e16968104cce4  ../../../package-lock.json
-b830a92b3127d7834bfd8ffa372a78f60bb120c6e1d3289f465f23d7222d3400  ../../../specs/openapi/public.yaml
+32459bfccaa79246f65697e3219d7dc98f87e0a628a6313706c528f8263bbd52  ../../../specs/openapi/public.yaml
 eb29365f7d1f9233a876a9799b4c5f1e64b4907151fa9bdbb249782caaa46085  ../../../tools/codegen/lib/checks.mjs
 8c7bcdffdf2b9d7e766b4d9b3780b530538642d4f41efea8c9a86cb1c2a4a9fb  ../../../tools/codegen/lib/document.mjs
 c565ecbf7b93a3a1db75f36c9c5e187fcfed6e349f39e2f2af2446ff5b4995b8  ../../../tools/codegen/lib/generate.mjs

@@ -28,24 +28,15 @@ fn a_request_refuses_unknown_fields_at_every_depth() {
     assert!(refused::<NewSandbox>(&long).len() < 300);
 }
 
-/// The release is named by the gate that installs it and by each suite that runs against it.
+/// The release that the gate installs and the suite runs against is the one a refusal names.
 #[test]
-fn one_release_of_the_sdk_is_qualified_everywhere() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    for (file, prefix) in [
-        (
-            "crates/control-plane/e2b/conformance/run.py",
-            "QUALIFIED = ",
-        ),
-        ("scripts/verify.py", "E2B_SDK_VERSION = "),
-    ] {
-        let text = std::fs::read_to_string(root.join(file)).unwrap();
-        let named: Vec<&str> = text
-            .lines()
-            .filter_map(|line| line.strip_prefix(prefix))
-            .collect();
-        assert_eq!(named, [format!("{:?}", crate::QUALIFIED_SDK)], "{file}");
-    }
+fn the_qualified_release_is_the_pinned_one() {
+    let pins = include_str!("../conformance/requirements.txt");
+    let named = pins.lines().filter_map(|line| line.strip_prefix("e2b=="));
+    let named: Vec<_> = named
+        .filter_map(|pin| pin.split_whitespace().next())
+        .collect();
+    assert_eq!(named, [crate::QUALIFIED_SDK]);
 }
 
 #[test]

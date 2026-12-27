@@ -76,6 +76,7 @@ def case_commands_environment():
     sbx = target.create(envs={"FROM_CREATE": "created"})
     equal(run(sbx, 'echo "$FROM_CREATE"').stdout, "created\n", "a variable of the create")
     equal(run(sbx, 'echo "$FROM_RUN"', envs={"FROM_RUN": "a b"}).stdout, "a b\n", "a variable of the command")
+    equal(run(sbx, 'echo "$GOMAXPROCS"').stdout, "\n", "what the daemon itself was started with")
     over = run(sbx, 'echo "$FROM_CREATE"', envs={"FROM_CREATE": "command"})
     equal(over.stdout, "command\n", "a variable of both")
     equal(run(sbx, 'echo "$FROM_CREATE"').stdout, "created\n", "the next command")

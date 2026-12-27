@@ -75,15 +75,18 @@ have the guest mount the live mounts, then the toolkits; bind labels, lifecycle,
 from the take.
 
 6. Run the owed `after_restore` hook on every take of stock restored from a checkpoint, with or without a restart
-([lifecycle/create.md](../lifecycle/create.md#take)); an abort destroys the taken sandbox. With
-`restart_application`, record the configuration intent in the live row (no sync), apply the caller's environment to the
+([lifecycle/create.md](../lifecycle/create.md#take)); an abort destroys the taken sandbox. With an
+environment and no `restart_application`, record the configuration intent in the live row (no sync), then overlay the caller's
+variables on the map that the guest holds and hand the ready SDK daemon the whole map: what starts from then on sees them, and what runs
+already does not, as after a restore. The API server asks this only where a create without stock shows the same: a restore, or a boot of
+a template whose start has no command. With `restart_application`, record the configuration intent in the live row (no sync), apply the caller's environment to the
 guest and the SDK daemon over the start's own that booted stock was launched under (what a boot of the template gives
 the same create), and restart the fixed application with readiness. Recovery discards stock with an unfinished
 intent.
 
 7. Check the take's budget once more: a take that is ready after it is destroyed, because whoever asked has stopped
 looking for the sandbox. Commit `running` and the take's operation in one write. A repeated delivery must carry the same restart flag and
-environment, and returns the completed result without restarting again.
+environment, and returns the completed result without delivering or restarting again.
 
 Stock that a probe, a kill or an exit has claimed is not idle: a take passes it over. Where every idle stock of the key
 is held by a probe, the take answers `stock_held` (retryable at once), otherwise `no_warm`

@@ -14,23 +14,22 @@ use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, PathRejection, RawPathParamsRejection};
 use axum::extract::{DefaultBodyLimit, Extension, Path, RawPathParams, RawQuery, Request, State};
 use axum::http::header::{CONTENT_LENGTH, RETRY_AFTER};
-use axum::http::{HeaderName, HeaderValue, Method, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
 
 use crate::backend::{Caller, FacadeBackend, RateGroup, RateVerdict};
 use crate::config::{BODY_LIMIT, FacadeConfig};
+use crate::create::{AskedSize, DEFAULT_TIMEOUT_SECS_V2, of_v2};
 use crate::error::{
     FacadeError, InvalidSnafu, NotServedSnafu, RateLimitedSnafu, Result, TooLargeSnafu, invalid,
 };
 use crate::list::{check_metrics_query, parse_list_query};
-use crate::ops::{Connected, Facade};
+use crate::named::CreateKey;
+use crate::ops::{AskedResume, Connected, Facade};
 use crate::route::E2bRoute;
 use crate::wire::{self, models};
-
-/// The seconds a sandbox gets where a call of a later release of the SDK names none.
-const DEFAULT_TIMEOUT_SECS_V2: u64 = 300;
 
 /// The header of the next page's token.
 pub const NEXT_TOKEN_HEADER: &str = "x-next-token";
@@ -111,7 +110,8 @@ impl IntoResponse for FacadeError {
         }
         let status =
             StatusCode::from_u16(answer.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        let body = models::Error::new(u64::from(answer.status), answer.message);
+        let mut body = models::Error::new(u64::from(answer.status), answer.message);
+        body.error_code = Some(answer.error_code.to_owned());
         let mut response = (status, Json(body)).into_response();
         // For whoever counts the answers.
         if let Some(public) = self.status_code().public_answer(OperationKind::Other) {
@@ -300,7 +300,7 @@ async fn create<B: FacadeBackend>(
     respond(
         async {
             let body: models::NewSandbox = required(&facade, body)?;
-            let sandbox = facade.create(&caller, body).await?;
+            let sandbox = facade.create(&caller, body, AskedSize::default()).await?;
             Ok((StatusCode::CREATED, Json(sandbox)).into_response())
         }
         .await,
@@ -310,13 +310,17 @@ async fn create<B: FacadeBackend>(
 async fn create_v2<B: FacadeBackend>(
     State(facade): State<Arc<Facade<B>>>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     body: std::result::Result<Bytes, BytesRejection>,
 ) -> Response {
     respond(
         async {
-            let mut body: models::NewSandbox = required(&facade, body)?;
-            body.timeout.get_or_insert(DEFAULT_TIMEOUT_SECS_V2);
-            let sandbox = facade.create(&caller, body).await?;
+            let key = CreateKey::of(&headers)?;
+            let (body, size) = of_v2(required(&facade, body)?)?;
+            let sandbox = match key {
+                Some(key) => facade.create_named(&caller, key, body, size).await?,
+                None => facade.create(&caller, body, size).await?,
+            };
             Ok((StatusCode::CREATED, Json(sandbox)).into_response())
         }
         .await,
@@ -407,7 +411,8 @@ async fn connect<B: FacadeBackend>(
         async {
             let raw = sandbox_path(path)?;
             let body: models::ConnectSandbox = required(&facade, body)?;
-            let connected = facade.connect(&caller, &raw, body.timeout).await?;
+            let as_it_is = AskedResume::default();
+            let connected = (facade.connect(&caller, &raw, body.timeout, as_it_is)).await?;
             Ok(connected_answer(connected))
         }
         .await,
@@ -423,9 +428,18 @@ async fn connect_v2<B: FacadeBackend>(
     respond(
         async {
             let raw = sandbox_path(path)?;
-            let body: models::ConnectSandboxV2 = required(&facade, body)?;
+            let bytes = body_bytes(body)?;
+            let body: models::ConnectSandboxV2 = if bytes.is_empty() {
+                models::ConnectSandboxV2::new()
+            } else {
+                decode(&facade, &bytes)?
+            };
             let timeout = body.timeout.unwrap_or(DEFAULT_TIMEOUT_SECS_V2);
-            let connected = facade.connect(&caller, &raw, timeout).await?;
+            let asked = AskedResume {
+                memory: body.memory,
+                size: AskedSize::new(body.cpu_count, body.memory_mb)?,
+            };
+            let connected = facade.connect(&caller, &raw, timeout, asked).await?;
             Ok(connected_answer(connected))
         }
         .await,

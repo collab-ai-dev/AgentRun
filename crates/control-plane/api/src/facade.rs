@@ -20,7 +20,8 @@ use crate::auth::Auth;
 use crate::catalog::Catalog;
 use crate::clock::Clock;
 use crate::error::{ApiError, native};
-use crate::metrics::{FacadeStart, REPLICA_METRICS};
+use crate::list::Gaps;
+use crate::metrics::{ConnectWait, FacadeStart, REPLICA_METRICS};
 use crate::policy::TenantCaller;
 use crate::rate::InFlight;
 use crate::service::{ApiService, ListQuery, Paused};
@@ -120,20 +121,23 @@ impl FacadeBackend for FacadeService {
                 NativeError::code(PublicCode::Internal, "a template version is out of range")
             })?;
         let image = record.tools.as_ref().map(|t| &t.image);
+        let begin = self
+            .service
+            .creator()
+            .startup_of(
+                &self.caller(caller)?,
+                &record,
+                &restore(template.to_string()),
+            )
+            .map_err(other)?;
         Ok(ResolvedTemplate {
             version,
             artifact_id: record.artifact_id.clone(),
             envd: record.start.as_ref().and_then(|s| s.envd).unwrap_or(false),
             envd_version: image.and_then(|i| i.envd_version.clone()),
-            startup: self
-                .service
-                .creator()
-                .startup_of(
-                    &self.caller(caller)?,
-                    &record,
-                    &restore(template.to_string()),
-                )
-                .map_err(other)?,
+            startup: begin.startup,
+            size: begin.size,
+            boots: begin.boots,
             mount_slots: record
                 .mount_slots
                 .as_ref()
@@ -162,8 +166,22 @@ impl FacadeBackend for FacadeService {
             Startup::Unprepared => FacadeStart::Unprepared,
             Startup::OtherNetwork => FacadeStart::OtherNetwork,
             Startup::NoNode => FacadeStart::NoNode,
+            Startup::OtherSize => FacadeStart::OtherSize,
         };
         REPLICA_METRICS.e2b_starts_total.with(from).inc();
+    }
+
+    fn waits_for(&self, state: public::SandboxState) {
+        let wait = match state {
+            public::SandboxState::Creating => ConnectWait::Creating,
+            public::SandboxState::Archiving => ConnectWait::Archiving,
+            _ => ConnectWait::Pausing,
+        };
+        REPLICA_METRICS.e2b_connect_waits_total.with(wait).inc();
+    }
+
+    fn ends_unanswered(&self) {
+        REPLICA_METRICS.e2b_unanswered_total.inc();
     }
 
     fn default_network(
@@ -212,7 +230,7 @@ impl FacadeBackend for FacadeService {
                     cursor: query.cursor,
                     states: query.states,
                     labels: query.labels,
-                    consistent: query.consistent,
+                    gaps: Gaps::Lost,
                 },
             )
             .await

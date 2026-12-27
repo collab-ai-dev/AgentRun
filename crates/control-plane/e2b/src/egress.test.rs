@@ -195,12 +195,29 @@ fn entries_are_addresses_cidrs_or_domain_patterns() {
             .unwrap()
             .is_all_traffic()
     );
-    assert!(!EgressEntry::parse("f", "::/0").unwrap().is_all_traffic());
+    // An address of its own, and with its host bits cleared every IPv4 address.
+    assert!(
+        EgressEntry::parse("f", "1.2.3.4/0")
+            .unwrap()
+            .is_all_traffic()
+    );
+    for served in ["1.2.3.4", "10.1.2.3/8", "2001:db8::/32", "::1"] {
+        assert!(matches!(
+            EgressEntry::parse("f", served).unwrap(),
+            EgressEntry::Cidr(_)
+        ));
+    }
     for bad in [
         "0.0.0.0",
-        "::",
+        "0.0.0.0/1",
+        "0.0.0.0/8",
         "0.0.0.0/32",
+        "0.0.0.0/00",
+        "::",
+        "::/0",
+        "::/8",
         "::/128",
+        "0::0/0",
         "::ffff:0.0.0.0",
         "10.0.0.0/33",
         "1.2.3.4/x",
@@ -220,11 +237,6 @@ fn entries_are_addresses_cidrs_or_domain_patterns() {
             answer.message
         );
     }
-    // The network of the unspecified address is a range as any other.
-    assert!(matches!(
-        EgressEntry::parse("f", "0.0.0.0/8").unwrap(),
-        EgressEntry::Cidr(_)
-    ));
 }
 
 #[test]

@@ -8,7 +8,7 @@ use agentrun_domain::MountSlots;
 use agentrun_identity::{TemplateVersion, TenantId};
 use serde_json::json;
 
-use super::{CreatePlan, source};
+use super::{AskedSize, CreatePlan, Start, restore, source, start};
 use crate::backend::{ResolvedTemplate, Startup};
 use crate::egress::Egress;
 use crate::wire::decode;
@@ -85,11 +85,10 @@ fn every_field_translates() {
         NetworkPolicySelection::new(Vec::new()),
     );
     let template = resolved(Startup::Restorable);
-    let request = plan.request(&template, network.clone()).unwrap();
-    assert_eq!(
-        request.source,
-        source(&template, "tenant01/base@2".to_owned())
-    );
+    let request = plan
+        .request(&template, Start::Restore, network.clone())
+        .unwrap();
+    assert_eq!(request.source, restore("tenant01/base@2".to_owned()));
     assert_eq!(request.lifecycle.unwrap().ttl_secs, Some(600));
     assert!(request.labels.is_some());
     assert!(request.env.is_some());
@@ -176,13 +175,20 @@ fn resolved(startup: Startup) -> ResolvedTemplate {
         envd: true,
         envd_version: Some("0.8.0".to_owned()),
         startup,
+        size: None,
+        boots: true,
         mount_slots: MountSlots::default(),
     }
 }
 
 #[test]
 fn a_startup_checkpoint_a_live_node_restores_makes_the_start_a_restore() {
-    match source(&resolved(Startup::Restorable), "tenant01/base@2".to_owned()) {
+    let begin = |startup, reference: &str| {
+        let (from, start) = start(&resolved(startup), AskedSize::default()).unwrap();
+        assert_eq!(from, startup);
+        source(start, reference.to_owned())
+    };
+    match begin(Startup::Restorable, "tenant01/base@2") {
         CreateSource::RestoreSource(restore) => {
             assert_eq!(restore.template, "tenant01/base@2");
             assert!(matches!(restore.from, RestoreFrom::StartupRestore(_)));
@@ -190,7 +196,7 @@ fn a_startup_checkpoint_a_live_node_restores_makes_the_start_a_restore() {
         other => panic!("expected a restore, got {other:?}"),
     }
     for startup in [Startup::Unprepared, Startup::OtherNetwork, Startup::NoNode] {
-        match source(&resolved(startup), "tenant01/base".to_owned()) {
+        match begin(startup, "tenant01/base") {
             CreateSource::BootSource(boot) => {
                 assert_eq!(boot.template, "tenant01/base");
                 assert!(boot.vcpus.is_none());
@@ -198,4 +204,20 @@ fn a_startup_checkpoint_a_live_node_restores_makes_the_start_a_restore() {
             other => panic!("expected a boot of {startup:?}, got {other:?}"),
         }
     }
+}
+
+/// A size that the version's start does not state is not the one that a create names.
+#[test]
+fn a_size_nothing_states_is_booted_as_it_is_named() {
+    let four = AskedSize::new(Some(4), None).unwrap();
+    let mut template = resolved(Startup::Restorable);
+    assert_eq!(
+        start(&template, four).unwrap(),
+        (Startup::OtherSize, Start::Boot(four))
+    );
+    template.boots = false;
+    let refused = start(&template, four).unwrap_err().answer();
+    assert_eq!(refused.status, 400);
+    assert!(refused.message.starts_with("cpuCount"), "{refused:?}");
+    assert!(AskedSize::new(Some(u64::MAX), None).is_err());
 }

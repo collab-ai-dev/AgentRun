@@ -22,6 +22,7 @@ fn a_native_refusal_answers_its_matrix_status_and_message() {
         answer,
         E2bAnswer {
             status: 404,
+            error_code: "not_found",
             message: "no such template".to_owned(),
             retry_after_secs: None,
             should_retry: false,
@@ -238,6 +239,84 @@ fn facade_errors_carry_public_codes() {
     }
     .build();
     assert_eq!(error.retry_after(), Some(Duration::from_secs(3)));
+}
+
+/// Programs read the word: it stays as it is, and is none that an SDK gives a meaning of its own.
+#[test]
+fn every_error_says_its_cause_in_one_word() {
+    for kind in [OperationKind::Create, OperationKind::Other] {
+        for code in PublicCode::ALL {
+            let word = native(NativeError::code(*code, "x"), kind).error_code;
+            let expected = match code {
+                PublicCode::CapacityUnavailable => "sandbox_capacity_unavailable",
+                PublicCode::Internal => "internal_server_error",
+                code => code.as_str(),
+            };
+            assert_eq!(word, expected);
+        }
+    }
+    let errors = [
+        (
+            super::InvalidSnafu { reason: "r" }.build(),
+            "invalid_request",
+        ),
+        (
+            super::FieldNotServedSnafu { field: "mcp" }.build(),
+            "field_not_served",
+        ),
+        (
+            super::NoEnvdSnafu { template: "t" }.build(),
+            "template_without_envd",
+        ),
+        (
+            super::RunsNoEnvdSnafu { id: "x" }.build(),
+            "sandbox_without_envd",
+        ),
+        (
+            super::UnauthenticatedSnafu { reason: "r" }.build(),
+            "unauthenticated",
+        ),
+        (super::SandboxNotFoundSnafu { id: "x" }.build(), "not_found"),
+        (
+            super::SandboxPausedSnafu { id: "x" }.build(),
+            "sandbox_paused",
+        ),
+        (
+            super::RateLimitedSnafu {
+                retry_after_secs: 1u64,
+            }
+            .build(),
+            "rate_limited",
+        ),
+        (
+            super::KeysTakenSnafu { running: 1usize }.build(),
+            "rate_limited",
+        ),
+        (
+            super::KeyMismatchSnafu { key: "k" }.build(),
+            "idempotency_request_mismatch",
+        ),
+        (
+            super::KeyInProgressSnafu {
+                key: "k",
+                waited_secs: 50u64,
+            }
+            .build(),
+            "idempotency_in_progress",
+        ),
+        (
+            super::KeyOutcomeUnknownSnafu {
+                key: "k",
+                message: "m",
+            }
+            .build(),
+            "idempotency_outcome_unknown",
+        ),
+    ];
+    for (error, word) in errors {
+        assert_eq!(error.answer().error_code, word, "{error}");
+        assert_ne!(word, "sandbox_snapshot_guest_agent_unresponsive");
+    }
 }
 
 #[test]

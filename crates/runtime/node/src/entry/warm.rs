@@ -37,7 +37,9 @@ use crate::error::{EngineError, Result, StaleInstanceSnafu, StoreSnafu};
 use crate::kp;
 use crate::metrics::{METRICS, NoWarmReason, OperationLabel, PhaseLabel, Timeline};
 use crate::restore::{RestoreFailure, RestoreInput, describe, guest_failure, restore_vm};
-use crate::subsystems::{CancelFlag, HookOutcome, HookPoint, MountRefusal, MountedLive};
+use crate::subsystems::{
+    CancelFlag, EnvironmentMode, HookOutcome, HookPoint, MountRefusal, MountedLive,
+};
 
 /// How a take failed once it picked its stock.
 enum TakeFailure {
@@ -72,9 +74,10 @@ fn give_stock_back<D: Driver + 'static>(
     error
 }
 
-/// The configuration intent a take that restarts the application records before the restart.
+/// The configuration intent that a take records before it changes what the guest runs under: its
+/// environment, and with it its application where the take restarts it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct ApplicationIntent {
+struct TakeIntent {
     take: OperationId,
 }
 
@@ -576,7 +579,8 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// Steps 5 and 6 under the sandbox's lock, the VM running: the admission kept or opened
     /// anew, egress opened, the guest's live mounts, the owed `after_restore` hook, and the
-    /// application restart with its intent recorded first.
+    /// caller's environment, with a restart of the application where the take asks for one: its
+    /// intent is recorded first.
     #[allow(clippy::too_many_arguments)]
     fn bind_take(
         &self,
@@ -705,15 +709,14 @@ impl<D: Driver + 'static> Engine<D> {
                 .set_memory_guard(&target, early_kill, bound)
                 .map_err(|error| destroy(guest_failure(sandbox, error)))?;
         }
-        if !request.restart_application {
+        if !request.restart_application && options.environment.is_empty() {
             return Ok(Arc::clone(entry));
         }
         // The configuration intent first: a restart finds stock with an unfinished intent and
-        // discards it.
+        // discards it, for its guest may hold what another take must not see.
         let mut intent = entry.to_draft();
         intent.updated_at_ms = core.now_ms();
-        intent.record.application =
-            section(&ApplicationIntent { take: operation }).map_err(destroy)?;
+        intent.record.application = section(&TakeIntent { take: operation }).map_err(destroy)?;
         let intended = core
             .commit(
                 &operation,
@@ -725,40 +728,49 @@ impl<D: Driver + 'static> Engine<D> {
             )
             .map_err(destroy)?
             .ok_or_else(|| destroy(EngineError::invalid("a take's intent wrote no row")))?;
-        // The caller's environment over the map the stock was booted under (its start's own,
-        // which its boot record holds): what a boot of the template delivers such a create.
-        let mut environment = crate::entry::disk_pause::BootRecord::of(&entry.record)
+        // The guest's whole map, where the delivery answered it.
+        let held = if request.restart_application {
+            self.restart_with(&intended, request, options, &target, deadline)
+                .map_err(destroy)?;
+            None
+        } else {
+            // The application goes on as it is, as after a restore of a checkpoint: what starts
+            // from now on sees the caller's variables over those the stock runs under.
+            crate::entry::environment::deliver_start(
+                core,
+                &target,
+                operation,
+                EnvironmentMode::Merge,
+                &options.environment,
+                deadline,
+            )
             .map_err(destroy)?
-            .and_then(|boot| boot.environment)
-            .unwrap_or_default();
-        environment.extend(options.environment.clone());
-        let key = format!("{operation}:application");
-        core.guest
-            .restart_application(&target, &key, &environment, deadline)
-            .map_err(|error| {
-                destroy(EngineError::WarmNotReady {
-                    sandbox,
-                    reason: format!("its application did not restart: {error}"),
-                    location: snafu::location!(),
-                })
-            })?;
+            .map(|delivered| delivered.entries)
+        };
         // The stock's ready SDK daemon takes the caller's environment as the guest now holds it.
         // Stock with no ready daemon asks its guest nothing more: one not ready is replaced
         // with the map the guest then holds.
         if !crate::envd::EnvdRun::of(&intended.record).is_some_and(|run| run.is_ready()) {
             return Ok(intended);
         }
-        let taken = match core.guest.set_environment(
-            &target,
-            &format!("{operation}:envd:defaults"),
-            &crate::subsystems::EnvironmentDelivery::read(),
-            deadline,
-        ) {
-            Ok(held) => crate::envd::deliver_defaults(
+        let held = match held {
+            Some(entries) => Ok(entries),
+            None => core
+                .guest
+                .set_environment(
+                    &target,
+                    &format!("{operation}:envd:defaults"),
+                    &crate::subsystems::EnvironmentDelivery::read(),
+                    deadline,
+                )
+                .map(|held| held.entries),
+        };
+        let taken = match held {
+            Ok(entries) => crate::envd::deliver_defaults(
                 core.guest.as_ref(),
                 &target,
                 &intended.record,
-                &held.entries,
+                &entries,
                 deadline,
             ),
             Err(error) => crate::envd::Delivery::Refused(Box::new(EngineError::invalid(format!(
@@ -783,6 +795,32 @@ impl<D: Driver + 'static> Engine<D> {
                 destroy(EngineError::invalid(
                     "a take's closed SDK route wrote no row",
                 ))
+            })
+    }
+
+    /// Restarts the application of taken stock under the caller's environment over the map that the
+    /// stock was booted under (its start's own, which its boot record holds): what a boot of the
+    /// template delivers such a create.
+    fn restart_with(
+        &self,
+        entry: &SandboxEntry,
+        request: &TakeRequest,
+        options: &StartOptions,
+        target: &crate::subsystems::GuestTarget,
+        deadline: Instant,
+    ) -> Result<()> {
+        let mut environment = crate::entry::disk_pause::BootRecord::of(&entry.record)?
+            .and_then(|boot| boot.environment)
+            .unwrap_or_default();
+        environment.extend(options.environment.clone());
+        let key = format!("{}:application", request.operation_id);
+        (self.core.guest)
+            .restart_application(target, &key, &environment, deadline)
+            .map(drop)
+            .map_err(|error| EngineError::WarmNotReady {
+                sandbox: entry.sandbox_id,
+                reason: format!("its application did not restart: {error}"),
+                location: snafu::location!(),
             })
     }
 

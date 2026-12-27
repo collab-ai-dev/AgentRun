@@ -26,14 +26,16 @@ import argparse
 import importlib
 import importlib.metadata
 import os
+import re
 import sys
 import time
 import traceback
 
-QUALIFIED = "2.26.0"
 SUITES = ("control_plane", "translation", "data_plane", "daemon", "volumes")
 TOTAL = 97  # the cases of every suite; change it with a case
 HERE = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(HERE, "requirements.txt"), encoding="utf-8") as pins:
+    QUALIFIED = re.search(r"(?m)^e2b==(\S+)", pins.read()).group(1)
 
 
 def refuse(message):

@@ -96,6 +96,18 @@ pub enum Startup {
     OtherNetwork,
     /// The version's disk: no live node the tenant may use restores its ready checkpoints.
     NoNode,
+    /// The version's disk: the create names another size than its ready checkpoints have, and a restore
+    /// starts at the size of its checkpoint.
+    OtherSize,
+}
+
+/// The size of a guest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Size {
+    /// Its vCPUs.
+    pub vcpus: u32,
+    /// Its memory, in MiB.
+    pub mem_mib: u64,
 }
 
 /// The SDK daemon of a tools image, as far as the replica's catalog tells.
@@ -122,6 +134,10 @@ pub struct ResolvedTemplate {
     pub envd_version: Option<String>,
     /// What a create of it starts from: a restore, which never falls back to a boot, or a boot.
     pub startup: Startup,
+    /// The size that start gives; `None` where nothing states it.
+    pub size: Option<Size>,
+    /// Whether the version boots as well: one whose checkpoint carries its source's memory does not.
+    pub boots: bool,
     /// The mounts the version leaves for a create to bind.
     pub mount_slots: MountSlots,
 }
@@ -137,8 +153,6 @@ pub struct NativeListQuery {
     pub limit: PageLimit,
     /// The native cursor of the page, or `None` for the first.
     pub cursor: Option<String>,
-    /// Whether the list fails instead of answering a partial page. The facade always lists best effort.
-    pub consistent: bool,
 }
 
 /// What a native pause answered.
@@ -198,6 +212,12 @@ pub trait FacadeBackend: Send + Sync + 'static {
 
     /// Counts a create by what it starts from.
     fn starts_from(&self, startup: Startup);
+
+    /// Counts a connect that waits for a sandbox to leave `state`.
+    fn waits_for(&self, state: SandboxState);
+
+    /// Counts a sandbox whose client left before it was told of it, and which is ended.
+    fn ends_unanswered(&self);
 
     /// Creates a sandbox and answers its record once the guest is ready.
     fn create(

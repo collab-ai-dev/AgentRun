@@ -12,21 +12,25 @@ use agentrun_error::{BoxError, OperationKind};
 use agentrun_identity::{SandboxId, Uuid};
 use axum::http::HeaderMap;
 use snafu::IntoError;
+use tokio::runtime::Handle;
 use tokio::time::Instant;
+use tracing::Instrument as _;
 
 use crate::auth;
-use crate::backend::{Caller, FacadeBackend, ImageDaemon, NativeListQuery, PauseOutcome};
+use crate::backend::{Caller, FacadeBackend, ImageDaemon, NativeListQuery, PauseOutcome, Size};
 use crate::config::{ENVD_PORT, ENVD_TICKET_TTL_SECS, FacadeConfig};
-use crate::create::{self, CreatePlan};
+use crate::create::{self, AskedSize, CreatePlan};
 use crate::egress::{self, Egress};
 use crate::error::{
-    ArchiveFailedSnafu, DeriveSnafu, FacadeError, LeftBehindSnafu, NativeError,
-    NoDaemonFiguresSnafu, NoEnvdSnafu, NoReleaseSnafu, PauseRefusedSnafu, Result, RunsNoEnvdSnafu,
-    SandboxNotFoundSnafu, SandboxPausedSnafu, StillTransitioningSnafu, UnauthenticatedSnafu,
-    UnknownReleaseSnafu, invalid,
+    ArchiveFailedSnafu, DeriveSnafu, FacadeError, FieldNotServedSnafu, KeyInProgressSnafu,
+    KeyMismatchSnafu, KeyOutcomeUnknownSnafu, KeysTakenSnafu, LeftBehindSnafu, NativeError,
+    NoDaemonFiguresSnafu, NoEnvdSnafu, NoReleaseSnafu, PauseRefusedSnafu, Result,
+    ResumesAsItWasSnafu, RunsNoEnvdSnafu, SandboxNotFoundSnafu, SandboxPausedSnafu,
+    StillTransitioningSnafu, UnauthenticatedSnafu, UnknownReleaseSnafu, invalid,
 };
 use crate::list::{ListRequest, encode_next_token};
 use crate::matrix;
+use crate::named::{Asked, CreateKey, Fate, NAMED_PER_TENANT_MAX, Named, NamedCreates};
 use crate::state::{self, Shown};
 use crate::time::{NEVER, rfc3339_millis, rfc3339_seconds};
 use crate::wire::models::{
@@ -55,6 +59,16 @@ const ECHOED_ID_MAX_BYTES: usize = 64;
 pub struct Facade<B> {
     pub(crate) backend: Arc<B>,
     pub(crate) config: FacadeConfig,
+    named: Arc<NamedCreates>,
+}
+
+/// How a connect asks a paused sandbox to resume; a running one goes on as it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AskedResume {
+    /// `memory`: false asks for a boot of the disk.
+    pub memory: Option<bool>,
+    /// `cpuCount` and `memoryMB`.
+    pub size: AskedSize,
 }
 
 /// What a connect found.
@@ -69,7 +83,11 @@ pub enum Connected {
 impl<B: FacadeBackend> Facade<B> {
     /// The facade over `backend`.
     pub fn new(backend: Arc<B>, config: FacadeConfig) -> Self {
-        Facade { backend, config }
+        Facade {
+            backend,
+            config,
+            named: Arc::default(),
+        }
     }
 
     pub(crate) fn backend(&self) -> &B {
@@ -100,8 +118,83 @@ impl<B: FacadeBackend> Facade<B> {
         }
     }
 
+    /// A create under the client's own `key`: the same call sent again gets the sandbox of the first, with a
+    /// ticket of its own. The create goes on when its client leaves.
+    pub(crate) async fn create_named(
+        self: &Arc<Self>,
+        caller: &Caller,
+        key: CreateKey,
+        body: NewSandbox,
+        size: AskedSize,
+    ) -> Result<Sandbox> {
+        let wait = Wait::new(&self.config);
+        let asked = Asked::of(&(&body, size.vcpus, size.mem_mib))?;
+        let named = || key.as_str().to_owned();
+        loop {
+            let mut fate = match self.named.name(caller.tenant, &key, asked) {
+                Named::New(entry) => {
+                    let (facade, caller) = (Arc::clone(self), *caller);
+                    let create = async move {
+                        let made = facade.create(&caller, body, size).await;
+                        entry.settle(&made);
+                        made
+                    };
+                    let request = agentrun_telemetry::request_id_or_new();
+                    let create = agentrun_telemetry::with_request_id(request, create);
+                    return tokio::spawn(create.in_current_span())
+                        .await
+                        .unwrap_or_else(|error| {
+                            tracing::error!(error = %error, "a create ended before its answer");
+                            KeyOutcomeUnknownSnafu {
+                                key: named(),
+                                message: "it ended without an answer",
+                            }
+                            .fail()
+                        });
+                }
+                Named::Same(fate) => fate,
+                Named::Other => return KeyMismatchSnafu { key: named() }.fail(),
+                Named::Full => {
+                    return KeysTakenSnafu {
+                        running: NAMED_PER_TENANT_MAX,
+                    }
+                    .fail();
+                }
+            };
+            let ended = fate.wait_for(|fate| !matches!(fate, Fate::Running));
+            let fate = match tokio::time::timeout_at(wait.deadline, ended).await {
+                Ok(Ok(fate)) => fate.clone(),
+                // The create was refused, and nothing is kept of it: this call runs one.
+                Ok(Err(_)) => continue,
+                Err(_) => Fate::Running,
+            };
+            return match fate {
+                Fate::Running => KeyInProgressSnafu {
+                    key: named(),
+                    waited_secs: wait.waited_secs(),
+                }
+                .fail(),
+                Fate::InDoubt(message) => KeyOutcomeUnknownSnafu {
+                    key: named(),
+                    message,
+                }
+                .fail(),
+                Fate::Made(mut sandbox) => {
+                    let id = created_id(&sandbox.sandbox_id)?;
+                    sandbox.envd_access_token = self.ticket(caller, id).await?;
+                    Ok(*sandbox)
+                }
+            };
+        }
+    }
+
     /// `POST /sandboxes`.
-    pub(crate) async fn create(&self, caller: &Caller, body: NewSandbox) -> Result<Sandbox> {
+    pub(crate) async fn create(
+        self: &Arc<Self>,
+        caller: &Caller,
+        body: NewSandbox,
+        size: AskedSize,
+    ) -> Result<Sandbox> {
         let plan = CreatePlan::new(body, caller.tenant)?;
         let template = self
             .backend
@@ -121,13 +214,11 @@ impl<B: FacadeBackend> Facade<B> {
             }
             .fail();
         };
-        self.backend.starts_from(template.startup);
+        let (from, start) = create::start(&template, size)?;
+        self.backend.starts_from(from);
         let default = self
             .backend
-            .default_network(
-                caller,
-                &create::source(&template, plan.template.to_string()),
-            )
+            .default_network(caller, &create::source(start, plan.template.to_string()))
             .map_err(|e| FacadeError::native("network lookup", OperationKind::Other, e))?;
         let network = match &plan.egress {
             Egress::Default => default,
@@ -136,20 +227,19 @@ impl<B: FacadeBackend> Facade<B> {
         let alias = plan.alias.clone();
         let record = self
             .backend
-            .create(caller, plan.request(&template, network)?)
+            .create(caller, plan.request(&template, start, network)?)
             .await
             .map_err(|e| FacadeError::native("create", OperationKind::Create, e))?;
-        let id = SandboxId::parse(&record.sandbox_id).map_err(|e| {
-            DeriveSnafu {
-                what: "created sandbox's ID",
-            }
-            .into_error(BoxError::new(e))
-        })?;
-        let token = match self.issue(caller, id).await {
+        let id = created_id(&record.sandbox_id)?;
+        let unanswered = Unanswered::new(self, caller, id);
+        let issued = self.issue(caller, id).await;
+        let token = match issued {
             Ok(token) => token,
             Err(error) => {
                 // The SDK never learns of a sandbox it cannot reach: kill it, then answer the issue's error.
-                return Err(match self.kill_sandbox(caller, id).await {
+                let killed = self.kill_sandbox(caller, id).await;
+                unanswered.told();
+                return Err(match killed {
                     Ok(()) => FacadeError::native("ticket issue", OperationKind::Other, error),
                     // It has ended by itself.
                     Err(kill) if kill.answer().status == NOT_FOUND => {
@@ -162,6 +252,7 @@ impl<B: FacadeBackend> Facade<B> {
                 });
             }
         };
+        unanswered.told();
         Ok(Sandbox {
             template_id: template.artifact_id,
             sandbox_id: record.sandbox_id,
@@ -184,7 +275,6 @@ impl<B: FacadeBackend> Facade<B> {
             labels: request.labels,
             limit: request.limit,
             cursor: request.cursor,
-            consistent: false,
         };
         let page = self
             .backend
@@ -281,15 +371,29 @@ impl<B: FacadeBackend> Facade<B> {
     ) -> Result<()> {
         let id = self.sandbox_id(caller, raw)?;
         let mut request = PauseRequest::new();
-        if body.and_then(|b| b.memory) == Some(false) {
-            request.kind = Some(PauseKind::FilesystemOnly);
+        if let Some(PauseSandbox {
+            memory,
+            require_healthy_guest,
+        }) = body
+        {
+            if require_healthy_guest == Some(true) {
+                return FieldNotServedSnafu {
+                    field: "requireHealthyGuest",
+                }
+                .fail();
+            }
+            if memory == Some(false) {
+                request.kind = Some(PauseKind::FilesystemOnly);
+            }
         }
         let mut wait = Wait::new(&self.config);
-        let outcome = self
-            .backend
-            .pause(caller, id, request, mint_key()?)
-            .await
-            .map_err(|e| FacadeError::native("pause", OperationKind::Other, e));
+        // The guest's hook may take longer than the SDK waits. The node goes on with the pause, and the
+        // next call finds it under way or done.
+        let pause = self.backend.pause(caller, id, request, mint_key()?);
+        let Ok(outcome) = tokio::time::timeout_at(wait.deadline, pause).await else {
+            return Err(still(id, "pausing", &wait));
+        };
+        let outcome = outcome.map_err(|e| FacadeError::native("pause", OperationKind::Other, e));
         let paused = match outcome {
             Ok(PauseOutcome::Paused(_)) => Ok(()),
             Ok(PauseOutcome::Accepted(operation)) => {
@@ -404,6 +508,7 @@ impl<B: FacadeBackend> Facade<B> {
         caller: &Caller,
         raw: &str,
         timeout: u64,
+        asked: AskedResume,
     ) -> Result<(Connected, Sandbox)> {
         let id = self.sandbox_id(caller, raw)?;
         let mut wait = Wait::new(&self.config);
@@ -414,9 +519,13 @@ impl<B: FacadeBackend> Facade<B> {
         let envd_version = self.release(&record)?;
         let mut connected = Connected::Running;
         let mut overtaken = 0;
+        let mut waits_for = None;
         let record = loop {
             let running = match record.state {
                 NativeState::Pausing | NativeState::Archiving | NativeState::Creating => {
+                    if waits_for.replace(record.state) != Some(record.state) {
+                        self.backend.waits_for(record.state);
+                    }
                     if !wait.pause().await {
                         return Err(still(id, transition(record.state), &wait));
                     }
@@ -431,7 +540,8 @@ impl<B: FacadeBackend> Facade<B> {
                 | NativeState::Forking
                 | NativeState::RollingBack => Ok(record),
                 NativeState::Paused | NativeState::Restoring | NativeState::Resuming => {
-                    let resumed = self.resume_within(caller, id, &wait).await;
+                    let request = resume_request(id, &record, asked)?;
+                    let resumed = self.resume_within(caller, id, request, &wait).await;
                     if resumed.is_ok() {
                         connected = Connected::Resumed;
                     }
@@ -476,11 +586,10 @@ impl<B: FacadeBackend> Facade<B> {
         &self,
         caller: &Caller,
         id: SandboxId,
+        request: ResumeRequest,
         wait: &Wait,
     ) -> Result<native::Sandbox> {
-        let resume = self
-            .backend
-            .resume(caller, id, ResumeRequest::new(), mint_key()?);
+        let resume = self.backend.resume(caller, id, request, mint_key()?);
         match tokio::time::timeout_at(wait.deadline, resume).await {
             Ok(resumed) => {
                 resumed.map_err(|e| FacadeError::native("resume", OperationKind::Other, e))
@@ -665,6 +774,105 @@ impl<B: FacadeBackend> Facade<B> {
             ImageDaemon::Absent | ImageDaemon::Unknown => NO_RELEASE.to_owned(),
         }
     }
+}
+
+/// A sandbox that runs and that its caller was not told of: dropped so, because the client left or because the
+/// kill of it was cut short, it is ended.
+struct Unanswered<B: FacadeBackend> {
+    facade: Arc<Facade<B>>,
+    caller: Caller,
+    id: Option<SandboxId>,
+}
+
+impl<B: FacadeBackend> Unanswered<B> {
+    fn new(facade: &Arc<Facade<B>>, caller: &Caller, id: SandboxId) -> Self {
+        Unanswered {
+            facade: Arc::clone(facade),
+            caller: *caller,
+            id: Some(id),
+        }
+    }
+
+    /// The caller has its answer, or the sandbox its end.
+    fn told(mut self) {
+        self.id = None;
+    }
+}
+
+impl<B: FacadeBackend> Drop for Unanswered<B> {
+    fn drop(&mut self) {
+        let Some(id) = self.id.take() else { return };
+        let Ok(runtime) = Handle::try_current() else {
+            return;
+        };
+        let (facade, caller) = (Arc::clone(&self.facade), self.caller);
+        facade.backend.ends_unanswered();
+        runtime.spawn(async move {
+            match facade.kill_sandbox(&caller, id).await {
+                Ok(()) => {
+                    tracing::info!(sandbox = %id, "ended a sandbox whose client left before its answer");
+                }
+                Err(error) => {
+                    tracing::warn!(sandbox = %id, ?error, "cannot end a sandbox whose client left before its answer");
+                }
+            }
+        });
+    }
+}
+
+/// The ID a native create answered.
+fn created_id(text: &str) -> Result<SandboxId> {
+    SandboxId::parse(text).map_err(|e| {
+        DeriveSnafu {
+            what: "created sandbox's ID",
+        }
+        .into_error(BoxError::new(e))
+    })
+}
+
+/// The native resume of the sandbox `id` as a connect asks for it. A sandbox that was paused with its memory
+/// resumes as it was; one that is resuming already does so as its first caller asked.
+fn resume_request(
+    id: SandboxId,
+    record: &native::Sandbox,
+    asked: AskedResume,
+) -> Result<ResumeRequest> {
+    let mut request = ResumeRequest::new();
+    if record.state != NativeState::Paused {
+        return Ok(request);
+    }
+    let has = Size {
+        vcpus: record.vcpus,
+        mem_mib: record.mem_mib,
+    };
+    let differs = asked.size.differs_from(has);
+    if record.pause_kind == Some(PauseKind::FilesystemOnly) {
+        if differs.is_some() {
+            request.vcpus = asked.size.vcpus;
+            request.mem_mib = asked.size.mem_mib;
+        }
+        return Ok(request);
+    }
+    if asked.memory == Some(false) {
+        return ResumesAsItWasSnafu {
+            field: "memory",
+            id,
+            why: "which a resume does not drop",
+        }
+        .fail();
+    }
+    if let Some(field) = differs {
+        return ResumesAsItWasSnafu {
+            field,
+            id,
+            why: format!(
+                "and resumes with its {} vCPUs and {} MiB",
+                has.vcpus, has.mem_mib
+            ),
+        }
+        .fail();
+    }
+    Ok(request)
 }
 
 /// The `templateID` of a sandbox: the version its record names, as the SDK spells one. It asks nobody,

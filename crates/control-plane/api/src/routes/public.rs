@@ -20,6 +20,7 @@ use crate::answer::{Answer, decode_public};
 use crate::body::Received;
 use crate::error::{ApiError, Result};
 use crate::events::Opener;
+use crate::list::Gaps;
 use crate::policy::TenantCaller;
 use crate::service::{ForkPlan, ListQuery, Paused};
 
@@ -203,7 +204,11 @@ fn list_query(uri: &Uri) -> Result<ListQuery> {
         cursor: single(&pairs, "cursor")?.map(str::to_owned),
         states,
         labels,
-        consistent: boolean(&pairs, "consistent")?,
+        gaps: if boolean(&pairs, "consistent")? {
+            Gaps::None
+        } else {
+            Gaps::Any
+        },
     })
 }
 

@@ -10,8 +10,8 @@
 //! names; any other remembered refusal; an API server, naming the nodes that answered
 //! `not_here`, one question per sandbox and candidate set at a time. **The tag is a hint and never
 //! decides the owner**: only an owner's answer or an API server's does. Refusals are remembered
-//! (`gone` for 60 s; absent, cancelled and archived for 2 s; restoring and unavailable for the
-//! given `Retry-After`, at most 60 s), except one given while an unreachable node was among the
+//! (`gone` for 60 s; absent and cancelled for 2 s, archived for 250 ms; restoring and unavailable for
+//! the given `Retry-After`, at most 60 s), except one given while an unreachable node was among the
 //! candidates.
 //!
 //! A known owner that lately opened no connection or gave no answer is asked about before it is
@@ -55,8 +55,12 @@ pub const MAX_CANDIDATES: usize = 3;
 /// How long a `gone` answer is remembered.
 pub const GONE_MEMORY: Duration = Duration::from_secs(60);
 
-/// How long an absent, cancelled or archived answer is remembered.
+/// How long an absent or cancelled answer is remembered.
 pub const ABSENT_MEMORY: Duration = Duration::from_secs(2);
+
+/// How long an archived answer is remembered: the caller resumes the sandbox next, and reaches it at
+/// once.
+pub const ARCHIVED_MEMORY: Duration = Duration::from_millis(250);
 
 /// The longest a `Retry-After` is remembered: a wrong one must not hide a sandbox.
 pub const LONGEST_MEMORY: Duration = Duration::from_secs(60);
@@ -110,7 +114,8 @@ impl Refusal {
     /// How long the refusal is remembered; `retry_after` is what the API server said.
     fn memory(self, retry_after: Option<Duration>) -> Duration {
         match self {
-            Refusal::NotFound | Refusal::OwnerUnresolved => ABSENT_MEMORY,
+            Refusal::NotFound => ABSENT_MEMORY,
+            Refusal::OwnerUnresolved => ARCHIVED_MEMORY,
             Refusal::Gone => GONE_MEMORY,
             Refusal::Restoring | Refusal::OwnerUnavailable => {
                 retry_after.unwrap_or(SHORTEST_WAIT).min(LONGEST_MEMORY)

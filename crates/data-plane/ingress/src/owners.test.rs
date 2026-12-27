@@ -201,36 +201,43 @@ async fn refusals_are_remembered_for_their_time() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_absence_is_remembered_after_the_tag_node_for_two_seconds() {
-    let fake = Arc::new(Fake::default());
-    fake.table
-        .lock()
-        .push((tag(), "http://10.0.0.1:8443".to_owned()));
-    fake.answer(Err(ApiError::refused(
-        InternalErrorCode::NotFound,
-        404,
-        None,
-    )));
-    let lookup = lookup(&fake).await;
-    let mut passed = Attempts::default();
-    passed.not_here(&Arc::from("http://10.0.0.1:8443"));
-    assert_eq!(
-        refused(lookup.next(&sandbox(), &passed).await),
-        refuse(Refusal::NotFound)
-    );
-    // A new request still tries the tag node first; once it passes, the memory answers.
-    assert_eq!(
-        lookup.next(&sandbox(), &Attempts::default()).await,
-        owner("http://10.0.0.1:8443", LookupSource::Tag)
-    );
-    assert_eq!(
-        refused(lookup.next(&sandbox(), &passed).await),
-        refuse(Refusal::NotFound)
-    );
-    assert_eq!(fake.asked.load(Ordering::SeqCst), 1);
-    tokio::time::advance(ABSENT_MEMORY + Duration::from_millis(1)).await;
-    lookup.next(&sandbox(), &passed).await;
-    assert_eq!(fake.asked.load(Ordering::SeqCst), 2, "forgotten after 2 s");
+async fn an_absence_is_remembered_after_the_tag_node_and_an_archive_for_a_moment() {
+    for (code, status, refusal, memory) in [
+        (
+            InternalErrorCode::NotFound,
+            404,
+            Refusal::NotFound,
+            ABSENT_MEMORY,
+        ),
+        (
+            InternalErrorCode::ExplicitResumeRequired,
+            409,
+            Refusal::OwnerUnresolved,
+            ARCHIVED_MEMORY,
+        ),
+    ] {
+        let fake = Arc::new(Fake::default());
+        fake.table
+            .lock()
+            .push((tag(), "http://10.0.0.1:8443".to_owned()));
+        fake.answer(Err(ApiError::refused(code, status, None)));
+        let lookup = lookup(&fake).await;
+        let mut passed = Attempts::default();
+        passed.not_here(&Arc::from("http://10.0.0.1:8443"));
+        let next = async || refused(lookup.next(&sandbox(), &passed).await);
+        assert_eq!(next().await, refuse(refusal));
+        // A new request still tries the tag node first; once it passes, the memory answers.
+        assert_eq!(
+            lookup.next(&sandbox(), &Attempts::default()).await,
+            owner("http://10.0.0.1:8443", LookupSource::Tag)
+        );
+        tokio::time::advance(memory - Duration::from_millis(1)).await;
+        assert_eq!(next().await, refuse(refusal));
+        assert_eq!(fake.asked.load(Ordering::SeqCst), 1);
+        tokio::time::advance(Duration::from_millis(2)).await;
+        next().await;
+        assert_eq!(fake.asked.load(Ordering::SeqCst), 2, "forgotten: {code}");
+    }
 }
 
 #[tokio::test]

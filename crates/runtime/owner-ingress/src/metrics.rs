@@ -1,9 +1,11 @@
 //! The network process's own families. The process registers them in its registry with
 //! [`register`].
 
-use agentrun_metrics::{Collection, Counter, Gauge, LabelSet, Registry};
+use agentrun_metrics::{Collection, Counter, Gauge, Histogram, LabelSet, Registry};
 use agentrun_telemetry::{EVENTS_TOTAL, EdgeEvent, EventSeries, LOG_EVENTS_DROPPED, RequestSeries};
 use agentrun_tls::SharedEnd;
+
+use crate::sdk_calls::{SDK_EDGES, SdkOutcome, SdkTime};
 
 /// Why a session was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
@@ -97,6 +99,16 @@ pub struct IngressMetrics {
     /// Exchanges with a guest that ended because no byte moved for their bound: the guest had no
     /// more to say, or the client did not read.
     pub silent_exchanges_total: Counter,
+    /// Calls to the SDK daemon's port, by how they ended here.
+    pub sdk_calls_total: Counter<SdkOutcome, { SdkOutcome::CARDINALITY }>,
+    /// The time of the answered ones to the head of their answer: the way to the daemon, and the daemon's.
+    #[metric(buckets = SDK_EDGES)]
+    pub sdk_call_seconds: Histogram<14, SdkTime, { SdkTime::CARDINALITY }>,
+    /// Calls on the way to an SDK daemon or under way in it.
+    pub sdk_calls_open: Gauge,
+    /// Calls to an SDK daemon that ended because their sandbox's run or the daemon did, or because their
+    /// client took nothing.
+    pub sdk_cuts_total: Counter,
     /// Drained closes of SDK routes acknowledged.
     pub sdk_closes_total: Counter,
     /// Network channel connections the process refused or ended for a broken rule.

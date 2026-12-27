@@ -57,6 +57,47 @@ impl From<DataPlaneCode> for AnswerCode {
     }
 }
 
+/// How a call to the SDK origin ended here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "outcome")]
+pub enum SdkOutcome {
+    /// An owner answered it: what became of it there, its node counts.
+    PassedOn,
+    /// Its ticket was missing, wrong or over.
+    RefusedTicket,
+    /// It is no call that the origin takes, or its sandbox does not take it as it is.
+    RefusedCall,
+    /// Its sandbox is gone, or nobody knows of an owner now.
+    NoOwner,
+    /// The owner did not answer, or not in time.
+    LateOwner,
+    /// A bound on places is reached.
+    Full,
+}
+
+impl From<AnswerCode> for SdkOutcome {
+    fn from(code: AnswerCode) -> Self {
+        match code {
+            AnswerCode::InvalidCapability
+            | AnswerCode::CapabilityExpired
+            | AnswerCode::UnsupportedCapabilityVersion => SdkOutcome::RefusedTicket,
+            AnswerCode::InvalidIngressRequest
+            | AnswerCode::CapabilityScopeDenied
+            | AnswerCode::SdkPortNeedsSdkOrigin
+            | AnswerCode::ExplicitResumeRequired
+            | AnswerCode::Unsupported => SdkOutcome::RefusedCall,
+            AnswerCode::NotFound
+            | AnswerCode::Gone
+            | AnswerCode::OwnerUnresolved
+            | AnswerCode::Restoring => SdkOutcome::NoOwner,
+            AnswerCode::OwnerUnavailable | AnswerCode::RouteClosed | AnswerCode::OutcomeUnknown => {
+                SdkOutcome::LateOwner
+            }
+            AnswerCode::ConnectionLimit => SdkOutcome::Full,
+        }
+    }
+}
+
 /// How one send to an owner ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "outcome")]
@@ -187,6 +228,8 @@ const SHARDS: usize = 8;
 pub struct IngressMetrics {
     /// Requests the ingress answered itself, by data-plane code.
     pub refusals_total: Counter<AnswerCode, { AnswerCode::CARDINALITY }>,
+    /// Requests to the SDK origin, by how they ended here.
+    pub sdk_calls_total: ShardedCounter<SHARDS, SdkOutcome, { SdkOutcome::CARDINALITY }>,
     /// Reloads, asked for or of a changed secret or certificate, by how they ended.
     pub reloads_total: Counter<ReloadResult, { ReloadResult::CARDINALITY }>,
     /// The parts of a request's time to the answer's head; the last three once for each send.

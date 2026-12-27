@@ -1,5 +1,5 @@
 a61eb692c17929a1d3810ef90f4a985d636aec28f4891cca701e16968104cce4  ../../../package-lock.json
-824336365e79311e7b6479b96773e01623c6c6523580dafaa9018b373a34fde7  ../../../specs/openapi/e2b.yaml
+1014fab430d7bd311dfd55bc7fec20b9d8966bdd213a7e19af43f1f8e886f5ce  ../../../specs/openapi/e2b.yaml
 eb29365f7d1f9233a876a9799b4c5f1e64b4907151fa9bdbb249782caaa46085  ../../../tools/codegen/lib/checks.mjs
 8c7bcdffdf2b9d7e766b4d9b3780b530538642d4f41efea8c9a86cb1c2a4a9fb  ../../../tools/codegen/lib/document.mjs
 c565ecbf7b93a3a1db75f36c9c5e187fcfed6e349f39e2f2af2446ff5b4995b8  ../../../tools/codegen/lib/generate.mjs
@@ -14,12 +14,13 @@ d413aae003f4d4ff7d8996cc90d7132617af31b6a23778f383500554757742b2  ../../../tools
 76b91df3fb826cff872f76926c343960f1a5d6f8499af855b477f9442a6ff32f  ../../../tools/codegen/openapi.mjs
 e2963563f794332d74b1605c07295ce7bc479373b59d666bc9d67297e595511f  ../../../tools/codegen/openapitools.json
 7fc4055266069a4ac7be21bb40b980b52a1ba97c8491c8402f32017c6449248a  src/generated/models/connect_sandbox.rs
-91472f6dea99b31432d98c22125a4e671589a94c8d0b1f6d2487f970ade00670  src/generated/models/connect_sandbox_v2.rs
-14666046e047f368a11037f8792bc5838e0ab899737a1e44915f5dffa4d2741f  src/generated/models/error.rs
+1edc9fb7ba5024703834a363d37efdecae896d9ec61857286dd5e9831cb0c4bb  src/generated/models/connect_sandbox_v2.rs
+1d98cdfec26d2d501a05bed650c049e019fea611e4997953d34fd2f18f8bab1e  src/generated/models/error.rs
 ecd5b4fb9625a1b81bc9ce4b21e182ed4739800e4940c4d3ffcf2deff0037428  src/generated/models/listed_sandbox.rs
-51cd736c92f0cf3774eb1d2f062ba60ae4485d38ceae1ffc1b81bcde7bd7e832  src/generated/models/mod.rs
+06265c0b19a2a997ddc5c024b633f2749dbb08cec1a6cad9679d27f54656ca3a  src/generated/models/mod.rs
 491f9b3bc3246f9916bb3c46c29c7248451b76525644bc40d6206166b9fa1ecf  src/generated/models/new_sandbox.rs
-5e5fb0c2ef7bb061043fd149561613ecd11fbc114c1a82835e421c4e05b6cda0  src/generated/models/pause_sandbox.rs
+54a8659ed908e0f1ade7b2636d15e300035e8d7e434bfce6513ac8731f0add5e  src/generated/models/new_sandbox_v2.rs
+90936b763dc20d6c034f78f1ab8985a8eb8637af2c1d5e450458ed79e03e6f9e  src/generated/models/pause_sandbox.rs
 ea5999dd6bcb30439915c02e11a9f074e4f5f90afe7b67b3fc34aa2732e86374  src/generated/models/sandbox.rs
 dcd170050f6f11c35500da7f93d65d8dd85f8553361e40e169851410f076346c  src/generated/models/sandbox_auto_resume_config.rs
 7b017b38913877aedb180e831e90bb7052f84545d2a52e9b60887abb2f250cb6  src/generated/models/sandbox_detail.rs
@@ -30,4 +31,4 @@ caf076e795bdcc4be48f7e85f228864361a918e00dd804b4bb5810b1100c3153  src/generated/
 0958ba6f06586bdcd724fa64003000cf9cf05263bf219668a099814b69592202  src/generated/models/sandbox_state.rs
 ee84dbba2b05f59456d2a5e9909e7c853bfba022bdbfd5b58c923e283d8f7a03  src/generated/models/sandbox_timeout.rs
 664a4111dc71b50a65b3ae38561ce8e5ca4d5d5f327a2b001f08b82b43da317c  src/generated/models/sandbox_volume_mount.rs
-62227fc6c96e8dfdd4329e0ca8e5f735d82767e7962d85a25789a897088143b8  src/generated/validate.rs
+afc4ade3865b6fd4ba260813fd634eb26d40d131e2dec1141e81ed3bb8b329af  src/generated/validate.rs

@@ -318,15 +318,26 @@ fn running_target<D: Driver + 'static>(
         .ok_or_else(|| EngineError::invalid("a running row names no execution"))
 }
 
-/// Delivers a start's environment as its run's first revision: answers the section the
-/// running commit writes. An empty map delivers nothing.
+/// What a guest holds after a start's delivery.
+#[derive(Debug)]
+pub(crate) struct Delivered {
+    /// The section that the running commit writes.
+    pub(crate) view: EnvironmentView,
+    /// The whole map.
+    pub(crate) entries: BTreeMap<String, String>,
+}
+
+/// Delivers a start's environment as its run's first revision, by `mode`: a boot's is the whole
+/// map, and what a create names goes over the map that a checkpoint's guest holds. An empty map
+/// delivers nothing.
 pub(crate) fn deliver_start<D: Driver + 'static>(
     core: &Core<D>,
     target: &GuestTarget,
     operation: OperationId,
+    mode: EnvironmentMode,
     entries: &BTreeMap<String, String>,
     deadline: Instant,
-) -> std::result::Result<Option<EnvironmentView>, EngineError> {
+) -> std::result::Result<Option<Delivered>, EngineError> {
     if entries.is_empty() {
         return Ok(None);
     }
@@ -336,7 +347,7 @@ pub(crate) fn deliver_start<D: Driver + 'static>(
             target,
             &format!("{operation}:environment"),
             &EnvironmentDelivery {
-                mode: EnvironmentMode::Replace,
+                mode,
                 entries: entries.clone(),
                 epoch: None,
                 revision: None,
@@ -345,7 +356,10 @@ pub(crate) fn deliver_start<D: Driver + 'static>(
             deadline,
         )
         .map_err(|error| guest_failure(target.sandbox_id, error))?;
-    Ok(Some(EnvironmentView::of(&delivered, Some(operation))))
+    Ok(Some(Delivered {
+        view: EnvironmentView::of(&delivered, Some(operation)),
+        entries: delivered.entries,
+    }))
 }
 
 /// Replaces a restored guest's application once it is ready, under the environment the start

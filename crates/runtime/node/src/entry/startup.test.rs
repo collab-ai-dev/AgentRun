@@ -67,6 +67,43 @@ fn a_startup_build_captures_the_template_and_a_start_restores_it() {
 }
 
 #[test]
+fn a_start_from_the_checkpoint_keeps_the_template_s_variables_beneath_its_own() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    engine
+        .build_startup(TEMPLATE, Size::new(1, 512).unwrap())
+        .unwrap();
+    let map = |entries: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
+        (entries.iter())
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
+    };
+    node.guest.script.lock().checkpoint_environment = map(&[("PORT", "8080"), ("MODE", "built")]);
+    let id = sandbox();
+    let mut request = node.boot_request(id);
+    request.source = StartSource::Startup {
+        template: TEMPLATE.to_owned(),
+    };
+    let options = StartOptions {
+        environment: map(&[("MODE", "mine"), ("TOKEN", "t")]),
+        ..StartOptions::default()
+    };
+    let created = engine.create_with_options(request, options).unwrap();
+    let whole = map(&[("MODE", "mine"), ("PORT", "8080"), ("TOKEN", "t")]);
+    assert_eq!(node.guest.script.lock().environments[&id].2, whole);
+    // The row names them all, and a boot over the disks delivers them all again.
+    let entry = created.sandbox.entry();
+    let view = crate::entry::environment::environment_of(entry)
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.names, whole.keys().cloned().collect::<Vec<_>>());
+    let boot = crate::entry::disk_pause::BootRecord::of(&entry.record)
+        .unwrap()
+        .unwrap();
+    assert_eq!(boot.environment, Some(whole));
+}
+
+#[test]
 fn a_build_of_an_unknown_template_or_one_that_runs_is_refused() {
     let node = FakeNode::new();
     let engine = node.engine();

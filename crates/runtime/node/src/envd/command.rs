@@ -6,7 +6,7 @@
 //! command that works. The run also reads those programs into the page cache that the build's
 //! checkpoint keeps.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentrun_node_store::SandboxRecord;
 use agentrun_vmm_driver::Driver;
@@ -19,6 +19,16 @@ use crate::subsystems::{CommandEnd, GuestTarget};
 
 /// The command: what the SDK sends for `true`, the shell with its login profile included.
 const COMMAND: [&str; 4] = ["/bin/bash", "-l", "-c", "true"];
+
+/// The same without the login profile.
+const WITHOUT_PROFILE: [&str; 3] = ["/bin/bash", "-c", "true"];
+
+/// How often each of the two runs where they are compared, and for how long at the most.
+const COMPARED_RUNS: usize = 5;
+const COMPARED_FOR: Duration = Duration::from_secs(1);
+
+/// What a login profile may add to each command before the build warns of it.
+const PROFILE_MAX: Duration = Duration::from_millis(10);
 
 /// The bound of the command, and of the look for a program that is missing.
 const COMMAND_BOUND: Duration = Duration::from_secs(10);
@@ -208,7 +218,10 @@ pub(crate) fn check_command<D: Driver + 'static>(
         .envd_command(target, run.port, credential, &COMMAND, COMMAND_BOUND)
         .map_err(|error| crate::restore::guest_failure(sandbox, error))?;
     let told = match answer {
-        CommandAnswer::Exited(0) => return Ok(()),
+        CommandAnswer::Exited(0) => {
+            tell_profile(core, target, record, &run);
+            return Ok(());
+        }
         CommandAnswer::Exited(code) => format!("`bash -l -c true` ended with {code}"),
         CommandAnswer::Refused(reason) => format!("the daemon ran no command: {reason}"),
     };
@@ -217,6 +230,51 @@ pub(crate) fn check_command<D: Driver + 'static>(
         None => told,
     };
     SdkCommandSnafu { sandbox, reason }.fail()
+}
+
+/// Says what the image's login profile adds to every command of the SDK, which starts each in a
+/// login shell. It changes nothing: the author of the image can.
+fn tell_profile<D: Driver + 'static>(
+    core: &Core<D>,
+    target: &GuestTarget,
+    record: &SandboxRecord,
+    run: &EnvdRun,
+) {
+    // The first of them read its files from the disk: the fastest is what a command costs later.
+    let fastest = |argv: &[&str]| {
+        let until = Instant::now() + COMPARED_FOR;
+        let mut fastest = None;
+        for _ in 0..COMPARED_RUNS {
+            let began = Instant::now();
+            let credential = run.credential.text();
+            let guest = core.guest.as_ref();
+            let end = guest.envd_command(target, run.port, credential, argv, COMMAND_BOUND);
+            if !matches!(end, Ok(CommandAnswer::Exited(0))) {
+                return None;
+            }
+            let took = began.elapsed();
+            fastest = Some(fastest.map_or(took, |fastest: Duration| fastest.min(took)));
+            if Instant::now() >= until {
+                break;
+            }
+        }
+        fastest
+    };
+    let (Some(login), Some(plain)) = (fastest(&COMMAND), fastest(&WITHOUT_PROFILE)) else {
+        return;
+    };
+    let template = record.start.template_version.as_deref().unwrap_or_default();
+    let (login_us, plain_us) = (login.as_micros(), plain.as_micros());
+    if login.saturating_sub(plain) > PROFILE_MAX {
+        tracing::warn!(
+            template,
+            login_us,
+            plain_us,
+            "each command of the SDK in this template waits for its login profile: look at /etc/profile and /etc/profile.d"
+        );
+    } else {
+        tracing::info!(template, login_us, plain_us, "one command of the SDK");
+    }
 }
 
 /// The first of the programs that the guest's image lacks, where one is missing and the guest

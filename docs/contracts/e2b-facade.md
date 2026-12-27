@@ -24,7 +24,7 @@ Evidence (sandbox-lab): observed code and a recorded live run of the same suite 
 - An API server mounts the facade under `e2b.path_prefix` on its public listener. An SDK points
 `E2B_API_URL` at the public endpoint plus that prefix.
 
-- The facade holds no state and adds no network hop: each call runs the native operation in
+- The facade holds no state but the [named creates](#named-creates) of the last minutes, and adds no network hop: each call runs the native operation in
 process through the API server's service layer.
 
 - The SDK reaches a sandbox's daemon at `https://{port}-{sandbox_id}.{e2b.sdk_domain}`. A
@@ -52,19 +52,19 @@ per-tenant rate limit, on served routes only.
 ## Routes
 
 Each served call maps to native operations of [contracts/api/sandboxes.md](api/sandboxes.md).
-The SDK sends no idempotency key, so the facade mints a fresh key `e2b-{uuidv7}` for each native
-mutation it makes.
+The facade mints a fresh native key `e2b-{uuidv7}` for each native mutation it makes. The one key that a client may send is that of a
+[named create](#named-creates).
 
 | Method and path | Request | Response | Native operations | Retry behavior |
 |---|---|---|---|---|
 | `POST /sandboxes` | `NewSandbox` ([fields](#create-fields)) | `201 Sandbox` | Template lookup; `sandboxes.create` (waits for ready); `tickets.issue` for port 49983, TTL 86400 s | A retry creates another sandbox. A refusal names every `sandbox_ids` attempt it may have left. If the ticket issue fails, the facade kills the sandbox and answers the error; if the kill fails too, the answer is a `500` that names the sandbox, which no release of the SDK sends again. |
-| `POST /v2/sandboxes` | `NewSandbox` | As `POST /sandboxes` | The same create, for a release from 2.51.0 on, which sends it here. An absent `timeout` is 300. Its `Idempotency-Key` is not read | As `POST /sandboxes` |
-| `GET /v2/sandboxes` | Query `metadata`, `state` (repeated or comma-separated: `running`, `paused`), `limit` 1 to 100 (default 100), `nextToken`; any other parameter `400` | `200 [ListedSandbox]`, header `X-Next-Token` | `sandboxes.list` with `consistent=false`, label filter, state filter | Read |
+| `POST /v2/sandboxes` | `NewSandbox` | As `POST /sandboxes` | The same create, for a release from 2.51.0 on, which sends it here. An absent `timeout` is 300. `cpuCount` and `memoryMB` name [its size](#size-of-a-create); `pausedRetentionSeconds` is `400` unless it is null | With an `Idempotency-Key`, [safe](#named-creates); without one, as `POST /sandboxes` |
+| `GET /v2/sandboxes` | Query `metadata`, `state` (repeated or comma-separated: `running`, `paused`), `limit` 1 to 100 (default 100), `nextToken`; any other parameter `400` | `200 [ListedSandbox]`, header `X-Next-Token` | `sandboxes.list` with a label and a state filter, [whole or refused](#list-rules) | Read |
 | `GET /sandboxes/{id}` | — | `200 SandboxDetail` | `sandboxes.get`; `tickets.issue` | Read; a fresh ticket on every call |
 | `DELETE /sandboxes/{id}` | — | `204` | `sandboxes.kill` | A second kill answers `404` |
-| `POST /sandboxes/{id}/pause` | Empty, or `{"memory": bool}` | `204` | `sandboxes.pause` with `memory` false mapped to a filesystem-only pause. An archived pause that answers `202` is polled up to 50 s, then `503`. A native `409` is [settled by the sandbox's state](#a-refused-pause). | Each pause is its own. A second pause of a sandbox its node holds paused answers `204` (the native pause answers the record); of an archived sandbox, the native `explicit_resume_required` answers `409`, which the SDK reads as success. |
+| `POST /sandboxes/{id}/pause` | Empty, or `{"memory": bool, "requireHealthyGuest": bool}`; the second, true, is `400`: a pause here says nothing of the daemon's health | `204` | `sandboxes.pause` with `memory` false mapped to a filesystem-only pause. The native pause and, where it answers `202`, the archive share one wait of 50 s; then `503`, and the pause goes on: a guest's hook may take ten minutes, and the next call finds the pause under way or done. A native `409` is [settled by the sandbox's state](#a-refused-pause). | Each pause is its own. A second pause of a sandbox its node holds paused answers `204` (the native pause answers the record); of an archived sandbox, the native `explicit_resume_required` answers `409`, which the SDK reads as success. |
 | `POST /sandboxes/{id}/connect` | `{"timeout": u32}`, required | `200` if it was running, `201` if it was resumed; `Sandbox` with a fresh ticket | `sandboxes.get`. Its [SDK daemon](#connect) is judged before anything changes. If pausing or archiving: poll with a backoff from 50 ms to 1 s for up to 50 s, then `503 owner_unavailable`. If paused: `sandboxes.resume`. If restoring: join it with `sandboxes.resume`. A resume that outlasts the same 50 s answers `503 owner_unavailable` and goes on; the next connect joins it. Then [extend](#connect-extend). A sandbox whose state changes under the call is [read again](#connect). | Safe to repeat: extend never shortens |
-| `POST /v2/sandboxes/{id}/connect` | `{"timeout": u32}`, default 300 | As `POST /sandboxes/{id}/connect` | The same connect, for a release from 2.51.0 on. Its `memory`, `memoryMB` and `cpuCount` (a resume that boots, or resizes) are refused by name | Safe |
+| `POST /v2/sandboxes/{id}/connect` | Empty, or `{"timeout": u32, "memory": bool, "cpuCount": u32, "memoryMB": u64}`; `timeout` is 300 by default | As `POST /sandboxes/{id}/connect` | The same connect, for a release from 2.51.0 on. The others say [how a paused sandbox resumes](#connect) | Safe |
 | `POST /sandboxes/{id}/timeout` | `{"timeout": u32}`, 0 refused | `204` | `sandboxes.get` (a paused sandbox answers `404` "is paused"); `sandboxes.patch` of the lifecycle `ttl_secs` where it differs; `sandboxes.touch`. A change refused because the state moved on is made once more after another read, which says whether the sandbox paused or ended | Moves the deadline to now plus `timeout`, sooner or later |
 | `GET /sandboxes/{id}/metrics` | Query `start`, `end` (must parse as integers; ignored); any other parameter `400` | `200 [SandboxMetric]`, always one element | `sandboxes.usage`, which the owner node reads from the guest daemon's metrics | Read |
 
@@ -84,7 +84,7 @@ list, `GET /sandboxes/metrics`, logs, refreshes, `POST /sandboxes/{id}/resume`, 
 | `autoPauseMemory: false` with `autoPause` | `expiry_pause_kind: filesystem_only` |
 | `autoResume.enabled` | `auto_resume`; absent is false |
 | `metadata` | Labels, at most 128. An empty map is absent. |
-| `envVars` | The sandbox environment under the native rules: at most 128 entries; names `[A-Za-z_][A-Za-z0-9_]*` of at most 256 bytes; values of at most 32 KiB; 128 KiB in total. Reserved names are refused ([guest/linux-agent.md](../guest/linux-agent.md#environment)). An empty map is absent, so the template's defaults apply. |
+| `envVars` | The sandbox environment under the native rules: at most 128 entries; names `[A-Za-z_][A-Za-z0-9_]*` of at most 256 bytes; values of at most 32 KiB; 128 KiB in total. Reserved names are refused ([guest/linux-agent.md](../guest/linux-agent.md#environment)). They are laid over the template's own, whether the create boots, restores a startup checkpoint or takes warm stock, and the bounds hold for the two together. An empty map is absent, so the template's apply. |
 | `allow_internet_access`, `network.allowOut`, `network.denyOut` | One inline egress policy ([Egress translation](#egress-translation)) |
 | `network.allowPublicTraffic`, `secure` | Accepted and ignored: the daemon always requires its credential |
 | `network.maskRequestHost`, `network.rules`, `mcp` | `400`, naming the field. An empty map of `network.rules` or `mcp` asks for nothing and is served |
@@ -105,6 +105,34 @@ happens without it.
 `templateID` as sent), `clientID` `""`, `envdVersion` (the daemon release the version pins),
 `envdAccessToken` (a data-plane ticket for port 49983), `domain` (`sdk_domain`).
 `trafficAccessToken` is never set.
+
+### Size of a create
+
+| The version | A create that names another size than its start has |
+|---|---|
+| Has no ready startup checkpoint | Boots at that size |
+| Has one, and boots too | Boots at that size instead of the restore, which is slower; `agentrun_e2b_starts_total{from="other_size"}` counts it. What the create leaves out stays as the start has it |
+| Starts from a checkpoint alone (it carries its source's memory) | `400` naming the field and the size that the version has |
+
+A size that is the start's own changes nothing: the create restores.
+
+### Named creates
+
+A release from 2.51.0 on names each create of the second path by an `Idempotency-Key`, 1 to 255 of `[a-z0-9-]`, and sends it again with the same key where
+no answer came.
+
+| The key named | Answer |
+|---|---|
+| Nothing yet | The create runs, and goes on if its client leaves |
+| The same create, which made a sandbox | `201` with that sandbox and a fresh ticket |
+| The same create, which runs | It is waited for as a connect waits, up to 50 s; then `409`, `idempotency_in_progress` |
+| The same create, which was refused and made nothing | Nothing is kept of it: the call runs a create |
+| The same create, which may have left a sandbox | `422`, `idempotency_outcome_unknown`, with what the first answer said. It never becomes a second sandbox |
+| Another create (the body differs in more than the order of its maps) | `409`, `idempotency_request_mismatch` |
+
+The replica that served the create keeps this for 600 s from its end, 256 keys a tenant: a new key takes the place of the oldest whose create ended, and is `429` where
+every one runs. Replicas share nothing of it, so a create sent again through another replica is another create: a balancer that keeps a client's connection
+is what makes the key hold.
 
 ### Listed and detail fields
 
@@ -139,8 +167,10 @@ label must match.
 
 - `nextToken` is the native cursor in base64url without padding.
 
-- The list is best effort: a node that does not answer within the list deadline is skipped and
-counted in a metric. A sandbox created within one heartbeat may be missing.
+- A page is whole, or it is refused: a client that ends what it does not find in a list must not be told a part. A node that does not answer within the
+list's deadline, and archived sandboxes that cannot be read, make it `503`. Two kinds of nodes are left out of a page and
+counted in a metric: one that has been silent for longer than `api_server.lost_declare_after_secs` (counted from when the replica learned of it, where it was never
+heard), whose sandboxes read as lost, and one that the replica does not admit. A sandbox created within one heartbeat may be missing.
 
 - Archived sandboxes are listed as `paused`.
 
@@ -166,6 +196,10 @@ The state can change between the read and the resume or the extension: a sandbox
 `explicit_resume_required` and `operation_superseded` the facade reads again and goes on from the new state, at most 3 times for a refusal that does not
 pass by itself, and always within the connect's 50 s. The answer is `201` where the call resumed the sandbox.
 
+A connect of the second path may say how a paused sandbox resumes. One that was paused with its memory resumes as it was: `memory: false`, and a size
+that is not its own, are `400` naming the field. One whose disk alone was paused boots, at the size that the call names. A sandbox that runs, or resumes
+already, goes on as it is.
+
 ### Connect extend
 
 If `timeout` is 0 or `now + timeout` is not past the current deadline, nothing changes. Otherwise
@@ -188,14 +222,15 @@ and `memUsed` is no daemon figures, which answer `503` with `Retry-After: 1` (th
 | A deny of `0.0.0.0/0`, or `allow_internet_access: false` (counted as one) | Allow only `allowOut`, or nothing; IPv4 and IPv6 both close. The allowed CIDRs are aggregated and the domains sorted and deduplicated: one rule of any transport over the CIDRs and one domain rule, or `allow.mode none` |
 | A partial CIDR deny | `unrestricted` with one deny rule: the aggregated denied CIDRs less the aggregated allowed ones |
 | An entry of `denyOut` that is a domain | `400`: a deny names an address or a CIDR only |
-| Each entry | `0.0.0.0/0`, an address (a host prefix), a CIDR (its host bits cleared) or a domain pattern; an unspecified address is `400` |
+| Each entry | `0.0.0.0/0`, an address (a host prefix), a CIDR (its host bits cleared) or a domain pattern. An unspecified address is `400`, and so is a network of one under any other prefix (`0.0.0.0/8`, `::/0`): it names no host, or more than its author meant |
 | A domain in `allowOut` without a deny-all | `400` with E2B's message for domains that need a block-all |
 | More than 256 entries in a list | `400` |
 | A default network with an inline policy of its own | Any restriction is `400`; a packet-only inspection refuses allowed domains |
 
 ## Error matrix
 
-The E2B body is always `{"code": <HTTP status>, "message": <text>}`. `Retry-After` is sent on
+The E2B body is always `{"code": <HTTP status>, "message": <text>, "error_code": <word>}`; the message is for people and may change, the
+[word](#error-codes) does not. `Retry-After` is sent on
 `429` and `503` only. `Should-Retry: true` or `false` is on every error: whether the same call, sent again as it is,
 can succeed and does nothing twice. A rate-checked answer also carries `RateLimit-Limit`, `RateLimit-Remaining`
 and `RateLimit-Reset`.
@@ -221,6 +256,30 @@ decides about a `409`.
 the rate limit, a transition that outlasted the 50 s, a daemon release that is not known yet, a sample without figures, and an archive that failed in
 passing. A transition that outlasted the 50 s says `Retry-After: 15`, more than what is left of the SDK's 60 s: the SDK then raises the answer, where
 with less it would send the call again and end it in the middle with a timeout.
+
+### Error codes
+
+`error_code` says the cause in one word. A native error keeps its [native code](errors.md), with two in E2B's words: `sandbox_capacity_unavailable` for
+`capacity_unavailable` and `internal_server_error` for `internal`. The facade's own:
+
+| `error_code` | Status | Cause |
+|---|---|---|
+| `invalid_request` | 400 | A body, a query, a header or a value that does not hold |
+| `field_not_served` | 400 | A field that this deployment does not serve, or that the qualified release does not send |
+| `template_without_envd`, `sandbox_without_envd` | 400 | No SDK daemon runs there |
+| `request_too_large` | 413 | The body is above 64 KiB |
+| `unauthenticated` | 401 | No key, or none that is known |
+| `not_found` | 404 | No such sandbox of this tenant |
+| `sandbox_paused` | 404 | The call needs a sandbox that runs |
+| `route_not_served` | 501 | No such route here |
+| `rate_limited` | 429 | The tenant's rate, or its [keys](#named-creates) |
+| `idempotency_request_mismatch`, `idempotency_in_progress` | 409 | [Named creates](#named-creates) |
+| `idempotency_outcome_unknown` | 422 | [Named creates](#named-creates) |
+| `sandbox_left_behind` | 500 | A create failed, and so did the kill of what it made; the message names the sandbox |
+| `pause_refused` | 503 | [A refused pause](#a-refused-pause) |
+| `pause_failed` | 503 or 500 | The archive of a pause failed |
+| `sandbox_in_transition` | 503 | A pause or a resume outlasted the 50 s |
+| `envd_release_unknown`, `envd_figures_missing` | 503 | The replica does not know the daemon's release yet, or the daemon gave no figures |
 
 What the 2.26.0 SDK raises (evidence: the SDK's `handle_api_exception` and its sandbox API module):
 
@@ -270,7 +329,7 @@ nothing of the kind, so an image that runs well without the daemon may lack one 
 | `ionice`, `nice` | The wrapper, which looks for them on `PATH` | It works, and the command keeps the daemon's priority. Release 0.5.28 needs both under `/usr/bin`: without one every command fails |
 | The template's user, in `/etc/passwd` | Every call of the default user | `401`: invalid default user |
 | That user's home directory, or the template's `cwd` | Commands without a directory of their own | `400`: the directory does not exist |
-| A quick login profile | `commands.run` starts a login shell each time | It works, and every command pays for it |
+| A quick login profile | `commands.run` starts a login shell each time | It works, and every command pays for it. A startup build measures it, and warns in the node's log above 10 ms |
 
 An image is better without `socat`: the daemon starts one for each program that listens on the guest's loopback, and nothing here uses them.
 
@@ -375,12 +434,13 @@ The facade shares the native rate groups ([control-plane/api-servers.md](../cont
 
 | Limit | Statement |
 |---|---|
-| Create wait | The native create waits up to `placement.create_wait_timeout_secs` (60) plus the template's readiness timeout, which can exceed the SDK's own 60 s request timeout. A create whose caller left is ended ([lifecycle/create.md](../lifecycle/create.md)); one that was answered as the SDK gave up leaves a sandbox that the SDK never learned of, which lives its TTL. |
+| Create wait | The native create waits up to `placement.create_wait_timeout_secs` (60) plus the template's readiness timeout, which can exceed the SDK's own 60 s request timeout. A create whose caller left is ended ([lifecycle/create.md](../lifecycle/create.md)); one whose client left between the ready sandbox and the answer is killed (`agentrun_e2b_unanswered_total`). An answer that was sent and lost on its way leaves a sandbox that the SDK never learned of, which lives its TTL; a [named create](#named-creates) sent again finds it. |
 | `set_timeout` | Rewrites the sandbox's TTL policy, so a later resume restarts with the new TTL. A paused sandbox answers `404`. |
 | Connect | Always resumes, whatever `autoResume` says |
 | Traffic auto-resume | Only on the owner node, only with `auto_resume` true and a pause that kept memory; otherwise the SDK reads that the sandbox does not run. The public ingress never resumes, so an archived sandbox is resumed only by connect. |
 | Filesystem-only pause | `memory: false` and `autoPauseMemory: false` take a filesystem-only pause; its resume boots, so processes are lost |
 | Daemon credential | The ticket in `envdAccessToken` expires after 24 h; the SDK calls `connect` again for a fresh one |
+| First call after a restore | The daemon's memory comes from the checkpoint page by page as it is first used, so the first call of a sandbox that was created by restore or resumed is slower than the next: 61 ms against 2.3 ms on a nested host, about 940 page faults of the guest (M-377). A create by restore waits for the daemon's initialization, which meets the same faults |
 | Metadata | Cannot change after create: no route serves it |
 | Browsers | Every port on the SDK origin needs a ticket in `X-Access-Token`; a browser uses the path origin's `?cap=` URL from the native ingress route instead. A page of another origin cannot call the SDK origin: the check that its browser sends first carries no ticket, and is refused |
 | Resize, MCP, volumes API, snapshots, network update | Not served |
@@ -417,8 +477,12 @@ A change of the pinned daemon release or of the SDK release runs the live target
 root image with what the SDK's commands need. It mounts no provider volume and its guests have no IPv6, so it skips the cases of both.
 `r2.e2b.refused-pause` pauses, through the facade, a sandbox whose own hook refuses it, on the simulated backend and over real guests.
 
-Who installs the SDK gets its newest release, so candidates run against the simulated cell: `scripts/e2b-candidate.py [release]...`
-runs the suite with each release that is named (`js@` before one of the JavaScript SDK), else with the newest of both, and a job does that once a week. A release from 2.51.0 on sends a
+Who installs the SDK gets its newest release. So the merge gate runs the Python suite with two releases, and both must pass every
+case: the qualified one, which `conformance/requirements.txt` names, and a newer one, which `conformance/requirements-newest.txt`
+names. Each file states every package by its version and its digests, and nothing else is installed. The newer one is raised at least
+once a month: `scripts/e2b-candidate.py --pin newest` prints its file. What came out since runs once a week in a job of its own, for both SDKs:
+`scripts/e2b-candidate.py [release]...` runs the suite against the simulated cell with each release that is named (`js@` before one
+of the JavaScript SDK), else with the newest of both. A release from 2.51.0 on sends a
 create and a connect to paths of their own, and one before 2.68.1 began to require two members that no answer had.
 
 | Release | Simulated cell | Live cell |

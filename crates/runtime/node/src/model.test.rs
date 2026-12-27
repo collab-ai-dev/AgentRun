@@ -252,6 +252,7 @@ enum Case {
     FrozenBuild,
     FrozenTake,
     TakeRestart,
+    TakeEnvironment,
     ArchivedPause,
     Fork,
     Patch,
@@ -264,6 +265,14 @@ fn restart_request(operation: OperationId) -> crate::TakeRequest {
     crate::TakeRequest {
         restart_application: true,
         ..take_request(operation)
+    }
+}
+
+/// The variables that a take delivers without a restart.
+fn taken_variables() -> crate::StartOptions {
+    crate::StartOptions {
+        environment: std::collections::BTreeMap::from([("MODE".to_owned(), "taken".to_owned())]),
+        ..crate::StartOptions::default()
     }
 }
 
@@ -291,7 +300,7 @@ fn take_request(operation: OperationId) -> crate::TakeRequest {
     }
 }
 
-const CASES: [Case; 24] = [
+const CASES: [Case; 25] = [
     Case::CreateBoot,
     Case::CreateRestore,
     Case::Kill,
@@ -313,6 +322,7 @@ const CASES: [Case; 24] = [
     Case::FrozenBuild,
     Case::FrozenTake,
     Case::TakeRestart,
+    Case::TakeEnvironment,
     Case::ArchivedPause,
     Case::Fork,
     Case::Patch,
@@ -425,7 +435,7 @@ fn setup(node: &FakeNode, case: Case) -> Setup {
                 disks: Vec::new(),
             }
         }
-        Case::Take | Case::TakeRestart => {
+        Case::Take | Case::TakeRestart | Case::TakeEnvironment => {
             let id = sandbox();
             engine
                 .build_warm(crate::entry::warm::warm_request(
@@ -606,6 +616,9 @@ fn command(node: &FakeNode, case: Case, setup: &Setup) {
             .map(|_| ()),
         Case::Take => engine.take(take_request(setup.operation)).map(|_| ()),
         Case::TakeRestart => engine.take(restart_request(setup.operation)).map(|_| ()),
+        Case::TakeEnvironment => engine
+            .take_with(take_request(setup.operation), taken_variables())
+            .map(|_| ()),
         Case::FrozenTake => engine.take(frozen_request(setup.operation)).map(|_| ()),
         Case::CreateAdmitted => engine
             .create_with_options(node.boot_request(id), crate::testing::networked(DIGEST))
@@ -760,7 +773,7 @@ fn expected(case: Case, committed: usize, total: usize) -> Expected {
             _ => State(S::Running),
         },
         // Stock with an unfinished configuration intent is discarded.
-        Case::TakeRestart => match committed {
+        Case::TakeRestart | Case::TakeEnvironment => match committed {
             0 => State(S::Warm),
             1 => State(S::Ended),
             _ => State(S::Running),
@@ -1033,7 +1046,7 @@ fn check_case(node: &FakeNode, case: Case, setup: &Setup, want: Expected, label:
                 "{label}: the restart lost the frozen stock"
             );
         }
-        Case::FrozenTake | Case::TakeRestart => {
+        Case::FrozenTake | Case::TakeRestart | Case::TakeEnvironment => {
             let view = engine.get(id).unwrap();
             if matches!(view.state(), NodeState::Paused | NodeState::Warm) {
                 // The stock stays, idle and takeable.
@@ -1047,12 +1060,20 @@ fn check_case(node: &FakeNode, case: Case, setup: &Setup, want: Expected, label:
                 );
             }
             if view.state() == NodeState::Running {
-                let request = if case == Case::FrozenTake {
-                    frozen_request(setup.operation)
-                } else {
-                    restart_request(setup.operation)
-                };
-                let taken = engine.take(request).unwrap();
+                let taken = match case {
+                    Case::FrozenTake => engine.take(frozen_request(setup.operation)),
+                    Case::TakeRestart => engine.take(restart_request(setup.operation)),
+                    _ => engine.take_with(take_request(setup.operation), taken_variables()),
+                }
+                .unwrap();
+                if case == Case::TakeEnvironment {
+                    let script = node.guest.script.lock();
+                    assert_eq!(
+                        script.environments[&id].2,
+                        taken_variables().environment,
+                        "{label}: it runs without its variables"
+                    );
+                }
                 assert!(taken.replayed, "{label}");
                 assert_eq!(taken.sandbox.sandbox_id(), id, "{label}");
             }
@@ -1256,6 +1277,11 @@ fn a_crash_at_every_point_of_a_take_of_frozen_stock() {
 #[test]
 fn a_crash_at_every_point_of_a_take_that_restarts_the_application() {
     crash_case(Case::TakeRestart);
+}
+
+#[test]
+fn a_crash_at_every_point_of_a_take_that_delivers_an_environment() {
+    crash_case(Case::TakeEnvironment);
 }
 
 #[test]

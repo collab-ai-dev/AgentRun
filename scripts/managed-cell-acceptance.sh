@@ -6449,7 +6449,9 @@ export_cell() {
   local e2b_python="${AGENTRUN_E2B_PYTHON:-}"
   if [[ -z "${e2b_python}" ]]; then
     local sdk_cache="${AGENTRUN_E2B_SDK_CACHE:-${XDG_CACHE_HOME:-${HOME}/.cache}/agentrun/e2b-sdk}"
-    [[ -x "${sdk_cache}/2.26.0/venv/bin/python" ]] && e2b_python="${sdk_cache}/2.26.0/venv/bin/python"
+    local sdk_release
+    sdk_release="$(sed -n 's/^e2b==\([^ ]*\).*/\1/p' crates/control-plane/e2b/conformance/requirements.txt)"
+    [[ -x "${sdk_cache}/${sdk_release}/venv/bin/python" ]] && e2b_python="${sdk_cache}/${sdk_release}/venv/bin/python"
   fi
   export CELL_E2B_PYTHON="${e2b_python}" CELL_GUEST_PROFILE="${guest_profile}"
   export CELL_E2B_REACH_NAME="${CELL_E2B_REACH_NAME:-example.com}"

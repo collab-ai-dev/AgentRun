@@ -7,6 +7,7 @@ use agentrun_tls::CallerRole;
 use crate::keyring::Role;
 use crate::replicas::ReplicaSource;
 use crate::requests::RequestClass;
+use crate::sdk_calls::Sdk;
 
 /// A rate-limited route group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
@@ -323,6 +324,20 @@ pub enum FacadeStart {
     OtherNetwork,
     /// The version's disk: no live node the tenant may use restores its ready checkpoints.
     NoNode,
+    /// The version's disk: the create names another size than its ready checkpoints have.
+    OtherSize,
+}
+
+/// The transition that a connect waits out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "state")]
+pub enum ConnectWait {
+    /// The sandbox is not ready yet.
+    Creating,
+    /// It is being paused.
+    Pausing,
+    /// It is being archived.
+    Archiving,
 }
 
 /// Whether a fact stream is of use.
@@ -485,6 +500,13 @@ pub struct ReplicaMetrics {
     pub e2b_starts_total: Counter<FacadeStart, { FacadeStart::CARDINALITY }>,
     /// Requests through the E2B facade refused for a field the qualified SDK release does not send.
     pub e2b_unknown_fields_total: Counter,
+    /// Requests through the E2B facade, by the SDK that their user agent names.
+    pub e2b_sdk_requests_total: Counter<Sdk, { Sdk::CARDINALITY }>,
+    /// Connects that waited for a sandbox in a transition, by the transition.
+    pub e2b_connect_waits_total: Counter<ConnectWait, { ConnectWait::CARDINALITY }>,
+    /// Sandboxes that a create through the E2B facade made and whose client left before its answer: each is
+    /// ended.
+    pub e2b_unanswered_total: Counter,
 }
 
 /// The process's families of what it serves from.

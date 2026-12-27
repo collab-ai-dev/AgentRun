@@ -546,6 +546,7 @@ mod restore {
     use crate::auth::{Auth, Tables};
     use crate::catalog::Catalog;
     use crate::clock::ManualClock;
+    use crate::create::warm::environment_fits_stock;
     use crate::create::{CreateBoundary, default_network};
     use crate::derived::{AnyBackend, Derived};
     use crate::nodes::{NodeAdmissions, NodeClient, NodeTable};
@@ -1298,17 +1299,54 @@ mod restore {
             covered(json!({"source": {"kind": "boot", "template": "tenant01/other"}})),
             Some(boot.id.clone())
         );
-        // The mount and environment rules are a boot's.
-        let mut env = startup_restore();
-        env["env"] = json!({"A": "1"});
-        assert_eq!(covered(env.clone()), None);
-        env["restart_application"] = json!(true);
-        assert_eq!(covered(env), Some(restore.id.clone()));
+        // The mount rules are a boot's.
         let mut scratch = startup_restore();
         scratch["mounts"] = json!([{"name": "data", "guest_path": "/data",
             "source": {"kind": "ephemeral", "size_bytes": 67_108_864, "fs": "ext4"},
             "snapshot_policy": "excluded"}]);
         assert_eq!(covered(scratch), None);
+    }
+
+    #[test]
+    fn stock_serves_an_environment_where_a_create_without_it_would_show_the_same() {
+        use internal::NodeStart::{NodeBootRegistered, NodeRestoreStartupRegistered};
+        let application = |argv: serde_json::Value| -> Option<internal::TemplateStart> {
+            serde_json::from_value(json!({"argv": argv, "env": {},
+                "readiness": {"probe": {"kind": "exec", "argv": ["/bin/true"]},
+                    "period_ms": 100, "timeout_secs": 5}}))
+            .unwrap()
+        };
+        let boot = |argv| {
+            NodeBootRegistered(internal::NodeBootRegistered {
+                application: application(argv),
+                ..Default::default()
+            })
+        };
+        let restore = NodeRestoreStartupRegistered(internal::NodeRestoreStartupRegistered {
+            application: application(json!(["/serve"])),
+            ..Default::default()
+        });
+        let fits = |start: &internal::NodeStart, extra: serde_json::Value| {
+            let mut request = json!({"source": {"kind": "boot", "template": TEMPLATE}});
+            (request.as_object_mut().unwrap()).extend(extra.as_object().unwrap().clone());
+            environment_fits_stock(&create(request), start)
+        };
+        let env = json!({"env": {"A": "1"}});
+        // A boot launches the command under the environment; stock launched it before.
+        let serves = boot(json!(["/serve"]));
+        assert!(!fits(&serves, env.clone()));
+        assert!(fits(
+            &serves,
+            json!({"env": {"A": "1"}, "restart_application": true})
+        ));
+        assert!(fits(&serves, json!({})) && fits(&serves, json!({"env": {}})));
+        // Nothing is launched, or it runs on from a checkpoint with or without stock.
+        assert!(fits(&boot(json!([])), env.clone()));
+        assert!(fits(
+            &NodeBootRegistered(internal::NodeBootRegistered::default()),
+            env.clone()
+        ));
+        assert!(fits(&restore, env));
     }
 
     #[tokio::test]

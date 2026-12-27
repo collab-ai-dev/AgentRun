@@ -9,7 +9,7 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agentrun_dp_ingress::{CutSide, METRICS, RequestPhase, TicketCheck};
+use agentrun_dp_ingress::{CutSide, METRICS, RequestPhase, SdkOutcome, TicketCheck};
 use parking_lot::Mutex;
 use support::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -222,6 +222,40 @@ async fn a_tickets_second_check_is_remembered_and_each_phase_is_timed() {
     assert_eq!(METRICS.relay_limit.value(), 64);
 }
 
+#[tokio::test]
+async fn a_request_to_the_sdk_origin_is_counted_by_how_it_ended() {
+    let _one = COUNTED.lock().await;
+    let (h, _owner) = one_owner().await;
+    let counts = || {
+        [
+            SdkOutcome::PassedOn,
+            SdkOutcome::RefusedTicket,
+            SdkOutcome::RefusedCall,
+            SdkOutcome::NoOwner,
+            SdkOutcome::LateOwner,
+            SdkOutcome::Full,
+        ]
+        .map(|outcome| METRICS.sdk_calls_total.get(outcome))
+    };
+    let before = counts();
+    let host = format!("49983-{ID}.{SDK_DOMAIN}");
+    let good = format!("X-Access-Token: {}", ticket(ID, 49983));
+    let foreign = format!("X-Access-Token: {}", foreign_ticket(49983));
+    let other_port = format!("X-Access-Token: {}", ticket(ID, 8080));
+    for (header, status) in [(&good, 200), (&foreign, 401), (&other_port, 403)] {
+        let raw = get(h.address, &host, "/files", &[header]).await;
+        assert_eq!(raw.status, status, "{raw:?}");
+    }
+    // The path origin is another's.
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    assert_eq!(get(h.address, HOST, &target, &[]).await.status, 200);
+    let mut expected = before;
+    for ended in &mut expected[..3] {
+        *ended += 1;
+    }
+    assert_eq!(counts(), expected);
+}
+
 /// The sides that ended relays: owner, client, stop.
 fn cut() -> [u64; 3] {
     [CutSide::Owner, CutSide::Client, CutSide::Stop].map(|side| METRICS.relays_cut_total.get(side))
@@ -289,9 +323,8 @@ async fn a_body_that_cannot_be_sent_again_is_counted() {
     owner.set(Behavior::NotHereAfterBody);
     let before = METRICS.body_resend_refused_total.value();
     let target = path_target(8080, "/", &ticket(ID, 8080));
-    assert_eq!(
-        post(h.address, HOST, &target, &[], "body").await.status,
-        503
-    );
+    let large = "a".repeat(agentrun_dp_ingress::KEPT_BYTES + 1);
+    let refused = post(h.address, HOST, &target, &[], &large).await;
+    assert_eq!(refused.status, 503);
     assert_eq!(METRICS.body_resend_refused_total.value(), before + 1);
 }

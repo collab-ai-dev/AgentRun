@@ -672,7 +672,7 @@ impl CreateBoundary {
     /// The profile of `tenant` whose stock can serve the create: one that resolves to the same
     /// start, the one written as the create is before any other. None where the create refuses
     /// warm delivery, asks a resizable boot, restores a named snapshot, binds a mount no take
-    /// carries, or sets an environment without an application restart.
+    /// carries, or sets an environment that stock would show to less than a create of its own.
     pub(super) fn covering_profile(
         &self,
         tenant: TenantId,
@@ -685,7 +685,7 @@ impl CreateBoundary {
             .and_then(|delivery| delivery.warm)
             .is_some_and(|warm| warm == public::delivery::Warm::Never)
             || !stock_carries(request.mounts.as_deref())
-            || (request.env.is_some() && request.restart_application != Some(true))
+            || !environment_fits_stock(request, &start.start)
         {
             return None;
         }
@@ -1517,6 +1517,20 @@ impl CreateBoundary {
             }
         })
     }
+}
+
+/// Whether a take serves the create's environment as a create without stock does. What runs in stock already
+/// never sees it: that is the same after a restore, whose application runs on from its checkpoint, and it
+/// matters to no template without a command. One that a boot would launch under the environment has to be
+/// started again.
+fn environment_fits_stock(
+    request: &public::CreateSandboxRequest,
+    start: &internal::NodeStart,
+) -> bool {
+    request.env.as_ref().is_none_or(|env| env.is_empty())
+        || request.restart_application == Some(true)
+        || !boots(start)
+        || application_of(start).is_none_or(|application| application.argv.is_empty())
 }
 
 /// Whether a take of stock carries `mounts`: stock is built with no mount, and a device mount

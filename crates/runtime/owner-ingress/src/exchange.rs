@@ -31,6 +31,7 @@ use crate::refusal::{Refusal, RefusalReason};
 use crate::relay::{Ends, Liveness, relay};
 use crate::request::{Parsed, WEBSOCKET_UPGRADE};
 use crate::sdk::SdkPass;
+use crate::sdk_calls::{SdkCall, SdkOutcome};
 use crate::service::{
     Ingress, OpenedForwarded, ended, forward_refused, scheme_text, upgrade_response,
 };
@@ -48,6 +49,7 @@ pub(crate) struct Exchange<'a> {
     pub(crate) forwarded: Option<&'a OpenedForwarded>,
     /// The pass of a call on the SDK route.
     pub(crate) pass: Option<SdkPass>,
+    pub(crate) call: &'a mut SdkCall,
 }
 
 /// Sends `request` to the guest over `guest`, the forwarder's stream with its dial still to be
@@ -98,11 +100,16 @@ where
         let (session, own, pass) = (Arc::clone(&session), own.clone(), exchange.pass);
         async move {
             let closed = pass.as_ref().map(SdkPass::closed);
+            let is_cut = || {
+                if pass.is_some() {
+                    METRICS.sdk_cuts_total.inc();
+                }
+            };
             // The connection to the guest ends with this: only then may its pass go.
             tokio::select! {
                 biased;
-                () = own.cancelled() => {}
-                () = ended(closed.as_ref()) => {}
+                () = own.cancelled() => is_cut(),
+                () = ended(closed.as_ref()) => is_cut(),
                 _ = connection.with_upgrades() => {}
                 () = heard.silence(bounds.body_idle.max(bounds.head)) => {
                     METRICS.silent_exchanges_total.inc();
@@ -173,10 +180,11 @@ where
     let method = &exchange.parsed.method;
     // The request waits in the client before the task that drives the connection starts, so the
     // first write takes it along with the dial.
+    exchange.call.sent();
     let answer = sender.try_send_request(outbound);
     tokio::spawn(driver);
     match tokio::time::timeout(ingress.config.handshake_timeout, dialed).await {
-        Ok(Ok(Dialed::Open)) => {}
+        Ok(Ok(Dialed::Open)) => exchange.call.step(SdkOutcome::GuestFailed),
         Ok(Ok(Dialed::Refused(refusal))) => return Err(forward_refused(refusal)),
         Ok(Ok(Dialed::Unreached(_))) => {
             return Err(Refusal::unavailable(
@@ -186,6 +194,7 @@ where
         }
         // The guest has the request, or may still take it: nobody said that its port did not.
         Ok(Ok(Dialed::Lost(_)) | Err(_)) | Err(_) => {
+            exchange.call.step(SdkOutcome::GuestFailed);
             return Err(Refusal::outcome_unknown(
                 method,
                 "the guest's forwarder did not answer",

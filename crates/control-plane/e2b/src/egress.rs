@@ -16,6 +16,7 @@ use agentrun_api::models::{
 use agentrun_error::BoxError;
 use agentrun_network_policy::{
     Allow, Audit, Cidr, DomainPattern, Family, MatchRule, PolicyDocument, Transport,
+    canonical_address,
 };
 use snafu::{IntoError, ResultExt};
 
@@ -24,6 +25,9 @@ use crate::wire::models::SandboxNetworkConfig;
 
 /// The most entries of `allowOut`, and of `denyOut` (where `allow_internet_access: false` counts as one).
 pub const MAX_ENTRIES: usize = 256;
+
+/// The one entry that names every address: E2B's "all traffic".
+pub const ALL_TRAFFIC: &str = "0.0.0.0/0";
 
 /// E2B's own refusal of an allowed domain without a deny of all traffic.
 pub const DOMAIN_NEEDS_DENY_ALL: &str = "When specifying allowed domains in allow out, you must include 'ALL_TRAFFIC' in deny out to block all other traffic.";
@@ -39,7 +43,9 @@ pub enum EgressEntry {
 
 impl EgressEntry {
     /// Parses an entry of `field`. Text that reads as an address (it holds `/` or `:`, or parses as one) is an
-    /// address or a CIDR; anything else is a domain pattern. An unspecified address is refused.
+    /// address or a CIDR; anything else is a domain pattern. The unspecified address of a family is refused under
+    /// every prefix but [`ALL_TRAFFIC`], as E2B refuses it: `::/0` alone would leave IPv4 open, and `0.0.0.0/1` is
+    /// half of the internet by a typing error.
     pub fn parse(field: &'static str, text: &str) -> Result<Self> {
         let address_like =
             text.contains('/') || text.contains(':') || text.parse::<IpAddr>().is_ok();
@@ -49,8 +55,8 @@ impl EgressEntry {
                 .context(InvalidEgressSnafu { field });
         }
         let cidr = Cidr::parse(text).context(InvalidEgressSnafu { field })?;
-        if cidr.prefix() == cidr.family().width() && cidr.network().is_unspecified() {
-            return invalid(format!("{field}: {text} is an unspecified address"));
+        if text != ALL_TRAFFIC && names_no_address(text) {
+            return invalid(format!("{field}: {text} names an unspecified address"));
         }
         Ok(EgressEntry::Cidr(cidr))
     }
@@ -59,6 +65,14 @@ impl EgressEntry {
     pub fn is_all_traffic(&self) -> bool {
         matches!(self, EgressEntry::Cidr(cidr) if cidr.family() == Family::V4 && cidr.prefix() == 0)
     }
+}
+
+/// Whether the address that `text` names, apart from its prefix, is its family's unspecified one.
+fn names_no_address(text: &str) -> bool {
+    let address = text.split_once('/').map_or(text, |(address, _)| address);
+    address
+        .parse::<IpAddr>()
+        .is_ok_and(|address| canonical_address(address).is_unspecified())
 }
 
 /// What a create's egress fields ask of the network.

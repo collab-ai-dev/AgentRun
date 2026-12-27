@@ -1610,6 +1610,8 @@ pub struct Script {
     pub fail_restart: Vec<SandboxId>,
     /// How long an application restart takes, whatever its deadline.
     pub restart_takes: Duration,
+    /// The map that a guest of a checkpoint holds where the test never saw the guest before.
+    pub checkpoint_environment: BTreeMap<String, String>,
     /// Each guest's environment: its epoch, revision and map.
     pub environments: BTreeMap<SandboxId, (String, u64, BTreeMap<String, String>)>,
     /// Every environment delivery that changed a map: the sandbox, its key and its mode.
@@ -2391,21 +2393,21 @@ impl GuestAgent for FakeGuest {
         }
         let epoch = fake_epoch(target);
         let mut script = self.script.lock();
+        let booted = script.booted.contains(&(target.sandbox_id, epoch.clone()));
+        let first = match booted {
+            true => BTreeMap::new(),
+            false => script.checkpoint_environment.clone(),
+        };
         let held = script
             .environments
             .entry(target.sandbox_id)
-            .or_insert_with(|| (epoch.clone(), 0, BTreeMap::new()))
+            .or_insert_with(|| (epoch.clone(), 0, first))
             .clone();
         let (held_epoch, held_revision, held_map) = if held.0 == epoch {
             held
         } else {
             // A new run of the guest starts a new epoch; a restored one keeps its map.
-            let booted = (target.sandbox_id, epoch.clone());
-            let map = if script.booted.contains(&booted) {
-                BTreeMap::new()
-            } else {
-                held.2
-            };
+            let map = if booted { BTreeMap::new() } else { held.2 };
             let held = (epoch.clone(), 0, map);
             script.environments.insert(target.sandbox_id, held.clone());
             held

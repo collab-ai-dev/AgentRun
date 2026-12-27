@@ -274,6 +274,66 @@ pub enum FacadeError {
         location: Location,
     },
 
+    /// A paused sandbox cannot resume as the call asks.
+    #[snafu(display("{field}: sandbox {id} was paused with its memory, {why}"))]
+    ResumesAsItWas {
+        field: &'static str,
+        id: SandboxId,
+        why: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// A version that starts at one size only, and a create that names another.
+    #[snafu(display(
+        "{field}: the template version {template} starts from a checkpoint alone, which has {has}"
+    ))]
+    OneSize {
+        field: &'static str,
+        template: String,
+        has: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// A key that named another create already.
+    #[snafu(display("the Idempotency-Key {key} named another create"))]
+    KeyMismatch {
+        key: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// The create that the key named goes on, longer than this call waits for it.
+    #[snafu(display(
+        "the create of the Idempotency-Key {key} is still running after {waited_secs} s"
+    ))]
+    KeyInProgress {
+        key: String,
+        waited_secs: u64,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// The create that the key named ended, and nobody knows whether it left a sandbox.
+    #[snafu(display(
+        "the outcome of the create of the Idempotency-Key {key} is not known: {message}"
+    ))]
+    KeyOutcomeUnknown {
+        key: String,
+        message: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// The tenant has as many creates with a key running as this replica keeps.
+    #[snafu(display("{running} creates with an Idempotency-Key are running"))]
+    KeysTaken {
+        running: usize,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     /// A native operation failed.
     #[snafu(display("{operation} failed"))]
     Native {
@@ -373,12 +433,17 @@ pub enum FacadeError {
 /// and its caller reads of a timeout and not of the sandbox's state.
 const WAITED_IN_VAIN: Duration = Duration::from_secs(15);
 
-/// What the facade answers for an error: the E2B status, the body's message, the `Retry-After` seconds and
-/// whether the call may be sent again.
+/// E2B's word for an internal failure.
+const INTERNAL: &str = "internal_server_error";
+
+/// What the facade answers for an error: the E2B status, the cause in one word, the body's message, the
+/// `Retry-After` seconds and whether the call may be sent again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct E2bAnswer {
     /// The HTTP status, which is also the body's `code`.
     pub status: u16,
+    /// The body's `error_code`.
+    pub error_code: &'static str,
     /// The body's `message`.
     pub message: String,
     /// `Retry-After` in whole seconds; set on 429 and 503 only.
@@ -412,6 +477,64 @@ impl FacadeError {
         )
     }
 
+    /// Whether the call may have left something behind that nobody was told of. The code alone says so: a
+    /// create whose every attempt was refused or ended names those attempts too.
+    pub(crate) fn leaves_in_doubt(&self) -> bool {
+        match self {
+            FacadeError::Native { kind, source, .. } => matches!(
+                source.answer(*kind).code,
+                PublicCode::CreateOutcomeAmbiguous | PublicCode::OperationOutcomeAmbiguous
+            ),
+            FacadeError::LeftBehind { .. } | FacadeError::Derive { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// The cause in one word: E2B's own where it has one, else the native code, else the facade's. The word
+    /// `sandbox_snapshot_guest_agent_unresponsive` is never sent: a release of the SDK raises an exception of its
+    /// own for it.
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            FacadeError::Invalid { .. }
+            | FacadeError::InvalidField { .. }
+            | FacadeError::InvalidIdentity { .. }
+            | FacadeError::InvalidEgress { .. }
+            | FacadeError::ResumesAsItWas { .. }
+            | FacadeError::OneSize { .. }
+            | FacadeError::Config { .. } => PublicCode::InvalidRequest.as_str(),
+            FacadeError::FieldNotServed { .. } | FacadeError::UnknownField { .. } => {
+                "field_not_served"
+            }
+            FacadeError::NoEnvd { .. } | FacadeError::NoRelease { .. } => "template_without_envd",
+            FacadeError::RunsNoEnvd { .. } => "sandbox_without_envd",
+            FacadeError::TooLarge { .. } => "request_too_large",
+            FacadeError::Unauthenticated { .. } | FacadeError::MalformedKey { .. } => {
+                PublicCode::Unauthenticated.as_str()
+            }
+            FacadeError::SandboxNotFound { .. } => PublicCode::NotFound.as_str(),
+            FacadeError::SandboxPaused { .. } => "sandbox_paused",
+            FacadeError::NotServed { .. } => "route_not_served",
+            FacadeError::RateLimited { .. } | FacadeError::KeysTaken { .. } => {
+                PublicCode::RateLimited.as_str()
+            }
+            FacadeError::KeyMismatch { .. } => "idempotency_request_mismatch",
+            FacadeError::KeyInProgress { .. } => "idempotency_in_progress",
+            FacadeError::KeyOutcomeUnknown { .. } => "idempotency_outcome_unknown",
+            FacadeError::Native { kind, source, .. } => match source.answer(*kind).code {
+                PublicCode::CapacityUnavailable => "sandbox_capacity_unavailable",
+                PublicCode::Internal => INTERNAL,
+                code => code.as_str(),
+            },
+            FacadeError::LeftBehind { .. } => "sandbox_left_behind",
+            FacadeError::PauseRefused { .. } => "pause_refused",
+            FacadeError::ArchiveFailed { .. } => "pause_failed",
+            FacadeError::StillTransitioning { .. } => "sandbox_in_transition",
+            FacadeError::UnknownRelease { .. } => "envd_release_unknown",
+            FacadeError::NoDaemonFigures { .. } => "envd_figures_missing",
+            FacadeError::Derive { .. } => INTERNAL,
+        }
+    }
+
     /// The E2B answer of this error.
     pub fn answer(&self) -> E2bAnswer {
         let second = Some(Duration::from_secs(1));
@@ -425,8 +548,15 @@ impl FacadeError {
             | FacadeError::NoEnvd { .. }
             | FacadeError::NoRelease { .. }
             | FacadeError::RunsNoEnvd { .. }
+            | FacadeError::ResumesAsItWas { .. }
+            | FacadeError::OneSize { .. }
             | FacadeError::MalformedKey { .. }
             | FacadeError::Config { .. } => (400, self.to_string(), None, false),
+            FacadeError::KeyMismatch { .. } => (409, self.to_string(), None, false),
+            // A call sent again joins the create, or reads what it made.
+            FacadeError::KeyInProgress { .. } => (409, self.to_string(), None, true),
+            FacadeError::KeyOutcomeUnknown { .. } => (422, self.to_string(), None, false),
+            FacadeError::KeysTaken { .. } => (429, self.to_string(), second, true),
             FacadeError::TooLarge { .. } => (413, self.to_string(), None, false),
             FacadeError::Unauthenticated { .. } => (401, self.to_string(), None, false),
             FacadeError::SandboxNotFound { .. } | FacadeError::SandboxPaused { .. } => {
@@ -482,6 +612,7 @@ impl FacadeError {
         let retry_after_secs = matches!(status, 429 | 503).then(|| retry_after_secs(wait));
         E2bAnswer {
             status,
+            error_code: self.error_code(),
             message,
             retry_after_secs,
             should_retry,
@@ -521,6 +652,8 @@ impl ErrorExt for FacadeError {
             | FacadeError::NoEnvd { .. }
             | FacadeError::NoRelease { .. }
             | FacadeError::RunsNoEnvd { .. }
+            | FacadeError::ResumesAsItWas { .. }
+            | FacadeError::OneSize { .. }
             | FacadeError::TooLarge { .. }
             | FacadeError::InvalidEgress { .. }
             | FacadeError::MalformedKey { .. }
@@ -532,7 +665,13 @@ impl ErrorExt for FacadeError {
                 public(PublicCode::NotFound)
             }
             FacadeError::NotServed { .. } => public(PublicCode::UnsupportedCombination),
-            FacadeError::RateLimited { .. } => public(PublicCode::RateLimited),
+            FacadeError::RateLimited { .. } | FacadeError::KeysTaken { .. } => {
+                public(PublicCode::RateLimited)
+            }
+            FacadeError::KeyMismatch { .. } | FacadeError::KeyInProgress { .. } => {
+                public(PublicCode::IdempotencyConflict)
+            }
+            FacadeError::KeyOutcomeUnknown { .. } => public(PublicCode::CreateOutcomeAmbiguous),
             FacadeError::Native { source, .. }
             | FacadeError::LeftBehind { source, .. }
             | FacadeError::PauseRefused { source, .. } => source.status_code(),
@@ -562,9 +701,9 @@ impl ErrorExt for FacadeError {
             | FacadeError::PauseRefused { source, .. } => source.retry_after(),
             FacadeError::ArchiveFailed { retry_after, .. } => *retry_after,
             FacadeError::StillTransitioning { .. } => Some(WAITED_IN_VAIN),
-            FacadeError::UnknownRelease { .. } | FacadeError::NoDaemonFigures { .. } => {
-                Some(Duration::from_secs(1))
-            }
+            FacadeError::UnknownRelease { .. }
+            | FacadeError::NoDaemonFigures { .. }
+            | FacadeError::KeysTaken { .. } => Some(Duration::from_secs(1)),
             _ => None,
         }
     }
