@@ -298,9 +298,11 @@ impl SlotBook {
         })
     }
 
-    /// The sandboxes whose runs hold a slot.
-    pub fn holders(&self) -> Vec<SandboxId> {
-        self.book.lock().held.keys().copied().collect()
+    /// The sandboxes whose runs hold a slot, each with its run.
+    pub fn holders(&self) -> Vec<(SandboxId, u64)> {
+        let book = self.book.lock();
+        let held = book.held.iter();
+        held.map(|(sandbox, held)| (*sandbox, held.run)).collect()
     }
 
     /// The sandboxes whose runs hold one of these TAPs or a generation of one of these zones.
@@ -326,8 +328,14 @@ impl SlotBook {
 
     /// Whether the slot of `sandbox`'s run is kept with its held VM.
     pub fn keeps(&self, sandbox: &SandboxId) -> bool {
+        self.kept_run(sandbox).is_some()
+    }
+
+    /// The run of `sandbox` whose slot is kept with its held VM, where one is.
+    pub fn kept_run(&self, sandbox: &SandboxId) -> Option<u64> {
         let book = self.book.lock();
-        book.held.get(sandbox).is_some_and(|held| held.kept)
+        let held = book.held.get(sandbox).filter(|held| held.kept)?;
+        Some(held.run)
     }
 
     /// Holds `queue`, a copy of its slot's queue taken back from an adopted VMM of run `run` of
@@ -710,11 +718,15 @@ impl SlotBook {
         }
     }
 
-    /// Releases the slot `sandbox`'s run holds, once the run ended; answers the generation it
-    /// served. The slot is ready once its admission is retired and every VMM that holds its
-    /// queue exited: a killed VMM may still be exiting.
-    pub fn release(&self, sandbox: &SandboxId) -> Option<SlotGeneration> {
+    /// Releases the slot run `run` of `sandbox` holds, or one an earlier run left, once the run
+    /// ended; answers the generation it served. A later run's slot stays its own: the claim of
+    /// that run gave the earlier one back. The slot is ready once its admission is retired and
+    /// every VMM that holds its queue exited: a killed VMM may still be exiting.
+    pub fn release(&self, sandbox: &SandboxId, run: u64) -> Option<SlotGeneration> {
         let mut book = self.book.lock();
+        if book.held.get(sandbox)?.run > run {
+            return None;
+        }
         let held = book.held.remove(sandbox)?;
         let generation = held.slot.generation;
         Self::give_back(&mut book, *sandbox, held, Instant::now());

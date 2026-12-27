@@ -582,6 +582,50 @@ fn slots_of_runs_the_plane_does_not_route_go_back_to_the_stock() {
 }
 
 #[test]
+fn a_late_release_of_an_ended_run_leaves_the_next_run_its_slot_and_its_binding() {
+    let node = node(Arc::new(OnePolicy), 0, false);
+    let native = &node.native;
+    NetworkPlane::bind(native.as_ref(), sandbox(), 1, &narrow_digest()).unwrap();
+    let first = native.slots().claimed(&sandbox()).unwrap();
+    // The sandbox resumes before the release of the paused run is looked at.
+    NetworkPlane::bind(native.as_ref(), sandbox(), 2, &narrow_digest()).unwrap();
+    let second = native.slots().claimed(&sandbox()).unwrap();
+    assert_ne!(first.1.generation, second.1.generation);
+    let bound = elements_of(&node.kernel);
+    native.release_slot(sandbox(), 1);
+    assert_eq!(native.slots().claimed(&sandbox()), Some(second));
+    assert_eq!(elements_of(&node.kernel), bound);
+    // Its own release takes both.
+    native.release_slot(sandbox(), 2);
+    assert_eq!(native.slots().claimed(&sandbox()), None);
+    assert_ne!(elements_of(&node.kernel), bound);
+}
+
+#[test]
+fn a_late_release_takes_the_binding_its_run_left_where_the_next_run_has_none_yet() {
+    let node = node(Arc::new(OnePolicy), 0, false);
+    let native = &node.native;
+    native.lend(sandbox(), 1, 1).unwrap();
+    let unbound = elements_of(&node.kernel);
+    NetworkPlane::bind(native.as_ref(), sandbox(), 1, &narrow_digest()).unwrap();
+    let bound = elements_of(&node.kernel);
+    let intercepted: Vec<_> = bound.0.difference(&unbound.0).collect();
+    let policy: Vec<_> = bound.1.difference(&unbound.1).collect();
+    assert!(!policy.is_empty());
+    let left = || {
+        let now = elements_of(&node.kernel);
+        let intercepted = intercepted.iter().filter(|held| now.0.contains(**held));
+        let policy = policy.iter().filter(|held| now.1.contains(**held));
+        (intercepted.count(), policy.count())
+    };
+    native.lend(sandbox(), 2, 1).unwrap();
+    assert_eq!(left(), (intercepted.len(), policy.len()));
+    native.release_slot(sandbox(), 1);
+    assert_eq!(left(), (0, 0));
+    assert_eq!(native.slots().claimed(&sandbox()).unwrap().0, 2);
+}
+
+#[test]
 fn a_run_whose_vm_is_held_keeps_its_slot_until_the_hold_ends() {
     use agentrun_node_store::NodeState;
     let node = node(Arc::new(NoPolicies), 0, false);

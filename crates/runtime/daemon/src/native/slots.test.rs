@@ -141,7 +141,7 @@ fn a_released_slot_is_recycled_once_its_retirement_is_confirmed() {
     let claimed = book.claim(sandbox(0), 1, Instant::now()).unwrap();
     book.opened(&sandbox(0), (1, 0x8000_0001));
     book.retiring((1, 0x8000_0001));
-    assert_eq!(book.release(&sandbox(0)), Some(claimed.generation));
+    assert_eq!(book.release(&sandbox(0), 1), Some(claimed.generation));
     assert_eq!(
         book.returning().0,
         1,
@@ -164,10 +164,26 @@ fn a_release_with_no_admission_is_ready_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let (book, _kernel) = book(dir.path(), 0, 4, 1);
     book.claim(sandbox(0), 1, Instant::now()).unwrap();
-    book.release(&sandbox(0)).unwrap();
+    book.release(&sandbox(0), 1).unwrap();
     refill(&book);
     assert_eq!(book.returning().0, 0);
     assert_eq!(book.ready(), 1, "recycled into the stock");
+}
+
+#[test]
+fn a_release_of_an_ended_run_leaves_the_slot_of_the_run_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (book, _kernel) = book(dir.path(), 0, 4, 2);
+    book.claim(sandbox(0), 1, Instant::now()).unwrap();
+    // The next run claims before the earlier one's release is looked at: the claim itself
+    // gives the earlier slot back.
+    let next = book.claim(sandbox(0), 2, Instant::now()).unwrap();
+    assert_eq!(book.release(&sandbox(0), 1), None);
+    assert_eq!(book.holders(), vec![(sandbox(0), 2)]);
+    let other = book.claim(sandbox(1), 1, Instant::now()).unwrap();
+    assert_ne!(other.tap, next.tap, "no other sandbox gets the slot");
+    // A release that names a later run takes what an earlier one left.
+    assert_eq!(book.release(&sandbox(0), 3), Some(next.generation));
 }
 
 #[test]
@@ -175,7 +191,7 @@ fn a_failed_recycle_destroys_the_slot_and_retires_both_generations() {
     let dir = tempfile::tempdir().unwrap();
     let (book, kernel) = book(dir.path(), 0, 4, 1);
     let claimed = book.claim(sandbox(0), 1, Instant::now()).unwrap();
-    book.release(&sandbox(0)).unwrap();
+    book.release(&sandbox(0), 1).unwrap();
     kernel.state.lock().fail_hub = Some("a slot's recycle");
     refill(&book);
     assert!(!kernel.state.lock().taps.contains(claimed.tap.as_str()));
@@ -507,7 +523,7 @@ fn a_released_slot_waits_for_the_exit_of_the_vmm_launched_for_its_run() {
     book.claim(sandbox(0), 1, Instant::now()).unwrap();
     book.lend(&sandbox(0)).unwrap().unwrap();
     book.vmm_launched(&sandbox(0), 1, vmm(1));
-    book.release(&sandbox(0)).unwrap();
+    book.release(&sandbox(0), 1).unwrap();
     refill(&book);
     assert_eq!(book.returning().0, 1, "released, its VMM still exiting");
     assert_eq!(book.exiting(), 1);
@@ -529,7 +545,7 @@ fn a_lend_whose_start_launched_no_vmm_holds_no_released_slot_back() {
     let (book, kernel) = book(dir.path(), 0, 4, 1);
     book.claim(sandbox(0), 1, Instant::now()).unwrap();
     book.lend(&sandbox(0)).unwrap().unwrap();
-    book.release(&sandbox(0)).unwrap();
+    book.release(&sandbox(0), 1).unwrap();
     assert_eq!(book.exiting(), 0);
     refill(&book);
     assert_eq!(book.ready(), 1, "recycled, not destroyed");
@@ -546,7 +562,7 @@ fn a_slot_whose_vmms_exited_before_its_release_is_ready_at_once() {
     // A launch told twice counts once.
     book.vmm_launched(&sandbox(0), 1, vmm(2));
     book.vmm_exited(&sandbox(0), 1, vmm(1));
-    book.release(&sandbox(0)).unwrap();
+    book.release(&sandbox(0), 1).unwrap();
     assert_eq!(book.exiting(), 1, "the second VMM still holds the queue");
     book.vmm_exited(&sandbox(0), 1, vmm(2));
     assert_eq!(book.exiting(), 0);
@@ -564,7 +580,7 @@ fn a_launch_of_another_run_or_of_a_sandbox_with_no_slot_is_not_counted() {
     book.claim(sandbox(0), 2, Instant::now()).unwrap();
     book.vmm_launched(&sandbox(1), 1, vmm(1));
     book.vmm_launched(&sandbox(0), 1, vmm(2));
-    book.release(&sandbox(0)).unwrap();
+    book.release(&sandbox(0), 2).unwrap();
     assert_eq!(book.exiting(), 0);
     refill(&book);
     assert_eq!(book.ready(), 1);
@@ -588,7 +604,7 @@ fn each_runs_slot_waits_for_its_own_vmms_whatever_the_order_of_their_exits() {
     refill(&book);
     assert_eq!(book.returning().0, 0);
     book.vmm_launched(&sandbox(0), 2, vmm(3));
-    book.release(&sandbox(0)).unwrap();
+    book.release(&sandbox(0), 2).unwrap();
     assert_eq!(book.exiting(), 1);
 }
 
@@ -624,7 +640,7 @@ fn a_held_slot_whose_vmm_runs_on_is_taken_over_unattached_and_its_queue_taken_ba
     assert_eq!(kernel.state.lock().taken_back, 1);
     // The run's next VMM is lent the queue taken back, with no attach.
     next.lend(&sandbox(0)).unwrap().unwrap();
-    next.release(&sandbox(0)).unwrap();
+    next.release(&sandbox(0), 3).unwrap();
     assert_eq!(next.exiting(), 1, "the adopted VMM is waited for");
     next.vmm_exited(&sandbox(0), 3, vmm(1));
     kernel.state.lock().busy.clear();
@@ -656,7 +672,7 @@ fn a_held_slot_with_no_queue_taken_back_attaches_once_no_vmm_holds_its_queue() {
         next.lend(&sandbox(0)).unwrap().is_err(),
         "a lend while the adopted VMM holds the queue"
     );
-    next.release(&sandbox(0)).unwrap();
+    next.release(&sandbox(0), 3).unwrap();
     next.vmm_exited(&sandbox(0), 3, vmm(1));
     kernel.state.lock().busy.clear();
     refill(&next);

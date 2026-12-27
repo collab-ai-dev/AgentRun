@@ -590,8 +590,18 @@ pub fn parse_tables(json: &[u8]) -> Result<Vec<(String, Option<String>)>> {
 /// A run's policy as the policy table holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Bound {
+    /// The run, by its generation.
+    run: u64,
     generation: SlotGeneration,
     digest: String,
+}
+
+/// A run whose row says its VM is gone: the slot of that run goes back, and of none after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EndedRun {
+    sandbox: SandboxId,
+    /// The run, by its generation.
+    run: u64,
 }
 
 /// A run bound again at the start: what the seals write for it.
@@ -621,6 +631,7 @@ fn live_bindings(
         Some(LiveRun {
             sandbox,
             bound: Bound {
+                run: run.generation,
                 generation: claimed.generation,
                 digest: digest.clone(),
             },
@@ -690,8 +701,8 @@ pub struct NativeNetwork {
     feeds: Arc<EgressFeeds>,
     bound: Mutex<AHashMap<SandboxId, Bound>>,
     /// Slots whose run's row ended, went or paused with no VM held: released off the commit path.
-    releases: Mutex<Option<mpsc::Sender<SandboxId>>>,
-    released: Mutex<Option<mpsc::Receiver<SandboxId>>>,
+    releases: Mutex<Option<mpsc::Sender<EndedRun>>>,
+    released: Mutex<Option<mpsc::Receiver<EndedRun>>>,
     stopping: Arc<AtomicBool>,
     threads: Mutex<Vec<JoinHandle<()>>>,
     refill_workers: usize,
@@ -718,7 +729,7 @@ pub(crate) fn state_held_slots(slots: &SlotBook, topology: &SlotTopology) -> usi
     slots
         .holders()
         .into_iter()
-        .filter_map(|sandbox| {
+        .filter_map(|(sandbox, _)| {
             slots
                 .claimed(&sandbox)
                 .map(|(_, claimed)| (sandbox, claimed))
@@ -923,7 +934,7 @@ impl NativeNetwork {
         Ok(())
     }
 
-    fn maintain_loop(self: Arc<Self>, released: Option<mpsc::Receiver<SandboxId>>) {
+    fn maintain_loop(self: Arc<Self>, released: Option<mpsc::Receiver<EndedRun>>) {
         let mut next_pass = Instant::now();
         let mut next_orphans = Instant::now() + ORPHANS_EVERY;
         let mut next_look = Instant::now();
@@ -933,7 +944,7 @@ impl NativeNetwork {
                 .min(Duration::from_millis(250));
             match released.as_ref().map(|channel| channel.recv_timeout(wait)) {
                 // No end of the loop's turn: a steady stream of releases holds no pass back.
-                Some(Ok(sandbox)) => self.release_slot(sandbox),
+                Some(Ok(EndedRun { sandbox, run })) => self.release_slot(sandbox, run),
                 Some(Err(_)) => {}
                 None => std::thread::sleep(wait),
             }
@@ -1120,7 +1131,7 @@ impl NativeNetwork {
             state_slot(&self.topology, sandbox, &claimed);
         }
         if let Some(digest) = digest {
-            self.bind(sandbox, &claimed, digest)?;
+            self.bind(sandbox, run, &claimed, digest)?;
         }
         Ok(claimed)
     }
@@ -1131,17 +1142,19 @@ impl NativeNetwork {
     fn bind(
         &self,
         sandbox: SandboxId,
+        run: u64,
         claimed: &Claimed,
         digest: &str,
     ) -> std::result::Result<(), BoxError> {
         let wanted = Bound {
+            run,
             generation: claimed.generation,
             digest: digest.to_owned(),
         };
         if self.bound.lock().get(&sandbox) == Some(&wanted) {
             return Ok(());
         }
-        self.unbind(sandbox);
+        self.unbind(sandbox, run);
         let Some(policy) = self.policies.resolve(digest) else {
             return Err(BoxError::new(DaemonError::refused(format!(
                 "no content resolves the policy {digest}: the slot stays denied"
@@ -1171,15 +1184,23 @@ impl NativeNetwork {
                 .bind(claimed.generation.mark(), policy.inspected),
             "a binding's interception",
         ) {
-            self.unbind(sandbox);
+            self.unbind(sandbox, run);
             return Err(component("intercept a binding")(error));
         }
         Ok(())
     }
 
-    /// Removes the run's binding: its elements in the policy table, then its interception.
-    fn unbind(&self, sandbox: SandboxId) {
-        let Some(bound) = self.bound.lock().remove(&sandbox) else {
+    /// Removes the binding of run `run` of `sandbox`, or of an earlier one: its elements in the
+    /// policy table, then its interception. A later run's binding stands.
+    fn unbind(&self, sandbox: SandboxId, run: u64) {
+        let bound = {
+            let mut bound = self.bound.lock();
+            if bound.get(&sandbox).is_none_or(|held| held.run > run) {
+                return;
+            }
+            bound.remove(&sandbox)
+        };
+        let Some(bound) = bound else {
             return;
         };
         let (elements, deletions) = self.policy.lock().unbind(&bound.generation);
@@ -1198,12 +1219,13 @@ impl NativeNetwork {
         }
     }
 
-    /// Releases the slot of `sandbox`'s run, whose VMM exited: its binding goes, and the slot
-    /// goes back to the stock.
-    fn release_slot(&self, sandbox: SandboxId) {
-        self.unbind(sandbox);
-        if self.slots.release(&sandbox).is_some() {
-            tracing::debug!(%sandbox, "a run's slot went back to the stock");
+    /// Releases the slot of run `run` of `sandbox`, whose VMM exited: its binding goes, and the
+    /// slot goes back to the stock. A release that comes after the sandbox's next run took a
+    /// slot changes nothing of that run.
+    fn release_slot(&self, sandbox: SandboxId, run: u64) {
+        self.unbind(sandbox, run);
+        if self.slots.release(&sandbox, run).is_some() {
+            tracing::debug!(%sandbox, run, "a run's slot went back to the stock");
         }
     }
 
@@ -1221,14 +1243,14 @@ impl NativeNetwork {
     /// or went while nothing watched, a slot taken over for a run that did not come back). A
     /// held VM's row is paused, so not routed: its run keeps its slot.
     pub fn release_orphans(&self) -> usize {
-        let orphans: Vec<SandboxId> = self
+        let orphans: Vec<(SandboxId, u64)> = self
             .slots
             .holders()
             .into_iter()
-            .filter(|sandbox| self.net.route(sandbox).is_none() && !self.slots.keeps(sandbox))
+            .filter(|(sandbox, _)| self.net.route(sandbox).is_none() && !self.slots.keeps(sandbox))
             .collect();
-        for sandbox in &orphans {
-            self.release_slot(*sandbox);
+        for (sandbox, run) in &orphans {
+            self.release_slot(*sandbox, *run);
         }
         orphans.len()
     }
@@ -1336,6 +1358,7 @@ impl NativeNetwork {
     fn update_step(
         &self,
         sandbox: SandboxId,
+        run: u64,
         generation: SlotGeneration,
         transfer: &PolicyTransfer,
         step: PolicyStep,
@@ -1412,6 +1435,7 @@ impl NativeNetwork {
                 self.bound.lock().insert(
                     sandbox,
                     Bound {
+                        run,
                         generation,
                         digest: transfer.next.policy_digest.clone(),
                     },
@@ -1600,11 +1624,11 @@ impl NetworkPlane for NativeNetwork {
         transfer: &PolicyTransfer,
         step: PolicyStep,
     ) -> std::result::Result<(), BoxError> {
-        let (_, claimed) = self
+        let (run, claimed) = self
             .slots
             .claimed(&sandbox)
             .ok_or_else(|| refusal("the run holds no network slot"))?;
-        self.update_step(sandbox, claimed.generation, transfer, step)
+        self.update_step(sandbox, run, claimed.generation, transfer, step)
     }
 
     fn policy_evidence(
@@ -1644,7 +1668,8 @@ impl NetworkPlane for NativeNetwork {
 
     fn release(&self, sandbox: SandboxId) -> std::result::Result<(), BoxError> {
         self.net.release(sandbox)?;
-        self.release_slot(sandbox);
+        // The engine ends the run it holds the sandbox for, so no later one has a slot.
+        self.release_slot(sandbox, u64::MAX);
         Ok(())
     }
 
@@ -1657,8 +1682,8 @@ impl NetworkPlane for NativeNetwork {
     }
 
     fn held_ended(&self, sandbox: SandboxId) {
-        if self.slots.keeps(&sandbox) {
-            self.release_slot(sandbox);
+        if let Some(run) = self.slots.kept_run(&sandbox) {
+            self.release_slot(sandbox, run);
         }
     }
 
@@ -1707,6 +1732,10 @@ impl NetworkPlane for NativeNetwork {
                 },
             )
             .map(|_| ())
+    }
+
+    fn unassign(&self, admission: &EgressAdmission) {
+        self.feeds.unassign((admission.epoch, admission.mark));
     }
 
     fn await_served(
@@ -1821,10 +1850,19 @@ impl NetworkPlane for NativeNetwork {
 impl RowObserver for NativeNetwork {
     fn committed(&self, change: &RowChange) {
         let state = change.after.as_ref().map(|after| after.state);
-        if self.gives_back(&change.sandbox_id, state)
+        // The later run the change names. A row that left with none before it was an ended one,
+        // whose end gave the slot back.
+        let run_of = |row: &Option<Arc<agentrun_node_store::SandboxEntry>>| {
+            row.as_ref().map(|row| row.record.execution_generation.0)
+        };
+        if let Some(run) = run_of(&change.before).max(run_of(&change.after))
+            && self.gives_back(&change.sandbox_id, state)
             && let Some(releases) = self.releases.lock().as_ref()
         {
-            let _ = releases.send(change.sandbox_id);
+            let _ = releases.send(EndedRun {
+                sandbox: change.sandbox_id,
+                run,
+            });
         }
     }
 }
