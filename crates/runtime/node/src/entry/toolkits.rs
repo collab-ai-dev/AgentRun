@@ -263,6 +263,61 @@ pub fn row_toolkits(entry: &agentrun_node_store::SandboxEntry) -> Option<Toolkit
     (!start.is_empty()).then_some(start)
 }
 
+/// The images a row names, those of its exports among them. An error where the row does not say:
+/// one that does not read is never taken for one that names none.
+pub(crate) fn images_of_row(
+    entry: &agentrun_node_store::SandboxEntry,
+) -> Result<Vec<ToolkitImageRef>> {
+    let mounts = entry.record.toolkits.as_ref();
+    let exports = entry.record.exports.as_ref();
+    let exports = exports
+        .map(|section| crate::engine::decode::<ExportsView>(section, "a row's exports"))
+        .transpose()?
+        .unwrap_or_default();
+    let start = ToolkitStart {
+        mounts: mounts
+            .map(|section| crate::engine::decode(section, "a row's toolkits"))
+            .transpose()?
+            .unwrap_or_default(),
+        export_path: exports.export_path,
+        exports: exports.exports,
+    };
+    Ok(start.images())
+}
+
+/// The images `dir` holds that a start, a take, an export or a move used in the last `within`:
+/// one that a start found is named by no row until the start is admitted.
+pub(crate) fn lately_used(
+    dir: &Path,
+    within: std::time::Duration,
+    now: std::time::SystemTime,
+) -> std::io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut used = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let digest = format!("sha256:{}", entry.file_name().to_string_lossy());
+        if digest_hex(&digest).is_err() {
+            continue;
+        }
+        let at = match entry.metadata().and_then(|meta| meta.modified()) {
+            Ok(at) => at,
+            // Evicted meanwhile.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if now.duration_since(at).is_ok_and(|age| age >= within) {
+            continue;
+        }
+        used.push(digest);
+    }
+    Ok(used)
+}
+
 /// The row's `toolkits` and `exports` sections of a start.
 pub(crate) fn sections_of(
     start: &ToolkitStart,

@@ -57,6 +57,23 @@ fn toolkit_start(node: &FakeNode) -> ToolkitStart {
     }
 }
 
+/// A running sandbox that mounts one toolkit, and the image of that toolkit.
+pub(crate) fn mounted_image(node: &FakeNode) -> (SandboxId, String) {
+    let mut start = toolkit_start(node);
+    start.mounts.truncate(1);
+    let image = start.mounts[0].digest.clone();
+    (create(node, start).unwrap(), image)
+}
+
+/// Dates the last use of each toolkit image the node holds two hours back.
+pub(crate) fn unused_for_long(node: &FakeNode) {
+    let at = std::time::SystemTime::now() - Duration::from_secs(7_200);
+    for image in std::fs::read_dir(node.engine().toolkits_dir()).unwrap() {
+        let image = std::fs::File::open(image.unwrap().path()).unwrap();
+        image.set_modified(at).unwrap();
+    }
+}
+
 fn create(node: &FakeNode, start: ToolkitStart) -> Result<SandboxId, EngineError> {
     let id = sandbox();
     let mut options = networked(DIGEST);
@@ -586,7 +603,14 @@ fn a_start_s_exports_are_checked_against_their_indexes_and_path() {
 #[test]
 fn a_snapshot_keeps_its_toolkits_for_a_create_from_it_and_for_its_publication() {
     let node = FakeNode::new();
-    let start = toolkit_start(&node);
+    let mut start = toolkit_start(&node);
+    // The build of the first stored its image at a copy of the durable origin.
+    let copy = agentrun_identity::CopyId::new_v7();
+    let image = start.mounts[0].digest.clone();
+    start.mounts[0].copy = Some(copy.to_string());
+    let held = node.remote.objects.lock().get(&image).cloned().unwrap();
+    let key = format!("objects/{image}.{copy}");
+    node.remote.objects.lock().insert(key, held);
     let source = create(&node, start.clone()).unwrap();
     node.engine()
         .export(source, export(&node, "tk-data", "data"))
@@ -660,6 +684,29 @@ fn a_snapshot_keeps_its_toolkits_for_a_create_from_it_and_for_its_publication() 
     let carried: ToolkitStart = serde_json::from_str(&carried).unwrap();
     assert_eq!(carried.mounts, start.mounts);
     assert_eq!(carried.exports.len(), 1);
+
+    // What commits its root reaches the image too, beside what the publication sent: it outlives
+    // its toolkit. An image no origin holds has no copy to name.
+    let status = || node.engine().publication_status(artifact).unwrap().unwrap();
+    for _ in 0..4 {
+        if status().location.is_none() {
+            assert!(
+                status().toolkits.is_empty(),
+                "nothing is bound before the root"
+            );
+            node.engine().turn_publication(artifact).unwrap();
+        }
+    }
+    let status = status();
+    let bound: Vec<_> = status.toolkits.iter().collect();
+    assert_eq!(bound.len(), 1);
+    assert_eq!(
+        (bound[0].name.to_string(), bound[0].copy, bound[0].new),
+        (image, copy, false)
+    );
+    assert_eq!(status.bound_copies().count(), status.copies.len() + 1);
+    let encoded = status.content.as_ref().unwrap().objects;
+    assert_eq!(status.object_count(), Some(encoded + 1));
 }
 
 /// The text of the first `toolkits` member of a step, anywhere in it.

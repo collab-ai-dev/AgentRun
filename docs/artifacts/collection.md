@@ -148,7 +148,8 @@ claims and every reclaim of the node's own stores ([Node-side collection](#node-
 | `cut` | The chain a root-disk cut's hold stands on, until its head is installed |
 | `head` | A rootfs head's objects and the layers below them |
 | `image` | The layers of the chain a decoded image is the realization of, which a capture over it references by name |
-| `publication` | The copies a publication's root binds, its root, and the chains an encode wrote that a send still owes |
+| `toolkit` | The toolkit images of the node's sandboxes and checkpoints, and those a start, an export or a move used in the last hour ([node/toolkits-and-exports.md](../node/toolkits-and-exports.md#captures-restores-and-moves)) |
+| `publication` | The copies a publication's root binds, the images of its toolkits, its root, and the chains an encode wrote that a send still owes |
 | `custody`, `import` | What an import from a peer installed |
 | `read` | Everything a read of an origin asks for, while it runs: a fetch, a fill, a decode; a start's whole closure, from before its first read until its checkpoint is on record |
 | `file` | An object, a root or a decoded image among the files of the node's own stores: what a node published stays claimed until the sweep takes its files, half of `lifecycle.terminal_retention_secs` after the publication's end |

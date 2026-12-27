@@ -178,4 +178,4 @@ impl<D: Driver + 'static> Engine<D> {
 
 #[cfg(test)]
 #[path = "exports.test.rs"]
-mod tests;
+pub(crate) mod tests;

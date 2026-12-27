@@ -172,7 +172,7 @@ fn archive_artifact<D: Driver + 'static>(
         .map_err(|error| NodeApiError::invalid(format!("the archive's manifest: {error}")))?;
     let backend = backend_name(owner.backend);
     let agent_wire = format!("{}.0", checkpoint.agent_wire);
-    let copies = status.map(|status| status.copies.as_slice()).unwrap_or(&[]);
+    let copies: Vec<_> = status.iter().flat_map(|s| s.bound_copies()).collect();
     Ok(internal::ArchiveArtifact {
         artifact_id: attempt.artifact.to_string(),
         pause_operation_id: checkpoint.operation_id.uuid(),
@@ -203,8 +203,10 @@ fn archive_artifact<D: Driver + 'static>(
                 document_digest: chain.to_string(),
             }),
         object_digests: copies.iter().map(|copy| copy.name.to_string()).collect(),
-        copies: copy_list(copies, |c| (c.name.to_string(), c.copy.to_string(), c.new)),
-        object_count: content.objects,
+        copies: copy_list(&copies, |c| (c.name.to_string(), c.copy.to_string(), c.new)),
+        object_count: status
+            .and_then(PublicationStatus::object_count)
+            .unwrap_or(content.objects),
     })
 }
 

@@ -183,7 +183,7 @@ goes from the image to its place in the reply, whose size is that of what the fi
 | Pause, snapshot, fork | The checkpoint's row keeps the toolkit mounts, export path and exports; a publication names each image in its objects and in the root, and the checkpoint's store row indexes each image |
 | Resume, restore elsewhere, fork child, create from a checkpoint | The start takes the checkpoint's toolkit mounts and exports, holds each image before its guest runs, and serves the same indexes. A sandbox's record and its restore specification state them too, each with the copy of its image, and a restore of a specification takes those |
 | Template publication | Refused for a sandbox with a toolkit mount or an export path |
-| Collection | The node claims each image a local sandbox or checkpoint names, so a running sandbox keeps a deleted toolkit's image in the origin |
+| Collection | A deleted toolkit's image stays in the origin while anyone may mount it. The node claims each image that a sandbox or a checkpoint of its own names, and each one a start, an export or a move used in the last hour, since no row may name that yet. The commit of an archive, a replica, a snapshot or a fork source lists the images beside the objects its publication sent, each at the copy its build stored, so the store reaches them for as long as that record lives. A commit whose image the origin no longer has is refused like any other lost copy |
 
 ## Invariants
 

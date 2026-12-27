@@ -129,6 +129,8 @@ pub enum Holder {
     Checkpoint,
     /// A decoded image.
     Image,
+    /// A sandbox or a checkpoint whose guest mounts a toolkit, or a start that is about to.
+    Toolkit,
     /// An import in custody.
     Custody,
     /// An import's kept entry.
