@@ -24,6 +24,7 @@ http-body-util.workspace = true
 hyper = { workspace = true, features = ["server", "client", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 parking_lot.workspace = true
+ring.workspace = true
 rustix = { workspace = true, features = ["net", "pipe", "thread"] }
 serde.workspace = true
 serde_json.workspace = true

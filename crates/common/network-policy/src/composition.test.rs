@@ -3,8 +3,8 @@ use std::net::IpAddr;
 use agentrun_error::{ErrorExt, PublicCode, StatusCode};
 
 use super::*;
-use crate::PolicyError;
 use crate::rule::FlowTransport;
+use crate::{Cidr, Nat64Prefix, PolicyError};
 
 fn policy(json: &str) -> Arc<CanonicalPolicy> {
     Arc::new(CanonicalPolicy::from_json(json.as_bytes()).unwrap())
@@ -127,11 +127,11 @@ fn a_dns_name_must_pass_every_layer() {
     assert_eq!(composed.judge_query(&inside), Verdict::Allowed);
     assert_eq!(composed.judge_query(&outside), Verdict::NotAllowed);
     assert_eq!(
-        composed.judge_answer(&inside, ip("192.0.2.9")),
+        composed.judge_answer(&inside, &at("192.0.2.9")),
         Verdict::Allowed
     );
     assert_eq!(
-        composed.judge_answer(&inside, ip("198.51.100.9")),
+        composed.judge_answer(&inside, &at("198.51.100.9")),
         Verdict::NotAllowed
     );
 }
@@ -186,4 +186,74 @@ fn at_most_16_references_compose() {
     let mut more = grants;
     more.push(allow_cidr("10.0.0.0/8"));
     assert!(Composition::new(restrictions, Some(more), None, None).is_err());
+}
+
+/// A destination under the well-known NAT64 prefix.
+fn at(address: &str) -> Destination {
+    let prefix = Cidr::parse(Nat64Prefix::WELL_KNOWN).unwrap();
+    Destination::of(ip(address), &[Nat64Prefix::new(prefix).unwrap()])
+}
+
+const HTTPS: FlowTransport = FlowTransport::Tcp(443);
+
+/// `64:ff9b::cb00:710a` is the IPv4 host 203.0.113.10 behind a translator.
+#[test]
+fn a_rule_about_either_address_of_a_host_is_a_rule_about_both() {
+    let host = at("64:ff9b::cb00:710a");
+    let judge = |composition: &Composition, transport| {
+        composition.judge_destination(transport, &host, None)
+    };
+    let denied = Composition::new(vec![deny_cidr("203.0.113.0/24")], None, None, None).unwrap();
+    assert_eq!(judge(&denied, HTTPS), Verdict::Denied);
+    assert_eq!(judge(&denied, FlowTransport::Icmpv6), Verdict::Denied);
+    let name = DomainName::parse("a.test").unwrap();
+    assert_eq!(denied.judge_answer(&name, &host), Verdict::Denied);
+    assert_eq!(
+        denied.judge_answer(&name, &at("64:ff9b::808:808")),
+        Verdict::Allowed
+    );
+    let allowed = Composition::new(vec![allow_cidr("203.0.113.0/24")], None, None, None).unwrap();
+    assert_eq!(judge(&allowed, HTTPS), Verdict::Allowed);
+    assert_eq!(allowed.judge_answer(&name, &host), Verdict::Allowed);
+    // Each document allows it by the form it knows.
+    let forms = |v6| {
+        let v4 = allow_cidr("203.0.113.0/24");
+        Composition::new(vec![allow_cidr(v6), v4], None, None, None).unwrap()
+    };
+    assert_eq!(judge(&forms("64:ff9b::/96"), HTTPS), Verdict::Allowed);
+    assert_eq!(judge(&forms("2001:db8::/32"), HTTPS), Verdict::NotAllowed);
+    let grants = Some(vec![
+        allow_cidr("198.51.100.0/24"),
+        allow_cidr("203.0.113.0/24"),
+    ]);
+    let granted = Composition::new(vec![allow_cidr("64:ff9b::/96")], grants, None, None).unwrap();
+    assert_eq!(judge(&granted, HTTPS), Verdict::Allowed);
+}
+
+#[test]
+fn an_alias_needs_no_allow_and_every_deny_counts() {
+    let rules = r#"{"allow": {"mode": "rules", "rules": [{"transport": "any", "domains": ["a.test"]}]},
+        "deny": [
+            {"transport": "any", "domains": ["bare.test"]},
+            {"transport": "any", "domains": ["net.test"], "cidrs": ["203.0.113.0/24"]},
+            {"transport": "tcp", "domains": ["port.test"], "ports": [{"first": 80, "last": 80}]}
+        ]}"#;
+    let rules = Arc::new(CanonicalPolicy::from_json(rules.as_bytes()).unwrap());
+    // A grant's deny counts as any other.
+    let composition = Composition::new(vec![], Some(vec![rules]), None, None).unwrap();
+    let (inside, outside) = (at("64:ff9b::cb00:710a"), at("198.51.100.7"));
+    let of_flow = |alias: &str, destination, port| {
+        let alias = DomainName::parse(alias).unwrap();
+        composition.denies_alias(FlowTransport::Tcp(port), destination, &alias)
+    };
+    let of_answer = |alias: &str, destinations: &[Destination]| {
+        let alias = DomainName::parse(alias).unwrap();
+        composition.denies_alias_of_answer(&alias, destinations)
+    };
+    assert!(!of_flow("other.test", &inside, 443) && !of_answer("other.test", &[inside]));
+    assert!(of_flow("bare.test", &outside, 443) && of_answer("bare.test", &[]));
+    assert!(of_flow("net.test", &inside, 443) && of_answer("net.test", &[outside, inside]));
+    assert!(!of_flow("net.test", &outside, 443) && !of_answer("net.test", &[outside]));
+    assert!(of_flow("port.test", &outside, 80) && !of_flow("port.test", &outside, 443));
+    assert!(!of_answer("port.test", &[outside]));
 }

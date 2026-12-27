@@ -13,7 +13,7 @@ pub(crate) fn policy(json: &str) -> Policy {
         digest: document.digest().to_string(),
         composition: Composition::new(vec![Arc::new(document)], None, None, None).unwrap(),
         inspection: true,
-        dns_servers: Vec::new(),
+        dns_servers: Arc::default(),
     }
 }
 

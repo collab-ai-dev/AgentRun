@@ -38,8 +38,8 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::cache::DnsTransport;
 use crate::flow::{Connecting, FlowContext, FlowEnd, Prefixed, Upstream};
-use crate::http1::{self, RequestHost};
-use crate::judge::Denial;
+use crate::http1::{self, HttpClaim, RequestHost};
+use crate::judge::{Denial, VerifiedName};
 use crate::live::{LiveFlowRef, Proof};
 use crate::metrics::FlowKind;
 
@@ -237,6 +237,18 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         }
     }
 
+    /// What a request claims, verified, by the policy that stands once its name is resolved.
+    async fn verify_http(&self, claim: &HttpClaim) -> Result<Option<VerifiedName>, Denial> {
+        self.ready().await;
+        self.judge().claimed_http(claim, self.original)?;
+        let resolved = match &claim.host {
+            RequestHost::Name(name) => self.resolve(name).await,
+            RequestHost::Address(_) => Arc::default(),
+        };
+        self.ready().await;
+        self.judge().http(claim, self.original, &resolved)
+    }
+
     async fn request(
         &self,
         request: Request<Incoming>,
@@ -252,10 +264,6 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
                     return answer(StatusCode::BAD_REQUEST, refusal.as_str());
                 }
             };
-        let resolved = match &claim.host {
-            RequestHost::Name(name) => self.resolve(name.as_str()).await,
-            RequestHost::Address(_) => Vec::new(),
-        };
         // The name a request's record carries is its normalized host; an address literal is
         // the record's address and no name.
         let host = match &claim.host {
@@ -263,8 +271,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
             RequestHost::Address(_) => None,
         };
         let (method, path) = (head.method.to_string(), head.uri.path().to_owned());
-        self.ready().await;
-        let verified = match self.judge().http(&claim, self.original, &resolved) {
+        let verified = match self.verify_http(&claim).await {
             Ok(verified) => verified,
             Err(denial) => {
                 self.refused_of(FlowKind::Http, denial, |record| {

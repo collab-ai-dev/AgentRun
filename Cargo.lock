@@ -833,6 +833,7 @@ dependencies = [
  "parking_lot",
  "proptest",
  "prost",
+ "ring",
  "rustix",
  "serde",
  "serde_json",

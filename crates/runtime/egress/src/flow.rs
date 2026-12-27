@@ -25,18 +25,20 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::admission::Admission;
 use crate::audit::{AuditDecision, AuditEvent, AuditLog, AuditProtocol, AuditRecord, AuditSubject};
-use crate::cache::{DnsTransport, Resolver};
-use crate::dns;
+use crate::cache::{DnsTransport, Resolution, Resolver};
+use crate::dns::{self, DnsRefusal};
 use crate::exports::ExportConnection;
-use crate::judge::{Denial, Judge};
+use crate::judge::{Denial, Judge, VerifiedName};
 use crate::live::{Dial, LiveFlowGuard, Proof};
 use crate::metrics::{FlowDecision, FlowKind, METRICS, count};
 use crate::places::{FlowRefusal, Place};
 use crate::recognize::{RECOGNITION_BOUND, Recognition, recognize};
 use crate::relay::{Broken, Moved, STILL, relay};
-use crate::servers::ask_in_order;
+use crate::servers::{ask_in_order, check_server};
 use crate::settings::WorkerSettings;
-use crate::tls::{CLIENT_HELLO_BOUND, CLIENT_HELLO_READ, HelloParse, parse_client_hello};
+use crate::tls::{
+    CLIENT_HELLO_BOUND, CLIENT_HELLO_READ, ClientHello, HelloParse, parse_client_hello,
+};
 use crate::udp::MAX_QUERY;
 
 /// The DNS port.
@@ -370,7 +372,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
 
     /// The proof of a flow whose verdict rests on its destination and the name it verified there,
     /// if it did.
-    pub(crate) fn verified(&self, name: Option<DomainName>) -> Proof {
+    pub(crate) fn verified(&self, name: Option<VerifiedName>) -> Proof {
         let transport = FlowTransport::Tcp(self.original.port());
         let destination = self.original.ip();
         match name {
@@ -669,17 +671,12 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
                 _ => return self.refused(FlowKind::Tls, Denial::Protocol("tls_incomplete")),
             }
         };
-        let resolved = match &hello.server_name {
-            Some(name) => self.resolve(name).await,
-            None => Vec::new(),
-        };
-        self.ready().await;
-        match self.judge().tls(&hello, self.original, &resolved) {
+        match self.verify_tls(&hello).await {
             Ok(verified) => {
                 let sni = hello.server_name.clone();
                 let ech = hello.ech;
                 // The name is the one the flow proved; the SNI is what its ClientHello said.
-                let proven = verified.as_ref().map(|name| name.as_str().to_owned());
+                let proven = (verified.as_ref()).map(|proven| proven.name.as_str().to_owned());
                 self.allowed(FlowKind::Tls, |record| {
                     record.name = proven;
                     record.sni = sni;
@@ -699,13 +696,53 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         }
     }
 
-    pub(crate) async fn resolve(&self, name: &str) -> Vec<std::net::IpAddr> {
-        let servers: Arc<[SocketAddr]> = self.judge().policy.dns_servers.clone().into();
-        self.resolver
-            .resolve(&*self.dns, name, self.original.ip(), servers)
-            .await
-            .map(|addresses| addresses.to_vec())
-            .unwrap_or_default()
+    /// The name a ClientHello claims, verified, by the policy that stands once it is resolved.
+    async fn verify_tls(&self, hello: &ClientHello) -> Result<Option<VerifiedName>, Denial> {
+        self.ready().await;
+        let name = self.judge().claimed_tls(hello)?;
+        let resolved = match &name {
+            Some(name) => self.resolve(name).await,
+            None => Arc::default(),
+        };
+        self.ready().await;
+        self.judge().named(name.as_ref(), self.original, &resolved)
+    }
+
+    /// What a name that may be asked about resolves to; nothing where it does not.
+    pub(crate) async fn resolve(&self, name: &DomainName) -> Arc<Resolution> {
+        let judge = self.judge();
+        let servers = &judge.policy.dns_servers;
+        let family = self.original.ip();
+        let resolved = (self.resolver)
+            .resolve(&*self.dns, name, family, servers, || {
+                self.permitted_servers(&judge)
+            })
+            .await;
+        resolved.unwrap_or_default()
+    }
+
+    /// The network's DNS servers that may be asked now: the node may have come to hold the address
+    /// of one since the admission. None where the network names servers and may ask none of them:
+    /// the node's own resolver is not to hear its names then.
+    fn permitted_servers(&self, judge: &Judge) -> Option<Arc<[SocketAddr]>> {
+        let servers = &judge.policy.dns_servers;
+        let permitted = |server: &SocketAddr| {
+            let holds = |address| self.upstream.holds(address);
+            let Err(refusal) = check_server(*server, &judge.denials, holds) else {
+                return true;
+            };
+            let denial = Denial::Protocol(refusal.reason());
+            self.refused_of(FlowKind::Dns, denial, |record| {
+                record.ip = Some(server.ip().to_string());
+                record.port = Some(server.port());
+            });
+            false
+        };
+        let permitted: Vec<SocketAddr> = servers.iter().copied().filter(permitted).collect();
+        if permitted.len() == servers.len() {
+            return Some(Arc::clone(servers));
+        }
+        (!permitted.is_empty()).then(|| permitted.into())
     }
 
     /// Relays a flow that proved where it may go to `destination`: over the connect `early` that
@@ -795,20 +832,22 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
                 return Some(dns::refused(message, &query));
             }
         };
-        let servers = &judge.policy.dns_servers;
+        let Some(servers) = self.permitted_servers(&judge) else {
+            self.refused(
+                FlowKind::Dns,
+                Denial::Protocol(DnsRefusal::Servers.as_str()),
+            );
+            return Some(dns::refused(message, &query));
+        };
+        let transport = &*self.dns;
         let asked = ask_in_order(
-            servers,
+            &servers,
             self.settings.dns_resolver,
             self.settings.dns_timeout(),
-            |server| {
-                let transport = Arc::clone(&self.dns);
-                let message = message.to_vec();
-                async move {
-                    if udp {
-                        transport.udp(server, &message).await
-                    } else {
-                        transport.tcp(server, &message).await
-                    }
+            |server| async move {
+                match udp {
+                    true => transport.udp(server, message).await,
+                    false => transport.tcp(server, message).await,
                 }
             },
         )
@@ -817,21 +856,14 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
             self.refused(FlowKind::Dns, Denial::Protocol("dns_unanswered"));
             return Some(dns::refused(message, &query));
         };
-        match judge.dns_answer(message, &query, &name, &answer, udp) {
-            Ok(answer) => {
-                let addresses = dns::parse_response(&answer)
-                    .map(|response| {
-                        dns::answer_addresses(&response)
-                            .map(|address| address.to_string())
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                let queried = name.as_str().to_owned();
+        match judge.dns_answer(message, &query, &name, answer, udp) {
+            Ok(answered) => {
                 self.allowed(FlowKind::Dns, |record| {
-                    record.name = Some(queried);
-                    record.answers = Some(addresses);
+                    let addresses = answered.addresses.iter();
+                    record.name = Some(name.as_str().to_owned());
+                    record.answers = Some(addresses.map(IpAddr::to_string).collect());
                 });
-                Some(answer)
+                Some(answered.message)
             }
             Err(refusal) => {
                 self.refused(FlowKind::Dns, Denial::Protocol(refusal.as_str()));

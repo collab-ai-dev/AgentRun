@@ -13,6 +13,12 @@ pub const MAX_ANSWERS: usize = 256;
 /// The largest UDP answer without an EDNS record.
 pub const CLASSIC_UDP_BYTES: usize = 512;
 
+/// The bytes of a message's header.
+const HEADER: usize = 12;
+
+/// The Internet class.
+const CLASS_IN: u16 = 1;
+
 /// A record type.
 pub mod rtype {
     /// An IPv4 address.
@@ -51,6 +57,8 @@ const SVC_PARAM_ECH: u16 = 5;
 pub enum DnsRefusal {
     /// The message does not parse.
     Malformed,
+    /// Bytes follow the answer's last record.
+    Trailing,
     /// A query of no question or of several.
     Question,
     /// The query name is no valid name.
@@ -59,12 +67,17 @@ pub enum DnsRefusal {
     Size,
     /// The answer's ID, opcode or question differs from the query's.
     Mismatch,
-    /// More than 16 aliases, a cycle, or more than 256 answers.
+    /// More than 16 aliases, a cycle, more than 256 answers, or an owner with two aliases or with
+    /// an alias and an address.
     Chain,
     /// The query name is not allowed.
     QueryDenied,
     /// An answer address is denied.
     AnswerDenied,
+    /// The policy denies an alias that the answer goes through.
+    AliasDenied,
+    /// None of the network's servers may be asked.
+    Servers,
 }
 
 impl DnsRefusal {
@@ -72,6 +85,7 @@ impl DnsRefusal {
     pub const fn as_str(self) -> &'static str {
         match self {
             DnsRefusal::Malformed => "dns_malformed",
+            DnsRefusal::Trailing => "dns_trailing",
             DnsRefusal::Question => "dns_question",
             DnsRefusal::Name => "dns_name",
             DnsRefusal::Size => "dns_size",
@@ -79,6 +93,8 @@ impl DnsRefusal {
             DnsRefusal::Chain => "dns_chain",
             DnsRefusal::QueryDenied => "dns_query_denied",
             DnsRefusal::AnswerDenied => "dns_answer_denied",
+            DnsRefusal::AliasDenied => "dns_alias_denied",
+            DnsRefusal::Servers => "dns_servers_denied",
         }
     }
 }
@@ -129,7 +145,7 @@ pub enum RecordData {
     Address(IpAddr),
     /// An alias's target.
     Alias(String),
-    /// A service binding with an ECH configuration.
+    /// A service binding with an ECH configuration, or one that cannot be read.
     ServiceWithEch,
     /// Anything else.
     Other,
@@ -150,7 +166,11 @@ pub struct Response {
     pub question: Option<Question>,
     /// The answer section's records.
     pub answers: Vec<Record>,
-    /// Whether any section holds a service binding with an ECH configuration.
+    /// Every address of the Internet class in any section, whatever its owner: the guest may use
+    /// any of them.
+    pub addresses: Vec<IpAddr>,
+    /// Whether any section holds a service binding with an ECH configuration, or one that cannot be
+    /// read.
     pub ech: bool,
 }
 
@@ -293,43 +313,59 @@ impl Query {
     pub fn udp_bound(&self) -> usize {
         self.edns_payload.map_or(CLASSIC_UDP_BYTES, usize::from)
     }
+
+    /// Whether `datagram` is an answer to the query, whose message is `message`: its ID, and its
+    /// question where it repeats one. Anybody can send the other datagrams, which end no wait.
+    pub fn is_answered_by(&self, message: &[u8], datagram: &[u8]) -> bool {
+        let Some((header, rest)) = datagram.split_at_checked(HEADER) else {
+            return false;
+        };
+        let answers = header[..2] == self.id.to_be_bytes() && header[2] & 0x80 != 0;
+        let question = &message[HEADER..self.question_end];
+        let repeated = rest.get(..question.len());
+        answers
+            && (header[4..6] == [0, 0]
+                || repeated.is_some_and(|repeated| repeated.eq_ignore_ascii_case(question)))
+    }
 }
 
+/// Whether service data holds an ECH configuration. What cannot be read may hold one.
 fn service_has_ech(data: &[u8]) -> bool {
     let mut cursor = Cursor {
         message: data,
         at: 0,
     };
     let Some(_priority) = cursor.u16() else {
-        return false;
+        return true;
     };
     // The target name is never compressed.
     loop {
         let Some(length) = cursor.u8() else {
-            return false;
+            return true;
         };
         if length == 0 {
             break;
         }
         if length & 0xc0 != 0 || cursor.take(usize::from(length)).is_none() {
-            return false;
+            return true;
         }
     }
     while cursor.at < data.len() {
         let (Some(key), Some(length)) = (cursor.u16(), cursor.u16()) else {
-            return false;
+            return true;
         };
         if key == SVC_PARAM_ECH {
             return true;
         }
         if cursor.take(usize::from(length)).is_none() {
-            return false;
+            return true;
         }
     }
     false
 }
 
-/// Parses a response: its header, question and records. At most [`MAX_ANSWERS`] answers.
+/// Parses a response: its header, question and records, and nothing after them. At most
+/// [`MAX_ANSWERS`] answers. An address or an alias counts in the Internet class alone.
 pub fn parse_response(message: &[u8]) -> Result<Response, DnsRefusal> {
     let mut cursor = Cursor { message, at: 0 };
     let id = cursor.u16().ok_or(DnsRefusal::Malformed)?;
@@ -353,23 +389,24 @@ pub fn parse_response(message: &[u8]) -> Result<Response, DnsRefusal> {
         None
     };
     let mut answers = Vec::with_capacity(usize::from(ancount));
+    let mut addresses = Vec::new();
     let mut ech = false;
     for index in 0..(u32::from(ancount) + u32::from(nscount) + u32::from(arcount)) {
         let name = cursor.name().ok_or(DnsRefusal::Malformed)?;
         let rtype = cursor.u16().ok_or(DnsRefusal::Malformed)?;
-        let _class = cursor.u16().ok_or(DnsRefusal::Malformed)?;
+        let internet = cursor.u16().ok_or(DnsRefusal::Malformed)? == CLASS_IN;
         let ttl = cursor.u32().ok_or(DnsRefusal::Malformed)?;
         let length = usize::from(cursor.u16().ok_or(DnsRefusal::Malformed)?);
         let start = cursor.at;
         let data = cursor.take(length).ok_or(DnsRefusal::Malformed)?;
         let data = match rtype {
-            rtype::A => RecordData::Address(IpAddr::V4(Ipv4Addr::from(
+            rtype::A if internet => RecordData::Address(IpAddr::V4(Ipv4Addr::from(
                 <[u8; 4]>::try_from(data).map_err(|_| DnsRefusal::Malformed)?,
             ))),
-            rtype::AAAA => RecordData::Address(IpAddr::V6(Ipv6Addr::from(
+            rtype::AAAA if internet => RecordData::Address(IpAddr::V6(Ipv6Addr::from(
                 <[u8; 16]>::try_from(data).map_err(|_| DnsRefusal::Malformed)?,
             ))),
-            rtype::CNAME => {
+            rtype::CNAME if internet => {
                 let (target, end) = read_name(message, start).ok_or(DnsRefusal::Malformed)?;
                 if end != start + length {
                     return Err(DnsRefusal::Malformed);
@@ -382,6 +419,9 @@ pub fn parse_response(message: &[u8]) -> Result<Response, DnsRefusal> {
             }
             _ => RecordData::Other,
         };
+        if let RecordData::Address(address) = data {
+            addresses.push(address);
+        }
         if index < u32::from(ancount) {
             answers.push(Record {
                 name,
@@ -391,6 +431,9 @@ pub fn parse_response(message: &[u8]) -> Result<Response, DnsRefusal> {
             });
         }
     }
+    if cursor.at != message.len() {
+        return Err(DnsRefusal::Trailing);
+    }
     Ok(Response {
         id,
         opcode: ((flags >> 11) & 0x0f) as u8,
@@ -398,6 +441,7 @@ pub fn parse_response(message: &[u8]) -> Result<Response, DnsRefusal> {
         truncated: flags & 0x0200 != 0,
         question,
         answers,
+        addresses,
         ech,
     })
 }
@@ -414,32 +458,48 @@ pub fn check_answers(query: &Query, response: &Response) -> Result<(), DnsRefusa
     }
 }
 
-/// The chain of names from `name` through its aliases, at most [`MAX_ALIASES`], refusing a
-/// cycle.
+/// The chain of names from `name` through its aliases, at most [`MAX_ALIASES`]. A cycle is
+/// refused, and an owner with two aliases or with an alias and an address: of these the guest may
+/// take another than the one that was judged.
 pub fn alias_chain(name: &str, answers: &[Record]) -> Result<Vec<String>, DnsRefusal> {
     let mut chain = vec![name.to_owned()];
     loop {
         let current = chain.last().map(String::as_str).unwrap_or_default();
-        let next = answers.iter().find_map(|record| match &record.data {
-            RecordData::Alias(target) if record.name == current => Some(target.clone()),
-            _ => None,
-        });
+        let mut next: Option<&String> = None;
+        let mut has_address = false;
+        for record in answers.iter().filter(|record| record.name == current) {
+            match &record.data {
+                RecordData::Alias(target) if next.is_some_and(|next| next != target) => {
+                    return Err(DnsRefusal::Chain);
+                }
+                RecordData::Alias(target) => next = Some(target),
+                RecordData::Address(_) => has_address = true,
+                RecordData::ServiceWithEch | RecordData::Other => {}
+            }
+        }
         let Some(next) = next else { break };
-        if chain.contains(&next) {
+        if has_address || chain.contains(next) || chain.len() > MAX_ALIASES {
             return Err(DnsRefusal::Chain);
         }
-        if chain.len() > MAX_ALIASES {
-            return Err(DnsRefusal::Chain);
-        }
-        chain.push(next);
+        chain.push(next.clone());
     }
     Ok(chain)
 }
 
-/// The addresses the answer associates with `name` through its aliases, with the smallest TTL
-/// of the chain that leads to each.
-pub fn chain_addresses(name: &str, answers: &[Record]) -> Result<(Vec<IpAddr>, u32), DnsRefusal> {
-    let chain = alias_chain(name, answers)?;
+/// What an answer says of a name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chain {
+    /// The aliases it goes through, in order.
+    pub aliases: Vec<String>,
+    /// The addresses at the end of them.
+    pub addresses: Vec<IpAddr>,
+    /// The smallest TTL of the records that say so; the largest number where none does.
+    pub ttl: u32,
+}
+
+/// What `answers` say of `name`.
+pub fn chain_of(name: &str, answers: &[Record]) -> Result<Chain, DnsRefusal> {
+    let mut chain = alias_chain(name, answers)?;
     let mut ttl = u32::MAX;
     let mut addresses = Vec::new();
     for record in answers {
@@ -452,22 +512,15 @@ pub fn chain_addresses(name: &str, answers: &[Record]) -> Result<(Vec<IpAddr>, u
                 ttl = ttl.min(record.ttl);
             }
             RecordData::Alias(_) => ttl = ttl.min(record.ttl),
-            _ => {}
+            RecordData::ServiceWithEch | RecordData::Other => {}
         }
     }
-    let ttl = if addresses.is_empty() { 0 } else { ttl };
-    Ok((addresses, ttl))
-}
-
-/// Every address the answer section holds, whatever its owner: the guest may use any of them.
-pub fn answer_addresses(response: &Response) -> impl Iterator<Item = IpAddr> + '_ {
-    response
-        .answers
-        .iter()
-        .filter_map(|record| match record.data {
-            RecordData::Address(address) => Some(address),
-            _ => None,
-        })
+    chain.remove(0);
+    Ok(Chain {
+        aliases: chain,
+        addresses,
+        ttl,
+    })
 }
 
 fn flags_of(message: &[u8]) -> u16 {

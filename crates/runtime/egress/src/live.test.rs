@@ -128,7 +128,10 @@ fn an_update_takes_over_what_passes_and_cuts_the_rest_once_it_is_published() {
         flows.flow(Some(Proof::Named {
             transport: FlowTransport::Tcp(443),
             destination: "198.51.100.4".parse().unwrap(),
-            name: DomainName::parse("kept.test").unwrap(),
+            name: VerifiedName {
+                name: DomainName::parse("kept.test").unwrap(),
+                aliases: Arc::default(),
+            },
         })),
         flows.flow(Some(Proof::Node)),
         flows.flow(Some(reached("192.0.2.100"))),
