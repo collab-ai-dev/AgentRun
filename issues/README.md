@@ -363,3 +363,4 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0272](bug/0272-a-create-from-a-disk-only-checkpoint-starts-its-application-before-its-mounts.md) | bug | A create from a disk-only checkpoint starts its application before its mounts | closed | p2 | none |
 | [0273](bug/0273-a-failed-take-of-an-offer-keeps-the-charge-of-its-stock.md) | bug | A failed take of an offer keeps the charge of its stock until the next count | closed | p3 | none |
 | [0274](feature/0274-the-workers-of-a-host-may-lease-more-udp-ports-than-it-has.md) | feature | The workers of a host may lease more UDP ports than the host has | closed | p3 | none |
+| [0275](feature/0275-no-trusted-direct-route-is-built.md) | feature | No trusted direct route is built | open | p3 | none |

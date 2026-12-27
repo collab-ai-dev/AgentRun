@@ -535,9 +535,6 @@ claim_directory = "/run/agentrun-host"
 mtu = 1500
 # The tenants' egress policies: see `native-policy.example.json`.
 policy_directory = "/etc/agentrun/egress-policies"
-# Destinations reached directly, outside the egress workers: none by default, here the cell's
-# control network.
-trusted_direct = ["10.10.0.0/16"]
 
 # What one guest may take of the connection tracking table all guests share: new TCP connections a
 # second and their burst, and as many new flows of every other protocol. The burst and four seconds

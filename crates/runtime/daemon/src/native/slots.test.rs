@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_identity::{BackendId, BackendKind, SandboxId};
-use agentrun_net::{Halved, HubTables, Ipam, Remnant};
+use agentrun_net::{Halved, HubTables, Ipam};
 use agentrun_node::StandingSlot;
 
 use super::SlotBook;
@@ -824,12 +824,9 @@ fn a_standing_slot_of_another_plan_is_destroyed() {
 fn a_start_whose_purge_meets_an_entry_that_stays_holds_back_what_it_names() {
     let dir = tempfile::tempdir().unwrap();
     let (book, kernel) = book(dir.path(), 0, 4, 1);
-    let address: std::net::Ipv4Addr = "10.240.0.3".parse().unwrap();
-    let stuck = [Remnant::Zone(1), Remnant::Source(address.into())];
-    kernel.state.lock().stuck.extend(stuck);
+    kernel.state.lock().stuck.insert(1);
     crate::native::purge_stale(&book, &kernel).unwrap();
-    assert_eq!(book.set_apart(), 2);
+    assert_eq!(book.set_apart(), 1);
     let given = book.claim(sandbox(0), 1, Instant::now()).unwrap();
     assert_ne!(given.generation.zone.get(), 1);
-    assert_ne!(given.generation.transit_v4, Some(address));
 }

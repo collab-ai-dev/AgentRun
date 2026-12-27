@@ -218,7 +218,7 @@ fn each_guest_gets_the_answers_to_its_own_pings() {
     };
     use agentrun_net::{
         FragmentLimits, GuestLink, HostNames, HubLimits, HubPlan, HubSettings, HubTables, Ipam,
-        IpamSettings, LISTENER4, LISTENER6, MarkRange, SlotElements, Sysctl, TrustedDirect,
+        IpamSettings, LISTENER4, LISTENER6, MarkRange, SlotElements, Sysctl,
     };
     use agentrun_network_policy::{Cidr, DenySet};
     use agentrun_node_channel::net::v1 as wire;
@@ -308,7 +308,6 @@ fn each_guest_gets_the_answers_to_its_own_pings() {
         ipv4: Some(ipv4),
         ipv6: Some(ipv6),
         marks: MarkRange::DEFAULT,
-        direct: TrustedDirect::default(),
         limits: HubLimits::default(),
     });
     let hub_names = names.clone();

@@ -27,8 +27,9 @@ struct Watched {
     /// process, so the first look counts nothing.
     refused: Option<(u64, u64)>,
     told: Option<Instant>,
-    /// The workers' packets to denied destinations at the last look, counted likewise.
-    denied: Option<u64>,
+    /// The workers' packets to denied destinations at the last look. The start of the process
+    /// made the counter anew, so the first look counts from 0.
+    denied: u64,
     told_denied: Option<Instant>,
     tight: bool,
     failing: bool,
@@ -71,10 +72,7 @@ fn tell_denied(watched: &mut Watched, look: &HubLook, now: Instant) {
     let Some(counted) = look.denied_dials else {
         return;
     };
-    let Some(last) = watched.denied.replace(counted) else {
-        return;
-    };
-    let packets = since(counted, last);
+    let packets = since(counted, std::mem::replace(&mut watched.denied, counted));
     NET_METRICS.denied_dials(packets);
     if packets > 0 && is_due(&mut watched.told_denied, now) {
         tracing::warn!(

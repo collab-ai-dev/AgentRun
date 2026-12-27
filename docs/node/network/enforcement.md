@@ -3,14 +3,15 @@
 | Field | Value |
 |---|---|
 | Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
-| Scope | The kernel rulesets that judge a guest's traffic: the hub's elements and packet path, the node's policy table, the deny set, how a policy is represented on a node, admissions and marks, the claim and the mark ledger, open and close, the release behind a pause, epoch retirement, live policy updates, and trusted direct routes |
+| Scope | The kernel rulesets that judge a guest's traffic: the hub's elements and packet path, the node's policy table, the deny set, how a policy is represented on a node, admissions and marks, the claim and the mark ledger, open and close, the release behind a pause, epoch retirement, live policy updates, and what a trusted direct route must hold to |
 | Owner area | node |
 | Depends on | [node/network/topology.md](topology.md), [contracts/api/network-policies.md](../../contracts/api/network-policies.md), [node/store.md](../store.md) |
 
 ## Kernel enforcement
 
-Two rulesets judge a guest's traffic, and neither depends on a process: the hub's tables
-(`inet ar_hub`, `netdev ar_steer`) and the node's policy table in the root namespace. **No slot has a
+Three rulesets hold a guest's traffic, and none depends on a process: the hub's tables
+(`inet ar_hub`, `netdev ar_steer`), and in the root namespace the node's claim table, which holds the gate of what
+its egress workers send, and its policy table. **No slot and no policy has a
 chain or rule of its own**: a slot, a binding and an admission are elements of sets, so a change of one
 slot never makes the kernel re-check the whole table at commit.
 
@@ -51,8 +52,8 @@ The kernel also refuses, with `EMSGSIZE`, a batch past the socket's send buffer 
 default), and a batch cannot go in parts: the buffer grows to that batch (`SO_SNDBUFFORCE`, else `SO_SNDBUF`),
 which goes once more.
 
-**Joined transactions.** The control process keeps one netfilter socket each for the policy table, the
-root's gates, the hub's gates and the ruleset of each namespace it changes. The transactions that wait
+**Joined transactions.** The control process keeps one netfilter socket each for the root namespace's
+gates and evidence, the hub's gates and the ruleset of each namespace it changes. The transactions that wait
 for one socket go to the kernel as one batch:
 
 1. A caller appends its transaction to the socket's queue, in arrival order, and tries the socket.
@@ -101,23 +102,23 @@ instead, the isolation checks that one guest's fragments cannot starve another's
 and a packet whose source is not the guest's address; set the generation mark and the conntrack zone of
 the original direction from the TAP's elements; drop a packet whose mark is not in `guest_open`.
 
-3. `generation` (mangle): give an unmarked connection the packet's generation mark; for a packet-profile
-binding, a trusted TCP selector sets the direct-route bit before conntrack confirmation.
+3. `generation` (mangle): drop every transport but TCP, UDP and ICMP, and give an unmarked connection the packet's
+generation mark.
 
 4. `datagrams` (prerouting, -149): send admitted UDP to its generation's transparent listener, keeping
-the original destination; drop UDP mappings with the direct-route bit; hand an echo request within its rates to
-the hub's own stack (`guest_icmp`, `guest_ping`), where the generation's worker takes it.
+the original destination; hand an echo request within its rates to the hub's own stack (`guest_icmp`, `guest_ping`), where the generation's worker takes it.
 
-5. `interception` (dstnat): drop the first packet of a flow past its TAP's rate (below); send TCP without a pinned
-direct route to the generation's listener; translate pings of the gateway to the listener address.
+5. `interception` (dstnat): drop the first packet of a flow past its TAP's rate (below); send TCP to the
+generation's listener; translate pings of the gateway to the listener address.
 
 6. `input`: accept translated traffic, and UDP and ICMP marked for the hub's own stack; `local_source` (input, srcnat)
 translates their source by generation, so identical guest tuples of two slots stay apart.
 
-7. `forward`: permit pinned trusted TCP toward the uplink and established replies; drop everything else a TAP
-sends. **No TAP can forward to another TAP.**
+7. `forward`: drop everything. **No TAP can forward to another TAP**, to the uplink or to the host: what a guest sends
+ends in the hub or in its worker's sockets.
 
-8. `translate` (postrouting, srcnat): translate forwarded direct traffic by generation.
+8. `toguest` (postrouting): give a packet for a guest its connection's mark, by which the steer device finds the TAP, and
+drop it where that generation's gate is not open.
 
 **New flows.** All guests of a node share the hub's connection tracking table, and a full table drops the new flows of every
 one of them. A TAP opens at most `network.native.hub.flows_per_second` (500) TCP connections a second past a burst of
@@ -142,11 +143,11 @@ how full the table is, the two counters and `refused`: three requests that walk 
 16 sandboxes a minute in the log. From three quarters of `nf_conntrack_max` on, a thread of its own takes the table back to
 half: one dump counts what each guest's zone holds, a second one deletes from those that hold the most down to one level,
 never below the 512 entries each slot has. Only entries that carry no connection go: datagram flows, whose next datagram
-makes the entry again, and TCP connections not open yet or closed. Open connections (bounded by the egress worker), trusted
-direct flows and entries of no zone stay. A trim that found nothing waits 20 s, each further one twice as long, to 5 min.
+makes the entry again, and TCP connections not open yet or closed. Open connections (bounded by the egress worker)
+and entries of no zone stay. A trim that found nothing waits 20 s, each further one twice as long, to 5 min.
 A TCP connection not open yet, or closed, leaves the table after 30 s instead of the kernel's 60 to 120 s.
 
-The hub's table `inet` holds these base chains; `guest_icmp`, `guest_ping`, `direct`, `dns` and `inspected` are regular chains jumped to. A second table, `netdev`, holds one
+The hub's table `inet` holds these base chains; `guest_icmp`, `guest_ping`, `dns` and `inspected` are regular chains jumped to. A second table, `netdev`, holds one
 chain `egress` on the steer device (priority 0, accept).
 
 | Chain | Hook, priority | Policy |
@@ -160,13 +161,11 @@ chain `egress` on the steer device (priority 0, accept).
 | `input` | input, filter (0) | **drop** |
 | `forward` | forward, filter (0) | **drop** |
 | `output` | output, filter (0) | accept |
-| `translate` | postrouting (nat), srcnat (100) | accept |
 | `toguest` | postrouting, 300 | accept |
 
 **Interception.** A binding's slot sits in `intercept_dns` (profile `packet`) or `intercept_inspected` (`http_tls_sni`). `interception` sends a slot of
 `intercept_inspected` through `inspected` then `dns`, and a slot of `intercept_dns` through `dns`; `dns` translates **every** TCP flow (not only port 53)
 to the generation's listener, so the worker judges every TCP flow of both profiles. `datagrams` sends the UDP of both sets to the transparent listener.
-Only a slot of `intercept_dns` may take the direct route: `generation` jumps `direct` for its TCP, and `toguest` drops a direct flow of any other slot.
 
 **ICMP.** `generation` admits TCP, UDP and the family's ICMP only, and **no ICMP of a guest is forwarded**. Of what a guest sends:
 
@@ -187,10 +186,9 @@ Only a slot of `intercept_dns` may take the direct route: `generation` jumps `di
 **Transparent proxy routing** (in the hub's namespace): `ip rule add priority 100 fwmark 0x200000/0xffffffff lookup 100`, with
 `local 0.0.0.0/0 dev lo table 100` and `local ::/0 dev lo table 100`, so a datagram marked for its listener, and an echo request, is delivered locally.
 
-A forwarded reply arrives on the uplink in the default zone; its reply tuple names the generation's unique
-transit address, so it finds its own connection. The hub translates it back and routes it to the steer
-device; `toguest` (postrouting, 300) gives it its connection's generation mark and drops it unless the
-generation is in `guest_open`. The hub's `output` chain drops what the hub would route out of a TAP,
+The hub's own answers to a guest go to its transit address: the reply tuple names it, so the answer finds its own
+connection, is translated back and routed to the steer device. `toguest` (postrouting, 300) gives it its connection's
+generation mark and drops it unless the generation is in `guest_open`. The hub's `output` chain drops what the hub would route out of a TAP,
 drops a listener's packet whose admission mark is not in `open`, and limits each generation's ICMP errors.
 `slot` admits an IPv6 source that is the guest's address, the EUI-64 link-local address of the guest MAC or `::`. A guest may solicit a router only
 from `::` to `ff02::2` at hop limit 255 (`input` accepts one per second per TAP after a burst of 4; it drops every other solicitation); an IPv6-only
@@ -199,13 +197,13 @@ EUI-64 link-local address of the gateway MAC (bound transparently, so the hub ne
 (router lifetime 0, no prefix, an RDNSS option of infinite lifetime naming the resolver), at most once a second per TAP; `output` lets only a router
 advertisement leave by a TAP. The hub itself sets `accept_ra=0` and `router_solicitations=0`.
 
-Two guests with one address that send from one port to one destination are told apart by their zones in
-the hub and by their transit addresses past it; their intercepted flows are two connections because their
+Two guests with one address that send from one port to one destination are told apart in the hub by their
+zones and, in its own stack, by their transit addresses; their intercepted flows are two connections because their
 listener ports differ.
 
 #### The hub's rules
 
-`T` is `"at<tag>*"`, the hub's TAPs; `L4` is `192.0.0.8` and `L6` `100::1`; `DIRECT` is `ct mark & 0x400000 != 0`.
+`T` is `"at<tag>*"`, the hub's TAPs; `L4` is `192.0.0.8` and `L6` `100::1`.
 
 **Install** (one `nft -f`). Chains are added then flushed; sets and maps are only added, so their elements survive.
 
@@ -233,13 +231,7 @@ listener ports differ.
 
    - the counters `refused_tcp` and `refused_datagrams`.
 
-3. The trusted-route sets:
-
-   - `direct_tcp4` (`type ipv4_addr . inet_service; flags interval`) and `direct_tcp6`, each flushed and refilled.
-
-   - Selectors are grouped by port; each port's networks are aggregated, then one element `<net> . <port>` is written for each. nft refuses overlapping concatenated ranges, so ports are aggregated one at a time.
-
-4. Base chains, in this order:
+3. Base chains, in this order:
 
 | Chain | Type and hook | Priority | Policy |
 |---|---|---|---|
@@ -249,11 +241,10 @@ listener ports differ.
 | `datagrams` | filter prerouting | −149 | accept |
 | `local_source` | nat input | srcnat | accept |
 | `interception` | nat prerouting | dstnat | accept |
-| `guest_icmp`, `guest_ping`, `direct`, `dns`, `inspected` | regular | — | — |
+| `guest_icmp`, `guest_ping`, `dns`, `inspected` | regular | — | — |
 | `input` | filter input | filter | **drop** |
 | `forward` | filter forward | filter | **drop** |
 | `output` | filter output | filter | accept |
-| `translate` | nat postrouting | srcnat | accept |
 | `toguest` | filter postrouting | 300 | accept |
 
 **Rules, chain by chain, in order:**
@@ -290,18 +281,6 @@ listener ports differ.
 
    3. `iifname T ct mark 0 ct mark set meta mark`
 
-   4. `iifname T DIRECT meta mark != @intercept_dns drop`
-
-   5. `iifname T meta mark @intercept_dns meta l4proto tcp jump direct`
-
-- **direct**
-
-   1. `ct status confirmed return`
-
-   2. `meta l4proto tcp ip daddr . tcp dport @direct_tcp4 ct mark set ct mark | 0x400000`
-
-   3. the same for `ip6` and `@direct_tcp6`
-
 - **datagrams**
 
    1. `iifname != T return`
@@ -310,15 +289,13 @@ listener ports differ.
 
    3. `meta l4proto != udp return`
 
-   4. `DIRECT drop`
-
-   5. For each family, in order:
+   4. For each family, in order:
 
       - `ip daddr L4 drop`;
 
       - for the set `intercept_dns`, then for `intercept_inspected`: `meta nfproto ipv4 meta l4proto udp meta mark @<set> tproxy ip to L4 : meta mark map @listen_port meta mark set 0x200000 accept`.
 
-   6. A final unconditional `drop`.
+   5. A final unconditional `drop`.
 
 - **guest_icmp,** per family: `ip daddr <gateway4> return`, `ip daddr L4 drop`, `icmp type echo-request jump guest_ping`; IPv6: the same with `ip6` and `icmpv6`.
 
@@ -336,13 +313,11 @@ listener ports differ.
 
    1. `iifname != T return`
 
-   2. `DIRECT return`
+   2. for TCP, then for every other protocol: `meta l4proto tcp meta mark @own_tcp update @refused { iifname } counter name refused_tcp drop`, then `meta l4proto tcp meta mark != @own_tcp add @new_tcp { iif limit rate over 500/second burst 2000 packets } update @refused { iifname } counter name refused_tcp drop`; the others with `!= tcp`, `ct mark`, `@own_datagrams`, `@new_datagrams` and `refused_datagrams`
 
-   3. for TCP, then for every other protocol: `meta l4proto tcp meta mark @own_tcp update @refused { iifname } counter name refused_tcp drop`, then `meta l4proto tcp meta mark != @own_tcp add @new_tcp { iif limit rate over 500/second burst 2000 packets } update @refused { iifname } counter name refused_tcp drop`; the others with `!= tcp`, `ct mark`, `@own_datagrams`, `@new_datagrams` and `refused_datagrams`
+   3. `meta mark @intercept_inspected jump inspected`
 
-   4. `meta mark @intercept_inspected jump inspected`
-
-   5. `meta mark @intercept_dns jump dns`
+   4. `meta mark @intercept_dns jump dns`
 
 - **inspected:** `jump dns`.
 
@@ -370,17 +345,7 @@ listener ports differ.
 
    6. IPv6 profiles only. Let `S` = `iifname T ip6 saddr :: ip6 daddr ff02::2 ip6 hoplimit 255 icmpv6 type nd-router-solicit`; then `S add @solicitations { iif limit rate over 1/second burst 4 packets } drop`, followed by `S accept`.
 
-- **forward**
-
-   1. `ct state invalid drop`
-
-   2. `DIRECT meta l4proto udp drop` (both directions)
-
-   3. `iifname T oifname "hup" meta l4proto tcp DIRECT accept`
-
-   4. `iifname T drop`
-
-   5. `iifname "hup" oifname "steer0" ct state established,related accept`
+- **forward:** no rule; the policy drops.
 
 - **output**
 
@@ -396,19 +361,11 @@ listener ports differ.
 
    6. `icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } <same limit> drop`
 
-- **translate**
-
-   1. `iifname T oifname "hup" meta nfproto ipv4 snat ip to meta mark map @snat4`
-
-   2. the same with `ipv6` and `@snat6`
-
 - **toguest**
 
-   1. `oifname "steer0" ct mark != 0 meta mark set ct mark & 0xffbfffff`
+   1. `oifname "steer0" ct mark != 0 meta mark set ct mark`
 
-   2. `oifname "steer0" DIRECT meta mark != @intercept_dns drop`
-
-   3. `oifname "steer0" meta mark != @guest_open drop`
+   2. `oifname "steer0" meta mark != @guest_open drop`
 
 **The steer table.** `add table netdev ar_steer`, then:
 
@@ -459,65 +416,22 @@ listener ports differ.
 
 ## The policy table
 
-`ar_policy_<node id>` is one static table for the whole node; a sandbox is data in it.
+`ar_policy_<node id>` is one static table for the whole node. **The start writes it whole, in one transaction, and
+nothing writes it again**: it names no sandbox, no policy and no update, so no create, update or release touches it, and
+its cost does not grow with the policies in use. It holds what is so for every sandbox:
 
 | Chain | Rule |
 |---|---|
-| `prefilter` (prerouting) | Ignore every interface but the uplink's root end; drop a source not in `ident4`/`ident6` for its interface; jump through `predispatch4`/`predispatch6`, by source, to the digest's deny chain |
-| `input` | Send every packet from the uplink to `from_jail`; drop a packet claiming a transit address from another interface; drop a packet to the transit pools arriving on any interface but `lo` |
-| `from_jail` | For a packet from the hub to the node itself: accept established or related state and IPv6 neighbour discovery; drop the rest |
-| `forward` | Check established replies against the original tuple and dispatch by destination; drop unsolicited replies, invalid state and direct NAT64 traffic; dispatch by source through `dispatch4`/`dispatch6`; terminal drop |
+| `input` | Send every packet from the uplink to `from_hub`; drop a packet from or to the transit pools that arrives on any other interface but `lo` |
+| `from_hub` | For a packet from the hub to the node itself: accept established or related state and IPv6 neighbour discovery; drop the rest |
+| `forward` | Drop what comes from the uplink or would leave by it: the workers carry all that a guest sends |
 | `output` | Return every packet without a mark of the node's range; drop what an egress worker sends to the deny set, and count it |
-| `postrouting` | Masquerade forwarded TCP and control protocols with `fully-random` |
 
-| Element set | Key | Value |
-|---|---|---|
-| `predispatch4`, `predispatch6` | Transit address | Jump to `d_<digest>`: the deny set |
-| `dispatch4`, `dispatch6` | Transit address | Jump to `f_<digest>`: the packet rules of the policy layers |
-| `ident4`, `ident6` | Uplink name and transit address | — |
-| `src4`, `src6` | Transit address | — |
-| `fences`, `states` | Generation mark | —; the element's comment is the activation's evidence |
-
-**How a composition becomes chains.** A binding's composition is restrictions, optional grants, and the components both are
-made of ([contracts/api/network-policies.md](../../contracts/api/network-policies.md)). Each component document gets three
-chains, named by the document's digest in hex, shared by every composition that names the document and not written again
-when another binding already prepared them:
-
-| Chain | Rules |
-|---|---|
-| `c_<doc>_d` | The document's deny rules, each with verdict `drop` |
-| `c_<doc>_r` | The document's allow rules with verdict `return`, then a final `drop` |
-| `c_<doc>_g` | The document's allow rules with verdict `accept` |
-
-`allow: unrestricted` is one rule with no match; `allow: none` adds no rule. **A rule that names any domain is left out of the
-kernel**, even where it also names networks: an uninspected packet carries no domain evidence and the rule's dimensions are
-conjunctive, so matching only its networks would over-permit ICMP and trusted direct TCP. A rule's matches are the
-`ct original` protocol (none for `any`), its destination networks split by family, truncated, sorted and deduplicated (one
-rule for each family that has any), and its sorted, deduplicated destination ports.
-
-A digest's two chains then compose the documents:
-
-1. `d_<digest>` drops by destination each range of the node's deny set.
-
-2. `f_<digest>` drops on `ct original` destination in each range of the deny set; jumps to the `d` chain of every
-component, once per document; jumps to the `r` chain of each restriction; then, with no grants list, `accept`, and
-otherwise jumps to the `g` chain of each grant and ends with `drop`.
-
-A release removes chains most-dependent first: `f`, then `d`, then the component chains no binding names.
-
-A digest's chains are written once per process and shared by every sandbox bound to it:
-
-| Change | Transaction |
-|---|---|
-| The first bind of a digest in a process | The digest's chains and the binding's elements together |
-| A later bind | The elements alone; a refusal sends the chains once more |
-| A release | `destroy element` of the binding's elements and activation marks (an absent element is no error) |
-| A digest falls out of the last 8 idle digests | `delete chain`, one each; the kernel refuses a chain an element still jumps to |
-
-A transaction the kernel refuses fails the bind or release; the node starts no `nft` in its place. At
-start, recovery seals the table to exactly the live bindings in one transaction and removes chains no
-live binding names. A transit address with no dispatch element meets the terminal drop: an unclaimed
-stocked slot, a released sandbox and a topology no create has taken send nothing.
+**A tenant's rules are its egress worker's to judge.** Every TCP and UDP flow and every ping of a guest ends in its worker,
+which judges it by the binding's composition ([contracts/api/network-policies.md](../../contracts/api/network-policies.md));
+no rule of the kernel names a policy. What the kernel holds of a sandbox is its gates, its slot's elements and the
+profile's interception set, all of them elements of sets. A binding is one element of the hub: a run with none has no
+interception, so nothing of its guest reaches a listener, and a transaction the kernel refuses fails the bind.
 
 **Dialing from the host.** Egress workers dial from the host namespace, so no packet rule sees what a
 proxy dials. Before it dials a destination policy allowed, a worker asks the kernel whether the node
@@ -543,140 +457,47 @@ runs with it can do more than open a socket.
 
 `W` is `"av<tag>*"`, the uplink root end's prefix.
 
-- **Install, in order:**
+**Install**, one transaction at each start, before anything of a guest runs: `add table inet ar_policy_<node>`, `delete table`
+and `add table`, so that whatever an earlier start left goes with it; the counter `denied_dials`; the chains and their rules.
+The start refuses first where another node's `ar_policy_<id>` derives the same tag. The kernel shows either the earlier table
+or this one, whole, and a worker that serves on through a restart is never without the rule of the deny set.
 
-   1. `add table inet ar_policy_<node>`.
+| Chain | Type and hook | Priority | Policy |
+|---|---|---|---|
+| `input` | filter input | −500 | accept |
+| `forward` | filter forward | −500 | accept |
+| `output` | filter output | −300 | accept |
+| `from_hub` | regular | — | — |
 
-   2. Base chains, each added then flushed:
+- **from_hub**
 
-      - `prefilter`: filter prerouting **−300**, accept;
+   1. `ct state established,related accept`
 
-      - `input`: filter input **−500**, accept;
+   2. `meta l4proto ipv6-icmp icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept`
 
-      - `forward`: filter forward **−500**, accept;
+   3. `drop`
 
-      - `output`: filter output **−300**, accept;
+- **input**
 
-      - `postrouting`: nat postrouting srcnat, accept.
+   1. `iifname W jump from_hub`
 
-   3. The regular chain `from_jail`.
+   2. for each transit pool: `iifname != "lo" ip|ip6 saddr <pool> drop`, then `iifname != "lo" ip|ip6 daddr <pool> drop`
 
-   4. Verdict maps `predispatch4` and `dispatch4` (`ipv4_addr : verdict`), and `predispatch6` and `dispatch6` (`ipv6_addr : verdict`).
+- **forward**
 
-   5. Sets:
+   1. `iifname W drop`
 
-      - `ident4` (`ifname . ipv4_addr`) and `ident6` (`ifname . ipv6_addr`);
+   2. `oifname W drop`
 
-      - `src4` and `src6`;
+- **output**
 
-      - `binding_fences` and `binding_states` (`type mark`).
+   1. `meta mark & <mask> != <prefix> return` (the only rule the host's own packets pay)
 
-   6. The counter `denied_dials`, which keeps what it counted.
+   2. where the deny set holds the node's resolver: `<ip|ip6> daddr <address> meta l4proto { tcp, udp } th dport <port> accept`
 
-- **Rules:**
+   3. `ip daddr { <the deny set> } ip saddr != 127.77.0.2 counter name "denied_dials" drop`
 
-   - **prefilter**
-
-      1. `iifname != W return` (the only rule the host's own traffic pays)
-
-      2. `meta nfproto ipv4 iifname . ip saddr != @ident4 drop`
-
-      3. the IPv6 rule with `@ident6`
-
-      4. `meta nfproto ipv4 ip saddr vmap @predispatch4`
-
-      5. the IPv6 rule with `@predispatch6`
-
-   - **from_jail**
-
-      1. `ct state established,related accept`
-
-      2. `meta l4proto ipv6-icmp icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept`
-
-      3. `drop`
-
-   - **input**
-
-      1. `iifname W jump from_jail`
-
-      2. `meta nfproto ipv4 ip saddr @src4 drop`
-
-      3. the IPv6 rule with `@src6`
-
-      4. for each transit pool: `iifname != "lo" ip|ip6 daddr <pool> drop`
-
-   - **forward**
-
-      1. `oifname W ct state established,related ct direction reply meta nfproto ipv4 ip daddr vmap @dispatch4`
-
-      2. the same for IPv6 with `@dispatch6`
-
-      3. `oifname W drop`
-
-      4. `iifname != W return`
-
-      5. `ct state invalid,untracked drop`
-
-      6. for each NAT64 prefix: `ip6 daddr <prefix> drop`
-
-      7. `meta nfproto ipv4 ip saddr vmap @dispatch4`
-
-      8. the IPv6 rule with `@dispatch6`
-
-      9. `drop`
-
-   - **output**
-
-      1. `meta mark & <mask> != <prefix> return` (the only rule the host's own packets pay)
-
-      2. where the deny set holds the node's resolver: `<ip|ip6> daddr <address> meta l4proto { tcp, udp } th dport <port> accept`
-
-      3. `ip daddr { <the deny set> } ip saddr != 127.77.0.2 counter name "denied_dials" drop`
-
-      4. `ip6 daddr { <the deny set, and its IPv4 part under each NAT64 prefix> } counter name "denied_dials" drop`
-
-   - **postrouting**
-
-      1. `iifname != W return`
-
-      2. For each masquerade source: `<ip|ip6> saddr <pool> meta l4proto { tcp, icmp, ipv6-icmp } masquerade fully-random`, then `<ip|ip6> saddr <pool> masquerade`.
-
-   - **Masquerade sources.** Both pools are, the IPv6 one as `nat66`. The plan takes each pool with or without it; the daemon sets both, and no key
-turns one off: routed IPv6, whose guests leave the host under a globally routed prefix, is not built.
-
-- **A binding's elements.** For each transit address A of the generation, with the interface = the uplink root end:
-
-   - `predispatch[A]` = `jump d_<hex>`;
-
-   - `dispatch[A]` = `jump f_<hex>`;
-
-   - `ident[<uplink root end> . A]`;
-
-   - `src[A]`.
-
-   - A removal names keys only. `unbind` also destroys `binding_fences[gen]` and `binding_states[gen]`.
-
-   - The digest must be `sha256:` plus 64 lowercase hex characters; the interface must start with the node's link prefix, or the bind is refused.
-
-- **Bind.** If the digest's chains are already written in this process, send the elements alone. If that fails, or the chains are not written, send one transaction: the chains (component chains not yet prepared), then the elements.
-
-- **Rebind** (a digest change on a closed admission). Destroy the old elements first, then bind the new ones. In between, the address meets the terminal drop. On error the binding owns nothing. Rebinding an unbound binding is an error.
-
-- **Start.**
-
-   1. Refuse if `nft list tables inet` shows another node's `ar_policy_<id>` whose tag equals ours.
-
-   2. Apply the install in place.
-
-   3. If that fails, apply `delete table inet ar_policy_<node>` plus the install, atomically. This is fail-closed; recovery rebinds every live sandbox.
-
-   4. After an in-place install, try `delete chain … intercept` (a retired chain).
-
-   5. **Seal**, in one transaction: flush the four maps and `ident4`, `ident6`, `src4`, `src6` (not the evidence sets), then add every live binding's elements.
-
-   6. **Sweep chains:** `delete chain` each `hold_<iface>_<16 hex>` first; then each `d_`/`f_<64 hex>` (optionally with the suffix `_a<digits>`) that no live digest names, longest name first; then each `c_<64 hex>_{d,r,g}`. A refusal is ignored.
-
-- **Purge.** At most 16 generations a transaction, each destroying all of the elements above.
+   4. `ip6 daddr { <the deny set, and its IPv4 part under each NAT64 prefix> } counter name "denied_dials" drop`
 
 ## The deny set
 
@@ -696,10 +517,9 @@ file names it.
 guest keeps its digest, its binding revision, its admission and its egress worker group, and the start
 cuts none of its flows.
 
-- The kernel's rules hold the new set for every guest from that start: the seal writes the chains of
-each live digest again from the set the control process read, under the name the digest has, and
-`output` drops what any worker sends to it. **A range that was added is closed to every running guest at once**,
-its open flows too: their packets are dropped, and they end by their own timeouts.
+- The kernel's rule holds the new set for every guest from that start: `output` drops what any worker sends to it. **A range
+that was added is closed to every running guest at once**, its open flows too: their packets are dropped, and they end by
+their own timeouts.
 
 - An egress worker judges under the contents its version snapshotted
 ([egress-workers.md](egress-workers.md#groups-and-versions)) until the execution ends: a range that was taken out of the
@@ -716,9 +536,9 @@ among them, is placed in a group of the earlier version.
 (`::ffff:a.b.c.d`) to the IPv4 address, for every flow, DNS answer and policy or deny CIDR (a mapped network becomes IPv4; a mapped prefix shorter than
 /96 is refused). Under a NAT64 prefix it also extracts the embedded IPv4 address (RFC 6052), whatever the reserved octet holds: **a deny of either
 address wins**, and an allow may match either. The prefixes are `64:ff9b::/96`, always, and those of `network.nat64`, a list of IPv6 prefixes of length 32,
-40, 48, 56, 64 or 96, none overlapping another or a trusted direct route. **A site whose translator has a prefix of its own names it there**: without it
+40, 48, 56, 64 or 96, none overlapping another. **A site whose translator has a prefix of its own names it there**: without it
 the metadata service and the private networks behind the translator are public IPv6 addresses to the node. The prefixes are part of the deny set, so of
-its digest and of a worker's version. The policy table drops them as a destination of forwarded traffic. Link-local and loopback are denied by range. The
+its digest and of a worker's version. Link-local and loopback are denied by range. The
 kernel rules match the raw destination; the canonical form is the worker's, which judges every TCP and UDP flow.
 
 ## Policy representation
@@ -740,9 +560,8 @@ authority follows the tenant's `auth_epoch`, independent of the catalog cursor. 
 the tenant's scope is refused `network_unavailable`: the ceiling changes only with the epoch, so an older epoch is an older
 ceiling.
 
-- The **effective digest** names the composition, the inspection profile, the node's deny set and the DNS servers: a pair
-of a policy and a server list has kernel chains of its own, and `d_<digest>` holds the deny set, so a change of the deny
-set is a new digest. It is SHA-256 over `"sandbox-effective-network\0\x02"`, the composition digest, one byte (1 where
+- The **effective digest** names the composition, the inspection profile, the node's deny set and the DNS servers: a change
+of any of them is a new digest. It is SHA-256 over `"sandbox-effective-network\0\x02"`, the composition digest, one byte (1 where
 the profile inspects), the deny set's digest, and the DNS servers' canonical bytes only where servers are named (a
 network without servers hashes a fixed number of bytes, so no list is read as an empty list). The composition digest is
 SHA-256 over `"sandbox-network-composition\0\x01"`, the count and the sorted, deduplicated digests of the restrictions,
@@ -999,10 +818,7 @@ so whether to run one is an open question ([decisions/open-questions.md](../../d
 An update names the run, the node incarnation, the expected binding revision and an operation ID. The node
 serializes updates per sandbox and bounds concurrent preparations across the node:
 
-1. **Stage.** Write the new digest's chains, if absent, and a hold chain `hold_<generation mark %08x>_<serial %016x>` that
-jumps to the new `d_` and `f_` chains, so no release can delete them while the update runs (the hold goes when the
-preparation drops; a start removes leftover `hold_*` chains). Write the kernel evidence with phase `staged`. No
-permission has changed yet.
+1. **Stage.** Write the kernel evidence with phase `staged`. No permission has changed yet.
 
 2. **Prepare the worker.** Send `PolicyTransfer` with phase `PREPARE` and wait for its acknowledgement: the egress worker
 gives the new mark to its listeners and to every flow that the new policy does not deny, and cuts nothing, so an update given
@@ -1011,9 +827,9 @@ admission and prepares a closed one. **A preparation that leaves less than 1 s o
 where that is less, ends the update here**: the binding that stood stays, where a commit with no time for its publication
 would end in a closed network.
 
-3. **Commit, under the sandbox's gate.** Transfer the hub gate of the slot's generation; then, in one root transaction,
-destroy the old dispatch and identity elements, add the new ones, `destroy` the old mark and `add` the new mark in the
-marks table's `open` set, and write the evidence `committed`.
+3. **Commit, under the sandbox's gate.** Transfer the hub gate of the slot's generation; then, in one transaction
+of the root namespace's marks table, `destroy` the old mark and `add` the new mark in the `open` set, and write the evidence
+`committed`; then move the slot between the interception sets where the new policy has the other profile.
 
 4. **Publish.** Record the update `transferring`, send `PolicyTransfer` with phase `PUBLISH`, and report `applied` once the
 worker acknowledges: it has cut the flows that the new policy denies, whose mark passed no gate since the commit, and judges by
@@ -1021,7 +837,8 @@ the new policy. Local records settle afterward. The acknowledgement of a publica
 waited for at least 1 s, whatever the budget left.
 
 **The evidence** is two elements keyed by the generation mark (`0x%08x`), in the sets `binding_fences` and
-`binding_states`, each written destroy-then-add and never by a flush of the set. The fence element's comment is
+`binding_states` of the marks table, beside the set of open marks it is committed with. A start's install of that table keeps
+their elements, and the sweep removes those of a retired generation. Each is written destroy-then-add and never by a flush of the set. The fence element's comment is
 `2:<run fence, 32 bytes in hex>:<operation, 16 bytes in hex>`; the state element's comment is
 `2:<revision %016x>:<mark %08x>:<phase>:<policy digest in hex>`, with phase `s` (staged), `a` (committed) or `c` (closed). A
 commit transaction whose answer is lost or refused reads the evidence back: evidence equal to what it wrote means the commit
@@ -1038,7 +855,7 @@ most 8 sandboxes a second, and goes on after a restart. A resume of the sandbox 
 which such a close does not touch, and the binding then stands as recorded. An update that is given up and whose worker
 does not acknowledge it costs that group's connection: the worker is dialled again at once, and the state it is sent
 gives its sockets their marks back. Repeated operation IDs return the recorded outcome; a changed request with the same ID is refused.
-Recovery reads kernel evidence before rebuilding dispatch: a proven commit wins over an older local row; an
+Recovery reads kernel evidence before it binds the run again: a proven commit wins over an older local row; an
 unproven activation stays closed. A commit whose publication nobody saw is recorded under its digest and revision and
 reported `transferring`, with `last_applied_revision` the one before, until the worker serves the replacement; no
 missing answer of a worker closes it, and a further restart binds it as any other run. An update rechecks each established connection's actual target and aliases
@@ -1046,12 +863,19 @@ without another DNS lookup. A live update keeps the DNS servers; a node refuses 
 
 ## Trusted direct routes
 
-An operator may send selected TCP through kernel forwarding with fully random SNAT
-(`network.native.trusted_direct`: up to 256 TCP/CIDR selectors and 4,096 destination ports in total). Only a
-`packet`-profile sandbox uses them; HTTP/TLS inspection, domain rules and audit stay on the workers. **A
-trusted route grants no permission**: the sandbox's packet rules, the deny set and the admission gates still
-apply. Selectors live in two shared interval sets by family; the conntrack mark holds the routing bit, so
-routing adds no per-flow allocation. Confirmed flows keep their routing choice; removing a selector affects
-new connections only. Selectors that overlap a NAT64 prefix, and UDP selectors, are refused. Direct routing
-avoids proxy sockets, pipes and copies, but keeps conntrack and SNAT costs; fully random SNAT reduces, and does
-not remove, the unconfirmed-tuple collision race.
+An operator may want selected TCP to pass by the workers, through kernel forwarding with fully random SNAT: it avoids
+proxy sockets, pipes and copies, and keeps conntrack and SNAT costs. **No such route is built, and a node whose
+`network.native.trusted_direct` names anything does not start.** What a route must hold to when it is built:
+
+- **It grants no permission.** A selector (TCP to a network on named ports, at most 256 of them with 4,096 ports in all)
+carries a sandbox's flows only where the sandbox's policy permits every address and port of it, computed when the policy is
+bound; a sandbox whose policy permits a part of a selector goes through its worker.
+
+- **Every packet a guest sends is judged**, not the first alone: a live update that takes the permission away, or a gate that
+closes, ends the guest's side of an open connection at its next packet.
+
+- Only a `packet`-profile sandbox uses one; HTTP/TLS inspection, domain rules and audit stay on the workers. Selectors that
+overlap a NAT64 prefix or the deny set, and UDP selectors, are refused.
+
+- The policy table's `forward` chain and the hub's admit the marked flows alone, and masquerade them with fully random
+ports, which reduces, and does not remove, the race of two clones that send from one port.

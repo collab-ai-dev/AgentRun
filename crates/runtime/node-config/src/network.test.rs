@@ -138,32 +138,23 @@ fn native_networking_needs_its_accounts_marks_and_claims() {
 
 #[test]
 fn nat64_prefixes_have_a_translators_length_and_overlap_nothing() {
-    let refused = |nat64: &[&str], direct: &[&str]| {
+    let refused = |nat64: &[&str]| {
         let settings = NetworkSettings {
             nat64: nat64.iter().map(|text| text.parse().unwrap()).collect(),
-            native: NativeSettings {
-                trusted_direct: direct.iter().map(ToString::to_string).collect(),
-                ..native()
-            },
+            native: native(),
             ..NetworkSettings::default()
         };
         keys(|c| settings.check(c))
     };
-    assert!(refused(&["2001:db8:64::/96", "2001:db8:1::/48"], &["10.1.0.0/16"]).is_empty());
-    assert!(refused(&["64:ff9b::/96"], &[]).is_empty());
+    assert!(refused(&["2001:db8:64::/96", "2001:db8:1::/48"]).is_empty());
+    assert!(refused(&["64:ff9b::/96"]).is_empty());
     for wrong in [
         &["10.0.0.0/8"][..],
         &["2001:db8::/72"],
         &["2001:db8::/32", "2001:db8:64::/96"],
         &["64:ff9b::/64"],
     ] {
-        assert_eq!(refused(wrong, &[]), ["network.nat64"], "{wrong:?}");
-    }
-    for (nat64, direct) in [
-        (&["2001:db8:1::/48"][..], "2001:db8:1:2::/64"),
-        (&[], "64:ff9b::/64"),
-    ] {
-        assert_eq!(refused(nat64, &[direct]), ["network.native.trusted_direct"]);
+        assert_eq!(refused(wrong), ["network.nat64"], "{wrong:?}");
     }
     let parsed: Result<NetworkSettings, _> = toml::from_str("nat64 = [\"2001:db8::/129\"]");
     assert!(parsed.is_err());
@@ -188,8 +179,9 @@ fn pools_and_links_are_cidrs_of_their_family_and_size() {
         ("network.native.guest_ipv6_cidr", |n| {
             n.guest_ipv6_cidr = "fd42::/64".into()
         }),
+        // No route of the kind is built: a list that would do nothing stops the start.
         ("network.native.trusted_direct", |n| {
-            n.trusted_direct = vec!["10.1.0.0/16".into(), "example.com".into()]
+            n.trusted_direct = vec!["10.1.0.0/16".into()]
         }),
     ];
     for (key, set) in cases {

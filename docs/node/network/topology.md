@@ -26,7 +26,7 @@ or a route there, and the host's udev hears no uevent of a TAP in the hub.
 | TAP | `at<tag><10 hex>` in the hub, made with the virtio header, its MTU, the gateway MAC and its up state in one request, and **no address** (an address is an `rtnl` change that costs more with each link of the hub) |
 | Listener addresses | The hub's loopback holds `192.0.0.8` and `100::1` (a discard-only prefix). Every generation's listeners are on them, on the port of its zone; no packet with either address leaves the hub, so every node uses the same two; a transit pool or guest link that holds either is refused |
 | Guest protocols | After defragmentation, TCP, UDP and ICMP for IPv4 and TCP, UDP and ICMPv6 for IPv6; every other transport is dropped |
-| Translation | The hub SNATs the guest's address to its generation's transit address (`snat4`, `snat6` by generation mark); the root table masquerades the transit pools that are masquerade sources (IPv4, and IPv6 as `nat66`; no key turns either off), with fully random ports for direct TCP and identifiers for ICMP |
+| Translation | The hub SNATs the guest's address to its generation's transit address (`snat4`, `snat6` by generation mark); for what its own stack takes of the guest, so two guests with the same address and port stay apart. Nothing is translated on the host, where no packet of a guest arrives |
 | Neighbours | The hub resolves no guest: the steer device keeps one entry per guest address, shared by every slot, and the uplink's two entries are permanent. A slot counts no entry against the host's neighbour limits |
 | Guest configuration | `agentrun_net_v1_*` kernel arguments on a fresh boot only, applied by the guest agent's network init ([contracts/guest-wire.md](../../contracts/guest-wire.md#boot-arguments)) |
 | Settings | Written before anything in the hub is addressed or up; every link takes them from `default`. IPv4: forwarding, `arp_ignore` 2, `arp_accept` 0, no redirects or source routes, `rp_filter` 0 (the slot chain checks the source instead), the kernel's ICMP limits off and `fwmark_reflect` on (the hub limits each generation itself). IPv4 also `send_redirects=0` and `icmp_ratemask=0`; IPv6 `accept_ra`, `accept_redirects`, `accept_source_route` and `accept_dad` 0, `router_solicitations` 0, `addr_gen_mode=1` (no link-local address on any link of the hub: without it each TAP would take an automatic address and run duplicate address detection, an `rtnl` change per TAP) and `icmp.ratemask=0`. A hub whose profile carries no IPv6 has `disable_ipv6` on `all` and `default` before any link is made |
@@ -43,7 +43,7 @@ A **slot** is one guest's TAP in the hub. It serves one **slot generation** at a
 | Listener port | The port of its listeners, which is its zone |
 
 IPAM hands the four out together and takes them back together, after the sweep. **Every element of a
-tenancy, in the hub and in the policy table, is keyed by its generation.** The transit pools hold room
+tenancy, in the hub and in the claim table, is keyed by its generation or by an admission's mark.** The transit pools hold room
 for the generations that wait for the sweep and then for the reuse delay, beside the live slots, the
 stocked slots and the uplink. Both families track the same count of subnets, the smaller of what the smaller pool offers and
 `max_network_slots` + the pooled jails (the process pool's high watermark plus the jail stock's) + 1 (the uplink) +
@@ -53,7 +53,7 @@ from 1 to 65,535 from a round-robin cursor; zone 0 is the uplink's.
 ### Names
 
 Host-wide names derive from `node.node_id`, stable across restarts, so a restarted daemon finds the hub
-its live guests are in and the table they are bound into.
+its live guests are in and the table their marks are open in.
 
 | Name | Form |
 |---|---|
@@ -93,8 +93,8 @@ and its VMM is spawned for it; a node with no stock builds the create's own slot
 3. The control process journals the plan as `prepared`. Where the slot stands already, pooled or stocked,
 and egress is open, the same write records the start's admission `open`: such a slot has its hub
 before it is armed ([enforcement.md](enforcement.md#open-and-close)). The write permits nothing. The
-process then builds or adopts the slot, adds its generation to the interception set of its binding,
-and binds the sandbox in the policy table. The journal stays `prepared`; only recovery writes `armed`.
+process then builds or adopts the slot and binds the sandbox: its generation goes into the interception set of its
+policy's profile. The journal stays `prepared`; only recovery writes `armed`.
 
 4. It opens the admission's gates and hands the admission to the network process, with no write of its
 own. A slot this start built gets its admission recorded `open` first, in a write of its own. The
@@ -195,21 +195,19 @@ address and source port).
 
 2. The hub's conntrack entries of their zones, in one dump of the hub's table.
 
-3. The root namespace's conntrack entries from their transit addresses, in dumps shared with every delete
-asked meanwhile.
-
-4. Whatever a failed release left of their elements in the hub and in the policy table, 16 generations a
-transaction: a pass of thousands in one batch outgrows the netlink socket's buffer and would fail whole,
+3. Whatever a failed release left of their elements in the hub, and the evidence of their live updates in the claim table,
+16 generations a transaction: a pass of thousands in one batch outgrows the netlink socket's buffer and would fail whole,
 every pass after it larger still. A chunk that fails is tried again in halves, down to the generation that
 fails by itself; after 25 failed transactions the pass leaves the rest to the next one.
+
+The host's own conntrack table holds no entry of a guest, for no packet of one leaves the hub, so no pass reads it.
 
 Then IPAM releases them. A pass runs when 64 generations wait, when the oldest has waited 10 s, or at once
 when an allocation finds the pool spent while generations wait.
 
 Deletes go to the kernel 64 in a datagram, each acknowledged by itself, and a pass goes on past one that is
 refused. An object leads to what it belongs to: a hub socket to a generation by its port, a hub entry by the
-zone in its original tuple (the hub's rules set the zone of that direction alone), a root entry by its source
-address.
+zone in its original tuple (the hub's rules set the zone of that direction alone).
 
 | What happened | What the pass does |
 |---|---|
@@ -264,7 +262,7 @@ killed process's stock is reclaimed, not taken over, and the refill builds anoth
 withheld has no admission, so its slot goes with the stock: recovery ends such a stock, whose guest no later slot
 would reach, and its refill builds another.
 
-The seals at start, the hub's and the policy table's, already hold the binding of every guest that outlived
+The hub's seal at start already holds the binding of every guest that outlived
 the stop, so its traffic is not cut while recovery takes inventory. A binding is live there where the store
 records the run running with its admission open, the run's own slot was taken over, and the node holds the
 policy's content. A run whose policy was being updated is left out: which digest its kernel holds is decided
@@ -274,9 +272,9 @@ like the rest.
 The reclamation at start removes every TAP of the node's prefix that no record and no stock accounts for, at the
 pace and after the slots queued for destruction; the seal at start makes the hub's elements exactly those of the live
 and stocked slots, so such a TAP carries nothing meanwhile. The purge deletes the hub's conntrack entries of every
-zone, and the root namespace's entries from every pool address but the uplink's, that no held generation accounts for.
-It ends before any generation is given out, whose zone or addresses a stale entry would meet. An entry the kernel does not
-delete does not stop the start: the zone or the subnet it names is set apart as after a sweep, and comes back once a later
+zone that no held generation accounts for.
+It ends before any generation is given out, whose zone a stale entry would meet. An entry the kernel does not
+delete does not stop the start: the zone it names is set apart as after a sweep, and comes back once a later
 pass deletes the entry. Where the purge cannot tell what is left (a dump that fails, `EPERM`), the start is refused after
 three tries.
 
@@ -285,7 +283,7 @@ three tries.
 | Requirement | Check |
 |---|---|
 | Linux 6.3 or later, `/dev/net/tun`, the forwarding sysctls of the profile's families | The host probe at start |
-| `nft` and `ss` installed | The policy table's install and seal at start and a policy activation use `nft`; an epoch's retirement uses `ss`. No create or release starts either |
+| `nft` installed | The start lists the host's tables with it, once, to find the claims of other nodes. Every change of a table is the node's own netlink request |
 | `ip_nonlocal_bind` of the profile's families is 0 | The network process refuses to start otherwise: it asks the kernel whether the node holds an address by binding it |
 | The neighbour table's hard limit (`gc_thresh3`) holds 1,024 entries of the host's own per family, plus the stock | Refused below; a warning below the soft limit (`gc_thresh2`). The shipped sysctl file sets `gc_thresh1/2/3` to 4,096 / 16,384 / 32,768 for IPv4 and 4,096 / 65,536 / 131,072 for IPv6 (not measured); `gc_thresh1` stays low so the kernel collects stale entries |
 | `nf_conntrack_max` holds 512 entries for each network slot (at most 2,097,152), and `tcp_tw_reuse` is 1 | A warning at start and from `--doctor`; `--setup-host` sets both ([operations/units-and-manifests.md](../../operations/units-and-manifests.md#host-setup)) |
@@ -294,7 +292,6 @@ three tries.
 | The hub's sysctls | `ip_unprivileged_port_start=0` (zone ports can be below 1024), `net.core.somaxconn` 4,096 (the workers' listeners' backlog), `nf_conntrack_tcp_loose=1` (a segment of a connection the hub does not know is answered with a reset and does not go into silence: what ends a resumed guest's old connections) and the fragment limits of [enforcement.md](enforcement.md#the-hubs-packet-path). A refused one stops the start, and the error names the setting and the value |
 | A kernel that runs IPv6, for a profile that carries it | Refused before anything is made, naming the boot parameter `ipv6.disable=1`. An IPv4-only profile runs on a kernel without IPv6: it writes no IPv6 setting there |
 | No route overlaps the node's address pools | Refused, except routes on the node's own links and a route whose device went while the routes were read |
-| Another table's forward chain that drops by policy (Docker's `FORWARD`) | A warning from `--doctor`: the operator admits the uplink's root end in both directions |
 
 The probe builds a namespace with a TAP, a steer device and the hub's base tables with the node's own
 netlink requests and removes it, reads the conntrack table once and dumps the routes; it starts no program.
@@ -311,7 +308,6 @@ NetworkManager, no storage probe or watch, the device-mapper flag set).
 | A recycle | One transaction, 0.079 ms at one worker at both scales; 12,411 to 27,837 a second |
 | Kernel memory of a slot (TAP and elements) | About 116 KB |
 | One sweep pass | One dump of the hub's table: 37 to 46 ms for 1 to 512 zones beside 40,960 entries |
-| A root conntrack dump | About 2.9 ms with 262,144 buckets; a pass of 4,096 generations 555 to 674 ms with the hub's deletes |
 | udev CPU per uplink-like link made and removed, with the rule | 2.1 to 3.0 ms, against 7.5 ms without |
 
 Evidence (sandbox-lab): every row is a measurement on a shared lab host, an upper bound

@@ -54,7 +54,7 @@ fn a_pass_is_due_by_count_age_or_a_spent_pool() {
 }
 
 #[test]
-fn a_pass_owns_its_sockets_zones_and_sources() {
+fn a_pass_owns_its_sockets_and_zones() {
     let gens = generations(2);
     let pass = SweepPass::new(vec![gens[1]]);
     let port = gens[1].listener_port();
@@ -75,36 +75,20 @@ fn a_pass_owns_its_sockets_zones_and_sources() {
     assert_eq!(pass.zone_of(&entry("169.254.0.21", zone)), Some(zone));
     let other = gens[0].zone.get();
     assert_eq!(pass.zone_of(&entry("169.254.0.21", other)), None);
-    let stale = pass.clone().with_stale([other], [ip("10.240.9.9")]);
+    let stale = pass.clone().with_stale([other]);
     assert_eq!(stale.zone_of(&entry("169.254.0.21", other)), Some(other));
-    assert!(stale.owns_root_entry(&entry("10.240.9.9", 0)));
     assert_eq!(stale.generations(), pass.generations());
-    assert_eq!(stale.remnants().count(), pass.remnants().count() + 2);
-    let transit = gens[1].transit_v4.unwrap().to_string();
-    assert!(pass.owns_root_entry(&entry(&transit, 0)));
-    assert_eq!(pass.sources(Family::V4).len(), 1);
-    assert_eq!(pass.sources(Family::V6).len(), 1);
+    assert_eq!(stale.zones().count(), pass.zones().count() + 1);
 }
 
 #[test]
 fn the_purge_keeps_what_held_generations_account_for() {
     let gens = generations(2);
-    let purge = Purge::new(
-        [gens[0].zone.get()],
-        gens[0].transit(),
-        vec![Cidr::parse("10.240.0.0/16").unwrap()],
-    );
+    let purge = Purge::new([gens[0].zone.get()]);
     let (held, stale) = (gens[0].zone.get(), gens[1].zone.get());
     assert_eq!(purge.stale_zone(&entry("169.254.0.21", held)), None);
     assert_eq!(purge.stale_zone(&entry("169.254.0.21", stale)), Some(stale));
     assert_eq!(purge.stale_zone(&entry("169.254.0.21", 0)), None);
-    let uplink = [ip("10.240.0.0"), ip("10.240.0.1")];
-    let held = gens[0].transit_v4.unwrap().to_string();
-    let stale = gens[1].transit_v4.unwrap().to_string();
-    assert!(!purge.purges_root_entry(&entry(&held, 0), &uplink));
-    assert!(purge.purges_root_entry(&entry(&stale, 0), &uplink));
-    assert!(!purge.purges_root_entry(&entry("10.240.0.1", 0), &uplink));
-    assert!(!purge.purges_root_entry(&entry("192.168.1.1", 0), &uplink));
 }
 
 #[test]

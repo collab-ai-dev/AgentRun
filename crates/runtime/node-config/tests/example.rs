@@ -346,7 +346,6 @@ marks = "0x10000-0x1ffff"
 claim_directory = "/run/agentrun-host"
 mtu = 1500
 policy_directory = "/etc/agentrun/egress-policies"
-trusted_direct = ["10.10.0.0/16"]
 
 [network.native.workers]
 max_executions = 50

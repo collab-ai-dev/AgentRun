@@ -7,21 +7,21 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use agentrun_network_policy::{Cidr, Family};
 use snafu::ensure;
 
-use crate::deny::{AddressRange, Nat64Prefix, merge, overlaps};
+use crate::deny::AddressRange;
 use crate::error::{InvalidSettingSnafu, Result};
 use crate::ipam::SlotGeneration;
-use crate::marks::{AdmissionMark, DIRECT_ROUTE, GenerationMark, LOCAL_DELIVERY, MarkRange};
+use crate::marks::{AdmissionMark, GenerationMark, LOCAL_DELIVERY, MarkRange};
 use crate::names::{HostNames, IfName, STEER, UPLINK_HUB};
 use crate::nft::build::{
     AddressSource, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP, RuleBuilder,
 };
 use crate::nft::expr::{
     CmpOp, CtKey, Expr, MetaKey, NAT_MAP_IPS, NAT_PROTO_SPECIFIED, NFPROTO_IPV4, NFPROTO_IPV6,
-    NatKind, PayloadBase, REG_1, REG_2, SetRef, Verdict, reg32,
+    NatKind, PayloadBase, REG_1, REG_2, SetRef, Verdict,
 };
 use crate::nft::model::{
-    BaseChain, ChainType, Command, DataType, ElementData, Hook, Item, Rule, SetDecl, TableRef,
-    Transaction, Value,
+    BaseChain, ChainType, Command, DataType, Hook, Item, Rule, SetDecl, TableRef, Transaction,
+    Value,
 };
 
 /// The MAC every TAP presents as the guest's gateway.
@@ -42,11 +42,6 @@ pub const LISTENER6: Ipv6Addr = Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 1);
 pub const HUB_TABLE: &str = "ar_hub";
 /// The steer table.
 pub const STEER_TABLE: &str = "ar_steer";
-
-/// The most trusted direct selectors.
-pub const MAX_DIRECT_SELECTORS: usize = 256;
-/// The most destination ports across the trusted direct selectors.
-pub const MAX_DIRECT_PORTS: usize = 4_096;
 
 /// The EUI-64 link-local address of a MAC.
 pub fn link_local(mac: [u8; 6]) -> Ipv6Addr {
@@ -113,103 +108,6 @@ impl GuestLink {
     }
 }
 
-/// One trusted direct selector: TCP to a network on some ports.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DirectSelector {
-    /// The destination network.
-    pub network: Cidr,
-    /// The destination ports.
-    pub ports: Vec<u16>,
-}
-
-/// The node's trusted direct routes, checked.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TrustedDirect(Vec<DirectSelector>);
-
-impl TrustedDirect {
-    /// Checks selectors: at most 256 and 4,096 ports in all, none overlapping a NAT64 prefix.
-    pub fn new(selectors: Vec<DirectSelector>, nat64: &[Nat64Prefix]) -> Result<Self> {
-        ensure!(
-            selectors.len() <= MAX_DIRECT_SELECTORS,
-            InvalidSettingSnafu {
-                reason: "more than 256 trusted direct selectors"
-            }
-        );
-        let ports: usize = selectors.iter().map(|s| s.ports.len()).sum();
-        ensure!(
-            ports <= MAX_DIRECT_PORTS,
-            InvalidSettingSnafu {
-                reason: "more than 4,096 trusted direct ports"
-            }
-        );
-        for selector in &selectors {
-            ensure!(
-                !selector.ports.is_empty(),
-                InvalidSettingSnafu {
-                    reason: format!(
-                        "the trusted direct selector {} names no port",
-                        selector.network
-                    ),
-                }
-            );
-            ensure!(
-                !nat64
-                    .iter()
-                    .any(|prefix| overlaps(prefix.cidr(), selector.network)),
-                InvalidSettingSnafu {
-                    reason: format!(
-                        "the trusted direct selector {} overlaps a NAT64 prefix",
-                        selector.network
-                    ),
-                }
-            );
-        }
-        Ok(TrustedDirect(selectors))
-    }
-
-    /// The elements of one family's set: grouped by port, each port's networks aggregated, one
-    /// `<network> . <port>` interval each.
-    pub fn items(&self, family: Family) -> Vec<Item> {
-        let mut ports: Vec<u16> = self
-            .0
-            .iter()
-            .flat_map(|selector| selector.ports.iter().copied())
-            .collect();
-        ports.sort_unstable();
-        ports.dedup();
-        let mut out = Vec::new();
-        for port in ports {
-            let ranges: Vec<AddressRange> = self
-                .0
-                .iter()
-                .filter(|s| s.network.family() == family && s.ports.contains(&port))
-                .map(|s| AddressRange::of(s.network))
-                .collect();
-            for range in merge(ranges) {
-                for network in range.networks() {
-                    let span = AddressRange::of(network);
-                    let bytes = |value: u128| -> Vec<u8> {
-                        let mut out = match family {
-                            // IPv4 bits never exceed 32 bits.
-                            Family::V4 => (value as u32).to_be_bytes().to_vec(),
-                            Family::V6 => value.to_be_bytes().to_vec(),
-                        };
-                        out.extend_from_slice(&port.to_be_bytes());
-                        out.extend_from_slice(&[0, 0]);
-                        out
-                    };
-                    out.push(Item::ConcatRange {
-                        first: bytes(span.first),
-                        last: bytes(span.last),
-                        text: format!("{network} . {port}"),
-                    });
-                }
-            }
-        }
-        out
-    }
-}
-
 /// The hub's limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HubLimits {
@@ -262,8 +160,6 @@ pub struct HubSettings {
     pub ipv6: Option<GuestLink>,
     /// The admission mark range.
     pub marks: MarkRange,
-    /// The trusted direct routes.
-    pub direct: TrustedDirect,
     /// The limits.
     pub limits: HubLimits,
 }
@@ -450,37 +346,7 @@ impl HubTables {
                 name: name.into(),
             });
         }
-        for (name, family, key) in [
-            ("direct_tcp4", Family::V4, DataType::Ipv4),
-            ("direct_tcp6", Family::V6, DataType::Ipv6),
-        ] {
-            let text = if family == Family::V4 {
-                "type ipv4_addr . inet_service; flags interval;"
-            } else {
-                "type ipv6_addr . inet_service; flags interval;"
-            };
-            tx.push(Command::AddSet {
-                table: hub.clone(),
-                set: SetDecl {
-                    interval: true,
-                    ..SetDecl::set(name, &[key, DataType::InetService], text)
-                },
-            });
-            tx.push(Command::FlushSet {
-                table: hub.clone(),
-                name: name.into(),
-                map: false,
-            });
-            let items = self.settings.direct.items(family);
-            if !items.is_empty() {
-                tx.push(Command::AddElements {
-                    table: hub.clone(),
-                    set: name.into(),
-                    items,
-                });
-            }
-        }
-        let chains: [(&str, Option<ChainSpec>); 16] = [
+        let chains: [(&str, Option<ChainSpec>); 14] = [
             (
                 "bounds",
                 Some((ChainType::Filter, Hook::Prerouting, -460, false)),
@@ -507,16 +373,11 @@ impl HubTables {
             ),
             ("guest_icmp", None),
             ("guest_ping", None),
-            ("direct", None),
             ("dns", None),
             ("inspected", None),
             ("input", Some((ChainType::Filter, Hook::Input, 0, true))),
             ("forward", Some((ChainType::Filter, Hook::Forward, 0, true))),
             ("output", Some((ChainType::Filter, Hook::Output, 0, false))),
-            (
-                "translate",
-                Some((ChainType::Nat, Hook::Postrouting, 100, false)),
-            ),
             (
                 "toguest",
                 Some((ChainType::Filter, Hook::Postrouting, 300, false)),
@@ -611,10 +472,6 @@ impl HubTables {
             rule,
         });
         tx
-    }
-
-    fn direct() -> RuleBuilder {
-        RuleBuilder::new().ct_mark_bit(DIRECT_ROUTE, true)
     }
 
     fn families(&self) -> Vec<(Family, GuestLink)> {
@@ -846,92 +703,6 @@ impl HubTables {
                     .build(),
             ),
         );
-        out.push(
-            self.rule(
-                "generation",
-                RuleBuilder::new()
-                    .iifname(&t, true)
-                    .ct_mark_bit(DIRECT_ROUTE, true)
-                    .mark_in("intercept_dns", false)
-                    .verdict(Verdict::Drop)
-                    .build(),
-            ),
-        );
-        out.push(
-            self.rule(
-                "generation",
-                RuleBuilder::new()
-                    .iifname(&t, true)
-                    .mark_in("intercept_dns", true)
-                    .l4proto(PROTO_TCP, true)
-                    .verdict(Verdict::Jump("direct".into()))
-                    .build(),
-            ),
-        );
-        // direct
-        out.push(
-            self.rule(
-                "direct",
-                RuleBuilder::new()
-                    .ct_status(0x8, "confirmed")
-                    .verdict(Verdict::Return)
-                    .build(),
-            ),
-        );
-        for family in [Family::V4, Family::V6] {
-            let set = if family == Family::V4 {
-                "direct_tcp4"
-            } else {
-                "direct_tcp6"
-            };
-            let keyword = if family == Family::V4 { "ip" } else { "ip6" };
-            let len = family.address_len() as u32;
-            out.push(
-                self.rule(
-                    "direct",
-                    RuleBuilder::new()
-                        .l4proto(PROTO_TCP, true)
-                        .nfproto(family)
-                        .word(format!("{keyword} daddr . tcp dport @{set}"))
-                        .expr(Expr::Payload {
-                            base: PayloadBase::Network,
-                            offset: crate::nft::build::payload_offset(family, true),
-                            len,
-                            dreg: REG_1,
-                        })
-                        .expr(Expr::Payload {
-                            base: PayloadBase::Transport,
-                            offset: 2,
-                            len: 2,
-                            dreg: reg32(len / 4),
-                        })
-                        .expr(Expr::Lookup {
-                            set: SetRef::Named(set.into()),
-                            sreg: REG_1,
-                            dreg: None,
-                            invert: false,
-                        })
-                        .word(format!("ct mark set ct mark | {DIRECT_ROUTE:#010x}"))
-                        .expr(Expr::Ct {
-                            key: CtKey::Mark,
-                            direction: None,
-                            dreg: REG_1,
-                        })
-                        .expr(Expr::Bitwise {
-                            sreg: REG_1,
-                            dreg: REG_1,
-                            mask: (!DIRECT_ROUTE).to_ne_bytes().to_vec(),
-                            xor: DIRECT_ROUTE.to_ne_bytes().to_vec(),
-                        })
-                        .expr(Expr::CtSet {
-                            key: CtKey::Mark,
-                            direction: None,
-                            sreg: REG_1,
-                        })
-                        .build(),
-                ),
-            );
-        }
         // datagrams
         out.push(
             self.rule(
@@ -960,10 +731,6 @@ impl HubTables {
                     .build(),
             ),
         );
-        out.push(self.rule(
-            "datagrams",
-            HubTables::direct().verdict(Verdict::Drop).build(),
-        ));
         for (family, _) in self.families() {
             let listener = listener(family);
             out.push(
@@ -1064,10 +831,6 @@ impl HubTables {
             );
             out.push(self.rule("interception", refuse(of_node)));
         }
-        out.push(self.rule(
-            "interception",
-            HubTables::direct().verdict(Verdict::Return).build(),
-        ));
         out.push(
             self.rule(
                 "interception",
@@ -1169,57 +932,7 @@ impl HubTables {
             );
             out.push(self.rule("input", solicitation(&t).verdict(Verdict::Accept).build()));
         }
-        // forward
-        out.push(
-            self.rule(
-                "forward",
-                RuleBuilder::new()
-                    .ct_state(0x1, "invalid")
-                    .verdict(Verdict::Drop)
-                    .build(),
-            ),
-        );
-        out.push(
-            self.rule(
-                "forward",
-                HubTables::direct()
-                    .l4proto(PROTO_UDP, true)
-                    .verdict(Verdict::Drop)
-                    .build(),
-            ),
-        );
-        out.push(
-            self.rule(
-                "forward",
-                RuleBuilder::new()
-                    .iifname(&t, true)
-                    .oifname(UPLINK_HUB, true)
-                    .l4proto(PROTO_TCP, true)
-                    .ct_mark_bit(DIRECT_ROUTE, true)
-                    .verdict(Verdict::Accept)
-                    .build(),
-            ),
-        );
-        out.push(
-            self.rule(
-                "forward",
-                RuleBuilder::new()
-                    .iifname(&t, true)
-                    .verdict(Verdict::Drop)
-                    .build(),
-            ),
-        );
-        out.push(
-            self.rule(
-                "forward",
-                RuleBuilder::new()
-                    .iifname(UPLINK_HUB, true)
-                    .oifname(STEER, true)
-                    .ct_state(crate::policy::CT_ESTABLISHED_RELATED, "established,related")
-                    .verdict(Verdict::Accept)
-                    .build(),
-            ),
-        );
+        // forward: nothing passes. A guest's packets end here or in its worker's sockets.
         // output
         if self.settings.ipv6.is_some() {
             out.push(
@@ -1314,41 +1027,6 @@ impl HubTables {
                     .build(),
             ),
         );
-        // translate
-        for family in [Family::V4, Family::V6] {
-            let (map, keyword, nfproto) = match family {
-                Family::V4 => ("snat4", "ip", NFPROTO_IPV4),
-                Family::V6 => ("snat6", "ip6", NFPROTO_IPV6),
-            };
-            out.push(
-                self.rule(
-                    "translate",
-                    RuleBuilder::new()
-                        .iifname(&t, true)
-                        .oifname(UPLINK_HUB, true)
-                        .nfproto(family)
-                        .word(format!("snat {keyword} to meta mark map @{map}"))
-                        .expr(Expr::Meta {
-                            key: MetaKey::Mark,
-                            dreg: REG_1,
-                        })
-                        .expr(Expr::Lookup {
-                            set: SetRef::Named(map.into()),
-                            sreg: REG_1,
-                            dreg: Some(REG_1),
-                            invert: false,
-                        })
-                        .expr(Expr::Nat {
-                            kind: NatKind::Snat,
-                            family: nfproto,
-                            addr: Some(REG_1),
-                            proto: None,
-                            flags: NAT_MAP_IPS,
-                        })
-                        .build(),
-                ),
-            );
-        }
         // toguest
         out.push(
             self.rule(
@@ -1366,33 +1044,16 @@ impl HubTables {
                         sreg: REG_1,
                         data: vec![0; 4],
                     })
-                    .word(format!("meta mark set ct mark & {:#010x}", !DIRECT_ROUTE))
+                    .word("meta mark set ct mark")
                     .expr(Expr::Ct {
                         key: CtKey::Mark,
                         direction: None,
                         dreg: REG_1,
                     })
-                    .expr(Expr::Bitwise {
-                        sreg: REG_1,
-                        dreg: REG_1,
-                        mask: (!DIRECT_ROUTE).to_ne_bytes().to_vec(),
-                        xor: vec![0; 4],
-                    })
                     .expr(Expr::MetaSet {
                         key: MetaKey::Mark,
                         sreg: REG_1,
                     })
-                    .build(),
-            ),
-        );
-        out.push(
-            self.rule(
-                "toguest",
-                RuleBuilder::new()
-                    .oifname(STEER, true)
-                    .ct_mark_bit(DIRECT_ROUTE, true)
-                    .mark_in("intercept_dns", false)
-                    .verdict(Verdict::Drop)
                     .build(),
             ),
         );
@@ -1417,17 +1078,14 @@ impl HubTables {
             Command::AddElements {
                 table: self.hub.clone(),
                 set: "slot_mark".into(),
-                items: vec![Item::entry(
-                    tap_value(&slot.tap),
-                    ElementData::Value(Value::mark(mark.get())),
-                )],
+                items: vec![Item::entry(tap_value(&slot.tap), Value::mark(mark.get()))],
             },
             Command::AddElements {
                 table: self.hub.clone(),
                 set: "slot_zone".into(),
                 items: vec![Item::entry(
                     tap_value(&slot.tap),
-                    ElementData::Value(zone_value(slot.generation)),
+                    zone_value(slot.generation),
                 )],
             },
         ];
@@ -1444,7 +1102,7 @@ impl HubTables {
                 set: "snat4".into(),
                 items: vec![Item::entry(
                     Value::mark(mark.get()),
-                    ElementData::Value(Value::new(v4.octets(), v4.to_string())),
+                    Value::new(v4.octets(), v4.to_string()),
                 )],
             });
         }
@@ -1454,7 +1112,7 @@ impl HubTables {
                 set: "snat6".into(),
                 items: vec![Item::entry(
                     Value::mark(mark.get()),
-                    ElementData::Value(Value::new(v6.octets(), v6.to_string())),
+                    Value::new(v6.octets(), v6.to_string()),
                 )],
             });
         }
@@ -1464,7 +1122,7 @@ impl HubTables {
             set: "listen_port".into(),
             items: vec![Item::entry(
                 Value::mark(mark.get()),
-                ElementData::Value(Value::new(port.to_be_bytes(), port.to_string())),
+                Value::new(port.to_be_bytes(), port.to_string()),
             )],
         });
         out.push(Command::AddElements {
@@ -1472,10 +1130,7 @@ impl HubTables {
             set: "steer".into(),
             items: vec![Item::entry(
                 Value::mark(mark.get()),
-                ElementData::Value(Value::new(
-                    slot.index.to_ne_bytes(),
-                    format!("\"{}\"", slot.tap),
-                )),
+                Value::new(slot.index.to_ne_bytes(), format!("\"{}\"", slot.tap)),
             )],
         });
         out
@@ -1707,7 +1362,7 @@ fn join_elements(commands: impl IntoIterator<Item = Command>) -> Vec<Command> {
 }
 
 /// The claim table's install, one transaction: the table with its claim as comment, the `open`
-/// set, the `marks` output chain that drops a mark of the range not in `open`, and the `role`
+/// set and the sets of a live update's evidence, whose elements all survive a later install, the `marks` output chain that drops a mark of the range not in `open`, and the `role`
 /// output chain that drops an original-direction packet of the network account without one.
 pub fn claim_install(names: &HostNames, claim: &crate::marks::Claim) -> Transaction {
     let table = TableRef::inet(names.claim_table());
@@ -1720,6 +1375,9 @@ pub fn claim_install(names: &HostNames, claim: &crate::marks::Claim) -> Transact
         table: table.clone(),
         set: SetDecl::set("open", &[DataType::Mark], "type mark;"),
     });
+    for set in crate::evidence::evidence_sets(&table) {
+        tx.push(set);
+    }
     for (chain, priority) in [("marks", -300), ("role", -150)] {
         tx.push(Command::AddChain {
             table: table.clone(),

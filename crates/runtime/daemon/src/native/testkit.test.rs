@@ -10,7 +10,7 @@ use std::sync::Arc;
 use agentrun_error::BoxError;
 use agentrun_identity::NodeId;
 use agentrun_net::nft::model::Transaction;
-use agentrun_net::{HubLook, IfName, Purge, Purged, Refusal, Remnant, SweepPass, Trimmed};
+use agentrun_net::{HubLook, IfName, Purge, Purged, Refusal, SweepPass, Trimmed};
 use agentrun_node_config::NodeConfiguration;
 use parking_lot::Mutex;
 
@@ -32,6 +32,8 @@ pub(crate) struct KernelState {
     pub hub: Vec<&'static str>,
     /// Every root transaction, by what it was.
     pub root: Vec<&'static str>,
+    /// The root transactions that write the policy table.
+    pub policy_writes: usize,
     /// Every sweep pass's generation count.
     pub sweeps: Vec<usize>,
     /// Fail the next TAP builds.
@@ -47,7 +49,7 @@ pub(crate) struct KernelState {
     /// Fail the next lends of a queue.
     pub fail_lends: usize,
     /// Every purge asked, with the uplink addresses it keeps.
-    pub purges: Vec<(Purge, Vec<std::net::IpAddr>)>,
+    pub purges: Vec<Purge>,
     /// Fail the next purges.
     pub fail_purges: usize,
     /// Fail sweeps.
@@ -60,14 +62,14 @@ pub(crate) struct KernelState {
     pub trims: Vec<u64>,
     /// The zones a trim takes entries from.
     pub trimmed: Vec<(u16, u64)>,
-    /// What an object the kernel never deletes belongs to: a sweep that meets it answers it
+    /// The zones of the objects the kernel never deletes: a sweep that meets one answers it
     /// refused, and so does the purge at start.
-    pub stuck: BTreeSet<Remnant>,
+    pub stuck: BTreeSet<u16>,
     /// Fail root transactions of this kind, applying nothing.
     pub fail_root: Option<&'static str>,
-    /// Root transactions of this kind take this long.
-    pub slow_root: Option<(&'static str, std::time::Duration)>,
-    /// The root transactions under way that are slow, and the most there were at once.
+    /// Hub transactions of this kind take this long.
+    pub slow_hub: Option<(&'static str, std::time::Duration)>,
+    /// The hub transactions under way that are slow, and the most there were at once.
     pub slow: (usize, usize),
     /// Root transactions of this kind apply and answer a failure, their answer lost.
     pub lose_root: Option<&'static str>,
@@ -81,8 +83,8 @@ pub(crate) struct KernelState {
 }
 
 /// A delete refused because something still uses the object.
-fn stuck(remnant: Remnant) -> Refusal {
-    Refusal { remnant, errno: 16 }
+fn stuck(zone: u16) -> Refusal {
+    Refusal { zone, errno: 16 }
 }
 
 impl KernelState {
@@ -289,6 +291,14 @@ impl HubKernel for FakeKernel {
 
     fn hub(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError> {
         let mut state = self.state.lock();
+        if let Some((_, takes)) = state.slow_hub.filter(|(slow, _)| *slow == what) {
+            state.slow.0 += 1;
+            state.slow.1 = state.slow.1.max(state.slow.0);
+            drop(state);
+            std::thread::sleep(takes);
+            state = self.state.lock();
+            state.slow.0 -= 1;
+        }
         if state.fail_hub == Some(what) {
             return Err(refused(what));
         }
@@ -306,18 +316,11 @@ impl HubKernel for FakeKernel {
 
     fn root(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError> {
         let mut state = self.state.lock();
-        if let Some((_, takes)) = state.slow_root.filter(|(slow, _)| *slow == what) {
-            state.slow.0 += 1;
-            state.slow.1 = state.slow.1.max(state.slow.0);
-            drop(state);
-            std::thread::sleep(takes);
-            state = self.state.lock();
-            state.slow.0 -= 1;
-        }
         if state.fail_root == Some(what) {
             return Err(refused(what));
         }
         state.root.push(what);
+        state.policy_writes += usize::from(transaction.render().contains(" ar_policy_"));
         state.apply_root(transaction);
         if state.lose_root == Some(what) {
             return Err(refused("the answer was lost"));
@@ -358,13 +361,13 @@ impl HubKernel for FakeKernel {
             .collect())
     }
 
-    fn purge(&self, purge: &Purge, uplink: &[std::net::IpAddr]) -> Result<Purged, BoxError> {
+    fn purge(&self, purge: &Purge) -> Result<Purged, BoxError> {
         let mut state = self.state.lock();
         if state.fail_purges > 0 {
             state.fail_purges -= 1;
             return Err(refused("the purge"));
         }
-        state.purges.push((purge.clone(), uplink.to_vec()));
+        state.purges.push(purge.clone());
         Ok(Purged {
             deleted: 0,
             refused: state.stuck.iter().copied().map(stuck).collect(),
@@ -378,8 +381,8 @@ impl HubKernel for FakeKernel {
         }
         state.sweeps.push(pass.generations().len());
         Ok(pass
-            .remnants()
-            .filter(|remnant| state.stuck.contains(remnant))
+            .zones()
+            .filter(|zone| state.stuck.contains(zone))
             .map(stuck)
             .collect())
     }

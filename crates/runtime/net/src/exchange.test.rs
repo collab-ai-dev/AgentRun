@@ -563,67 +563,6 @@ fn the_hub_sweep_destroys_the_pass_sockets_and_deletes_its_zones_entries() {
     assert_eq!(kinds, [CT_GET, CT_DELETE], "one walk for both families");
 }
 
-#[test]
-fn the_root_sweep_dumps_whole_or_per_source_as_the_table_shape_says() {
-    let gens = generations(3);
-    let pass = SweepPass::new(gens.clone());
-    let transit = IpAddr::V4(gens[0].transit_v4.unwrap());
-    let stranger: IpAddr = "192.168.1.9".parse().unwrap();
-    let mut tables = BTreeMap::new();
-    let rows = vec![ct_payload(transit, 0), ct_payload(stranger, 0)];
-    tables.insert((CT_GET, 0), rows.clone());
-    tables.insert((CT_GET, 2), rows);
-    tables.insert((CT_GET, 10), Vec::new());
-
-    // A small table against many buckets: one whole dump, of both families.
-    let whole = table_kernel(tables.clone());
-    let shape = || TableShape {
-        entries: Some(1_000),
-        others: 0,
-        buckets: Some(262_144),
-    };
-    sweep_root_over(&mut NetlinkQuery::over(whole.socket()), shape, &pass).unwrap();
-    let sent: Vec<(u16, usize)> = whole
-        .sent()
-        .iter()
-        .map(|m| {
-            let (kind, _, payload) = messages(m).remove(0);
-            (kind, payload.len())
-        })
-        .collect();
-    assert_eq!(sent[0], (CT_GET, 4), "a whole dump names no source");
-    let kinds: Vec<u16> = sent.iter().map(|(kind, _)| *kind).collect();
-    assert_eq!(kinds, [CT_GET, CT_DELETE]);
-
-    // A table too large to read whole: one filtered dump a transit source.
-    let filtered = table_kernel(tables);
-    let shape = || TableShape {
-        entries: Some(10_000_000),
-        others: 0,
-        buckets: Some(1_024),
-    };
-    sweep_root_over(&mut NetlinkQuery::over(filtered.socket()), shape, &pass).unwrap();
-    let dumps: Vec<usize> = filtered
-        .sent()
-        .iter()
-        .map(|m| messages(m).remove(0))
-        .filter(|m| m.0 == CT_GET && m.2[0] == 2)
-        .map(|m| m.2.len())
-        .collect();
-    assert_eq!(dumps.len(), pass.sources(Family::V4).len());
-    assert!(dumps.iter().all(|len| *len > 4), "each names its source");
-
-    // A pass with no IPv4 sources never reads the table's shape.
-    let quiet = table_kernel(BTreeMap::new());
-    sweep_root_over(
-        &mut NetlinkQuery::over(quiet.socket()),
-        || panic!("the shape is read only for IPv4 sources"),
-        &SweepPass::new(Vec::new()),
-    )
-    .unwrap();
-    assert!(quiet.sent().is_empty());
-}
-
 /// A hub whose table holds the entries of `zones` in order, that answers each delete as `errno`
 /// says by its place in the order the deletes came, one datagram of answers for each `split` of
 /// them and the last delete's first.
@@ -678,7 +617,7 @@ fn deletes_go_many_to_a_datagram_and_a_refused_one_keeps_none_of_the_others() {
         assert_eq!(
             refused,
             [Refusal {
-                remnant: Remnant::Zone(zone(64)),
+                zone: zone(64),
                 errno: 16
             }]
         );
@@ -712,33 +651,23 @@ fn a_reason_that_is_the_hosts_fails_the_whole_pass() {
 fn the_purge_names_the_zone_of_an_entry_the_kernel_keeps() {
     let gens = generations(3);
     let zones: Vec<u16> = gens.iter().map(|g| g.zone.get()).collect();
-    let purge = Purge::new([zones[0]], [], Vec::new());
+    let purge = Purge::new([zones[0]]);
     let kernel = deleting_kernel(zones.clone(), 64, |place| if place == 1 { 16 } else { 0 });
     let purged = purge_hub_conntrack(&mut NetlinkQuery::over(kernel.socket()), &purge).unwrap();
     assert_eq!(purged.deleted, 1);
     assert_eq!(
         purged.refused,
         [Refusal {
-            remnant: Remnant::Zone(zones[2]),
+            zone: zones[2],
             errno: 16
         }]
     );
 }
 
 #[test]
-fn the_purge_deletes_the_stale_zones_of_the_hub_and_the_stale_pool_addresses_of_the_root() {
+fn the_purge_deletes_the_entries_of_stale_zones_alone() {
     let gens = generations(2);
-    let pools = |families: &[&str]| -> Vec<Cidr> {
-        families
-            .iter()
-            .map(|pool| Cidr::parse(pool).unwrap())
-            .collect()
-    };
-    let purge = Purge::new(
-        [gens[0].zone.get()],
-        gens[0].transit(),
-        pools(&["10.240.0.0/16"]),
-    );
+    let purge = Purge::new([gens[0].zone.get()]);
     let peer: IpAddr = "169.254.0.21".parse().unwrap();
     let mut tables = BTreeMap::new();
     tables.insert(
@@ -754,32 +683,6 @@ fn the_purge_deletes_the_stale_zones_of_the_hub_and_the_stale_pool_addresses_of_
     assert_eq!((purged.deleted, purged.refused.len()), (1, 0));
     let kinds: Vec<u16> = hub.sent().iter().map(|m| messages(m)[0].0).collect();
     assert_eq!(kinds, [CT_GET, CT_DELETE]);
-
-    let uplink: IpAddr = "10.240.0.1".parse().unwrap();
-    let stranger: IpAddr = "192.168.1.9".parse().unwrap();
-    let mut tables = BTreeMap::new();
-    tables.insert(
-        (CT_GET, 2),
-        vec![
-            ct_payload(IpAddr::V4(gens[0].transit_v4.unwrap()), 0),
-            ct_payload(IpAddr::V4(gens[1].transit_v4.unwrap()), 0),
-            ct_payload(uplink, 0),
-            ct_payload(stranger, 0),
-        ],
-    );
-    let root = table_kernel(tables);
-    let purged =
-        purge_root_conntrack(&mut NetlinkQuery::over(root.socket()), &purge, &[uplink]).unwrap();
-    assert_eq!(
-        purged.deleted, 1,
-        "neither the uplink's, a held one nor the host's own"
-    );
-    let kinds: Vec<u16> = root.sent().iter().map(|m| messages(m)[0].0).collect();
-    assert_eq!(
-        kinds,
-        [CT_GET, CT_DELETE],
-        "a family with no pool is not read"
-    );
 }
 
 /// An rtnetlink kernel with the links of `links`: a link query answers the index or `ENODEV`;

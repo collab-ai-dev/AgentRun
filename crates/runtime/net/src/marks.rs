@@ -22,9 +22,6 @@ pub const GENERATION_BASE: u32 = 0x0010_0000;
 /// datagram for the transparent UDP listener, and its echo request.
 pub const LOCAL_DELIVERY: u32 = 0x0020_0000;
 
-/// The conntrack mark bit of a flow on a trusted direct route.
-pub const DIRECT_ROUTE: u32 = 0x0040_0000;
-
 /// The marks a ledger reserves at once before it hands one out.
 pub const RESERVATION_BLOCK: u64 = 1_024;
 

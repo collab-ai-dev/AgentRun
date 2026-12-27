@@ -29,8 +29,8 @@ The labels, the lifecycle and the policy of a take are not in the key: a take bi
 
 1. The steps of a boot or a restore run with egress withheld, or open under the profile's network where its
 warm specification says `network_open`. Withheld egress withholds the admission alone: the slot is bound to the
-create's policy in the policy table and the hub's interception set, no mark is taken and no gate opens, so a take
-under that policy finds its chains written and binds nothing. A binding the kernel refuses fails the build. A restored guest takes its restore's seed with its readiness; every
+create's policy in the hub's interception set, no mark is taken and no gate opens, so a take
+under that policy binds nothing. A binding the kernel refuses fails the build. A restored guest takes its restore's seed with its readiness; every
 guest is probed once after its application is up. Booted stock is delivered its template start's own environment before
 its application launches, as a boot is, and no tenant's: the stock's row records no environment version, so the take's
 delivery finds nothing stale.

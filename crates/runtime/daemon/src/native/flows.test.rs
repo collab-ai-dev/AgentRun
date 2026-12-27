@@ -85,13 +85,13 @@ fn what_workers_sent_to_denied_destinations_is_counted_and_told_once_a_minute() 
         let watched = watch.0.lock();
         (watched.denied, watched.told_denied)
     };
-    assert_eq!(look(Some(7)), (Some(7), None));
-    assert_eq!(look(Some(7)), (Some(7), None));
+    assert_eq!(look(Some(0)), (0, None));
+    // What was dropped before the first look is told too.
     let (_, told) = look(Some(9));
     assert!(told.is_some());
-    assert_eq!(look(Some(12)), (Some(12), told));
+    assert_eq!(look(Some(12)), (12, told));
     // A look that could not read it keeps the base.
-    assert_eq!(look(None), (Some(12), told));
+    assert_eq!(look(None), (12, told));
 }
 
 #[test]

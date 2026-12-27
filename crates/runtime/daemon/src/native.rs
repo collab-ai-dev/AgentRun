@@ -1,15 +1,15 @@
 //! The node's native network, composed in the control process: the hub and the tables it
-//! claims at start, the slot stock and its refill workers, each run's slot, the policy table's
-//! bindings, the gates of each admission, the egress workers' feeds, the sweep of retired
+//! claims at start, the slot stock and its refill workers, each run's slot and the policy it is
+//! bound to, the gates of each admission, the egress workers' feeds, the sweep of retired
 //! generations and the link to the network process.
 //!
 //! - **Start** ([`NativeHost::claim`]): under the host's claim lock the node reads every claim
 //!   table, refuses a range or account another node holds and a policy table whose node derives
-//!   its tag, installs its claim table, makes or ensures the hub, and installs the policy table
-//!   over what is there.
+//!   its tag, installs its claim table, makes or ensures the hub, and writes the policy table
+//!   whole. That table holds nothing of a sandbox and is not written again.
 //! - **Composition** ([`NativeNetwork::compose`]): the slots an earlier process recorded are
-//!   taken over, the hub is sealed to them and the policy table to no binding (each admission
-//!   the engine restates binds its run again), and the network plane's admissions are routed
+//!   taken over, the hub is sealed to them and to the bindings that stand (each admission the
+//!   engine restates binds its run again), and the network plane's admissions are routed
 //!   to the egress workers' feeds.
 //! - **A start** is lent its slot's TAP queue ([`NetworkPlane::lend`]): the run claims a slot
 //!   (ready, built under an inline permit, or waited for), its facts reach the plane, and its
@@ -40,12 +40,11 @@ use agentrun_error::BoxError;
 use agentrun_identity::{
     BackendId, ExecutionId, NodeId, OperationId, SandboxId, SemanticDigest, Uuid,
 };
-use agentrun_net::nft::model::Transaction;
+use agentrun_net::nft::model::{TableRef, Transaction};
 use agentrun_net::{
-    AdmissionMark, Binding, FragmentLimits, GATEWAY_MAC, GUEST_MAC, GuestLink, Halved, HostNames,
-    HubLimits, HubPlan, HubSettings, HubTables, Ipam, IpamSettings, LiveBinding, MarkRange,
-    PolicyTable, PolicyTableSettings, Refusal, Remnant, SlotGeneration, StockSettings, SweepPass,
-    TrustedDirect, host_gate, in_halves,
+    AdmissionMark, FragmentLimits, GATEWAY_MAC, GUEST_MAC, GuestLink, Halved, HostNames, HubLimits,
+    HubPlan, HubSettings, HubTables, Ipam, IpamSettings, LiveBinding, MarkRange, PolicyTable,
+    PolicyTableSettings, Refusal, SlotGeneration, StockSettings, SweepPass, host_gate, in_halves,
 };
 use agentrun_network_policy::{CanonicalPolicy, Cidr, PolicyDigest};
 use agentrun_node::egress::{EgressSupervisor, ExecutionKey};
@@ -101,7 +100,7 @@ const SETTLING_WAIT: Duration = Duration::from_secs(1);
 const RELEASE_WORKERS: usize = 4;
 
 /// A policy the node can enforce: the composition an admission's digest names, its effective
-/// digest (which names its kernel chains) and what its worker judges with.
+/// digest (which a live update's evidence names) and what its worker judges with.
 #[derive(Clone, Debug)]
 pub struct ResolvedPolicy {
     /// The effective digest.
@@ -149,15 +148,6 @@ impl ResolvedPolicy {
                     port: u32::from(server.port()),
                 })
                 .collect(),
-        }
-    }
-
-    fn binding(&self, generation: SlotGeneration) -> Binding {
-        Binding {
-            generation,
-            digest: self.effective,
-            restrictions: self.restrictions.clone(),
-            grants: self.grants.clone(),
         }
     }
 }
@@ -282,11 +272,6 @@ impl NativeSettings {
         let uplink = Ipam::new(&ipam)
             .map_err(|error| invalid("network.native", error))?
             .uplink();
-        if !native.trusted_direct.is_empty() {
-            tracing::warn!(
-                "network.native.trusted_direct names networks without ports: no direct route is installed"
-            );
-        }
         let plan = HubPlan {
             names: names.clone(),
             mtu: native.mtu,
@@ -306,8 +291,6 @@ impl NativeSettings {
         let policy = PolicyTableSettings {
             names: names.clone(),
             pools: pools.clone(),
-            masquerade_v4: true,
-            masquerade_v6: true,
             deny: Arc::new(deny),
             marks,
             resolver: native.dns_resolver,
@@ -317,7 +300,6 @@ impl NativeSettings {
             ipv4,
             ipv6,
             marks,
-            direct: TrustedDirect::default(),
             limits: HubLimits {
                 flows_per_second: native.hub.flows_per_second,
                 flow_burst: native.hub.flow_burst,
@@ -584,7 +566,7 @@ pub fn parse_tables(json: &[u8]) -> Result<Vec<(String, Option<String>)>> {
         .collect())
 }
 
-/// A run's policy as the policy table holds it.
+/// The policy a run's slot is bound to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Bound {
     /// The run, by its generation.
@@ -605,7 +587,6 @@ struct EndedRun {
 struct LiveRun {
     sandbox: SandboxId,
     bound: Bound,
-    binding: Binding,
     inspected: bool,
     new_flows_per_sec: Option<u32>,
 }
@@ -632,7 +613,6 @@ fn live_bindings(
                 generation: claimed.generation,
                 digest: digest.clone(),
             },
-            binding: policy.binding(claimed.generation),
             inspected: policy.inspected,
             new_flows_per_sec: run.new_flows_per_sec,
         })
@@ -640,20 +620,20 @@ fn live_bindings(
     live.collect()
 }
 
-/// What the refused deletes name.
-fn named(refused: &[Refusal]) -> BTreeSet<Remnant> {
-    refused.iter().map(|refusal| refusal.remnant).collect()
+/// The zones of what the kernel refused to delete.
+fn zones_of(refused: &[Refusal]) -> BTreeSet<u16> {
+    refused.iter().map(|refusal| refusal.zone).collect()
 }
 
 /// The purge at start: the conntrack entries no slot taken over accounts for go before a
-/// generation is given out, whose zone or addresses they would meet. An entry the kernel does
-/// not delete holds back its zone or its addresses alone. A purge that cannot tell what is left
+/// generation is given out, whose zone they would meet. An entry the kernel does not delete
+/// holds back its zone alone. A purge that cannot tell what is left
 /// is tried again a few times; then the start is refused, as where a table is not sealed.
 fn purge_stale(slots: &SlotBook, kernel: &dyn HubKernel) -> Result<()> {
-    let (purge, uplink) = slots.purge();
+    let purge = slots.purge();
     let mut tries = 1;
     loop {
-        match kernel.purge(&purge, &uplink) {
+        match kernel.purge(&purge) {
             Ok(purged) => {
                 tracing::info!(
                     purged = purged.deleted,
@@ -665,7 +645,7 @@ fn purge_stale(slots: &SlotBook, kernel: &dyn HubKernel) -> Result<()> {
                         entries = purged.refused.len(),
                         ?first,
                         held_back,
-                        "the kernel did not delete every stale conntrack entry: the zones and addresses of the rest are not given out until a later sweep removes them"
+                        "the kernel did not delete every stale conntrack entry: the zones of the rest are not given out until a later sweep removes them"
                     );
                 }
                 return Ok(());
@@ -687,12 +667,13 @@ fn purge_stale(slots: &SlotBook, kernel: &dyn HubKernel) -> Result<()> {
 /// The native network of the control process.
 pub struct NativeNetwork {
     names: HostNames,
+    /// The node's claim table: the open admissions, and the evidence of live updates.
+    claim: TableRef,
     marks: MarkRange,
     net: Arc<NetPlane>,
     topology: Arc<SlotTopology>,
     kernel: Arc<dyn HubKernel>,
     tables: HubTables,
-    policy: Mutex<PolicyTable>,
     policies: Arc<dyn PolicySource>,
     slots: Arc<SlotBook>,
     feeds: Arc<EgressFeeds>,
@@ -751,10 +732,10 @@ fn component(what: &str) -> impl FnOnce(BoxError) -> BoxError + '_ {
 
 impl NativeNetwork {
     /// Composes the native network over `host`: the recorded slots taken over (those of
-    /// `standing_slots` where the earlier process was killed and recorded none), the hub and the
-    /// policy table each sealed to them and to the bindings of `standing`, and `net`'s admissions
-    /// routed to the egress workers' feeds under `run_dir`. A guest that outlived the earlier
-    /// process keeps its network across the seals; one whose slot no run holds again, or whose
+    /// `standing_slots` where the earlier process was killed and recorded none), the hub sealed to
+    /// them and to the bindings of `standing`, and `net`'s admissions routed to the egress
+    /// workers' feeds under `run_dir`. A guest that outlived the earlier process keeps its
+    /// network across the seal; one whose slot no run holds again, or whose
     /// policy resolves to nothing yet, stays denied until its admission is told again. Nothing
     /// runs until [`NativeNetwork::start`].
     pub fn compose(
@@ -804,17 +785,12 @@ impl NativeNetwork {
         kernel
             .hub(&tables.seal(&taken.elements, &marks), "the hub's seal")
             .map_err(|error| DaemonError::component("seal the hub", error))?;
-        let mut policy = PolicyTable::new(settings.policy.clone());
-        let bindings: Vec<Binding> = live.iter().map(|run| run.binding.clone()).collect();
-        kernel
-            .root(&policy.seal(&bindings), "the policy table's seal")
-            .map_err(|error| DaemonError::component("seal the policy table", error))?;
         purge_stale(&slots, &*kernel)?;
         if !standing.is_empty() {
             tracing::info!(
                 bound = live.len(),
                 standing = standing.len(),
-                "the seals hold the bindings of the runs an earlier process left"
+                "the seal holds the bindings of the runs an earlier process left"
             );
         }
         let bound = live.into_iter().map(|run| (run.sandbox, run.bound));
@@ -850,13 +826,13 @@ impl NativeNetwork {
         }
         let (releases, released) = mpsc::channel();
         Ok(Arc::new(NativeNetwork {
+            claim: TableRef::inet(settings.names.claim_table()),
             names: settings.names,
             marks: settings.marks,
             net,
             topology,
             kernel,
             tables,
-            policy: Mutex::new(policy),
             policies,
             slots,
             feeds,
@@ -1006,12 +982,12 @@ impl NativeNetwork {
         let pass = SweepPass::new(generations);
         let ended = match self.kernel.sweep(&pass) {
             Ok(refused) => {
-                let named = named(&refused);
+                let kept = zones_of(&refused);
                 let (alone, clear): (Vec<_>, Vec<_>) = pass
                     .generations()
                     .iter()
                     .copied()
-                    .partition(|generation| generation.remnants().any(|r| named.contains(&r)));
+                    .partition(|generation| kept.contains(&generation.zone.get()));
                 let mut ended = self.retire_all(&clear);
                 if ended.done.is_empty() {
                     ended.again.extend(alone);
@@ -1050,12 +1026,12 @@ impl NativeNetwork {
     fn sweep_apart(&self, pass: &SweepPass) -> bool {
         let kept = match self.kernel.sweep(pass) {
             Ok(refused) => {
-                let mut kept = named(&refused);
+                let mut kept = zones_of(&refused);
                 let clear: Vec<SlotGeneration> = pass
                     .generations()
                     .iter()
                     .copied()
-                    .filter(|generation| !generation.remnants().any(|r| kept.contains(&r)))
+                    .filter(|generation| !kept.contains(&generation.zone.get()))
                     .collect();
                 let ended = self.retire_all(&clear);
                 kept.extend(
@@ -1063,13 +1039,13 @@ impl NativeNetwork {
                         .alone
                         .iter()
                         .chain(&ended.again)
-                        .map(|generation| Remnant::Zone(generation.zone.get())),
+                        .map(|generation| generation.zone.get()),
                 );
                 kept
             }
             Err(error) => {
                 tracing::warn!(%error, "the sweep of what is set apart failed");
-                pass.remnants().collect()
+                pass.zones().collect()
             }
         };
         let freed = self.slots.apart_ended(&kept);
@@ -1079,9 +1055,10 @@ impl NativeNetwork {
         kept.is_empty()
     }
 
-    /// Whatever a failed step left of the generations' elements, in the hub and in the policy
-    /// table, `PURGE_BATCH` generations a transaction: a pass of thousands in one batch outgrows
-    /// the netlink socket's buffer and fails whole, every pass after it larger still.
+    /// Whatever a failed step left of the generations' elements in the hub, and the evidence of
+    /// their live updates, `PURGE_BATCH` generations a transaction: a pass of thousands in one
+    /// batch outgrows the netlink socket's buffer and fails whole, every pass after it larger
+    /// still.
     fn retire_all(&self, generations: &[SlotGeneration]) -> Halved<SlotGeneration> {
         in_halves(
             generations,
@@ -1091,7 +1068,7 @@ impl NativeNetwork {
         )
     }
 
-    /// Removes what `generations` left in the hub and in the policy table, in one transaction
+    /// Removes what `generations` left in the hub and in the claim table, in one transaction
     /// each. Answers whether both were removed.
     fn retire_elements(&self, generations: &[SlotGeneration]) -> bool {
         let mut removed = true;
@@ -1103,12 +1080,11 @@ impl NativeNetwork {
             tracing::warn!(%error, generations = generations.len(), "a sweep's hub elements were not removed");
             removed = false;
         }
-        let purges = self.policy.lock().purge(generations);
-        for purge in purges {
-            if let Err(error) = self.kernel.root(&purge, "a sweep's policy elements") {
-                tracing::warn!(%error, generations = generations.len(), "a sweep's policy elements were not removed");
-                removed = false;
-            }
+        let marks: Vec<_> = generations.iter().map(SlotGeneration::mark).collect();
+        let forget = agentrun_net::forget_evidence(&self.claim, &marks);
+        if let Err(error) = self.kernel.root(&forget, "a sweep's evidence") {
+            tracing::warn!(%error, generations = generations.len(), "a sweep's evidence was not removed");
+            removed = false;
         }
         removed
     }
@@ -1155,9 +1131,9 @@ impl NativeNetwork {
         Ok(claimed)
     }
 
-    /// Binds the run's slot generation to `digest` in the policy table and the hub's
-    /// interception set. A digest no source resolves, or a kernel that refuses the binding,
-    /// fails the bind and leaves the slot denied.
+    /// Binds the run's slot generation to `digest`: what the guest sends goes to its worker, as
+    /// the policy's profile says. A digest no source resolves, or a kernel that refuses the
+    /// binding, fails the bind and leaves the slot denied.
     fn bind(
         &self,
         sandbox: SandboxId,
@@ -1179,23 +1155,7 @@ impl NativeNetwork {
                 "no content resolves the policy {digest}: the slot stays denied"
             ))));
         };
-        let binding = policy.binding(claimed.generation);
-        let mut table = self.policy.lock();
-        let plan = table.plan_bind(&binding);
-        let applied = match &plan.elements {
-            Some(elements) => self
-                .kernel
-                .root(elements, "a binding's elements")
-                .or_else(|_| self.kernel.root(&plan.full, "a binding")),
-            None => self.kernel.root(&plan.full, "a binding"),
-        };
-        if let Err(error) = applied {
-            return Err(component("bind a policy: the slot stays denied")(error));
-        }
-        table.bound(&binding);
-        drop(table);
-        // Recorded before the interception, so a refused interception's unbind releases the
-        // policy table's elements too.
+        // Recorded before the interception, so that a refused one is released too.
         self.bound.lock().insert(sandbox, wanted);
         if let Err(error) = self.kernel.hub(
             &self
@@ -1209,8 +1169,8 @@ impl NativeNetwork {
         Ok(())
     }
 
-    /// Removes the binding of run `run` of `sandbox`, or of an earlier one: its elements in the
-    /// policy table, then its interception. A later run's binding stands.
+    /// Removes the binding of run `run` of `sandbox`, or of an earlier one. A later run's binding
+    /// stands.
     fn unbind(&self, sandbox: SandboxId, run: u64) {
         let bound = {
             let mut bound = self.bound.lock();
@@ -1222,14 +1182,6 @@ impl NativeNetwork {
         let Some(bound) = bound else {
             return;
         };
-        let (elements, deletions) = self.policy.lock().unbind(&bound.generation);
-        if let Err(error) = self.kernel.root(&elements, "a binding's release") {
-            tracing::warn!(%sandbox, %error, "a binding's elements were not removed: the sweep removes them");
-        }
-        for deletion in deletions {
-            // The kernel refuses a chain an element still jumps to.
-            let _ = self.kernel.root(&deletion, "an idle digest's chains");
-        }
         if let Err(error) = self.kernel.hub(
             &self.tables.unbind(bound.generation.mark()),
             "a binding's interception release",
@@ -1369,9 +1321,8 @@ impl NativeNetwork {
         &self,
         generation: SlotGeneration,
     ) -> std::result::Result<Option<agentrun_net::Evidence>, BoxError> {
-        let table = self.policy.lock().table().clone();
         agentrun_net::read_evidence(generation.mark(), self.marks, |set, key| {
-            self.kernel.root_element(&table, set, key)
+            self.kernel.root_element(&self.claim, set, key)
         })
     }
 
@@ -1389,7 +1340,6 @@ impl NativeNetwork {
             AdmissionMark::new(self.marks, transfer.previous.mark).map_err(BoxError::new)?;
         let next_mark =
             AdmissionMark::new(self.marks, transfer.next.mark).map_err(BoxError::new)?;
-        let claim = agentrun_net::nft::model::TableRef::inet(self.names.claim_table());
         let worker = |phase| {
             // What was prepared is published or given up in a time of its own: the transfer's
             // may be over by then.
@@ -1420,11 +1370,7 @@ impl NativeNetwork {
                     policy.effective,
                     EvidencePhase::Staged,
                 )?;
-                let stage = self.policy.lock().stage(
-                    &policy.binding(generation),
-                    transfer.serial,
-                    &evidence,
-                );
+                let stage = agentrun_net::write_evidence(&self.claim, generation.mark(), &evidence);
                 self.kernel.root(&stage, "a live update's stage")
             }
             PolicyStep::Prepare => worker(wire::PolicyTransferPhase::Prepare),
@@ -1433,7 +1379,6 @@ impl NativeNetwork {
                     .policies
                     .resolve(&transfer.next.policy_digest)
                     .ok_or_else(|| refusal("no content resolves the update's policy"))?;
-                let binding = policy.binding(generation);
                 let evidence = self.evidence(
                     transfer,
                     &transfer.next,
@@ -1445,10 +1390,12 @@ impl NativeNetwork {
                     &self.tables.transfer(previous_mark, next_mark),
                     "a live update's hub gate",
                 )?;
-                let commit =
-                    self.policy
-                        .lock()
-                        .commit_update(&claim, &binding, previous_mark, &evidence);
+                let commit = agentrun_net::commit_update(
+                    &self.claim,
+                    generation.mark(),
+                    previous_mark,
+                    &evidence,
+                );
                 if let Err(error) = self.kernel.root(&commit, "a live update's commit") {
                     // A lost acknowledgement is never read as a rollback: the evidence decides.
                     match self.read_back(generation) {
@@ -1458,7 +1405,6 @@ impl NativeNetwork {
                         _ => return Err(error),
                     }
                 }
-                self.policy.lock().bound(&binding);
                 self.bound.lock().insert(
                     sandbox,
                     Bound {
@@ -1490,13 +1436,6 @@ impl NativeNetwork {
                 );
                 Ok(())
             }
-            PolicyStep::Settle => self.kernel.root(
-                &self
-                    .policy
-                    .lock()
-                    .drop_hold(generation.mark(), transfer.serial),
-                "a live update's hold",
-            ),
             PolicyStep::Abandon => {
                 let closed = worker(wire::PolicyTransferPhase::Close);
                 self.feeds
@@ -1520,11 +1459,10 @@ impl NativeNetwork {
                     digest,
                     EvidencePhase::Committed,
                 )?;
-                let abandon = self.policy.lock().abandon_update(
-                    &claim,
+                let abandon = agentrun_net::close_update(
+                    &self.claim,
                     generation.mark(),
-                    next_mark,
-                    transfer.serial,
+                    &[next_mark],
                     &restored,
                 );
                 let host = self.kernel.root(&abandon, "a live update's abandon");
@@ -1548,11 +1486,10 @@ impl NativeNetwork {
                     });
                 let host = match evidence {
                     Ok(closed) => {
-                        let close = self.policy.lock().close_update(
-                            &claim,
+                        let close = agentrun_net::close_update(
+                            &self.claim,
                             generation.mark(),
                             &marks,
-                            transfer.serial,
                             &closed,
                         );
                         self.kernel.root(&close, "a live update's close")

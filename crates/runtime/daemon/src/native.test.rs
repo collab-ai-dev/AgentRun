@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use agentrun_error::BoxError;
 use agentrun_identity::{NodeId, SandboxId, Uuid};
-use agentrun_net::Remnant;
 use agentrun_network_policy::CanonicalPolicy;
 use agentrun_node::egress::{
     EgressSupervisor, SupervisorSettings, WorkerGroup, WorkerLauncher, WorkerVersion,
@@ -187,10 +186,7 @@ fn admission(mark: u32, generation: u64) -> EgressAdmission {
 fn the_composition_installs_and_seals_the_tables() {
     let node = node(Arc::new(NoPolicies), 0, false);
     let state = node.kernel.state.lock();
-    assert_eq!(
-        state.root,
-        vec!["the policy table's install", "the policy table's seal"]
-    );
+    assert_eq!(state.root, ["the policy table's install"]);
     assert_eq!(state.hub, vec!["the hub's seal"]);
 }
 
@@ -204,7 +200,7 @@ fn standing(generation: u64, digest: &str) -> StandingBinding {
     }
 }
 
-/// The keys of the hub's and the policy table's elements.
+/// The keys of the hub's and the claim table's elements.
 type Elements = (
     std::collections::BTreeSet<(String, Vec<u8>)>,
     std::collections::BTreeSet<(String, String, Vec<u8>)>,
@@ -219,20 +215,20 @@ fn elements_of(kernel: &FakeKernel) -> Elements {
 }
 
 #[test]
-fn a_guest_that_outlives_a_restart_is_bound_again_by_the_seals_themselves() {
+fn a_guest_that_outlives_a_restart_is_bound_again_by_the_seal_itself() {
     let first = node(Arc::new(OnePolicy), 0, false);
     first.native.lend(sandbox(), 2, 1).unwrap();
     NetworkPlane::bind(first.native.as_ref(), sandbox(), 2, &narrow_digest()).unwrap();
     let held = first.native.slots().claimed(&sandbox()).unwrap();
     let before = elements_of(&first.kernel);
-    assert!(!before.0.is_empty() && !before.1.is_empty());
+    assert!(!before.0.is_empty());
     first.native.stop();
     let Node { dir, kernel, .. } = first;
     {
         let mut state = kernel.state.lock();
         state.hub.clear();
         state.root.clear();
-        // What stands in the tables after the start is what the start's own seals wrote.
+        // What stands in the tables after the start is what the start's own seal wrote.
         state.hub_elements.clear();
         state.elements.clear();
     }
@@ -248,16 +244,16 @@ fn a_guest_that_outlives_a_restart_is_bound_again_by_the_seals_themselves() {
     {
         let state = next.kernel.state.lock();
         assert_eq!(state.hub, ["the hub's seal"]);
-        assert!(!state.root.contains(&"a binding"), "{:?}", state.root);
+        assert_eq!(state.root, ["the policy table's install"]);
     }
-    // The run's end releases what the seals bound.
+    // The run's end releases what the seal bound.
     next.native.release(sandbox()).unwrap();
     assert!(
         next.kernel
             .state
             .lock()
-            .root
-            .contains(&"a binding's release")
+            .hub
+            .contains(&"a binding's interception release")
     );
 }
 
@@ -333,22 +329,10 @@ fn a_guest_that_outlives_a_killed_process_keeps_its_slot_and_its_binding() {
     assert_eq!(next.native.slots().claimed(&sandbox()).unwrap(), held);
     assert!(!NetworkPlane::lost_slot(next.native.as_ref(), sandbox(), 2));
     assert_eq!(elements_of(&next.kernel), before);
-    // The purge at start keeps what the slot taken over holds, and the uplink's.
+    // The purge at start keeps what the slot taken over holds.
     let purges = next.kernel.state.lock().purges.clone();
-    let settings = settings(next.dir.path(), 0, 8, 2);
-    let expected = agentrun_net::Purge::new(
-        [held.1.generation.zone.get()],
-        held.1.generation.transit(),
-        settings
-            .ipam
-            .ipv4_pool
-            .into_iter()
-            .chain(settings.ipam.ipv6_pool)
-            .collect(),
-    );
-    assert_eq!(purges.len(), 1);
-    assert_eq!(purges[0].0, expected);
-    assert!(!purges[0].1.is_empty());
+    let expected = agentrun_net::Purge::new([held.1.generation.zone.get()]);
+    assert_eq!(purges, [expected]);
 }
 
 #[test]
@@ -456,7 +440,6 @@ fn an_admission_is_placed_bound_and_its_gates_open_and_a_close_shuts_them() {
     node.native.admit(&first).unwrap();
     {
         let state = node.kernel.state.lock();
-        assert!(state.root.contains(&"a binding"), "{:?}", state.root);
         assert!(state.hub.contains(&"a binding's interception"));
         assert!(state.hub.contains(&"an admission's hub gates"));
         assert!(state.root.contains(&"an admission's host gate"));
@@ -487,8 +470,8 @@ fn an_admission_is_placed_bound_and_its_gates_open_and_a_close_shuts_them() {
         node.kernel
             .state
             .lock()
-            .root
-            .contains(&"a binding's release")
+            .hub
+            .contains(&"a binding's interception release")
     );
     // The worker's confirmation makes the released slot ready.
     node.native.feeds().confirm((1, 0x8000_0001));
@@ -503,7 +486,6 @@ fn a_run_bound_with_no_admission_opens_no_gate_and_its_admission_binds_nothing_a
     NetworkPlane::bind(node.native.as_ref(), sandbox(), 2, DIGEST).unwrap();
     {
         let mut state = node.kernel.state.lock();
-        assert!(state.root.contains(&"a binding"), "{:?}", state.root);
         assert!(state.hub.contains(&"a binding's interception"));
         assert!(!state.hub.contains(&"an admission's hub gates"));
         assert!(!state.root.contains(&"an admission's host gate"));
@@ -516,7 +498,6 @@ fn a_run_bound_with_no_admission_opens_no_gate_and_its_admission_binds_nothing_a
     node.native.assign(&first).unwrap();
     node.native.admit(&first).unwrap();
     let state = node.kernel.state.lock();
-    assert!(!state.root.contains(&"a binding"), "{:?}", state.root);
     assert!(!state.hub.contains(&"a binding's interception"));
     assert!(state.hub.contains(&"an admission's hub gates"));
     assert!(state.root.contains(&"an admission's host gate"));
@@ -531,7 +512,8 @@ fn a_binding_with_no_admission_of_a_policy_no_source_resolves_is_refused() {
         format!("{error:?}").contains("no content resolves"),
         "{error:?}"
     );
-    assert!(!node.kernel.state.lock().root.contains(&"a binding"));
+    let state = node.kernel.state.lock();
+    assert!(!state.hub.contains(&"a binding's interception"));
 }
 
 #[test]
@@ -546,31 +528,26 @@ fn a_policy_no_source_resolves_leaves_the_slot_denied() {
         "{error:?}"
     );
     let state = node.kernel.state.lock();
-    assert!(!state.root.contains(&"a binding"));
     assert!(!state.hub.contains(&"a binding's interception"));
     assert!(!state.hub.contains(&"an admission's hub gates"));
 }
 
 #[test]
 fn a_refused_bind_or_gate_fails_the_open_and_a_refused_cut_fails_the_retirement() {
-    // A refused binding.
     let node = node(Arc::new(OnePolicy), 0, true);
     node.native.lend(sandbox(), 2, 1).unwrap();
     let first = admission(0x8000_0001, 2);
     node.native.assign(&first).unwrap();
-    node.kernel.state.lock().fail_root = Some("a binding");
-    assert!(node.native.admit(&first).is_err());
-    assert!(open_marks(&node).is_empty());
-    // A refused interception releases the binding's elements.
-    node.kernel.state.lock().fail_root = None;
+    // A refused binding is released, and opens nothing.
     node.kernel.state.lock().fail_hub = Some("a binding's interception");
     assert!(node.native.admit(&first).is_err());
+    assert!(open_marks(&node).is_empty());
     assert!(
         node.kernel
             .state
             .lock()
-            .root
-            .contains(&"a binding's release")
+            .hub
+            .contains(&"a binding's interception release")
     );
     // A refused gate.
     node.kernel.state.lock().fail_hub = Some("an admission's hub gates");
@@ -598,9 +575,9 @@ fn slots_of_runs_the_plane_does_not_route_go_back_to_the_stock() {
 fn runs_that_end_together_are_released_together_and_the_maintenance_does_not_wait_for_them() {
     let node = node(Arc::new(OnePolicy), 0, false);
     let native = &node.native;
-    let release = "a binding's release";
+    let release = "a binding's interception release";
     let slow = std::time::Duration::from_millis(200);
-    node.kernel.state.lock().slow_root = Some((release, slow));
+    node.kernel.state.lock().slow_hub = Some((release, slow));
     let ids = ["6v7", "6v8", "6v9"].map(|tail| {
         let id = format!("ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw{tail}-n9x8y7w6");
         SandboxId::parse(&id).unwrap()
@@ -652,19 +629,18 @@ fn a_late_release_takes_the_binding_its_run_left_where_the_next_run_has_none_yet
     let unbound = elements_of(&node.kernel);
     NetworkPlane::bind(native.as_ref(), sandbox(), 1, &narrow_digest()).unwrap();
     let bound = elements_of(&node.kernel);
+    assert_eq!(bound.1, unbound.1, "a binding is the hub's alone");
     let intercepted: Vec<_> = bound.0.difference(&unbound.0).collect();
-    let policy: Vec<_> = bound.1.difference(&unbound.1).collect();
-    assert!(!policy.is_empty());
+    assert!(!intercepted.is_empty());
     let left = || {
         let now = elements_of(&node.kernel);
-        let intercepted = intercepted.iter().filter(|held| now.0.contains(**held));
-        let policy = policy.iter().filter(|held| now.1.contains(**held));
-        (intercepted.count(), policy.count())
+        let left = intercepted.iter().filter(|held| now.0.contains(**held));
+        left.count()
     };
     native.lend(sandbox(), 2, 1).unwrap();
-    assert_eq!(left(), (intercepted.len(), policy.len()));
+    assert_eq!(left(), intercepted.len());
     native.release_slot(sandbox(), 1);
-    assert_eq!(left(), (0, 0));
+    assert_eq!(left(), 0);
     assert_eq!(native.slots().claimed(&sandbox()).unwrap().0, 2);
 }
 
@@ -768,8 +744,7 @@ fn elements_that_no_transaction_removes_are_the_hosts_failure() {
 #[test]
 fn an_object_the_kernel_never_deletes_keeps_its_own_generation_alone() {
     let node = node_to_sweep();
-    let zone = Remnant::Zone(7);
-    node.kernel.state.lock().stuck.insert(zone);
+    node.kernel.state.lock().stuck.insert(7);
     assert_eq!(node.native.sweep_once(), Some(false));
     assert_eq!(
         node.native.slots().sweeping(),
@@ -780,7 +755,7 @@ fn an_object_the_kernel_never_deletes_keeps_its_own_generation_alone() {
     assert_eq!(node.native.sweep_once(), None, "it is not tried at once");
     // Where the kernel keeps something of every generation of a pass, none is set apart.
     let node = node_to_sweep();
-    let every = (1..=agentrun_net::SWEEP_BATCH as u16).map(Remnant::Zone);
+    let every = 1..=agentrun_net::SWEEP_BATCH as u16;
     node.kernel.state.lock().stuck.extend(every);
     assert_eq!(node.native.sweep_once(), Some(false));
     assert_eq!(node.native.slots().set_apart(), 0);
@@ -876,7 +851,6 @@ fn transfer(
         fence: [9; 32],
         revision,
         previous_revision: revision - 1,
-        serial: revision,
         previous: previous.clone(),
         next,
         deadline: std::time::Instant::now() + std::time::Duration::from_millis(200),
@@ -957,16 +931,10 @@ fn a_live_update_stages_commits_and_reads_its_evidence_back() {
     // The plane permits the replacement: a feed's restatement names it.
     let permitted: Vec<u32> = node.net.admissions().iter().map(|a| a.mark).collect();
     assert_eq!(permitted, vec![0x8000_0002]);
-    node.native
-        .policy_step(sandbox(), &transfer, PolicyStep::Settle)
-        .unwrap();
-    assert!(
-        node.kernel
-            .state
-            .lock()
-            .root
-            .contains(&"a live update's hold")
-    );
+    // The run's end takes its evidence with the sweep. Of all this the policy table saw nothing:
+    // the start wrote it once.
+    node.native.release(sandbox()).unwrap();
+    assert_eq!(node.kernel.state.lock().policy_writes, 1);
 }
 
 #[test]

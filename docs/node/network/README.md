@@ -12,13 +12,12 @@
 Every native guest gets a network link of its own, and the node enforces that guest's egress policy on
 the host. **The kernel's gates are the authority for every flow**: the control process records which
 run may use the network and opens or closes the gates; the network process serves owner ingress; egress
-workers carry intercepted TCP and UDP and the guests' pings for bounded groups of executions; trusted direct
-TCP stays on the kernel path. No process on a flow's path can open what the control process closed.
+workers carry the guests' TCP, UDP and pings for bounded groups of executions, and judge each tenant's policy. No process on a flow's path can open what the control process closed.
 
 | Page | Holds |
 |---|---|
 | [topology.md](topology.md) | The hub, slots and their generations, names, the slot stock, the TAP queue, the sweep, host requirements |
-| [enforcement.md](enforcement.md) | The hub's packet path, the policy table, the deny set, policy representation, admissions and marks, epochs, live updates, trusted direct routes |
+| [enforcement.md](enforcement.md) | The hub's packet path, the policy table, the deny set, policy representation, admissions and marks, epochs, live updates |
 | [egress-workers.md](egress-workers.md) | Interception, DNS judged by answers, the resolver cache, egress audit, mount forwards, worker groups, versions, limits |
 | [ingress.md](ingress.md) | Owner ingress: routes, sessions, wake, the SDK route, desktop routes, usage, the hot upgrade |
 
@@ -94,8 +93,8 @@ generation left in the kernel, and its addresses only 30 s later still (`REUSE_D
 6. A slot's TAP queue is lent to one VMM at a time, and the slot is reused only once every VMM it was lent
 to has exited.
 
-7. An address with no dispatch element meets a terminal drop, and a generation with no `guest_open`
-element sends nothing past the hub: isolation holds for a slot nothing has bound.
+7. A generation with no `guest_open` element sends nothing at all, and one with no interception element
+reaches no listener: isolation holds for a slot nothing has bound.
 
 8. Nothing on a create, stop or checkpoint path waits for the network process or a worker.
 
@@ -124,7 +123,7 @@ for at most `network.ingress.handshake_timeout_ms`. No lifecycle path waits for 
 | The network of a run that goes on does not open (after a snapshot, a failed pause, a restart, a new mark epoch) | The run goes on, its network status `pending`, and the node opens it later ([enforcement.md](enforcement.md#open-and-close)) |
 | A policy version of a running sandbox, or its tenant, is revoked | Its network closes and its status says why; the sandbox runs on ([enforcement.md](enforcement.md#a-policy-that-is-revoked-under-a-sandbox)) |
 | A channel of another major | Nothing is served until both run one major |
-| The kernel refuses a policy table transaction | The bind or release fails; a refused bind leaves the slot denied |
+| The kernel refuses a binding's element | The bind fails and leaves the slot denied |
 | Topology incomplete at recovery | Recovery of that sandbox fails and is retried; its transit addresses stay held |
 | The kernel refuses a joined transaction | The leader sends each part alone; only the refused part fails, the others apply |
 | A guest TAP's counters cannot be read | The admission is served and its traffic is not counted; a usage ask is answered with none |

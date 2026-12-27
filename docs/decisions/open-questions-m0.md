@@ -461,8 +461,8 @@ ranges until the forms agree.
 ### Trusted direct routes without ports
 
 `network.native.trusted_direct` lists networks; a trusted direct selector is a network and its ports
-([node/network/enforcement.md](../node/network/enforcement.md#trusted-direct-routes)). **Meanwhile**: no direct route is installed and the
-start logs a warning when the list is not empty.
+([node/network/enforcement.md](../node/network/enforcement.md#trusted-direct-routes)). **Meanwhile**: no direct route is built, and a node
+whose list is not empty does not start. The key takes selectors with ports once the routes are.
 
 ### Which kernel patches a recipe applies
 

@@ -3,8 +3,8 @@
 //! The encoder against a kernel: every ruleset applied in a throwaway namespace.
 
 /// Needs Linux (network namespaces, nf_tables 6.3 or later, a dummy device) and root: it makes
-/// a namespace, applies the hub's tables, a slot's build and gates, the policy table, a bind,
-/// and checks that a refused transaction applies nothing. Skipped where not root.
+/// a namespace, applies the hub's tables, a slot's build and gates, and the policy table over one
+/// of another form, and checks that a refused transaction applies nothing. Skipped where not root.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_rulesets_apply_in_a_fresh_namespace() {
@@ -15,11 +15,10 @@ fn the_rulesets_apply_in_a_fresh_namespace() {
     use agentrun_net::nft::model::{Command, TableRef, Transaction};
     use agentrun_net::sys::{NetNamespace, NfSocket, apply_alone};
     use agentrun_net::{
-        Binding, GuestLink, HostNames, HubLimits, HubSettings, HubTables, IfName, Ipam,
-        IpamSettings, MarkRange, NewDummy, PolicyTable, PolicyTableSettings, SlotElements,
-        TrustedDirect,
+        GuestLink, HostNames, HubLimits, HubSettings, HubTables, IfName, Ipam, IpamSettings,
+        MarkRange, NewDummy, PolicyTable, PolicyTableSettings, SlotElements,
     };
-    use agentrun_network_policy::{CanonicalPolicy, Cidr, DenySet};
+    use agentrun_network_policy::{Cidr, DenySet};
     use agentrun_rtnl::NetlinkSocket;
 
     if !rustix::process::geteuid().is_root() {
@@ -47,14 +46,11 @@ fn the_rulesets_apply_in_a_fresh_namespace() {
         ipv4: Some(GuestLink::of(Cidr::parse("169.254.0.20/30").unwrap()).unwrap()),
         ipv6: Some(GuestLink::of(Cidr::parse("fd42:7362:6e62:ffff::/126").unwrap()).unwrap()),
         marks: MarkRange::DEFAULT,
-        direct: TrustedDirect::default(),
         limits: HubLimits::default(),
     });
     let policy_settings = PolicyTableSettings {
         names: names.clone(),
         pools,
-        masquerade_v4: true,
-        masquerade_v6: true,
         deny: Arc::new(DenySet::new(&[], &[], &[]).unwrap()),
         marks: MarkRange::DEFAULT,
         resolver: "1.1.1.1:53".parse().unwrap(),
@@ -79,25 +75,36 @@ fn the_rulesets_apply_in_a_fresh_namespace() {
         };
         apply_alone(&mut nf, &hub.build(&slot), "a slot's build").unwrap();
         let admission = MarkRange::DEFAULT.mark(1).unwrap();
-        apply_alone(&mut nf, &hub.open(admission, generation.mark(), None), "a gate").unwrap();
-        apply_alone(&mut nf, &hub.close(admission, generation.mark()), "a gate").unwrap();
-        let mut table = PolicyTable::new(policy_settings);
-        apply_alone(&mut nf, &table.install(), "the policy table").unwrap();
-        let document = CanonicalPolicy::from_json(
-            br#"{"allow": {"mode": "rules", "rules": [{"transport": "tcp", "cidrs": ["198.51.100.0/24"], "ports": [{"first": 443, "last": 443}]}]}, "deny": [{"transport": "any", "cidrs": ["203.0.113.0/24"]}]}"#,
+        apply_alone(
+            &mut nf,
+            &hub.open(admission, generation.mark(), None),
+            "a gate",
         )
         .unwrap();
-        let binding = Binding {
-            generation,
-            digest: *document.digest(),
-            restrictions: vec![Arc::new(document)],
-            grants: None,
+        apply_alone(&mut nf, &hub.close(admission, generation.mark()), "a gate").unwrap();
+        // The policy table replaces whatever a start of another form left of it.
+        let policy_table = TableRef::inet(names.policy_table());
+        let old_chain = |command: fn(TableRef, String) -> Command| {
+            let mut tx = Transaction::new();
+            tx.push(Command::AddTable {
+                table: policy_table.clone(),
+                comment: None,
+            });
+            tx.push(command(policy_table.clone(), "of_another_form".into()));
+            tx
         };
-        let plan = table.plan_bind(&binding);
-        apply_alone(&mut nf, &plan.full, "a bind").unwrap();
-        table.bound(&binding);
-        let (unbind, _) = table.unbind(&generation);
-        apply_alone(&mut nf, &unbind, "an unbind").unwrap();
+        let made = old_chain(|table, name| Command::AddChain {
+            table,
+            name,
+            base: None,
+        });
+        apply_alone(&mut nf, &made, "a chain of another form").unwrap();
+        let table = PolicyTable::new(policy_settings);
+        for _ in 0..2 {
+            apply_alone(&mut nf, &table.install(), "the policy table").unwrap();
+        }
+        let gone = old_chain(|table, name| Command::DeleteChain { table, name });
+        apply_alone(&mut nf, &gone, "the chain of another form").unwrap_err();
         // A refused transaction applies nothing and answers the kernel's errno.
         let mut refused = Transaction::new();
         refused.push(Command::DeleteChain {
@@ -126,7 +133,7 @@ fn the_seal_of_a_full_stock_is_one_batch() {
     use agentrun_net::sys::{NetNamespace, NfSocket, apply_alone, set_elements};
     use agentrun_net::{
         GuestLink, HostNames, HubLimits, HubSettings, HubTables, IfName, Ipam, IpamSettings,
-        MarkRange, NewDummy, SlotElements, TrustedDirect,
+        MarkRange, NewDummy, SlotElements,
     };
     use agentrun_network_policy::Cidr;
     use agentrun_rtnl::NetlinkSocket;
@@ -146,7 +153,6 @@ fn the_seal_of_a_full_stock_is_one_batch() {
         ipv4: Some(GuestLink::of(Cidr::parse("169.254.0.20/30").unwrap()).unwrap()),
         ipv6: Some(GuestLink::of(Cidr::parse("fd42:7362:6e62:ffff::/126").unwrap()).unwrap()),
         marks: MarkRange::DEFAULT,
-        direct: TrustedDirect::default(),
         limits: HubLimits::default(),
     });
     let mut ipam = Ipam::new(&IpamSettings {
@@ -194,8 +200,8 @@ fn the_seal_of_a_full_stock_is_one_batch() {
 /// Needs Linux (network namespaces, `/dev/net/tun`, veth, nf_tables) and root: in a scratch
 /// namespace standing in for the host's, it makes the hub over its plan, builds a slot (its TAP
 /// with the queue that made it, then its elements in one transaction), binds its generation in
-/// the policy table and the hub's interception set, opens and closes an admission's gates,
-/// lends the queue, and destroys the slot. Skipped where not root.
+/// the hub's interception set, opens and closes an admission's gates, lends the queue, and
+/// destroys the slot. Skipped where not root.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
@@ -207,11 +213,10 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
         HubThreads, NetNamespace, NfSocket, TapQueue, apply_alone, ensure_hub,
     };
     use agentrun_net::{
-        Binding, FragmentLimits, GuestLink, HostNames, HubLimits, HubPlan, HubSettings, HubTables,
-        Ipam, IpamSettings, MarkRange, PolicyTable, PolicyTableSettings, SlotElements,
-        TrustedDirect, host_gate,
+        FragmentLimits, GuestLink, HostNames, HubLimits, HubPlan, HubSettings, HubTables, Ipam,
+        IpamSettings, MarkRange, SlotElements, host_gate,
     };
-    use agentrun_network_policy::{CanonicalPolicy, Cidr, DenySet};
+    use agentrun_network_policy::Cidr;
     use agentrun_rtnl::NetlinkSocket;
 
     if !rustix::process::geteuid().is_root() {
@@ -243,7 +248,7 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
         uplink: ipam.uplink(),
         ipv4,
         ipv6,
-        pools: pools.clone(),
+        pools,
         fragments: FragmentLimits::default(),
     };
     let tables = HubTables::new(HubSettings {
@@ -251,18 +256,8 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
         ipv4,
         ipv6,
         marks: MarkRange::DEFAULT,
-        direct: TrustedDirect::default(),
         limits: HubLimits::default(),
     });
-    let policy_settings = PolicyTableSettings {
-        names: names.clone(),
-        pools,
-        masquerade_v4: true,
-        masquerade_v6: true,
-        deny: Arc::new(DenySet::new(&[], &[], &[]).unwrap()),
-        marks: MarkRange::DEFAULT,
-        resolver: "1.1.1.1:53".parse().unwrap(),
-    };
     let generation = ipam.allocate(Instant::now()).unwrap();
     let hub_names = names.clone();
     let result = scratch.run(move || {
@@ -319,21 +314,7 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
                 .unwrap()
                 .is_err()
         );
-        // The generation's binding: the policy table's elements and the interception set.
-        let mut root_tables = NfSocket::root();
-        let mut policy = PolicyTable::new(policy_settings);
-        apply_alone(&mut root_tables, &policy.install(), "the policy table").unwrap();
-        let document =
-            CanonicalPolicy::from_json(br#"{"allow": {"mode": "unrestricted"}, "deny": []}"#)
-                .unwrap();
-        let binding = Binding {
-            generation,
-            digest: *document.digest(),
-            restrictions: vec![Arc::new(document)],
-            grants: None,
-        };
-        apply_alone(&mut root_tables, &policy.plan_bind(&binding).full, "a bind").unwrap();
-        policy.bound(&binding);
+        // The generation's binding.
         apply_alone(
             &mut hub_tables,
             &tables.bind(generation.mark(), false),
@@ -341,6 +322,7 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
         )
         .unwrap();
         // An admission's gates: the hub's, then the host's (its claim table installed first).
+        let mut root_tables = NfSocket::root();
         let claim = agentrun_net::Claim {
             node: hub_names.node().clone(),
             range: MarkRange::DEFAULT,
@@ -375,8 +357,12 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
         // The VMM's copy of the queue, and the slot's destroy.
         let lent = queue.lend().unwrap();
         drop(lent);
-        let (unbind, _) = policy.unbind(&generation);
-        apply_alone(&mut root_tables, &unbind, "an unbind").unwrap();
+        apply_alone(
+            &mut hub_tables,
+            &tables.unbind(generation.mark()),
+            "an unbind",
+        )
+        .unwrap();
         apply_alone(&mut hub_tables, &tables.destroy_slot(&slot), "a destroy").unwrap();
         threads.run(move || queue.destroy()).unwrap().unwrap();
         let gone = tap.clone();
@@ -396,21 +382,19 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
 }
 
 /// Needs Linux (network namespaces, nf_tables 6.3 or later) and root: in a throwaway namespace,
-/// a live update's stage, commit, evidence read-back and close apply to the policy and claim
-/// tables, and the evidence a commit wrote is what a dump reads back. Skipped where not root.
+/// a live update's stage, commit, evidence read-back and close apply to the claim table, a later
+/// install of the table keeps them, and a retired generation's evidence goes. Skipped where not
+/// root.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_live_update_stages_commits_reads_its_evidence_back_and_closes() {
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
-
     use agentrun_identity::NodeId;
     use agentrun_net::sys::{NetNamespace, NfSocket, apply_alone, set_element, set_elements};
     use agentrun_net::{
-        Binding, Evidence, EvidencePhase, HostNames, Ipam, IpamSettings, MarkRange, PolicyTable,
-        PolicyTableSettings, read_evidence,
+        Evidence, EvidencePhase, HostNames, MarkRange, Zone, close_update, commit_update,
+        forget_evidence, read_evidence, write_evidence,
     };
-    use agentrun_network_policy::{CanonicalPolicy, Cidr, DenySet};
+    use agentrun_network_policy::PolicyDigest;
 
     if !rustix::process::geteuid().is_root() {
         eprintln!("skipped: the kernel test needs root");
@@ -419,132 +403,79 @@ fn a_live_update_stages_commits_reads_its_evidence_back_and_closes() {
     let name = format!("artest-update-{}", std::process::id());
     let namespace = NetNamespace::create(&name).unwrap();
     let names = HostNames::new(NodeId::parse("update-test").unwrap());
-    let pools = vec![
-        Cidr::parse("10.240.0.0/16").unwrap(),
-        Cidr::parse("fd42:7362:6e61::/48").unwrap(),
-    ];
-    let mut ipam = Ipam::new(&IpamSettings {
-        ipv4_pool: Some(pools[0]),
-        ipv6_pool: Some(pools[1]),
-        max_network_slots: 8,
-        pooled_jails: 0,
-        reuse_delay: Duration::from_secs(30),
-    })
-    .unwrap();
-    let generation = ipam.allocate(Instant::now()).unwrap();
-    let settings = PolicyTableSettings {
-        names: names.clone(),
-        pools,
-        masquerade_v4: true,
-        masquerade_v6: true,
-        deny: Arc::new(DenySet::new(&[], &[], &[]).unwrap()),
-        marks: MarkRange::DEFAULT,
-        resolver: "1.1.1.1:53".parse().unwrap(),
-    };
+    let generation = Zone::new(1).unwrap().mark();
     let result = namespace.run(move || {
         let mut nf = NfSocket::root();
-        let mut table = PolicyTable::new(settings);
-        apply_alone(&mut nf, &table.install(), "the policy table").unwrap();
         let claim = agentrun_net::Claim {
             node: names.node().clone(),
             range: MarkRange::DEFAULT,
             net_uid: 991,
         };
-        apply_alone(
-            &mut nf,
-            &agentrun_net::claim_install(&names, &claim),
-            "the claim table",
-        )
-        .unwrap();
-        let open = CanonicalPolicy::from_json(br#"{"allow": {"mode": "unrestricted"}, "deny": []}"#)
-            .unwrap();
-        let narrow = CanonicalPolicy::from_json(
-            br#"{"allow": {"mode": "rules", "rules": [{"transport": "tcp", "cidrs": ["198.51.100.0/24"], "ports": [{"first": 443, "last": 443}]}]}, "deny": []}"#,
-        )
-        .unwrap();
-        let first = Binding {
-            generation,
-            digest: *open.digest(),
-            restrictions: vec![Arc::new(open)],
-            grants: None,
-        };
-        apply_alone(&mut nf, &table.plan_bind(&first).full, "a bind").unwrap();
-        table.bound(&first);
+        let install = agentrun_net::claim_install(&names, &claim);
+        apply_alone(&mut nf, &install, "the claim table").unwrap();
+        let table = agentrun_net::nft::model::TableRef::inet(names.claim_table());
         let previous = MarkRange::DEFAULT.mark(1).unwrap();
         let next = MarkRange::DEFAULT.mark(2).unwrap();
-        apply_alone(
-            &mut nf,
-            &agentrun_net::host_gate(&names, previous, true),
-            "the gate",
-        )
-        .unwrap();
-        let update = Binding {
-            generation,
-            digest: *narrow.digest(),
-            restrictions: vec![Arc::new(narrow)],
-            grants: None,
-        };
+        let gate = agentrun_net::host_gate(&names, previous, true);
+        apply_alone(&mut nf, &gate, "the gate").unwrap();
         let staged = Evidence {
             fence: [5; 32],
             operation: [6; 16],
             revision: 2,
             mark: next,
             phase: EvidencePhase::Staged,
-            digest: update.digest,
+            digest: PolicyDigest::of(b"a policy"),
         };
-        let policy_table = table.table().clone();
-        let read = |generation| {
+        let read = || {
             read_evidence(generation, MarkRange::DEFAULT, |set, key| {
-                let one = set_element(&policy_table, set, key)?;
+                let one = set_element(&table, set, key)?;
                 // The kernel answers by the key what a listing of the whole set holds.
-                let mut all = set_elements(&policy_table, set)?.into_iter();
+                let mut all = set_elements(&table, set)?.into_iter();
                 assert_eq!(one, all.find(|element| element.key == key));
                 Ok::<_, agentrun_net::NetError>(one)
             })
             .unwrap()
         };
         // Before the first stage, neither set holds the key; and there may be no such set.
-        assert_eq!(read(generation.mark()), None);
-        let missing = set_element(&policy_table, "no_such_set", &[0; 4]).unwrap();
+        assert_eq!(read(), None);
+        let missing = set_element(&table, "no_such_set", &[0; 4]).unwrap();
         assert_eq!(missing, None);
-        apply_alone(&mut nf, &table.stage(&update, 1, &staged), "a stage").unwrap();
-        assert_eq!(read(generation.mark()), Some(staged.clone()));
-        // A stage sent again over what it wrote applies (the hold flushed and rewritten).
-        apply_alone(&mut nf, &table.stage(&update, 1, &staged), "a stage again").unwrap();
+        // A stage sent again over what it wrote applies.
+        for _ in 0..2 {
+            let stage = write_evidence(&table, generation, &staged);
+            apply_alone(&mut nf, &stage, "a stage").unwrap();
+            assert_eq!(read(), Some(staged.clone()));
+        }
+        let open = || -> Vec<_> {
+            let open = set_elements(&table, "open").unwrap().into_iter();
+            open.map(|element| element.key).collect()
+        };
+        assert_eq!(open(), [previous.get().to_ne_bytes()]);
         let committed = Evidence {
             phase: EvidencePhase::Committed,
-            ..staged.clone()
+            ..staged
         };
-        let claim_table = agentrun_net::nft::model::TableRef::inet(names.claim_table());
-        apply_alone(
-            &mut nf,
-            &table.commit_update(&claim_table, &update, previous, &committed),
-            "a commit",
-        )
-        .unwrap();
-        table.bound(&update);
-        assert_eq!(read(generation.mark()), Some(committed.clone()));
-        let marks: Vec<_> = set_elements(&claim_table, "open")
-            .unwrap()
-            .into_iter()
-            .map(|element| element.key)
-            .collect();
-        assert_eq!(marks, vec![next.get().to_ne_bytes().to_vec()]);
-        // The hold goes once the update settled.
-        apply_alone(&mut nf, &table.drop_hold(generation.mark(), 1), "the hold").unwrap();
+        let commit = commit_update(&table, generation, previous, &committed);
+        apply_alone(&mut nf, &commit, "a commit").unwrap();
+        assert_eq!(read(), Some(committed.clone()));
+        assert_eq!(open(), [next.get().to_ne_bytes()]);
+        // The next start installs the table again: what it holds of an update stands.
+        apply_alone(&mut nf, &install, "the claim table again").unwrap();
+        assert_eq!(read(), Some(committed.clone()));
+        assert_eq!(open(), [next.get().to_ne_bytes()]);
         // A close cuts both marks and records `closed`.
         let closed = Evidence {
             phase: EvidencePhase::Closed,
             ..committed
         };
-        apply_alone(
-            &mut nf,
-            &table.close_update(&claim_table, generation.mark(), &[previous, next], 1, &closed),
-            "a close",
-        )
-        .unwrap();
-        assert_eq!(read(generation.mark()), Some(closed));
-        assert!(set_elements(&claim_table, "open").unwrap().is_empty());
+        let close = close_update(&table, generation, &[previous, next], &closed);
+        apply_alone(&mut nf, &close, "a close").unwrap();
+        assert_eq!(read(), Some(closed));
+        assert!(open().is_empty());
+        let other = Zone::new(2).unwrap().mark();
+        let forget = forget_evidence(&table, &[generation, other]);
+        apply_alone(&mut nf, &forget, "a sweep's evidence").unwrap();
+        assert_eq!(read(), None);
     });
     let path = format!("/run/netns/{name}");
     let _ = rustix::mount::unmount(path.as_str(), rustix::mount::UnmountFlags::DETACH);
@@ -597,12 +528,10 @@ fn a_queue_of_another_tap_is_not_taken_back() {
 #[test]
 fn the_sweep_and_the_purge_delete_the_entries_of_a_zone_and_no_other() {
     use std::io::Write;
-    use std::net::{IpAddr, UdpSocket};
+    use std::net::UdpSocket;
     use std::time::{Duration, Instant};
 
-    use agentrun_net::sys::{
-        NetNamespace, NetlinkQuery, destroys_sockets, purge_hub, purge_root, sweep_hub, sweep_root,
-    };
+    use agentrun_net::sys::{NetNamespace, NetlinkQuery, destroys_sockets, purge_hub, sweep_hub};
     use agentrun_net::{CtEntry, Ipam, IpamSettings, Purge, SweepPass};
     use agentrun_network_policy::{Cidr, Family};
 
@@ -653,10 +582,6 @@ fn the_sweep_and_the_purge_delete_the_entries_of_a_zone_and_no_other() {
     let namespace = NetNamespace::create(&name).unwrap();
     let result = namespace.run(|| {
         run("ip", &["link", "set", "lo", "up"], "");
-        for generation in &generations {
-            let address = format!("{}/32", generation.transit_v4.unwrap());
-            run("ip", &["address", "add", &address, "dev", "lo"], "");
-        }
         run("nft", &["-f", "-"], &ruleset);
         let guest = UdpSocket::bind("127.0.0.1:0").unwrap();
         for port in (20_000..20_130).chain(21_000..21_003).chain(22_000..22_002) {
@@ -666,18 +591,10 @@ fn the_sweep_and_the_purge_delete_the_entries_of_a_zone_and_no_other() {
         for port in 20_000..20_004 {
             let _ = guest.send_to(b"x", ("::1", port));
         }
-        // The root's entries, from two generations' transit addresses.
-        for generation in &generations[..2] {
-            let source = IpAddr::V4(generation.transit_v4.unwrap());
-            let socket = UdpSocket::bind((source, 0)).unwrap();
-            for port in 23_000..23_004 {
-                let _ = socket.send_to(b"x", (source, port));
-            }
-        }
         let entries = || -> Vec<CtEntry> {
             NetlinkQuery::conntrack()
                 .unwrap()
-                .conntrack_dump(None, None)
+                .conntrack_dump(None)
                 .unwrap()
         };
         let of_v6 = || entries().iter().filter(|e| e.family == Family::V6).count();
@@ -688,10 +605,6 @@ fn the_sweep_and_the_purge_delete_the_entries_of_a_zone_and_no_other() {
                 .filter(|entry| entry.zones.original == zone)
                 .count()
         };
-        let from = |place: usize| {
-            let source = IpAddr::V4(generations[place].transit_v4.unwrap());
-            entries().iter().filter(|e| e.source == source).count()
-        };
         let in_none = || {
             entries()
                 .iter()
@@ -701,7 +614,6 @@ fn the_sweep_and_the_purge_delete_the_entries_of_a_zone_and_no_other() {
         // One walk of the table finds the entries of both families.
         assert_eq!((in_zone(0), in_zone(1), in_none()), (134, 3, 2));
         assert_eq!(of_v6(), 4);
-        assert_eq!((from(0), from(1)), (4, 4));
         assert!(destroys_sockets().unwrap());
 
         let pass = SweepPass::new(vec![generations[0]]);
@@ -711,17 +623,13 @@ fn the_sweep_and_the_purge_delete_the_entries_of_a_zone_and_no_other() {
         assert!(refused.is_empty(), "{refused:?}");
         assert_eq!((in_zone(0), in_zone(1), in_none()), (0, 3, 2));
         assert_eq!(of_v6(), 0);
-        assert!(sweep_root(&mut conntrack, &pass, 0).unwrap().is_empty());
-        assert_eq!((from(0), from(1)), (0, 4));
 
         // The start that holds the third generation purges the second's.
         let held = &generations[2];
-        let purge = Purge::new([held.zone.get()], held.transit(), vec![pool]);
+        let purge = Purge::new([held.zone.get()]);
         let purged = purge_hub(&purge).unwrap();
         assert_eq!((purged.deleted, purged.refused.len()), (3, 0));
-        let purged = purge_root(&purge, &[]).unwrap();
-        assert_eq!((purged.deleted, purged.refused.len()), (4, 0));
-        assert_eq!((in_zone(1), from(1), in_none()), (0, 0, 2));
+        assert_eq!((in_zone(1), in_none()), (0, 2));
     });
     let path = format!("/run/netns/{name}");
     let _ = rustix::mount::unmount(path.as_str(), rustix::mount::UnmountFlags::DETACH);
@@ -730,10 +638,9 @@ fn the_sweep_and_the_purge_delete_the_entries_of_a_zone_and_no_other() {
 }
 
 /// Needs Linux (network namespaces, nf_tables, conntrack), `nft` and root: in a throwaway
-/// namespace, one guest holds 900 datagram flows, five open TCP connections and two direct flows,
-/// and another 15 datagram flows. A trim cuts the first to what every guest keeps, from its
-/// datagram flows alone; a second trim finds nothing; and every flow goes on. Skipped where not
-/// root.
+/// namespace, one guest holds 900 datagram flows and five open TCP connections, and another 15
+/// datagram flows. A trim cuts the first to what every guest keeps, from its datagram flows
+/// alone; a second trim finds nothing; and every flow goes on. Skipped where not root.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_trim_takes_from_the_guest_that_holds_the_most_and_leaves_connections() {
@@ -753,8 +660,6 @@ fn a_trim_takes_from_the_guest_that_holds_the_most_and_leaves_connections() {
         add rule inet zones out udp dport 20000-20999 ct original zone set 1
         add rule inet zones out tcp dport 30000 ct original zone set 1
         add rule inet zones out udp dport 21000-21099 ct original zone set 2
-        add chain inet zones marks { type filter hook output priority -150; policy accept; }
-        add rule inet zones marks udp dport 20998-20999 ct mark set 0x00400000
 ";
     let name = format!("artest-trim-{}", std::process::id());
     let namespace = NetNamespace::create(&name).unwrap();
@@ -777,9 +682,7 @@ fn a_trim_takes_from_the_guest_that_holds_the_most_and_leaves_connections() {
         let sink = UdpSocket::bind("127.0.0.1:19999").unwrap();
         sink.set_nonblocking(true).unwrap();
         let guest = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let first = (20_000..20_900).chain(20_998..21_000);
-        let second = 21_000..21_015;
-        for port in first.chain(second.clone()) {
+        for port in (20_000..20_900).chain(21_000..21_015) {
             let _ = guest.send_to(b"x", ("127.0.0.1", port));
         }
         let listener = TcpListener::bind("127.0.0.1:30000").unwrap();
@@ -792,34 +695,25 @@ fn a_trim_takes_from_the_guest_that_holds_the_most_and_leaves_connections() {
         let held = || {
             let entries = NetlinkQuery::conntrack()
                 .unwrap()
-                .conntrack_dump(Some(Family::V4), None)
+                .conntrack_dump(Some(Family::V4))
                 .unwrap();
-            let count = |zone: u16, tcp: bool, direct: bool| {
+            let count = |zone: u16, tcp: bool| {
                 entries
                     .iter()
-                    .filter(|e| {
-                        e.zones.original == zone
-                            && e.tcp_state.is_some() == tcp
-                            && (e.mark == 0x0040_0000) == direct
-                    })
+                    .filter(|e| e.zones.original == zone && e.tcp_state.is_some() == tcp)
                     .count() as u64
             };
-            [
-                count(1, false, false),
-                count(1, true, false),
-                count(1, false, true),
-                count(2, false, false),
-            ]
+            [count(1, false), count(1, true), count(2, false)]
         };
-        assert_eq!(held(), [900, 5, 2, 15]);
+        assert_eq!(held(), [900, 5, 15]);
         let mut dumps = NetlinkQuery::conntrack().unwrap();
         let mut deletes = NetlinkQuery::conntrack().unwrap();
-        let trimmed = trim_hub(&mut dumps, &mut deletes, 922).unwrap();
+        let trimmed = trim_hub(&mut dumps, &mut deletes, 920).unwrap();
         assert_eq!(trimmed.deleted, 900 - TRIM_KEEPS);
         assert_eq!(trimmed.level, TRIM_KEEPS);
         assert_eq!(trimmed.zones, [(1, 900 - TRIM_KEEPS)]);
-        assert_eq!(held(), [TRIM_KEEPS, 5, 2, 15]);
-        let again = trim_hub(&mut dumps, &mut deletes, 922).unwrap();
+        assert_eq!(held(), [TRIM_KEEPS, 5, 15]);
+        let again = trim_hub(&mut dumps, &mut deletes, 920).unwrap();
         assert_eq!((again.deleted, again.zones.len()), (0, 0));
         // The next datagram of a flow makes its entry again, and the connections carry on.
         for port in 20_000..20_900 {
@@ -857,7 +751,7 @@ fn a_guest_opens_flows_at_its_rate_and_its_neighbour_does_not_notice() {
     use agentrun_net::{
         FragmentLimits, GATEWAY_MAC, GUEST_MAC, GuestLink, HostNames, HubLimits, HubPlan,
         HubSettings, HubTables, IfName, Ipam, IpamSettings, LISTENER4, MarkRange, SlotElements,
-        SlotGeneration, TrustedDirect, look_at_hub,
+        SlotGeneration, look_at_hub,
     };
     use agentrun_network_policy::{Cidr, Family};
 
@@ -949,7 +843,6 @@ fn a_guest_opens_flows_at_its_rate_and_its_neighbour_does_not_notice() {
         ipv4,
         ipv6: None,
         marks: MarkRange::DEFAULT,
-        direct: TrustedDirect::default(),
         limits: HubLimits {
             flows_per_second: 5,
             flow_burst: 20,
@@ -1024,7 +917,7 @@ fn a_guest_opens_flows_at_its_rate_and_its_neighbour_does_not_notice() {
         let mut query = threads.run(NetlinkQuery::conntrack).unwrap().unwrap();
         let mut entries = |generation: &SlotGeneration, tcp: bool| {
             let zone = generation.zone.get();
-            let all = query.conntrack_dump(Some(Family::V4), None).unwrap();
+            let all = query.conntrack_dump(Some(Family::V4)).unwrap();
             all.iter()
                 .filter(|e| e.zones.original == zone && e.tcp_state.is_some() == tcp)
                 .count()
@@ -1174,8 +1067,6 @@ fn a_marked_socket_reaches_no_denied_address_but_the_two_that_workers_need() {
         let settings = PolicyTableSettings {
             names: names.clone(),
             pools: vec![Cidr::parse("10.240.0.0/16").unwrap()],
-            masquerade_v4: true,
-            masquerade_v6: true,
             deny: Arc::new(DenySet::new(&[open], &[], &[]).unwrap()),
             marks: MarkRange::DEFAULT,
             resolver: "127.0.0.2:5353".parse().unwrap(),

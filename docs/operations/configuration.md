@@ -124,7 +124,7 @@ Keys whose owning page gives the behavior but not the key, with their defaults:
 | `network.native.net_uid`, `control_uid`, `marks`, `claim_directory` | — (required with native networking) | [node/network/enforcement.md](../node/network/enforcement.md#claim-and-ledger) |
 | `network.native.hub.flows_per_second`, `flow_burst` | 500, 2,000 | [node/network/enforcement.md](../node/network/enforcement.md#the-hubs-packet-path) |
 | `network.native.workers.*` | 50 executions a group, 256 processes, 12,800 flows, 1,024 a sandbox, 2,560 MiB | [node/network/egress-workers.md](../node/network/egress-workers.md#resource-limits) |
-| `network.native.trusted_direct` | Empty | [node/network/enforcement.md](../node/network/enforcement.md#trusted-direct-routes) |
+| `network.native.trusted_direct` | Empty; a list that names anything refuses the start, for direct routes are not built | [node/network/enforcement.md](../node/network/enforcement.md#trusted-direct-routes) |
 | `network.deny_always_file`, `internal_allow_file` | — | [node/network/enforcement.md](../node/network/enforcement.md#the-deny-set) |
 | `network.nat64` | Empty: `64:ff9b::/96` alone | [node/network/enforcement.md](../node/network/enforcement.md#the-deny-set) |
 | `network.ingress.*` | `127.0.0.1:8443`, `loopback-cleartext` | [node/network/ingress.md](../node/network/ingress.md#settings) |

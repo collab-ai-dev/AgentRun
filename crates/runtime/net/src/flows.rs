@@ -13,7 +13,6 @@ use crate::conntrack::{CtEntry, TableFill, ct_dump_request, parse_ct_entry};
 use crate::error::Result;
 use crate::exchange::{DELETES_JOINED, NetlinkQuery};
 use crate::hub::{HUB_TABLE, REFUSED_DATAGRAMS, REFUSED_TAPS, REFUSED_TCP};
-use crate::marks::DIRECT_ROUTE;
 use crate::nft::model::TableRef;
 
 /// The entries a trim leaves every guest: the part of the table each slot has.
@@ -79,14 +78,14 @@ pub fn look_at_hub(query: &mut NetlinkQuery) -> Result<HubLook> {
 }
 
 /// The zone of the guest an entry may be taken from, where a trim may delete it. A TCP
-/// connection that is open carries bytes, and the guest's worker bounds how many there are; the
-/// hub bounds the trusted direct flows; an entry in no zone is no guest's.
+/// connection that is open carries bytes, and the guest's worker bounds how many there are; an
+/// entry in no zone is no guest's.
 fn may_go(entry: &CtEntry) -> Option<u16> {
     let zone = entry.zones.find(|_| true)?;
     let open = entry
         .tcp_state
         .is_some_and(|state| OPEN_STATES.contains(&state));
-    (!open && entry.mark & DIRECT_ROUTE == 0).then_some(zone)
+    (!open).then_some(zone)
 }
 
 /// What goes from each zone, and the level that stays, for `excess` entries to go from those
@@ -138,7 +137,7 @@ pub fn trim_hub(
 ) -> Result<Trimmed> {
     let mut held: HashMap<u16, u64> = HashMap::new();
     dumps.dump_each(
-        |sequence| ct_dump_request(None, None, sequence),
+        |sequence| ct_dump_request(None, sequence),
         parse_ct_entry,
         |entry| {
             if let Some(zone) = may_go(&entry) {
@@ -170,7 +169,7 @@ pub fn trim_hub(
     };
     if surplus.values().any(|left| *left > 0) {
         dumps.dump_each(
-            |sequence| ct_dump_request(None, None, sequence),
+            |sequence| ct_dump_request(None, sequence),
             parse_ct_entry,
             |entry| {
                 let Some(zone) = may_go(&entry) else {

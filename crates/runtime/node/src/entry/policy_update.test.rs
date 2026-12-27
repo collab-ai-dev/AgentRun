@@ -81,7 +81,6 @@ fn an_update_transfers_the_run_to_another_mark_under_the_new_digest() {
             PolicyStep::Prepare,
             PolicyStep::Commit,
             PolicyStep::Publish,
-            PolicyStep::Settle,
         ]
     );
     let after = only_open(&node, id);
@@ -99,7 +98,7 @@ fn an_update_transfers_the_run_to_another_mark_under_the_new_digest() {
         .update_network_policy(id, update(1, OTHER, asked))
         .unwrap();
     assert_eq!(again, view);
-    assert_eq!(node.network.steps.lock().len(), 5);
+    assert_eq!(node.network.steps.lock().len(), 4);
     // The same operation with another request is refused.
     let changed = Mutation {
         digest: agentrun_identity::SemanticDigest::of_bytes(b"another"),

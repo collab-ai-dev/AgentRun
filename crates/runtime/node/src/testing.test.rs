@@ -3243,7 +3243,7 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
                     .insert(sandbox, evidence(&transfer.next, transfer.revision, 'c'));
             }
             PolicyStep::Prepare => std::thread::sleep(*self.prepares_for.lock()),
-            PolicyStep::Publish | PolicyStep::Settle => {}
+            PolicyStep::Publish => {}
         }
         Ok(())
     }
