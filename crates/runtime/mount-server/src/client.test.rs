@@ -38,5 +38,11 @@ fn an_error_answer_is_an_error() {
         assert_eq!(error.fault(), fault);
         assert_eq!(error.status_code(), StatusCode::Internal(code));
     }
-    assert!(unexpected::<()>(&Response::Stopped { uploaded: 0 }).is_err());
+    assert!(
+        unexpected::<()>(&Response::Stopped {
+            uploaded: 0,
+            conflicts: 0
+        })
+        .is_err()
+    );
 }

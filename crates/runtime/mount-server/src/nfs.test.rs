@@ -11,7 +11,7 @@ async fn volume(s3: &FakeS3, dir: &std::path::Path, read_only: bool) -> Volume {
             endpoint: s3.endpoint(),
             region: None,
             product: None,
-            bucket: "b".into(),
+            bucket: "bkt".into(),
             prefix: String::new(),
         },
         Some(&Secret::new(s3.credential())),
@@ -20,11 +20,10 @@ async fn volume(s3: &FakeS3, dir: &std::path::Path, read_only: bool) -> Volume {
     Volume::open(
         store,
         VolumeSettings {
-            cache: dir.join("cache"),
             read_only,
-            cache_max_bytes: None,
             cookie: 77,
             fsid: 5,
+            ..VolumeSettings::new(dir.join("cache"), dir.join("lost"))
         },
     )
     .await
@@ -57,7 +56,7 @@ fn no_sattr(out: &mut XdrOut) {
 
 #[tokio::test]
 async fn the_root_mounts_and_a_file_is_made_written_read_and_listed() {
-    let s3 = FakeS3::start("b", "AKNFS");
+    let s3 = FakeS3::start("bkt", "AKNFS");
     s3.put("seed.txt", b"seed");
     let dir = tempfile::tempdir().unwrap();
     let volume = volume(&s3, dir.path(), false).await;
@@ -90,7 +89,9 @@ async fn the_root_mounts_and_a_file_is_made_written_read_and_listed() {
     let body = ask(&volume, NFS_PROGRAM, 7, &write.into_bytes()).await;
     let mut x = Xdr::new(&body);
     assert_eq!(x.u32(), Some(0));
-    assert_eq!(x.bool(), Some(false));
+    // The size and the times it had before.
+    assert_eq!((x.bool(), x.u64()), (Some(true), Some(0)));
+    x.fixed(16).unwrap();
     assert_eq!(x.bool(), Some(true));
     x.fixed(84).unwrap();
     assert_eq!((x.u32(), x.u32()), (Some(5), Some(2)));
@@ -128,7 +129,7 @@ async fn the_root_mounts_and_a_file_is_made_written_read_and_listed() {
         x.opaque(64).unwrap();
     }
     assert_eq!(x.bool(), Some(true), "the listing ended");
-    assert_eq!(names, [".", "..", "hello.txt", "seed.txt"]);
+    assert_eq!(names, [".", "..", "seed.txt", "hello.txt"]);
 
     // LOOKUP of a missing name, and a stale handle.
     let mut lookup = handle_args(&root);
@@ -154,7 +155,7 @@ async fn the_root_mounts_and_a_file_is_made_written_read_and_listed() {
 
 #[tokio::test]
 async fn another_program_or_version_is_refused_by_rpc() {
-    let s3 = FakeS3::start("b", "AKNFS2");
+    let s3 = FakeS3::start("bkt", "AKNFS2");
     let dir = tempfile::tempdir().unwrap();
     let volume = volume(&s3, dir.path(), true).await;
     let record = call(3, 100_021, 4, 0, 0, 0, &[]);
@@ -168,4 +169,70 @@ async fn another_program_or_version_is_refused_by_rpc() {
     write.u64(0).u32(1).u32(2).opaque(b"x");
     let body = ask(&volume, NFS_PROGRAM, 7, &write.into_bytes()).await;
     assert_eq!(Xdr::new(&body).u32(), Some(Status::Rofs as u32));
+}
+
+/// A client goes on with a listing only where it began: another server numbers its entries anew.
+#[tokio::test]
+async fn a_listing_goes_on_with_its_own_servers_cookies_only() {
+    const READDIR: u32 = 16;
+    let s3 = FakeS3::start("bkt", "AKNFS");
+    for i in 0..40 {
+        s3.put(&format!("{i:02}"), b"x");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let volume = volume(&s3, dir.path(), false).await;
+    let root = volume.handle(crate::volume::ROOT);
+    let page = |cookie: u64, verifier: [u8; 8]| {
+        let mut list = handle_args(&root);
+        list.u64(cookie).fixed(&verifier).u32(512);
+        let args = list.into_bytes();
+        let volume = &volume;
+        async move { ask(volume, NFS_PROGRAM, READDIR, &args).await }
+    };
+    let (mut cookie, mut verifier, mut names) = (0, [0; 8], Vec::new());
+    loop {
+        let body = page(cookie, verifier).await;
+        assert!(body.len() <= 512);
+        let mut x = Xdr::new(&body);
+        assert_eq!((x.u32(), x.bool()), (Some(0), Some(true)));
+        x.fixed(84).unwrap();
+        verifier = x.fixed(8).unwrap().try_into().unwrap();
+        while x.bool() == Some(true) {
+            x.u64().unwrap();
+            names.push(x.string(255).unwrap().to_owned());
+            cookie = x.u64().unwrap();
+        }
+        if x.bool() == Some(true) {
+            break;
+        }
+    }
+    assert_eq!(names.len(), 42);
+    assert_eq!(verifier, 77u64.to_be_bytes());
+    let body = page(cookie, 78u64.to_be_bytes()).await;
+    assert_eq!(Xdr::new(&body).u32(), Some(Status::BadCookie as u32));
+}
+
+#[tokio::test]
+async fn a_change_is_refused_where_the_guard_names_another_time() {
+    let s3 = FakeS3::start("bkt", "AKNFS");
+    s3.put("f", b"12345");
+    let dir = tempfile::tempdir().unwrap();
+    let volume = volume(&s3, dir.path(), false).await;
+    let id = volume.lookup(crate::volume::ROOT, "f").unwrap();
+    let seen = volume.attributes(id).unwrap().ctime;
+    let cut = |nanos: u32| {
+        let mut args = handle_args(&volume.handle(id));
+        args.bool(false).bool(false).bool(false);
+        args.bool(true).u64(1).u32(0).u32(0);
+        args.bool(true).u32(seen.seconds).u32(nanos);
+        let args = args.into_bytes();
+        let volume = &volume;
+        async move { ask(volume, NFS_PROGRAM, 2, &args).await }
+    };
+    let body = cut(seen.nanos ^ 1).await;
+    assert_eq!(Xdr::new(&body).u32(), Some(Status::NotSync as u32));
+    assert_eq!(volume.attributes(id).unwrap().size, 5);
+    let body = cut(seen.nanos).await;
+    assert_eq!(Xdr::new(&body).u32(), Some(0));
+    assert_eq!(volume.attributes(id).unwrap().size, 1);
 }

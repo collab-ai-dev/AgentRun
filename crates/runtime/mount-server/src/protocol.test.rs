@@ -74,11 +74,15 @@ fn states_and_answers_read_back() {
         Response::Started {
             port: 30_000,
             adopted: true,
+            set_aside: false,
         },
         Response::Status(SessionState::Running { port: 1 }),
         Response::Status(SessionState::Stopped { pending: 2 }),
         Response::Status(SessionState::Absent),
-        Response::Stopped { uploaded: 3 },
+        Response::Stopped {
+            uploaded: 3,
+            conflicts: 1,
+        },
         Response::Owes { changes: 4 },
         Response::Error {
             message: "no".into(),

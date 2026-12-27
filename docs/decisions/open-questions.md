@@ -171,7 +171,7 @@ The rate of a guest's new flows was without a limit too. **Settled again on 2026
 
 ### Live mount provider
 
-No production live mount provider exists; the verification provider holds every credential in one process with no fence. A take picks a node with stock without reading its mount room.
+No production live mount provider exists; the verification provider holds every credential of the node in one process. A take picks a node with stock without reading its mount room.
 **Settled**: sandbox-lab's scope: the verification provider for drills and CSI providers for production; a take reads no mount room.
 
 ### macOS cold create

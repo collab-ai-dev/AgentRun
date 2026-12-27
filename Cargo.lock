@@ -1130,7 +1130,10 @@ version = "0.1.0"
 dependencies = [
  "agentrun-error",
  "agentrun-origin",
+ "ahash",
  "bytes",
+ "futures-util",
+ "jiff",
  "parking_lot",
  "proptest",
  "rustix",

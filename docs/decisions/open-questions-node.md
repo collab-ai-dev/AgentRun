@@ -508,7 +508,7 @@ map onto a store or what the credential file holds. **Reading taken**: the volum
 (`<subpath>/`); `product = "aws"` addresses the bucket by virtual host, any other by path; an absent region signs `us-east-1`. The
 credential file is `key=value` (or `key: value`) lines naming `access_key_id` and `secret_access_key` (an `aws_` prefix taken too); a
 mount with no credential is refused at its start. A server lists its prefix once at its start and every 30 s after, taking in what
-other writers changed (a key that appeared or went, a file of another size or time, its cached bytes dropped) and never touching what
+other writers changed (a key that appeared or went, a file with another entity tag, its cached bytes dropped) and never touching what
 it owes the store; a directory is a marker object (`dir/`) or implied by the keys under it, and an implied one that loses its last entry
 is given a marker so it stays. The store keeps no mode or owner: a file is 0666 and a directory 0777, owned by root, until a `SETATTR`
 changes them for the server's life; links, symlinks and devices are refused (`NFS3ERR_NOTSUPP`), and a rename uploads each file under
@@ -517,13 +517,15 @@ its new key and deletes the old one, since the store has no rename.
 ### When a live mount's writes reach the store
 
 "A write reaches the server before the guest is answered" and "each uploads what it holds and stops" leave open when a write reaches the
-store while the server runs. **Reading taken**: a `WRITE` answers `FILE_SYNC` once the bytes are in the session's cache (a whole-file
-cache under the daemon's directory, never synced: the verification provider promises nothing past its process); a file is uploaded
-once quiet for 2 s, at once past the cache bound, and every owed file, delete and marker at the stop, which answers only once the store
-has them all. A stop whose upload fails keeps the server unserving with its volume and credential in memory, so the plane's next release
+store while the server runs. **Reading taken**: a `WRITE` answers `FILE_SYNC` once the bytes are in the session's cache and its journal
+says that the store is owed them (a whole-file cache under the daemon's directory, never synced: a write outlives the daemon at once
+and the host only once it is in the store, and a cache of an earlier boot is set aside, never sent); a file is uploaded
+once quiet for 2 s or 60 s after its first write, and every owed file, delete and marker at the stop, which answers only once the store
+has them all. An upload names the version it replaces: where another writer stored one meanwhile, that stays and this one is stored
+beside it. A stop whose upload fails keeps the server unserving with its volume and credential in memory, so the plane's next release
 sends it again; a daemon that dies leaves the cache's journal, which the session's next start (the reconciliation's reacquire, or a
 resume's acquire, both of which carry the credential) adopts and uploads. Clean files leave the cache least recently used first past
-`cache_max_bytes`; an owed file, and the file a read is serving, never does.
+`cache_max_bytes`; an owed file, and the file a call works on, never does: where only those are left, a write waits.
 
 ### The guest's unmounts around a capture
 

@@ -272,7 +272,7 @@ of every checkpoint.
 | Take | Before it moves stock, the node admits the create's live mounts and checks each provider's room (`no_warm` without room); after the move it takes the count, acquires the servers, opens the admission with their forwards, has the guest mount them, and commits; a failure destroys the stock |
 | Provider | An `exclusive` mount's session names its holder, so two sandboxes never share its server. A `read_only` or `shared_write` volume is served once per node to every sandbox that names it |
 | Credential | `secret_ref` names `credentials_dir/<tenant>/<ref>`: a plain file of the node's user with no group or world bits, passed in the call that starts the server over a control socket only the node's account reaches. No command line, environment, copy, log or guest holds it; an error answer is scrubbed of every credential value. The endpoint is the operator's, never the tenant's |
-| Server | A verification provider serves drills against an S3-compatible store: one daemon under `<system_dir>/mount-server` serves every live mount of the node, one NFS server per session on a loopback port, with a cache of at most `cache_max_bytes` per server. A file is at most 10,000 upload parts of 16 MiB: a write or truncate past that answers `NFS3ERR_FBIG`, since the store would never take it and its write-back would hold up every other file's. Manifests let a restart adopt both. **It is not a production provider**: it holds every credential, runs in the node's cgroup and has no fence |
+| Server | A verification provider serves drills against an S3-compatible store: one daemon under `<system_dir>/mount-server` serves every live mount of the node, one NFS server per session on a loopback port, with a cache of its own ([the mount server](#the-mount-server)). Manifests let a restart adopt both. **It is not a production provider**: it holds every credential and runs in the node's cgroup |
 | Limit | At most `max_mounts` live mounts per provider. A sandbox holds its count from admission to its end, paused or running, so its resume here finds room. At its end each place comes back once the mount's server is released, or at once where another sandbox holds the session; until then the session's row says that it keeps the place, so a restart counts it too. A create past a limit is refused `capacity_unavailable` naming the provider, which placement remembers |
 | Transport | The guest reaches its `i`-th mount's server, in name order, at its gateway's port `2049 + i`; the egress worker forwards it ([node/network/egress-workers.md](network/egress-workers.md#forwards)). The agent tries a mount once, so the node asks it for a live mount or a toolkit only when the worker has answered that it serves the run's admission: at a create, a take, a resume, and after a capture the guest runs on from. The wait lasts at most 10 s. A worker that refuses, or a node with no place in a worker, ends it at once; a worker that starts again is stated the admission again, and the wait goes on. A program of the guest that connects by itself may still come too early |
 | Guest | After readiness and scratch disks, the agent mounts an empty read-only `tmpfs` where none is, then the export over it: `vers=3`, `hard`, `nolock`, `noacl`, `nosharecache`, `nodev`, `nosuid`, synchronous (and read-only for a `read_only` mount). Uncached: `noac`, `lookupcache=none`. Cached: `acregmin=3,acregmax=60,acdirmin=30,acdirmax=60`, every lookup cached, `nocto`, so it may see another writer's change up to 60 s late. A cached mount that names `cache_secs` *s* (1 to 3,600) keeps an attribute up to *s*: `acregmin=min(3,s),acregmax=s,acdirmin=min(30,s),acdirmax=s`; one that names `cache_lookups: positive` caches only the names that exist (`lookupcache=positive`), so it asks the server again for a name that was not there. The node sends a bound only where the declaration names one, so an agent that knows none still mounts a mount that names none. The agent mounts as the request says, and refuses a bound of an uncached mount; which mount is cached is the node's rule |
@@ -311,6 +311,27 @@ generation.
 The control plane places a restore with mounts only on a node that serves each provider, not withdrawn, with room.
 The resumed guest sees the volume as it is at the resume: **its data does not roll back with the checkpoint.**
 
+## The mount server
+
+A session's server shows one bucket, or one prefix of it, as a tree. It lists the prefix once at its start, reads a
+file whole into its cache on the first use, and writes back.
+
+| Question | Answer |
+|---|---|
+| When is a write safe? | A write the guest was answered outlives the daemon at once: its bytes are in a cache file, and the session's journal says that the store is owed them. It outlives the host once the store holds it: a file is sent 2 s after its last write, at most 60 s after its first, and everything at a pause, a move or the sandbox's end |
+| What after a crash of the daemon? | The next start of the session takes the cache up where its journal says, in the same order |
+| What after a crash of the host? | No cache of an earlier boot is trusted, nor one whose journal does not read: nothing was synced to the disk, so what it holds may be anything. A cache that owed its store something is moved to `lost/` for 7 days, and the log names it. The guest that wrote it is gone too |
+| What does the store hold in between? | Never less than before. A renamed file's old object is deleted once the new one is stored; a file that takes the name of another waits until that one is stored under its new name |
+| Who else may write the volume? | Anyone. Each upload and each delete names the version it replaces, by the store's entity tag. Where the store holds another version by then, **the store's version stays** and this server's is stored beside it as `<name>.conflict-<session>`; the program that writes on goes on in its own file. This is also the fence for a server that stops late, after a move. A store without conditional writes answers 501 once, and is written without them |
+| When is another writer's change seen? | The prefix is listed again every 30 s; a read of a file that is not cached asks the store: a read answers one version of a file, never parts of two |
+| What does a full cache do? | Files the store has leave it, the longest unused first. Where only files the store lacks are left, or the disk has less than a twentieth free (10 GiB at most), a write waits up to 3 s and is then answered `NFS3ERR_JUKEBOX`, which the guest's kernel sends again: the program waits and does not fail. After 5 minutes of a full disk it fails with `ENOSPC` |
+| What if the store refuses a change? | It is tried again after 5 s doubling to 5 minutes, and holds up no other file. A new start of the session, or its release, brings the credential as the tenant's file holds it then |
+| Which names are refused? | A key over 1,023 bytes, and at the listing every key that is no path (`a//b`, `a/../b`), which the log counts. A file is at most 10,000 upload parts of 16 MiB: a write past that answers `NFS3ERR_FBIG` |
+
+The server answers the guest's kernel and trusts it: `ACCESS` alone reads modes. A call that changes a name is answered
+once: a client that sends it again after a broken connection gets the first answer. At most 16 uploads run at once for
+all servers of the node.
+
 ## Teardown
 
 1. Move each attachment to `releasing`; delete each per-sandbox file the row lists; delete the row.
@@ -336,7 +357,8 @@ The acquire of a session that is `releasing` settles that release first, in the 
 
 A server that ended with changes its store lacks (its daemon was killed) needs the session's credential to send them,
 which only a start has: the release starts the session again, whose server takes the changes up from the node's disk,
-and stops it once more.
+and stops it once more. The same where the store refused the credential the server began with, since that one may have
+ended while the volume was mounted.
 
 | What the release meets | The session |
 |---|---|
@@ -411,7 +433,7 @@ charge and no server, and answers so ([contracts/placement.md](../contracts/plac
 |---|---|
 | `vmm.virtiofsd` | The virtiofsd binary; absent, no exporter, and a host directory fails closed |
 | `mounts.credentials_dir` | One subdirectory per tenant; absent, a mount naming a `secret_ref` is refused |
-| `mounts.providers.<name>` | One live mount provider: `kind = "s3"`, `max_mounts`, the server binary, `endpoint`, `region`, `product`, `cache_max_bytes` |
+| `mounts.providers.<name>` | One live mount provider: `kind = "s3"`, `max_mounts`, the server binary, `endpoint`, `region`, `product`, and `cache_max_bytes`, the bound on one server's cache (10 GiB where unset) |
 
 ## Open work
 
@@ -419,6 +441,6 @@ charge and no server, and answers so ([contracts/placement.md](../contracts/plac
 |---|---|
 | A Firecracker guest has no live shared directory | Excluded, needs approval ([product/capabilities.md](../product/capabilities.md#excluded)) |
 | No mount reads an external storage product through the product's own daemon | Excluded, needs approval |
-| No production live mount provider: the verification server holds every credential and has no fence, so an upload of a server that stops can land after a later run's write | [decisions/open-questions.md](../decisions/open-questions.md#live-mount-provider) |
+| No production live mount provider: the verification server holds every credential of the node in one process | [decisions/open-questions.md](../decisions/open-questions.md#live-mount-provider) |
 | A take picks a node with stock without reading its mount room (`no_warm`, then placement) | The same |
 | No guest mount for data block or pmem devices other than scratch disks | Excluded, needs approval |

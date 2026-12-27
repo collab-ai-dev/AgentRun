@@ -5,8 +5,11 @@
 //! A `WRITE` answers `FILE_SYNC` once the bytes are in the session's cache, and `COMMIT` has
 //! nothing left to do: the server holds every write it answered. The write verifier is the
 //! server's cookie, so a client of a restarted server sends again what it did not see committed.
-//! Weak cache consistency data carries no attributes from before an operation, so a client
-//! drops what it cached of a changed directory.
+//! Weak cache consistency data carries the attributes from before a node's last change, taken
+//! with that change, so a client keeps what it cached of a node that it alone changed.
+//!
+//! `ACCESS` alone checks a mode: the guest's kernel holds its own users to it, and the server
+//! trusts the one guest that reaches it.
 
 use crate::rpc::{Accept, CallRefusal, Xdr, XdrOut, accepted, denied, parse_call};
 use crate::store::MAX_FILE_BYTES;
@@ -31,6 +34,9 @@ pub const NOBODY: u32 = 65_534;
 
 const FILE_SYNC: u32 = 2;
 
+/// The bytes of a listing's entry with a name of one letter.
+const SHORTEST_ENTRY: usize = 28;
+
 /// Answers one call record with its reply record; `None` where no reply can name it.
 pub async fn dispatch(volume: &Volume, record: &[u8]) -> Option<Vec<u8>> {
     let call = match parse_call(record) {
@@ -50,6 +56,7 @@ pub async fn dispatch(volume: &Volume, record: &[u8]) -> Option<Vec<u8>> {
             gid: auth.gid,
         },
     );
+    let groups = call.auth.as_ref().map_or(&[][..], |auth| &auth.groups);
     let program = match call.program {
         MOUNT_PROGRAM | NFS_PROGRAM => call.program,
         _ => return Some(accepted(call.xid, Accept::ProgramUnavailable, &[])),
@@ -61,7 +68,7 @@ pub async fn dispatch(volume: &Volume, record: &[u8]) -> Option<Vec<u8>> {
     let body = if program == MOUNT_PROGRAM {
         mount(volume, call.procedure, &mut arguments)
     } else {
-        nfs(volume, call.procedure, &mut arguments, caller).await
+        nfs(volume, call.procedure, &mut arguments, caller, groups).await
     };
     Some(match body {
         Ok(body) => accepted(call.xid, Accept::Success, &body),
@@ -147,9 +154,30 @@ fn post_op(out: &mut XdrOut, volume: &Volume, id: Option<u64>) {
     }
 }
 
-fn wcc(out: &mut XdrOut, volume: &Volume, id: Option<u64>) {
+/// What an operation that failed says of a node it did not change.
+fn unchanged(out: &mut XdrOut, volume: &Volume, id: Option<u64>) {
     out.bool(false);
     post_op(out, volume, id);
+}
+
+/// What an operation that changed a node says of it.
+fn changed(out: &mut XdrOut, volume: &Volume, id: u64) {
+    let Ok((before, attributes)) = volume.change_of(id) else {
+        out.bool(false).bool(false);
+        return;
+    };
+    match before {
+        Some(before) => {
+            out.bool(true).u64(before.size);
+            time(out, before.mtime);
+            time(out, before.ctime);
+        }
+        None => {
+            out.bool(false);
+        }
+    }
+    out.bool(true);
+    fattr(out, volume, &attributes);
 }
 
 fn post_op_fh(out: &mut XdrOut, volume: &Volume, id: u64) {
@@ -249,6 +277,7 @@ async fn nfs(
     procedure: u32,
     arguments: &mut Xdr<'_>,
     caller: Caller,
+    groups: &[u32],
 ) -> Result<Vec<u8>, Accept> {
     let mut a = Args(arguments);
     if procedure == 0 {
@@ -282,19 +311,14 @@ async fn nfs(
             };
             let id = match node {
                 Ok(id) => id,
-                Err(status) => return Ok(failed(status, |o| wcc(o, volume, None))),
+                Err(status) => return Ok(failed(status, |o| unchanged(o, volume, None))),
             };
-            if let Some(ctime) = guard
-                && volume.attributes(id).map(|a| a.ctime) != Ok(ctime)
-            {
-                return Ok(failed(Status::NotSync, |o| wcc(o, volume, Some(id))));
-            }
-            match volume.set_attributes(id, set).await {
+            match volume.set_attributes(id, set, guard).await {
                 Ok(_) => {
                     out.u32(0);
-                    wcc(&mut out, volume, Some(id));
+                    changed(&mut out, volume, id);
                 }
-                Err(status) => return Ok(failed(status, |o| wcc(o, volume, Some(id)))),
+                Err(status) => return Ok(failed(status, |o| unchanged(o, volume, Some(id)))),
             }
         }
         // LOOKUP
@@ -316,7 +340,11 @@ async fn nfs(
         // ACCESS
         4 => {
             let wanted = a.u32()?;
-            match node.and_then(|id| volume.access(id, caller, wanted).map(|bits| (id, bits))) {
+            match node.and_then(|id| {
+                volume
+                    .access(id, caller, groups, wanted)
+                    .map(|bits| (id, bits))
+            }) {
                 Ok((id, bits)) => {
                     out.u32(0);
                     post_op(&mut out, volume, Some(id));
@@ -359,15 +387,15 @@ async fn nfs(
             }
             let id = match node {
                 Ok(id) => id,
-                Err(status) => return Ok(failed(status, |o| wcc(o, volume, None))),
+                Err(status) => return Ok(failed(status, |o| unchanged(o, volume, None))),
             };
             match volume.write(id, offset, data).await {
                 Ok(_) => {
                     out.u32(0);
-                    wcc(&mut out, volume, Some(id));
+                    changed(&mut out, volume, id);
                     out.u32(count).u32(FILE_SYNC).fixed(&volume.verifier());
                 }
-                Err(status) => return Ok(failed(status, |o| wcc(o, volume, Some(id)))),
+                Err(status) => return Ok(failed(status, |o| unchanged(o, volume, Some(id)))),
             }
         }
         // CREATE, MKDIR
@@ -390,7 +418,7 @@ async fn nfs(
             };
             let dir = match node {
                 Ok(id) => id,
-                Err(status) => return Ok(failed(status, |o| wcc(o, volume, None))),
+                Err(status) => return Ok(failed(status, |o| unchanged(o, volume, None))),
             };
             let made = match (name, how) {
                 (Err(status), _) => Err(status),
@@ -402,21 +430,21 @@ async fn nfs(
                     out.u32(0);
                     post_op_fh(&mut out, volume, id);
                     post_op(&mut out, volume, Some(id));
-                    wcc(&mut out, volume, Some(dir));
+                    changed(&mut out, volume, dir);
                 }
-                Err(status) => return Ok(failed(status, |o| wcc(o, volume, Some(dir)))),
+                Err(status) => return Ok(failed(status, |o| unchanged(o, volume, Some(dir)))),
             }
         }
         // SYMLINK, MKNOD: the store keeps neither.
         10 | 11 => {
-            return Ok(failed(Status::NotSupp, |o| wcc(o, volume, node.ok())));
+            return Ok(failed(Status::NotSupp, |o| unchanged(o, volume, node.ok())));
         }
         // REMOVE, RMDIR
         12 | 13 => {
             let name = a.name()?;
             let dir = match node {
                 Ok(id) => id,
-                Err(status) => return Ok(failed(status, |o| wcc(o, volume, None))),
+                Err(status) => return Ok(failed(status, |o| unchanged(o, volume, None))),
             };
             let removed = name.and_then(|name| {
                 if procedure == 12 {
@@ -428,9 +456,9 @@ async fn nfs(
             match removed {
                 Ok(()) => {
                     out.u32(0);
-                    wcc(&mut out, volume, Some(dir));
+                    changed(&mut out, volume, dir);
                 }
-                Err(status) => return Ok(failed(status, |o| wcc(o, volume, Some(dir)))),
+                Err(status) => return Ok(failed(status, |o| unchanged(o, volume, Some(dir)))),
             }
         }
         // RENAME
@@ -443,8 +471,8 @@ async fn nfs(
                 (Ok(f), Ok(t)) => (f, t),
                 (Err(status), _) | (_, Err(status)) => {
                     return Ok(failed(status, |o| {
-                        wcc(o, volume, None);
-                        wcc(o, volume, None);
+                        unchanged(o, volume, None);
+                        unchanged(o, volume, None);
                     }));
                 }
             };
@@ -452,36 +480,47 @@ async fn nfs(
                 (Ok(from), Ok(to)) => volume.rename(from_dir, from, to_dir, to).await,
                 (Err(status), _) | (_, Err(status)) => Err(status),
             };
-            let status = renamed.err().map_or(0, |s| s as u32);
-            out.u32(status);
-            wcc(&mut out, volume, Some(from_dir));
-            wcc(&mut out, volume, Some(to_dir));
+            if let Err(status) = renamed {
+                return Ok(failed(status, |o| {
+                    unchanged(o, volume, Some(from_dir));
+                    unchanged(o, volume, Some(to_dir));
+                }));
+            }
+            out.u32(0);
+            changed(&mut out, volume, from_dir);
+            changed(&mut out, volume, to_dir);
         }
         // LINK
         15 => {
             return Ok(failed(Status::NotSupp, |o| {
                 post_op(o, volume, node.ok());
-                wcc(o, volume, None);
+                unchanged(o, volume, None);
             }));
         }
         // READDIR, READDIRPLUS
         16 | 17 => {
             let cookie = a.u64()?;
-            let _verifier = a.fixed8()?;
+            let verifier = a.fixed8()?;
             let count = a.u32()?;
             let max = if procedure == 17 { a.u32()? } else { count };
             let dir = match node {
                 Ok(id) => id,
                 Err(status) => return Ok(failed(status, |o| post_op(o, volume, None))),
             };
-            let (entries, eof) = match volume.read_dir(dir, cookie, usize::MAX) {
+            // A cookie of another server's listing names no place in this one's.
+            if cookie != 0 && verifier != volume.verifier() {
+                return Ok(failed(Status::BadCookie, |o| post_op(o, volume, Some(dir))));
+            }
+            // No more entries than the shortest names would fill the page with.
+            let page = max.min(MAX_IO) as usize;
+            let (entries, eof) = match volume.read_dir(dir, cookie, page / SHORTEST_ENTRY + 1) {
                 Ok(listed) => listed,
                 Err(status) => return Ok(failed(status, |o| post_op(o, volume, Some(dir)))),
             };
             out.u32(0);
             post_op(&mut out, volume, Some(dir));
-            out.fixed(&[0u8; 8]);
-            let budget = (max as usize).saturating_sub(out.len() + 8);
+            out.fixed(&volume.verifier());
+            let budget = page.saturating_sub(out.len() + 8);
             let mut used = 0usize;
             let mut complete = eof;
             let mut any = false;
@@ -564,10 +603,10 @@ async fn nfs(
             let _count = a.u32()?;
             let id = match node {
                 Ok(id) => id,
-                Err(status) => return Ok(failed(status, |o| wcc(o, volume, None))),
+                Err(status) => return Ok(failed(status, |o| unchanged(o, volume, None))),
             };
             out.u32(0);
-            wcc(&mut out, volume, Some(id));
+            unchanged(&mut out, volume, Some(id));
             out.fixed(&volume.verifier());
         }
         _ => return Err(Accept::ProcedureUnavailable),

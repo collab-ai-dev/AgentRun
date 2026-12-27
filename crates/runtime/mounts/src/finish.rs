@@ -204,7 +204,8 @@ impl MountPlane {
     /// `releasing` until then, so what a crash or a failure interrupts is taken up from the top.
     ///
     /// A server that ended with changes its store lacks is started again with the session's
-    /// credential, which takes them up, and released once more. Where the credential is gone or
+    /// credential, which takes them up, and released once more; so is one whose store refused the
+    /// credential it began with, for that one may have ended. Where the credential is gone or
     /// the store refuses it, the session is quarantined with the reason: the changes are on this
     /// node's disk alone, and an operator has to give the credential back.
     ///
@@ -222,10 +223,25 @@ impl MountPlane {
         if session.phase != SessionPhase::Releasing || releasing != *session {
             self.swap_session(session.phase, &releasing)?;
         }
-        if let Release::Owes { changes } = self.release_once(&releasing, provider, deadline)? {
-            tracing::info!(session = %session.id, changes,
-                "a mount session's server ended owing its store; it is started again to send them");
-            self.adopt_and_release(&releasing, provider, deadline, changes)?;
+        match self.release_once(&releasing, provider, deadline) {
+            Ok(Release::Done) => {}
+            Ok(Release::Owes { changes }) => {
+                tracing::info!(session = %session.id, changes,
+                    "a mount session's server ended owing its store; it is started again to send them");
+                let owed = format!("{changes} changes");
+                self.adopt_and_release(&releasing, provider, deadline, &owed)?;
+            }
+            Err(
+                error @ MountError::Provider {
+                    fault: ProviderFault::Request,
+                    ..
+                },
+            ) => {
+                tracing::warn!(session = %session.id, %error,
+                    "a mount session's store refuses what it is owed; the credential is read again");
+                self.adopt_and_release(&releasing, provider, deadline, "changes")?;
+            }
+            Err(error) => return Err(error),
         }
         self.delete_session(&session.id, SessionPhase::Releasing)?;
         self.room.settled(&session.id);
@@ -243,16 +259,17 @@ impl MountPlane {
             .map_err(|error| provider_error(&session.identity, "release", &error, None))
     }
 
-    /// Starts the server of a session that owes its store `changes`, and releases it again.
+    /// Starts the server of a session that has its store `owed` with the credential as it is now,
+    /// and releases it again.
     fn adopt_and_release(
         &self,
         session: &SessionRecord,
         provider: &dyn Provider,
         deadline: Instant,
-        changes: u64,
+        owed: &str,
     ) -> Result<()> {
         let quarantine = |why: &MountError| {
-            let reason = format!("its store lacks {changes} changes, which this node keeps: {why}");
+            let reason = format!("its store lacks {owed}, which this node keeps: {why}");
             self.swap_session(
                 SessionPhase::Releasing,
                 &session.quarantined(reason.clone()),

@@ -46,23 +46,6 @@ fn a_manifest_names_no_credential() {
 }
 
 #[test]
-fn a_journal_counts_what_it_owes() {
-    let mut journal = Journal::default();
-    assert!(journal.is_empty());
-    journal.uploads.insert("a".into(), 1);
-    journal.deletes.insert("b".into());
-    journal.markers.insert("c/".into());
-    assert_eq!(journal.pending(), 3);
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(Journal::FILE);
-    write_json(&path, &journal).unwrap();
-    assert_eq!(read_json::<Journal>(&path).unwrap(), Some(journal));
-    remove_file(&path).unwrap();
-    remove_file(&path).unwrap();
-    assert_eq!(read_json::<Journal>(&path).unwrap(), None);
-}
-
-#[test]
 #[cfg(target_os = "linux")] // Only Linux has `/proc/<pid>/stat`.
 fn a_live_process_has_a_start_time() {
     assert!(process_start_time(std::process::id()) > 0);

@@ -188,6 +188,8 @@ pub(crate) struct FakeLive {
     pub(crate) fail_release: Mutex<bool>,
     /// The sessions whose release alone fails.
     pub(crate) fail_release_of: Mutex<Vec<MountSessionId>>,
+    /// The credential whose servers cannot send what they owe: the store refuses it.
+    pub(crate) ended_credential: Mutex<Option<Vec<u8>>>,
     /// Each acquire fails, and says that the request is at fault.
     pub(crate) refuse_credential: Mutex<bool>,
     /// What each session's store lacks where no server runs: a release answers it, and an
@@ -211,6 +213,7 @@ impl Default for FakeLive {
             probe_delay: Mutex::new(None),
             fail_release: Mutex::new(false),
             fail_release_of: Mutex::new(Vec::new()),
+            ended_credential: Mutex::new(None),
             refuse_credential: Mutex::new(false),
             owes: Mutex::new(Map::new()),
             release_calls: AtomicUsize::new(0),
@@ -303,7 +306,15 @@ impl Provider for FakeLive {
     ) -> std::result::Result<Release, BoxError> {
         self.release_calls.fetch_add(1, Ordering::SeqCst);
         if *self.fail_release.lock() || self.fail_release_of.lock().contains(&session.id) {
-            return Err(fake_error("the upload failed".to_string()));
+            let failed = crate::error::EndpointSnafu {
+                endpoint: "the store",
+                reason: "the upload failed",
+            };
+            return Err(BoxError::new(failed.build()));
+        }
+        let ended = self.ended_credential.lock();
+        if ended.is_some() && ended.as_ref() == self.credentials.lock().last() {
+            return Err(fake_error("the store refuses the credential".to_string()));
         }
         if let Some(changes) = self.owes.lock().get(&session.id) {
             return Ok(Release::Owes { changes: *changes });

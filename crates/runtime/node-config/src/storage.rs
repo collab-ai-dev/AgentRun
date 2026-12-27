@@ -48,7 +48,8 @@ pub struct MountProvider {
     pub region: Option<String>,
     /// The store's product.
     pub product: Option<String>,
-    /// The server's cache, in bytes.
+    /// The bound on the cache of one mount's server, in bytes; 10 GiB where unset. Files that
+    /// the store lacks count too: past the bound, writes wait for the store.
     pub cache_max_bytes: Option<u64>,
 }
 

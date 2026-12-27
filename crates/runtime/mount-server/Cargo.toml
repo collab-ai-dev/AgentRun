@@ -12,9 +12,12 @@ publish.workspace = true
 test-support = []
 
 [dependencies]
+ahash.workspace = true
 agentrun-error.workspace = true
 agentrun-origin.workspace = true
 bytes.workspace = true
+futures-util.workspace = true
+jiff.workspace = true
 parking_lot.workspace = true
 rustix = { workspace = true, features = ["fs", "net", "process"] }
 serde.workspace = true

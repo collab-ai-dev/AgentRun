@@ -213,8 +213,18 @@ impl Client {
     pub fn start(&self, start: StartSession, bound: Duration) -> Result<(u16, bool)> {
         let deadline = Instant::now() + bound;
         self.ensure_by(deadline)?;
+        let session = start.session.clone();
         match self.call(&Request::Start(start), until(deadline))? {
-            Response::Started { port, adopted } if port != 0 => Ok((port, adopted)),
+            Response::Started {
+                port,
+                adopted,
+                set_aside,
+            } if port != 0 => {
+                if set_aside {
+                    tracing::error!(%session, "a live mount's cache could not be trusted and is set aside: what it owed the store is not sent");
+                }
+                Ok((port, adopted))
+            }
             other => unexpected(&other),
         }
     }
@@ -270,7 +280,15 @@ impl Client {
             }
         };
         match answer {
-            Response::Stopped { uploaded } => Ok(Stopped::Sent(uploaded)),
+            Response::Stopped {
+                uploaded,
+                conflicts,
+            } => {
+                if conflicts > 0 {
+                    tracing::warn!(%session, conflicts, "another writer replaced files of a live mount while they were written here: both versions are stored");
+                }
+                Ok(Stopped::Sent(uploaded))
+            }
             Response::Owes { changes } => Ok(Stopped::Owes(changes)),
             other => unexpected(&other),
         }

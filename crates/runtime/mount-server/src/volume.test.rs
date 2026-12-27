@@ -1,7 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::sync::atomic::Ordering;
+
+use proptest::prelude::*;
+
 use super::*;
-use crate::fake_s3::FakeS3;
+use crate::fake_s3::{Failure, FakeS3};
+use crate::journal::FILE as JOURNAL;
 use crate::protocol::{Secret, StoreSpec};
 
 const ROOT_CALLER: Caller = Caller { uid: 0, gid: 0 };
@@ -33,19 +38,32 @@ impl Fixture {
         .unwrap()
     }
 
+    /// The settings of a server of `session`, with a cache of its own.
+    fn settings(&self, session: &str) -> VolumeSettings {
+        VolumeSettings {
+            boot: "boot-1".into(),
+            cookie: 1,
+            fsid: 9,
+            session: session.into(),
+            keep_free_bytes: Some(0),
+            uploads: Arc::new(Semaphore::new(16)),
+            ..VolumeSettings::new(self.dir.path().join(session), self.dir.path().join("lost"))
+        }
+    }
+
+    async fn open_as(&self, settings: VolumeSettings) -> (Volume, Inherited) {
+        Volume::open(self.store(), settings).await.unwrap()
+    }
+
     async fn open_with(&self, cookie: u64, max: Option<u64>, read_only: bool) -> (Volume, bool) {
-        Volume::open(
-            self.store(),
-            VolumeSettings {
-                cache: self.dir.path().join("cache"),
-                read_only,
-                cache_max_bytes: max,
-                cookie,
-                fsid: 9,
-            },
-        )
-        .await
-        .unwrap()
+        let settings = VolumeSettings {
+            read_only,
+            cache_max_bytes: max,
+            cookie,
+            ..self.settings("cache")
+        };
+        let (volume, inherited) = self.open_as(settings).await;
+        (volume, inherited.adopted)
     }
 
     async fn open(&self) -> Volume {
@@ -127,12 +145,11 @@ async fn a_write_is_held_then_uploaded_after_a_quiet_spell_or_at_the_stop() {
         flushed,
         Flushed {
             sent: 1,
-            owed: 0,
-            refused: false
+            ..Flushed::default()
         }
     );
     assert_eq!(f.s3.get("team/new.txt").unwrap(), b"hello world");
-    assert!(!f.dir.path().join("cache").join(Journal::FILE).exists());
+    assert!(!f.dir.path().join("cache").join(JOURNAL).exists());
 }
 
 #[tokio::test]
@@ -172,6 +189,7 @@ async fn a_truncate_and_attributes_change_the_file() {
                 uid: Some(5),
                 ..set()
             },
+            None,
         )
         .await
         .unwrap();
@@ -189,6 +207,7 @@ async fn a_truncate_and_attributes_change_the_file() {
                 size: Some(0),
                 ..set()
             },
+            None,
         )
         .await
         .unwrap();
@@ -208,7 +227,10 @@ async fn a_file_longer_than_the_store_takes_is_refused_and_holds_nothing_up() {
             size: Some(size),
             ..set()
         };
-        assert_eq!(volume.set_attributes(id, long).await, Err(Status::FBig));
+        assert_eq!(
+            volume.set_attributes(id, long, None).await,
+            Err(Status::FBig)
+        );
     }
     for offset in [MAX_FILE_BYTES - 1, u64::MAX - 1] {
         assert_eq!(volume.write(id, offset, b"xy").await, Err(Status::FBig));
@@ -369,8 +391,7 @@ async fn a_store_outage_leaves_the_writes_owed_until_it_answers() {
         volume.flush(true).await,
         Flushed {
             sent: 1,
-            owed: 0,
-            refused: false
+            ..Flushed::default()
         }
     );
     assert_eq!(f.s3.get("team/o.txt").unwrap(), b"during the outage");
@@ -394,7 +415,7 @@ async fn a_read_only_volume_refuses_every_write() {
         Err(Status::Rofs)
     );
     assert_eq!(volume.remove(ROOT, "r.txt"), Err(Status::Rofs));
-    assert_eq!(volume.access(id, ROOT_CALLER, 0x3f).unwrap() & 0x1c, 0);
+    assert_eq!(volume.access(id, ROOT_CALLER, &[], 0x3f).unwrap() & 0x1c, 0);
     assert_eq!(read_all(&volume, id).await, b"r");
 }
 
@@ -472,8 +493,8 @@ async fn a_refresh_takes_in_what_another_writer_changed_and_keeps_what_is_owed()
     // Another node's writer.
     f.s3.put("team/changed.txt", b"version two");
     f.s3.put("team/new/added.txt", b"added");
-    f.s3.objects.lock().remove("team/removed.txt");
-    f.s3.objects.lock().remove("team/dir/inner.txt");
+    f.s3.remove("team/removed.txt");
+    f.s3.remove("team/dir/inner.txt");
     assert!(volume.refresh().await.unwrap() >= 4);
     assert_eq!(read_all(&volume, changed).await, b"version two");
     let added = path(&volume, "new/added.txt").unwrap();
@@ -483,4 +504,836 @@ async fn a_refresh_takes_in_what_another_writer_changed_and_keeps_what_is_owed()
     // What this server owes the store stays.
     assert_eq!(read_all(&volume, mine).await, b"owed");
     assert_eq!(volume.owed(), 1);
+}
+
+/// Makes file `name` of `bytes` in the root.
+async fn make(volume: &Volume, name: &str, bytes: &[u8]) -> u64 {
+    let how = CreateHow::Unchecked(set());
+    let id = volume.create(ROOT, name, how, ROOT_CALLER).await.unwrap();
+    volume.write(id, 0, bytes).await.unwrap();
+    id
+}
+
+fn cut_to(size: u64) -> SetAttributes {
+    SetAttributes {
+        size: Some(size),
+        ..set()
+    }
+}
+
+/// The object under the old key is the one whole copy until the new key has one.
+#[tokio::test]
+async fn a_rename_stores_the_new_key_before_it_deletes_the_old() {
+    let f = Fixture::new();
+    f.s3.put("team/a", b"file");
+    for i in 0..30 {
+        f.s3.put(&format!("team/src/{i}"), format!("{i}").as_bytes());
+    }
+    let volume = f.open().await;
+    volume.rename(ROOT, "a", ROOT, "b").await.unwrap();
+    volume.rename(ROOT, "src", ROOT, "dst").await.unwrap();
+    f.s3.fail("PUT", "/b", 1, Failure::Refused(400, "Nope"));
+    f.s3.take_log();
+    assert_eq!(
+        volume.flush(true).await.owed,
+        2,
+        "the upload and its delete"
+    );
+    assert_eq!(f.s3.get("team/a").unwrap(), b"file", "no other copy yet");
+    volume.flush(true).await;
+    let log = f.s3.take_log();
+    let at = |line: String| log.iter().position(|l| *l == line).unwrap();
+    assert!(at("PUT team/b".into()) < at("DELETE team/a".into()));
+    for i in 0..30 {
+        let (put, delete) = (format!("PUT team/dst/{i}"), format!("DELETE team/src/{i}"));
+        assert!(at(put) < at(delete));
+        assert_eq!(
+            f.s3.get(&format!("team/dst/{i}")).unwrap(),
+            format!("{i}").as_bytes()
+        );
+    }
+    assert_eq!(f.s3.keys().len(), 31);
+}
+
+/// A log that is rotated: the new file may not replace the object that still holds the old one.
+#[tokio::test]
+async fn a_file_waits_for_the_one_that_had_its_name() {
+    let f = Fixture::new();
+    f.s3.put("team/log", b"old lines");
+    let volume = f.open().await;
+    volume.rename(ROOT, "log", ROOT, "log.1").await.unwrap();
+    make(&volume, "log", b"new").await;
+    f.s3.fail("PUT", "/log.1", 1, Failure::Refused(400, "Nope"));
+    volume.flush(true).await;
+    assert_eq!(f.s3.get("team/log").unwrap(), b"old lines");
+    assert_eq!(volume.flush(true).await.owed, 0);
+    assert_eq!(f.s3.get("team/log").unwrap(), b"new");
+    assert_eq!(f.s3.get("team/log.1").unwrap(), b"old lines");
+    // Two files that take each other's name wait for no one.
+    volume.rename(ROOT, "log", ROOT, "t").await.unwrap();
+    volume.rename(ROOT, "log.1", ROOT, "log").await.unwrap();
+    volume.rename(ROOT, "t", ROOT, "log.1").await.unwrap();
+    assert_eq!(volume.flush(true).await.owed, 0);
+    assert_eq!(f.s3.get("team/log").unwrap(), b"old lines");
+    assert_eq!(f.s3.get("team/log.1").unwrap(), b"new");
+    assert_eq!(f.s3.keys(), ["team/log", "team/log.1"]);
+}
+
+/// The daemon dies between a rename and its upload: the next one knows what waits for what.
+#[tokio::test]
+async fn an_adopted_rename_keeps_its_order() {
+    let f = Fixture::new();
+    f.s3.put("team/log", b"old lines");
+    {
+        let volume = f.open().await;
+        volume.rename(ROOT, "log", ROOT, "log.1").await.unwrap();
+        make(&volume, "log", b"new").await;
+    }
+    let (volume, adopted) = f.open_with(2, None, false).await;
+    assert!(adopted);
+    f.s3.fail("PUT", "/log.1", 1, Failure::Refused(400, "Nope"));
+    volume.flush(true).await;
+    assert_eq!(f.s3.get("team/log").unwrap(), b"old lines");
+    assert_eq!(volume.flush(true).await.owed, 0);
+    assert_eq!(f.s3.get("team/log").unwrap(), b"new");
+    assert_eq!(f.s3.get("team/log.1").unwrap(), b"old lines");
+}
+
+#[tokio::test]
+async fn a_name_made_again_and_removed_is_gone_from_the_store() {
+    let f = Fixture::new();
+    f.s3.put("team/f", b"first");
+    let volume = f.open().await;
+    volume.remove(ROOT, "f").unwrap();
+    make(&volume, "f", b"second").await;
+    volume.remove(ROOT, "f").unwrap();
+    assert_eq!(volume.flush(true).await.owed, 0);
+    assert!(f.s3.keys().is_empty(), "{:?}", f.s3.keys());
+}
+
+/// A client renames a file that is removed while a program has it open, and removes it once the
+/// program closes it.
+#[tokio::test]
+async fn a_removed_file_that_is_still_open_goes_from_the_store_at_once() {
+    let f = Fixture::new();
+    f.s3.put("team/f", b"open");
+    let volume = f.open().await;
+    volume.rename(ROOT, "f", ROOT, ".nfs0001").await.unwrap();
+    volume.flush(false).await;
+    assert!(f.s3.keys().is_empty(), "{:?}", f.s3.keys());
+    let id = path(&volume, ".nfs0001").unwrap();
+    assert_eq!(read_all(&volume, id).await, b"open");
+    volume.remove(ROOT, ".nfs0001").unwrap();
+    assert_eq!(volume.flush(true).await.owed, 0);
+    assert!(f.s3.keys().is_empty());
+}
+
+/// The server of a sandbox that moved away uploads late, over what the next one stored.
+#[tokio::test]
+async fn a_late_upload_never_lands_over_another_writers_object() {
+    let f = Fixture::new();
+    f.s3.put("team/f", b"base");
+    let late = f.open_as(f.settings("late")).await.0;
+    let f_late = path(&late, "f").unwrap();
+    late.write(f_late, 0, b"LATE").await.unwrap();
+    make(&late, "fresh", b"late too").await;
+    late.remove(ROOT, "f").unwrap_or(());
+    let next = f.open_as(f.settings("next")).await.0;
+    let f_next = path(&next, "f").unwrap();
+    next.write(f_next, 0, b"next").await.unwrap();
+    make(&next, "fresh", b"next too").await;
+    assert_eq!(next.flush(true).await.owed, 0);
+    // A delete of what it replaced, and a new file whose name is taken.
+    let flushed = late.flush(true).await;
+    assert_eq!((flushed.owed, flushed.conflicts), (0, 1));
+    assert_eq!(f.s3.get("team/f").unwrap(), b"next");
+    assert_eq!(f.s3.get("team/fresh").unwrap(), b"next too");
+    assert_eq!(f.s3.get("team/fresh.conflict-late").unwrap(), b"late too");
+    // A write over it: the program that wrote it goes on in its own file.
+    late.refresh().await.unwrap();
+    let mine = path(&late, "f").unwrap();
+    late.write(mine, 0, b"mine").await.unwrap();
+    f.s3.put("team/f", b"theirs, and longer");
+    assert_eq!(late.flush(true).await.conflicts, 1);
+    late.write(mine, 4, b" on").await.unwrap();
+    assert_eq!(late.flush(true).await.owed, 0);
+    assert_eq!(f.s3.get("team/f").unwrap(), b"theirs, and longer");
+    assert_eq!(f.s3.get("team/f.conflict-late").unwrap(), b"mine on");
+    let shown = path(&late, "f").unwrap();
+    assert_ne!(shown, mine);
+    assert_eq!(read_all(&late, shown).await, b"theirs, and longer");
+    // The next one that meets another writer takes the next name.
+    late.write(shown, 0, b"again!").await.unwrap();
+    f.s3.put("team/f", b"once more");
+    assert_eq!(late.flush(true).await.conflicts, 1);
+    let again = f.s3.get("team/f.conflict-late-1").unwrap();
+    assert_eq!(again, b"again!, and longer");
+    assert_eq!(late.conflicts(), 3);
+    late.check();
+}
+
+#[tokio::test]
+async fn an_upload_whose_answer_was_lost_met_no_other_writer() {
+    let f = Fixture::new();
+    f.s3.put("team/f", b"base");
+    let volume = f.open().await;
+    let id = path(&volume, "f").unwrap();
+    volume.write(id, 0, b"mine").await.unwrap();
+    f.s3.fail("PUT", "/f", 1, Failure::AnswerLost);
+    let flushed = volume.flush(true).await;
+    assert_eq!((flushed.owed, flushed.conflicts), (0, 0));
+    assert_eq!(f.s3.get("team/f").unwrap(), b"mine");
+    // What another writer removed meanwhile is stored as a new file.
+    volume.write(id, 0, b"more").await.unwrap();
+    f.s3.remove("team/f");
+    let flushed = volume.flush(true).await;
+    assert_eq!((flushed.owed, flushed.conflicts), (0, 0));
+    assert_eq!(f.s3.get("team/f").unwrap(), b"more");
+}
+
+#[tokio::test]
+async fn a_store_without_conditional_writes_still_takes_every_change() {
+    let f = Fixture::new();
+    f.s3.conditions.store(false, Ordering::SeqCst);
+    f.s3.put("team/old", b"old");
+    f.s3.put("team/gone", b"gone");
+    let volume = f.open().await;
+    let old = path(&volume, "old").unwrap();
+    volume.write(old, 0, b"new").await.unwrap();
+    make(&volume, "made", b"made").await;
+    volume.remove(ROOT, "gone").unwrap();
+    assert_eq!(volume.flush(true).await.owed, 0);
+    assert_eq!(f.s3.keys(), ["team/made", "team/old"]);
+    assert_eq!(f.s3.get("team/old").unwrap(), b"new");
+}
+
+/// A file of several parts, over another writer's: the parts do not stay in the store.
+#[tokio::test]
+async fn a_large_file_is_sent_in_parts_and_leaves_none_behind() {
+    let f = Fixture::new();
+    let volume = f.open().await;
+    let how = CreateHow::Unchecked(set());
+    let id = volume.create(ROOT, "big", how, ROOT_CALLER).await.unwrap();
+    let last = 16 << 20;
+    volume.write(id, last, b"end").await.unwrap();
+    f.s3.fail("PUT", "/big", 1, Failure::Refused(400, "Nope"));
+    assert_eq!(volume.flush(true).await.owed, 1);
+    assert_eq!(f.s3.open_uploads(), 0);
+    f.s3.put("team/big", b"another's");
+    assert_eq!(volume.flush(true).await.conflicts, 1);
+    assert_eq!(f.s3.open_uploads(), 0);
+    assert_eq!(f.s3.get("team/big").unwrap(), b"another's");
+    let stored = f.s3.get("team/big.conflict-cache").unwrap();
+    assert_eq!(stored.len() as u64, last + 3);
+    assert!(stored.ends_with(b"\0end"));
+    // Read back in ranges, one of which breaks in the middle.
+    drop(volume);
+    let volume = f.open().await;
+    let id = path(&volume, "big.conflict-cache").unwrap();
+    f.s3.fail("GET", "/big.conflict-cache", 1, Failure::Cut(1_000));
+    let (bytes, eof) = volume.read(id, last - 1, 10).await.unwrap();
+    assert_eq!((bytes.as_slice(), eof), (&b"\0end"[..], true));
+}
+
+#[tokio::test]
+async fn a_read_answers_one_version_of_a_file() {
+    let f = Fixture::new();
+    f.s3.put("team/f", b"version 1");
+    f.s3.put("team/gone", b"x");
+    let volume = f.open().await;
+    let id = path(&volume, "f").unwrap();
+    // Replaced after the listing: of the same length, then of another.
+    f.s3.put("team/f", b"version 2");
+    assert_eq!(read_all(&volume, id).await, b"version 2");
+    f.s3.put("team/f", b"the third version");
+    assert_eq!(volume.refresh().await.unwrap(), 1);
+    f.s3.put("team/f", b"4");
+    assert_eq!(read_all(&volume, id).await, b"4");
+    assert_eq!(volume.attributes(id).unwrap().size, 1);
+    let gone = path(&volume, "gone").unwrap();
+    f.s3.remove("team/gone");
+    assert_eq!(volume.read(gone, 0, 1).await, Err(Status::Stale));
+    assert_eq!(volume.lookup(ROOT, "gone"), Err(Status::NoEnt));
+}
+
+#[tokio::test]
+async fn a_refresh_leaves_what_this_server_stored_as_it_is() {
+    let f = Fixture::new();
+    f.s3.put("team/d/seen", b"x");
+    let volume = f.open().await;
+    let id = make(&volume, "mine", b"mine").await;
+    let old = Time {
+        seconds: 86_400,
+        nanos: 5,
+    };
+    let dated = SetAttributes {
+        mtime: SetTime::Client(old),
+        ..set()
+    };
+    volume.set_attributes(id, dated, None).await.unwrap();
+    volume.flush(true).await;
+    let listed = volume.attributes(ROOT).unwrap();
+    for _ in 0..2 {
+        assert_eq!(volume.refresh().await.unwrap(), 0);
+    }
+    assert_eq!(volume.attributes(id).unwrap().mtime, old);
+    assert_eq!(volume.attributes(ROOT).unwrap(), listed);
+    f.s3.take_log();
+    assert_eq!(read_all(&volume, id).await, b"mine");
+    assert_eq!(f.s3.take_log(), Vec::<String>::new(), "read from the cache");
+    // Another writer's file of the same size is taken in.
+    f.s3.put("team/mine", b"them");
+    assert_eq!(volume.refresh().await.unwrap(), 1);
+    assert_eq!(read_all(&volume, id).await, b"them");
+}
+
+/// A client drops a listing, or a name it knew to be absent, by its directory's time.
+#[tokio::test]
+async fn a_directory_that_a_refresh_changed_has_a_new_time() {
+    let f = Fixture::new();
+    f.s3.put("team/d/a", b"x");
+    f.s3.put("team/d/b", b"x");
+    let volume = f.open().await;
+    let d = path(&volume, "d").unwrap();
+    let mut last = volume.attributes(d).unwrap().ctime;
+    let mut grown = |what: &str| {
+        let now = volume.attributes(d).unwrap().ctime;
+        assert!(now > last, "{what}");
+        last = now;
+    };
+    f.s3.put("team/d/new", b"x");
+    volume.refresh().await.unwrap();
+    grown("a file came");
+    f.s3.remove("team/d/a");
+    volume.refresh().await.unwrap();
+    grown("a file went");
+    f.s3.put("team/d/sub/x", b"x");
+    volume.refresh().await.unwrap();
+    grown("a directory came");
+    // Two changes inside one tick of the host's clock.
+    volume.remove(d, "new").unwrap();
+    grown("a removal");
+    volume.remove(d, "b").unwrap();
+    grown("another one");
+    assert_eq!(volume.attributes(d).unwrap().nlink, 3);
+    assert_eq!(volume.attributes(ROOT).unwrap().nlink, 3);
+}
+
+#[tokio::test]
+async fn a_cache_of_another_boot_or_with_a_damaged_journal_is_set_aside() {
+    let f = Fixture::new();
+    f.s3.put("team/f", b"stored");
+    let lost = f.dir.path().join("lost");
+    for damage in [false, true] {
+        let volume = f.open().await;
+        let id = path(&volume, "f").unwrap();
+        volume.write(id, 0, b"OWED").await.unwrap();
+        drop(volume);
+        let mut settings = f.settings("cache");
+        if damage {
+            std::fs::write(f.dir.path().join("cache").join(JOURNAL), b"{}\n{\n").unwrap();
+        } else {
+            settings.boot = "boot-2".into();
+        }
+        let (volume, inherited) = f.open_as(settings).await;
+        assert!(!inherited.adopted);
+        let kept = inherited.set_aside.unwrap();
+        assert!(kept.starts_with(&lost) && kept.join(JOURNAL).exists());
+        assert_eq!(volume.flush(true).await.owed, 0);
+        assert_eq!(f.s3.get("team/f").unwrap(), b"stored");
+        let id = path(&volume, "f").unwrap();
+        assert_eq!(read_all(&volume, id).await, b"stored");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(std::fs::read_dir(&lost).unwrap().count(), 2);
+    crate::manifest::sweep_lost(&lost, Duration::from_secs(60));
+    assert_eq!(std::fs::read_dir(&lost).unwrap().count(), 2);
+    crate::manifest::sweep_lost(&lost, Duration::ZERO);
+    assert_eq!(std::fs::read_dir(&lost).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn a_call_whose_journal_entry_cannot_be_written_fails() {
+    let f = Fixture::new();
+    f.s3.put("team/f", b"stored");
+    let volume = f.open().await;
+    let id = path(&volume, "f").unwrap();
+    // In the way of the journal's next version.
+    let in_the_way = f.dir.path().join("cache/journal.tmp");
+    std::fs::create_dir(&in_the_way).unwrap();
+    assert_eq!(volume.write(id, 0, b"x").await, Err(Status::Io));
+    assert_eq!(volume.remove(ROOT, "f"), Err(Status::Io));
+    std::fs::remove_dir(&in_the_way).unwrap();
+    // What the calls did is journaled with the next one that succeeds.
+    volume.mkdir(ROOT, "d", set(), ROOT_CALLER).unwrap();
+    drop(volume);
+    let volume = f.open().await;
+    assert_eq!(volume.lookup(ROOT, "f"), Err(Status::NoEnt));
+}
+
+/// A cache of two files, and calls on four at once: a file is not dropped between its fetch and
+/// the call that needs it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_stays_cached_while_a_call_works_on_it() {
+    let f = Fixture::new();
+    for i in 0..4 {
+        f.s3.put(&format!("team/f{i}"), &[b'0' + i as u8; 1_000]);
+    }
+    let volume = Arc::new(f.open_with(1, Some(2_000), false).await.0);
+    let mut calls = tokio::task::JoinSet::new();
+    for i in 0..4u64 {
+        let id = path(&volume, &format!("f{i}")).unwrap();
+        for worker in 0..2 {
+            let volume = Arc::clone(&volume);
+            calls.spawn(async move {
+                for round in 0..40u64 {
+                    if worker == 0 {
+                        let answer = volume.write(id, 10 + round, b"w").await;
+                        assert!(answer.is_ok(), "{answer:?}");
+                    } else {
+                        let size = cut_to(500 + round % 2);
+                        let answer = volume.set_attributes(id, size, None).await;
+                        assert!(answer.is_ok(), "{answer:?}");
+                        volume.flush(true).await;
+                    }
+                }
+            });
+        }
+    }
+    while let Some(ended) = calls.join_next().await {
+        ended.unwrap();
+    }
+    assert_eq!(volume.flush(true).await.owed, 0);
+    volume.check();
+    for i in 0..4u8 {
+        let stored = f.s3.get(&format!("team/f{i}")).unwrap();
+        assert!((500..=501).contains(&stored.len()), "{}", stored.len());
+        assert_eq!(stored[..10], [b'0' + i; 10]);
+        assert_eq!(stored[10..50], [b'w'; 40]);
+        assert_eq!(stored[50..500], [b'0' + i; 450]);
+    }
+}
+
+#[tokio::test]
+async fn a_listing_in_parts_misses_nothing_whatever_is_removed() {
+    let f = Fixture::new();
+    f.s3.page.store(70, Ordering::SeqCst);
+    for i in 0..200 {
+        f.s3.put(&format!("team/{i:03}"), b"x");
+    }
+    let volume = f.open().await;
+    let (mut at, mut seen) = (0, Vec::new());
+    loop {
+        let (entries, eof) = volume.read_dir(ROOT, at, 17).unwrap();
+        at = entries.last().map_or(at, |entry| entry.cookie);
+        for entry in entries.iter().filter(|entry| !entry.name.starts_with('.')) {
+            volume.remove(ROOT, &entry.name).unwrap();
+            seen.push(entry.name.clone());
+        }
+        if seen.len() == 100 {
+            make(&volume, "late", b"x").await;
+        }
+        if eof {
+            break;
+        }
+    }
+    assert_eq!(seen.iter().filter(|name| **name != "late").count(), 200);
+    // Past the end is the end.
+    let (rest, eof) = volume.read_dir(ROOT, at + 100, 10).unwrap();
+    assert!(rest.is_empty() && eof);
+    volume.check();
+}
+
+#[tokio::test]
+async fn a_writer_waits_while_the_store_is_behind() {
+    let f = Fixture::new();
+    f.s3.put("team/clean", &[1; 1_000]);
+    let volume = f.open_with(1, Some(4_000), false).await.0;
+    let clean = path(&volume, "clean").unwrap();
+    f.s3.down.store(true, Ordering::SeqCst);
+    let id = make(&volume, "w", &[2; 4_000]).await;
+    // The client asks again; nothing failed, and nothing past the bound is on the disk.
+    assert_eq!(volume.write(id, 4_000, b"x").await, Err(Status::Jukebox));
+    assert_eq!(volume.read(clean, 0, 1).await, Err(Status::Jukebox));
+    assert_eq!(volume.cached_bytes(), 4_000);
+    f.s3.down.store(false, Ordering::SeqCst);
+    let (written, _) = tokio::join!(volume.write(id, 4_000, b"x"), volume.flush(true));
+    assert_eq!(written.unwrap().size, 4_001);
+    assert_eq!(volume.read(clean, 0, 1).await.unwrap().0, [1]);
+}
+
+#[tokio::test]
+async fn a_disk_that_is_almost_full_holds_only_what_is_owed() {
+    let f = Fixture::new();
+    f.s3.put("team/clean", &[1; 1_000]);
+    let mut volume = f.open().await;
+    let clean = path(&volume, "clean").unwrap();
+    read_all(&volume, clean).await;
+    let id = make(&volume, "w", b"owed").await;
+    volume.keep_free = Some(u64::MAX);
+    volume.disk = Mutex::default();
+    assert_eq!(volume.write(id, 4, b"x").await, Err(Status::Jukebox));
+    assert_eq!(volume.cached_bytes(), 4, "the clean file went");
+    volume.disk.lock().full_since = Instant::now().checked_sub(FULL_AFTER);
+    assert_eq!(volume.write(id, 4, b"x").await, Err(Status::NoSpc));
+    volume.keep_free = Some(0);
+    volume.disk = Mutex::default();
+    volume.write(id, 4, b"x").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_change_the_store_refuses_waits_longer_each_time_and_holds_nothing_up() {
+    let f = Fixture::new();
+    let volume = f.open().await;
+    for name in ["bad", "good"] {
+        make(&volume, name, b"x").await;
+    }
+    volume.state.lock().nodes.values_mut().for_each(|node| {
+        node.written = None;
+    });
+    f.s3.fail("PUT", "/bad", 100, Failure::Refused(400, "Nope"));
+    f.s3.take_log();
+    for _ in 0..5 {
+        volume.flush(false).await;
+    }
+    assert_eq!(f.s3.get("team/good").unwrap(), b"x");
+    let left = f.s3.requests.load(Ordering::SeqCst);
+    volume.flush(false).await;
+    assert_eq!(f.s3.requests.load(Ordering::SeqCst), left, "not due");
+    // A stop tries it once, and a new credential has it due at once.
+    assert_eq!(volume.flush(true).await.owed, 1);
+    volume.replace_store(f.store());
+    volume.flush(false).await;
+    assert_eq!(f.s3.requests.load(Ordering::SeqCst), left + 2);
+}
+
+#[tokio::test]
+async fn a_key_longer_than_the_store_takes_is_refused_when_it_is_made() {
+    let f = Fixture::new();
+    let volume = f.open().await;
+    let name = "n".repeat(250);
+    let mut dir = ROOT;
+    for _ in 0..4 {
+        dir = volume.mkdir(dir, &name, set(), ROOT_CALLER).unwrap();
+    }
+    let how = CreateHow::Unchecked(set());
+    let long = volume
+        .create(dir, "0123456789abcde", how, ROOT_CALLER)
+        .await;
+    assert_eq!(long, Err(Status::NameTooLong));
+    let fits = volume.create(dir, "0123456789abcd", how, ROOT_CALLER);
+    fits.await.unwrap();
+    // The names below count where a directory moves.
+    volume.mkdir(ROOT, "deeper", set(), ROOT_CALLER).unwrap();
+    let deeper = path(&volume, "deeper").unwrap();
+    let moved = volume.rename(ROOT, &name, deeper, &name).await;
+    assert_eq!(moved, Err(Status::NameTooLong));
+    assert_eq!(volume.flush(true).await.owed, 0);
+}
+
+#[tokio::test]
+async fn a_key_that_is_no_path_is_never_taken_for_another() {
+    let f = Fixture::new();
+    f.s3.put("team/a/b", b"right");
+    f.s3.put("team/a//b", b"no path, and longer");
+    f.s3.put("team/a/../b", b"nor this");
+    let volume = f.open().await;
+    for _ in 0..2 {
+        let b = path(&volume, "a/b").unwrap();
+        assert_eq!(read_all(&volume, b).await, b"right");
+        assert_eq!(volume.lookup(ROOT, "b"), Err(Status::NoEnt));
+        assert_eq!(volume.refresh().await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_change_is_guarded_by_the_time_its_caller_saw() {
+    let f = Fixture::new();
+    let volume = f.open().await;
+    let id = make(&volume, "f", b"12345").await;
+    let seen = volume.attributes(id).unwrap().ctime;
+    volume.write(id, 5, b"6").await.unwrap();
+    let (before, now) = volume.change_of(id).unwrap();
+    let before = before.unwrap();
+    assert_eq!((before.size, before.ctime, now.size), (5, seen, 6));
+    let cut = volume.set_attributes(id, cut_to(1), Some(seen)).await;
+    assert_eq!(cut, Err(Status::NotSync));
+    let cut = volume.set_attributes(id, cut_to(1), Some(now.ctime)).await;
+    assert_eq!(cut.unwrap().size, 1);
+    // The groups of the caller count beside its own.
+    let owned = SetAttributes {
+        mode: Some(0o040),
+        gid: Some(77),
+        ..set()
+    };
+    volume.set_attributes(id, owned, None).await.unwrap();
+    let caller = Caller { uid: 9, gid: 9 };
+    assert_eq!(volume.access(id, caller, &[1, 2], 1), Ok(0));
+    assert_eq!(volume.access(id, caller, &[1, 77], 1), Ok(1));
+}
+
+impl Volume {
+    /// Checks the books against the tree.
+    fn check(&self) {
+        let state = self.state.lock();
+        let sum = |owed: bool| {
+            let nodes = state.nodes.values().filter(|n| !owed || n.owed != 0);
+            nodes.map(|n| n.held).sum::<u64>()
+        };
+        assert_eq!((state.cached, state.owed_bytes), (sum(false), sum(true)));
+        for (id, node) in &state.nodes {
+            assert_eq!(state.owing.contains(id), node.owed != 0, "{node:?}");
+            let clean = state.clean.values().any(|clean| clean == id);
+            assert_eq!(
+                clean,
+                node.blob.is_some() && node.owed == 0 && node.stored,
+                "{node:?}"
+            );
+            assert_eq!(node.pins, 0, "{node:?}");
+            assert_eq!(node.children.len(), node.by_cookie.len());
+            assert!(node.owed == 0 || node.blob.is_some());
+            let dirs = |id: &&u64| state.nodes[*id].kind == Kind::Dir;
+            let dirs = node.children.values().filter(dirs).count();
+            if node.kind == Kind::Dir {
+                assert_eq!(node.attributes(*id).nlink as usize, 2 + dirs);
+            }
+            for (name, child) in &node.children {
+                assert_eq!(
+                    (&state.nodes[child].name, state.nodes[child].parent),
+                    (name, *id)
+                );
+            }
+        }
+        assert!(state.unsaved.is_empty() && state.unlinked.is_empty());
+    }
+}
+
+/// One step of a guest, the server or the host.
+#[derive(Clone, Debug)]
+enum Step {
+    Write(u8, u16, Vec<u8>),
+    Cut(u8, u16),
+    Remove(u8),
+    MakeDir(u8),
+    RemoveDir(u8),
+    Rename(u8, u8),
+    Read(u8),
+    Flush(bool),
+    /// The next upload to the store of a name fails or loses its answer.
+    Fail(u8, bool),
+    Refresh,
+    /// The daemon dies and another one adopts the cache.
+    Restart,
+}
+
+/// The names the steps use: files and directories of two levels.
+const NAMES: [&str; 8] = ["a", "b", "c", "d", "d/a", "d/b", "e", "e/a"];
+
+fn steps() -> impl Strategy<Value = Vec<Step>> {
+    let name = || 0..NAMES.len() as u8;
+    let bytes = proptest::collection::vec(any::<u8>(), 1..40);
+    let step = prop_oneof![
+        6 => (name(), 0..60u16, bytes).prop_map(|(n, at, b)| Step::Write(n, at, b)),
+        2 => (name(), 0..80u16).prop_map(|(n, size)| Step::Cut(n, size)),
+        2 => name().prop_map(Step::Remove),
+        2 => name().prop_map(Step::MakeDir),
+        1 => name().prop_map(Step::RemoveDir),
+        6 => (name(), name()).prop_map(|(from, to)| Step::Rename(from, to)),
+        2 => name().prop_map(Step::Read),
+        3 => any::<bool>().prop_map(Step::Flush),
+        2 => (name(), any::<bool>()).prop_map(|(n, lost)| Step::Fail(n, lost)),
+        1 => Just(Step::Refresh),
+        1 => Just(Step::Restart),
+    ];
+    proptest::collection::vec(step, 1..40)
+}
+
+/// What a plain directory holds after the same steps: a file's bytes, or a directory.
+type Model = std::collections::BTreeMap<String, Option<Vec<u8>>>;
+
+fn parent_of(name: &str) -> &str {
+    name.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+fn is_empty_dir(model: &Model, name: &str) -> bool {
+    model.get(name) == Some(&None) && !model.keys().any(|k| parent_of(k) == name)
+}
+
+/// Whether the model's directories let `name` be made.
+fn has_parent(model: &Model, name: &str) -> bool {
+    parent_of(name).is_empty() || model.get(parent_of(name)) == Some(&None)
+}
+
+fn renamed(model: &mut Model, from: &str, to: &str) -> bool {
+    let Some(moved) = model.get(from).cloned() else {
+        return false;
+    };
+    let fits = has_parent(model, to)
+        && !(moved.is_none() && to.starts_with(&format!("{from}/")))
+        && match (&moved, model.get(to)) {
+            (_, None) => true,
+            (Some(_), Some(there)) => there.is_some(),
+            (None, Some(_)) => from == to || is_empty_dir(model, to),
+        };
+    if fits && from != to {
+        let below: Vec<String> = model
+            .keys()
+            .filter(|k| *k == from || k.starts_with(&format!("{from}/")))
+            .cloned()
+            .collect();
+        model.remove(to);
+        for old in below {
+            let held = model.remove(&old).unwrap();
+            model.insert(format!("{to}{}", &old[from.len()..]), held);
+        }
+    }
+    fits
+}
+
+async fn shown(volume: &Volume) -> Model {
+    let mut model = Model::new();
+    let mut left = vec![(ROOT, String::new())];
+    while let Some((dir, at)) = left.pop() {
+        for entry in volume.read_dir(dir, 2, usize::MAX).unwrap().0 {
+            let name = format!("{at}{}", entry.name);
+            if entry.attributes.kind == Kind::Dir {
+                left.push((entry.id, format!("{name}/")));
+                model.insert(name, None);
+            } else {
+                model.insert(name, Some(read_all(volume, entry.id).await));
+            }
+        }
+    }
+    model
+}
+
+async fn run(steps: Vec<Step>) {
+    let f = Fixture::new();
+    f.s3.put("team/a", b"first");
+    f.s3.put("team/d/a", b"below");
+    let mut model = Model::from([
+        ("a".to_owned(), Some(b"first".to_vec())),
+        ("d".to_owned(), None),
+        ("d/a".to_owned(), Some(b"below".to_vec())),
+    ]);
+    // Small enough that clean files leave it.
+    let max = Some(400);
+    let mut volume = f.open_with(1, max, false).await.0;
+    for (number, step) in steps.into_iter().enumerate() {
+        let name = |n: u8| NAMES[usize::from(n)];
+        let dir_of = |n: &str| match parent_of(n) {
+            "" => Ok(ROOT),
+            dir => path(&volume, dir),
+        };
+        let last = |n: &'static str| n.rsplit('/').next().unwrap();
+        match step.clone() {
+            Step::Write(n, at, bytes) => {
+                let n = name(n);
+                if !has_parent(&model, n) || model.get(n) == Some(&None) {
+                    continue;
+                }
+                let how = CreateHow::Unchecked(set());
+                let dir = dir_of(n).unwrap();
+                let id = volume.create(dir, last(n), how, ROOT_CALLER).await.unwrap();
+                volume.write(id, u64::from(at), &bytes).await.unwrap();
+                let held = model.entry(n.into()).or_insert(Some(vec![]));
+                let held = held.as_mut().unwrap();
+                let end = usize::from(at) + bytes.len();
+                held.resize(held.len().max(end), 0);
+                held[usize::from(at)..end].copy_from_slice(&bytes);
+            }
+            Step::Cut(n, size) => {
+                if let Some(Some(held)) = model.get_mut(name(n)) {
+                    let id = path(&volume, name(n)).unwrap();
+                    let cut = cut_to(u64::from(size));
+                    volume.set_attributes(id, cut, None).await.unwrap();
+                    held.resize(usize::from(size), 0);
+                }
+            }
+            Step::Remove(n) => {
+                if let Ok(dir) = dir_of(name(n)) {
+                    let is_file = matches!(model.get(name(n)), Some(Some(_)));
+                    assert_eq!(volume.remove(dir, last(name(n))).is_ok(), is_file);
+                    if is_file {
+                        model.remove(name(n));
+                    }
+                }
+            }
+            Step::MakeDir(n) => {
+                if let Ok(dir) = dir_of(name(n)) {
+                    let fits = has_parent(&model, name(n)) && !model.contains_key(name(n));
+                    let made = volume.mkdir(dir, last(name(n)), set(), ROOT_CALLER);
+                    assert_eq!(made.is_ok(), fits, "{made:?}");
+                    if fits {
+                        model.insert(name(n).into(), None);
+                    }
+                }
+            }
+            Step::RemoveDir(n) => {
+                if let Ok(dir) = dir_of(name(n)) {
+                    let fits = is_empty_dir(&model, name(n));
+                    assert_eq!(volume.rmdir(dir, last(name(n))).is_ok(), fits);
+                    if fits {
+                        model.remove(name(n));
+                    }
+                }
+            }
+            Step::Rename(from, to) => {
+                let (from, to) = (name(from), name(to));
+                if let (Ok(from_dir), Ok(to_dir)) = (dir_of(from), dir_of(to)) {
+                    let moved = volume.rename(from_dir, last(from), to_dir, last(to)).await;
+                    assert_eq!(moved.is_ok(), renamed(&mut model, from, to), "{moved:?}");
+                }
+            }
+            Step::Read(n) => {
+                if let Some(Some(held)) = model.get(name(n)) {
+                    let id = path(&volume, name(n)).unwrap();
+                    assert_eq!(&read_all(&volume, id).await, held);
+                }
+            }
+            Step::Flush(all) => {
+                volume.flush(all).await;
+            }
+            Step::Fail(n, true) => f.s3.fail("PUT", name(n), 1, Failure::AnswerLost),
+            Step::Fail(n, false) => f.s3.fail("PUT", name(n), 1, Failure::Refused(400, "Nope")),
+            Step::Refresh => {
+                volume.refresh().await.unwrap();
+            }
+            Step::Restart => {
+                drop(volume);
+                volume = f.open_with(number as u64 + 2, max, false).await.0;
+            }
+        }
+        volume.check();
+        assert_eq!(shown(&volume).await, model, "after {step:?}");
+    }
+    // Each failure that is left fails one pass at most.
+    for _ in 0..50 {
+        if volume.flush(true).await.owed == 0 {
+            break;
+        }
+    }
+    assert_eq!(volume.owed(), 0);
+    assert_eq!(volume.conflicts(), 0, "there is no other writer");
+    volume.refresh().await.unwrap();
+    assert_eq!(shown(&volume).await, model, "after the store has it all");
+    drop(volume);
+    // A server that begins with nothing reads the same from the store alone.
+    let fresh = f.open_as(f.settings("fresh")).await.0;
+    assert_eq!(shown(&fresh).await, model, "from the store alone");
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
+
+    /// Whatever a guest does, and wherever the daemon dies or the store fails, the volume shows
+    /// what a plain directory would, and so does the store in the end.
+    #[test]
+    fn a_volume_behaves_as_a_plain_directory(steps in steps()) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(run(steps));
+    }
 }

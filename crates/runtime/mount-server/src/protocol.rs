@@ -193,11 +193,17 @@ pub enum Response {
         port: u16,
         /// The session's cache came from a manifest of an earlier daemon.
         adopted: bool,
+        /// An earlier daemon left a cache that cannot be trusted: it is kept aside on the node's
+        /// disk, and what it owed the store is not sent.
+        set_aside: bool,
     },
     Status(SessionState),
     Stopped {
         /// The files and directory markers it sent the store at the stop.
         uploaded: u64,
+        /// The files that met another writer's version while the session was served: each is
+        /// stored under a name of its own beside it.
+        conflicts: u64,
     },
     /// A stop found no server and a cache that owes the store: nothing holds the session's
     /// credential, so a start of the session has to adopt the cache first.

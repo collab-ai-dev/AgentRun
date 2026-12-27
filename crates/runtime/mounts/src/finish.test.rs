@@ -343,6 +343,30 @@ fn changes_whose_credential_is_gone_wait_for_an_operator() {
     assert_eq!(places(&plane), 0);
 }
 
+/// A credential that ended while its volume was mounted: the tenant's file holds the next one.
+#[test]
+fn what_a_store_refused_is_sent_with_the_credential_of_now() {
+    let fixture = Fixture::new(firecracker(), 4);
+    create(&fixture.plane, sandbox(), &with_secret()).unwrap();
+    let session = session_of(&fixture, sandbox(), "data");
+    let key = key_of(&fixture);
+    *fixture.live.ended_credential.lock() = Some(std::fs::read(&key).unwrap());
+    // The file still holds the one that ended.
+    fixture.plane.teardown(sandbox()).unwrap();
+    let stored = fixture.ledger.session(&session).unwrap().unwrap();
+    assert_eq!(stored.phase, SessionPhase::Quarantined);
+    let reason = stored.reason.unwrap();
+    assert!(reason.contains("the store refuses"), "{reason}");
+    assert_eq!(fixture.live.running(), 1, "the server keeps the changes");
+    // Written in place, so that the file stays the node's own and private.
+    std::fs::write(&key, b"the next credential").unwrap();
+    let plane = fixture.restarted(4);
+    plane.reconcile(&|_| false).unwrap();
+    assert_eq!(plane.finish_releases().unwrap(), Unfinished::default());
+    assert_eq!(fixture.live.running(), 0);
+    assert_eq!(places(&plane), 0);
+}
+
 #[test]
 fn a_store_that_refuses_the_credential_quarantines_what_it_is_owed() {
     let fixture = Fixture::new(firecracker(), 4);

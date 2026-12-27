@@ -4,6 +4,7 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::rpc::{RecordReader, Xdr, XdrOut, call, reply_body};
 
@@ -28,9 +29,11 @@ impl Nfs {
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(30)))
             .unwrap();
+        // No two connections send a call of the same number, as no two clients do.
+        static CONNECTIONS: AtomicU32 = AtomicU32::new(1);
         Nfs {
             stream,
-            xid: 1,
+            xid: CONNECTIONS.fetch_add(1, Ordering::Relaxed) << 16,
             uid: 0,
         }
     }

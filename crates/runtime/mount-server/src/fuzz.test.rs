@@ -24,7 +24,7 @@ struct Shared {
 fn shared() -> &'static Shared {
     static SHARED: OnceLock<Shared> = OnceLock::new();
     SHARED.get_or_init(|| {
-        let s3 = FakeS3::start("b", "AKFUZZ");
+        let s3 = FakeS3::start("bkt", "AKFUZZ");
         s3.put("seed.txt", b"seed");
         s3.put("dir/inner.txt", b"inner");
         let dir = tempfile::tempdir().unwrap();
@@ -33,18 +33,16 @@ fn shared() -> &'static Shared {
                 endpoint: s3.endpoint(),
                 region: None,
                 product: None,
-                bucket: "b".into(),
+                bucket: "bkt".into(),
                 prefix: String::new(),
             },
             Some(&Secret::new(s3.credential())),
         )
         .unwrap();
         let settings = VolumeSettings {
-            cache: dir.path().join("cache"),
-            read_only: false,
-            cache_max_bytes: None,
             cookie: 77,
             fsid: 5,
+            ..VolumeSettings::new(dir.path().join("cache"), dir.path().join("lost"))
         };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
