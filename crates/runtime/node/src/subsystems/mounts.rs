@@ -248,6 +248,20 @@ impl MountPlane for PlaneMounts {
         }
     }
 
+    fn stores_lack(
+        &self,
+        sandbox: SandboxId,
+        deadline: std::time::Instant,
+    ) -> Result<u64, BoxError> {
+        match self.mounted(&sandbox) {
+            Some(mounted) => self
+                .plane
+                .stores_lack(sandbox, &mounted.set, deadline)
+                .map_err(BoxError::new),
+            None => Ok(0),
+        }
+    }
+
     fn rebind_filesystems(&self, sandbox: SandboxId) -> Result<(), BoxError> {
         self.plane
             .rebind_filesystems(sandbox)

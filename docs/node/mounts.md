@@ -205,7 +205,8 @@ A create that names a live mount names its `live_fs` capture: `no_capture`, `det
 | A template publication | Refused: `live_fs_template` |
 | A fork of a sandbox with an `exclusive` writable live mount | Refused: `live_fs_exclusive` |
 | A move or an archive (an archived pause included) of a sandbox whose mount lives on this node alone | Refused: `live_fs_node_local` |
-| A pause under `remount_on_resume`, or an archive or a move of a paused sandbox | Allowed |
+| A pause under `remount_on_resume` | Allowed |
+| An archive or a move of a paused sandbox | Allowed once the stores hold every change: its pause did not wait for them. Until then a move answers the retryable `archive_settling`, and an archive waits |
 | Any other, a snapshot and a fork under `remount_on_resume` among them | Allowed once no guest process holds a live mount |
 
 A create, a take and a change of the lifecycle refuse `on_expiry: pause`, an `idle_timeout_secs` above 0 or a

@@ -240,6 +240,27 @@ pub(crate) fn flush<D: Driver + 'static>(core: &Core<D>, entry: &SandboxEntry) -
     NotCapturableSnafu { sandbox, reason }.fail()
 }
 
+/// The time that a paused sandbox which is to leave this node gives its stores.
+const STORES_ASKED: Duration = Duration::from_secs(10);
+
+/// Refuses for now that paused `sandbox` leaves this node, while the store of a live mount lacks
+/// a change: its pause stayed here and did not wait for the stores, whose servers may still send.
+pub(crate) fn stores_hold<D: Driver + 'static>(core: &Core<D>, sandbox: SandboxId) -> Result<()> {
+    let reason = match core
+        .mounts
+        .stores_lack(sandbox, Instant::now() + STORES_ASKED)
+    {
+        Ok(0) => return Ok(()),
+        Ok(lacking) => format!("the stores of its live mounts lack {lacking} changes"),
+        Err(error) => format!("the stores of its live mounts were not asked: {error}"),
+    };
+    Err(EngineError::ArchiveSettling {
+        sandbox,
+        reason,
+        location: snafu::location!(),
+    })
+}
+
 /// Lets the workload of a guest that runs on from a capture run again, where [`hold`] may have
 /// stopped it: also where its answer was lost.
 pub(crate) fn release<D: Driver + 'static>(

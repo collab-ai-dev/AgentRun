@@ -686,7 +686,9 @@ impl<D: Driver + 'static> Engine<D> {
                 }
                 let operation = OperationId::new_create();
                 // A fresh attempt publishes anew, above every fence of the last.
-                if let Err(error) = self.start_publication(&archive, operation) {
+                let started = crate::entry::capture_mounts::stores_hold(core, archive.sandbox)
+                    .and_then(|()| self.start_publication(&archive, operation));
+                if let Err(error) = started {
                     core.check_alive()?;
                     let lasts = now < archive.record.commit_not_after_ms;
                     tracing::warn!(sandbox = %archive.sandbox, artifact = %archive.artifact, %error, "an archive's publication did not start");

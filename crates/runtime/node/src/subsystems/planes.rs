@@ -590,6 +590,17 @@ pub trait MountPlane: Send + Sync {
         Ok(0)
     }
 
+    /// The changes of a paused `sandbox` that the stores of its live mounts still lack at
+    /// `deadline`: its servers were released, and one that could not send everything is tried
+    /// again.
+    fn stores_lack(
+        &self,
+        _sandbox: SandboxId,
+        _deadline: std::time::Instant,
+    ) -> Result<u64, BoxError> {
+        Ok(0)
+    }
+
     /// Starts again the node's daemon of each filesystem of the sandbox whose daemon ended
     /// (one serves a single connection), before a run adds its devices again.
     fn rebind_filesystems(&self, _sandbox: SandboxId) -> Result<(), BoxError> {

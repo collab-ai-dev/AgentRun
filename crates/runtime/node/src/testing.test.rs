@@ -5298,6 +5298,8 @@ pub struct FakeLiveProvider {
     pub owed: AtomicU64,
     /// The flushes asked.
     pub flushes: AtomicU64,
+    /// No server ends: its store does not take what it holds.
+    pub kept_from_ending: std::sync::atomic::AtomicBool,
 }
 
 impl FakeLiveProvider {
@@ -5369,6 +5371,11 @@ impl agentrun_mounts::Provider for FakeLiveProvider {
         session: &agentrun_mounts::SessionRecord,
         _deadline: Instant,
     ) -> Result<agentrun_mounts::provider::Release, BoxError> {
+        if self.kept_from_ending.load(Ordering::SeqCst) {
+            return Err(BoxError::new(crate::error::EngineError::invalid(
+                "the store does not answer",
+            )));
+        }
         self.serving.lock().remove(&session.id);
         self.note("server: stop");
         Ok(agentrun_mounts::provider::Release::Done)

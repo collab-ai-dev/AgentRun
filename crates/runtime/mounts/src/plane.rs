@@ -1087,18 +1087,48 @@ impl MountPlane {
             if row.declaration.kind() != SourceKind::Provider || row.declaration.read_only() {
                 continue;
             }
-            let session = self.ledger.session(&row.session).context(LedgerSnafu {
-                verb: "read a session",
-            })?;
-            let Some(session) = session else { continue };
-            let provider = self.provider_of(&session.identity)?;
-            owed = owed.saturating_add(
-                provider
-                    .flush(&session, deadline)
-                    .map_err(|error| provider_error(&session.identity, "flush", &error, None))?,
-            );
+            owed = owed.saturating_add(self.flush_session(&row.session, deadline)?);
         }
         Ok(owed)
+    }
+
+    /// Has the stores of the live mounts of `set` that `sandbox` may write get everything by
+    /// `deadline`, while no run of the sandbox is on this node; answers the changes they still
+    /// lack. A server that another sandbox uses sends what it holds and serves on. One whose
+    /// release is not done counts as a change: what it owes is on this node alone.
+    pub fn stores_lack(
+        &self,
+        sandbox: SandboxId,
+        set: &MountSet,
+        deadline: Instant,
+    ) -> Result<u64> {
+        let mut lacking = 0_u64;
+        let mut asked = BTreeSet::new();
+        for declaration in set.live().filter(|declaration| !declaration.read_only()) {
+            let Some((identity, _)) = self.session_identities(sandbox, declaration)? else {
+                continue;
+            };
+            if asked.insert(identity.id()) {
+                lacking = lacking.saturating_add(self.flush_session(&identity.id(), deadline)?);
+            }
+        }
+        Ok(lacking)
+    }
+
+    /// The changes that the store of session `id` lacks once its server sent what it could by
+    /// `deadline`; none where the session ended, which it does with nothing owed.
+    fn flush_session(&self, id: &MountSessionId, deadline: Instant) -> Result<u64> {
+        let session = self.ledger.session(id).context(LedgerSnafu {
+            verb: "read a session",
+        })?;
+        match session {
+            None => Ok(0),
+            Some(session) if session.phase == SessionPhase::Ready => self
+                .provider_of(&session.identity)?
+                .flush(&session, deadline)
+                .map_err(|error| provider_error(&session.identity, "flush", &error, None)),
+            Some(_) => Ok(1),
+        }
     }
 
     /// Releases a sandbox's live mounts after a capture: each server uploads what it holds and

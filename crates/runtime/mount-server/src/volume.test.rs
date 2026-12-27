@@ -1069,14 +1069,15 @@ async fn a_change_the_store_refuses_waits_longer_each_time_and_holds_nothing_up(
         volume.flush(false).await;
     }
     assert_eq!(f.s3.get("team/good").unwrap(), b"x");
-    let left = f.s3.requests.load(Ordering::SeqCst);
+    f.s3.take_log();
     volume.flush(false).await;
-    assert_eq!(f.s3.requests.load(Ordering::SeqCst), left, "not due");
+    assert!(f.s3.take_log().is_empty(), "not due");
     // A stop tries it once, and a new credential has it due at once.
     assert_eq!(volume.flush(true).await.owed, 1);
     volume.replace_store(f.store());
     volume.flush(false).await;
-    assert_eq!(f.s3.requests.load(Ordering::SeqCst), left + 2);
+    // The log names what the store did: after each try, a look whether it has it all the same.
+    assert_eq!(f.s3.take_log(), ["HEAD team/bad"; 2]);
 }
 
 #[tokio::test]

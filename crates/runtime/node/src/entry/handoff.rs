@@ -353,6 +353,7 @@ impl<D: Driver + 'static> Engine<D> {
                 });
             }
         }
+        crate::entry::capture_mounts::stores_hold(core, sandbox)?;
         let mut handoff = handoff;
         handoff.stopped_at_ms = core.now_ms();
         let row = crate::entry::archive::archive_row(

@@ -4,6 +4,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use agentrun_error::ErrorExt as _;
 use agentrun_node_store::NodeState;
 
 use crate::kp::{Point, hook};
@@ -680,6 +681,52 @@ fn a_capture_that_may_leave_the_node_waits_until_the_stores_hold_everything() {
         asked + 2,
         "once while the guest runs, once when it stands still"
     );
+}
+
+/// A pause that stays here does not wait for the stores. What leaves later does.
+#[test]
+fn a_paused_sandbox_does_not_leave_before_the_stores_hold_everything() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let provider: std::sync::Arc<crate::testing::FakeLiveProvider> = std::sync::Arc::default();
+    let adapter = crate::testing::live_mounts_of(dir.path(), 4, std::sync::Arc::clone(&provider));
+    let node = FakeNode::with_mounts(TemplateHooks::default(), adapter.clone() as _);
+    let id = sandbox();
+    let mut options = mounted(vec![live_mount("data", "/data", "vol-a")]);
+    options.mounts.live_fs = Some(agentrun_mounts::LiveFsCapture::RemountOnResume);
+    let engine = node.engine();
+    engine
+        .create_with_options(node.boot_request(id), options)
+        .unwrap();
+    provider.kept_from_ending.store(true, Ordering::SeqCst);
+    engine.pause(id, pause_request()).unwrap();
+
+    let moves = || {
+        let plan = crate::HandoffRecord {
+            plan: serde_json::json!({}),
+            migration: agentrun_identity::Uuid::now_v7(),
+            running: false,
+            stop_timeout_secs: 20,
+            stopped_at_ms: 0,
+            running_deadline_ms: None,
+        };
+        engine.handoff_pause(id, mutation(), plan)
+    };
+    let error = moves().unwrap_err();
+    assert!(error.to_string().contains("lack 1 changes"), "{error}");
+    assert!(error.is_retryable());
+    // An archive is taken, and publishes nothing yet.
+    engine.pause(id, archived_pause()).unwrap();
+    for _ in 0..3 {
+        assert_eq!(engine.run_archives().started, 0);
+        node.clock.advance(60_000);
+    }
+    assert!(engine.owed_publications().unwrap().is_empty());
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Paused);
+
+    provider.kept_from_ending.store(false, Ordering::SeqCst);
+    adapter.plane().finish_releases().unwrap();
+    assert_eq!(engine.run_archives().started, 1);
 }
 
 #[test]
