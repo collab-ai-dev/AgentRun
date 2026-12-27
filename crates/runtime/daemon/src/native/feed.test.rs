@@ -19,7 +19,7 @@ use agentrun_node_channel::net::v1 as wire;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use super::{EgressFeeds, Key, management_socket};
+use super::{EgressFeeds, HubDescriptor, Key, management_socket};
 use crate::native::{PolicySource, ResolvedPolicy};
 
 const DIGEST: &str = "sha256:aa";
@@ -191,6 +191,13 @@ struct Setup {
 }
 
 fn setup() -> Setup {
+    setup_with(Arc::new(|| {
+        Ok(OwnedFd::from(tempfile::tempfile().unwrap()))
+    }))
+}
+
+/// A set-up whose feeds take the hub's descriptor from `hub`.
+fn setup_with(hub: HubDescriptor) -> Setup {
     let dir = tempfile::Builder::new()
         .prefix("fd")
         .tempdir_in("/tmp")
@@ -219,7 +226,7 @@ fn setup() -> Setup {
     let feeds = EgressFeeds::new(
         &run_dir,
         Arc::clone(&plane),
-        Arc::new(|| Ok(OwnedFd::from(tempfile::tempfile().unwrap()))),
+        hub,
         Arc::new(OnePolicy),
         Arc::new(move |key| told.lock().push(key)),
     );
@@ -770,6 +777,111 @@ fn an_admission_with_no_place_is_offered_again_once_a_group_has_one() {
             .unserved
             .contains_key(&(4, 0x8000_0004))
     );
+}
+
+/// Opening the hub or an image may take long: the feeds are free meanwhile, and so are the
+/// creates of the other groups.
+#[test]
+fn an_admission_waits_for_no_descriptor() {
+    let gate = Arc::new(Mutex::new(()));
+    let opening = Arc::clone(&gate);
+    let setup = setup_with(Arc::new(move || {
+        drop(opening.lock());
+        Ok(OwnedFd::from(tempfile::tempfile().unwrap()))
+    }));
+    let binds = Binds::default();
+    let (stop, thread) = worker(
+        &management_socket(&setup.run_dir, &setup.group),
+        binds.clone(),
+    );
+    let closed = gate.lock();
+    state_admission(&setup);
+    let second = (4, 0x8000_0002);
+    setup.feeds.assign(second, another(8)).unwrap();
+    setup
+        .plane
+        .admit(&admission_of(another(8), second.1))
+        .unwrap();
+    assert_eq!(setup.feeds.counts(), (2, 0));
+    assert!(binds.0.lock().is_empty());
+    drop(closed);
+    let until = Instant::now() + Duration::from_secs(5);
+    for key in [SERVED, second] {
+        assert_eq!(setup.feeds.await_served(key, until), Ok(()));
+    }
+    let bound = binds.0.lock().clone();
+    assert_eq!(bound.len(), 2);
+    assert!(bound.iter().all(|(hub, _)| *hub), "each came with the hub");
+    stop.cancel();
+    thread.join().unwrap();
+}
+
+#[test]
+fn an_admission_whose_hub_does_not_open_is_offered_again() {
+    let refused = Arc::new(AtomicUsize::new(1));
+    let left = Arc::clone(&refused);
+    let setup = setup_with(Arc::new(move || {
+        let refuses = left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            left.checked_sub(1)
+        });
+        match refuses {
+            Ok(_) => Err(BoxError::new(crate::DaemonError::refused("no hub"))),
+            Err(_) => Ok(OwnedFd::from(tempfile::tempfile().unwrap())),
+        }
+    }));
+    let binds = Binds::default();
+    let (stop, thread) = worker(
+        &management_socket(&setup.run_dir, &setup.group),
+        binds.clone(),
+    );
+    state_admission(&setup);
+    wait("it waits to be offered again", || {
+        setup.feeds.state.lock().unserved.contains_key(&SERVED)
+    });
+    assert!(binds.0.lock().is_empty());
+    setup
+        .feeds
+        .offer_again(Instant::now() + Duration::from_secs(2));
+    let until = Instant::now() + Duration::from_secs(5);
+    assert_eq!(setup.feeds.await_served(SERVED, until), Ok(()));
+    assert!(setup.feeds.state.lock().unserved.is_empty());
+    stop.cancel();
+    thread.join().unwrap();
+}
+
+/// A process that hangs reads nothing: what waits for it is bounded, and nothing is lost, since
+/// the next connection states what holds.
+#[test]
+fn a_feed_with_no_room_for_more_ends() {
+    let setup = setup();
+    let hanging = management_socket(&setup.run_dir, &setup.group);
+    std::fs::create_dir_all(hanging.parent().unwrap()).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&hanging).unwrap();
+    assert_eq!(setup.feeds.maintain(), 1);
+    let send = |frames: usize| {
+        let frames = (0..frames).map(|_| super::Frame::Encoded(vec![0; 1 << 10]));
+        let state = setup.feeds.state.lock();
+        EgressFeeds::queue(&state.feeds[&setup.group], frames.collect());
+    };
+    send(super::MOST_QUEUED / 2);
+    assert!(setup.feeds.connected(&setup.group));
+    let began = Instant::now();
+    // Far more than the socket and the queue take together: the next one finds no room.
+    send(super::MOST_QUEUED * 2);
+    send(1);
+    assert!(!setup.feeds.connected(&setup.group));
+    assert!(began.elapsed() < super::SILENT_AFTER);
+    drop(listener);
+    let (stop, thread) = worker(&hanging, Binds::default());
+    wait("its feed is there again", || setup.feeds.maintain() == 1);
+    wait("its worker is heard", || {
+        setup.supervisor.census().silent == 0
+    });
+    state_admission(&setup);
+    let until = Instant::now() + Duration::from_secs(5);
+    assert_eq!(setup.feeds.await_served(SERVED, until), Ok(()));
+    stop.cancel();
+    thread.join().unwrap();
 }
 
 /// The process of a group is gone and starts no more: nothing holds what it served.

@@ -17,7 +17,10 @@ owns the TCP and UDP flows of a bounded **group** of VM executions (`network.nat
 not move an execution to another group.
 
 - A new execution goes to a ready group of the active version: assignment updates memory and queues
-an existing feed; **it starts no process and writes no file**. Exhausted ready capacity returns a
+an existing feed; **it starts no process and writes no file**. The hub's descriptor and the toolkit
+images are opened by the feed's writer as it writes their frames, so an open that takes long holds
+neither the create nor another group's feed. A worker with 4,096 frames waiting for it, beyond what its
+connection began with, loses the connection, and the next one states what holds. Exhausted ready capacity returns a
 retryable error before the admission opens its gates.
 
 - A group is **ready** while its worker is heard: from the start or the inspection that its process
