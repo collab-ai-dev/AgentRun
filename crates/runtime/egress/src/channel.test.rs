@@ -157,3 +157,75 @@ async fn an_unknown_change_or_another_major_ends_the_connection() {
         Delivery::End(SessionEnd::OtherMajor { peer: 9 })
     ));
 }
+
+/// A worker that binds nothing.
+fn idle_worker() -> Worker<impl Binder> {
+    struct Nothing;
+    impl Binder for Nothing {
+        fn bind(
+            &self,
+            _hub: Option<OwnedFd>,
+            _jail: Option<&wire::NamespaceIdentity>,
+            _admission: &std::sync::Arc<crate::Admission>,
+        ) -> std::result::Result<crate::Bound, String> {
+            Ok(Box::new(()))
+        }
+    }
+    Worker::new(
+        crate::WorkerSettings::default(),
+        crate::WorkerIdentity {
+            id: vec![1; 16],
+            version: "v".repeat(64),
+            pid: 42,
+            start_time: 7,
+            started_at: 1,
+        },
+        std::sync::Arc::new(crate::Denials::of_lists("", "").unwrap()),
+        Nothing,
+    )
+}
+
+/// What the worker says next, and how long it took to.
+async fn said(control: &mut UnixStream) -> (wire::from_net::Message, Duration) {
+    use prost::Message as _;
+    use tokio::io::AsyncReadExt as _;
+    let began = std::time::Instant::now();
+    let mut header = [0u8; FRAME_HEADER_BYTES];
+    control.read_exact(&mut header).await.unwrap();
+    let mut body = vec![0u8; frame_length(header).unwrap()];
+    control.read_exact(&mut body).await.unwrap();
+    let message = wire::FromNet::decode(body.as_slice()).unwrap().message;
+    (message.unwrap(), began.elapsed())
+}
+
+#[tokio::test]
+async fn a_served_connection_beats_from_its_first_state_on() {
+    let (control, theirs) = pair();
+    let serving = tokio::spawn(async move {
+        let mut worker = idle_worker();
+        serve_management(theirs, &mut worker, None, || 0).await
+    });
+    control.set_nonblocking(true).unwrap();
+    let mut control = UnixStream::from_std(control).unwrap();
+    // Nothing is said before the control process stated anything.
+    let early = tokio::time::timeout(Duration::from_millis(100), said(&mut control)).await;
+    assert!(early.is_err(), "{early:?}");
+    let state = frame(wire::to_net::Message::State(wire::State::default()));
+    // A frame that comes in two parts, a beat between them, is one frame.
+    let (head, tail) = state.split_at(state.len() / 2);
+    use tokio::io::AsyncWriteExt as _;
+    control.write_all(head).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    control.write_all(tail).await.unwrap();
+    let mut beats = Vec::new();
+    while beats.len() < 2 {
+        if let (wire::from_net::Message::Beat(beat), waited) = said(&mut control).await {
+            assert_eq!(beat.status.unwrap().pid, 42);
+            beats.push(waited);
+        }
+    }
+    assert!(beats[0] < BEAT_EVERY / 2, "the first at once: {beats:?}");
+    assert!(beats[1] > BEAT_EVERY / 2, "{beats:?}");
+    drop(control);
+    serving.await.unwrap().unwrap_err();
+}

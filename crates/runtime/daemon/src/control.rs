@@ -837,13 +837,17 @@ pub fn worker_executable(
     }
 }
 
-/// How often the worker supervisor prepares its spare groups, off the create path.
-pub const WORKER_PREPARE_EVERY: Duration = Duration::from_secs(1);
+/// How often the worker supervisor looks at its groups, off the create path.
+pub const WORKERS_EVERY: Duration = Duration::from_secs(1);
 
-/// Prepares the supervisor's groups every [`WORKER_PREPARE_EVERY`] until `stop`, on a blocking
-/// thread: a start waits for the service manager.
-async fn prepare_workers(supervisor: Arc<EgressSupervisor>, stop: CancellationToken) {
-    let mut tick = tokio::time::interval(WORKER_PREPARE_EVERY);
+/// Runs `pass` over the supervisor's groups every [`WORKERS_EVERY`] until `stop`, on a blocking
+/// thread: a start and a stop wait for the service manager.
+async fn each_second_over_workers(
+    supervisor: Arc<EgressSupervisor>,
+    stop: CancellationToken,
+    pass: fn(&EgressSupervisor),
+) {
+    let mut tick = tokio::time::interval(WORKERS_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
@@ -851,7 +855,7 @@ async fn prepare_workers(supervisor: Arc<EgressSupervisor>, stop: CancellationTo
             () = stop.cancelled() => return,
         }
         let supervisor = Arc::clone(&supervisor);
-        let _ = tokio::task::spawn_blocking(move || supervisor.prepare_all()).await;
+        let _ = tokio::task::spawn_blocking(move || pass(&supervisor)).await;
     }
 }
 
@@ -1262,12 +1266,13 @@ impl<B: Backend> ControlProcess<B> {
         // executable and starting the group overlap the steps up to the one that waits for it.
         let first_group = worker_source.map(|source| {
             let configuration = configuration.clone();
+            let boot_id = identity.boot_id.clone();
             tokio::task::spawn_blocking(move || {
                 let launcher = crate::egress::UnitLauncher::new(
                     configuration.clone(),
                     crate::egress::SystemdRun,
                 );
-                crate::egress::first_group(&configuration, &source, Arc::new(launcher))
+                crate::egress::first_group(&configuration, &boot_id, &source, Arc::new(launcher))
             })
         });
 
@@ -1726,7 +1731,17 @@ impl<B: Backend> ControlProcess<B> {
         }
         // The other spare groups, and a version offered later, are prepared off the start's path.
         if let Some(supervisor) = &egress {
-            tokio::spawn(prepare_workers(Arc::clone(supervisor), draining.clone()));
+            // Apart: a stop the service manager does not answer holds no spare group back.
+            let passes: [fn(&EgressSupervisor); 2] = [
+                |supervisor| {
+                    supervisor.prepare_all();
+                },
+                |supervisor| supervisor.tend(std::time::Instant::now()),
+            ];
+            for pass in passes {
+                let (supervisor, draining) = (Arc::clone(supervisor), draining.clone());
+                tokio::spawn(each_second_over_workers(supervisor, draining, pass));
+            }
         }
         Ok(ControlProcess {
             engine,

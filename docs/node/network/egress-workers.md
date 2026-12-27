@@ -16,14 +16,30 @@ owns the TCP and UDP flows of a bounded **group** of VM executions (`network.nat
 - An execution key is (network epoch, sandbox ID, generation); an admission key or a policy transfer does
 not move an execution to another group.
 
-- A new execution goes to a prepared group of the active version: assignment updates memory and queues
-an existing feed; **it starts no process and writes no file**. Exhausted prepared capacity returns a
+- A new execution goes to a ready group of the active version: assignment updates memory and queues
+an existing feed; **it starts no process and writes no file**. Exhausted ready capacity returns a
 retryable error before the admission opens its gates.
+
+- A group is **ready** while its worker is heard: from the start or the inspection that its process
+answered until its feed ends or a dial of it fails, and again from the next frame. The worker beats
+each second from the loop that applies what it is sent, and a connection that says nothing for 5 s is
+ended. A group that is not ready takes no new execution and counts as no spare. **What it serves
+stays with it**, because its worker may live and hold the listeners. After 25 s, longer than the
+worker's own watchdog and the service manager's restart take, the silence is ended: an empty group is
+stopped; a group with executions gets a new process under its own name, to which its admissions are
+stated again. Where that process does not start, the old one is gone all the same, and the executions are
+placed in other groups.
+
+- An admission that its worker refused, or that found no place, is offered again after 1 s and then
+twice as long each time, 30 s at most, its policy's content with it. The start it belongs to does not wait for
+that: only a start whose guest mounts through the worker waits for the worker's answer, and a refusal ends
+its wait.
 
 - The supervisor keeps `workers.spare_groups` empty groups of the active version prepared, starting them
 one at a time off the create path; 0 (the default) keeps as many as `node.max_concurrent_restores`
 executions fill (21 for 1,024), so a burst of restores up to the node's bound finds its groups ready.
-Each prepared group is an idle process. A node is not ready before a group has a place: where no group
+Each prepared group is an idle process. A silent spare is replaced, and at most as many as the spares again are
+started for silent ones, so a version whose workers end as they start costs a bounded number of processes. A node is not ready before a group has a place: where no group
 taken back has one, its start prepares one group of the candidate, which makes it active, and leaves
 the other spares to the background; a start whose first group does not start is refused
 ([node/control-process.md](../control-process.md#start-order), step 17).
@@ -41,7 +57,8 @@ stop after their last ends, across a restart of the control process too. A faile
 candidate is stopped and retried only after the installed executable changes or the control process
 starts again. A group whose start is refused has its unit stopped before its record is removed: the
 service manager may have made the unit and be restarting it by its policy, and the record is the only
-thing that names it.
+thing that names it. A unit that does not stop keeps its record and is stopped again each second. Starts and
+stops run apart from each other and from every feed, and a client of the service manager is ended after 25 s.
 
 ## Interception
 
@@ -223,11 +240,25 @@ seconds when the reads moved; a read of the hub's whole link table cost 15 to 24
 ## Recovery
 
 Group records live under `<system_dir>/egress-workers/groups`, with retained executables and settings beside them;
-a group record is written when its process is prepared, before it can receive an execution; **no assignment
-makes a durable write**. At control start, a read-only channel inventory identifies each worker and its
-executions; the control process checks the peer account, process identity, group and version, and adopts
-ownership before it publishes the full state that retires unlisted admissions. A lost management connection
-leaves authorized traffic running. An unhealthy group receives no new executions. systemd restarts a crashed
+a group record is written when its process is prepared, before it can receive an execution, and names the host's
+boot; **no assignment makes a durable write** of its own: the group stands in the admission's record. At control start:
+
+1. A record of an earlier boot is removed: no process outlives a boot.
+2. Every other group's worker is asked for its inventory, 16 at a time, 2 s each. The control process checks that what
+listens at the socket is of the account the group's directory belongs to and is the process it says it is, and that it
+names the group and its version. A group that answers is ready.
+3. Of one that does not answer, the service manager is asked. A unit with no process (`inactive` or `failed`) is started
+again under its name and version before the node is ready; one that does not start is dropped. **A unit that may live is
+left alone**: its group is not ready.
+4. Each execution that an inventory names has its place back in that group, before the control process publishes the full
+state that retires unlisted admissions. An admission that no inventory names is placed in the group its record names, whether that
+worker is heard or not, so no second worker binds the addresses a silent one may hold; it goes to another group
+only where the recorded one is gone. A group whose worker gave no inventory is not dialled before recovery has restated
+every admission: a state that names less than the worker serves would end the rest. Its silence counts from then.
+
+A worker holds a lock beside its socket (`management.lock`) as long as it serves: a second process of a group ends as it
+starts, and takes the socket from no one. A lost management connection
+leaves authorized traffic running. systemd restarts a crashed
 worker under the same group and retained executable; the management feed replays its admissions, each with
 the TAP's counters read again, which the restarted worker takes as a new baseline with a later start time, so
 usage counted before the crash is not reported again; connections lost in a crash are not restored. A
@@ -235,9 +266,8 @@ restart of the control process keeps each worker's baselines: an admission sent 
 keeps each execution in the group whose worker serves it, whatever version is active, and the flows and
 listeners the worker has: an admission stated again as it is served binds nothing, the first state a
 worker is sent names what its inventory held, and what a worker serves beyond the admissions recovery
-restated is retired once inventory ends. A worker that answers no inventory, or answers as another
-group or version, gives nothing back, and its admissions are placed as they come. A local progress
-probe feeds the worker's watchdog independently of the control connection.
+restated is retired once inventory ends. The worker's watchdog is fed by its runtime, whatever its control
+connection does: a runtime that turns no more is restarted, and a control process that reads nothing ends no flow.
 
 ## Resource limits
 
@@ -261,7 +291,7 @@ probe feeds the worker's watchdog independently of the control connection.
 
 A worker uses a current-thread runtime and at most six blocking threads (two, plus four for reads of an export
 image); logging and audit have bounded queues of their own; it reserves no core. Its unit restarts always after 200 ms,
-with a 20 s watchdog, 20 s to start, 10 s to stop, `LimitNOFILE` 1,048,576 and `TasksMax` 16. **The buffer budget's
+with a 20 s watchdog, 20 s to start, 10 s to stop, `LimitNOFILE` 1,048,576 and `TasksMax` 32, twice the threads it starts. **The buffer budget's
 measured cost** (M-63): bulk throughput with 50 guests about four times below kernel autotuning, and one flow at a
 100 ms round trip about 0.15 MiB/s, because explicit socket buffer options disable TCP autotuning; it is the price of
 bounding a flow's memory, and a reversal candidate where long paths matter.
@@ -318,7 +348,7 @@ the extension `metrics` (`management.metrics`).
 
    - Stored at `versions/<version>/settings.json` plus copies of the deny files.
 
-   - Group record `groups/<uuid>.json` = `{schema: 1, id, version (64 hex), binary (64 hex), unit}`, validated at recovery.
+   - Group record `groups/<uuid>.json` = `{schema: 1, id, version (64 hex), binary (64 hex), unit, boot_id}`, validated at recovery.
 
 4. **Command.** `systemd-run --quiet --collect --unit=<per-group unit> --service-type=notify --property=… -- <system_dir>/egress-workers/objects/<binary>/agentrund egress --settings <…/versions/<v>/settings.json> --id <group uuid> --socket <socket>`.
 
@@ -326,13 +356,12 @@ the extension `metrics` (`management.metrics`).
 
    - The worker serves its metrics on a private Unix socket, mode 0600.
 
-   - Its own progress watchdog stalls after 15 s.
-
-   - The supervisor waits up to 15 s (polling every 100 ms) for the worker's channel inventory.
+   - `systemd-run` answers once the worker said `READY=1`, which it says with its management socket bound; the supervisor
+     waits for that, 25 s at most.
 
 5. **Properties:**
 
-   - `User=<net_uid>`, `Restart=always`, `WatchdogSec=20s`, `RestartSec=200ms`, `TimeoutStartSec=20s`, `TimeoutStopSec=10s`, `StartLimitIntervalSec=0`, `LimitNOFILE=1048576`, `TasksMax=16`, `MemoryMax=<memory_max_mib>M`;
+   - `User=<net_uid>`, `Restart=always`, `WatchdogSec=20s`, `RestartSec=200ms`, `TimeoutStartSec=20s`, `TimeoutStopSec=10s`, `StartLimitIntervalSec=0`, `LimitNOFILE=1048576`, `TasksMax=32`, `MemoryMax=<memory_max_mib>M`;
 
    - `CapabilityBoundingSet` and `AmbientCapabilities`: `CAP_NET_RAW CAP_SYS_ADMIN CAP_NET_BIND_SERVICE`;
 

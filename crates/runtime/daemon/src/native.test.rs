@@ -72,6 +72,10 @@ impl WorkerLauncher for Launched {
     fn stop(&self, _unit: &str) -> Result<(), BoxError> {
         Ok(())
     }
+
+    fn is_gone(&self, _unit: &str) -> bool {
+        false
+    }
 }
 
 fn sandbox() -> SandboxId {
@@ -142,6 +146,7 @@ fn composed(
                 max_processes: 2,
                 spare_groups: 1,
             },
+            "boot",
             Arc::new(Launched),
         ));
         supervisor.offer_version(WorkerVersion {
@@ -170,6 +175,7 @@ fn admission(mark: u32, generation: u64) -> EgressAdmission {
         forwards: Vec::new(),
         exports: None,
         flows: None,
+        group: None,
     }
 }
 

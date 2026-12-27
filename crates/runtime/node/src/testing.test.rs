@@ -2829,6 +2829,9 @@ impl GuestAgent for FakeGuest {
 /// One export table addition: the admission's epoch and mark, and the entries.
 pub type ExportsAdded = ((u64, u32), Vec<crate::subsystems::ExportTableEntry>);
 
+/// The group the fake native network places every execution in.
+pub const PLACED_IN: Uuid = Uuid::from_bytes([6; 16]);
+
 /// The fake native network: what it was told to admit and retire, and what it serves now.
 #[derive(Debug, Default)]
 pub struct FakeNetwork {
@@ -3129,9 +3132,12 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
         })
     }
 
-    fn assign(&self, admission: &crate::subsystems::EgressAdmission) -> Result<(), String> {
+    fn assign(
+        &self,
+        admission: &crate::subsystems::EgressAdmission,
+    ) -> Result<Option<Uuid>, String> {
         self.places.lock().insert((admission.epoch, admission.mark));
-        Ok(())
+        Ok(Some(PLACED_IN))
     }
 
     fn unassign(&self, admission: &crate::subsystems::EgressAdmission) {

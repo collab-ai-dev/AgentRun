@@ -165,6 +165,9 @@ pub(crate) struct AdmissionRecord {
     /// The slot the run held as the admission opened, which is the run's until it ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) slot: Option<HeldSlot>,
+    /// The egress worker group the run's execution has its place in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) group: Option<agentrun_identity::Uuid>,
 }
 
 /// The mark ledger, resumed from the store at its first use.
@@ -361,6 +364,7 @@ pub(crate) fn grant(
         forwards: record.forwards.clone(),
         exports,
         flows,
+        group: record.group,
     }
 }
 
@@ -449,6 +453,7 @@ pub(crate) fn record_admission<D: Driver + 'static>(
             slot: core
                 .network
                 .held_slot(admission.sandbox, admission.generation),
+            group: admission.group,
         },
     )
 }
@@ -493,14 +498,15 @@ pub(crate) fn open_admission<D: Driver + 'static>(
         }
     }
     let (epoch, mark) = take_mark(core, operation)?;
-    let record = AdmissionRecord {
+    let mut record = AdmissionRecord {
         epoch: epoch.get(),
         admission: count,
         policy_digest: binding.policy_digest.clone(),
         forwards: forwards.to_vec(),
         slot: core.network.held_slot(sandbox, generation),
+        group: None,
     };
-    let admission = grant(
+    let mut admission = grant(
         sandbox,
         generation,
         mark,
@@ -509,16 +515,16 @@ pub(crate) fn open_admission<D: Driver + 'static>(
         flows_of(core, &sandbox),
     );
     // A place in an egress worker group before anything records the admission open: with
-    // none prepared the start is refused, retryably, and the mark taken is never used.
-    if let Err(reason) = core.network.assign(&admission) {
-        return Err(EngineError::Recorded {
-            operation: *operation,
-            code: agentrun_error::InternalCode::NetworkUnavailable,
-            message: format!("no egress worker place for {sandbox}: {reason}"),
-            retryable: true,
-            location: snafu::location!(),
-        });
-    }
+    // none ready the start is refused, retryably, and the mark taken is never used.
+    let placed = core.network.assign(&admission);
+    let group = placed.map_err(|reason| EngineError::Recorded {
+        operation: *operation,
+        code: agentrun_error::InternalCode::NetworkUnavailable,
+        message: format!("no egress worker place for {sandbox}: {reason}"),
+        retryable: true,
+        location: snafu::location!(),
+    })?;
+    (record.group, admission.group) = (group, group);
     // Nothing retires an admission that was not recorded, so its place goes back here.
     write_admission(
         core,

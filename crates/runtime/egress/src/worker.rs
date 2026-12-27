@@ -537,16 +537,21 @@ impl<B: Binder> Worker<B> {
         None
     }
 
+    /// The process and how much it serves, as a beat and an inventory tell it.
+    pub fn status(&self) -> wire::Status {
+        wire::Status {
+            pid: self.identity.pid,
+            start_time: self.identity.start_time,
+            started_at: self.identity.started_at,
+            active_sessions: 0,
+            routes: 0,
+            admissions: self.served.len() as u64,
+        }
+    }
+
     fn inventory(&self) -> wire::Inventory {
         wire::Inventory {
-            status: Some(wire::Status {
-                pid: self.identity.pid,
-                start_time: self.identity.start_time,
-                started_at: self.identity.started_at,
-                active_sessions: 0,
-                routes: 0,
-                admissions: self.served.len() as u64,
-            }),
+            status: Some(self.status()),
             worker: Some(wire::EgressWorker {
                 id: self.identity.id.clone(),
                 version: self.identity.version.clone(),

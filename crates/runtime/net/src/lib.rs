@@ -72,8 +72,8 @@ pub use marks::{
     Take, Zone,
 };
 pub use metrics::{
-    AdmissionOutcome, ConnectionTable, IpamFamily, IpamSlot, IpamState, NET_METRICS, NetMetrics,
-    RefusedFlow,
+    AdmissionOutcome, ConnectionTable, GroupState, IpamFamily, IpamSlot, IpamState, NET_METRICS,
+    NetMetrics, PlaceState, RefusedFlow, WorkerCounts,
 };
 pub use names::{
     CLAIM_TABLE_PREFIX, HostNames, HubTag, IFNAME_MAX, IfName, LOOPBACK, POLICY_TABLE_PREFIX,

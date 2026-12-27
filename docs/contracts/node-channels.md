@@ -151,7 +151,7 @@ that is refused would leave its guest without a network.
 | To net | `Retire` | Stop serving one admission |
 | To net | `PolicyContent`, `PolicyBinding`, `ForgetPolicyContent` | Prepare shared content and compositions, or release temporary preparation pins |
 | To net | `PolicyTransfer` / from net `PolicyTransferAck` | Prepare owned sockets, publish the replacement, or close a transfer; the receipt is scoped to the connection, operation and admission pair |
-| From net | `Beat` | Every second: status and session activity |
+| From net | `Beat` | Every second: status and session activity. An egress worker beats from the first `State` of a connection on, with its status alone; its connection is ended after 5 s without a frame |
 | From net | `Resume` / to net `Resumed` | Resume a paused sandbox a request came for; the outcome |
 | From net | `Admitted`, `AdmitRefused` | Whether an admission's listeners are bound and its export server serves |
 | From net | `Retired` | No socket of the admission is left in the hub |

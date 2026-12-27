@@ -530,6 +530,11 @@ impl NetPlane {
         ))
     }
 
+    /// The egress worker group the node recorded for the admission of `epoch` and `mark`.
+    pub fn group_of(&self, epoch: u64, mark: u32) -> Option<agentrun_identity::Uuid> {
+        self.state.lock().admissions.get(&(epoch, mark))?.group
+    }
+
     /// The admissions the node permits now, by epoch and mark.
     pub fn admissions(&self) -> Vec<EgressAdmission> {
         self.state.lock().admissions.values().cloned().collect()

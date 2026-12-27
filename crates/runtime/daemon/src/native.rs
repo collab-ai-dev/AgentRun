@@ -1721,7 +1721,7 @@ impl NetworkPlane for NativeNetwork {
         }
     }
 
-    fn assign(&self, admission: &EgressAdmission) -> std::result::Result<(), String> {
+    fn assign(&self, admission: &EgressAdmission) -> std::result::Result<Option<Uuid>, String> {
         self.feeds
             .assign(
                 (admission.epoch, admission.mark),
@@ -1731,7 +1731,7 @@ impl NetworkPlane for NativeNetwork {
                     generation: admission.generation,
                 },
             )
-            .map(|_| ())
+            .map(Some)
     }
 
     fn unassign(&self, admission: &EgressAdmission) {

@@ -51,6 +51,49 @@ pub enum AdmissionOutcome {
     Retired,
 }
 
+/// How an egress worker group stands.
+#[derive(Clone, Copy, Debug, LabelSet)]
+#[label(name = "state")]
+pub enum GroupState {
+    /// Of the active version, its worker heard.
+    Ready,
+    /// Its worker not heard: it takes no new execution.
+    Silent,
+    /// Of an older version, serving on.
+    Draining,
+    /// Its process still to be stopped.
+    Stopping,
+}
+
+/// How a place of an egress worker group stands.
+#[derive(Clone, Copy, Debug, LabelSet)]
+#[label(name = "state")]
+pub enum PlaceState {
+    /// Held by an execution.
+    Used,
+    /// Free, in a ready group.
+    Free,
+}
+
+/// How the egress workers stand, for [`NetMetrics::workers`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkerCounts {
+    /// Groups of the active version whose worker is heard.
+    pub ready: u64,
+    /// Groups whose worker is not heard.
+    pub silent: u64,
+    /// Groups of an older version that serve on.
+    pub draining: u64,
+    /// Groups whose process is still to be stopped.
+    pub stopping: u64,
+    /// Places executions hold.
+    pub used: u64,
+    /// Free places of the ready groups.
+    pub free: u64,
+    /// Admissions no worker serves: refused, or with no place, and offered again.
+    pub unserved: u64,
+}
+
 /// A connection tracking table of the host.
 #[derive(Clone, Copy, Debug, LabelSet)]
 #[label(name = "table")]
@@ -79,6 +122,14 @@ pub struct NetMetrics {
     native_admissions: Gauge,
     /// Admissions retired and not yet answered as gone.
     native_admissions_retiring: Gauge,
+    /// How long the oldest retirement no worker confirmed waits, in seconds.
+    native_admission_retiring_seconds: Gauge,
+    /// Admissions no egress worker serves: refused, or with no place, and offered again.
+    native_admissions_unserved: Gauge,
+    /// Egress worker groups by state.
+    native_worker_groups: Gauge<GroupState, { GroupState::CARDINALITY }>,
+    /// Places for executions in the egress worker groups, by state.
+    native_worker_places: Gauge<PlaceState, { PlaceState::CARDINALITY }>,
     /// Admission marks never handed out in this epoch.
     native_marks_remaining: Gauge,
     /// The transit pools' subnets by family and state.
@@ -177,6 +228,29 @@ impl NetMetrics {
     /// Counts an answer of the serving end.
     pub fn answer(&self, outcome: AdmissionOutcome) {
         self.native_admission_answers_total.with(outcome).inc();
+    }
+
+    /// Records how long the oldest retirement no worker confirmed waits; none waits: 0.
+    pub fn oldest_retirement(&self, waits: Option<std::time::Duration>) {
+        self.native_admission_retiring_seconds
+            .set(gauge(waits.map_or(0, |waits| waits.as_secs())));
+    }
+
+    /// Records how the egress workers stand.
+    pub fn workers(&self, counts: &WorkerCounts) {
+        let groups = &self.native_worker_groups;
+        groups.with(GroupState::Ready).set(gauge(counts.ready));
+        groups.with(GroupState::Silent).set(gauge(counts.silent));
+        groups
+            .with(GroupState::Draining)
+            .set(gauge(counts.draining));
+        groups
+            .with(GroupState::Stopping)
+            .set(gauge(counts.stopping));
+        let places = &self.native_worker_places;
+        places.with(PlaceState::Used).set(gauge(counts.used));
+        places.with(PlaceState::Free).set(gauge(counts.free));
+        self.native_admissions_unserved.set(gauge(counts.unserved));
     }
 
     /// Records the slot stock.

@@ -246,7 +246,13 @@ fn a_restart_restates_the_open_admissions_of_the_runs_it_holds() {
         told + 1,
         "the running sandbox's admission alone"
     );
-    assert_eq!(admitted.last().unwrap().sandbox, id);
+    let restated = admitted.last().unwrap();
+    assert_eq!(restated.sandbox, id);
+    assert_eq!(
+        restated.group,
+        Some(crate::testing::PLACED_IN),
+        "in the group its record names"
+    );
 }
 
 #[test]

@@ -58,6 +58,7 @@ fn a_bound_slot_completes_the_admit_with_its_hub_tap_listeners_and_gateway() {
         forwards: vec![(2049, 40_001)],
         exports: None,
         flows: None,
+        group: None,
     };
     net.admit(&admission).unwrap();
     let topology = SlotTopology::new(
