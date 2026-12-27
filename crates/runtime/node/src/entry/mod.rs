@@ -65,6 +65,7 @@ pub(crate) mod slots;
 pub(crate) mod snapshot;
 mod startup;
 mod sweep;
+mod toolkit_flights;
 pub mod toolkits;
 mod touch;
 pub(crate) mod unarchive;

@@ -498,8 +498,8 @@ impl EgressFeeds {
     }
 
     /// What hands the worker the image of `digest`: its digest and length, and its file, opened
-    /// read-only. An image the node does not hold is logged and left out: the worker then
-    /// refuses the table that names it.
+    /// read-only. An image the node does not hold is logged and left out: the worker serves the
+    /// table without it, and refuses an entry that is added for it.
     fn image(&self, digest: Vec<u8>) -> Option<(wire::to_net::Message, OwnedFd)> {
         let Some(dir) = self.images.get() else {
             tracing::warn!("no toolkit image directory: an export image is not handed over");

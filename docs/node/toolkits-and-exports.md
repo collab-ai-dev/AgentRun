@@ -80,13 +80,31 @@ the tenant may publish again.
 | Warm-up | Before a node joins its cell, its warm-up fetches the pushed set (optional) |
 | Push | The template-target push names toolkits; the node fetches each image it lacks, one at a time, and retries a failed one |
 | Start | A create, take, restore and cold boot hold each image before the network admission, one flight per digest |
-| Export | The export call fetches the image before it adds the entry |
+| Resume | The node holds each image the row names before anything of the resume is written, within 10 s: without one the sandbox stays paused, and the caller is told why |
+| Export | The export call fetches the image before it locks the sandbox, so a kill or a pause never waits for a slow origin |
 | Move | The target's hold of room fetches the sandbox's images while the rounds run; the stop fetches none |
 
 **Every fetch reads the durable origin and checks the SHA-256 of what it read before it keeps the file**; no peer
 serves an image. The origin is read at the physical copy the build stored, `objects/<digest>.<copy>`: the store keeps the
-copy with the toolkit, and the push, each mount of a start and each export carry it to the node. Images live under `<artifact_root>/toolkits`, one whole copy per digest. A fetch that fails removes
-its partial file and fails each start that waited for it, retryable where the origin's failure is. The node keeps an
+copy with the toolkit, and the push, each mount of a start and each export carry it to the node. Images live under `<artifact_root>/toolkits`, one whole copy per digest. An image of no bytes or of more than
+the bound is refused unread. A fetch that fails removes its partial file and fails each start that waited for it, retryable
+where the origin's failure is; a start waits for another's fetch no longer than its own deadline, and the fetch goes on for
+the rest.
+
+| What a fetch meets | Answer |
+|---|---|
+| The origin does not answer | Retryable |
+| The origin holds no such object, or another under its key: the node asks it once, after the fetch failed | `artifact_unavailable`, not retryable |
+| Bytes that are not the digest | What the remote process holds of them is given up and the origin is read once more; then `artifact_unavailable`, not retryable |
+
+The last two are lost images: `agentrun_toolkit_images_lost_total{cause}` counts them, and an operator is told.
+
+**Nothing flushes an image**, since a create would wait for the disk. So after a crash of the host a file may have its length
+and not its bytes. The directory names the boot of the host its images were last whole in. At a start of the node in another
+boot, each image is read again in the background, and before its first use if a start needs it sooner; one that is not its
+digest is removed and fetched again.
+
+The node keeps an
 image while a local sandbox or checkpoint names it, while a build reports it, and while the push names it; every
 10 minutes it removes any other image older than an hour. A hold makes the image as new as now, so one that a start has
 just found is still there when the start's row names it.
@@ -107,7 +125,10 @@ channel hands each image to the worker as a read-only descriptor before the admi
 4. After the live mounts, the agent mounts the tree of toolkit mounts read-only at
 `/run/agentrun-storage/toolkits`, then each mount: a read-only bind for `ro`; for `rw`, an overlay whose upper is
 on the root's disk under `/run/agentrun-storage/root/toolkit-uppers`, with
-`index=off,metacopy=off,redirect_dir=nofollow,xino=off`, so the upper is a plain tree that a copy can carry to any disk.
+`index=off,metacopy=off,redirect_dir=nofollow,xino=off`, so the upper is a plain tree that a copy can carry to any disk, and
+with `nodev`, which an overlay does not take from the tree below it. The upper's root gets the attributes of the toolkit's
+when it is made; an upper that is there (a guest that boots again over its disks) keeps what its user gave it. Where the
+path has a mount already, the agent keeps it only if it is this toolkit's; it covers a `tmpfs` and refuses anything else.
 A tree is mounted NFSv3 read-only with `addr=<gateway>,vers=3,proto=tcp|tcp6,port=2048,mountaddr=<gateway>,mountvers=3, mountproto=tcp|tcp6,mountport=2048,<cache>,nocto,noacl,hard,nolock,rsize=1048576`; `<cache>` is
 `acregmin=3600,acregmax=3600,acdirmin=3600,acdirmax=3600,lookupcache=all` for `/mounts` and
 `acregmin=3600,acregmax=3600,lookupcache=positive` for `/exports`. Without `nolock` and a `mountport` the client would
@@ -131,7 +152,8 @@ sandbox, so an export never overlaps a capture.
 | The same toolkit and name again | The exports as they are |
 | The toolkit under another name, or the name for another toolkit | `409` |
 | No export path, not running, or 16 exports held | `409` |
-| A move in progress | Retryable `network_unavailable` |
+| A move in progress | Retryable `archive_settling`, at once: the rounds of a move hold the sandbox for as long as they take, and the node it moves to takes the export |
+| Another operation of the sandbox that goes on past the call's time | Retryable `network_unavailable` |
 
 The owner fetches the image, writes the export into the sandbox's row, adds the entry to the worker's table, and
 has the agent mount the tree of exports at the export path at the first export. The answer is the export path and
@@ -141,6 +163,12 @@ The row is the one source of the table. Every statement of an admission takes it
 resume, a restart, a worker's next connection. The node notes an entry as one to state before it asks the worker, so
 an entry whose answer was lost, or that found no connection, is in the next statement. The worker adds what its table
 lacks and refuses a statement that lacks an entry it serves.
+
+**A lost image costs its entry and nothing else.** An admission may name an image that the node does not hold any more: a file
+that was removed by hand, before the worker's next connection. The worker serves the admission, its network and its other
+entries; the files of the one entry answer `NFS3ERR_IO` until the image is handed over again, by the next export or resume.
+`agentrun_egress_export_images_lost_total` counts these. An export that adds an entry for such an image is refused instead,
+since its caller waits for an answer.
 
 ## Export server
 
@@ -190,7 +218,7 @@ goes from the image to its place in the reply, whose size is that of what the fi
 
 ## Invariants
 
-1. A node serves an image only from a whole local copy whose digest it checked.
+1. A node serves an image only from a whole local copy whose digest it checked, in this boot of the host.
 
 2. Mount *i* has index *i*, and an export takes the count of entries before it: a guest's handles carry the index.
 

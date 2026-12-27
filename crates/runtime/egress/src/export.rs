@@ -18,6 +18,7 @@ use parking_lot::Mutex;
 
 use crate::admission::AdmissionKey;
 use crate::erofs::{Erofs, FileBytes, ImageBytes};
+use crate::metrics::METRICS;
 
 /// The length of every handle.
 pub const HANDLE_BYTES: usize = 29;
@@ -366,6 +367,24 @@ impl ExportTable {
     }
 }
 
+/// Whether `entries` make a table.
+fn check(entries: &[ExportEntry]) -> Result<(), String> {
+    if entries.len() > MAX_TABLE_ENTRIES {
+        return Err(format!("more than {MAX_TABLE_ENTRIES} entries"));
+    }
+    for (at, entry) in entries.iter().enumerate() {
+        for other in &entries[..at] {
+            if other.index == entry.index {
+                return Err(format!("two entries take index {}", entry.index));
+            }
+            if other.tree == entry.tree && other.name == entry.name {
+                return Err(format!("two entries take the name {}", entry.name));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The images and every admission's export table. Whoever holds these for a change reads no
 /// image: the worker's flows wait for it.
 #[derive(Debug, Default)]
@@ -443,8 +462,8 @@ impl ExportTables {
         self.aliases.insert(previous, next.clone());
     }
 
-    /// Replaces an admission's table: every image it names held, indexes distinct, names
-    /// distinct within a tree, at most 24 entries.
+    /// Replaces an admission's table: indexes distinct, names distinct within a tree, at most 24
+    /// entries.
     pub fn set_table(
         &mut self,
         key: &AdmissionKey,
@@ -479,7 +498,7 @@ impl ExportTables {
         self.serve(key, stated)
     }
 
-    /// Adds entries to a served admission's table.
+    /// Adds entries to a served admission's table, each with its image held.
     pub fn add_entries(
         &mut self,
         key: &AdmissionKey,
@@ -489,6 +508,13 @@ impl ExportTables {
             .iter()
             .map(ExportEntry::of)
             .collect::<Result<Vec<_>, _>>()?;
+        // A caller waits for these: it is told of an image that cannot be read, and may bring it.
+        for entry in &added {
+            let image = self.images.get(&entry.digest);
+            if image.is_none_or(|image| image.is_refused()) {
+                return Err(format!("the image of entry {} is not held", entry.index));
+            }
+        }
         let mut table = self.table(key).entries.clone();
         for entry in added {
             // The same entry again changes nothing.
@@ -499,9 +525,26 @@ impl ExportTables {
         self.serve(key, table)
     }
 
-    /// Serves `entries` to `key` where they make a table.
+    /// Serves `entries` to `key` where they make a table. An image that nobody handed over is
+    /// lost: the files of its entry answer I/O errors until it comes, and everything else of the
+    /// admission is served, since a guest's network does not hang on one toolkit.
     fn serve(&mut self, key: &AdmissionKey, entries: Vec<ExportEntry>) -> Result<(), String> {
-        self.check(&entries)?;
+        check(&entries)?;
+        for entry in &entries {
+            if self.images.contains_key(&entry.digest) {
+                continue;
+            }
+            METRICS.export_images_lost_total.inc();
+            tracing::error!(
+                index = entry.index,
+                name = %entry.name,
+                digest = %hex::encode(entry.digest),
+                "the image of an export entry was not handed over: its files cannot be read"
+            );
+            let lost = Err("the node did not hand it over".to_owned());
+            self.images
+                .insert(entry.digest, ExportImage::new(entry.digest, lost));
+        }
         let images = entries
             .iter()
             .filter_map(|entry| self.images.get_key_value(&entry.digest))
@@ -510,26 +553,6 @@ impl ExportTables {
         let key = self.current(key).clone();
         self.tables
             .insert(key, Arc::new(ExportTable { entries, images }));
-        Ok(())
-    }
-
-    fn check(&self, entries: &[ExportEntry]) -> Result<(), String> {
-        if entries.len() > MAX_TABLE_ENTRIES {
-            return Err(format!("more than {MAX_TABLE_ENTRIES} entries"));
-        }
-        for (at, entry) in entries.iter().enumerate() {
-            if !self.images.contains_key(&entry.digest) {
-                return Err(format!("the image of entry {} is not held", entry.index));
-            }
-            for other in &entries[..at] {
-                if other.index == entry.index {
-                    return Err(format!("two entries take index {}", entry.index));
-                }
-                if other.tree == entry.tree && other.name == entry.name {
-                    return Err(format!("two entries take the name {}", entry.name));
-                }
-            }
-        }
         Ok(())
     }
 

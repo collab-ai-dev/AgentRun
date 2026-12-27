@@ -194,6 +194,12 @@ pub trait RemoteStore: Send + Sync {
         Ok(())
     }
 
+    /// Whether the durable origin answers, before `deadline_unix_ms`, that it does not hold
+    /// `object`, or holds other bytes under its key. A store that cannot tell says it does.
+    fn lacks(&self, _object: &StatedObject, _deadline_unix_ms: u64) -> Result<bool, BoxError> {
+        Ok(false)
+    }
+
     /// Withdraws ranges a hot fill brought into the sparse cache; answers the bytes handed
     /// back. A node that runs no remote process holds none.
     fn forget(
@@ -1293,6 +1299,12 @@ impl RemoteStore for RemoteChannel {
 
     fn cancel_fill(&self, key: &str) -> Result<(), BoxError> {
         RemoteChannel::cancel_fill(self, key, FillTarget::Hydration).map_err(BoxError::new)
+    }
+
+    fn lacks(&self, object: &StatedObject, deadline_unix_ms: u64) -> Result<bool, BoxError> {
+        self.verify_objects(std::slice::from_ref(object), deadline_unix_ms)
+            .map(|holds| holds == [false])
+            .map_err(BoxError::new)
     }
 
     fn forget(

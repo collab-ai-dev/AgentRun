@@ -44,8 +44,8 @@ use agentrun_guest_wire::operations::{
     MountExportResponse, MountFilesystemsRequest, MountFilesystemsResponse, MountNfsRequest,
     MountNfsResponse, MountToolkitsRequest, MountToolkitsResponse, MountedFilesystem,
     NfsCacheLookups, NfsMount, PlaceNfsPlaceholdersRequest, PlaceNfsPlaceholdersResponse,
-    ToolkitGuestMountMode, UnmountBlockRequest, UnmountBlockResponse, UnmountFilesystemsRequest,
-    UnmountFilesystemsResponse, UnmountNfsRequest, UnmountNfsResponse,
+    ToolkitGuestMount, ToolkitGuestMountMode, UnmountBlockRequest, UnmountBlockResponse,
+    UnmountFilesystemsRequest, UnmountFilesystemsResponse, UnmountNfsRequest, UnmountNfsResponse,
 };
 use parking_lot::Mutex;
 
@@ -59,6 +59,8 @@ pub const TOOLKITS_TREE: &str = "/run/agentrun-storage/toolkits";
 pub const TOOLKIT_UPPERS: &str = "/run/agentrun-storage/root/toolkit-uppers";
 /// Where the uppers live on a root that is a whole disk, with no storage mount.
 pub const TOOLKIT_UPPERS_ON_ROOT: &str = "/var/lib/agentrun/toolkit-uppers";
+/// The source the overlay of a writable toolkit mount names.
+const TOOLKIT_SOURCE: &str = "agentrun-toolkit";
 /// The source a parked scratch path's `tmpfs` names.
 pub const PARKED_SOURCE: &str = "agentrun-parked";
 /// The most holders a busy unmount names.
@@ -137,8 +139,10 @@ pub trait MountSys: Send + Sync {
         mode: Option<u32>,
         owner: Option<(u32, u32)>,
     ) -> io::Result<()>;
-    /// Whether a path exists (a lookup through it).
-    fn exists(&self, path: &str) -> bool;
+    /// Looks a path up: an error where it is not there, or where nobody can tell.
+    fn lookup(&self, path: &str) -> io::Result<()>;
+    /// Renames a directory within its filesystem.
+    fn rename(&self, from: &str, to: &str) -> io::Result<()>;
     /// Flushes a block device's dirty data.
     fn flush_device(&self, device: &str) -> io::Result<()>;
     /// Up to [`MAX_HOLDERS`] processes that hold something under `path`.
@@ -345,6 +349,44 @@ fn top<'a>(mounts: &'a [MountLine], path: &str) -> Option<&'a MountLine> {
 
 fn is_nfs(mount: &MountLine) -> bool {
     mount.filesystem == "nfs" || mount.filesystem == "nfs4"
+}
+
+/// Whether `there` is the toolkit mount `mount`, made before: a bind of `lower` for one that is
+/// read-only, an overlay over it for one that is not. An NFS mount names its source down to the
+/// directory it was bound from.
+fn is_toolkit(there: &MountLine, mount: &ToolkitGuestMount, lower: &str) -> bool {
+    match mount.mode {
+        ToolkitGuestMountMode::Ro => {
+            is_nfs(there) && there.source.ends_with(&format!(":/mounts/{}", mount.index))
+        }
+        ToolkitGuestMountMode::Rw => {
+            let below = format!("lowerdir={lower}");
+            there.filesystem == "overlay"
+                && there.source == TOOLKIT_SOURCE
+                && there.super_options.contains(&below)
+        }
+    }
+}
+
+/// Makes the upper of a writable toolkit, whose root takes the attributes of the toolkit's. It
+/// gets its name once it has them: one that is there has been written to, and keeps what its user
+/// gave it.
+fn make_upper(sys: &dyn MountSys, lower: &str, base: &str, upper: &str) -> Result<(), AgentError> {
+    match sys.lookup(upper) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(failed(&format!("cannot look {upper} up"), error)),
+    }
+    let making = format!("{base}/upper.new");
+    sys.make_dir(&making)
+        .map_err(|error| failed(&format!("cannot make {making}"), error))?;
+    let root = sys
+        .attributes(lower)
+        .map_err(|error| failed(&format!("cannot read {lower}"), error))?;
+    sys.set_attributes(&making, Some(root.mode), Some((root.uid, root.gid)))
+        .map_err(|error| failed(&format!("cannot set {making}"), error))?;
+    sys.rename(&making, upper)
+        .map_err(|error| failed(&format!("cannot name {upper}"), error))
 }
 
 /// Whether `path` holds a placeholder (or a parked scratch path's `tmpfs`) on top.
@@ -679,12 +721,23 @@ impl Storage {
         for (mount, path) in targets {
             let at = self.places.at(&path);
             let mounts = self.mounts(sys)?;
-            if top(&mounts, &at).is_some() {
-                // In place already: kept.
-                paths.push(path);
-                continue;
-            }
             let lower = format!("{TOOLKITS_TREE}/{}", mount.index);
+            match top(&mounts, &at) {
+                // In place already: kept.
+                Some(there) if is_toolkit(there, mount, &lower) => {
+                    paths.push(path);
+                    continue;
+                }
+                // The image's own, a `/tmp` say: the toolkit covers it.
+                None => {}
+                Some(there) if there.filesystem == "tmpfs" => {}
+                Some(there) => {
+                    return Err(agentrun_agent_core::conflict(format!(
+                        "{path} holds a filesystem of type {} from {}: the toolkit {} would hide it",
+                        there.filesystem, there.source, mount.toolkit
+                    )));
+                }
+            }
             sys.make_dir(&at)
                 .map_err(|error| failed(&format!("cannot make {path}"), error))?;
             match mount.mode {
@@ -695,20 +748,18 @@ impl Storage {
                     let base = format!("{uppers}/{}", mount.toolkit);
                     let upper = format!("{base}/upper");
                     let work = format!("{base}/work");
-                    for dir in [&upper, &work] {
-                        sys.make_dir(dir)
-                            .map_err(|error| failed(&format!("cannot make {dir}"), error))?;
-                    }
-                    let root = sys
-                        .attributes(&lower)
-                        .map_err(|error| failed(&format!("cannot read {lower}"), error))?;
-                    sys.set_attributes(&upper, Some(root.mode), Some((root.uid, root.gid)))
-                        .map_err(|error| failed(&format!("cannot set {upper}"), error))?;
+                    make_upper(sys, &lower, &base, &upper)?;
+                    sys.make_dir(&work)
+                        .map_err(|error| failed(&format!("cannot make {work}"), error))?;
+                    // An overlay does not take `nodev` from its lower tree.
                     sys.mount(
-                        "agentrun-toolkit",
+                        TOOLKIT_SOURCE,
                         &at,
                         "overlay",
-                        Flags::default(),
+                        Flags {
+                            nodev: true,
+                            ..Flags::default()
+                        },
                         &format!(
                             "lowerdir={lower},upperdir={upper},workdir={work},{TOOLKIT_OVERLAY}"
                         ),
@@ -763,13 +814,20 @@ impl Storage {
             .map_err(|error| failed("cannot mount the exports' tree", error))?;
         }
         let exported = format!("{path}/{}", request.name);
-        if !sys.exists(&self.places.at(&exported)) {
-            return Err(agentrun_agent_core::not_found(format!(
-                "the export {} is not in the tree",
-                request.name
-            )));
+        match sys.lookup(&self.places.at(&exported)) {
+            Ok(()) => Ok(MountExportResponse { path: exported }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Err(agentrun_agent_core::not_found(format!(
+                    "the export {} is not in the tree",
+                    request.name
+                )))
+            }
+            // The server may have it: a stale handle, or an image that cannot be read.
+            Err(error) => Err(failed(
+                &format!("cannot look the export {} up", request.name),
+                error,
+            )),
         }
-        Ok(MountExportResponse { path: exported })
     }
 
     /// The devices of the scratch disks the agent mounted.
@@ -1198,7 +1256,7 @@ impl MountSys for KernelMounts {
         Ok(())
     }
 
-    fn exists(&self, path: &str) -> bool {
+    fn lookup(&self, path: &str) -> io::Result<()> {
         match self.within(path) {
             Some((tree, rest)) => crate::within::resolve::open(
                 tree,
@@ -1206,9 +1264,14 @@ impl MountSys for KernelMounts {
                 rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW,
                 rustix::fs::Mode::empty(),
             )
-            .is_ok(),
-            None => std::fs::symlink_metadata(path).is_ok(),
+            .map(drop),
+            None => std::fs::symlink_metadata(path).map(drop),
         }
+    }
+
+    // Both names are the agent's own, outside every tenant tree.
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        std::fs::rename(from, to)
     }
 
     // A strict unmount before a capture cuts the disk for consistency: its dirty data must be
@@ -1263,8 +1326,12 @@ impl MountSys for KernelMounts {
         Err(unsupported())
     }
 
-    fn exists(&self, _: &str) -> bool {
-        false
+    fn lookup(&self, _: &str) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    fn rename(&self, _: &str, _: &str) -> io::Result<()> {
+        Err(unsupported())
     }
 
     fn flush_device(&self, _: &str) -> io::Result<()> {

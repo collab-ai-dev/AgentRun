@@ -752,3 +752,113 @@ fn a_restore_of_a_published_checkpoint_takes_the_toolkits_its_root_carries() {
         crate::entry::create::load_checkpoint(&node.engine().core, &remote.artifact_id).unwrap();
     assert_eq!(record.toolkits, Some(start));
 }
+
+fn pause() -> crate::PauseRequest {
+    crate::PauseRequest {
+        mutation: crate::testing::mutation(),
+        filesystem_only: false,
+        drop_page_cache: false,
+        hook_timeout_ms: None,
+        archived: false,
+    }
+}
+
+/// Removes the image `digest` from the node, and from its origin too where `everywhere`.
+fn lose(node: &FakeNode, digest: &str, everywhere: bool) {
+    let path = crate::toolkits::toolkit_path(&node.engine().toolkits_dir(), digest).unwrap();
+    std::fs::remove_file(path).unwrap();
+    if everywhere {
+        node.remote.objects.lock().remove(digest);
+    }
+}
+
+/// A resume holds what its guest reads before it runs: an image the node lost comes back from the
+/// origin, and without it the sandbox stays paused.
+#[test]
+fn a_resume_brings_back_an_image_the_node_lost_or_leaves_the_sandbox_paused() {
+    use agentrun_node_store::NodeState;
+    let node = FakeNode::local();
+    let (id, image) = mounted_image(&node);
+    node.engine().pause(id, pause()).unwrap();
+    lose(&node, &image, false);
+    let resumed = node.engine().resume(id, crate::testing::mutation());
+    assert_eq!(resumed.unwrap().state(), NodeState::Running);
+    let held = node.engine().held_toolkits();
+    assert!(held.iter().any(|held| held.digest == image));
+
+    node.engine().pause(id, pause()).unwrap();
+    lose(&node, &image, true);
+    let error = node
+        .engine()
+        .resume(id, crate::testing::mutation())
+        .unwrap_err();
+    assert_eq!(
+        status(&error),
+        StatusCode::Internal(InternalCode::ArtifactUnavailable),
+        "{error}"
+    );
+    let row = node.engine().core.row(&id).unwrap();
+    assert_eq!(row.state, NodeState::Paused);
+}
+
+/// The rounds of a running move hold the sandbox's lock for as long as they take: an export is
+/// told to ask again before it waits for them, and the node the sandbox moves to takes it.
+#[test]
+fn an_export_of_a_sandbox_on_the_move_is_asked_again_at_once() {
+    let node = FakeNode::new();
+    let id = create(&node, toolkit_start(&node)).unwrap();
+    let core = &node.engine().core;
+    let leaving = core.mobility.leave(id);
+    let _lock = core.lock(id, crate::engine::Access::Mutate).unwrap();
+    let asked = std::time::Instant::now();
+    let error = node
+        .engine()
+        .export(id, export(&node, "tk-data", "data"))
+        .unwrap_err();
+    assert!(asked.elapsed() < Duration::from_secs(2));
+    assert_eq!(
+        status(&error),
+        StatusCode::Internal(InternalCode::ArchiveSettling)
+    );
+    assert!(error.is_retryable());
+    // One that waits for another operation gives up at its budget.
+    drop(leaving);
+    let mut patient = export(&node, "tk-data", "data");
+    patient.budget = Duration::from_millis(50);
+    let error = node.engine().export(id, patient).unwrap_err();
+    assert_eq!(
+        status(&error),
+        StatusCode::Internal(InternalCode::NetworkUnavailable)
+    );
+    assert!(error.is_retryable());
+}
+
+/// The image of an export is fetched before the sandbox is locked, so a kill does not wait for a
+/// slow origin; the export then finds no sandbox.
+#[test]
+fn a_kill_does_not_wait_for_the_fetch_of_an_export() {
+    let node = FakeNode::new();
+    let id = create(&node, toolkit_start(&node)).unwrap();
+    *node.remote.delay.lock() = Duration::from_millis(1_500);
+    let request = export(&node, "tk-data", "data");
+    let engine = node.engine().clone();
+    let before = node
+        .remote
+        .fetches
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let exporting = std::thread::spawn(move || engine.export(id, request));
+    while node
+        .remote
+        .fetches
+        .load(std::sync::atomic::Ordering::SeqCst)
+        == before
+    {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let asked = std::time::Instant::now();
+    node.engine().kill(id, crate::testing::mutation()).unwrap();
+    assert!(asked.elapsed() < Duration::from_millis(1_000));
+    let error = exporting.join().unwrap().unwrap_err();
+    assert!(matches!(error, EngineError::NotFound { .. }), "{error}");
+    assert!(node.network.exports_added.lock().is_empty());
+}

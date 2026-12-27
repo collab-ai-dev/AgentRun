@@ -326,6 +326,16 @@ pub enum HandoffPhase {
     Commit,
 }
 
+/// Why the origin cannot give a toolkit image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "cause")]
+pub enum ImageLoss {
+    /// It holds no object under the image's copy.
+    Missing,
+    /// Its bytes are not the image's.
+    Damaged,
+}
+
 /// 12 edges from 1 ms to 60 s.
 pub const HANDOFF_PHASE_EDGES: [f64; 12] = [
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0, 20.0, 60.0,
@@ -527,6 +537,8 @@ pub struct EngineMetrics {
     /// Reads that named a copy a delivered condemnation took, in `observe` and `enforce`: the
     /// node had not claimed it.
     pub condemned_object_touches_total: Counter,
+    /// Toolkit images a start needed that the origin cannot give any more.
+    pub toolkit_images_lost_total: Counter<ImageLoss, { ImageLoss::CARDINALITY }>,
     /// The bytes captures' trims had their guests discard.
     pub capture_trim_bytes_total: Counter,
     /// Captures' trims the guest did not run to their end (out of budget, unsupported, failed).

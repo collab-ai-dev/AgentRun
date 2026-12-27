@@ -20,13 +20,7 @@ fn entry(index: u32, tree: wire::ExportTree, name: &str, digest: u8) -> wire::Ex
 fn tables() -> ExportTables {
     let mut tables = ExportTables::default();
     for digest in [1u8, 2] {
-        tables.add_image(
-            &wire::ExportImage {
-                digest: vec![digest; 32],
-                length: 4_096,
-            },
-            None,
-        );
+        tables.add_image_bytes([digest; 32], Box::new(crate::support::sample_toolkit()));
     }
     tables
 }
@@ -137,24 +131,41 @@ fn a_table_stated_again_grows_and_never_shrinks() {
         assert!(refused.contains("lacks the export entry"), "{refused}");
         assert_eq!(tables.table(&key()).entries().len(), 2, "{what}");
     }
-    // One whose image the worker does not hold changes nothing either.
-    let absent = entry(2, wire::ExportTree::Exports, "c", 3);
-    assert!(
-        tables
-            .restate_table(&key(), &[first, second, absent])
-            .is_err()
-    );
+}
+
+/// A lost image costs its own entry and nothing else: the rest of the table is served, and the
+/// entry too once its image comes. A caller that adds an entry is told that its image is lost.
+#[test]
+fn a_lost_image_costs_its_entry_alone_until_it_comes() {
+    let mut tables = tables();
+    let there = entry(0, wire::ExportTree::Mounts, "0", 1);
+    let lost = entry(1, wire::ExportTree::Exports, "lost", 3);
+    let counted = METRICS.export_images_lost_total.value();
+    let both = [there, lost.clone()];
+    tables.set_table(&key(), &both).unwrap();
+    assert!(METRICS.export_images_lost_total.value() > counted);
+    let readable = |tables: &ExportTables, at: usize| {
+        let table = tables.table(&key());
+        let image = table.image(&table.entries()[at]).unwrap();
+        image.reader().is_ok()
+    };
+    assert!(readable(&tables, 0) && !readable(&tables, 1));
+    // Stated again it stays as it is; asked for, it is refused.
+    tables.restate_table(&key(), &both).unwrap();
+    for (at, name) in [(1, "lost"), (2, "other")] {
+        let added = entry(at, wire::ExportTree::Exports, name, 3);
+        let refused = tables.add_entries(&key(), &[added]).unwrap_err();
+        assert!(refused.contains("not held"), "{refused}");
+    }
+    tables.add_image_bytes([3; 32], Box::new(crate::support::sample_toolkit()));
+    assert!(readable(&tables, 1));
+    tables.add_entries(&key(), &[lost]).unwrap();
     assert_eq!(tables.table(&key()).entries().len(), 2);
 }
 
 #[test]
-fn a_table_needs_its_images_distinct_names_and_at_most_24_entries() {
+fn a_table_needs_distinct_names_and_at_most_24_entries() {
     let mut tables = tables();
-    assert!(
-        tables
-            .set_table(&key(), &[entry(0, wire::ExportTree::Exports, "x", 3)])
-            .is_err()
-    );
     assert!(
         tables
             .set_table(

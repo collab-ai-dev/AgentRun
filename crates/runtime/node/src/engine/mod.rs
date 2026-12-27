@@ -451,6 +451,7 @@ impl<D: Driver + 'static> Engine<D> {
             .read(|view| Ok((view.operator_drain()?, view.condemnations()?)))
             .context(StoreSnafu)?;
         crate::entry::toolkits::sweep_unfinished(&settings.toolkits_dir());
+        crate::entry::toolkits::doubt_after_boot(&settings.toolkits_dir());
         let reads = Arc::new(crate::engine::OriginReads::default());
         reads.distrust(crate::entry::condemn::untrusted_of(&condemnations));
         let remote = Arc::new(crate::engine::AdmittedReads {
@@ -1142,6 +1143,25 @@ impl<D: Driver + 'static> Core<D> {
         let guard = self.locks.acquire(sandbox, access, &self.gate)?;
         self.check_alive()?;
         Ok(guard)
+    }
+
+    /// [`Core::lock`] that waits no longer than `until` for another call to let the sandbox go:
+    /// none where it did not.
+    pub(crate) fn lock_until(
+        &self,
+        sandbox: SandboxId,
+        access: Access,
+        until: Instant,
+    ) -> Result<Option<SandboxGuard>> {
+        self.check_alive()?;
+        self.gate.check(&sandbox, access)?;
+        let patience = until.saturating_duration_since(Instant::now());
+        let Some(guard) = self.locks.acquire_within(sandbox, patience) else {
+            return Ok(None);
+        };
+        self.gate.check(&sandbox, access)?;
+        self.check_alive()?;
+        Ok(Some(guard))
     }
 
     /// The live row of a sandbox.

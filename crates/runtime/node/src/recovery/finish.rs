@@ -222,6 +222,10 @@ impl<D: Driver + 'static> Engine<D> {
             live.backend_id,
             live.generation,
         );
+        // Its guest runs: an image that cannot be had costs it that toolkit and nothing else.
+        if let Err(error) = self.hold_row_toolkits(row) {
+            tracing::warn!(%sandbox, %error, "an adopted guest's toolkit images are not all held");
+        }
         let mut wait = FIRST_WAIT;
         let mut attempt = 1;
         loop {

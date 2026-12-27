@@ -416,6 +416,14 @@ impl RemoteStore for AdmittedReads {
         self.inner.cancel_fill(key)
     }
 
+    fn lacks(
+        &self,
+        object: &crate::subsystems::StatedObject,
+        deadline_unix_ms: u64,
+    ) -> Result<bool, BoxError> {
+        self.inner.lacks(object, deadline_unix_ms)
+    }
+
     fn forget(&self, ranges: &ForgetRanges) -> Result<u64, BoxError> {
         self.inner.forget(ranges)
     }

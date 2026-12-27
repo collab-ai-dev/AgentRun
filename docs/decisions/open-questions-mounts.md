@@ -28,3 +28,23 @@ it. **Reading taken**:
 - **A snapshot holds no live mount.** Under `remount_on_resume` a snapshot kept the parent's NFS mounts, and each fork
   child hung on a server it could not reach. Refusing every fork and snapshot of such a sandbox was the other choice:
   the strict unmount that `detach_on_pause` has already costs a refusal only where a process holds the volume.
+
+## Found while bringing an image to every start
+
+### What a missing image costs a running sandbox
+
+[node/toolkits-and-exports.md](../node/toolkits-and-exports.md) let the egress worker refuse an admission that names an image
+it was not given. The node logged the refusal, and the sandbox ran on without DNS, TCP and live mounts because one toolkit's
+file was gone. **Reading taken**: the worker serves the admission and answers I/O errors under that entry alone.
+
+- **A start is refused, a run is not.** Before a guest runs, the node holds each image or refuses the start, so the entry of a
+  new run is whole. Only a run that goes on can meet a lost one.
+- **Descriptors are not kept.** The control process could keep each image open for as long as an admission names it, and a file
+  removed by hand would do no harm until the process ends. It would hold a descriptor for each image in use to answer a fault
+  that only an operator makes; the entry marked lost was taken.
+- **Not mended in place.** The node does not fetch the image for a run that goes on: the next resume or export brings it.
+
+### Whether an image is flushed
+
+A flush after each fetch makes a create wait for the host's disk. **Reading taken**: no flush, and each image read again after a
+new boot of the host, in the background, or by the first start that needs it.

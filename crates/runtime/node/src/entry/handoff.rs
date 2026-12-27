@@ -35,7 +35,7 @@ use agentrun_identity::{OperationId, SandboxId, SemanticDigest, Uuid};
 use agentrun_launch::{ChargedState, Refusal, RefusalCode, SandboxDemand};
 use agentrun_node_store::{NodeState, OperationDraft, SandboxEntry, SealingStep, WriterUse};
 use agentrun_vmm_driver::{Capture, CaptureRequest, Driver};
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
@@ -81,6 +81,20 @@ struct InboundHold {
 pub(crate) struct Mobility<V> {
     held: Mutex<AHashMap<SandboxId, HeldVm<V>>>,
     inbound: Mutex<AHashMap<Uuid, InboundHold>>,
+    /// The sandboxes whose pause for a running move goes on, its rounds among it.
+    leaving: Mutex<AHashSet<SandboxId>>,
+}
+
+/// The pause of one running move, for as long as it goes on.
+pub(crate) struct Leaving<'a, V> {
+    mobility: &'a Mobility<V>,
+    sandbox: SandboxId,
+}
+
+impl<V> Drop for Leaving<'_, V> {
+    fn drop(&mut self) {
+        self.mobility.leaving.lock().remove(&self.sandbox);
+    }
 }
 
 impl<V> Default for Mobility<V> {
@@ -88,6 +102,7 @@ impl<V> Default for Mobility<V> {
         Mobility {
             held: Mutex::new(AHashMap::new()),
             inbound: Mutex::new(AHashMap::new()),
+            leaving: Mutex::new(AHashSet::new()),
         }
     }
 }
@@ -103,6 +118,21 @@ impl<V> Mobility<V> {
 
     pub(crate) fn holds(&self, sandbox: &SandboxId) -> bool {
         self.held.lock().contains_key(sandbox)
+    }
+
+    /// `sandbox` is on the move until the answer is dropped.
+    pub(crate) fn leave(&self, sandbox: SandboxId) -> Leaving<'_, V> {
+        self.leaving.lock().insert(sandbox);
+        Leaving {
+            mobility: self,
+            sandbox,
+        }
+    }
+
+    /// Whether the pause of a running move of `sandbox` goes on, which holds its lock for as long
+    /// as the rounds of its memory take.
+    pub(crate) fn is_moving(&self, sandbox: &SandboxId) -> bool {
+        self.leaving.lock().contains(sandbox)
     }
 }
 
@@ -384,6 +414,7 @@ impl<D: Driver + 'static> Engine<D> {
             crate::engine::replay(journaled.entry())?;
         }
         kp::kp_p1(&mutation.operation_id);
+        let _leaving = core.mobility.leave(sandbox);
         let paused = crate::entry::pause::run_pause(core, &entry, &run)?;
         Ok(self.view(paused))
     }

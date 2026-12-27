@@ -135,6 +135,9 @@ pub struct EgressMetrics {
     pub udp_receive_drops_total: Counter,
     /// Admissions that the worker refused.
     pub admissions_refused_total: Counter,
+    /// Images of an admission's export table that the node did not hand over: the files of their
+    /// entries cannot be read.
+    pub export_images_lost_total: Counter,
     /// Admissions served.
     pub admissions: Gauge,
     /// Flows open.

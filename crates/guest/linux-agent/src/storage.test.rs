@@ -9,6 +9,7 @@ struct Mounted {
     point: String,
     fstype: String,
     read_only: bool,
+    data: String,
 }
 
 /// The mode and owner a directory was given.
@@ -23,6 +24,8 @@ struct FakeSys {
     /// Targets no NFS mount succeeds at.
     unreachable: Mutex<Vec<String>>,
     present: Mutex<Vec<String>>,
+    /// Paths whose lookup fails as one of an image that cannot be read does.
+    unreadable: Mutex<Vec<String>>,
     attributes: Mutex<HashMap<String, Given>>,
     reads: Mutex<Vec<String>>,
 }
@@ -51,12 +54,13 @@ impl MountSys for FakeSys {
             .enumerate()
             .map(|(i, mount)| {
                 format!(
-                    "{} 1 0:{i} / {} {} - {} {} rw\n",
+                    "{} 1 0:{i} / {} {} - {} {} rw,{}\n",
                     i + 10,
                     mount.point,
                     if mount.read_only { "ro" } else { "rw" },
                     mount.fstype,
-                    mount.source
+                    mount.source,
+                    mount.data
                 )
             })
             .collect())
@@ -81,6 +85,7 @@ impl MountSys for FakeSys {
             point: target.to_owned(),
             fstype: fstype.to_owned(),
             read_only: flags.read_only,
+            data: data.to_owned(),
         });
         Ok(())
     }
@@ -89,11 +94,18 @@ impl MountSys for FakeSys {
         self.calls
             .lock()
             .push(format!("bind {source} {target} ro={read_only}"));
-        self.table.lock().push(Mounted {
-            source: source.to_owned(),
+        // The kernel names an NFS mount's source down to the directory that is mounted.
+        let mut table = self.table.lock();
+        let from = table.iter().rev().find_map(|mount| {
+            let rest = source.strip_prefix(&mount.point)?;
+            Some(format!("{}{rest}", mount.source))
+        });
+        table.push(Mounted {
+            source: from.unwrap_or_else(|| source.to_owned()),
             point: target.to_owned(),
             fstype: "nfs".to_owned(),
             read_only,
+            data: String::new(),
         });
         Ok(())
     }
@@ -136,8 +148,23 @@ impl MountSys for FakeSys {
         Ok(())
     }
 
-    fn exists(&self, path: &str) -> bool {
-        self.present.lock().iter().any(|present| present == path)
+    fn lookup(&self, path: &str) -> io::Result<()> {
+        if self.unreadable.lock().iter().any(|at| at == path) {
+            return Err(io::Error::from_raw_os_error(5));
+        }
+        match self.present.lock().iter().any(|present| present == path) {
+            true => Ok(()),
+            false => Err(io::ErrorKind::NotFound.into()),
+        }
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.present.lock().push(to.to_owned());
+        let mut attributes = self.attributes.lock();
+        if let Some(given) = attributes.remove(from) {
+            attributes.insert(to.to_owned(), given);
+        }
+        Ok(())
     }
 
     fn flush_device(&self, device: &str) -> io::Result<()> {
@@ -525,6 +552,8 @@ fn toolkits_mount_the_tree_once_then_binds_and_overlays() {
     // Again: everything is in place.
     storage.mount_toolkits(&sys, &request).unwrap();
     assert!(sys.calls().is_empty());
+    // An overlay takes no `nodev` from the tree below it.
+    assert!(calls[2].contains("nodev: true"), "{}", calls[2]);
 
     // A writable mount whose toolkit names no upper is refused.
     let mut bad = request.clone();
@@ -533,6 +562,80 @@ fn toolkits_mount_the_tree_once_then_binds_and_overlays() {
     let mut reserved = request;
     reserved.mounts[0].path = "/proc/x".into();
     assert!(storage.mount_toolkits(&sys, &reserved).is_err());
+}
+
+fn two_toolkits() -> MountToolkitsRequest {
+    let mount = |index: u32, path: &str, mode| ToolkitGuestMount {
+        index,
+        path: path.into(),
+        mode,
+        toolkit: format!("tk-{index}"),
+    };
+    MountToolkitsRequest {
+        server: "169.254.0.21".into(),
+        port: 2048,
+        mounts: vec![
+            mount(0, "/opt/tools", ToolkitGuestMountMode::Ro),
+            mount(1, "/opt/sdk", ToolkitGuestMountMode::Rw),
+        ],
+    }
+}
+
+/// What is mounted at a toolkit's path is kept only where it is that toolkit.
+#[test]
+fn a_toolkit_is_not_taken_for_whatever_is_mounted_at_its_path() {
+    let request = two_toolkits();
+    let foreign = [
+        ("/opt/tools", "ext4", "/dev/vdb", ""),
+        // A live mount, and another toolkit of the same server.
+        ("/opt/tools", "nfs", "169.254.0.21:/", ""),
+        ("/opt/tools", "nfs", "169.254.0.21:/mounts/1", ""),
+        ("/opt/sdk", "overlay", "overlay", ""),
+        (
+            "/opt/sdk",
+            "overlay",
+            "agentrun-toolkit",
+            "lowerdir=/run/agentrun-storage/toolkits/0",
+        ),
+    ];
+    for (point, fstype, source, data) in foreign {
+        let sys = FakeSys::default();
+        sys.mount(source, point, fstype, Flags::default(), data)
+            .unwrap();
+        let storage = Storage::new(Places::root(), None);
+        let error = storage.mount_toolkits(&sys, &request).unwrap_err();
+        assert!(
+            error.message.contains(&format!("{point} holds")),
+            "{error:?}"
+        );
+    }
+    // A `tmpfs` of the image's own is covered.
+    let sys = FakeSys::default();
+    sys.mount("tmpfs", "/opt/tools", "tmpfs", Flags::default(), "")
+        .unwrap();
+    let storage = Storage::new(Places::root(), None);
+    storage.mount_toolkits(&sys, &request).unwrap();
+    assert_eq!(sys.top("/opt/tools").unwrap().fstype, "nfs");
+}
+
+/// A guest that boots again over its disks mounts its toolkits over the uppers it had: what its
+/// user gave a toolkit's root stays.
+#[test]
+fn the_upper_of_an_earlier_boot_keeps_its_attributes() {
+    const UPPER: &str = "/var/lib/agentrun/toolkit-uppers/tk-1/upper";
+    let request = two_toolkits();
+    let first = FakeSys::default();
+    let storage = Storage::new(Places::root(), None);
+    storage.mount_toolkits(&first, &request).unwrap();
+    assert_eq!(first.present.lock().as_slice(), [UPPER]);
+    assert!(first.attributes.lock().contains_key(UPPER));
+
+    let second = FakeSys::default();
+    second.present.lock().push(UPPER.to_owned());
+    let storage = Storage::new(Places::root(), None);
+    storage.mount_toolkits(&second, &request).unwrap();
+    assert!(second.attributes.lock().is_empty());
+    assert_eq!(second.top("/opt/sdk").unwrap().fstype, "overlay");
 }
 
 #[test]
@@ -563,6 +666,17 @@ fn the_tree_of_exports_is_mounted_once_and_each_name_looked_up() {
     );
     sys.present.lock().push("/exports/more".into());
     storage.mount_export(&sys, &second).unwrap();
+    // A name whose image cannot be read is there: the answer carries the cause.
+    let third = MountExportRequest {
+        name: "third".into(),
+        ..second
+    };
+    sys.unreadable.lock().push("/exports/third".into());
+    let error = storage.mount_export(&sys, &third).unwrap_err();
+    assert!(
+        error.message.contains("cannot look the export third up"),
+        "{error:?}"
+    );
     assert!(sys.calls().is_empty(), "the tree is mounted once");
 }
 
@@ -967,8 +1081,8 @@ fn a_sentry_guests_mounts_land_in_its_tree_whatever_link_the_tenant_made_in_a_mo
             (given.mode, given.uid, given.gid),
             (0o750, 101_000, 101_000)
         );
-        assert!(sys.exists(&format!("{tree_path}/escape")));
-        assert!(!sys.exists(&format!("{tree_path}/escape/passwd")));
+        assert!(sys.lookup(&format!("{tree_path}/escape")).is_ok());
+        assert!(sys.lookup(&format!("{tree_path}/escape/passwd")).is_err());
 
         // A strict unmount refuses a path through a link; the real path unmounts.
         std::os::unix::fs::symlink("/scratch", tree.join("alias")).unwrap();

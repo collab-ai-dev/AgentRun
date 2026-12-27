@@ -549,6 +549,7 @@ fn export_entries_need_a_served_admission_and_a_held_image() {
     assert!(
         matches!(&no_image[..], [wire::from_net::Message::ExportAdded(added)] if added.refused.is_some())
     );
+    // One that came without its descriptor is as good as none.
     said_at(
         &mut worker,
         wire::to_net::Message::ExportImage(wire::ExportImage {
@@ -557,6 +558,14 @@ fn export_entries_need_a_served_admission_and_a_held_image() {
         }),
         0,
     );
+    let unreadable = said(&mut worker, add(vec![entry.clone()]));
+    assert!(
+        matches!(&unreadable[..], [wire::from_net::Message::ExportAdded(added)] if added.refused.is_some())
+    );
+    worker
+        .exports
+        .write()
+        .add_image_bytes([9; 32], Box::new(crate::support::sample_toolkit()));
     let added = said(&mut worker, add(vec![entry]));
     assert!(
         matches!(&added[..], [wire::from_net::Message::ExportAdded(added)] if added.refused.is_none())

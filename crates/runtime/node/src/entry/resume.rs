@@ -352,6 +352,11 @@ impl<D: Driver + 'static> Engine<D> {
             refuse_before_commit(core, &operation, &error)?;
             return Err(error);
         }
+        // The images its guest reads are there before it runs: one the node lost is fetched.
+        if let Err(error) = self.hold_row_toolkits(&entry) {
+            refuse_before_commit(core, &operation, &error)?;
+            return Err(error);
+        }
         // Bound before the row changes: a policy the node cannot bind leaves it paused.
         let bound = crate::entry::authority::resumed_network(
             core,
