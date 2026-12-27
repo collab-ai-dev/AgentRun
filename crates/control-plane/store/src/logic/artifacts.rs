@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use agentrun_artifact_format::{ArtifactKind as FormatKind, Blob, Manifest};
+use agentrun_domain::TOOLKIT_IMAGE_MAX_BYTES;
 use agentrun_identity::{ArtifactId, ContentDigest, CopyId, ObjectDigest};
 use agentrun_internal_api::models::{
     ArtifactKind, ArtifactManifest, ArtifactQueryRequest, ArtifactReadyRequest,
@@ -20,7 +21,7 @@ use agentrun_internal_api::models::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{copies, from_json, operations, templates, to_json, toolkits};
+use super::{Pushed, copies, from_json, operations, templates, to_json, toolkits};
 use crate::backend::{Cond, Lock, Of, Row, Select, Tx, Value};
 use crate::error::{Refusal, Result, StaleCopiesSnafu, refuse, tell};
 use crate::schema::Table;
@@ -558,8 +559,13 @@ fn staging_record(request: &ArtifactStageRequest, now: i64) -> InternalArtifactR
     }
 }
 
-/// Stages one operation-scoped artifact, or answers the one this operation already staged.
-pub fn stage(tx: &mut dyn Tx, request: &ArtifactStageRequest) -> Result<InternalArtifactRecord> {
+/// Stages one operation-scoped artifact, or answers the one this operation already staged. A
+/// toolkit that every node is to hold has room in the budgets `pushed`, or is refused.
+pub fn stage(
+    tx: &mut dyn Tx,
+    request: &ArtifactStageRequest,
+    pushed: Pushed,
+) -> Result<InternalArtifactRecord> {
     check_id(&request.artifact_id, &request.tenant_id)?;
     if (request.kind == ArtifactKind::Toolkit) != request.toolkit.is_some() {
         return refuse(
@@ -622,6 +628,10 @@ pub fn stage(tx: &mut dyn Tx, request: &ArtifactStageRequest) -> Result<Internal
                 Refusal::QuotaExceeded,
                 format!("a tenant holds at most {TOOLKITS_PER_TENANT} toolkits"),
             );
+        }
+        if request.toolkit.as_ref().is_some_and(|t| t.pushed) {
+            let largest = TOOLKIT_IMAGE_MAX_BYTES;
+            toolkits::check_room_to_push(tx, &request.tenant_id, None, largest, pushed)?;
         }
         Some(StoreToolkitState::Building)
     } else {

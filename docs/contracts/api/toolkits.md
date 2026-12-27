@@ -26,3 +26,8 @@ to send the build again, until the operation ends. The source is read over TLS f
 | Anything else, `http://` too | | Always |
 
 The name of a bucket is no host, so it is never put on the list. A tenant holds at most 5 toolkits; an image is at most 20 MiB.
+
+**`pushed` has one budget, at the publication and at the distribution route alike**: past the operator's number of pushed
+toolkits of a tenant or of the cell, or of their bytes ([operations/configuration.md](../../operations/configuration.md)), the
+request is refused as `quota_exceeded` and nothing is published. An image counts once, however many toolkits have its digest;
+one that is still built counts as 20 MiB, so a build that was accepted fits when it settles; a failed one does not count.

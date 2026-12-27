@@ -14,8 +14,8 @@ use agentrun_cp_store::StoreError;
 use agentrun_cp_store::backend::{Cond, Lock, Select, Tx};
 use agentrun_cp_store::error::{Refusal, Result};
 use agentrun_cp_store::logic::{
-    anchors, archives, artifacts, condemnations, copies, network, nodes, operations, retention,
-    templates, tenants, tenures,
+    Pushed, anchors, archives, artifacts, condemnations, copies, network, nodes, operations,
+    retention, templates, tenants, tenures,
 };
 use agentrun_cp_store::schema::Table;
 use agentrun_identity::Uuid;
@@ -225,7 +225,7 @@ async fn a_child_is_ready_only_while_its_parent_is() {
         body["manifest_digest"] = json!(digest);
         let ready_request = typed(body);
         h.write(|tx| {
-            artifacts::stage(tx, &staged)?;
+            artifacts::stage(tx, &staged, Pushed::default())?;
             artifacts::seal(tx, &child, &sealed)
         })
         .unwrap();

@@ -354,9 +354,9 @@ pub(super) fn put_tenure(c: &Call<'_>) -> Result<Reply> {
 
 pub(super) fn post_operation(c: &Call<'_>) -> Result<Reply> {
     let request: models::OperationCreateRequest = c.body()?;
-    let open = c.store().limits().max_open_operations;
+    let limits = c.store().limits();
     c.create(|tx| {
-        let made = operations::create(tx, &request, open)?;
+        let made = operations::create(tx, &request, &limits)?;
         Ok((made.view, made.created))
     })
 }
@@ -621,7 +621,8 @@ pub(super) fn delete_notice(c: &Call<'_>) -> Result<Reply> {
 
 pub(super) fn post_artifact(c: &Call<'_>) -> Result<Reply> {
     let request: models::ArtifactStageRequest = c.body()?;
-    c.create(|tx| Ok((artifacts::stage(tx, &request)?, true)))
+    let pushed = c.store().limits().pushed;
+    c.create(|tx| Ok((artifacts::stage(tx, &request, pushed)?, true)))
 }
 
 pub(super) fn post_artifact_query(c: &Call<'_>) -> Result<Reply> {

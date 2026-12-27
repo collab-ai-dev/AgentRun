@@ -7,7 +7,7 @@ mod support;
 
 use std::collections::BTreeSet;
 
-use agentrun_cp_store::logic::operations;
+use agentrun_cp_store::logic::{Limits, operations};
 use agentrun_internal_api::boundary;
 use agentrun_internal_api::models::{NodeInstanceKey, OperationCreateRequest, OperationKind};
 use serde_json::{Value, json};
@@ -31,7 +31,14 @@ fn seed(h: &Harness, bodies: Vec<Value>, per_call: usize) {
     for call in requests.chunks(per_call) {
         h.write(|tx| {
             for request in call {
-                operations::create(tx, request, i64::MAX)?;
+                operations::create(
+                    tx,
+                    request,
+                    &Limits {
+                        max_open_operations: i64::MAX,
+                        ..Limits::default()
+                    },
+                )?;
             }
             Ok(())
         })

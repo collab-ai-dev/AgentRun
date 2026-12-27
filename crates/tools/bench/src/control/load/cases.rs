@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use agentrun_cp_store::backend::Access;
 use agentrun_cp_store::logic::{
-    anchors, archives, condemnations, nodes, operations, templates, tenants, tenures,
+    Limits, anchors, archives, condemnations, nodes, operations, templates, tenants, tenures,
 };
 use agentrun_identity::Uuid;
 use agentrun_internal_api::models::{ReapLeaseClaim, WarmTemplateKind};
@@ -132,7 +132,14 @@ fn live(cell: &Cell, samples: &mut Samples) -> Result<()> {
     if let Some(operation) = commit.commit.operation_id {
         let pause = bodies::pause(&cell.tenant.to_string(), sandbox, operation, now_ms())?;
         samples.call(cell, "pause", Access::Write, |tx| {
-            operations::create(tx, &pause, i64::MAX)
+            operations::create(
+                tx,
+                &pause,
+                &Limits {
+                    max_open_operations: i64::MAX,
+                    ..Limits::default()
+                },
+            )
         });
     }
     samples.call(cell, "archive", Access::Write, |tx| {

@@ -463,7 +463,7 @@ impl Run {
         }))?;
         self.store
             .direct(Access::Write, &|tx| {
-                operations::create(tx, &create, Limits::default().max_open_operations)
+                operations::create(tx, &create, &Limits::default())
             })
             .map_err(|error| SimError::Config {
                 reason: format!("a migration: {error}"),

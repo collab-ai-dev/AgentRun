@@ -543,9 +543,7 @@ fn fork_across_nodes(cell: &mut Cell, rounds: usize) -> Result<()> {
             }),
             ..CoordinatorPlan::default()
         });
-        if let Err(error) =
-            cell.write(&|tx| operations::create(tx, &create, Limits::default().max_open_operations))
-        {
+        if let Err(error) = cell.write(&|tx| operations::create(tx, &create, &Limits::default())) {
             cell.violate(format!("a fork was not created: {error}"));
             continue;
         }
@@ -742,7 +740,9 @@ fn snapshot_rollback(cell: &mut Cell, rounds: usize) -> Result<()> {
         // finds no ready snapshot.
         let twice = |cell: &mut Cell| if cell.chance(300_000) { 2 } else { 1 };
         for _ in 0..twice(cell) {
-            if let Err(error) = cell.write(&|tx| artifacts::stage(tx, &stage)) {
+            if let Err(error) =
+                cell.write(&|tx| artifacts::stage(tx, &stage, Limits::default().pushed))
+            {
                 cell.violate(format!("{id}: a stage was refused: {error}"));
             }
         }
@@ -1506,8 +1506,8 @@ fn template_publication(cell: &mut Cell, rounds: usize) -> Result<()> {
         // The create, perhaps sent again: one operation, one artifact.
         let sends = if cell.chance(300_000) { 2 } else { 1 };
         for _ in 0..sends {
-            if let Err(error) = cell
-                .write(&|tx| operations::create(tx, &create, Limits::default().max_open_operations))
+            if let Err(error) =
+                cell.write(&|tx| operations::create(tx, &create, &Limits::default()))
             {
                 cell.violate(format!(
                     "publication {round}: a create was refused: {error}"

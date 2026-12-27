@@ -15,7 +15,7 @@ use agentrun_cp_collector::{
 };
 use agentrun_cp_store::backend::sqlite::SqliteDatabase;
 use agentrun_cp_store::backend::{Access, Cond, Database, Lock, Select, Tx, Value};
-use agentrun_cp_store::logic::{artifacts, condemnations, copies, nodes, tenures};
+use agentrun_cp_store::logic::{Pushed, artifacts, condemnations, copies, nodes, tenures};
 use agentrun_cp_store::schema::Table;
 use agentrun_cp_store::{CallBounds, Store, StoreError};
 use agentrun_identity::{CopyId, ObjectDigest};
@@ -347,7 +347,7 @@ impl CellStore {
         let seal = serde_json::from_value(seal).unwrap();
         let ready = serde_json::from_value(ready).unwrap();
         self.call(Access::Write, |tx| {
-            artifacts::stage(tx, &stage)?;
+            artifacts::stage(tx, &stage, Pushed::default())?;
             artifacts::seal(tx, &id, &seal)?;
             artifacts::ready(tx, &id, &ready)
         })?;

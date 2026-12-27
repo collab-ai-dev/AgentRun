@@ -23,7 +23,7 @@ use agentrun_cp_sim::quota::{QuotaLog, SimQuotaSink};
 use agentrun_cp_sim::store::SimStore;
 use agentrun_cp_sim::time::SimClock;
 use agentrun_cp_store::backend::Access;
-use agentrun_cp_store::logic::operations;
+use agentrun_cp_store::logic::{Limits, operations};
 use agentrun_identity::Uuid;
 use agentrun_internal_api::models::*;
 use agentrun_internal_api::seal::SealKeys;
@@ -183,9 +183,9 @@ impl<N: NodeApi + Clone + Send + Sync + 'static> Cell<N> {
                 let now = self.clock.now_i64();
                 while self.due.last().is_some_and(|(at, _)| *at <= now) {
                     let (_, request) = self.due.pop().unwrap();
-                    let created = self
-                        .store
-                        .direct(Access::Write, &|tx| operations::create(tx, &request, 100));
+                    let created = self.store.direct(Access::Write, &|tx| {
+                        operations::create(tx, &request, &Limits::default())
+                    });
                     created.unwrap();
                 }
                 let views = match self.due.is_empty() {
