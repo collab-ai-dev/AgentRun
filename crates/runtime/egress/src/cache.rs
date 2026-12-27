@@ -2,8 +2,8 @@
 //! and its cache, shared within the worker. Guest DNS forwarding does not fill it.
 //!
 //! Keyed by normalized name, query type and the network's server list. Only associated answer
-//! records establish membership; aliases are followed through a bounded chain and cycles are
-//! refused; a truncated UDP answer is asked again over TCP. Positive entries expire at the
+//! records establish membership; aliases are followed through a bounded chain, over more than one
+//! answer where need be, and cycles are refused; a truncated UDP answer is asked again over TCP. Positive entries expire at the
 //! minimum TTL of the chain, capped at one hour; zero-TTL answers and failures are not cached;
 //! expired entries never serve. At most 4,096 entries and 4 MiB across 16 shards; same-key
 //! lookups share a bounded flight (16 a shard, past which a lookup fetches alone and is never
@@ -13,11 +13,12 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
+use agentrun_network_policy::DomainName;
 use ahash::AHashMap;
 use parking_lot::Mutex;
+use ring::rand::SecureRandom;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -47,10 +48,22 @@ pub struct CacheKey {
 }
 
 impl CacheKey {
-    fn cost(&self, addresses: usize) -> usize {
-        // The key, the addresses and the entry's own overhead.
-        self.name.len() + self.servers.len() * 32 + addresses * 17 + 96
+    fn cost(&self, resolution: &Resolution) -> usize {
+        // The key, the addresses, the aliases and the entry's own overhead.
+        let aliases = resolution.aliases.iter();
+        let aliases: usize = aliases.map(|alias| alias.as_str().len() + 32).sum();
+        let addresses = resolution.addresses.len() * 17;
+        self.name.len() + self.servers.len() * 32 + addresses + aliases + 128
     }
+}
+
+/// What a name resolved to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Resolution {
+    /// Its addresses, of the family asked for.
+    pub addresses: Vec<IpAddr>,
+    /// The aliases it went through, in order. One that is no name a rule could hold is left out.
+    pub aliases: Arc<[DomainName]>,
 }
 
 /// Why a name did not resolve.
@@ -62,11 +75,11 @@ pub enum ResolveFailure {
     Malformed,
 }
 
-type Resolved = Result<Arc<[IpAddr]>, ResolveFailure>;
+type Resolved = Result<Arc<Resolution>, ResolveFailure>;
 
 #[derive(Debug)]
 struct Entry {
-    addresses: Arc<[IpAddr]>,
+    resolution: Arc<Resolution>,
     expires: Instant,
     cost: usize,
 }
@@ -120,11 +133,11 @@ impl ResolverCache {
     }
 
     /// The live entry of `key`.
-    pub fn get(&self, key: &CacheKey, now: Instant) -> Option<Arc<[IpAddr]>> {
+    pub fn get(&self, key: &CacheKey, now: Instant) -> Option<Arc<Resolution>> {
         let mut shard = self.shard(key).lock();
         let entry = shard.entries.get(key)?;
         if entry.expires > now {
-            return Some(Arc::clone(&entry.addresses));
+            return Some(Arc::clone(&entry.resolution));
         }
         if let Some(gone) = shard.entries.remove(key) {
             shard.bytes -= gone.cost;
@@ -132,12 +145,12 @@ impl ResolverCache {
         None
     }
 
-    /// Keeps `addresses` for `ttl` (capped at an hour); a zero TTL keeps nothing.
-    pub fn insert(&self, key: CacheKey, addresses: Arc<[IpAddr]>, ttl: Duration, now: Instant) {
+    /// Keeps `resolution` for `ttl` (capped at an hour); a zero TTL keeps nothing.
+    pub fn insert(&self, key: CacheKey, resolution: Arc<Resolution>, ttl: Duration, now: Instant) {
         if ttl.is_zero() {
             return;
         }
-        let cost = key.cost(addresses.len());
+        let cost = key.cost(&resolution);
         let mut shard = self.shard(&key).lock();
         if let Some(old) = shard.entries.remove(&key) {
             shard.bytes -= old.cost;
@@ -167,52 +180,55 @@ impl ResolverCache {
         shard.entries.insert(
             key,
             Entry {
-                addresses,
+                resolution,
                 expires: now + ttl.min(MAX_TTL),
                 cost,
             },
         );
     }
 
-    /// The addresses of `key`: the live entry, a flight of the same key, or `fetch` (which
-    /// answers the addresses and the chain's TTL). No lock is held while `fetch` runs.
+    /// What `key` resolves to: the live entry, a flight of the same key, or `fetch` (which
+    /// answers it with the chain's TTL). No lock is held while `fetch` runs.
+    ///
+    /// A failure is the answer of all who wait for its flight. A flight that ended without one,
+    /// its flow cut, has told nothing: one of those who waited flies again.
     pub async fn lookup<F, Fut>(&self, key: CacheKey, fetch: F) -> Resolved
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<(Vec<IpAddr>, u32), ResolveFailure>>,
+        Fut: Future<Output = Result<(Resolution, u32), ResolveFailure>>,
     {
-        let now = Instant::now();
-        if let Some(addresses) = self.get(&key, now) {
-            return Ok(addresses);
-        }
         enum Next {
             Join(watch::Receiver<Option<Resolved>>),
             Fly(watch::Sender<Option<Resolved>>),
             Alone,
         }
-        let next = {
-            let mut shard = self.shard(&key).lock();
-            if let Some(flight) = shard.flights.get(&key) {
-                Next::Join(flight.clone())
-            } else if shard.flights.len() >= SHARD_FLIGHTS {
-                Next::Alone
-            } else {
-                let (sender, receiver) = watch::channel(None);
-                shard.flights.insert(key.clone(), receiver);
-                Next::Fly(sender)
+        loop {
+            if let Some(found) = self.get(&key, Instant::now()) {
+                return Ok(found);
             }
-        };
-        match next {
-            Next::Fly(sender) => self.fly(key, fetch, sender).await,
-            Next::Join(mut flight) => {
-                let answered = flight.wait_for(Option::is_some).await;
-                match answered.ok().and_then(|answer| answer.clone()) {
-                    Some(result) => result,
-                    None => Err(ResolveFailure::Unanswered),
+            let next = {
+                let mut shard = self.shard(&key).lock();
+                if let Some(flight) = shard.flights.get(&key) {
+                    Next::Join(flight.clone())
+                } else if shard.flights.len() >= SHARD_FLIGHTS {
+                    Next::Alone
+                } else {
+                    let (sender, receiver) = watch::channel(None);
+                    shard.flights.insert(key.clone(), receiver);
+                    Next::Fly(sender)
                 }
+            };
+            match next {
+                Next::Fly(sender) => return self.fly(key, fetch, sender).await,
+                Next::Join(mut flight) => {
+                    let landed = flight.wait_for(Option::is_some).await;
+                    if let Some(result) = landed.ok().and_then(|answer| answer.clone()) {
+                        return result;
+                    }
+                }
+                // Past the shard's flights: fetch alone, never refused.
+                Next::Alone => return self.settle(&key, fetch().await),
             }
-            // Past the shard's flights: fetch alone, never refused.
-            Next::Alone => self.settle(&key, fetch().await),
         }
     }
 
@@ -224,7 +240,7 @@ impl ResolverCache {
     ) -> Resolved
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<(Vec<IpAddr>, u32), ResolveFailure>>,
+        Fut: Future<Output = Result<(Resolution, u32), ResolveFailure>>,
     {
         // The flight ends however the fetch ends, a cancelled one included.
         struct Landing<'a> {
@@ -249,17 +265,17 @@ impl ResolverCache {
     fn settle(
         &self,
         key: &CacheKey,
-        fetched: Result<(Vec<IpAddr>, u32), ResolveFailure>,
+        fetched: Result<(Resolution, u32), ResolveFailure>,
     ) -> Resolved {
-        let (addresses, ttl) = fetched?;
-        let addresses: Arc<[IpAddr]> = addresses.into();
+        let (resolution, ttl) = fetched?;
+        let resolution = Arc::new(resolution);
         self.insert(
             key.clone(),
-            Arc::clone(&addresses),
+            Arc::clone(&resolution),
             Duration::from_secs(u64::from(ttl)),
             Instant::now(),
         );
-        Ok(addresses)
+        Ok(resolution)
     }
 }
 
@@ -286,18 +302,16 @@ pub struct Resolver {
     cache: ResolverCache,
     resolver: SocketAddr,
     timeout: Duration,
-    next_id: AtomicU16,
 }
 
 impl Resolver {
-    /// A resolver asking `resolver` where a network names no servers, each query bounded by
+    /// A resolver asking `resolver` where a network names no servers, each lookup bounded by
     /// `timeout`.
     pub fn new(resolver: SocketAddr, timeout: Duration) -> Self {
         Resolver {
             cache: ResolverCache::new(),
             resolver,
             timeout,
-            next_id: AtomicU16::new(1),
         }
     }
 
@@ -306,13 +320,15 @@ impl Resolver {
         &self.cache
     }
 
-    /// The addresses `name` resolves to in the family of `family`, through `servers`.
+    /// What `name` resolves to in the family of `family`, through the network's `servers`. Where a
+    /// query is due, `permitted` answers those of them that may be asked now, or none.
     pub async fn resolve<T: DnsTransport>(
         &self,
         transport: &T,
-        name: &str,
+        name: &DomainName,
         family: IpAddr,
-        servers: Arc<[SocketAddr]>,
+        servers: &Arc<[SocketAddr]>,
+        permitted: impl FnOnce() -> Option<Arc<[SocketAddr]>>,
     ) -> Resolved {
         let qtype = if family.is_ipv4() {
             rtype::A
@@ -320,33 +336,82 @@ impl Resolver {
             rtype::AAAA
         };
         let key = CacheKey {
-            name: Arc::from(name),
+            name: Arc::from(name.as_str()),
             qtype,
-            servers: Arc::clone(&servers),
+            servers: Arc::clone(servers),
         };
-        self.cache
-            .lookup(key, || self.fetch(transport, name, qtype, servers))
-            .await
+        let fetch = || async {
+            let servers = permitted().ok_or(ResolveFailure::Unanswered)?;
+            self.fetch(transport, name.as_str(), qtype, &servers).await
+        };
+        self.cache.lookup(key, fetch).await
     }
 
+    /// Asks for `name`, and for the last alias again while an answer names aliases and no address
+    /// at their end, all of it within the lookup's bound.
     async fn fetch<T: DnsTransport>(
         &self,
         transport: &T,
         name: &str,
         qtype: u16,
-        servers: Arc<[SocketAddr]>,
-    ) -> Result<(Vec<IpAddr>, u32), ResolveFailure> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let query = dns::build_query(id, name, qtype);
+        servers: &[SocketAddr],
+    ) -> Result<(Resolution, u32), ResolveFailure> {
+        let deadline = Instant::now() + self.timeout;
+        let mut names = vec![name.to_owned()];
+        let mut ttl = u32::MAX;
+        let addresses = loop {
+            let asked = names.last().map_or(name, String::as_str);
+            let response = self.ask(transport, asked, qtype, servers, deadline).await?;
+            let found = dns::chain_of(asked, &response.answers);
+            let found = found.map_err(|_| ResolveFailure::Malformed)?;
+            ttl = ttl.min(found.ttl);
+            let leads_on = !found.aliases.is_empty();
+            for alias in found.aliases {
+                if names.contains(&alias) || names.len() > dns::MAX_ALIASES {
+                    return Err(ResolveFailure::Malformed);
+                }
+                names.push(alias);
+            }
+            if !found.addresses.is_empty() || !leads_on {
+                break found.addresses;
+            }
+        };
+        let wanted = |address: &IpAddr| address.is_ipv4() == (qtype == rtype::A);
+        let addresses: Vec<IpAddr> = addresses.into_iter().filter(wanted).collect();
+        // That there is no address is not kept.
+        let ttl = if addresses.is_empty() { 0 } else { ttl };
+        let aliases = names[1..].iter();
+        let aliases = aliases.filter_map(|alias| DomainName::parse(alias).ok());
+        let resolution = Resolution {
+            addresses,
+            aliases: aliases.collect(),
+        };
+        Ok((resolution, ttl))
+    }
+
+    /// One query and its answer, asked again over TCP where it is truncated.
+    async fn ask<T: DnsTransport>(
+        &self,
+        transport: &T,
+        name: &str,
+        qtype: u16,
+        servers: &[SocketAddr],
+        deadline: Instant,
+    ) -> Result<dns::Response, ResolveFailure> {
+        // Nobody on the way to the server is to guess what its answer carries.
+        let mut id = [0; 2];
+        let random = ring::rand::SystemRandom::new();
+        (random.fill(&mut id)).map_err(|_| ResolveFailure::Unanswered)?;
+        let query = dns::build_query(u16::from_be_bytes(id), name, qtype);
         let parsed_query = dns::parse_query(&query).map_err(|_| ResolveFailure::Malformed)?;
-        let (mut answer, server) = ask_in_order(&servers, self.resolver, self.timeout, |server| {
-            transport.udp(server, &query)
-        })
-        .await
-        .map_err(|_| ResolveFailure::Unanswered)?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        let ask = |server| transport.udp(server, &query);
+        let (answer, server) = ask_in_order(servers, self.resolver, left, ask)
+            .await
+            .map_err(|_| ResolveFailure::Unanswered)?;
         let mut response = dns::parse_response(&answer).map_err(|_| ResolveFailure::Malformed)?;
         if response.truncated {
-            answer = tokio::time::timeout(self.timeout, transport.tcp(server, &query))
+            let answer = tokio::time::timeout_at(deadline, transport.tcp(server, &query))
                 .await
                 .map_err(|_| ResolveFailure::Unanswered)?
                 .map_err(|_| ResolveFailure::Unanswered)?;
@@ -356,13 +421,7 @@ impl Resolver {
         if response.rcode != dns::rcode::NOERROR {
             return Err(ResolveFailure::Unanswered);
         }
-        let (addresses, ttl) =
-            dns::chain_addresses(name, &response.answers).map_err(|_| ResolveFailure::Malformed)?;
-        let wanted: Vec<IpAddr> = addresses
-            .into_iter()
-            .filter(|address| address.is_ipv4() == (qtype == rtype::A))
-            .collect();
-        Ok((wanted, ttl))
+        Ok(response)
     }
 }
 

@@ -14,7 +14,6 @@ mod flows;
 mod hub;
 mod ipam;
 mod joined;
-mod judge;
 mod links;
 mod marks;
 mod metrics;
@@ -59,10 +58,6 @@ pub use ipam::{
     Ipam, IpamCounts, IpamSettings, MAX_SUBNETS, SWEEP_HOLD, SlotGeneration, UplinkAddresses,
 };
 pub use joined::{BatchError, BatchSender, JoinedSocket, MAX_BATCH_MESSAGES};
-pub use judge::{
-    AnswerJudgment, AnswerRecord, DestinationJudge, Judgment, MAX_ALIASES, MAX_ANSWERS,
-    dns_server_allowed,
-};
 pub use links::{
     DeleteLink, DeviceRoute, FwmarkRule, LinkSetup, NewDummy, NewVeth, VethPeer, exists, no_device,
 };

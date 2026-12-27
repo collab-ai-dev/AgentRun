@@ -171,13 +171,17 @@ impl Upstream for FakeUpstream {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct FakeDns {
     asked: AtomicUsize,
+    /// The servers asked.
+    servers: Mutex<Vec<SocketAddr>>,
 }
 
 impl DnsTransport for FakeDns {
-    async fn udp(&self, _server: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
+    async fn udp(&self, server: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
         self.asked.fetch_add(1, Ordering::SeqCst);
+        self.servers.lock().push(server);
         let parsed = dns::parse_query(query).map_err(|_| io::ErrorKind::InvalidData)?;
         let answers: Vec<crate::support::Answer<'_>> =
             match (parsed.question.name.as_str(), parsed.question.qtype) {
@@ -229,9 +233,7 @@ pub(crate) fn flow_context(
             dialing: AtomicUsize::new(0),
             stalled: Arc::new(AtomicUsize::new(0)),
         }),
-        dns: Arc::new(FakeDns {
-            asked: AtomicUsize::new(0),
-        }),
+        dns: Arc::default(),
         audit: None,
         flow: 1,
         course: Course::default(),
@@ -344,6 +346,54 @@ async fn tls_is_judged_by_its_server_name_through_the_resolver() {
     let refused = flow_context(policy(POLICY), Behavior::Echo, "192.0.2.10:443", 8);
     let (end, _) = run(refused, &cover).await;
     assert_eq!(end, FlowEnd::Refused(Denial::Resolution));
+}
+
+/// A lookup tells whoever serves the zone what the guest wrote in the name.
+#[tokio::test]
+async fn a_name_that_the_policy_refuses_is_never_asked_about() {
+    let names = r#"{"allow": {"mode": "rules", "rules": [
+        {"transport": "tcp", "domains": ["allowed.test"]}
+    ]}, "deny": []}"#;
+    let hello = |name| client_hello(Some(name), false);
+    let request = |host: &str| format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").into_bytes();
+    let (https, http) = ("192.0.2.10:443", "192.0.2.10:80");
+    for (original, sent, asked) in [
+        (https, hello("secret.attacker.test"), 0),
+        (http, request("secret.attacker.test"), 0),
+        (http, request("allowed.test:81"), 0),
+        (https, hello("allowed.test"), 1),
+        (http, request("allowed.test"), 1),
+    ] {
+        let context = flow_context(policy(names), Behavior::Http, original, 8);
+        let dns = Arc::clone(&context.dns);
+        run(context, &sent).await;
+        assert_eq!(dns.asked.load(Ordering::SeqCst), asked);
+    }
+}
+
+/// The node may take the address of a network's server after the admission: 192.0.2.64 is its own.
+#[tokio::test]
+async fn a_server_that_became_the_node_s_is_asked_no_more() {
+    let asking = |servers: &[&str]| {
+        let mut policy = policy(POLICY);
+        policy.dns_servers = servers.iter().map(|s| s.parse().unwrap()).collect();
+        flow_context(policy, Behavior::Echo, "192.0.2.10:443", 8)
+    };
+    let query = dns::build_query(7, "allowed.test", rtype::A);
+    let code = |answer: Option<Vec<u8>>| dns::parse_response(&answer.unwrap()).unwrap().rcode;
+    let context = asking(&["192.0.2.64:53", "[64:ff9b::cb00:7101]:53", "192.0.2.65:53"]);
+    let answer = context.answer_dns(&query, true).await;
+    assert_eq!(code(answer), rcode::NOERROR);
+    let left: SocketAddr = "192.0.2.65:53".parse().unwrap();
+    assert_eq!(context.dns.servers.lock()[..], [left]);
+    // Where none is left nobody is asked, the node's own resolver neither.
+    let context = asking(&["192.0.2.64:53"]);
+    let answer = context.answer_dns(&query, true).await;
+    assert_eq!(code(answer), rcode::REFUSED);
+    let dns = Arc::clone(&context.dns);
+    let (end, _) = run(context, &client_hello(Some("allowed.test"), false)).await;
+    assert_eq!(end, FlowEnd::Refused(Denial::Resolution));
+    assert_eq!(dns.asked.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

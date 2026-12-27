@@ -124,6 +124,19 @@ client sends anything is opaque (a server-first protocol). A flow that is not ad
 | Opaque TCP, general UDP (QUIC included) | The original destination | CIDR and port selectors only |
 | A flow to a live mount's or the export server's gateway port | — | Goes to that server with no policy decision ([Forwards](#forwards)) |
 
+- **A claimed name is judged before anything is asked about it**, as a DNS query of the guest is: a lookup tells whoever
+serves the name's zone what the guest wrote in it. An HTTP request's port is compared before the lookup too.
+
+- **An alias needs no rule that allows it, and every rule that denies it counts** (`alias_denied`): with the flow's address,
+transport and port for a flow, with every address of the answer for a DNS answer. A flow keeps the aliases its name went
+through, so a live update judges them again with no lookup.
+
+- A destination under a NAT64 prefix has two addresses, its own and the IPv4 one it embeds. A deny of either refuses it, and
+each document of the policy allows it by either ([enforcement.md](enforcement.md#the-deny-set)).
+
+- A ClientHello that names no server is judged by its address alone, as an opaque flow is. So a rule that denies a domain
+does not hold a client back that hides the name; one that must not reach an address needs a rule about the address.
+
 **HTTP/1.** Each request is validated before DNS or connect: duplicate `Host` fields, conflicting URI
 authorities, userinfo, invalid ports, `CONNECT`, `Upgrade` and unsupported versions are refused; one
 normalized `Host` is regenerated and an origin-form target forwarded; `Connection` cannot nominate `Host`,
@@ -237,11 +250,15 @@ servers, or to `network.native.dns_resolver` where the network names none.
 4. A UDP answer may be as large as the query's EDNS record offers, or 512 bytes without one; larger is
 refused.
 
-5. The response must keep the transaction ID, opcode, question name, type and class.
+5. The response must keep the transaction ID, opcode, question name, type and class. A datagram that does not is passed over
+and the answer waited for. Bytes after the last record, two aliases of one name, and an alias beside an address of one name are
+refused: another reader may take the message another way.
 
-6. Every address in the answer passes the deny set and every policy layer for that name.
+6. No rule denies an alias that the answer goes through, and every address of the Internet class in any section passes the deny
+set and every policy layer for the query name.
 
-7. On an inspecting binding, an answer holding an ECH configuration reaches the guest without that record.
+7. On an inspecting binding, an answer holding an ECH configuration, or a service record that cannot be read, reaches the guest
+as its header and question alone.
 
 8. A refusal at any step answers the guest `REFUSED`.
 
@@ -259,16 +276,21 @@ the guest's own resolver timeout**, also after two servers that do not answer (1
 `options attempts:2 timeout:2` into the guest's `resolv.conf`. glibc waits 2 s for each of two tries; musl takes
 `timeout` for the whole lookup and sends again after `timeout / attempts`, so it waits 2 s in all. `timeout:1` left
 a musl guest 300 ms after one silent server, which a loaded host exceeded, and none after two. A first server that
-does not answer delays each query by one attempt. The servers are bounded by the deny set only, not by the tenant's
+does not answer delays each query by one attempt. Where the last server gives no answer, the guest hears the last answer
+of another one. **The worker looks at each server again before a query**: one that has come to be an address of the node, or
+is in the deny set, is left out with a record. Where none is left the query is refused; it never goes to the
+node's own resolver, which is not to hear the network's names. The servers are bounded by the deny set only, not by the tenant's
 ceiling, and nothing probes them.
 
 **The resolver cache.** Guest DNS forwarding does not fill it. HTTP requests and new TLS connections validate
 their claimed names through a cache shared within the owning worker, keyed by normalized name, query type and
 the network's server list. Only associated Answer records establish destination membership; the parser follows
-bounded CNAME chains and refuses cycles; a truncated UDP answer is retried over TCP. Positive entries expire at
+bounded CNAME chains and refuses cycles. Where an answer ends at an alias without an address, the resolver asks for that alias,
+16 aliases and `dns_timeout_ms` for all of it. A truncated UDP answer is retried over TCP. The transaction ID is random. Positive entries expire at
 the minimum TTL of the chain, capped at one hour; zero-TTL answers and failures are not cached; expired entries
 never serve. At most 4,096 entries and 4 MiB across 16 shards; same-key lookups share a bounded flight (16 per
-shard, past which a lookup fetches alone and is never refused). No synchronous lock crosses DNS I/O. DNS expiry
+shard, past which a lookup fetches alone and is never refused). A failure is the answer of all who wait for a flight; where the
+flow that flew was cut, one of those who wait flies again. No synchronous lock crosses DNS I/O. DNS expiry
 governs new requests, not an established connection's life.
 
 ## Egress audit

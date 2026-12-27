@@ -7,17 +7,25 @@
 //! | HTTP | One normalized `Host`, agreeing with any absolute URI | Its port equals the original port; trusted resolution includes the original address |
 //! | TLS | The ClientHello's server name (the outer one where it offers ECH) | It resolves through the node's resolver to the original address |
 //! | Opaque TCP, UDP | The original destination | CIDR and port selectors only |
+//!
+//! A claimed name is judged as a query of the guest is before anything is asked about it: a lookup
+//! tells whoever serves the name's zone what the guest wrote there. The aliases that a name went
+//! through need no rule that allows them, and every rule that denies one counts.
+//!
+//! Where a NAT64 prefix gives a destination a second address, both are judged: a deny of either
+//! refuses it, and a document allows it by either.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentrun_network_policy::{
-    Audit, CanonicalPolicy, Cidr, Composition, DenySet, Destination, DomainName, Flow,
-    FlowTransport, Nat64Prefix, PolicyDigest, Verdict, canonical_address, parse_list,
+    Audit, CanonicalPolicy, Cidr, Composition, DenySet, Destination, DomainName, FlowTransport,
+    Nat64Prefix, PolicyDigest, Verdict, canonical_address, parse_list,
 };
 use agentrun_node_channel::net::v1 as wire;
 
+use crate::cache::Resolution;
 use crate::dns::{self, DnsRefusal, Query};
 use crate::http1::{HttpClaim, RequestHost};
 use crate::places::FlowRefusal;
@@ -98,7 +106,7 @@ pub struct Policy {
     /// Whether the binding inspects flows (reads names).
     pub inspection: bool,
     /// The network's DNS servers, in order; none asks the node's resolver.
-    pub dns_servers: Vec<SocketAddr>,
+    pub dns_servers: Arc<[SocketAddr]>,
 }
 
 impl Policy {
@@ -109,7 +117,7 @@ impl Policy {
             digest: String::new(),
             composition: Composition::default(),
             inspection: true,
-            dns_servers: Vec::new(),
+            dns_servers: Arc::default(),
         }
     }
 
@@ -143,7 +151,7 @@ impl Policy {
             .dns
             .iter()
             .map(socket_of)
-            .collect::<Option<Vec<_>>>()
+            .collect::<Option<Arc<[_]>>>()
             .ok_or("a DNS server is not an address and a port")?;
         Ok(Policy {
             digest: binding.digest.clone(),
@@ -190,6 +198,8 @@ pub enum Denial {
     Port,
     /// The claimed name does not resolve to the original address.
     Resolution,
+    /// The policy denies an alias that the claimed name resolves through.
+    Alias,
     /// A flow that is not address-authorized and was not recognized in time.
     Unrecognized,
     /// No flow place: of the sandbox, or of the worker.
@@ -209,6 +219,7 @@ impl Denial {
             Denial::NotAllowed => "not_allowed",
             Denial::Port => "port_mismatch",
             Denial::Resolution => "resolution_mismatch",
+            Denial::Alias => "alias_denied",
             Denial::Unrecognized => "unrecognized",
             Denial::Flows(refusal) => refusal.as_str(),
             Denial::Protocol(reason) => reason,
@@ -223,6 +234,24 @@ fn verdict(verdict: Verdict) -> Result<(), Denial> {
         Verdict::Denied => Err(Denial::PolicyDenied),
         Verdict::NotAllowed => Err(Denial::NotAllowed),
     }
+}
+
+/// A name that a flow verified resolves to its destination.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedName {
+    /// The name.
+    pub name: DomainName,
+    /// The aliases it went through.
+    pub aliases: Arc<[DomainName]>,
+}
+
+/// An answer to a guest's DNS query as the guest gets it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answered {
+    /// The message.
+    pub message: Vec<u8>,
+    /// The addresses in it.
+    pub addresses: Vec<IpAddr>,
 }
 
 /// The judge of one admission's flows.
@@ -247,109 +276,101 @@ impl Judge {
     /// Whether the original destination alone authorizes a flow: what an opaque flow is
     /// judged by, and whether a flow may connect upstream before it is recognized.
     pub fn by_address(&self, transport: FlowTransport, destination: IpAddr) -> Result<(), Denial> {
-        self.address(destination)?;
-        verdict(
-            self.policy
-                .composition
-                .judge_flow(&Flow::new(transport, canonical_address(destination))),
-        )
+        self.established(transport, destination, None)
     }
 
-    /// An HTTP request: its port is the original port; a name resolves (`resolved`, through
-    /// the node's resolver) to the original address, an address literal is it.
+    /// Whether anything may be asked about a name that a flow claims.
+    fn claimed(&self, name: &DomainName) -> Result<(), Denial> {
+        verdict(self.policy.composition.judge_query(name))
+    }
+
+    /// What an HTTP request claims, before its name is resolved: its port is the original port.
+    pub fn claimed_http(&self, claim: &HttpClaim, original: SocketAddr) -> Result<(), Denial> {
+        if claim.port != original.port() {
+            return Err(Denial::Port);
+        }
+        match &claim.host {
+            RequestHost::Address(_) => Ok(()),
+            RequestHost::Name(name) => self.claimed(name),
+        }
+    }
+
+    /// The name that a ClientHello claims, before it is resolved.
+    pub fn claimed_tls(&self, hello: &ClientHello) -> Result<Option<DomainName>, Denial> {
+        let Some(name) = &hello.server_name else {
+            return Ok(None);
+        };
+        let name = DomainName::parse(name).map_err(|_| Denial::Protocol("tls_server_name"))?;
+        self.claimed(&name)?;
+        Ok(Some(name))
+    }
+
+    /// An HTTP request whose claim passed: its name resolves (`resolved`, through the node's
+    /// resolver) to the original address, or its address literal is it.
     pub fn http(
         &self,
         claim: &HttpClaim,
         original: SocketAddr,
-        resolved: &[IpAddr],
-    ) -> Result<Option<DomainName>, Denial> {
-        self.address(original.ip())?;
-        if claim.port != original.port() {
-            return Err(Denial::Port);
-        }
-        let destination = canonical_address(original.ip());
-        let transport = FlowTransport::Tcp(original.port());
+        resolved: &Resolution,
+    ) -> Result<Option<VerifiedName>, Denial> {
         match &claim.host {
             RequestHost::Address(address) => {
-                if canonical_address(*address) != destination {
-                    return Err(Denial::Resolution);
+                let same = canonical_address(*address) == canonical_address(original.ip());
+                let transport = FlowTransport::Tcp(original.port());
+                self.address(original.ip())?;
+                match same {
+                    true => self.by_address(transport, original.ip()).map(|()| None),
+                    false => Err(Denial::Resolution),
                 }
-                verdict(
-                    self.policy
-                        .composition
-                        .judge_flow(&Flow::new(transport, destination)),
-                )?;
-                Ok(None)
             }
-            RequestHost::Name(name) => {
-                self.named(name, transport, destination, resolved)?;
-                Ok(Some(name.clone()))
-            }
+            RequestHost::Name(name) => self.named(Some(name), original, resolved),
         }
     }
 
-    /// A TLS flow: its server name resolves to the original address. A hello with no name is
-    /// judged by the address alone.
-    pub fn tls(
+    /// A flow that claims `name`, which resolves to its original address. A ClientHello without
+    /// a name is judged by the address alone.
+    pub fn named(
         &self,
-        hello: &ClientHello,
+        name: Option<&DomainName>,
         original: SocketAddr,
-        resolved: &[IpAddr],
-    ) -> Result<Option<DomainName>, Denial> {
+        resolved: &Resolution,
+    ) -> Result<Option<VerifiedName>, Denial> {
+        let transport = FlowTransport::Tcp(original.port());
+        let Some(name) = name else {
+            return self.by_address(transport, original.ip()).map(|()| None);
+        };
         self.address(original.ip())?;
         let destination = canonical_address(original.ip());
-        let transport = FlowTransport::Tcp(original.port());
-        let Some(server_name) = &hello.server_name else {
-            verdict(
-                self.policy
-                    .composition
-                    .judge_flow(&Flow::new(transport, destination)),
-            )?;
-            return Ok(None);
-        };
-        let name =
-            DomainName::parse(server_name).map_err(|_| Denial::Protocol("tls_server_name"))?;
-        self.named(&name, transport, destination, resolved)?;
-        Ok(Some(name))
-    }
-
-    fn named(
-        &self,
-        name: &DomainName,
-        transport: FlowTransport,
-        destination: IpAddr,
-        resolved: &[IpAddr],
-    ) -> Result<(), Denial> {
-        if !resolved
-            .iter()
-            .any(|address| canonical_address(*address) == destination)
-        {
+        let mut addresses = resolved.addresses.iter();
+        if !addresses.any(|address| canonical_address(*address) == destination) {
             return Err(Denial::Resolution);
         }
-        verdict(
-            self.policy
-                .composition
-                .judge_flow(&Flow::new(transport, destination).with_verified_name(name)),
-        )
+        let verified = VerifiedName {
+            name: name.clone(),
+            aliases: Arc::clone(&resolved.aliases),
+        };
+        self.established(transport, original.ip(), Some(&verified))?;
+        Ok(Some(verified))
     }
 
-    /// Whether an established flow, proven by its destination and the name it verified (where
-    /// it verified one), still passes: what a live update rechecks of each surviving connection,
-    /// with no lookup again.
+    /// Whether a flow, proven by its destination and the name it verified (where it verified
+    /// one), passes: what a live update rechecks of each surviving connection, with no lookup
+    /// again.
     pub fn established(
         &self,
         transport: FlowTransport,
         destination: IpAddr,
-        name: Option<&DomainName>,
+        verified: Option<&VerifiedName>,
     ) -> Result<(), Denial> {
         self.address(destination)?;
-        let destination = canonical_address(destination);
-        let flow = Flow::new(transport, destination);
-        let flow = match name {
-            Some(name) => flow.with_verified_name(name),
-            None => flow,
-        };
-        verdict(self.policy.composition.judge_flow(&flow))
+        let composition = &self.policy.composition;
+        let destination = self.denials.destination(destination);
+        let mut aliases = verified.iter().flat_map(|verified| verified.aliases.iter());
+        if aliases.any(|alias| composition.denies_alias(transport, &destination, alias)) {
+            return Err(Denial::Alias);
+        }
+        let name = verified.map(|verified| &verified.name);
+        verdict(composition.judge_destination(transport, &destination, name))
     }
 
     /// A DNS query: the name passes every layer.
@@ -362,40 +383,52 @@ impl Judge {
     }
 
     /// A DNS answer to `query` (of `name`): within the size the query offers (UDP), the same
-    /// question, every address passing the denials and every layer for the name. Answers the
-    /// bytes the guest gets: the answer, or on an inspecting binding the header and question
-    /// alone where the answer holds an ECH configuration.
+    /// question, no alias denied, every address of any section passing the denials and every layer
+    /// for the name. Answers what the guest gets: the answer, or on an inspecting binding the
+    /// header and question alone where the answer holds an ECH configuration.
     pub fn dns_answer(
         &self,
         query_message: &[u8],
         query: &Query,
         name: &DomainName,
-        answer: &[u8],
+        answer: Vec<u8>,
         udp: bool,
-    ) -> Result<Vec<u8>, DnsRefusal> {
+    ) -> Result<Answered, DnsRefusal> {
         if udp && answer.len() > query.udp_bound() {
             return Err(DnsRefusal::Size);
         }
-        let response = dns::parse_response(answer)?;
+        let response = dns::parse_response(&answer)?;
         dns::check_answers(query, &response)?;
-        dns::alias_chain(&query.question.name, &response.answers)?;
-        for address in dns::answer_addresses(&response) {
-            if self.denials.denies(address) {
-                return Err(DnsRefusal::AnswerDenied);
-            }
-            if !self
-                .policy
-                .composition
-                .judge_answer(name, canonical_address(address))
-                .is_allowed()
+        let composition = &self.policy.composition;
+        let addresses = response.addresses.iter();
+        let destinations: Vec<_> = addresses
+            .map(|address| self.denials.destination(*address))
+            .collect();
+        for alias in &dns::alias_chain(&query.question.name, &response.answers)?[1..] {
+            // What is no domain name is in no rule.
+            let alias = DomainName::parse(alias).ok();
+            if alias.is_some_and(|alias| composition.denies_alias_of_answer(&alias, &destinations))
             {
+                return Err(DnsRefusal::AliasDenied);
+            }
+        }
+        for destination in &destinations {
+            let allowed = !self.denials.set.denies(destination)
+                && composition.judge_answer(name, destination).is_allowed();
+            if !allowed {
                 return Err(DnsRefusal::AnswerDenied);
             }
         }
         if self.policy.inspection && response.ech {
-            return Ok(dns::withheld(query_message, query, &response));
+            return Ok(Answered {
+                message: dns::withheld(query_message, query, &response),
+                addresses: Vec::new(),
+            });
         }
-        Ok(answer.to_vec())
+        Ok(Answered {
+            message: answer,
+            addresses: response.addresses,
+        })
     }
 }
 

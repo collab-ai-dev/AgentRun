@@ -4,7 +4,7 @@
 //! Every query asks the permitted servers in order: an I/O error, the end of an attempt,
 //! `SERVFAIL`, `NOTIMP` or `REFUSED` moves it to the next; each attempt has the shorter of
 //! 700 ms and its share of the query's bound, and the last server has the rest (its answer, of
-//! any code, is the query's). A network with no servers forwards once to the node's resolver.
+//! any code, is the query's; where it gives none, the last answer of another server is). A network with no servers forwards once to the node's resolver.
 
 use std::future::Future;
 use std::io;
@@ -32,6 +32,15 @@ pub enum ServerRefusal {
 }
 
 impl ServerRefusal {
+    /// The refusal as an audit record's reason.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            ServerRefusal::Denied => "dns_server_denied",
+            ServerRefusal::NodeAddress => "dns_server_node_address",
+            ServerRefusal::TooMany => "dns_server_too_many",
+        }
+    }
+
     /// The refusal's text.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -54,15 +63,25 @@ pub fn check_servers(
         return Err((*server, ServerRefusal::TooMany));
     }
     for server in servers {
-        let address = server.ip();
-        if denials.denies(address) {
-            return Err((*server, ServerRefusal::Denied));
-        }
-        if denials.destination(address).addresses().any(&holds) {
-            return Err((*server, ServerRefusal::NodeAddress));
-        }
+        check_server(*server, denials, &holds).map_err(|refusal| (*server, refusal))?;
     }
     Ok(())
+}
+
+/// Checks one server, as [`check_servers`] does.
+pub fn check_server(
+    server: SocketAddr,
+    denials: &Denials,
+    holds: impl Fn(IpAddr) -> bool,
+) -> Result<(), ServerRefusal> {
+    let address = server.ip();
+    if denials.denies(address) {
+        return Err(ServerRefusal::Denied);
+    }
+    match denials.destination(address).addresses().any(holds) {
+        true => Err(ServerRefusal::NodeAddress),
+        false => Ok(()),
+    }
 }
 
 /// The budget of each server's attempt, in order, within `total`.
@@ -111,6 +130,7 @@ where
     }
     let budgets = attempt_budgets(servers.len(), total);
     let mut last = io::Error::from(io::ErrorKind::TimedOut);
+    let mut failing = None;
     for (index, (server, budget)) in servers.iter().zip(budgets).enumerate() {
         let final_server = index + 1 == servers.len();
         match tokio::time::timeout(budget, ask(*server)).await {
@@ -119,13 +139,14 @@ where
                 if final_server || !moves_on(code) {
                     return Ok((reply, *server));
                 }
-                last = io::Error::other(format!("the server answered code {code}"));
+                failing = Some((reply, *server));
             }
             Ok(Err(error)) => last = error,
             Err(_) => last = io::ErrorKind::TimedOut.into(),
         }
     }
-    Err(AskFailure::Exhausted(last))
+    // What a server said tells the guest more than that the last one is silent.
+    failing.ok_or(AskFailure::Exhausted(last))
 }
 
 #[cfg(test)]

@@ -1,16 +1,16 @@
 //! A sandbox's resolved policies, judged together.
 
-use std::net::IpAddr;
 use std::sync::Arc;
 
 use snafu::ensure;
 
 use crate::canonical::CanonicalPolicy;
+use crate::deny::Destination;
 use crate::document::{Audit, PolicyDocument, Verdict};
 use crate::domain::DomainName;
 use crate::egress::InspectionProfile;
 use crate::error::{PacketProfileSnafu, Result, TooManyReferencesSnafu};
-use crate::rule::Flow;
+use crate::rule::{Flow, FlowTransport};
 use crate::selection::MAX_REFERENCES;
 
 /// A selection with its references resolved to content, plus the tenant's ceiling.
@@ -24,6 +24,9 @@ pub struct Composition {
     grants: Option<Vec<Arc<CanonicalPolicy>>>,
     inline: Option<Arc<CanonicalPolicy>>,
     ceiling: Option<Arc<CanonicalPolicy>>,
+    /// The highest audit level of the documents.
+    audit: Audit,
+    has_domain_rules: bool,
 }
 
 impl Composition {
@@ -43,12 +46,21 @@ impl Composition {
                 limit: MAX_REFERENCES
             }
         );
-        Ok(Composition {
+        let mut composition = Composition {
             restrictions,
             grants,
             inline,
             ceiling,
-        })
+            audit: Audit::None,
+            has_domain_rules: false,
+        };
+        let audit = composition.documents().map(PolicyDocument::audit).max();
+        composition.audit = audit.unwrap_or(Audit::None);
+        let named = composition
+            .documents()
+            .any(PolicyDocument::has_domain_rules);
+        composition.has_domain_rules = named;
+        Ok(composition)
     }
 
     /// The restrictions.
@@ -89,15 +101,12 @@ impl Composition {
     /// The level the composition records at: the highest of its documents. A component can turn
     /// audit on; none can turn it off.
     pub fn audit(&self) -> Audit {
-        self.documents()
-            .map(PolicyDocument::audit)
-            .max()
-            .unwrap_or(Audit::None)
+        self.audit
     }
 
     /// Whether any component holds a rule with a domain.
     pub fn has_domain_rules(&self) -> bool {
-        self.documents().any(PolicyDocument::has_domain_rules)
+        self.has_domain_rules
     }
 
     /// Checks that a binding of `profile` can enforce the composition: packet rules cannot
@@ -130,6 +139,47 @@ impl Composition {
         )
     }
 
+    /// Judges a flow to `destination`, of the verified name `name` where it has one. Where two
+    /// addresses name the destination, a deny of either refuses it, and a document allows it by
+    /// either: one document may know it as IPv4 and another as IPv6.
+    pub fn judge_destination(
+        &self,
+        transport: FlowTransport,
+        destination: &Destination,
+        name: Option<&DomainName>,
+    ) -> Verdict {
+        let either = |judge: &dyn Fn(&Flow<'_>) -> bool| {
+            flows(transport, destination, name).any(|flow| judge(&flow))
+        };
+        self.judge(
+            |document| either(&|flow| document.denies_flow(flow)),
+            |document| either(&|flow| document.allows_flow(flow)),
+        )
+    }
+
+    /// Whether a document denies the alias `alias` that a verified name resolved through, for a
+    /// flow to `destination`. An alias needs no rule that allows it.
+    pub fn denies_alias(
+        &self,
+        transport: FlowTransport,
+        destination: &Destination,
+        alias: &DomainName,
+    ) -> bool {
+        self.documents().any(|document| {
+            flows(transport, destination, Some(alias)).any(|flow| document.denies_flow(&flow))
+        })
+    }
+
+    /// Whether a document denies the alias `alias` of a DNS answer that gives `destinations`,
+    /// whatever flow would follow.
+    pub fn denies_alias_of_answer(&self, alias: &DomainName, destinations: &[Destination]) -> bool {
+        self.documents().any(|document| {
+            let mut addresses = destinations.iter().flat_map(Destination::addresses);
+            document.denies_query(alias)
+                || addresses.any(|address| document.denies_answer(alias, address))
+        })
+    }
+
     /// Judges a DNS query name: the name must pass every layer.
     pub fn judge_query(&self, name: &DomainName) -> Verdict {
         self.judge(
@@ -138,11 +188,18 @@ impl Composition {
         )
     }
 
-    /// Judges one address of a DNS answer to the query `name`, as a (name, address) pair.
-    pub fn judge_answer(&self, name: &DomainName, address: IpAddr) -> Verdict {
+    /// Judges one address of a DNS answer to the query `name`, as a (name, address) pair: where
+    /// two addresses name it, as [`Composition::judge_destination`] does.
+    pub fn judge_answer(&self, name: &DomainName, destination: &Destination) -> Verdict {
         self.judge(
-            |document| document.denies_answer(name, address),
-            |document| document.allows_answer(name, address),
+            |document| {
+                let mut addresses = destination.addresses();
+                addresses.any(|address| document.denies_answer(name, address))
+            },
+            |document| {
+                let mut addresses = destination.addresses();
+                addresses.any(|address| document.allows_answer(name, address))
+            },
         )
     }
 
@@ -165,6 +222,26 @@ impl Composition {
             Verdict::NotAllowed
         }
     }
+}
+
+/// The flow by each address that names `destination`. A translator turns ICMPv6 to an address that
+/// embeds an IPv4 one into ICMP.
+fn flows<'a>(
+    transport: FlowTransport,
+    destination: &Destination,
+    name: Option<&'a DomainName>,
+) -> impl Iterator<Item = Flow<'a>> {
+    destination.addresses().map(move |address| {
+        let transport = match transport {
+            FlowTransport::Icmpv6 if address.is_ipv4() => FlowTransport::Icmp,
+            other => other,
+        };
+        let flow = Flow::new(transport, address);
+        match name {
+            Some(name) => flow.with_verified_name(name),
+            None => flow,
+        }
+    })
 }
 
 #[cfg(test)]

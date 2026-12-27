@@ -14,6 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::admission::Admission;
 use crate::audit::AuditLog;
 use crate::cache::{DnsTransport, Resolver};
+use crate::dns::{self, Query};
 use crate::flow::{Course, FlowContext, Upstream};
 use crate::hub::{self, Hub};
 use crate::live::{Dial, Marked};
@@ -21,9 +22,6 @@ use crate::ports::{HostSockets, MAX_PORTS, PortPool};
 use crate::settings::WorkerSettings;
 use crate::sys::{self, MarkedUpstream};
 use crate::worker::{Binder, Binds, Bound};
-
-/// The largest DNS message.
-const MAX_DNS_MESSAGE: usize = 65_535;
 
 /// Checks that `hub` is the namespace `jail` names, by device and inode.
 // The widths of a device and an inode number differ between platforms.
@@ -48,9 +46,10 @@ pub struct MarkedDns(pub Arc<Admission>);
 
 impl DnsTransport for MarkedDns {
     async fn udp(&self, server: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
+        let parsed = dns::parse_query(query).map_err(|_| io::ErrorKind::InvalidInput)?;
         let socket = marked_udp(server, self.0.mark())?;
         socket.connect(server).await?;
-        exchange(&socket, query).await
+        exchange(&socket, &parsed, query).await
     }
 
     async fn tcp(&self, server: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
@@ -60,8 +59,9 @@ impl DnsTransport for MarkedDns {
         // An exchange that is given up leaves nothing in the kernel.
         stream.set_zero_linger()?;
         let length = u16::try_from(query.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
-        stream.write_all(&length.to_be_bytes()).await?;
-        stream.write_all(query).await?;
+        stream
+            .write_all(&[&length.to_be_bytes(), query].concat())
+            .await?;
         let length = stream.read_u16().await?;
         let mut answer = vec![0u8; usize::from(length)];
         stream.read_exact(&mut answer).await?;
@@ -70,11 +70,15 @@ impl DnsTransport for MarkedDns {
     }
 }
 
-/// Sends `query` on the connected `socket` and waits for an answer, or for the error that the
-/// server's host sent back.
-async fn exchange(socket: &tokio::net::UdpSocket, query: &[u8]) -> io::Result<Vec<u8>> {
+/// Sends the message `message` of `query` on the connected `socket` and waits for its answer, or
+/// for the error that the server's host sent back. A datagram that is no answer to it is passed over.
+async fn exchange(
+    socket: &tokio::net::UdpSocket,
+    query: &Query,
+    message: &[u8],
+) -> io::Result<Vec<u8>> {
     use tokio::io::Interest;
-    socket.send(query).await?;
+    socket.send(message).await?;
     loop {
         let ready = socket.ready(Interest::READABLE | Interest::ERROR).await?;
         // An error alone (EPOLLERR with nothing to read) is no reason to read.
@@ -87,10 +91,15 @@ async fn exchange(socket: &tokio::net::UdpSocket, query: &[u8]) -> io::Result<Ve
             });
         }
         if ready.is_readable() {
-            // The room for an answer is taken once there is one: a server may let many wait.
-            let mut answer = vec![0u8; MAX_DNS_MESSAGE];
+            // The room for an answer is taken once there is one: a server may let many wait. One
+            // byte more tells an answer that is larger than the query offers.
+            let mut answer = vec![0u8; query.udp_bound() + 1];
             match socket.try_recv(&mut answer) {
-                Ok(length) => return Ok(answer[..length].to_vec()),
+                Ok(length) if query.is_answered_by(message, &answer[..length]) => {
+                    answer.truncate(length);
+                    return Ok(answer);
+                }
+                Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => return Err(error),
             }

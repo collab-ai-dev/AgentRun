@@ -95,6 +95,22 @@ async fn a_failing_server_moves_the_query_on_and_the_last_answer_stands() {
     assert_eq!(asked.load(Ordering::SeqCst), 3);
 }
 
+/// The guest hears the server that failed, and not the one that is silent.
+#[tokio::test(start_paused = true)]
+async fn a_failing_answer_stands_where_the_last_server_is_silent() {
+    let servers = ["192.0.2.1:53", "192.0.2.2:53"].map(|server| server.parse().unwrap());
+    let total = Duration::from_secs(5);
+    let first = servers[0];
+    let ask = |server| async move {
+        match server == first {
+            true => Ok(reply(rcode::SERVFAIL)),
+            false => std::future::pending().await,
+        }
+    };
+    let (answer, server) = ask_in_order(&servers, first, total, ask).await.unwrap();
+    assert_eq!((answer[3] & 0x0f, server), (rcode::SERVFAIL, first));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_silent_first_server_costs_one_attempt() {
     let servers: Vec<SocketAddr> = ["192.0.2.1:53", "192.0.2.2:53"]

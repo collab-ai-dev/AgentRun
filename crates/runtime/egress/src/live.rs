@@ -35,7 +35,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use agentrun_network_policy::{DomainName, FlowTransport};
+use agentrun_network_policy::FlowTransport;
 use ahash::AHashMap;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
@@ -43,7 +43,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::admission::Binding;
-use crate::judge::Judge;
+use crate::judge::{Judge, VerifiedName};
 use crate::sys;
 
 /// What a flow proved of where it goes.
@@ -74,8 +74,8 @@ pub enum Proof {
         transport: FlowTransport,
         /// Its destination.
         destination: IpAddr,
-        /// The name.
-        name: DomainName,
+        /// The name, with the aliases it went through.
+        name: VerifiedName,
     },
 }
 
