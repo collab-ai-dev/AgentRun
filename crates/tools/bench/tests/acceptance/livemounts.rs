@@ -523,10 +523,15 @@ pub fn warm_take() -> Outcome {
         if let Some(body) = take.as_object_mut() {
             body.remove("network");
         }
+        let before = cell.nodes[0].metrics()?;
         let taken = client
             .create_sandbox(&model(take)?)
             .await
             .ctx("a take with a live mount")?;
+        println!(
+            "a take, in ms: {}",
+            cell.nodes[0].metrics()?.phases_since(&before)
+        );
         let served = serde_json::to_value(taken.served_from).ctx("served_from")?;
         ensure!(served == json!("warm"), "the take was served from {served}");
         let id = id_of(&taken)?;

@@ -7251,6 +7251,10 @@ fn check_mount_nfs_response(v: &Value, at: &At<'_>) -> R {
                     refuse(!(x547.is_string()), at548, "not string")?;
                 }
             }
+            "mount_us" => {
+                refuse(!(is_integer(x545)), at546, "not integer")?;
+                refuse(below(x545, 0), at546, "below 0")?;
+            }
             _ => {
                 return at546.fail("unknown field");
             }
@@ -7306,6 +7310,10 @@ fn check_mount_toolkits_response(v: &Value, at: &At<'_>) -> R {
                     let at558 = &At::Index(at556, i);
                     refuse(!(x557.is_string()), at558, "not string")?;
                 }
+            }
+            "mount_us" => {
+                refuse(!(is_integer(x555)), at556, "not integer")?;
+                refuse(below(x555, 0), at556, "below 0")?;
             }
             _ => {
                 return at556.fail("unknown field");

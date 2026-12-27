@@ -527,6 +527,7 @@ fn toolkits_mount_the_tree_once_then_binds_and_overlays() {
     };
     let answer = storage.mount_toolkits(&sys, &request).unwrap();
     assert_eq!(answer.paths, ["/opt/tools", "/opt/sdk"]);
+    assert!(answer.mount_us.is_some());
     let calls = sys.calls();
     assert!(calls[0].starts_with("mount nfs 169.254.0.21:/mounts /run/agentrun-storage/toolkits"));
     assert!(calls[0].contains("port=2048"));

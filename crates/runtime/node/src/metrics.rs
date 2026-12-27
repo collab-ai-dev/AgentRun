@@ -739,12 +739,16 @@ pub enum PhaseLabel {
     LiveMountAcquire,
     /// A guest's mount of its live mounts, those of servers that were replaced among them.
     LiveMountGuest,
+    /// The part of it that the guest's kernel took for the mounts themselves.
+    LiveMountSyscall,
     /// A guest's unmount of its live mounts before a capture that keeps none.
     LiveMountUnmount,
     /// The end of a run's mount servers: each sends its store what it is owed.
     LiveMountRelease,
     /// A guest's mount of its toolkits.
     ToolkitMountGuest,
+    /// The part of it that the guest's kernel took for the mounts themselves.
+    ToolkitMountSyscall,
     /// A guest's unmounts of its scratch disks before a capture that drops them.
     ScratchUnmount,
     /// A guest's stop of its workload and the write-back of the live mounts a capture keeps.

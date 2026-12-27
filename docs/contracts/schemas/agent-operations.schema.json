@@ -3805,6 +3805,12 @@
      "items": {
       "type": "string"
      }
+    },
+    "mount_us": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0,
+     "description": "The microseconds the mounts themselves took, without what the agent did beside them."
     }
    }
   },
@@ -3853,6 +3859,12 @@
      "items": {
       "type": "string"
      }
+    },
+    "mount_us": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0,
+     "description": "The microseconds the mounts themselves took, without what the agent did beside them."
     }
    }
   },

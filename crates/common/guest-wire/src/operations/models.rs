@@ -2061,6 +2061,13 @@ pub struct MountNfsRequest {
 #[serde(deny_unknown_fields)]
 pub struct MountNfsResponse {
     pub names: Vec<String>,
+    /// The microseconds the mounts themselves took, without what the agent did beside them.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mount_us: Option<u64>,
 }
 
 /// Mount the sandbox's toolkit mounts: the export server's tree of toolkit mounts once, read-only over NFSv3, at /run/agentrun-storage/toolkits, then each mount at its path. A mount the agent finds in place is kept, and one it finds missing is made, so the same request again answers the same. Nothing is detached: a restored guest keeps its mounts, whose handles the server answers on any node.
@@ -2078,6 +2085,13 @@ pub struct MountToolkitsRequest {
 #[serde(deny_unknown_fields)]
 pub struct MountToolkitsResponse {
     pub paths: Vec<String>,
+    /// The microseconds the mounts themselves took, without what the agent did beside them.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mount_us: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

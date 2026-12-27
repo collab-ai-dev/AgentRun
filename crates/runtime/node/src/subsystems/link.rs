@@ -205,6 +205,13 @@ fn classify(error: LinkError) -> GuestError {
     }
 }
 
+/// Records what a guest's agent says it took for `phase`.
+fn observe_micros(phase: PhaseLabel, spent: Option<u64>) {
+    if let Some(spent) = spent {
+        PHASES.observe(phase, Duration::from_micros(spent));
+    }
+}
+
 fn unexpected(response: &AgentResponse) -> GuestError {
     GuestError::Disqualified {
         reason: format!("the agent answered {}", response.operation()),
@@ -315,8 +322,9 @@ impl GuestAgent for LinkedGuest {
         let asked = Instant::now();
         let bound = deadline.saturating_duration_since(asked);
         match self.ask(target, &key, AgentRequest::MountNfs(request), bound)? {
-            AgentResponse::NfsMounted(_) => {
+            AgentResponse::NfsMounted(done) => {
                 PHASES.observe(PhaseLabel::LiveMountGuest, asked.elapsed());
+                observe_micros(PhaseLabel::LiveMountSyscall, done.mount_us);
                 Ok(())
             }
             other => Err(unexpected(&other)),
@@ -338,8 +346,9 @@ impl GuestAgent for LinkedGuest {
         let asked = Instant::now();
         let bound = deadline.saturating_duration_since(asked);
         match self.ask(target, &key, AgentRequest::MountNfs(request), bound)? {
-            AgentResponse::NfsMounted(_) => {
+            AgentResponse::NfsMounted(done) => {
                 PHASES.observe(PhaseLabel::LiveMountGuest, asked.elapsed());
+                observe_micros(PhaseLabel::LiveMountSyscall, done.mount_us);
                 Ok(())
             }
             other => Err(unexpected(&other)),
@@ -384,8 +393,9 @@ impl GuestAgent for LinkedGuest {
         let asked = Instant::now();
         let bound = deadline.saturating_duration_since(asked);
         match self.ask(target, &key, AgentRequest::MountToolkits(request), bound)? {
-            AgentResponse::ToolkitsMounted(_) => {
+            AgentResponse::ToolkitsMounted(done) => {
                 PHASES.observe(PhaseLabel::ToolkitMountGuest, asked.elapsed());
+                observe_micros(PhaseLabel::ToolkitMountSyscall, done.mount_us);
                 Ok(())
             }
             other => Err(unexpected(&other)),

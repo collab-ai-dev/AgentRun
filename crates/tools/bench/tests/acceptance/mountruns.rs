@@ -116,18 +116,43 @@ fn holds_all(store: &FakeS3, key: &str, size: usize) -> Outcome {
     Ok(())
 }
 
-/// Reads `file` of the mount at `at` from the start in pieces of 64 KiB, three times and nothing of
-/// it cached in the guest, under a read-ahead window of `kib` (0: the window the mount has), and
-/// says how long that took and how many calls it was.
-fn read_through(at: &str, file: &str, kib: u32) -> String {
-    format!(
-        "w=/sys/class/bdi/$(awk '$5 == \"{at}\" {{d=$3}} END {{print d}}' /proc/self/mountinfo)/read_ahead_kb; h=$(cat $w); [ {kib} = 0 ] || echo {kib} > $w; \
-         reads() {{ sed -n '\\| {at} |,/^device/p' /proc/self/mountstats | awk '$1 == \"READ:\" {{print $2; exit}}'; }}; \
-         echo $(cat $w) KiB; b=$(reads); \
-         for i in 1 2 3; do echo 3 > /proc/sys/vm/drop_caches; s=$(date +%s%N); dd if={at}/{file} of=/dev/null bs=64k 2>/dev/null; \
-         echo $(( ($(date +%s%N) - s) / 1000000 )) ms; done; echo $(( $(reads) - b )) calls; echo $h > $w"
-    )
-}
+/// Reads a file of a mount from its start in pieces of 64 KiB under each read-ahead window that it
+/// is told, three times and with nothing of it cached in the guest. For each it says the times,
+/// the calls of a read and the mean time of a call.
+const READ_AHEAD: &str = r#"
+import os, sys, time
+at, name, windows = sys.argv[1], sys.argv[2], sys.argv[3:]
+device = [l.split()[2] for l in open("/proc/self/mountinfo") if l.split()[4] == at][-1]
+knob = f"/sys/class/bdi/{device}/read_ahead_kb"
+def reads():
+    mine = False
+    for line in open("/proc/self/mountstats"):
+        if line.startswith("device "):
+            mine = f" {at} " in line
+        elif mine and line.strip().startswith("READ:"):
+            fields = line.split()
+            return int(fields[1]), int(fields[7])
+    return 0, 0
+own = open(knob).read().strip()
+for window in [own] + windows:
+    with open(knob, "w") as f:
+        f.write(window)
+    before, times = reads(), []
+    for _ in range(3):
+        with open("/proc/sys/vm/drop_caches", "w") as f:
+            f.write("3")
+        begun = time.monotonic()
+        with open(f"{at}/{name}", "rb", buffering=0) as f:
+            while f.read(65536):
+                pass
+        times.append(round((time.monotonic() - begun) * 1000))
+    after = reads()
+    calls = after[0] - before[0]
+    mean = (after[1] - before[1]) / max(calls, 1)
+    print(f"{window} KiB: {sorted(times)} ms, {calls // 3} calls of {mean:.2f} ms")
+with open(knob, "w") as f:
+    f.write(own)
+"#;
 
 async fn resume(client: &Client, id: &SandboxId) -> Outcome {
     let resumed = client
@@ -219,10 +244,10 @@ pub fn mapped_pages() -> Outcome {
             ensure!(on > at, "{name}: the writer stands at {at} after the resume");
         }
         sh(&client, &id, "kill $(cat /tmp/writer.pid); sync").await?;
-        for kib in [0, 128, 512, 1024, 4096] {
-            let (_, said) = sh(&client, &id, &read_through("/mnt/work", "large.bin", kib)).await?;
-            println!("read-ahead of {}", said.trim().replace('\n', ", "));
-        }
+        put(&client, &id, "/tmp/ahead.py", READ_AHEAD).await?;
+        let ahead = "python3 /tmp/ahead.py /mnt/work large.bin 128 512 1024 4096 2>&1";
+        let (_, said) = sh(&client, &id, ahead).await?;
+        println!("read-ahead, the mount's own window first:\n{said}");
         let at = written(&client, &id).await?;
         client.delete_sandbox(&id).await.ctx("the kill")?;
         server.until_sessions(0, Duration::from_secs(15))?;

@@ -37,6 +37,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use agentrun_guest_wire::AgentError;
 use agentrun_guest_wire::nfs::{
@@ -141,6 +142,18 @@ pub trait MountSys: Send + Sync {
     fn holders(&self, path: &str) -> Vec<String>;
     /// A text file of the image (`/etc/passwd`).
     fn read_text(&self, path: &str) -> io::Result<String>;
+}
+
+/// Runs `work` and adds what it took to `spent`.
+fn timed<T>(spent: &mut Duration, work: impl FnOnce() -> T) -> T {
+    let begun = Instant::now();
+    let done = work();
+    *spent += begun.elapsed();
+    done
+}
+
+fn micros(spent: Duration) -> u64 {
+    u64::try_from(spent.as_micros()).unwrap_or(u64::MAX)
 }
 
 /// A live mount the agent made.
@@ -507,6 +520,7 @@ impl Storage {
             }
             wanted.push((mount, path, from));
         }
+        let mut spent = Duration::ZERO;
         for (mount, path, from) in wanted {
             let at = self.places.at(&path);
             let what = format!("the live mount {}", mount.name);
@@ -524,7 +538,7 @@ impl Storage {
             if !holds_placeholder(below, &at) {
                 self.place(sys, &path, PLACEHOLDER_SOURCE)?;
             }
-            from.mount(sys, &at)
+            timed(&mut spent, || from.mount(sys, &at))
                 .map_err(|error| failed(&format!("cannot mount {what}"), error))?;
             let mounted = Live {
                 generation: request.generation,
@@ -541,6 +555,7 @@ impl Storage {
                 .iter()
                 .map(|mount| mount.name.clone())
                 .collect(),
+            mount_us: Some(micros(spent)),
         })
     }
 
@@ -639,22 +654,24 @@ impl Storage {
             }
             targets.push((mount, path));
         }
+        let mut spent = Duration::ZERO;
         let mounts = self.mounts(sys)?;
         if !top(&mounts, TOOLKITS_TREE).is_some_and(is_nfs) {
             sys.make_dir(TOOLKITS_TREE)
                 .map_err(|error| failed("cannot make the toolkits' tree", error))?;
-            sys.mount(
-                &nfs_source(server, "/mounts"),
-                TOOLKITS_TREE,
-                "nfs",
-                Flags {
-                    read_only: true,
-                    nodev: true,
-                    nosuid: true,
-                    ..Flags::default()
-                },
-                &nfs_data(server, port, &tree_options(TOOLKIT_TREE_CACHE)),
-            )
+            let flags = Flags {
+                read_only: true,
+                nodev: true,
+                nosuid: true,
+                ..Flags::default()
+            };
+            let (source, data) = (
+                nfs_source(server, "/mounts"),
+                nfs_data(server, port, &tree_options(TOOLKIT_TREE_CACHE)),
+            );
+            timed(&mut spent, || {
+                sys.mount(&source, TOOLKITS_TREE, "nfs", flags, &data)
+            })
             .map_err(|error| failed("cannot mount the toolkits' tree", error))?;
         }
         let uppers = if top(&mounts, agentrun_guest_wire::boot::STORAGE_ROOT).is_some() {
@@ -686,8 +703,7 @@ impl Storage {
             sys.make_dir(&at)
                 .map_err(|error| failed(&format!("cannot make {path}"), error))?;
             match mount.mode {
-                ToolkitGuestMountMode::Ro => sys
-                    .bind(&lower, &at, true)
+                ToolkitGuestMountMode::Ro => timed(&mut spent, || sys.bind(&lower, &at, true))
                     .map_err(|error| failed(&format!("cannot bind {lower}"), error))?,
                 ToolkitGuestMountMode::Rw => {
                     let base = format!("{uppers}/{}", mount.toolkit);
@@ -697,18 +713,16 @@ impl Storage {
                     sys.make_dir(&work)
                         .map_err(|error| failed(&format!("cannot make {work}"), error))?;
                     // An overlay does not take `nodev` from its lower tree.
-                    sys.mount(
-                        TOOLKIT_SOURCE,
-                        &at,
-                        "overlay",
-                        Flags {
-                            nodev: true,
-                            ..Flags::default()
-                        },
-                        &format!(
-                            "lowerdir={lower},upperdir={upper},workdir={work},{TOOLKIT_OVERLAY}"
-                        ),
-                    )
+                    let flags = Flags {
+                        nodev: true,
+                        ..Flags::default()
+                    };
+                    let data = format!(
+                        "lowerdir={lower},upperdir={upper},workdir={work},{TOOLKIT_OVERLAY}"
+                    );
+                    timed(&mut spent, || {
+                        sys.mount(TOOLKIT_SOURCE, &at, "overlay", flags, &data)
+                    })
                     .map_err(|error| {
                         failed(&format!("cannot mount the toolkit at {path}"), error)
                     })?;
@@ -716,7 +730,10 @@ impl Storage {
             }
             paths.push(path);
         }
-        Ok(MountToolkitsResponse { paths })
+        Ok(MountToolkitsResponse {
+            paths,
+            mount_us: Some(micros(spent)),
+        })
     }
 
     /// Answers `mount_export`.
