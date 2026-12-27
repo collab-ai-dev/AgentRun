@@ -1,34 +1,35 @@
 //! Guest UDP: the admission's transparent listener receives each datagram with its sender and
-//! the destination the guest named; each (sender, destination) tuple is one session with a
-//! mailbox of two datagrams. A session to port 53 is DNS, whatever address the guest asked:
-//! each query is judged by its name and answered by the network's servers, at most two at a
-//! time. Any other session is judged by its destination (the deny set, the node's own
-//! addresses, then the policy by address) and relayed over a marked socket of the host
-//! namespace, its answers sent back from the address the guest named. The upstream port a
-//! session ends with cools for its destination before another session takes it, and the ICMP
-//! errors its path answers go back to the guest, quoting the guest's datagram.
+//! the destination the guest named. One to port 53 is a DNS query, whatever address the guest
+//! asked: it is judged by its name and answered by the network's servers, and takes a place among
+//! the queries of its sandbox that wait, and no flow's.
+//!
+//! Of any other datagram, each (sender, destination) tuple is one session with a mailbox of two.
+//! It is judged by its destination (the deny set, the node's own addresses, then the policy by
+//! address) and relayed over a marked socket of the host namespace, on a port the worker leases,
+//! its answers sent back from the address the guest named. The ICMP errors its path answers go
+//! back to the guest, quoting the guest's datagram.
 
-use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use agentrun_network_policy::FlowTransport;
 use ahash::AHashMap;
 use parking_lot::Mutex;
 use tokio::io::Interest;
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
 
-use crate::admission::{Admission, FlowPermit};
+use crate::admission::Admission;
 use crate::audit::AuditLog;
 use crate::cache::Resolver;
 use crate::flow::{DNS_PORT, FlowContext, Upstream};
 use crate::judge::{Denial, Judge};
-use crate::live::Proof;
+use crate::live::{LiveFlowGuard, Proof};
 use crate::metrics::{FlowDecision, FlowKind, count};
+use crate::places::{FlowRefusal, Place};
+use crate::ports::PortPool;
 use crate::serve::MarkedDns;
 use crate::settings::WorkerSettings;
 use crate::sys::{self, IcmpError, MarkedUpstream};
@@ -37,11 +38,10 @@ use crate::sys::{self, IcmpError, MarkedUpstream};
 pub const MAX_DATAGRAM: usize = 65_535;
 /// The datagrams a session's mailbox holds.
 pub const MAILBOX: usize = 2;
-/// The DNS queries one session answers at once.
-pub const DNS_QUERIES: usize = 2;
-/// The upstream sockets a session makes before it finds a port that does not cool for its
-/// destination.
-pub const PORT_TRIES: usize = 8;
+/// The longest DNS query taken: one question and some options are far shorter.
+pub const MAX_QUERY: usize = 4_096;
+/// The reply sockets a listener keeps for its DNS answers, one for each server the guest names.
+pub const REPLY_SOCKETS: usize = 8;
 
 /// The one buffer datagrams are received into: a datagram is held at its own length from there on,
 /// so a session that waits holds no buffer of the largest datagram.
@@ -70,100 +70,6 @@ impl Scratch {
         let received = receive(&mut buffer)?;
         let bytes = buffer[..length(&received).min(MAX_DATAGRAM)].to_vec();
         Ok((received, bytes))
-    }
-}
-
-/// An upstream port and the destination it cools for.
-type CoolingPort = (u16, SocketAddr);
-
-#[derive(Debug, Default)]
-struct Cooling {
-    /// Until when each port cools.
-    until: AHashMap<CoolingPort, Instant>,
-    /// The ends of sessions, the oldest first.
-    order: VecDeque<(Instant, CoolingPort)>,
-}
-
-/// The upstream ports that cool, each for the destination its session ended with: one book a
-/// worker. Every port cools for the same time, so the ports are free in the order in which their
-/// sessions ended, and an end looks at those alone that have cooled.
-#[derive(Debug, Default)]
-pub struct PortBook {
-    cooling: Mutex<Cooling>,
-}
-
-impl PortBook {
-    /// Whether `port` still cools for `destination` at `now`.
-    pub fn cooling(&self, port: u16, destination: SocketAddr, now: Instant) -> bool {
-        self.cooling
-            .lock()
-            .until
-            .get(&(port, destination))
-            .is_some_and(|until| *until > now)
-    }
-
-    /// Records that a session of `port` to `destination` ended at `now`: the port cools for
-    /// `delay`. The entries that cooled are forgotten.
-    pub fn ended(&self, port: u16, destination: SocketAddr, now: Instant, delay: Duration) {
-        let mut cooling = self.cooling.lock();
-        let Cooling { until, order } = &mut *cooling;
-        while let Some((_, tuple)) = order.pop_front_if(|(end, _)| *end <= now) {
-            // A port that ended again meanwhile cools until its later end.
-            if until.get(&tuple).is_some_and(|end| *end <= now) {
-                until.remove(&tuple);
-            }
-        }
-        let end = now + delay;
-        until.insert((port, destination), end);
-        order.push_back((end, (port, destination)));
-    }
-
-    /// The entries held.
-    pub fn len(&self) -> usize {
-        self.cooling.lock().until.len()
-    }
-
-    /// Whether none is.
-    pub fn is_empty(&self) -> bool {
-        self.cooling.lock().until.is_empty()
-    }
-}
-
-/// An upstream socket to `destination` whose port does not cool for it, with that port. A
-/// cooling port's socket stays open while the next is made, so the kernel offers another.
-fn upstream_for(
-    ports: &PortBook,
-    destination: SocketAddr,
-    mark: u32,
-) -> std::io::Result<(std::net::UdpSocket, u16)> {
-    let now = Instant::now();
-    let mut passed = Vec::with_capacity(PORT_TRIES);
-    for _ in 0..PORT_TRIES {
-        let socket = sys::marked_udp_to(destination, mark)?;
-        let port = socket.local_addr()?.port();
-        if !ports.cooling(port, destination, now) {
-            return Ok((socket, port));
-        }
-        passed.push(socket);
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AddrInUse,
-        "every port offered cools for the destination",
-    ))
-}
-
-/// Cools a session's upstream port however the session ends.
-struct Ended {
-    ports: Arc<PortBook>,
-    port: u16,
-    destination: SocketAddr,
-    delay: Duration,
-}
-
-impl Drop for Ended {
-    fn drop(&mut self) {
-        self.ports
-            .ended(self.port, self.destination, Instant::now(), self.delay);
     }
 }
 
@@ -357,6 +263,11 @@ impl Sessions {
     }
 }
 
+/// Whether a datagram from `sender` is one of the server at `destination`.
+fn is_from(sender: SocketAddr, destination: SocketAddr) -> bool {
+    (sender.ip(), sender.port()) == (destination.ip(), destination.port())
+}
+
 /// The verdict on a datagram that is no DNS query: the deny set, then any address of the
 /// destination the node holds (`holds`), then the policy by address.
 pub fn verdict(
@@ -386,8 +297,8 @@ pub(crate) struct Shared {
     pub resolver: Arc<Resolver>,
     pub audit: Option<Arc<AuditLog>>,
     pub flows: Arc<AtomicU64>,
-    /// The worker's cooling ports.
-    pub ports: Arc<PortBook>,
+    /// The source ports of the worker's sessions.
+    pub ports: Arc<PortPool>,
     /// Where every datagram of the worker is received.
     pub scratch: Arc<Scratch>,
 }
@@ -407,6 +318,7 @@ pub(crate) async fn serve(socket: std::net::UdpSocket, shared: Shared) {
         }
     };
     let mut sessions = Sessions::default();
+    let mut replies = Replies::default();
     let mut sweep = tokio::time::interval(Duration::from_secs(1));
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut control = sys::datagram_control();
@@ -446,12 +358,33 @@ pub(crate) async fn serve(socket: std::net::UdpSocket, shared: Shared) {
             peer: datagram.peer,
             destination: datagram.destination,
         };
+        if tuple.destination.port() == DNS_PORT {
+            let admission = Admission::current(&bound);
+            if bytes.len() > MAX_QUERY {
+                context(&shared, &admission, tuple)
+                    .refused(FlowKind::Dns, Denial::Protocol("dns_query_too_long"));
+                continue;
+            }
+            // Past the queries that may wait one is dropped: the guest's resolver asks again.
+            let Ok(place) = Arc::clone(&admission.budget.queries).try_acquire_owned() else {
+                context(&shared, &admission, tuple)
+                    .limited(FlowKind::Dns, FlowRefusal::SandboxQueries);
+                continue;
+            };
+            let reply = replies.of(tuple.destination, admission.identity.mark);
+            let shared = Arc::clone(&shared);
+            tokio::spawn(async move {
+                answer(&shared, admission, tuple, &bytes, &reply).await;
+                drop(place);
+            });
+            continue;
+        }
         match sessions.offer(tuple, bytes) {
             Offered::Delivered => {}
             Offered::Full => count(FlowKind::Udp, FlowDecision::Capacity),
             Offered::New(first) => {
                 let admission = Admission::current(&bound);
-                let permit = match admission.flows.take() {
+                let permit = match admission.budget.flows.take() {
                     Ok(permit) => permit,
                     Err(refusal) => {
                         context(&shared, &admission, tuple).limited(FlowKind::Udp, refusal);
@@ -490,73 +423,147 @@ fn context(shared: &Shared, admission: &Arc<Admission>, tuple: Tuple) -> UdpCont
     }
 }
 
-/// Serves one tuple's session to its end: its flow place held for its life.
+/// The socket a DNS answer leaves by, as from the server the guest named; empty until a first
+/// answer is there.
+type Reply = tokio::sync::OnceCell<(tokio::net::UdpSocket, LiveFlowGuard)>;
+
+/// The reply sockets of a listener's DNS answers, by the server the guest named. A guest names one
+/// or two, and a socket of the hub costs a thread that enters it: so they are kept, and a query
+/// makes none.
+#[derive(Default)]
+struct Replies {
+    kept: AHashMap<SocketAddr, (u64, Arc<Reply>)>,
+    asked: u64,
+}
+
+impl Replies {
+    /// The reply socket of `server`, which has the mark `mark`.
+    fn of(&mut self, server: SocketAddr, mark: u32) -> Arc<Reply> {
+        self.asked += 1;
+        // One that a live update cut, or was made just as one retagged the others, is made again.
+        let stale = |reply: &Reply| {
+            reply.get().is_some_and(|(socket, live)| {
+                live.cut().is_cancelled()
+                    || !sys::mark_of(socket.as_fd()).is_ok_and(|has| has == mark)
+            })
+        };
+        if self
+            .kept
+            .get(&server)
+            .is_some_and(|(_, reply)| stale(reply))
+        {
+            self.kept.remove(&server);
+        }
+        if !self.kept.contains_key(&server) && self.kept.len() >= REPLY_SOCKETS {
+            let oldest = self.kept.iter().min_by_key(|(_, (asked, _))| *asked);
+            if let Some(oldest) = oldest.map(|(server, _)| *server) {
+                self.kept.remove(&oldest);
+            }
+        }
+        let (asked, reply) = self.kept.entry(server).or_default();
+        *asked = self.asked;
+        Arc::clone(reply)
+    }
+}
+
+/// A socket of the hub that sends the guest datagrams as from `source`, among the admission's
+/// live ones.
+async fn reply_socket(
+    shared: &Shared,
+    admission: &Admission,
+    source: SocketAddr,
+) -> std::io::Result<(tokio::net::UdpSocket, LiveFlowGuard)> {
+    let (hub, mark) = (Arc::clone(&shared.hub), admission.identity.mark);
+    let socket =
+        tokio::task::spawn_blocking(move || sys::reply_socket_in_hub(&hub, source, mark)).await;
+    let socket = socket.map_err(std::io::Error::other)??;
+    let socket = tokio::net::UdpSocket::from_std(socket)?;
+    let live = admission
+        .sockets
+        .register(sys::descriptor_of_udp(&socket), admission.cut.child_token());
+    Ok((socket, live))
+}
+
+/// Answers one DNS query of the guest, unless its admission is cut before.
+async fn answer(
+    shared: &Shared,
+    admission: Arc<Admission>,
+    tuple: Tuple,
+    query: &[u8],
+    reply: &Reply,
+) {
+    let answered = async {
+        let context = context(shared, &admission, tuple);
+        let answer = context.answer_dns(query, true).await?;
+        let made = reply.get_or_try_init(async || {
+            let (socket, live) = reply_socket(shared, &admission, tuple.destination).await?;
+            live.prove(Proof::Node, None);
+            Ok::<_, std::io::Error>((socket, live))
+        });
+        let sent = match made.await {
+            Ok((socket, _)) => socket.send_to(&answer, tuple.peer).await.map(drop),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = sent {
+            tracing::debug!(%error, "a DNS answer did not reach the guest");
+        }
+        Some(())
+    };
+    tokio::select! {
+        () = admission.cut.cancelled() => {}
+        _ = answered => {}
+    }
+}
+
+/// Serves one tuple's session to its end, its flow place held for its life; its source port cools
+/// after it.
 async fn session(
     shared: Arc<Shared>,
     admission: Arc<Admission>,
     tuple: Tuple,
     mut mailbox: mpsc::Receiver<Vec<u8>>,
-    _permit: FlowPermit,
+    _permit: Place,
 ) {
     let mark = admission.identity.mark;
-    let context = Arc::new(context(&shared, &admission, tuple));
-    let dns = tuple.destination.port() == DNS_PORT;
-    if !dns {
-        let upstream = Arc::clone(&context.upstream);
-        if let Err(denial) = verdict(
-            context.judge(),
-            |address| upstream.holds(address),
-            tuple.destination,
-        ) {
-            context.refused(FlowKind::Udp, denial);
-            return;
-        }
-        context.allowed(FlowKind::Udp, |_| {});
-    }
-    let idle = Duration::from_secs(shared.settings.udp_idle_secs.max(1));
-    let hub = Arc::clone(&shared.hub);
-    let source = tuple.destination;
-    let reply =
-        match tokio::task::spawn_blocking(move || sys::reply_socket_in_hub(&hub, source, mark))
-            .await
-        {
-            Ok(Ok(reply)) => reply,
-            Ok(Err(error)) => {
-                tracing::debug!(%error, "a guest UDP session has no reply socket");
-                return;
-            }
-            Err(_) => return,
-        };
-    let reply = match tokio::net::UdpSocket::from_std(reply) {
-        Ok(reply) => reply,
-        Err(error) => {
-            tracing::debug!(%error, "a guest UDP session's reply socket cannot be served");
-            return;
-        }
-    };
-    let live = admission
-        .sockets
-        .register(sys::descriptor_of_udp(&reply), admission.cut.child_token());
-    if dns {
-        live.prove(Proof::Node, None);
-        answer_queries(context, &reply, tuple.peer, &mut mailbox, live.cut(), idle).await;
+    let context = context(&shared, &admission, tuple);
+    let node = Arc::clone(&context.upstream);
+    if let Err(denial) = verdict(
+        context.judge(),
+        |address| node.holds(address),
+        tuple.destination,
+    ) {
+        context.refused(FlowKind::Udp, denial);
         return;
     }
-    let (upstream, port) = match upstream_for(&shared.ports, tuple.destination, mark)
-        .and_then(|(socket, port)| Ok((tokio::net::UdpSocket::from_std(socket)?, port)))
-    {
-        Ok(upstream) => upstream,
+    let budget = &admission.budget.tuples;
+    // The tuple is let go after its socket: what is declared last is dropped first.
+    let (_port, upstream) = match shared.ports.open(budget, tuple.destination, mark) {
+        Ok(Ok(opened)) => opened,
+        Ok(Err(refusal)) => {
+            context.limited(FlowKind::Udp, refusal);
+            return;
+        }
         Err(error) => {
             tracing::debug!(%error, "a guest UDP session's upstream cannot be reached");
             return;
         }
     };
-    let _ended = Ended {
-        ports: Arc::clone(&shared.ports),
-        port,
-        destination: tuple.destination,
-        delay: Duration::from_secs(shared.settings.udp_reuse_delay_secs),
+    let upstream = match tokio::net::UdpSocket::from_std(upstream) {
+        Ok(upstream) => upstream,
+        Err(error) => {
+            tracing::debug!(%error, "a guest UDP session's upstream cannot be served");
+            return;
+        }
     };
+    context.allowed(FlowKind::Udp, |_| {});
+    let (reply, live) = match reply_socket(&shared, &admission, tuple.destination).await {
+        Ok(made) => made,
+        Err(error) => {
+            tracing::debug!(%error, "a guest UDP session has no reply socket");
+            return;
+        }
+    };
+    let idle = Duration::from_secs(shared.settings.udp_idle_secs.max(1));
     let mut errors = Errors {
         hub: Arc::clone(&shared.hub),
         mark,
@@ -600,8 +607,11 @@ async fn session(
                 if ready.is_readable() {
                     let received = shared
                         .scratch
-                        .receive(|buffer| upstream.try_recv(buffer), |length| *length);
+                        .receive(|buffer| upstream.try_recv_from(buffer), |(length, _)| *length);
                     match received {
+                        // It came for another sandbox's session of the port, before this one's
+                        // socket was connected.
+                        Ok(((_, from), _)) if !is_from(from, tuple.destination) => {}
                         Ok((_, bytes)) => {
                             if let Err(error) = reply.send_to(&bytes, tuple.peer).await {
                                 tracing::debug!(%error, "an answer did not reach the guest");
@@ -616,39 +626,6 @@ async fn session(
                 }
             }
             () = tokio::time::sleep(idle) => return,
-        }
-    }
-}
-
-/// Answers a DNS session's queries, at most [`DNS_QUERIES`] at once, until the session is cut,
-/// its mailbox closes, or it idles with nothing in flight.
-async fn answer_queries(
-    context: Arc<UdpContext>,
-    reply: &tokio::net::UdpSocket,
-    peer: SocketAddr,
-    mailbox: &mut mpsc::Receiver<Vec<u8>>,
-    cut: &CancellationToken,
-    idle: Duration,
-) {
-    let mut queries: tokio::task::JoinSet<Option<Vec<u8>>> = tokio::task::JoinSet::new();
-    loop {
-        tokio::select! {
-            () = cut.cancelled() => return,
-            Some(answered) = queries.join_next(), if !queries.is_empty() => {
-                if let Ok(Some(answer)) = answered
-                    && let Err(error) = reply.send_to(&answer, peer).await
-                {
-                    tracing::debug!(%error, "a DNS answer did not reach the guest");
-                }
-            }
-            next = mailbox.recv(), if queries.len() < DNS_QUERIES => match next {
-                Some(query) => {
-                    let context = Arc::clone(&context);
-                    queries.spawn(async move { context.answer_dns(&query, true).await });
-                }
-                None => return,
-            },
-            () = tokio::time::sleep(idle), if queries.is_empty() => return,
         }
     }
 }

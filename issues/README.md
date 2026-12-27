@@ -362,3 +362,4 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0271](bug/0271-a-node-starts-on-a-filesystem-it-cannot-pause-on.md) | bug | A node starts on a filesystem without FS_IOC_FIEMAP and loses a sandbox at its pause | open | p2 | none |
 | [0272](bug/0272-a-create-from-a-disk-only-checkpoint-starts-its-application-before-its-mounts.md) | bug | A create from a disk-only checkpoint starts its application before its mounts | open | p2 | none |
 | [0273](bug/0273-a-failed-take-of-an-offer-keeps-the-charge-of-its-stock.md) | bug | A failed take of an offer keeps the charge of its stock until the next count | open | p3 | none |
+| [0274](feature/0274-the-workers-of-a-host-may-lease-more-udp-ports-than-it-has.md) | feature | The workers of a host may lease more UDP ports than the host has | open | p3 | none |

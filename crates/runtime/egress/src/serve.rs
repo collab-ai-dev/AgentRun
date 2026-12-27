@@ -15,6 +15,7 @@ use crate::admission::Admission;
 use crate::audit::AuditLog;
 use crate::cache::{DnsTransport, Resolver};
 use crate::flow::{FlowContext, Upstream};
+use crate::ports::{HostSockets, MAX_PORTS, PortPool};
 use crate::settings::WorkerSettings;
 use crate::sys::{self, MarkedUpstream};
 use crate::worker::{Binder, Bound};
@@ -50,11 +51,7 @@ impl DnsTransport for MarkedDns {
     async fn udp(&self, server: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
         let socket = marked_udp(server, self.mark)?;
         socket.connect(server).await?;
-        socket.send(query).await?;
-        let mut answer = vec![0u8; MAX_DNS_MESSAGE];
-        let length = socket.recv(&mut answer).await?;
-        answer.truncate(length);
-        Ok(answer)
+        exchange(&socket, query).await
     }
 
     async fn tcp(&self, server: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
@@ -66,6 +63,34 @@ impl DnsTransport for MarkedDns {
         let mut answer = vec![0u8; usize::from(length)];
         stream.read_exact(&mut answer).await?;
         Ok(answer)
+    }
+}
+
+/// Sends `query` on the connected `socket` and waits for an answer, or for the error that the
+/// server's host sent back.
+async fn exchange(socket: &tokio::net::UdpSocket, query: &[u8]) -> io::Result<Vec<u8>> {
+    use tokio::io::Interest;
+    socket.send(query).await?;
+    loop {
+        let ready = socket.ready(Interest::READABLE | Interest::ERROR).await?;
+        // An error alone (EPOLLERR with nothing to read) is no reason to read.
+        if ready.is_error() {
+            if let Some(error) = socket.take_error()? {
+                return Err(error);
+            }
+            let _ = socket.try_io(Interest::ERROR, || {
+                Err::<(), _>(io::ErrorKind::WouldBlock.into())
+            });
+        }
+        if ready.is_readable() {
+            // The room for an answer is taken once there is one: a server may let many wait.
+            let mut answer = vec![0u8; MAX_DNS_MESSAGE];
+            match socket.try_recv(&mut answer) {
+                Ok(length) => return Ok(answer[..length].to_vec()),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error),
+            }
+        }
     }
 }
 
@@ -117,8 +142,8 @@ pub struct HubBinder {
     resolver: Arc<Resolver>,
     audit: Option<Arc<AuditLog>>,
     flows: Arc<AtomicU64>,
-    /// The worker's cooling UDP ports.
-    ports: Arc<crate::udp::PortBook>,
+    /// The source ports of the worker's UDP sessions.
+    ports: Arc<PortPool>,
     /// Where every UDP datagram of the worker is received.
     scratch: Arc<crate::udp::Scratch>,
     runtime: tokio::runtime::Handle,
@@ -132,12 +157,15 @@ impl HubBinder {
         audit: Option<Arc<AuditLog>>,
         runtime: tokio::runtime::Handle,
     ) -> Self {
+        let cooldown = std::time::Duration::from_secs(settings.udp_reuse_delay_secs);
+        let ports = PortPool::new(HostSockets, MAX_PORTS, cooldown);
+        runtime.spawn(crate::ports::keep(Arc::downgrade(&ports)));
         HubBinder {
             settings,
             resolver,
             audit,
             flows: Arc::new(AtomicU64::new(1)),
-            ports: Arc::new(crate::udp::PortBook::default()),
+            ports,
             scratch: Arc::new(crate::udp::Scratch::default()),
             runtime,
         }
@@ -275,7 +303,7 @@ async fn accept_loop(listener: Arc<tokio::net::TcpListener>, shared: Shared) {
             live: None,
         };
         // The flow bound refuses before a task is spent on the flow.
-        let permit = match admission.flows.take() {
+        let permit = match admission.budget.flows.take() {
             Ok(permit) => permit,
             Err(refusal) => {
                 context.limited(crate::metrics::FlowKind::Opaque, refusal);

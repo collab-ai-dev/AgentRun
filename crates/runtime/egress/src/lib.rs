@@ -9,8 +9,9 @@
 //! - The resolver of claimed names and its cache ([`Resolver`], [`ResolverCache`]); a
 //!   network's DNS servers and their order ([`servers`]).
 //! - The audit ([`AuditLog`], [`AuditRecord`]) and the denial log's bound ([`DenialLog`]).
-//! - Admissions, their forwards, flow budgets and usage ([`Admission`]); the worker's side of
-//!   the network channel ([`Worker`], [`channel`]).
+//! - Admissions, their forwards, their places among the worker's ([`WorkerPlaces`]) and usage
+//!   ([`Admission`]); the worker's side of the network channel ([`Worker`], [`channel`]).
+//! - The source ports of its UDP sessions ([`ports`]).
 //! - The export server's names and tables ([`export`]), ONC RPC ([`rpc`]), its programs
 //!   ([`nfs`]), the user-space EROFS reader of its images ([`erofs`]) and the reads inside them
 //!   ([`images`]).
@@ -34,6 +35,8 @@ mod judge;
 pub mod live;
 mod metrics;
 pub mod nfs;
+mod places;
+pub mod ports;
 mod recognize;
 pub mod rpc;
 mod serve;
@@ -45,8 +48,8 @@ pub mod udp;
 mod worker;
 
 pub use admission::{
-    Admission, AdmissionKey, AdmitRefusal, Baseline, Counters, ExecutionKey, FlowBudget,
-    FlowPermit, FlowRefusal, Forward, MAX_FORWARDS, WorkerBudget,
+    Admission, AdmissionKey, AdmitRefusal, Baseline, Budget, Counters, ExecutionKey, Forward,
+    MAX_FORWARDS, QUERIES_PER_SANDBOX,
 };
 pub use audit::{
     AuditDecision, AuditEvent, AuditLog, AuditProtocol, AuditRecord, AuditSubject, DENIAL_BURST,
@@ -59,6 +62,7 @@ pub use cache::{
 pub use error::{EgressError, Result};
 pub use judge::{Denial, Denials, Judge, Policy, content_of, socket_of};
 pub use metrics::{EgressMetrics, METRICS};
+pub use places::{Counted, FlowRefusal, Place, SandboxPlaces, WorkerPlaces};
 pub use recognize::{RECOGNITION_BOUND, Recognition, recognize};
 pub use serve::{HubBinder, MarkedDns, check_jail};
 pub use settings::{WorkerSettings, version_digest};

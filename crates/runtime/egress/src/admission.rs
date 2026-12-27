@@ -1,6 +1,6 @@
 //! The admissions a worker serves: one lifetime of one sandbox run's permission to use the
 //! network, named by a mark within a network epoch. Each holds its listeners' addresses, its
-//! forwards, its usage baseline, its flow budget and the token that cuts its flows.
+//! forwards, its usage baseline, its places among the worker's and the token that cuts its flows.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use crate::audit::DenialLog;
 use crate::exports::{ExportService, READS_PER_EXECUTION};
 use crate::judge::{Judge, socket_of};
 use crate::live::LiveSockets;
-use crate::metrics::METRICS;
+use crate::places::SandboxPlaces;
 
 /// Which admission: the epoch its mark was handed out in, and the mark.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -111,136 +111,35 @@ pub struct Forward {
 /// The most forwards of an admission: one a live mount, from port 2049.
 pub const MAX_FORWARDS: usize = 16;
 
-/// Which bound refused a flow.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FlowRefusal {
-    /// The sandbox holds as many flows as one may.
-    SandboxFlows,
-    /// The sandbox holds its part, and the places every sandbox may take are taken.
-    WorkerFlows,
+/// The DNS queries of one sandbox that wait for an answer at once.
+pub const QUERIES_PER_SANDBOX: usize = 64;
+
+/// The places of one sandbox among the worker's.
+#[derive(Clone, Debug)]
+pub struct Budget {
+    /// Its flows.
+    pub flows: Arc<SandboxPlaces>,
+    /// Its UDP tuples, open or cooling.
+    pub tuples: Arc<SandboxPlaces>,
+    /// Its DNS queries over UDP that wait for an answer: none of them takes a flow's place, so
+    /// slow servers hold up no flow.
+    pub queries: Arc<tokio::sync::Semaphore>,
 }
 
-/// What of a worker's flow places nobody holds.
-#[derive(Debug)]
-struct Free {
-    /// The places past the parts.
-    common: u32,
-    /// The parts no sandbox has.
-    parts: u32,
-}
-
-/// The flow places of a worker. Half of them are split into one part for each sandbox the worker
-/// may serve, which nobody else takes, there or not: what one sandbox holds never refuses another
-/// its part. The other half goes to whoever asks first.
-#[derive(Debug)]
-pub struct WorkerBudget {
-    part: u32,
-    free: parking_lot::Mutex<Free>,
-}
-
-impl WorkerBudget {
-    /// The places of a worker that carries `total` flows of at most `sandboxes` sandboxes.
-    pub fn new(total: u32, sandboxes: u32) -> Arc<Self> {
-        let part = total / 2 / sandboxes.max(1);
-        Arc::new(WorkerBudget {
-            part,
-            free: parking_lot::Mutex::new(Free {
-                common: total - part * sandboxes,
-                parts: sandboxes,
-            }),
-        })
-    }
-
-    /// The budget of one sandbox, which holds at most `max` flows.
-    pub fn sandbox(self: &Arc<Self>, max: u32) -> Arc<FlowBudget> {
-        Arc::new(FlowBudget {
-            worker: Arc::clone(self),
-            max,
-            held: parking_lot::Mutex::new(Held::default()),
-        })
-    }
-}
-
-/// What a sandbox holds of its worker's places.
-#[derive(Debug, Default)]
-struct Held {
-    open: u32,
-    /// Those of `open` that are common places.
-    common: u32,
-    /// Whether it has a part. One that was admitted while the flows of an earlier sandbox still
-    /// ended gets its part at the first flow after them.
-    part: bool,
-}
-
-/// The flows of one sandbox: a bound checked before a task is spent on a flow.
-#[derive(Debug)]
-pub struct FlowBudget {
-    worker: Arc<WorkerBudget>,
-    max: u32,
-    held: parking_lot::Mutex<Held>,
-}
-
-impl FlowBudget {
-    /// The flows open.
-    pub fn open(&self) -> u32 {
-        self.held.lock().open
-    }
-
-    /// Takes a flow's place, of the sandbox's part first, or says which bound it is at.
-    pub fn take(self: &Arc<Self>) -> Result<FlowPermit, FlowRefusal> {
-        let mut held = self.held.lock();
-        if held.open >= self.max {
-            return Err(FlowRefusal::SandboxFlows);
-        }
-        let mut free = self.worker.free.lock();
-        if !held.part && free.parts > 0 {
-            free.parts -= 1;
-            held.part = true;
-            // What it held until now counts in its part.
-            let back = held.common.min(self.worker.part);
-            held.common -= back;
-            free.common += back;
-        }
-        let part = if held.part { self.worker.part } else { 0 };
-        if held.open - held.common >= part {
-            if free.common == 0 {
-                return Err(FlowRefusal::WorkerFlows);
-            }
-            free.common -= 1;
-            held.common += 1;
-        }
-        held.open += 1;
-        METRICS.flows_open.inc();
-        Ok(FlowPermit {
-            budget: Arc::clone(self),
-        })
-    }
-}
-
-impl Drop for FlowBudget {
-    fn drop(&mut self) {
-        // Every permit holds the budget, so no place is held by now.
-        if self.held.get_mut().part {
-            self.worker.free.lock().parts += 1;
+impl Budget {
+    /// The budget of a sandbox that holds at most `flows` and `tuples`.
+    pub fn new(flows: Arc<SandboxPlaces>, tuples: Arc<SandboxPlaces>) -> Self {
+        Budget {
+            flows,
+            tuples,
+            queries: Arc::new(tokio::sync::Semaphore::new(QUERIES_PER_SANDBOX)),
         }
     }
-}
 
-/// One flow's place in its sandbox's budget.
-#[derive(Debug)]
-pub struct FlowPermit {
-    budget: Arc<FlowBudget>,
-}
-
-impl Drop for FlowPermit {
-    fn drop(&mut self) {
-        let mut held = self.budget.held.lock();
-        held.open -= 1;
-        if held.common > 0 {
-            held.common -= 1;
-            self.budget.worker.free.lock().common += 1;
-        }
-        METRICS.flows_open.dec();
+    /// The sandbox is gone: its parts are for the next one.
+    pub fn leave(&self) {
+        self.flows.leave();
+        self.tuples.leave();
     }
 }
 
@@ -255,8 +154,8 @@ pub struct Admission {
     pub forwards: Vec<Forward>,
     /// Its usage baseline, where the admission carried counters.
     pub baseline: Option<Baseline>,
-    /// Its flow budget.
-    pub flows: Arc<FlowBudget>,
+    /// Its places.
+    pub budget: Budget,
     /// Cancelled when the admission retires: every flow of it ends.
     pub cut: CancellationToken,
     /// How its flows are judged.
@@ -300,12 +199,12 @@ impl AdmitRefusal {
 }
 
 impl Admission {
-    /// The admission an `Admit` asks for, judged by `judge`, with the flow places `flows`;
+    /// The admission an `Admit` asks for, judged by `judge`, with the places of `budget`;
     /// `baseline_ms` is when its counters count from.
     pub fn from_admit(
         admit: &wire::Admit,
         judge: Judge,
-        flows: Arc<FlowBudget>,
+        budget: Budget,
         baseline_ms: i64,
     ) -> Result<Admission, AdmitRefusal> {
         let identity = admit.identity.clone().ok_or(AdmitRefusal::Identity)?;
@@ -346,7 +245,7 @@ impl Admission {
                 counters: Counters::of(counters),
                 since_ms: baseline_ms,
             }),
-            flows,
+            budget,
             cut: CancellationToken::new(),
             judge,
             identity,

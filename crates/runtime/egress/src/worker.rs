@@ -16,10 +16,12 @@ use std::sync::Arc;
 use agentrun_network_policy::CanonicalPolicy;
 use agentrun_node_channel::net::v1 as wire;
 
-use crate::admission::{Admission, AdmissionKey, Counters, WorkerBudget};
+use crate::admission::{Admission, AdmissionKey, Budget, Counters};
 use crate::exports::ExportService;
 use crate::judge::{Denials, Judge, Policy, content_of};
 use crate::metrics::METRICS;
+use crate::places::{Counted, WorkerPlaces};
+use crate::ports::{MAX_TUPLES, MAX_TUPLES_PER_SANDBOX};
 use crate::settings::WorkerSettings;
 
 /// What keeps an admission's sockets open: dropped at its retirement, which closes them.
@@ -64,7 +66,8 @@ type SocketTagger = dyn Fn(&OwnedFd, u32) -> std::io::Result<()> + Send + Sync;
 pub struct Worker<B> {
     settings: WorkerSettings,
     /// The flow places its admissions take theirs from.
-    flows: Arc<WorkerBudget>,
+    flows: Arc<WorkerPlaces>,
+    tuples: Arc<WorkerPlaces>,
     identity: WorkerIdentity,
     denials: Arc<Denials>,
     binder: B,
@@ -96,7 +99,8 @@ impl<B: Binder> Worker<B> {
         binder: B,
     ) -> Self {
         Worker {
-            flows: WorkerBudget::new(settings.max_flows, settings.max_executions),
+            flows: WorkerPlaces::new(Counted::Flows, settings.max_flows, settings.max_executions),
+            tuples: WorkerPlaces::new(Counted::Tuples, MAX_TUPLES, settings.max_executions),
             settings,
             identity,
             denials,
@@ -255,7 +259,10 @@ impl<B: Binder> Worker<B> {
         let mut admission = match Admission::from_admit(
             &admit,
             judge,
-            self.flows.sandbox(self.settings.max_flows_per_sandbox),
+            Budget::new(
+                self.flows.sandbox(self.settings.max_flows_per_sandbox),
+                self.tuples.sandbox(MAX_TUPLES_PER_SANDBOX),
+            ),
             now_ms,
         ) {
             Ok(admission) => admission,
@@ -342,6 +349,7 @@ impl<B: Binder> Worker<B> {
             .unwrap_or_else(|| key.clone());
         if let Some(served) = self.served.remove(&target) {
             served.admission.cut.cancel();
+            served.admission.budget.leave();
         }
         self.aliases
             .retain(|alias, target| alias != key && target != key);
@@ -489,7 +497,7 @@ impl<B: Binder> Worker<B> {
             listeners: old.listeners.clone(),
             forwards: old.forwards.clone(),
             baseline: old.baseline,
-            flows: Arc::clone(&old.flows),
+            budget: old.budget.clone(),
             cut: old.cut.clone(),
             judge: Judge {
                 denials: Arc::clone(&self.denials),

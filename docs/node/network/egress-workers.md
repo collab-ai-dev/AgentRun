@@ -92,11 +92,19 @@ first readiness, preserving half-close; HTTP keeps its codecs and checks.
 
 **UDP.** Each datagram is received with its kernel-supplied original destination (missing or truncated
 metadata is refused). Sessions use a two-packet mailbox, connected upstream sockets, payload buffers allocated
-after readiness, and an idle timeout; a DNS session permits two concurrent queries (paired A and AAAA). Each UDP
-source port is reserved without reuse and shared only across different remote tuples; closed tuples cool for
-`udp_reuse_delay_secs` (120) before reuse. ICMP errors read from an upstream socket's error queue go back to the
+after readiness, and an idle timeout. ICMP errors read from an upstream socket's error queue go back to the
 translated guest tuple; a PMTU error keeps the mapping. QUIC domain inspection and HTTP/3 termination are not
 built: QUIC is judged by address.
+
+**UDP source ports.** The worker leases ports of the host: a lease is a socket that the kernel bound to a free port, without
+address reuse, and that takes no datagram, so no other program gets the port. Up to 64 sessions share a lease, each with
+another remote address and port. A closed tuple (the source port and the remote end) cools for `udp_reuse_delay_secs` (120)
+before a session gets it again, so a late answer never reaches another sandbox; the lease ends with its last tuple. A
+session drops a datagram that its remote end did not send: until its socket is connected it takes any datagram of the port.
+
+**A DNS query over UDP is no session.** It takes no flow place and no leased port. At most 64 queries of a sandbox wait for an
+answer at once; one more is dropped, and the guest's resolver asks again. So a dead DNS server holds up no other flow.
+Answers leave by a reply socket in the hub for each server address that the guest names, of which the listener keeps 8.
 
 ## DNS judged by answers
 
@@ -153,7 +161,7 @@ A policy's `audit` is `none` (default), `metadata` or `full`.
 | `decision` | `tcp`, `tls` | `decision`, `reason` of a refusal, `ip`, `port`, `name`, the SNI, `ech` where offered |
 | `decision` | `http` | The same, `method`, `path` without the query; at `full` the request's header names |
 | `decision` | `dns` | `name`, `ip` of each answer address; a refused DNS server's `ip` and `port` |
-| `decision` | Any | `limited` with `reason` `sandbox_flows` or `worker_flows` where the flow got no place; as often as the denial log admits, since a guest repeats such a flow as fast as it sends |
+| `decision` | Any | `limited` with `reason` `sandbox_flows` or `worker_flows` where the flow got no place, `sandbox_udp_tuples`, `worker_udp_tuples` or `udp_ports` where a UDP session got no source port, `sandbox_dns_queries` where a query was dropped; as often as the denial log admits, since a guest repeats such a flow as fast as it sends |
 | `end` | `tcp`, `tls` | `bytes_up`, `bytes_down`, `duration` (ms), `reason` of a failure or `cut` |
 | `end` | `http` | `method`, `path`, `status` or `reason`, `duration` to the response head |
 
@@ -239,7 +247,10 @@ probe feeds the worker's watchdog independently of the control connection.
 | Flows per sandbox (`workers.max_flows_per_sandbox`) | 1,024 |
 | UDP payload buffers | One of the process, into which every datagram is received; a datagram that waits is held at its own length, at most 2 a session |
 | Receive queue of a UDP session | 96 KiB (a 48 KiB option the kernel doubles) |
-| UDP source ports per family, active and cooling tuples | 8,192, 32,768 |
+| UDP source ports per worker and family | 8,192, with at most 64 sessions on each |
+| UDP tuples per worker, open and cooling | 32,768, of which each of the 50 executions has a part of 327 for itself |
+| UDP tuples per sandbox, open and cooling | 8,192 |
+| DNS queries over UDP of a sandbox that wait | 64, each of at most 4,096 bytes |
 | UDP session idle timeout | 60 s |
 | Connect timeout (`connect_timeout_ms`) | 10,000 ms |
 | Socket buffer budget per proxied TCP connection | 256 KiB: four socket queues of 32 KiB (a 16 KiB option the kernel doubles) and two pipes of at most 64 KiB, made lazily; an established flow holds 6 descriptors (2 sockets, 2 pipes). The listener asks for the option before it listens, so the guest's side of a flow has it too; a socket the kernel gives more is refused |
@@ -251,6 +262,12 @@ with a 20 s watchdog, 20 s to start, 10 s to stop, `LimitNOFILE` 1,048,576 and `
 measured cost** (M-63): bulk throughput with 50 guests about four times below kernel autotuning, and one flow at a
 100 ms round trip about 0.15 MiB/s, because explicit socket buffer options disable TCP autotuning; it is the price of
 bounding a flow's memory, and a reversal candidate where long paths matter.
+
+**The places of UDP tuples** are shared as the flow places below, and a tuple keeps its place until it has cooled: a sandbox that
+opens and closes sessions as fast as it can uses up its own number and nobody else's. To one remote address and port there is
+a tuple for each port at most, so a sandbox past its part gets only the lower half of the ports to it (4,096); the upper half
+is for the sandboxes inside their part. When a sandbox leaves, its cooling tuples count among the common ones as soon as those
+have room, and its part is free for the next sandbox.
 
 **The flow places.** Half of a worker's flows are split into equal parts, one for each execution it may serve; the other half
 goes to whoever asks first, up to the sandbox's own limit. A flow takes a place of its sandbox's part while one is free, so

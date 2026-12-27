@@ -313,7 +313,7 @@ async fn http_requests_are_checked_one_by_one() {
 #[tokio::test]
 async fn an_inspected_http_connection_holds_two_places_while_it_is_open() {
     let context = flow_context(policy(POLICY), Behavior::Http, "192.0.2.10:80", 2);
-    let flows = Arc::clone(&context.admission.flows);
+    let flows = Arc::clone(&context.admission.budget.flows);
     let (client, mut guest) = duplex(4096);
     let flow = tokio::spawn(context.serve_tcp(client, None));
     guest
@@ -321,14 +321,14 @@ async fn an_inspected_http_connection_holds_two_places_while_it_is_open() {
         .await
         .unwrap();
     assert_eq!(guest.read_u8().await.unwrap(), b'H');
-    assert_eq!(flows.open(), 2);
+    assert_eq!(flows.taken(), 2);
     drop(guest);
     assert_eq!(flow.await.unwrap(), FlowEnd::Http);
-    assert_eq!(flows.open(), 0);
+    assert_eq!(flows.taken(), 0);
 
     // With one place left it is refused once it is known to be HTTP.
     let context = flow_context(policy(POLICY), Behavior::Http, "192.0.2.10:80", 1);
-    let flows = Arc::clone(&context.admission.flows);
+    let flows = Arc::clone(&context.admission.budget.flows);
     let request = b"GET /x HTTP/1.1\r\nHost: allowed.test\r\n\r\n";
     let (end, received) = run(context, request).await;
     assert_eq!(
@@ -336,7 +336,7 @@ async fn an_inspected_http_connection_holds_two_places_while_it_is_open() {
         FlowEnd::Refused(Denial::Flows(FlowRefusal::SandboxFlows))
     );
     assert!(received.is_empty());
-    assert_eq!(flows.open(), 0);
+    assert_eq!(flows.taken(), 0);
 }
 
 #[tokio::test]
@@ -434,7 +434,7 @@ async fn forwards_listeners_capacity_and_packet_bindings() {
     );
 
     let full = flow_context(Policy::allow_all(), Behavior::Echo, "192.0.2.100:22", 1);
-    let _held = full.admission.flows.take().unwrap();
+    let _held = full.admission.budget.flows.take().unwrap();
     assert_eq!(
         run(full, b"x").await.0,
         FlowEnd::Refused(Denial::Flows(FlowRefusal::SandboxFlows))
