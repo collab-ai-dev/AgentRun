@@ -114,7 +114,9 @@ fn bad_calls_are_refused_and_answered_where_they_can_be() {
 
 #[test]
 fn a_reply_carries_its_marker_in_the_same_buffer() {
-    let reply = accepted(11, Accept::Success, &[0, 0, 0, 0]);
+    let mut reply = accepted(11, Accept::Success);
+    reply.u32(0);
+    let reply = reply.into_record();
     let header = u32::from_be_bytes(reply[..4].try_into().unwrap());
     assert_eq!(header & 0x8000_0000, 0x8000_0000);
     assert_eq!((header & 0x7fff_ffff) as usize, reply.len() - 4);

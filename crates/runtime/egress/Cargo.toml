@@ -42,7 +42,7 @@ socket2.workspace = true
 agentrun-image-builder.workspace = true
 prost.workspace = true
 proptest.workspace = true
-rustix = { workspace = true, features = ["time"] }
+rustix = { workspace = true, features = ["mount", "time"] }
 tar.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

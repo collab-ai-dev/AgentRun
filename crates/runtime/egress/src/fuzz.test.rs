@@ -115,11 +115,11 @@ fn nodes() -> &'static [u64] {
             at += 1;
             let inode = image.inode(nid).unwrap();
             if inode.is_dir() {
-                let entries = image.read_dir(&inode).unwrap();
+                let entries = crate::erofs::tests::entries(&image, &inode).unwrap();
                 nodes.extend(
                     (entries.into_iter())
-                        .filter(|entry| entry.name != b"." && entry.name != b"..")
-                        .map(|entry| entry.nid),
+                        .filter(|entry| entry.0 != b"." && entry.0 != b"..")
+                        .map(|entry| entry.1),
                 );
             }
         }

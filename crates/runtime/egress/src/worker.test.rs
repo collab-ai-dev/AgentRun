@@ -502,6 +502,7 @@ fn export_entries_need_a_served_admission_and_a_held_image() {
             .exports
             .read()
             .table(&AdmissionKey::of(&key(1)))
+            .entries()
             .len(),
         1
     );
@@ -540,13 +541,13 @@ fn a_restated_admission_adds_the_exports_it_lacked_and_keeps_those_it_has() {
     let admission = Arc::clone(worker.admission(&served).unwrap());
     let both = vec![export(0, "a"), export(1, "b")];
     assert!(admitted(&said(&mut worker, stated(both))));
-    assert_eq!(worker.exports.read().table(&served).len(), 2);
+    assert_eq!(worker.exports.read().table(&served).entries().len(), 2);
     let refused = said(&mut worker, stated(vec![export(0, "a")]));
     assert!(
         matches!(&refused[..], [wire::from_net::Message::AdmitRefused(refused)] if refused.reason.contains("lacks the export entry")),
         "{refused:?}"
     );
-    assert_eq!(worker.exports.read().table(&served).len(), 2);
+    assert_eq!(worker.exports.read().table(&served).entries().len(), 2);
     assert!(Arc::ptr_eq(&admission, worker.admission(&served).unwrap()));
     assert_eq!(worker.binder.binds.load(Ordering::SeqCst), 1);
 }
@@ -634,8 +635,8 @@ fn a_prepare_retags_live_flows_a_close_gives_them_back_and_a_publish_keeps_the_e
     transfer(&mut worker, wire::PolicyTransferPhase::Prepare);
     transfer(&mut worker, wire::PolicyTransferPhase::Publish);
     let exports = worker.exports.read();
-    assert_eq!(exports.table(&AdmissionKey::of(&key(6))).len(), 1);
-    assert_eq!(exports.table(&AdmissionKey::of(&key(5))).len(), 1);
+    assert_eq!(exports.table(&AdmissionKey::of(&key(6))).entries().len(), 1);
+    assert_eq!(exports.table(&AdmissionKey::of(&key(5))).entries().len(), 1);
     drop(exports);
     let replaced = worker.admission(&AdmissionKey::of(&key(6))).unwrap();
     assert!(replaced.servers().exports.is_some());

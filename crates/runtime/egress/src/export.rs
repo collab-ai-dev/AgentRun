@@ -11,9 +11,10 @@
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use agentrun_node_channel::net::v1 as wire;
+use parking_lot::Mutex;
 
 use crate::admission::AdmissionKey;
 use crate::erofs::{Erofs, FileBytes, ImageBytes};
@@ -220,13 +221,44 @@ impl ImageBytes for Bytes {
     }
 }
 
-/// An image the export server reads, by digest.
+/// An image the export server reads, by digest. Its first read opens it, on a thread that may
+/// wait for the disk; an entry whose image does not open answers I/O errors.
 #[derive(Debug)]
 pub struct ExportImage {
-    /// Its length.
-    pub length: u64,
-    /// The image opened, or why it could not be: an entry naming it answers I/O errors.
-    pub reader: Result<Arc<Erofs<Bytes>>, String>,
+    digest: [u8; 32],
+    source: Mutex<Option<Result<Bytes, String>>>,
+    opened: OnceLock<Result<Erofs<Bytes>, String>>,
+}
+
+impl ExportImage {
+    fn new(digest: [u8; 32], source: Result<Bytes, String>) -> Arc<Self> {
+        Arc::new(ExportImage {
+            digest,
+            source: Mutex::new(Some(source)),
+            opened: OnceLock::new(),
+        })
+    }
+
+    /// The image's reader, or why there is none.
+    pub fn reader(&self) -> Result<&Erofs<Bytes>, &str> {
+        let opened = self.opened.get_or_init(|| {
+            let source = self.source.lock().take();
+            let reader = source
+                .unwrap_or_else(|| Err("the image was opened already".to_owned()))
+                .and_then(|bytes| Erofs::open(bytes).map_err(|error| error.to_string()));
+            if let Err(reason) = &reader {
+                tracing::warn!(digest = %hex::encode(self.digest), %reason, "an export image cannot be read");
+            }
+            reader
+        });
+        opened.as_ref().map_err(String::as_str)
+    }
+
+    /// Whether it is known that it cannot be read.
+    fn is_refused(&self) -> bool {
+        self.opened.get().is_some_and(Result::is_err)
+            || matches!(&*self.source.lock(), Some(Err(_)))
+    }
 }
 
 impl std::fmt::Debug for dyn ImageBytes {
@@ -237,18 +269,116 @@ impl std::fmt::Debug for dyn ImageBytes {
     }
 }
 
-/// The images and every admission's export table.
+/// One admission's export table with the images its entries name. A call reads the table that
+/// was served when it came: a change makes another one.
+#[derive(Clone, Debug, Default)]
+pub struct ExportTable {
+    entries: Vec<ExportEntry>,
+    images: HashMap<[u8; 32], Arc<ExportImage>>,
+}
+
+/// One entry of a tree root's listing.
+#[derive(Clone, Copy, Debug)]
+pub struct RootListed<'a> {
+    /// Its name.
+    pub name: &'a str,
+    /// The handle of its directory; that of `.` and `..` is the root's own.
+    pub handle: Handle,
+    /// Its cookie.
+    pub cookie: u64,
+    /// The entry; none for `.` and `..`.
+    pub entry: Option<&'a ExportEntry>,
+}
+
+impl ExportTable {
+    /// The entries.
+    pub fn entries(&self) -> &[ExportEntry] {
+        &self.entries
+    }
+
+    /// The image of `entry`.
+    pub fn image(&self, entry: &ExportEntry) -> Option<&ExportImage> {
+        self.images.get(&entry.digest).map(Arc::as_ref)
+    }
+
+    /// The entries of `tree`. No entry leaves a table, so a tree whose listing changed has
+    /// another number of them.
+    pub fn count(&self, tree: Tree) -> u32 {
+        self.entries
+            .iter()
+            .filter(|entry| entry.tree == tree)
+            .count() as u32
+    }
+
+    /// The entry `name` of `tree`.
+    pub fn named(&self, tree: Tree, name: &str) -> Option<&ExportEntry> {
+        self.entries
+            .iter()
+            .find(|entry| entry.tree == tree && entry.name == name)
+    }
+
+    /// The entry a file handle names, or `None` for a stale handle: its index missing or its
+    /// digest prefix another.
+    pub fn resolve(&self, handle: &Handle) -> Option<&ExportEntry> {
+        let Handle::File {
+            index,
+            digest_prefix,
+            ..
+        } = handle
+        else {
+            return None;
+        };
+        self.entries
+            .iter()
+            .find(|entry| entry.index == *index && entry.digest_prefix() == *digest_prefix)
+    }
+
+    /// A tree root's listing after `cookie`: `.`, `..` and each entry of the tree, whose
+    /// directory is its image's root inode (`root_inode`).
+    pub fn list_root(
+        &self,
+        tree: Tree,
+        cookie: u64,
+        root_inode: impl Fn(&ExportEntry) -> u64,
+    ) -> Vec<RootListed<'_>> {
+        let own = |name, cookie| RootListed {
+            name,
+            handle: Handle::Root(tree),
+            cookie,
+            entry: None,
+        };
+        let mut listing = vec![own(".", 1), own("..", 2)];
+        let entries = self.entries.iter().filter(|entry| entry.tree == tree);
+        listing.extend(entries.map(|entry| RootListed {
+            name: &entry.name,
+            handle: Handle::File {
+                index: entry.index,
+                digest_prefix: entry.digest_prefix(),
+                inode: root_inode(entry),
+            },
+            cookie: root_cookie(entry.index),
+            entry: Some(entry),
+        }));
+        listing.sort_by_key(|listed| listed.cookie);
+        listing.retain(|listed| listed.cookie > cookie);
+        listing
+    }
+}
+
+/// The images and every admission's export table. Whoever holds these for a change reads no
+/// image: the worker's flows wait for it.
 #[derive(Debug, Default)]
 pub struct ExportTables {
-    images: HashMap<[u8; 32], ExportImage>,
-    tables: HashMap<AdmissionKey, Vec<ExportEntry>>,
+    images: HashMap<[u8; 32], Arc<ExportImage>>,
+    tables: HashMap<AdmissionKey, Arc<ExportTable>>,
     /// The key a live update re-keyed each table from, to the key it serves under now.
     aliases: HashMap<AdmissionKey, AdmissionKey>,
 }
 
 impl ExportTables {
     /// Keeps an image the control process handed over: its descriptor, read-only, of the
-    /// length the message states. An image held already keeps the reader it has.
+    /// length the message states. An image held already keeps the reader it has, unless it is
+    /// known that it cannot be read.
     pub fn add_image(&mut self, image: &wire::ExportImage, file: Option<OwnedFd>) {
         let Ok(digest) = <[u8; 32]>::try_from(image.digest.as_slice()) else {
             tracing::warn!("an export image's digest is not 32 bytes");
@@ -257,41 +387,34 @@ impl ExportTables {
         if self
             .images
             .get(&digest)
-            .is_some_and(|held| held.reader.is_ok())
+            .is_some_and(|held| !held.is_refused())
         {
             return;
         }
-        let reader = match file {
+        let source = match file {
             None => Err("the image came without its descriptor".to_owned()),
             Some(file) => FileBytes::new(file, image.length)
-                .and_then(|bytes| Erofs::open(Box::new(bytes) as Bytes))
-                .map(Arc::new)
+                .map(|bytes| Box::new(bytes) as Bytes)
                 .map_err(|error| error.to_string()),
         };
-        if let Err(reason) = &reader {
-            tracing::warn!(digest = %hex::encode(digest), %reason, "an export image cannot be read");
-        }
-        self.images.insert(
-            digest,
-            ExportImage {
-                length: image.length,
-                reader,
-            },
-        );
+        self.keep_image(digest, source);
     }
 
     /// Keeps an image read from `bytes`.
     pub fn add_image_bytes(&mut self, digest: [u8; 32], bytes: Bytes) {
-        let length = bytes.len();
-        let reader = Erofs::open(bytes)
-            .map(Arc::new)
-            .map_err(|error| error.to_string());
-        self.images.insert(digest, ExportImage { length, reader });
+        self.keep_image(digest, Ok(bytes));
     }
 
-    /// The image of `digest`.
-    pub fn image(&self, digest: &[u8; 32]) -> Option<&ExportImage> {
-        self.images.get(digest)
+    fn keep_image(&mut self, digest: [u8; 32], source: Result<Bytes, String>) {
+        let image = ExportImage::new(digest, source);
+        for table in self.tables.values_mut() {
+            if table.images.contains_key(&digest) {
+                Arc::make_mut(table)
+                    .images
+                    .insert(digest, Arc::clone(&image));
+            }
+        }
+        self.images.insert(digest, image);
     }
 
     /// The key `key`'s table serves under: itself, or the replacement a live update re-keyed
@@ -326,14 +449,11 @@ impl ExportTables {
         key: &AdmissionKey,
         entries: &[wire::ExportEntry],
     ) -> Result<(), String> {
-        let key = &self.current(key).clone();
         let entries = entries
             .iter()
             .map(ExportEntry::of)
             .collect::<Result<Vec<_>, _>>()?;
-        self.check(&entries)?;
-        self.tables.insert(key.clone(), entries);
-        Ok(())
+        self.serve(key, entries)
     }
 
     /// Takes the table of an admission stated again: each entry the served table lacks is
@@ -348,16 +468,14 @@ impl ExportTables {
             .iter()
             .map(ExportEntry::of)
             .collect::<Result<Vec<_>, _>>()?;
-        if let Some(served) = self.table(key).iter().find(|held| !stated.contains(held)) {
+        let served = self.table(key);
+        if let Some(served) = served.entries.iter().find(|held| !stated.contains(held)) {
             return Err(format!(
                 "the statement lacks the export entry {} (`{}`), which the admission serves",
                 served.index, served.name
             ));
         }
-        self.check(&stated)?;
-        let key = self.current(key).clone();
-        self.tables.insert(key, stated);
-        Ok(())
+        self.serve(key, stated)
     }
 
     /// Adds entries to a served admission's table.
@@ -366,20 +484,31 @@ impl ExportTables {
         key: &AdmissionKey,
         entries: &[wire::ExportEntry],
     ) -> Result<(), String> {
-        let key = &self.current(key).clone();
         let added = entries
             .iter()
             .map(ExportEntry::of)
             .collect::<Result<Vec<_>, _>>()?;
-        let mut table = self.tables.get(key).cloned().unwrap_or_default();
+        let mut table = self.table(key).entries.clone();
         for entry in added {
             // The same entry again changes nothing.
             if !table.contains(&entry) {
                 table.push(entry);
             }
         }
-        self.check(&table)?;
-        self.tables.insert(key.clone(), table);
+        self.serve(key, table)
+    }
+
+    /// Serves `entries` to `key` where they make a table.
+    fn serve(&mut self, key: &AdmissionKey, entries: Vec<ExportEntry>) -> Result<(), String> {
+        self.check(&entries)?;
+        let images = entries
+            .iter()
+            .filter_map(|entry| self.images.get_key_value(&entry.digest))
+            .map(|(digest, image)| (*digest, Arc::clone(image)))
+            .collect();
+        let key = self.current(key).clone();
+        self.tables
+            .insert(key, Arc::new(ExportTable { entries, images }));
         Ok(())
     }
 
@@ -411,15 +540,14 @@ impl ExportTables {
         self.tables.remove(&key);
     }
 
-    /// Forgets every image that no table names.
+    /// Forgets every image that no table names. A call that reads one still ends its read.
     pub fn forget_unnamed(&mut self) {
-        let named: std::collections::HashSet<[u8; 32]> = self
-            .tables
-            .values()
-            .flatten()
-            .map(|entry| entry.digest)
-            .collect();
-        self.images.retain(|digest, _| named.contains(digest));
+        let tables = &self.tables;
+        self.images.retain(|digest, _| {
+            tables
+                .values()
+                .any(|table| table.images.contains_key(digest))
+        });
     }
 
     /// The images held.
@@ -427,55 +555,12 @@ impl ExportTables {
         self.images.len()
     }
 
-    /// An admission's table.
-    pub fn table(&self, key: &AdmissionKey) -> &[ExportEntry] {
+    /// An admission's table as it is now; an empty one where it has none.
+    pub fn table(&self, key: &AdmissionKey) -> Arc<ExportTable> {
         self.tables
             .get(self.current(key))
-            .map_or(&[], Vec::as_slice)
-    }
-
-    /// The entry a file handle names, or `None` for a stale handle: its index missing or its
-    /// digest prefix another.
-    pub fn resolve(&self, key: &AdmissionKey, handle: &Handle) -> Option<&ExportEntry> {
-        let Handle::File {
-            index,
-            digest_prefix,
-            ..
-        } = handle
-        else {
-            return None;
-        };
-        self.table(key)
-            .iter()
-            .find(|entry| entry.index == *index && entry.digest_prefix() == *digest_prefix)
-    }
-
-    /// A tree root's listing after `cookie`: (name, file ID, cookie) of `.`, `..` and each
-    /// entry of the tree, whose directory is its image's root inode (`root_inode`).
-    pub fn list_root(
-        &self,
-        key: &AdmissionKey,
-        tree: Tree,
-        cookie: u64,
-        root_inode: impl Fn(&ExportEntry) -> u64,
-    ) -> Vec<(String, u64, u64)> {
-        let mut listing = vec![(".".to_owned(), 1, 1), ("..".to_owned(), 1, 2)];
-        let mut entries: Vec<&ExportEntry> = self
-            .table(key)
-            .iter()
-            .filter(|entry| entry.tree == tree)
-            .collect();
-        entries.sort_by_key(|entry| entry.index);
-        for entry in entries {
-            let root = Handle::File {
-                index: entry.index,
-                digest_prefix: entry.digest_prefix(),
-                inode: root_inode(entry),
-            };
-            listing.push((entry.name.clone(), root.file_id(), root_cookie(entry.index)));
-        }
-        listing.retain(|(_, _, at)| *at > cookie);
-        listing
+            .cloned()
+            .unwrap_or_default()
     }
 }
 

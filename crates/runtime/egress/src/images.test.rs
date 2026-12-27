@@ -1,6 +1,6 @@
 use super::*;
 use crate::admission::AdmissionKey;
-use crate::export::Tree;
+use crate::export::ExportTables;
 use crate::nfs::{ExportServer, NFS_PROGRAM, VERSION};
 use crate::rpc::{AUTH_SYS, parse_call};
 use crate::support::sample_toolkit;
@@ -66,9 +66,9 @@ fn record(uid: u32, procedure: u32, arguments: &[u8]) -> Vec<u8> {
 
 /// Calls `procedure` as `uid` and answers the reply's body after the accept status.
 fn ask(tables: &ExportTables, uid: u32, procedure: u32, arguments: &[u8]) -> Vec<u8> {
-    let key = key();
-    let images = TableImages::new(tables);
-    let server = ExportServer::new(tables, &key, &images);
+    let table = tables.table(&key());
+    let images = TableImages::new(&table);
+    let server = ExportServer::new(&table, &images);
     let record = record(uid, procedure, arguments);
     let reply = server.dispatch(&parse_call(&record).unwrap());
     assert_eq!(u32::from_be_bytes(reply[24..28].try_into().unwrap()), 0);
@@ -345,5 +345,87 @@ fn stale_and_foreign_handles_are_refused() {
     assert_eq!(
         walk(&tables, 1000, "0/bin/tool/x"),
         Err(NfsStatus::NotDir as u32)
+    );
+}
+
+/// The words of a root's `fattr3` that say whether a guest lists it again: links, size and the
+/// three times.
+fn root_state(attributes: &[u8]) -> (u32, u64, Vec<u32>) {
+    let mut xdr = Xdr::new(attributes);
+    xdr.u32();
+    xdr.u32();
+    let links = xdr.u32().unwrap();
+    xdr.u32();
+    xdr.u32();
+    let size = xdr.u64().unwrap();
+    for _ in 0..8 {
+        xdr.u32();
+    }
+    let times = std::iter::from_fn(|| {
+        let seconds = xdr.u32()?;
+        xdr.u32()?;
+        Some(seconds)
+    });
+    (links, size, times.take(3).collect())
+}
+
+#[test]
+fn an_entry_that_comes_changes_what_its_tree_s_root_says() {
+    let (mut tables, digest) = tables();
+    let exports = Handle::Root(Tree::Exports);
+    let state = |tables: &ExportTables, root: &Handle| {
+        root_state(&ask(tables, 1000, GETATTR, &with_handle(root, |_| {}))[4..])
+    };
+    let before = state(&tables, &exports);
+    let mounts = state(&tables, &Handle::Root(Tree::Mounts));
+    assert_eq!(before, (3, 8_192, vec![1; 3]));
+    let more = wire::ExportEntry {
+        index: 2,
+        tree: wire::ExportTree::Exports as i32,
+        name: "more".into(),
+        digest: digest.to_vec(),
+        toolkit: "tk".into(),
+    };
+    tables.add_entries(&key(), &[more]).unwrap();
+    assert_eq!(state(&tables, &exports), (4, 12_288, vec![2; 3]));
+    assert_eq!(state(&tables, &Handle::Root(Tree::Mounts)), mounts);
+    // The way up from an export answers the same bytes as the root itself.
+    let look_up = |from: &Handle, name: &[u8]| {
+        let arguments = with_handle(from, |out| {
+            out.opaque(name);
+        });
+        ask(&tables, 1000, LOOKUP, &arguments)
+    };
+    let more = Handle::decode(&look_up(&exports, b"more")[8..37]).unwrap();
+    let up = look_up(&more, b"..");
+    assert_eq!(Handle::decode(&up[8..37]), Some(exports));
+    let own = ask(&tables, 1000, GETATTR, &with_handle(&exports, |_| {}));
+    assert_eq!(up[44..44 + 84], own[4..]);
+}
+
+#[test]
+fn a_read_takes_the_room_of_what_the_file_holds() {
+    let (tables, _) = tables();
+    let table = tables.table(&key());
+    let images = TableImages::new(&table);
+    let server = ExportServer::new(&table, &images);
+    let read = |path: &str, offset: u64| {
+        let file = walk(&tables, 1000, path).unwrap();
+        let arguments = with_handle(&file, |out| {
+            out.u64(offset).u32(1 << 20);
+        });
+        let record = record(1000, READ, &arguments);
+        server.dispatch(&parse_call(&record).unwrap())
+    };
+    let small = read("0/bin/tool", 0);
+    assert!(small.capacity() < 1_024, "{}", small.capacity());
+    let large = read("0/data/big.bin", 0);
+    assert!(large.len() > 10_000);
+    assert!(large.capacity() < large.len() + 1_024);
+    // Past the end: no byte, and the end.
+    let past = read("0/data/big.bin", u64::MAX);
+    assert_eq!(
+        past[past.len() - 12..],
+        [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]
     );
 }

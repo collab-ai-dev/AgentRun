@@ -213,3 +213,150 @@ async fn guests_that_take_no_reply_hold_up_their_own_reads_alone() {
     }
     assert_eq!(service.reads.available_permits(), READS_PER_PROCESS);
 }
+
+/// Calls on the export port that ask for the start of the toolkit's large file.
+fn reads(service: &ExportService, calls: std::ops::Range<u32>) -> Vec<u8> {
+    let look_up = |from: &Handle, name: &[u8]| {
+        let mut arguments = XdrOut::default();
+        arguments.opaque(&from.encode()).opaque(name);
+        let record = call(1, 100_003, 3, 3, &arguments.into_bytes());
+        let reply = service.answer(&key(), &record).unwrap();
+        // The marker, the header, the status and the handle's length are before it.
+        Handle::decode(&reply[36..36 + 29]).unwrap()
+    };
+    let mount = look_up(&Handle::Root(Tree::Mounts), b"0");
+    let file = look_up(&look_up(&mount, b"data"), b"big.bin");
+    let mut arguments = XdrOut::default();
+    arguments.opaque(&file.encode()).u64(0).u32(1 << 20);
+    let arguments = arguments.into_bytes();
+    calls
+        .flat_map(|xid| marked(&call(xid, 100_003, 3, 6, &arguments)))
+        .collect()
+}
+
+/// The clock of these tests stands still but where every task waits.
+#[tokio::test(start_paused = true)]
+async fn a_guest_that_takes_nothing_of_a_reply_loses_its_connection_alone() {
+    let service = service();
+    // Two of its connections hold its two places; the third one waits behind them.
+    let places = Arc::new(Semaphore::new(READS_PER_EXECUTION));
+    let started = tokio::time::Instant::now();
+    let mut stalled = Vec::new();
+    for _ in 0..3 {
+        let (server, mut guest) = duplex(4_096);
+        let connection = ExportConnection {
+            service: Arc::clone(&service),
+            key: key(),
+            execution_reads: Arc::clone(&places),
+            cut: CancellationToken::new(),
+        };
+        let served = tokio::spawn(connection.serve(server));
+        guest.write_all(&reads(&service, 0..5)).await.unwrap();
+        stalled.push((guest, served));
+    }
+    for (mut guest, served) in stalled {
+        served.await.unwrap();
+        let mut taken = Vec::new();
+        guest.read_to_end(&mut taken).await.unwrap();
+        assert_eq!(taken.len(), 4_096, "what the pipe held of one reply");
+    }
+    let lasted = started.elapsed();
+    assert!(lasted >= REPLY_STALL, "{lasted:?}");
+    assert!(lasted <= 4 * REPLY_STALL, "{lasted:?}");
+    assert_eq!(places.available_permits(), READS_PER_EXECUTION);
+    assert_eq!(service.reads.available_permits(), READS_PER_PROCESS);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_guest_that_takes_a_reply_slowly_gets_all_of_it() {
+    let service = service();
+    let (mut guest, cut, _places, served) = connected(&service, 1_024);
+    guest.write_all(&reads(&service, 7..8)).await.unwrap();
+    let mut taken = Vec::new();
+    let mut part = [0; 1_024];
+    while taken.len() < 10_000 {
+        tokio::time::sleep(REPLY_STALL * 9 / 10).await;
+        let read = guest.read(&mut part).await.unwrap();
+        assert_ne!(read, 0, "after {} bytes", taken.len());
+        taken.extend_from_slice(&part[..read]);
+    }
+    assert_eq!(taken[4..8], 7u32.to_be_bytes());
+    cut.cancel();
+    served.await.unwrap();
+}
+
+/// An image whose reads wait until the test lets them go.
+struct Held {
+    image: Vec<u8>,
+    reading: std::sync::mpsc::Sender<()>,
+    go: Arc<parking_lot::Mutex<()>>,
+}
+
+impl crate::erofs::ImageBytes for Held {
+    fn len(&self) -> u64 {
+        self.image.len() as u64
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        let _ = self.reading.send(());
+        drop(self.go.lock());
+        self.image.read_exact_at(offset, buf)
+    }
+}
+
+#[test]
+fn the_tables_change_while_an_image_is_read() {
+    let image = sample_toolkit();
+    let digest: [u8; 32] = sha2::Sha256::digest(&image).into();
+    let entry = wire::ExportEntry {
+        index: 0,
+        tree: wire::ExportTree::Mounts as i32,
+        name: "0".into(),
+        digest: digest.to_vec(),
+        toolkit: "tk".into(),
+    };
+    let (reading, started) = std::sync::mpsc::channel();
+    let go = Arc::new(parking_lot::Mutex::new(()));
+    let disk = go.lock();
+    let service = ExportService::new();
+    let held = Held {
+        image,
+        reading,
+        go: Arc::clone(&go),
+    };
+    // Neither the image nor the table reads the disk: the thread of the flows makes them.
+    service.write().add_image_bytes(digest, Box::new(held));
+    service
+        .write()
+        .set_table(&key(), std::slice::from_ref(&entry))
+        .unwrap();
+    assert!(started.try_recv().is_err());
+    let reader = {
+        let service = Arc::clone(&service);
+        std::thread::spawn(move || {
+            let mut arguments = XdrOut::default();
+            arguments
+                .opaque(&Handle::Root(Tree::Mounts).encode())
+                .opaque(b"0");
+            let record = call(1, 100_003, 3, 3, &arguments.into_bytes());
+            service.answer(&key(), &record).unwrap()
+        })
+    };
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    // The admission ends, another begins, and a change of the tables waits for no read.
+    let other = AdmissionKey {
+        epoch: "e1".into(),
+        mark: 4,
+    };
+    let mut tables = service.tables.try_write().unwrap();
+    tables.remove_table(&key());
+    tables.set_table(&other, &[entry]).unwrap();
+    tables.remove_table(&other);
+    tables.forget_unnamed();
+    assert_eq!(tables.images(), 0);
+    drop(tables);
+    // The read goes on with the table it began with.
+    drop(disk);
+    let reply = reader.join().unwrap();
+    assert_eq!(reply[28..32], [0; 4], "the lookup found mount 0");
+}

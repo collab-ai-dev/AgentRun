@@ -5,7 +5,7 @@
 //! TCP from the server on a loopback port, as a guest mounts them from its gateway, and reads a
 //! toolkit image built as a node builds one; and a live socket takes a new mark.
 //!
-//! Needs Linux, root (`mount`, `SO_MARK`) and `mount.nfs` (nfs-common). Skipped, saying why,
+//! Needs Linux, root (`mount`, `SO_MARK`) and the kernel's NFS client. Skipped, saying why,
 //! where one is missing.
 
 #[cfg(target_os = "linux")]
@@ -35,8 +35,12 @@ fn the_kernel_client_mounts_and_reads_a_toolkit_from_the_export_server() {
         eprintln!("skipped: mounting needs root");
         return;
     }
-    if !Path::new("/sbin/mount.nfs").exists() && !Path::new("/usr/sbin/mount.nfs").exists() {
-        eprintln!("skipped: mount.nfs is not installed");
+    // Whoever runs the test loads the client (`modprobe nfsv3`): a test changes no host's kernel.
+    if !std::fs::read_to_string("/proc/filesystems")
+        .unwrap()
+        .contains("\tnfs\n")
+    {
+        eprintln!("skipped: this kernel has no NFS client");
         return;
     }
 
@@ -126,6 +130,7 @@ fn the_kernel_client_mounts_and_reads_a_toolkit_from_the_export_server() {
     let cut = tokio_util::sync::CancellationToken::new();
     {
         let service = Arc::clone(&service);
+        let key = key.clone();
         let cut = cut.clone();
         runtime.spawn(async move {
             loop {
@@ -147,22 +152,23 @@ fn the_kernel_client_mounts_and_reads_a_toolkit_from_the_export_server() {
     struct Mounted(std::path::PathBuf);
     impl Drop for Mounted {
         fn drop(&mut self) {
-            let _ = Command::new("umount").arg("-l").arg(&self.0).status();
+            let _ = rustix::mount::unmount(&self.0, rustix::mount::UnmountFlags::DETACH);
         }
     }
     let mount = |tree: &str, at: &Path, cache: &str| {
         std::fs::create_dir_all(at).unwrap();
-        // The options a guest's agent mounts the trees with.
+        // The call and the options a guest's agent mounts the trees with.
         let options = format!(
-            "ro,vers=3,proto=tcp,port={port},mountport={port},mountproto=tcp,mountvers=3,{cache},nocto,noacl,hard,nolock,rsize=1048576"
+            "vers=3,addr=127.0.0.1,proto=tcp,port={port},mountaddr=127.0.0.1,mountvers=3,mountproto=tcp,mountport={port},{cache},nocto,noacl,hard,nolock,rsize=1048576"
         );
-        let status = Command::new("mount")
-            .args(["-t", "nfs", "-o", &options])
-            .arg(format!("127.0.0.1:{tree}"))
-            .arg(at)
-            .status()
-            .unwrap();
-        assert!(status.success(), "mount {tree}");
+        rustix::mount::mount(
+            format!("127.0.0.1:{tree}"),
+            at,
+            "nfs",
+            rustix::mount::MountFlags::RDONLY,
+            std::ffi::CString::new(options).unwrap().as_c_str(),
+        )
+        .unwrap_or_else(|error| panic!("mount {tree}: {error}"));
         Mounted(at.to_path_buf())
     };
     let mounts = work.path().join("mounts");
@@ -207,6 +213,36 @@ fn the_kernel_client_mounts_and_reads_a_toolkit_from_the_export_server() {
         std::fs::read_to_string(exports.join("tools/bin/tool")).unwrap(),
         "#!/bin/sh\necho tool\n"
     );
+    // An export that comes later is in the listing once the client asks for the directory's
+    // attributes again: a second here, 30 s with a guest's options.
+    let checked = work.path().join("checked");
+    let _checked = mount(
+        "/exports",
+        &checked,
+        "acregmin=3600,acregmax=3600,acdirmin=1,acdirmax=1,lookupcache=positive",
+    );
+    let listed = || {
+        let mut names: Vec<String> = std::fs::read_dir(&checked)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(listed(), ["tools"]);
+    let later = wire::ExportEntry {
+        index: 2,
+        tree: wire::ExportTree::Exports as i32,
+        name: "later".into(),
+        digest: digest.to_vec(),
+        toolkit: "tk".into(),
+    };
+    service.write().add_entries(&key, &[later]).unwrap();
+    let asked = std::time::Instant::now();
+    while listed() != ["later", "tools"] {
+        assert!(asked.elapsed().as_secs() < 20, "{:?}", listed());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
     // The trees are read-only.
     let refused = std::fs::write(mounts.join("0/new"), b"x").unwrap_err();
     assert_eq!(refused.raw_os_error(), Some(30), "EROFS: {refused}");
