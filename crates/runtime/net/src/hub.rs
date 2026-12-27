@@ -10,7 +10,7 @@ use snafu::ensure;
 use crate::deny::{AddressRange, Nat64Prefix, merge, overlaps};
 use crate::error::{InvalidSettingSnafu, Result};
 use crate::ipam::SlotGeneration;
-use crate::marks::{AdmissionMark, DIRECT_ROUTE, GenerationMark, LOCAL_UDP, MarkRange};
+use crate::marks::{AdmissionMark, DIRECT_ROUTE, GenerationMark, LOCAL_DELIVERY, MarkRange};
 use crate::names::{HostNames, IfName, STEER, UPLINK_HUB};
 use crate::nft::build::{
     AddressSource, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP, RuleBuilder,
@@ -226,6 +226,13 @@ pub struct HubLimits {
     pub flows_per_second: u64,
     /// The burst of each of the two.
     pub flow_burst: u32,
+    /// Echo requests a second a TAP may send to any address but its gateway's: each wakes the
+    /// guest's egress worker.
+    pub echoes_per_second: u64,
+    /// Their burst.
+    pub echo_burst: u32,
+    /// Echo requests a second of all TAPs together, and their burst.
+    pub all_echoes_per_second: u32,
 }
 
 impl Default for HubLimits {
@@ -237,6 +244,9 @@ impl Default for HubLimits {
             error_burst: 20,
             flows_per_second: 500,
             flow_burst: 2_000,
+            echoes_per_second: 10,
+            echo_burst: 20,
+            all_echoes_per_second: 1_000,
         }
     }
 }
@@ -407,6 +417,10 @@ impl HubTables {
             table: hub.clone(),
             set: dynamic("solicitations", DataType::IfIndex, "iface_index"),
         });
+        tx.push(Command::AddSet {
+            table: hub.clone(),
+            set: dynamic("echoes", DataType::IfIndex, "iface_index"),
+        });
         for (name, key, text) in [
             ("new_tcp", DataType::IfIndex, "iface_index"),
             ("new_datagrams", DataType::IfIndex, "iface_index"),
@@ -466,7 +480,7 @@ impl HubTables {
                 });
             }
         }
-        let chains: [(&str, Option<ChainSpec>); 14] = [
+        let chains: [(&str, Option<ChainSpec>); 16] = [
             (
                 "bounds",
                 Some((ChainType::Filter, Hook::Prerouting, -460, false)),
@@ -484,13 +498,15 @@ impl HubTables {
                 Some((ChainType::Filter, Hook::Prerouting, -149, false)),
             ),
             (
-                "udp_source",
+                "local_source",
                 Some((ChainType::Nat, Hook::Input, 100, false)),
             ),
             (
                 "interception",
                 Some((ChainType::Nat, Hook::Prerouting, -100, false)),
             ),
+            ("guest_icmp", None),
+            ("guest_ping", None),
             ("direct", None),
             ("dns", None),
             ("inspected", None),
@@ -930,6 +946,15 @@ impl HubTables {
             self.rule(
                 "datagrams",
                 RuleBuilder::new()
+                    .l4proto_in(&[PROTO_ICMP, PROTO_ICMPV6], true)
+                    .verdict(Verdict::Jump("guest_icmp".into()))
+                    .build(),
+            ),
+        );
+        out.push(
+            self.rule(
+                "datagrams",
+                RuleBuilder::new()
                     .l4proto(PROTO_UDP, false)
                     .verdict(Verdict::Return)
                     .build(),
@@ -963,6 +988,39 @@ impl HubTables {
             "datagrams",
             RuleBuilder::new().verdict(Verdict::Drop).build(),
         ));
+        // guest_icmp: a guest's echo request goes to its egress worker. The gateway's ping goes on, and
+        // so does what else the hub answers: the rest is dropped where it would be forwarded.
+        for (family, link) in self.families() {
+            let to = |address| {
+                let destination = AddressSource::PacketDestination;
+                RuleBuilder::new().address_in(destination, family, &[host(address)], true)
+            };
+            let gateway = to(link.gateway).verdict(Verdict::Return);
+            out.push(self.rule("guest_icmp", gateway.build()));
+            let listener = to(listener(family)).verdict(Verdict::Drop);
+            out.push(self.rule("guest_icmp", listener.build()));
+            let v6 = family == Family::V6;
+            let request = RuleBuilder::new().icmp_types(v6, &[echo_request(v6)], true);
+            let ping = request.verdict(Verdict::Jump("guest_ping".into()));
+            out.push(self.rule("guest_icmp", ping.build()));
+        }
+        // guest_ping: the guest's own rate first, so that one above it takes nothing of what all have.
+        let guest = RuleBuilder::new().limit_over(
+            "echoes",
+            MetaKey::Iif,
+            limits.echoes_per_second,
+            limits.echo_burst,
+        );
+        out.push(self.rule("guest_ping", guest.verdict(Verdict::Drop).build()));
+        let all = limits.all_echoes_per_second;
+        let all = RuleBuilder::new().over(u64::from(all), all);
+        out.push(self.rule("guest_ping", all.verdict(Verdict::Drop).build()));
+        for set in ["intercept_dns", "intercept_inspected"] {
+            let delivered = local_delivery(RuleBuilder::new().mark_in(set, true));
+            out.push(self.rule("guest_ping", delivered.build()));
+        }
+        let unserved = RuleBuilder::new().verdict(Verdict::Drop);
+        out.push(self.rule("guest_ping", unserved.build()));
         // interception
         out.push(
             self.rule(
@@ -1041,9 +1099,9 @@ impl HubTables {
             out.push(self.rule("dns", dnat_listener_rule(family)));
             out.push(self.rule("dns", echo_rule(family, link.gateway)));
         }
-        // udp_source
+        // local_source
         for (family, _) in self.families() {
-            out.push(self.rule("udp_source", udp_source_rule(&t, family)));
+            out.push(self.rule("local_source", local_source_rule(&t, family)));
         }
         // input
         out.push(
@@ -1069,8 +1127,8 @@ impl HubTables {
                 "input",
                 RuleBuilder::new()
                     .iifname(&t, true)
-                    .l4proto(PROTO_UDP, true)
-                    .mark_is(LOCAL_UDP)
+                    .l4proto_in(&[PROTO_UDP, PROTO_ICMP, PROTO_ICMPV6], true)
+                    .mark_is(LOCAL_DELIVERY)
                     .verdict(Verdict::Accept)
                     .build(),
             ),
@@ -1147,18 +1205,7 @@ impl HubTables {
                 "forward",
                 RuleBuilder::new()
                     .iifname(&t, true)
-                    .l4proto_in(&[PROTO_TCP, PROTO_UDP], true)
                     .verdict(Verdict::Drop)
-                    .build(),
-            ),
-        );
-        out.push(
-            self.rule(
-                "forward",
-                RuleBuilder::new()
-                    .iifname(&t, true)
-                    .oifname(UPLINK_HUB, true)
-                    .verdict(Verdict::Accept)
                     .build(),
             ),
         );
@@ -1205,6 +1252,17 @@ impl HubTables {
                         true,
                     )
                     .mark_in("open", false)
+                    .verdict(Verdict::Drop)
+                    .build(),
+            ),
+        );
+        // The hub's own answer to an echo request it delivered: the worker sends the real one.
+        out.push(
+            self.rule(
+                "output",
+                RuleBuilder::new()
+                    .mark_is(LOCAL_DELIVERY)
+                    .l4proto_in(&[PROTO_ICMP, PROTO_ICMPV6], true)
                     .verdict(Verdict::Drop)
                     .build(),
             ),
@@ -1769,7 +1827,7 @@ fn tproxy_rule(family: Family, set: &str) -> Rule {
         Family::V4 => ("ip", NFPROTO_IPV4, LISTENER4.to_string()),
         Family::V6 => ("ip6", NFPROTO_IPV6, format!("[{LISTENER6}]")),
     };
-    RuleBuilder::new()
+    let redirected = RuleBuilder::new()
         .nfproto(family)
         .l4proto(PROTO_UDP, true)
         .mark_in(set, true)
@@ -1794,18 +1852,27 @@ fn tproxy_rule(family: Family, set: &str) -> Rule {
             family: nfproto,
             addr: Some(REG_1),
             port: Some(REG_2),
-        })
-        .word(format!("meta mark set {LOCAL_UDP:#010x}"))
+        });
+    local_delivery(redirected).build()
+}
+
+/// `rule` hands its packet to the hub's own stack.
+fn local_delivery(rule: RuleBuilder) -> RuleBuilder {
+    rule.word(format!("meta mark set {LOCAL_DELIVERY:#010x}"))
         .expr(Expr::Immediate {
             dreg: REG_1,
-            data: LOCAL_UDP.to_ne_bytes().to_vec(),
+            data: LOCAL_DELIVERY.to_ne_bytes().to_vec(),
         })
         .expr(Expr::MetaSet {
             key: MetaKey::Mark,
             sreg: REG_1,
         })
         .verdict(Verdict::Accept)
-        .build()
+}
+
+/// The type of an echo request, and its name.
+fn echo_request(v6: bool) -> (u8, &'static str) {
+    (if v6 { 128 } else { 8 }, "echo-request")
 }
 
 fn dnat_listener_rule(family: Family) -> Rule {
@@ -1848,7 +1915,6 @@ fn echo_rule(family: Family, gateway: IpAddr) -> Rule {
         Family::V4 => ("ip", NFPROTO_IPV4, LISTENER4.to_string(), false),
         Family::V6 => ("ip6", NFPROTO_IPV6, format!("[{LISTENER6}]"), true),
     };
-    let echo = if v6 { 128 } else { 8 };
     RuleBuilder::new()
         .address_in(
             AddressSource::PacketDestination,
@@ -1856,7 +1922,7 @@ fn echo_rule(family: Family, gateway: IpAddr) -> Rule {
             &[host(gateway)],
             true,
         )
-        .icmp_types(v6, &[(echo, "echo-request")], true)
+        .icmp_types(v6, &[echo_request(v6)], true)
         .word(format!("dnat {keyword} to {listener_text}"))
         .expr(Expr::Immediate {
             dreg: REG_1,
@@ -1872,16 +1938,18 @@ fn echo_rule(family: Family, gateway: IpAddr) -> Rule {
         .build()
 }
 
-fn udp_source_rule(taps: &str, family: Family) -> Rule {
-    let (keyword, nfproto, map) = match family {
-        Family::V4 => ("ip", NFPROTO_IPV4, "snat4"),
-        Family::V6 => ("ip6", NFPROTO_IPV6, "snat6"),
+/// What the hub's own stack takes of a guest comes from its generation's transit address, by which
+/// a reply finds the guest.
+fn local_source_rule(taps: &str, family: Family) -> Rule {
+    let (keyword, nfproto, map, icmp) = match family {
+        Family::V4 => ("ip", NFPROTO_IPV4, "snat4", PROTO_ICMP),
+        Family::V6 => ("ip6", NFPROTO_IPV6, "snat6", PROTO_ICMPV6),
     };
     RuleBuilder::new()
         .iifname(taps, true)
         .nfproto(family)
-        .l4proto(PROTO_UDP, true)
-        .mark_is(LOCAL_UDP)
+        .l4proto_in(&[PROTO_UDP, icmp], true)
+        .mark_is(LOCAL_DELIVERY)
         .word(format!("snat {keyword} to ct mark map @{map}"))
         .expr(Expr::Ct {
             key: CtKey::Mark,

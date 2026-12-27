@@ -1,5 +1,5 @@
-//! An egress worker: the process that carries the intercepted TCP and UDP of a bounded group of
-//! VM executions under each admission's policy.
+//! An egress worker: the process that carries the intercepted TCP and UDP and the pings of a
+//! bounded group of VM executions under each admission's policy.
 //!
 //! - Judgment ([`Judge`], [`read_denials`], [`Policy`]): node-wide address denials before any
 //!   protocol byte, then the admission's policy by what a flow proves: a DNS query name and its
@@ -11,7 +11,8 @@
 //! - The audit ([`AuditLog`], [`AuditRecord`]) and the denial log's bound ([`DenialLog`]).
 //! - Admissions, their forwards, their places among the worker's ([`WorkerPlaces`]) and usage
 //!   ([`Admission`]); the worker's side of the network channel ([`Worker`], [`channel`]).
-//! - The source ports of its UDP sessions ([`ports`]).
+//! - The source ports of its UDP sessions ([`ports`]), and its guests' pings ([`echo`],
+//!   [`icmp`]).
 //! - The export server's names and tables ([`export`]), ONC RPC ([`rpc`]), its programs
 //!   ([`nfs`]), the user-space EROFS reader of its images ([`erofs`]) and the reads inside them
 //!   ([`images`]).
@@ -24,6 +25,7 @@ mod audit;
 mod cache;
 pub mod channel;
 pub mod dns;
+pub mod echo;
 pub mod erofs;
 mod error;
 pub mod export;
@@ -31,6 +33,7 @@ pub mod exports;
 pub mod flow;
 pub mod http1;
 mod hub;
+pub mod icmp;
 pub mod images;
 mod inspected;
 mod judge;

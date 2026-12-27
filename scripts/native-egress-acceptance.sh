@@ -295,13 +295,12 @@ chmod 0700 "${secrets}"
 env -u AGENTRUN_CONFIG AGENTRUN_DATA_DIR="${mount_dir}/node" AGENTRUN_ARTIFACT_ROOT="${mount_dir}/artifacts" \
   scripts/doctor.sh > "${report_dir}/doctor.log" 2>&1 \
   || acc_die "scripts/doctor.sh failed: $(grep FAIL "${report_dir}/doctor.log" | tr '\n' ' ')"
-# What this host forwards for a guest is its ICMP (the workers carry its TCP and UDP from sockets
-# of their own), and a forwarded packet passes every forward chain of the host, another table's
-# among them. One that drops by policy stops it, so an echo step of that chain's family times out
-# on such a host whatever the node does: said in the summary, where the step is read.
-foreign_forward="$(sed -n 's/^WARN foreign-forward: //p' "${report_dir}/doctor.log" | head -1)"
-[[ -n "${foreign_forward}" ]] \
-  && acc_note "WARN this host does not carry a guest's forwarded packets of the family named: ${foreign_forward}"
+# The workers send a guest's pings from ping sockets, which only the groups in this range of the
+# host may open: an echo step times out on a host that leaves the workers' group out, whatever the
+# node does. Said in the summary, where the step is read.
+ping_groups="$(sed -n 's/^WARN net.ipv4.ping_group_range: //p' "${report_dir}/doctor.log" | head -1)"
+[[ -n "${ping_groups}" ]] \
+  && acc_note "WARN no guest's ping is answered on this host: net.ipv4.ping_group_range is ${ping_groups}"
 
 cp --reflink=auto "${rootfs}" "${mount_dir}/rootfs.ext4" && chmod 0444 "${mount_dir}/rootfs.ext4" \
   || acc_die "the template image could not be copied onto the scratch filesystem"

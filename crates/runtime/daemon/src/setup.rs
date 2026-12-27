@@ -172,6 +172,20 @@ pub const LIMITS: &[Limit] = &[
     },
 ];
 
+/// The groups whose processes may open a ping socket, as "first last". The kernel's own, "1 0", is
+/// none; an egress worker without one answers no guest's ping.
+pub const PING_GROUPS: &str = "net.ipv4.ping_group_range";
+
+/// Every group: what systemd sets on the hosts it configures.
+pub const EVERY_GROUP: (u64, u64) = (0, 2_147_483_647);
+
+/// The range of groups that a line of [`PING_GROUPS`] says, where it holds one.
+fn groups(text: &str) -> Option<(u64, u64)> {
+    let mut ends = text.split_whitespace().map(str::parse);
+    let (first, last) = (ends.next()?.ok()?, ends.next()?.ok()?);
+    (first <= last).then_some((first, last))
+}
+
 /// The neighbour entries the host keeps of its own, per family, beside the slot stock's.
 pub const HOST_NEIGHBOURS: u64 = 1_024;
 
@@ -216,6 +230,12 @@ pub fn limits(configuration: &NodeConfiguration) -> Vec<Limit> {
 /// What the host's settings lack of what `configuration` needs, a line for each: the node runs
 /// on it, and `--setup-host` sets it.
 pub fn unmet(configuration: &NodeConfiguration, host: &HostState) -> Vec<String> {
+    let pings = host.ping_groups.is_none().then(|| {
+        format!(
+            "{PING_GROUPS} names no group: no guest's ping is answered (agentrund --setup-host \
+             sets it)"
+        )
+    });
     limits(configuration)
         .into_iter()
         .filter_map(|limit| {
@@ -233,6 +253,7 @@ pub fn unmet(configuration: &NodeConfiguration, host: &HostState) -> Vec<String>
                 limit.key
             ))
         })
+        .chain(pings)
         .collect()
 }
 
@@ -241,6 +262,8 @@ pub fn unmet(configuration: &NodeConfiguration, host: &HostState) -> Vec<String>
 pub struct HostState {
     /// Each limit's value now; `None` where it cannot be read.
     pub sysctls: Vec<(&'static str, Option<u64>)>,
+    /// The groups that may open a ping socket; `None` where none may, or none can be read.
+    pub ping_groups: Option<(u64, u64)>,
     /// Whether networkd is installed.
     pub networkd: bool,
     /// Whether the host loads the modules files name at boot.
@@ -283,6 +306,7 @@ impl HostState {
         .map(|text| text.trim().to_owned());
         HostState {
             sysctls,
+            ping_groups: ping_groups(root),
             networkd,
             modules_load: under(root, Path::new("/etc/modules-load.d")).is_dir(),
             itlb_multihit,
@@ -299,6 +323,11 @@ impl HostState {
         }
         HostState::read(Path::new("/"))
     }
+}
+
+fn ping_groups(root: &Path) -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string(under(root, &sysctl_path(PING_GROUPS)));
+    groups(&text.ok()?)
 }
 
 /// The file of a sysctl under `/proc/sys`.
@@ -320,6 +349,8 @@ pub enum Change {
         /// Its value now; `None` where it could not be read.
         from: Option<u64>,
     },
+    /// Let every group open ping sockets, where none may.
+    OpenPings,
     /// Install a file (mode 0644).
     Install {
         /// Where.
@@ -343,6 +374,10 @@ impl fmt::Display for Change {
                 Some(from) => write!(f, "set {} from {from} to {}", limit.key, limit.wanted),
                 None => write!(f, "set {} to {}", limit.key, limit.wanted),
             },
+            Change::OpenPings => {
+                let (first, last) = EVERY_GROUP;
+                write!(f, "set {PING_GROUPS} to {first} {last}")
+            }
             Change::Install { path, .. } => write!(f, "install {}", path.display()),
             Change::Run { program, args } => write!(f, "run {program} {}", args.join(" ")),
         }
@@ -359,8 +394,9 @@ pub struct Plan {
 }
 
 /// The sysctl file for the next boot: each limit at what the host holds now where that is enough
-/// and at what the node needs where it is not, so a reboot never lowers one.
-pub fn sysctl_file(values: &[(&str, u64)]) -> String {
+/// and at what the node needs where it is not, so a reboot never lowers one. With them the groups
+/// that may open a ping socket.
+pub fn sysctl_file(values: &[(&str, u64)], (first, last): (u64, u64)) -> String {
     let mut text = String::from(
         "# Installed by agentrund --setup-host: the kernel limits the node needs. A limit is never\n\
          # lower than what the host held when it was installed.\n",
@@ -368,6 +404,7 @@ pub fn sysctl_file(values: &[(&str, u64)]) -> String {
     for (key, value) in values {
         text.push_str(&format!("{key} = {value}\n"));
     }
+    text.push_str(&format!("{PING_GROUPS} = {first} {last}\n"));
     text
 }
 
@@ -391,6 +428,12 @@ pub fn plan(configuration: &NodeConfiguration, host: &HostState) -> Plan {
             from => plan.changes.push(Change::Set { limit, from }),
         }
     }
+    match host.ping_groups {
+        Some((first, last)) => plan.kept.push(format!(
+            "{PING_GROUPS} is {first} {last}: the group of agentrun-net has to be in it"
+        )),
+        None => plan.changes.push(Change::OpenPings),
+    }
     let slots = configuration.admission.max_network_slots;
     if slots.saturating_mul(CONNTRACK_PER_SLOT) > CONNTRACK_MOST {
         plan.kept.push(format!(
@@ -401,7 +444,9 @@ pub fn plan(configuration: &NodeConfiguration, host: &HostState) -> Plan {
         path: PathBuf::from(path),
         content: content.to_owned(),
     };
-    plan.changes.push(install(SYSCTL_FILE, &sysctl_file(&file)));
+    let pings = host.ping_groups.unwrap_or(EVERY_GROUP);
+    plan.changes
+        .push(install(SYSCTL_FILE, &sysctl_file(&file, pings)));
     plan.changes
         .push(install(UBLK_MODPROBE_FILE, UBLK_MODPROBE));
     if host.modules_load {
@@ -474,6 +519,18 @@ pub fn apply(plan: &Plan, root: &Path) -> Result<Applied> {
                 }
                 std::fs::write(&path, format!("{wanted}\n"))
                     .map_err(|error| DaemonError::io(format!("set {key} in"), &path, error))?;
+            }
+            Change::OpenPings => {
+                if let Some((first, last)) = ping_groups(root) {
+                    let left = format!("{PING_GROUPS} is already {first} {last}");
+                    applied.left.push(left);
+                    continue;
+                }
+                let path = under(root, &sysctl_path(PING_GROUPS));
+                let (first, last) = EVERY_GROUP;
+                std::fs::write(&path, format!("{first} {last}\n")).map_err(|error| {
+                    DaemonError::io(format!("set {PING_GROUPS} in"), &path, error)
+                })?;
             }
             Change::Install { path, content } => install(&under(root, path), content)?,
             Change::Run { program, args } => {

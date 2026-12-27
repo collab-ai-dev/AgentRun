@@ -193,6 +193,8 @@ pub struct Servers {
 pub struct Admission {
     /// The listener addresses of the generation's port, one of each family.
     pub listeners: Vec<SocketAddr>,
+    /// The guest's TAP in the hub.
+    pub interface: String,
     /// The servers its guest reaches; an admission stated again may bring others.
     pub servers: std::sync::RwLock<Arc<Servers>>,
     /// Its usage baseline, where the admission carried counters.
@@ -293,6 +295,7 @@ impl Admission {
             .ok_or(AdmitRefusal::Address)?;
         Ok(Admission {
             listeners,
+            interface: admit.interface.clone(),
             servers: std::sync::RwLock::new(Arc::new(Servers {
                 forwards,
                 export_guests,

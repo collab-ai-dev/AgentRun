@@ -10,8 +10,8 @@
 ## Groups and versions
 
 An **egress worker** is a process, run as a transient systemd service under the network account, that
-owns the TCP and UDP flows of a bounded **group** of VM executions (`network.native.workers.max_executions`,
-50). ICMP stays on the kernel path. An ingress restart does not stop the workers.
+owns the TCP and UDP flows and the pings of a bounded **group** of VM executions
+(`network.native.workers.max_executions`, 50). An ingress restart does not stop the workers.
 
 - An execution key is (network epoch, sandbox ID, generation); an admission key or a policy transfer does
 not move an execution to another group.
@@ -196,6 +196,28 @@ need not know of one another. The last quarter of the blocks is for workers that
 goes on with the leases it has, looks again after 1 s, and counts it (`agentrun_egress_udp_port_shortages_total`); a session that
 no lease has room for is refused with `udp_ports`.
 
+### Pings
+
+A guest's echo requests come to its worker, and no ICMP of a guest is forwarded. The hub lets a guest send 10 a second
+past a burst of 20 ([enforcement.md](enforcement.md#the-hubs-packet-path)). The worker holds one raw socket a family on the
+guest's TAP, which takes echo requests alone, with the address the guest named: no other guest's packet wakes it.
+
+- Each pair of address and identifier is a **session**, of which a guest has 8 a family at once; it takes a flow place, ends
+  10 s after its last message, and is judged by its address as ICMP (`icmp`, `icmpv6`), with the deny set and the node's own
+  addresses before the policy, as a datagram is.
+
+- The session asks over a **ping socket** of the host with the admission's mark and the guest's hop limit. The kernel gives
+  that socket an identifier no other has and hands it the answers to its own requests alone. So the pings of two guests of one
+  snapshot, which agree in address and identifier, never meet, neither in the hub (their zones) nor on the host.
+
+- An answer goes to the guest as from the address it named, with the guest's identifier. So does an ICMP error a request met,
+  quoting the request as the guest sent it: a route trace works, but each hop shows the destination's address.
+
+- A ping socket needs the worker's group in the host's `net.ipv4.ping_group_range`
+  ([topology.md](topology.md#host-requirements)). Without it the worker says so once and answers no ping.
+
+### DNS over UDP
+
 **A DNS query over UDP is no session.** It takes no flow place and no leased port. At most 64 queries of a sandbox wait for an
 answer at once; one more is dropped, and the guest's resolver asks again. So a dead DNS server holds up no other flow.
 Answers leave by a reply socket in the hub for each server address that the guest names, of which the listener keeps 8.
@@ -301,8 +323,9 @@ A policy's `audit` is `none` (default), `metadata` or `full`.
 |---|---|---|
 | `decision` | `tcp`, `tls` | `decision`, `reason` of a refusal, `ip`, `port`, `name`, the SNI, `ech` where offered |
 | `decision` | `http` | The same, `method`, `path` without the query; at `full` the request's header names |
+| `decision` | `icmp` | `decision`, `reason` of a refusal, `ip`: one a session of pings |
 | `decision` | `dns` | `name`, `ip` of each answer address; a refused DNS server's `ip` and `port` |
-| `decision` | Any | `limited` with `reason` `sandbox_flows` or `worker_flows` where the flow got no place, `sandbox_udp_tuples`, `worker_udp_tuples` or `udp_ports` where a UDP session got no source port, `sandbox_dns_queries` where a query was dropped; as often as the denial log admits, since a guest repeats such a flow as fast as it sends |
+| `decision` | Any | `limited` with `reason` `sandbox_flows` or `worker_flows` where the flow got no place, `sandbox_udp_tuples`, `worker_udp_tuples` or `udp_ports` where a UDP session got no source port, `sandbox_dns_queries` where a query was dropped, `sandbox_echoes` where a ping found 8 sessions; as often as the denial log admits, since a guest repeats such a flow as fast as it sends |
 | `end` | `tcp`, `tls` | `bytes_up`, `bytes_down`, `duration` (ms), and `reason` where the relay broke: `reset`, `stalled` or `cut` |
 | `end` | `http` | `method`, `path`, `status` or `reason`, `duration` to the response head |
 
@@ -312,7 +335,7 @@ to `<network.audit.file>.<worker id>` (mode 0600), up to 1,024 records a write, 
 `network.audit.rotate_mib` (64). A record that finds the queue full is dropped and counted
 (`agentrun_egress_audit_records_total{outcome}`). A node with no audit file refuses a sandbox whose policy
 audits (`unsupported_combination`). Audit requires an inspected binding. A flow that is not audited reads one
-field and builds no record. ICMP, and exec, file and port operations through owner ingress, are not recorded,
+field and builds no record. Exec, file and port operations through owner ingress are not recorded,
 and nothing makes the file tamper-evident.
 
 ## Forwards

@@ -9,7 +9,7 @@ use agentrun_network_policy::{Cidr, Family};
 use crate::error::{InvalidSettingSnafu, Result};
 use crate::hub::{GUEST_MAC, GuestLink, LISTENER4, LISTENER6, UPLINK_HUB_MAC, UPLINK_ROOT_MAC};
 use crate::ipam::UplinkAddresses;
-use crate::marks::LOCAL_UDP;
+use crate::marks::LOCAL_DELIVERY;
 use crate::names::{HostNames, IfName, LOOPBACK, STEER, UPLINK_HUB};
 
 /// The table of the transparent listeners' local routes.
@@ -436,9 +436,9 @@ impl HubPlan {
     /// The transparent listeners' rule: a packet the hub marked for its listener is delivered
     /// locally; one for each family the profile carries, as `(v6, mark, table)`.
     pub fn tproxy_rules(&self) -> Vec<(bool, u32, u32)> {
-        let mut out = vec![(false, LOCAL_UDP, TPROXY_TABLE)];
+        let mut out = vec![(false, LOCAL_DELIVERY, TPROXY_TABLE)];
         if self.has_v6() {
-            out.push((true, LOCAL_UDP, TPROXY_TABLE));
+            out.push((true, LOCAL_DELIVERY, TPROXY_TABLE));
         }
         out
     }

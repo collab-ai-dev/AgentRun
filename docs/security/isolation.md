@@ -49,11 +49,11 @@ tenant code, and with them off the switcher's return stack buffer fill does noth
 
 **A guest cannot reach an address of its own node, whatever its policy allows.** Three rules hold it, none depending on the operator's deny file:
 
-1. An intercepted flow is proxied from the host namespace, and before it dials the proxy asks the kernel whether the node holds the destination and refuses if it does.
+1. TCP, UDP and pings are proxied from the host namespace, and before it dials the proxy asks the kernel whether the node holds the destination and refuses if it does.
 Behind the proxy's verdict the kernel drops what it sends to the ranges of rule 3.
 
-2. A guest's UDP or ICMP packet to a node address takes the input hook, where the policy table's `from_jail` chain drops it (but established or related state and IPv6
-neighbour discovery).
+2. The hub forwards no guest's UDP or ICMP. A packet that left it for a node address all the same would take the input hook, where the policy table's `from_jail` chain drops it
+(but established or related state and IPv6 neighbour discovery).
 
 3. The deny set always holds the unspecified, loopback and link-local ranges (the metadata address among them), and the private ranges unless the operator opens a part by name
 ([node/network/enforcement.md](../node/network/enforcement.md#the-deny-set)).

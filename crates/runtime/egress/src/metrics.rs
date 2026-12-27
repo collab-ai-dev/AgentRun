@@ -19,6 +19,7 @@ pub enum FlowKind {
     Tls,
     Opaque,
     Udp,
+    Icmp,
     Forward,
 }
 
@@ -39,6 +40,8 @@ pub enum FlowDecision {
     UdpPorts,
     /// A DNS query dropped past the ones of its sandbox that wait.
     SandboxDnsQueries,
+    /// An echo request dropped past the sandbox's own number of pings.
+    SandboxEchoes,
     /// A datagram dropped because its session's mailbox is full.
     Capacity,
 }

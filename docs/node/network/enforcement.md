@@ -105,18 +105,19 @@ the original direction from the TAP's elements; drop a packet whose mark is not 
 binding, a trusted TCP selector sets the direct-route bit before conntrack confirmation.
 
 4. `datagrams` (prerouting, -149): send admitted UDP to its generation's transparent listener, keeping
-the original destination; drop UDP mappings with the direct-route bit.
+the original destination; drop UDP mappings with the direct-route bit; hand an echo request within its rates to
+the hub's own stack (`guest_icmp`, `guest_ping`), where the generation's worker takes it.
 
 5. `interception` (dstnat): drop the first packet of a flow past its TAP's rate (below); send TCP without a pinned
 direct route to the generation's listener; translate pings of the gateway to the listener address.
 
-6. `input`: accept translated traffic and marked transparent UDP; `udp_source` (input, srcnat)
-translates UDP's source by generation, so identical guest tuples of two slots stay apart.
+6. `input`: accept translated traffic, and UDP and ICMP marked for the hub's own stack; `local_source` (input, srcnat)
+translates their source by generation, so identical guest tuples of two slots stay apart.
 
-7. `forward`: permit pinned trusted TCP toward the uplink; refuse other guest TCP and UDP; carry
-permitted control protocols and established replies. **No TAP can forward to another TAP.**
+7. `forward`: permit pinned trusted TCP toward the uplink and established replies; drop everything else a TAP
+sends. **No TAP can forward to another TAP.**
 
-8. `translate` (postrouting, srcnat): translate forwarded control and direct traffic by generation.
+8. `translate` (postrouting, srcnat): translate forwarded direct traffic by generation.
 
 **New flows.** All guests of a node share the hub's connection tracking table, and a full table drops the new flows of every
 one of them. A TAP opens at most `network.native.hub.flows_per_second` (500) TCP connections a second past a burst of
@@ -145,7 +146,7 @@ makes the entry again, and TCP connections not open yet or closed. Open connecti
 direct flows and entries of no zone stay. A trim that found nothing waits 20 s, each further one twice as long, to 5 min.
 A TCP connection not open yet, or closed, leaves the table after 30 s instead of the kernel's 60 to 120 s.
 
-The hub's table `inet` holds these base chains; `direct`, `dns` and `inspected` are regular chains jumped to. A second table, `netdev`, holds one
+The hub's table `inet` holds these base chains; `guest_icmp`, `guest_ping`, `direct`, `dns` and `inspected` are regular chains jumped to. A second table, `netdev`, holds one
 chain `egress` on the steer device (priority 0, accept).
 
 | Chain | Hook, priority | Policy |
@@ -155,7 +156,7 @@ chain `egress` on the steer device (priority 0, accept).
 | `generation` | prerouting, mangle (-150) | accept |
 | `datagrams` | prerouting, -149 | accept |
 | `interception` | prerouting (nat), dstnat (-100) | accept |
-| `udp_source` | input (nat), srcnat (100) | accept |
+| `local_source` | input (nat), srcnat (100) | accept |
 | `input` | input, filter (0) | **drop** |
 | `forward` | forward, filter (0) | **drop** |
 | `output` | output, filter (0) | accept |
@@ -167,13 +168,24 @@ chain `egress` on the steer device (priority 0, accept).
 to the generation's listener, so the worker judges every TCP flow of both profiles. `datagrams` sends the UDP of both sets to the transparent listener.
 Only a slot of `intercept_dns` may take the direct route: `generation` jumps `direct` for its TCP, and `toguest` drops a direct flow of any other slot.
 
-**ICMP.** `generation` admits TCP, UDP and the family's ICMP only. `forward` passes every ICMP and ICMPv6 type from a TAP to the uplink, with no type
-match; the policy table judges it by protocol and destination range alone. Type rules exist only off the forward path: the gateway's echo requests are
-translated to the listener, neighbour solicitations and advertisements are accepted from the hub's own link, and `output` limits each generation's ICMP
-errors.
+**ICMP.** `generation` admits TCP, UDP and the family's ICMP only, and **no ICMP of a guest is forwarded**. Of what a guest sends:
+
+- an echo request to the gateway is translated to the listener's address, and the hub answers it;
+
+- an echo request to any other address goes to the hub's own stack with the mark `0x200000`, where the raw socket that the
+  generation's worker holds on the TAP takes it with the address the guest named
+  ([egress-workers.md](egress-workers.md#pings)). A TAP may send 10 a second past a burst of 20, so that no guest keeps its
+  worker awake, and all TAPs together 1,000 a second; one past either is dropped. The hub's kernel would answer such a request
+  too: its answer takes the request's mark (`fwmark_reflect`), by which `output` drops it;
+
+- a router solicitation and neighbour discovery are the link's, and are accepted as below;
+
+- every other type is dropped: a guest's ICMP error, a timestamp or an address mask request has no use past the hub.
+
+`output` limits each generation's ICMP errors.
 
 **Transparent proxy routing** (in the hub's namespace): `ip rule add priority 100 fwmark 0x200000/0xffffffff lookup 100`, with
-`local 0.0.0.0/0 dev lo table 100` and `local ::/0 dev lo table 100`, so a packet `datagrams` marked for its listener is delivered locally.
+`local 0.0.0.0/0 dev lo table 100` and `local ::/0 dev lo table 100`, so a datagram marked for its listener, and an echo request, is delivered locally.
 
 A forwarded reply arrives on the uplink in the default zone; its reply tuple names the generation's unique
 transit address, so it finds its own connection. The hub translates it back and routes it to the steer
@@ -213,6 +225,8 @@ listener ports differ.
 
    - `fragments` (`type iface_index`), `errors` (`type mark`) and `solicitations` (`type iface_index`), each `size 65535; flags dynamic,timeout; timeout 60s`;
 
+   - `echoes` (`type iface_index`), as those three;
+
    - `new_tcp` and `new_datagrams` (`type iface_index`) and `refused` (`type ifname`), as those three;
 
    - `own_tcp` and `own_datagrams` (`type mark; size 65535; flags dynamic`), whose elements hold a rate of their own and stay until they are removed;
@@ -233,9 +247,9 @@ listener ports differ.
 | `slot` | filter prerouting | −450 | accept |
 | `generation` | filter prerouting | mangle | accept |
 | `datagrams` | filter prerouting | −149 | accept |
-| `udp_source` | nat input | srcnat | accept |
+| `local_source` | nat input | srcnat | accept |
 | `interception` | nat prerouting | dstnat | accept |
-| `direct`, `dns`, `inspected` | regular | — | — |
+| `guest_icmp`, `guest_ping`, `direct`, `dns`, `inspected` | regular | — | — |
 | `input` | filter input | filter | **drop** |
 | `forward` | filter forward | filter | **drop** |
 | `output` | filter output | filter | accept |
@@ -292,17 +306,31 @@ listener ports differ.
 
    1. `iifname != T return`
 
-   2. `meta l4proto != udp return`
+   2. `meta l4proto { icmp, ipv6-icmp } jump guest_icmp`
 
-   3. `DIRECT drop`
+   3. `meta l4proto != udp return`
 
-   4. For each family, in order:
+   4. `DIRECT drop`
+
+   5. For each family, in order:
 
       - `ip daddr L4 drop`;
 
       - for the set `intercept_dns`, then for `intercept_inspected`: `meta nfproto ipv4 meta l4proto udp meta mark @<set> tproxy ip to L4 : meta mark map @listen_port meta mark set 0x200000 accept`.
 
-   5. A final unconditional `drop`.
+   6. A final unconditional `drop`.
+
+- **guest_icmp,** per family: `ip daddr <gateway4> return`, `ip daddr L4 drop`, `icmp type echo-request jump guest_ping`; IPv6: the same with `ip6` and `icmpv6`.
+
+- **guest_ping**
+
+   1. `add @echoes { iif limit rate over 10/second burst 20 packets } drop`
+
+   2. `limit rate over 1000/second burst 1000 packets drop`
+
+   3. for the set `intercept_dns`, then for `intercept_inspected`: `meta mark @<set> meta mark set 0x200000 accept`
+
+   4. A final unconditional `drop`.
 
 - **interception**
 
@@ -326,7 +354,7 @@ listener ports differ.
 
    3. IPv6: the same with `ip6`, `icmpv6` and `[100::1]`.
 
-- **udp_source,** per family: `iifname T meta nfproto ipv4 meta l4proto udp meta mark 0x200000 snat ip to ct mark map @snat4` (and `@snat6`). The key is the conntrack mark, because the packet mark now holds `0x200000`.
+- **local_source,** per family: `iifname T meta nfproto ipv4 meta l4proto { udp, icmp } meta mark 0x200000 snat ip to ct mark map @snat4` (and `ipv6-icmp` with `@snat6`). The key is the conntrack mark, because the packet mark now holds `0x200000`.
 
 - **input**
 
@@ -334,7 +362,7 @@ listener ports differ.
 
    2. `ct state established,related accept`
 
-   3. `iifname T meta l4proto udp meta mark 0x200000 accept`
+   3. `iifname T meta l4proto { udp, icmp, ipv6-icmp } meta mark 0x200000 accept`
 
    4. `iifname "hup" icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept`
 
@@ -350,11 +378,9 @@ listener ports differ.
 
    3. `iifname T oifname "hup" meta l4proto tcp DIRECT accept`
 
-   4. `iifname T meta l4proto { tcp, udp } drop`
+   4. `iifname T drop`
 
-   5. `iifname T oifname "hup" accept`
-
-   6. `iifname "hup" oifname "steer0" ct state established,related accept`
+   5. `iifname "hup" oifname "steer0" ct state established,related accept`
 
 - **output**
 
@@ -364,9 +390,11 @@ listener ports differ.
 
    3. `meta mark & <range mask> == <range prefix> meta mark != @open drop`
 
-   4. `icmp type { destination-unreachable, time-exceeded, parameter-problem } add @errors { meta mark limit rate over 50/second burst 20 packets } drop`
+   4. `meta mark 0x200000 meta l4proto { icmp, ipv6-icmp } drop`
 
-   5. `icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } <same limit> drop`
+   5. `icmp type { destination-unreachable, time-exceeded, parameter-problem } add @errors { meta mark limit rate over 50/second burst 20 packets } drop`
+
+   6. `icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } <same limit> drop`
 
 - **translate**
 

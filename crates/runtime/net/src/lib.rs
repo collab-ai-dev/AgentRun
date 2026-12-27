@@ -64,8 +64,8 @@ pub use links::{
 };
 pub use marks::{
     ADMISSION_BIT, AdmissionMark, Claim, ClaimDecision, DIRECT_ROUTE, GENERATION_BASE,
-    GenerationMark, LOCAL_UDP, LedgerState, MarkLedger, MarkRange, NetworkEpoch, RESERVATION_BLOCK,
-    Take, Zone,
+    GenerationMark, LOCAL_DELIVERY, LedgerState, MarkLedger, MarkRange, NetworkEpoch,
+    RESERVATION_BLOCK, Take, Zone,
 };
 pub use metrics::{
     AdmissionOutcome, ConnectionTable, GroupState, IpamFamily, IpamSlot, IpamState, NET_METRICS,

@@ -14,7 +14,7 @@ fn a_zone_gives_its_generation_mark_and_port() {
         Some(Zone::new(1).unwrap().mark())
     );
     assert_eq!(GenerationMark::from_value(0x0010_0000), None);
-    assert_eq!(GenerationMark::from_value(LOCAL_UDP), None);
+    assert_eq!(GenerationMark::from_value(LOCAL_DELIVERY), None);
     assert_eq!(zone.mark().get() & ADMISSION_BIT, 0);
 }
 

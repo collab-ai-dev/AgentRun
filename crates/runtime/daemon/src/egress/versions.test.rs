@@ -16,7 +16,7 @@ use agentrun_node::egress::{
 use agentrun_node_config::NodeConfiguration;
 
 use super::{RETRY_AFTER, Versions, settings_of};
-use crate::testkit::node_file;
+use crate::testkit::{node_file, short_dir};
 
 /// A service manager whose every start and stop succeeds.
 struct Starts;
@@ -53,7 +53,8 @@ struct Setup {
 
 /// A node with a deny list, an allow list and an installed executable.
 fn setup() -> Setup {
-    let dir = tempfile::tempdir().unwrap();
+    // A worker's socket has a path of at most 104 bytes on macOS, whose own directory is long.
+    let dir = short_dir("ar-versions-");
     let mut configuration = NodeConfiguration::parse(&node_file(dir.path())).unwrap();
     configuration.node.system_dir = dir.path().join("system");
     let list = |name: &str, text: &str| {
