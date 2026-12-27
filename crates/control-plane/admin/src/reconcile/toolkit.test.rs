@@ -29,7 +29,7 @@ fn build(state: NodeToolkitBuildState) -> NodeToolkitBuild {
 fn a_ready_build_settles_ready() {
     let b = build(NodeToolkitBuildState::Ready);
     assert_eq!(
-        judge(Some(Ok(&b)), T0, T0, None),
+        judge(Some(Ok(&b)), T0, T0, None, None),
         Verdict::Ready {
             digest: "sha256:aa".to_owned(),
             size_bytes: 10,
@@ -44,7 +44,7 @@ fn a_ready_build_without_its_image_fails() {
     let mut b = build(NodeToolkitBuildState::Ready);
     b.digest = None;
     assert!(matches!(
-        judge(Some(Ok(&b)), T0, T0, None),
+        judge(Some(Ok(&b)), T0, T0, None, None),
         Verdict::Failed(_)
     ));
 }
@@ -52,26 +52,36 @@ fn a_ready_build_without_its_image_fails() {
 #[test]
 fn a_building_or_unreachable_node_waits() {
     let b = build(NodeToolkitBuildState::Building);
-    assert_eq!(judge(Some(Ok(&b)), T0, T0 + 600_000, None), Verdict::Wait);
     assert_eq!(
-        judge(Some(Err(&unanswered())), T0, T0 + 600_000, None),
+        judge(Some(Ok(&b)), T0, T0 + 600_000, None, None),
         Verdict::Wait
     );
+    assert_eq!(
+        judge(Some(Err(&unanswered())), T0, T0 + 600_000, None, None),
+        Verdict::Wait
+    );
+    // A minute past the build's deadline neither is waited for any more.
+    let ends_by = Some(T0 + 300_000);
+    for answer in [Ok(&b), Err(&unanswered())] {
+        let at = |now| judge(Some(answer), T0, now, ends_by, None);
+        assert_eq!(at(T0 + 360_000), Verdict::Wait);
+        assert!(matches!(at(T0 + 360_001), Verdict::Failed(_)));
+    }
 }
 
 #[test]
 fn no_result_fails_only_past_thirty_seconds() {
     let missing = refused(InternalErrorCode::NotFound, 404);
     assert_eq!(
-        judge(Some(Err(&missing)), T0, T0 + 30_000, None),
+        judge(Some(Err(&missing)), T0, T0 + 30_000, None, None),
         Verdict::Wait
     );
     assert!(matches!(
-        judge(Some(Err(&missing)), T0, T0 + 30_001, None),
+        judge(Some(Err(&missing)), T0, T0 + 30_001, None, None),
         Verdict::Failed(_)
     ));
     assert!(matches!(
-        judge(None, T0, T0 + 30_001, None),
+        judge(None, T0, T0 + 30_001, None, None),
         Verdict::Failed(_)
     ));
 }
@@ -80,20 +90,23 @@ fn no_result_fails_only_past_thirty_seconds() {
 fn a_build_the_worker_can_send_is_sent_until_its_deadline() {
     let missing = refused(InternalErrorCode::NotFound, 404);
     let deadline = Some(T0 + 300_000);
-    assert_eq!(judge(Some(Err(&missing)), T0, T0, deadline), Verdict::Send);
     assert_eq!(
-        judge(Some(Err(&missing)), T0, T0 + 299_999, deadline),
+        judge(Some(Err(&missing)), T0, T0, None, deadline),
+        Verdict::Send
+    );
+    assert_eq!(
+        judge(Some(Err(&missing)), T0, T0 + 299_999, None, deadline),
         Verdict::Send,
         "past the 30 s grace"
     );
     assert!(matches!(
-        judge(Some(Err(&missing)), T0, T0 + 300_000, deadline),
+        judge(Some(Err(&missing)), T0, T0 + 300_000, None, deadline),
         Verdict::Failed(_)
     ));
     // A node no longer admitted is sent nothing.
-    assert_eq!(judge(None, T0, T0, deadline), Verdict::Wait);
+    assert_eq!(judge(None, T0, T0, None, deadline), Verdict::Wait);
     assert!(matches!(
-        judge(None, T0, T0 + 30_001, deadline),
+        judge(None, T0, T0 + 30_001, None, deadline),
         Verdict::Failed(_)
     ));
 }

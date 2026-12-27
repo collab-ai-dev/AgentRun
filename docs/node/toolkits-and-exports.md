@@ -49,14 +49,18 @@ address that is dialled. An S3 prefix is listed and written as a tar stream, eac
 3. It starts `agentrund toolkit-build` with the bytes as they were fetched as standard input and no key, in a work
 directory it gives to the account `agentrun-build`. The child confines itself as a layer's encoder does
 ([artifacts/template-images.md](../artifacts/template-images.md#the-layer-encoder)), with a heap of 512 MiB, before it reads
-its input; then it unpacks the archive (the control process opens none) and filters the
-entries into one tar stream: it refuses an absolute path, a `..` component, a device node, a hard link to a
-name not written before it, a path two entries name, and an entry below a name that is no directory; it makes
-each unnamed parent 0755, clears setuid and setgid, writes the publication's owner, and stops at the bounds.
+its input; then it unpacks the archive (the control process opens none; a gzipped one is read to its last member) and
+filters the entries into one tar stream: it refuses an absolute path, a `..` component, a device node, a FIFO, a hard
+link to a name not written before it, a path two entries name, an entry below a name that is no directory, a name that
+is not UTF-8, longer than 4,095 bytes or with a component longer than 255, and an archive that stops without its end
+mark, for a cut one reads as a shorter one. It makes each unnamed parent 0755, which an entry after it may still name,
+clears setuid and setgid, writes the publication's owner, and stops at the bounds. The child is ended at the build's
+deadline. An attempt has a directory of its own, `<artifact_root>/toolkits/.builds/<operation>.<attempt>`; what a
+killed control process left of builds and fetches goes when the next one starts.
 
-4. `mkfs.erofs -b 4096 -T0 --mkfs-time -U <uuid> --quiet --tar=f -E noinline_data -L <label>` runs over the stream, where
-`<uuid>` is the UUIDv5 of the operation's UUID bytes in the OID namespace, so a build again makes the same bytes, and the
-label names the recipe (the superblock has no field for it). The image's profile is then checked: block size 4,096, no
+4. The child writes the EROFS image of the stream itself: blocks of 4,096 bytes, no inline data, all times of the image
+0, and as its UUID the UUIDv5 of the operation's UUID bytes in the OID namespace, so a build again makes the same bytes;
+the label names the recipe (the superblock has no field for it). The image's profile is then checked: block size 4,096, no
 inline data, no extra devices, which is the plain layout the export server's user-space reader handles. A child that
 exits non-zero fails the build whatever the image is.
 
@@ -66,7 +70,8 @@ keeps it. The result goes after an hour, long before the object is old enough fo
 6. The settlement worker reads the result from the node and settles the toolkit `ready` or `failed`. A node that
 keeps no result of a build whose sealed source the worker opens is sent the build again, as recorded and with the
 source opened, until the build's deadline; otherwise a node that keeps no result 30 s past the start fails the
-build, and a build past its deadline fails with its operation.
+build. A build that its node still runs 60 s past the deadline, or a node that answers nothing by then, fails too, and
+the tenant may publish again.
 
 ## Distribution
 
@@ -83,7 +88,8 @@ serves an image. The origin is read at the physical copy the build stored, `obje
 copy with the toolkit, and the push, each mount of a start and each export carry it to the node. Images live under `<artifact_root>/toolkits`, one whole copy per digest. A fetch that fails removes
 its partial file and fails each start that waited for it, retryable where the origin's failure is. The node keeps an
 image while a local sandbox or checkpoint names it, while a build reports it, and while the push names it; every
-10 minutes it removes any other image older than an hour.
+10 minutes it removes any other image older than an hour. A hold makes the image as new as now, so one that a start has
+just found is still there when the start's row names it.
 
 ## Toolkit mounts at a start
 

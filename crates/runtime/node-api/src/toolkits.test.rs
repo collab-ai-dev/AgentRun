@@ -118,3 +118,40 @@ fn a_failed_build_says_why_and_a_late_or_third_one_is_not_started() {
     wait_ended(&builds, first);
     wait_ended(&builds, second);
 }
+
+/// A tenant's archive makes the error's text, of any length and in any script.
+#[test]
+fn an_error_is_cut_between_two_characters() {
+    let text = format!("{}\u{4f60}\u{597d}", "a".repeat(4_095));
+    let builds = ToolkitBuilds::new(Arc::new(Scripted {
+        answer: Mutex::new(Some(Err(text))),
+        built: Mutex::new(Vec::new()),
+    }));
+    let operation = Uuid::now_v7();
+    builds.start(request(operation, now_ms() + 60_000)).unwrap();
+    let ended = wait_ended(&builds, operation);
+    assert_eq!(ended.state, internal::NodeToolkitBuildState::Failed);
+    assert_eq!(ended.error, Some("a".repeat(4_095)));
+}
+
+#[test]
+fn a_build_whose_thread_stops_has_failed_and_gives_its_place_back() {
+    struct Stops;
+    impl ToolkitBuilder for Stops {
+        fn build(
+            &self,
+            _request: &internal::NodeToolkitBuildRequest,
+            _deadline: Instant,
+        ) -> Result<BuiltToolkit, String> {
+            panic!("a defect of the builder")
+        }
+    }
+    let builds = ToolkitBuilds::new(Arc::new(Stops));
+    for _ in 0..=AT_ONCE {
+        let operation = Uuid::now_v7();
+        builds.start(request(operation, now_ms() + 60_000)).unwrap();
+        let ended = wait_ended(&builds, operation);
+        assert_eq!(ended.state, internal::NodeToolkitBuildState::Failed);
+        assert!(ended.error.unwrap().contains("thread stopped"));
+    }
+}

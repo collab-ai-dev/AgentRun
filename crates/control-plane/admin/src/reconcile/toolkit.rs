@@ -1,6 +1,6 @@
 //! A toolkit build's pass: read the build's result from the node its plan names and settle the
 //! toolkit `ready` or `failed`. A build still running, or a node that does not answer, waits for
-//! the next pass.
+//! the next pass, until a minute past the build's deadline.
 //!
 //! A node that keeps no result of the build (its first send failed, or never left its API
 //! server) is sent the build again where the plan keeps the build's sealed source and this
@@ -26,6 +26,10 @@ use crate::store::StoreApi;
 /// How long past the start a node may keep no result of a build the worker cannot send.
 pub const NO_RESULT_GRACE_MS: i64 = 30_000;
 
+/// How long past the build's deadline its node may still build, or answer nothing: a build that
+/// ended just in time settles as it ended.
+pub const OVERDUE_GRACE_MS: i64 = 60_000;
+
 /// What the node's answer means for the build.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -45,13 +49,22 @@ pub enum Verdict {
 }
 
 /// Judges the node's answer at `now_ms` for an operation created at `created_at_ms`.
-/// `resend_until` is the build's deadline where the worker can send the build again.
+/// `ends_by` is the build's deadline, where its plan names one, and `resend_until` the same where
+/// the worker can send the build again.
 pub fn judge(
     answer: Option<std::result::Result<&NodeToolkitBuild, &CallError>>,
     created_at_ms: i64,
     now_ms: i64,
+    ends_by: Option<i64>,
     resend_until: Option<i64>,
 ) -> Verdict {
+    let unended = || {
+        if ends_by.is_some_and(|at| now_ms.saturating_sub(at) > OVERDUE_GRACE_MS) {
+            Verdict::Failed("the build did not end before its deadline".to_owned())
+        } else {
+            Verdict::Wait
+        }
+    };
     let past_grace = now_ms.saturating_sub(created_at_ms) > NO_RESULT_GRACE_MS;
     let lost = || {
         if past_grace {
@@ -69,7 +82,7 @@ pub fn judge(
         // The plan's node is no longer admitted: nothing will answer, and nothing is sent to it.
         None => lost(),
         Some(Ok(build)) => match build.state {
-            NodeToolkitBuildState::Building => Verdict::Wait,
+            NodeToolkitBuildState::Building => unended(),
             NodeToolkitBuildState::Failed => Verdict::Failed(
                 build
                     .error
@@ -92,8 +105,14 @@ pub fn judge(
             }
         },
         Some(Err(error)) if error.is(InternalErrorCode::NotFound) => no_result(),
-        Some(Err(_)) => Verdict::Wait,
+        Some(Err(_)) => unended(),
     }
+}
+
+/// The deadline of the build the plan keeps.
+fn deadline_of(view: &InternalOperationView) -> Option<i64> {
+    let plan = view.coordinator_plan.as_ref()?.toolkit_build.as_ref()?;
+    i64::try_from(plan.request.deadline_ms).ok()
 }
 
 /// The build a worker holding `ctx`'s keys can send again: the plan keeps it with a sealed
@@ -141,7 +160,7 @@ async fn send<P: Ports>(
         "a toolkit build the node keeps no result of is sent again"
     );
     Ok(match ctx.nodes.send_toolkit_build(target, &request).await {
-        Ok(build) => judge(Some(Ok(&build)), created_at_ms, ctx.now_ms(), None),
+        Ok(build) => judge(Some(Ok(&build)), created_at_ms, ctx.now_ms(), None, None),
         Err(error) if error.is_final() || error.is(InternalErrorCode::UnsupportedCombination) => {
             Verdict::Failed(error.to_string())
         }
@@ -173,11 +192,13 @@ pub async fn pass<P: Ports>(
         Some(target) => Some(ctx.nodes.toolkit_build(target, view.operation_id).await),
         None => None,
     };
+    let ends_by = deadline_of(&view);
     let mut verdict = judge(
         answer.as_ref().map(|a| a.as_ref()),
         view.created_at,
         ctx.now_ms(),
-        kept.map(|k| i64::try_from(k.request.deadline_ms).unwrap_or(i64::MAX)),
+        ends_by,
+        kept.and(ends_by),
     );
     if verdict == Verdict::Send {
         verdict = match (kept, &target) {

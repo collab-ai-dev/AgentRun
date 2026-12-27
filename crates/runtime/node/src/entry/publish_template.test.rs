@@ -52,6 +52,7 @@ impl PublishTools for Tools {
         plan: &LayerPlan,
         out: &Path,
         direct_out: &Path,
+        _: std::time::Instant,
     ) -> Result<LayerReport, BoxError> {
         // The pinned chain and its base stay readable whatever the sandbox does next.
         assert!(
@@ -588,6 +589,7 @@ impl PublishTools for RealTools {
         plan: &LayerPlan,
         out: &Path,
         direct_out: &Path,
+        _: std::time::Instant,
     ) -> Result<LayerReport, BoxError> {
         use agentrun_image_builder::erofs::FileSource;
         let head = plan.disk.head.as_deref().unwrap();
@@ -772,8 +774,9 @@ impl PublishTools for NoDiskBuilder {
         plan: &LayerPlan,
         out: &Path,
         direct_out: &Path,
+        deadline: std::time::Instant,
     ) -> Result<LayerReport, BoxError> {
-        self.0.encode_layer(plan, out, direct_out)
+        self.0.encode_layer(plan, out, direct_out, deadline)
     }
 
     fn build_disk(

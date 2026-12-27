@@ -450,6 +450,7 @@ impl<D: Driver + 'static> Engine<D> {
             .node()
             .read(|view| Ok((view.operator_drain()?, view.condemnations()?)))
             .context(StoreSnafu)?;
+        crate::entry::toolkits::sweep_unfinished(&settings.toolkits_dir());
         let reads = Arc::new(crate::engine::OriginReads::default());
         reads.distrust(crate::entry::condemn::untrusted_of(&condemnations));
         let remote = Arc::new(crate::engine::AdmittedReads {

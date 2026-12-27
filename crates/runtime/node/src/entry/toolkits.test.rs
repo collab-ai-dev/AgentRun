@@ -7,7 +7,7 @@ use agentrun_identity::TenantId;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
-use super::{ToolkitImageRef, held_images, hold_image};
+use super::{BUILDS, ToolkitImageRef, flights, held_images, hold_image, sweep_unfinished};
 use crate::subsystems::{RemoteFile, RemoteStore};
 
 /// An origin of one object, which counts its fetches and may serve other bytes.
@@ -200,4 +200,55 @@ fn bytes_that_are_not_the_digest_are_never_kept() {
         copy: None,
     };
     assert!(hold_image(&origin, dir.path(), &bad, u64::MAX).is_err());
+}
+
+/// An eviction goes by the file's time: it would take an image that a start found a moment ago
+/// and that no row names yet.
+#[test]
+fn a_hold_records_the_use_of_an_image_and_keeps_nothing_of_the_flight() {
+    use std::time::{Duration, SystemTime};
+    let dir = tempfile::tempdir().unwrap();
+    let origin = Origin {
+        bytes: vec![7u8; 4096],
+        fetches: Mutex::new(0),
+    };
+    let image = image_of(&origin.bytes);
+    let path = hold_image(&origin, dir.path(), &image, u64::MAX).unwrap();
+    let at = |ago: u64| SystemTime::now() - Duration::from_secs(ago);
+    let set = |time: SystemTime| {
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        std::fs::metadata(&path).unwrap().modified().unwrap()
+    };
+    let used = || std::fs::metadata(&path).unwrap().modified().unwrap();
+    // A use of a minute ago stands: a busy image is not written at each start.
+    let recent = set(at(60));
+    hold_image(&origin, dir.path(), &image, u64::MAX).unwrap();
+    assert_eq!(used(), recent);
+    set(at(7_200));
+    hold_image(&origin, dir.path(), &image, u64::MAX).unwrap();
+    assert!(used() > at(60));
+    assert_eq!(*origin.fetches.lock(), 1);
+    assert!(!flights().lock().contains_key(&path));
+}
+
+#[test]
+fn a_start_of_the_node_removes_what_was_not_finished_and_no_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let origin = Origin {
+        bytes: vec![7u8; 64],
+        fetches: Mutex::new(0),
+    };
+    let image = image_of(&origin.bytes);
+    hold_image(&origin, dir.path(), &image, u64::MAX).unwrap();
+    for left in [format!("{BUILDS}/op.1/tree"), ".fetch-ab".to_owned()] {
+        std::fs::create_dir_all(dir.path().join(&left)).unwrap();
+        std::fs::write(dir.path().join(&left).join("image"), b"part").unwrap();
+    }
+    sweep_unfinished(dir.path());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(held_images(dir.path()), vec![image]);
+    sweep_unfinished(&dir.path().join("none"));
 }

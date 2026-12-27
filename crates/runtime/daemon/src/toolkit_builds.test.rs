@@ -130,8 +130,12 @@ fn request(url: &str) -> internal::NodeToolkitBuildRequest {
 /// child does, it spills into `--work` and makes no directory: a work directory that does not
 /// exist fails it.
 fn child(dir: &Path) -> ChildCommand {
+    child_at(fake_child(dir))
+}
+
+fn child_at(program: PathBuf) -> ChildCommand {
     ChildCommand {
-        program: fake_child(dir),
+        program,
         confinement: Confinement {
             held: None,
             heap_mib: 512,
@@ -411,4 +415,71 @@ fn an_image_that_is_not_a_file_of_its_own_is_not_opened() {
     std::fs::remove_file(&secret).unwrap();
     child.take(&image).unwrap();
     assert!(child.take(dir.path()).is_err(), "a directory");
+}
+
+/// The daemon's variables hold its keys, and a child that never ends would hold a build's place.
+#[test]
+fn a_child_has_no_variable_of_this_process_and_ends_at_its_deadline() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let script = |text: &str| {
+        let path = dir.path().join("agentrund");
+        std::fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        child_at(path)
+    };
+    let soon = || Instant::now() + Duration::from_secs(30);
+    let nothing = |command: &mut Command| {
+        command.stdin(Stdio::null());
+    };
+    assert!(std::env::var_os("HOME").is_some());
+    let said = script(r#"echo "[$HOME] $1""#)
+        .run("toolkit-build", nothing, soon())
+        .unwrap();
+    assert_eq!(said.trim(), "[] toolkit-build");
+    // More than a pipe holds, on both of them.
+    let loud = "i=0; while [ $i -lt 3000 ]; do echo 0123456789012345678901234567890123456789; \
+                echo 0123456789012345678901234567890123456789 >&2; i=$((i+1)); done";
+    let said = script(loud).run("toolkit-build", nothing, soon()).unwrap();
+    assert_eq!(said.len() as u64, SAID_BYTES);
+    // The child's own child holds the pipes as well.
+    let started = Instant::now();
+    let late = script("sleep 60; echo done")
+        .run(
+            "toolkit-build",
+            nothing,
+            Instant::now() + Duration::from_millis(300),
+        )
+        .unwrap_err();
+    assert!(late.contains("past its deadline"), "{late}");
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn a_presigned_url_is_asked_with_its_query_and_without_its_fragment() {
+    let (send, asked) = std::sync::mpsc::channel();
+    let base = serve(move |target| {
+        send.send(target.to_owned()).unwrap();
+        b"the bytes".to_vec()
+    });
+    let anywhere = HttpSourceFetch {
+        reachable: AddressFilter::new(|_| true),
+    };
+    let client = anywhere.client().unwrap();
+    let url = format!("{base}/kit.tar?X-Amz-Signature=ab%2Fcd&x=1#part");
+    let mut into = Vec::new();
+    get(
+        &client,
+        None,
+        &https_target(&url),
+        Instant::now() + Duration::from_secs(10),
+    )
+    .unwrap()
+    .read_to_end(&mut into)
+    .unwrap();
+    assert_eq!(into, b"the bytes");
+    assert_eq!(
+        asked.recv().unwrap(),
+        "/kit.tar?X-Amz-Signature=ab%2Fcd&x=1"
+    );
 }

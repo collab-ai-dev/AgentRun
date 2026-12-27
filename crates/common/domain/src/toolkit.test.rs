@@ -61,10 +61,31 @@ fn a_source_is_read_from_one_host_over_tls_or_not_at_all() {
         ("s3://kits/a.tar", Some("https://user@s3.example")),
         ("s3://kits/a.tar", Some("https://s3.example/kits")),
         ("s3://kits/a.tar", Some("https://s3.example?x=1")),
+        ("s3://kits/a?b.tar", Some("https://s3.example")),
+        ("s3://kits/a.tar#b", Some("https://s3.example")),
         ("ftp://tools.example/kit.tar", None),
         ("tools.example/kit.tar", None),
     ] {
         let refused = host(url, endpoint).unwrap_err();
         assert!(refused.contains("toolkit source"), "{url}: {refused}");
+    }
+}
+
+#[test]
+fn an_export_s_name_is_one_plain_directory() {
+    for name in [".skills", "a.b", "-a", "...", "_", &"x".repeat(64)] {
+        assert!(check_export_name(name).is_ok(), "{name}");
+    }
+    for name in [
+        "",
+        ".",
+        "..",
+        "a/b",
+        "a b",
+        "\u{e9}",
+        "a\0",
+        &"x".repeat(65),
+    ] {
+        assert!(check_export_name(name).is_err(), "{name:?}");
     }
 }

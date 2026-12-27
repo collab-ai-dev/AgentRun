@@ -121,12 +121,10 @@ impl ToolkitStart {
                 )));
             }
             digest_hex(&export.digest)?;
-            if export.name.is_empty()
-                || export.name.contains('/')
-                || export.name.starts_with('.')
-                || self.exports[..at].iter().any(|e| e.name == export.name)
-            {
-                return Err(invalid(format!("an export name `{}`", export.name)));
+            agentrun_domain::check_export_name(&export.name)
+                .map_err(|error| invalid(error.to_string()))?;
+            if self.exports[..at].iter().any(|e| e.name == export.name) {
+                return Err(invalid(format!("two exports named `{}`", export.name)));
             }
         }
         paths.extend(self.export_path.as_deref());
@@ -318,7 +316,74 @@ impl ToolkitImageRef {
     }
 }
 
-/// The one fetch of each image path in flight.
+/// The directory, in the one of the images, that holds the builds in progress.
+pub const BUILDS: &str = ".builds";
+/// What the name of a fetch in progress starts with.
+const FETCH: &str = ".fetch-";
+
+/// Removes what builds and fetches of an earlier process left in `dir`. None of this process may
+/// have begun.
+pub(crate) fn sweep_unfinished(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name != BUILDS && !name.starts_with(FETCH) {
+            continue;
+        }
+        if let Err(error) = std::fs::remove_dir_all(entry.path()) {
+            tracing::warn!(path = %entry.path().display(), %error, "an unfinished toolkit image stays");
+        }
+    }
+}
+
+/// How old the last use on record of a held image grows before a hold records another. An
+/// eviction spares an image used in the last hour, so one that a start just found is still there
+/// when the start's row names it.
+const USE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Records that the image at `path`, whose file is `meta`, is used now.
+fn record_use(path: &Path, meta: &std::fs::Metadata) {
+    let now = std::time::SystemTime::now();
+    let is_recent = (meta.modified().ok())
+        .and_then(|at| now.duration_since(at).ok())
+        .is_none_or(|age| age < USE_EVERY);
+    if is_recent {
+        return;
+    }
+    if let Err(error) = std::fs::File::open(path).and_then(|file| file.set_modified(now)) {
+        tracing::warn!(path = %path.display(), %error, "a toolkit image's use is not recorded");
+    }
+}
+
+/// The one hold of an image path at a time; what is kept of it goes with its last holder.
+struct Flight {
+    path: PathBuf,
+    one: Arc<Mutex<()>>,
+}
+
+impl Flight {
+    fn of(path: &Path) -> Self {
+        let one = Arc::clone(flights().lock().entry(path.to_owned()).or_default());
+        Flight {
+            path: path.to_owned(),
+            one,
+        }
+    }
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        let mut flights = flights().lock();
+        // The map's own and this one: nobody else waits for it, and none comes under the lock.
+        if Arc::strong_count(&self.one) <= 2 {
+            flights.remove(&self.path);
+        }
+    }
+}
+
 fn flights() -> &'static Mutex<AHashMap<PathBuf, Arc<Mutex<()>>>> {
     static FLIGHTS: OnceLock<Mutex<AHashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
     FLIGHTS.get_or_init(|| Mutex::new(AHashMap::new()))
@@ -381,14 +446,18 @@ pub fn hold_image(
     deadline_unix_ms: u64,
 ) -> Result<PathBuf> {
     let path = toolkit_path(dir, &image.digest)?;
-    let flight = Arc::clone(flights().lock().entry(path.clone()).or_default());
-    let _one = flight.lock();
-    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() == image.size_bytes) {
+    let flight = Flight::of(&path);
+    let _one = flight.one.lock();
+    if let Some(meta) = std::fs::metadata(&path)
+        .ok()
+        .filter(|meta| meta.len() == image.size_bytes)
+    {
+        record_use(&path, &meta);
         return Ok(path);
     }
     let name = image.fetch_name()?;
     std::fs::create_dir_all(dir).map_err(io("create the toolkits directory", dir))?;
-    let staging = dir.join(format!(".fetch-{}", digest_hex(&image.digest)?));
+    let staging = dir.join(format!("{FETCH}{}", digest_hex(&image.digest)?));
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).map_err(io("create a toolkit fetch", &staging))?;
     let outcome = (|| {

@@ -47,6 +47,8 @@ pub(crate) struct PaxReader<R> {
     through: u64,
     /// The stream's last entry was met, or something no entry begins with: the rest goes through.
     is_over: bool,
+    /// Zeros stood where an entry's header should: the mark of an archive's end.
+    is_marked: bool,
     attributes: Attributes,
     /// What the records before the next entry say of it.
     next: Option<Next>,
@@ -116,9 +118,16 @@ impl<R: Read> PaxReader<R> {
             at: 0,
             through: 0,
             is_over: false,
+            is_marked: false,
             attributes,
             next: None,
         }
+    }
+
+    /// Whether the archive's end was met, and not only the end of the bytes: a stream that was
+    /// cut between two entries reads as a shorter archive.
+    pub(crate) fn met_its_end(&self) -> bool {
+        self.is_marked
     }
 
     pub(crate) fn into_inner(self) -> R {
@@ -142,6 +151,7 @@ impl<R: Read> PaxReader<R> {
         let read = self.block()?;
         if read < BLOCK || self.out.iter().all(|&byte| byte == 0) {
             self.is_over = true;
+            self.is_marked = read == BLOCK;
             return Ok(());
         }
         let header = Header::from_byte_slice(&self.out).clone();

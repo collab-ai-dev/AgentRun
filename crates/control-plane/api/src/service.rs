@@ -2534,6 +2534,8 @@ impl ApiService {
         key: &IdempotencyKey,
     ) -> Result<public::SandboxExports> {
         let _ = key;
+        agentrun_domain::check_export_name(&request.r#as)
+            .map_err(|error| ApiError::refused(PublicCode::InvalidRequest, error.to_string()))?;
         digest_of(DigestRoute::SandboxesExports, &request)?;
         let toolkits = self.create.catalog().toolkits();
         let held = toolkits.with(caller.tenant, &[&request.toolkit]).await?;

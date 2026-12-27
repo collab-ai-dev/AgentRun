@@ -49,29 +49,14 @@ pub struct ExportRequest {
     pub budget: Duration,
 }
 
-/// Whether `name` is one plain directory name.
-fn check_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name.len() > 255
-        || name.contains('/')
-        || name.contains('\0')
-        || name == "."
-        || name == ".."
-    {
-        return Err(EngineError::invalid(format!(
-            "an export name `{name}` is not one directory name"
-        )));
-    }
-    Ok(())
-}
-
 impl<D: Driver + 'static> Engine<D> {
     /// Adds the export `request` names to the running sandbox `sandbox`; answers its export
     /// path and every export.
     pub fn export(&self, sandbox: SandboxId, request: ExportRequest) -> Result<ExportsView> {
         let core = &self.core;
         core.check_alive()?;
-        check_name(&request.name)?;
+        agentrun_domain::check_export_name(&request.name)
+            .map_err(|error| EngineError::invalid(error.to_string()))?;
         let _lock = core.lock(sandbox, crate::engine::Access::Mutate)?;
         let entry = live_row(core, sandbox)?;
         if entry.record.tenant_id != request.tenant {

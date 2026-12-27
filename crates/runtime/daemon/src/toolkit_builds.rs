@@ -197,7 +197,89 @@ pub struct ChildCommand {
     pub confinement: Confinement,
 }
 
+/// The most a child's standard output or error is read of.
+const SAID_BYTES: u64 = 64 << 10;
+
+/// How often a child that closed its output is asked whether it ended.
+const ASK_EVERY: Duration = Duration::from_millis(5);
+
+/// The first [`SAID_BYTES`] of `pipe`, read to its end: a child never waits for a reader.
+fn said(pipe: Option<impl Read>) -> Vec<u8> {
+    let mut text = Vec::new();
+    if let Some(mut pipe) = pipe {
+        let _ = pipe.by_ref().take(SAID_BYTES).read_to_end(&mut text);
+        let _ = io::copy(&mut pipe, &mut io::sink());
+    }
+    text
+}
+
+/// Ends the child and whatever it started: it leads a process group of its own.
+fn end(child: &mut std::process::Child) {
+    use rustix::process::{Pid, Signal, kill_process_group};
+    if let Some(group) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
+        let _ = kill_process_group(group, Signal::KILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 impl ChildCommand {
+    /// Runs the subcommand `word` with what `ask` adds to it; answers what the child printed. It
+    /// holds nothing of this process's environment, and past `deadline` it is ended.
+    pub fn run(
+        &self,
+        word: &str,
+        ask: impl FnOnce(&mut Command),
+        deadline: Instant,
+    ) -> Result<String, String> {
+        use std::os::unix::process::CommandExt as _;
+        let mut command = Command::new(&self.program);
+        command.env_clear().process_group(0).arg(word);
+        ask(&mut command);
+        let mut child = command
+            .args(self.confinement.words())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("the {word} child did not start: {error}"))?;
+        let (output, errors) = (child.stdout.take(), child.stderr.take());
+        let (open, closed) = std::sync::mpsc::channel::<()>();
+        let (status, output, errors) = std::thread::scope(|scope| {
+            let both = open.clone();
+            let output = scope.spawn(move || {
+                let _open = both;
+                said(output)
+            });
+            let errors = scope.spawn(move || {
+                let _open = open;
+                said(errors)
+            });
+            // Nothing is sent: both pipes close as the child ends.
+            let _ = closed.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Some(status),
+                    Ok(None) if Instant::now() < deadline => std::thread::sleep(ASK_EVERY),
+                    _ => {
+                        end(&mut child);
+                        break None;
+                    }
+                }
+            };
+            (status, output.join(), errors.join())
+        });
+        let Some(status) = status else {
+            return Err(format!("the {word} child ran past its deadline"));
+        };
+        if !status.success() {
+            let errors = errors.unwrap_or_default();
+            let errors = String::from_utf8_lossy(&errors);
+            let last = errors.lines().last().unwrap_or_default();
+            return Err(format!("the {word} child failed ({status}): {last}"));
+        }
+        Ok(String::from_utf8_lossy(&output.unwrap_or_default()).into_owned())
+    }
+
     /// Gives `path` to the account the child runs as, so that the child can make files in it.
     fn give(&self, path: &Path) -> Result<(), String> {
         let Some(held) = &self.confinement.held else {
@@ -303,33 +385,22 @@ impl DaemonToolkitBuilder {
         source: std::fs::File,
         form: &SourceForm,
         work: &Path,
+        deadline: Instant,
     ) -> Result<ChildReport, String> {
-        let output = Command::new(&self.child.program)
-            .current_dir(work)
-            .arg("toolkit-build")
-            .arg("--operation")
-            .arg(request.operation_id.to_string())
-            .args(["--out", IMAGE, "--work", SPILL])
-            .args(form.words())
-            .arg("--owner")
-            .arg(format!("{}:{}", request.owner.uid, request.owner.gid))
-            .arg("--max-image-bytes")
-            .arg(request.max_image_bytes.to_string())
-            .args(self.child.confinement.words())
-            .stdin(Stdio::from(source))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|error| format!("the build's child did not start: {error}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let last = stderr.lines().last().unwrap_or_default();
-            return Err(format!(
-                "the build's child failed ({}): {last}",
-                output.status
-            ));
-        }
-        let line = String::from_utf8_lossy(&output.stdout);
+        let ask = |command: &mut Command| {
+            command
+                .current_dir(work)
+                .arg("--operation")
+                .arg(request.operation_id.to_string())
+                .args(["--out", IMAGE, "--work", SPILL])
+                .args(form.words())
+                .arg("--owner")
+                .arg(format!("{}:{}", request.owner.uid, request.owner.gid))
+                .arg("--max-image-bytes")
+                .arg(request.max_image_bytes.to_string())
+                .stdin(Stdio::from(source));
+        };
+        let line = self.child.run("toolkit-build", ask, deadline)?;
         serde_json::from_str(line.trim())
             .map_err(|error| format!("the build's child printed no report: {error}"))
     }
@@ -348,10 +419,15 @@ impl ToolkitBuilder for DaemonToolkitBuilder {
         let url = SourceUrl::parse(&request.source.url).map_err(|error| error.to_string())?;
         let name = url.file_name().unwrap_or("toolkit");
         let form = source_form(request, name);
+        // Every attempt has a directory of its own: what an earlier one left is not in its way.
         let work = self
             .toolkits
-            .join(".builds")
-            .join(request.operation_id.to_string());
+            .join(agentrun_node::toolkits::BUILDS)
+            .join(format!(
+                "{}.{}",
+                request.operation_id,
+                agentrun_identity::Uuid::now_v7()
+            ));
         std::fs::create_dir_all(&work).map_err(|error| error.to_string())?;
         let cleanup = WorkDir(work.clone());
         let input = work.join("source");
@@ -372,7 +448,7 @@ impl ToolkitBuilder for DaemonToolkitBuilder {
             .map_err(|error| format!("make the build's spill directory: {error}"))?;
         self.child.give(&spill)?;
         self.child.give(&work)?;
-        let report = self.run_child(request, source, &form, &work)?;
+        let report = self.run_child(request, source, &form, &work, deadline)?;
         let image = work.join(IMAGE);
         let (digest, size) = sha256_of(self.child.take(&image)?)?;
         if digest != report.digest || size != report.size_bytes {
@@ -526,6 +602,11 @@ fn get<'a>(
     })
 }
 
+/// What is asked of the server of an `https` source: the URL without its fragment.
+fn https_target(url: &str) -> String {
+    url.split('#').next().unwrap_or_default().to_owned()
+}
+
 impl SourceFetch for HttpSourceFetch {
     fn fetch(
         &self,
@@ -543,7 +624,7 @@ impl SourceFetch for HttpSourceFetch {
                 url.path
             ),
             // With its query: the key of a presigned URL is in it.
-            None => source.url.split('#').next().unwrap_or_default().to_owned(),
+            None => https_target(&source.url),
         };
         let signer = signer_of(source);
         let client = self.client()?;

@@ -16,7 +16,13 @@ use crate::error::NodeApiError;
 struct NoTools;
 
 impl PublishTools for NoTools {
-    fn encode_layer(&self, _: &LayerPlan, _: &Path, _: &Path) -> Result<LayerReport, BoxError> {
+    fn encode_layer(
+        &self,
+        _: &LayerPlan,
+        _: &Path,
+        _: &Path,
+        _: std::time::Instant,
+    ) -> Result<LayerReport, BoxError> {
         unreachable!("no publication runs")
     }
 

@@ -47,6 +47,12 @@ impl SourceUrl {
             _ => return invalid(WHAT, "its scheme is neither https nor s3"),
         };
         let bare = rest.split(['?', '#']).next().unwrap_or_default();
+        if scheme == SourceScheme::S3 && bare.len() < rest.len() {
+            return invalid(
+                WHAT,
+                "an s3 URL has no query and no fragment: a key holds `?` as %3F and `#` as %23",
+            );
+        }
         let (authority, path) = match bare.find('/') {
             Some(at) => bare.split_at(at),
             None => (bare, "/"),
@@ -120,6 +126,22 @@ pub fn fetch_host(url: &str, endpoint: Option<&str>) -> Result<SourceUrl> {
             Ok(server)
         }
     }
+}
+
+/// Whether `name` may name an export, a directory below a sandbox's export path: 1 to 64 letters,
+/// digits, `.`, `_` and `-`, and not `.` or `..`. The call that makes an export asks it, and so
+/// does each later start of the sandbox: a name that one took and the other refused would leave a
+/// sandbox that cannot start again.
+pub fn check_export_name(name: &str) -> Result<()> {
+    const WHAT: &str = "export name";
+    let is_plain = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-');
+    if name.is_empty() || name.len() > 64 || !name.bytes().all(is_plain) {
+        return invalid(WHAT, "it is not 1 to 64 letters, digits, `.`, `_` and `-`");
+    }
+    if matches!(name, "." | "..") {
+        return invalid(WHAT, "it names no directory of its own");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
