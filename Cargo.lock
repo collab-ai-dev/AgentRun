@@ -822,6 +822,7 @@ dependencies = [
  "agentrun-node-config",
  "ahash",
  "bytes",
+ "futures-util",
  "hex",
  "http",
  "http-body-util",
