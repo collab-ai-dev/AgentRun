@@ -474,3 +474,20 @@ impl Fixture {
         .with_metrics(metrics)
     }
 }
+
+/// Writes the program `text` at `path`, for a test that runs it. A child process holds the file while
+/// it is written: held by this process, whose other tests fork at any moment, the file could still be
+/// open for writing in one of their children when the program is to run ("Text file busy").
+pub(crate) fn write_program(path: &Path, text: &str) {
+    use std::io::Write as _;
+    let mut writer = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut to = writer.stdin.take().unwrap();
+    to.write_all(text.as_bytes()).unwrap();
+    drop(to);
+    assert!(writer.wait().unwrap().success());
+}

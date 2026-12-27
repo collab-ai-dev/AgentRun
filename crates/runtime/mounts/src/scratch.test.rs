@@ -170,20 +170,15 @@ fn the_mkfs_command_leaves_ext4_tables_unwritten() {
 fn the_mkfs_formatter_runs_the_program_and_reports_its_failure() {
     let dir = tempfile::tempdir().unwrap();
     let ok = dir.path().join("mkfs-ok");
-    fs::write(
+    crate::test_support::write_program(
         &ok,
         "#!/bin/sh\nfor last; do :; done\nprintf fs > \"$last\"\n",
-    )
-    .unwrap();
+    );
     let bad = dir.path().join("mkfs-bad");
-    fs::write(
+    crate::test_support::write_program(
         &bad,
         "#!/bin/sh\necho 'cannot format: device busy' >&2\nexit 3\n",
-    )
-    .unwrap();
-    for script in [&ok, &bad] {
-        fs::set_permissions(script, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     let file = dir.path().join("f.img");
     fs::write(&file, b"").unwrap();
     let formatter = MkfsFormatter {
