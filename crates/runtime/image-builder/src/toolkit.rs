@@ -24,7 +24,10 @@ use tar::{EntryType, Header};
 
 use crate::apply::{LayerCompression, apply_layer};
 use crate::content::ContentStore;
-use crate::erofs::{BLOCK_BITS, BLOCK_SIZE, ErofsImage, ErofsOptions, FileSource, write_image};
+use crate::erofs::{
+    BLOCK_BITS, BLOCK_SIZE, ErofsImage, ErofsOptions, FileSource, INCOMPAT_ZERO_PADDING,
+    write_image,
+};
 use crate::error::{IoSnafu, LimitSnafu, Result, TarSnafu, refuse};
 use crate::pax::{Attributes, PaxReader};
 use crate::recipe::LABEL_NOINLINE;
@@ -440,6 +443,10 @@ fn check_profile(path: &Path, uuid: &[u8; 16]) -> Result<()> {
     }
     if sb.extra_devices != 0 {
         wrong.push("extra devices");
+    }
+    // The export server reads a plain layout alone.
+    if sb.feature_incompat & !INCOMPAT_ZERO_PADDING != 0 || sb.dirblkbits != 0 {
+        wrong.push("layout");
     }
     if &sb.uuid != uuid {
         wrong.push("UUID");

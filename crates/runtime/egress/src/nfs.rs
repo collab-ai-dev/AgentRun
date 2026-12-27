@@ -323,7 +323,9 @@ impl<'a, F: ImageFiles> ExportServer<'a, F> {
     }
 }
 
-/// The cookie a listing goes on from, and the most bytes of its reply.
+/// The cookie a listing goes on from, and the most bytes of its reply. The client's bound on the
+/// names alone (`dircount`) is not kept: it has room for the whole reply, and a page that ended
+/// at that bound would take it more calls.
 pub(crate) fn listing_arguments(
     plus: bool,
     arguments: &mut Xdr<'_>,
@@ -374,12 +376,12 @@ fn mount(call: &Call<'_>, arguments: &mut Xdr<'_>, out: &mut XdrOut) -> Result<(
     Ok(())
 }
 
-/// The body of `FSINFO` after its attributes: reads and writes of at most 1 MiB, the properties
-/// `LINK`, `SYMLINK` and `HOMOGENEOUS`.
+/// The body of `FSINFO` after its attributes: reads, writes and listings of at most 1 MiB, the
+/// properties `LINK`, `SYMLINK` and `HOMOGENEOUS`.
 pub(crate) fn fsinfo_body(out: &mut XdrOut) {
     out.u32(MAX_READ).u32(MAX_READ).u32(4_096);
     out.u32(MAX_READ).u32(MAX_READ).u32(4_096);
-    out.u32(64 * 1024).u64(u64::MAX >> 1).u32(0).u32(1);
+    out.u32(MAX_READ).u64(u64::MAX >> 1).u32(0).u32(1);
     out.u32(0x1 | 0x2 | 0x8);
 }
 

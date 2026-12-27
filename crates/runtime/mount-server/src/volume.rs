@@ -320,6 +320,34 @@ struct Pinned<'a> {
     id: u64,
 }
 
+/// A read of a file that the cache holds while this lives.
+pub(crate) struct Reading<'a> {
+    _pinned: Pinned<'a>,
+    file: fs::File,
+    offset: u64,
+    /// How many bytes it reads.
+    pub(crate) length: u32,
+    /// Whether the file ends with them.
+    pub(crate) eof: bool,
+}
+
+impl Reading<'_> {
+    /// Fills `data`, of its length. The cache file holds zeros past what was written to it, as
+    /// `data` does.
+    pub(crate) fn fill(&self, data: &mut [u8]) -> Answer<()> {
+        let mut done = 0usize;
+        while done < data.len() {
+            let at = self.offset + done as u64;
+            match self.file.read_at(&mut data[done..], at) {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(error) => return Err(io_status(&error)),
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Drop for Pinned<'_> {
     fn drop(&mut self) {
         if let Some(node) = self.volume.state.lock().nodes.get_mut(&self.id) {
@@ -620,8 +648,8 @@ impl Volume {
     }
 
     /// Up to `count` bytes of file `id` at `offset`, and whether they end the file.
-    pub async fn read(&self, id: u64, offset: u64, count: u32) -> Answer<(Vec<u8>, bool)> {
-        let _pinned = self.pinned(id).await?;
+    pub(crate) async fn reading(&self, id: u64, offset: u64, count: u32) -> Answer<Reading<'_>> {
+        let pinned = self.pinned(id).await?;
         let (file, size) = {
             let mut state = self.state.lock();
             state.used(id);
@@ -631,21 +659,15 @@ impl Volume {
             let file = fs::File::open(self.blob_path(blob)).map_err(|e| io_status(&e))?;
             (file, node.size)
         };
-        if offset >= size {
-            return Ok((Vec::new(), true));
-        }
-        let length = u64::from(count).min(size - offset);
-        let mut buf = vec![0u8; usize::try_from(length).map_err(|_| Status::Inval)?];
-        let mut done = 0usize;
-        while done < buf.len() {
-            match file.read_at(&mut buf[done..], offset + done as u64) {
-                Ok(0) => break,
-                Ok(n) => done += n,
-                Err(error) => return Err(io_status(&error)),
-            }
-        }
-        // The cache file holds zeros past what was written to it.
-        Ok((buf, offset + length >= size))
+        let left = size.saturating_sub(offset);
+        let length = u32::try_from(left).map_or(count, |left| left.min(count));
+        Ok(Reading {
+            _pinned: pinned,
+            file,
+            offset,
+            length,
+            eof: u64::from(length) == left,
+        })
     }
 
     /// Has the cache hold file `id`, which stays in it while the answer lives: fetched where the

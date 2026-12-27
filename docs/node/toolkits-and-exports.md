@@ -41,11 +41,12 @@ which the store erases when the operation ends), sends the build with the key to
 the plan keeps the sealed source, a send that gets no answer or a retryable refusal is answered `202` too: the
 settlement worker sends the build again.
 
-2. The node's control process finds the source's one host by the function the API used, refuses it unless the build's allow list names it, and writes the source to the build's directory as it arrives, at most 64 MiB, holding none of it in memory. It resolves the host
+2. The node's control process finds the source's one host by the function the API used, refuses it unless the build's allow list names it, and writes the source to the build's directory as it arrives, at most 64 MiB, holding at most a few small files of it in memory. It resolves the host
 through a resolver that answers no denied address, refusing a denied address literal, following no redirect,
 and signing an S3 request with SigV4. Denied is what the node's guests never reach ([enforcement.md](network/enforcement.md#the-deny-set)): the node itself, the instance's
 metadata, and each private range that `network.internal_allow_file` does not open. The connector asks the resolver once, so the address that was checked is the
-address that is dialled. An S3 prefix is listed and written as a tar stream, each object mode 0644 and read once the one before it is written.
+address that is dialled. An S3 prefix is listed and written as a tar stream in the listing's order, each object mode 0644;
+objects of at most 256 KiB are read 8 at once, a larger one alone as it is written.
 
 3. It starts `agentrund toolkit-build` with the bytes as they were fetched as standard input and no key, in a work
 directory it gives to the account `agentrun-build`. The child confines itself as a layer's encoder does
@@ -193,7 +194,8 @@ export came, at its next check of the attributes (30 to 60 s; a name it never sa
 a version because no entry leaves a table. Every answer about a root states the same attributes, that for the `..` of an image too.
 
 Bounds: a call record of at most 8 KiB, a `READ` of at
-most 1 MiB (the mounts' `rsize`), a reply of at most 1 MiB + 4,096 bytes. `FSINFO` answers the properties `LINK`, `SYMLINK`
+most 1 MiB (the mounts' `rsize`), a listing of at most 1 MiB and, where it carries attributes, of at most 1,024 names, a reply
+of at most 1 MiB + 4,096 bytes. `FSINFO` names 1 MiB for a listing too, and answers the properties `LINK`, `SYMLINK`
 and `HOMOGENEOUS`; the MOUNT program serves `NULL`, `MNT`, `UMNT`, `UMNTALL` and `EXPORT`. **Two nodes with the same image answer the same handles**, so a guest's open
 files, mappings and listings stay valid across a pause, a resume and a move. Each connection has at most 4 requests
 in flight; reads run on the blocking pool, 4 in the process. An execution has at most 2 requests that read or whose
@@ -206,8 +208,13 @@ holds until the guest acknowledges the one before, and a guest delays that ackno
 **What a request costs.** A request reads the table that is served when it comes. No image is read while the tables are held, nor
 opened when the control process hands it over: an admission that begins, changes or ends beside a slow disk waits for none of it,
 and neither do the worker's flows. A `LOOKUP` halves the directory's sorted blocks (some ten reads of 4 KiB in a directory of
-65,536 names, no allocation), a listing begins at the block that its cookie names and ends when the reply is full, and a `READ`
+65,536 names, no allocation), an inode is one read, a listing begins at the block that its cookie names and ends when the reply is full, and a `READ`
 goes from the image to its place in the reply, whose size is that of what the file holds.
+
+**What the reader refuses.** An image whose features go past zero padding (files in chunks, a device table) is refused as it is
+opened, and the builder checks the same of what it wrote. A directory block whose names do not rise, or hold a `/` or a NUL,
+answers `NFS3ERR_IO`: a search in it would miss a name that is there. A node that the image does not hold is a stale handle, and
+a disk that does not read is `NFS3ERR_IO`.
 
 ## Captures, restores and moves
 

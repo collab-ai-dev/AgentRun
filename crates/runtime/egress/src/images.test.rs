@@ -429,3 +429,51 @@ fn a_read_takes_the_room_of_what_the_file_holds() {
         [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]
     );
 }
+
+#[test]
+fn a_disk_that_does_not_read_is_no_stale_handle() {
+    use std::io::{Error, ErrorKind};
+    let answer = |kind: ErrorKind| no_inode(Error::from(kind));
+    assert_eq!(answer(ErrorKind::InvalidData), NfsStatus::Stale);
+    assert_eq!(answer(ErrorKind::UnexpectedEof), NfsStatus::Io);
+    assert_eq!(no_inode(Error::from_raw_os_error(5)), NfsStatus::Io);
+}
+
+/// A reply with attributes reads an inode for each of its names, so its names are bounded.
+#[test]
+fn a_page_with_attributes_holds_a_thousand_names_at_most() {
+    let names: Vec<Vec<u8>> = (0..2_500).map(|n| format!("{n:05}").into_bytes()).collect();
+    let bytes = crate::erofs::tests::directory(&names);
+    let image = Erofs::open(Box::new(bytes) as Bytes).unwrap();
+    let root = image.inode(image.root_nid()).unwrap();
+    let (tables, _) = tables();
+    let table = tables.table(&key());
+    let entry = &table.entries()[0];
+    let mut pages = Vec::new();
+    let mut cookie = 0;
+    loop {
+        let mut page = Page {
+            images: TableImages::new(&table),
+            image: &image,
+            entry,
+            at_root: false,
+            plus: true,
+            budget: MAX_READ as usize,
+            used: LISTING_FIXED,
+            written: 0,
+        };
+        let mut out = XdrOut::default();
+        let ended = image.list(&root, cookie, |found| {
+            let taken = page.add(&mut out, &found);
+            if taken {
+                cookie = found.next;
+            }
+            taken
+        });
+        pages.push(page.written);
+        if ended.unwrap() {
+            break;
+        }
+    }
+    assert_eq!(pages, [1_024, 1_024, 452]);
+}

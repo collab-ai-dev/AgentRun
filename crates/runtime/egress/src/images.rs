@@ -62,6 +62,15 @@ fn io(error: std::io::Error) -> NfsStatus {
     NfsStatus::Io
 }
 
+/// What an inode that did not read answers: a node the image does not hold is a handle that no
+/// server of this image gave, and a disk that does not read is no fault of the handle.
+fn no_inode(error: std::io::Error) -> NfsStatus {
+    if error.kind() == std::io::ErrorKind::InvalidData {
+        return NfsStatus::Stale;
+    }
+    io(error)
+}
+
 /// The NFS type of a mode.
 fn file_type(mode: u16) -> u32 {
     match mode & crate::erofs::S_IFMT {
@@ -129,6 +138,10 @@ fn permitted(inode: &Inode, auth: &AuthSys) -> u16 {
     }
 }
 
+/// The most entries of one reply that carries their attributes: each reads an inode, from a disk
+/// that may be cold.
+const MAX_PLUS_ENTRIES: usize = 1_024;
+
 /// A listing as it is written.
 struct Page<'a> {
     images: TableImages<'a>,
@@ -149,7 +162,7 @@ impl Page<'_> {
         if self.plus {
             cost += PLUS_OVERHEAD;
         }
-        if self.used + cost > self.budget {
+        if self.used + cost > self.budget || (self.plus && self.written == MAX_PLUS_ENTRIES) {
             return false;
         }
         self.used += cost;
@@ -326,8 +339,7 @@ impl ImageFiles for TableImages<'_> {
         out: &mut XdrOut,
     ) -> Result<(), NfsStatus> {
         let image = self.image(entry)?;
-        // A node the image does not hold is a handle no server of this image gave.
-        let inode = image.inode(nid).map_err(|_| NfsStatus::Stale)?;
+        let inode = image.inode(nid).map_err(no_inode)?;
         match procedure {
             GETATTR => attributes(out, entry, &inode),
             LOOKUP => return self.lookup(image, entry, &inode, auth, arguments, out),

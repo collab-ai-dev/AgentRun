@@ -11,7 +11,9 @@
 //! `ACCESS` alone checks a mode: the guest's kernel holds its own users to it, and the server
 //! trusts the one guest that reaches it.
 
-use crate::rpc::{Accept, CallRefusal, Xdr, XdrOut, accepted, denied, parse_call};
+use crate::rpc::{
+    Accept, CallRefusal, REPLY_HEAD_BYTES, Xdr, XdrOut, answered, denied, parse_call, unanswered,
+};
 use crate::store::MAX_FILE_BYTES;
 use crate::volume::{
     Attributes, Caller, CreateHow, Kind, MAX_NAME, SetAttributes, SetTime, Status, Time, Volume,
@@ -37,6 +39,9 @@ const FILE_SYNC: u32 = 2;
 /// The bytes of a listing's entry with a name of one letter.
 const SHORTEST_ENTRY: usize = 28;
 
+/// The bytes of an entry's attributes and handle in a listing that carries them.
+const PLUS_BYTES: usize = 4 + 84 + 4 + 4 + 16;
+
 /// Answers one call record with its reply record; `None` where no reply can name it.
 pub async fn dispatch(volume: &Volume, record: &[u8]) -> Option<Vec<u8>> {
     let call = match parse_call(record) {
@@ -59,10 +64,10 @@ pub async fn dispatch(volume: &Volume, record: &[u8]) -> Option<Vec<u8>> {
     let groups = call.auth.as_ref().map_or(&[][..], |auth| &auth.groups);
     let program = match call.program {
         MOUNT_PROGRAM | NFS_PROGRAM => call.program,
-        _ => return Some(accepted(call.xid, Accept::ProgramUnavailable, &[])),
+        _ => return Some(unanswered(call.xid, Accept::ProgramUnavailable)),
     };
     if call.version != VERSION {
-        return Some(accepted(call.xid, Accept::ProgramMismatch, &[]));
+        return Some(unanswered(call.xid, Accept::ProgramMismatch));
     }
     let mut arguments = Xdr::new(call.arguments);
     let body = if program == MOUNT_PROGRAM {
@@ -71,13 +76,13 @@ pub async fn dispatch(volume: &Volume, record: &[u8]) -> Option<Vec<u8>> {
         nfs(volume, call.procedure, &mut arguments, caller, groups).await
     };
     Some(match body {
-        Ok(body) => accepted(call.xid, Accept::Success, &body),
-        Err(accept) => accepted(call.xid, accept, &[]),
+        Ok(body) => answered(call.xid, Accept::Success, body),
+        Err(accept) => unanswered(call.xid, accept),
     })
 }
 
-fn mount(volume: &Volume, procedure: u32, arguments: &mut Xdr<'_>) -> Result<Vec<u8>, Accept> {
-    let mut out = XdrOut::default();
+fn mount(volume: &Volume, procedure: u32, arguments: &mut Xdr<'_>) -> Result<XdrOut, Accept> {
+    let mut out = XdrOut::answer();
     match procedure {
         // NULL, UMNTALL
         0 | 4 => {}
@@ -111,7 +116,7 @@ fn mount(volume: &Volume, procedure: u32, arguments: &mut Xdr<'_>) -> Result<Vec
         }
         _ => return Err(Accept::ProcedureUnavailable),
     }
-    Ok(out.into_bytes())
+    Ok(out)
 }
 
 fn kind_code(kind: Kind) -> u32 {
@@ -265,11 +270,11 @@ impl<'a> Args<'a, '_> {
 }
 
 /// A procedure's failure: its status, then the body its shape gives a failure.
-fn failed(status: Status, tail: impl FnOnce(&mut XdrOut)) -> Vec<u8> {
-    let mut out = XdrOut::default();
+fn failed(status: Status, tail: impl FnOnce(&mut XdrOut)) -> XdrOut {
+    let mut out = XdrOut::answer();
     out.u32(status as u32);
     tail(&mut out);
-    out.into_bytes()
+    out
 }
 
 async fn nfs(
@@ -278,17 +283,17 @@ async fn nfs(
     arguments: &mut Xdr<'_>,
     caller: Caller,
     groups: &[u32],
-) -> Result<Vec<u8>, Accept> {
+) -> Result<XdrOut, Accept> {
     let mut a = Args(arguments);
     if procedure == 0 {
-        return Ok(Vec::new());
+        return Ok(XdrOut::answer());
     }
     if procedure > 21 {
         return Err(Accept::ProcedureUnavailable);
     }
     let handle = a.handle()?;
     let node = volume.node_of(handle);
-    let mut out = XdrOut::default();
+    let mut out = XdrOut::answer();
     match procedure {
         // GETATTR
         1 => match node.and_then(|id| volume.attributes(id)) {
@@ -365,13 +370,18 @@ async fn nfs(
                 Ok(id) => id,
                 Err(status) => return Ok(failed(status, |o| post_op(o, volume, None))),
             };
-            match volume.read(id, offset, count).await {
-                Ok((bytes, eof)) => {
+            let read = match volume.reading(id, offset, count).await {
+                Ok(reading) => {
                     out.u32(0);
                     post_op(&mut out, volume, Some(id));
-                    out.u32(bytes.len() as u32).bool(eof).opaque(&bytes);
+                    out.u32(reading.length).bool(reading.eof);
+                    // The data goes from the cache to its place in the reply.
+                    out.opaque_with(reading.length, |data| reading.fill(data))
                 }
-                Err(status) => return Ok(failed(status, |o| post_op(o, volume, Some(id)))),
+                Err(status) => Err(status),
+            };
+            if let Err(status) = read {
+                return Ok(failed(status, |o| post_op(o, volume, Some(id))));
             }
         }
         // WRITE
@@ -513,28 +523,21 @@ async fn nfs(
             }
             // No more entries than the shortest names would fill the page with.
             let page = max.min(MAX_IO) as usize;
-            let (entries, eof) = match volume.read_dir(dir, cookie, page / SHORTEST_ENTRY + 1) {
+            let beside = if procedure == 17 { PLUS_BYTES } else { 0 };
+            let most = page / (SHORTEST_ENTRY + beside) + 1;
+            let (entries, eof) = match volume.read_dir(dir, cookie, most) {
                 Ok(listed) => listed,
                 Err(status) => return Ok(failed(status, |o| post_op(o, volume, Some(dir)))),
             };
             out.u32(0);
             post_op(&mut out, volume, Some(dir));
             out.fixed(&volume.verifier());
-            let budget = page.saturating_sub(out.len() + 8);
+            let budget = page.saturating_sub(out.len() - REPLY_HEAD_BYTES + 8);
             let mut used = 0usize;
             let mut complete = eof;
             let mut any = false;
             for entry in entries {
-                let size = 4
-                    + 8
-                    + 4
-                    + entry.name.len().div_ceil(4) * 4
-                    + 8
-                    + if procedure == 17 {
-                        4 + 84 + 4 + 4 + 16
-                    } else {
-                        0
-                    };
+                let size = 4 + 8 + 4 + entry.name.len().div_ceil(4) * 4 + 8 + beside;
                 if used + size > budget {
                     complete = false;
                     break;
@@ -580,7 +583,7 @@ async fn nfs(
             post_op(&mut out, volume, Some(id));
             out.u32(MAX_IO).u32(MAX_IO).u32(4096);
             out.u32(MAX_IO).u32(MAX_IO).u32(4096);
-            out.u32(64 << 10);
+            out.u32(MAX_IO);
             out.u64(MAX_FILE_BYTES);
             out.u32(0).u32(1);
             // FSF3_HOMOGENEOUS | FSF3_CANSETTIME
@@ -611,7 +614,7 @@ async fn nfs(
         }
         _ => return Err(Accept::ProcedureUnavailable),
     }
-    Ok(out.into_bytes())
+    Ok(out)
 }
 
 #[cfg(test)]

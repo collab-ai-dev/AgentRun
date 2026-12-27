@@ -11,6 +11,16 @@ use crate::protocol::{Secret, StoreSpec};
 
 const ROOT_CALLER: Caller = Caller { uid: 0, gid: 0 };
 
+impl Volume {
+    /// The bytes that a `READ` answers, and whether the file ends with them.
+    async fn read(&self, id: u64, offset: u64, count: u32) -> Answer<(Vec<u8>, bool)> {
+        let reading = self.reading(id, offset, count).await?;
+        let mut bytes = vec![0; reading.length as usize];
+        reading.fill(&mut bytes)?;
+        Ok((bytes, reading.eof))
+    }
+}
+
 struct Fixture {
     s3: FakeS3,
     dir: tempfile::TempDir,

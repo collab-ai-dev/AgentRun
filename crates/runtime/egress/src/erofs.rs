@@ -26,9 +26,9 @@ const SLOT_BYTES: u64 = 32;
 const DIRENT_BYTES: u64 = 12;
 /// A block address that maps nothing.
 const NULL_ADDR: u32 = u32::MAX;
-/// The incompatible features a plain image may carry: zero padding, chunk-based files and the
-/// device table (whose use is refused below).
-const ACCEPTED_INCOMPAT: u32 = 0x1 | 0x4 | 0x8;
+/// The incompatible features a plain image may carry: zero padding alone. An image with files in
+/// chunks or with a device table is refused as it is opened, and not at the first such file.
+const ACCEPTED_INCOMPAT: u32 = 0x1;
 /// The longest symbolic link.
 pub const MAX_LINK_BYTES: u64 = 4_096;
 
@@ -302,8 +302,13 @@ impl<S: ImageBytes> Erofs<S> {
             .checked_mul(SLOT_BYTES)
             .and_then(|at| at.checked_add(self.sb.meta_blkaddr * BLOCK_SIZE))
             .ok_or_else(|| bad("a node past the image"))?;
+        // One read, whichever of its two sizes the inode has.
         let mut raw = [0u8; 64];
-        self.bytes.read_exact_at(offset, &mut raw[..32])?;
+        let held = self.bytes.len().saturating_sub(offset).min(64) as usize;
+        if held < 32 {
+            return Err(bad("a node past the image"));
+        }
+        self.bytes.read_exact_at(offset, &mut raw[..held])?;
         let format = le16(&raw, 0);
         if format & !0x1f != 0 {
             return Err(bad(format!("an inode format {format:#x}")));
@@ -318,7 +323,9 @@ impl<S: ImageBytes> Erofs<S> {
         };
         let mode = le16(&raw, 4);
         let (inode_bytes, nlink, size, uid, gid, mtime, mtime_nsec) = if extended {
-            self.bytes.read_exact_at(offset, &mut raw)?;
+            if held < 64 {
+                return Err(bad("a node past the image"));
+            }
             (
                 64,
                 le32(&raw, 44),
@@ -329,7 +336,8 @@ impl<S: ImageBytes> Erofs<S> {
                 le32(&raw, 40),
             )
         } else {
-            let nlink = if format & 0x10 != 0 {
+            // On a directory the bit says that its `.` is left out.
+            let nlink = if format & 0x10 != 0 && mode & S_IFMT != S_IFDIR {
                 1
             } else {
                 u32::from(le16(&raw, 6))
@@ -516,11 +524,22 @@ impl<'a> DirBlock<'a> {
         if first_name % DIRENT_BYTES as usize != 0 || first_name == 0 || first_name > bytes.len() {
             return Err(bad("a directory block's first name is misplaced"));
         }
-        Ok(DirBlock {
+        let block = DirBlock {
             bytes,
             start,
             count: first_name / DIRENT_BYTES as usize,
-        })
+        };
+        // A search among names that do not rise would miss one that is there, and a name with a
+        // slash is none.
+        let mut before: &[u8] = &[];
+        for at in 0..block.count {
+            let (_, name) = block.entry(at)?;
+            if name <= before || name.iter().any(|byte| matches!(byte, 0 | b'/')) {
+                return Err(bad("a directory block's names do not rise"));
+            }
+            before = name;
+        }
+        Ok(block)
     }
 
     /// The node ID and the name of entry `at`, which is less than `count`.

@@ -48,3 +48,20 @@ file was gone. **Reading taken**: the worker serves the admission and answers I/
 
 A flush after each fetch makes a create wait for the host's disk. **Reading taken**: no flush, and each image read again after a
 new boot of the host, in the background, or by the first start that needs it.
+
+## Found while building a toolkit from what a tenant names
+
+### What a source's URL and the operator's list stand for
+
+- **An escape in an S3 URL.** A key could be read as it is written, or with its escapes. **Reading taken**: `%XX` is a byte, and
+  everything else stands for itself, so a key with a space may be written either way. A `%` that starts no escape is refused:
+  taking it as it stands would make `100%.tar` and `100%25.tar` one key without a word.
+- **A prefix ends at a `/`.** `s3://b/kits` as a directory lists `kits/`, never `kits-old/`. A prefix without an object fails its
+  build: an empty toolkit is nobody's intent.
+- **A host stands for itself.** An entry of the operator's list allows no host below it. Allowing those would widen what the
+  entries of today permit.
+
+### Whether a listing keeps to `dircount`
+
+A `READDIRPLUS` names a bound for the names alone beside the bound of the reply. **Reading taken**: only the reply's bound is kept.
+The client has room for the whole reply, and a page that ended earlier would cost it more calls.

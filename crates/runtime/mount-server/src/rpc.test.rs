@@ -46,11 +46,13 @@ fn a_record_past_the_bound_is_refused() {
 
 #[test]
 fn replies_are_marked_and_read_back() {
-    let reply = accepted(9, Accept::Success, &[0, 0, 0, 0]);
+    let mut out = XdrOut::answer();
+    out.u32(0);
+    let reply = answered(9, Accept::Success, out);
     let (xid, body) = reply_body(&reply[4..]).unwrap();
     assert_eq!(xid, 9);
     assert_eq!(body, &[0, 0, 0, 0]);
-    assert!(reply_body(&accepted(9, Accept::GarbageArguments, &[])[4..]).is_none());
+    assert!(reply_body(&unanswered(9, Accept::GarbageArguments)[4..]).is_none());
     assert!(denied(CallRefusal::Garbage).is_none());
     assert!(denied(CallRefusal::RpcMismatch(3)).is_some());
 }
@@ -62,4 +64,21 @@ fn a_bad_header_is_refused() {
     // RPC version 3.
     record[4 + 11] = 3;
     assert_eq!(parse_call(&record[4..]), Err(CallRefusal::RpcMismatch(5)));
+}
+
+/// A node holds a connection for each live mount of each sandbox, most of them idle.
+#[test]
+fn a_connection_that_asks_nothing_keeps_room_for_one_small_call() {
+    let mut reader = RecordReader::default();
+    assert!(reader.room().capacity() <= SMALL_READ_BYTES);
+    let write = call(7, 100_003, 3, 7, 0, 0, &vec![1; 1 << 20]);
+    let mut left = &write[..];
+    while !left.is_empty() {
+        let room = reader.room();
+        let taken = left.len().min(room.capacity() - room.len());
+        room.extend_from_slice(&left[..taken]);
+        left = &left[taken..];
+    }
+    assert_eq!(reader.next_record(), Ok(Some(write[4..].to_vec())));
+    assert!(reader.room().capacity() <= SMALL_READ_BYTES);
 }

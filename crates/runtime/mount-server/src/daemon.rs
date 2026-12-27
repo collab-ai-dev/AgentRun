@@ -591,16 +591,14 @@ async fn connection(server: Arc<Server>, stream: TcpStream) {
     let write = Arc::new(tokio::sync::Mutex::new(write));
     let calls = Arc::new(Semaphore::new(CALLS_PER_CONNECTION));
     let mut records = RecordReader::default();
-    let mut buf = vec![0u8; 256 << 10];
     loop {
-        let n = tokio::select! {
+        tokio::select! {
             () = server.stop.cancelled() => return,
-            read = read.read(&mut buf) => match read {
+            read = read.read_buf(records.room()) => match read {
                 Ok(0) | Err(_) => return,
-                Ok(n) => n,
+                Ok(_) => {}
             },
-        };
-        records.push(&buf[..n]);
+        }
         loop {
             let record = match records.next_record() {
                 Ok(Some(record)) => record,
