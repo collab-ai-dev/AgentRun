@@ -47,9 +47,9 @@ async fn put(volume: &Volume, dir: u64, name: &str, bytes: &[u8]) -> u64 {
     id
 }
 
-async fn stored(volume: &Volume) {
+async fn stored(volume: &Volume, what: &str) {
     let flushed = volume.flush(true).await;
-    assert_eq!(flushed.owed, 0, "the store took everything");
+    assert_eq!(flushed.owed, 0, "the store took {what}: {flushed:?}");
 }
 
 fn names(volume: &Volume, dir: u64) -> BTreeSet<String> {
@@ -78,10 +78,11 @@ async fn a_real_store_gives_back_what_two_servers_wrote() {
     one.mkdir(ROOT, "empty", set(), ROOT_CALLER).unwrap();
     // Names that a signature must spell as the store does.
     let odd = ["ä b+c%2F&=.txt", "'(q)*~!$,;:@", "nul\u{1}l?#[x]"];
+    stored(&one, "the files").await;
     for name in odd {
         put(&one, ROOT, name, name.as_bytes()).await;
+        stored(&one, name).await;
     }
-    stored(&one).await;
     assert_eq!(
         one.refresh().await.unwrap(),
         0,
@@ -115,7 +116,7 @@ async fn a_real_store_gives_back_what_two_servers_wrote() {
         .unwrap();
     one.remove(many, "f0000").unwrap();
     one.rmdir(ROOT, "empty").unwrap();
-    stored(&one).await;
+    stored(&one, "the changes").await;
     two.refresh().await.unwrap();
     assert_eq!(path(&two, "large.bin"), Err(Status::NoEnt));
     assert_eq!(path(&two, "empty"), Err(Status::NoEnt));
@@ -128,9 +129,9 @@ async fn a_real_store_gives_back_what_two_servers_wrote() {
     // Both change one file: the store's version stays, and the later one is beside it.
     let theirs = path(&two, "many/f0001").unwrap();
     put(&one, many, "f0001", b"first").await;
-    stored(&one).await;
+    stored(&one, "the changes").await;
     two.write(theirs, 0, b"second").await.unwrap();
-    stored(&two).await;
+    stored(&two, "the changes").await;
     assert_eq!(two.conflicts(), 1, "the store judges a condition");
     one.refresh().await.unwrap();
     let kept = path(&one, "many/f0001").unwrap();
@@ -140,9 +141,9 @@ async fn a_real_store_gives_back_what_two_servers_wrote() {
 
     // A removal by a server that never saw the newer version leaves it.
     put(&two, path(&two, "many").unwrap(), "f0002", b"newer").await;
-    stored(&two).await;
+    stored(&two, "the changes").await;
     one.remove(many, "f0002").unwrap();
-    stored(&one).await;
+    stored(&one, "the changes").await;
     let after = server(&dir, "after").await;
     let left = path(&after, "many/f0002");
     println!(
@@ -159,7 +160,7 @@ async fn a_real_store_gives_back_what_two_servers_wrote() {
     for name in names(&after, ROOT) {
         after.remove(ROOT, &name).unwrap();
     }
-    stored(&after).await;
+    stored(&after, "the changes").await;
     let last = server(&dir, "last").await;
     assert!(names(&last, ROOT).is_empty(), "{:?}", names(&last, ROOT));
 }

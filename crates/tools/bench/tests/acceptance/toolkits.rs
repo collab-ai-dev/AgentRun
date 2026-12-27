@@ -188,6 +188,41 @@ with open("/tmp/answer.tmp", "w") as out:
 os.rename("/tmp/answer.tmp", "/tmp/answer")
 "#;
 
+/// Reads every file below a toolkit's path twice, the second time from the guest's own memory. For
+/// each it says the time, and for the first the calls and the mean time of each.
+const FIRST_LOAD: &str = r#"
+import os, sys, time
+def calls():
+    seen, mine = {}, False
+    for line in open("/proc/self/mountstats"):
+        fields = line.split()
+        if line.startswith("device "):
+            mine = " /run/agentrun-storage/toolkits " in line
+        elif mine and len(fields) > 8 and fields[0].endswith(":") and fields[0][:-1].isupper():
+            seen[fields[0][:-1]] = (int(fields[1]), int(fields[7]))
+    return seen
+def load():
+    begun, files = time.monotonic(), 0
+    for at, _, names in os.walk(sys.argv[1]):
+        for name in names:
+            with open(os.path.join(at, name), "rb") as f:
+                f.read()
+            files += 1
+    return files, (time.monotonic() - begun) * 1000
+before = calls()
+files, first = load()
+after = calls()
+_, again = load()
+said = [f"{files} files in {first:.1f} ms, again in {again:.1f} ms"]
+for name, (count, spent) in after.items():
+    was = before.get(name, (0, 0))
+    if count > was[0]:
+        said.append(f"{count - was[0]} {name} of {(spent - was[1]) / (count - was[0]):.3f} ms")
+memory = dict(l.split(":") for l in open("/proc/meminfo"))
+said.append("Cached" + memory["Cached"].rstrip())
+print(", ".join(said))
+"#;
+
 /// The create that mounts `kit` writable and `model` read-only and may export more.
 fn request(template: &str, kit: &str, model: &str) -> Value {
     json!({
@@ -292,6 +327,9 @@ pub fn toolkits() -> Outcome {
         let id = id_of(&created)?;
         mounted(&client, &id).await?;
         kernel_is_quiet(&client, &id, "the boot").await?;
+        put(&client, &id, "/tmp/load.py", FIRST_LOAD).await?;
+        let said = run(&client, &id, "python3 /tmp/load.py /opt/kit").await?;
+        println!("the first load of a toolkit: {said}");
 
         // The guest has read the empty listing: each export shows in the next one, at once.
         for (toolkit, name, listing) in [
