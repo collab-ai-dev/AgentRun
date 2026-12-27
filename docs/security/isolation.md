@@ -65,7 +65,8 @@ restore, a migration and each child of a fork. A node refuses a start that names
 
 A sandbox that runs already keeps the ceiling it started under until it is paused and resumed, or until a live policy update.
 Without either it keeps the old one to its TTL, or for as long as its caller extends it. Two actions close the gap at once:
-revoke the old ceiling's policy version, which closes every running binding of it, or end the tenant's running sandboxes.
+revoke the old ceiling's policy version, which closes every running binding of it
+([node/network/enforcement.md](../node/network/enforcement.md#a-policy-that-is-revoked-under-a-sandbox)), or end the tenant's running sandboxes.
 
 ## Credentials kept out of the guest
 

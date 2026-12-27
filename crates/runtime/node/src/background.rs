@@ -263,6 +263,7 @@ impl<D: Driver + 'static> Engine<D> {
 
         threads.push(self.spawn("engine-networks", &stopper, |engine, stopper| {
             while !stopper.wait(crate::entry::network_mend::EVERY) {
+                engine.close_revoked_networks();
                 let mended = engine.mend_networks();
                 if mended > 0 {
                     tracing::info!(

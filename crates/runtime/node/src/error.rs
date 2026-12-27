@@ -206,6 +206,14 @@ pub enum EngineError {
         location: Location,
     },
 
+    #[snafu(display("the network of {sandbox} does not open: {why}"))]
+    PolicyRevoked {
+        sandbox: SandboxId,
+        why: crate::policies::Revocation,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("the outcome of {what} is not known"))]
     Ambiguous {
         what: String,
@@ -559,6 +567,7 @@ impl ErrorExt for EngineError {
             EngineError::HookAborted { .. } => I::Conflict,
             EngineError::ArtifactUnavailable { .. } => I::ArtifactUnavailable,
             EngineError::Recorded { code, .. } => *code,
+            EngineError::PolicyRevoked { .. } => I::NetworkUnavailable,
             EngineError::Ambiguous { .. } => I::Ambiguous,
             // Its cause may not know what it did; the row that is gone says it did nothing.
             EngineError::Undone { source, .. } | EngineError::TakeFailed { source, .. } => {
@@ -609,6 +618,8 @@ impl ErrorExt for EngineError {
         match self {
             EngineError::Refused { refusal, .. } => refusal.code().is_retryable(),
             EngineError::Recorded { retryable, .. } => *retryable,
+            // No later try finds the policy given back.
+            EngineError::PolicyRevoked { .. } => false,
             EngineError::Recovering { .. } | EngineError::Halted { .. } => true,
             EngineError::NoWarm { stock_held, .. } => *stock_held,
             EngineError::RemoteRefused { retryable, .. } => *retryable,
@@ -644,6 +655,10 @@ impl ErrorExt for EngineError {
                 "the sandbox is {} and refuses {command}",
                 state.short_name()
             )),
+            // The tenant's own policy.
+            EngineError::PolicyRevoked { why, .. } => {
+                Some(format!("the sandbox's network does not open: {why}"))
+            }
             EngineError::Subsystem { error, .. } => error.public_detail(),
             EngineError::Undone { source, .. } | EngineError::TakeFailed { source, .. } => {
                 source.public_detail()

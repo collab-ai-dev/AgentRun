@@ -132,6 +132,17 @@ impl<D: Driver + 'static> Engine<D> {
     /// anything is written; a memory restore runs at the paused size, and the caller resizes it
     /// after ([`resume_size`] names the target).
     pub fn resume_with(&self, sandbox: SandboxId, request: ResumeRequest) -> Result<SandboxView> {
+        self.resume_under(sandbox, request, None)
+    }
+
+    /// [`Engine::resume_with`], its network bound under `authority`, the tenant's as the caller
+    /// knows it; none takes what the node knows.
+    pub fn resume_under(
+        &self,
+        sandbox: SandboxId,
+        request: ResumeRequest,
+        authority: Option<&agentrun_internal_api::models::NodeNetworkAuthority>,
+    ) -> Result<SandboxView> {
         let core = &self.core;
         core.check_alive()?;
         if request.vcpus.is_some() || request.mem_mib.is_some() {
@@ -166,7 +177,7 @@ impl<D: Driver + 'static> Engine<D> {
         } else {
             false
         };
-        let resumed = self.resume_sized(sandbox, request)?;
+        let resumed = self.resume_sized(sandbox, request, authority)?;
         if !request.restart_application || cold || resumed.state() != NodeState::Running {
             return Ok(resumed);
         }
@@ -200,13 +211,18 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// Resumes a paused sandbox from its checkpoint.
     pub fn resume(&self, sandbox: SandboxId, mutation: Mutation) -> Result<SandboxView> {
-        self.resume_sized(sandbox, ResumeRequest::plain(mutation))
+        self.resume_sized(sandbox, ResumeRequest::plain(mutation), None)
     }
 
     /// Resumes a paused sandbox from its checkpoint; a cold boot of a checkpoint of the disks
     /// alone boots at the size the request names. A sandbox that runs already is answered as it
     /// is.
-    fn resume_sized(&self, sandbox: SandboxId, request: ResumeRequest) -> Result<SandboxView> {
+    fn resume_sized(
+        &self,
+        sandbox: SandboxId,
+        request: ResumeRequest,
+        authority: Option<&agentrun_internal_api::models::NodeNetworkAuthority>,
+    ) -> Result<SandboxView> {
         let core = &self.core;
         let ResumeRequest {
             mutation,
@@ -336,6 +352,20 @@ impl<D: Driver + 'static> Engine<D> {
             refuse_before_commit(core, &operation, &error)?;
             return Err(error);
         }
+        // Bound before the row changes: a policy the node cannot bind leaves it paused.
+        let bound = crate::entry::authority::resumed_network(
+            core,
+            &mutation.operation_id,
+            &entry,
+            authority,
+        );
+        let network = match bound {
+            Ok(network) => network,
+            Err(error) => {
+                refuse_before_commit(core, &operation, &error)?;
+                return Err(error);
+            }
+        };
         let start = if cold {
             PlanStart::Boot
         } else {
@@ -374,6 +404,7 @@ impl<D: Driver + 'static> Engine<D> {
         resuming.state = NodeState::Resuming;
         resuming.updated_at_ms = core.now_ms();
         resuming.record.execution_generation = generation;
+        resuming.record.network = network;
         // A cold boot commits at its size: the charge rises at this commit.
         resuming.record.size = size;
         resuming.record.boot_shape = boot_shape;

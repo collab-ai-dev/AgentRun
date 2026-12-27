@@ -1084,3 +1084,116 @@ fn pages_in_any_order_never_lower_a_state() {
         }
     }
 }
+
+/// A binding of the pins `(policy, version, digest)`: a restriction, a grant and a ceiling.
+fn pinning(pins: [Option<(&str, &str, &str)>; 3]) -> internal::NetworkPolicyBinding {
+    let pin = |(policy, version, digest): (&str, &str, &str)| internal::NetworkPolicyPin {
+        reference: reference(policy, version),
+        content_digest: digest.to_owned(),
+    };
+    let [restriction, grant, ceiling] = pins;
+    internal::NetworkPolicyBinding {
+        mandatory_epoch: 3,
+        ceiling: ceiling.map(pin),
+        restrictions: restriction.map(pin).into_iter().collect(),
+        grants: grant.map(|grant| vec![pin(grant)]),
+        inline_digest: None,
+    }
+}
+
+#[test]
+fn a_revocation_names_what_it_ends_and_its_tenant_is_told_once() {
+    use internal::NetworkPolicyVersionState::{Active, Retired, Revoked};
+    let catalog = PolicyCatalog::in_memory();
+    let (one, two) = (
+        digest(&document("10.0.0.0/8")),
+        digest(&document("10.1.0.0/16")),
+    );
+    let says = |state, revision| {
+        let versions = vec![
+            metadata("web", "v1", &one, state, revision),
+            metadata("web", "v2", &two, Active, 1),
+        ];
+        answer(versions, Vec::new(), revision == 1, false)
+    };
+    let mut first = says(Active, 1);
+    first.mandatory_epoch = 0;
+    apply(&catalog, &tenant(), &first).unwrap();
+    assert!(catalog.take_narrowed().is_empty(), "nothing shrank");
+    let v1 = Some(("web", "v1", one.as_str()));
+    let v2 = Some(("web", "v2", two.as_str()));
+    let named = [
+        pinning([v1, None, None]),
+        pinning([v2, v1, None]),
+        pinning([v2, None, v1]),
+    ];
+    apply(&catalog, &tenant(), &says(Retired, 2)).unwrap();
+    // The epoch rose from 0 to 3. A retired version keeps what stands.
+    assert_eq!(catalog.take_narrowed(), BTreeSet::from([tenant()]));
+    for binding in &named {
+        assert_eq!(catalog.revocation(&tenant(), binding), None);
+    }
+    for revision in [3, 4] {
+        apply(&catalog, &tenant(), &says(Revoked, revision)).unwrap();
+        let told = usize::from(revision == 3);
+        assert_eq!(catalog.take_narrowed().len(), told, "it is news once");
+    }
+    let revoked = Some(Revocation::Version("web@v1".to_owned()));
+    for binding in &named {
+        assert_eq!(catalog.revocation(&tenant(), binding), revoked);
+    }
+    assert_eq!(
+        catalog.revocation(&tenant(), &pinning([v2, None, None])),
+        None
+    );
+    // Another content under the name is another version, which nobody revoked.
+    let other = Some(("web", "v1", two.as_str()));
+    assert_eq!(
+        catalog.revocation(&tenant(), &pinning([other, None, None])),
+        None
+    );
+
+    let mut gone = says(Revoked, 5);
+    gone.revoked = true;
+    apply(&catalog, &tenant(), &gone).unwrap();
+    assert_eq!(catalog.take_narrowed().len(), 1);
+    let binding = pinning([v2, None, None]);
+    assert_eq!(
+        catalog.revocation(&tenant(), &binding),
+        Some(Revocation::Tenant)
+    );
+    // A tenant can get its authority back; a version cannot.
+    apply(&catalog, &tenant(), &says(Active, 6)).unwrap();
+    assert_eq!(catalog.revocation(&tenant(), &binding), None);
+    assert_eq!(catalog.revocation(&tenant(), &named[0]), revoked);
+}
+
+#[test]
+fn a_version_the_cell_says_is_revoked_without_its_content_is_remembered() {
+    let dir = tempfile::tempdir().unwrap();
+    let (catalog, _) = PolicyCatalog::open(dir.path()).unwrap();
+    let named = digest(&document("10.0.0.0/8"));
+    let binding = pinning([Some(("web", "v1", &named)), None, None]);
+    let other = pinning([Some(("web", "v2", &named)), None, None]);
+    let mut says = answer(Vec::new(), Vec::new(), true, false);
+    says.mandatory_epoch = 0;
+    says.catalog.missing = [
+        ("v1", internal::NetworkPolicyMissingReason::Revoked),
+        ("v2", internal::NetworkPolicyMissingReason::Unknown),
+    ]
+    .into_iter()
+    .map(|(version, reason)| internal::NetworkPolicyMissing {
+        reference: reference("web", version),
+        reason,
+    })
+    .collect();
+    apply(&catalog, &tenant(), &says).unwrap();
+    assert_eq!(catalog.take_narrowed().len(), 1);
+    while catalog.persist(PERSIST_PER_PASS) > 0 {}
+    let (again, _) = PolicyCatalog::open(dir.path()).unwrap();
+    for catalog in [catalog, again] {
+        let revoked = Some(Revocation::Version("web@v1".to_owned()));
+        assert_eq!(catalog.revocation(&tenant(), &binding), revoked);
+        assert_eq!(catalog.revocation(&tenant(), &other), None);
+    }
+}

@@ -122,6 +122,7 @@ for at most `network.ingress.handshake_timeout_ms`. No lifecycle path waits for 
 | A gate change fails | The admission stays `closing`; recovery or the next close finishes the cut. That of a failed live policy update is tried again by the node until it holds |
 | The network of a create or a resume does not open | It fails, retryably; a resumed sandbox stays paused |
 | The network of a run that goes on does not open (after a snapshot, a failed pause, a restart, a new mark epoch) | The run goes on, its network status `pending`, and the node opens it later ([enforcement.md](enforcement.md#open-and-close)) |
+| A policy version of a running sandbox, or its tenant, is revoked | Its network closes and its status says why; the sandbox runs on ([enforcement.md](enforcement.md#a-policy-that-is-revoked-under-a-sandbox)) |
 | A channel of another major | Nothing is served until both run one major |
 | The kernel refuses a policy table transaction | The bind or release fails; a refused bind leaves the slot denied |
 | Topology incomplete at recovery | Recovery of that sandbox fails and is retried; its transit addresses stay held |

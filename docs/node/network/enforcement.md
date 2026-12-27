@@ -857,6 +857,32 @@ live mounts it could not be asked for without a network. Until then its network 
 and that the network plane did not take back is stated again as it is, so what its worker serves goes on. A binding that a failed policy update
 closed is not opened this way: an update or a resume repairs it.
 
+### A policy that is revoked under a sandbox
+
+A binding is made as a run starts, and what its tenant may use can shrink after that. The node learns it from the
+tenant's catalog, which it reads again in a round over all its tenants, four a second, and at once for a start that lacks a version.
+
+| What changed | A running sandbox | Open warm stock |
+|---|---|---|
+| A version its binding pins is revoked, the ceiling's included | Its network is closed: every flow ends, the sandbox runs on, and its network status is `closed` with the reason. A network policy update opens another | Its admission is closed; a take opens its own |
+| The tenant is revoked | The same | The same |
+| The tenant's epoch rose, with another ceiling perhaps | Nothing: it keeps the ceiling it started under until a pause and a resume, or an update ([security/isolation.md](../../security/isolation.md#how-long-a-sandbox-keeps-a-network-ceiling)) | Its admission is closed |
+
+- A pass each second closes at most 64 networks. It does not wait for a sandbox that another call holds, and tries that one
+  again with the next pass, as it does where the kernel refused the cut.
+- Every admission is judged as it opens, after its row names the policy. So a start that bound its network just before the
+  revocation does not open it, and a restart judges each binding before it states it again.
+- **A resume takes the tenant's present authority**: the epoch and the ceiling the API server names, or, for a resume that traffic
+  asked for, those the node knows. Where they differ from what the row states, the network is bound again under a further revision.
+  A ceiling the node cannot bind, and an epoch older than the one it knows, refuse the resume, retryably, and the sandbox
+  stays paused.
+- **A sandbox that comes back under a revoked policy comes back closed.** That holds for a resume and for a restore, of an archive or
+  of a move to another node. Its data stays in reach, and nothing passes. Its live mounts are mounted once an update has opened another
+  network. Only a cold boot whose application starts from a toolkit mount is refused. A new sandbox under such a policy, a fork's child
+  included, is refused `network_unavailable`.
+
+`native_networks_revoked_total` counts the networks closed this way, and `native_revocations_waiting` those that wait.
+
 ### The release behind a pause
 
 A pause releases its sandbox's network after it answers. The admission is closed and retired before the

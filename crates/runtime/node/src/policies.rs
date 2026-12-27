@@ -211,6 +211,26 @@ pub struct ScopeView {
     pub synchronized: bool,
 }
 
+/// Why a binding of a tenant no longer stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Revocation {
+    /// The tenant's network authority is revoked, which may be given back.
+    Tenant,
+    /// A version the binding pins is revoked, for good: `policy_id@version`.
+    Version(String),
+}
+
+impl std::fmt::Display for Revocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Revocation::Tenant => f.write_str("the tenant's network authority is revoked"),
+            Revocation::Version(version) => {
+                write!(f, "the network policy version {version} is revoked")
+            }
+        }
+    }
+}
+
 /// A preparation hint taken from the queue.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hint {
@@ -279,6 +299,10 @@ struct Scope {
     revoked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ceiling: Option<internal::NetworkPolicyPin>,
+    /// Versions the cell named revoked without their content, as one it was asked for: at most
+    /// [`MAX_TERMINAL`].
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    gone: BTreeSet<String>,
 }
 
 fn version_key(policy_id: &str, version: &str) -> String {
@@ -311,17 +335,20 @@ impl Scope {
     }
 
     /// Takes a version. Its state only rises, active, retired, revoked, whatever its revision
-    /// says, unless it is another content under the name.
-    fn upsert(&mut self, view: PolicyVersionView) {
+    /// says, unless it is another content under the name. Whether it is revoked and was not
+    /// known to be.
+    fn upsert(&mut self, view: PolicyVersionView) -> bool {
         let key = version_key(&view.policy_id, &view.version);
         let earlier = self.unnamed.remove(&key);
+        let revoked = !view.keeps_bindings();
         let Some(held) = self.versions.get_mut(&key) else {
             self.versions.insert(key, view);
-            return;
+            return revoked;
         };
+        let news = revoked && held.keeps_bindings();
         if held.content_digest != view.content_digest {
             *held = view;
-            return;
+            return revoked;
         }
         if state_of(view.state) > state_of(held.state) {
             held.state = view.state;
@@ -329,6 +356,21 @@ impl Scope {
         if earlier || view.revision > held.revision {
             held.revision = view.revision;
         }
+        news
+    }
+
+    /// Why a binding with these pins no longer stands.
+    fn revocation(&self, binding: &internal::NetworkPolicyBinding) -> Option<Revocation> {
+        if self.revoked {
+            return Some(Revocation::Tenant);
+        }
+        pins_of(binding).find_map(|pin| {
+            let key = version_key(&pin.reference.policy_id, &pin.reference.version);
+            let known = self.versions.get(&key).is_some_and(|view| {
+                !view.keeps_bindings() && view.content_digest == pin.content_digest
+            });
+            (known || self.gone.contains(&key)).then_some(Revocation::Version(key))
+        })
     }
 
     /// Ends a baseline: an active version it did not name is gone. A retired or a revoked one is
@@ -351,6 +393,14 @@ impl Scope {
         }
         spare
     }
+}
+
+/// Every version `binding` pins.
+fn pins_of(
+    binding: &internal::NetworkPolicyBinding,
+) -> impl Iterator<Item = &internal::NetworkPolicyPin> {
+    let grants = binding.grants.iter().flatten();
+    (binding.restrictions.iter().chain(grants)).chain(binding.ceiling.iter())
 }
 
 /// The versions a sync answer names, each once and at its highest state, after a check of the
@@ -449,6 +499,8 @@ struct State {
     scopes: BTreeMap<TenantId, Scope>,
     dirty: VecDeque<TenantId>,
     visit: usize,
+    /// The tenants whose authority shrank since [`PolicyCatalog::take_narrowed`] was asked.
+    narrowed: BTreeSet<TenantId>,
 }
 
 /// A binding as it is kept: the digests of its components, its profile and its DNS servers.
@@ -883,6 +935,24 @@ impl PolicyCatalog {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Why a binding of `tenant` no longer stands: the tenant is revoked, or a version it pins
+    /// is. None too where the node does not know one of them: only a revocation it was told of
+    /// ends what stands.
+    pub fn revocation(
+        &self,
+        tenant: &TenantId,
+        binding: &internal::NetworkPolicyBinding,
+    ) -> Option<Revocation> {
+        let state = self.inner.state.lock();
+        state.scopes.get(tenant)?.revocation(binding)
+    }
+
+    /// The tenants whose network authority shrank since the last call: one was revoked, or a
+    /// version of it, or its mandatory epoch rose. What stands of them is to be judged again.
+    pub fn take_narrowed(&self) -> BTreeSet<TenantId> {
+        std::mem::take(&mut self.inner.state.lock().narrowed)
+    }
+
     /// The references a binding pins that the tenant's scope does not hold for binding: what a
     /// start whose binding misses asks its sync for (at most [`MAX_REQUIRED`]).
     pub fn missing_pins(
@@ -890,11 +960,7 @@ impl PolicyCatalog {
         tenant: &TenantId,
         binding: &internal::NetworkPolicyBinding,
     ) -> Vec<internal::NetworkPolicyReference> {
-        binding
-            .restrictions
-            .iter()
-            .chain(binding.grants.iter().flatten())
-            .chain(binding.ceiling.iter())
+        pins_of(binding)
             .filter(|pin| self.pin(tenant, pin).is_err())
             .map(|pin| pin.reference.clone())
             .take(MAX_REQUIRED)
@@ -987,9 +1053,19 @@ impl PolicyCatalog {
             if current && catalog.reset {
                 scope.restart();
             }
+            let mut narrowed = answer.revoked && !scope.revoked;
             for view in views {
-                scope.upsert(view);
+                narrowed |= scope.upsert(view);
             }
+            for none in &catalog.missing {
+                if none.reason == internal::NetworkPolicyMissingReason::Revoked
+                    && scope.gone.len() < MAX_TERMINAL
+                {
+                    let named = &none.reference;
+                    narrowed |= (scope.gone).insert(version_key(&named.policy_id, &named.version));
+                }
+            }
+            narrowed |= answer.mandatory_epoch > scope.mandatory_epoch;
             scope.mandatory_epoch = scope.mandatory_epoch.max(answer.mandatory_epoch);
             if current {
                 scope.cursor = Some(catalog.cursor.clone());
@@ -1003,6 +1079,9 @@ impl PolicyCatalog {
                 }
             } else {
                 scope.revoked |= answer.revoked;
+            }
+            if narrowed {
+                state.narrowed.insert(*tenant);
             }
             if !state.dirty.contains(tenant) {
                 state.dirty.push_back(*tenant);

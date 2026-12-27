@@ -277,7 +277,7 @@ fn with_section(
 }
 
 /// Commits the row's network section, with the operation records `operations`.
-fn commit_section<D: Driver + 'static>(
+pub(crate) fn commit_section<D: Driver + 'static>(
     core: &Core<D>,
     operation: &OperationId,
     entry: &SandboxEntry,
@@ -476,10 +476,13 @@ impl<D: Driver + 'static> Engine<D> {
         let generation = cut
             .as_ref()
             .map_or(entry.record.execution_generation.0, |cut| cut.generation);
-        let forwards = cut
-            .as_ref()
-            .map(|cut| cut.forwards.clone())
-            .unwrap_or_default();
+        // A guest that waits for its live mounts names the servers of this run.
+        let unserved = core.network_mends.unserved(&sandbox);
+        let forwards = match (&unserved, &cut) {
+            (Some(unserved), _) => unserved.forwards.clone(),
+            (None, Some(cut)) => cut.forwards.clone(),
+            (None, None) => Vec::new(),
+        };
         let request = OperationRequest::NetworkPolicy {
             revision: desired,
             previous_revision: desired - 1,
@@ -512,6 +515,12 @@ impl<D: Driver + 'static> Engine<D> {
         let view = recorded_view(core, &view_entry)?;
         let done = applied(&draft, serde_json::to_value(&view).ok(), core.now_ms());
         commit_section(core, &operation, entry, &network, &[done])?;
+        if unserved.is_some() {
+            // The next pass has the guest mount them.
+            core.network_mends.owe(sandbox);
+        } else {
+            core.network_mends.done(&sandbox);
+        }
         Ok(view)
     }
 

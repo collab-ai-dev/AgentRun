@@ -158,6 +158,9 @@ pub struct EngineParts<D: Driver> {
     pub remote: Arc<dyn RemoteStore>,
     /// The control store's archive calls.
     pub archives: Arc<dyn ArchiveAuthority>,
+    /// The catalog of the tenants' network policies, where the node keeps one: what a run's
+    /// network is judged by after it opened.
+    pub policies: Option<crate::policies::PolicyCatalog>,
     /// The sampler's first reading of host memory.
     pub memory: MemoryReading,
     /// The disk guard's measurement of the filesystems that hold node data.
@@ -192,6 +195,7 @@ impl<D: Driver> EngineParts<D> {
             publication: Arc::new(NoPublication),
             remote: Arc::new(NoRemote),
             archives: Arc::new(NoArchives),
+            policies: None,
             memory: MemoryReading {
                 total_bytes: u64::MAX / 2,
                 available_bytes: u64::MAX / 2,
@@ -235,6 +239,7 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) publication: Arc<dyn Publication>,
     pub(crate) remote: Arc<dyn RemoteStore>,
     pub(crate) archives: Arc<dyn ArchiveAuthority>,
+    pub(crate) policies: Option<crate::policies::PolicyCatalog>,
     pub(crate) fence: AdmissionFence,
     pub(crate) gate: RecoveryGate,
     pub(crate) locks: SandboxLocks,
@@ -263,6 +268,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) unfinished: Mutex<Vec<crate::recovery::finish::Unfinished>>,
     /// The running sandboxes whose network is owed something.
     pub(crate) network_mends: crate::entry::network_mend::NetworkMends,
+    /// The sandboxes whose network their tenant may not use any more.
+    pub(crate) revocations: crate::entry::authority::Revocations,
     /// Whether this process's recovery ended, which alone leaves such work.
     pub(crate) recovered: AtomicBool,
     pub(crate) alive: AtomicBool,
@@ -388,6 +395,7 @@ impl<D: Driver + 'static> Engine<D> {
             publication,
             remote,
             archives,
+            policies,
             memory,
             disk,
             cpu_catalog,
@@ -517,6 +525,7 @@ impl<D: Driver + 'static> Engine<D> {
             phase: Mutex::new(Phase::Inventory),
             unfinished: Mutex::new(Vec::new()),
             network_mends: crate::entry::network_mend::NetworkMends::default(),
+            revocations: crate::entry::authority::Revocations::default(),
             recovered: AtomicBool::new(false),
             alive: AtomicBool::new(true),
             cpu_templates,
@@ -557,6 +566,7 @@ impl<D: Driver + 'static> Engine<D> {
             publication,
             remote,
             archives,
+            policies,
             fence,
             gate,
             locks: SandboxLocks::new(),

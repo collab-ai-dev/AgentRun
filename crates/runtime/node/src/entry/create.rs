@@ -384,6 +384,9 @@ impl<D: Driver + 'static> Engine<D> {
         let sandbox = admitted.entry.sandbox_id;
         let options = admitted.options;
         let table = options.toolkits.table();
+        // A restore brings a sandbox back that exists already: under a policy that was revoked
+        // meanwhile it comes back with its network closed.
+        let mut revoked = None;
         if let Some(binding) = &options.network
             && warm.is_none_or(|warm| warm.network_open)
         {
@@ -398,8 +401,15 @@ impl<D: Driver + 'static> Engine<D> {
                 table.as_deref(),
             );
             timeline.end_nested(admit);
-            if let Err(error) = opened {
-                return Err(self.end_failed(admitted, live, error));
+            match opened {
+                Ok(_) => {}
+                Err(error @ EngineError::PolicyRevoked { .. })
+                    if options.archived.is_some() && options.toolkits.guest_mounts().is_empty() =>
+                {
+                    tracing::info!(%sandbox, %error, "a restored run goes on with its network closed");
+                    revoked = Some(error.to_string());
+                }
+                Err(error) => return Err(self.end_failed(admitted, live, error)),
             }
         } else if let Some(binding) = &options.network
             && let Err(error) =
@@ -491,13 +501,25 @@ impl<D: Driver + 'static> Engine<D> {
             }
         }
         let toolkit_mounts = options.toolkits.guest_mounts();
+        let closed = revoked.is_some();
+        if let Some(reason) = revoked {
+            let unserved =
+                (!mounted.guest.is_empty()).then(|| crate::entry::network_mend::Unserved {
+                    forwards: mounted.forwards.clone(),
+                    mounts: mounted.guest.clone(),
+                    target: target_of(core, &admitted.entry, &live),
+                });
+            core.network_mends.owe_network(sandbox, reason, unserved);
+            core.revocations.owe(sandbox);
+        }
         // What the guest mounts through its network's listeners waits for them.
-        if (!mounted.guest.is_empty() || !toolkit_mounts.is_empty())
+        if !closed
+            && (!mounted.guest.is_empty() || !toolkit_mounts.is_empty())
             && let Err(error) = await_served(core, &admitted.operation, sandbox, deadline)
         {
             return Err(self.end_failed(admitted, live, error));
         }
-        if !mounted.guest.is_empty() {
+        if !closed && !mounted.guest.is_empty() {
             let Some(target) = target_of(core, &admitted.entry, &live) else {
                 return Err(self.end_failed(
                     admitted,

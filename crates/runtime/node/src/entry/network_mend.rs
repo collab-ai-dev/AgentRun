@@ -106,7 +106,8 @@ impl NetworkMends {
         self.owed.lock().get(sandbox)?.missing.clone()
     }
 
-    fn unserved(&self, sandbox: &SandboxId) -> Option<Unserved> {
+    /// The live mounts the guest of `sandbox` waits for.
+    pub(crate) fn unserved(&self, sandbox: &SandboxId) -> Option<Unserved> {
         self.owed.lock().get(sandbox)?.unserved.clone()
     }
 
@@ -116,6 +117,14 @@ impl NetworkMends {
         let mut owed = self.owed.lock();
         if owed.remove(sandbox).is_some() {
             observe(&owed);
+        }
+    }
+
+    /// The network of `sandbox` was closed by decision. What its guest did not mount waits for
+    /// the update that opens another.
+    pub(crate) fn closed(&self, sandbox: &SandboxId) {
+        if self.unserved(sandbox).is_none() {
+            self.done(sandbox);
         }
     }
 
@@ -245,6 +254,9 @@ impl<D: Driver + 'static> Engine<D> {
             }
             (BindingPhase::Closed, Some(_)) => {
                 self.stands(&entry, &section)?;
+            }
+            (BindingPhase::Closed, None) => {
+                return Ok(core.network_mends.unserved(&sandbox).is_none());
             }
             _ => {}
         }
