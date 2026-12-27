@@ -14,6 +14,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
 use agentrun_network_policy::{Audit, FlowTransport};
@@ -38,6 +39,7 @@ use crate::live::{LiveFlowGuard, Proof};
 use crate::metrics::{FlowDecision, FlowKind, METRICS, count};
 use crate::places::{FlowRefusal, Place};
 use crate::recognize::{RECOGNITION_BOUND, Recognition, recognize};
+use crate::relay::{Broken, Moved, STILL, relay};
 use crate::servers::ask_in_order;
 use crate::settings::WorkerSettings;
 use crate::tls::{CLIENT_HELLO_BOUND, CLIENT_HELLO_READ, HelloParse, parse_client_hello};
@@ -80,13 +82,17 @@ type Connecting<S> = AbortOnDropHandle<io::Result<S>>;
 /// How a flow ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FlowEnd {
-    /// Relayed to its end: bytes up and down.
-    Relayed { up: u64, down: u64 },
+    /// Relayed: the bytes up and down, and why it did not end as its two ends wanted.
+    Relayed {
+        up: u64,
+        down: u64,
+        broken: Option<Broken>,
+    },
     /// Refused, and why.
     Refused(Denial),
     /// The upstream could not be reached.
     Unreachable,
-    /// The admission retired while the flow ran.
+    /// The admission retired, or a live update denied the flow, before it was relayed.
     Cut,
     /// DNS answered on the flow.
     Dns,
@@ -112,10 +118,34 @@ pub struct FlowContext<U, T> {
     pub audit: Option<Arc<AuditLog>>,
     /// The number that joins the flow's records.
     pub flow: u64,
-    /// Whether the flow was recognized as TLS, for its end record.
-    pub recognized_tls: std::sync::atomic::AtomicBool,
+    /// What became of the flow so far.
+    pub course: Course,
     /// The flow's place among the admission's live sockets, where it registered one.
     pub live: Option<LiveFlowGuard>,
+}
+
+/// What became of a flow so far, which is there however the flow ends.
+#[derive(Debug, Default)]
+pub struct Course {
+    /// It was recognized as TLS.
+    tls: AtomicBool,
+    /// Its relay began.
+    relayed: AtomicBool,
+    /// What its relay moved.
+    moved: Moved,
+    /// The answer to one of its HTTP requests broke off.
+    broken: Arc<AtomicBool>,
+}
+
+impl Course {
+    /// The end of the flow's relay.
+    fn relayed(&self, broken: Option<Broken>) -> FlowEnd {
+        FlowEnd::Relayed {
+            up: self.moved.up.load(Ordering::Relaxed),
+            down: self.moved.down.load(Ordering::Relaxed),
+            broken,
+        }
+    }
 }
 
 impl<U, T> std::fmt::Debug for FlowContext<U, T> {
@@ -286,9 +316,9 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
 
     /// Audits the end of a relayed flow.
     fn ended(&self, protocol: AuditProtocol, started: Instant, end: FlowEnd) -> FlowEnd {
-        if let FlowEnd::Relayed { up, down } = &end {
-            let (up, down) = (*up, *down);
+        if let FlowEnd::Relayed { up, down, broken } = end {
             self.record(AuditEvent::End, protocol, |record| {
+                record.reason = broken.map(|broken| broken.as_str().to_owned());
                 record.bytes_up = Some(up);
                 record.bytes_down = Some(down);
                 record.duration = Some(started.elapsed().as_millis() as u64);
@@ -312,32 +342,43 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
     }
 
     /// Serves one TCP flow of the guest to its end, in the flow place `permit` the accept took
-    /// (or one it takes now).
-    pub async fn serve_tcp<C>(self, client: C, permit: Option<Place>) -> FlowEnd
+    /// (or one it takes now). The place is free once the kernel holds nothing of the flow.
+    pub async fn serve_tcp<C>(mut self, client: C, permit: Option<Place>) -> FlowEnd
     where
         C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let _place = match permit.map_or_else(|| self.admission.budget.flows.take(), Ok) {
+            Ok(place) => place,
+            Err(refusal) => return self.limited(FlowKind::Opaque, refusal),
+        };
         let cut = match &self.live {
             Some(live) => live.cut().clone(),
             None => self.admission.cut.clone(),
         };
         let started = Instant::now();
         let end = tokio::select! {
-            end = self.tcp(client, permit) => end,
-            () = cut.cancelled() => FlowEnd::Cut,
+            end = self.tcp(client) => end,
+            () = cut.cancelled() => match self.course.relayed.load(Ordering::Relaxed) {
+                true => self.course.relayed(Some(Broken::Cut)),
+                false => FlowEnd::Cut,
+            },
         };
-        let protocol = if self
-            .recognized_tls
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            AuditProtocol::Tls
-        } else {
-            AuditProtocol::Tcp
+        let protocol = match self.course.tls.load(Ordering::Relaxed) {
+            true => AuditProtocol::Tls,
+            false => AuditProtocol::Tcp,
         };
-        self.ended(protocol, started, end)
+        let end = self.ended(protocol, started, end);
+        if let Some(live) = self.live.take() {
+            let broken = match &end {
+                FlowEnd::Relayed { broken, .. } => broken.is_some(),
+                _ => self.course.broken.load(Ordering::Relaxed),
+            };
+            live.close(!broken, STILL).await;
+        }
+        end
     }
 
-    async fn tcp<C>(&self, mut client: C, permit: Option<Place>) -> FlowEnd
+    async fn tcp<C>(&self, mut client: C) -> FlowEnd
     where
         C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -345,10 +386,6 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         if self.admission.is_listener(original) {
             return self.refused(FlowKind::Opaque, Denial::Protocol("listener"));
         }
-        let _permit = match permit.map_or_else(|| self.admission.budget.flows.take(), Ok) {
-            Ok(permit) => permit,
-            Err(refusal) => return self.limited(FlowKind::Opaque, refusal),
-        };
         if self.admission.is_export_server(original)
             && let Some(service) = &self.admission.exports
         {
@@ -365,7 +402,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
                     .map_or_else(|| self.admission.cut.clone(), |live| live.cut().clone()),
             };
             connection.serve(client).await;
-            return FlowEnd::Relayed { up: 0, down: 0 };
+            return self.course.relayed(None);
         }
         if let Some(forward) = self.admission.forward_of(original).copied() {
             self.allowed(FlowKind::Forward, |_| {});
@@ -463,8 +500,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         };
         match recognition {
             Recognition::Tls => {
-                self.recognized_tls
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                self.course.tls.store(true, Ordering::Relaxed);
                 self.tls(client, prefix, early.take()).await
             }
             Recognition::Http => self.http(client, prefix, early.take()).await,
@@ -498,23 +534,29 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         tokio::select! {
             read = upstream.read(&mut spoken_first) => {
                 let Ok(spoken) = read else { return FlowEnd::Unreachable };
-                if client.write_all(&spoken_first[..spoken]).await.is_err() {
-                    return FlowEnd::Relayed { up: 0, down: spoken as u64 };
-                }
                 self.allowed(FlowKind::Opaque, |_| {});
+                if client.write_all(&spoken_first[..spoken]).await.is_err() {
+                    return self.course.relayed(Some(Broken::Reset));
+                }
+                self.course.moved.down.fetch_add(spoken as u64, Ordering::Relaxed);
                 let proof = Proof::Address {
                     transport: FlowTransport::Tcp(self.original.port()),
                     destination: self.original.ip(),
                 };
-                match self.relay_proven(client, upstream, Vec::new(), proof).await {
-                    FlowEnd::Relayed { up, down } => FlowEnd::Relayed { up, down: down + spoken as u64 },
-                    other => other,
-                }
+                self.relay_proven(client, upstream, Vec::new(), proof).await
             }
             read = client.read(&mut chunk) => {
-                let Ok(first) = read else { return FlowEnd::Relayed { up: 0, down: 0 } };
+                let Ok(first) = read else {
+                    return self.course.relayed(Some(Broken::Reset));
+                };
                 if first == 0 {
-                    return FlowEnd::Relayed { up: 0, down: 0 };
+                    // It only listens: what the server says still goes to it.
+                    self.allowed(FlowKind::Opaque, |_| {});
+                    let proof = Proof::Address {
+                        transport: FlowTransport::Tcp(self.original.port()),
+                        destination: self.original.ip(),
+                    };
+                    return self.relay_proven(client, upstream, Vec::new(), proof).await;
                 }
                 let mut prefix = chunk[..first].to_vec();
                 let deadline = Instant::now() + self.settings.inspect_timeout();
@@ -664,8 +706,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         }));
         let service = hyper::service::service_fn(move |request: Request<Incoming>| {
             let state = Arc::clone(&state);
-            let context = self.clone_parts();
-            async move { Ok::<_, std::convert::Infallible>(context.request(request, &state).await) }
+            async move { Ok::<_, std::convert::Infallible>(self.request(request, &state).await) }
         });
         let _ = hyper::server::conn::http1::Builder::new()
             .half_close(true)
@@ -673,21 +714,6 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
             .serve_connection(TokioIo::new(Prefixed::new(prefix, client)), service)
             .await;
         FlowEnd::Http
-    }
-
-    fn clone_parts(&self) -> FlowContext<U, T> {
-        FlowContext {
-            admission: Arc::clone(&self.admission),
-            original: self.original,
-            settings: Arc::clone(&self.settings),
-            resolver: Arc::clone(&self.resolver),
-            upstream: Arc::clone(&self.upstream),
-            dns: Arc::clone(&self.dns),
-            audit: self.audit.clone(),
-            flow: self.flow,
-            recognized_tls: std::sync::atomic::AtomicBool::new(false),
-            live: None,
-        }
     }
 
     async fn request(
@@ -767,6 +793,9 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
                     }
                 }
             };
+            if let Some(live) = &self.live {
+                live.hold(U::descriptor(&stream));
+            }
             let connecting = hyper::client::conn::http1::Builder::new()
                 .max_buf_size(HTTP_BUFFER_BYTES)
                 .handshake(TokioIo::new(stream));
@@ -790,6 +819,12 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
                 // connection.
                 head.version = http::Version::HTTP_11;
                 http1::response_headers(&mut head.headers);
+                // An answer that breaks off must not look whole to the guest.
+                let broken = Arc::clone(&self.course.broken);
+                let body = body.map_err(move |error| {
+                    broken.store(true, Ordering::Relaxed);
+                    error
+                });
                 Response::from_parts(head, body.boxed())
             }
             Err(_) => answer(http::StatusCode::BAD_GATEWAY, "upstream_failed"),
@@ -833,12 +868,14 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         proof: Proof,
     ) -> FlowEnd
     where
-        C: AsyncRead + AsyncWrite + Unpin,
+        C: AsyncRead + AsyncWrite + Unpin + 'static,
     {
         if self.live.is_some() {
             self.prove(proof, U::descriptor(&upstream));
         }
-        relay(client, upstream, prefix).await
+        self.course.relayed.store(true, Ordering::Relaxed);
+        let relayed = relay(client, upstream, prefix, &self.course.moved).await;
+        self.course.relayed(relayed.err())
     }
 
     async fn dns_over_tcp<C>(&self, client: &mut C)
@@ -970,29 +1007,6 @@ fn answer(
     let mut response = Response::new(body);
     *response.status_mut() = status;
     response
-}
-
-/// Relays `client` and `upstream` both ways, preserving half-close, after writing `prefix`
-/// (the bytes read for recognition) upstream.
-async fn relay<C, S>(client: C, mut upstream: S, prefix: Vec<u8>) -> FlowEnd
-where
-    C: AsyncRead + AsyncWrite + Unpin,
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    if !prefix.is_empty() && upstream.write_all(&prefix).await.is_err() {
-        return FlowEnd::Unreachable;
-    }
-    let mut client = client;
-    match tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
-        Ok((up, down)) => FlowEnd::Relayed {
-            up: up + prefix.len() as u64,
-            down,
-        },
-        Err(_) => FlowEnd::Relayed {
-            up: prefix.len() as u64,
-            down: 0,
-        },
-    }
 }
 
 #[cfg(test)]

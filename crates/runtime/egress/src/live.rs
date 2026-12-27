@@ -16,18 +16,25 @@
 //! The admission's listeners are among the sockets, and go first both ways: a listener on a mark
 //! no gate passes answers no guest, so one that does not take its mark fails the whole step, where
 //! a flow's socket costs that flow alone.
+//!
+//! The end of a flow is here too ([`LiveFlowGuard::close`]): a socket closed with bytes that its
+//! peer did not take lives on in the kernel for minutes, charged to the worker, where no count of
+//! flows sees it. So a flow stays registered, and holds its place, until its peers have taken all.
 
 use std::net::IpAddr;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use agentrun_network_policy::{DomainName, FlowTransport};
 use ahash::AHashMap;
 use parking_lot::Mutex;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::judge::Judge;
+use crate::sys;
 
 /// What a flow proved of where it goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,7 +83,8 @@ impl Proof {
 }
 
 struct LiveFlow {
-    sockets: Vec<OwnedFd>,
+    /// The guest's side (a listener's one socket), and the upstream's.
+    sockets: [Option<OwnedFd>; 2],
     proof: Proof,
     cut: CancellationToken,
     /// The mark the flow's sockets had before a prepared transfer retagged them.
@@ -86,8 +94,12 @@ struct LiveFlow {
 }
 
 impl LiveFlow {
+    fn sockets(&self) -> impl Iterator<Item = &OwnedFd> {
+        self.sockets.iter().flatten()
+    }
+
     fn tag(&self, mark: u32, tag: Tagger<'_>) -> std::io::Result<()> {
-        self.sockets.iter().try_for_each(|socket| tag(socket, mark))
+        self.sockets().try_for_each(|socket| tag(socket, mark))
     }
 }
 
@@ -144,9 +156,65 @@ impl LiveFlowGuard {
 
     /// Records what the flow proved and the upstream socket it connected, if any.
     pub fn prove(&self, proof: Proof, upstream: Option<OwnedFd>) {
-        if let Some(flow) = self.sockets.flows.lock().get_mut(&self.id) {
-            flow.proof = proof;
-            flow.sockets.extend(upstream);
+        self.hold(upstream);
+        self.with(|flow| flow.proof = proof);
+    }
+
+    /// Records the upstream socket the flow connected, in place of the one it had.
+    pub fn hold(&self, upstream: Option<OwnedFd>) {
+        if upstream.is_none() {
+            return;
+        }
+        self.with(|flow| {
+            let [_, held] = &mut flow.sockets;
+            if let Some(earlier) = std::mem::replace(held, upstream)
+                && sys::unacknowledged(&earlier) > 0
+            {
+                sys::reset_at_close(&earlier);
+            }
+        });
+    }
+
+    fn with<R>(&self, look: impl FnOnce(&mut LiveFlow) -> R) -> Option<R> {
+        self.sockets.flows.lock().get_mut(&self.id).map(look)
+    }
+
+    /// Ends the flow's connections, whose streams its caller let go: waits until each peer has
+    /// taken what it was sent, or no byte moved for `still`. A flow that ended as it should
+    /// (`whole`) ends with the end of its streams; one that did not, or whose peer stopped, with a
+    /// reset, which tells the peer that something is missing. A cut waits for nobody.
+    pub async fn close(self, whole: bool, still: Duration) {
+        let taken = tokio::select! {
+            biased;
+            () = self.cut.cancelled() => false,
+            taken = self.taken(whole, still) => taken,
+        };
+        if !(whole && taken) {
+            self.with(|flow| flow.sockets().for_each(sys::reset_at_close));
+        }
+    }
+
+    async fn taken(&self, whole: bool, still: Duration) -> bool {
+        if whole {
+            self.with(|flow| {
+                for socket in flow.sockets() {
+                    let _ = rustix::net::shutdown(socket, rustix::net::Shutdown::Write);
+                }
+            });
+        }
+        let (mut least, mut moved) = (usize::MAX, Instant::now());
+        let mut wait = Duration::from_millis(1);
+        loop {
+            let left = self.with(|flow| flow.sockets().map(sys::unacknowledged).sum());
+            let left: usize = left.unwrap_or(0);
+            if left < least {
+                (least, moved) = (left, Instant::now());
+            }
+            if left == 0 || moved.elapsed() >= still {
+                return left == 0;
+            }
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(Duration::from_millis(200));
         }
     }
 }
@@ -180,7 +248,7 @@ impl LiveSockets {
         client: Option<OwnedFd>,
         cut: CancellationToken,
     ) -> LiveFlowGuard {
-        self.insert(client.into_iter().collect(), Proof::Unproven, cut, false)
+        self.insert(client, Proof::Unproven, cut, false)
     }
 
     /// Registers a listener of the admission, cut by `cut`.
@@ -189,12 +257,12 @@ impl LiveSockets {
         listener: OwnedFd,
         cut: CancellationToken,
     ) -> LiveFlowGuard {
-        self.insert(vec![listener], Proof::Node, cut, true)
+        self.insert(Some(listener), Proof::Node, cut, true)
     }
 
     fn insert(
         self: &Arc<Self>,
-        sockets: Vec<OwnedFd>,
+        socket: Option<OwnedFd>,
         proof: Proof,
         cut: CancellationToken,
         listener: bool,
@@ -203,7 +271,7 @@ impl LiveSockets {
         self.flows.lock().insert(
             id,
             LiveFlow {
-                sockets,
+                sockets: [socket, None],
                 proof,
                 cut: cut.clone(),
                 previous_mark: None,

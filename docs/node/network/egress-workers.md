@@ -134,8 +134,19 @@ refuses, `403` for one that the policy denies, `502` where the upstream takes no
 header and question alone where an answer holds an `SVCB` or `HTTPS` record with an `ech` parameter. A guest
 that gets a configuration another way is judged by the cover name.
 
-**Relaying.** Opaque TCP and TLS after its inspected prefix are carried through nonblocking pipes allocated on
-first readiness, preserving half-close; HTTP keeps its codecs and checks.
+**Relaying.** Opaque TCP and TLS after its inspected prefix are carried from socket to socket, preserving
+half-close: a short message is read and written at once, and a direction that carries more moves pages through a
+nonblocking pipe of its own. HTTP keeps its codecs and checks.
+
+**How a flow ends.** Each direction ends on its own: a server that answers and then resets the connection has
+still given its answer, which reaches the guest first. An end that is not the one its two ends wanted is passed on
+as a reset, never as an end of the stream, so a program can tell half an answer from a whole one; this holds for the
+answer to an HTTP request too. Where one end is lost, the other goes on while it takes a byte in each 60 s.
+**A flow keeps its place until the kernel holds nothing of it**: a socket closed with bytes that its peer did not take
+would live on for minutes, charged to the worker, where no count of flows sees it. So the worker waits until each
+peer has acknowledged what it was sent; one that takes nothing for 60 s loses the rest by a reset. A cut (a
+retirement, or a live update that denies the flow) waits for nobody, so a confirmed retirement holds for the
+kernel's queues too.
 
 **UDP.** Each datagram is received with its kernel-supplied original destination (missing or truncated
 metadata is refused). Sessions use a two-packet mailbox, connected upstream sockets, payload buffers allocated
@@ -209,7 +220,7 @@ A policy's `audit` is `none` (default), `metadata` or `full`.
 | `decision` | `http` | The same, `method`, `path` without the query; at `full` the request's header names |
 | `decision` | `dns` | `name`, `ip` of each answer address; a refused DNS server's `ip` and `port` |
 | `decision` | Any | `limited` with `reason` `sandbox_flows` or `worker_flows` where the flow got no place, `sandbox_udp_tuples`, `worker_udp_tuples` or `udp_ports` where a UDP session got no source port, `sandbox_dns_queries` where a query was dropped; as often as the denial log admits, since a guest repeats such a flow as fast as it sends |
-| `end` | `tcp`, `tls` | `bytes_up`, `bytes_down`, `duration` (ms), `reason` of a failure or `cut` |
+| `end` | `tcp`, `tls` | `bytes_up`, `bytes_down`, `duration` (ms), and `reason` where the relay broke: `reset`, `stalled` or `cut` |
 | `end` | `http` | `method`, `path`, `status` or `reason`, `duration` to the response head |
 
 A `flow` number joins one flow's records; **no record holds a payload**. A flow queues its record in a bounded
@@ -317,7 +328,7 @@ connection does: a runtime that turns no more is restarted, and a control proces
 | DNS queries over UDP of a sandbox that wait | 64, each of at most 4,096 bytes |
 | UDP session idle timeout | 60 s |
 | Connect timeout (`connect_timeout_ms`) | 10,000 ms |
-| Socket buffer budget per proxied TCP connection | 256 KiB: four socket queues of 32 KiB (a 16 KiB option the kernel doubles) and two pipes of at most 64 KiB, made lazily; an established flow holds 6 descriptors (2 sockets, 2 pipes). The listener asks for the option before it listens, so the guest's side of a flow has it too; a socket the kernel gives more is refused |
+| Socket buffer budget per proxied TCP connection | 256 KiB: four socket queues of 32 KiB (a 16 KiB option the kernel doubles) and two pipes of at most 64 KiB, each made at the first long read of its direction; a flow holds 4 descriptors (2 sockets, each once more for a live update) and 4 more for its two pipes. The listener asks for the option before it listens, so the guest's side of a flow has it too; a socket the kernel gives more is refused |
 | HTTP buffer of an inspected connection | 128 KiB on each side, which bounds a request's head (`431` past it). Such a connection takes two of the flow places |
 
 A worker uses a current-thread runtime and at most six blocking threads (two, plus four for reads of an export
@@ -337,7 +348,7 @@ have room, and its part is free for the next sandbox.
 goes to whoever asks first, up to the sandbox's own limit. A flow takes a place of its sandbox's part while one is free, so
 nothing one sandbox does refuses another its part, and the part of a sandbox that is not there stays free for one that
 comes. The sandbox's limit is the worker's own, or the one its create named (`limits.flows.open`), which its admission carries
-as `open_flows`. The channel's version does not move for that field: both ends ship in one node release. A place comes back when the flow's relay ends. A sandbox admitted while the flows of a retired one still end shares the
+as `open_flows`. The channel's version does not move for that field: both ends ship in one node release. A place comes back when the flow has ended for the kernel too. A sandbox admitted while the flows of a retired one still end shares the
 common half until they did: the total holds at every moment. The refusal says which bound it was: `sandbox_flows` or
 `worker_flows`. A place stands for 184 KiB, what a relayed connection takes at most when both ends write little by little and
 neither reads (161 KiB, measured on sandbox-lab: the kernel charges a socket for whole buffers). The node refuses
@@ -419,7 +430,7 @@ the extension `metrics` (`management.metrics`).
 | Denial log | Per admission, a token bucket of 20 with 10 a second refill; a held-back denial is counted, and the next written line carries the count. Every denial is still counted in the metrics |
 | HTTP/1 server and client | Default hyper http1 settings but for the buffer of 128 KiB. There is no header-read, keep-alive-idle or response-header timeout of the worker's own; a request is bounded only by `connect_timeout`, the admission's cut and the peers. `work.check()` fences are taken after connect, before the request is sent and after the response head |
 | Opaque and TLS relay | No idle timeout |
-| Splice relay | Each direction splices socket → its own pipe → socket, `SPLICE_F_NONBLOCK`, at most 64 KiB a call. The pipe is made at the first readiness, with `O_NONBLOCK` and close-on-exec, and shrunk to 64 KiB (never grown). EOF shuts down the other side's write half; an error ends both directions; a splice that writes 0 is an error. **The task yields after every 256 KiB moved** |
+| Relay | A read of less than 4 KiB is written on at once, with no buffer that the flow keeps. After a longer one the direction splices socket → its own pipe → socket, `SPLICE_F_NONBLOCK`, at most 64 KiB a call; the pipe is the kernel's default, `O_NONBLOCK` and close-on-exec, and is empty before the next read. Past the kernel's soft limit of pipe pages for the workers' account (`fs.pipe-user-pages-soft`, 64 MiB) a new pipe has two pages, and a worker that gets none copies. A byte of urgent data is stepped over. EOF shuts down the other side's write half. **The task yields after every 256 KiB moved** |
 | UDP with a full mailbox | The datagram is dropped and counted with the decision `capacity` |
 | UDP sessions | A sweep every 1 s drops closed sessions. A session takes a flow place for its life |
 | UDP reply path | An unconnected transparent socket in the hub, bound to the guest's original destination with `SO_REUSEADDR` and the admission mark. An ICMP error is re-sent from a raw `IP_TRANSPARENT` ICMP or ICMPv6 socket bound to the destination address |

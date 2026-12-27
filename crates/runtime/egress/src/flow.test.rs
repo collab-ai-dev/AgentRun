@@ -28,6 +28,10 @@ enum Behavior {
     Http10,
     /// Answers a request with a body that never ends, and reads nothing after its head.
     StopsReading,
+    /// Announces an answer of 100 bytes and ends the connection after 10.
+    BreaksOff,
+    /// Speaks once its client has closed its side.
+    SpeaksLast,
     /// Answers no connect.
     Silent,
 }
@@ -126,6 +130,20 @@ impl Upstream for FakeUpstream {
                     while theirs.write_all(&[b'x'; 1_024]).await.is_ok() {}
                     stalled.fetch_sub(1, Ordering::SeqCst);
                 }
+                Behavior::BreaksOff => {
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(theirs.read_u8().await.unwrap());
+                    }
+                    let _ = theirs
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nten bytes.")
+                        .await;
+                }
+                Behavior::SpeaksLast => {
+                    let _ = theirs.read_to_end(&mut Vec::new()).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let _ = theirs.write_all(b"ten bytes.").await;
+                }
                 Behavior::Silent => {}
             }
         });
@@ -195,7 +213,7 @@ fn flow_context(
         }),
         audit: None,
         flow: 1,
-        recognized_tls: std::sync::atomic::AtomicBool::new(false),
+        course: Course::default(),
         live: None,
     }
 }
@@ -471,6 +489,57 @@ async fn a_server_that_speaks_first_makes_the_flow_opaque() {
     assert!(matches!(flow.await.unwrap(), FlowEnd::Relayed { .. }));
 }
 
+/// A client that only listens closes its side at once: `nc host port < /dev/null`.
+#[tokio::test]
+async fn a_client_that_says_nothing_hears_its_server() {
+    let context = flow_context(policy(POLICY), Behavior::SpeaksLast, "192.0.2.100:25", 8);
+    let upstream = Arc::clone(&context.upstream);
+    let (client, mut guest) = duplex(4096);
+    let flow = tokio::spawn(context.serve_tcp(client, None));
+    // The flow has its upstream before the client's end.
+    while upstream.connects.lock().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    guest.shutdown().await.unwrap();
+    let mut heard = Vec::new();
+    guest.read_to_end(&mut heard).await.unwrap();
+    assert_eq!(heard, b"ten bytes.");
+    let whole = FlowEnd::Relayed {
+        up: 0,
+        down: 10,
+        broken: None,
+    };
+    assert_eq!(flow.await.unwrap(), whole);
+}
+
+#[tokio::test]
+async fn an_http_answer_that_breaks_off_does_not_look_whole() {
+    let mut context = flow_context(policy(POLICY), Behavior::BreaksOff, "192.0.2.10:80", 8);
+    let (client, mut guest) = crate::relay::tests::pair().await;
+    let admission = Arc::clone(&context.admission);
+    let cut = admission.cut.child_token();
+    context.live = Some(
+        admission
+            .sockets
+            .register(crate::sys::descriptor_of(&client), cut),
+    );
+    let flow = tokio::spawn(context.serve_tcp(client, None));
+    guest
+        .write_all(b"GET / HTTP/1.1\r\nHost: allowed.test\r\n\r\n")
+        .await
+        .unwrap();
+    let mut heard = Vec::new();
+    let ended = guest.read_to_end(&mut heard).await;
+    // Another kernel may drop what came before the reset, and Linux delivers both.
+    assert!(ended.is_err(), "a clean end after {} bytes", heard.len());
+    if cfg!(target_os = "linux") {
+        assert!(heard.ends_with(b"ten bytes."), "{} bytes", heard.len());
+    }
+    assert_eq!(flow.await.unwrap(), FlowEnd::Http);
+    assert_eq!(admission.budget.flows.taken(), 0);
+}
+
 #[tokio::test]
 async fn forwards_listeners_capacity_and_packet_bindings() {
     let none = || policy(r#"{"allow": {"mode": "none"}, "deny": []}"#);
@@ -516,7 +585,12 @@ async fn a_retired_admission_cuts_its_flows() {
     let mut echoed = [0u8; 2];
     guest.read_exact(&mut echoed).await.unwrap();
     cut.cancel();
-    assert_eq!(flow.await.unwrap(), FlowEnd::Cut);
+    let cut = FlowEnd::Relayed {
+        up: 2,
+        down: 0,
+        broken: Some(Broken::Cut),
+    };
+    assert_eq!(flow.await.unwrap(), cut);
 }
 
 #[tokio::test]
@@ -748,7 +822,12 @@ async fn the_export_port_is_served_by_the_worker_past_every_policy() {
     let mut send = ((record.len() as u32) | 0x8000_0000).to_be_bytes().to_vec();
     send.extend_from_slice(&record);
     let (end, received) = run(context, &send).await;
-    assert_eq!(end, FlowEnd::Relayed { up: 0, down: 0 });
+    let served = FlowEnd::Relayed {
+        up: 0,
+        down: 0,
+        broken: None,
+    };
+    assert_eq!(end, served);
     assert_eq!(&received[4..8], &77u32.to_be_bytes(), "the reply's xid");
     assert!(upstream.connects.lock().is_empty(), "nothing went upstream");
 }

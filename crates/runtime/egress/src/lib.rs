@@ -17,7 +17,7 @@
 //!   ([`images`]).
 //! - The kernel side ([`sys`]): Linux only, a typed refusal elsewhere.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod admission;
 mod audit;
@@ -38,6 +38,7 @@ pub mod nfs;
 mod places;
 pub mod ports;
 mod recognize;
+mod relay;
 pub mod rpc;
 mod serve;
 pub mod servers;
@@ -64,6 +65,7 @@ pub use judge::{Denial, Denials, Judge, Policy, content_of, socket_of};
 pub use metrics::{EgressMetrics, METRICS};
 pub use places::{Counted, FlowRefusal, Place, SandboxPlaces, WorkerPlaces};
 pub use recognize::{RECOGNITION_BOUND, Recognition, recognize};
+pub use relay::{Broken, Moved};
 pub use serve::{HubBinder, MarkedDns, check_jail};
 pub use settings::{WorkerSettings, version_digest};
 pub use worker::{Binder, Bound, Worker, WorkerIdentity};

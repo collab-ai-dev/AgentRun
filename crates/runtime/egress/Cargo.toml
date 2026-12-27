@@ -23,7 +23,7 @@ http-body-util.workspace = true
 hyper = { workspace = true, features = ["server", "client", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 parking_lot.workspace = true
-rustix = { workspace = true, features = ["net", "thread"] }
+rustix = { workspace = true, features = ["net", "pipe", "thread"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -40,6 +40,7 @@ socket2.workspace = true
 agentrun-image-builder.workspace = true
 prost.workspace = true
 proptest.workspace = true
+rustix = { workspace = true, features = ["time"] }
 tar.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

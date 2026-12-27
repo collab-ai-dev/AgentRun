@@ -533,6 +533,35 @@ pub fn descriptor_of(stream: &TcpStream) -> Option<OwnedFd> {
     std::os::fd::AsFd::as_fd(stream).try_clone_to_owned().ok()
 }
 
+/// The bytes sent on the TCP `socket` that its peer has not acknowledged, the end of the stream
+/// counted as one; 0 where the connection is over.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub fn unacknowledged(socket: &OwnedFd) -> usize {
+    use rustix::ioctl::{Getter, Opcode, ioctl};
+    /// `TIOCOUTQ`, which is `SIOCOUTQ` of a socket.
+    const QUEUED: Opcode = 0x5411;
+    // A connection that was reset keeps its last count, and its queue is gone.
+    if rustix::net::getpeername(socket).is_err() {
+        return 0;
+    }
+    // SAFETY: the call writes one `int`, for which the getter has room.
+    let queued = unsafe { ioctl(socket, Getter::<QUEUED, i32>::new()) };
+    queued.map_or(0, |bytes| usize::try_from(bytes).unwrap_or(0))
+}
+
+/// The bytes sent and not acknowledged: only Linux is asked.
+#[cfg(not(target_os = "linux"))]
+pub fn unacknowledged(_socket: &OwnedFd) -> usize {
+    0
+}
+
+/// Makes the last close of `socket` a reset, which frees what the kernel holds of it at once.
+pub fn reset_at_close(socket: &OwnedFd) {
+    // Never a longer time: the close would wait, and the worker's one thread with it.
+    let _ = rustix::net::sockopt::set_socket_linger(socket, Some(std::time::Duration::ZERO));
+}
+
 /// The pre-NAT destination of an accepted flow (`SO_ORIGINAL_DST`).
 #[cfg(target_os = "linux")]
 pub fn original_destination(stream: &TcpStream) -> io::Result<SocketAddr> {
