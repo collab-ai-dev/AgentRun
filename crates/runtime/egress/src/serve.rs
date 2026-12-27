@@ -216,7 +216,8 @@ async fn serve_in(
     let mark = admission.mark();
     let addresses = admission.listeners.clone();
     let interface = admission.interface.clone();
-    let make = move || sys::listeners(&addresses, &interface, mark);
+    let solicited = shared.settings.dns_resolver.is_ipv6();
+    let make = move || sys::listeners(&addresses, &interface, mark, solicited);
     let made = hub.make(&admission.tasks, make);
     let listeners = made.await?;
     // Each listener joins the admission's live sockets: a live update's prepare gives it the new

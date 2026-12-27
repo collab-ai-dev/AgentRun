@@ -21,6 +21,7 @@
 #![deny(unsafe_code)]
 
 mod admission;
+pub mod advert;
 mod audit;
 mod cache;
 pub mod channel;

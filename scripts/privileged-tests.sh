@@ -77,6 +77,8 @@ suites=(
     "agentrun-capability|--lib|probe"
     "agentrun-daemon|--test children|"
     "agentrun-daemon|--test pings|"
+    "agentrun-daemon|--test datagrams|"
+    "agentrun-daemon|--test connections|"
 )
 
 # unlisted_skips <suite> <list> < <log>: the skips of the log that no line of the list names.

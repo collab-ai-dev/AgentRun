@@ -89,7 +89,7 @@ async fn a_redirected_flow_reaches_the_hub_listener_with_its_original_destinatio
         let hub = std::sync::Arc::clone(&hub);
         let bound = std::thread::spawn(move || {
             enter(&hub)?;
-            listeners(&[listen], "d0", 0x77)
+            listeners(&[listen], "d0", 0x77, false)
         });
         bound.join().unwrap()
     };

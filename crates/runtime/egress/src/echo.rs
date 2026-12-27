@@ -9,6 +9,8 @@
 //! to its own requests alone, so two guests of one snapshot, whose identifiers are the same, never
 //! take each other's. A reply goes back as from the address the guest named, with the guest's
 //! identifier, and so does an error that a request met, quoting it.
+//!
+//! The IPv6 socket takes the guest's router solicitations too, where one is answered.
 
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsFd;
@@ -21,6 +23,7 @@ use tokio::io::Interest;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use crate::advert::{self, Answers};
 use crate::audit::AuditProtocol;
 use crate::flow::Upstream;
 use crate::icmp::{self, EchoRequest, Quote};
@@ -108,6 +111,7 @@ pub const fn transport(destination: IpAddr) -> FlowTransport {
 pub(crate) async fn serve(listener: tokio::net::UdpSocket, shared: Arc<Shared>) {
     let admission = &shared.admission;
     let mut sessions = EchoSessions::default();
+    let mut answers = Answers::default();
     let mut control = sys::echo_control();
     loop {
         let ready = tokio::select! {
@@ -133,6 +137,12 @@ pub(crate) async fn serve(listener: tokio::net::UdpSocket, shared: Arc<Shared>) 
                 continue;
             }
         };
+        if advert::is_solicitation(packet.destination, packet.hops, &message) {
+            if answers.take(Instant::now()) {
+                admission.tasks.spawn(advertise(Arc::clone(&shared)));
+            }
+            continue;
+        }
         let Some(request) = EchoRequest::of(packet.destination, packet.hops, message) else {
             continue;
         };
@@ -158,6 +168,19 @@ pub(crate) async fn serve(listener: tokio::net::UdpSocket, shared: Arc<Shared>) 
                 Err(refusal) => limited(refusal),
             },
         }
+    }
+}
+
+/// Tells the guest the node's resolver, as the gateway of its link.
+async fn advertise(shared: Arc<Shared>) {
+    let admission = &shared.admission;
+    let IpAddr::V6(resolver) = shared.settings.dns_resolver.ip() else {
+        return;
+    };
+    let interface = admission.interface.clone();
+    let make = move || sys::advertise(&interface, &advert::advertisement(resolver));
+    if let Err(error) = shared.hub.make(&admission.tasks, make).await {
+        tracing::debug!(%error, "a guest's router solicitation is not answered");
     }
 }
 
