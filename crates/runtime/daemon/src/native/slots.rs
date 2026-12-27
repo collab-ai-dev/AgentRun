@@ -22,7 +22,7 @@
 //!   nothing: the slots of its running guests are taken over as the store names them with
 //!   each run's admission ([`SlotBook::held_slot`]), and its stock is reclaimed.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -30,8 +30,8 @@ use std::time::{Duration, Instant};
 use agentrun_error::BoxError;
 use agentrun_identity::{BackendId, SandboxId, Uuid};
 use agentrun_net::{
-    HostNames, HubTables, IfName, Ipam, Purge, ReleaseTicket, SlotElements, SlotGeneration,
-    SlotStock, StockSettings, Work, Zone, pass_due,
+    Halved, HostNames, HubTables, IfName, Ipam, Purge, Refusal, ReleaseTicket, Remnant,
+    SlotElements, SlotGeneration, SlotStock, StockSettings, SweepPass, Work, Zone,
 };
 use agentrun_node::StandingSlot;
 use agentrun_node::subsystems::HeldSlot;
@@ -262,6 +262,11 @@ impl SlotBook {
     /// Generations waiting for the sweep.
     pub fn sweeping(&self) -> usize {
         self.book.lock().ipam.waiting_for_sweep()
+    }
+
+    /// What waits apart from the sweep's queue, for an object the kernel did not delete.
+    pub fn set_apart(&self) -> usize {
+        self.book.lock().ipam.set_apart()
     }
 
     /// The generation `sandbox`'s run holds, where it holds a slot.
@@ -760,31 +765,54 @@ impl SlotBook {
     }
 
     /// The generations a sweep pass takes now, where one is due; they stay held until
-    /// [`SlotBook::swept`].
+    /// [`SlotBook::pass_ended`].
     pub fn sweep_due(&self) -> Option<Vec<SlotGeneration>> {
         let mut book = self.book.lock();
-        let due = pass_due(
-            book.ipam.waiting_for_sweep(),
-            book.ipam.oldest_retired(),
-            Instant::now(),
-            book.pool_spent,
-        );
-        if !due {
+        if !book.ipam.sweep_due(Instant::now(), book.pool_spent) {
             return None;
         }
         book.pool_spent = false;
         Some(book.ipam.sweep_batch(SWEEP_MOST))
     }
 
-    /// A pass over `generations` ended: on success the IPAM gives them out again (their
-    /// addresses after the reuse delay); a failed pass puts them back for the next.
-    pub fn swept(&self, generations: &[SlotGeneration], deleted: bool) {
+    /// A pass over the generations of [`SlotBook::sweep_due`] ended: the IPAM gives out again
+    /// what is done (the addresses after the reuse delay), sets apart what failed alone, and
+    /// keeps the rest for the next pass.
+    pub fn pass_ended(&self, pass: &Halved<SlotGeneration>) {
+        self.book.lock().ipam.pass_ended(pass, Instant::now());
+    }
+
+    /// The pass over what was set apart, where one is due.
+    pub fn apart_pass(&self) -> Option<SweepPass> {
+        self.book.lock().ipam.apart_pass(Instant::now())
+    }
+
+    /// The pass of [`SlotBook::apart_pass`] ended: what `kept` names stays apart. Answers how
+    /// much is given out again.
+    pub fn apart_ended(&self, kept: &BTreeSet<Remnant>) -> usize {
+        self.book.lock().ipam.apart_ended(kept, Instant::now())
+    }
+
+    /// Holds back what the objects the purge at start could not delete belong to. Answers how
+    /// much.
+    pub fn hold_back(&self, refused: &[Refusal]) -> usize {
         let mut book = self.book.lock();
-        if deleted {
-            book.ipam.swept(generations, Instant::now());
-        } else {
-            book.ipam.sweep_failed(generations, Instant::now());
-        }
+        let now = Instant::now();
+        refused
+            .iter()
+            .filter(|refusal| book.ipam.hold_back(refusal.remnant, now))
+            .count()
+    }
+
+    /// Records the pools and the stock in the process's metrics.
+    pub fn observe(&self) {
+        let book = self.book.lock();
+        let uplink = book.ipam.uplink();
+        agentrun_net::NET_METRICS.ipam(
+            book.ipam.counts(),
+            (uplink.v4.is_some(), uplink.v6.is_some()),
+        );
+        agentrun_net::NET_METRICS.stock(&book.stock);
     }
 
     /// The stop: every slot the process holds stays in the hub and is recorded, stocked or held

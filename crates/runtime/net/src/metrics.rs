@@ -72,6 +72,8 @@ pub struct NetMetrics {
     native_slot_stock_doomed: Gauge,
     /// Retired generations waiting for the sweep.
     native_sweep_waiting: Gauge,
+    /// Generations, zones and subnets with an object in the kernel that no sweep deleted.
+    native_sweep_apart: Gauge,
 }
 
 /// The process's native network families.
@@ -112,6 +114,7 @@ impl NetMetrics {
             }
         }
         self.native_sweep_waiting.set(gauge(counts.sweeping));
+        self.native_sweep_apart.set(gauge(counts.apart));
     }
 
     /// Counts an answer of the serving end.

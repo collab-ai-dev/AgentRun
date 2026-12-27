@@ -17,6 +17,7 @@ fn the_families_encode_with_their_labels() {
             sweeping: 2,
             cooling: 1,
             free: 10,
+            apart: 1,
         },
         (true, false),
     );
@@ -32,6 +33,8 @@ fn the_families_encode_with_their_labels() {
     assert!(
         text.contains("agentrun_native_network_ipam_slots{family=\"ipv6\",state=\"live\"} 0\n")
     );
+    assert!(text.contains("agentrun_native_sweep_waiting 2\n"));
+    assert!(text.contains("agentrun_native_sweep_apart 1\n"));
     assert!(text.contains("agentrun_native_admission_answers_total{outcome=\"admitted\"} 1\n"));
     assert!(text.contains("agentrun_native_slot_stock_target 1024\n"));
 }

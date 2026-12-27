@@ -12,7 +12,9 @@ use std::os::fd::OwnedFd;
 
 use agentrun_error::BoxError;
 use agentrun_net::nft::model::{DumpedElement, TableRef, Transaction};
-use agentrun_net::{EpochProof, IfName, LinkCounters, MarkRange, Purge, SweepPass};
+use agentrun_net::{
+    EpochProof, IfName, LinkCounters, MarkRange, Purge, Purged, Refusal, SweepPass,
+};
 
 /// A slot's TAP queue: the descriptor that made the TAP, held for the slot's whole life.
 pub trait SlotQueue: Send + Sync + Debug {
@@ -51,10 +53,11 @@ pub trait HubKernel: Send + Sync + Debug {
     fn links(&self) -> Result<Vec<IfName>, BoxError>;
     /// Deletes the conntrack entries `purge` names, the hub's and the root's, those of the
     /// `uplink` addresses kept. Answers how many went.
-    fn purge(&self, purge: &Purge, uplink: &[IpAddr]) -> Result<usize, BoxError>;
+    fn purge(&self, purge: &Purge, uplink: &[IpAddr]) -> Result<Purged, BoxError>;
     /// Deletes what a sweep pass's generations left: the hub's sockets and conntrack entries,
-    /// then the root's conntrack entries from their transit addresses.
-    fn sweep(&self, pass: &SweepPass) -> Result<(), BoxError>;
+    /// then the root's conntrack entries from their transit addresses. Answers what the kernel
+    /// refused to delete; everything else of the pass is gone.
+    fn sweep(&self, pass: &SweepPass) -> Result<Vec<Refusal>, BoxError>;
     /// A copy of the hub's namespace descriptor.
     fn hub_namespace(&self) -> Result<OwnedFd, BoxError>;
     /// The counters of the TAP `name` of the hub now, as the host counts them: read on the
@@ -82,7 +85,8 @@ mod linux {
     use agentrun_net::nft::model::Transaction;
     use agentrun_net::sys::{HubThreads, NetNamespace, NfSocket, TapQueue};
     use agentrun_net::{
-        HubPlan, HubTables, IfName, JoinedSocket, LinkCounters, LinkView, Purge, SweepPass,
+        HubPlan, HubTables, IfName, JoinedSocket, LinkCounters, LinkView, Purge, Purged, Refusal,
+        SweepPass,
     };
 
     use super::{HubKernel, SlotQueue};
@@ -117,8 +121,21 @@ mod linux {
         pub fn ensure(plan: &HubPlan, tables: &HubTables) -> Result<LinuxHub, BoxError> {
             let hub = Arc::new(agentrun_net::sys::ensure_hub(plan, tables).map_err(boxed)?);
             let path = format!("{}/{}", crate::topology::NETNS_DIR, plan.names.hub());
+            let threads = Arc::new(HubThreads::new(Arc::clone(&hub)));
+            let destroys = threads
+                .run(agentrun_net::sys::destroys_sockets)
+                .map_err(boxed)?;
+            match destroys {
+                Ok(true) => {}
+                Ok(false) => tracing::error!(
+                    "this kernel destroys no socket (it is built without CONFIG_INET_DIAG_DESTROY): once a guest's TCP connection outlives its slot, no sweep ends and no network address is given out again"
+                ),
+                Err(error) => {
+                    tracing::warn!(%error, "it was not learnt whether this kernel destroys a socket");
+                }
+            }
             Ok(LinuxHub {
-                threads: Arc::new(HubThreads::new(Arc::clone(&hub))),
+                threads,
                 hub_tables: JoinedSocket::new(
                     NfSocket::hub(path, hub.identity()),
                     "the hub's tables",
@@ -318,25 +335,30 @@ mod linux {
             self.link_view()?.names().map_err(boxed)
         }
 
-        fn purge(&self, purge: &Purge, uplink: &[IpAddr]) -> Result<usize, BoxError> {
+        fn purge(&self, purge: &Purge, uplink: &[IpAddr]) -> Result<Purged, BoxError> {
             let owned = purge.clone();
-            let hub = self
+            let mut purged = self
                 .threads
                 .run(move || agentrun_net::sys::purge_hub(&owned))
                 .map_err(boxed)?
                 .map_err(boxed)?;
             let root = agentrun_net::sys::purge_root(purge, uplink).map_err(boxed)?;
-            Ok(hub + root)
+            purged.deleted += root.deleted;
+            purged.refused.extend(root.refused);
+            Ok(purged)
         }
 
-        fn sweep(&self, pass: &SweepPass) -> Result<(), BoxError> {
+        fn sweep(&self, pass: &SweepPass) -> Result<Vec<Refusal>, BoxError> {
             let owned = pass.clone();
-            let hub_entries = self
+            let (mut refused, hub_entries) = self
                 .threads
                 .run(move || agentrun_net::sys::sweep_hub(&owned))
                 .map_err(boxed)?
                 .map_err(boxed)?;
-            agentrun_net::sys::sweep_root(pass, hub_entries.unwrap_or(0)).map_err(boxed)
+            let root =
+                agentrun_net::sys::sweep_root(pass, hub_entries.unwrap_or(0)).map_err(boxed)?;
+            refused.extend(root);
+            Ok(refused)
         }
 
         fn root_elements(

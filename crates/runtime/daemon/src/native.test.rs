@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use agentrun_error::BoxError;
 use agentrun_identity::{NodeId, SandboxId, Uuid};
+use agentrun_net::Remnant;
 use agentrun_network_policy::CanonicalPolicy;
 use agentrun_node::egress::{
     EgressSupervisor, SupervisorSettings, WorkerGroup, WorkerLauncher, WorkerVersion,
@@ -540,6 +541,12 @@ fn the_sweep_deletes_what_retired_generations_left_and_frees_them() {
     assert_eq!(node.native.sweep_once(), Some(false));
     assert_eq!(node.native.slots().sweeping(), agentrun_net::SWEEP_BATCH);
     node.kernel.state.lock().fail_sweep = false;
+    assert_eq!(
+        node.native.sweep_once(),
+        None,
+        "a second later, not at once"
+    );
+    std::thread::sleep(agentrun_net::SWEEP_RETRY);
     assert_eq!(node.native.sweep_once(), Some(true));
     assert_eq!(node.native.slots().sweeping(), 0);
     let state = node.kernel.state.lock();
@@ -550,29 +557,66 @@ fn the_sweep_deletes_what_retired_generations_left_and_frees_them() {
     assert_eq!(node.native.sweep_once(), None);
 }
 
-#[test]
-fn a_sweep_removes_elements_a_bounded_chunk_a_transaction_and_sends_back_only_a_failed_chunk() {
+/// A node whose first batch of generations waits for the sweep.
+fn node_to_sweep() -> Node {
     let node = node(Arc::new(NoPolicies), 0, false);
     node.kernel.state.lock().fail_taps = agentrun_net::SWEEP_BATCH;
     for _ in 0..agentrun_net::SWEEP_BATCH {
         assert!(node.native.lend(sandbox(), 1, 1).is_err());
     }
-    // The second chunk's transaction fails.
-    node.kernel.state.lock().fail_hub_after = Some(("a sweep's hub elements", 1));
-    assert_eq!(node.native.sweep_once(), Some(false));
+    node
+}
+
+fn element_transactions(node: &Node) -> usize {
+    let state = node.kernel.state.lock();
+    let elements = |what: &&&str| **what == "a sweep's hub elements";
+    state.hub.iter().filter(elements).count()
+}
+
+#[test]
+fn a_sweep_removes_elements_a_bounded_chunk_a_transaction() {
+    let node = node_to_sweep();
+    assert_eq!(node.native.sweep_once(), Some(true));
     let chunks = agentrun_net::SWEEP_BATCH / agentrun_net::PURGE_BATCH;
-    let applied = node
-        .kernel
-        .state
-        .lock()
-        .hub
-        .iter()
-        .filter(|what| **what == "a sweep's hub elements")
-        .count();
-    assert_eq!(applied, chunks - 1);
-    // Only the failed chunk's generations wait for another pass, and not at once.
-    assert_eq!(node.native.slots().sweeping(), agentrun_net::PURGE_BATCH);
+    assert_eq!(element_transactions(&node), chunks);
+    // A chunk that fails is tried again in halves in the same pass.
+    let node = node_to_sweep();
+    node.kernel.state.lock().fail_hub_after = Some(("a sweep's hub elements", 1));
+    assert_eq!(node.native.sweep_once(), Some(true));
+    assert_eq!(element_transactions(&node), chunks + 1);
+    assert_eq!(node.native.slots().sweeping(), 0);
+}
+
+#[test]
+fn elements_that_no_transaction_removes_are_the_hosts_failure() {
+    let node = node_to_sweep();
+    node.kernel.state.lock().fail_hub = Some("a sweep's hub elements");
+    assert_eq!(node.native.sweep_once(), Some(false));
+    assert_eq!(node.native.slots().sweeping(), agentrun_net::SWEEP_BATCH);
+    assert_eq!(node.native.slots().set_apart(), 0);
     assert_eq!(node.native.sweep_once(), None);
+}
+
+#[test]
+fn an_object_the_kernel_never_deletes_keeps_its_own_generation_alone() {
+    let node = node_to_sweep();
+    let zone = Remnant::Zone(7);
+    node.kernel.state.lock().stuck.insert(zone);
+    assert_eq!(node.native.sweep_once(), Some(false));
+    assert_eq!(
+        node.native.slots().sweeping(),
+        0,
+        "every other is given back"
+    );
+    assert_eq!(node.native.slots().set_apart(), 1);
+    assert_eq!(node.native.sweep_once(), None, "it is not tried at once");
+    // Where the kernel keeps something of every generation of a pass, none is set apart.
+    let node = node_to_sweep();
+    let every = (1..=agentrun_net::SWEEP_BATCH as u16).map(Remnant::Zone);
+    node.kernel.state.lock().stuck.extend(every);
+    assert_eq!(node.native.sweep_once(), Some(false));
+    assert_eq!(node.native.slots().set_apart(), 0);
+    assert_eq!(node.native.slots().sweeping(), agentrun_net::SWEEP_BATCH);
 }
 
 #[test]

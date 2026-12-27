@@ -185,12 +185,27 @@ asked meanwhile.
 
 4. Whatever a failed release left of their elements in the hub and in the policy table, 16 generations a
 transaction: a pass of thousands in one batch outgrows the netlink socket's buffer and would fail whole,
-every pass after it larger still. Only a chunk that fails goes back to the next pass; the dumps of steps 1
-to 3 stay shared by the whole pass.
+every pass after it larger still. A chunk that fails is tried again in halves, down to the generation that
+fails by itself; after 25 failed transactions the pass leaves the rest to the next one.
 
 Then IPAM releases them. A pass runs when 64 generations wait, when the oldest has waited 10 s, or at once
-when an allocation finds the pool spent while generations wait. A failed pass puts its generations back for
-the next, a second later. Every conntrack dump walks the host's whole hash table under a ctnetlink lock that
+when an allocation finds the pool spent while generations wait.
+
+Deletes go to the kernel 64 in a datagram, each acknowledged by itself, and a pass goes on past one that is
+refused. An object leads to what it belongs to: a hub socket to a generation by its port, a hub entry by the
+zone in its original tuple (the hub's rules set the zone of that direction alone), a root entry by its source
+address.
+
+| What happened | What the pass does |
+|---|---|
+| An object of some generations is refused, or their elements are not removed, while other generations go through | Those are **set apart**: their zones and addresses stay held, and all that is set apart is swept in one pass of its own every 10 s until the kernel lets go. Every other generation is released |
+| Nothing goes through, a dump fails, or the kernel refuses for a reason of the host's (`EPERM`, or `EOPNOTSUPP` from a socket's destroy) | Nothing is set apart. Every generation waits, and the next pass comes 1 s later, then 2, 4, 8 and at most 10 s |
+| The pass did not come to a generation | It goes first in the next pass, a second later |
+
+`agentrun_native_sweep_waiting` counts the subnets that wait, those set apart included, and
+`agentrun_native_sweep_apart` what is set apart; the log names the zones.
+
+Every conntrack dump walks the host's whole hash table under a ctnetlink lock that
 every node of the host takes, so the executor coalesces the deletes asked while one dump runs into the next
 dump, one per family. The IPv4 sources of one dump share a dump of the whole IPv4 table or take a filtered dump each, whichever
 is cheaper in walked buckets. Every dump walks the buckets and passes over the entries that are not its answer (an entry costs
@@ -239,8 +254,10 @@ The reclamation at start removes every TAP of the node's prefix that no record a
 pace and after the slots queued for destruction; the seal at start makes the hub's elements exactly those of the live
 and stocked slots, so such a TAP carries nothing meanwhile. The purge deletes the hub's conntrack entries of every
 zone, and the root namespace's entries from every pool address but the uplink's, that no held generation accounts for.
-It ends before any generation is given out, whose zone or addresses a stale entry would meet; after three failures the
-start is refused.
+It ends before any generation is given out, whose zone or addresses a stale entry would meet. An entry the kernel does not
+delete does not stop the start: the zone or the subnet it names is set apart as after a sweep, and comes back once a later
+pass deletes the entry. Where the purge cannot tell what is left (a dump that fails, `EPERM`), the start is refused after
+three tries.
 
 ## Host requirements
 
@@ -250,7 +267,7 @@ start is refused.
 | `nft` and `ss` installed | The policy table's install and seal at start and a policy activation use `nft`; an epoch's retirement uses `ss`. No create or release starts either |
 | `ip_nonlocal_bind` of the profile's families is 0 | The network process refuses to start otherwise: it asks the kernel whether the node holds an address by binding it |
 | The neighbour table's hard limit (`gc_thresh3`) holds 1,024 entries of the host's own per family, plus the stock | Refused below; a warning below the soft limit (`gc_thresh2`). The shipped sysctl file sets `gc_thresh1/2/3` to 4,096 / 16,384 / 32,768 for IPv4 and 4,096 / 65,536 / 131,072 for IPv6 (not measured); `gc_thresh1` stays low so the kernel collects stale entries |
-| A kernel built with `CONFIG_INET_DIAG_DESTROY` | A recycle's sweep sends one `SOCK_DESTROY` a TCP socket in-process (each within 5 s); without it the recycle fails and the slot is destroyed |
+| A kernel built with `CONFIG_INET_DIAG_DESTROY` | The sweep destroys the TCP sockets a retired generation left. Without it a pass that meets one fails, and no address or zone is given out again; the start asks the kernel once and logs an error |
 | The hub's sysctls | `ip_unprivileged_port_start=0` (zone ports can be below 1024), `net.core.somaxconn` 4,096 (the workers' listeners' backlog) and the fragment limits of [enforcement.md](enforcement.md#the-hubs-packet-path). A refused one stops the start, and the error names the setting and the value |
 | A kernel that runs IPv6, for a profile that carries it | Refused before anything is made, naming the boot parameter `ipv6.disable=1`. An IPv4-only profile runs on a kernel without IPv6: it writes no IPv6 setting there |
 | No route overlaps the node's address pools | Refused, except routes on the node's own links and a route whose device went while the routes were read |

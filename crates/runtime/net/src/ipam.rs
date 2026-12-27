@@ -12,6 +12,9 @@ use snafu::ensure;
 
 use crate::error::{InvalidSettingSnafu, PoolSpentSnafu, Result};
 use crate::marks::{GenerationMark, Zone};
+use crate::sweep::{
+    Halved, Remnant, SWEEP_APART, SWEEP_RETRY, SWEEP_RETRY_MOST, SweepPass, pass_due,
+};
 
 /// How long a retired generation waits at most before a sweep pass takes it.
 pub const SWEEP_HOLD: Duration = Duration::from_secs(10);
@@ -68,11 +71,16 @@ impl SlotGeneration {
     }
 
     /// The generation's transit addresses.
-    pub fn transit(&self) -> impl Iterator<Item = IpAddr> {
+    pub fn transit(&self) -> impl Iterator<Item = IpAddr> + use<> {
         self.transit_v4
             .map(IpAddr::V4)
             .into_iter()
             .chain(self.transit_v6.map(IpAddr::V6))
+    }
+
+    /// What an object of the generation in the kernel is known by.
+    pub fn remnants(&self) -> impl Iterator<Item = Remnant> + use<> {
+        std::iter::once(Remnant::Zone(self.zone.get())).chain(self.transit().map(Remnant::Source))
     }
 }
 
@@ -91,18 +99,39 @@ pub struct UplinkAddresses {
 pub struct IpamCounts {
     /// Held by a live, stocked or pooled slot.
     pub live: u64,
-    /// Retired, waiting for the sweep.
+    /// Retired, waiting for the sweep, those set apart included.
     pub sweeping: u64,
     /// Swept, waiting for the reuse delay.
     pub cooling: u64,
     /// Free.
     pub free: u64,
+    /// Set apart: generations, zones and subnets with an object the kernel did not delete.
+    pub apart: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Retired {
     generation: SlotGeneration,
     at: Instant,
+}
+
+/// What has an object in the kernel that no delete removed while others went: held, and swept
+/// again by itself, so it keeps nothing else from being given out.
+#[derive(Debug, Default)]
+struct Apart {
+    generations: Vec<SlotGeneration>,
+    /// Zones of no generation, which the purge at start could not clear.
+    zones: BTreeSet<u16>,
+    /// Subnets of no generation, which the purge at start could not clear.
+    subnets: BTreeSet<u32>,
+    /// When they are swept again.
+    due: Option<Instant>,
+}
+
+impl Apart {
+    fn len(&self) -> usize {
+        self.generations.len() + self.zones.len() + self.subnets.len()
+    }
 }
 
 /// The node's slot generations.
@@ -118,6 +147,10 @@ pub struct Ipam {
     zones: BTreeSet<u16>,
     cursor: u16,
     sweeping: VecDeque<Retired>,
+    /// After a pass of which something waits again: when the next one runs, and how long that
+    /// wait was.
+    again: Option<(Instant, Duration)>,
+    apart: Apart,
     cooling: VecDeque<(u32, Instant)>,
 }
 
@@ -182,6 +215,8 @@ impl Ipam {
             zones: BTreeSet::new(),
             cursor: 0,
             sweeping: VecDeque::new(),
+            again: None,
+            apart: Apart::default(),
             cooling: VecDeque::new(),
         })
     }
@@ -234,15 +269,7 @@ impl Ipam {
                 reason: format!("zone {} or subnet {subnet} is held twice", zone.get()),
             }
         );
-        if subnet >= self.never_used {
-            for skipped in self.never_used..subnet {
-                self.free.push_back(skipped);
-            }
-            self.never_used = subnet + 1;
-        } else {
-            self.free.retain(|free| *free != subnet);
-            self.cooling.retain(|(cooling, _)| *cooling != subnet);
-        }
+        self.withdraw(subnet);
         self.zones.insert(zone.get());
         self.live_subnets.insert(subnet);
         Ok(self.generation(zone, subnet))
@@ -268,8 +295,17 @@ impl Ipam {
         self.sweeping.front().map(|retired| retired.at)
     }
 
+    /// Whether a pass over the retired generations is due: [`pass_due`], or, after a pass that
+    /// left some of them waiting, once the wait it set is over.
+    pub fn sweep_due(&self, now: Instant, pool_spent: bool) -> bool {
+        match self.again {
+            Some((at, _)) => !self.sweeping.is_empty() && now >= at,
+            None => pass_due(self.sweeping.len(), self.oldest_retired(), now, pool_spent),
+        }
+    }
+
     /// The retired generations a sweep pass takes: up to `limit`, oldest first. They stay held
-    /// until [`Ipam::swept`] or [`Ipam::sweep_failed`].
+    /// until [`Ipam::pass_ended`].
     pub fn sweep_batch(&mut self, limit: usize) -> Vec<SlotGeneration> {
         let count = limit.min(self.sweeping.len());
         self.sweeping
@@ -278,23 +314,113 @@ impl Ipam {
             .collect()
     }
 
-    /// The sweep deleted what `generations` left: their zones are free now, their addresses
-    /// after the reuse delay.
-    pub fn swept(&mut self, generations: &[SlotGeneration], now: Instant) {
+    /// A pass over a [`Ipam::sweep_batch`] ended. What is `done` left nothing: its zones are free
+    /// now, its addresses after the reuse delay. What failed `alone` is set apart. The rest
+    /// waits, before every other generation, for a pass [`SWEEP_RETRY`] later; where nothing was
+    /// done the wait doubles each time, up to [`SWEEP_RETRY_MOST`].
+    pub fn pass_ended(&mut self, pass: &Halved<SlotGeneration>, now: Instant) {
+        self.swept(&pass.done, now);
+        if !pass.alone.is_empty() {
+            self.apart.generations.extend_from_slice(&pass.alone);
+            self.apart.due.get_or_insert(now + SWEEP_APART);
+        }
+        for generation in pass.again.iter().rev() {
+            self.sweeping.push_front(Retired {
+                generation: *generation,
+                at: now,
+            });
+        }
+        let last = self.again.take().map(|(_, wait)| wait);
+        if !pass.again.is_empty() {
+            let wait = match last {
+                Some(wait) if pass.done.is_empty() => (wait * 2).min(SWEEP_RETRY_MOST),
+                _ => SWEEP_RETRY,
+            };
+            self.again = Some((now + wait, wait));
+        }
+    }
+
+    fn swept(&mut self, generations: &[SlotGeneration], now: Instant) {
         for generation in generations {
             self.zones.remove(&generation.zone.get());
             self.cooling.push_back((generation.subnet, now));
         }
     }
 
-    /// A sweep pass failed: its generations wait for the next.
-    pub fn sweep_failed(&mut self, generations: &[SlotGeneration], now: Instant) {
-        for generation in generations.iter().rev() {
-            self.sweeping.push_front(Retired {
-                generation: *generation,
-                at: now,
-            });
+    /// Holds back what an object the purge at start could not delete belongs to, a zone or a
+    /// transit address, before any generation is given out: it is set apart. Answers whether it
+    /// was free; an address no generation is given is nothing to hold.
+    pub fn hold_back(&mut self, remnant: Remnant, now: Instant) -> bool {
+        let held = match remnant {
+            Remnant::Zone(zone) => {
+                zone != 0 && self.zones.insert(zone) && self.apart.zones.insert(zone)
+            }
+            Remnant::Source(address) => match self.subnet_of(address) {
+                Some(subnet) if !self.holds_subnet(subnet) => {
+                    self.withdraw(subnet);
+                    self.apart.subnets.insert(subnet)
+                }
+                _ => false,
+            },
+        };
+        if held {
+            self.apart.due.get_or_insert(now + SWEEP_APART);
         }
+        held
+    }
+
+    /// The pass over everything set apart, where one is due. [`Ipam::apart_ended`] ends it.
+    pub fn apart_pass(&self, now: Instant) -> Option<SweepPass> {
+        if self.apart.due.is_none_or(|due| now < due) {
+            return None;
+        }
+        Some(
+            SweepPass::new(self.apart.generations.clone()).with_stale(
+                self.apart.zones.iter().copied(),
+                self.apart
+                    .subnets
+                    .iter()
+                    .flat_map(|subnet| self.addresses_of(*subnet)),
+            ),
+        )
+    }
+
+    /// The pass over what was set apart ended: what `kept` names stays apart for the next one,
+    /// [`SWEEP_APART`] later, and all else is given out again. Answers how much was.
+    pub fn apart_ended(&mut self, kept: &BTreeSet<Remnant>, now: Instant) -> usize {
+        let before = self.apart.len();
+        let mut apart = std::mem::take(&mut self.apart);
+        let (stay, freed): (Vec<_>, Vec<_>) = apart
+            .generations
+            .into_iter()
+            .partition(|generation| generation.remnants().any(|r| kept.contains(&r)));
+        self.swept(&freed, now);
+        apart.generations = stay;
+        apart.zones.retain(|zone| {
+            let stays = kept.contains(&Remnant::Zone(*zone));
+            if !stays {
+                self.zones.remove(zone);
+            }
+            stays
+        });
+        apart.subnets.retain(|subnet| {
+            let stays = self
+                .addresses_of(*subnet)
+                .any(|address| kept.contains(&Remnant::Source(address)));
+            if !stays {
+                self.cooling.push_back((*subnet, now));
+            }
+            stays
+        });
+        let left = apart.len();
+        apart.due = (left > 0).then(|| now + SWEEP_APART);
+        self.apart = apart;
+        before - left
+    }
+
+    /// How much is set apart.
+    pub fn set_apart(&self) -> usize {
+        self.apart.len()
     }
 
     /// Every zone a generation holds, live or waiting for the sweep: the purge at start deletes
@@ -309,29 +435,69 @@ impl Ipam {
             .live_subnets
             .iter()
             .copied()
-            .chain(
-                self.sweeping
-                    .iter()
-                    .map(|retired| retired.generation.subnet),
-            )
+            .chain(self.retired_subnets())
             .chain(self.cooling.iter().map(|(subnet, _)| *subnet));
-        held.flat_map(|subnet| {
-            let (v4, v6) = self.transit_of(subnet);
-            v4.map(IpAddr::V4).into_iter().chain(v6.map(IpAddr::V6))
-        })
-        .collect()
+        held.flat_map(|subnet| self.addresses_of(subnet)).collect()
+    }
+
+    /// The subnets that wait for a sweep, in the queue or set apart.
+    fn retired_subnets(&self) -> impl Iterator<Item = u32> + '_ {
+        self.sweeping
+            .iter()
+            .map(|retired| retired.generation.subnet)
+            .chain(self.apart.generations.iter().map(|g| g.subnet))
+            .chain(self.apart.subnets.iter().copied())
+    }
+
+    fn holds_subnet(&self, subnet: u32) -> bool {
+        self.live_subnets.contains(&subnet) || self.retired_subnets().any(|held| held == subnet)
+    }
+
+    /// Takes a subnet that is not held out of those to give out.
+    fn withdraw(&mut self, subnet: u32) {
+        if subnet >= self.never_used {
+            for skipped in self.never_used..subnet {
+                self.free.push_back(skipped);
+            }
+            self.never_used = subnet + 1;
+        } else {
+            self.free.retain(|free| *free != subnet);
+            self.cooling.retain(|(cooling, _)| *cooling != subnet);
+        }
+    }
+
+    fn addresses_of(&self, subnet: u32) -> impl Iterator<Item = IpAddr> + use<> {
+        let (v4, v6) = self.transit_of(subnet);
+        v4.map(IpAddr::V4).into_iter().chain(v6.map(IpAddr::V6))
+    }
+
+    /// The subnet whose generations have the transit address `address`.
+    fn subnet_of(&self, address: IpAddr) -> Option<u32> {
+        let subnet = match (address, self.v4, self.v6) {
+            (IpAddr::V4(address), Some(pool), _) if pool.contains(address.into()) => {
+                u128::from(u32::from(address).wrapping_sub(u32::from(v4_at(pool, 0)))) / 2
+            }
+            (IpAddr::V6(address), _, Some(pool)) if pool.contains(address.into()) => {
+                u128::from(address).wrapping_sub(u128::from(v6_at(pool, 0))) / 4
+            }
+            _ => return None,
+        };
+        let subnet = u32::try_from(subnet).ok()?;
+        ((1..self.subnets).contains(&subnet) && self.addresses_of(subnet).any(|a| a == address))
+            .then_some(subnet)
     }
 
     /// How many subnets are in each state.
     pub fn counts(&self) -> IpamCounts {
         let live = self.live_subnets.len() as u64;
-        let sweeping = self.sweeping.len() as u64;
+        let sweeping = self.retired_subnets().count() as u64;
         let cooling = self.cooling.len() as u64;
         IpamCounts {
             live,
             sweeping,
             cooling,
             free: u64::from(self.subnets - 1).saturating_sub(live + sweeping + cooling),
+            apart: self.apart.len() as u64,
         }
     }
 

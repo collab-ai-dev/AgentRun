@@ -113,7 +113,8 @@ for at most `network.ingress.handshake_timeout_ms`. No lifecycle path waits for 
 | Retirement not confirmed, or the VMM not exited, within 5 s | The slot is destroyed and the stock builds another |
 | A recycle step fails | The slot is destroyed; both its generations go to the sweep |
 | The VMM binary refuses an inherited TAP | The node does not start |
-| A sweep fails | Its generations wait for the next pass, a second later; none is given out meanwhile |
+| A sweep fails as a whole | Its generations wait for the next pass, 1 s later and at most 10 s; none is given out meanwhile |
+| The kernel does not delete one object of a sweep | Its generation alone is set apart and swept again every 10 s; every other is given out again |
 | The hub cannot be made, or its tables do not install | The node does not start |
 | No ready slot and no build permit by a create's deadline | `unavailable` |
 | Marks spent or the epoch retiring | A native create is `unavailable`, retry after 1 s |

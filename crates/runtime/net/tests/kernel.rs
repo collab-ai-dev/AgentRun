@@ -576,3 +576,128 @@ fn a_queue_of_another_tap_is_not_taken_back() {
     let _ = std::fs::remove_file(&path);
     result.unwrap();
 }
+
+/// Needs Linux (network namespaces, nf_tables and conntrack), `nft` and root: in a throwaway
+/// namespace, guests' entries are made as the hub makes them, their zone set by a rule on the
+/// original direction alone. The sweep and the purge at start find them by that zone and delete
+/// them, and leave every other. Skipped where not root.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_sweep_and_the_purge_delete_the_entries_of_a_zone_and_no_other() {
+    use std::io::Write;
+    use std::net::{IpAddr, UdpSocket};
+    use std::time::{Duration, Instant};
+
+    use agentrun_net::sys::{
+        NetNamespace, NetlinkQuery, destroys_sockets, purge_hub, purge_root, sweep_hub, sweep_root,
+    };
+    use agentrun_net::{CtEntry, Ipam, IpamSettings, Purge, SweepPass};
+    use agentrun_network_policy::{Cidr, Family};
+
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("skipped: the conntrack test needs root");
+        return;
+    }
+    let pool = Cidr::parse("10.240.0.0/16").unwrap();
+    let mut ipam = Ipam::new(&IpamSettings {
+        ipv4_pool: Some(pool),
+        ipv6_pool: None,
+        max_network_slots: 8,
+        pooled_jails: 0,
+        reuse_delay: Duration::from_secs(30),
+    })
+    .unwrap();
+    let generations: Vec<_> = (0..3)
+        .map(|_| ipam.allocate(Instant::now()).unwrap())
+        .collect();
+    let ruleset = format!(
+        "table inet zones {{ chain out {{ type filter hook output priority raw; policy accept;
+            ip daddr 127.0.0.1 udp dport 20000-20199 ct original zone set {}
+            ip daddr 127.0.0.1 udp dport 21000-21002 ct original zone set {} }}
+          chain in {{ type filter hook input priority 0; ct state new accept }} }}",
+        generations[0].zone.get(),
+        generations[1].zone.get(),
+    );
+    let run = |program: &str, arguments: &[&str], input: &str| {
+        let mut child = std::process::Command::new(program)
+            .args(arguments)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success(), "{program} {arguments:?}");
+    };
+    let name = format!("artest-zone-{}", std::process::id());
+    let namespace = NetNamespace::create(&name).unwrap();
+    let result = namespace.run(|| {
+        run("ip", &["link", "set", "lo", "up"], "");
+        for generation in &generations {
+            let address = format!("{}/32", generation.transit_v4.unwrap());
+            run("ip", &["address", "add", &address, "dev", "lo"], "");
+        }
+        run("nft", &["-f", "-"], &ruleset);
+        let guest = UdpSocket::bind("127.0.0.1:0").unwrap();
+        for port in (20_000..20_130).chain(21_000..21_003).chain(22_000..22_002) {
+            let _ = guest.send_to(b"x", ("127.0.0.1", port));
+        }
+        // The root's entries, from two generations' transit addresses.
+        for generation in &generations[..2] {
+            let source = IpAddr::V4(generation.transit_v4.unwrap());
+            let socket = UdpSocket::bind((source, 0)).unwrap();
+            for port in 23_000..23_004 {
+                let _ = socket.send_to(b"x", (source, port));
+            }
+        }
+        let entries = || -> Vec<CtEntry> {
+            NetlinkQuery::conntrack()
+                .unwrap()
+                .conntrack_dump(Family::V4, None)
+                .unwrap()
+        };
+        let in_zone = |place: usize| {
+            let zone = generations[place].zone.get();
+            entries()
+                .iter()
+                .filter(|entry| entry.zones.original == zone)
+                .count()
+        };
+        let from = |place: usize| {
+            let source = IpAddr::V4(generations[place].transit_v4.unwrap());
+            entries().iter().filter(|e| e.source == source).count()
+        };
+        let in_none = || {
+            entries()
+                .iter()
+                .filter(|e| e.zones.original == 0 && e.source.is_loopback())
+                .count()
+        };
+        assert_eq!((in_zone(0), in_zone(1), in_none()), (130, 3, 2));
+        assert_eq!((from(0), from(1)), (4, 4));
+        assert!(destroys_sockets().unwrap());
+
+        let pass = SweepPass::new(vec![generations[0]]);
+        let (refused, _) = sweep_hub(&pass).unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!((in_zone(0), in_zone(1), in_none()), (0, 3, 2));
+        assert!(sweep_root(&pass, 0).unwrap().is_empty());
+        assert_eq!((from(0), from(1)), (0, 4));
+
+        // The start that holds the third generation purges the second's.
+        let held = &generations[2];
+        let purge = Purge::new([held.zone.get()], held.transit(), vec![pool]);
+        let purged = purge_hub(&purge).unwrap();
+        assert_eq!((purged.deleted, purged.refused.len()), (3, 0));
+        let purged = purge_root(&purge, &[]).unwrap();
+        assert_eq!((purged.deleted, purged.refused.len()), (4, 0));
+        assert_eq!((in_zone(1), from(1), in_none()), (0, 0, 2));
+    });
+    let path = format!("/run/netns/{name}");
+    let _ = rustix::mount::unmount(path.as_str(), rustix::mount::UnmountFlags::DETACH);
+    let _ = std::fs::remove_file(&path);
+    result.unwrap();
+}

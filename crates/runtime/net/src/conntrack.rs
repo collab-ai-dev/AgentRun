@@ -7,8 +7,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use agentrun_network_policy::Family;
 
 use crate::nft::netlink::{
-    AF_INET, AF_INET6, Attrs, NFNL_SUBSYS_CTNETLINK, NLM_F_ACK, NLM_F_DUMP, NLM_F_REQUEST, attrs,
-    find, message, raw_message,
+    AF_INET, AF_INET6, Attr, Attrs, NFNL_SUBSYS_CTNETLINK, NLM_F_ACK, NLM_F_DUMP, NLM_F_REQUEST,
+    attrs, find, message, raw_message,
 };
 
 /// `IPCTNL_MSG_CT_NEW`: a dumped entry.
@@ -22,6 +22,9 @@ const CTA_TUPLE_ORIG: u16 = 1;
 const CTA_MARK: u16 = 8;
 const CTA_ID: u16 = 12;
 const CTA_ZONE: u16 = 18;
+const CTA_TUPLE_REPLY: u16 = 2;
+/// Inside a tuple: the zone of its direction.
+const CTA_TUPLE_ZONE: u16 = 3;
 const CTA_FILTER: u16 = 25;
 const CTA_TUPLE_IP: u16 = 1;
 const CTA_IP_V4_SRC: u16 = 1;
@@ -49,6 +52,27 @@ fn family_number(family: Family) -> u8 {
     }
 }
 
+/// The conntrack zones of an entry, 0 where it is in none: the kernel states the zone of one
+/// direction in that direction's tuple, and a zone of both directions beside the tuples.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CtZones {
+    /// The zone of the original direction, which the hub's rules set.
+    pub original: u16,
+    /// The zone of the reply direction.
+    pub reply: u16,
+    /// The zone of both directions.
+    pub both: u16,
+}
+
+impl CtZones {
+    /// The first of the entry's zones that `wanted` holds for.
+    pub fn find(&self, wanted: impl Fn(u16) -> bool) -> Option<u16> {
+        [self.original, self.reply, self.both]
+            .into_iter()
+            .find(|zone| *zone != 0 && wanted(*zone))
+    }
+}
+
 /// A conntrack entry as a dump gives it: what the sweep judges and what a delete names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CtEntry {
@@ -56,13 +80,14 @@ pub struct CtEntry {
     pub family: Family,
     /// The original direction's source.
     pub source: IpAddr,
-    /// The zone (0 where none).
-    pub zone: u16,
+    /// The zones the entry is in.
+    pub zones: CtZones,
     /// The entry's mark.
     pub mark: u32,
     /// The entry's ID, where the kernel gave one.
     pub id: Option<u32>,
-    /// The original tuple's attribute as the kernel sent it, which a delete names again.
+    /// The original tuple's attribute as the kernel sent it, its zone included, which a delete
+    /// names again.
     pub tuple: Vec<u8>,
 }
 
@@ -94,12 +119,14 @@ pub fn ct_dump_request(family: Family, source: Option<IpAddr>, sequence: u32) ->
     )
 }
 
-/// A conntrack delete of one dumped entry: its original tuple, zone and ID.
+/// A conntrack delete of one dumped entry: its original tuple, with the zone of its direction in
+/// it, and its ID. Only a zone of both directions stands beside the tuple: the kernel refuses a
+/// request that names a zone in both places.
 pub fn ct_delete_request(entry: &CtEntry, sequence: u32) -> Vec<u8> {
     let mut attrs = Attrs::new();
     attrs.raw(&entry.tuple);
-    if entry.zone != 0 {
-        attrs.be16(CTA_ZONE, entry.zone);
+    if entry.zones.both != 0 {
+        attrs.be16(CTA_ZONE, entry.zones.both);
     }
     if let Some(id) = entry.id {
         attrs.be32(CTA_ID, id);
@@ -136,6 +163,8 @@ pub fn parse_ct_entry(payload: &[u8]) -> Option<CtEntry> {
             IpAddr::V6(Ipv6Addr::from(bytes))
         }
     };
+    let reply = find(&top, CTA_TUPLE_REPLY).and_then(|tuple| attrs(tuple.value));
+    let zone = |attr: Option<Attr<'_>>| attr.and_then(|a| a.be16()).unwrap_or(0);
     // The tuple attribute as sent, re-framed: header, value, padding.
     let mut raw = Attrs::new();
     raw.begin(CTA_TUPLE_ORIG);
@@ -145,7 +174,15 @@ pub fn parse_ct_entry(payload: &[u8]) -> Option<CtEntry> {
     Some(CtEntry {
         family,
         source,
-        zone: find(&top, CTA_ZONE).and_then(|a| a.be16()).unwrap_or(0),
+        zones: CtZones {
+            original: zone(find(&tuple, CTA_TUPLE_ZONE)),
+            reply: zone(
+                reply
+                    .as_deref()
+                    .and_then(|tuple| find(tuple, CTA_TUPLE_ZONE)),
+            ),
+            both: zone(find(&top, CTA_ZONE)),
+        },
         mark: find(&top, CTA_MARK).and_then(|a| a.be32()).unwrap_or(0),
         id: find(&top, CTA_ID).and_then(|a| a.be32()),
         tuple: raw,

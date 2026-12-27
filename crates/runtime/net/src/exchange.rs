@@ -25,7 +25,17 @@ use crate::nft::netlink::{
     batch_delimiter, error_code, set_sequence, split,
 };
 use crate::plan::{PlannedAddress, PlannedRoute, RouteTarget};
-use crate::sweep::{Purge, SweepPass};
+use crate::sweep::{Purge, Purged, Refusal, Remnant, SweepPass};
+
+/// The deletes one datagram carries: each is acknowledged alone, about 2 µs an entry.
+pub const DELETES_JOINED: usize = 64;
+
+/// `EPERM`: this process may delete nothing at all.
+const EPERM: i32 = 1;
+
+/// `EOPNOTSUPP`: the kernel does not do this to any object; for a socket's destroy, it was built
+/// without `CONFIG_INET_DIAG_DESTROY`.
+pub const EOPNOTSUPP: i32 = 95;
 
 /// `ENOBUFS`: the socket's queue overflowed and acknowledgements were dropped.
 pub const ENOBUFS: i32 = 105;
@@ -228,12 +238,24 @@ impl NetlinkQuery {
         request: impl FnOnce(u32) -> Vec<u8>,
         parse: impl Fn(&[u8]) -> Option<T>,
     ) -> Result<Vec<T>> {
+        let mut out = Vec::new();
+        self.dump_each(request, parse, |entry| out.push(entry))?;
+        Ok(out)
+    }
+
+    /// As [`NetlinkQuery::dump`], each answer handed to `each` as it comes: a table of millions
+    /// is never held whole.
+    pub fn dump_each<T>(
+        &mut self,
+        request: impl FnOnce(u32) -> Vec<u8>,
+        parse: impl Fn(&[u8]) -> Option<T>,
+        mut each: impl FnMut(T),
+    ) -> Result<()> {
         let sequence = self.next();
         let message = request(sequence);
         self.socket.send(&message).context(SystemSnafu {
             what: "sending a dump request",
         })?;
-        let mut out = Vec::new();
         loop {
             let read = self
                 .socket
@@ -252,11 +274,11 @@ impl NetlinkQuery {
                     continue;
                 }
                 match message.kind {
-                    NLMSG_DONE => return Ok(out),
+                    NLMSG_DONE => return Ok(()),
                     NLMSG_ERROR => {
                         let errno = error_code(message.payload).unwrap_or(0);
                         if errno == 0 {
-                            return Ok(out);
+                            return Ok(());
                         }
                         return KernelSnafu {
                             what: "a dump",
@@ -266,10 +288,10 @@ impl NetlinkQuery {
                     }
                     _ => {
                         if let Some(entry) = parse(message.payload) {
-                            out.push(entry);
+                            each(entry);
                         }
                         if message.flags & NLM_F_MULTI == 0 {
-                            return Ok(out);
+                            return Ok(());
                         }
                     }
                 }
@@ -326,15 +348,111 @@ impl NetlinkQuery {
         )
     }
 
-    /// Deletes conntrack entries; answers how many it deleted.
-    pub fn conntrack_delete(&mut self, entries: &[CtEntry]) -> Result<usize> {
-        for entry in entries {
-            self.request(
-                |sequence| ct_delete_request(entry, sequence),
-                "a conntrack delete",
-            )?;
+    /// The entries of a family's conntrack table, whole or by one original source, that belong
+    /// to something of the caller's, each with what it belongs to.
+    pub fn conntrack_owned<T>(
+        &mut self,
+        family: Family,
+        source: Option<std::net::IpAddr>,
+        owner: impl Fn(&CtEntry) -> Option<T>,
+    ) -> Result<Vec<(CtEntry, T)>> {
+        let mut owned = Vec::new();
+        self.dump_each(
+            |sequence| ct_dump_request(family, source, sequence),
+            parse_ct_entry,
+            |entry| {
+                if let Some(owner) = owner(&entry) {
+                    owned.push((entry, owner));
+                }
+            },
+        )?;
+        Ok(owned)
+    }
+
+    /// Deletes `objects`, [`DELETES_JOINED`] in a datagram: a refused one keeps none of the
+    /// others. Answers the refused, each by its index and the kernel's reason; `ENOENT` (the
+    /// object is gone already) counts as done. A reason that is the host's and no object's
+    /// (`EPERM`, `EOPNOTSUPP`) fails the whole.
+    pub fn delete_all<T>(
+        &mut self,
+        objects: &[T],
+        request: impl Fn(&T, u32) -> Vec<u8>,
+        what: &'static str,
+    ) -> Result<Vec<(usize, i32)>> {
+        let mut refused = Vec::new();
+        for (chunk, first) in objects
+            .chunks(DELETES_JOINED)
+            .zip((0..).step_by(DELETES_JOINED))
+        {
+            let mut datagram = Vec::new();
+            let mut waiting = Vec::with_capacity(chunk.len());
+            for (index, object) in (first..).zip(chunk) {
+                let sequence = self.next();
+                datagram.extend_from_slice(&request(object, sequence));
+                waiting.push((sequence, index));
+            }
+            self.socket.send(&datagram).context(SystemSnafu {
+                what: "sending deletes",
+            })?;
+            while !waiting.is_empty() {
+                let read = self
+                    .socket
+                    .receive(&mut self.buffer[..])
+                    .context(SystemSnafu {
+                        what: "reading the deletes' acknowledgements",
+                    })?;
+                let messages = split(&self.buffer[..read]).ok_or_else(|| {
+                    ReplySnafu {
+                        reason: "a malformed acknowledgement",
+                    }
+                    .build()
+                })?;
+                for message in messages {
+                    let place = waiting
+                        .iter()
+                        .position(|(sequence, _)| *sequence == message.sequence);
+                    let (Some(place), NLMSG_ERROR) = (place, message.kind) else {
+                        continue;
+                    };
+                    let (_, index) = waiting.remove(place);
+                    let errno = error_code(message.payload).unwrap_or(0);
+                    if errno != 0 && errno != ENOENT {
+                        refused.push((index, errno));
+                    }
+                }
+            }
+            let host = refused
+                .iter()
+                .find(|(_, errno)| matches!(*errno, EPERM | EOPNOTSUPP));
+            if let Some((_, errno)) = host {
+                return KernelSnafu {
+                    what,
+                    errno: *errno,
+                }
+                .fail();
+            }
         }
-        Ok(entries.len())
+        Ok(refused)
+    }
+
+    /// Deletes conntrack entries; answers the refused, each by what it belongs to.
+    fn conntrack_delete<T: Copy>(&mut self, entries: &[(CtEntry, T)]) -> Result<Vec<(T, i32)>> {
+        // A delete with no tuple would empty the namespace's table.
+        if entries.iter().any(|(entry, _)| entry.tuple.is_empty()) {
+            return ReplySnafu {
+                reason: "a conntrack entry with no tuple",
+            }
+            .fail();
+        }
+        let refused = self.delete_all(
+            entries,
+            |(entry, _), sequence| ct_delete_request(entry, sequence),
+            "a conntrack delete",
+        )?;
+        Ok(refused
+            .into_iter()
+            .map(|(index, errno)| (entries[index].1, errno))
+            .collect())
     }
 
     /// Dumps a family's TCP sockets in any state.
@@ -365,81 +483,116 @@ impl NetlinkQuery {
     }
 }
 
+fn refusals<T>(
+    refused: Vec<(T, i32)>,
+    remnant: impl Fn(T) -> Remnant,
+) -> impl Iterator<Item = Refusal> {
+    refused.into_iter().map(move |(owner, errno)| Refusal {
+        remnant: remnant(owner),
+        errno,
+    })
+}
+
 /// The first half of the hub's part of a sweep pass: the TCP sockets on the pass's listener
-/// ports, each family dumped and the pass's destroyed.
+/// ports, each family dumped and the pass's destroyed. Answers those the kernel refused to
+/// destroy.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn sweep_hub_sockets(diag: &mut NetlinkQuery, pass: &SweepPass) -> Result<()> {
+pub fn sweep_hub_sockets(diag: &mut NetlinkQuery, pass: &SweepPass) -> Result<Vec<Refusal>> {
+    let mut refused = Vec::new();
     for family in [Family::V4, Family::V6] {
-        for socket in diag.tcp_sockets(family)? {
-            if pass.owns_socket(&socket) {
-                diag.destroy_socket(&socket)?;
-            }
+        let mut sockets = diag.tcp_sockets(family)?;
+        sockets.retain(|socket| pass.owns_socket(socket));
+        for (index, errno) in
+            diag.delete_all(&sockets, sock_destroy_request, "a socket's destroy")?
+        {
+            refused.push(Refusal {
+                remnant: Remnant::Zone(sockets[index].local_port),
+                errno,
+            });
         }
     }
-    Ok(())
+    Ok(refused)
 }
 
 /// The second half of the hub's part of a sweep pass: the conntrack entries of its zones.
+/// Answers those the kernel refused to delete.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn sweep_hub_conntrack(conntrack: &mut NetlinkQuery, pass: &SweepPass) -> Result<()> {
+pub fn sweep_hub_conntrack(conntrack: &mut NetlinkQuery, pass: &SweepPass) -> Result<Vec<Refusal>> {
+    let mut refused = Vec::new();
     for family in [Family::V4, Family::V6] {
-        let entries: Vec<CtEntry> = conntrack
-            .conntrack_dump(family, None)?
-            .into_iter()
-            .filter(|entry| pass.owns_hub_entry(entry))
-            .collect();
-        conntrack.conntrack_delete(&entries)?;
+        let entries = conntrack.conntrack_owned(family, None, |entry| pass.zone_of(entry))?;
+        refused.extend(refusals(
+            conntrack.conntrack_delete(&entries)?,
+            Remnant::Zone,
+        ));
     }
-    Ok(())
+    Ok(refused)
 }
 
 /// The root's part of a sweep pass: the conntrack entries from its transit addresses, one whole
 /// dump or a filtered dump per source for IPv4 as the table's `shape` (read only where IPv4
-/// sources wait) says, and one whole dump for IPv6 checked here.
+/// sources wait) says, and one whole dump for IPv6 checked here. Answers those the kernel refused
+/// to delete.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn sweep_root_over(
     conntrack: &mut NetlinkQuery,
     shape: impl FnOnce() -> TableShape,
     pass: &SweepPass,
-) -> Result<()> {
+) -> Result<Vec<Refusal>> {
+    let owner = |entry: &CtEntry| pass.owns_root_entry(entry).then_some(entry.source);
+    let mut refused = Vec::new();
     let sources = pass.sources(Family::V4);
     if !sources.is_empty() {
-        let found = match ipv4_dump_plan(sources.len(), shape()) {
-            DumpPlan::Whole => conntrack.conntrack_dump(Family::V4, None)?,
-            DumpPlan::PerSource => {
-                let mut all = Vec::new();
-                for source in sources {
-                    all.extend(conntrack.conntrack_dump(Family::V4, Some(source))?);
-                }
-                all
-            }
+        let dumps: Vec<Option<std::net::IpAddr>> = match ipv4_dump_plan(sources.len(), shape()) {
+            DumpPlan::Whole => vec![None],
+            DumpPlan::PerSource => sources.into_iter().map(Some).collect(),
         };
-        let owned: Vec<CtEntry> = found
-            .into_iter()
-            .filter(|e| pass.owns_root_entry(e))
-            .collect();
-        conntrack.conntrack_delete(&owned)?;
+        for source in dumps {
+            let entries = conntrack.conntrack_owned(Family::V4, source, owner)?;
+            refused.extend(refusals(
+                conntrack.conntrack_delete(&entries)?,
+                Remnant::Source,
+            ));
+        }
     }
     if !pass.sources(Family::V6).is_empty() {
-        let owned: Vec<CtEntry> = conntrack
-            .conntrack_dump(Family::V6, None)?
-            .into_iter()
-            .filter(|e| pass.owns_root_entry(e))
-            .collect();
-        conntrack.conntrack_delete(&owned)?;
+        let entries = conntrack.conntrack_owned(Family::V6, None, owner)?;
+        refused.extend(refusals(
+            conntrack.conntrack_delete(&entries)?,
+            Remnant::Source,
+        ));
     }
+    Ok(refused)
+}
+
+/// One family's part of the purge at start: the entries `owner` names something of are deleted.
+fn purge_family<T: Copy>(
+    conntrack: &mut NetlinkQuery,
+    family: Family,
+    owner: impl Fn(&CtEntry) -> Option<T>,
+    remnant: impl Fn(T) -> Remnant,
+    purged: &mut Purged,
+) -> Result<()> {
+    let entries = conntrack.conntrack_owned(family, None, owner)?;
+    let refused = conntrack.conntrack_delete(&entries)?;
+    purged.deleted += entries.len() - refused.len();
+    purged.refused.extend(refusals(refused, remnant));
     Ok(())
 }
 
 /// The hub's part of the purge at start: the conntrack entries of every zone no held generation
 /// accounts for.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn purge_hub_conntrack(conntrack: &mut NetlinkQuery, purge: &Purge) -> Result<usize> {
-    let mut purged = 0;
+pub fn purge_hub_conntrack(conntrack: &mut NetlinkQuery, purge: &Purge) -> Result<Purged> {
+    let mut purged = Purged::default();
     for family in [Family::V4, Family::V6] {
-        let mut entries = conntrack.conntrack_dump(family, None)?;
-        entries.retain(|entry| purge.purges_hub_entry(entry));
-        purged += conntrack.conntrack_delete(&entries)?;
+        purge_family(
+            conntrack,
+            family,
+            |entry| purge.stale_zone(entry),
+            Remnant::Zone,
+            &mut purged,
+        )?;
     }
     Ok(purged)
 }
@@ -451,15 +604,23 @@ pub fn purge_root_conntrack(
     conntrack: &mut NetlinkQuery,
     purge: &Purge,
     uplink: &[std::net::IpAddr],
-) -> Result<usize> {
-    let mut purged = 0;
+) -> Result<Purged> {
+    let mut purged = Purged::default();
     for family in [Family::V4, Family::V6] {
         if !purge.has_pool(family) {
             continue;
         }
-        let mut entries = conntrack.conntrack_dump(family, None)?;
-        entries.retain(|entry| purge.purges_root_entry(entry, uplink));
-        purged += conntrack.conntrack_delete(&entries)?;
+        purge_family(
+            conntrack,
+            family,
+            |entry| {
+                purge
+                    .purges_root_entry(entry, uplink)
+                    .then_some(entry.source)
+            },
+            Remnant::Source,
+            &mut purged,
+        )?;
     }
     Ok(purged)
 }
