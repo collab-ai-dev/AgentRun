@@ -843,9 +843,22 @@ fn the_catalog_resolves_an_admission_s_digest_to_the_binding_its_start_kept() {
     assert_eq!(resolved.restrictions.len(), 1);
     assert!(resolved.grants.is_none());
     assert!(resolved.inspected);
-    // The worker is sent the content, then the binding under the admission's digest.
-    let messages = resolved.messages(&bound.effective.to_string());
-    assert_eq!(messages.len(), 2);
+    // The worker is sent each document once, and what composes them under the admission's digest.
+    let twice = ResolvedPolicy {
+        grants: Some(resolved.restrictions.clone()),
+        ..resolved.clone()
+    };
+    let digest = resolved.restrictions[0].digest().to_string();
+    for (policy, grants) in [(&resolved, None), (&twice, Some(&digest))] {
+        assert_eq!(policy.documents().len(), 1);
+        let stated = policy.stated("named");
+        assert_eq!(
+            (stated.digest.as_str(), stated.restrictions),
+            ("named", vec![digest.clone()])
+        );
+        assert_eq!(stated.has_grants, grants.is_some());
+        assert_eq!(stated.grants.first(), grants);
+    }
     // A digest no start bound leaves the slot denied.
     assert!(source.resolve(DIGEST).is_none());
 }

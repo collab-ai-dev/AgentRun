@@ -420,19 +420,19 @@ fn a_workers_flows_fit_its_memory_and_leave_every_execution_a_part() {
         native.workers.memory_max_mib = memory_max_mib;
         keys(|c| native.check(c))
     };
-    assert!(refused(12_800, 1_024, 2_466).is_empty());
+    assert!(refused(12_800, 1_024, 2_530).is_empty());
     let memory = "network.native.workers.memory_max_mib";
-    assert_eq!(refused(12_800, 1_024, 2_465), [memory]);
+    assert_eq!(refused(12_800, 1_024, 2_529), [memory]);
     assert_eq!(refused(8_192, 1_024, 256), [memory]);
-    assert!(refused(384, 96, 256).is_empty());
+    assert!(refused(384, 96, 320).is_empty());
     assert!(
-        refused(100, 100, 256).is_empty(),
+        refused(100, 100, 320).is_empty(),
         "two flows for each of 50"
     );
-    assert_eq!(refused(99, 99, 256), ["network.native.workers.max_flows"]);
+    assert_eq!(refused(99, 99, 320), ["network.native.workers.max_flows"]);
     // One execution reaches its part of 128 and the common half.
     assert_eq!(native().workers.flows_in_reach(), 128 + 6_400);
     let sandbox = "network.native.workers.max_flows_per_sandbox";
-    assert_eq!(refused(384, 385, 256), [sandbox]);
-    assert_eq!(refused(384, 0, 256), [sandbox]);
+    assert_eq!(refused(384, 385, 320), [sandbox]);
+    assert_eq!(refused(384, 0, 320), [sandbox]);
 }

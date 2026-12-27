@@ -4,6 +4,7 @@ use agentrun_network_policy::{CanonicalPolicy, FlowTransport};
 
 use super::*;
 use crate::admission::tests::admit;
+use crate::live::{LiveFlowGuard, Marked, Proof};
 
 #[derive(Default)]
 struct FakeBinder {
@@ -26,7 +27,8 @@ impl Binder for FakeBinder {
         }
         if self.listens {
             let cut = admission.cut.child_token();
-            return Ok(Box::new(admission.sockets.register_listener(socket(), cut)));
+            let listener = Marked::new(socket(), admission.mark());
+            return Ok(Box::new(admission.sockets.register_listener(listener, cut)));
         }
         Ok(Box::new(()))
     }
@@ -213,14 +215,24 @@ fn a_served_admission_admitted_again_as_it_is_keeps_its_flows_and_binds_nothing(
         &served,
         worker.admission(&AdmissionKey::of(&key(7))).unwrap()
     ));
-    // One that names other forwards is another admission of the key: bound anew.
+    // The servers its guest reaches change in place.
     let mut changed = admit(7);
-    changed.forwards.clear();
-    assert!(admitted(&said_at(
-        &mut worker,
-        wire::to_net::Message::Admit(changed),
-        3_000
-    )));
+    let forwards = std::mem::take(&mut changed.forwards);
+    let to = "169.254.0.21:2049".parse().unwrap();
+    assert!(served.forward_of(to).is_some());
+    let restated = |worker: &mut Worker<FakeBinder>, admit: &wire::Admit| {
+        let admit = wire::to_net::Message::Admit(admit.clone());
+        assert!(admitted(&said_at(worker, admit, 3_000)));
+    };
+    restated(&mut worker, &changed);
+    assert!(served.forward_of(to).is_none());
+    changed.forwards = forwards;
+    restated(&mut worker, &changed);
+    assert!(served.forward_of(to).is_some());
+    assert!(!served.cut.is_cancelled());
+    assert_eq!(worker.binder.binds.load(Ordering::SeqCst), 1);
+    // One that listens elsewhere is another admission of the key: bound anew.
+    restated(&mut worker, &at(15_002, changed));
     assert!(served.cut.is_cancelled());
     assert_eq!(worker.binder.binds.load(Ordering::SeqCst), 2);
     assert_eq!(worker.served(), 1);
@@ -306,13 +318,13 @@ fn prepared_content_and_a_binding_judge_the_admission_and_a_transfer_replaces_it
         &mut worker,
         wire::to_net::Message::Admit(bound)
     )));
-    let judge = worker
+    let binding = worker
         .admission(&AdmissionKey::of(&key(5)))
         .unwrap()
-        .judge
-        .clone();
+        .binding();
     assert!(
-        judge
+        binding
+            .judge
             .by_address(FlowTransport::Tcp(443), "192.0.2.1".parse().unwrap())
             .is_err()
     );
@@ -323,7 +335,7 @@ fn prepared_content_and_a_binding_judge_the_admission_and_a_transfer_replaces_it
         network_epoch: "e1".into(),
         sandbox_id: "sbx".into(),
         generation: 3,
-        admission: 4,
+        admission: mark.into(),
         mark,
         policy_digest: digest.into(),
     };
@@ -349,29 +361,19 @@ fn prepared_content_and_a_binding_judge_the_admission_and_a_transfer_replaces_it
     let replaced = worker.admission(&AdmissionKey::of(&key(6))).unwrap();
     assert!(
         replaced
+            .binding()
             .judge
             .by_address(FlowTransport::Tcp(443), "192.0.2.1".parse().unwrap())
             .is_ok()
     );
     // The served admission is the replacement's: new connections carry its mark, and the
     // previous key still names it.
-    assert_eq!(replaced.identity.mark, 6);
-    // The listeners bound for the previous admission serve new flows under the replacement.
-    let current = crate::admission::Admission::current(&listened);
-    assert_eq!(current.identity.mark, 6);
-    assert!(
-        current
-            .judge
-            .by_address(FlowTransport::Tcp(443), "192.0.2.1".parse().unwrap())
-            .is_ok()
-    );
+    assert_eq!(replaced.mark(), 6);
+    // It is the one its listeners were bound for.
+    assert!(Arc::ptr_eq(&listened, replaced));
     assert_eq!(worker.served(), 1);
     assert_eq!(
-        worker
-            .admission(&AdmissionKey::of(&key(5)))
-            .unwrap()
-            .identity
-            .mark,
+        worker.admission(&AdmissionKey::of(&key(5))).unwrap().mark(),
         6
     );
     let cut = replaced.cut.clone();
@@ -551,21 +553,16 @@ fn a_prepare_retags_live_flows_a_close_gives_them_back_and_a_publish_keeps_the_e
         wire::to_net::Message::Admit(exported)
     )));
     let admission = Arc::clone(worker.admission(&AdmissionKey::of(&key(5))).unwrap());
-    assert!(admission.exports.is_some());
+    assert!(admission.servers().exports.is_some());
     // A forward's flow and an unproven one.
-    let forward = admission
-        .sockets
-        .register(Some(socket()), admission.cut.child_token());
-    forward.prove(crate::live::Proof::Node, Some(socket()));
-    let unproven = admission
-        .sockets
-        .register(Some(socket()), admission.cut.child_token());
+    let forward = flow_of(&admission, Some(Proof::Node));
+    let unproven = flow_of(&admission, None);
 
     let identity = |mark: u32| wire::AdmissionIdentity {
         network_epoch: "e1".into(),
         sandbox_id: "sbx".into(),
         generation: 3,
-        admission: 4,
+        admission: mark.into(),
         mark,
         policy_digest: String::new(),
     };
@@ -586,13 +583,17 @@ fn a_prepare_retags_live_flows_a_close_gives_them_back_and_a_publish_keeps_the_e
         );
     };
     transfer(&mut worker, wire::PolicyTransferPhase::Prepare);
-    assert_eq!(*tagged.lock(), vec![6, 6], "both of the forward's sockets");
-    assert!(unproven.cut().is_cancelled());
-    assert!(!forward.cut().is_cancelled());
+    assert_eq!(
+        *tagged.lock(),
+        vec![6, 6, 6],
+        "both of the forward's sockets, and the other flow's one"
+    );
 
     // Abandoned before its publication: the marks go back.
     transfer(&mut worker, wire::PolicyTransferPhase::Close);
-    assert_eq!(*tagged.lock(), vec![6, 6, 5, 5]);
+    assert_eq!(*tagged.lock(), vec![6, 6, 6, 5, 5, 5]);
+    assert!(!unproven.cut().is_cancelled());
+    assert!(!forward.cut().is_cancelled());
 
     // Prepared and published: the replacement serves the export table under its key, and the
     // previous key names it still.
@@ -621,7 +622,7 @@ fn a_prepare_retags_live_flows_a_close_gives_them_back_and_a_publish_keeps_the_e
     assert_eq!(exports.table(&AdmissionKey::of(&key(5))).len(), 1);
     drop(exports);
     let replaced = worker.admission(&AdmissionKey::of(&key(6))).unwrap();
-    assert!(replaced.exports.is_some());
+    assert!(replaced.servers().exports.is_some());
     assert_eq!(
         replaced.sockets.len(),
         2,
@@ -637,6 +638,21 @@ fn a_prepare_retags_live_flows_a_close_gives_them_back_and_a_publish_keeps_the_e
 }
 
 const OPERATION: [u8; 16] = [2; 16];
+
+/// A flow of `admission` on a socket of its mark; one that proved something has an upstream
+/// connection too.
+fn flow_of(admission: &Admission, proof: Option<Proof>) -> LiveFlowGuard {
+    let guest = Marked::new(socket(), admission.mark());
+    let flow = admission
+        .sockets
+        .register(Some(guest), admission.cut.child_token());
+    if let Some(proof) = proof {
+        flow.prove(proof);
+        let dial = flow.dial();
+        dial.hold(Some(socket()), dial.mark()).connected();
+    }
+    flow
+}
 
 /// The admission of [`admit`] under another mark, of the next number and the policy `digest`.
 fn replacement(mark: u32, digest: &str) -> wire::AdmissionIdentity {
@@ -692,7 +708,7 @@ struct Live {
     worker: Worker<FakeBinder>,
     tagged: Arc<parking_lot::Mutex<Vec<u32>>>,
     refused: Arc<parking_lot::Mutex<Vec<u32>>>,
-    flow: crate::live::LiveFlowGuard,
+    flow: LiveFlowGuard,
 }
 
 fn live() -> Live {
@@ -712,10 +728,7 @@ fn live() -> Live {
         wire::to_net::Message::Admit(admit(5))
     )));
     let admission = worker.admission(&AdmissionKey::of(&key(5))).unwrap();
-    let flow = admission
-        .sockets
-        .register(Some(socket()), admission.cut.child_token());
-    flow.prove(crate::live::Proof::Node, None);
+    let flow = flow_of(admission, None);
     Live {
         worker,
         tagged,
@@ -779,7 +792,7 @@ fn a_prepared_replacement_is_published_by_its_own_admit() {
         "nothing is bound"
     );
     let served = worker.admission(&AdmissionKey::of(&key(6))).unwrap();
-    assert_eq!(served.identity, next);
+    assert_eq!(served.binding().identity, next);
     assert_eq!(*tagged.lock(), vec![6, 6]);
     // The publication sent late, or a close, changes nothing; the previous key goes alone.
     for phase in [
@@ -936,35 +949,96 @@ fn a_listener_that_does_not_take_its_mark_back_is_bound_anew() {
     assert!(!flow.cut().is_cancelled());
 }
 
+/// What a guest opens while an update is under way waits for its end, and is judged then.
 #[test]
-fn a_flow_that_came_after_the_preparation_does_not_outlive_the_publication_unproven() {
+fn a_flow_that_came_after_the_preparation_goes_on_under_the_replacement() {
+    let Live {
+        mut worker, tagged, ..
+    } = live();
+    let next = replacement(6, "");
+    let prepare = wire::PolicyTransferPhase::Prepare;
+    assert_eq!(step(&mut worker, prepare, &next, &OPERATION), None);
+    let before = tagged.lock().len();
+    let late = flow_of(worker.admission(&AdmissionKey::of(&key(5))).unwrap(), None);
+    assert_eq!(tagged.lock()[before..], [6]);
+    let publish = wire::PolicyTransferPhase::Publish;
+    for _ in 0..2 {
+        assert_eq!(step(&mut worker, publish, &next, &OPERATION), None);
+        assert!(!late.cut().is_cancelled());
+        assert_eq!(late.dial().mark(), 6);
+    }
+}
+
+#[test]
+fn a_live_update_takes_a_later_admission_of_the_same_execution_alone() {
     let Live { mut worker, .. } = live();
     let next = replacement(6, "");
-    step(
-        &mut worker,
-        wire::PolicyTransferPhase::Prepare,
-        &next,
-        &OPERATION,
-    );
-    let late = {
-        let admission = worker.admission(&AdmissionKey::of(&key(5))).unwrap();
-        admission
-            .sockets
-            .register(Some(socket()), admission.cut.child_token())
+    let prepare = wire::PolicyTransferPhase::Prepare;
+    for other in [
+        wire::AdmissionIdentity {
+            admission: 4,
+            ..next.clone()
+        },
+        wire::AdmissionIdentity {
+            generation: 9,
+            ..next.clone()
+        },
+        wire::AdmissionIdentity {
+            sandbox_id: "other".into(),
+            ..next.clone()
+        },
+    ] {
+        let error = step(&mut worker, prepare, &other, &OPERATION).unwrap();
+        assert!(error.contains("later admission"), "{error}");
+    }
+    // The control process gave the first up and could not say so: the next one stands.
+    assert_eq!(step(&mut worker, prepare, &next, &OPERATION), None);
+    let later = wire::AdmissionIdentity {
+        admission: 6,
+        ..replacement(7, "")
     };
-    assert_eq!(
-        step(
-            &mut worker,
+    assert_eq!(step(&mut worker, prepare, &later, &[7; 16]), None);
+    let publish = wire::PolicyTransferPhase::Publish;
+    assert_eq!(step(&mut worker, publish, &later, &[7; 16]), None);
+    let served = worker.admission(&AdmissionKey::of(&key(5))).unwrap();
+    assert_eq!(served.mark(), 7);
+}
+
+/// What a sandbox's updates leave behind.
+#[test]
+fn a_thousand_updates_leave_one_policy() {
+    let mut worker = worker(50);
+    said(&mut worker, wire::to_net::Message::Admit(admit(5)));
+    let admission = Arc::clone(worker.admission(&AdmissionKey::of(&key(5))).unwrap());
+    let first = Arc::downgrade(&admission.binding());
+    let mut previous = admit(5).identity.unwrap();
+    for number in 6..1_006 {
+        let next = wire::AdmissionIdentity {
+            admission: u64::from(number),
+            ..replacement(number, "")
+        };
+        for phase in [
+            wire::PolicyTransferPhase::Prepare,
             wire::PolicyTransferPhase::Publish,
-            &next,
-            &OPERATION
-        ),
-        None
-    );
-    assert!(
-        late.cut().is_cancelled(),
-        "it connects with the mark that is closed"
-    );
+        ] {
+            let transfer = wire::PolicyTransfer {
+                operation: OPERATION.to_vec(),
+                previous: Some(previous.clone()),
+                next: Some(next.clone()),
+                phase: phase as i32,
+                budget_ms: 100,
+            };
+            let answers = said(&mut worker, wire::to_net::Message::PolicyTransfer(transfer));
+            assert!(
+                matches!(&answers[..], [wire::from_net::Message::PolicyTransferAck(ack)] if ack.error.is_none()),
+                "{answers:?}"
+            );
+        }
+        previous = next;
+    }
+    assert!(first.upgrade().is_none());
+    assert_eq!(admission.mark(), 1_005);
+    assert_eq!(worker.served(), 1);
 }
 
 #[tokio::test]

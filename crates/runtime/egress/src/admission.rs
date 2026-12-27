@@ -1,6 +1,7 @@
 //! The admissions a worker serves: one lifetime of one sandbox run's permission to use the
-//! network, named by a mark within a network epoch. Each holds its listeners' addresses, its
-//! forwards, its usage baseline, its places among the worker's and the token that cuts its flows.
+//! network, named by a mark within a network epoch. Each holds its listeners' addresses, the servers
+//! its guest reaches, its usage baseline, its places among the worker's and the token that cuts its
+//! flows. A live update gives it another identity and policy, and everything else stays.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use tokio_util::task::TaskTracker;
 use crate::audit::DenialLog;
 use crate::exports::{ExportService, READS_PER_EXECUTION};
 use crate::judge::{Judge, socket_of};
-use crate::live::LiveSockets;
+use crate::live::{LiveSockets, SocketTagger};
 use crate::places::SandboxPlaces;
 
 /// Which admission: the epoch its mark was handed out in, and the mark.
@@ -144,40 +145,69 @@ impl Budget {
     }
 }
 
+/// Under what an admission's flows run: who it is, and the policy they are judged by. A live
+/// update replaces it.
+#[derive(Debug)]
+pub struct Binding {
+    /// Who the admission is: its mark is on every socket.
+    pub identity: wire::AdmissionIdentity,
+    /// How its flows are judged.
+    pub judge: Judge,
+    /// The bound of its denial log.
+    pub denial_log: parking_lot::Mutex<DenialLog>,
+}
+
+impl Binding {
+    /// `identity`, its flows judged by `judge`.
+    pub fn new(identity: wire::AdmissionIdentity, judge: Judge) -> Self {
+        Binding {
+            identity,
+            judge,
+            denial_log: parking_lot::Mutex::new(DenialLog::new(tokio::time::Instant::now())),
+        }
+    }
+
+    /// The key.
+    pub fn key(&self) -> AdmissionKey {
+        AdmissionKey {
+            epoch: self.identity.network_epoch.clone(),
+            mark: self.identity.mark,
+        }
+    }
+}
+
+/// The servers of the node that an admission's guest reaches past every policy.
+#[derive(Clone, Debug, Default)]
+pub struct Servers {
+    /// Its forwards.
+    pub forwards: Vec<Forward>,
+    /// Where the guest reaches the export server: its gateway's export port, one of each
+    /// family; none where the admission serves no export table.
+    pub export_guests: Vec<SocketAddr>,
+    /// The worker's export server, where the admission has a table.
+    pub exports: Option<Arc<ExportService>>,
+}
+
 /// One served admission.
 #[derive(Debug)]
 pub struct Admission {
-    /// Who it is.
-    pub identity: wire::AdmissionIdentity,
     /// The listener addresses of the generation's port, one of each family.
     pub listeners: Vec<SocketAddr>,
-    /// Its forwards.
-    pub forwards: Vec<Forward>,
+    /// The servers its guest reaches; an admission stated again may bring others.
+    pub servers: std::sync::RwLock<Arc<Servers>>,
     /// Its usage baseline, where the admission carried counters.
     pub baseline: Option<Baseline>,
     /// Its places.
     pub budget: Budget,
     /// Cancelled when the admission retires: every flow of it ends.
     pub cut: CancellationToken,
-    /// How its flows are judged.
-    pub judge: Judge,
-    /// The bound of its denial log.
-    pub denial_log: parking_lot::Mutex<DenialLog>,
-    /// Its live flows' sockets, which a live update retags.
+    /// What its flows run under, and their sockets, which a live update moves.
     pub sockets: Arc<LiveSockets>,
-    /// Where the guest reaches the export server: its gateway's export port, one of each
-    /// family; none where the admission serves no export table.
-    pub export_guests: Vec<SocketAddr>,
-    /// The worker's export server, where the admission has a table.
-    pub exports: Option<Arc<ExportService>>,
     /// The bound of the execution's export reads.
     pub export_reads: Arc<tokio::sync::Semaphore>,
     /// Everything that runs for the admission: its listeners, its flows and what they started.
     /// Once it is cut and the last of them ended, no socket of it is left.
     pub tasks: TaskTracker,
-    /// The admission a live update replaced this one with: the listeners bound for this one
-    /// serve each new flow under the latest.
-    pub successor: std::sync::OnceLock<Arc<Admission>>,
 }
 
 /// Why an `Admit` is refused before anything is bound.
@@ -206,12 +236,15 @@ impl AdmitRefusal {
 }
 
 impl Admission {
-    /// The admission an `Admit` asks for, judged by `judge`, with the places of `budget`;
-    /// `baseline_ms` is when its counters count from.
+    /// The admission an `Admit` asks for, judged by `judge`, with the places of `budget`, whose
+    /// sockets `tagger` marks; `baseline_ms` is when its counters count from. The servers of its
+    /// `exports` are those of the worker's export server.
     pub fn from_admit(
         admit: &wire::Admit,
         judge: Judge,
         budget: Budget,
+        exports: &Arc<ExportService>,
+        tagger: Arc<SocketTagger>,
         baseline_ms: i64,
     ) -> Result<Admission, AdmitRefusal> {
         let identity = admit.identity.clone().ok_or(AdmitRefusal::Identity)?;
@@ -250,63 +283,74 @@ impl Admission {
             .ok_or(AdmitRefusal::Address)?;
         Ok(Admission {
             listeners,
-            forwards,
+            servers: std::sync::RwLock::new(Arc::new(Servers {
+                forwards,
+                export_guests,
+                exports: admit.exports.as_ref().map(|_| Arc::clone(exports)),
+            })),
             baseline: admit.counters.as_ref().map(|counters| Baseline {
                 counters: Counters::of(counters),
                 since_ms: baseline_ms,
             }),
             budget,
             cut: CancellationToken::new(),
-            judge,
-            identity,
-            denial_log: parking_lot::Mutex::new(DenialLog::new(tokio::time::Instant::now())),
-            sockets: LiveSockets::new(),
-            export_guests,
-            exports: None,
+            sockets: LiveSockets::new(Binding::new(identity, judge), tagger),
             export_reads: Arc::new(tokio::sync::Semaphore::new(READS_PER_EXECUTION)),
             tasks: TaskTracker::new(),
-            successor: std::sync::OnceLock::new(),
         })
     }
 
-    /// The admission that serves now in place of `admission`: the last of its successors, or
-    /// itself where no live update replaced it.
-    pub fn current(admission: &Arc<Admission>) -> Arc<Admission> {
-        let mut current = Arc::clone(admission);
-        while let Some(next) = current.successor.get() {
-            let next = Arc::clone(next);
-            current = next;
-        }
-        current
+    /// What its flows run under now.
+    pub fn binding(&self) -> Arc<Binding> {
+        self.sockets.binding()
     }
 
-    /// Whether `destination` is where the guest reaches the export server.
-    pub fn is_export_server(&self, destination: SocketAddr) -> bool {
-        self.exports.is_some() && self.export_guests.contains(&destination)
+    /// The mark of the sockets it makes now.
+    pub fn mark(&self) -> u32 {
+        self.binding().identity.mark
+    }
+
+    /// The servers its guest reaches now.
+    pub fn servers(&self) -> Arc<Servers> {
+        let servers = self.servers.read();
+        Arc::clone(&servers.unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    /// Its guest reaches `servers` from now on.
+    pub fn reach(&self, servers: Arc<Servers>) {
+        let held = self.servers.write();
+        *held.unwrap_or_else(std::sync::PoisonError::into_inner) = servers;
+    }
+
+    /// The export server, where `destination` is where the guest reaches it.
+    pub fn export_server(&self, destination: SocketAddr) -> Option<Arc<ExportService>> {
+        let servers = self.servers();
+        let reached = servers.export_guests.contains(&destination);
+        servers.exports.clone().filter(|_| reached)
     }
 
     /// The key.
     pub fn key(&self) -> AdmissionKey {
-        AdmissionKey {
-            epoch: self.identity.network_epoch.clone(),
-            mark: self.identity.mark,
-        }
+        self.binding().key()
     }
 
     /// The execution.
     pub fn execution(&self) -> ExecutionKey {
+        let binding = self.binding();
         ExecutionKey {
-            epoch: self.identity.network_epoch.clone(),
-            sandbox: self.identity.sandbox_id.clone(),
-            generation: self.identity.generation,
+            epoch: binding.identity.network_epoch.clone(),
+            sandbox: binding.identity.sandbox_id.clone(),
+            generation: binding.identity.generation,
         }
     }
 
     /// The forward a guest flow to `destination` takes, if any.
-    pub fn forward_of(&self, destination: SocketAddr) -> Option<&Forward> {
-        self.forwards
-            .iter()
+    pub fn forward_of(&self, destination: SocketAddr) -> Option<Forward> {
+        let servers = self.servers();
+        let mut forwards = servers.forwards.iter();
+        forwards
             .find(|forward| forward.guest == destination)
+            .copied()
     }
 
     /// Whether `destination` is one of the admission's own listeners, which no flow may reach.

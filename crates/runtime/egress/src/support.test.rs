@@ -25,6 +25,27 @@ pub(crate) fn judge(policy: Policy, denials: &str) -> Judge {
     }
 }
 
+/// What gives no socket a mark: a test's sockets have none.
+pub(crate) fn no_marks() -> Arc<crate::live::SocketTagger> {
+    Arc::new(|_, _| Ok(()))
+}
+
+/// The registry of an admission of `mark`, judged by `judge`.
+pub(crate) fn live_sockets(
+    mark: u32,
+    judge: Judge,
+    tagger: Arc<crate::live::SocketTagger>,
+) -> Arc<crate::live::LiveSockets> {
+    crate::live::LiveSockets::new(binding(mark, judge), tagger)
+}
+
+/// The admission of `mark`, whose number is its mark.
+pub(crate) fn binding(mark: u32, judge: Judge) -> crate::admission::Binding {
+    let mut identity = crate::admission::tests::admit(mark).identity.unwrap();
+    identity.admission = u64::from(mark);
+    crate::admission::Binding::new(identity, judge)
+}
+
 /// A name in DNS wire form.
 pub(crate) fn wire_name(name: &str) -> Vec<u8> {
     let mut bytes = Vec::new();

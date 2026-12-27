@@ -12,6 +12,8 @@
 //! - A server may answer before it has read the request's body. The library reads the guest's next
 //!   request only past that body, so an upstream connection that does not take the rest within
 //!   [`UNREAD`] ends, and the guest's ends with it, once its answer is whole.
+//! - A live update finds a request under way by what that request proved, and a connection between
+//!   two requests goes on: the next is judged by the policy that stands then.
 
 use std::io;
 use std::pin::Pin;
@@ -38,6 +40,7 @@ use crate::cache::DnsTransport;
 use crate::flow::{Connecting, FlowContext, FlowEnd, Prefixed, Upstream};
 use crate::http1::{self, RequestHost};
 use crate::judge::Denial;
+use crate::live::{LiveFlowRef, Proof};
 use crate::metrics::FlowKind;
 
 /// The most bytes the HTTP library buffers on each side of a connection, and so the longest head of
@@ -75,7 +78,8 @@ struct Exchange {
     /// the upstream does: a server that stops reading would keep it, its socket and its buffers,
     /// while the flow's places are free again.
     driver: Mutex<Option<AbortOnDropHandle<Result<(), hyper::Error>>>>,
-    /// Whether the body of the last request that went upstream is still to be read.
+    /// Whether the body of the last request that went upstream is still to be read: also which
+    /// request that is.
     unread: Mutex<Arc<AtomicBool>>,
     /// When the last answer ended.
     ended: Mutex<Option<Instant>>,
@@ -141,6 +145,10 @@ struct Answer {
     body: Incoming,
     exchange: Arc<Exchange>,
     broken: Arc<AtomicBool>,
+    /// The request it answers.
+    request: Arc<AtomicBool>,
+    /// The connection among the admission's live flows, and what it proves between two requests.
+    between: Option<(LiveFlowRef, Proof)>,
 }
 
 impl hyper::body::Body for Answer {
@@ -170,6 +178,11 @@ impl hyper::body::Body for Answer {
 impl Drop for Answer {
     fn drop(&mut self) {
         *self.exchange.ended.lock() = Some(Instant::now());
+        if let Some((live, proof)) = self.between.take()
+            && Arc::ptr_eq(&self.request, &self.exchange.unread.lock())
+        {
+            live.prove(proof);
+        }
         self.exchange.answered.notify_one();
     }
 }
@@ -250,14 +263,20 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
             RequestHost::Address(_) => None,
         };
         let (method, path) = (head.method.to_string(), head.uri.path().to_owned());
-        if let Err(denial) = self.judge().http(&claim, self.original, &resolved) {
-            self.refused_of(FlowKind::Http, denial, |record| {
-                record.name = host;
-                record.method = Some(method);
-                record.path = Some(path);
-            });
-            return answer(StatusCode::FORBIDDEN, denial.as_str());
-        }
+        self.ready().await;
+        let verified = match self.judge().http(&claim, self.original, &resolved) {
+            Ok(verified) => verified,
+            Err(denial) => {
+                self.refused_of(FlowKind::Http, denial, |record| {
+                    record.name = host;
+                    record.method = Some(method);
+                    record.path = Some(path);
+                });
+                return answer(StatusCode::FORBIDDEN, denial.as_str());
+            }
+        };
+        // Until its answer ends, the connection goes by what this request proved.
+        self.prove(self.verified(verified));
         let full = self.judge().policy.audit() == Audit::Full;
         let names: Option<Vec<String>> = full.then(|| {
             head.headers
@@ -273,7 +292,10 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         });
         head.uri = match claim.target.parse() {
             Ok(uri) => uri,
-            Err(_) => return answer(StatusCode::BAD_REQUEST, "http_target"),
+            Err(_) => {
+                self.prove(self.reached());
+                return answer(StatusCode::BAD_REQUEST, "http_target");
+            }
         };
         let unread = Arc::new(AtomicBool::new(!hyper::body::Body::is_end_stream(&body)));
         // A request without a body whose method changes nothing, or the same thing once more.
@@ -307,6 +329,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
                 None => break "upstream_failed",
             }
         };
+        self.prove(self.reached());
         answer(StatusCode::BAD_GATEWAY, failed)
     }
 
@@ -319,6 +342,10 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
     ) -> io::Result<bool> {
         let ended = *exchange.ended.lock();
         let unused = ended.is_some_and(|ended| ended.elapsed() >= KEPT);
+        if self.is_left_behind() {
+            kept.early = None;
+            kept.sender = None;
+        }
         if let Some(sender) = kept.sender.as_mut()
             && !unused
         {
@@ -331,19 +358,10 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         }
         kept.sender = None;
         exchange.driver.lock().take();
-        let within = self.settings.connect_timeout();
         let stream = match kept.early.take() {
-            // It has its own limit.
             Some(connect) => connect.await.map_err(io::Error::other)??,
-            None => {
-                let mark = self.admission.identity.mark;
-                let connect = self.upstream.connect(self.original, mark);
-                tokio::time::timeout(within, connect).await??
-            }
+            None => self.reach(self.original).await?,
         };
-        if let Some(live) = &self.live {
-            live.hold(U::descriptor(&stream));
-        }
         let (sender, connection) = hyper::client::conn::http1::Builder::new()
             .max_buf_size(HTTP_BUFFER_BYTES)
             .handshake(TokioIo::new(stream))
@@ -360,10 +378,13 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         // The version is this hop's: an upstream's HTTP/1.0 would end the guest's connection.
         head.version = http::Version::HTTP_11;
         http1::response_headers(&mut head.headers);
+        let live = self.live.as_ref();
         let body = Answer {
             body,
             exchange: Arc::clone(exchange),
             broken: Arc::clone(&self.course.broken),
+            request: Arc::clone(&exchange.unread.lock()),
+            between: live.map(|live| (LiveFlowRef::clone(live), self.reached())),
         };
         Response::from_parts(head, body.boxed())
     }

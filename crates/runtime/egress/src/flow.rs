@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use agentrun_network_policy::{Audit, FlowTransport};
+use agentrun_network_policy::{Audit, DomainName, FlowTransport};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
@@ -29,7 +29,7 @@ use crate::cache::{DnsTransport, Resolver};
 use crate::dns;
 use crate::exports::ExportConnection;
 use crate::judge::{Denial, Judge};
-use crate::live::{LiveFlowGuard, Proof};
+use crate::live::{Dial, LiveFlowGuard, Proof};
 use crate::metrics::{FlowDecision, FlowKind, METRICS, count};
 use crate::places::{FlowRefusal, Place};
 use crate::recognize::{RECOGNITION_BOUND, Recognition, recognize};
@@ -58,18 +58,13 @@ pub trait Upstream: Send + Sync + 'static {
     /// The stream a connect answers.
     type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
 
-    /// Connects to `destination` with `mark`.
+    /// Connects to `destination` with the mark of `dial`, which holds the socket before it
+    /// connects.
     fn connect(
         &self,
         destination: SocketAddr,
-        mark: u32,
+        dial: Dial,
     ) -> impl Future<Output = io::Result<Self::Stream>> + Send;
-
-    /// A descriptor of a connected stream's socket, which a live update retags; none where
-    /// the stream has no socket of its own.
-    fn descriptor(_stream: &Self::Stream) -> Option<std::os::fd::OwnedFd> {
-        None
-    }
 
     /// Whether the node holds `address`: a flow to it is refused before any connect. A
     /// question the host cannot answer counts as held.
@@ -225,9 +220,11 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         fill: impl FnOnce(&mut AuditRecord),
     ) -> FlowEnd {
         count(kind, FlowDecision::Denied);
-        match self.admission.denial_log.lock().admit(Instant::now()) {
+        let binding = self.admission.binding();
+        let logged = binding.denial_log.lock().admit(Instant::now());
+        match logged {
             Some(held_back) => tracing::info!(
-                sandbox = %self.admission.identity.sandbox_id,
+                sandbox = %binding.identity.sandbox_id,
                 destination = %self.original,
                 reason = denial.as_str(),
                 held_back,
@@ -259,12 +256,14 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
                 FlowRefusal::SandboxQueries => FlowDecision::SandboxDnsQueries,
             },
         );
-        let Some(held_back) = self.admission.denial_log.lock().admit(Instant::now()) else {
+        let binding = self.admission.binding();
+        let logged = binding.denial_log.lock().admit(Instant::now());
+        let Some(held_back) = logged else {
             METRICS.denial_log_held_total.inc();
             return FlowEnd::Refused(denial);
         };
         tracing::info!(
-            sandbox = %self.admission.identity.sandbox_id,
+            sandbox = %binding.identity.sandbox_id,
             destination = %self.original,
             reason = denial.as_str(),
             held_back,
@@ -294,10 +293,11 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         fill: impl FnOnce(&mut AuditRecord),
     ) {
         let Some(audit) = &self.audit else { return };
-        if self.judge().policy.audit() == Audit::None {
+        let binding = self.admission.binding();
+        if binding.judge.policy.audit() == Audit::None {
             return;
         }
-        let identity = &self.admission.identity;
+        let identity = &binding.identity;
         let tenant = agentrun_identity::SandboxId::parse(&identity.sandbox_id)
             .map(|id| id.tenant().as_str().to_owned())
             .unwrap_or_default();
@@ -328,8 +328,62 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         end
     }
 
-    pub(crate) fn judge(&self) -> &Judge {
-        &self.admission.judge
+    /// How the flow is judged now.
+    pub(crate) fn judge(&self) -> Judge {
+        self.admission.binding().judge.clone()
+    }
+
+    /// Waits for the end of a live update that is under way, before a verdict: the policy that
+    /// stands then gives it.
+    pub(crate) async fn ready(&self) {
+        let within = self.settings.connect_timeout();
+        self.admission.sockets.ready(within).await;
+    }
+
+    /// Records what the flow proved, among the admission's live flows.
+    pub(crate) fn prove(&self, proof: Proof) {
+        if let Some(live) = &self.live {
+            live.prove(proof);
+        }
+    }
+
+    /// With what the flow's upstream sockets are made.
+    pub(crate) fn dial(&self) -> Dial {
+        match &self.live {
+            Some(live) => live.dial(),
+            None => Dial::alone(self.admission.mark()),
+        }
+    }
+
+    /// Whether a live update closed the upstream connection the flow had.
+    pub(crate) fn is_left_behind(&self) -> bool {
+        self.live.as_ref().is_some_and(|live| live.is_left_behind())
+    }
+
+    /// That the flow reached its destination, and proved nothing it goes by there.
+    pub(crate) fn reached(&self) -> Proof {
+        Proof::Reached {
+            transport: FlowTransport::Tcp(self.original.port()),
+            destination: self.original.ip(),
+        }
+    }
+
+    /// The proof of a flow whose verdict rests on its destination and the name it verified there,
+    /// if it did.
+    pub(crate) fn verified(&self, name: Option<DomainName>) -> Proof {
+        let transport = FlowTransport::Tcp(self.original.port());
+        let destination = self.original.ip();
+        match name {
+            Some(name) => Proof::Named {
+                transport,
+                destination,
+                name,
+            },
+            None => Proof::Address {
+                transport,
+                destination,
+            },
+        }
     }
 
     /// Whether the node holds the destination `address`: itself in its canonical form (an
@@ -384,17 +438,16 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let original = self.original;
+        self.ready().await;
         if self.admission.is_listener(original) {
             return self.refused(FlowKind::Opaque, Denial::Protocol("listener"));
         }
-        if self.admission.is_export_server(original)
-            && let Some(service) = &self.admission.exports
-        {
+        if let Some(service) = self.admission.export_server(original) {
             // The worker serves the export port itself, past every policy.
             self.allowed(FlowKind::Forward, |_| {});
-            self.prove(Proof::Node, None);
+            self.prove(Proof::Node);
             let connection = ExportConnection {
-                service: Arc::clone(service),
+                service,
                 key: self.admission.key(),
                 execution_reads: Arc::clone(&self.admission.export_reads),
                 cut: self
@@ -405,11 +458,10 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
             connection.serve(client).await;
             return self.course.relayed(None);
         }
-        if let Some(forward) = self.admission.forward_of(original).copied() {
+        if let Some(forward) = self.admission.forward_of(original) {
             self.allowed(FlowKind::Forward, |_| {});
-            return self
-                .relay_to(client, forward.host, Vec::new(), Proof::Node)
-                .await;
+            self.prove(Proof::Node);
+            return self.relay_to(client, None, forward.host, Vec::new()).await;
         }
         // A DNS flow is judged by its query and answers, whatever address the guest asked: the
         // worker asks the network's servers, never that address.
@@ -417,7 +469,8 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
             self.dns_over_tcp(&mut client).await;
             return FlowEnd::Dns;
         }
-        if let Err(denial) = self.judge().address(original.ip()) {
+        let judge = self.judge();
+        if let Err(denial) = judge.address(original.ip()) {
             return self.refused(FlowKind::Opaque, denial);
         }
         // Every connect of a flow dials its original destination, so this covers opaque, HTTP
@@ -426,17 +479,13 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
             return self.refused(FlowKind::Opaque, Denial::NodeAddress);
         }
         let transport = FlowTransport::Tcp(original.port());
-        let authorized = self.judge().by_address(transport, original.ip());
-        let by_address = Proof::Address {
-            transport,
-            destination: original.ip(),
-        };
-        if !self.judge().policy.inspection {
+        let authorized = judge.by_address(transport, original.ip());
+        if !judge.policy.inspection {
             return match authorized {
                 Ok(()) => {
                     self.allowed(FlowKind::Opaque, |_| {});
-                    self.relay_to(client, original, Vec::new(), by_address)
-                        .await
+                    self.prove(self.verified(None));
+                    self.relay_to(client, None, original, Vec::new()).await
                 }
                 Err(denial) => self.refused(FlowKind::Opaque, denial),
             };
@@ -446,10 +495,11 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         // client turns out to speak: a second one would send a second SYN.
         let mut early = authorized.is_ok().then(|| {
             let upstream = Arc::clone(&self.upstream);
-            let mark = self.admission.identity.mark;
+            self.prove(self.reached());
+            let dial = self.dial();
             let within = self.settings.connect_timeout();
             Connecting::new(self.admission.tasks.spawn(async move {
-                tokio::time::timeout(within, upstream.connect(original, mark))
+                tokio::time::timeout(within, upstream.connect(original, dial))
                     .await
                     .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
             }))
@@ -505,22 +555,32 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
                 self.tls(client, prefix, early.take()).await
             }
             Recognition::Http => self.http(client, prefix, early.take()).await,
-            Recognition::Opaque | Recognition::NeedMore => match authorized {
-                Ok(()) => {
-                    self.allowed(FlowKind::Opaque, |_| {});
-                    match early.take() {
-                        Some(connect) => match connect.await {
-                            Ok(Ok(upstream)) => {
-                                self.relay_proven(client, upstream, prefix, by_address)
-                                    .await
-                            }
-                            _ => FlowEnd::Unreachable,
-                        },
-                        None => self.relay_to(client, original, prefix, by_address).await,
-                    }
-                }
-                Err(_) => self.refused(FlowKind::Opaque, Denial::Unrecognized),
-            },
+            Recognition::Opaque | Recognition::NeedMore => {
+                self.opaque(client, prefix, early.take()).await
+            }
+        }
+    }
+
+    /// A flow that is neither HTTP nor TLS, judged by its destination, by the policy that stands
+    /// once it is known to be that.
+    async fn opaque<C>(
+        &self,
+        client: C,
+        prefix: Vec<u8>,
+        early: Option<Connecting<U::Stream>>,
+    ) -> FlowEnd
+    where
+        C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.ready().await;
+        let transport = FlowTransport::Tcp(self.original.port());
+        match self.judge().by_address(transport, self.original.ip()) {
+            Ok(()) => {
+                self.allowed(FlowKind::Opaque, |_| {});
+                self.prove(self.verified(None));
+                self.relay_to(client, early, self.original, prefix).await
+            }
+            Err(_) => self.refused(FlowKind::Opaque, Denial::Unrecognized),
         }
     }
 
@@ -535,16 +595,18 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         tokio::select! {
             read = upstream.read(&mut spoken_first) => {
                 let Ok(spoken) = read else { return FlowEnd::Unreachable };
+                // Where a live update denied the address, nothing of the guest went there.
+                if self.is_left_behind() {
+                    self.course.broken.store(true, Ordering::Relaxed);
+                    return FlowEnd::Cut;
+                }
                 self.allowed(FlowKind::Opaque, |_| {});
+                self.prove(self.verified(None));
                 if client.write_all(&spoken_first[..spoken]).await.is_err() {
                     return self.course.relayed(Some(Broken::Reset));
                 }
                 self.course.moved.down.fetch_add(spoken as u64, Ordering::Relaxed);
-                let proof = Proof::Address {
-                    transport: FlowTransport::Tcp(self.original.port()),
-                    destination: self.original.ip(),
-                };
-                self.relay_proven(client, upstream, Vec::new(), proof).await
+                self.relay(client, upstream, Vec::new()).await
             }
             read = client.read(&mut chunk) => {
                 let Ok(first) = read else {
@@ -552,12 +614,8 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
                 };
                 if first == 0 {
                     // It only listens: what the server says still goes to it.
-                    self.allowed(FlowKind::Opaque, |_| {});
-                    let proof = Proof::Address {
-                        transport: FlowTransport::Tcp(self.original.port()),
-                        destination: self.original.ip(),
-                    };
-                    return self.relay_proven(client, upstream, Vec::new(), proof).await;
+                    let ready = Connecting::new(tokio::spawn(async move { Ok(upstream) }));
+                    return self.opaque(client, Vec::new(), Some(ready)).await;
                 }
                 let mut prefix = chunk[..first].to_vec();
                 let deadline = Instant::now() + self.settings.inspect_timeout();
@@ -579,20 +637,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
                     Recognition::Tls => self.tls(client, prefix, ready).await,
                     Recognition::Http => self.http(client, prefix, ready).await,
                     Recognition::Opaque | Recognition::NeedMore => {
-                        self.allowed(FlowKind::Opaque, |_| {});
-                        let proof = Proof::Address {
-                            transport: FlowTransport::Tcp(self.original.port()),
-                            destination: self.original.ip(),
-                        };
-                        match ready {
-                            Some(connect) => match connect.await {
-                                Ok(Ok(upstream)) => {
-                                    self.relay_proven(client, upstream, prefix, proof).await
-                                }
-                                _ => FlowEnd::Unreachable,
-                            },
-                            None => FlowEnd::Unreachable,
-                        }
+                        self.opaque(client, prefix, ready).await
                     }
                 }
             }
@@ -628,6 +673,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
             Some(name) => self.resolve(name).await,
             None => Vec::new(),
         };
+        self.ready().await;
         match self.judge().tls(&hello, self.original, &resolved) {
             Ok(verified) => {
                 let sni = hello.server_name.clone();
@@ -639,28 +685,8 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
                     record.sni = sni;
                     record.ech = ech.then_some(true);
                 });
-                let transport = FlowTransport::Tcp(self.original.port());
-                let destination = self.original.ip();
-                let proof = match verified {
-                    Some(name) => Proof::Named {
-                        transport,
-                        destination,
-                        name,
-                    },
-                    None => Proof::Address {
-                        transport,
-                        destination,
-                    },
-                };
-                match early {
-                    Some(connect) => match connect.await {
-                        Ok(Ok(upstream)) => {
-                            self.relay_proven(client, upstream, prefix, proof).await
-                        }
-                        _ => FlowEnd::Unreachable,
-                    },
-                    None => self.relay_to(client, self.original, prefix, proof).await,
-                }
+                self.prove(self.verified(verified));
+                self.relay_to(client, early, self.original, prefix).await
             }
             Err(denial) => {
                 let sni = hello.server_name.clone();
@@ -682,48 +708,40 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
             .unwrap_or_default()
     }
 
+    /// Relays a flow that proved where it may go to `destination`: over the connect `early` that
+    /// it began with, or over one of its own.
     async fn relay_to<C>(
         &self,
         client: C,
+        early: Option<Connecting<U::Stream>>,
         destination: SocketAddr,
         prefix: Vec<u8>,
-        proof: Proof,
-    ) -> FlowEnd
-    where
-        C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    {
-        let connect = self
-            .upstream
-            .connect(destination, self.admission.identity.mark);
-        match tokio::time::timeout(self.settings.connect_timeout(), connect).await {
-            Ok(Ok(upstream)) => self.relay_proven(client, upstream, prefix, proof).await,
-            _ => FlowEnd::Unreachable,
-        }
-    }
-
-    /// Records what the flow proved, with its upstream socket, among the admission's live
-    /// sockets.
-    fn prove(&self, proof: Proof, upstream: Option<std::os::fd::OwnedFd>) {
-        if let Some(live) = &self.live {
-            live.prove(proof, upstream);
-        }
-    }
-
-    /// Relays an authorized flow whose upstream connected, its proof recorded so a live
-    /// update can keep it.
-    async fn relay_proven<C>(
-        &self,
-        client: C,
-        upstream: U::Stream,
-        prefix: Vec<u8>,
-        proof: Proof,
     ) -> FlowEnd
     where
         C: AsyncRead + AsyncWrite + Unpin + 'static,
     {
-        if self.live.is_some() {
-            self.prove(proof, U::descriptor(&upstream));
+        // The early one may have been closed by a live update since.
+        let reached = match early.filter(|_| !self.is_left_behind()) {
+            Some(connect) => connect.await.map_err(io::Error::other).flatten(),
+            None => self.reach(destination).await,
+        };
+        match reached {
+            Ok(upstream) => self.relay(client, upstream, prefix).await,
+            Err(_) => FlowEnd::Unreachable,
         }
+    }
+
+    /// Connects to `destination`, within the bound of a connect.
+    pub(crate) async fn reach(&self, destination: SocketAddr) -> io::Result<U::Stream> {
+        let connect = self.upstream.connect(destination, self.dial());
+        tokio::time::timeout(self.settings.connect_timeout(), connect).await?
+    }
+
+    /// Relays an authorized flow whose upstream connected.
+    async fn relay<C>(&self, client: C, upstream: U::Stream, prefix: Vec<u8>) -> FlowEnd
+    where
+        C: AsyncRead + AsyncWrite + Unpin + 'static,
+    {
         self.course.relayed.store(true, Ordering::Relaxed);
         let relayed = relay(client, upstream, prefix, &self.course.moved).await;
         self.course.relayed(relayed.err())
@@ -768,6 +786,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
     /// `REFUSED`; `None` for a message that is no query at all.
     pub async fn answer_dns(&self, message: &[u8], udp: bool) -> Option<Vec<u8>> {
         let query = dns::parse_query(message).ok()?;
+        self.ready().await;
         let judge = self.judge();
         let name = match judge.dns_query(&query) {
             Ok(name) => name,

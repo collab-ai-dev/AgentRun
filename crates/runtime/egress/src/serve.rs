@@ -15,6 +15,7 @@ use crate::admission::Admission;
 use crate::audit::AuditLog;
 use crate::cache::{DnsTransport, Resolver};
 use crate::flow::{Course, FlowContext, Upstream};
+use crate::live::{Dial, Marked};
 use crate::ports::{HostSockets, MAX_PORTS, PortPool};
 use crate::settings::WorkerSettings;
 use crate::sys::{self, MarkedUpstream};
@@ -40,22 +41,21 @@ pub fn check_jail(hub: &OwnedFd, jail: Option<&wire::NamespaceIdentity>) -> Resu
     }
 }
 
-/// DNS exchanges on sockets that carry an admission's mark.
-#[derive(Clone, Copy, Debug)]
-pub struct MarkedDns {
-    /// The admission's mark.
-    pub mark: u32,
-}
+/// DNS exchanges on sockets that carry the mark an admission has at the time.
+#[derive(Clone, Debug)]
+pub struct MarkedDns(pub Arc<Admission>);
 
 impl DnsTransport for MarkedDns {
     async fn udp(&self, server: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
-        let socket = marked_udp(server, self.mark)?;
+        let socket = marked_udp(server, self.0.mark())?;
         socket.connect(server).await?;
         exchange(&socket, query).await
     }
 
     async fn tcp(&self, server: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
-        let mut stream = MarkedUpstream.connect(server, self.mark).await?;
+        let mut stream = MarkedUpstream
+            .connect(server, Dial::alone(self.0.mark()))
+            .await?;
         // An exchange that is given up leaves nothing in the kernel.
         stream.set_zero_linger()?;
         let length = u16::try_from(query.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
@@ -198,7 +198,8 @@ impl Binder for HubBinder {
             hub.try_clone()
                 .map_err(|error| format!("cannot hold the hub: {error}"))?,
         );
-        let listeners = sys::bind_in_hub(hub, &admission.listeners, admission.identity.mark)
+        let mark = admission.mark();
+        let listeners = sys::bind_in_hub(hub, &admission.listeners, mark)
             .map_err(|error| format!("cannot bind the listeners: {error}"))?;
         // Each listener joins the admission's live sockets: a live update's prepare retags it
         // with the held flows, and one that is given up restores it; a listener left on another
@@ -220,7 +221,7 @@ impl Binder for HubBinder {
             guards.push(
                 admission
                     .sockets
-                    .register_listener(descriptor, admission.cut.child_token()),
+                    .register_listener(Marked::new(descriptor, mark), admission.cut.child_token()),
             );
         }
         let mut serving = Tasks {
@@ -266,28 +267,18 @@ impl Binder for HubBinder {
 }
 
 async fn accept_loop(listener: Arc<tokio::net::TcpListener>, shared: Shared) {
-    // The admission the listener was bound for: its cut ends the loop, and each flow is served
-    // under its latest successor.
-    let bound = shared.admission;
+    let admission = shared.admission;
     let upstream = Arc::new(MarkedUpstream);
-    let mut dns = Arc::new(MarkedDns {
-        mark: bound.identity.mark,
-    });
+    let dns = Arc::new(MarkedDns(Arc::clone(&admission)));
     loop {
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
-            () = bound.cut.cancelled() => return,
+            () = admission.cut.cancelled() => return,
         };
-        let admission = crate::admission::Admission::current(&bound);
-        if dns.mark != admission.identity.mark {
-            dns = Arc::new(MarkedDns {
-                mark: admission.identity.mark,
-            });
-        }
         let stream = match accepted {
             Ok((stream, _)) => stream,
             // The retirement shut the listener down.
-            Err(_) if bound.cut.is_cancelled() => return,
+            Err(_) if admission.cut.is_cancelled() => return,
             Err(error) => {
                 tracing::warn!(%error, "an accept failed");
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -318,13 +309,14 @@ async fn accept_loop(listener: Arc<tokio::net::TcpListener>, shared: Shared) {
             }
         };
         // The flow's guest-side socket joins the admission's live sockets, cut with it or
-        // alone by a live update.
-        context.live = Some(
-            admission
-                .sockets
-                .register(sys::descriptor_of(&stream), admission.cut.child_token()),
-        );
-        bound.tasks.spawn(async move {
+        // alone by a live update. It has the mark its listener had when the guest asked for it.
+        let guest = sys::descriptor_of(&stream).map(|socket| {
+            let mark = sys::mark_of(stream.as_fd()).unwrap_or_else(|_| admission.mark());
+            Marked::new(socket, mark)
+        });
+        let cut = admission.cut.child_token();
+        context.live = Some(admission.sockets.register(guest, cut));
+        admission.tasks.spawn(async move {
             let _ = stream.set_nodelay(true);
             context.serve_tcp(stream, Some(permit)).await;
         });

@@ -58,7 +58,7 @@ use agentrun_node_channel::net::v1 as wire;
 use agentrun_node_config::NodeConfiguration;
 use agentrun_node_store::{NodeState, RowChange, RowObserver};
 use agentrun_vmm_driver::{EndpointKind, EndpointOwner};
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use parking_lot::Mutex;
 use sha2::{Digest as _, Sha256};
 
@@ -117,33 +117,26 @@ pub struct ResolvedPolicy {
 }
 
 impl ResolvedPolicy {
-    /// What a worker is sent before the first admission of `digest` on a connection: the
-    /// content of each component, then the binding under `digest`.
-    pub fn messages(&self, digest: &str) -> Vec<wire::to_net::Message> {
-        let mut out = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for policy in self.restrictions.iter().chain(self.grants.iter().flatten()) {
-            if seen.insert(*policy.digest()) {
-                out.push(wire::to_net::Message::PolicyContent(wire::PolicyContent {
-                    digest: policy.digest().to_string(),
-                    canonical: policy.canonical_bytes().as_bytes().to_vec(),
-                }));
-            }
-        }
-        out.push(wire::to_net::Message::PolicyBinding(wire::PolicyBinding {
+    /// The documents the policy is composed of, each once.
+    pub fn documents(&self) -> Vec<&Arc<CanonicalPolicy>> {
+        let mut seen = AHashSet::new();
+        let named = self.restrictions.iter().chain(self.grants.iter().flatten());
+        named
+            .filter(|policy| seen.insert(*policy.digest()))
+            .collect()
+    }
+
+    /// What composes the policy under `digest`, for a worker that has its documents.
+    pub fn stated(&self, digest: &str) -> wire::PolicyBinding {
+        let digests = |policies: &[Arc<CanonicalPolicy>]| {
+            let digests = policies.iter().map(|policy| policy.digest().to_string());
+            digests.collect()
+        };
+        wire::PolicyBinding {
             digest: digest.to_owned(),
-            restrictions: self
-                .restrictions
-                .iter()
-                .map(|policy| policy.digest().to_string())
-                .collect(),
+            restrictions: digests(&self.restrictions),
             has_grants: self.grants.is_some(),
-            grants: self
-                .grants
-                .iter()
-                .flatten()
-                .map(|policy| policy.digest().to_string())
-                .collect(),
+            grants: digests(self.grants.as_deref().unwrap_or_default()),
             inspection: self.inspected,
             dns: self
                 .dns
@@ -156,8 +149,7 @@ impl ResolvedPolicy {
                     port: u32::from(server.port()),
                 })
                 .collect(),
-        }));
-        out
+        }
     }
 
     fn binding(&self, generation: SlotGeneration) -> Binding {

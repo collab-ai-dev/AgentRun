@@ -696,7 +696,8 @@ On the node, each content object is compiled once into a binary object (indexed 
 ranges, conjunctive selectors), restored from the node's policy directory and validated against its
 format and content before reuse. **Every prepared object stays resident for the life of the process;
 nothing is evicted**: a hit performs no I/O, and resident memory grows with the distinct policies the
-process has seen, which the tenant catalog limits bound. Each process loads all persisted objects on a
+process has seen, which the tenant catalog limits bound. An egress worker holds a policy only while an admission
+runs under it ([egress-workers.md](egress-workers.md#the-policies-of-a-worker)). The control process loads all persisted objects on a
 thread of its own at start, serving meanwhile (an object not loaded yet is read on first use).
 A bound holds only for concurrent preparations. A file that cannot be restored is
 counted, left in place, and repaired from its exact source on first use. A bounded background worker polls
@@ -926,8 +927,8 @@ preparation drops; a start removes leftover `hold_*` chains). Write the kernel e
 permission has changed yet.
 
 2. **Prepare the worker.** Send `PolicyTransfer` with phase `PREPARE` and wait for its acknowledgement: the egress worker
-freezes the old admission, closes unproven or denied work, and retags proven surviving sockets; pending DNS and connect
-work belongs to the old admission until the transfer. A repair (the old admission is not open) instead cuts the old
+gives the new mark to its listeners and to every flow that the new policy does not deny, and cuts nothing, so an update given
+up here costs no connection ([egress-workers.md](egress-workers.md#a-live-update-in-the-worker)). A repair (the old admission is not open) instead cuts the old
 admission and prepares a closed one. **A preparation that leaves less than 1 s of the update's budget, or a quarter of it
 where that is less, ends the update here**: the binding that stood stays, where a commit with no time for its publication
 would end in a closed network.
@@ -937,7 +938,8 @@ destroy the old dispatch and identity elements, add the new ones, `destroy` the 
 marks table's `open` set, and write the evidence `committed`.
 
 4. **Publish.** Record the update `transferring`, send `PolicyTransfer` with phase `PUBLISH`, and report `applied` once the
-worker acknowledges; local records settle afterward. The acknowledgement of a publication, or of an update given up, is
+worker acknowledges: it has cut the flows that the new policy denies, whose mark passed no gate since the commit, and judges by
+the new policy. Local records settle afterward. The acknowledgement of a publication, or of an update given up, is
 waited for at least 1 s, whatever the budget left.
 
 **The evidence** is two elements keyed by the generation mark (`0x%08x`), in the sets `binding_fences` and

@@ -5,8 +5,12 @@
 //!   plane's admission link). An admission goes to the group its execution was placed in
 //!   before its gates opened; one restated with no place (a restart) is placed now.
 //! - A feed states everything first: the group's admissions and the ones it is retiring, then
-//!   the policy content and binding of each admission's digest once a connection, then each
-//!   `Admit` with the hub's namespace descriptor attached to its frame's first byte.
+//!   the policy of each admission, then its `Admit` with the hub's namespace descriptor attached
+//!   to its frame's first byte.
+//! - A worker holds a policy for as long as an admission runs under it. So a policy's binding
+//!   goes before each message that needs it, and its documents where the worker may lack them: it
+//!   keeps those a connection sent until it is told to forget them, which this side does before
+//!   there are more than [`DOCUMENTS_IN_WAIT`].
 //! - A lost connection leaves authorized traffic running; the maintenance pass dials again and
 //!   replays the group's admissions, which the worker takes with the baseline it kept.
 //! - A worker beats each second from the loop that serves its feed. A connection that says
@@ -59,9 +63,11 @@ use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use agentrun_egress::DOCUMENTS_IN_WAIT;
 use agentrun_error::BoxError;
 use agentrun_identity::{SandboxId, Uuid};
 use agentrun_net::{AdmissionOutcome, NET_METRICS, WorkerCounts};
+use agentrun_network_policy::PolicyDigest;
 use agentrun_node::egress::{AssignRefusal, EgressSupervisor, ExecutionKey, WorkerGroup};
 use agentrun_node::subsystems::{NetLink, NetPlane};
 use agentrun_node_channel::net::v1 as wire;
@@ -221,8 +227,8 @@ struct Owed {
 struct Feed {
     socket: PathBuf,
     connection: Option<Connection>,
-    /// The policy digests this connection was given content and a binding for.
-    prepared: AHashSet<String>,
+    /// The policy documents that the worker holds for this connection, whatever it serves.
+    documents: AHashSet<PolicyDigest>,
 }
 
 impl Feed {
@@ -262,6 +268,15 @@ impl FeedState {
         let feed = self.feeds.get(&group);
         feed.and_then(|feed| feed.connection.as_ref())
             .is_some_and(|current| current.id == connection)
+    }
+
+    /// The feed of the group that serves `key`, while `connection` is the one it has.
+    fn feed_of(&mut self, key: Key, connection: u64) -> Option<&mut Feed> {
+        let group = self.placed.get(&key)?.group;
+        self.feeds.get_mut(&group).filter(|feed| {
+            let current = feed.connection.as_ref();
+            current.is_some_and(|current| current.id == connection)
+        })
     }
 
     /// Whether an admission of `execution` is left, served or retiring.
@@ -785,29 +800,48 @@ impl EgressFeeds {
         state.feeds.entry(group).or_insert_with(|| Feed {
             socket: management_socket(&self.run_dir, &group),
             connection: None,
-            prepared: AHashSet::new(),
+            documents: AHashSet::new(),
         })
     }
 
-    /// The frames of the policy `digest` that this connection of `feed` has not had: its content,
-    /// then its binding.
+    /// The frames that bring the worker of `feed` the policy `digest`: the documents it may lack,
+    /// then what composes them.
     fn policy_frames(&self, feed: &mut Feed, digest: &str) -> Vec<Frame> {
-        if digest.is_empty() || feed.prepared.contains(digest) {
+        use wire::to_net::Message;
+        if digest.is_empty() {
             return Vec::new();
         }
         let Some(policy) = self.policies.resolve(digest) else {
             return Vec::new();
         };
-        feed.prepared.insert(digest.to_owned());
-        let frames = policy.messages(digest).into_iter();
-        frames
+        let documents = policy.documents();
+        let mut messages = Vec::new();
+        let sent = &mut feed.documents;
+        let lacking = documents
+            .iter()
+            .filter(|held| !sent.contains(held.digest()));
+        if sent.len() + lacking.count() > DOCUMENTS_IN_WAIT {
+            messages.push(Message::ForgetPolicyContent(wire::ForgetPolicyContent {}));
+            sent.clear();
+        }
+        for document in documents {
+            if sent.insert(*document.digest()) {
+                messages.push(Message::PolicyContent(wire::PolicyContent {
+                    digest: document.digest().to_string(),
+                    canonical: document.canonical_bytes().into_bytes(),
+                }));
+            }
+        }
+        messages.push(Message::PolicyBinding(policy.stated(digest)));
+        messages
+            .into_iter()
             .filter_map(|message| encode_frame(&envelope(message)).ok())
             .map(Frame::Encoded)
             .collect()
     }
 
-    /// Queues an `Admit` on `feed`: the policy's content and binding first where this connection
-    /// has not had them, then each image its table names, then the admission.
+    /// Queues an `Admit` on `feed`: its policy first, then each image its table names, then the
+    /// admission.
     fn queue_admit(&self, feed: &mut Feed, admit: wire::Admit) {
         let digest = admit
             .identity
@@ -990,8 +1024,7 @@ impl EgressFeeds {
 
     /// Sends a live update's `phase` of the transfer from `previous` to `next` to the worker
     /// that serves `previous`, and waits for its acknowledgement until `deadline`. A `Prepare`
-    /// places the replacement in the same group, and sends the replacement's policy first
-    /// where the connection has not had it.
+    /// places the replacement in the same group, and sends the replacement's policy first.
     pub fn transfer(
         &self,
         previous: &wire::AdmissionIdentity,
@@ -1019,14 +1052,18 @@ impl EgressFeeds {
                 .or_else(|| state.adopted.get(&previous_key))
                 .copied()
                 .ok_or_else(|| "no egress worker group serves the admission".to_owned())?;
-            if phase == wire::PolicyTransferPhase::Prepare {
+            let prepares = phase == wire::PolicyTransferPhase::Prepare;
+            if prepares {
                 state.placed.insert(next_key, placed);
             }
             let feed = self.feed(&mut state, placed.group);
             let Some(connection) = feed.live().map(|connection| connection.id) else {
                 return Err("the egress worker's feed is not connected".to_owned());
             };
-            let mut frames = self.policy_frames(feed, &next.policy_digest);
+            let mut frames = Vec::new();
+            if prepares {
+                frames = self.policy_frames(feed, &next.policy_digest);
+            }
             let budget = deadline.saturating_duration_since(Instant::now());
             let message = wire::to_net::Message::PolicyTransfer(wire::PolicyTransfer {
                 operation: operation.to_vec(),
@@ -1078,28 +1115,14 @@ impl EgressFeeds {
     fn admission_answered(&self, connection: u64, key: Key, outcome: Result<(), String>) {
         let mut guard = self.state.lock();
         let state = &mut *guard;
-        let Some(feed) = state
-            .placed
-            .get(&key)
-            .and_then(|placed| state.feeds.get_mut(&placed.group))
-            .filter(|feed| {
-                let current = feed.connection.as_ref();
-                current.is_some_and(|current| current.id == connection)
-            })
-        else {
+        let Some(feed) = state.feed_of(key, connection) else {
             return;
         };
         if outcome.is_ok() {
             state.unserved.remove(&key);
         } else {
-            // What the worker lacks may be the content: the next offer brings it again.
-            if let Some(identity) = self
-                .plane
-                .admit_of(key.0, key.1)
-                .and_then(|admit| admit.identity)
-            {
-                feed.prepared.remove(&identity.policy_digest);
-            }
+            // What the worker lacks may be a document: the next offer brings each again.
+            feed.documents.clear();
             state.not_served(key);
         }
         state.answers.insert(
@@ -1144,7 +1167,12 @@ impl EgressFeeds {
         if ack.error.is_none() && ack.phase == wire::PolicyTransferPhase::Publish as i32 {
             self.admission_answered(connection, key, Ok(()));
         }
-        let state = self.state.lock();
+        let mut state = self.state.lock();
+        if ack.error.is_some()
+            && let Some(feed) = state.feed_of(key, connection)
+        {
+            feed.documents.clear();
+        }
         if let Some(waiter) = state
             .waiters
             .get(&(ack.operation.clone(), key, ack.phase))
@@ -1402,7 +1430,7 @@ impl EgressFeeds {
         let first = Self::state_frame(&state, group);
         let feed = self.feed(&mut state, group);
         feed.socket = socket;
-        feed.prepared.clear();
+        feed.documents.clear();
         feed.connection = Some(Connection {
             id,
             frames,

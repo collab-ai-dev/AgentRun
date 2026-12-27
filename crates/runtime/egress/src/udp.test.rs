@@ -104,14 +104,14 @@ fn a_datagram_of_another_server_is_not_the_session_s() {
 fn a_listener_keeps_a_reply_socket_for_each_of_the_last_servers_named() {
     let server = |n: u8| SocketAddr::from(([192, 0, 2, n], DNS_PORT));
     let mut replies = Replies::default();
-    let first = replies.of(server(0), 1);
-    assert!(Arc::ptr_eq(&first, &replies.of(server(0), 1)));
+    let first = replies.of(server(0));
+    assert!(Arc::ptr_eq(&first, &replies.of(server(0))));
     for n in 1..REPLY_SOCKETS as u8 {
-        replies.of(server(n), 1);
+        replies.of(server(n));
     }
     // One more takes the place of the one named longest ago.
-    assert!(Arc::ptr_eq(&first, &replies.of(server(0), 1)));
-    replies.of(server(100), 1);
+    assert!(Arc::ptr_eq(&first, &replies.of(server(0))));
+    replies.of(server(100));
     assert_eq!(replies.kept.len(), REPLY_SOCKETS);
     assert!(replies.kept.contains_key(&server(0)));
     assert!(!replies.kept.contains_key(&server(1)));

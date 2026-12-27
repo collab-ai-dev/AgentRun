@@ -20,14 +20,13 @@ use ahash::AHashMap;
 use parking_lot::Mutex;
 use tokio::io::Interest;
 use tokio::sync::mpsc;
-use tokio_util::task::TaskTracker;
 
 use crate::admission::Admission;
 use crate::audit::AuditLog;
 use crate::cache::Resolver;
 use crate::flow::{Course, DNS_PORT, FlowContext, Upstream};
 use crate::judge::{Denial, Judge};
-use crate::live::{LiveFlowGuard, Proof};
+use crate::live::{LiveFlowGuard, Marked, Proof};
 use crate::metrics::{FlowDecision, FlowKind, count};
 use crate::places::{FlowRefusal, Place};
 use crate::ports::PortPool;
@@ -77,9 +76,9 @@ impl Scratch {
 /// What forwards a session's ICMP errors to the guest: the raw socket made at the first.
 struct Errors {
     hub: Arc<OwnedFd>,
-    tasks: TaskTracker,
-    mark: u32,
-    socket: Option<OwnedFd>,
+    admission: Arc<Admission>,
+    /// The socket, and its mark.
+    socket: Option<(OwnedFd, u32)>,
 }
 
 impl Errors {
@@ -95,14 +94,16 @@ impl Errors {
                     return;
                 }
             };
+            let mark = self.admission.mark();
             if self.socket.is_none() {
                 let hub = Arc::clone(&self.hub);
-                let (source, mark) = (tuple.destination.ip(), self.mark);
+                let source = tuple.destination.ip();
                 let made = self
+                    .admission
                     .tasks
                     .spawn_blocking(move || sys::icmp_socket_in_hub(&hub, source, mark));
                 match made.await {
-                    Ok(Ok(socket)) => self.socket = Some(socket),
+                    Ok(Ok(socket)) => self.socket = Some((socket, mark)),
                     Ok(Err(error)) => {
                         tracing::debug!(%error, "a guest UDP session has no ICMP socket");
                         return;
@@ -110,9 +111,18 @@ impl Errors {
                     Err(_) => return,
                 }
             }
-            let Some(socket) = &self.socket else {
+            let Some((socket, has)) = &mut self.socket else {
                 return;
             };
+            // A live update since the last error gave the admission another mark.
+            let mark = self.admission.mark();
+            if *has != mark {
+                if let Err(error) = sys::set_mark(socket, mark) {
+                    tracing::debug!(%error, "a guest UDP session's ICMP socket has a stale mark");
+                    return;
+                }
+                *has = mark;
+            }
             let message = icmp_message(error, tuple.peer, tuple.destination, last);
             if let Err(error) = sys::send_icmp(socket, &message, tuple.peer.ip()) {
                 tracing::debug!(%error, "an ICMP error did not reach the guest");
@@ -307,7 +317,6 @@ pub(crate) struct Shared {
 /// Serves the admission's UDP listener `socket` until the admission is cut.
 pub(crate) async fn serve(socket: std::net::UdpSocket, shared: Shared) {
     let shared = Arc::new(shared);
-    let bound = Arc::clone(&shared.admission);
     let Ok(own) = socket.local_addr() else {
         return;
     };
@@ -318,6 +327,7 @@ pub(crate) async fn serve(socket: std::net::UdpSocket, shared: Shared) {
             return;
         }
     };
+    let admission = &shared.admission;
     let mut sessions = Sessions::default();
     let mut replies = Replies::default();
     let mut sweep = tokio::time::interval(Duration::from_secs(1));
@@ -325,7 +335,7 @@ pub(crate) async fn serve(socket: std::net::UdpSocket, shared: Shared) {
     let mut control = sys::datagram_control();
     loop {
         let ready = tokio::select! {
-            () = bound.cut.cancelled() => return,
+            () = admission.cut.cancelled() => return,
             _ = sweep.tick(), if !sessions.is_empty() => {
                 sessions.sweep();
                 continue;
@@ -360,22 +370,20 @@ pub(crate) async fn serve(socket: std::net::UdpSocket, shared: Shared) {
             destination: datagram.destination,
         };
         if tuple.destination.port() == DNS_PORT {
-            let admission = Admission::current(&bound);
             if bytes.len() > MAX_QUERY {
-                context(&shared, &admission, tuple)
+                context(&shared, tuple)
                     .refused(FlowKind::Dns, Denial::Protocol("dns_query_too_long"));
                 continue;
             }
             // Past the queries that may wait one is dropped: the guest's resolver asks again.
             let Ok(place) = Arc::clone(&admission.budget.queries).try_acquire_owned() else {
-                context(&shared, &admission, tuple)
-                    .limited(FlowKind::Dns, FlowRefusal::SandboxQueries);
+                context(&shared, tuple).limited(FlowKind::Dns, FlowRefusal::SandboxQueries);
                 continue;
             };
-            let reply = replies.of(tuple.destination, admission.identity.mark);
+            let reply = replies.of(tuple.destination);
             let shared = Arc::clone(&shared);
-            bound.tasks.spawn(async move {
-                answer(&shared, admission, tuple, &bytes, &reply).await;
+            admission.tasks.spawn(async move {
+                answer(&shared, tuple, &bytes, &reply).await;
                 drop(place);
             });
             continue;
@@ -384,22 +392,16 @@ pub(crate) async fn serve(socket: std::net::UdpSocket, shared: Shared) {
             Offered::Delivered => {}
             Offered::Full => count(FlowKind::Udp, FlowDecision::Capacity),
             Offered::New(first) => {
-                let admission = Admission::current(&bound);
                 let permit = match admission.budget.flows.take() {
                     Ok(permit) => permit,
                     Err(refusal) => {
-                        context(&shared, &admission, tuple).limited(FlowKind::Udp, refusal);
+                        context(&shared, tuple).limited(FlowKind::Udp, refusal);
                         continue;
                     }
                 };
                 let mailbox = sessions.open(tuple, first);
-                bound.tasks.spawn(session(
-                    Arc::clone(&shared),
-                    admission,
-                    tuple,
-                    mailbox,
-                    permit,
-                ));
+                let session = session(Arc::clone(&shared), tuple, mailbox, permit);
+                admission.tasks.spawn(session);
             }
         }
     }
@@ -407,16 +409,14 @@ pub(crate) async fn serve(socket: std::net::UdpSocket, shared: Shared) {
 
 type UdpContext = FlowContext<MarkedUpstream, MarkedDns>;
 
-fn context(shared: &Shared, admission: &Arc<Admission>, tuple: Tuple) -> UdpContext {
+fn context(shared: &Shared, tuple: Tuple) -> UdpContext {
     FlowContext {
-        admission: Arc::clone(admission),
+        admission: Arc::clone(&shared.admission),
         original: tuple.destination,
         settings: Arc::clone(&shared.settings),
         resolver: Arc::clone(&shared.resolver),
         upstream: Arc::new(MarkedUpstream),
-        dns: Arc::new(MarkedDns {
-            mark: admission.identity.mark,
-        }),
+        dns: Arc::new(MarkedDns(Arc::clone(&shared.admission))),
         audit: shared.audit.clone(),
         flow: shared.flows.fetch_add(1, Ordering::Relaxed),
         course: Course::default(),
@@ -438,15 +438,13 @@ struct Replies {
 }
 
 impl Replies {
-    /// The reply socket of `server`, which has the mark `mark`.
-    fn of(&mut self, server: SocketAddr, mark: u32) -> Arc<Reply> {
+    /// The reply socket of `server`.
+    fn of(&mut self, server: SocketAddr) -> Arc<Reply> {
         self.asked += 1;
-        // One that a live update cut, or was made just as one retagged the others, is made again.
+        // One that did not take the mark of a live update is made again.
         let stale = |reply: &Reply| {
-            reply.get().is_some_and(|(socket, live)| {
-                live.cut().is_cancelled()
-                    || !sys::mark_of(socket.as_fd()).is_ok_and(|has| has == mark)
-            })
+            let made = reply.get();
+            made.is_some_and(|(_, live)| live.cut().is_cancelled())
         };
         if self
             .kept
@@ -467,39 +465,35 @@ impl Replies {
     }
 }
 
-/// A socket of the hub that sends the guest datagrams as from `source`, among the admission's
-/// live ones.
+/// A socket of the hub that sends the guest datagrams as from `source`, the guest's side of the
+/// flow `live`.
 async fn reply_socket(
     shared: &Shared,
-    admission: &Admission,
     source: SocketAddr,
-) -> std::io::Result<(tokio::net::UdpSocket, LiveFlowGuard)> {
-    let (hub, mark) = (Arc::clone(&shared.hub), admission.identity.mark);
-    let socket = admission
-        .tasks
-        .spawn_blocking(move || sys::reply_socket_in_hub(&hub, source, mark));
+    live: &LiveFlowGuard,
+) -> std::io::Result<tokio::net::UdpSocket> {
+    let (hub, mark) = (Arc::clone(&shared.hub), shared.admission.mark());
+    let tasks = &shared.admission.tasks;
+    let socket = tasks.spawn_blocking(move || sys::reply_socket_in_hub(&hub, source, mark));
     let socket = socket.await.map_err(std::io::Error::other)??;
     let socket = tokio::net::UdpSocket::from_std(socket)?;
-    let live = admission
-        .sockets
-        .register(sys::descriptor_of_udp(&socket), admission.cut.child_token());
-    Ok((socket, live))
+    if let Some(descriptor) = sys::descriptor_of_udp(&socket) {
+        live.hold_guest(Marked::new(descriptor, mark));
+    }
+    Ok(socket)
 }
 
 /// Answers one DNS query of the guest, unless its admission is cut before.
-async fn answer(
-    shared: &Shared,
-    admission: Arc<Admission>,
-    tuple: Tuple,
-    query: &[u8],
-    reply: &Reply,
-) {
+async fn answer(shared: &Shared, tuple: Tuple, query: &[u8], reply: &Reply) {
+    let admission = &shared.admission;
     let answered = async {
-        let context = context(shared, &admission, tuple);
+        let context = context(shared, tuple);
         let answer = context.answer_dns(query, true).await?;
         let made = reply.get_or_try_init(async || {
-            let (socket, live) = reply_socket(shared, &admission, tuple.destination).await?;
-            live.prove(Proof::Node, None);
+            let cut = admission.cut.child_token();
+            let live = admission.sockets.register(None, cut);
+            live.prove(Proof::Node);
+            let socket = reply_socket(shared, tuple.destination, &live).await?;
             Ok::<_, std::io::Error>((socket, live))
         });
         let sent = match made.await {
@@ -521,23 +515,33 @@ async fn answer(
 /// after it.
 async fn session(
     shared: Arc<Shared>,
-    admission: Arc<Admission>,
     tuple: Tuple,
     mut mailbox: mpsc::Receiver<Vec<u8>>,
     _permit: Place,
 ) {
-    let mark = admission.identity.mark;
-    let context = context(&shared, &admission, tuple);
+    let admission = &shared.admission;
+    let context = context(&shared, tuple);
     let node = Arc::clone(&context.upstream);
+    context.ready().await;
+    // Among the live flows before its first socket: a live update finds it, and judges it again by
+    // its destination.
+    let live = admission
+        .sockets
+        .register(None, admission.cut.child_token());
     if let Err(denial) = verdict(
-        context.judge(),
+        &context.judge(),
         |address| node.holds(address),
         tuple.destination,
     ) {
         context.refused(FlowKind::Udp, denial);
         return;
     }
+    live.prove(Proof::Address {
+        transport: FlowTransport::Udp(tuple.destination.port()),
+        destination: tuple.destination.ip(),
+    });
     let budget = &admission.budget.tuples;
+    let mark = admission.mark();
     // The tuple is let go after its socket: what is declared last is dropped first.
     let (_port, upstream) = match shared.ports.open(budget, tuple.destination, mark) {
         Ok(Ok(opened)) => opened,
@@ -557,8 +561,11 @@ async fn session(
             return;
         }
     };
+    if let Some(descriptor) = sys::descriptor_of_udp(&upstream) {
+        live.hold_upstream(Marked::new(descriptor, mark));
+    }
     context.allowed(FlowKind::Udp, |_| {});
-    let (reply, live) = match reply_socket(&shared, &admission, tuple.destination).await {
+    let reply = match reply_socket(&shared, tuple.destination, &live).await {
         Ok(made) => made,
         Err(error) => {
             tracing::debug!(%error, "a guest UDP session has no reply socket");
@@ -568,19 +575,9 @@ async fn session(
     let idle = Duration::from_secs(shared.settings.udp_idle_secs.max(1));
     let mut errors = Errors {
         hub: Arc::clone(&shared.hub),
-        tasks: admission.tasks.clone(),
-        mark,
+        admission: Arc::clone(admission),
         socket: None,
     };
-    // The reply and upstream sockets form one live flow: a live update judges it again by its
-    // destination, then retags or cuts it.
-    live.prove(
-        Proof::Address {
-            transport: FlowTransport::Udp(tuple.destination.port()),
-            destination: tuple.destination.ip(),
-        },
-        sys::descriptor_of_udp(&upstream),
-    );
     // The length of the guest's last datagram, which an ICMP error quotes.
     let mut last = 0;
     loop {

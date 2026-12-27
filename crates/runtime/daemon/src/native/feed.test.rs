@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use agentrun_egress::{Binder, Bound, Denials, Worker, WorkerIdentity, WorkerSettings};
+use agentrun_egress::{
+    Binder, Bound, DOCUMENTS_IN_WAIT, Denials, Worker, WorkerIdentity, WorkerSettings,
+};
 use agentrun_error::BoxError;
 use agentrun_identity::{SandboxId, Uuid};
 use agentrun_network_policy::CanonicalPolicy;
@@ -72,8 +74,8 @@ impl Binder for Binds {
         _jail: Option<&wire::NamespaceIdentity>,
         admission: &Arc<agentrun_egress::Admission>,
     ) -> Result<Bound, String> {
-        self.0.lock().push((hub.is_some(), admission.identity.mark));
-        if let Some(service) = &admission.exports {
+        self.0.lock().push((hub.is_some(), admission.mark()));
+        if let Some(service) = &admission.servers().exports {
             *self.1.lock() = Some(Arc::clone(service));
         }
         Ok(Box::new(hub))
@@ -84,6 +86,23 @@ struct OnePolicy;
 
 impl PolicySource for OnePolicy {
     fn resolve(&self, digest: &str) -> Option<ResolvedPolicy> {
+        // One of many of their own, each of a document it shares and one that is its own.
+        if let Some(number) = digest.strip_prefix("numbered-") {
+            let document = |name: &str| {
+                let json = format!(
+                    r#"{{"allow": {{"mode": "rules", "rules": [{{"transport": "tcp", "domains": ["{name}.test"]}}]}}, "deny": []}}"#
+                );
+                Arc::new(CanonicalPolicy::from_json(json.as_bytes()).unwrap())
+            };
+            let restrictions = vec![document("shared"), document(number)];
+            return Some(ResolvedPolicy {
+                effective: *restrictions[1].digest(),
+                restrictions,
+                grants: None,
+                inspected: false,
+                dns: Vec::new(),
+            });
+        }
         if digest != DIGEST {
             return None;
         }
@@ -710,6 +729,74 @@ impl Binder for RefusesFirst {
         }
         self.1.bind(hub, jail, admission)
     }
+}
+
+/// A worker keeps a policy no longer than its last user, and the documents of a connection only
+/// until they are forgotten: each update brings what its policy needs, and the first one's policy
+/// is there again when it is asked for.
+#[test]
+fn each_of_many_updates_brings_the_policy_it_needs() {
+    let setup = setup();
+    let (stop, thread) = worker(
+        &management_socket(&setup.run_dir, &setup.group),
+        Binds::default(),
+    );
+    state_admission(&setup);
+    let within = || Instant::now() + Duration::from_secs(5);
+    setup.feeds.await_served(SERVED, within()).unwrap();
+    let mut previous = wire::AdmissionIdentity {
+        network_epoch: format!("e{}", SERVED.0),
+        sandbox_id: sandbox().to_string(),
+        generation: 2,
+        admission: 1,
+        mark: SERVED.1,
+        policy_digest: DIGEST.into(),
+    };
+    let mut windows = 1;
+    let mut sent = 1;
+    let numbers = (0..2 * DOCUMENTS_IN_WAIT).chain([0, 1]);
+    for (number, step) in numbers.zip(1..) {
+        let next = wire::AdmissionIdentity {
+            admission: previous.admission + 1,
+            mark: SERVED.1 + step,
+            policy_digest: format!("numbered-{number}"),
+            ..previous.clone()
+        };
+        for phase in [
+            wire::PolicyTransferPhase::Prepare,
+            wire::PolicyTransferPhase::Publish,
+        ] {
+            setup
+                .feeds
+                .transfer(&previous, &next, phase, &[3; 16], within())
+                .unwrap();
+        }
+        let key = |identity: &wire::AdmissionIdentity| (SERVED.0, identity.mark);
+        setup.feeds.transferred(key(&previous), key(&next));
+        previous = next;
+        let held = setup.feeds.state.lock().feeds[&setup.group].documents.len();
+        assert!(held <= DOCUMENTS_IN_WAIT);
+        windows += usize::from(held < sent);
+        sent = held;
+    }
+    assert_eq!(windows, 3);
+    // One that is refused may lack a document the worker let go: the next brings all of them.
+    let unknown = wire::AdmissionIdentity {
+        mark: 9,
+        ..previous.clone()
+    };
+    let prepare = wire::PolicyTransferPhase::Prepare;
+    setup
+        .feeds
+        .transfer(&previous, &unknown, prepare, &[4; 16], within())
+        .unwrap_err();
+    assert!(
+        setup.feeds.state.lock().feeds[&setup.group]
+            .documents
+            .is_empty()
+    );
+    stop.cancel();
+    thread.join().unwrap();
 }
 
 #[test]
@@ -1383,7 +1470,7 @@ impl Binder for Tracked {
         _jail: Option<&wire::NamespaceIdentity>,
         admission: &Arc<agentrun_egress::Admission>,
     ) -> Result<Bound, String> {
-        let mark = admission.identity.mark;
+        let mark = admission.mark();
         self.bound.lock().push(mark);
         Ok(Box::new(Closes(mark, Arc::clone(&self.closed))))
     }

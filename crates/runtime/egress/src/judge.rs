@@ -8,7 +8,6 @@
 //! | TLS | The ClientHello's server name (the outer one where it offers ECH) | It resolves through the node's resolver to the original address |
 //! | Opaque TCP, UDP | The original destination | CIDR and port selectors only |
 
-use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -114,16 +113,13 @@ impl Policy {
         }
     }
 
-    /// The policy of a binding, its components taken from `contents` by digest.
+    /// The policy of a binding, its components found by `document` from their digests.
     pub fn from_binding(
         binding: &wire::PolicyBinding,
-        contents: &HashMap<String, Arc<CanonicalPolicy>>,
+        document: impl Fn(&str) -> Option<Arc<CanonicalPolicy>>,
     ) -> Result<Self, String> {
         let find = |digest: &String| {
-            contents
-                .get(digest)
-                .cloned()
-                .ok_or_else(|| format!("no prepared content {digest}"))
+            document(digest).ok_or_else(|| format!("no prepared content {digest}"))
         };
         let restrictions = binding
             .restrictions
