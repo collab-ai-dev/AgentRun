@@ -38,6 +38,7 @@ socket2.workspace = true
 
 [dev-dependencies]
 agentrun-image-builder.workspace = true
+prost.workspace = true
 proptest.workspace = true
 tar.workspace = true
 tempfile.workspace = true

@@ -2,24 +2,35 @@
 //! worker process owns, their assignment, the versions they run, and their processes, started
 //! and stopped through a [`WorkerLauncher`] the composing binary provides.
 //!
-//! - **Assignment** takes a place of a prepared group of the active version: it updates memory
-//!   alone, starts no process and writes no file. With no prepared place left it is refused as
+//! - **Assignment** takes a place of a ready group of the active version: it updates memory
+//!   alone, starts no process and writes no file. With no such place left it is refused as
 //!   retryable, before the admission opens its gates. A place is released when the worker
-//!   answers the execution's retirement.
+//!   answers the retirement of the execution's last admission.
+//! - **Readiness**: a group is ready while its worker is heard: once its process started or
+//!   answered an inspection, until its feed ends or a dial of it fails
+//!   ([`EgressSupervisor::set_ready`]). One that is not ready takes no new execution and is no
+//!   spare. What it serves stays with it: nothing moves an execution to another group while
+//!   its worker may live. [`EgressSupervisor::tend`] ends a silence that lasted
+//!   [`SILENT_FOR`]: a group with executions gets a new process under its own name, an empty
+//!   one is stopped.
 //! - **Spares**: [`EgressSupervisor::prepare`] keeps the configured empty groups of the active
-//!   version prepared, starting one at a time off the create path, within the process bound.
+//!   version ready, starting one at a time off the create path, within the process bound.
 //!   A group's record (`groups/<uuid>.json`) is written before its process starts, so a restart
-//!   finds every group that could hold an execution.
+//!   finds every group that could hold an execution, and it goes once the process stopped.
 //! - **Versions**: a new version is a candidate until one of its groups is prepared; then it is
 //!   active, the older groups take no new execution and each stops after its last one ends. A
 //!   candidate whose start failed is not tried again until the version changes.
-//! - **Recovery** reads every group record back; an invalid one is skipped and logged. An
-//!   execution a group's worker still serves is taken back in that group
-//!   ([`EgressSupervisor::adopt`]), so a restart moves no execution.
+//! - **Recovery** reads every group record back; an invalid one is skipped and logged, and one
+//!   of an earlier boot of the host is removed, for no process outlived that. A record says
+//!   nothing of its process: [`EgressSupervisor::verify`] asks every worker, starts the ones
+//!   the service manager says are gone, and leaves a silent one as it is. An execution a
+//!   group's worker still serves is taken back in that group ([`EgressSupervisor::adopt`]), so
+//!   a restart moves no execution.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use agentrun_error::BoxError;
 use agentrun_identity::{SandboxId, Uuid};
@@ -31,6 +42,14 @@ pub const GROUP_SCHEMA: u32 = 1;
 
 /// The supervisor's directory of group records under its directory.
 pub const GROUPS_DIR: &str = "groups";
+
+/// How long a group whose worker is not heard is left alone. The worker's own watchdog ends a
+/// process that hangs after 20 s, and the service manager starts it again at once: past this,
+/// neither did.
+pub const SILENT_FOR: Duration = Duration::from_secs(25);
+
+/// The groups [`EgressSupervisor::verify`] asks or starts at a time.
+const VERIFIED_AT_ONCE: usize = 16;
 
 /// What a worker group runs: its executable and settings, by their digests.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -55,6 +74,8 @@ pub struct WorkerGroup {
     pub binary: String,
     /// The unit its process runs as.
     pub unit: String,
+    /// The boot of the host its process was started in: no process outlives it.
+    pub boot_id: String,
 }
 
 impl WorkerGroup {
@@ -70,8 +91,11 @@ pub trait WorkerLauncher: Send + Sync {
     fn unit_of(&self, id: &Uuid) -> String;
     /// Starts the process of `group`; answers once the service manager took it.
     fn start(&self, group: &WorkerGroup) -> Result<(), BoxError>;
-    /// Stops the process of the unit named `unit`.
+    /// Stops the process of the unit named `unit`; answers once it is gone.
     fn stop(&self, unit: &str) -> Result<(), BoxError>;
+    /// Whether the service manager says that the unit named `unit` has no process and starts
+    /// none again. A unit it cannot tell of may live.
+    fn is_gone(&self, unit: &str) -> bool;
 }
 
 /// One execution: a run of a sandbox within a network epoch.
@@ -99,7 +123,7 @@ pub struct SupervisorSettings {
 /// Why an assignment was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AssignRefusal {
-    /// No prepared group of the active version has a place: retryable once one is prepared.
+    /// No ready group of the active version has a place: retryable once one is prepared.
     NoPlace,
     /// No version is active yet.
     NoVersion,
@@ -107,9 +131,9 @@ pub enum AssignRefusal {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GroupState {
-    /// Its process runs and takes executions.
+    /// It is of the active version and takes executions while it is ready.
     Prepared,
-    /// It is unhealthy, or of an older version: it takes no new execution.
+    /// It is of an older version: it takes no new execution.
     Closed,
 }
 
@@ -117,12 +141,62 @@ enum GroupState {
 struct Group {
     record: WorkerGroup,
     state: GroupState,
+    /// Since when its worker is not heard; none while the group is ready.
+    silent_since: Option<Instant>,
     executions: Vec<ExecutionKey>,
+}
+
+impl Group {
+    fn ready(&self) -> bool {
+        self.silent_since.is_none()
+    }
+
+    /// Whether it takes a new execution, with at most `max` in a group.
+    fn takes(&self, active: &WorkerVersion, max: usize) -> bool {
+        self.ready()
+            && self.state == GroupState::Prepared
+            && self.record.version == active.version
+            && self.executions.len() < max
+    }
+}
+
+/// How the groups and their places stand, for the node's metrics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GroupCensus {
+    /// Groups of the active version whose worker is heard.
+    pub ready: usize,
+    /// Groups whose worker is not heard, of any version.
+    pub silent: usize,
+    /// Groups of an older version that serve on.
+    pub draining: usize,
+    /// Groups whose process is still to be stopped.
+    pub stopping: usize,
+    /// Places executions hold.
+    pub used: usize,
+    /// Free places of the ready groups.
+    pub free: usize,
+}
+
+/// What a start found of the groups it took back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Verified {
+    /// Groups whose worker answered.
+    pub answered: usize,
+    /// Groups whose process was gone and was started again.
+    pub started: usize,
+    /// Groups whose worker did not answer and may live.
+    pub silent: usize,
+    /// Groups whose process was gone and did not start again.
+    pub dropped: usize,
 }
 
 #[derive(Debug, Default)]
 struct State {
     groups: BTreeMap<Uuid, Group>,
+    /// Whether groups were taken back and recovery has not ended: no silence is ended before.
+    recovering: bool,
+    /// Groups that hold nothing and take nothing, whose process is still to be stopped.
+    stopping: Vec<WorkerGroup>,
     assigned: BTreeMap<ExecutionKey, Uuid>,
     active: Option<WorkerVersion>,
     candidate: Option<WorkerVersion>,
@@ -133,6 +207,7 @@ struct State {
 pub struct EgressSupervisor {
     dir: PathBuf,
     settings: SupervisorSettings,
+    boot_id: String,
     launcher: Arc<dyn WorkerLauncher>,
     state: Mutex<State>,
 }
@@ -146,6 +221,18 @@ impl std::fmt::Debug for EgressSupervisor {
     }
 }
 
+impl State {
+    /// Holds `id` no more: its process is owed a stop, and its executions have no place.
+    fn drop_group(&mut self, id: &Uuid) {
+        if let Some(group) = self.groups.remove(id) {
+            for execution in &group.executions {
+                self.assigned.remove(execution);
+            }
+            self.stopping.push(group.record);
+        }
+    }
+}
+
 fn io_error(what: &str, path: &Path, error: std::io::Error) -> BoxError {
     BoxError::new(crate::error::EngineError::Io {
         what: "keep an egress worker group's record",
@@ -156,15 +243,18 @@ fn io_error(what: &str, path: &Path, error: std::io::Error) -> BoxError {
 }
 
 impl EgressSupervisor {
-    /// The supervisor of the groups recorded under `dir` (`<system_dir>/egress-workers`).
+    /// The supervisor of the groups recorded under `dir` (`<system_dir>/egress-workers`), in the
+    /// boot `boot_id` of the host.
     pub fn new(
         dir: impl Into<PathBuf>,
         settings: SupervisorSettings,
+        boot_id: impl Into<String>,
         launcher: Arc<dyn WorkerLauncher>,
     ) -> Self {
         EgressSupervisor {
             dir: dir.into(),
             settings,
+            boot_id: boot_id.into(),
             launcher,
             state: Mutex::new(State::default()),
         }
@@ -174,15 +264,17 @@ impl EgressSupervisor {
         self.dir.join(GROUPS_DIR)
     }
 
-    /// Reads every group record back: each is held under its version, the newest version
-    /// recorded active and its groups prepared, the older ones closed. Answers the groups
-    /// taken back.
+    /// Reads every group record of this boot of the host back: each is held under its version,
+    /// the newest version recorded active and its groups prepared, the older ones closed. None
+    /// is ready before [`EgressSupervisor::verify`] heard its worker. Answers the groups taken
+    /// back.
     pub fn recover(&self) -> usize {
         let Ok(entries) = std::fs::read_dir(self.groups_dir()) else {
             return 0;
         };
         let mut state = self.state.lock();
-        let mut taken = 0;
+        let (mut taken, mut gone) = (0, 0);
+        let now = Instant::now();
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -196,15 +288,30 @@ impl EgressSupervisor {
                 tracing::warn!(path = %path.display(), "an egress group record is invalid");
                 continue;
             };
+            if record.boot_id != self.boot_id {
+                if let Err(error) = std::fs::remove_file(&path) {
+                    tracing::warn!(path = %path.display(), %error, "the record of an egress group of an earlier boot was not removed");
+                }
+                gone += 1;
+                continue;
+            }
             state.groups.insert(
                 record.id,
                 Group {
                     record,
                     state: GroupState::Prepared,
+                    silent_since: Some(now),
                     executions: Vec::new(),
                 },
             );
             taken += 1;
+        }
+        state.recovering = taken > 0;
+        if gone > 0 {
+            tracing::info!(
+                gone,
+                "the egress groups of an earlier boot of the host are dropped"
+            );
         }
         // The newest group's version was active: its groups take executions again.
         let newest = state
@@ -227,6 +334,96 @@ impl EgressSupervisor {
             }
         }
         taken
+    }
+
+    /// Finds out which of the groups taken back have a worker: `answers` asks one group's, for
+    /// a bounded time, and several are asked at once. One that answers is ready. Of one that
+    /// does not, the service manager is asked: a process that is gone is started again under
+    /// the group's own name and version, and a group whose process does not start is dropped,
+    /// so what it served is placed as it comes. A process that may live is left alone, silent:
+    /// a second one must never own its executions.
+    pub fn verify(&self, answers: &(dyn Fn(&WorkerGroup) -> bool + Sync)) -> Verified {
+        #[derive(Clone, Copy)]
+        enum Found {
+            Answered,
+            Started,
+            Silent,
+            Dropped,
+        }
+        let groups: Vec<WorkerGroup> = {
+            let state = self.state.lock();
+            state.groups.values().map(|g| g.record.clone()).collect()
+        };
+        let look = |record: &WorkerGroup| {
+            if answers(record) {
+                return Found::Answered;
+            }
+            if !self.launcher.is_gone(&record.unit) {
+                return Found::Silent;
+            }
+            match self.launcher.start(record) {
+                Ok(()) => Found::Started,
+                Err(error) => {
+                    tracing::warn!(group = %record.id, %error, "an egress worker that was gone did not start again: its group is dropped");
+                    Found::Dropped
+                }
+            }
+        };
+        let mut verified = Verified::default();
+        for some in groups.chunks(VERIFIED_AT_ONCE) {
+            let found: Vec<Found> = std::thread::scope(|scope| {
+                let asked: Vec<_> = some
+                    .iter()
+                    .map(|record| scope.spawn(|| look(record)))
+                    .collect();
+                // A look that ended without an answer told nothing of its worker.
+                asked
+                    .into_iter()
+                    .map(|asked| asked.join().unwrap_or(Found::Silent))
+                    .collect()
+            });
+            let mut state = self.state.lock();
+            for (record, found) in some.iter().zip(found) {
+                match found {
+                    Found::Answered => verified.answered += 1,
+                    Found::Started => verified.started += 1,
+                    Found::Silent => {
+                        tracing::warn!(group = %record.id, unit = %record.unit, "an egress worker does not answer and may live: its group takes no new execution, and what it serves stays with it");
+                        verified.silent += 1;
+                        continue;
+                    }
+                    Found::Dropped => {
+                        verified.dropped += 1;
+                        state.drop_group(&record.id);
+                        continue;
+                    }
+                }
+                if let Some(group) = state.groups.get_mut(&record.id) {
+                    group.silent_since = None;
+                }
+            }
+        }
+        verified
+    }
+
+    /// Whether the worker of `group` is heard. A group that is not ready takes no new
+    /// execution and keeps the ones it has.
+    pub fn set_ready(&self, group: &Uuid, ready: bool) {
+        let mut state = self.state.lock();
+        let Some(group) = state.groups.get_mut(group) else {
+            return;
+        };
+        match (ready, group.silent_since) {
+            (true, Some(since)) => {
+                group.silent_since = None;
+                tracing::info!(group = %group.record.id, after_ms = since.elapsed().as_millis(), "an egress worker is heard again");
+            }
+            (false, None) => {
+                group.silent_since = Some(Instant::now());
+                tracing::warn!(group = %group.record.id, unit = %group.record.unit, executions = group.executions.len(), "an egress worker is not heard: its group takes no new execution");
+            }
+            _ => {}
+        }
     }
 
     /// Takes back the place `execution` holds in `group`, whose worker served it when this
@@ -262,22 +459,19 @@ impl EgressSupervisor {
         self.state.lock().active.clone()
     }
 
-    /// Whether an execution placed now finds a place: a prepared group of the active version
-    /// has room. What a node needs before it takes a networked create.
+    /// Whether an execution placed now finds a place: a ready group of the active version has
+    /// room. What a node needs before it takes a networked create.
     pub fn has_place(&self) -> bool {
         let state = self.state.lock();
         let Some(active) = &state.active else {
             return false;
         };
         let max = self.settings.max_executions.max(1);
-        state.groups.values().any(|group| {
-            group.state == GroupState::Prepared
-                && group.record.version == active.version
-                && group.executions.len() < max
-        })
+        state.groups.values().any(|group| group.takes(active, max))
     }
 
-    /// Takes a place for `execution` in a prepared group of the active version; memory alone.
+    /// Takes a place for `execution` in a ready group of the active version; memory alone. An
+    /// execution that has a place keeps it, whether its group is ready or not.
     pub fn assign(&self, execution: ExecutionKey) -> Result<Uuid, AssignRefusal> {
         let mut state = self.state.lock();
         if let Some(group) = state.assigned.get(&execution) {
@@ -291,11 +485,7 @@ impl EgressSupervisor {
         let chosen = state
             .groups
             .values()
-            .filter(|group| {
-                group.state == GroupState::Prepared
-                    && group.record.version == active.version
-                    && group.executions.len() < max
-            })
+            .filter(|group| group.takes(&active, max))
             .max_by_key(|group| group.executions.len())
             .map(|group| group.record.id)
             .ok_or(AssignRefusal::NoPlace)?;
@@ -306,54 +496,42 @@ impl EgressSupervisor {
         Ok(chosen)
     }
 
-    /// The worker answered the retirement of `execution`'s last admission: its place is free. A
-    /// closed group with no execution left is stopped.
+    /// The worker answered the retirement of `execution`'s last admission: its place is free,
+    /// in memory alone. A closed group with no execution left goes; [`EgressSupervisor::tend`]
+    /// stops its process.
     pub fn release(&self, execution: &ExecutionKey) {
-        if let Some(group) = self.vacate(execution) {
-            self.stop(&group);
-        }
-    }
-
-    /// Frees the place of `execution` in memory alone, and answers the group that is owed a
-    /// stop for it: a closed one with no execution left, which the supervisor holds no more.
-    /// The caller stops it ([`EgressSupervisor::stop`]) once it holds no lock.
-    #[must_use = "the group answered is owed a stop"]
-    pub fn vacate(&self, execution: &ExecutionKey) -> Option<WorkerGroup> {
         let mut state = self.state.lock();
-        let id = state.assigned.remove(execution)?;
-        let group = state.groups.get_mut(&id)?;
-        group.executions.retain(|held| held != execution);
-        if group.state != GroupState::Closed || !group.executions.is_empty() {
-            return None;
-        }
-        state.groups.remove(&id).map(|group| group.record)
-    }
-
-    /// Stops the unit of a group [`EgressSupervisor::vacate`] answered, and removes its record.
-    pub fn stop(&self, group: &WorkerGroup) {
-        self.retire(group);
-    }
-
-    /// Stops every closed group that holds no execution: after a restart, once each execution
-    /// was taken back in its group, an older version's group that serves none is owed nothing.
-    /// Answers the groups stopped.
-    pub fn stop_idle(&self) -> usize {
-        let idle: Vec<Group> = {
-            let mut state = self.state.lock();
-            let ids: Vec<Uuid> = state
-                .groups
-                .iter()
-                .filter(|(_, group)| {
-                    group.state == GroupState::Closed && group.executions.is_empty()
-                })
-                .map(|(id, _)| *id)
-                .collect();
-            ids.into_iter()
-                .filter_map(|id| state.groups.remove(&id))
-                .collect()
+        let Some(id) = state.assigned.remove(execution) else {
+            return;
         };
-        for group in &idle {
-            self.retire(&group.record);
+        let Some(group) = state.groups.get_mut(&id) else {
+            return;
+        };
+        group.executions.retain(|held| held != execution);
+        if group.state == GroupState::Closed && group.executions.is_empty() {
+            state.drop_group(&id);
+        }
+    }
+
+    /// Recovery restated every execution the node holds, each taken back in its group. A closed
+    /// group that holds none is owed nothing and is let go, and a silence counts from now: until
+    /// here no feed was dialled to a worker that had not said what it serves. Answers the groups
+    /// let go.
+    pub fn recovered(&self) -> usize {
+        let mut state = self.state.lock();
+        state.recovering = false;
+        let now = Instant::now();
+        for group in state.groups.values_mut() {
+            group.silent_since = group.silent_since.map(|_| now);
+        }
+        let idle: Vec<Uuid> = state
+            .groups
+            .iter()
+            .filter(|(_, group)| group.state == GroupState::Closed && group.executions.is_empty())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &idle {
+            state.drop_group(id);
         }
         idle.len()
     }
@@ -374,11 +552,39 @@ impl EgressSupervisor {
             .unwrap_or_default()
     }
 
-    /// `group` is unhealthy: it takes no new execution.
-    pub fn mark_unhealthy(&self, group: &Uuid) {
-        if let Some(group) = self.state.lock().groups.get_mut(group) {
-            group.state = GroupState::Closed;
+    /// How the groups and their places stand.
+    pub fn census(&self) -> GroupCensus {
+        let state = self.state.lock();
+        let max = self.settings.max_executions.max(1);
+        let mut census = GroupCensus {
+            stopping: state.stopping.len(),
+            ..GroupCensus::default()
+        };
+        for group in state.groups.values() {
+            census.used += group.executions.len();
+            if !group.ready() {
+                census.silent += 1;
+            } else if group.state == GroupState::Closed {
+                census.draining += 1;
+            } else {
+                census.ready += 1;
+                census.free += max.saturating_sub(group.executions.len());
+            }
         }
+        census
+    }
+
+    /// The groups whose worker is heard.
+    pub fn ready_groups(&self) -> Vec<WorkerGroup> {
+        let state = self.state.lock();
+        let ready = state.groups.values().filter(|group| group.ready());
+        ready.map(|group| group.record.clone()).collect()
+    }
+
+    /// The record of `group`, where the supervisor holds it.
+    pub fn record_of(&self, group: &Uuid) -> Option<WorkerGroup> {
+        let state = self.state.lock();
+        state.groups.get(group).map(|group| group.record.clone())
     }
 
     /// The groups the supervisor holds: (group, version, executions, takes new ones).
@@ -398,11 +604,85 @@ impl EgressSupervisor {
             .collect()
     }
 
-    fn retire(&self, record: &WorkerGroup) {
-        if let Err(error) = self.launcher.stop(&record.unit) {
-            tracing::warn!(unit = %record.unit, %error, "an egress worker did not stop");
+    /// One pass over what is owed, off the create path, at `now`: the processes of groups that
+    /// went are stopped, each record removed only once its process is gone, and a silence of
+    /// [`SILENT_FOR`] ends, once recovery did. A group with executions gets a new process under its own name: the
+    /// feed states its admissions to it again. Where that process does not start, the old one is
+    /// gone all the same, so the group goes and its executions are free to be placed in another.
+    /// An empty group goes too, since [`prepare`] replaces it.
+    ///
+    /// [`prepare`]: EgressSupervisor::prepare
+    pub fn tend(&self, now: Instant) {
+        let recovering = self.state.lock().recovering;
+        let due = |group: &Group| {
+            !recovering
+                && group
+                    .silent_since
+                    .is_some_and(|since| now.saturating_duration_since(since) >= SILENT_FOR)
+        };
+        let silent: Vec<WorkerGroup> = {
+            let mut state = self.state.lock();
+            let (serving, empty): (Vec<&Group>, Vec<&Group>) = state
+                .groups
+                .values()
+                .filter(|group| due(group))
+                .partition(|group| !group.executions.is_empty());
+            let serving = serving.iter().map(|group| group.record.clone()).collect();
+            let empty: Vec<Uuid> = empty.iter().map(|group| group.record.id).collect();
+            for id in &empty {
+                tracing::warn!(group = %id, "an egress group whose worker stays silent serves nothing: it is stopped");
+                state.drop_group(id);
+            }
+            serving
+        };
+        for record in silent {
+            // It may have been heard while the ones before it were seen to.
+            if !self.state.lock().groups.get(&record.id).is_some_and(due) {
+                continue;
+            }
+            tracing::warn!(group = %record.id, unit = %record.unit, "an egress worker that serves executions stays silent: it gets a new process");
+            if let Err(error) = self.launcher.stop(&record.unit) {
+                // It may live still: a second process must never own what it serves.
+                tracing::warn!(group = %record.id, %error, "a silent egress worker did not stop: it is tried again");
+                if let Some(group) = self.state.lock().groups.get_mut(&record.id) {
+                    group.silent_since = Some(now);
+                }
+                continue;
+            }
+            let started = self.launcher.start(&record);
+            let mut state = self.state.lock();
+            match started {
+                Ok(()) => {
+                    if let Some(group) = state.groups.get_mut(&record.id) {
+                        group.silent_since = None;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(group = %record.id, %error, "a silent egress worker did not start again: what it served goes to other groups");
+                    state.drop_group(&record.id);
+                }
+            }
         }
-        let _ = std::fs::remove_file(self.groups_dir().join(format!("{}.json", record.id)));
+        let stopping = self.state.lock().stopping.clone();
+        for record in stopping {
+            if let Err(error) = self.launcher.stop(&record.unit) {
+                // Its record stays, so that a restart finds the process too.
+                tracing::warn!(unit = %record.unit, %error, "an egress worker did not stop: it is tried again");
+                continue;
+            }
+            self.remove_record(&record.id);
+            let stopping = &mut self.state.lock().stopping;
+            stopping.retain(|other| other.id != record.id);
+        }
+    }
+
+    fn remove_record(&self, id: &Uuid) {
+        let path = self.groups_dir().join(format!("{id}.json"));
+        if let Err(error) = std::fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %path.display(), %error, "an egress group's record was not removed");
+        }
     }
 
     fn write_record(&self, record: &WorkerGroup) -> Result<(), BoxError> {
@@ -423,24 +703,27 @@ impl EgressSupervisor {
     pub fn prepare(&self) -> Result<bool, BoxError> {
         let (version, candidate) = {
             let state = self.state.lock();
-            let spares = state
-                .groups
-                .values()
-                .filter(|group| {
+            let empty = |ready: bool| {
+                let of_active = |group: &&Group| {
                     group.state == GroupState::Prepared
                         && group.executions.is_empty()
+                        && group.ready() == ready
                         && state
                             .active
                             .as_ref()
                             .is_some_and(|active| active.version == group.record.version)
-                })
-                .count();
-            if state.groups.len() >= self.settings.max_processes.max(1) {
+                };
+                state.groups.values().filter(of_active).count()
+            };
+            if state.groups.len() + state.stopping.len() >= self.settings.max_processes.max(1) {
                 return Ok(false);
             }
+            let spares = self.settings.spare_groups.max(1);
             match (&state.candidate, &state.active) {
                 (Some(candidate), _) => (candidate.clone(), true),
-                (None, Some(active)) if spares < self.settings.spare_groups.max(1) => {
+                // Silent spares are replaced once: a version whose workers end as they start costs
+                // no more processes than twice the spares.
+                (None, Some(active)) if empty(true) < spares && empty(false) < 2 * spares => {
                     (active.clone(), false)
                 }
                 _ => return Ok(false),
@@ -453,17 +736,21 @@ impl EgressSupervisor {
             version: version.version.clone(),
             binary: version.binary.clone(),
             unit: self.launcher.unit_of(&id),
+            boot_id: self.boot_id.clone(),
         };
         // The record first: a restart finds every group that could hold an execution.
         self.write_record(&record)?;
         if let Err(error) = self.launcher.start(&record) {
             // A refused start may have left its unit, restarting by its policy, and the record
             // is the only thing that names it: the unit is stopped before the record goes.
-            if let Err(stop) = self.launcher.stop(&record.unit) {
-                let unit = &record.unit;
-                tracing::warn!(%unit, error = %stop, "a refused egress worker did not stop");
+            match self.launcher.stop(&record.unit) {
+                Ok(()) => self.remove_record(&id),
+                Err(stop) => {
+                    let unit = &record.unit;
+                    tracing::warn!(%unit, error = %stop, "a refused egress worker did not stop: it is tried again");
+                    self.state.lock().stopping.push(record);
+                }
             }
-            let _ = std::fs::remove_file(self.groups_dir().join(format!("{id}.json")));
             if candidate {
                 let mut state = self.state.lock();
                 state.candidate = None;
@@ -478,6 +765,8 @@ impl EgressSupervisor {
                 Group {
                     record,
                     state: GroupState::Prepared,
+                    // The service manager answered once the worker said that it serves.
+                    silent_since: None,
                     executions: Vec::new(),
                 },
             );
@@ -485,7 +774,7 @@ impl EgressSupervisor {
                 state.candidate = None;
                 state.failed = None;
                 state.active = Some(version.clone());
-                // The older groups take no new execution; an empty one stops now.
+                // The older groups take no new execution; an empty one goes now.
                 let mut retired = Vec::new();
                 for group in state.groups.values_mut() {
                     if group.record.version != version.version {
@@ -495,12 +784,12 @@ impl EgressSupervisor {
                         }
                     }
                 }
-                retired
-                    .into_iter()
-                    .filter_map(|id| state.groups.remove(&id))
-                    .collect::<Vec<_>>()
+                for id in &retired {
+                    state.drop_group(id);
+                }
+                retired.len()
             } else {
-                Vec::new()
+                0
             }
         };
         if candidate {
@@ -508,12 +797,9 @@ impl EgressSupervisor {
             // denial file judges: executions placed from now on, and none placed before.
             tracing::info!(
                 version = %version.version,
-                stopped = retired.len(),
+                stopped = retired,
                 "an egress worker version takes the executions placed from now on"
             );
-        }
-        for group in retired {
-            self.retire(&group.record);
         }
         Ok(true)
     }

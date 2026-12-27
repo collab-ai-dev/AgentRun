@@ -77,7 +77,7 @@ const NAMES: [(&str, &str); 6] = [
 ];
 
 /// The parts, in run order.
-pub const PARTS: [&str; 7] = [
+pub const PARTS: [&str; 8] = [
     "r1.isolation.node-address",
     "r1.isolation.guest-network",
     "r1.isolation.guest-udp",
@@ -85,9 +85,10 @@ pub const PARTS: [&str; 7] = [
     "r1.isolation.vsock",
     "r1.isolation.rebinding-ech",
     "r1.isolation.own-limits",
+    "r1.isolation.workers-gone",
 ];
 
-/// The isolation scenarios: the seven parts and the roll-up.
+/// The isolation scenarios: the eight parts and the roll-up.
 pub fn catalog() -> Vec<Scenario> {
     vec![
         Scenario::run(
@@ -139,6 +140,13 @@ pub fn catalog() -> Vec<Scenario> {
             own_limits,
         )
         .within(Duration::from_secs(300)),
+        Scenario::run(
+            PARTS[7],
+            "R1",
+            "A node whose egress workers were stopped starts them again, at its own restart and without one: its guests and a new one have their way out",
+            workers_gone,
+        )
+        .within(Duration::from_secs(420)),
         Scenario::after(
             "r1.isolation",
             "R1",
@@ -933,6 +941,66 @@ fn guest_network() -> Outcome {
         Ok::<_, String>(())
     })?;
     ensure!(faults.is_empty(), "{}", faults.join("; "));
+    Ok(())
+}
+
+// ----------------------------------------------------------------------------------------------
+// workers-gone
+
+/// Stops every egress worker unit of a node, as an operator's hand or a reboot does: no unit
+/// comes back by itself, and an inspected flow has nowhere to go until the node starts it.
+fn workers_gone() -> Outcome {
+    crate::real::needs_real(
+        "an egress worker is a unit of the host's service manager: the simulated backend starts none",
+    )?;
+    witness()?;
+    let mut node = Node::standalone("node-a")?;
+    let client = node.client()?;
+    let inspected = || boot_with(Some(network("http_tls_sni", unrestricted(), None)));
+    let old = node.block_on(async {
+        let id = create(&client, &inspected()?).await?;
+        ensure!(
+            reach_witness(&client, &id, 30).await?.is_some(),
+            "the guest never reached the witness: {}",
+            links(&client, &id).await
+        );
+        Ok::<_, String>(id)
+    })?;
+    for restarts in [true, false] {
+        let what = if restarts {
+            "a restart of the node"
+        } else {
+            "a silence"
+        };
+        crate::real::stop_worker_units(&node.root);
+        let cut = node.block_on(read_banner(&client, &old, WITNESS, BANNER_PORT))?;
+        ensure!(
+            !cut.contains("witness-banner"),
+            "an inspected flow passed with every egress worker stopped"
+        );
+        let stopped = std::time::Instant::now();
+        if restarts {
+            node.restart()?;
+        }
+        node.block_on(async {
+            ensure!(
+                reach_witness(&client, &old, 200).await?.is_some(),
+                "the guest never reached the witness again after {what}: {}",
+                links(&client, &old).await
+            );
+            eprintln!("{what}: served again after {:?}", stopped.elapsed());
+            let new = create(&client, &inspected()?).await?;
+            ensure!(
+                reach_witness(&client, &new, 30).await?.is_some(),
+                "a guest created after {what} never reached the witness"
+            );
+            let _ = client.delete_sandbox(&new).await;
+            Ok::<_, String>(())
+        })?;
+    }
+    node.block_on(async {
+        let _ = client.delete_sandbox(&old).await;
+    });
     Ok(())
 }
 

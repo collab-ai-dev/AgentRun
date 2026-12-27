@@ -172,6 +172,7 @@ fn transfer_of(
         forwards: standing.forwards.clone(),
         exports: standing.exports.clone(),
         flows: standing.flows,
+        group: standing.group,
     };
     Some(PolicyTransfer {
         operation: *operation.as_bytes(),
@@ -526,6 +527,7 @@ impl<D: Driver + 'static> Engine<D> {
             forwards: previous.forwards.clone(),
             exports: previous.exports.clone(),
             flows: previous.flows,
+            group: previous.group,
         };
         let request = OperationRequest::NetworkPolicy {
             revision: desired,

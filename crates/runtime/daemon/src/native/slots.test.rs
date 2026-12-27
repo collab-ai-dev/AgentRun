@@ -503,6 +503,7 @@ fn a_restarted_process_states_the_slots_its_runs_hold_again_so_restated_admits_n
         forwards: Vec::new(),
         exports: None,
         flows: None,
+        group: None,
     })
     .unwrap();
     assert!(last_admit().jail.is_none(), "no slot is stated yet");

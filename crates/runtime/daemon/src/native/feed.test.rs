@@ -3,6 +3,7 @@
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use agentrun_egress::{Binder, Bound, Denials, Worker, WorkerIdentity, WorkerSettings};
@@ -10,7 +11,8 @@ use agentrun_error::BoxError;
 use agentrun_identity::{SandboxId, Uuid};
 use agentrun_network_policy::CanonicalPolicy;
 use agentrun_node::egress::{
-    EgressSupervisor, ExecutionKey, SupervisorSettings, WorkerGroup, WorkerLauncher, WorkerVersion,
+    EgressSupervisor, ExecutionKey, SILENT_FOR, SupervisorSettings, WorkerGroup, WorkerLauncher,
+    WorkerVersion,
 };
 use agentrun_node::subsystems::{EgressAdmission, NetPlane, NetworkPlane, NoLink};
 use agentrun_node_channel::net::v1 as wire;
@@ -22,9 +24,12 @@ use crate::native::{PolicySource, ResolvedPolicy};
 
 const DIGEST: &str = "sha256:aa";
 
-/// Counts the units stopped.
+/// Counts the units stopped, and refuses to start one while `refuse` is set.
 #[derive(Debug, Default)]
-struct Launched(std::sync::atomic::AtomicUsize);
+struct Launched {
+    stops: AtomicUsize,
+    refuse: AtomicBool,
+}
 
 impl WorkerLauncher for Launched {
     fn unit_of(&self, id: &Uuid) -> String {
@@ -32,12 +37,19 @@ impl WorkerLauncher for Launched {
     }
 
     fn start(&self, _group: &WorkerGroup) -> Result<(), BoxError> {
+        if self.refuse.load(Ordering::SeqCst) {
+            return Err(BoxError::new(crate::DaemonError::refused("no unit starts")));
+        }
         Ok(())
     }
 
     fn stop(&self, _unit: &str) -> Result<(), BoxError> {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.stops.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn is_gone(&self, _unit: &str) -> bool {
+        false
     }
 }
 
@@ -114,7 +126,7 @@ fn worker_as<B: Binder + 'static>(
                 WorkerIdentity {
                     id,
                     version: "ab".repeat(32),
-                    pid: 1,
+                    pid: i32::try_from(std::process::id()).unwrap(),
                     start_time: 1,
                     started_at: 1,
                 },
@@ -151,6 +163,7 @@ fn admission(mark: u32) -> EgressAdmission {
         forwards: Vec::new(),
         exports: None,
         flows: None,
+        group: None,
     }
 }
 
@@ -187,6 +200,7 @@ fn setup() -> Setup {
             max_processes: 4,
             spare_groups: 1,
         },
+        "boot",
         Arc::clone(&launched) as _,
     ));
     supervisor.offer_version(WorkerVersion {
@@ -207,6 +221,8 @@ fn setup() -> Setup {
     );
     plane.route_admissions(Arc::clone(&feeds) as _);
     feeds.attach(Arc::clone(&supervisor));
+    // The start of a node that holds nothing: its recovery is over at once.
+    feeds.settle();
     Setup {
         _dir: dir,
         run_dir,
@@ -541,6 +557,309 @@ fn execution() -> ExecutionKey {
     }
 }
 
+/// Makes another version than [`setup`]'s active, with one group of it.
+fn offer_another_version(supervisor: &EgressSupervisor) {
+    supervisor.offer_version(WorkerVersion {
+        version: "ef".repeat(32),
+        binary: "cd".repeat(32),
+    });
+    assert!(supervisor.prepare().unwrap());
+}
+
+/// The execution of another sandbox, by the last digit of its identity.
+fn another(digit: u8) -> ExecutionKey {
+    let text = format!("ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v{digit}-n9x8y7w6");
+    ExecutionKey {
+        sandbox: SandboxId::parse(&text).unwrap(),
+        ..execution()
+    }
+}
+
+/// The admission `mark` of `execution`.
+fn admission_of(execution: ExecutionKey, mark: u32) -> EgressAdmission {
+    EgressAdmission {
+        sandbox: execution.sandbox,
+        generation: execution.generation,
+        ..admission(mark)
+    }
+}
+
+#[test]
+fn a_group_is_ready_while_its_worker_is_heard() {
+    let setup = setup();
+    let socket = management_socket(&setup.run_dir, &setup.group);
+    let ready = || setup.supervisor.census().ready == 1;
+    let (stop, thread) = worker(&socket, Binds::default());
+    setup.plane.admit(&admission(SERVED.1)).unwrap();
+    assert!(setup.feeds.connected(&setup.group) && ready());
+    stop.cancel();
+    thread.join().unwrap();
+    wait("the group is not ready", || !ready());
+    // It takes nothing new, and keeps what it has.
+    let refused = setup.feeds.assign((4, 0x8000_0002), another(8));
+    assert!(refused.unwrap_err().contains("no ready egress worker"));
+    assert_eq!(
+        setup.feeds.assign((4, 0x8000_0003), execution()),
+        Ok(setup.group)
+    );
+    assert_eq!(setup.feeds.maintain(), 0);
+    let (stop, thread) = worker(&socket, Binds::default());
+    assert_eq!(setup.feeds.maintain(), 1);
+    wait("the group is ready again", ready);
+    assert!(setup.feeds.assign((4, 0x8000_0002), another(8)).is_ok());
+    stop.cancel();
+    thread.join().unwrap();
+}
+
+/// A process that hangs keeps its connection open and answers nothing.
+#[test]
+fn a_connection_that_says_nothing_is_ended_and_one_that_beats_is_not() {
+    let setup = setup();
+    let hanging = management_socket(&setup.run_dir, &setup.group);
+    std::fs::create_dir_all(hanging.parent().unwrap()).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&hanging).unwrap();
+    setup.feeds.assign((4, 0x8000_0001), another(8)).unwrap();
+    setup.feeds.assign((4, 0x8000_0002), another(9)).unwrap();
+    assert!(setup.supervisor.prepare().unwrap());
+    let groups = setup.supervisor.groups();
+    let beating = groups.iter().find(|(id, ..)| *id != setup.group).unwrap().0;
+    let (stop, thread) = worker(
+        &management_socket(&setup.run_dir, &beating),
+        Binds::default(),
+    );
+    assert_eq!(setup.feeds.maintain(), 2);
+    let connection = |group: &Uuid| {
+        let state = setup.feeds.state.lock();
+        state.feeds[group].live().map(|connection| connection.id)
+    };
+    let first = connection(&beating);
+    assert!(first.is_some() && connection(&setup.group).is_some());
+    let began = Instant::now();
+    wait("the silent connection ends", || {
+        connection(&setup.group).is_none()
+    });
+    assert!(began.elapsed() >= super::SILENT_AFTER - Duration::from_millis(500));
+    wait("its group is not ready", || {
+        setup.supervisor.census().silent == 1
+    });
+    assert_eq!(connection(&beating), first);
+    drop(listener);
+    stop.cancel();
+    thread.join().unwrap();
+}
+
+/// Refuses the first binds, as many as it holds.
+#[derive(Clone, Default)]
+struct RefusesFirst(Arc<AtomicUsize>, Binds);
+
+impl Binder for RefusesFirst {
+    fn bind(
+        &self,
+        hub: Option<OwnedFd>,
+        jail: Option<&wire::NamespaceIdentity>,
+        admission: &Arc<agentrun_egress::Admission>,
+    ) -> Result<Bound, String> {
+        let left = self
+            .0
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            });
+        if left.is_ok() {
+            return Err("the address is taken".to_owned());
+        }
+        self.1.bind(hub, jail, admission)
+    }
+}
+
+#[test]
+fn a_refused_admission_is_offered_again_until_it_is_served() {
+    let setup = setup();
+    let binder = RefusesFirst(Arc::new(AtomicUsize::new(2)), Binds::default());
+    let (stop, thread) = worker_as(
+        &management_socket(&setup.run_dir, &setup.group),
+        binder.clone(),
+        vec![1; 16],
+    );
+    let unserved = || setup.feeds.state.lock().unserved.len();
+    let answer = || {
+        let until = Instant::now() + Duration::from_secs(5);
+        setup.feeds.await_served(SERVED, until)
+    };
+    state_admission(&setup);
+    assert_eq!(answer(), Err("the address is taken".to_owned()));
+    assert_eq!(unserved(), 1);
+    // Not before its time; then again, twice as long after each refusal.
+    let now = Instant::now();
+    setup.feeds.offer_again(now);
+    assert_eq!(binder.0.load(Ordering::SeqCst), 1);
+    setup.feeds.offer_again(now + Duration::from_millis(1_100));
+    assert_eq!(answer(), Err("the address is taken".to_owned()));
+    setup.feeds.offer_again(now + Duration::from_millis(2_200));
+    assert_eq!(binder.0.load(Ordering::SeqCst), 0);
+    assert_eq!(unserved(), 1);
+    setup.feeds.offer_again(now + Duration::from_millis(3_300));
+    assert_eq!(answer(), Ok(()));
+    assert_eq!((unserved(), binder.1.0.lock().len()), (0, 1));
+    stop.cancel();
+    thread.join().unwrap();
+}
+
+#[test]
+fn an_admission_with_no_place_is_offered_again_once_a_group_has_one() {
+    let setup = setup();
+    for (mark, execution) in [(0x8000_0002, another(8)), (0x8000_0003, another(9))] {
+        setup.feeds.assign((4, mark), execution).unwrap();
+    }
+    setup.plane.admit(&admission(SERVED.1)).unwrap();
+    let placed = || setup.supervisor.group_of(&execution());
+    assert_eq!(placed(), None);
+    assert!(setup.supervisor.prepare().unwrap());
+    setup
+        .feeds
+        .offer_again(Instant::now() + Duration::from_secs(2));
+    assert!(placed().is_some_and(|group| group != setup.group));
+    // One that ends meanwhile is offered no more.
+    setup
+        .plane
+        .admit(&admission_of(another(7), 0x8000_0004))
+        .unwrap();
+    setup.feeds.state.lock().not_served((4, 0x8000_0004));
+    setup
+        .plane
+        .retire(another(7).sandbox, 4, 0x8000_0004)
+        .unwrap();
+    assert!(
+        !setup
+            .feeds
+            .state
+            .lock()
+            .unserved
+            .contains_key(&(4, 0x8000_0004))
+    );
+}
+
+/// The process of a group is gone and starts no more: nothing holds what it served.
+#[test]
+fn what_a_group_that_went_served_goes_to_another() {
+    let setup = setup();
+    assert_eq!(
+        setup.feeds.assign(SERVED, execution()),
+        Ok(setup.group),
+        "its place"
+    );
+    // Both places are taken before an admission finds that no worker listens.
+    setup.feeds.assign((4, 0x8000_0002), another(8)).unwrap();
+    setup.plane.admit(&admission(SERVED.1)).unwrap();
+    setup
+        .plane
+        .admit(&admission_of(another(8), 0x8000_0002))
+        .unwrap();
+    setup
+        .plane
+        .retire(another(8).sandbox, 4, 0x8000_0002)
+        .unwrap();
+    assert!(setup.retired.lock().is_empty());
+    // No worker ever listened: the group is silent, and another is prepared.
+    assert_eq!(setup.supervisor.census().silent, 1);
+    assert!(setup.supervisor.prepare().unwrap());
+    setup.launched.refuse.store(true, Ordering::SeqCst);
+    setup.supervisor.tend(Instant::now() + SILENT_FOR);
+    setup.feeds.maintain();
+    let group = setup.supervisor.group_of(&execution());
+    assert!(group.is_some_and(|group| group != setup.group));
+    assert_eq!(*setup.retired.lock(), vec![(4, 0x8000_0002)]);
+    assert_eq!(setup.feeds.counts(), (1, 0));
+}
+
+/// A worker that does not say what it serves as its node starts again is stated nothing before
+/// recovery restated it all: a state that names less would end the flows of the rest.
+#[test]
+fn a_worker_heard_late_loses_nothing_it_serves() {
+    let dir = tempfile::Builder::new()
+        .prefix("fd")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let first = process(dir.path(), false);
+    first.feeds.attach(Arc::clone(&first.supervisor));
+    first.feeds.settle();
+    let binder = Tracked::default();
+    let group = first
+        .feeds
+        .assign(SERVED, execution())
+        .expect("a place for the first");
+    let (stop, thread) = worker_as(
+        &management_socket(&dir.path().join("run"), &group),
+        binder.clone(),
+        group.as_bytes().to_vec(),
+    );
+    let of = |execution: ExecutionKey, mark: u32| {
+        let mut admission = admission_of(execution, mark);
+        admission.group = Some(group);
+        admission
+    };
+    let second = (4, 0x8000_0002);
+    first.feeds.assign(second, another(8)).unwrap();
+    first.plane.admit(&of(execution(), SERVED.1)).unwrap();
+    first.plane.admit(&of(another(8), second.1)).unwrap();
+    wait("both are bound", || binder.bound.lock().len() == 2);
+    first.plane.route_admissions(Arc::new(NoLink));
+    drop(first);
+
+    let again = process_that(dir.path(), |supervisor| {
+        supervisor.recover();
+        assert_eq!(supervisor.verify(&|_| false).silent, 2);
+    });
+    again.feeds.attach(Arc::clone(&again.supervisor));
+    again.plane.admit(&of(execution(), SERVED.1)).unwrap();
+    again.feeds.maintain();
+    assert!(!again.feeds.connected(&group), "the second is not restated");
+    again.plane.admit(&of(another(8), second.1)).unwrap();
+    again.feeds.settle();
+    again.feeds.maintain();
+    let until = Instant::now() + Duration::from_secs(5);
+    for key in [SERVED, second] {
+        assert_eq!(again.feeds.await_served(key, until), Ok(()));
+    }
+    assert!(binder.closed.lock().is_empty());
+    assert_eq!(binder.bound.lock().len(), 2, "nothing is bound again");
+    stop.cancel();
+    thread.join().unwrap();
+}
+
+/// A worker that is slow as its node starts again may serve what it served: its executions are
+/// placed in its group, and in no other.
+#[test]
+fn a_restart_leaves_the_executions_of_a_silent_worker_in_its_group() {
+    let dir = tempfile::Builder::new()
+        .prefix("fd")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let first = process(dir.path(), false);
+    let groups: Vec<Uuid> = first.supervisor.groups().iter().map(|g| g.0).collect();
+    drop(first);
+
+    let again = process(dir.path(), true);
+    let census = again.supervisor.census();
+    assert_eq!(
+        (census.silent, census.ready),
+        (2, 2),
+        "two more are prepared"
+    );
+    again.feeds.attach(Arc::clone(&again.supervisor));
+    for (group, digit) in [(groups[0], 8), (groups[1], 9)] {
+        let mut restated = admission_of(another(digit), 0x8000_0000 + u32::from(digit));
+        restated.group = Some(group);
+        again.plane.admit(&restated).unwrap();
+        assert_eq!(again.supervisor.group_of(&another(digit)), Some(group));
+    }
+    // One recorded with a group that is gone goes to a ready one.
+    let mut other = admission(SERVED.1);
+    other.group = Some(Uuid::now_v7());
+    again.plane.admit(&other).unwrap();
+    let placed = again.supervisor.group_of(&execution()).unwrap();
+    assert!(!groups.contains(&placed));
+}
+
 #[test]
 fn an_execution_keeps_its_place_until_the_last_of_its_admissions_is_retired() {
     let setup = setup();
@@ -556,9 +875,12 @@ fn an_execution_keeps_its_place_until_the_last_of_its_admissions_is_retired() {
     setup.feeds.confirm(first);
     assert_eq!(held(), vec![execution()], "its other admission is served");
 
-    // Its group closes to new executions meanwhile: it stops with the last admission alone.
-    setup.supervisor.mark_unhealthy(&setup.group);
-    let stopped = || setup.launched.0.load(std::sync::atomic::Ordering::SeqCst);
+    // A newer version closes its group meanwhile: it stops with the last admission alone.
+    offer_another_version(&setup.supervisor);
+    let stopped = || {
+        setup.supervisor.tend(Instant::now());
+        setup.launched.stops.load(Ordering::SeqCst)
+    };
     setup.plane.retire(sandbox(), 4, 0x8000_0002).unwrap();
     assert_eq!((held().len(), stopped()), (1, 0), "retiring, not retired");
     setup.feeds.confirm(second);
@@ -606,7 +928,7 @@ fn with_no_place_left_an_assignment_is_refused() {
             },
         )
         .unwrap_err();
-    assert!(refused.contains("no prepared"), "{refused}");
+    assert_eq!(refused, "no ready egress worker group has a place");
 }
 
 #[test]
@@ -847,8 +1169,19 @@ struct Process {
     retired: Arc<Mutex<Vec<Key>>>,
 }
 
-/// The feeds of one control process over the groups recorded under `dir`.
+/// The feeds of one control process over the groups recorded under `dir`, taken back where
+/// `recover` is set.
 fn process(dir: &Path, recover: bool) -> Process {
+    process_that(dir, |supervisor| {
+        if recover {
+            assert_eq!(supervisor.recover(), 2);
+            supervisor.verify(&|group| super::answers(&dir.join("run"), group));
+        }
+    })
+}
+
+/// The feeds of one control process whose supervisor `begins` so before it prepares groups.
+fn process_that(dir: &Path, begins: impl FnOnce(&EgressSupervisor)) -> Process {
     let supervisor = Arc::new(EgressSupervisor::new(
         dir.join("workers"),
         SupervisorSettings {
@@ -856,11 +1189,10 @@ fn process(dir: &Path, recover: bool) -> Process {
             max_processes: 4,
             spare_groups: 2,
         },
+        "boot",
         Arc::new(Launched::default()),
     ));
-    if recover {
-        assert_eq!(supervisor.recover(), 2);
-    }
+    begins(&supervisor);
     supervisor.offer_version(WorkerVersion {
         version: "ab".repeat(32),
         binary: "cd".repeat(32),
@@ -917,6 +1249,7 @@ fn a_restart_takes_each_admission_back_in_its_group_and_cuts_nothing_before_reco
         ..
     } = process(dir.path(), false);
     feeds.attach(Arc::clone(&supervisor));
+    feeds.settle();
     let mut workers = Vec::new();
     let mut tracked = Vec::new();
     for (group, ..) in supervisor.groups() {

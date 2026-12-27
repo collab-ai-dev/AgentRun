@@ -101,11 +101,41 @@ fn read_file(path: &Path) -> Result<Vec<u8>> {
     std::fs::read(path).map_err(|error| DaemonError::io("read", path, error))
 }
 
-/// Binds the management socket at `path`, mode 0600, replacing a stale one.
-pub fn bind_management(path: &Path) -> Result<tokio::net::UnixListener> {
+/// A worker's management socket, and the lock that makes it the group's one worker.
+#[derive(Debug)]
+pub struct ManagementSocket {
+    /// The socket.
+    pub listener: tokio::net::UnixListener,
+    /// Held as long as the worker serves.
+    _lock: std::fs::File,
+}
+
+/// Binds the management socket at `path`, mode 0600, replacing a stale one. Refused while
+/// another process holds the lock beside it (`management.lock`): that one serves the group, and
+/// its socket is not taken from it.
+pub fn bind_management(path: &Path) -> Result<ManagementSocket> {
     use std::os::unix::fs::PermissionsExt;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|error| DaemonError::io("create", dir, error))?;
+    }
+    let lock_path = path.with_extension("lock");
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| DaemonError::io("open", &lock_path, error))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(DaemonError::refused(format!(
+                "another worker holds {}",
+                lock_path.display()
+            )));
+        }
+        Err(std::fs::TryLockError::Error(error)) => {
+            return Err(DaemonError::io("lock", &lock_path, error));
+        }
     }
     match std::fs::remove_file(path) {
         Ok(()) => {}
@@ -116,7 +146,10 @@ pub fn bind_management(path: &Path) -> Result<tokio::net::UnixListener> {
         .map_err(|error| DaemonError::io("bind the management socket", path, error))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
         .map_err(|error| DaemonError::io("restrict", path, error))?;
-    Ok(listener)
+    Ok(ManagementSocket {
+        listener,
+        _lock: lock,
+    })
 }
 
 /// The worker's registry: its families and the log events it dropped.
@@ -234,7 +267,7 @@ pub fn run(
         let mut worker = Worker::new(settings, identity, Arc::new(denials), binder);
 
         progress.enter("bind the management socket");
-        let listener = bind_management(socket)?;
+        let management = bind_management(socket)?;
         let metrics = serve_metrics(&metrics_socket(socket)).await;
 
         progress.enter("send READY=1");
@@ -243,7 +276,9 @@ pub fn run(
         {
             let manager = Arc::clone(manager);
             let stop = watchdog.clone();
-            // The runtime has one thread: a feed that runs is a runtime that turns.
+            // The runtime has one thread: a feed that runs is a runtime that turns. A loop that
+            // waits, for a control process that reads nothing say, ends no flow: the beats it
+            // owes are what tells that process of it.
             tokio::spawn(async move { manager.feed_watchdog(|| true, stop).await });
         }
 
@@ -254,7 +289,7 @@ pub fn run(
         loop {
             let accepted = tokio::select! {
                 () = &mut stopping => break,
-                accepted = listener.accept() => accepted,
+                accepted = management.listener.accept() => accepted,
             };
             let stream = match accepted {
                 Ok((stream, _)) => stream,
@@ -430,7 +465,9 @@ impl WorkerUnit {
             "TimeoutStopSec=10s".to_owned(),
             "StartLimitIntervalSec=0".to_owned(),
             "LimitNOFILE=1048576".to_owned(),
-            "TasksMax=16".to_owned(),
+            // The threads a worker starts are 16: its loops, the resolver's, the log's and the
+            // audit's. A thread that cannot start is a worker that ends.
+            "TasksMax=32".to_owned(),
             format!("MemoryMax={}M", self.memory_max_mib),
             format!("CapabilityBoundingSet={capabilities}"),
             format!("AmbientCapabilities={capabilities}"),
@@ -501,37 +538,96 @@ impl WorkerUnit {
 
 /// How the supervisor starts and stops a group's unit.
 pub trait WorkerLauncher: Send + Sync + std::fmt::Debug {
-    /// Starts `unit`; answers once the service manager took it.
+    /// Starts `unit`; answers once its worker said that it serves.
     fn start(&self, unit: &WorkerUnit) -> Result<()>;
-    /// Stops the unit named `unit`.
+    /// Stops the unit named `unit`; answers once its process is gone.
     fn stop(&self, unit: &str) -> Result<()>;
+    /// Whether the unit named `unit` has no process and is started no more. One that cannot be
+    /// told of may live.
+    fn is_gone(&self, unit: &str) -> bool;
 }
 
 /// Starts each group as a transient unit through `systemd-run`, stops it through `systemctl`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemdRun;
 
-fn spawn(program: &str, args: &[OsString]) -> Result<()> {
+/// How long a client of the service manager may take. The unit's own `TimeoutStartSec` and
+/// `TimeoutStopSec` end a start and a stop before that: a client still there then waits for a
+/// service manager that does not answer.
+const CLIENT_WAIT: Duration = Duration::from_secs(25);
+
+/// Runs `program` for at most `wait` and answers what it wrote; an error where it refused.
+fn run_for(wait: Duration, program: &str, args: &[OsString]) -> Result<String> {
+    use std::io::Read as _;
+    use std::process::Stdio;
     let mut command = std::process::Command::new(program);
-    command.args(args).stdin(std::process::Stdio::null());
-    let status = without_inherited(&mut command)
-        .status()
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped());
+    let mut child = without_inherited(&mut command)
+        .spawn()
         .map_err(|error| DaemonError::io("start", program, error))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(DaemonError::refused(format!("{program} answered {status}")))
+    let until = Instant::now() + wait;
+    let status = loop {
+        let ended = child
+            .try_wait()
+            .map_err(|error| DaemonError::io("wait for", program, error))?;
+        if let Some(status) = ended {
+            break status;
+        }
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(DaemonError::refused(format!(
+                "{program} did not end within {} ms",
+                wait.as_millis()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    if !status.success() {
+        return Err(DaemonError::refused(format!("{program} answered {status}")));
     }
+    let mut text = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        out.read_to_string(&mut text)
+            .map_err(|error| DaemonError::io("read the answer of", program, error))?;
+    }
+    Ok(text)
 }
 
 impl WorkerLauncher for SystemdRun {
     fn start(&self, unit: &WorkerUnit) -> Result<()> {
-        spawn("systemd-run", &unit.systemd_run())
+        run_for(CLIENT_WAIT, "systemd-run", &unit.systemd_run()).map(|_| ())
     }
 
     fn stop(&self, unit: &str) -> Result<()> {
-        spawn("systemctl", &["stop".into(), unit.into()])
+        let stopped = run_for(CLIENT_WAIT, "systemctl", &["stop".into(), unit.into()]);
+        gone_is_stopped(stopped, || self.is_gone(unit))
     }
+
+    fn is_gone(&self, unit: &str) -> bool {
+        let args = ["show", "--property=ActiveState", "--value", unit].map(OsString::from);
+        run_for(CLIENT_WAIT, "systemctl", &args)
+            .inspect_err(|error| tracing::warn!(unit, %error, "the service manager does not tell of an egress worker's unit"))
+            .is_ok_and(|state| is_gone_state(state.trim()))
+    }
+}
+
+/// A stop refused of a unit that has no process is done: the service manager forgets a transient
+/// unit as it ends, and refuses to stop one that it does not know.
+fn gone_is_stopped(stopped: Result<String>, is_gone: impl FnOnce() -> bool) -> Result<()> {
+    match stopped {
+        Err(error) if !is_gone() => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Whether a unit in `state` (`ActiveState`) has no process and none coming: one that waits for
+/// its restart is `activating`, and one the service manager never heard of is `inactive`.
+fn is_gone_state(state: &str) -> bool {
+    matches!(state, "inactive" | "failed")
 }
 
 /// The supervisor's launcher: each group's transient unit rendered from the node file, started
@@ -573,6 +669,10 @@ impl<L: WorkerLauncher> agentrun_node::egress::WorkerLauncher for UnitLauncher<L
         self.launcher
             .stop(unit)
             .map_err(agentrun_error::BoxError::new)
+    }
+
+    fn is_gone(&self, unit: &str) -> bool {
+        self.launcher.is_gone(unit)
     }
 }
 
@@ -682,6 +782,7 @@ pub fn retain(
 
 fn new_supervisor(
     configuration: &NodeConfiguration,
+    boot_id: &str,
     launcher: Arc<dyn agentrun_node::egress::WorkerLauncher>,
 ) -> agentrun_node::egress::EgressSupervisor {
     let workers = &configuration.network.native.workers;
@@ -695,6 +796,7 @@ fn new_supervisor(
             )
             .unwrap_or(usize::MAX),
         },
+        boot_id,
         launcher,
     )
 }
@@ -702,8 +804,10 @@ fn new_supervisor(
 /// What a start did to have a place for a networked create before the node is ready.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FirstGroup {
-    /// The groups an earlier process recorded, taken back.
+    /// The groups an earlier process of this boot recorded, taken back.
     pub taken: usize,
+    /// What was found of their workers.
+    pub found: agentrun_node::egress::Verified,
     /// Whether a group was started; else a version taken back had a place.
     pub started: bool,
     /// How long retaining the installed executable took.
@@ -713,7 +817,8 @@ pub struct FirstGroup {
 }
 
 /// The supervisor of a node with native networking, ready for a networked create before the
-/// node is: its groups taken back, the installed executable `source` retained and offered, and,
+/// node is: its groups of the host's boot `boot_id` taken back and their workers asked, each one
+/// whose process is gone started again, the installed executable `source` retained and offered, and,
 /// where no version taken back has a place, one group of the candidate started, which makes the
 /// candidate active. The other spare groups are left to the background, off the start's path.
 ///
@@ -724,12 +829,16 @@ pub struct FirstGroup {
 /// sandboxes took their groups back and never waits here.
 pub fn first_group(
     configuration: &NodeConfiguration,
+    boot_id: &str,
     source: &Path,
     launcher: Arc<dyn agentrun_node::egress::WorkerLauncher>,
 ) -> Result<(agentrun_node::egress::EgressSupervisor, FirstGroup)> {
     let began = Instant::now();
-    let supervisor = new_supervisor(configuration, launcher);
+    let supervisor = new_supervisor(configuration, boot_id, launcher);
     let taken = supervisor.recover();
+    let run_dir = &configuration.node.run_dir;
+    let found = supervisor.verify(&|group| crate::native::feed::answers(run_dir, group));
+    let retaining = Instant::now();
     let not_retained = match retain(configuration, source) {
         Ok(version) => {
             supervisor.offer_version(version);
@@ -737,7 +846,7 @@ pub fn first_group(
         }
         Err(error) => Some(error),
     };
-    let retained = began.elapsed();
+    let retained = retaining.elapsed();
     let started = if supervisor.has_place() {
         false
     } else {
@@ -757,12 +866,14 @@ pub fn first_group(
     }
     let first = FirstGroup {
         taken,
+        found,
         started,
         retained,
         took: began.elapsed(),
     };
     tracing::info!(
         taken,
+        ?found,
         started,
         retain_ms = u64::try_from(first.retained.as_millis()).unwrap_or(u64::MAX),
         took_ms = u64::try_from(first.took.as_millis()).unwrap_or(u64::MAX),

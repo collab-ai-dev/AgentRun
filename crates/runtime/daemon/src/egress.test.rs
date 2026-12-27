@@ -58,7 +58,7 @@ fn a_group_s_unit_has_the_worker_s_properties() {
         "TimeoutStopSec=10s",
         "StartLimitIntervalSec=0",
         "LimitNOFILE=1048576",
-        "TasksMax=16",
+        "TasksMax=32",
         "MemoryMax=128M",
         "CapabilityBoundingSet=CAP_NET_RAW CAP_SYS_ADMIN CAP_NET_BIND_SERVICE",
         "AmbientCapabilities=CAP_NET_RAW CAP_SYS_ADMIN CAP_NET_BIND_SERVICE",
@@ -230,6 +230,8 @@ struct Recorded {
     started: parking_lot::Mutex<Vec<WorkerUnit>>,
     stopped: parking_lot::Mutex<Vec<String>>,
     refuse: std::sync::atomic::AtomicBool,
+    /// Whether the service manager says that no unit has a process.
+    gone: std::sync::atomic::AtomicBool,
 }
 
 impl super::WorkerLauncher for std::sync::Arc<Recorded> {
@@ -244,6 +246,10 @@ impl super::WorkerLauncher for std::sync::Arc<Recorded> {
     fn stop(&self, unit: &str) -> crate::Result<()> {
         self.stopped.lock().push(unit.to_owned());
         Ok(())
+    }
+
+    fn is_gone(&self, _unit: &str) -> bool {
+        self.gone.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -267,8 +273,17 @@ fn first_group(
     source: &Path,
     recorded: &std::sync::Arc<Recorded>,
 ) -> crate::Result<(agentrun_node::egress::EgressSupervisor, super::FirstGroup)> {
+    first_group_in("boot-1", configuration, source, recorded)
+}
+
+fn first_group_in(
+    boot: &str,
+    configuration: &NodeConfiguration,
+    source: &Path,
+    recorded: &std::sync::Arc<Recorded>,
+) -> crate::Result<(agentrun_node::egress::EgressSupervisor, super::FirstGroup)> {
     let launcher = super::UnitLauncher::new(configuration.clone(), std::sync::Arc::clone(recorded));
-    super::first_group(configuration, source, std::sync::Arc::new(launcher))
+    super::first_group(configuration, boot, source, std::sync::Arc::new(launcher))
 }
 
 fn execution(generation: u64) -> agentrun_node::egress::ExecutionKey {
@@ -337,17 +352,115 @@ fn a_start_retains_the_executable_and_starts_one_group_as_a_transient_unit_befor
 }
 
 #[test]
-fn a_restart_whose_groups_are_taken_back_starts_none_before_it_is_ready() {
+fn a_restart_starts_the_groups_whose_process_is_gone_again_before_it_is_ready() {
     let dir = tempfile::tempdir().unwrap();
     let (configuration, source) = workers_under(dir.path());
     let recorded = std::sync::Arc::new(Recorded::default());
     let (before, _) = first_group(&configuration, &source, &recorded).unwrap();
     assert_eq!(before.prepare_all(), 1);
     drop(before);
+    let units = || {
+        let started = recorded.started.lock();
+        let mut units: Vec<_> = started.iter().map(|unit| unit.unit.clone()).collect();
+        units.sort();
+        units
+    };
+    let first_units = units();
+    recorded.started.lock().clear();
+
+    // Stopped by hand, say: nothing listens at their sockets, and their units have no process.
+    recorded
+        .gone
+        .store(true, std::sync::atomic::Ordering::Release);
     let (again, first) = first_group(&configuration, &source, &recorded).unwrap();
     assert_eq!((first.taken, first.started), (2, false));
-    assert_eq!(recorded.started.lock().len(), 2, "no unit started again");
+    assert_eq!((first.found.answered, first.found.started), (0, 2));
+    assert_eq!(units(), first_units, "the same units");
     assert!(again.assign(execution(1)).is_ok());
+}
+
+#[test]
+fn a_restart_whose_workers_may_live_and_do_not_answer_starts_another_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let (configuration, source) = workers_under(dir.path());
+    let recorded = std::sync::Arc::new(Recorded::default());
+    drop(first_group(&configuration, &source, &recorded).unwrap());
+    let silent = recorded.started.lock()[0].id;
+    let (again, first) = first_group(&configuration, &source, &recorded).unwrap();
+    assert_eq!((first.taken, first.found.silent), (1, 1));
+    assert!(first.started && recorded.stopped.lock().is_empty());
+    assert!(
+        again
+            .assign(execution(1))
+            .is_ok_and(|group| group != silent)
+    );
+}
+
+#[test]
+fn a_reboot_of_the_host_starts_a_group_before_the_node_is_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let (configuration, source) = workers_under(dir.path());
+    let recorded = std::sync::Arc::new(Recorded::default());
+    drop(first_group(&configuration, &source, &recorded).unwrap());
+    let (again, first) = first_group_in("boot-2", &configuration, &source, &recorded).unwrap();
+    assert_eq!((first.taken, first.started), (0, true));
+    let units: Vec<_> = recorded.started.lock().iter().map(|unit| unit.id).collect();
+    assert_eq!(units.len(), 2);
+    assert_eq!(again.assign(execution(1)), Ok(units[1]));
+}
+
+#[test]
+fn a_client_of_the_service_manager_is_ended_at_its_time() {
+    use std::time::{Duration, Instant};
+    let words = |words: &[&str]| -> Vec<std::ffi::OsString> {
+        words.iter().map(std::ffi::OsString::from).collect()
+    };
+    let began = Instant::now();
+    let error = super::run_for(Duration::from_millis(50), "sleep", &words(&["20"])).unwrap_err();
+    assert!(error.to_string().contains("did not end"), "{error}");
+    assert!(began.elapsed() < Duration::from_secs(5));
+    let wait = Duration::from_secs(10);
+    let said = super::run_for(wait, "echo", &words(&["active"])).unwrap();
+    assert_eq!(said, "active\n");
+    super::run_for(wait, "false", &[]).unwrap_err();
+    let gone = [
+        "inactive",
+        "failed",
+        "active",
+        "activating",
+        "deactivating",
+        "",
+    ]
+    .map(super::is_gone_state);
+    assert_eq!(gone, [true, true, false, false, false, false]);
+}
+
+#[test]
+fn a_refused_stop_of_a_unit_that_is_gone_is_done() {
+    let stop = |stopped, gone: bool| super::gone_is_stopped(stopped, || gone);
+    let refused = || {
+        Err(crate::DaemonError::refused(
+            "systemctl answered exit status: 5",
+        ))
+    };
+    assert!(stop(Ok(String::new()), false).is_ok());
+    assert!(stop(refused(), true).is_ok());
+    assert!(stop(refused(), false).is_err());
+}
+
+#[tokio::test]
+async fn a_management_socket_has_one_worker() {
+    let dir = short_dir("l");
+    let socket = dir.path().join("management.sock");
+    let first = super::bind_management(&socket).unwrap();
+    let error = super::bind_management(&socket).unwrap_err();
+    assert!(
+        error.to_string().contains("another worker holds"),
+        "{error}"
+    );
+    std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    drop(first);
+    super::bind_management(&socket).unwrap();
 }
 
 #[test]

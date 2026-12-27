@@ -831,6 +831,7 @@ dependencies = [
  "nix",
  "parking_lot",
  "proptest",
+ "prost",
  "rustix",
  "serde",
  "serde_json",

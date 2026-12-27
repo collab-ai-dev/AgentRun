@@ -9,9 +9,19 @@
 //!   `Admit` with the hub's namespace descriptor attached to its frame's first byte.
 //! - A lost connection leaves authorized traffic running; the maintenance pass dials again and
 //!   replays the group's admissions, which the worker takes with the baseline it kept.
+//! - A worker beats each second from the loop that serves its feed. A connection that says
+//!   nothing for [`SILENT_AFTER`] is ended. Each frame tells the supervisor that the group is
+//!   ready, and the end of a connection or a dial that fails that it is not: such a group takes
+//!   no new execution and keeps its own.
+//! - An admission its worker refused, or that found no place, is offered again from the
+//!   maintenance pass, after 1 s and then twice as long each time, 30 s at most. One whose
+//!   group went, its process gone for good, is placed in another.
 //! - A restart moves and cuts nothing: before any feed is dialled, each group's worker is asked
-//!   what it serves ([`EgressFeeds::attach`]), each execution's place is taken back in that
-//!   group, and the admissions are stated to the worker as held until recovery has restated
+//!   what it serves ([`EgressFeeds::attach`]), and each execution's place is taken back in that
+//!   group. One a worker does not name has its place in the group its admission was recorded
+//!   with, whether that worker answers or not: a group whose worker did not say what it serves
+//!   is not dialled before recovery ended, since a state that names less would end the rest.
+//!   The admissions taken back are stated to the worker as held until recovery has restated
 //!   the node's own ([`EgressFeeds::settle`]); only then is what a worker serves beyond them
 //!   retired.
 //! - A worker's `Retired` tells the slot stock the admission is gone and ends the plane's
@@ -45,10 +55,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use agentrun_error::BoxError;
 use agentrun_identity::{SandboxId, Uuid};
+use agentrun_net::{AdmissionOutcome, NET_METRICS, WorkerCounts};
 use agentrun_node::egress::{AssignRefusal, EgressSupervisor, ExecutionKey, WorkerGroup};
 use agentrun_node::subsystems::{NetLink, NetPlane};
 use agentrun_node_channel::net::v1 as wire;
@@ -161,6 +172,29 @@ struct Waiter {
     answer: mpsc::SyncSender<Result<(), String>>,
 }
 
+/// How long a connection may say nothing: a worker beats each second.
+pub const SILENT_AFTER: Duration = Duration::from_secs(5);
+
+/// When an admission no worker serves is offered again: first, and at most.
+const OFFERED_AGAIN: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(30));
+
+/// The groups whose workers are asked at a time.
+const ASKED_AT_ONCE: usize = 16;
+
+/// An admission no worker serves: refused, not sent, or with no place.
+struct Unserved {
+    /// When it is offered again.
+    next: Instant,
+    /// How long it waited for that.
+    wait: Duration,
+}
+
+/// An admission its worker was told to retire.
+struct Retiring {
+    placed: Placed,
+    since: Instant,
+}
+
 /// The feed of one group.
 struct Feed {
     socket: PathBuf,
@@ -192,6 +226,31 @@ struct Answer {
     outcome: Result<(), String>,
 }
 
+impl FeedState {
+    /// The admission `key` is not served: it is offered again.
+    fn not_served(&mut self, key: Key) {
+        self.unserved.entry(key).or_insert_with(|| Unserved {
+            next: Instant::now() + OFFERED_AGAIN.0,
+            wait: OFFERED_AGAIN.0,
+        });
+    }
+
+    /// Whether `connection` is the one group `group` has now.
+    fn is_current(&self, connection: u64, group: Uuid) -> bool {
+        let feed = self.feeds.get(&group);
+        feed.and_then(|feed| feed.connection.as_ref())
+            .is_some_and(|current| current.id == connection)
+    }
+
+    /// Whether an admission of `execution` is left, served or retiring.
+    fn holds(&self, execution: &ExecutionKey) -> bool {
+        let served = self.placed.values().chain(self.adopted.values());
+        served
+            .chain(self.retiring.values().map(|retiring| &retiring.placed))
+            .any(|placed| placed.execution == *execution)
+    }
+}
+
 #[derive(Default)]
 struct FeedState {
     placed: AHashMap<Key, Placed>,
@@ -200,7 +259,11 @@ struct FeedState {
     /// What the groups' workers served when this process took them back, until the plane
     /// states or retires each, or recovery ends.
     adopted: AHashMap<Key, Placed>,
-    retiring: AHashMap<Key, Placed>,
+    retiring: AHashMap<Key, Retiring>,
+    /// The groups taken back whose worker did not say what it serves, until recovery ended.
+    unasked: AHashSet<Uuid>,
+    /// Admissions of the plane that no worker serves, offered again as they fall due.
+    unserved: AHashMap<Key, Unserved>,
     feeds: AHashMap<Uuid, Feed>,
     waiters: AHashMap<TransferKey, Waiter>,
     /// Export additions waiting for their answer, by ask.
@@ -475,44 +538,57 @@ impl EgressFeeds {
         let _ = self.supervisor.set(supervisor);
     }
 
-    /// Asks the worker of each group `supervisor` holds what it serves, and takes each
-    /// execution's place back in that group. A worker that does not answer, or answers as
-    /// another group or version, gives nothing back: its admissions are placed as they come.
+    /// Asks the worker of each ready group `supervisor` holds what it serves, several at once,
+    /// and takes each execution's place back in that group. What a worker that does not answer
+    /// serves is placed as it is restated, in the group its admission was recorded with.
     fn adopt(&self, supervisor: &EgressSupervisor) {
         let mut workers = 0usize;
         let mut adopted = 0usize;
-        for (group, version, ..) in supervisor.groups() {
-            let inventory = match inspect(&management_socket(&self.run_dir, &group)) {
-                Ok(inventory) => inventory,
-                Err(error) => {
-                    tracing::debug!(%group, %error, "an egress worker answers no inventory");
-                    continue;
-                }
-            };
-            let named = inventory.worker.as_ref().is_some_and(|worker| {
-                worker.id.as_slice() == group.as_bytes().as_slice() && worker.version == version
+        let groups = supervisor.groups();
+        self.state.lock().unasked = groups.into_iter().map(|(group, ..)| group).collect();
+        for some in supervisor.ready_groups().chunks(ASKED_AT_ONCE) {
+            let inventories: Vec<Option<wire::Inventory>> = std::thread::scope(|scope| {
+                let asked: Vec<_> = some
+                    .iter()
+                    .map(|group| scope.spawn(|| inventory_of(&self.run_dir, group)))
+                    .collect();
+                asked
+                    .into_iter()
+                    .zip(some)
+                    .map(|(asked, group)| match asked.join() {
+                        Ok(Ok(inventory)) => Some(inventory),
+                        Ok(Err(error)) => {
+                            tracing::warn!(group = %group.id, %error, "an egress worker answers no inventory");
+                            None
+                        }
+                        Err(_) => None,
+                    })
+                    .collect()
             });
-            if !named {
-                tracing::warn!(%group, "an egress worker answers as another group or version: nothing of it is taken back");
-                continue;
-            }
-            workers += 1;
             let mut state = self.state.lock();
-            for held in &inventory.admissions {
-                let (Some(key), Ok(sandbox)) = (
-                    held.key.as_ref().and_then(key_of),
-                    SandboxId::parse(&held.sandbox_id),
-                ) else {
+            for (group, inventory) in some.iter().zip(inventories) {
+                let Some(inventory) = inventory else {
                     continue;
                 };
-                let execution = ExecutionKey {
-                    epoch: key.0,
-                    sandbox,
-                    generation: held.generation,
-                };
-                if supervisor.adopt(execution, group) {
-                    state.adopted.insert(key, Placed { execution, group });
-                    adopted += 1;
+                workers += 1;
+                state.unasked.remove(&group.id);
+                for held in &inventory.admissions {
+                    let (Some(key), Ok(sandbox)) = (
+                        held.key.as_ref().and_then(key_of),
+                        SandboxId::parse(&held.sandbox_id),
+                    ) else {
+                        continue;
+                    };
+                    let execution = ExecutionKey {
+                        epoch: key.0,
+                        sandbox,
+                        generation: held.generation,
+                    };
+                    let group = group.id;
+                    if supervisor.adopt(execution, group) {
+                        state.adopted.insert(key, Placed { execution, group });
+                        adopted += 1;
+                    }
                 }
             }
         }
@@ -532,13 +608,13 @@ impl EgressFeeds {
         let Some(supervisor) = self.supervisor.get() else {
             return 0;
         };
-        let (left, stops) = {
+        let left = {
             let mut state = self.state.lock();
+            state.unasked.clear();
             let left: Vec<Placed> = state.adopted.drain().map(|(_, placed)| placed).collect();
-            let stops: Vec<WorkerGroup> = left
-                .iter()
-                .filter_map(|gone| self.vacated(&state, &gone.execution))
-                .collect();
+            for gone in &left {
+                self.vacated(&state, &gone.execution);
+            }
             let groups: AHashSet<Uuid> = left.iter().map(|gone| gone.group).collect();
             for group in groups {
                 let frame = Self::state_frame(&state, group);
@@ -547,14 +623,9 @@ impl EgressFeeds {
                     Self::queue(feed, vec![frame]);
                 }
             }
-            (left.len(), stops)
+            left.len()
         };
-        // Outside the feeds' lock: an older group's last place stops its worker, and so does
-        // an older group that serves nothing.
-        for group in &stops {
-            supervisor.stop(group);
-        }
-        supervisor.stop_idle();
+        supervisor.recovered();
         if left > 0 {
             tracing::info!(
                 left,
@@ -567,18 +638,17 @@ impl EgressFeeds {
     /// The `State` of group `group`: the admissions placed in it and the ones taken back with
     /// it, and the ones it is retiring.
     fn state_frame(state: &FeedState, group: Uuid) -> std::io::Result<Outgoing> {
-        let of_group = |held: &AHashMap<Key, Placed>| -> Vec<wire::AdmissionKey> {
-            held.iter()
-                .filter(|(_, placed)| placed.group == group)
-                .map(|(key, _)| wire_key(*key))
-                .collect()
+        let of_group = |(key, placed): (&Key, &Placed)| -> Option<wire::AdmissionKey> {
+            (placed.group == group).then(|| wire_key(*key))
         };
-        let mut admissions = of_group(&state.placed);
-        admissions.extend(of_group(&state.adopted));
+        let served = state.placed.iter().chain(&state.adopted);
+        let retiring = state.retiring.iter();
         let message = wire::to_net::Message::State(wire::State {
             routes: Vec::new(),
-            admissions,
-            retiring: of_group(&state.retiring),
+            admissions: served.filter_map(of_group).collect(),
+            retiring: retiring
+                .filter_map(|(key, retiring)| of_group((key, &retiring.placed)))
+                .collect(),
         });
         encode_frame(&envelope(message))
             .map(|frame| Outgoing {
@@ -588,31 +658,32 @@ impl EgressFeeds {
             .map_err(|error| std::io::Error::other(error.to_string()))
     }
 
-    /// Places `execution` in a prepared group of the active version for its admission `key`, in
+    /// Places `execution` in a ready group of the active version for its admission `key`, in
     /// memory alone; the refusal says why none has a place.
     pub fn assign(&self, key: Key, execution: ExecutionKey) -> Result<Uuid, String> {
-        self.place(&mut self.state.lock(), key, execution)
+        self.place(&mut self.state.lock(), key, execution, None)
     }
 
     /// The admission `key` [`EgressFeeds::assign`] placed is not opened after all: its place is
     /// free again where no other admission of the execution holds it.
     pub fn unassign(&self, key: Key) {
-        let stop = {
-            let mut state = self.state.lock();
-            let gone = state.placed.remove(&key);
-            gone.and_then(|gone| self.vacated(&state, &gone.execution))
-        };
-        self.stop(stop);
+        let mut state = self.state.lock();
+        if let Some(gone) = state.placed.remove(&key) {
+            self.vacated(&state, &gone.execution);
+        }
     }
 
-    /// The group that holds the place of `key`'s execution: the one that has it, or one with
-    /// room. The supervisor is asked under the feeds' lock, so that no confirmation frees the
+    /// The group that holds the place of `key`'s execution: the one that has it, the one the
+    /// node recorded with the admission where the supervisor still holds that, or one with
+    /// room. A recorded group is the execution's whether its worker is heard or not: it may
+    /// serve it still. The supervisor is asked under the feeds' lock, so that no confirmation frees the
     /// place of the execution between the two.
     fn place(
         &self,
         state: &mut FeedState,
         key: Key,
         execution: ExecutionKey,
+        recorded: Option<Uuid>,
     ) -> Result<Uuid, String> {
         if let Some(placed) = state.placed.get(&key) {
             return Ok(placed.group);
@@ -625,35 +696,26 @@ impl EgressFeeds {
         let Some(supervisor) = self.supervisor.get() else {
             return Err("the egress worker supervisor is not running yet".to_owned());
         };
-        let group = supervisor
-            .assign(execution)
-            .map_err(|refusal| match refusal {
-                AssignRefusal::NoPlace => "no prepared egress worker group has a place".to_owned(),
-                AssignRefusal::NoVersion => "no egress worker version is active".to_owned(),
-            })?;
+        let group = match recorded.filter(|group| supervisor.adopt(execution, *group)) {
+            Some(group) => group,
+            None => supervisor
+                .assign(execution)
+                .map_err(|refusal| match refusal {
+                    AssignRefusal::NoPlace => "no ready egress worker group has a place".to_owned(),
+                    AssignRefusal::NoVersion => "no egress worker version is active".to_owned(),
+                })?,
+        };
         state.placed.insert(key, Placed { execution, group });
         Ok(group)
     }
 
     /// Frees the place of `execution` where no admission of it is left, served or retiring: an
-    /// execution whose admission closed and opened again has two, and one place. Answers the
-    /// group that is owed a stop.
-    fn vacated(&self, state: &FeedState, execution: &ExecutionKey) -> Option<WorkerGroup> {
-        let held = [&state.placed, &state.adopted, &state.retiring]
-            .into_iter()
-            .flat_map(|admissions| admissions.values())
-            .any(|placed| placed.execution == *execution);
-        if held {
-            return None;
-        }
-        self.supervisor.get()?.vacate(execution)
-    }
-
-    /// Stops the group a vacated place owed a stop, outside the feeds' lock: it waits for the
-    /// service manager.
-    fn stop(&self, group: Option<WorkerGroup>) {
-        if let (Some(group), Some(supervisor)) = (group, self.supervisor.get()) {
-            supervisor.stop(&group);
+    /// execution whose admission closed and opened again has two, and one place.
+    fn vacated(&self, state: &FeedState, execution: &ExecutionKey) {
+        if !state.holds(execution)
+            && let Some(supervisor) = self.supervisor.get()
+        {
+            supervisor.release(execution);
         }
     }
 
@@ -680,9 +742,10 @@ impl EgressFeeds {
         })
     }
 
-    /// The frames of an `Admit`: the policy's content and binding first where this connection
-    /// has not had them, then the admission with the hub attached.
-    fn admit_frames(&self, feed: &mut Feed, admit: wire::Admit) -> Vec<Outgoing> {
+    /// Queues an `Admit` on `feed`: the policy's content and binding first where this connection
+    /// has not had them, then the admission with the hub attached. Answers whether the admission
+    /// itself was among them.
+    fn queue_admit(&self, feed: &mut Feed, admit: wire::Admit) -> bool {
         let mut out = Vec::new();
         let digest = admit
             .identity
@@ -707,7 +770,8 @@ impl EgressFeeds {
             Ok(descriptor) => descriptor,
             Err(error) => {
                 tracing::warn!(%error, "the hub's descriptor is not there: the admission waits");
-                return out;
+                Self::queue(feed, out);
+                return false;
             }
         };
         // Each image the admission's table names reaches the worker before the table.
@@ -718,7 +782,8 @@ impl EgressFeeds {
             frame: Frame::Admit(Box::new(admit)),
             descriptor: Some(descriptor),
         });
-        out
+        Self::queue(feed, out);
+        true
     }
 
     fn queue(feed: &Feed, frames: Vec<Outgoing>) {
@@ -748,12 +813,14 @@ impl EgressFeeds {
             sandbox,
             generation: identity.generation,
         };
+        let recorded = self.plane.group_of(key.0, key.1);
         let mut state = self.state.lock();
         state.answers.remove(&key);
-        let group = match self.place(&mut state, key, execution) {
+        let group = match self.place(&mut state, key, execution, recorded) {
             Ok(group) => group,
             Err(reason) => {
-                tracing::warn!(%sandbox, mark = key.1, %reason, "an admission has no egress worker: it is not served");
+                tracing::warn!(%sandbox, mark = key.1, %reason, "an admission has no egress worker: it is offered again");
+                state.not_served(key);
                 state.answers.insert(
                     key,
                     Answer {
@@ -767,8 +834,9 @@ impl EgressFeeds {
         };
         let feed = self.feed(&mut state, group);
         if feed.live().is_some() {
-            let frames = self.admit_frames(feed, admit);
-            Self::queue(feed, frames);
+            if !self.queue_admit(feed, admit) {
+                state.not_served(key);
+            }
             return;
         }
         drop(state);
@@ -785,6 +853,7 @@ impl EgressFeeds {
     fn retire(&self, key: Key) {
         let mut state = self.state.lock();
         state.answers.remove(&key);
+        state.unserved.remove(&key);
         self.answered.notify_all();
         let held = state.placed.remove(&key);
         let Some(placed) = held.or_else(|| state.adopted.remove(&key)) else {
@@ -793,7 +862,8 @@ impl EgressFeeds {
             self.confirm(key);
             return;
         };
-        state.retiring.insert(key, placed);
+        let since = Instant::now();
+        state.retiring.insert(key, Retiring { placed, since });
         let feed = self.feed(&mut state, placed.group);
         let message = wire::to_net::Message::Retire(wire::Retire {
             key: Some(wire_key(key)),
@@ -812,12 +882,12 @@ impl EgressFeeds {
     /// A worker confirmed the admission `key` is retired: its execution's place is free where
     /// it was the execution's last, and the plane and the slot stock are told.
     pub fn confirm(&self, key: Key) {
-        let stop = {
+        {
             let mut state = self.state.lock();
-            let gone = state.retiring.remove(&key);
-            gone.and_then(|gone| self.vacated(&state, &gone.execution))
-        };
-        self.stop(stop);
+            if let Some(gone) = state.retiring.remove(&key) {
+                self.vacated(&state, &gone.placed.execution);
+            }
+        }
         self.plane.retired(&wire_key(key));
         (self.on_retired)(key);
     }
@@ -910,6 +980,7 @@ impl EgressFeeds {
         if let Some(answer) = state.answers.remove(&previous) {
             state.answers.entry(next).or_insert(answer);
         }
+        state.unserved.remove(&previous);
         self.answered.notify_all();
     }
 
@@ -923,25 +994,42 @@ impl EgressFeeds {
 
     /// The worker of connection `connection` answered the admission `key`. An answer of a
     /// connection its group no longer has says nothing: the next one was stated the admission
-    /// again.
+    /// again. A refused admission is offered again, its policy's content with it.
     fn admission_answered(&self, connection: u64, key: Key, outcome: Result<(), String>) {
-        let mut state = self.state.lock();
-        let current = state
+        let mut guard = self.state.lock();
+        let state = &mut *guard;
+        let Some(feed) = state
             .placed
             .get(&key)
-            .and_then(|placed| state.feeds.get(&placed.group))
-            .and_then(|feed| feed.connection.as_ref())
-            .is_some_and(|current| current.id == connection);
-        if current {
-            state.answers.insert(
-                key,
-                Answer {
-                    connection: Some(connection),
-                    outcome,
-                },
-            );
-            self.answered.notify_all();
+            .and_then(|placed| state.feeds.get_mut(&placed.group))
+            .filter(|feed| {
+                let current = feed.connection.as_ref();
+                current.is_some_and(|current| current.id == connection)
+            })
+        else {
+            return;
+        };
+        if outcome.is_ok() {
+            state.unserved.remove(&key);
+        } else {
+            // What the worker lacks may be the content: the next offer brings it again.
+            if let Some(identity) = self
+                .plane
+                .admit_of(key.0, key.1)
+                .and_then(|admit| admit.identity)
+            {
+                feed.prepared.remove(&identity.policy_digest);
+            }
+            state.not_served(key);
         }
+        state.answers.insert(
+            key,
+            Answer {
+                connection: Some(connection),
+                outcome,
+            },
+        );
+        self.answered.notify_all();
     }
 
     /// Waits until the worker of the admission `key` serves it, its listeners bound: at once
@@ -989,11 +1077,27 @@ impl EgressFeeds {
         }
     }
 
-    /// Connection `connection` ended: every transfer and export addition waiting on it fails,
+    /// A frame came over connection `connection` of group `group`: its worker is heard.
+    fn heard(&self, connection: u64, group: Uuid) {
+        let state = self.state.lock();
+        if state.is_current(connection, group)
+            && let Some(supervisor) = self.supervisor.get()
+        {
+            supervisor.set_ready(&group, true);
+        }
+    }
+
+    /// Connection `connection` of group `group` ended, and where the group has no newer one its
+    /// worker is not heard: every transfer and export addition waiting on it fails,
     /// every usage ask is answered with nothing, and what its worker said of its admissions is
     /// forgotten.
-    fn ended(&self, connection: u64) {
+    fn ended(&self, connection: u64, group: Uuid) {
         let mut state = self.state.lock();
+        if state.is_current(connection, group)
+            && let Some(supervisor) = self.supervisor.get()
+        {
+            supervisor.set_ready(&group, false);
+        }
         state
             .answers
             .retain(|_, answer| answer.connection != Some(connection));
@@ -1011,43 +1115,140 @@ impl EgressFeeds {
         }
     }
 
-    /// One maintenance pass: a feed for every group the supervisor holds, each one not
-    /// connected dialled again, and the feeds of groups that went dropped. Answers the feeds
-    /// connected by this pass.
+    /// One maintenance pass: what a group that went held is placed again, a feed for every
+    /// group the supervisor holds, each one not connected dialled again, and every admission no
+    /// worker serves offered again as it falls due. Answers the feeds connected by this pass.
     pub fn maintain(self: &Arc<Self>) -> usize {
         let Some(supervisor) = self.supervisor.get() else {
             return 0;
         };
-        let groups: Vec<Uuid> = supervisor
-            .groups()
-            .into_iter()
-            .map(|(group, ..)| group)
-            .collect();
+        self.leave_gone_groups(supervisor);
         let mut connected = 0;
-        for group in &groups {
-            if self.connected(group) {
+        for (group, ..) in supervisor.groups() {
+            if self.connected(&group) {
                 continue;
             }
-            match self.dial(*group) {
+            match self.dial(group) {
                 Ok(()) => connected += 1,
                 Err(error) => {
                     tracing::debug!(%group, %error, "an egress worker's feed is not connected")
                 }
             }
         }
-        let wanted: AHashSet<Uuid> = groups.into_iter().collect();
-        self.state
-            .lock()
-            .feeds
-            .retain(|group, _| wanted.contains(group));
+        self.offer_again(Instant::now());
+        self.observe(supervisor);
         connected
     }
 
+    /// Drops the feeds of the groups the supervisor holds no more. A group goes with admissions
+    /// only once its process is gone for good, so nothing of them is left: a retiring one is
+    /// retired, and a served one is placed in another group.
+    fn leave_gone_groups(&self, supervisor: &EgressSupervisor) {
+        let (moved, retired) = {
+            let mut state = self.state.lock();
+            // Asked under the feeds' lock: nothing is placed in a group this look does not see.
+            let held: AHashSet<Uuid> = supervisor.groups().iter().map(|(id, ..)| *id).collect();
+            state.feeds.retain(|group, _| held.contains(group));
+            state
+                .adopted
+                .retain(|_, placed| held.contains(&placed.group));
+            let gone = |placed: &Placed| !held.contains(&placed.group);
+            let placed = state.placed.iter();
+            let moved: Vec<Key> = placed
+                .filter(|(_, placed)| gone(placed))
+                .map(|(key, _)| *key)
+                .collect();
+            for key in &moved {
+                state.placed.remove(key);
+            }
+            let retiring = state.retiring.iter();
+            let retired: Vec<Key> = retiring
+                .filter(|(_, retiring)| gone(&retiring.placed))
+                .map(|(key, _)| *key)
+                .collect();
+            (moved, retired)
+        };
+        for key in retired {
+            self.confirm(key);
+        }
+        if !moved.is_empty() {
+            tracing::warn!(
+                admissions = moved.len(),
+                "the egress worker groups of these admissions are gone: they are placed in others"
+            );
+        }
+        for (epoch, mark) in moved {
+            if let Some(admit) = self.plane.admit_of(epoch, mark) {
+                self.admit(admit);
+            }
+        }
+    }
+
+    /// Offers every admission no worker serves again that is due at `now`.
+    fn offer_again(&self, now: Instant) {
+        let due: Vec<Key> = {
+            let mut state = self.state.lock();
+            let waiting = state.unserved.iter_mut();
+            waiting
+                .filter(|(_, unserved)| unserved.next <= now)
+                .map(|(key, unserved)| {
+                    unserved.wait = (unserved.wait * 2).min(OFFERED_AGAIN.1);
+                    unserved.next = now + unserved.wait;
+                    *key
+                })
+                .collect()
+        };
+        for (epoch, mark) in due {
+            match self.plane.admit_of(epoch, mark) {
+                Some(admit) => self.admit(admit),
+                None => {
+                    self.state.lock().unserved.remove(&(epoch, mark));
+                }
+            }
+        }
+    }
+
+    /// Records the admissions, the groups and their places in the process's metrics.
+    fn observe(&self, supervisor: &EgressSupervisor) {
+        let (open, retiring, oldest, unserved) = {
+            let state = self.state.lock();
+            (
+                state.placed.len() + state.adopted.len(),
+                state.retiring.len(),
+                state.retiring.values().map(|retiring| retiring.since).min(),
+                state.unserved.len(),
+            )
+        };
+        let census = supervisor.census();
+        NET_METRICS.admissions(open as u64, retiring as u64);
+        NET_METRICS.oldest_retirement(oldest.map(|since| since.elapsed()));
+        NET_METRICS.workers(&WorkerCounts {
+            ready: census.ready as u64,
+            silent: census.silent as u64,
+            draining: census.draining as u64,
+            stopping: census.stopping as u64,
+            used: census.used as u64,
+            free: census.free as u64,
+            unserved: unserved as u64,
+        });
+    }
+
     /// Dials group `group`'s worker and states everything its feed holds: the group's
-    /// admissions and its retiring ones, then each admission again.
+    /// admissions and its retiring ones, then each admission again. Refused while recovery has
+    /// not restated the admissions of a group whose worker did not say what it serves.
     pub fn dial(self: &Arc<Self>, group: Uuid) -> std::io::Result<()> {
+        if self.state.lock().unasked.contains(&group) {
+            return Err(std::io::Error::other(
+                "recovery has not restated what its worker may serve",
+            ));
+        }
         let socket = management_socket(&self.run_dir, &group);
-        let stream = UnixStream::connect(&socket)?;
+        let (stream, peer) = connect(&socket).inspect_err(|_| {
+            if let Some(supervisor) = self.supervisor.get() {
+                supervisor.set_ready(&group, false);
+            }
+        })?;
+        stream.set_read_timeout(Some(SILENT_AFTER))?;
         let reader = stream.try_clone()?;
         let (frames, queued) = mpsc::channel::<Outgoing>();
         let ended = Arc::new(AtomicBool::new(false));
@@ -1078,10 +1279,12 @@ impl EgressFeeds {
         std::thread::Builder::new()
             .name("egress-feed-reader".to_owned())
             .spawn(move || {
-                read_answers(reader, &feeds, id);
+                read_answers(&reader, &feeds, (id, group), peer);
                 reader_ended.store(true, Ordering::Release);
+                // The worker serves one connection at a time: it sees that this one is over.
+                let _ = reader.shutdown(std::net::Shutdown::Both);
                 if let Some(feeds) = feeds.upgrade() {
-                    feeds.ended(id);
+                    feeds.ended(id, group);
                 }
             })?;
         let mut state = self.state.lock();
@@ -1106,31 +1309,91 @@ impl EgressFeeds {
             frames,
             ended: Arc::clone(&ended),
         });
-        let mut out = Vec::new();
         match first {
-            Ok(frame) => out.push(frame),
+            Ok(frame) => Self::queue(feed, vec![frame]),
             Err(error) => {
                 ended.store(true, Ordering::Release);
                 return Err(error);
             }
         }
-        for (epoch, mark) in admissions {
-            if let Some(admit) = self.plane.admit_of(epoch, mark) {
-                out.extend(self.admit_frames(feed, admit));
+        let mut not_sent = Vec::new();
+        for key in admissions {
+            if let Some(admit) = self.plane.admit_of(key.0, key.1)
+                && !self.queue_admit(feed, admit)
+            {
+                not_sent.push(key);
             }
         }
-        Self::queue(feed, out);
+        for key in not_sent {
+            state.not_served(key);
+        }
         Ok(())
     }
 }
 
 /// How long an inspection waits for a worker: one that does not answer gives nothing back.
-const INSPECT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+const INSPECT_WAIT: Duration = Duration::from_secs(2);
 
-/// Asks the worker at `socket` what it serves, on a connection of its own: the one message an
-/// inspection takes, answered with the worker's inventory.
-fn inspect(socket: &Path) -> std::io::Result<wire::Inventory> {
-    let mut stream = UnixStream::connect(socket)?;
+/// Connects to the management socket `socket`. Its directory belongs to the workers' account:
+/// what listens there under another, root apart, is no worker. Answers the process that
+/// listens, where the host names it.
+fn connect(socket: &Path) -> std::io::Result<(UnixStream, Option<i32>)> {
+    use std::os::unix::fs::MetadataExt;
+    let stream = UnixStream::connect(socket)?;
+    let Some((uid, pid)) = peer_of(&stream)? else {
+        return Ok((stream, None));
+    };
+    let owner = match socket.parent() {
+        Some(dir) => std::fs::metadata(dir)?.uid(),
+        None => uid,
+    };
+    if uid != owner && uid != 0 {
+        return Err(std::io::Error::other(format!(
+            "uid {uid} listens at a socket of uid {owner}"
+        )));
+    }
+    Ok((stream, Some(pid)))
+}
+
+/// The account and the process that listen at the other end of `stream`.
+#[cfg(target_os = "linux")]
+fn peer_of(stream: &UnixStream) -> std::io::Result<Option<(u32, i32)>> {
+    let peer = rustix::net::sockopt::socket_peercred(stream)?;
+    Ok(Some((
+        peer.uid.as_raw(),
+        rustix::process::Pid::as_raw(Some(peer.pid)),
+    )))
+}
+
+/// Only Linux names both.
+#[cfg(not(target_os = "linux"))]
+fn peer_of(_stream: &UnixStream) -> std::io::Result<Option<(u32, i32)>> {
+    Ok(None)
+}
+
+/// Whether the process that says `status` of itself is the one that listens at its socket.
+fn is_peer(status: Option<&wire::Status>, peer: Option<i32>) -> bool {
+    match (status, peer) {
+        (Some(status), Some(peer)) => status.pid == peer,
+        (status, None) => status.is_some(),
+        (None, Some(_)) => false,
+    }
+}
+
+/// Whether the worker of `group` under `run_dir` answers an inspection as that group.
+pub fn answers(run_dir: &Path, group: &WorkerGroup) -> bool {
+    inventory_of(run_dir, group)
+        .inspect_err(
+            |error| tracing::info!(group = %group.id, %error, "an egress worker does not answer"),
+        )
+        .is_ok()
+}
+
+/// Asks the worker of `group` what it serves, on a connection of its own: the one message an
+/// inspection takes, answered with the worker's inventory. One that answers as another group,
+/// version or process is not the group's worker.
+fn inventory_of(run_dir: &Path, group: &WorkerGroup) -> std::io::Result<wire::Inventory> {
+    let (mut stream, peer) = connect(&management_socket(run_dir, &group.id))?;
     stream.set_read_timeout(Some(INSPECT_WAIT))?;
     stream.set_write_timeout(Some(INSPECT_WAIT))?;
     let ask = wire::to_net::Message::Inspect(wire::Inspect {});
@@ -1144,17 +1407,32 @@ fn inspect(socket: &Path) -> std::io::Result<wire::Inventory> {
     stream.read_exact(&mut body)?;
     let answer = wire::FromNet::decode(body.as_slice())
         .map_err(|error| std::io::Error::other(error.to_string()))?;
-    match answer.message {
-        Some(wire::from_net::Message::Inventory(inventory)) => Ok(inventory),
+    let inventory = match answer.message {
+        Some(wire::from_net::Message::Inventory(inventory)) => inventory,
         Some(wire::from_net::Message::Refused(refused)) => {
-            Err(std::io::Error::other(refused.reason))
+            return Err(std::io::Error::other(refused.reason));
         }
-        _ => Err(std::io::Error::other("the worker answered no inventory")),
+        _ => return Err(std::io::Error::other("the worker answered no inventory")),
+    };
+    let named = inventory.worker.as_ref().is_some_and(|worker| {
+        worker.id.as_slice() == group.id.as_bytes().as_slice() && worker.version == group.version
+    });
+    if !named || !is_peer(inventory.status.as_ref(), peer) {
+        return Err(std::io::Error::other(
+            "it answers as another group, version or process",
+        ));
     }
+    Ok(inventory)
 }
 
-/// Reads a worker's answers until its connection ends.
-fn read_answers(mut reader: UnixStream, feeds: &std::sync::Weak<EgressFeeds>, connection: u64) {
+/// Reads the answers of the worker of a group over one connection, until it ends or says nothing
+/// for [`SILENT_AFTER`]. `peer` is the process that listens at the worker's socket.
+fn read_answers(
+    mut reader: &UnixStream,
+    feeds: &std::sync::Weak<EgressFeeds>,
+    (connection, group): (u64, Uuid),
+    peer: Option<i32>,
+) {
     loop {
         let mut header = [0u8; FRAME_HEADER_BYTES];
         if reader.read_exact(&mut header).is_err() {
@@ -1173,20 +1451,32 @@ fn read_answers(mut reader: UnixStream, feeds: &std::sync::Weak<EgressFeeds>, co
         let Some(feeds) = feeds.upgrade() else {
             return;
         };
+        if !matches!(message.message, Some(wire::from_net::Message::Refused(_))) {
+            feeds.heard(connection, group);
+        }
         match message.message {
+            Some(wire::from_net::Message::Beat(beat)) => {
+                if !is_peer(beat.status.as_ref(), peer) {
+                    tracing::warn!(%group, "an egress worker beats as another process");
+                    return;
+                }
+            }
             Some(wire::from_net::Message::Retired(retired)) => {
+                NET_METRICS.answer(AdmissionOutcome::Retired);
                 if let Some(key) = retired.key.as_ref().and_then(key_of) {
                     feeds.confirm(key);
                 }
             }
             Some(wire::from_net::Message::AdmitRefused(refused)) => {
                 let mark = refused.key.as_ref().map(|key| key.mark);
-                tracing::warn!(?mark, reason = %refused.reason, "an egress worker refused an admission");
+                NET_METRICS.answer(AdmissionOutcome::Refused);
+                tracing::warn!(?mark, reason = %refused.reason, "an egress worker refused an admission: it is offered again");
                 if let Some(key) = refused.key.as_ref().and_then(key_of) {
                     feeds.admission_answered(connection, key, Err(refused.reason));
                 }
             }
             Some(wire::from_net::Message::Admitted(admitted)) => {
+                NET_METRICS.answer(AdmissionOutcome::Admitted);
                 let mark = admitted.key.as_ref().map(|key| key.mark);
                 tracing::debug!(?mark, "an egress worker serves an admission");
                 if let Some(key) = admitted.key.as_ref().and_then(key_of) {

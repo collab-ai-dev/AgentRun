@@ -120,14 +120,14 @@ filesystem. Prepare the VMM drivers and CPU templates.
 16. Build the ticket signer (standalone only) and the tenant state.
 
 17. Wait for the first egress worker group (native networking only). Right after the store opens, a
-blocking thread takes the recorded groups back, retains the installed executable and offers it as the
-candidate version ([node/network/egress-workers.md](network/egress-workers.md#groups-and-versions)).
-Where no group taken back has a place, it starts one group of the candidate, which makes the candidate
+blocking thread takes the groups recorded in this boot of the host back, asks each one's worker, starts those whose
+process is gone again, retains the installed executable and offers it as the candidate version ([node/network/egress-workers.md](network/egress-workers.md#groups-and-versions)).
+Where no group taken back is ready with a place, it starts one group of the candidate, which makes the candidate
 active. The thread runs beside steps 8 to 16. This step waits for it, then attaches the supervisor to
 the native network and dials the group's feed, so no networked create is admitted before a group has a
 place. A start whose first group does not start, or that has no executable to retain and no group taken
-back, is refused, and the service manager starts the node again. A node that holds networked
-sandboxes took their groups back, so it neither waits nor refuses here. The other spare groups are
+back, is refused, and the service manager starts the node again. A node whose groups
+answer neither waits nor refuses here. The other spare groups are
 prepared in the background (step 27).
 
 18. Bind the control listener and send `READY=1`.
@@ -151,7 +151,8 @@ restore that declares a device mount is refused, retryable.
 creates, the template distribution owner, the toolkit push owner, the placement actor and the
 fact listener.
 
-27. Start the background loops, among them the preparation of the egress worker groups' spares.
+27. Start the background loops, among them the two of the egress worker groups: one prepares spares, the other
+stops what went and ends a worker's silence.
 
 28. On stop: wait for the background lane, write the exit snapshot of the metrics, close the fact
 listener and the network probes.

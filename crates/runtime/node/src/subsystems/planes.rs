@@ -30,6 +30,9 @@ pub struct EgressAdmission {
     pub exports: Option<Vec<ExportTableEntry>>,
     /// What the guest's flows are held to where the sandbox has limits of its own.
     pub flows: Option<agentrun_domain::FlowLimits>,
+    /// The egress worker group its execution was placed in, as the node recorded it: a restart
+    /// finds the group whether its worker answers then or not.
+    pub group: Option<agentrun_identity::Uuid>,
 }
 
 /// The tree of the export server an entry is listed in.
@@ -259,11 +262,15 @@ pub trait NetworkPlane: Send + Sync {
         Ok(())
     }
 
-    /// Places the admission's execution in a prepared egress worker group before anything
-    /// records it open, in memory alone. The refusal says why no prepared place is left: the
-    /// start is refused as retryable, and nothing was opened.
-    fn assign(&self, _admission: &EgressAdmission) -> Result<(), String> {
-        Ok(())
+    /// Places the admission's execution in a ready egress worker group before anything records
+    /// it open, in memory alone, and answers the group; none on a plane that has no workers.
+    /// The refusal says why no place is left: the start is refused as retryable, and nothing
+    /// was opened.
+    fn assign(
+        &self,
+        _admission: &EgressAdmission,
+    ) -> Result<Option<agentrun_identity::Uuid>, String> {
+        Ok(None)
     }
 
     /// Gives back the place [`NetworkPlane::assign`] took for an admission that was not

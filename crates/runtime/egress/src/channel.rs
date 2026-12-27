@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use std::io::{self, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
+use std::time::Duration;
 
 use agentrun_node_channel::net::session::{Delivery, ServedAdmissions, ServerSession};
 use agentrun_node_channel::net::v1 as wire;
@@ -156,7 +157,12 @@ async fn write_envelope(stream: &mut UnixStream, envelope: &wire::FromNet) -> Re
     })
 }
 
-/// Serves one management connection: checks its peer, then applies each message and answers.
+/// How often a worker says that it serves its management connection. It is said by the loop that
+/// applies the messages, so a worker that is stuck in one is not heard.
+pub const BEAT_EVERY: Duration = Duration::from_secs(1);
+
+/// Serves one management connection: checks its peer, then applies each message and answers. From
+/// its first state on it beats, at once and then every [`BEAT_EVERY`].
 pub async fn serve_management<B: Binder>(
     mut stream: UnixStream,
     worker: &mut Worker<B>,
@@ -185,8 +191,29 @@ pub async fn serve_management<B: Binder>(
     let mut session = ServerSession::new();
     // The worker keeps the admissions it serves and answers a state from them itself.
     let served = ServedAdmissions::new();
+    let mut beats: Option<tokio::time::Interval> = None;
     loop {
-        let applied = match reader.read(&stream, &mut session, &served).await? {
+        let due = async {
+            match beats.as_mut() {
+                Some(beats) => {
+                    beats.tick().await;
+                }
+                None => std::future::pending().await,
+            }
+        };
+        // A read gives its turn away only while it waits for bytes: nothing it took is lost.
+        let read = tokio::select! {
+            read = reader.read(&stream, &mut session, &served) => read?,
+            () = due => {
+                let beat = wire::from_net::Message::Beat(wire::Beat {
+                    status: Some(worker.status()),
+                    activity: Vec::new(),
+                });
+                write_message(&mut stream, beat).await?;
+                continue;
+            }
+        };
+        let applied = match read {
             Delivery::Inspect => {
                 let inspect = wire::to_net::Message::Inspect(wire::Inspect {});
                 for answer in worker.apply(inspect, None, now_ms()) {
@@ -195,6 +222,11 @@ pub async fn serve_management<B: Binder>(
                 return Ok(());
             }
             Delivery::State { state, .. } => {
+                beats.get_or_insert_with(|| {
+                    let mut beats = tokio::time::interval(BEAT_EVERY);
+                    beats.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    beats
+                });
                 worker.apply(wire::to_net::Message::State(state), None, now_ms())
             }
             Delivery::Immediate(message) => worker.apply(*message, None, now_ms()),
