@@ -369,7 +369,9 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// Steps 15 and 17 beyond the handover: the run's egress admitted under its network (withheld
     /// for stock that does not run under its own, which is bound to its policy all the same),
-    /// then the guest's live mounts.
+    /// then the guest's live mounts, and last what the start runs: the environment, the hooks
+    /// and the application, of the template's start or of the boot record that came with a
+    /// checkpoint's disks.
     #[allow(clippy::result_large_err)]
     fn bind_start(
         &self,
@@ -553,10 +555,14 @@ impl<D: Driver + 'static> Engine<D> {
                 mounts_took.saturating_add(mounts_at.elapsed()),
             );
         }
+        // The boot record of a guest that booted over a checkpoint's disks. That guest holds
+        // nothing of its run yet, as one that booted its template.
+        let brought = admitted.boot.lock().clone();
         // A restore that replaces its application does so under the start's environment, which
-        // the replacement delivers.
+        // the replacement delivers. A boot over disks launches it once, under that environment.
         let replaces = options.restart_application
-            && admitted.entry.record.start.kind == agentrun_node_store::StartKind::Restore;
+            && admitted.entry.record.start.kind == agentrun_node_store::StartKind::Restore
+            && brought.is_none();
         // A boot of a template whose start runs a command launches it once the environment is
         // delivered; the start's own environment is every sandbox's defaults beneath the
         // create's, stock's included.
@@ -573,10 +579,13 @@ impl<D: Driver + 'static> Engine<D> {
                 })
             })
             .flatten();
-        let mut environment = start
-            .as_ref()
-            .map(crate::entry::register::start_environment)
-            .unwrap_or_default();
+        let mut environment = match &brought {
+            Some(brought) => brought.environment.clone().unwrap_or_default(),
+            None => start
+                .as_ref()
+                .map(crate::entry::register::start_environment)
+                .unwrap_or_default(),
+        };
         // Stock carries no tenant's environment or guard: its take delivers them. It runs under
         // its start's own map, which its application is launched with; the version stays the
         // guest's, so the row of stock records none and a take's delivery leaves none stale.
@@ -618,10 +627,10 @@ impl<D: Driver + 'static> Engine<D> {
             // restored guest holds the map of its checkpoint, a startup checkpoint's that of the
             // template's start: it stays beneath the create's, as a boot delivers the two.
             let mode = match admitted.entry.record.start.kind {
-                agentrun_node_store::StartKind::Boot => crate::subsystems::EnvironmentMode::Replace,
-                agentrun_node_store::StartKind::Restore => {
+                agentrun_node_store::StartKind::Restore if brought.is_none() => {
                     crate::subsystems::EnvironmentMode::Merge
                 }
+                _ => crate::subsystems::EnvironmentMode::Replace,
             };
             match crate::entry::environment::deliver_start(
                 core,
@@ -666,26 +675,26 @@ impl<D: Driver + 'static> Engine<D> {
                 }
             }
         }
-        let application = match start
-            .as_ref()
-            .map(crate::entry::register::application_of)
-            .transpose()
-        {
-            Ok(application) => application.flatten(),
-            Err(error) => return Err(self.end_failed(admitted, live, error)),
-        };
-        let hooks = match start
-            .as_ref()
-            .map(crate::entry::register::hooks_of)
-            .transpose()
-        {
-            Ok(hooks) => hooks.flatten(),
-            Err(error) => return Err(self.end_failed(admitted, live, error)),
+        let (application, hooks) = match &brought {
+            Some(brought) => (brought.application.clone(), brought.hooks.clone()),
+            None => {
+                let declared = start
+                    .as_ref()
+                    .map(|start| {
+                        let application = crate::entry::register::application_of(start)?;
+                        Ok((application, crate::entry::register::hooks_of(start)?))
+                    })
+                    .transpose();
+                match declared {
+                    Ok(declared) => declared.unwrap_or_default(),
+                    Err(error) => return Err(self.end_failed(admitted, live, error)),
+                }
+            }
         };
         // The boot record: the guest's whole map where the start knows it (a boot's, stock's
         // included, or what a restore answered once it took the create's), and the application a boot over
         // the disks launches. Restored stock's map is its checkpoint's, which no start knows.
-        // A cold boot of an archive of the disks alone brought its own.
+        // A boot over a checkpoint's disks brought its own.
         let boots = admitted.entry.record.start.kind == agentrun_node_store::StartKind::Boot;
         let known = boots || (warm.is_none() && !environment.is_empty());
         let mut boot = admitted.boot.lock();
@@ -703,7 +712,7 @@ impl<D: Driver + 'static> Engine<D> {
             }
         }
         drop(boot);
-        // A boot hands the template's hooks over before its start.
+        // A boot hands the hooks over before its start.
         if let Some(hooks) = hooks {
             let Some(target) = target_of(core, &admitted.entry, &live) else {
                 return Err(self.end_failed(
@@ -744,8 +753,9 @@ impl<D: Driver + 'static> Engine<D> {
         let restored = start.kind == agentrun_node_store::StartKind::Restore;
         let defaults = if environment.is_empty() && restored {
             // Its daemon holds that map already where the checkpoint says so, and this start told
-            // the guest nothing.
-            let untouched = warm.is_some() || (options.early_kill.is_none() && !replaces);
+            // the guest nothing. A guest that booted over disks has none.
+            let untouched = brought.is_none()
+                && (warm.is_some() || (options.early_kill.is_none() && !replaces));
             let checkpoint = start.checkpoint.filter(|_| untouched && run.is_some());
             crate::envd::Defaults::Held {
                 complete: checkpoint
@@ -1272,6 +1282,18 @@ impl<D: Driver + 'static> Engine<D> {
             _ => options,
         };
         let directory = std::path::PathBuf::from(&checkpoint.directory);
+        // A checkpoint of the disks alone is booted, not restored, and the boot launches the
+        // application its boot record holds: a restart asked of one that holds none is refused
+        // before anything is written.
+        let disks = crate::entry::disk_pause::DiskCheckpoint::read(&directory);
+        if options.restart_application
+            && let Some(disks) = &disks
+            && (disks.boot.as_ref()).is_none_or(|boot| boot.application.is_none())
+        {
+            return Err(EngineError::invalid(
+                "a cold boot restarts no application: its template declares no start",
+            ));
+        }
         // A published closure the remote process serves is the chain its record names. A
         // checkpoint captured over such a closure carries the record too, but its memory is its
         // own: its chain is not the closure's.
@@ -1540,25 +1562,22 @@ impl<D: Driver + 'static> Engine<D> {
             limits: Some(request.limits),
             part: template_part,
         };
-        // A checkpoint of the disks alone is booted, not restored: its boot record comes with it.
-        let restored = match crate::entry::disk_pause::DiskCheckpoint::read(&directory) {
+        let restored = match &disks {
             Some(disks) => {
                 let boot = crate::entry::disk_pause::ColdBoot {
                     row: entry,
                     operation,
-                    checkpoint: &disks,
+                    checkpoint: disks,
                     directory: &directory,
                     execution,
                     deadline: attempt.deadline(),
-                    brings_daemon: false,
                 };
-                // The start binds the guest's mounts and network after this.
-                let booted =
-                    crate::entry::disk_pause::cold_boot_vm(core, &boot, guard, &|_, _| Ok(()));
+                // The start binds the guest's network and mounts after this, then applies the
+                // boot record that came with the disks.
+                let booted = crate::entry::disk_pause::boot_disks(core, &boot, guard);
                 timeline.lap(PhaseLabel::Boot);
                 booted.map(|booted| {
-                    *admitted.environment.lock() = booted.environment;
-                    *admitted.boot.lock() = Some(disks.boot.clone().unwrap_or_default());
+                    *admitted.boot.lock() = Some(booted.record);
                     booted.live
                 })
             }

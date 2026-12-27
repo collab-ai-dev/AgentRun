@@ -8,10 +8,14 @@ use std::time::{Duration, Instant};
 
 use super::{DiscardOutcome, FenceOutcome, RestoreStatus};
 use crate::subsystems::TemplateHooks;
-use crate::testing::{FakeNode, TEMPLATE, live_mount, live_mounts, mounted, mutation, sandbox};
+use crate::testing::{
+    FakeNode, TEMPLATE, live_mount, live_mounts, mounted, mutation, networked, sandbox,
+};
 use crate::{
     ArchivedLease, Clock, EngineError, KillOutcome, PauseRequest, StartOptions, StartSource,
 };
+
+const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
 
 /// A sandbox of the node archived: its row ended, its checkpoint a kept copy.
 fn archived(node: &FakeNode) -> (agentrun_identity::SandboxId, agentrun_identity::ArtifactId) {
@@ -21,13 +25,22 @@ fn archived(node: &FakeNode) -> (agentrun_identity::SandboxId, agentrun_identity
 
 /// Archives the running sandbox `id`: its row ends with its checkpoint a kept copy.
 fn archive(node: &FakeNode, id: agentrun_identity::SandboxId) -> agentrun_identity::ArtifactId {
+    archive_of(node, id, false)
+}
+
+/// [`archive`], of the sandbox's disks alone where `filesystem_only`.
+fn archive_of(
+    node: &FakeNode,
+    id: agentrun_identity::SandboxId,
+    filesystem_only: bool,
+) -> agentrun_identity::ArtifactId {
     let paused = node
         .engine()
         .pause(
             id,
             PauseRequest {
                 mutation: mutation(),
-                filesystem_only: false,
+                filesystem_only,
                 drop_page_cache: false,
                 hook_timeout_ms: None,
                 archived: true,
@@ -133,6 +146,170 @@ fn an_archived_sandbox_is_restored_with_the_live_mounts_its_row_stated() {
         crate::row_live_mounts(restored.sandbox.entry()),
         Some(stated)
     );
+}
+
+/// A start that runs a server, ready at its first probe.
+fn server() -> serde_json::Value {
+    serde_json::json!({
+        "argv": ["server"],
+        "readiness": {
+            "probe": {"kind": "exec", "argv": ["/bin/true"]},
+            "period_ms": 100,
+            "timeout_secs": 5,
+        },
+    })
+}
+
+fn variables(entries: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+    let owned = |(name, value): &(&str, &str)| ((*name).to_owned(), (*value).to_owned());
+    entries.iter().map(owned).collect()
+}
+
+/// A toolkit mount whose image the node's fake origin holds.
+fn toolkits(node: &FakeNode) -> crate::entry::toolkits::ToolkitStart {
+    use sha2::Digest as _;
+    let image = b"a toolkit image";
+    let digest = format!("sha256:{:x}", sha2::Sha256::digest(image));
+    let file = node.dir.path().join("origin-toolkit");
+    std::fs::write(&file, image).unwrap();
+    node.remote.objects.lock().insert(digest.clone(), file);
+    crate::entry::toolkits::ToolkitStart {
+        mounts: vec![crate::entry::toolkits::ToolkitMount {
+            toolkit: "tk-tools".to_owned(),
+            digest,
+            size_bytes: image.len() as u64,
+            copy: None,
+            path: "/opt/tools".to_owned(),
+            mode: crate::entry::toolkits::ToolkitMode::Ro,
+            index: 0,
+        }],
+        export_path: None,
+        exports: Vec::new(),
+    }
+}
+
+/// A sandbox of a server with a live mount, a toolkit mount and an environment, archived by its
+/// disks alone; its live mounts, which a restore of it states again.
+fn archived_disks(
+    node: &FakeNode,
+) -> (
+    agentrun_identity::SandboxId,
+    agentrun_identity::ArtifactId,
+    crate::StartOptions,
+) {
+    let id = sandbox();
+    let options = StartOptions {
+        network: networked(DIGEST).network,
+        toolkits: toolkits(node),
+        start: Some(server()),
+        environment: variables(&[("KEPT", "1"), ("CHANGED", "1")]),
+        ..mounted(vec![live_mount("data", "/data", "vol-a")])
+    };
+    node.engine()
+        .create_with_options(node.boot_request(id), options.clone())
+        .unwrap();
+    let artifact = archive_of(node, id, true);
+    let mut script = node.guest.script.lock();
+    script.mounted.clear();
+    script.toolkits.clear();
+    script.launched.clear();
+    script.launch_environments.clear();
+    script.mounted_at_launch.clear();
+    script.toolkits_at_launch.clear();
+    drop(script);
+    let stated = StartOptions {
+        network: options.network,
+        mounts: options.mounts,
+        environment: variables(&[("CHANGED", "2"), ("ADDED", "2")]),
+        ..StartOptions::default()
+    };
+    (id, artifact, stated)
+}
+
+/// A create over a checkpoint of the disks alone boots its guest, which holds no mount and no
+/// environment: the application starts once, last, and finds its volumes, its toolkits and the
+/// start's own variables over those it was paused under. A restart asked of it is that launch.
+#[test]
+fn a_restore_of_the_disks_alone_launches_the_application_after_its_mounts_and_environment() {
+    for restart_application in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let node = FakeNode::local_with_mounts(live_mounts(dir.path(), 4) as _);
+        let (id, artifact, stated) = archived_disks(&node);
+        let restored = node
+            .engine()
+            .restore_archived(
+                restore_request(&node, id, artifact),
+                lease(&node, 1),
+                None,
+                StartOptions {
+                    restart_application,
+                    ..stated
+                },
+            )
+            .unwrap();
+        assert_eq!(restored.sandbox.state(), NodeState::Running);
+        let expected = variables(&[("KEPT", "1"), ("CHANGED", "2"), ("ADDED", "2")]);
+        let script = node.guest.script.lock();
+        assert_eq!(script.launched, vec![(id, vec!["server".to_owned()])]);
+        assert_eq!(script.mounted_at_launch, vec![(id, 1)]);
+        assert_eq!(script.toolkits_at_launch, vec![(id, 1)]);
+        assert_eq!(script.launch_environments, vec![(id, expected.clone())]);
+        drop(script);
+        // The next boot over its disks starts from the same.
+        let boot = crate::entry::disk_pause::BootRecord::of(&restored.sandbox.entry().record)
+            .unwrap()
+            .unwrap();
+        assert_eq!(boot.environment, Some(expected));
+        assert_eq!(boot.application.unwrap().command.argv, vec!["server"]);
+    }
+}
+
+/// A guest that cannot have its volume launches nothing, and the sandbox stays archived: the
+/// restore of the next tenancy runs it.
+#[test]
+fn a_restore_of_the_disks_alone_whose_guest_cannot_mount_launches_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = FakeNode::local_with_mounts(live_mounts(dir.path(), 4) as _);
+    let (id, artifact, stated) = archived_disks(&node);
+    node.guest.script.lock().fail_mounts.insert(id, 1);
+    let request = restore_request(&node, id, artifact);
+    node.engine()
+        .restore_archived(request, lease(&node, 1), None, stated.clone())
+        .unwrap_err();
+    assert!(node.guest.script.lock().launched.is_empty());
+    assert!(node.host.live_of(id).is_empty());
+
+    let request = restore_request(&node, id, artifact);
+    let restored = node
+        .engine()
+        .restore_archived(request, lease(&node, 2), None, stated)
+        .unwrap();
+    assert_eq!(restored.sandbox.state(), NodeState::Running);
+    assert_eq!(node.guest.script.lock().launched.len(), 1);
+}
+
+/// A restart is asked of an application: a checkpoint of the disks alone whose template declared
+/// none refuses it before anything is written.
+#[test]
+fn a_restore_of_the_disks_alone_with_no_application_refuses_a_restart() {
+    let node = FakeNode::local();
+    let id = node.create();
+    let artifact = archive_of(&node, id, true);
+    let options = StartOptions {
+        restart_application: true,
+        ..StartOptions::default()
+    };
+    let creates = node.host.calls().len();
+    let request = restore_request(&node, id, artifact);
+    let error = node
+        .engine()
+        .restore_archived(request, lease(&node, 1), None, options)
+        .unwrap_err();
+    assert!(
+        matches!(error, EngineError::InvalidRequest { .. }),
+        "{error:?}"
+    );
+    assert_eq!(node.host.calls().len(), creates);
 }
 
 /// A restore is sent to a node that has the template's memory decoded: the checkpoint has to say

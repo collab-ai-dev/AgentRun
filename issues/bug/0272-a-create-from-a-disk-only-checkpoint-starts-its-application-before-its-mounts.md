@@ -3,9 +3,11 @@ id: 272
 title: "A create from a disk-only checkpoint starts its application before its mounts"
 type: bug
 labels: [type/bug, area/node, priority/p2]
-status: open
+status: closed
 opened: 2026-12-27
 milestone: none
+closed: 2026-12-27
+resolution: "fixed: a create over a checkpoint of the disks alone applies its boot record after the mounts, and launches the application once, last"
 ---
 
 ## Summary
@@ -18,8 +20,8 @@ Every boot over a checkpoint's disks launches the application last, once the gue
 
 ## Acceptance criteria
 
-- [ ] A create from a checkpoint of the disks alone, with a live mount and a toolkit mount, launches its application after both are mounted.
-- [ ] A create whose guest cannot mount launches no application.
+- [x] A create from a checkpoint of the disks alone, with a live mount and a toolkit mount, launches its application after both are mounted.
+- [x] A create whose guest cannot mount launches no application.
 
 ## References
 
