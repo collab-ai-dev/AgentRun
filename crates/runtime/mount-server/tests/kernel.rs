@@ -6,8 +6,8 @@
 //! files, directories, renames, removes, truncates and a large file go through it to a fake S3
 //! store; a second server of the same store, as after a pause, serves them back.
 //!
-//! Needs Linux, root (`mount`) and `mount.nfs` (nfs-common). Skipped, saying why, where one is
-//! missing.
+//! Needs Linux with an NFSv3 client in its kernel, and root. The options name everything that the
+//! kernel needs, so no `mount.nfs` is asked for. Skipped, saying why, where the user is not root.
 
 mod support;
 
@@ -72,10 +72,6 @@ fn the_kernel_client_writes_through_a_session_to_the_store_and_reads_it_back() {
         eprintln!("skipped: mounting needs root");
         return;
     }
-    if !Path::new("/sbin/mount.nfs").exists() && !Path::new("/usr/sbin/mount.nfs").exists() {
-        eprintln!("skipped: mount.nfs is not installed");
-        return;
-    }
     let s3 = FakeS3::start("volume", "AKKERNEL");
     s3.put("team/seed/hello.txt", b"from the store\n");
     let work = tempfile::tempdir().unwrap();
@@ -115,7 +111,7 @@ fn the_kernel_client_writes_through_a_session_to_the_store_and_reads_it_back() {
         .start(start("prov-writer", false), Duration::from_secs(10))
         .unwrap();
     ok(&format!(
-        "mount -t nfs -o {} 127.0.0.1:/ {mnt}",
+        "mount -i -t nfs -o {} 127.0.0.1:/ {mnt}",
         mount_options(port, false, false)
     ));
     let unmount = scopeguard(&mnt);
@@ -140,6 +136,26 @@ fn the_kernel_client_writes_through_a_session_to_the_store_and_reads_it_back() {
     ok(&format!("mkdir {mnt}/empty"));
     ok(&format!("chmod 0700 {mnt}/work/a.txt"));
     assert_eq!(ok(&format!("stat -c %a {mnt}/work/a.txt")), "700");
+    // A log that is rotated while it is written, and a file that is removed while it is open.
+    ok(&format!(
+        "cd {mnt} && exec 3>>log && echo one >&3 && mv log log.1 && echo two > log && echo three >&3"
+    ));
+    assert_eq!(
+        ok(&format!(
+            "cd {mnt} && echo kept > open && exec 4<open && rm open && cat <&4"
+        )),
+        "kept"
+    );
+    // More entries than one page of a listing holds, removed as they are listed.
+    ok(&format!(
+        "mkdir {mnt}/many && cd {mnt}/many && for i in $(seq 700); do : > a-file-with-a-longer-name-$i; done"
+    ));
+    assert_eq!(ok(&format!("ls {mnt}/many | wc -l")), "700");
+    ok(&format!("rm -r {mnt}/many"));
+    // A program that has a directory listed sees a change by the directory's times.
+    ok(&format!(
+        "cd {mnt} && mkdir times && a=$(stat -c %Y.%y times) && : > times/x && b=$(stat -c %Y.%y times) && [ \"$a\" != \"$b\" ] && rm -r times"
+    ));
     // What the store cannot keep is refused.
     assert!(!sh(&format!("ln -s a.txt {mnt}/work/link")).0);
     assert!(!sh(&format!("ln {mnt}/work/a.txt {mnt}/work/hard")).0);
@@ -150,7 +166,7 @@ fn the_kernel_client_writes_through_a_session_to_the_store_and_reads_it_back() {
     let listing = ok(&format!("cd {mnt} && find . | sort"));
     assert_eq!(
         listing,
-        ". ./empty ./moved ./moved/hello.txt ./t.txt ./work ./work/a.txt ./work/deep ./work/deep/big.bin"
+        ". ./empty ./log ./log.1 ./moved ./moved/hello.txt ./t.txt ./work ./work/a.txt ./work/deep ./work/deep/big.bin"
             .replace(' ', "\n")
     );
     drop(unmount);
@@ -174,6 +190,10 @@ fn the_kernel_client_writes_through_a_session_to_the_store_and_reads_it_back() {
     assert!(s3.get("team/seed/hello.txt").is_none());
     assert!(s3.get("team/work/gone.txt").is_none());
     assert_eq!(s3.get("team/empty/").unwrap(), b"");
+    assert_eq!(s3.get("team/log").unwrap(), b"two\n");
+    assert_eq!(s3.get("team/log.1").unwrap(), b"one\nthree\n");
+    let left = s3.keys();
+    assert_eq!(left.len(), 7, "{left:?}");
     assert_eq!(s3.get("team/work/deep/big.bin").unwrap().len(), 12 << 20);
 
     // A cached, read-only mount of a fresh server: the files come back from the store.
@@ -182,7 +202,7 @@ fn the_kernel_client_writes_through_a_session_to_the_store_and_reads_it_back() {
         .unwrap();
     assert!(!adopted);
     ok(&format!(
-        "mount -t nfs -o {} 127.0.0.1:/ {mnt}",
+        "mount -i -t nfs -o {} 127.0.0.1:/ {mnt}",
         mount_options(port, true, true)
     ));
     let unmount = scopeguard(&mnt);
