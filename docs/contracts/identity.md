@@ -89,6 +89,7 @@ hint, and a derivation from a v8 source carries none.
 | Offer | UUID text | A random UUIDv7 the node mints for each ready offer ([contracts/placement.md](placement.md#messages)) | UUID text | One node | The offer's TTL |
 | Condemnation | u64 | The control store assigns one more than the largest of the origin's condemnations, in the transaction that writes it | u64 > 0 | One origin | Until purged |
 | Archive attempt | UUID text | A random UUIDv7 the node mints when an archive attempt starts and at each retry, journaled in the archive row with its `commit_not_after` before the publication ([Operations](#operations)) | UUID text, version 7 | Global | Until the control store drops the settled attempt |
+| Disk version | `dv1-{sandbox}-{uuid}`: 84 characters | A random UUIDv7 that the node mints for each take attempt, journaled in the take's row before the cut. Never derived from the idempotency key: a repeat is found by that row and by the record's digest | As stated; the sandbox ID must parse, the UUID is the 32 lower-case hexadecimal digits, and nothing stands before or after | Global | Until the version is dropped, expires, or its sandbox ends; a durable version until its own end |
 | Attempt | The sandbox ID of the attempt | `attempt_id` below | Sandbox ID | Global | The attempt |
 | Semantic digest | `sha256:` + 64 hexadecimal digits | See [Canonical request digest](#canonical-request-digest) | As stated | One operation | The operation's record |
 | Template name | `{tenant}/{name}`, the routes' `{owner}/{name}` with `owner` the tenant ID; `name` is 1 to 128 characters of `[a-z0-9._-]`, first character alphanumeric | The tenant | As stated | The cell | Until deleted |
@@ -186,6 +187,7 @@ of a read answers as an absence, so an ID reveals nothing of another tenant.
 | Artifact | `{uuid}` |
 |---|---|
 | A recovery checkpoint of sandbox `s` at tenancy `t`, taken by pause operation `p` (an archived pause's operation, a node's own pause's, a handoff's pause of its source, or a replica round's: each as [Operations](#operations) derives it) | `v8(H("agentrun-archive-artifact", s as text, t as u64, p))`. The node that publishes it and the API server that commits it derive the same ID; no node mints one. |
+| The durable artifact of disk version `v` | `v8(H("agentrun-disk-version-artifact", v's sandbox as text, v's UUID))`, in the tenant's private space. Derived from the parsed ID, never from its text. The node that uploads it and the API server that commits it derive the same ID. |
 | An artifact an operation makes on a managed cell (a fork source or snapshot, a startup checkpoint, a published template version and its startup checkpoint, a toolkit) | `v8(H("agentrun-operation-artifact", operation, purpose))`; `purpose` is the ASCII text `fork-source`, `startup-checkpoint`, `template-publish`, `template-publish-startup` or `toolkit`. The API server derives it when it accepts the operation, so a retry of the operation names the same artifact |
 | Any other artifact on a managed cell | A random UUIDv7 that the API server mints |
 | Any other artifact on a standalone node | A random UUIDv7 that the node mints |
@@ -251,5 +253,7 @@ the key with another digest answers `idempotency_conflict` ([contracts/errors.md
 |---|---|
 | `vectors/identity/sandbox-id.valid.json` | Parsing of valid sandbox IDs into parts and the 128-bit value |
 | `vectors/identity/sandbox-id.invalid.json` | Refusals: length, format, character, case, range |
-| `vectors/identity/derived.valid.json` | `attempt_id`, fork child ID (managed and standalone), build recorder ID, mutation operation (a migration's included), resume attempt and execution, handoff pause, archive artifact ID, an operation-made artifact's UUID for each purpose, traffic resume, own pause, replica round, warm refill |
+| `vectors/identity/derived.valid.json` | `attempt_id`, fork child ID (managed and standalone), build recorder ID, mutation operation (a migration's included), resume attempt and execution, handoff pause, archive artifact ID, a disk version's durable artifact ID, an operation-made artifact's UUID for each purpose, traffic resume, own pause, replica round, warm refill |
+| `vectors/identity/disk-version-id.valid.json` | Parsing of valid disk version IDs into sandbox, tenant, node tag and UUID |
+| `vectors/identity/disk-version-id.invalid.json` | Refusals: length, format, character, case, text after the UUID, a hyphenated UUID, a sandbox ID alone |
 | `vectors/identity/request-digest.valid.json` | Canonical request digests, with a field order that differs from the canonical order |

@@ -101,6 +101,18 @@ impl ArtifactId {
         ArtifactId::new(false, sandbox.tenant(), v8(&d))
     }
 
+    /// The artifact of a durable disk version `version`:
+    /// `v8(H("agentrun-disk-version-artifact", version))`, in the tenant's private space. The
+    /// node that uploads it and the API server that commits it derive the same ID, from the
+    /// parsed ID and never from its text.
+    pub fn disk_version(version: crate::disk_version::DiskVersionId) -> Self {
+        let d = SharedHash::new("agentrun-disk-version-artifact")
+            .text(&version.sandbox().to_string())
+            .uuid(version.uuid())
+            .finish();
+        ArtifactId::new(false, version.tenant(), v8(&d))
+    }
+
     /// An artifact an operation makes on a managed cell:
     /// `v8(H("agentrun-operation-artifact", operation, purpose))`. A retry of the operation
     /// names the same artifact.
