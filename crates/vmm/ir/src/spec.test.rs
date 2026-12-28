@@ -124,6 +124,7 @@ fn sizes_are_whole_blocks_and_the_tools_drive_whole_2_mib() {
         size_bytes: 0,
         read_only: false,
         scratch: true,
+        keeps_versions: false,
         block_size: BlockSize::B4096,
     });
     refuses(spec, "empty");
@@ -162,6 +163,7 @@ fn a_drive_is_never_attached_twice() {
         size_bytes: 1 << 20,
         read_only: true,
         scratch: false,
+        keeps_versions: false,
         block_size: BlockSize::B4096,
     });
     refuses(spec, "attached twice");

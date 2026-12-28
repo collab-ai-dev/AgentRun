@@ -2189,6 +2189,7 @@ fn with_versioned_disk(node: &Node) -> (VmDescription, usize) {
         size_bytes: 1 << 26,
         read_only: false,
         scratch: false,
+        keeps_versions: false,
         block_size: agentrun_vmm_ir::BlockSize::B4096,
     };
     // The drive's place is the layout's: read it before the writer gets its name.

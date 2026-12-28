@@ -14,6 +14,7 @@ fn data_disk(name: &str, read_only: bool) -> DataDisk {
         size_bytes: 1 << 20,
         read_only,
         scratch: false,
+        keeps_versions: false,
         block_size: BlockSize::B4096,
     }
 }

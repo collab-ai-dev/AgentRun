@@ -1357,13 +1357,22 @@ impl LocalAssembly {
                 _ => continue,
             };
             let drive = drive_of(vm, index);
-            let writer = drive
-                .create(
+            // A disk that keeps versions stands on the base name that such a disk has in every
+            // VM: a version of it is laid out under another sandbox's VM as it is.
+            let versioned = delta
+                .data_disk
+                .and_then(|position| spec.data_disks.get(position))
+                .is_some_and(|disk| disk.keeps_versions);
+            let writer = if versioned {
+                drive.create_versioned(&base, slot.size_bytes, self.settings.writer)
+            } else {
+                drive.create(
                     BaseSource::File(&base),
                     slot.size_bytes,
                     self.settings.writer,
                 )
-                .map_err(chain_error("create a drive's writer"))?;
+            }
+            .map_err(chain_error("create a drive's writer"))?;
             name_writer(&mut spec, &delta, &writer.path)?;
         }
         VmDescription::new(spec.clone()).map_err(|error| invalid(error.to_string()))?;

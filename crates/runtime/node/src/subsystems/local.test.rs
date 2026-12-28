@@ -1432,6 +1432,60 @@ fn a_fork_of_a_resumed_guest_and_a_fork_of_a_fork_child_are_layers() {
     );
 }
 
+/// A disk that keeps versions stands on the base name that such a disk has in every VM, and a
+/// scratch disk beside it on the name of its own drive.
+#[test]
+fn a_boot_lays_a_disk_that_keeps_versions_over_the_name_every_vm_gives_its_base() {
+    let fixture = fixture();
+    let template = fixture.assembly.resolve_template(TEMPLATE).unwrap();
+    let mut spec = template.spec.clone();
+    let first = spec.data_disks.len();
+    for keeps_versions in [false, true] {
+        let base = fixture
+            .dir
+            .path()
+            .join(format!("scratch-base-{keeps_versions}.img"));
+        fs::write(&base, vec![7u8; 1 << 16]).unwrap();
+        spec.data_disks.push(agentrun_vmm_ir::DataDisk {
+            path: agentrun_vmm_ir::HostPath::from_path(&base).unwrap(),
+            size_bytes: 1 << 16,
+            read_only: false,
+            scratch: true,
+            keeps_versions,
+            block_size: agentrun_vmm_ir::BlockSize::B4096,
+        });
+    }
+    let spec = fixture
+        .assembly
+        .lay_out_boot(sandbox(), ExecutionGeneration(1), &template, spec, None)
+        .unwrap();
+    let description = VmDescription::new(spec.clone()).unwrap();
+    let base_of = |position: usize| {
+        let writer = spec.data_disks[position].path.as_path().to_path_buf();
+        let vm = agentrun_chains::VmDir::at(writer.parent().unwrap());
+        let drive = description
+            .layout()
+            .drives()
+            .iter()
+            .find(|slot| slot.role == DriveRole::DataDisk { position })
+            .unwrap()
+            .index;
+        agentrun_chains::base_link(&vm, u32::try_from(drive).unwrap())
+    };
+    let plain = base_of(first);
+    let versioned = base_of(first + 1);
+    assert_ne!(
+        plain.file_name().unwrap(),
+        agentrun_chains::names::VERSIONED_BASE,
+        "{plain:?}"
+    );
+    assert_eq!(
+        versioned.file_name().unwrap(),
+        agentrun_chains::names::VERSIONED_BASE
+    );
+    assert!(fs::symlink_metadata(&versioned).is_ok());
+}
+
 /// A checkpoint that drops the scratch disks keeps none of their data: its hold has no chain of
 /// the scratch drive, the checkpoint names the shared base alone, and the restore lays a fresh
 /// writer over it. A checkpoint that keeps them holds the drive's chain.
@@ -1448,6 +1502,7 @@ fn a_checkpoint_that_drops_its_scratch_disks_restores_each_fresh_over_its_base()
         size_bytes: 1 << 16,
         read_only: false,
         scratch: true,
+        keeps_versions: false,
         block_size: agentrun_vmm_ir::BlockSize::B4096,
     });
     let position = spec.data_disks.len() - 1;
@@ -1529,6 +1584,7 @@ fn a_hold_links_a_scratch_drives_delta_only_where_its_checkpoint_keeps_the_disk(
             size_bytes: 1 << 16,
             read_only: false,
             scratch: true,
+            keeps_versions: false,
             block_size: agentrun_vmm_ir::BlockSize::B4096,
         });
         let position = spec.data_disks.len() - 1;

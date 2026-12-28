@@ -177,6 +177,30 @@ pub fn claim_caches(configuration: &NodeConfiguration, boot: &str) -> Result<()>
             );
         }
     }
+    // The version stores of each delta root: one that another boot filled is not listed, sent
+    // or started from.
+    let mut dirs = dirs;
+    for data_dir in configuration.node.data_dirs() {
+        let versions = agentrun_chains::DataDirectory::open(&data_dir)
+            .and_then(|data| data.delta_root())
+            .and_then(|root| root.versions())
+            .map_err(boxed("open the version stores"))?;
+        let claimed = agentrun_node::versions::claim_stores(&versions, boot)
+            .map_err(boxed("claim the version stores for this boot of the host"))?;
+        if let Some((counted, discarded)) = claimed.filter(|(counted, _)| counted.stores > 0) {
+            tracing::warn!(
+                dir = %versions.display(),
+                discarded = %discarded.display(),
+                stores = counted.stores,
+                local = counted.local,
+                uploading = counted.uploading,
+                durable = counted.durable,
+                unreadable = counted.unreadable,
+                "the disk versions of another boot of the host are discarded: only a durable version outlives its node"
+            );
+        }
+        dirs.push(versions);
+    }
     let spawned = std::thread::Builder::new()
         .name("discard-caches".to_owned())
         .spawn(move || {

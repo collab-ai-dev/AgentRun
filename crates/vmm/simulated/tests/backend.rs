@@ -1467,6 +1467,7 @@ fn two_chain_spec(dir: &Path) -> VmSpec {
         size_bytes: 1 << 26,
         read_only: false,
         scratch: false,
+        keeps_versions: false,
         block_size: agentrun_vmm_ir::BlockSize::B4096,
     });
     spec

@@ -211,6 +211,10 @@ pub struct DataDisk {
     pub read_only: bool,
     /// A scratch disk: its fate at a capture is the checkpoint's, not the disk's.
     pub scratch: bool,
+    /// The disk keeps versions: its chain stands on the base name that such a disk has in
+    /// every VM, and no capture leaves it out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keeps_versions: bool,
     pub block_size: BlockSize,
 }
 

@@ -165,6 +165,7 @@ fn firecracker_attaches_at_most_31_virtio_devices() {
             size_bytes: 1 << 20,
             read_only: false,
             scratch: false,
+            keeps_versions: false,
             block_size: BlockSize::B4096,
         })
         .collect();
@@ -174,6 +175,7 @@ fn firecracker_attaches_at_most_31_virtio_devices() {
         size_bytes: 1 << 20,
         read_only: false,
         scratch: false,
+        keeps_versions: false,
         block_size: BlockSize::B4096,
     });
     let error = check_description(&d(spec), &fc, &HostProofs::ALL).unwrap_err();

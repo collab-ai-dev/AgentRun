@@ -6,12 +6,14 @@
 //! under that lock only names, counts, links, renames and small records are touched: whatever
 //! leaves the store is renamed aside and handed back, to be unlinked with no lock held.
 
+pub mod claim;
 pub mod compact;
 pub mod error;
 pub mod record;
 pub mod slots;
 pub mod store;
 
+pub use claim::{DiscardedVersions, claim_stores};
 pub use compact::{Compaction, NoVm, Placement, compact};
 pub use error::{OverWhy, VersionError};
 pub use record::{
