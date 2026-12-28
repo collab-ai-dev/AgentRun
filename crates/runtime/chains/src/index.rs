@@ -137,6 +137,33 @@ pub fn index_matches(chain: &DiskChain) -> bool {
     })
 }
 
+/// Whether `<head>.index` beside `chain`'s head names the chain: read from its first page and
+/// its length alone, whatever the size of the disk. That is all that can be wrong with an index
+/// that is there, since one is written under another name and renamed when it is whole; the
+/// sum of an owner page is checked by whoever loads the page.
+pub fn index_fits(chain: &DiskChain) -> bool {
+    use std::os::unix::fs::FileExt;
+    let Some(head) = chain.head() else {
+        return false;
+    };
+    let path = chain.dir().join(index_name(&head.name));
+    let Ok(file) = fs::File::open(&path) else {
+        return false;
+    };
+    let mut page = [0u8; agentrun_cow::chain_index::INDEX_PAGE as usize];
+    if file.read_exact_at(&mut page, 0).is_err() {
+        return false;
+    }
+    let Ok(header) = agentrun_cow::chain_index::IndexHeader::decode(&page) else {
+        return false;
+    };
+    header.size() == chain.size()
+        && header.inodes() == chain.inodes()
+        && file
+            .metadata()
+            .is_ok_and(|meta| meta.len() == header.layout().file_length)
+}
+
 /// The map of each sealed delta of `chain`, newest first.
 pub fn maps(chain: &DiskChain) -> Result<Vec<OwnershipMap>> {
     chain
@@ -249,7 +276,7 @@ fn write_sparse(file: &File, bytes: &[u8], offset: u64) -> std::io::Result<()> {
 /// Writes `chain`'s index beside its head unless one that names the chain is there already;
 /// returns whether it wrote one.
 pub fn ensure_index(chain: &DiskChain) -> Result<bool> {
-    if index_matches(chain) {
+    if index_fits(chain) {
         return Ok(false);
     }
     let owners = build_owners(chain, chain.dir())?;

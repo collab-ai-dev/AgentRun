@@ -11,7 +11,7 @@ use crate::cut::{Cut, Drive, DriveUpdater};
 use crate::error::{IoSnafu, RefusedSnafu, Result};
 use crate::fold::{Fold, FoldPolicy, fold_window};
 use crate::hold::Hold;
-use crate::index::{Owners, build_owners, index_matches, read_index, write_index};
+use crate::index::{Owners, build_owners, index_fits, read_index, write_index};
 use crate::names::{base_name, fold_name, image_name, index_name, sealed_name};
 use crate::root::{DeltaRoot, VmDir, identity, link_once, remove_name, rename};
 
@@ -113,7 +113,8 @@ pub fn ensure_parent_index(drive: &Drive) -> Result<bool> {
         return Ok(false);
     };
     let parent_chain = DiskChain::from_head(drive.vm().path(), &parent.name)?;
-    if index_matches(&parent_chain) {
+    // The first page says whether it fits: this runs under the sandbox's lock at each cut.
+    if index_fits(&parent_chain) {
         return Ok(false);
     }
     let owners = build_owners(&parent_chain, drive.vm().path())?;
