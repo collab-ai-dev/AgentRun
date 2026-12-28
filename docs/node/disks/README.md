@@ -21,6 +21,7 @@ blocks its guest writes.
 | [operations.md](operations.md) | The engine a VMM runs: reads, writes, zeros, flush, concurrency, the ring, errors |
 | [chains.md](chains.md) | Seal, cut, holds, pins, folds, rebase, the depth limit, recovery and release |
 | [roots.md](roots.md) | Root shapes, drives, images, served bases, filesystems, data directories and their shards, the disk guard |
+| [versions.md](versions.md) | Disk versions: what a version is, the version store, folds behind the answers, rules, space, a reset of the host, the calls that would lose a data disk |
 
 ## Root modes of a start
 

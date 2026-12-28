@@ -34,6 +34,7 @@ maps each sandbox-lab package, unit, manifest, image, contract and issue to thes
 | E2B facade for `e2b==2.26.0` | R2 | [contracts/e2b-facade.md](../contracts/e2b-facade.md) |
 | Registered templates, versions, startup checkpoints, distribution, warm profiles, frozen stock | R2 | [control-plane/templates.md](../control-plane/templates.md) |
 | Toolkits, exports, the read-only NFSv3 server over EROFS | R2 | [node/toolkits-and-exports.md](../node/toolkits-and-exports.md) |
+| Disk versions: versions of a data disk and of the root taken while the guest runs, clones from a version, rules and space, durable versions | R2 | [node/disks/versions.md](../node/disks/versions.md) |
 | Live mounts through CSI-backed providers; the node's own S3 mount server for drills | R2 | [node/mounts.md](../node/mounts.md) |
 | Tenant usage and diagnostics reads | R2 | [contracts/api/sandboxes.md](../contracts/api/sandboxes.md#usage-and-diagnostics) |
 | Per-tenant rate limits | R2 | [control-plane/api-servers.md](../control-plane/api-servers.md#rate-limits) |
