@@ -311,3 +311,75 @@ fn an_ended_store_leaves_by_a_rename() {
     unlink(vec![aside]);
     assert!(bench.merging_is_empty());
 }
+
+#[test]
+fn a_version_held_for_a_start_outlives_its_delete_a_fold_and_the_end_of_its_store() {
+    let mut bench = Bench::new(64);
+    let mut store = bench.store(Policy::default());
+    let ids: Vec<_> = (0..7)
+        .map(|i| bench.version(&mut store, i, i as u8 + 1))
+        .collect();
+    let base = agentrun_chains::versions::base_identity(&bench.base).unwrap();
+    let wanted = bench.read_version(&store, ids[3]);
+    let mut held = store
+        .check_out(ids[3], Disk::Data, &base, "op-1", 0)
+        .unwrap();
+    assert!(!held.indexed);
+    // With no lock: the start builds the index, and the store takes it over.
+    held.ensure_index().unwrap();
+    assert!(store.adopt_index(&held).unwrap());
+    assert!(!store.adopt_index(&held).unwrap());
+    assert!(store.counted().files[&held.head].index_bytes > 0);
+    // The next start of the same version has the index at once.
+    let second = store
+        .check_out(ids[3], Disk::Data, &base, "op-2", 0)
+        .unwrap();
+    assert!(second.indexed);
+    second.release().unwrap();
+    // The version is deleted, its chain is folded, and the store ends.
+    store.delete(ids[3]).unwrap();
+    unlink(store.drain_gone());
+    let store = parking_lot::Mutex::new(store);
+    let done = crate::versions::compact(&store, &crate::versions::NoVm).unwrap();
+    assert_eq!(done.folds.len(), 1);
+    unlink(vec![store.into_inner().end().unwrap()]);
+    let (_drive, mut engine) = bench.start_from("clone", &held);
+    assert_eq!(engine.read_all(), wanted);
+    held.release().unwrap();
+    assert_eq!(engine.read_all(), wanted);
+    assert_eq!(std::fs::read_dir(bench.root.holds()).unwrap().count(), 0);
+    assert!(bench.merging_is_empty());
+}
+
+#[test]
+fn a_refused_check_leaves_no_hold() {
+    let mut bench = Bench::new(16);
+    let mut store = bench.store(Policy::default());
+    let id = bench.version(&mut store, 0, 1);
+    let base = agentrun_chains::versions::base_identity(&bench.base).unwrap();
+    let other = BaseIdentity::Holes { bytes: 16 * BLOCK };
+    store
+        .amend(id, |record| record.expires_at_ms = Some(500))
+        .unwrap();
+    assert!(matches!(
+        store.check_out(new_id(), Disk::Data, &base, "op", 0),
+        Err(VersionError::NotFound { .. })
+    ));
+    // Over its time: gone for a start, whatever holds it.
+    assert!(matches!(
+        store.check_out(id, Disk::Data, &base, "op", 500),
+        Err(VersionError::NotFound { .. })
+    ));
+    assert!(matches!(
+        store.check_out(id, Disk::Root, &base, "op", 0),
+        Err(VersionError::Invalid { .. })
+    ));
+    assert!(store.check_out(id, Disk::Data, &other, "op", 0).is_err());
+    assert_eq!(std::fs::read_dir(bench.root.holds()).unwrap().count(), 0);
+    assert!(bench.merging_is_empty());
+    store
+        .check_out(id, Disk::Data, &base, "op", 499)
+        .unwrap()
+        .release()
+        .unwrap();
+}

@@ -10,7 +10,7 @@ use agentrun_chains::versions::{
     count_store, drop_kept_bases, file_of, for_room, keep_base, place_fold, record_name,
     release_head, take_out, which_stay,
 };
-use agentrun_chains::{DeltaRoot, DiskChain};
+use agentrun_chains::{DeltaRoot, DiskChain, Hold};
 use agentrun_identity::{DiskVersionId, SandboxId};
 use ahash::AHashMap;
 use snafu::{ResultExt, ensure};
@@ -107,6 +107,47 @@ pub struct ChainView {
     pub inodes: Vec<u64>,
     /// The places whose maps nobody read yet: their data and zeros read as 0 until then.
     pub unread: Vec<usize>,
+}
+
+/// One disk of a version held for a start.
+#[derive(Debug)]
+pub struct CheckedOut {
+    /// The hold that keeps the chain.
+    pub hold: Hold,
+    /// The disk.
+    pub disk: Disk,
+    /// The head of the chain in the hold.
+    pub head: String,
+    /// The disk's size.
+    pub size_bytes: u64,
+    owner: PathBuf,
+    /// Whether the hold has the chain's index: where not, the start builds it there, with no
+    /// lock of the store.
+    pub indexed: bool,
+}
+
+impl CheckedOut {
+    /// Builds the chain's index in the hold where it has none. Call it with no lock held: it
+    /// reads the maps of every file.
+    pub fn ensure_index(&mut self) -> Result<()> {
+        let chain = self.hold.chain(&self.head).context(ChainSnafu {
+            what: "walk a held chain",
+        })?;
+        agentrun_chains::index::ensure_index(&chain).context(ChainSnafu {
+            what: "build the index of a held chain",
+        })?;
+        self.indexed = true;
+        Ok(())
+    }
+
+    /// Lets the hold go, after the VM has its links or the start failed.
+    pub fn release(self) -> Result<()> {
+        let released = self.hold.release().context(ChainSnafu {
+            what: "release the hold of a start",
+        });
+        let _ = std::fs::remove_file(&self.owner);
+        released
+    }
 }
 
 /// The store of one sandbox's disk versions.
@@ -681,6 +722,110 @@ impl VersionStore {
                 })
             }
         }
+    }
+
+    /// Holds the disk `disk` of the version `id` for one start: its chain, and its index where
+    /// it has one, linked into a hold of their own that the operation `operation` owns. From
+    /// here until the hold goes no rule, delete, end time, fold or end of the store can take a
+    /// file of it away. A refused check leaves no hold.
+    pub fn check_out(
+        &self,
+        id: DiskVersionId,
+        disk: Disk,
+        base: &BaseIdentity,
+        operation: &str,
+        now_ms: u64,
+    ) -> Result<CheckedOut> {
+        let version = self
+            .version(id)
+            .filter(|version| version.expires_at_ms.is_none_or(|at| at > now_ms))
+            .ok_or_else(|| NotFoundSnafu { id }.build())?;
+        let cut = version.cuts.get(&disk).ok_or_else(|| {
+            InvalidSnafu {
+                what: "the version has no such disk",
+            }
+            .build()
+        })?;
+        if let Some(ours) = self.bases.get(&disk) {
+            ours.check(base).context(ChainSnafu {
+                what: "check the base of a disk",
+            })?;
+        }
+        // The owner is a small file of the operation: a start that died leaves a hold whose
+        // owner the next start of the process has removed, and the sweep of holds takes it.
+        let owner = self.root.merging().join(format!("start-{operation}"));
+        std::fs::write(&owner, b"").map_err(|error| {
+            super::error::RecordSnafu {
+                file: owner.display().to_string(),
+                reason: error.to_string(),
+            }
+            .build()
+        })?;
+        let name = format!("{}-{}-{operation}", id.uuid(), disk.name());
+        let held = Hold::create(&self.root, &name, &owner)
+            .and_then(|hold| {
+                let linked = hold.link_chain(self.dir.path(), &cut.head).and_then(|_| {
+                    let index = agentrun_chains::names::index_name(&cut.head);
+                    let from = self.dir.file(&index);
+                    if !from.exists() {
+                        return Ok(false);
+                    }
+                    agentrun_chains::link_or_copy(&from, &hold.dir().join(&index))?;
+                    Ok(true)
+                });
+                match linked {
+                    Ok(indexed) => Ok((hold, indexed)),
+                    Err(error) => {
+                        let _ = hold.release();
+                        Err(error)
+                    }
+                }
+            })
+            .context(ChainSnafu {
+                what: "hold a version for a start",
+            });
+        match held {
+            Ok((hold, indexed)) => Ok(CheckedOut {
+                hold,
+                disk,
+                head: cut.head.clone(),
+                size_bytes: cut.size_bytes,
+                owner,
+                indexed,
+            }),
+            Err(error) => {
+                let _ = std::fs::remove_file(&owner);
+                Err(error)
+            }
+        }
+    }
+
+    /// Takes the index that a start built in its hold over into the store, where the head's
+    /// name is still the file the index was built for. A fold that replaced it meanwhile leaves
+    /// it out: the next start builds one.
+    pub fn adopt_index(&mut self, held: &CheckedOut) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let index = agentrun_chains::names::index_name(&held.head);
+        let inode = |path: PathBuf| std::fs::metadata(path).map(|meta| meta.ino()).ok();
+        let ours = inode(self.dir.file(&held.head));
+        if ours.is_none() || ours != inode(held.hold.dir().join(&held.head)) {
+            return Ok(false);
+        }
+        let from = held.hold.dir().join(&index);
+        if !from.exists() || self.dir.holds(&index) {
+            return Ok(false);
+        }
+        self.dir
+            .link_delta(held.hold.dir(), &index)
+            .context(ChainSnafu {
+                what: "take an index over",
+            })?;
+        if let Some(file) = self.counted.files.get_mut(&held.head) {
+            file.index_bytes = std::fs::metadata(self.dir.file(&index))
+                .map(|meta| meta.blocks() * 512)
+                .unwrap_or(0);
+        }
+        Ok(true)
     }
 
     /// The space of the store, with the present content as the last compaction read it.

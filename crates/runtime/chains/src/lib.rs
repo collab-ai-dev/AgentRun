@@ -57,7 +57,7 @@ pub use device::{
 };
 pub use error::{ChainError, Result};
 pub use fold::{FOLD_FANIN, Fold, FoldPolicy, FoldWindow, fold_apart, place_kept_fold};
-pub use hold::{HOLD_MOST, Hold, Pin, lay_out};
+pub use hold::{HOLD_MOST, Hold, Pin, lay_out, lay_out_version};
 pub use index::Owners;
 pub use metrics::{ChainMetrics, METRICS};
 pub use root::{DataDirectory, DeltaRoot, VmDir};

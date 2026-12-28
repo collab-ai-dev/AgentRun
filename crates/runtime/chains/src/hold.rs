@@ -6,7 +6,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use agentrun_cow::delta::ParentKind;
+use agentrun_cow::delta::{MAX_LAYERS, ParentKind};
 use agentrun_cow::device::{DeviceDescriptor, DeviceRecord};
 use snafu::{ResultExt, ensure};
 
@@ -255,9 +255,35 @@ pub fn lay_out(
     base: BaseSource<'_>,
     options: WriterOptions,
 ) -> Result<Writer> {
+    lay_out_most(hold, head, drive, base, options, HOLD_MOST, true)
+}
+
+/// Lays out a start of drive `drive` from the chain of a disk version, which `hold` keeps while
+/// the start runs: as [`lay_out`], for a chain as deep as a store of versions keeps one and
+/// under the base name that the chain has, whichever place the drive has in the new VM. The
+/// writer that it creates is the limit: a chain that leaves no room for it is refused.
+pub fn lay_out_version(
+    hold: &Hold,
+    head: &str,
+    drive: &Drive,
+    base: BaseSource<'_>,
+    options: WriterOptions,
+) -> Result<Writer> {
+    lay_out_most(hold, head, drive, base, options, MAX_LAYERS - 2, false)
+}
+
+fn lay_out_most(
+    hold: &Hold,
+    head: &str,
+    drive: &Drive,
+    base: BaseSource<'_>,
+    options: WriterOptions,
+    most: usize,
+    own_base_name: bool,
+) -> Result<Writer> {
     let chain = hold.chain(head)?;
     ensure!(
-        chain.sealed().len() <= HOLD_MOST,
+        chain.sealed().len() <= most,
         RefusedSnafu {
             reason: "the hold is deeper than a restore lays out",
         }
@@ -273,8 +299,10 @@ pub fn lay_out(
     let (kind, base_parent) = chain.base();
     match (kind, base) {
         (ParentKind::RawFile, BaseSource::File(path)) => {
+            // A clone may have the disk at another place than its source had: the chain of a
+            // version names its base as the source's drive did.
             ensure!(
-                base_parent == base_name(drive.index()),
+                !own_base_name || base_parent == base_name(drive.index()),
                 RefusedSnafu {
                     reason: "the chain's base is not the drive's base name",
                 }

@@ -7,13 +7,15 @@ use std::path::{Path, PathBuf};
 
 use agentrun_chains::cut::{BaseSource, Cut, Drive, DriveUpdater, Served};
 use agentrun_chains::versions::{VersionSource, base_identity};
-use agentrun_chains::{ChainReader, DataDirectory, DeltaRoot, DiskChain, WriterOptions};
+use agentrun_chains::{
+    ChainReader, DataDirectory, DeltaRoot, DiskChain, WriterOptions, lay_out_version,
+};
 use agentrun_cow::{CowEngine, DriveUpdate, EngineOptions};
 use agentrun_error::BoxError;
 use agentrun_identity::{DiskVersionId, SandboxId, Uuid};
 
 use super::record::Disk;
-use super::store::{Policy, Take, TakeCut, VersionStore};
+use super::store::{CheckedOut, Policy, Take, TakeCut, VersionStore};
 
 pub(crate) const BLOCK: u64 = 4096;
 
@@ -187,6 +189,28 @@ impl Bench {
         bytes
     }
 
+    /// Starts a VM named `vm` from a held version: its drive and its engine.
+    pub(crate) fn start_from(&self, vm: &str, held: &CheckedOut) -> (Drive, Engine) {
+        let run = self.root.path().join(format!("{vm}-0"));
+        let drive = Drive::new(self.root.vm(vm).unwrap(), 0, &run);
+        lay_out_version(
+            &held.hold,
+            &held.head,
+            &drive,
+            BaseSource::File(&self.base),
+            WriterOptions {
+                allocate_ahead: 0,
+                ..WriterOptions::default()
+            },
+        )
+        .unwrap();
+        let engine = Engine {
+            engine: CowEngine::open(drive.link(), EngineOptions::default()).unwrap(),
+            serving: fs::canonicalize(drive.link()).unwrap(),
+        };
+        (drive, engine)
+    }
+
     /// Whether `merging/` holds nothing.
     pub(crate) fn merging_is_empty(&self) -> bool {
         fs::read_dir(self.root.merging()).unwrap().next().is_none()
@@ -202,4 +226,13 @@ pub(crate) fn deltas(store: &VersionStore) -> Vec<String> {
         .into_iter()
         .filter(|name| name.ends_with(".cow"))
         .collect()
+}
+
+impl Engine {
+    /// What the engine's disk reads.
+    pub(crate) fn read_all(&mut self) -> Vec<u8> {
+        let mut bytes = vec![0u8; self.engine.size() as usize];
+        self.engine.read(0, &mut bytes).unwrap();
+        bytes
+    }
 }

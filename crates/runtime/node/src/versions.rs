@@ -15,7 +15,7 @@ pub use error::{OverWhy, VersionError};
 pub use record::{
     CutRecord, Disk, Durability, DurableChain, DurableLayer, UploadRefused, VersionRecord,
 };
-pub use store::{Policy, Take, TakeCut, VersionStore, unlink};
+pub use store::{ChainView, CheckedOut, Policy, Take, TakeCut, VersionStore, unlink};
 
 #[cfg(test)]
 #[path = "versions/testing.test.rs"]
