@@ -7,7 +7,9 @@ use std::path::Path;
 use agentrun_cow::delta::ParentKind;
 
 use crate::chain::header_of;
-use crate::error::Result;
+use snafu::ResultExt;
+
+use crate::error::{IoSnafu, Result};
 use crate::names::index_name;
 use crate::versions::dir::{VersionsDir, sequence_of};
 
@@ -44,6 +46,71 @@ impl Counted {
             .map(|file| file.allocated_bytes + file.index_bytes)
             .sum()
     }
+}
+
+impl Counted {
+    /// One more version stands on `head`, whose chain the store holds from `linked` (the names
+    /// linked for it, newest first, each with its parent, inode and blocks) down.
+    pub fn add_head(&mut self, head: &str, linked: Vec<(String, CountedFile)>) {
+        for (name, file) in linked.into_iter().rev() {
+            if self.files.contains_key(&name) {
+                continue;
+            }
+            if let Some(parent) = file.parent.as_ref().and_then(|p| self.files.get_mut(p)) {
+                parent.names += 1;
+            }
+            self.files.insert(name, CountedFile { names: 0, ..file });
+        }
+        if let Some(file) = self.files.get_mut(head) {
+            file.names += 1;
+        }
+    }
+
+    /// A fold was placed under `name`: the name reads another file now, which stands on
+    /// `parent`. Answers the files that nothing counts any more, newest first.
+    pub fn fold_placed(
+        &mut self,
+        name: &str,
+        parent: Option<&str>,
+        inode: u64,
+        allocated_bytes: u64,
+    ) -> Vec<String> {
+        if let Some(below) = parent.and_then(|parent| self.files.get_mut(parent)) {
+            below.names += 1;
+        }
+        let Some(file) = self.files.get_mut(name) else {
+            return Vec::new();
+        };
+        let old = std::mem::replace(&mut file.parent, parent.map(str::to_owned));
+        file.inode = inode;
+        file.allocated_bytes = allocated_bytes;
+        file.index_bytes = 0;
+        match old {
+            Some(old) => release_head(self, &old),
+            None => Vec::new(),
+        }
+    }
+}
+
+/// What the directory says of the file `name`: its parent, inode and blocks, with no count.
+pub fn file_of(dir: &VersionsDir, name: &str) -> Result<CountedFile> {
+    let path = dir.file(name);
+    let meta = std::fs::metadata(&path).context(IoSnafu {
+        op: "stat a file of a version store",
+        path: &path,
+    })?;
+    let header = header_of(&path)?;
+    let index = dir.file(&index_name(name));
+    Ok(CountedFile {
+        names: 0,
+        parent: (header.parent_kind == ParentKind::SealedDelta).then_some(header.parent_name),
+        inode: inode_of(&meta),
+        allocated_bytes: allocated(&meta),
+        index_bytes: std::fs::metadata(&index)
+            .as_ref()
+            .map(allocated)
+            .unwrap_or(0),
+    })
 }
 
 /// Counts the store's files from the heads `heads` (the head of each disk of each version, and
