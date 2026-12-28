@@ -39,13 +39,33 @@ The scenarios `r2.toolkits`, `r2.warm-stock.live-mounts`, `r2.live-mounts.startu
 - A mount after a restore costs less than twice what it costs in a guest that runs.
 - Each change below shows a gain above the noise of two equal runs, or is dropped.
 
+The first is not met: 52 ms against 7 to 9. At 40 us for each page fault on this host it allows about 400 of them, and a mount takes 1,600.
+
+## Built
+
+| Change | Before | After |
+|---|---|---|
+| The agent empties `/sys/kernel/uevent_helper` and compiles its wire's patterns ahead: a live mount in a guest just restored, the guest's part | 59.2 ms (runs 56.7 to 63.3) | 52.2 ms (48.3 to 57.3) |
+| The same: `mount(2)` in it; the whole create | 29.9; 130.5 ms | 23.1; 121.7 ms |
+| Short replies from the page cache on the worker's own thread: 300 small files, Linux's client on the same host | 86, 86 and 90 ms; 32 ms of the server's processor | 61, 63 and 66 ms; 16 ms |
+| The same: the first load of a toolkit's 303 files in a guest | 225, 236 and 244 ms | 199, 206 and 210 ms |
+
+Five runs of 10 restores each for the first two rows and three runs for the others, before and after in turn. The committed build once more, two runs of each scenario: a mount after a restore 53 and 54 ms, the first load 214 and 208 ms, a live mount in stock that runs 6.2 and 6.0 ms, two toolkits and an export path in such stock 7.6 to 10.8 ms.
+
 ## Analysis
 
-- **After a restore** each page of the agent, the NFS client and the RPC code is a fault on the host. The recorded restore of a startup checkpoint mounts nothing, so its list of first pages lacks them.
-- **One reply, two wake-ups.** The worker hands every call to a blocking thread, also one whose answer is in the page cache. `preadv2` with `RWF_NOWAIT` on the runtime's own thread would save them, for at most 35 µs of a round trip; the other sandboxes of the group share that thread, so one connection may use it for only a few calls at a time.
-- **One admission for stock.** A take with a toolkit closes its stock's admission and opens another. Stock admitted with an empty export table could take its entries with the message that an export uses.
-- **Two descriptors a socket.** A policy update marks every socket of a sandbox again, and the worker keeps a second descriptor of each for that. The flow could own its socket behind a shared pointer: one descriptor and two system calls less.
+- **Where a mount after a restore spends its time.** A trace of the host counts about 1,600 page faults for it, on 1,090 pages of the guest, about 40 us each on this nested host, one after another. The pages are in the host's page cache: a list of first pages, which saves reads from a disk or an origin, saves none of these faults. A third of them are second faults: a page that the guest reads and then writes is mapped twice.
+- **What could still save much.** The pages that a mount writes, mapped before the guest runs: needs a record of them and a call of the VMM, and saves about a third of the faults. `KVM_PRE_FAULT_MEMORY` maps pages with no exit of the guest; the test host's Linux 6.8 is older than it. A host without nesting pays less for each fault: not measured.
+- **Smaller, and outside the guest agent.** The guest's kernel configuration names the helper that the agent now empties; without it a boot would start none before the agent either. The checks of the wire use regular expressions for what are mostly sets of characters; plain code from the generator would touch fewer pages. Each call of the node to the guest dials and shakes hands anew, about 3 ms of a traced mount.
 - **One copy a guest.** Each guest keeps its own copy of the toolkit pages it reads. At images of 1 MiB this is small. A device that maps the image into the guest costs every sandbox a slot, those without a toolkit too.
+
+Tried or measured, and left out: two equal runs of a mount after a restore differ by up to 5 ms.
+
+- **A thread that stays for the next lifecycle request**: 1.6 and 2.1 ms less in two series, below that noise.
+- **A lookup of the mount's path in place of a read of the mount table**: 2.1 and 2.5 ms less in two series, below it too.
+- **One admission for stock that takes toolkits**: the admission that a take opens costs 0.4 to 0.6 ms and the wait for it 0.5 to 0.6, of a take of 17 to 22 ms. An open admission with an empty table would also serve the export port to every sandbox from stock.
+- **One descriptor a socket**: the second one costs 0.22 us, a connection on loopback 39.
+- **The first TCP connection made before the checkpoint**: two patches of the kernel's code less, about 5 ms of a traced mount. It would also draw the kernel's secret for TCP sequence numbers before the checkpoint, the same one for every guest restored from it.
 
 Measured and left as it is:
 
@@ -54,12 +74,14 @@ Measured and left as it is:
 
 ## Acceptance criteria
 
-- [ ] A bench without a VM mounts both NFS servers with the kernel's client and reports each case's median and 90th percentile, its calls by procedure and the servers' processor time; two equal runs state its noise.
+- [ ] A bench without a VM mounts both NFS servers with the kernel's client and reports each case's median and 90th percentile, its calls by procedure and the servers' processor time; two equal runs state its noise. The egress worker's export server has it: the ignored test `what_a_kernel_clients_first_calls_cost`. The mount server has none.
 - [ ] The same cases run in a guest, with and without the sentry, on a host that nobody shares.
-- [ ] Each item of the analysis is built with its gain, or closed with its number.
+- [x] Each item of the first analysis is built with its gain, or closed with its number.
 
 ## References
 
-- `docs/provenance.md`, M-380 to M-382.
-- `crates/runtime/egress/src/exports.rs`, `ExportConnection::call`.
+- `docs/provenance.md`, M-380 to M-385.
+- `crates/runtime/egress/src/exports.rs`, `ExportService::answer_held`.
+- `crates/guest/linux-agent/src/start.rs`, `UEVENT_HELPER` and `PATTERNS_AFTER`.
+- `r2.live-mounts.first-mount` of the acceptance suite.
 - `crates/runtime/node/src/entry/warm.rs`, `bind_take`.
