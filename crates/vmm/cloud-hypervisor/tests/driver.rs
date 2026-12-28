@@ -949,7 +949,22 @@ fn a_snapshot_pauses_captures_cuts_and_resumes() {
     assert_eq!(update["switch"], true);
     let child = PathBuf::from(update["path"].as_str().unwrap());
     assert_eq!(child, node.path("chain").join("drive-0.1.cow"));
-    assert!(is_sealed(&node.path("chain").join("drive-0.cow")).unwrap());
+    // The sealed writer keeps the one name that its child knows it by; the drive's first name is
+    // a link to the child.
+    let sealed: Vec<PathBuf> = fs::read_dir(node.path("chain"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            name.ends_with(".cow") && !name.starts_with("drive-")
+        })
+        .collect();
+    assert_eq!(sealed.len(), 1, "{sealed:?}");
+    assert!(is_sealed(&sealed[0]).unwrap());
+    assert_eq!(
+        fs::canonicalize(node.path("chain").join("drive-0.cow")).unwrap(),
+        fs::canonicalize(&child).unwrap()
+    );
     assert_eq!(fs::read_link(vm.run_dir().join("drive-1")).unwrap(), child);
     assert_eq!(capture.form, CaptureForm::Resumes);
     assert_eq!(capture.disks.len(), 1);

@@ -3,7 +3,7 @@
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use agentrun_cow::{CowEngine, DriveUpdate, EngineOptions};
 use agentrun_error::BoxError;
@@ -90,12 +90,15 @@ impl Node {
 /// Runs each drive update on the engine that serves the drive.
 pub(crate) struct EngineUpdater {
     pub(crate) engine: CowEngine,
+    /// The writer that the engine has open.
+    pub(crate) serving: PathBuf,
 }
 
 impl EngineUpdater {
     pub(crate) fn open(drive: &Drive) -> Self {
         EngineUpdater {
             engine: CowEngine::open(drive.link(), EngineOptions::default()).unwrap(),
+            serving: std::fs::canonicalize(drive.link()).unwrap(),
         }
     }
 
@@ -111,8 +114,20 @@ impl DriveUpdater for EngineUpdater {
         match update {
             DriveUpdate::Seal => self.engine.seal(),
             DriveUpdate::Unseal => self.engine.unseal(),
-            DriveUpdate::Switch { child } => self.engine.switch_to(child),
+            DriveUpdate::Switch { child } => self.engine.switch_to(child).inspect(|()| {
+                self.serving = child.clone();
+            }),
         }
         .map_err(BoxError::new)
+    }
+
+    fn serves(&mut self, file: &Path) -> crate::cut::Served {
+        use std::os::unix::fs::MetadataExt;
+        let inode = |path: &Path| std::fs::metadata(path).map(|m| m.ino()).ok();
+        if inode(&self.serving) == inode(file) {
+            crate::cut::Served::Yes
+        } else {
+            crate::cut::Served::No
+        }
     }
 }

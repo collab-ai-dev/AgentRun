@@ -39,7 +39,8 @@ delta root ([roots.md](roots.md#data-directories)):
 
 A hold's name is its checkpoint directory's name, or a cut's name. A sealed delta is `<hold>.d<i>.cow`; a second sealing attempt of
 one capture is `<hold>.d<i>.<attempt>.cow`, and a memory layer `<hold>.m.cow` or `<hold>.m.<attempt>.cow`. A writer generation `<g>` is
-the smallest integer from 1 for which `drive-<i>.<g>.cow` does not exist in the VM's directory.
+one more than the largest generation that has a name in the VM's directory. The generations have gaps: a cut removes the name of the
+writer that it sealed, so the newest writer is the one of the largest generation and not the last of an unbroken count.
 
 Only the node lists or passes through `holds/`, `pins/` and `merging/` (mode `0700`). A VMM passes
 through `vms/` to its own directory and lists none. No chain directory changes under a reader's feet, so none takes a lock: a VM's directory gains names while its VMM runs (the deltas its
@@ -52,7 +53,7 @@ Names in a VM's directory:
 
 | Name | What it is |
 |---|---|
-| `drive-<i>.cow`, `drive-<i>.<g>.cow` | A writer of drive `i`, owned by the VMM's account, mode `0600` |
+| `drive-<i>.cow`, `drive-<i>.<g>.cow` | A writer of drive `i`, owned by the VMM's account, mode `0600`. A cut that stood removes the sealed writer's name: the sealed file keeps the one name that its child names it by, so that a fold which replaces it frees its blocks while the VM runs. A VM's description names its drive by `drive-<i>.cow`; once a cut has taken that name from the first writer it is a **symlink** to the writer that the guest writes, pointed again at each cut. A writer that a pause sealed where it is keeps its name |
 | `drive-<i>.base` | The immutable base. A base a store holds (the tools store, the decoded store, or a link of one of their files) is a **symlink** to the store's file; a base that is a link of a store's file is found by matching its (device, inode) against the regular files, not starting with `.`, at the top of each store, from a scan cached for at most 1 s and checked again before use; any other raw base is hard-linked once into the run directory and reached by a symlink to that link; a device base is its descriptor. A hard link each restore serialized a burst of 1,000 distinct flat restores on the directory's inode lock: p50 / p99 3,938 / 8,077 ms against 282 / 1,757 ms with the symlink (M-88) |
 | `<device alias>` | A block device node of the exact read-only device incarnation a descriptor names, owned by root, readable by the VMM group (`0440`) |
 | `<checkpoint>.d<i>.cow` | A sealed delta, under the name its child names it by |
@@ -373,16 +374,40 @@ and the chain stored at the origin. Inherited checkpoint layers are sent; a regi
 | A writer (VMM death) | The writer's allocations and recorded zeros | A reopen, or a seal of the writer by the node, rebuilds the map from them |
 | A seal (before the sealed byte) | A writer with some map pages written | The node seals again what the writer holds then; map pages are idempotent |
 | A seal (after the sealed byte, before the hold links) | A sealed writer linked in the VM's directory only | The capture is retried; it links the sealed writer into a new hold |
-| A cut (child created, update not sent) | A child with no data, a symlink to it | The node points the symlink back and removes the child |
-| A cut (update sent, answer lost) | The writer sealed or not | The node reads the writer's `sealed` byte and finishes or undoes |
+| A cut (child created, update not sent) | Two writers, the newer on the older; the VMM serves the older | The move is settled (below): the node points the symlink back and removes the child and the sealed name |
+| A cut (update sent, answer lost or late) | Two writers, the newer on the older; the older sealed or not | The move is settled (below) by what the VMM serves, never by the `sealed` byte alone: a VMM whose answer timed out may still go on to the child |
 | A fold (in `merging/`) | A partial file in `merging/` | The fold that failed removes it; after a process death, the driver's start sweeps `merging/`; the hold is unchanged |
 | A fold (renamed into the hold, the hold's index not written) | A hold of an unpublished checkpoint: folds under the newest names, no index | The hold names an owner that does not exist: the driver's start removes it, and the sweep removes it after `orphan_age_guard_secs`. The capture runs again under its operation into a new hold. A fold the VM's directory keeps apart stays valid and the next capture links it. Nothing attaches a hold before its checkpoint is published |
 | A rebase (names moved, the VM's index not renamed) | The VM's directory names folds; its index names the files before them | Before every cut and every capture after which the guest runs on, the driver checks each writer's parent index against the files its names give and, where they differ, builds it again (from the index below, else from every map), renames it in place and removes the index below. The next switch stands on that index. The engine reads its open files until then |
-| A seal or a switch of a multi-queue drive (the VMM dies with the gate partly joined) | The writer unsealed, perhaps with some map pages written, or sealed; on a cut, the child exists and the drive names it | The update fails. The node reads the writer's `sealed` byte: sealed, the cut stands as taken; unsealed, the node points the drive back at the writer and removes the child and the sealed name. The VMM's exit ends the run. An unsealed writer's map rebuilds from its allocations and recorded zeros at the next open |
+| A seal or a switch of a multi-queue drive (the VMM dies with the gate partly joined) | The writer unsealed, perhaps with some map pages written, or sealed; on a cut, the child exists and the drive names it | The update fails, and the move is settled (below): with no VMM process left nothing is removed, and the VMM's exit ends the run. An unsealed writer's map rebuilds from its allocations and recorded zeros at the next open |
 | An index write | A temporary file | Removed by the sweep; the old index stands. An index build that finds its parent's index missing or unreadable (a crash may cut one short) builds from every map of the chain instead; an attach still refuses a chain whose index does not match it |
 | A rebase (names moved, no switch yet) | The VM's directory names the folds | The engine keeps reading the files it holds open; the next switch stands on the folds |
 
 The node seals or zeroes only a writer that no engine holds (it takes the writer's lock first).
+
+### Settling a move to a new writer
+
+A cut moves a drive from its writer to a child over it. A stop of the node inside the cut, or an answer of the VMM that was lost or came
+late, leaves the move open. One function settles it, the same for a running and for a paused guest. A driver runs it on each writable
+chain before every cut and every capture and when it adopts a VM, and a cut runs it at once when its drive update fails.
+
+It lists the writers of the drive in the VM's directory. One writer is no open move: nobody is asked, and the cost is a listing of the
+directory. Only a sealed name that is a second link of that live writer is removed, which a stop between the link and the child left. Two
+writers of which the newer names the older as its parent are the move. The parent is compared by inode, since it has two names in the
+middle of a cut. The VMM is then asked which of the two it serves: it answers any request first (it works on one request at a time, so an
+earlier update has ended by then), and the node looks for the file among the VMM's open files by device and inode.
+
+| The VMM serves | The node does |
+|---|---|
+| The newer writer, and the older is sealed | Points the drive's symlink at the newer writer, makes the older read-only and removes its writer's name |
+| The newer writer, and the older is not sealed | Nothing. The call fails and is counted (`agentrun_node_drive_moves_unsettled_total`); an operator ends the sandbox |
+| The older writer | Points the symlink back, removes the newer writer, then the sealed name's index and a fold under that name, then the sealed name |
+| Nobody can say (no answer, or the open files are not readable) | Nothing. The call fails and is counted; every file is kept, and the next cut or capture asks again |
+| No VMM process is left | Nothing: no request can be under way, and the sandbox's row decides what becomes of its files |
+
+"Nobody can say" is an answer of its own and removes nothing: a VMM that did not answer in time may still move to the newer writer, and
+the guest would then write a file with no name. Where no VMM holds the drive and the node seals the writer itself, the seal of the older
+writer stands for the VMM's answer. Each settled move counts in `agentrun_node_drive_moves_settled_total`.
 
 ## Release
 

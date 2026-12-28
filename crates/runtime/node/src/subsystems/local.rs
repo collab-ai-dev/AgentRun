@@ -45,11 +45,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use agentrun_chains::capture::link_base_into;
-use agentrun_chains::cut::{BaseSource, Cut, Drive, DriveUpdater};
+use agentrun_chains::cut::{BaseSource, Cut, Drive, DriveUpdater, Served, served_by_seal};
 use agentrun_chains::index::{Owners, build_owners, write_index};
-use agentrun_chains::names::{
-    image_name, memory_fold_name, sealed_name, writer_generation_name, writer_name,
-};
+use agentrun_chains::names::{image_name, memory_fold_name, newest_writer_name, sealed_name};
 use agentrun_chains::writer::{is_sealed, seal, stand_again, unseal};
 use agentrun_chains::{
     ChainError, DataDirectory, DeltaRoot, DiskChain, Fold, FoldPolicy, FoldWindow, Hold, Rebase,
@@ -831,21 +829,6 @@ fn name_writer(spec: &mut VmSpec, slot: &DeltaSlot, writer: &Path) -> Result<(),
     Ok(())
 }
 
-/// The newest writer of drive `index` in `vm`: the largest generation `drive-<i>.<g>.cow`, else
-/// `drive-<i>.cow`.
-fn current_writer(vm: &VmDir, index: u32) -> String {
-    let mut newest = writer_name(index);
-    let mut generation = 1u32;
-    loop {
-        let name = writer_generation_name(index, generation);
-        if fs::symlink_metadata(vm.file(&name)).is_err() {
-            return newest;
-        }
-        newest = name;
-        generation = generation.saturating_add(1);
-    }
-}
-
 /// The drive `index` of `vm`, attached by the symlink `d<i>` in the chain directory.
 fn drive_of(vm: &VmDir, index: u32) -> Drive {
     Drive::new(vm.clone(), index, &vm.file(&format!("d{index}")))
@@ -871,6 +854,10 @@ impl DriveUpdater for NodeUpdater {
             _ => {}
         }
         Ok(())
+    }
+
+    fn serves(&mut self, file: &Path) -> Served {
+        served_by_seal(&self.writer, file)
     }
 }
 
@@ -2764,7 +2751,7 @@ impl LocalAssembly {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let index = drive.index();
-        let mut writer = current_writer(vm, index);
+        let mut writer = newest_writer_name(vm.path(), index);
         if fs::symlink_metadata(vm.file(&writer)).is_err() {
             writer = named_writer;
         }

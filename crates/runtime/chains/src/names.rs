@@ -28,17 +28,48 @@ pub fn writer_generation_name(drive: u32, generation: u32) -> String {
     format!("drive-{drive}.{generation}.cow")
 }
 
-/// The next writer generation of drive `drive` in `dir`: the smallest integer from 1 whose name
-/// does not exist.
-pub fn next_writer_name(dir: &Path, drive: u32) -> String {
-    let mut generation = 1u32;
-    loop {
-        let name = writer_generation_name(drive, generation);
-        if std::fs::symlink_metadata(dir.join(&name)).is_err() {
-            return name;
+/// The generation that the writer's name `name` of drive `drive` has: 0 for its first writer.
+fn generation_of(name: &str, drive: u32) -> Option<u32> {
+    let rest = name.strip_prefix("drive-")?.strip_suffix(".cow")?;
+    match rest.split_once('.') {
+        None => (rest == drive.to_string()).then_some(0),
+        Some((index, generation)) => {
+            let plain = !generation.is_empty() && generation.bytes().all(|b| b.is_ascii_digit());
+            (index == drive.to_string() && plain)
+                .then(|| generation.parse().ok())
+                .flatten()
         }
-        generation = generation.saturating_add(1);
     }
+}
+
+/// The largest generation of a writer's name of drive `drive` in `dir`. A cut removes the name
+/// of the writer that it sealed, so the generations of a directory have gaps.
+fn newest_generation(dir: &Path, drive: u32) -> Option<u32> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| generation_of(&entry.file_name().to_string_lossy(), drive))
+        .max()
+}
+
+/// The newest writer of drive `drive` in `dir`: the name of the largest generation, else the
+/// first writer's.
+pub fn newest_writer_name(dir: &Path, drive: u32) -> String {
+    match newest_generation(dir, drive) {
+        Some(generation) if generation > 0 => writer_generation_name(drive, generation),
+        _ => writer_name(drive),
+    }
+}
+
+/// The next writer generation of drive `drive` in `dir`: one past the largest that has a name.
+pub fn next_writer_name(dir: &Path, drive: u32) -> String {
+    let newest = newest_generation(dir, drive).unwrap_or(0);
+    writer_generation_name(drive, newest.saturating_add(1))
+}
+
+/// Whether `name` is a writer's name of drive `drive`: its first one or a generation's.
+pub fn is_writer_of(name: &str, drive: u32) -> bool {
+    generation_of(name, drive).is_some()
 }
 
 /// The base of drive `drive` in a VM's directory.

@@ -7,7 +7,7 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use agentrun_chains::cut::{Cut, Drive, DriveUpdater};
+use agentrun_chains::cut::{Cut, Drive, DriveUpdater, Served, Settled, served_by_process, settle};
 use agentrun_chains::ensure_parent_index;
 use agentrun_chains::names::{next_writer_name, sealed_name};
 use agentrun_chains::root::VmDir;
@@ -32,7 +32,7 @@ use crate::api::ApiClient;
 use crate::api::endpoint;
 use crate::api::model::{
     FsConfig, LocalCowUpdate, MemoryReadAdviceBody, MemoryRestoreMode, MemoryRoundBody,
-    RateLimitBody, ReadAdvice, ResizeBody, RoundVerb, SavedRange, WrittenPagesBody,
+    RateLimitBody, ReadAdvice, ResizeBody, RoundVerb, SavedRange, VmmPing, WrittenPagesBody,
     WrittenPagesSource,
 };
 use crate::capture::{self, MemoryPlan};
@@ -52,6 +52,9 @@ use crate::vm::{ChVm, VmPhase};
 /// update's join (10 s).
 pub const DRIVE_UPDATE_BOUND: Duration = Duration::from_secs(40);
 /// The step of a memory resize.
+/// How long the VMM is given to answer the request that says an earlier drive update ended.
+const SERVES_BOUND: Duration = Duration::from_secs(30);
+
 pub const MEMORY_STEP_BYTES: u64 = 128 << 20;
 /// The most bytes one read of a round's copy takes.
 pub const ROUND_COPY_CHUNK: usize = 1 << 20;
@@ -68,6 +71,8 @@ pub struct LocalCowUpdater<'a> {
     /// The VMM's account (user, group), which a new writer is given to before the VMM is
     /// switched to it; `None` where the VMM runs as this process's own user.
     owner: Option<(u32, u32)>,
+    /// The VMM's process, whose open files say which writer it serves.
+    pid: u32,
 }
 
 impl<'a> LocalCowUpdater<'a> {
@@ -78,17 +83,33 @@ impl<'a> LocalCowUpdater<'a> {
         id: impl Into<String>,
         deadline: Instant,
         owner: Option<(u32, u32)>,
+        pid: u32,
     ) -> Self {
         LocalCowUpdater {
             api,
             id: id.into(),
             deadline,
             owner,
+            pid,
         }
     }
 }
 
 impl DriveUpdater for LocalCowUpdater<'_> {
+    fn serves(&mut self, file: &Path) -> Served {
+        // The VMM runs a whole drive update on its own thread before it answers anything else:
+        // once it answers this request, an earlier update has ended.
+        let answered = self
+            .api
+            .get::<VmmPing>(endpoint::PING, Instant::now() + SERVES_BOUND)
+            .is_ok();
+        match served_by_process(self.pid, file) {
+            Served::NoProcess => Served::NoProcess,
+            served if answered => served,
+            _ => Served::Unknown,
+        }
+    }
+
     fn update(&mut self, update: &DriveUpdate) -> std::result::Result<(), BoxError> {
         let body = match update {
             DriveUpdate::Seal => LocalCowUpdate::seal(&self.id),
@@ -660,6 +681,38 @@ impl Inner {
             .collect()
     }
 
+    /// Settles, on each writable chain of the VM, a move to a new writer that a stop of the node
+    /// or a lost answer left open: before every cut and capture, and when the VM is adopted. A
+    /// drive with one writer costs a listing of its directory and no request. A move that
+    /// nobody can tell of refuses the operation and keeps every file.
+    pub(crate) fn settle_drives(&self, vm: &ChVm, operation: &'static str) -> Result<()> {
+        let description = vm.description();
+        for (slot, drive) in self.chain_drives(vm, &description, operation)? {
+            let updater = std::cell::RefCell::new(LocalCowUpdater::new(
+                &vm.api,
+                slot.drive_id(),
+                Instant::now() + self.config.timeouts.control,
+                None,
+                vm.process.pid(),
+            ));
+            match settle(&drive, &|file| updater.borrow_mut().serves(file)) {
+                Ok(Settled::Nothing | Settled::NoProcess) => {}
+                Ok(settled) => {
+                    tracing::info!(
+                        drive = slot.index,
+                        ?settled,
+                        "an open move of a drive to a new writer is settled"
+                    );
+                }
+                Err(error) => {
+                    tracing::error!(drive = slot.index, %error, "an open move of a drive to a new writer is not settled; its files are kept");
+                    return Err(chain_failed(operation, Disposition::NotApplied)(error));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// A capture: the pause, the snapshot (into upstream's memory file, an image over a zero
     /// baseline, the guest's memory writer, or the diff of the rest of a handoff's rounds:
     /// [`crate::capture`]), each writable drive sealed (or cut where the guest runs on), the
@@ -768,6 +821,7 @@ impl Inner {
             ));
         }
         let drives = self.chain_drives(vm, &description, operation)?;
+        self.settle_drives(vm, operation)?;
         if form == CaptureForm::Resumes {
             for (_, drive) in &drives {
                 ensure_parent_index(drive)
@@ -890,6 +944,7 @@ impl Inner {
                     slot.drive_id(),
                     Instant::now() + DRIVE_UPDATE_BOUND + self.config.timeouts.control,
                     owner,
+                    vm.process.pid(),
                 );
                 match form {
                     CaptureForm::Resumes => {
@@ -1225,6 +1280,7 @@ impl Inner {
                 slot.drive_id(),
                 Instant::now() + DRIVE_UPDATE_BOUND + self.config.timeouts.control,
                 owner,
+                vm.process.pid(),
             );
             if let Err(error) = updater.update(&DriveUpdate::Switch {
                 child: dir.join(&child),
@@ -1259,6 +1315,7 @@ impl Inner {
                 "the root is not a local chain",
             ));
         };
+        self.settle_drives(vm, "cut_root")?;
         let drive = chain_drive(vm.run_dir.path(), &slot)
             .map_err(|error| DriverError::io("cut_root", Disposition::NotApplied, error))?;
         ensure_parent_index(&drive).map_err(chain_failed("cut_root", Disposition::NotApplied))?;
@@ -1272,6 +1329,7 @@ impl Inner {
             slot.drive_id(),
             Instant::now() + DRIVE_UPDATE_BOUND + self.config.timeouts.control,
             self.vmm_owner(vm)?,
+            vm.process.pid(),
         );
         let cut = Cut::run(&drive, &sealed, true, &mut updater)
             .map_err(chain_failed("cut_root", Disposition::Indeterminate))?;

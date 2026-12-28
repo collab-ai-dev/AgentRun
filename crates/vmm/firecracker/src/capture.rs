@@ -16,7 +16,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_chains::names::{hold_of_checkpoint, next_writer_name, sealed_name};
-use agentrun_chains::{Cut, Drive, DriveUpdater, VmDir, Writer, ensure_parent_index};
+use agentrun_chains::{
+    Cut, Drive, DriveUpdater, Served, Settled, VmDir, Writer, ensure_parent_index,
+    served_by_process, settle,
+};
 use agentrun_cow::{DirtySet, DirtySlot, DriveUpdate};
 use agentrun_error::{BoxError, Disposition};
 use agentrun_identity::OperationId;
@@ -66,9 +69,25 @@ struct ApiDriveUpdater {
     /// The host that gives a new writer to the VMM's account.
     host: Arc<dyn VmmHost>,
     account: Option<VmmAccount>,
+    /// The VMM's process, whose open files say which writer it serves.
+    pid: u32,
 }
 
 impl DriveUpdater for ApiDriveUpdater {
+    fn serves(&mut self, file: &Path) -> Served {
+        // The VMM works on one request at a time: once it answers this one, an earlier update
+        // of the drive has ended, and its open files say where that left it.
+        let answered = self
+            .api
+            .call(&ApiCall::GetInstanceInfo, &[], self.bound)
+            .is_ok();
+        match served_by_process(self.pid, file) {
+            Served::NoProcess => Served::NoProcess,
+            served if answered => served,
+            _ => Served::Unknown,
+        }
+    }
+
     fn update(&mut self, update: &DriveUpdate) -> std::result::Result<(), BoxError> {
         let path = match update {
             DriveUpdate::Seal => self.own_path.clone(),
@@ -115,6 +134,7 @@ impl DeltaDrive {
         bound: Duration,
         host: &Arc<dyn VmmHost>,
         account: Option<VmmAccount>,
+        pid: u32,
     ) -> ApiDriveUpdater {
         ApiDriveUpdater {
             api,
@@ -123,6 +143,7 @@ impl DeltaDrive {
             bound,
             host: Arc::clone(host),
             account,
+            pid,
         }
     }
 
@@ -386,6 +407,7 @@ impl FirecrackerDriver {
         // Where the VMM reaches the files it writes, refused before anything changes where the
         // checkpoint is on another filesystem.
         let staging = staging_dir(inner.delta_dir.as_deref(), request.dir, operation)?;
+        self.settle_drives(inner, &state.manifest.spec, operation)?;
         if state.rounds.unsettled {
             self.settle_rounds(inner, &mut state, operation)?;
         }
@@ -550,6 +572,7 @@ impl FirecrackerDriver {
                 self.config.timeouts.control,
                 &self.host,
                 inner.account,
+                inner.process.pid(),
             );
             let result = match form {
                 CaptureForm::Resumes => {
@@ -1169,6 +1192,53 @@ impl FirecrackerDriver {
         }
     }
 
+    /// Settles, on each writable chain of the VM, a move to a new writer that a stop of the node
+    /// or a lost answer left open: before every cut and capture, and when the VM is adopted. A
+    /// drive with one writer costs a listing of its directory and no request. A move that
+    /// nobody can tell of refuses the operation and keeps every file.
+    pub(crate) fn settle_drives(
+        &self,
+        inner: &VmInner,
+        description: &VmDescription,
+        operation: &'static str,
+    ) -> Result<()> {
+        for drive in delta_drives(inner, description) {
+            let updater = std::cell::RefCell::new(drive.updater(
+                inner.api(),
+                self.config.timeouts.control,
+                &self.host,
+                inner.account,
+                inner.process.pid(),
+            ));
+            match settle(&drive.drive, &|file| updater.borrow_mut().serves(file)) {
+                Ok(Settled::Nothing | Settled::NoProcess) => {}
+                Ok(settled) => {
+                    tracing::info!(
+                        backend_id = %inner.backend_id,
+                        drive = drive.slot.index,
+                        ?settled,
+                        "an open move of a drive to a new writer is settled"
+                    );
+                }
+                Err(error) => {
+                    tracing::error!(
+                        backend_id = %inner.backend_id,
+                        drive = drive.slot.index,
+                        %error,
+                        "an open move of a drive to a new writer is not settled; its files are kept"
+                    );
+                    return Err(chain_error(
+                        operation,
+                        Disposition::NotApplied,
+                        "settle a drive's move",
+                        error,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Cuts the root's delta while the guest runs.
     pub(crate) fn cut_root_drive(&self, op: OperationId, inner: &VmInner) -> Result<RootCut> {
         let operation = "cut_root";
@@ -1181,6 +1251,7 @@ impl FirecrackerDriver {
             ));
         }
         let description = state.manifest.spec.clone();
+        self.settle_drives(inner, &description, operation)?;
         let Some(root) = delta_drives(inner, &description)
             .into_iter()
             .find(|drive| drive.slot.role == DriveRole::TemplateDisk)
@@ -1196,6 +1267,7 @@ impl FirecrackerDriver {
             self.config.timeouts.control,
             &self.host,
             inner.account,
+            inner.process.pid(),
         );
         let cut = Cut::run(&root.drive, &name, false, &mut updater).map_err(|error| {
             chain_error(operation, Disposition::Indeterminate, "cut the root", error)

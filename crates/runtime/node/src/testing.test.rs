@@ -426,6 +426,10 @@ impl agentrun_chains::DriveUpdater for Seal {
         }
         Ok(())
     }
+
+    fn serves(&mut self, file: &std::path::Path) -> agentrun_chains::Served {
+        agentrun_chains::served_by_seal(&self.0, file)
+    }
 }
 
 /// The root drive a local assembly laid out for a VM of `description`: its writer in a chain

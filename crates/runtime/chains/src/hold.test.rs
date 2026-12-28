@@ -20,11 +20,11 @@ fn a_hold_keeps_its_deltas_alive_until_it_is_released() {
     let chain = hold.link_chain(drive.vm().path(), "b.d0.cow").unwrap();
     assert_eq!(chain.sealed().len(), 2);
     assert_eq!(chain.dir(), hold.dir());
-    // The VM's writer name, its sealed name, and the hold's link.
+    // Its sealed name in the VM's directory and the hold's link: its writer's name went at the cut.
     let links = std::fs::metadata(hold.dir().join("a.d0.cow"))
         .unwrap()
         .nlink();
-    assert_eq!(links, 3);
+    assert_eq!(links, 2);
     // Linking again is the same links.
     hold.link_chain(drive.vm().path(), "b.d0.cow").unwrap();
     assert!(hold.owner_exists());

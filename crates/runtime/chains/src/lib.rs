@@ -42,7 +42,10 @@ pub use agentrun_block_sys::ExpectedDevice;
 pub use capture::{Capture, Rebase, capture_paused, capture_running, ensure_parent_index};
 pub use chain::{ChainReader, DiskChain, SealedDelta, WriterEntry, data_blocks};
 pub use copy::{LinkOutcome, link_or_copy};
-pub use cut::{BaseSource, Cut, CutRecovery, Drive, DriveUpdater, PendingCut};
+pub use cut::{
+    BaseSource, Cut, Drive, DriveUpdater, PendingCut, Served, Settled, served_by_process,
+    served_by_seal, settle,
+};
 pub use device::{
     MEMORY_DEVICE_ALIAS, bind_device, bind_memory_device, device_alias, device_descriptor_name,
     identify_device,

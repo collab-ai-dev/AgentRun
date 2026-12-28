@@ -2130,6 +2130,10 @@ impl Driver for FirecrackerDriver {
             .shares
             .lock()
             .adopted(inner.leaf.clone(), share);
+        // A cut that the dead control process left half made is finished or taken back now; one
+        // that nobody can tell of is asked again before the VM's next cut, which it refuses.
+        let description = inner.state.lock().manifest.spec.clone();
+        let _ = self.settle_drives(&inner, &description, "adopt");
         Ok(FirecrackerVm { inner })
     }
 

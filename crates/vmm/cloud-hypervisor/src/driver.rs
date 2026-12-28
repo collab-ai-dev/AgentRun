@@ -1375,6 +1375,9 @@ impl Inner {
         };
         let vm = Self::handle(taken, found.manifest.clone(), phase, false);
         vm.record.lock().rounds = crate::rounds::MemoryRounds::of_journal(sets);
+        // A cut that the dead control process left half made is finished or taken back now; one
+        // that nobody can tell of is asked again before the VM's next cut, which it refuses.
+        let _ = self.settle_drives(&vm, "adopt");
         Ok(vm)
     }
 

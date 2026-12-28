@@ -13,16 +13,21 @@ fn the_names_of_a_chain_directory() {
 }
 
 #[test]
-fn a_writer_generation_is_the_smallest_free_one() {
+fn a_writer_generation_is_one_past_the_largest_that_has_a_name() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(next_writer_name(dir.path(), 0), "drive-0.1.cow");
-    std::fs::write(dir.path().join("drive-0.1.cow"), b"").unwrap();
+    assert_eq!(newest_writer_name(dir.path(), 0), "drive-0.cow");
+    std::fs::write(dir.path().join("drive-0.cow"), b"").unwrap();
+    assert_eq!(next_writer_name(dir.path(), 0), "drive-0.1.cow");
+    // A cut removes the name of the writer that it sealed: the generations have gaps.
     std::fs::write(dir.path().join("drive-0.3.cow"), b"").unwrap();
-    assert_eq!(next_writer_name(dir.path(), 0), "drive-0.2.cow");
-    // A dangling symlink takes its name too.
-    std::os::unix::fs::symlink("missing", dir.path().join("drive-0.2.cow")).unwrap();
+    assert_eq!(newest_writer_name(dir.path(), 0), "drive-0.3.cow");
     assert_eq!(next_writer_name(dir.path(), 0), "drive-0.4.cow");
+    // A dangling symlink takes its name too.
+    std::os::unix::fs::symlink("missing", dir.path().join("drive-0.7.cow")).unwrap();
+    assert_eq!(next_writer_name(dir.path(), 0), "drive-0.8.cow");
     assert_eq!(next_writer_name(dir.path(), 1), "drive-1.1.cow");
+    assert_eq!(newest_writer_name(dir.path(), 1), "drive-1.cow");
 }
 
 #[test]

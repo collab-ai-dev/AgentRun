@@ -154,8 +154,9 @@ paused by the VMM. The caller already holds the `202` and its operation; the for
 again once the node serves.
 
 2. Inventory finds row S `snapshotting` with its `fork_source` journal and a live VMM whose claim verifies at generation 1, so it adopts the guest
-([adoption-evidence](../node/restart-and-adoption.md#adoption-evidence)). It finishes a disk cut left in flight: it reads the writer's `sealed`
-byte and finishes or undoes the switch ([recovery](../node/disks/chains.md#recovery)).
+([adoption-evidence](../node/restart-and-adoption.md#adoption-evidence)). The driver's adoption settles a disk cut left in flight: it asks the VMM which
+writer it serves and finishes or takes back the switch, and where nobody can say it keeps every file and refuses the next capture
+([recovery](../node/disks/chains.md#recovery)).
 
 3. A guest whose memory its launch serves is refused `recovering` until the launch registry holds its launch again, then captured
 again under the same operation and the same artifact ID C ([adoption-evidence](../node/restart-and-adoption.md#adoption-evidence)). The memory writer of

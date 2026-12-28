@@ -73,6 +73,15 @@ pub enum ChainError {
         #[snafu(implicit)]
         location: Location,
     },
+    #[snafu(display(
+        "drive {drive} has an open move to a new writer that is not settled: {reason}"
+    ))]
+    Unsettled {
+        drive: u32,
+        reason: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
     #[snafu(display("refused: {reason}"))]
     Refused {
         reason: &'static str,
@@ -125,9 +134,9 @@ impl ErrorExt for ChainError {
             ChainError::ChainFull { .. } => StatusCode::Internal(InternalCode::ChainFull),
             // A typed, retryable refusal: placement steers the template's work elsewhere.
             ChainError::LinkLimit { .. } => StatusCode::Internal(InternalCode::CapacityUnavailable),
-            ChainError::NotSealed { .. } | ChainError::Refused { .. } => {
-                StatusCode::Internal(InternalCode::Conflict)
-            }
+            ChainError::NotSealed { .. }
+            | ChainError::Unsettled { .. }
+            | ChainError::Refused { .. } => StatusCode::Internal(InternalCode::Conflict),
             ChainError::Name { .. } => StatusCode::Internal(InternalCode::InvalidRequest),
         }
     }
