@@ -66,6 +66,14 @@ pub enum MountServerError {
         location: Location,
     },
 
+    #[snafu(display("the bytes of {key} that the cache lacks do not come"))]
+    Lacking {
+        key: String,
+        fault: Fault,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("the mount server answered: {message}"))]
     Answer {
         message: String,
@@ -95,7 +103,9 @@ impl MountServerError {
     pub fn fault(&self) -> Fault {
         match self {
             MountServerError::Invalid { .. } => Fault::Request,
-            MountServerError::Answer { fault, .. } => *fault,
+            MountServerError::Answer { fault, .. } | MountServerError::Lacking { fault, .. } => {
+                *fault
+            }
             MountServerError::Store { source, .. } => store_fault(source),
             _ => Fault::Host,
         }
@@ -152,6 +162,10 @@ impl ErrorExt for MountServerError {
             | MountServerError::Answer {
                 fault: Fault::Request,
                 ..
+            }
+            | MountServerError::Lacking {
+                fault: Fault::Request,
+                ..
             } => StatusCode::Internal(InternalCode::InvalidRequest),
             MountServerError::Store { source, .. } if store_fault(source) == Fault::Request => {
                 StatusCode::Internal(InternalCode::InvalidRequest)
@@ -165,6 +179,7 @@ impl ErrorExt for MountServerError {
             | MountServerError::Damaged { .. }
             | MountServerError::Message { .. }
             | MountServerError::Unreachable { .. }
+            | MountServerError::Lacking { .. }
             | MountServerError::Answer { .. } => StatusCode::Internal(InternalCode::BackingFailed),
         }
     }

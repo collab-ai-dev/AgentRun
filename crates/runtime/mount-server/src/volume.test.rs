@@ -17,7 +17,7 @@ const ROOT_CALLER: Caller = Caller { uid: 0, gid: 0 };
 
 impl Volume {
     /// The bytes that a `READ` answers, and whether the file ends with them.
-    async fn read(&self, id: u64, offset: u64, count: u32) -> Answer<(Vec<u8>, bool)> {
+    pub(super) async fn read(&self, id: u64, offset: u64, count: u32) -> Answer<(Vec<u8>, bool)> {
         let reading = self.reading(id, offset, count).await?;
         let mut bytes = vec![0; reading.length as usize];
         reading.fill(&mut bytes)?;
@@ -25,13 +25,13 @@ impl Volume {
     }
 }
 
-struct Fixture {
-    s3: FakeS3,
+pub(super) struct Fixture {
+    pub(super) s3: FakeS3,
     dir: tempfile::TempDir,
 }
 
 impl Fixture {
-    fn new() -> Fixture {
+    pub(super) fn new() -> Fixture {
         Fixture {
             s3: FakeS3::start("bucket", "AKVOLUME"),
             dir: tempfile::tempdir().unwrap(),
@@ -53,7 +53,7 @@ impl Fixture {
     }
 
     /// The settings of a server of `session`, with a cache of its own.
-    fn settings(&self, session: &str) -> VolumeSettings {
+    pub(super) fn settings(&self, session: &str) -> VolumeSettings {
         VolumeSettings {
             boot: "boot-1".into(),
             cookie: Some(1),
@@ -65,7 +65,7 @@ impl Fixture {
         }
     }
 
-    async fn open_as(&self, settings: VolumeSettings) -> (Volume, Inherited) {
+    pub(super) async fn open_as(&self, settings: VolumeSettings) -> (Volume, Inherited) {
         Volume::open(self.store(), settings).await.unwrap()
     }
 
@@ -83,19 +83,34 @@ impl Fixture {
     async fn open(&self) -> Volume {
         self.open_with(1, None, false).await.0
     }
+
+    /// Opens a volume that cuts files into parts of a few bytes.
+    pub(super) async fn open_small(&self) -> Volume {
+        let settings = VolumeSettings {
+            sizes: SMALL,
+            ..self.settings("cache")
+        };
+        self.open_as(settings).await.0
+    }
 }
 
 fn set() -> SetAttributes {
     SetAttributes::default()
 }
 
-async fn read_all(volume: &Volume, id: u64) -> Vec<u8> {
-    let (bytes, eof) = volume.read(id, 0, 1 << 20).await.unwrap();
-    assert!(eof);
-    bytes
+pub(super) async fn read_all(volume: &Volume, id: u64) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    loop {
+        let read = volume.read(id, bytes.len() as u64, 1 << 20).await;
+        let (read, eof) = read.unwrap();
+        bytes.extend(read);
+        if eof {
+            return bytes;
+        }
+    }
 }
 
-fn path(volume: &Volume, key: &str) -> Answer<u64> {
+pub(super) fn path(volume: &Volume, key: &str) -> Answer<u64> {
     let mut at = ROOT;
     for part in key.split('/') {
         at = volume.lookup(at, part)?;
@@ -586,14 +601,14 @@ async fn an_idle_volume_and_an_exclusive_one_are_not_listed_again() {
 }
 
 /// Makes file `name` of `bytes` in the root.
-async fn make(volume: &Volume, name: &str, bytes: &[u8]) -> u64 {
+pub(super) async fn make(volume: &Volume, name: &str, bytes: &[u8]) -> u64 {
     let how = CreateHow::Unchecked(set());
     let id = volume.create(ROOT, name, how, ROOT_CALLER).await.unwrap();
     volume.write(id, 0, bytes).await.unwrap();
     id
 }
 
-fn cut_to(size: u64) -> SetAttributes {
+pub(super) fn cut_to(size: u64) -> SetAttributes {
     SetAttributes {
         size: Some(size),
         ..set()
@@ -696,12 +711,24 @@ async fn a_name_made_again_and_removed_is_gone_from_the_store() {
 async fn a_removed_file_that_is_still_open_goes_from_the_store_at_once() {
     let f = Fixture::new();
     f.s3.put("team/f", b"open");
+    f.s3.put("team/unread", b"never read here");
     let volume = f.open().await;
+    let id = path(&volume, "f").unwrap();
+    read_all(&volume, id).await;
     volume.rename(ROOT, "f", ROOT, ".nfs0001").await.unwrap();
     volume.flush(false).await;
-    assert!(f.s3.keys().is_empty(), "{:?}", f.s3.keys());
-    let id = path(&volume, ".nfs0001").unwrap();
+    assert_eq!(f.s3.keys(), ["team/unread"]);
     assert_eq!(read_all(&volume, id).await, b"open");
+    // The store has the one copy of a file that the cache lacks a part of, as long as it is open.
+    let unread = path(&volume, "unread").unwrap();
+    volume
+        .rename(ROOT, "unread", ROOT, ".nfs0002")
+        .await
+        .unwrap();
+    volume.flush(false).await;
+    assert_eq!(f.s3.keys(), ["team/unread"]);
+    assert_eq!(read_all(&volume, unread).await, b"never read here");
+    volume.remove(ROOT, ".nfs0002").unwrap();
     volume.remove(ROOT, ".nfs0001").unwrap();
     assert_eq!(volume.flush(true).await.owed, 0);
     assert!(f.s3.keys().is_empty());
@@ -1068,18 +1095,22 @@ async fn a_writer_waits_while_the_store_is_behind() {
 async fn a_disk_that_is_almost_full_holds_only_what_is_owed() {
     let f = Fixture::new();
     f.s3.put("team/clean", &[1; 1_000]);
-    let mut volume = f.open().await;
+    let volume = f.open().await;
+    let keep_free = |bytes| {
+        *volume.disk.lock() = room::Disk {
+            keep_free: Some(bytes),
+            ..room::Disk::default()
+        };
+    };
     let clean = path(&volume, "clean").unwrap();
     read_all(&volume, clean).await;
     let id = make(&volume, "w", b"owed").await;
-    volume.keep_free = Some(u64::MAX);
-    volume.disk = Mutex::default();
+    keep_free(u64::MAX);
     assert_eq!(volume.write(id, 4, b"x").await, Err(Status::Jukebox));
     assert_eq!(volume.cached_bytes(), 4, "the clean file went");
-    volume.disk.lock().full_since = Instant::now().checked_sub(FULL_AFTER);
+    volume.disk.lock().full_since = Instant::now().checked_sub(room::FULL_AFTER);
     assert_eq!(volume.write(id, 4, b"x").await, Err(Status::NoSpc));
-    volume.keep_free = Some(0);
-    volume.disk = Mutex::default();
+    keep_free(0);
     volume.write(id, 4, b"x").await.unwrap();
 }
 
@@ -1177,7 +1208,7 @@ async fn a_change_is_guarded_by_the_time_its_caller_saw() {
 
 impl Volume {
     /// Checks the books against the tree.
-    fn check(&self) {
+    pub(super) fn check(&self) {
         let state = self.state.lock();
         let sum = |owed: bool| {
             let nodes = state.nodes.values().filter(|n| !owed || n.owed != 0);
@@ -1189,12 +1220,15 @@ impl Volume {
             let clean = state.clean.values().any(|clean| clean == id);
             assert_eq!(
                 clean,
-                node.blob.is_some() && node.owed == 0 && node.stored,
+                node.cached.is_some() && node.owed == 0 && node.stored,
                 "{node:?}"
             );
             assert_eq!(node.pins, 0, "{node:?}");
             assert_eq!(node.children.len(), node.listed.len());
-            assert!(node.owed == 0 || node.blob.is_some());
+            assert!(node.owed == 0 || node.cached.is_some());
+            if node.kind == Kind::File {
+                self.check_parts(node);
+            }
             let dirs = |id: &&u64| state.nodes[*id].kind == Kind::Dir;
             let dirs = node.children.values().filter(dirs).count();
             if node.kind == Kind::Dir {
@@ -1208,6 +1242,39 @@ impl Volume {
             }
         }
         assert!(state.unsaved.is_empty() && state.unlinked.is_empty());
+    }
+
+    /// Checks what the cache has of a file against its file and its map there.
+    fn check_parts(&self, node: &Node) {
+        let limit = node.base.as_ref().map_or(0, |base| {
+            assert!(
+                base.limit <= base.size && base.limit <= node.size,
+                "{node:?}"
+            );
+            base.limit
+        });
+        let Some(cached) = &node.cached else {
+            assert_eq!((node.stored, limit), (true, node.size), "{node:?}");
+            return;
+        };
+        let grid = self.sizes.grid();
+        assert_eq!(cached.count(), grid.over(0, node.size).len(), "{node:?}");
+        let missing = |cached: &Cached, at| cached.part(at) == Some(Part::Missing);
+        for at in (0..cached.count()).filter(|at| missing(cached, *at)) {
+            assert!(grid.start(at) < limit, "{node:?}");
+        }
+        let length = fs::metadata(self.blob_path(cached.id)).map(|file| file.len());
+        assert_eq!(length.ok(), cached.made.then_some(node.size), "{node:?}");
+        if node.owed != 0 && cached.made && !cached.is_whole() {
+            assert!(cached.mapped, "{node:?}");
+        }
+        if cached.mapped {
+            let map = fs::read(self.map_path(cached.id)).unwrap();
+            let read = Cached::read_map(cached.id, grid, node.size, limit, &map);
+            for at in 0..cached.count() {
+                assert_eq!(missing(&read, at), missing(cached, at), "{at} {node:?}");
+            }
+        }
     }
 }
 
@@ -1377,9 +1444,14 @@ enum Step {
     RemoveDir(u8),
     Rename(u8, u8),
     Read(u8),
+    ReadAt(u8, u16, u16),
     Flush(bool),
     /// The next upload to the store of a name fails or loses its answer.
     Fail(u8, bool),
+    /// The files that the store has leave the cache.
+    Evict,
+    /// Whether the store copies parts.
+    Copies(bool),
     Refresh,
     /// The daemon dies and another one adopts the cache.
     Restart,
@@ -1399,6 +1471,9 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
         1 => name().prop_map(Step::RemoveDir),
         6 => (name(), name()).prop_map(|(from, to)| Step::Rename(from, to)),
         2 => name().prop_map(Step::Read),
+        3 => (name(), 0..80u16, 0..60u16).prop_map(|(n, at, count)| Step::ReadAt(n, at, count)),
+        2 => Just(Step::Evict),
+        1 => any::<bool>().prop_map(Step::Copies),
         3 => any::<bool>().prop_map(Step::Flush),
         2 => (name(), any::<bool>()).prop_map(|(n, lost)| Step::Fail(n, lost)),
         1 => Just(Step::Refresh),
@@ -1466,7 +1541,33 @@ async fn shown(volume: &Volume) -> Model {
     model
 }
 
-async fn run(steps: Vec<Step>) {
+/// Sizes that give a file of a few bytes many parts.
+pub(super) const SMALL: Sizes = Sizes {
+    part: 5,
+    upload: 20,
+    copy: 40,
+};
+
+/// Waits until no fetch is on its way.
+pub(super) async fn settled(volume: &Volume) {
+    let coming = |node: &Node| node.cached.as_ref().is_some_and(|c| !c.coming.is_empty());
+    while volume.state.lock().nodes.values().any(coming) {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// The names that the volume shows, with the size of each file: nothing is fetched for it.
+fn sizes(volume: &Volume) -> BTreeMap<String, Option<usize>> {
+    let state = volume.state.lock();
+    let nodes = state.nodes.iter().filter(|(id, _)| **id != ROOT);
+    let size = |node: &Node| (node.kind == Kind::File).then_some(node.size as usize);
+    let of = |(id, node): (&u64, &Node)| (state.path_of(*id).unwrap(), size(node));
+    nodes.map(of).collect()
+}
+
+/// Does `steps` on a volume of `sizes_of` and on a plain directory. With `reads_all` it reads
+/// every file after each step; without, the cache lacks parts of most of them.
+async fn run(steps: Vec<Step>, sizes_of: Sizes, reads_all: bool) {
     let f = Fixture::new();
     f.s3.put("team/a", b"first");
     f.s3.put("team/d/a", b"below");
@@ -1476,8 +1577,12 @@ async fn run(steps: Vec<Step>) {
         ("d/a".to_owned(), Some(b"below".to_vec())),
     ]);
     // Small enough that clean files leave it.
-    let max = Some(400);
-    let mut volume = f.open_with(1, max, false).await.0;
+    let settings = || VolumeSettings {
+        cache_max_bytes: Some(400),
+        sizes: sizes_of,
+        ..f.settings("cache")
+    };
+    let mut volume = f.open_as(settings()).await.0;
     for step in steps {
         let name = |n: u8| NAMES[usize::from(n)];
         let dir_of = |n: &str| match parent_of(n) {
@@ -1550,18 +1655,39 @@ async fn run(steps: Vec<Step>) {
                     assert_eq!(&read_all(&volume, id).await, held);
                 }
             }
+            Step::ReadAt(n, at, count) => {
+                if let Some(Some(held)) = model.get(name(n)) {
+                    let id = path(&volume, name(n)).unwrap();
+                    let (from, to) = (usize::from(at), usize::from(at + count));
+                    let want = &held[from.min(held.len())..to.min(held.len())];
+                    let read = volume.read(id, u64::from(at), u32::from(count));
+                    assert_eq!(read.await.unwrap(), (want.to_vec(), to >= held.len()));
+                }
+            }
             Step::Flush(all) => {
                 volume.flush(all).await;
             }
-            Step::Fail(n, true) => f.s3.fail("PUT", name(n), 1, Failure::AnswerLost),
-            Step::Fail(n, false) => f.s3.fail("PUT", name(n), 1, Failure::Refused(400, "Nope")),
+            Step::Evict => {
+                let mut state = volume.state.lock();
+                volume.evict(&mut state, 0);
+            }
+            Step::Copies(copies) => f.s3.copies.store(copies, Ordering::SeqCst),
+            Step::Fail(n, lost) => {
+                let failure = match lost {
+                    true => Failure::AnswerLost,
+                    false => Failure::Refused(400, "Nope"),
+                };
+                for method in ["PUT", "COMPLETE"] {
+                    f.s3.fail(method, name(n), 1, failure);
+                }
+            }
             Step::Refresh => {
                 volume.refresh().await.unwrap();
             }
             Step::Restart => {
                 let before = volume.identities();
                 drop(volume);
-                volume = f.open_with(1, max, false).await.0;
+                volume = f.open_as(settings()).await.0;
                 assert_eq!(
                     volume.identities(),
                     before,
@@ -1569,8 +1695,14 @@ async fn run(steps: Vec<Step>) {
                 );
             }
         }
+        if reads_all {
+            assert_eq!(shown(&volume).await, model, "after {step:?}");
+        }
+        settled(&volume).await;
         volume.check();
-        assert_eq!(shown(&volume).await, model, "after {step:?}");
+        let model = model.iter();
+        let model = model.map(|(name, held)| (name.clone(), held.as_ref().map(Vec::len)));
+        assert_eq!(sizes(&volume), model.collect(), "after {step:?}");
     }
     // Each failure that is left fails one pass at most.
     for _ in 0..50 {
@@ -1599,6 +1731,16 @@ proptest! {
             .enable_all()
             .build()
             .unwrap();
-        runtime.block_on(run(steps));
+        runtime.block_on(run(steps, Sizes::default(), true));
+    }
+
+    /// The same where a file has many parts, of which the cache lacks some.
+    #[test]
+    fn a_volume_that_has_parts_of_its_files_behaves_as_a_plain_directory(steps in steps()) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(run(steps, SMALL, false));
     }
 }

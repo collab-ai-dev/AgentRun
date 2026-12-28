@@ -4,26 +4,55 @@
 //! A pass uploads the owed files, stores the markers, then deletes. A file that replaces the
 //! object holding another file's one stored copy waits until that file is stored under its new
 //! key, and so does the delete of such an object. Two files that took each other's name wait for
-//! each other: one of them goes first, its other copy being in the cache.
+//! each other: one of them goes first, once the cache has the other one whole.
+//!
+//! A file of more than 16 MiB goes up in parts, and the store itself copies those that no
+//! client wrote from the object that has them: a rename sends no byte of a large file, and a
+//! write into one sends the parts around it.
+//!
+//! The metadata of an object says which upload stored it. An upload whose answer was lost finds
+//! its object by that, and a file that was renamed or removed meanwhile takes it from the store.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::ops::Range;
+use std::os::unix::fs::FileExt;
 use std::time::Instant;
 
+use bytes::Bytes;
 use futures_util::{StreamExt, stream};
+use sha2::{Digest, Sha256};
+use snafu::ResultExt;
+use tokio::sync::Semaphore;
 
-use super::state::{Doomed, Retry, State, split_key};
-use super::{Kind, MAX_NAME, Volume, WRITE_BACK_DELAY, WRITE_BACK_LATEST};
-use crate::error::{MountServerError, Result};
+use super::cached::{Base, Part};
+use super::fetch::{Need, Source};
+use super::state::{Doomed, Node, Retry, State, split_key};
+use super::{Kind, MAX_NAME, Sizes, Status, Volume, WRITE_BACK_DELAY, WRITE_BACK_LATEST};
+use crate::error::{DamagedSnafu, FileSnafu, Result};
 use crate::protocol::{Fault, Owing};
-use crate::store::{Replaces, Store, StoredObject, Versioned};
+use crate::store::{Copied, Metadata, Replaces, Store, StoredObject, Tag, Written};
 
 /// The changes of a volume in flight while it serves, and at its stop.
 const SERVING: usize = 4;
 const STOPPING: usize = 16;
 
-/// How often one upload looks again at what it replaces.
-const TRIES: usize = 3;
+/// How often one upload starts over: its file changed, or what it replaces did.
+const TRIES: usize = 4;
+
+/// The copies of one upload that the store makes at once.
+const COPIES: usize = 4;
+
+/// The name under which an object's metadata says which upload stored it.
+const MARK: &str = "agentrun-upload";
+
+/// What the metadata of a server's uploads begins with: the session's own part, then this
+/// server's of it.
+pub(super) fn mark_of(session: &str, server: u64) -> String {
+    let digest = Sha256::digest(session);
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&digest[..8]);
+    format!("{:016x}-{server:016x}", u64::from_be_bytes(head))
+}
 
 /// What a write-back pass did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -56,9 +85,41 @@ impl Flushed {
 struct Upload {
     id: u64,
     key: String,
+    /// The file that waits for this one as this one does for it.
+    other: Option<u64>,
+}
+
+/// What an upload sends of a file as it is now.
+struct Plan {
     generation: u64,
-    path: PathBuf,
+    blob: u64,
+    size: u64,
     replaces: Replaces,
+    /// Whether an earlier upload to the key ended without an answer.
+    doubted: bool,
+    /// Which upload it is, for the object's metadata.
+    mark: String,
+    /// The store has the file under its key already, as this object.
+    there: Option<Tag>,
+    /// The parts of it, where it is too large for one request, and the object that some of them
+    /// are copied from.
+    pieces: Vec<Piece>,
+    source: Option<Source>,
+}
+
+/// One part of an upload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Piece {
+    bytes: Range<u64>,
+    /// The store copies it.
+    is_copy: bool,
+}
+
+/// How a try to upload a file went.
+enum Sent {
+    /// To be planned again: the file changed, or the object that it takes parts from.
+    Over,
+    Written(Written),
 }
 
 impl Volume {
@@ -160,24 +221,24 @@ impl Volume {
             if !(all || (soon || late) && node.retry.is_due(now)) {
                 continue;
             }
-            let (Some(key), Some(blob)) = (state.key_of(*id), node.blob) else {
+            let Some(key) = state.key_of(*id) else {
                 continue;
             };
             if tried.contains(&(*id, key.clone())) {
                 continue;
             }
+            let other = state.awaited(node.after);
             let upload = Upload {
                 id: *id,
                 key,
-                generation: node.owed,
-                path: self.blob_path(blob),
-                replaces: node.replaces(),
+                other,
             };
-            if state.awaited(node.after).is_none() {
-                free.push((node.held, upload));
+            let ready = if other.is_none() {
+                &mut free
             } else {
-                waiting.push((node.held, upload));
-            }
+                &mut waiting
+            };
+            ready.push((node.held, upload));
         }
         if free.is_empty() {
             waiting.retain(|(_, upload)| state.waits_for_itself(upload.id));
@@ -193,10 +254,11 @@ impl Volume {
     async fn upload(&self, store: &Store, upload: Upload) -> (String, Result<bool>) {
         let _permit = self.uploads.acquire().await;
         let sent = self.upload_over(store, &upload).await;
-        if sent.is_err()
-            && let Some(node) = self.state.lock().nodes.get_mut(&upload.id)
-        {
-            node.retry.failed();
+        if let Some(node) = self.state.lock().nodes.get_mut(&upload.id) {
+            node.landing = false;
+            if sent.is_err() {
+                node.retry.failed();
+            }
         }
         self.progress.notify_waiters();
         (upload.key, sent)
@@ -205,51 +267,281 @@ impl Volume {
     /// Uploads a file over what it replaces. Where the store holds something else by now, that
     /// stays.
     async fn upload_over(&self, store: &Store, upload: &Upload) -> Result<bool> {
-        let mut replaces = upload.replaces.clone();
-        for _ in 0..TRIES {
-            match store.put_file(&upload.key, &upload.path, &replaces).await {
-                Ok(Versioned::Done(etag)) => {
-                    self.stored(upload, etag);
-                    return Ok(true);
-                }
-                // The object that it replaces is gone.
-                Ok(Versioned::Changed(None)) => replaces = Replaces::Nothing,
-                Ok(Versioned::Changed(Some(object))) => {
-                    self.give_way(upload, &object);
-                    return Ok(false);
-                }
-                // Removed while the pass ran.
-                Err(MountServerError::File { .. }) if !self.is_current(upload) => {
-                    return Ok(false);
-                }
-                Err(error) => return Err(error),
+        if let Some(other) = upload.other {
+            // Its one stored copy is what this file replaces.
+            match self.hold_whole(other).await {
+                Err(lack) if lack.status != Status::Stale => return Err(lack.error(&upload.key)),
+                _ => {}
             }
         }
-        // Another writer replaces the object as fast as this one looks: the next pass looks
-        // again.
+        for _ in 0..TRIES {
+            let Some(plan) = self.plan(store, upload) else {
+                // Removed or renamed while the pass ran.
+                return Ok(false);
+            };
+            if plan.there.is_some() {
+                self.stored(upload, &plan, plan.there.clone());
+                return Ok(true);
+            }
+            let failed = match self.send(store, upload, &plan).await {
+                Ok(Sent::Over) => continue,
+                Ok(Sent::Written(Written::Stored(etag))) => {
+                    self.stored(upload, &plan, etag);
+                    return Ok(true);
+                }
+                Ok(Sent::Written(Written::Refused)) => None,
+                Ok(Sent::Written(Written::Vanished)) => Some(
+                    DamagedSnafu {
+                        what: "an upload",
+                        reason: format!("the store forgot the upload of {}", upload.key),
+                    }
+                    .build(),
+                ),
+                Err(error) => Some(error),
+            };
+            let found = match (store.head(&upload.key).await, failed) {
+                (Ok(found), None) => found,
+                (Err(error), None) => return Err(error),
+                // Its answer may be lost alone.
+                (found, Some(error)) => match found {
+                    Ok(Some((object, metadata))) if metadata.get(MARK) == Some(&plan.mark) => {
+                        Some((object, metadata))
+                    }
+                    _ => return Err(error),
+                },
+            };
+            match found {
+                Some((object, metadata)) if metadata.get(MARK) == Some(&plan.mark) => {
+                    self.stored(upload, &plan, object.etag);
+                    return Ok(true);
+                }
+                // An earlier upload of this server landed after all.
+                Some((object, metadata)) if plan.doubted && self.is_own(&metadata) => {
+                    self.replaces(upload, &plan, Replaces::Object(object.etag));
+                }
+                // What it was to replace is gone.
+                None => self.replaces(upload, &plan, Replaces::Nothing),
+                Some((object, _)) if plan.replaces == Replaces::Object(object.etag.clone()) => {}
+                Some((object, _)) => {
+                    self.give_way(upload, &object).await?;
+                    return Ok(false);
+                }
+            }
+        }
+        // It changes as fast as this one looks: the next pass looks again.
         Ok(false)
     }
 
-    fn is_current(&self, upload: &Upload) -> bool {
-        let state = self.state.lock();
-        let node = state.nodes.get(&upload.id);
-        node.is_some_and(|node| node.owed == upload.generation)
-            && state.key_of(upload.id).as_deref() == Some(&upload.key)
+    /// Whether an object with `metadata` is one that a server of this session stored.
+    pub(super) fn is_own(&self, metadata: &Metadata) -> bool {
+        let session = |mark: &str| mark.split_once('-').map(|(session, _)| session.to_owned());
+        let mark = metadata.get(MARK).and_then(|mark| session(mark));
+        mark.is_some() && mark == session(&self.mark)
     }
 
-    /// Takes in that the store holds `upload`, as the object `etag`.
-    fn stored(&self, upload: &Upload, etag: Option<String>) {
+    /// What is to be sent of the file as it is now; `None` where it left its key, or the store
+    /// has it.
+    fn plan(&self, store: &Store, upload: &Upload) -> Option<Plan> {
+        let mut state = self.state.lock();
+        if state.key_of(upload.id).as_deref() != Some(&upload.key) {
+            return None;
+        }
+        let source = Source::of(&state, upload.id);
+        let node = state.nodes.get_mut(&upload.id)?;
+        node.landing = false;
+        if node.owed == 0 {
+            return None;
+        }
+        let is_there = |base: &&Base| base.key.is_none() && node.stored && node.etag == base.etag;
+        let there = node.base.as_ref().filter(|_| node.is_untouched());
+        let there = there.filter(is_there).and_then(|base| base.etag.clone());
+        let (size, limit) = (node.size, node.base.as_ref().map(|base| base.limit));
+        let limit = limit.filter(|_| store.copies()).unwrap_or(0);
+        let cached = node.cached.as_mut()?;
+        cached.turn(Part::Own, Part::Sent);
+        cached.cut = u64::MAX;
+        let copies = |bytes: &Range<u64>| {
+            bytes.end <= limit
+                && !cached.owns(cached.grid.over(bytes.start, bytes.end - bytes.start))
+        };
+        let pieces = if size <= self.sizes.upload {
+            Vec::new()
+        } else {
+            pieces_of(size, self.sizes, copies)
+        };
+        let blob = cached.id;
+        Some(Plan {
+            generation: node.owed,
+            blob,
+            size,
+            replaces: node.replaces(),
+            doubted: node.doubt,
+            mark: format!("{}-{:x}", self.mark, node.owed),
+            there,
+            pieces,
+            source,
+        })
+    }
+
+    async fn send(&self, store: &Store, upload: &Upload, plan: &Plan) -> Result<Sent> {
+        let metadata = Metadata::from([(MARK.to_owned(), plan.mark.clone())]);
+        if plan.size <= self.sizes.upload {
+            let Some(body) = self.bytes_of(upload, plan, 0..plan.size).await? else {
+                return Ok(Sent::Over);
+            };
+            self.lands(upload);
+            let put = store.put(&upload.key, body, &metadata, &plan.replaces);
+            return put.await.map(Sent::Written);
+        }
+        let parts = store.begin(&upload.key, &metadata).await?;
+        let sent = self.send_parts(store, upload, plan, &parts).await;
+        if !matches!(sent, Ok(Sent::Written(Written::Stored(_)))) {
+            // Parts that stay are stored and paid for, and no listing shows them.
+            store.abort(&upload.key, &parts).await;
+        }
+        sent
+    }
+
+    async fn send_parts(
+        &self,
+        store: &Store,
+        upload: &Upload,
+        plan: &Plan,
+        to: &str,
+    ) -> Result<Sent> {
+        // One part at a time is in memory.
+        let one = &Semaphore::new(1);
+        let send = |(number, piece): (u32, &Piece)| {
+            let bytes = piece.bytes.clone();
+            let copied = plan.source.as_ref().filter(|_| piece.is_copy);
+            async move {
+                let Some(source) = copied else {
+                    let _one = one.acquire().await;
+                    let Some(body) = self.bytes_of(upload, plan, bytes).await? else {
+                        return Ok(None);
+                    };
+                    let sent = store.send_part(&upload.key, to, number, body);
+                    return sent.await.map(|tag| Some((number, tag)));
+                };
+                let from = (source.key.as_str(), source.base.etag.as_deref());
+                let range = (bytes.start, bytes.end - bytes.start);
+                match store
+                    .copy_part(from, range, &upload.key, to, number)
+                    .await?
+                {
+                    Copied::Part(tag) => Ok(Some((number, tag))),
+                    Copied::Changed => {
+                        self.look_again(store, source).await?;
+                        Ok(None)
+                    }
+                    Copied::Unable => Ok(None),
+                }
+            }
+        };
+        let mut parts = Vec::with_capacity(plan.pieces.len());
+        let mut sent = stream::iter((1u32..).zip(&plan.pieces).map(send)).buffered(COPIES);
+        while let Some(part) = sent.next().await {
+            match part {
+                Ok(Some(part)) => parts.push(part),
+                Ok(None) => return Ok(Sent::Over),
+                Err(error) => return Err(error),
+            }
+        }
+        drop(sent);
+        self.lands(upload);
+        let completed = store.complete(&upload.key, to, &parts, &plan.replaces);
+        completed.await.map(Sent::Written)
+    }
+
+    /// Records that the write of `upload` goes to the store: until its answer is known, its
+    /// object may be there.
+    fn lands(&self, upload: &Upload) {
+        if let Some(node) = self.state.lock().nodes.get_mut(&upload.id) {
+            node.landing = true;
+            node.doubt = true;
+        }
+    }
+
+    /// The `bytes` of the file; `None` where it lost some of them since it was planned.
+    async fn bytes_of(
+        &self,
+        upload: &Upload,
+        plan: &Plan,
+        bytes: Range<u64>,
+    ) -> Result<Option<Bytes>> {
+        let length = bytes.end - bytes.start;
+        let need = Need::Parts(self.sizes.grid().over(bytes.start, length));
+        let opened = self.with(upload.id, &need, |state| {
+            let node = state.nodes.get(&upload.id).ok_or(Status::Stale)?;
+            let is_it = node.cached.as_ref().is_some_and(|c| c.id == plan.blob);
+            let file = self.open_blob(node).map_err(|_| Status::Io)?;
+            Ok(file.filter(|_| is_it && node.size >= bytes.end))
+        });
+        let file = match opened.await {
+            Ok(Some(file)) => file,
+            Ok(None) if length == 0 => return Ok(Some(Bytes::new())),
+            Ok(None) => return Ok(None),
+            Err(lack) if lack.status == Status::Stale => return Ok(None),
+            Err(lack) => return Err(lack.error(&upload.key)),
+        };
+        let mut read = vec![0u8; usize::try_from(length).unwrap_or(0)];
+        let reading = tokio::task::spawn_blocking(move || {
+            file.read_exact_at(&mut read, bytes.start).map(|()| read)
+        });
+        match reading
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+        {
+            Ok(read) => Ok(Some(Bytes::from(read))),
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(error) => Err(error).context(FileSnafu {
+                what: "read",
+                path: self.blob_path(plan.blob),
+            }),
+        }
+    }
+
+    /// Takes in what the store holds under the key of `upload`, which it did not say of itself.
+    fn replaces(&self, upload: &Upload, plan: &Plan, replaces: Replaces) {
+        let mut state = self.state.lock();
+        if state.key_of(upload.id).as_deref() != Some(&upload.key) {
+            return;
+        }
+        if let Some(node) = state.nodes.get_mut(&upload.id) {
+            // The store answered the last write: it did not land.
+            node.landing = false;
+            node.doubt = plan.doubted;
+            let etag = match replaces {
+                Replaces::Nothing => None,
+                Replaces::Object(etag) => Some(etag),
+            };
+            node.stored = etag.is_some();
+            node.etag = etag.flatten();
+            node.stored_at = None;
+        }
+        state.unsaved.insert(upload.key.clone());
+        let _ = self.save(&mut state);
+    }
+
+    /// Takes in that the store holds `upload` as `plan` says it, as the object `etag`.
+    fn stored(&self, upload: &Upload, plan: &Plan, etag: Option<Tag>) {
         let mut state = self.state.lock();
         let at_key = state.key_of(upload.id).as_deref() == Some(&upload.key);
+        let mut holds = false;
+        if let Some(node) = state.nodes.get_mut(&upload.id) {
+            holds = node.lies_in_upload(plan, (!at_key).then_some(&upload.key), &etag);
+            node.landing = false;
+        }
         match state.nodes.get_mut(&upload.id) {
             Some(node) if at_key => {
                 node.stored = true;
                 node.etag = etag;
                 node.stored_at = None;
                 node.after = None;
-                node.moved = false;
+                node.moved &= !holds;
+                node.doubt = false;
                 node.retry = Retry::default();
-                if node.owed == upload.generation {
+                if node.owed == plan.generation {
                     state.settle(upload.id);
                 } else {
                     node.owed_since = Some(Instant::now());
@@ -257,9 +549,9 @@ impl Volume {
             }
             // Renamed or removed while it went up.
             left => {
-                let after = left.is_some().then_some(upload.id);
+                let after = holds.then_some(upload.id);
                 if let Some(node) = left {
-                    node.moved = true;
+                    node.moved |= holds;
                 }
                 match state.file_at(&upload.key) {
                     Some(id) => {
@@ -274,11 +566,13 @@ impl Volume {
                         let doomed = Doomed {
                             etag,
                             after,
-                            retry: Retry::default(),
+                            ..Doomed::default()
                         };
                         state.deletes.insert(upload.key.clone(), doomed);
                     }
                 }
+                let now_at = state.key_of(upload.id);
+                state.unsaved.extend(now_at);
             }
         }
         state.unsaved.insert(upload.key.clone());
@@ -289,17 +583,37 @@ impl Volume {
     /// Leaves the name of `upload` to `object`, which another writer stored under it, and gives
     /// the file a name of its own beside it: both writers were told that their bytes are kept.
     /// A program that has the file open goes on in the file it wrote.
-    fn give_way(&self, upload: &Upload, object: &StoredObject) {
+    async fn give_way(&self, upload: &Upload, object: &StoredObject) -> Result<()> {
+        let is_at_key = |state: &State| state.key_of(upload.id).as_deref() == Some(&upload.key);
+        let was_in = |node: &Node| {
+            node.base.as_ref().is_some_and(|base| base.key.is_none())
+                && node
+                    .cached
+                    .as_ref()
+                    .is_some_and(|cached| !cached.is_whole())
+        };
+        let lacks = {
+            let mut state = self.state.lock();
+            let lacks = is_at_key(&state) && state.nodes.get(&upload.id).is_some_and(was_in);
+            if lacks {
+                self.lay_over(&mut state, upload.id, Some(object))?;
+                self.record(&mut state)?;
+            }
+            lacks
+        };
+        if lacks && let Err(lack) = self.hold_whole(upload.id).await {
+            return Err(lack.error(&upload.key));
+        }
         let mut state = self.state.lock();
-        if state.key_of(upload.id).as_deref() != Some(&upload.key) {
-            return;
+        if !is_at_key(&state) {
+            return Ok(());
         }
         let Some(node) = state.nodes.get(&upload.id) else {
-            return;
+            return Ok(());
         };
         let (parent, mode, uid, gid) = (node.parent, node.mode, node.uid, node.gid);
         let Some(name) = self.free_name(&state, parent, &upload.key) else {
-            return;
+            return Ok(());
         };
         tracing::error!(session = %self.session, key = %upload.key, kept_as = %name, "another writer replaced a file while it was written here: its object stays, and this server's bytes take a name of their own");
         let now = state.now();
@@ -307,6 +621,10 @@ impl Volume {
             node.stored = false;
             node.etag = None;
             node.after = None;
+            node.doubt = false;
+            node.landing = false;
+            // What the file had of the key's object before, the cache has too.
+            node.base = node.base.take().filter(|base| base.key.is_some());
         }
         state.detach(upload.id);
         state.attach(upload.id, parent, &name);
@@ -322,6 +640,7 @@ impl Volume {
         state.conflicts += 1;
         state.unsaved.insert(upload.key.clone());
         let _ = self.save(&mut state);
+        Ok(())
     }
 
     /// A name no entry of `dir` has, for the file at `key`.
@@ -370,11 +689,11 @@ impl Volume {
     }
 
     async fn delete(&self, store: &Store, key: String) -> (String, Result<bool>) {
-        let etag = match self.state.lock().deletes.get(&key) {
-            Some(doomed) => doomed.etag.clone(),
+        let doomed = match self.state.lock().deletes.get(&key) {
+            Some(doomed) => doomed.clone(),
             None => return (key, Ok(false)),
         };
-        let deleted = store.delete(&key, etag.as_deref()).await;
+        let deleted = self.delete_doomed(store, &key, &doomed).await;
         let mut state = self.state.lock();
         match &deleted {
             Err(_) => {
@@ -386,7 +705,11 @@ impl Volume {
                 if !gone {
                     tracing::warn!(session = %self.session, %key, "a file was removed here and replaced by another writer: the other writer's object stays");
                 }
-                if state.deletes.get(&key).is_some_and(|d| d.etag == etag) {
+                if state
+                    .deletes
+                    .get(&key)
+                    .is_some_and(|d| d.etag == doomed.etag)
+                {
                     state.deletes.remove(&key);
                 } else if key.ends_with('/')
                     && let Some(id) = state.find(&key)
@@ -403,4 +726,60 @@ impl Volume {
         let _ = self.save(&mut state);
         (key, deleted.map(|_| true))
     }
+    /// Deletes the object under `key` that `doomed` says; `false` where another writer's is
+    /// there, which stays.
+    async fn delete_doomed(&self, store: &Store, key: &str, doomed: &Doomed) -> Result<bool> {
+        if !doomed.doubt {
+            return store.delete(key, doomed.etag.as_deref()).await;
+        }
+        let known =
+            |etag: &Option<Tag>| !doomed.absent && (doomed.etag.is_none() || doomed.etag == *etag);
+        match store.head(key).await? {
+            None => Ok(true),
+            Some((object, metadata)) if self.is_own(&metadata) || known(&object.etag) => {
+                store.delete(key, object.etag.as_deref()).await
+            }
+            Some(_) => Ok(false),
+        }
+    }
 }
+
+impl Node {
+    /// Takes the object that `plan` was stored as for the one that has the file's bytes, under
+    /// `key` where the file is under another one by now; `false` where the file is another
+    /// version since.
+    fn lies_in_upload(&mut self, plan: &Plan, key: Option<&String>, etag: &Option<Tag>) -> bool {
+        let Some(cached) = self.cached.as_mut().filter(|c| c.id == plan.blob) else {
+            return false;
+        };
+        cached.turn(Part::Sent, Part::Held);
+        self.base = Some(Base {
+            key: key.map(|key| key.as_str().into()),
+            etag: etag.clone(),
+            size: plan.size,
+            limit: plan.size.min(cached.cut),
+        });
+        true
+    }
+}
+
+/// The parts of an upload of `size` bytes, of which `copies` says whether the store can copy
+/// them. Copies that follow each other are one, up to the size of one.
+fn pieces_of(size: u64, sizes: Sizes, copies: impl Fn(&Range<u64>) -> bool) -> Vec<Piece> {
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut at = 0;
+    while at < size {
+        let bytes = at..size.min(at + sizes.upload);
+        at = bytes.end;
+        let is_copy = copies(&bytes);
+        match pieces.last_mut().filter(|last| last.is_copy && is_copy) {
+            Some(last) if bytes.end - last.bytes.start <= sizes.copy => last.bytes.end = bytes.end,
+            _ => pieces.push(Piece { bytes, is_copy }),
+        }
+    }
+    pieces
+}
+
+#[cfg(test)]
+#[path = "write_back.test.rs"]
+mod tests;

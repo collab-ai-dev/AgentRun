@@ -106,6 +106,26 @@ async fn a_real_store_gives_back_what_two_servers_wrote() {
         assert_eq!(read, large[offset..offset + 4_096]);
     }
 
+    // A rename of a file that the cache lacks, and a write into it: the store copies the rest.
+    put(&one, ROOT, "first.bin", &large).await;
+    stored(&one, "another file").await;
+    let lean = server(&dir, "lean").await;
+    lean.rename(ROOT, "first.bin", ROOT, "second.bin")
+        .await
+        .unwrap();
+    stored(&lean, "a rename").await;
+    assert_eq!(lean.cached_bytes(), 0, "the store copies parts");
+    let second = path(&lean, "second.bin").unwrap();
+    lean.write(second, 17 << 20, b"changed").await.unwrap();
+    stored(&lean, "a write").await;
+    assert_eq!(lean.cached_bytes(), 4 << 20, "the store copies the others");
+    one.refresh().await.unwrap();
+    assert_eq!(path(&one, "first.bin"), Err(Status::NoEnt));
+    let mut want = large.clone();
+    want[17 << 20..(17 << 20) + 7].copy_from_slice(b"changed");
+    assert!(read_all(&one, path(&one, "second.bin").unwrap()).await == want);
+    one.remove(ROOT, "second.bin").unwrap();
+
     // A rename, a cut and a removal, as another server sees them.
     one.rename(ROOT, "large.bin", many, "moved.bin")
         .await

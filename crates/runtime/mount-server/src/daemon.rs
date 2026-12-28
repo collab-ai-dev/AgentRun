@@ -88,7 +88,7 @@ pub const DRAIN_BOUND: Duration = Duration::from_secs(5);
 
 struct Server {
     manifest: SessionManifest,
-    volume: Arc<Volume>,
+    volume: Volume,
     replays: Replays,
     credential: Mutex<Option<Secret>>,
     stop: CancellationToken,
@@ -430,7 +430,7 @@ impl Daemon {
             // A stop that failed held it: it serves again.
             self.servers.lock().remove(&start.session);
             let (port, _) = self
-                .launch(&start, Arc::clone(&server.volume), server.manifest.port)
+                .launch(&start, server.volume.clone(), server.manifest.port)
                 .await?;
             let adopted = Inherited {
                 adopted: true,
@@ -460,14 +460,14 @@ impl Daemon {
             },
         )
         .await?;
-        let (port, _) = self.launch(&start, Arc::new(volume), hint).await?;
+        let (port, _) = self.launch(&start, volume, hint).await?;
         Ok((port, inherited))
     }
 
     async fn launch(
         &self,
         start: &StartSession,
-        volume: Arc<Volume>,
+        volume: Volume,
         hint: u16,
     ) -> Result<(u16, Arc<Server>)> {
         let listener = match TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, hint))).await

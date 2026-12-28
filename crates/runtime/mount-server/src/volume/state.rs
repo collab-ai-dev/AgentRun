@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 
 use ahash::{AHashMap, AHashSet};
 
+use super::cached::{Base, Cached, Grid, Part};
 use super::{Attributes, DIR_MODE, Kind, MAX_NAME, ROOT, Time};
-use crate::journal::{Entries, Entry};
+use crate::journal::{Entries, Entry, From as FromObject};
 use crate::nodes::{Kept, Nodes, Place, id_of};
-use crate::store::{Replaces, StoredObject};
+use crate::store::{Replaces, StoredObject, Tag};
 
 /// The wait after a change's first failure; each further one doubles it.
 const FIRST_RETRY: Duration = Duration::from_secs(5);
@@ -43,9 +44,13 @@ impl Retry {
 /// An object to delete.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Doomed {
-    pub(super) etag: Option<String>,
+    pub(super) etag: Option<Tag>,
     /// The node whose bytes the object holds: they are stored under its new key first.
     pub(super) after: Option<u64>,
+    /// An upload to the key ended without an answer: the object may be that one.
+    pub(super) doubt: bool,
+    /// Without that upload there is no object.
+    pub(super) absent: bool,
     pub(super) retry: Retry,
 }
 
@@ -81,7 +86,7 @@ pub(super) struct Node {
     /// the name before it, or the directory's marker.
     pub(super) stored: bool,
     /// That object's tag.
-    pub(super) etag: Option<String>,
+    pub(super) etag: Option<Tag>,
     /// When the store took that object, where it names no tag.
     pub(super) stored_at: Option<Time>,
     /// The node whose bytes that object holds: they are stored under its new key before this
@@ -89,8 +94,14 @@ pub(super) struct Node {
     pub(super) after: Option<u64>,
     /// The store holds the file's bytes only under a key it was renamed from.
     pub(super) moved: bool,
-    /// The cache file holding the whole file.
-    pub(super) blob: Option<u64>,
+    /// An upload to the node's key ended without an answer: the object under it may be that one.
+    pub(super) doubt: bool,
+    /// The write of an upload is on its way: the object under the key may be it already.
+    pub(super) landing: bool,
+    /// Where the bytes are that the cache lacks; none where it lacks nothing.
+    pub(super) base: Option<Base>,
+    /// The file in the cache; without it the store has the file, whole and unchanged.
+    pub(super) cached: Option<Cached>,
     /// The bytes of it the disk may hold: a hole is none.
     pub(super) held: u64,
     /// The calls that work on the cache file: it stays.
@@ -131,7 +142,10 @@ impl Node {
             stored_at: None,
             after: None,
             moved: false,
-            blob: None,
+            doubt: false,
+            landing: false,
+            base: None,
+            cached: None,
             held: 0,
             pins: 0,
             owed: 0,
@@ -188,9 +202,17 @@ impl Node {
         }
     }
 
+    /// Whether the file is its base, byte for byte.
+    pub(super) fn is_untouched(&self) -> bool {
+        let owns = |cached: &Cached| cached.owns(0..cached.count());
+        let base = self.base.as_ref();
+        base.is_some_and(|base| base.limit == self.size && base.size == self.size)
+            && !self.cached.as_ref().is_some_and(owns)
+    }
+
     /// Whether the client holds the file open under a name it made for its removal.
     pub(super) fn is_held_open(&self) -> bool {
-        self.name.starts_with(HELD_OPEN)
+        is_held_open(&self.name)
     }
 
     /// Takes `object` as what the store holds under the file's key.
@@ -200,9 +222,20 @@ impl Node {
         if let Some(at) = object.modified {
             self.mtime = Time::of(at);
         }
+        self.lies_in(object);
+    }
+
+    /// The file is the object under its key.
+    pub(super) fn lies_in(&mut self, object: &StoredObject) {
         self.stored = true;
         self.etag.clone_from(&object.etag);
         self.stored_at = object.modified.map(Time::of);
+        self.base = Some(Base {
+            key: None,
+            etag: object.etag.clone(),
+            size: object.size,
+            limit: object.size,
+        });
     }
 }
 
@@ -218,6 +251,7 @@ pub(super) struct State {
     /// IDs in it: each belongs to its node, whether that one is found yet or not.
     kept: Nodes,
     reserved: AHashSet<u64>,
+    grid: Grid,
     next_blob: u64,
     tick: u64,
     generation: u64,
@@ -250,9 +284,10 @@ pub(super) struct State {
 impl State {
     /// An empty namespace: the root alone. What is then found of it gets back what `kept` says,
     /// until [`State::opened`].
-    pub(super) fn new(file_mode: u32, seed: u64, kept: Nodes) -> State {
+    pub(super) fn new(file_mode: u32, grid: Grid, seed: u64, kept: Nodes) -> State {
         let mut state = State {
             file_mode,
+            grid,
             seed,
             reserved: kept.values().map(|kept| kept.id).collect(),
             kept,
@@ -289,11 +324,6 @@ impl State {
             self.clock.next()
         };
         self.clock
-    }
-
-    pub(super) fn new_blob(&mut self) -> u64 {
-        self.next_blob += 1;
-        self.next_blob - 1
     }
 
     // ---- the tree
@@ -507,9 +537,7 @@ impl State {
         let id = self.insert(parent, name, Kind::File, at);
         if let Some(node) = self.nodes.get_mut(&id) {
             node.size = object.size;
-            node.stored = true;
-            node.etag.clone_from(&object.etag);
-            node.stored_at = object.modified.map(Time::of);
+            node.lies_in(object);
         }
         true
     }
@@ -595,14 +623,20 @@ impl State {
         if let Some(doomed) = self.deletes.remove(&key)
             && let Some(node) = self.nodes.get_mut(&id)
         {
-            node.stored = true;
+            node.stored = !doomed.absent;
             node.etag = doomed.etag;
             node.stored_at = None;
+            node.doubt = doomed.doubt;
             if doomed.after == Some(id) {
                 // It came back to the key that holds its own bytes.
                 node.moved = false;
             } else {
                 node.after = doomed.after;
+            }
+            if let Some(base) = &mut node.base
+                && base.key.as_deref() == Some(&key)
+            {
+                base.key = None;
             }
         }
         self.unsaved.insert(key);
@@ -614,20 +648,27 @@ impl State {
     pub(super) fn leave_key(&mut self, id: u64, by: Option<u64>) {
         let Some(key) = self.key_of(id) else { return };
         self.markers.remove(&key);
-        if let Some(node) = self.nodes.get_mut(&id)
-            && std::mem::take(&mut node.stored)
-        {
-            let etag = node.etag.take();
-            let after = node.after.take().or(by);
-            if after == Some(id) {
-                node.moved = true;
+        if let Some(node) = self.nodes.get_mut(&id) {
+            let doubt = std::mem::take(&mut node.doubt);
+            let stored = std::mem::take(&mut node.stored);
+            if stored || doubt {
+                let etag = node.etag.take();
+                let after = node.after.take().or(by);
+                if after == Some(id) {
+                    node.moved = true;
+                }
+                let doomed = Doomed {
+                    etag,
+                    after,
+                    doubt,
+                    absent: !stored,
+                    retry: Retry::default(),
+                };
+                self.deletes.insert(key.clone(), doomed);
             }
-            let doomed = Doomed {
-                etag,
-                after,
-                retry: Retry::default(),
-            };
-            self.deletes.insert(key.clone(), doomed);
+            if let Some(base) = node.base.as_mut().filter(|base| base.key.is_none()) {
+                base.key = Some(key.as_str().into());
+            }
         }
         self.unsaved.insert(key);
     }
@@ -682,14 +723,30 @@ impl State {
 
     // ---- the cache's files
 
-    /// Gives node `id` a cache file that holds the whole file, `held` bytes of it on the disk.
-    pub(super) fn hold(&mut self, id: u64, blob: u64, held: u64) {
+    /// Gives node `id` its place in the cache, with `held` bytes of it on the disk.
+    pub(super) fn hold(&mut self, id: u64, cached: Cached, held: u64) {
         self.drop_blob(id);
         if let Some(node) = self.nodes.get_mut(&id) {
-            node.blob = Some(blob);
+            node.cached = Some(cached);
         }
         self.set_held(id, held);
         self.used(id);
+    }
+
+    /// Gives node `id` a place in the cache where it has none: the store has all of it.
+    pub(super) fn place_in_cache(&mut self, id: u64) {
+        let blob = self.next_blob;
+        if let Some(node) = self.nodes.get_mut(&id)
+            && node.cached.is_none()
+        {
+            let part = match node.base {
+                Some(_) => Part::Missing,
+                None => Part::Own,
+            };
+            node.cached = Some(Cached::new(blob, self.grid, node.size, part));
+            self.next_blob += 1;
+            self.used(id);
+        }
     }
 
     pub(super) fn set_held(&mut self, id: u64, held: u64) {
@@ -702,14 +759,17 @@ impl State {
         }
     }
 
-    /// Takes node `id`'s cache file from it; it is removed once the journal names it no more.
+    /// Takes node `id`'s place in the cache from it; the files are removed once the journal names
+    /// them no more.
     pub(super) fn drop_blob(&mut self, id: u64) {
         self.set_held(id, 0);
         if let Some(node) = self.nodes.get_mut(&id)
-            && let Some(blob) = node.blob.take()
+            && let Some(cached) = node.cached.take()
         {
             self.clean.remove(&node.used);
-            self.unlinked.push(blob);
+            if cached.made || cached.mapped {
+                self.unlinked.push(cached.id);
+            }
         }
     }
 
@@ -719,14 +779,28 @@ impl State {
         if let Some(node) = self.nodes.get_mut(&id) {
             self.clean.remove(&node.used);
             node.used = self.tick;
-            if node.blob.is_some() && node.owed == 0 && node.stored {
+            if node.cached.is_some() && node.owed == 0 && node.stored {
                 self.clean.insert(self.tick, id);
             }
         }
     }
 
+    /// The keys whose entry in the journal names node `id`'s place in the cache as one that goes
+    /// first.
+    pub(super) fn keys_after(&self, id: u64) -> Vec<String> {
+        let deletes = self.deletes.iter();
+        let deletes = deletes.filter(|(_, doomed)| doomed.after == Some(id));
+        let waits = |other: &&u64| self.nodes.get(other).is_some_and(|n| n.after == Some(id));
+        let waiting = self.owing.iter().filter(waits);
+        deletes
+            .map(|(key, _)| key.clone())
+            .chain(waiting.filter_map(|id| self.key_of(*id)))
+            .collect()
+    }
+
     /// Has the store owed node `id`'s file as it is now.
     pub(super) fn owe(&mut self, id: u64, written: Option<Instant>) {
+        self.place_in_cache(id);
         self.generation += 1;
         let Some(node) = self.nodes.get_mut(&id) else {
             return;
@@ -771,8 +845,10 @@ impl State {
     pub(super) fn entry_of(&self, key: &str) -> Option<Entry> {
         if let Some(doomed) = self.deletes.get(key) {
             return Some(Entry::Delete {
-                etag: doomed.etag.clone(),
+                etag: doomed.etag.as_deref().map(str::to_owned),
                 after: self.awaited_blob(doomed.after),
+                doubt: doomed.doubt,
+                absent: doomed.absent,
             });
         }
         if self.markers.contains_key(key) {
@@ -783,17 +859,27 @@ impl State {
 
     fn upload_of(&self, id: u64) -> Option<Entry> {
         let node = self.nodes.get(&id).filter(|node| node.owed != 0)?;
+        let cached = node.cached.as_ref()?;
+        let is_partial = cached.mapped || !cached.made;
+        let base = node.base.as_ref().filter(|_| is_partial);
         Some(Entry::Upload {
-            blob: node.blob?,
+            blob: cached.id,
+            from: base.map(|base| FromObject {
+                key: base.key.as_deref().map(str::to_owned),
+                etag: base.etag.as_deref().map(str::to_owned),
+                size: base.size,
+                limit: base.limit,
+            }),
             replaces: node.stored,
-            etag: node.etag.clone(),
+            etag: node.etag.as_deref().map(str::to_owned),
             after: self.awaited_blob(node.after),
             moved: node.moved,
         })
     }
 
     fn awaited_blob(&self, after: Option<u64>) -> Option<u64> {
-        self.nodes.get(&self.awaited(after)?)?.blob
+        let node = self.nodes.get(&self.awaited(after)?)?;
+        node.cached.as_ref().map(|cached| cached.id)
     }
 
     /// Everything the cache owes the store.
@@ -810,12 +896,14 @@ impl State {
         all
     }
 
-    /// Lays over the listed namespace what a journal says the store is owed. `length` tells how
-    /// long a cache file is. Answers the keys whose cache file is gone.
+    /// Lays over the listed namespace, which has nothing that a journal says is to be deleted, what
+    /// else that journal says the store is owed. `find` answers what
+    /// the cache has of an upload, and how long the file is. Answers the keys whose cache file is
+    /// gone.
     pub(super) fn adopt(
         &mut self,
         entries: &Entries,
-        length: impl Fn(u64) -> Option<u64>,
+        find: impl Fn(&Entry) -> Option<(Cached, u64)>,
     ) -> Vec<String> {
         let now = self.now();
         let mut lost = Vec::new();
@@ -824,40 +912,20 @@ impl State {
         self.markers = markers
             .map(|(key, _)| (key.clone(), Retry::default()))
             .collect();
-        let mut thinned = Vec::new();
-        for (key, entry) in entries {
-            if !matches!(entry, Entry::Delete { .. }) {
-                continue;
-            }
-            if let Some(id) = self.file_at(key) {
-                thinned.extend(self.nodes.get(&id).map(|file| file.parent));
-                self.unlink(id);
-            } else if key.ends_with('/')
-                && let Some(id) = self.find(key)
-                && let Some(dir) = self.nodes.get_mut(&id)
-            {
-                dir.stored = false;
-                thinned.push(id);
-            }
-        }
-        // A directory that its last entry left, and that the guest did not keep, went too.
-        while let Some(id) = thinned.pop() {
-            if let Some(parent) = self.remove_if_gone(id) {
-                thinned.push(parent);
-            }
-        }
-        // Where a file had the directory's name before, it is gone by now.
         for key in self.markers.keys().cloned().collect::<Vec<_>>() {
             if self.make_dirs(&key, now).is_none() {
                 self.markers.remove(&key);
             }
         }
         for (key, entry) in entries {
-            let Entry::Upload { blob, moved, .. } = entry else {
+            let Entry::Upload {
+                blob, moved, from, ..
+            } = entry
+            else {
                 continue;
             };
             self.next_blob = self.next_blob.max(blob + 1);
-            let Some(size) = length(*blob) else {
+            let Some((cached, size)) = find(entry) else {
                 lost.push(key.clone());
                 continue;
             };
@@ -877,18 +945,34 @@ impl State {
             if let Some(node) = self.nodes.get_mut(&id) {
                 node.size = size;
                 node.moved = *moved;
+                // The server before this one may have died with an upload on its way.
+                node.doubt = true;
+                node.base = from.as_ref().map(|from| Base {
+                    key: from.key.as_deref().map(Into::into),
+                    etag: from.etag.as_deref().map(Into::into),
+                    size: from.size,
+                    limit: from.limit.min(size),
+                });
             }
-            self.hold(id, *blob, size);
+            let held = cached.held(size);
+            self.hold(id, cached, held);
             self.owe(id, None);
             by_blob.insert(*blob, id);
         }
         let node_of = |after: &Option<u64>| after.and_then(|blob| by_blob.get(&blob).copied());
         for (key, entry) in entries {
             match entry {
-                Entry::Delete { etag, after } => {
+                Entry::Delete {
+                    etag,
+                    after,
+                    doubt,
+                    absent,
+                } => {
                     let doomed = Doomed {
-                        etag: etag.clone(),
+                        etag: etag.as_deref().map(Into::into),
                         after: node_of(after),
+                        doubt: *doubt,
+                        absent: *absent,
                         retry: Retry::default(),
                     };
                     self.deletes.insert(key.clone(), doomed);
@@ -902,7 +986,7 @@ impl State {
                 } => {
                     if let Some(node) = by_blob.get(blob).and_then(|id| self.nodes.get_mut(id)) {
                         node.stored = *replaces;
-                        node.etag.clone_from(etag);
+                        node.etag = etag.as_deref().map(Into::into);
                         node.after = node_of(after);
                     }
                 }
@@ -926,6 +1010,11 @@ fn kept_of(id: u64, node: &Node, file_mode: u32) -> Option<Kept> {
         uid: node.uid,
         gid: node.gid,
     })
+}
+
+/// Whether a client gives `name` to a file that it removes while it holds it open.
+pub(super) fn is_held_open(name: &str) -> bool {
+    name.starts_with(HELD_OPEN)
 }
 
 /// A key's directories and its last name.

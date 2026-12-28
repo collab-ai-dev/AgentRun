@@ -5,6 +5,12 @@ use super::*;
 fn upload(blob: u64) -> Entry {
     Entry::Upload {
         blob,
+        from: blob.is_multiple_of(2).then(|| From {
+            key: Some("the old name".into()),
+            etag: None,
+            size: 9,
+            limit: 7,
+        }),
         replaces: true,
         etag: Some("\"tag\"".into()),
         after: None,
@@ -48,6 +54,8 @@ fn the_last_line_of_a_key_is_its_entry_and_an_empty_journal_is_no_file() {
     let delete = Entry::Delete {
         etag: None,
         after: Some(1),
+        doubt: true,
+        absent: false,
     };
     set(&mut entries, "c", Some(delete));
     set(&mut entries, "a", Some(upload(2)));

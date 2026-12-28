@@ -9,26 +9,29 @@
 //! is none, so a write never lands over another writer's object; a store that answers that it
 //! knows no such condition gets the writes without one.
 //!
+//! An upload of a large file may take parts of it from an object that the store has. A store that
+//! copies nothing says so once ([`Store::copies`]).
+//!
 //! A directory the store keeps is a marker object, its key ending in `/`; any other directory
 //! is implied by the keys under it.
 
-use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use agentrun_origin::{
-    Addressing, ClientSettings, Credentials, CredentialsConfig, CredentialsProvider, Metadata,
-    OriginClient, OriginConfig, RETRY_DELAYS, ReadBounds, S3Config, S3Origin, WriteCondition,
-    WriteOutcome, is_bucket_name,
+    Addressing, ClientSettings, CopyOutcome, CopySource, Credentials, CredentialsConfig,
+    CredentialsProvider, OriginClient, OriginConfig, OriginError, RETRY_DELAYS, ReadBounds,
+    S3Config, S3Origin, WriteCondition, WriteOutcome, is_bucket_name,
 };
 use bytes::Bytes;
-use futures_util::{StreamExt, TryStreamExt, stream};
 use snafu::ResultExt;
 
-use crate::error::{DamagedSnafu, FileSnafu, InvalidSnafu, Result, StoreSnafu};
+use crate::error::{DamagedSnafu, InvalidSnafu, Result, StoreSnafu};
 use crate::protocol::{Secret, StoreSpec};
+
+pub use agentrun_origin::Metadata;
 
 /// The region a store that names none signs for.
 pub const DEFAULT_REGION: &str = "us-east-1";
@@ -42,11 +45,8 @@ pub const MAX_FILE_BYTES: u64 = PART_BYTES * 10_000;
 /// The longest key a store takes, the prefix counted.
 pub const MAX_KEY_BYTES: usize = 1_024;
 
-/// The most bytes one ranged read asks for.
-pub const READ_CHUNK: u64 = 16 << 20;
-
-/// The ranged reads of one file in flight.
-const READS_AT_ONCE: usize = 4;
+/// The part size of an upload that copies every byte of another object.
+pub const COPY_BYTES: u64 = 256 << 20;
 
 /// One request's bound.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -110,6 +110,9 @@ pub fn parse_credential(credential: &Secret) -> Result<Credentials> {
     ))
 }
 
+/// An object's tag: another version of it has another.
+pub type Tag = Arc<str>;
+
 /// One stored object of the prefix.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredObject {
@@ -117,7 +120,7 @@ pub struct StoredObject {
     pub key: String,
     pub size: u64,
     /// The object's tag, where the store names one: another version has another.
-    pub etag: Option<String>,
+    pub etag: Option<Tag>,
     pub modified: Option<SystemTime>,
 }
 
@@ -128,7 +131,7 @@ pub enum Replaces {
     #[default]
     Nothing,
     /// The object of this tag, or any where the store named none.
-    Object(Option<String>),
+    Object(Option<Tag>),
 }
 
 impl Replaces {
@@ -141,13 +144,36 @@ impl Replaces {
     }
 }
 
-/// How an upload or a read of one version went.
+/// How a write went that names what it replaces.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Versioned<T> {
-    /// It is done.
-    Done(T),
-    /// The key holds this object, which is another than the one named, or none.
-    Changed(Option<StoredObject>),
+pub enum Written {
+    /// The store has it, as the object of this tag.
+    Stored(Option<Tag>),
+    /// The key holds something else than what the write replaces.
+    Refused,
+    /// The store knows the multipart upload no more: it completed before, or it was ended.
+    Vanished,
+}
+
+impl Written {
+    fn of(outcome: WriteOutcome) -> Written {
+        match outcome {
+            WriteOutcome::Stored { etag } => Written::Stored(etag.map(quoted)),
+            WriteOutcome::Refused => Written::Refused,
+            WriteOutcome::Vanished => Written::Vanished,
+        }
+    }
+}
+
+/// How the copy of a part went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Copied {
+    /// The upload has the part, of this tag.
+    Part(String),
+    /// The object it was to be copied from is another by now, or gone.
+    Changed,
+    /// The store copies no part.
+    Unable,
 }
 
 /// A session's store.
@@ -157,6 +183,8 @@ pub struct Store {
     prefix_bytes: usize,
     /// The store answered that it knows no conditional write.
     unconditional: Arc<AtomicBool>,
+    /// The store answered that it copies no part of an object.
+    copies_none: Arc<AtomicBool>,
 }
 
 impl Store {
@@ -233,6 +261,7 @@ impl Store {
             origin,
             prefix_bytes: spec.prefix.len(),
             unconditional: Arc::default(),
+            copies_none: Arc::default(),
         })
     }
 
@@ -271,97 +300,34 @@ impl Store {
         }
     }
 
-    /// What the store holds under `key`.
-    pub async fn head(&self, key: &str) -> Result<Option<StoredObject>> {
+    /// What the store holds under `key`, with its metadata.
+    pub async fn head(&self, key: &str) -> Result<Option<(StoredObject, Metadata)>> {
         let meta = self.origin.head(key).await.context(StoreSnafu {
             what: format!("a look at {key}"),
         })?;
-        Ok(meta.map(|meta| StoredObject {
-            key: key.to_owned(),
-            size: meta.size,
-            etag: meta.etag.map(quoted),
-            modified: meta.last_modified,
+        Ok(meta.map(|meta| {
+            let object = StoredObject {
+                key: key.to_owned(),
+                size: meta.size,
+                etag: meta.etag.map(quoted),
+                modified: meta.last_modified,
+            };
+            (object, meta.metadata)
         }))
     }
 
-    /// Reads the version `etag` of `key`, of `size` bytes, into `file`: whole, or not at all.
-    pub async fn get_into(
+    /// Gives `take` `length` bytes at `start` of the version `etag` of `key`, frame by frame,
+    /// until it breaks. A read that breaks goes on from the byte that arrived last. `false` where
+    /// the key holds another version, or none.
+    pub async fn read<F>(
         &self,
         key: &str,
-        size: u64,
         etag: Option<&str>,
-        file: &Path,
-    ) -> Result<Versioned<()>> {
-        let out = std::fs::File::create(file).context(FileSnafu {
-            what: "make",
-            path: file,
-        })?;
-        let write = |at: u64, bytes: &[u8]| {
-            out.write_all_at(bytes, at).context(FileSnafu {
-                what: "write",
-                path: file,
-            })
-        };
-        if self.read(key, size, etag, &write).await? {
-            return Ok(Versioned::Done(()));
-        }
-        Ok(Versioned::Changed(self.head(key).await?))
-    }
-
-    /// Whether `object` holds the `size` bytes that `ours` answers in ranges.
-    async fn holds<F>(&self, object: &StoredObject, size: u64, ours: &F) -> Result<bool>
+        (start, length): (u64, u64),
+        mut take: F,
+    ) -> Result<bool>
     where
-        F: Fn(u64, &[u8]) -> Result<bool> + Sync,
-    {
-        if size != object.size {
-            return Ok(false);
-        }
-        let differs = AtomicBool::new(false);
-        let compare = |at: u64, bytes: &[u8]| {
-            if !ours(at, bytes)? {
-                differs.store(true, Ordering::Relaxed);
-            }
-            Ok(())
-        };
-        let whole = self
-            .read(&object.key, size, object.etag.as_deref(), &compare)
-            .await?;
-        Ok(whole && !differs.into_inner())
-    }
-
-    /// Gives `take` every byte of one version of `key`, in ranges of which some are in flight at
-    /// once; `false` where the key does not hold that version.
-    async fn read<F>(&self, key: &str, size: u64, etag: Option<&str>, take: &F) -> Result<bool>
-    where
-        F: Fn(u64, &[u8]) -> Result<()> + Sync,
-    {
-        let starts = (0..size.div_ceil(READ_CHUNK)).map(|index| index * READ_CHUNK);
-        let read: Result<()> = stream::iter(starts)
-            .map(|start| {
-                let length = READ_CHUNK.min(size - start);
-                self.read_chunk(key, start, length, etag, take)
-            })
-            .buffer_unordered(READS_AT_ONCE)
-            .try_collect()
-            .await;
-        match read {
-            Ok(()) => Ok(true),
-            Err(error) if matches!(error.store_status(), Some(404 | 412 | 416)) => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Reads one range; one that breaks goes on from the byte that arrived last.
-    async fn read_chunk<F>(
-        &self,
-        key: &str,
-        start: u64,
-        length: u64,
-        etag: Option<&str>,
-        take: &F,
-    ) -> Result<()>
-    where
-        F: Fn(u64, &[u8]) -> Result<()> + Sync,
+        F: FnMut(&[u8]) -> Result<ControlFlow<()>> + Send,
     {
         let bounds = ReadBounds {
             timeout: REQUEST_TIMEOUT,
@@ -371,18 +337,19 @@ impl Store {
         let mut failures = 0usize;
         while got < length {
             let before = got;
-            let answered: agentrun_origin::Result<Result<()>> = async {
+            let answered: agentrun_origin::Result<Result<ControlFlow<()>>> = async {
                 let mut body = self
                     .origin
                     .read_range_if(key, start + got, length - got, bounds, etag)
                     .await?;
                 while let Some(frame) = body.next_frame().await? {
-                    if let Err(error) = take(start + got, &frame) {
-                        return Ok(Err(error));
-                    }
                     got += frame.len() as u64;
+                    match take(&frame) {
+                        Ok(ControlFlow::Continue(())) => {}
+                        ended => return Ok(ended),
+                    }
                 }
-                Ok(Ok(()))
+                Ok(Ok(ControlFlow::Continue(())))
             }
             .await;
             if got > before {
@@ -390,8 +357,9 @@ impl Store {
             }
             let error = match answered {
                 Ok(Err(error)) => return Err(error),
-                Ok(Ok(())) if got > before => continue,
-                Ok(Ok(())) => {
+                Ok(Ok(ControlFlow::Break(()))) => return Ok(true),
+                Ok(Ok(ControlFlow::Continue(()))) if got > before => continue,
+                Ok(Ok(ControlFlow::Continue(()))) => {
                     return DamagedSnafu {
                         what: "a read of the store",
                         reason: format!("{key} ends {} bytes early", length - got),
@@ -400,6 +368,9 @@ impl Store {
                 }
                 Err(error) => error,
             };
+            if matches!(error.http_status(), Some(404 | 412 | 416)) {
+                return Ok(false);
+            }
             let Some(delay) = RETRY_DELAYS
                 .get(failures)
                 .filter(|_| error.fault() == agentrun_origin::Fault::NotNow)
@@ -411,91 +382,105 @@ impl Store {
             failures += 1;
             tokio::time::sleep(*delay).await;
         }
-        Ok(())
+        Ok(true)
     }
 
-    /// Stores the bytes of `file` under `key` where the key holds what they replace; answers the
-    /// new object's tag. Where the key holds these bytes already, an earlier upload stored them
-    /// and its answer was lost. A failed upload looks for that too: a file that is renamed next
-    /// leaves the object that it is known to have, and no other.
-    pub async fn put_file(
+    /// Stores `body` with `metadata` under `key` where the key holds what it replaces.
+    pub async fn put(
         &self,
         key: &str,
-        file: &Path,
+        body: Bytes,
+        metadata: &Metadata,
         replaces: &Replaces,
-    ) -> Result<Versioned<Option<String>>> {
-        let reading = FileSnafu {
-            what: "read",
-            path: file,
-        };
-        let source = std::fs::File::open(file).context(reading)?;
-        let size = source.metadata().context(reading)?.len();
-        let source = Arc::new(source);
-        let read = |offset: u64, length: u64| {
-            let source = Arc::clone(&source);
-            async move {
-                let mut buf = vec![0u8; usize::try_from(length).unwrap_or(0)];
-                let read = tokio::task::spawn_blocking(move || {
-                    source.read_exact_at(&mut buf, offset).map(|()| buf)
-                });
-                let read = read.await.unwrap_or_else(|e| Err(std::io::Error::other(e)));
-                read.map(Bytes::from).context(reading)
-            }
-        };
+    ) -> Result<Written> {
         let what = format!("an upload of {key}");
-        if size <= PART_BYTES {
-            let body = read(0, size).await?;
-            let none = Metadata::new();
-            let sent = self
-                .conditioned(replaces, &what, |condition| {
-                    self.origin.put_if(key, body.clone(), &none, condition)
-                })
-                .await;
-            let ours = |at: u64, bytes: &[u8]| {
-                let at = usize::try_from(at).unwrap_or(usize::MAX);
-                Ok(body.get(at..at.saturating_add(bytes.len())) == Some(bytes))
-            };
-            return self.settled(key, size, sent, &ours).await;
-        }
-        let what = what.as_str();
-        let upload = self
-            .origin
-            .create_upload(key)
-            .await
-            .context(StoreSnafu { what })?;
-        let sent = async {
-            let mut parts = Vec::new();
-            let mut offset = 0u64;
-            let mut number = 1u32;
-            while offset < size {
-                let length = PART_BYTES.min(size - offset);
-                let body = read(offset, length).await?;
-                let tag = self
-                    .origin
-                    .upload_part(key, &upload, number, body)
-                    .await
-                    .context(StoreSnafu { what })?;
-                parts.push((number, tag));
-                offset += length;
-                number += 1;
-            }
-            self.conditioned(replaces, what, |condition| {
-                self.origin
-                    .complete_upload_if(key, &upload, &parts, condition)
-            })
-            .await
-        }
-        .await;
-        if !matches!(sent, Ok(WriteOutcome::Stored { .. })) {
-            // Parts that stay are stored and paid for, and no listing shows them.
-            let _ = self.origin.abort_upload(key, &upload).await;
-        }
-        let ours = |at: u64, bytes: &[u8]| {
-            let mut own = vec![0u8; bytes.len()];
-            source.read_exact_at(&mut own, at).context(reading)?;
-            Ok(own == bytes)
+        let put = self.conditioned(replaces, &what, |condition| {
+            self.origin.put_if(key, body.clone(), metadata, condition)
+        });
+        put.await.map(Written::of)
+    }
+
+    /// Opens an upload of `key` in parts. One that is neither completed nor ended stays in the
+    /// store and is paid for, and no listing shows it.
+    pub async fn begin(&self, key: &str, metadata: &Metadata) -> Result<String> {
+        let opened = self.origin.create_upload_with(key, metadata).await;
+        opened.context(StoreSnafu {
+            what: format!("an upload of {key}"),
+        })
+    }
+
+    /// Sends part `number` of `upload`; answers its tag.
+    pub async fn send_part(
+        &self,
+        key: &str,
+        upload: &str,
+        number: u32,
+        body: Bytes,
+    ) -> Result<String> {
+        let sent = self.origin.upload_part(key, upload, number, body).await;
+        sent.context(StoreSnafu {
+            what: format!("an upload of {key}"),
+        })
+    }
+
+    /// Whether the store copies parts of its objects, as far as it said.
+    pub fn copies(&self) -> bool {
+        !self.copies_none.load(Ordering::Relaxed)
+    }
+
+    /// Has the store take part `number` of `upload` from `range`, an offset and a length, of the
+    /// version `etag` of `from`.
+    pub async fn copy_part(
+        &self,
+        (from, etag): (&str, Option<&str>),
+        range: (u64, u64),
+        key: &str,
+        upload: &str,
+        number: u32,
+    ) -> Result<Copied> {
+        let source = CopySource {
+            key: from,
+            tag: etag,
         };
-        self.settled(key, size, sent, &ours).await
+        let copied = self.origin.copy_part(source, range, key, upload, number);
+        let error = match copied.await {
+            Ok(CopyOutcome::Copied(tag)) => return Ok(Copied::Part(tag)),
+            Ok(CopyOutcome::SourceChanged) => return Ok(Copied::Changed),
+            Err(error) => error,
+        };
+        // One that ignores that a part is to be copied answers it as a part without bytes.
+        let unable = matches!(error, OriginError::Refused { .. })
+            || matches!(error.http_status(), Some(400 | 405 | 501));
+        if !unable {
+            return Err(error).context(StoreSnafu {
+                what: format!("a copy of {from}"),
+            });
+        }
+        if !self.copies_none.swap(true, Ordering::Relaxed) {
+            tracing::warn!(%error, "the store copies no part of an object: the bytes of a renamed file go through this node");
+        }
+        Ok(Copied::Unable)
+    }
+
+    /// Completes `upload` where the key holds what it replaces.
+    pub async fn complete(
+        &self,
+        key: &str,
+        upload: &str,
+        parts: &[(u32, String)],
+        replaces: &Replaces,
+    ) -> Result<Written> {
+        let what = format!("an upload of {key}");
+        let completed = self.conditioned(replaces, &what, |condition| {
+            self.origin
+                .complete_upload_if(key, upload, parts, condition)
+        });
+        completed.await.map(Written::of)
+    }
+
+    /// Ends `upload`, with the parts it has.
+    pub async fn abort(&self, key: &str, upload: &str) {
+        let _ = self.origin.abort_upload(key, upload).await;
     }
 
     /// Sends a write under the condition of what it replaces, and once more without one where
@@ -529,46 +514,6 @@ impl Store {
         sent.context(StoreSnafu { what })
     }
 
-    /// What became of a write: one the store refused, or whose answer never came, looks at what
-    /// the key holds.
-    async fn settled<F>(
-        &self,
-        key: &str,
-        size: u64,
-        sent: Result<WriteOutcome>,
-        ours: &F,
-    ) -> Result<Versioned<Option<String>>>
-    where
-        F: Fn(u64, &[u8]) -> Result<bool> + Sync,
-    {
-        let sent = match sent {
-            Ok(WriteOutcome::Stored { etag }) => return Ok(Versioned::Done(etag.map(quoted))),
-            Ok(sent) => sent,
-            Err(error) => {
-                return match self.head(key).await {
-                    Ok(Some(object)) if self.holds(&object, size, ours).await.unwrap_or(false) => {
-                        Ok(Versioned::Done(object.etag))
-                    }
-                    _ => Err(error),
-                };
-            }
-        };
-        let held = self.head(key).await?;
-        if let Some(object) = &held
-            && self.holds(object, size, ours).await?
-        {
-            return Ok(Versioned::Done(object.etag.clone()));
-        }
-        if sent == WriteOutcome::Vanished {
-            return DamagedSnafu {
-                what: "an upload",
-                reason: format!("the store forgot the upload of {key}"),
-            }
-            .fail();
-        }
-        Ok(Versioned::Changed(held))
-    }
-
     /// Stores a directory's marker. One that fails looks whether the store has it all the same.
     pub async fn put_marker(&self, key: &str) -> Result<()> {
         let put = self.origin.put(key, Bytes::new()).await;
@@ -597,11 +542,11 @@ impl Store {
 }
 
 /// A tag as a condition names it: some listings leave the quotes out.
-fn quoted(tag: String) -> String {
+fn quoted(tag: String) -> Tag {
     if tag.starts_with('"') || tag.starts_with("W/") {
-        tag
+        tag.into()
     } else {
-        format!("\"{tag}\"")
+        format!("\"{tag}\"").into()
     }
 }
 

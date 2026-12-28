@@ -138,8 +138,7 @@ impl State {
             }
         };
         if same {
-            node.etag.clone_from(&object.etag);
-            node.stored_at = modified;
+            node.lies_in(object);
             return false;
         }
         node.shows(object, now);

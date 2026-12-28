@@ -347,8 +347,8 @@ The resumed guest sees the volume as it is at the resume: **its data does not ro
 
 ## The mount server
 
-A session's server shows one bucket, or one prefix of it, as a tree. It lists the prefix once at its start, reads a
-file whole into its cache on the first use, and writes back.
+A session's server shows one bucket, or one prefix of it, as a tree. It lists the prefix once at its start, reads the
+parts of a file into its cache as the guest uses them, and writes back.
 
 | Question | Answer |
 |---|---|
@@ -356,10 +356,11 @@ file whole into its cache on the first use, and writes back.
 | What after a crash of the daemon? | The node starts it again, and the guests go on ([its end under a guest](#its-end-under-a-guest)). A session takes its cache up where its journal says, in the same order |
 | What after a crash of the host? | No cache of an earlier boot is trusted, nor one whose journal does not read: nothing was synced to the disk, so what it holds may be anything. A cache that owed its store something is moved to `lost/` for 7 days, and the log names it. The guest that wrote it is gone too |
 | What does the store hold in between? | Never less than before. A renamed file's old object is deleted once the new one is stored; a file that takes the name of another waits until that one is stored under its new name |
-| What does a rename cost? | An upload of every byte under the name, and before it a download of what is not cached: the server does not copy in the store. A directory larger than the cache cannot be renamed |
-| What if an upload's answer is lost? | The server looks at the object before it tries again, and takes it for its own where the bytes are the same |
+| What does a first read cost? | One request of at most 1 MiB. A guest that reads on has more fetched ahead of it each time, up to 64 MiB in requests of 16 MiB; one that reads here and there has what it asks for. A write that replaces whole parts of 1 MiB, or cuts the file, fetches nothing |
+| What does a rename cost? | Nothing while the guest waits: names change, and a file that the cache lacks keeps its bytes under the old key. The write-back then has the store copy a file of more than 16 MiB, in parts of up to 256 MiB, and sends a smaller one itself. In the same way a write into a large file sends the 16 MiB around it, and an append its end. A store that copies no part (`UploadPartCopy`) gets every byte from the node |
+| What if an upload's answer is lost? | Each object's metadata names the upload that stored it (`agentrun-upload`). The server looks at the object before it tries again, and knows its own. A file that was renamed or removed before that look takes the object with it, also after a crash of the daemon |
 | Who else may write the volume? | Anyone. Each upload and each delete names the version it replaces, by the store's entity tag. Where the store holds another version by then, **the store's version stays** and this server's is stored beside it as `<name>.conflict-<session>`; the program that writes on goes on in its own file. This is also the fence for a server that stops late, after a move. A store without conditional writes answers 501 once, and is written without them |
-| When is another writer's change seen? | The prefix is listed again every 30 s while the guest asks the server something, and about a second after its first call where it was idle for longer; an `exclusive` volume is not listed again, since nobody else writes it. A read of a file that is not cached asks the store: a read answers one version of a file, never parts of two. Uploads go on beside a listing |
+| When is another writer's change seen? | The prefix is listed again every 30 s while the guest asks the server something, and about a second after its first call where it was idle for longer; an `exclusive` volume is not listed again, since nobody else writes it. A read of what is not cached names the version it wants: where the store has another by then, the cache drops every part of the old one, and the file is the new one, so a read never answers parts of two. A file with writes of the guest's own keeps them, over the other version, and is stored as in the row above. Uploads go on beside a listing |
 | What does a full cache do? | Files the store has leave it, the longest unused first. Where only files the store lacks are left, or the disk has less than a twentieth free (10 GiB at most), a write waits up to 3 s and is then answered `NFS3ERR_JUKEBOX`, which the guest's kernel sends again: the program waits and does not fail. After 5 minutes of a full disk it fails with `ENOSPC` |
 | What if the store refuses a change? | It is tried again after 5 s doubling to 5 minutes, and holds up no other file. A new start of the session, or its release, brings the credential as the tenant's file holds it then |
 | Which names are refused? | A key over 1,023 bytes. A new name with a control character, as `NFS3ERR_INVAL`: a store lists its keys in XML, which has no spelling for one, so some stores refuse the key and others answer a listing that cannot be read. In a listing, every key that is no path (`a//b`, `a/../b`), which the log counts. A file is at most 10,000 upload parts of 16 MiB: a write past that answers `NFS3ERR_FBIG` |
@@ -378,7 +379,8 @@ all servers of the node.
 
 A connection has up to 256 calls at work, and 16 of them with their data in memory (1 MiB each): a `WRITE`, and the
 reply of a `READ` until it is sent. A `READ` that waits for the store holds none, so a slow file does not stop the
-calls for names and attributes behind it.
+calls for names and attributes behind it. A fetch, of which a file has four beside those its calls wait for, has 1 MiB
+in memory; an upload has 16 MiB.
 
 **A start whose caller gave up** goes on in the daemon, which answers `changing` for the session until it ends. The
 node records the session `releasing`: the release waits for the start and stops what it made, so no server is left

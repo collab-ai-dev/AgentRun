@@ -1,6 +1,7 @@
 //! A fake S3-compatible store on a loopback port, for the tests: path-style buckets, `list-type=2`
 //! listings in pages, ranged reads, puts, deletes and multipart uploads, entity tags of the
-//! content and the conditions on them. A request whose signature does not name the expected access
+//! content and the conditions on them, metadata of an object, and copies in the store of a part or
+//! of an object onto itself. A request whose signature does not name the expected access
 //! key is refused with 403, so a test proves the credential reached the signer. A store can be
 //! told to refuse every request (an outage), to hold each answer for a while (a store across a
 //! link), and to fail single requests by rule; it logs what it answered.
@@ -16,8 +17,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 
-/// The parts of each open multipart upload.
-type Uploads = BTreeMap<String, BTreeMap<u32, Vec<u8>>>;
+/// An object's metadata, by names without their `x-amz-meta-`.
+pub type Metadata = BTreeMap<String, String>;
+
+/// The metadata and the parts of each open multipart upload.
+type Uploads = BTreeMap<String, (Metadata, BTreeMap<u32, Vec<u8>>)>;
 
 /// One stored object.
 #[derive(Clone, Debug)]
@@ -26,6 +30,7 @@ struct Object {
     etag: String,
     /// Seconds since 1970.
     modified: u64,
+    metadata: Metadata,
 }
 
 /// How a request fails.
@@ -39,7 +44,8 @@ pub enum Failure {
     Cut(usize),
 }
 
-/// A failure of the next `times` requests of `method` for a key that ends in `key`.
+/// A failure of the next `times` requests of `method` for a key that ends in `key`. The method of
+/// the request that completes an upload in parts is `COMPLETE`.
 #[derive(Clone, Debug)]
 struct Rule {
     method: &'static str,
@@ -56,6 +62,8 @@ pub struct FakeS3 {
     pub access_key: String,
     objects: Arc<Mutex<BTreeMap<String, Object>>>,
     uploads: Arc<Mutex<Uploads>>,
+    /// The multipart uploads there ever were.
+    opened: Arc<AtomicU64>,
     pub down: Arc<AtomicBool>,
     /// Every key is refused from now on, the expected one too.
     pub revoked: Arc<AtomicBool>,
@@ -67,8 +75,13 @@ pub struct FakeS3 {
     pub page: Arc<AtomicUsize>,
     /// Whether the store knows conditional writes; else it answers them 501.
     pub conditions: Arc<AtomicBool>,
+    /// Whether the store copies objects; else it answers 501.
+    pub copies: Arc<AtomicBool>,
+    /// The bytes of objects that came in requests, and that went out in answers.
+    pub received: Arc<AtomicU64>,
+    pub sent: Arc<AtomicU64>,
     rules: Arc<Mutex<Vec<Rule>>>,
-    /// `<method> <key>` of each request that was done, in order.
+    /// `<method> <key>` of each request that was done, in order; the method of a copy is `COPY`.
     log: Arc<Mutex<Vec<String>>>,
 }
 
@@ -82,6 +95,7 @@ impl FakeS3 {
             access_key: access_key.to_owned(),
             objects: Arc::default(),
             uploads: Arc::default(),
+            opened: Arc::default(),
             down: Arc::default(),
             revoked: Arc::default(),
             first_byte_ms: Arc::default(),
@@ -89,6 +103,9 @@ impl FakeS3 {
             refused: Arc::default(),
             page: Arc::new(AtomicUsize::new(1_000)),
             conditions: Arc::new(AtomicBool::new(true)),
+            copies: Arc::new(AtomicBool::new(true)),
+            received: Arc::default(),
+            sent: Arc::default(),
             rules: Arc::default(),
             log: Arc::default(),
         };
@@ -117,11 +134,24 @@ impl FakeS3 {
     }
 
     pub fn put(&self, key: &str, bytes: &[u8]) {
-        self.store(key, bytes.to_vec(), "");
+        self.store(key, bytes.to_vec(), "", Metadata::new());
     }
 
-    fn store(&self, key: &str, bytes: Vec<u8>, suffix: &str) -> String {
+    /// Stores an object with metadata, as another client of the store does.
+    pub fn put_with(&self, key: &str, bytes: &[u8], metadata: &[(&str, &str)]) {
+        let metadata = metadata.iter().map(|(k, v)| ((*k).into(), (*v).into()));
+        self.store(key, bytes.to_vec(), "", metadata.collect());
+    }
+
+    /// The metadata of an object.
+    pub fn metadata(&self, key: &str) -> Option<Metadata> {
+        let objects = self.objects.lock();
+        objects.get(key).map(|object| object.metadata.clone())
+    }
+
+    fn store(&self, key: &str, bytes: Vec<u8>, suffix: &str, metadata: Metadata) -> String {
         let object = Object {
+            metadata,
             etag: format!("\"{}{suffix}\"", tag(&bytes)),
             bytes,
             modified: now(),
@@ -162,6 +192,8 @@ impl FakeS3 {
 
     fn failure_of(&self, method: &str, target: &str) -> Option<Failure> {
         let path = decode(target.split('?').next().unwrap_or(target));
+        let completes = method == "POST" && target.contains("uploadId=");
+        let method = if completes { "COMPLETE" } else { method };
         let mut rules = self.rules.lock();
         let at = rules
             .iter()
@@ -275,7 +307,9 @@ impl FakeS3 {
             return error(404, "NoSuchBucket");
         };
         let key = rest.strip_prefix('/').unwrap_or(rest).to_owned();
-        self.log.lock().push(format!("{method} {key}"));
+        let copies = headers.contains_key("x-amz-copy-source");
+        let done = if copies { "COPY" } else { method };
+        self.log.lock().push(format!("{done} {key}"));
         if matches!(method, "PUT" | "POST" | "GET")
             && !query.contains_key("partNumber")
             && let Some(refusal) = self.refusal(method, &key, headers)
@@ -321,6 +355,7 @@ impl FakeS3 {
                     bytes,
                     etag,
                     modified,
+                    metadata,
                 }) = objects.get(&key)
                 else {
                     return error(404, "NoSuchKey");
@@ -330,6 +365,8 @@ impl FakeS3 {
                         let (first, last) = range.split_once('-').unwrap();
                         let first: usize = first.parse().unwrap();
                         let last: usize = last.parse::<usize>().unwrap().min(bytes.len() - 1);
+                        let length = (last + 1 - first) as u64;
+                        self.sent.fetch_add(length, Ordering::SeqCst);
                         (
                             206,
                             format!(
@@ -342,28 +379,41 @@ impl FakeS3 {
                     None => {
                         let at = jiff::Timestamp::from_second(*modified as i64).unwrap();
                         let at = at.strftime("%a, %d %b %Y %H:%M:%S GMT");
-                        let headers = format!("etag: {etag}\r\nlast-modified: {at}\r\n");
+                        let mut headers = format!("etag: {etag}\r\nlast-modified: {at}\r\n");
+                        for (name, value) in metadata {
+                            headers.push_str(&format!("x-amz-meta-{name}: {value}\r\n"));
+                        }
                         (200, headers, bytes.clone())
                     }
                 }
             }
-            "PUT" => match (query.get("partNumber"), query.get("uploadId")) {
-                (Some(number), Some(upload)) => {
-                    self.uploads
-                        .lock()
-                        .entry(upload.clone())
-                        .or_default()
-                        .insert(number.parse().unwrap(), body);
-                    (200, format!("etag: \"p{number}\"\r\n"), Vec::new())
+            "PUT" => {
+                let mut body = body;
+                let copy = headers.get("x-amz-copy-source");
+                self.received.fetch_add(body.len() as u64, Ordering::SeqCst);
+                if let Some(source) = copy {
+                    body = match self.copied(source, headers) {
+                        Ok(bytes) => bytes,
+                        Err(refusal) => return refusal,
+                    };
                 }
-                _ => {
-                    let etag = self.store(&key, body, "");
-                    (200, format!("etag: {etag}\r\n"), Vec::new())
-                }
-            },
+                let etag = match (query.get("partNumber"), query.get("uploadId")) {
+                    (Some(number), Some(upload)) => {
+                        let mut uploads = self.uploads.lock();
+                        let (_, parts) = uploads.entry(upload.clone()).or_default();
+                        parts.insert(number.parse().unwrap(), body);
+                        format!("\"p{number}\"")
+                    }
+                    _ => self.store(&key, body, "", metadata_of(headers)),
+                };
+                let answer = format!("<CopyResult><ETag>{}</ETag></CopyResult>", escape(&etag));
+                let answer = copy.map(|_| answer.into_bytes()).unwrap_or_default();
+                (200, format!("etag: {etag}\r\n"), answer)
+            }
             "POST" if query.contains_key("uploads") => {
-                let id = format!("u{}", self.requests.load(Ordering::SeqCst));
-                self.uploads.lock().insert(id.clone(), BTreeMap::new());
+                let id = format!("u{}", self.opened.fetch_add(1, Ordering::SeqCst));
+                let opened = (metadata_of(headers), BTreeMap::new());
+                self.uploads.lock().insert(id.clone(), opened);
                 (
                     200,
                     String::new(),
@@ -371,7 +421,7 @@ impl FakeS3 {
                 )
             }
             "POST" => {
-                let Some(parts) = query
+                let Some((metadata, parts)) = query
                     .get("uploadId")
                     .and_then(|upload| self.uploads.lock().remove(upload))
                 else {
@@ -379,7 +429,7 @@ impl FakeS3 {
                 };
                 let suffix = format!("-{}", parts.len());
                 let whole: Vec<u8> = parts.into_values().flatten().collect();
-                let etag = escape(&self.store(&key, whole, &suffix));
+                let etag = escape(&self.store(&key, whole, &suffix, metadata));
                 (
                     200,
                     String::new(),
@@ -402,6 +452,36 @@ impl FakeS3 {
 }
 
 impl FakeS3 {
+    /// The bytes that a copy names, or its refusal.
+    fn copied(
+        &self,
+        source: &str,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<Vec<u8>, (u16, String, Vec<u8>)> {
+        if !self.copies.load(Ordering::SeqCst) {
+            return Err(error(501, "NotImplemented"));
+        }
+        let source = decode(source);
+        let key = source.strip_prefix(&format!("/{}/", self.bucket)).unwrap();
+        let objects = self.objects.lock();
+        let object = objects.get(key).ok_or_else(|| error(404, "NoSuchKey"))?;
+        let tag = headers.get("x-amz-copy-source-if-match");
+        if tag.is_some_and(|tag| *tag != object.etag) {
+            return Err(error(412, "PreconditionFailed"));
+        }
+        let Some(range) = headers.get("x-amz-copy-source-range") else {
+            return Ok(object.bytes.clone());
+        };
+        let (first, last) = range
+            .strip_prefix("bytes=")
+            .unwrap()
+            .split_once('-')
+            .unwrap();
+        let (first, last): (usize, usize) = (first.parse().unwrap(), last.parse().unwrap());
+        let bytes = object.bytes.get(first..=last).map(<[u8]>::to_vec);
+        bytes.ok_or_else(|| error(416, "InvalidRange"))
+    }
+
     /// The refusal of a request whose condition does not hold.
     fn refusal(
         &self,
@@ -431,6 +511,14 @@ impl FakeS3 {
 fn error(status: u16, code: &str) -> (u16, String, Vec<u8>) {
     let body = format!("<Error><Code>{code}</Code></Error>");
     (status, String::new(), body.into_bytes())
+}
+
+fn metadata_of(headers: &BTreeMap<String, String>) -> Metadata {
+    let own = |name: &String| name.strip_prefix("x-amz-meta-").map(str::to_owned);
+    let named = headers
+        .iter()
+        .filter_map(|(n, v)| Some((own(n)?, v.clone())));
+    named.collect()
 }
 
 /// A tag of the content, as a store gives one put.
