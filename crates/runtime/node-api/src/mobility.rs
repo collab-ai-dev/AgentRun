@@ -103,7 +103,8 @@ pub(crate) async fn hold_inbound<D: Driver + 'static>(
         vcpus: request.resources.vcpus,
         memory_mib: request.resources.mem_mib,
         disk_mib: request.resources.disk_mib,
-        scratch_mib: 0,
+        // A move drops the scratch disks, and the restore here lays them again.
+        scratch_mib: request.resources.scratch_mib.unwrap_or(0),
         native_network: request.egress_mode == internal::EgressMode::Native,
     };
     let mut mounts = Vec::new();

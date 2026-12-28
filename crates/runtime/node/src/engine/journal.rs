@@ -81,6 +81,14 @@ pub struct ArchivePlan {
 pub struct RootfsSection {
     /// The writable disk charged, in MiB.
     pub disk_mib: u64,
+    /// What the row's scratch disks are charged beside it, in MiB; 0 where it has none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub scratch_mib: u64,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(mib: &u64) -> bool {
+    *mib == 0
 }
 
 /// The `timing` section of a create's answer.

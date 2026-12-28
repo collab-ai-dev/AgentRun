@@ -245,7 +245,7 @@ name or decimal uid) and `mode` (0 to 0o7777) of its fresh root.
 
 - **Admission** rounds a request's size up to whole GiB and refuses a disk larger than the guest volume the node
 sells. The sandbox row keeps its scratch disks; the guest volume is charged their size beside the root's, while
-the guest runs, and while paused only where its checkpoint keeps them. Restore compatibility lists them.
+the guest runs and while it is paused. Restore compatibility lists them.
 
 - **The base** is a sparse read-only file of the size with an empty filesystem, shared by every guest of that
 shape, built once under a lock of the shape with `mkfs` and 4096-byte blocks (an ext4 base leaves inode tables and

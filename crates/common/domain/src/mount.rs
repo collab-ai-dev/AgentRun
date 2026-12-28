@@ -21,6 +21,19 @@ pub const VOLUME_MAX_BYTES: usize = 256;
 /// The most bytes of a subpath of a provider's volume.
 pub const SUBPATH_MAX_BYTES: usize = 512;
 
+/// The unit a scratch disk is laid and charged in: a disk of any size takes whole GiB.
+pub const SCRATCH_UNIT_BYTES: u64 = 1 << 30;
+
+/// What scratch disks of these sizes, in bytes, charge the guest volume of their node, in MiB:
+/// each rounded up to the whole GiB that a node lays it at. The API server asks placement for
+/// this much beside the root, and a node charges its row the same. None where the sum does not
+/// fit.
+pub fn scratch_charge_mib(sizes: impl IntoIterator<Item = u64>) -> Option<u64> {
+    sizes.into_iter().try_fold(0u64, |sum, bytes| {
+        sum.checked_add(bytes.div_ceil(SCRATCH_UNIT_BYTES).checked_mul(1 << 10)?)
+    })
+}
+
 /// The guest directories no mount, export or toolkit path may be at, under or above: the
 /// pseudo-filesystems, the agent's own state, and the kernel's files, which a guest that updates
 /// itself writes.

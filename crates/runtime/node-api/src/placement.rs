@@ -784,7 +784,9 @@ fn shape(vector: Option<&facts::ResourceVector>) -> Option<internal::ResourceReq
     whole.then(|| internal::ResourceRequest {
         vcpus: u32::try_from(millicores / 1_000).unwrap_or(u32::MAX),
         mem_mib: memory / MIB,
+        // The disk a placement asks for is the root's and that of the scratch disks beside it.
         disk_mib: disk / MIB,
+        scratch_mib: None,
     })
 }
 
@@ -1429,7 +1431,7 @@ pub(crate) fn judge<D: Driver + 'static>(
             vcpus: resources.vcpus,
             memory_mib: resources.mem_mib,
             disk_mib: resources.disk_mib,
-            scratch_mib: 0,
+            scratch_mib: resources.scratch_mib.unwrap_or(0),
             native_network,
         })
         .map_err(|error| Refusal::new(RefusalCode::InvalidRequest, error.to_string()))?;

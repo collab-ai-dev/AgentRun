@@ -290,3 +290,15 @@ fn a_subpath_is_relative_and_of_one_line() {
         assert!(check_subpath(subpath).is_err(), "{subpath:?}");
     }
 }
+
+#[test]
+fn a_scratch_disk_charges_whole_gib() {
+    assert_eq!(scratch_charge_mib([]), Some(0));
+    assert_eq!(scratch_charge_mib([1]), Some(1_024));
+    assert_eq!(
+        scratch_charge_mib([1 << 30, (1 << 30) + 1]),
+        Some(3 * 1_024)
+    );
+    // The largest disk a request can name still has a charge.
+    assert_eq!(scratch_charge_mib([u64::MAX]), Some(1 << 44));
+}

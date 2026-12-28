@@ -20158,6 +20158,10 @@ fn check_resource_request(v: &Value, at: &At<'_>) -> R {
                 refuse(!(is_integer(x1161)), at1162, "not integer")?;
                 refuse(below(x1161, 1), at1162, "below 1")?;
             }
+            "scratch_mib" => {
+                refuse(!(is_integer(x1161)), at1162, "not integer")?;
+                refuse(below(x1161, 1), at1162, "below 1")?;
+            }
             _ => {
                 return at1162.fail("unknown field");
             }

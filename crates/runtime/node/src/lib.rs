@@ -59,7 +59,7 @@ pub use engine::{
     PlacedCreate, ProbeState, RecoveryGate, RestorePlace, RoomStanding, RootfsSection, RowTally,
     SNAPSHOT_KIND, SandboxGuard, SandboxLocks, StartGuard, StockClaim, StockCount, StockView,
     TimingSection, UnrecordedKill, UnrecordedKills, WarmStock, load_or_create_owner_key,
-    random_bytes,
+    random_bytes, scratch_mib_of,
 };
 pub use entry::claims;
 pub use entry::encode::{EncodeRecord, SelectedObject, SelectedRecord};

@@ -56,7 +56,10 @@ checkpoint keeps; a request may state more, never less), and an overhead (`capac
 `memory_per_vcpu_mib` 4, `memory_remote_mib` 15 for the remote process's share of one guest, `cpu_millicores` 0; design goals, not measured),
 multiplied by the overcommit factor
 because it is resident whatever the guest touches. A paused sandbox is charged its disk alone. Scratch disks are
-charged beside the root, a paused row's only where its checkpoint keeps them. The kernel holds each VMM to the guest's
+charged beside the root, each rounded up to whole GiB: the API server asks placement for the root and the scratch disks
+of the request together, and the node charges its row the same, by one function of the domain crate. A paused row keeps
+the room of its scratch disks, since a resume lays them again. A row says both sizes when it moves (`resources.disk_mib`
+is the root's, `resources.scratch_mib` what stands beside it). The kernel holds each VMM to the guest's
 memory, the resident overhead and `capacity.memory.vmm_page_cache_mib` through `memory.max` on its cgroup leaf; the
 page cache allowance is not charged.
 

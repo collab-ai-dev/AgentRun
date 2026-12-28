@@ -43,7 +43,10 @@ impl Room {
         Room {
             vcpus: resources.vcpus,
             mem_mib: resources.mem_mib,
-            disk_mib: resources.disk_mib,
+            // What the sandbox takes of a node's disk: its root, and the scratch disks beside it.
+            disk_mib: resources
+                .disk_mib
+                .saturating_add(resources.scratch_mib.unwrap_or(0)),
         }
     }
 

@@ -7821,6 +7821,11 @@ components:
         vcpus: {type: integer, format: int32, minimum: 1}
         mem_mib: {type: integer, format: int64, minimum: 1}
         disk_mib: {type: integer, format: int64, minimum: 1}
+        scratch_mib:
+          type: integer
+          format: int64
+          minimum: 1
+          description: What the scratch disks are charged beside the root's disk, each rounded up to whole GiB. Absent where the sandbox has none.
     RestartApplicationRequest:
       type: object
       additionalProperties: false

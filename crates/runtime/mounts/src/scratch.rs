@@ -28,7 +28,7 @@ use crate::provider::{AcquireDisposition, AcquireRequest, Health, Provider, Rele
 use crate::session::{Endpoint, SessionIdentity, SessionRecord, prove_scratch_base};
 
 /// One GiB: admission rounds a scratch disk up to whole GiB.
-pub const GIB: u64 = 1 << 30;
+pub const GIB: u64 = agentrun_domain::SCRATCH_UNIT_BYTES;
 
 /// The directory of the bases, under the first data directory.
 pub const SCRATCH_BASES_DIR: &str = "scratch-bases";

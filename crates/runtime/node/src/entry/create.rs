@@ -1768,6 +1768,7 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<Admitted<'a>> {
         draft.record.network = network_section(options.network.as_ref())?;
         draft.record.mounts = super::slots::mounts_section(&options.mounts)?;
+        charge_scratch(&mut draft.record, &options.mounts.mounts)?;
         let (toolkits, exports) = super::toolkits::sections_of(&options.toolkits)?;
         draft.record.toolkits = toolkits;
         draft.record.exports = exports;
@@ -2435,6 +2436,27 @@ fn template_facts(template: &ResolvedTemplate) -> TemplateFacts {
     }
 }
 
+/// Records what the scratch disks among `mounts` charge the row beside its root.
+fn charge_scratch(
+    record: &mut SandboxRecord,
+    mounts: &[agentrun_mounts::Declaration],
+) -> Result<()> {
+    let sizes = mounts
+        .iter()
+        .filter_map(|declaration| declaration.scratch())
+        .map(|spec| spec.size_bytes);
+    let scratch_mib = agentrun_domain::scratch_charge_mib(sizes)
+        .ok_or_else(|| EngineError::invalid("the scratch disks are larger than any volume"))?;
+    if scratch_mib > 0 {
+        let disk_mib = crate::engine::disk_mib_of(record);
+        record.rootfs = section(&RootfsSection {
+            disk_mib,
+            scratch_mib,
+        })?;
+    }
+    Ok(())
+}
+
 /// The row of a new start.
 #[allow(clippy::too_many_arguments)]
 fn new_record<D: Driver + 'static>(
@@ -2501,7 +2523,10 @@ fn new_record<D: Driver + 'static>(
         memory: None,
         boot: None,
         remote_memory: None,
-        rootfs: section(&RootfsSection { disk_mib })?,
+        rootfs: section(&RootfsSection {
+            disk_mib,
+            scratch_mib: 0,
+        })?,
         rootfs_attachment: None,
         fs_attachments: None,
         scratch: None,

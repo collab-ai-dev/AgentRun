@@ -1272,6 +1272,7 @@ impl CreateBoundary {
                 vcpus: start.vcpus,
                 mem_mib: start.mem_mib,
                 disk_mib: start.disk_mib.max(1),
+                scratch_mib: None,
             },
             effective_lifecycle: workload.effective_lifecycle.clone(),
             network: workload.network.clone(),

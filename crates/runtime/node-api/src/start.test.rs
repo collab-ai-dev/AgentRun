@@ -48,6 +48,7 @@ fn resources() -> internal::ResourceRequest {
         vcpus: 2,
         mem_mib: 1_024,
         disk_mib: 2_048,
+        scratch_mib: None,
     }
 }
 

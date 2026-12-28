@@ -241,6 +241,14 @@ fn bind_mounts(start: &mut Start, request: &public::CreateSandboxRequest) -> Res
         .as_ref()
         .map(|l| same_shape("live filesystem", l))
         .transpose()?;
+    let sizes = request
+        .mounts
+        .iter()
+        .flatten()
+        .filter(|mount| mount.source.kind == public::MountSourceKind::Ephemeral)
+        .filter_map(|mount| mount.source.size_bytes);
+    start.scratch_mib = agentrun_domain::scratch_charge_mib(sizes)
+        .ok_or_else(|| invalid("mounts: the scratch disks are larger than any volume"))?;
     if mounts.is_none() && live_fs.is_none() {
         return Ok(());
     }
@@ -783,6 +791,8 @@ struct Start {
     vcpus: u32,
     mem_mib: u64,
     disk_mib: u64,
+    /// What the scratch disks that the request declares take of a node's disk beside the root.
+    scratch_mib: u64,
     served_from: public::ServedFrom,
     needs: Needs,
     /// The version it starts from; none for a bare name's, which the node resolves.
@@ -1356,6 +1366,7 @@ impl CreateBoundary {
                             vcpus: self.settings.default_vcpus,
                             mem_mib: self.settings.default_mem_mib,
                             disk_mib: self.settings.default_disk_mib,
+                            scratch_mib: 0,
                             served_from: public::ServedFrom::Snapshot,
                             // The node resolves the checkpoint, so nothing is known of it here.
                             needs: Needs::default(),
@@ -1450,6 +1461,7 @@ impl CreateBoundary {
             vcpus,
             mem_mib,
             disk_mib,
+            scratch_mib: 0,
             served_from: public::ServedFrom::Snapshot,
             needs: Needs {
                 template: registered_template
@@ -1510,6 +1522,7 @@ impl CreateBoundary {
             vcpus: startup.vcpus,
             mem_mib: startup.mem_mib,
             disk_mib: record.virtual_size.div_ceil(MIB).max(1),
+            scratch_mib: 0,
             served_from: public::ServedFrom::Snapshot,
             needs,
             template: Some(record),
@@ -1619,6 +1632,7 @@ impl CreateBoundary {
                 vcpus,
                 mem_mib,
                 disk_mib: self.settings.default_disk_mib,
+                scratch_mib: 0,
                 served_from: public::ServedFrom::Template,
                 needs: Needs::default(),
                 template: None,
@@ -1649,6 +1663,7 @@ impl CreateBoundary {
                     vcpus,
                     mem_mib,
                     disk_mib: record.virtual_size.div_ceil(MIB).max(1),
+                    scratch_mib: 0,
                     served_from: public::ServedFrom::Template,
                     needs,
                     template: Some(record),
@@ -1703,6 +1718,7 @@ impl CreateBoundary {
             vcpus,
             mem_mib,
             disk_mib: record.virtual_size.div_ceil(MIB).max(1),
+            scratch_mib: None,
         };
         let virt = crate::policy::virt_of(policy);
         let allowed = Allowed {
@@ -2064,7 +2080,13 @@ impl CreateBoundary {
             (SANDBOX, 1),
             (VCPU, u64::from(start.vcpus).saturating_mul(1_000)),
             (MEMORY, start.mem_mib.saturating_mul(MIB)),
-            (DISK, start.disk_mib.saturating_mul(MIB)),
+            (
+                DISK,
+                start
+                    .disk_mib
+                    .saturating_add(start.scratch_mib)
+                    .saturating_mul(MIB),
+            ),
         ];
         if native {
             entries.push((NATIVE_NETWORK_SLOTS, 1));

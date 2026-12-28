@@ -252,14 +252,19 @@ pub(crate) fn disk_mib<D: Driver + 'static>(engine: &Engine<D>, view: &SandboxVi
 pub(crate) struct Beside {
     /// The disk its row is charged.
     pub(crate) disk_mib: u64,
+    /// What its scratch disks are charged beside it.
+    pub(crate) scratch_mib: u64,
     /// When its last replica was committed.
     pub(crate) replicated_at: Option<i64>,
 }
 
 /// What `engine` knows of the run of `view` beside its row; it reads no store.
 pub(crate) fn beside<D: Driver + 'static>(engine: &Engine<D>, view: &SandboxView) -> Beside {
+    let scratch_mib = agentrun_node::scratch_mib_of(&view.entry().record);
     Beside {
-        disk_mib: disk_mib(engine, view),
+        // The root's alone: a resume elsewhere sizes its root by it.
+        disk_mib: disk_mib(engine, view).saturating_sub(scratch_mib).max(1),
+        scratch_mib,
         replicated_at: engine.replicated_at_ms(view),
     }
 }
@@ -341,6 +346,7 @@ pub(crate) fn node_record(
             vcpus: size.vcpus(),
             mem_mib: size.mem_mib(),
             disk_mib: known.disk_mib,
+            scratch_mib: (known.scratch_mib > 0).then_some(known.scratch_mib),
         },
         vcpus_max: record.vcpus_max,
         mem_resize,

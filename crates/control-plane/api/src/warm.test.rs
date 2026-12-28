@@ -1155,6 +1155,7 @@ mod restore {
             vcpus: 1,
             mem_mib: 512,
             disk_mib: 1_024,
+            scratch_mib: 0,
             served_from: public::ServedFrom::Template,
             needs: crate::targets::Needs::default(),
             template: Some(Arc::new(record)),

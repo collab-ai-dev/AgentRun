@@ -65,7 +65,8 @@ pub(crate) use stock::{BuildGuard, Pick};
 pub use stock::{StockClaim, StockCount, StockView, WarmStock};
 pub use unrecorded::{UnrecordedKill, UnrecordedKills};
 
-pub(crate) use book::demand_of;
+pub use book::scratch_mib_of;
+pub(crate) use book::{demand_of, disk_mib_of};
 pub(crate) use journal::{
     advance, applied, begin, decode, failed, in_doubt, next_generation, replay, section,
 };

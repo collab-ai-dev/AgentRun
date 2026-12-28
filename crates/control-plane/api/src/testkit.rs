@@ -97,6 +97,7 @@ pub(crate) fn record(
             vcpus: 2,
             mem_mib: 2_048,
             disk_mib: 4_096,
+            scratch_mib: None,
         },
         vcpus_max: None,
         mem_resize: None,

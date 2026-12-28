@@ -126,13 +126,23 @@ pub(crate) fn disk_mib_of(record: &SandboxRecord) -> u64 {
         .unwrap_or(0)
 }
 
+/// What a row's scratch disks are charged, which the engine records beside the root's disk.
+pub fn scratch_mib_of(record: &SandboxRecord) -> u64 {
+    record
+        .rootfs
+        .as_ref()
+        .and_then(|section| section.value().get("scratch_mib"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
+}
+
 /// What a row's sandbox asks of the node.
 pub(crate) fn demand_of(record: &SandboxRecord) -> SandboxDemand {
     SandboxDemand {
         vcpus: record.size.vcpus(),
         memory_mib: record.size.mem_mib(),
         disk_mib: disk_mib_of(record),
-        scratch_mib: 0,
+        scratch_mib: scratch_mib_of(record),
         // A row whose run is admitted under a network binding holds a network slot.
         native_network: record.network.is_some(),
     }
@@ -167,8 +177,10 @@ impl EngineBook {
     pub fn charge_in(&self, record: &SandboxRecord, class: ChargeClass) -> Charge {
         let state = match class {
             ChargeClass::Full => ChargedState::Running,
+            // A paused row keeps the room of its scratch disks: a pause in memory keeps the
+            // disks, and a resume after any other lays them again.
             ChargeClass::DiskOnly => ChargedState::Paused {
-                keeps_scratch: false,
+                keeps_scratch: true,
             },
             ChargeClass::Nothing => ChargedState::Ended,
         };

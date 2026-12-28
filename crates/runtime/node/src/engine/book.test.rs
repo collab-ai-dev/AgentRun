@@ -135,6 +135,28 @@ fn a_row_is_charged_by_its_state() {
 }
 
 #[test]
+fn a_row_is_charged_its_scratch_disks_beside_the_root() {
+    let book = book();
+    let mut with_scratch = record();
+    with_scratch.rootfs =
+        Section::new(serde_json::json!({ "disk_mib": 1_024, "scratch_mib": 3_072 }));
+    let running = book.charge_in(&with_scratch, ChargeClass::Full);
+    assert_eq!(running.disk_mib(), 4_096);
+    // A resume lays the disks again, so a paused row keeps their room.
+    let paused = book.charge_in(&with_scratch, ChargeClass::DiskOnly);
+    assert_eq!(paused, Charge::new(0, 0, 0, 4_096, 0));
+    assert!(
+        book.charge_in(&with_scratch, ChargeClass::Nothing)
+            .is_zero()
+    );
+    // A row of before, and one without such a disk, are charged the root alone.
+    assert_eq!(
+        book.charge_in(&record(), ChargeClass::Full).disk_mib(),
+        1_024
+    );
+}
+
+#[test]
 fn a_start_settles_its_room_at_its_commit_and_gives_it_back_on_failure() {
     let mut book = book();
     let id = sandbox();

@@ -874,7 +874,7 @@ impl Drive {
             room: Room {
                 vcpus,
                 mem_mib,
-                disk_mib: spec.resources.disk_mib,
+                disk_mib: Room::of(&spec.resources).disk_mib,
             },
             virt: crate::policy::virt_of(&self.caller.policy),
             template_ref: &spec.template_ref,
