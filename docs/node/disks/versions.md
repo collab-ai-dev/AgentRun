@@ -296,6 +296,15 @@ keeps the disk.
 | Take while paused | Conflict. List, amend, delete and rules work | The same |
 | Evacuation | Each such sandbox is named as unmovable | The same |
 
+The table is one pure function over every kind of capture and whether its checkpoint is archived, now or later; a
+new kind of capture does not compile before it has an answer there. The reason of a refusal is `data_disk` where a
+data disk would be left out and `disk_versions` where the sandbox would leave the node that has its versions.
+
+A disk that keeps versions is an ephemeral mount with `keeps_versions`, or with `from_version`, the version that it
+begins as: ext4, of 1 to 256 whole GiB (the most that the disk engine takes), and at most one of a start, since two
+would be cut at two instants. A disk from a version names no owner and no mode, and no template's own mount names a
+version: a template outlives it.
+
 A plain pause under a tenant policy that archives is refused and names `node_local`: a quiet change to a local
 pause would take away the survival of the node that the tenant asked for.
 

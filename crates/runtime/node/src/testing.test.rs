@@ -5544,6 +5544,8 @@ pub fn scratch_disk(name: &str) -> agentrun_mounts::Declaration {
         name: agentrun_mounts::MountName::parse(name).unwrap(),
         guest_path: agentrun_domain::GuestPath::parse(&format!("/{name}")).unwrap(),
         source: agentrun_mounts::Source::Ephemeral(ScratchSpec {
+            keeps_versions: false,
+            from_version: None,
             size_bytes: 1 << 30,
             fs: ScratchFs::Ext4,
             owner: None,

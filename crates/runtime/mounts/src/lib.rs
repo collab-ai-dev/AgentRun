@@ -49,8 +49,8 @@ mod test_support;
 
 pub use attachment::{AttachmentPhase, AttachmentRecord, Binding};
 pub use capture::{
-    CaptureKind, LiveFsCapture, LiveMountFacts, NotCapturable, NotCapturableReason, Unattended,
-    Verdict,
+    CaptureKind, KEEPS_THE_DISK, KeptVersions, LiveFsCapture, LiveMountFacts, NotCapturable,
+    NotCapturableReason, Unattended, Verdict, versions_verdict,
 };
 pub use declaration::{
     CacheLookups, Declaration, DeclarationFields, LiveCache, MountName, MountSet, Source,

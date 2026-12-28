@@ -47,6 +47,8 @@ fn shape(gib: u32) -> ScratchShape {
 #[test]
 fn a_size_rounds_up_to_whole_gib() {
     let spec = |size_bytes| ScratchSpec {
+        keeps_versions: false,
+        from_version: None,
         size_bytes,
         fs: ScratchFs::Xfs,
         owner: None,

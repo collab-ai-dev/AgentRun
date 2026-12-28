@@ -333,6 +333,8 @@ fn a_scratch_disk_has_a_size() {
         "tmp",
         "/scratch",
         Source::Ephemeral(ScratchSpec {
+            keeps_versions: false,
+            from_version: None,
             size_bytes: 0,
             fs: ScratchFs::Xfs,
             owner: None,
@@ -344,6 +346,87 @@ fn a_scratch_disk_has_a_size() {
     assert_eq!(d.access(), Some(MountAccess::Exclusive));
     assert!(d.is_device());
     assert!(!d.is_filesystem());
+}
+
+fn versioned(name: &str, path: &str, change: impl FnOnce(&mut ScratchSpec)) -> Result<Declaration> {
+    let mut spec = ScratchSpec {
+        keeps_versions: true,
+        from_version: None,
+        size_bytes: 2 << 30,
+        fs: ScratchFs::Ext4,
+        owner: None,
+        mode: None,
+    };
+    change(&mut spec);
+    Declaration::new(fields(name, path, Source::Ephemeral(spec)))
+}
+
+#[test]
+fn a_disk_that_keeps_versions_is_ext4_of_whole_gib_and_one_of_a_start() {
+    let version: agentrun_identity::DiskVersionId =
+        "dv1-ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6-0190f1e2d3c47a5b8c6d7e8f90a1b2c3"
+            .parse()
+            .unwrap();
+    let work = versioned("work", "/work", |_| {}).unwrap();
+    assert!(work.scratch().unwrap().versioned());
+    // Each rule, and the opposite that is taken.
+    assert!(is_invalid(
+        versioned("work", "/work", |disk| disk.fs = ScratchFs::Xfs)
+    ));
+    assert!(is_invalid(versioned("work", "/work", |disk| disk
+        .size_bytes +=
+        1)));
+    assert!(is_invalid(versioned("work", "/work", |disk| disk
+        .size_bytes =
+        257 << 30)));
+    versioned("work", "/work", |disk| disk.size_bytes = 256 << 30).unwrap();
+    // A disk that begins as a version keeps versions itself, and has its owner and mode.
+    let clone = versioned("work", "/work", |disk| {
+        disk.keeps_versions = false;
+        disk.from_version = Some(version);
+    })
+    .unwrap();
+    assert!(clone.scratch().unwrap().versioned());
+    assert!(is_invalid(versioned("work", "/work", |disk| {
+        disk.from_version = Some(version);
+        disk.mode = Some(serde_json::from_str("493").unwrap());
+    })));
+    versioned("work", "/work", |disk| {
+        disk.mode = Some(serde_json::from_str("493").unwrap());
+    })
+    .unwrap();
+    // One of a start: two would be cut at two instants.
+    let other = versioned("other", "/other", |_| {}).unwrap();
+    let plain = scratch("tmp", "/scratch", 1);
+    let set = MountSet::new(vec![work.clone(), plain.clone()]).unwrap();
+    assert_eq!(set.versioned().unwrap().name().as_str(), "work");
+    assert!(
+        MountSet::new(vec![plain.clone()])
+            .unwrap()
+            .versioned()
+            .is_none()
+    );
+    let two = MountSet::new(vec![work.clone(), other]);
+    assert!(
+        matches!(&two, Err(error) if error.to_string().contains("under one mount point")),
+        "{two:?}"
+    );
+    // A template outlives a version: its own mounts name none.
+    assert!(is_invalid(MountSet::merge(
+        std::slice::from_ref(&clone),
+        &[]
+    )));
+    MountSet::merge(std::slice::from_ref(&work), &[plain]).unwrap();
+    MountSet::merge(&[], std::slice::from_ref(&clone)).unwrap();
+    // The fields are on the wire only where they say something.
+    let plain_json = serde_json::to_value(scratch("tmp", "/scratch", 1)).unwrap();
+    assert!(plain_json["source"].get("keeps_versions").is_none());
+    let clone_json = serde_json::to_value(&clone).unwrap();
+    assert_eq!(clone_json["source"]["from_version"], version.to_string());
+    assert_eq!(
+        serde_json::from_value::<Declaration>(clone_json).unwrap(),
+        clone
+    );
 }
 
 #[test]
