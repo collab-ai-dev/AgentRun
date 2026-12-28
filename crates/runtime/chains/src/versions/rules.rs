@@ -2,7 +2,10 @@
 
 /// Who asked for a version. The rules are given for each source, so a schedule on the node would
 /// bring a second set beside the tenant's calls.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum VersionSource {
     /// A call of the tenant.
     Call,

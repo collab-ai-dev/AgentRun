@@ -1,0 +1,750 @@
+//! The store object of one sandbox's disk versions: its records in memory, the counts of its
+//! files, and every change of both in the order that leaves a whole store at each step.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use agentrun_chains::versions::{
+    BaseIdentity, ChainFile, Counted, CountedFile, DiskBase, GIVEN_FILE, Placed, SourceRules,
+    Space, Stay, StoreFold, UPLOAD_DIR, UPLOADED_FILE, VersionFacts, VersionSource, VersionsDir,
+    count_store, drop_kept_bases, file_of, for_room, keep_base, place_fold, record_name,
+    release_head, take_out, which_stay,
+};
+use agentrun_chains::{DeltaRoot, DiskChain};
+use agentrun_identity::{DiskVersionId, SandboxId};
+use ahash::AHashMap;
+use snafu::{ResultExt, ensure};
+
+use super::error::{
+    ChainSnafu, HeadKnownSnafu, InvalidSnafu, KnownSnafu, NotFoundSnafu, OverSnafu, OverWhy, Result,
+};
+use super::record::{CutRecord, Disk, Durability, VersionRecord};
+
+/// What a sandbox lets its versions take, and which of them its rules hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Policy {
+    /// The rules for the versions that a call of the tenant took.
+    pub call: SourceRules,
+    /// The rules for the versions that a schedule of the node took.
+    pub schedule: SourceRules,
+    /// The most the versions may take beside the disks themselves.
+    pub max_bytes: u64,
+}
+
+impl Policy {
+    /// The rules of `source`.
+    pub fn rules(&self, source: VersionSource) -> SourceRules {
+        match source {
+            VersionSource::Call => self.call,
+            VersionSource::Schedule => self.schedule,
+        }
+    }
+}
+
+impl Default for Policy {
+    /// No rule and no bound: nothing is dropped.
+    fn default() -> Self {
+        Policy {
+            call: SourceRules::default(),
+            schedule: SourceRules::default(),
+            max_bytes: u64::MAX,
+        }
+    }
+}
+
+/// One disk of a take: the chain that the cut left in the VM's directory.
+#[derive(Clone, Debug)]
+pub struct TakeCut<'a> {
+    /// The VM's directory.
+    pub dir: &'a Path,
+    /// The sealed file that the cut left: the head of the version's chain.
+    pub head: &'a str,
+    /// The disk's size.
+    pub size_bytes: u64,
+    /// What the chain stands on.
+    pub base: BaseIdentity,
+    /// The base as a file, which the first take of the disk keeps by a link; `None` for a base
+    /// that is known by its content alone.
+    pub base_file: Option<&'a Path>,
+    /// The group by which every VMM reads the store's files.
+    pub readers: u32,
+    /// Whether the disk began as a version of another sandbox: the files below the head are
+    /// the source's too.
+    pub began_as_version: bool,
+}
+
+/// One take.
+#[derive(Clone, Debug)]
+pub struct Take<'a> {
+    /// The ID, new for each attempt.
+    pub id: DiskVersionId,
+    /// The disks it has.
+    pub cuts: BTreeMap<Disk, TakeCut<'a>>,
+    /// Who asked.
+    pub source: VersionSource,
+    /// The tenant's labels.
+    pub labels: BTreeMap<String, String>,
+    /// Whether the tenant marked it to keep.
+    pub keep: bool,
+    /// When it ends.
+    pub expires_at_ms: Option<u64>,
+    /// Whether it is to go to the origin.
+    pub durable: bool,
+    /// The clock.
+    pub now_ms: u64,
+}
+
+/// The newest chain of one disk as a compaction reads it, newest first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainView {
+    /// The disk.
+    pub disk: Disk,
+    /// The head of its newest version.
+    pub head: String,
+    /// Its files, with the facts the choice of a fold needs.
+    pub files: Vec<ChainFile>,
+    /// The inode of each file.
+    pub inodes: Vec<u64>,
+    /// The places whose maps nobody read yet: their data and zeros read as 0 until then.
+    pub unread: Vec<usize>,
+}
+
+/// The store of one sandbox's disk versions.
+#[derive(Debug)]
+pub struct VersionStore {
+    root: DeltaRoot,
+    dir: VersionsDir,
+    sandbox: SandboxId,
+    policy: Policy,
+    /// The records, oldest first.
+    versions: Vec<VersionRecord>,
+    /// The first sequence number that no version ever had.
+    next: u64,
+    counted: Counted,
+    bases: BTreeMap<Disk, DiskBase>,
+    inherited: BTreeMap<Disk, Vec<u64>>,
+    /// What the map of a file owns as data and as zeros, by its inode: read once for each file.
+    maps: AHashMap<u64, (u64, u64)>,
+    /// The name of the newest cut of each disk, which may be younger than the newest version
+    /// and which no file says.
+    newest_cut: BTreeMap<Disk, String>,
+    /// The distinct blocks of the newest chains, as the last compaction read them.
+    present_bytes: u64,
+    /// What holds the space, where the last compaction ended over it.
+    over: Option<OverWhy>,
+    /// What left the store and waits to be unlinked with no lock held.
+    gone: Vec<PathBuf>,
+}
+
+impl VersionStore {
+    /// Opens the store of `sandbox` under `root`, or answers `None` where it has none and
+    /// `create` is not set: a sandbox that never took a version has no directory.
+    pub fn open(
+        root: &DeltaRoot,
+        sandbox: SandboxId,
+        policy: Policy,
+        create: bool,
+    ) -> Result<Option<Self>> {
+        let name = sandbox.to_string();
+        let versions = root.versions().context(ChainSnafu {
+            what: "open its directory",
+        })?;
+        if !create && !versions.join(&name).is_dir() {
+            return Ok(None);
+        }
+        let dir = VersionsDir::open(root, &name).context(ChainSnafu {
+            what: "open its directory",
+        })?;
+        let mut store = VersionStore {
+            root: root.clone(),
+            dir,
+            sandbox,
+            policy,
+            versions: Vec::new(),
+            next: 0,
+            counted: Counted::default(),
+            bases: BTreeMap::new(),
+            inherited: BTreeMap::new(),
+            maps: AHashMap::new(),
+            newest_cut: BTreeMap::new(),
+            present_bytes: 0,
+            over: None,
+            gone: Vec::new(),
+        };
+        store.rebuild()?;
+        // A store that an earlier process left over its space refuses the first take too.
+        if store.counted.all_bytes() > store.policy.max_bytes {
+            store.over = Some(store.what_holds());
+        }
+        Ok(Some(store))
+    }
+
+    /// Reads the directory again: the records, the bases, the counts by the headers. What no
+    /// version reaches leaves the store. An open calls it, and so does every change that
+    /// failed on its way, in place of an undo of each step.
+    pub fn rebuild(&mut self) -> Result<()> {
+        let records = self.dir.records().context(ChainSnafu {
+            what: "read its records",
+        })?;
+        let mut versions = Vec::with_capacity(records.len());
+        for (sequence, bytes) in &records {
+            versions.push(VersionRecord::decode(&record_name(*sequence), bytes)?);
+        }
+        self.next = self.next.max(self.dir.given(&records).context(ChainSnafu {
+            what: "read the sequence given",
+        })?);
+        self.bases.clear();
+        self.inherited.clear();
+        let mut kept = vec![
+            GIVEN_FILE.to_owned(),
+            UPLOADED_FILE.to_owned(),
+            UPLOAD_DIR.to_owned(),
+        ];
+        for disk in Disk::ALL {
+            let id = self.dir.disk_id(disk.name()).context(ChainSnafu {
+                what: "read a disk's base identity",
+            })?;
+            if let Some(bytes) = id {
+                let base = DiskBase::decode(&bytes).context(ChainSnafu {
+                    what: "read a disk's base identity",
+                })?;
+                kept.push(base.name.clone());
+                self.bases.insert(disk, base);
+            }
+            let inodes = self.dir.inherited(disk.name()).context(ChainSnafu {
+                what: "read the inherited files",
+            })?;
+            if !inodes.is_empty() {
+                self.inherited.insert(disk, inodes);
+            }
+            kept.push(format!("{}.id", disk.name()));
+            kept.push(format!("{}.inherited", disk.name()));
+        }
+        let mut heads = Vec::new();
+        for version in &versions {
+            heads.extend(version.cuts.values().map(|cut| cut.head.clone()));
+            if let Durability::Durable { chain } = &version.durability {
+                kept.push(format!("{}.document", chain.document));
+                kept.extend(chain.layers.iter().map(|l| format!("{}.blocks", l.blocks)));
+            }
+        }
+        self.counted = count_store(&self.dir, &heads, &kept).context(ChainSnafu {
+            what: "count its files",
+        })?;
+        self.versions = versions;
+        let unreached = std::mem::take(&mut self.counted.unreached);
+        self.out(&unreached)
+    }
+
+    /// The sandbox.
+    pub fn sandbox(&self) -> SandboxId {
+        self.sandbox
+    }
+
+    /// The delta root it lies under.
+    pub fn root(&self) -> &DeltaRoot {
+        &self.root
+    }
+
+    /// Its directory.
+    pub fn dir(&self) -> &VersionsDir {
+        &self.dir
+    }
+
+    /// Its versions, oldest first.
+    pub fn versions(&self) -> &[VersionRecord] {
+        &self.versions
+    }
+
+    /// The version `id`.
+    pub fn version(&self, id: DiskVersionId) -> Option<&VersionRecord> {
+        self.versions.iter().find(|version| version.id == id)
+    }
+
+    /// The first sequence number that no version ever had.
+    pub fn next_sequence(&self) -> u64 {
+        self.next
+    }
+
+    /// The counts of its files.
+    pub fn counted(&self) -> &Counted {
+        &self.counted
+    }
+
+    /// What it may take and which versions its rules hold.
+    pub fn policy(&self) -> Policy {
+        self.policy
+    }
+
+    /// New rules: a lower one drops at the next compaction, a higher one brings nothing back.
+    pub fn set_policy(&mut self, policy: Policy) {
+        self.policy = policy;
+    }
+
+    /// The name of the newest cut of `disk` that this process recorded or was told of.
+    pub fn newest_cut(&self, disk: Disk) -> Option<&str> {
+        self.newest_cut.get(&disk).map(String::as_str)
+    }
+
+    /// What left the store since the last call: names in `merging/`. The caller gives its lock
+    /// back and then calls [`unlink`], so that no block is freed under a lock a take waits for.
+    pub fn drain_gone(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.gone)
+    }
+
+    /// Refuses a take of a store whose last compaction ended over its space with nothing left
+    /// to drop. The usual case reads one field.
+    pub fn check_room(&self) -> Result<()> {
+        let Some(why) = self.over else {
+            return Ok(());
+        };
+        let bytes = self.space().of_versions();
+        ensure!(
+            bytes <= self.policy.max_bytes,
+            OverSnafu {
+                why,
+                bytes,
+                max_bytes: self.policy.max_bytes,
+            }
+        );
+        Ok(())
+    }
+
+    /// Records a version: the files first and the oldest first, then the record, whose rename
+    /// makes the version exist. A take that fails on its way leaves no file of it.
+    pub fn take(&mut self, take: &Take<'_>) -> Result<VersionRecord> {
+        let taken = self.take_in_order(take);
+        if taken.is_err() {
+            // The directory says what is there: no undo of single steps.
+            self.rebuild()?;
+        }
+        taken
+    }
+
+    fn take_in_order(&mut self, take: &Take<'_>) -> Result<VersionRecord> {
+        ensure!(self.version(take.id).is_none(), KnownSnafu { id: take.id });
+        ensure!(
+            take.id.sandbox() == self.sandbox,
+            InvalidSnafu {
+                what: "the ID names another sandbox",
+            }
+        );
+        ensure!(
+            !take.cuts.is_empty(),
+            InvalidSnafu {
+                what: "a version has one disk or both",
+            }
+        );
+        // What each disk has to link, newest first.
+        let mut missing: BTreeMap<Disk, Vec<String>> = BTreeMap::new();
+        for (disk, cut) in &take.cuts {
+            ensure!(!self.dir.holds(cut.head), HeadKnownSnafu { name: cut.head });
+            let chain = DiskChain::from_head(cut.dir, cut.head).context(ChainSnafu {
+                what: "walk the chain of a cut",
+            })?;
+            let names: Vec<String> = chain
+                .sealed()
+                .iter()
+                .map(|delta| delta.name.clone())
+                .take_while(|name| !self.dir.holds(name))
+                .collect();
+            match self.bases.get(disk) {
+                Some(base) => base.check(&cut.base).context(ChainSnafu {
+                    what: "check the base of a disk",
+                })?,
+                None => {
+                    let base = DiskBase {
+                        base: cut.base.clone(),
+                        name: disk.base_name(),
+                        readers: cut.readers,
+                    };
+                    if let Some(file) = cut.base_file {
+                        keep_base(&self.dir, &self.sandbox.to_string(), file, &base.name).context(
+                            ChainSnafu {
+                                what: "keep the base of a disk",
+                            },
+                        )?;
+                    }
+                    if cut.began_as_version {
+                        let below: Vec<u64> = chain.inodes().into_iter().skip(1).collect();
+                        self.dir
+                            .put_inherited(disk.name(), &below)
+                            .context(ChainSnafu {
+                                what: "write the inherited files",
+                            })?;
+                        self.inherited.insert(*disk, below);
+                    }
+                    let bytes = base.encode().context(ChainSnafu {
+                        what: "write a disk's base identity",
+                    })?;
+                    self.dir
+                        .put_disk_id(disk.name(), &bytes)
+                        .context(ChainSnafu {
+                            what: "write a disk's base identity",
+                        })?;
+                    self.bases.insert(*disk, base);
+                }
+            }
+            missing.insert(*disk, names);
+        }
+        if take.durable {
+            self.dir.open_upload().context(ChainSnafu {
+                what: "open its upload directory",
+            })?;
+        }
+        let mut linked: BTreeMap<Disk, Vec<(String, CountedFile)>> = BTreeMap::new();
+        for (disk, names) in &missing {
+            let from = take.cuts[disk].dir;
+            let mut files = Vec::with_capacity(names.len());
+            for name in names.iter().rev() {
+                self.dir.link_delta(from, name).context(ChainSnafu {
+                    what: "link a file of a cut",
+                })?;
+                let file = file_of(&self.dir, name).context(ChainSnafu {
+                    what: "count a file of a cut",
+                })?;
+                files.push((name.clone(), file));
+            }
+            files.reverse();
+            linked.insert(*disk, files);
+        }
+        let record = VersionRecord {
+            id: take.id,
+            sequence: self.next,
+            cuts: take
+                .cuts
+                .iter()
+                .map(|(disk, cut)| {
+                    (
+                        *disk,
+                        CutRecord {
+                            head: cut.head.to_owned(),
+                            size_bytes: cut.size_bytes,
+                        },
+                    )
+                })
+                .collect(),
+            source: take.source,
+            taken_at_ms: take
+                .now_ms
+                .max(self.versions.last().map_or(0, |last| last.taken_at_ms)),
+            labels: take.labels.clone(),
+            keep: take.keep,
+            durability: if take.durable {
+                Durability::UPLOADING
+            } else {
+                Durability::LOCAL
+            },
+            expires_at_ms: take.expires_at_ms,
+            upload_refused: None,
+        };
+        self.dir
+            .write_record(record.sequence, &record.encode()?)
+            .context(ChainSnafu {
+                what: "write the record of a version",
+            })?;
+        self.next += 1;
+        for (disk, files) in linked {
+            let head = take.cuts[&disk].head;
+            self.counted.add_head(head, files);
+            self.newest_cut.insert(disk, head.to_owned());
+        }
+        self.versions.push(record.clone());
+        Ok(record)
+    }
+
+    /// Tells the store of a cut that stood and was not recorded: the newest cut of the disk is
+    /// younger than its newest version.
+    pub fn note_cut(&mut self, disk: Disk, head: &str) {
+        self.newest_cut.insert(disk, head.to_owned());
+    }
+
+    /// Drops the version `id`: the record first, then what only it named.
+    pub fn delete(&mut self, id: DiskVersionId) -> Result<VersionRecord> {
+        let place = self
+            .versions
+            .iter()
+            .position(|version| version.id == id)
+            .ok_or_else(|| NotFoundSnafu { id }.build())?;
+        self.drop_at(place)
+    }
+
+    /// New labels, keep or end time of the version `id`, written whole by a rename.
+    pub fn amend(
+        &mut self,
+        id: DiskVersionId,
+        change: impl FnOnce(&mut VersionRecord),
+    ) -> Result<VersionRecord> {
+        let place = self
+            .versions
+            .iter()
+            .position(|version| version.id == id)
+            .ok_or_else(|| NotFoundSnafu { id }.build())?;
+        let mut record = self.versions[place].clone();
+        change(&mut record);
+        // What a version is never changes: its ID, its place and its files.
+        let old = &self.versions[place];
+        record.id = old.id;
+        record.sequence = old.sequence;
+        record.cuts = old.cuts.clone();
+        self.dir
+            .write_record(record.sequence, &record.encode()?)
+            .context(ChainSnafu {
+                what: "write the record of a version",
+            })?;
+        self.versions[place] = record.clone();
+        Ok(record)
+    }
+
+    fn drop_at(&mut self, place: usize) -> Result<VersionRecord> {
+        let dropped = self.drop_in_order(place);
+        if dropped.is_err() {
+            self.rebuild()?;
+        }
+        dropped
+    }
+
+    fn drop_in_order(&mut self, place: usize) -> Result<VersionRecord> {
+        let sequence = self.versions[place].sequence;
+        if place + 1 == self.versions.len() {
+            // The number of the newest version must outlive it.
+            self.dir.give(self.next).context(ChainSnafu {
+                what: "write the sequence given",
+            })?;
+        }
+        self.dir.remove_record(sequence).context(ChainSnafu {
+            what: "remove the record of a version",
+        })?;
+        let record = self.versions.remove(place);
+        let mut freed = Vec::new();
+        for cut in record.cuts.values() {
+            freed.extend(release_head(&mut self.counted, &cut.head));
+        }
+        self.out(&freed)?;
+        Ok(record)
+    }
+
+    /// Takes `names` out of the store: renamed into `merging/`, to be unlinked by whoever
+    /// drains them. An inherited file's number leaves its list before its last name can go.
+    fn out(&mut self, names: &[String]) -> Result<()> {
+        let gone = take_out(&self.root, &self.dir, names).context(ChainSnafu {
+            what: "take files out",
+        })?;
+        self.gone.extend(gone);
+        self.forget_gone_inodes()
+    }
+
+    fn forget_gone_inodes(&mut self) -> Result<()> {
+        let live: ahash::AHashSet<u64> = self.counted.files.values().map(|f| f.inode).collect();
+        self.maps.retain(|inode, _| live.contains(inode));
+        for disk in Disk::ALL {
+            let Some(list) = self.inherited.get_mut(&disk) else {
+                continue;
+            };
+            let before = list.len();
+            list.retain(|inode| live.contains(inode));
+            if list.len() != before {
+                self.dir
+                    .put_inherited(disk.name(), list)
+                    .context(ChainSnafu {
+                        what: "write the inherited files",
+                    })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The facts of each version for the rules, newest first.
+    pub fn facts(&self) -> Vec<VersionFacts> {
+        self.versions
+            .iter()
+            .rev()
+            .map(|version| VersionFacts {
+                sequence: version.sequence,
+                source: version.source,
+                keep: version.keep,
+                uploading: version.uploading(),
+                has_root: version.cuts.contains_key(&Disk::Root),
+                has_data: version.cuts.contains_key(&Disk::Data),
+                taken_at_ms: version.taken_at_ms,
+            })
+            .collect()
+    }
+
+    /// Drops every version that no rule holds. Answers how many went.
+    pub fn drop_by_rules(&mut self) -> Result<usize> {
+        let facts = self.facts();
+        let policy = self.policy;
+        let stays = which_stay(&facts, |source| policy.rules(source));
+        let goes: Vec<u64> = facts
+            .iter()
+            .zip(&stays)
+            .filter(|(_, stay)| **stay == Stay::Goes)
+            .map(|(version, _)| version.sequence)
+            .collect();
+        for sequence in &goes {
+            if let Some(place) = self.versions.iter().position(|v| v.sequence == *sequence) {
+                self.drop_at(place)?;
+            }
+        }
+        Ok(goes.len())
+    }
+
+    /// Drops one version for room, if one may go. Answers whether one went.
+    pub fn drop_for_room(&mut self) -> Result<bool> {
+        let facts = self.facts();
+        let Some(at) = for_room(&facts) else {
+            return Ok(false);
+        };
+        let place = self.versions.len() - 1 - at;
+        self.drop_at(place)?;
+        Ok(true)
+    }
+
+    /// Whether a disk of the sandbox began as a version of another: the store of a clone.
+    pub fn is_clone(&self) -> bool {
+        !self.inherited.is_empty()
+    }
+
+    /// Whether a version may still go for room.
+    pub fn may_drop(&self) -> bool {
+        for_room(&self.facts()).is_some()
+    }
+
+    /// The newest chain of `disk`, or `None` where no version has the disk.
+    pub fn chain(&self, disk: Disk) -> Result<Option<ChainView>> {
+        let Some(head) = self
+            .versions
+            .iter()
+            .rev()
+            .find_map(|version| version.cuts.get(&disk))
+            .map(|cut| cut.head.clone())
+        else {
+            return Ok(None);
+        };
+        let chain = DiskChain::from_head(self.dir.path(), &head).context(ChainSnafu {
+            what: "walk its newest chain",
+        })?;
+        let inherited = self.inherited.get(&disk);
+        let mut view = ChainView {
+            disk,
+            head,
+            files: Vec::with_capacity(chain.sealed().len()),
+            inodes: chain.inodes(),
+            unread: Vec::new(),
+        };
+        for (place, delta) in chain.sealed().iter().enumerate() {
+            let map = self.maps.get(&delta.inode).copied();
+            if map.is_none() {
+                view.unread.push(place);
+            }
+            let (held_bytes, zero_bytes) = map.unwrap_or((0, 0));
+            view.files.push(ChainFile {
+                name: delta.name.clone(),
+                level: delta.level(),
+                entered: self
+                    .counted
+                    .files
+                    .get(&delta.name)
+                    .is_some_and(|file| file.names > 1),
+                inherited: inherited.is_some_and(|list| list.contains(&delta.inode)),
+                held_bytes,
+                zero_bytes,
+            });
+        }
+        Ok(Some(view))
+    }
+
+    /// What the map of the file with the inode `inode` owns as data and as zeros, read with no
+    /// lock by the caller.
+    pub fn learn_map(&mut self, inode: u64, held_bytes: u64, zero_bytes: u64) {
+        if self.counted.files.values().any(|file| file.inode == inode) {
+            self.maps.insert(inode, (held_bytes, zero_bytes));
+        }
+    }
+
+    /// Places a fold of the newest chain of the head `head`. `false` where its run changed
+    /// meanwhile: the fold is gone, and the compaction ends there.
+    pub fn place(&mut self, head: &str, fold: &StoreFold) -> Result<bool> {
+        let placed = place_fold(&self.root, &self.dir, &mut self.counted, head, fold);
+        match placed {
+            Ok(Placed::Yes(gone)) => {
+                self.gone.extend(gone);
+                self.forget_gone_inodes()?;
+                Ok(true)
+            }
+            Ok(Placed::No) => Ok(false),
+            Err(error) => {
+                self.rebuild()?;
+                Err(error).context(ChainSnafu {
+                    what: "place a fold",
+                })
+            }
+        }
+    }
+
+    /// The space of the store, with the present content as the last compaction read it.
+    pub fn space(&self) -> Space {
+        Space {
+            all_bytes: self.counted.all_bytes(),
+            present_bytes: self.present_bytes,
+        }
+    }
+
+    /// What the newest chains hold of distinct blocks, read with no lock by the caller.
+    pub fn learn_present(&mut self, present_bytes: u64) {
+        self.present_bytes = present_bytes;
+    }
+
+    /// What a compaction ended with: over its space with nothing left to drop, or not.
+    pub fn set_over(&mut self, over: bool) {
+        self.over = over.then(|| self.what_holds());
+    }
+
+    /// Whether the last compaction ended over the space.
+    pub fn over(&self) -> Option<OverWhy> {
+        self.over
+    }
+
+    /// What holds the space when nothing may be dropped: versions the tenant keeps, or else
+    /// versions that wait for the origin.
+    fn what_holds(&self) -> OverWhy {
+        if self.versions.iter().any(|version| version.keep) {
+            OverWhy::Kept
+        } else if self.versions.iter().any(VersionRecord::uploading) {
+            OverWhy::Uploading
+        } else {
+            OverWhy::Kept
+        }
+    }
+
+    /// Ends the store: what it kept on other file systems goes first, then its directory, by a
+    /// rename into `merging/`. Answers the path to remove with no lock held.
+    pub fn end(self) -> Result<PathBuf> {
+        drop_kept_bases(&self.dir).context(ChainSnafu {
+            what: "drop its kept bases",
+        })?;
+        self.dir.stage_end(&self.root).context(ChainSnafu {
+            what: "take its directory away",
+        })
+    }
+}
+
+/// Unlinks what left a store. Call it with no lock held: the last name of a large file takes
+/// tens of milliseconds to go.
+pub fn unlink(gone: Vec<PathBuf>) {
+    for path in gone {
+        let removed = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path),
+            Ok(_) => std::fs::remove_file(&path),
+            Err(_) => Ok(()),
+        };
+        if let Err(error) = removed {
+            tracing::warn!(path = %path.display(), %error, "a file that left a version store stays until the next start");
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "store.test.rs"]
+mod tests;

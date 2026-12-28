@@ -204,6 +204,20 @@ impl VersionsDir {
         Ok(Some(aside))
     }
 
+    /// Takes the whole store away: renamed into `merging/` under a name of its own. Answers the
+    /// path to remove with no lock held. What the store kept on other file systems must be
+    /// dropped before.
+    pub fn stage_end(&self, root: &DeltaRoot) -> Result<PathBuf> {
+        let name = self
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let aside = root.merging().join(temporary_name(&name, "ended"));
+        rename(&self.path, &aside)?;
+        Ok(aside)
+    }
+
     /// The identity of the disk `disk`'s base as the store wrote it, or `None` where the store
     /// has no version of that disk yet.
     pub fn disk_id(&self, disk: &str) -> Result<Option<Vec<u8>>> {

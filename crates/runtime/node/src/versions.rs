@@ -1,0 +1,22 @@
+//! The disk versions of one sandbox: the record of each version ([`record`]) and the store
+//! object that joins the records with the files and counts that the chains keep ([`store`]), and one compaction of a store ([`compact`]).
+//!
+//! One process has one store object for a directory. A caller holds it under one lock, and
+//! under that lock only names, counts, links, renames and small records are touched: whatever
+//! leaves the store is renamed aside and handed back, to be unlinked with no lock held.
+
+pub mod compact;
+pub mod error;
+pub mod record;
+pub mod store;
+
+pub use compact::{Compaction, NoVm, Placement, compact};
+pub use error::{OverWhy, VersionError};
+pub use record::{
+    CutRecord, Disk, Durability, DurableChain, DurableLayer, UploadRefused, VersionRecord,
+};
+pub use store::{Policy, Take, TakeCut, VersionStore, unlink};
+
+#[cfg(test)]
+#[path = "versions/testing.test.rs"]
+mod testing;
