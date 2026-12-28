@@ -177,13 +177,18 @@ impl Model {
                 .unwrap();
             let link = run.join(format!("vm-{index}"));
             let drive = Drive::new(root.vm("vm").unwrap(), index as u32, &link);
-            drive
-                .create(
+            // The root has its numbered base; the data disk the name that every VM gives it.
+            match disk {
+                Disk::Root => drive.create(
                     BaseSource::File(&base),
                     BLOCKS * BLOCK,
                     WriterOptions::default(),
-                )
-                .unwrap();
+                ),
+                Disk::Data => {
+                    drive.create_versioned(&base, BLOCKS * BLOCK, WriterOptions::default())
+                }
+            }
+            .unwrap();
             let engine = Some(Engine::open(&drive));
             sides.push(Side {
                 disk: *disk,
@@ -367,7 +372,9 @@ impl Model {
         }
         let vm = format!("started{}", self.started.len());
         let link = self.root.path().join(format!("{vm}-link"));
-        let drive = Drive::new(self.root.vm(&vm).unwrap(), 0, &link);
+        // The data disk comes at another place than its source had it.
+        let index = if disk == Disk::Data { 3 } else { 0 };
+        let drive = Drive::new(self.root.vm(&vm).unwrap(), index, &link);
         agentrun_chains::lay_out_version(
             &held.hold,
             &held.head,

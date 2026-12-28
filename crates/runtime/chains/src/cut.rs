@@ -13,7 +13,8 @@ use snafu::{OptionExt, ResultExt};
 use crate::chain::{DiskChain, header_of};
 use crate::error::{IoSnafu, NotSealedSnafu, RefusedSnafu, Result, UnsettledSnafu, UpdateSnafu};
 use crate::names::{
-    base_name, check_name, fold_name, index_name, is_writer_of, next_writer_name, writer_name,
+    VERSIONED_BASE, base_name, check_name, fold_name, index_name, is_writer_of, newest_writer_name,
+    next_writer_name, writer_name,
 };
 use crate::root::{VmDir, link_once, make_read_only, point_symlink, remove_name};
 use crate::writer::{Writer, WriterOptions, is_sealed};
@@ -38,6 +39,23 @@ pub enum BaseSource<'a> {
     File(&'a Path),
     /// A device descriptor already in the VM's directory, under this name.
     Device(&'a str),
+}
+
+/// The name in `vm` of the raw file that drive `drive` stands on: the numbered name where it
+/// is there, else the name that the chain of the drive's newest writer names. Every place that
+/// finds a drive's base asks here: the data disk that keeps versions has a name of its own.
+pub fn base_link(vm: &VmDir, drive: u32) -> PathBuf {
+    let numbered = vm.file(&base_name(drive));
+    if fs::symlink_metadata(&numbered).is_ok() {
+        return numbered;
+    }
+    let writer = newest_writer_name(vm.path(), drive);
+    let chain = DiskChain::from_writer(vm.path(), &writer)
+        .or_else(|_| DiskChain::from_head(vm.path(), &writer));
+    match chain {
+        Ok(chain) if chain.base().0 == ParentKind::RawFile => vm.file(chain.base().1),
+        _ => numbered,
+    }
 }
 
 /// One drive of a VM: its chain directory, its index, and the symlink in the VM's run
@@ -95,6 +113,30 @@ impl Drive {
             BaseSource::Device(name) => (ParentKind::DeviceDescriptor, name.to_owned()),
         };
         self.create_over(kind, &parent, size, options)
+    }
+
+    /// Creates the first writer of a data disk that keeps versions over the file `base`, named
+    /// [`VERSIONED_BASE`] and not by the drive's number, and points the drive's symlink at it.
+    pub fn create_versioned(
+        &self,
+        base: &Path,
+        size: u64,
+        options: WriterOptions,
+    ) -> Result<Writer> {
+        let link = self.vm.file(VERSIONED_BASE);
+        std::os::unix::fs::symlink(base, &link).context(IoSnafu {
+            op: "link the base",
+            path: &link,
+        })?;
+        self.create_over(ParentKind::RawFile, VERSIONED_BASE, size, options)
+    }
+
+    /// The name in the VM's directory of the raw file the drive's chain stands on, read from
+    /// the chain and never made of the drive's number; `None` for a chain over a device.
+    pub fn base_link(&self) -> Result<Option<PathBuf>> {
+        let chain = self.chain()?;
+        let (kind, name) = chain.base();
+        Ok((kind == ParentKind::RawFile).then(|| self.vm.file(name)))
     }
 
     /// Creates the drive's first writer over the parent `parent` of kind `kind` in the VM's

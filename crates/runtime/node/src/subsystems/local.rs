@@ -2654,7 +2654,7 @@ impl LocalAssembly {
                 .and_then(|at| spec.data_disks.get(at))
                 .is_some_and(|disk| disk.scratch);
             if capture.drops_scratch && scratch {
-                let base = vm.file(&agentrun_chains::names::base_name(slot.index));
+                let base = agentrun_chains::base_link(&vm, slot.index);
                 if !served_base
                     && fs::symlink_metadata(&base).is_ok()
                     && fs::symlink_metadata(capture.dir.join(image_name(slot.index))).is_err()
@@ -2671,7 +2671,7 @@ impl LocalAssembly {
             } else {
                 self.seal_drive(&vm, &drive, hold, &head, capture, &slot.path)?
             };
-            let base = vm.file(&agentrun_chains::names::base_name(slot.index));
+            let base = agentrun_chains::base_link(&vm, slot.index);
             if !served_base
                 && fs::symlink_metadata(&base).is_ok()
                 && fs::symlink_metadata(capture.dir.join(image_name(slot.index))).is_err()

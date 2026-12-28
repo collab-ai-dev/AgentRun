@@ -81,8 +81,8 @@ impl Bench {
         fs::create_dir(&run).unwrap();
         let drive = Drive::new(root.vm("vm").unwrap(), 0, &run.join("vm-0"));
         drive
-            .create(
-                BaseSource::File(&base),
+            .create_versioned(
+                &base,
                 blocks * BLOCK,
                 WriterOptions {
                     allocate_ahead: 0,

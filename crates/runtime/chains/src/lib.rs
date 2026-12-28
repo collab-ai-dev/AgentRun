@@ -48,7 +48,7 @@ pub use chain::{ChainReader, DiskChain, SealedDelta, WriterEntry, data_blocks};
 pub use claim::{BOOT_FILE, Claimed, claim_for_boot, remove_discarded};
 pub use copy::{LinkOutcome, link_or_copy};
 pub use cut::{
-    BaseSource, Cut, Drive, DriveUpdater, PendingCut, Served, Settled, not_taken,
+    BaseSource, Cut, Drive, DriveUpdater, PendingCut, Served, Settled, base_link, not_taken,
     served_by_process, served_by_seal, settle,
 };
 pub use device::{

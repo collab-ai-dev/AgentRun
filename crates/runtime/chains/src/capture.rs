@@ -12,7 +12,7 @@ use crate::error::{IoSnafu, RefusedSnafu, Result};
 use crate::fold::{Fold, FoldPolicy, fold_window};
 use crate::hold::Hold;
 use crate::index::{Owners, build_owners, index_fits, read_index, write_index};
-use crate::names::{base_name, fold_name, image_name, index_name, sealed_name};
+use crate::names::{fold_name, image_name, index_name, sealed_name};
 use crate::root::{DeltaRoot, VmDir, identity, link_once, remove_name, rename};
 
 /// What a capture left.
@@ -237,7 +237,7 @@ pub fn capture_paused(
 /// `drive-<i>.img`, keeping its mode: a hard link of the file the base names, or across disks a
 /// copy, counted.
 pub fn link_base_into(vm: &VmDir, drive: u32, checkpoint: &Path) -> Result<(PathBuf, LinkOutcome)> {
-    let base = vm.file(&base_name(drive));
+    let base = crate::cut::base_link(vm, drive);
     let source = std::fs::canonicalize(&base).context(IoSnafu {
         op: "resolve the base",
         path: &base,
