@@ -13,6 +13,8 @@ agentrun-cow.workspace = true
 agentrun-error.workspace = true
 agentrun-metrics.workspace = true
 rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 snafu.workspace = true
 
 [dev-dependencies]

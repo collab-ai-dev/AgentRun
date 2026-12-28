@@ -94,6 +94,13 @@ pub enum ChainError {
         #[snafu(implicit)]
         location: Location,
     },
+    #[snafu(display("{what} of a version store cannot be read or written: {reason}"))]
+    Record {
+        what: &'static str,
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
     #[snafu(display("{name:?} is not a valid name: {reason}"))]
     Name {
         name: String,
@@ -144,7 +151,8 @@ impl ErrorExt for ChainError {
             ChainError::LinkLimit { .. } => StatusCode::Internal(InternalCode::CapacityUnavailable),
             ChainError::NotSealed { .. }
             | ChainError::Unsettled { .. }
-            | ChainError::Refused { .. } => StatusCode::Internal(InternalCode::Conflict),
+            | ChainError::Refused { .. }
+            | ChainError::Record { .. } => StatusCode::Internal(InternalCode::Conflict),
             ChainError::Name { .. } => StatusCode::Internal(InternalCode::InvalidRequest),
         }
     }

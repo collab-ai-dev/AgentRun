@@ -226,6 +226,8 @@ dependencies = [
  "agentrun-error",
  "agentrun-metrics",
  "rustix",
+ "serde",
+ "serde_json",
  "snafu",
  "tempfile",
 ]

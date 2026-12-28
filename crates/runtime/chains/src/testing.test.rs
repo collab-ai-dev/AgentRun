@@ -131,3 +131,29 @@ impl DriveUpdater for EngineUpdater {
         }
     }
 }
+
+impl Node {
+    /// `cuts` cuts of drive 0 of the VM `id`: before cut `i` the guest writes block 0 and block
+    /// `i + 1`, so each sealed delta holds one block of its own and one that the next covers.
+    /// Answers the names of the sealed deltas, oldest first, and what the disk reads.
+    pub(crate) fn cuts(&self, id: &str, cuts: u64) -> (Drive, Vec<String>, Vec<u8>) {
+        let drive = self.drive(id);
+        let mut updater = EngineUpdater::open(&drive);
+        let mut names = Vec::new();
+        for i in 0..cuts {
+            updater
+                .engine
+                .write(0, &[0x80 + i as u8; BLOCK as usize])
+                .unwrap();
+            updater
+                .engine
+                .write((i + 1) * BLOCK, &[i as u8 + 1; BLOCK as usize])
+                .unwrap();
+            let name = format!("c{i}.d0.cow");
+            crate::cut::Cut::run(&drive, &name, false, &mut updater).unwrap();
+            names.push(name);
+        }
+        let bytes = updater.read_all();
+        (drive, names, bytes)
+    }
+}

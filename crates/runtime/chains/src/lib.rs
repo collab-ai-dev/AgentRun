@@ -15,6 +15,8 @@
 //! - [`copy`]: the copy of a base across disks, counted ([`METRICS`]).
 //! - [`recovery`]: the sweeps of the driver's start and of the lifecycle.
 //! - [`round_owned`]: the pages a running handoff's round copied, beside the round's file.
+//! - [`versions`]: the store of a sandbox's disk versions: its files, its counts and the pure
+//!   rules over them.
 //!
 //! Nothing here merges in the background or decides when to cut or fold: the caller does.
 
@@ -37,6 +39,7 @@ pub mod recovery;
 pub mod root;
 pub mod round_owned;
 pub mod shards;
+pub mod versions;
 pub mod writer;
 
 pub use agentrun_block_sys::ExpectedDevice;
