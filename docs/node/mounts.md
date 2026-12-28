@@ -379,11 +379,19 @@ into its cache as the guest uses them, and writes back.
 | `agentrun-upload` | Which upload stored the object |
 
 A listing has none of this, so a first use costs a request: for a file of at most 64 KiB the read of its bytes, which
-brings both, and for a larger one or a directory with a marker a `HEAD`. A program that goes through a directory in its
-order (`ls -l`, `find`) has up to 64 entries looked at ahead of it, 32 at once. A listing alone costs nothing: it tells
-the kind of a directory, of an empty file and of one of more than 4,095 bytes, and a program that wants the kind of
-another one waits for its object. A provider with `keep_attributes = false` reads none and stores none: a change holds
-until the server ends, and symbolic links are refused too.
+brings both, and for a larger one or a directory with a marker a `HEAD`. It tells the kind of a directory, of an empty
+file and of one of more than 4,095 bytes; any other file may be a link. A provider with `keep_attributes = false` reads
+none of it and stores none: a change holds until the server ends, and symbolic links are refused too.
+
+Looks run beside each other and ahead of a program, so that it waits for few of them:
+
+| The program | What is looked at ahead of it, 32 at once |
+|---|---|
+| Lists a directory with the kinds (`READDIRPLUS`) | Its first 64 entries |
+| Goes from directory to directory (`find`) | The entries of the directories after it, 64 at a time |
+| Looks at the entries in the order of the listing (`ls -l`) | The next 64 |
+| Looks at them in another order (`cat *`, by the names) | Up to four others beside each of its own, from the eighth on |
+| Reads the files that it looks at | The same entries, and the bytes of those of at most 64 KiB with them |
 
 ### The listings
 

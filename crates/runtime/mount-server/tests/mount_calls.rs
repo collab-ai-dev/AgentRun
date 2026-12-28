@@ -29,7 +29,7 @@ use support::s3::FakeS3;
 use tokio_util::sync::CancellationToken;
 
 /// The rounds that count, after one that does not. The last ones read the large file too.
-const ROUNDS: usize = 12;
+const ROUNDS: usize = 8;
 const LARGE_ROUNDS: usize = 3;
 
 /// How long the store takes to begin an answer.

@@ -619,6 +619,9 @@ async fn nfs(
                 Ok(listed) => listed,
                 Err(status) => return Ok(failed(status, |o| post_op(o, volume, Some(dir)))),
             };
+            if procedure == 17 && cookie == 0 {
+                volume.lists(dir);
+            }
             out.u32(0);
             post_op(&mut out, volume, Some(dir));
             out.fixed(&volume.verifier());

@@ -5,7 +5,8 @@
 //! A look is a task of its own, as a fetch is. The answer that brings a small file's bytes brings
 //! its metadata too, so a first use of one costs one request and not two. A client that goes
 //! through a directory in the order of its listing has more entries looked at ahead of it each
-//! time.
+//! time, and one that does in another order some beside each of its own. Where it reads them, the
+//! looks bring the bytes of small files too.
 
 use std::ops::Bound;
 use std::time::Instant;
@@ -15,7 +16,7 @@ use tokio::sync::watch;
 use super::cached::Cached;
 use super::fetch::{Lack, Need, Source};
 use super::listing::Want;
-use super::state::{Fields, Said, State};
+use super::state::{Fields, Node, Said, State};
 use super::{Answer, Attributes, DIR_MODE, ROOT, Status, Time, Volume};
 use crate::error::Result;
 use crate::stated::Stated;
@@ -27,9 +28,17 @@ const SMALL: u64 = 64 << 10;
 /// The looks of a volume in flight that no call waits for yet.
 pub(super) const LOOKS: usize = 32;
 
-/// The entries that are looked at ahead of a client that goes through a directory.
+/// The entries that are looked at ahead of a client that goes through a directory in its order.
 const AHEAD_FIRST: usize = 4;
 const AHEAD_MOST: usize = 64;
+
+/// A client that goes through one in another order, that of the names for example, has one more
+/// entry looked at beside each of its own for this many of them, up to the most.
+const OTHERS_FIRST: usize = 8;
+const OTHERS_MOST: usize = 4;
+
+/// The entries that are passed over in search of one to look at.
+const OVER: usize = 256;
 
 /// The directories in which a client's way is kept in mind.
 const WALKS: usize = 64;
@@ -40,14 +49,55 @@ const TRIES: usize = 4;
 /// A look on its way, and how it ended.
 pub(super) type Looked = watch::Receiver<Option<Result<(), Lack>>>;
 
-/// How far a client is that looks at the entries of a directory in the order of its listing.
-#[derive(Clone, Copy, Debug)]
+/// What a client does with the entries of a directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Way {
+    Look,
+    /// It reads them from their beginning.
+    Read,
+    /// It lists those that are directories.
+    List,
+}
+
+/// How far a client is that goes through the entries of a directory.
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Walk {
     /// The entry it asked for last.
     at: u64,
-    /// The last entry that is looked at ahead of it, and how many are at a time.
+    /// The last entry that is looked at ahead of it in the order of the listing, and how many are
+    /// at a time.
     edge: u64,
     width: usize,
+    /// The entries that it asked for in another order, and how far the listing was looked at
+    /// beside them.
+    others: usize,
+    swept: u64,
+}
+
+impl Walk {
+    /// Whether entry `id` of directory `dir` is one of the next in the order of the listing.
+    fn goes_on(&self, state: &State, dir: u64, id: u64) -> bool {
+        let mut next = state.after(dir, self.at).take(AHEAD_FIRST);
+        id > self.at && (id <= self.edge || next.any(|at| at == id))
+    }
+
+    /// The same for one that lists the directories of `dir` and passes the files over.
+    fn lists_on(&self, state: &State, dir: u64, id: u64) -> bool {
+        let next = state.after(dir, self.at).take(OVER);
+        let mut next = next.filter(|at| state.is_dir(*at)).take(AHEAD_FIRST);
+        id > self.at && (id <= self.edge || next.any(|at| at == id))
+    }
+}
+
+/// How a look is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum How {
+    /// A call waits for it.
+    Asked,
+    /// No call waits for it yet.
+    Ahead,
+    /// The same, and the bytes of the file come with it.
+    Bytes,
 }
 
 /// The object that says of a node what this server does not know.
@@ -77,12 +127,16 @@ impl Drop for Look {
 }
 
 impl Look {
-    async fn run(self, is_ahead: bool) {
-        let _place = if is_ahead {
-            Some(self.volume.looking.acquire().await)
-        } else {
-            None
+    async fn run(self, how: How) {
+        let _place = match how {
+            How::Asked => None,
+            How::Ahead | How::Bytes => Some(self.volume.looking.acquire().await),
         };
+        if how == How::Bytes {
+            // Where that fails the look says why.
+            let need = Need::Parts(0..1);
+            let _ = self.volume.with(self.id, &need, |_| Ok(())).await;
+        }
         let done = self.volume.look_now(self.id).await;
         // Whoever comes from now on looks anew.
         self.volume.state.lock().looks.remove(&self.id);
@@ -91,6 +145,43 @@ impl Look {
 }
 
 impl State {
+    /// The entries of directory `dir` after `id`, in the order of its listing.
+    fn after(&self, dir: u64, id: u64) -> impl Iterator<Item = u64> + '_ {
+        let listed = self.nodes.get(&dir).map(|dir| &dir.listed);
+        let after = listed.map(|listed| listed.range((Bound::Excluded(id), Bound::Unbounded)));
+        after.into_iter().flatten().copied()
+    }
+
+    fn is_dir(&self, id: u64) -> bool {
+        self.nodes.get(&id).is_some_and(Node::is_dir)
+    }
+
+    /// Adds to `next` the entries of directory `dir` that are to be looked at, until it has as
+    /// many as are looked at ahead; answers the last entry that it came to.
+    fn unknown_of(&self, dir: u64, next: &mut Vec<u64>) -> u64 {
+        let mut last = 0;
+        for at in self.after(dir, 0).take(OVER) {
+            if next.len() == AHEAD_MOST {
+                break;
+            }
+            last = at;
+            if self.nodes.get(&at).is_some_and(|node| !node.is_known()) {
+                next.push(at);
+            }
+        }
+        last
+    }
+
+    fn keep_walk(&mut self, dir: u64, way: Way, walk: Walk) {
+        if self.walks.len() >= WALKS && !self.walks.contains_key(&(dir, way)) {
+            self.walks.retain(|(_, way), _| *way == Way::List);
+            if self.walks.len() >= WALKS {
+                self.walks.clear();
+            }
+        }
+        self.walks.insert((dir, way), walk);
+    }
+
     /// Which object says of node `id` what this server does not know.
     fn teller_of(&self, id: u64) -> Option<Teller> {
         let node = self.nodes.get(&id)?;
@@ -157,7 +248,7 @@ impl Volume {
     pub async fn asked(&self, id: u64) -> Answer<Attributes> {
         let late = {
             let mut state = self.state.lock();
-            self.walk(&mut state, id);
+            self.walk(&mut state, id, Way::Look);
             let node = state.nodes.get(&id).ok_or(Status::Stale)?;
             let answer = node.is_known().then(|| node.attributes(id));
             let dir = if node.is_dir() { id } else { node.parent };
@@ -188,7 +279,7 @@ impl Volume {
                     return Ok(());
                 }
                 let is_small = !is_fetched && self.is_small(&state, id);
-                (!is_small).then(|| self.start_look(&mut state, id, false))
+                (!is_small).then(|| self.start_look(&mut state, id, How::Asked))
             };
             let Some(looked) = &mut looked else {
                 is_fetched = true;
@@ -206,18 +297,24 @@ impl Volume {
 
     /// Whether a first use of file `id` fetches its bytes: they are few, and the cache has room.
     fn is_small(&self, state: &State, id: u64) -> bool {
+        let has_room = |node: &Node| state.cached + node.size <= self.cache_max;
+        state.nodes.get(&id).is_some_and(has_room)
+            && self.is_few(state, id)
+            && !state.looks.contains_key(&id)
+            && !self.disk_was_full()
+    }
+
+    /// Whether the cache lacks the bytes of file `id`, and they are few.
+    fn is_few(&self, state: &State, id: u64) -> bool {
         state.nodes.get(&id).is_some_and(|node| {
             let lacks = |cached: &Cached| !cached.is_whole();
             node.base.is_some()
                 && (1..=SMALL.min(self.sizes.part)).contains(&node.size)
                 && node.cached.as_ref().is_none_or(lacks)
-                && state.cached + node.size <= self.cache_max
-                && !state.looks.contains_key(&id)
-                && !self.disk_was_full()
         })
     }
 
-    fn start_look(&self, state: &mut State, id: u64, is_ahead: bool) -> Looked {
+    fn start_look(&self, state: &mut State, id: u64, how: How) -> Looked {
         if let Some(looked) = state.looks.get(&id) {
             return looked.clone();
         }
@@ -228,7 +325,7 @@ impl Volume {
             id,
             end,
         };
-        tokio::spawn(look.run(is_ahead));
+        tokio::spawn(look.run(how));
         looked
     }
 
@@ -280,60 +377,136 @@ impl Volume {
         self.record(&mut state)
     }
 
-    /// Records that a client asks for entry `id`: one that goes through the directory in its order
-    /// has the next ones looked at.
-    fn walk(&self, state: &mut State, id: u64) {
+    /// Records that a client looks at entry `id`, or reads it: one that goes through the directory
+    /// has the next ones looked at. Where it reads each of them, their bytes come too.
+    pub(super) fn walk(&self, state: &mut State, id: u64, way: Way) {
         let Some(node) = state.nodes.get(&id).filter(|_| id != ROOT) else {
             return;
         };
         let (dir, is_known) = (node.parent, node.is_known());
-        let Some(listed) = state.nodes.get(&dir).map(|dir| &dir.listed) else {
+        let before = state.walks.get(&(dir, way)).copied();
+        if before.is_some_and(|walk| walk.at == id) {
             return;
+        }
+        let goes_on = before.filter(|walk| walk.goes_on(state, dir, id));
+        if goes_on.is_none() && is_known && way == Way::Look {
+            return;
+        }
+        let mut walk = before.unwrap_or_default();
+        // The entries to look at, from which on, and how many are passed over at most for them.
+        let (from, most, over) = if goes_on.is_some() {
+            let after = state.after(dir, id);
+            let ahead = after.take_while(|at| *at <= walk.edge).count();
+            if ahead > walk.width / 2 {
+                (id, 0, 0)
+            } else {
+                walk.width = (walk.width * 2).clamp(AHEAD_FIRST, AHEAD_MOST);
+                (id, walk.width, walk.width)
+            }
+        } else {
+            walk.edge = id;
+            walk.width = 0;
+            walk.others += 1;
+            let most = (walk.others / OTHERS_FIRST).min(OTHERS_MOST);
+            (walk.swept, most, OVER)
         };
-        let after = |id: u64| listed.range((Bound::Excluded(id), Bound::Unbounded));
-        let walk = state.walks.get(&dir).copied();
-        let goes_on = |walk: &Walk| {
-            id > walk.at
-                && (id <= walk.edge || after(walk.at).take(AHEAD_FIRST).any(|at| *at == id))
-        };
-        let next = match walk {
-            Some(walk) if walk.at == id => return,
-            Some(walk) if goes_on(&walk) => {
-                let ahead = after(id).take_while(|at| **at <= walk.edge).count();
-                let mut next = Walk { at: id, ..walk };
-                let is_short = ahead <= walk.width / 2;
-                if is_short {
-                    next.width = (walk.width * 2).clamp(AHEAD_FIRST, AHEAD_MOST);
+        // It reads what it looks at.
+        let reads = state.walks.get(&(dir, Way::Read));
+        let has_read = way == Way::Read || reads.is_some_and(|read| read.at == walk.at);
+        walk.at = id;
+        let mut next = Vec::new();
+        let mut last = from;
+        for at in state.after(dir, from).take(over) {
+            if next.len() == most {
+                break;
+            }
+            last = at;
+            let bytes = has_read && self.brings_bytes(state, at);
+            if bytes || state.nodes.get(&at).is_some_and(|node| !node.is_known()) {
+                next.push((at, bytes));
+            }
+        }
+        if goes_on.is_some() {
+            walk.edge = walk.edge.max(last);
+        } else if most > 0 {
+            walk.swept = last;
+        }
+        state.keep_walk(dir, way, walk);
+        for (at, bytes) in next {
+            let how = if bytes { How::Bytes } else { How::Ahead };
+            self.start_look(state, at, how);
+        }
+    }
+
+    /// Records that a client lists directory `dir` with what its entries are. The listing of the
+    /// store does not say it of every one, and most programs that go through a tree ask for it: so
+    /// the first entries are looked at, and those of the directories that such a program comes to
+    /// next.
+    pub(crate) fn lists(&self, dir: u64) {
+        let mut state = self.state.lock();
+        let state = &mut *state;
+        let mut next = Vec::new();
+        let last = state.unknown_of(dir, &mut next);
+        if state.after(dir, last).next().is_some() {
+            let before = state.walks.get(&(dir, Way::Look)).copied();
+            let walk = Walk {
+                at: 0,
+                edge: last,
+                width: AHEAD_MOST,
+                ..before.unwrap_or_default()
+            };
+            state.keep_walk(dir, Way::Look, walk);
+        }
+        let parent = state.nodes.get(&dir).map(|node| node.parent);
+        if let Some(parent) = parent.filter(|_| dir != ROOT) {
+            self.lists_beside(state, parent, dir, &mut next);
+        }
+        for id in next {
+            self.start_look(state, id, How::Ahead);
+        }
+    }
+
+    /// Adds to `next` what is to be looked at in the directories of `parent` after `dir`, where the
+    /// client lists one after the other.
+    fn lists_beside(&self, state: &mut State, parent: u64, dir: u64, next: &mut Vec<u64>) {
+        let before = state.walks.get(&(parent, Way::List)).copied();
+        if before.is_some_and(|walk| walk.at == dir) {
+            return;
+        }
+        let goes_on = before.filter(|walk| walk.lists_on(state, parent, dir));
+        let mut walk = goes_on.unwrap_or_default();
+        walk.at = dir;
+        walk.edge = walk.edge.max(dir);
+        if goes_on.is_some() {
+            let ahead = state.after(parent, dir).take_while(|at| *at <= walk.edge);
+            let mut ahead = ahead.filter(|at| state.is_dir(*at)).count();
+            if ahead <= walk.width / 2 {
+                walk.width = (walk.width * 2).clamp(AHEAD_FIRST, AHEAD_MOST);
+                for at in state.after(parent, walk.edge).take(OVER) {
+                    if state.is_dir(at) {
+                        let is_listed = state.nodes.get(&at).is_some_and(Node::is_listed);
+                        // One that is not listed yet is come to again.
+                        if !is_listed || ahead == walk.width || next.len() == AHEAD_MOST {
+                            break;
+                        }
+                        ahead += 1;
+                        state.unknown_of(at, next);
+                    }
+                    walk.edge = at;
                 }
-                (next, is_short)
-            }
-            _ if is_known => return,
-            _ => {
-                let start = Walk {
-                    at: id,
-                    edge: id,
-                    width: 0,
-                };
-                (start, false)
-            }
-        };
-        let (mut walk, looks_on) = next;
-        let mut unread = Vec::new();
-        if looks_on {
-            for at in after(id).take(walk.width) {
-                walk.edge = walk.edge.max(*at);
-                if state.nodes.get(at).is_some_and(|node| !node.is_known()) {
-                    unread.push(*at);
-                }
             }
         }
-        if state.walks.len() >= WALKS && !state.walks.contains_key(&dir) {
-            state.walks.clear();
-        }
-        state.walks.insert(dir, walk);
-        for id in unread {
-            self.start_look(state, id, true);
-        }
+        state.keep_walk(parent, Way::List, walk);
+    }
+
+    /// Whether the bytes of file `id` are fetched ahead of a client that reads the files of its
+    /// directory: they are few, the cache lacks them, and it is large enough to keep all that is
+    /// fetched so.
+    fn brings_bytes(&self, state: &State, id: u64) -> bool {
+        let small = SMALL.min(self.sizes.part);
+        self.cache_max >= 4 * AHEAD_MOST as u64 * small
+            && self.is_few(state, id)
+            && !self.disk_was_full()
     }
 
     /// Has the store owed the mode, the owner and the times of node `id`, of which a client set

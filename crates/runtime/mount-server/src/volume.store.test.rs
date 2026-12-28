@@ -188,11 +188,11 @@ async fn a_real_store_gives_back_what_two_servers_wrote() {
     one.remove(many, "f0002").await.unwrap();
     stored(&one, "the changes").await;
     let after = server(&dir, "after").await;
-    let left = path(&after, "many/f0002");
+    let many = path(&after, "many").unwrap();
+    let left = after.find(many, "f0002").await;
     assert!(left.is_ok(), "the store judges a removal's condition");
 
     // The bucket is as it was found.
-    let many = path(&after, "many").unwrap();
     for name in names(&after, many).await {
         after.remove(many, &name).await.unwrap();
     }

@@ -276,6 +276,143 @@ async fn a_client_that_looks_here_and_there_has_nothing_looked_at_ahead() {
     assert_eq!(count(&f.s3.take_log(), "HEAD"), 6);
 }
 
+/// A shell's `cat *` goes by the names, and the listing by its own order.
+#[tokio::test]
+async fn a_client_that_goes_by_the_names_waits_for_few_looks() {
+    let f = Fixture::new();
+    const FILES: usize = 300;
+    for file in 0..FILES {
+        f.s3.put(&format!("team/{file:03}"), b"");
+    }
+    let volume = f.open().await;
+    f.s3.take_log();
+    f.s3.first_byte_ms.store(5, Ordering::SeqCst);
+    let began = std::time::Instant::now();
+    for file in 0..FILES {
+        told(&volume, &format!("{file:03}")).await;
+    }
+    let took = began.elapsed();
+    settled(&volume).await;
+    assert_eq!(count(&f.s3.take_log(), "HEAD"), FILES);
+    assert!(took.as_millis() < 1_000, "{took:?}");
+}
+
+/// A program that reads the small files of a directory, in the listing's order and by the names,
+/// also where it looked at all of them before.
+#[tokio::test]
+async fn a_client_that_reads_a_directory_waits_for_few_files() {
+    const FILES: usize = 300;
+    let f = Fixture::new();
+    for file in 0..FILES {
+        f.s3.put(&format!("team/{file:03}"), file.to_string().as_bytes());
+    }
+    f.s3.put("team/large", &vec![1; 200_000]);
+    for (is_by_name, has_looked) in [(false, false), (true, false), (false, true), (true, true)] {
+        f.s3.first_byte_ms.store(0, Ordering::SeqCst);
+        let cache = format!("cache-{is_by_name}-{has_looked}");
+        let volume = f.open_as(f.settings(&cache)).await.0;
+        let (mut entries, _) = volume.read_dir(ROOT, 2, FILES + 1).await.unwrap();
+        entries.retain(|entry| entry.name != "large");
+        if is_by_name {
+            entries.sort_by(|one, other| one.name.cmp(&other.name));
+        }
+        if has_looked {
+            for entry in &entries {
+                volume.asked(entry.id).await.unwrap();
+            }
+            settled(&volume).await;
+        }
+        // A look that the client waited for brought the bytes too.
+        let there = count(&f.s3.take_log(), "GET");
+        assert!(there < FILES / 3, "{there}");
+        f.s3.first_byte_ms.store(5, Ordering::SeqCst);
+        let began = std::time::Instant::now();
+        for entry in &entries {
+            let id = volume.find(ROOT, &entry.name).await.unwrap();
+            let want: usize = entry.name.parse().unwrap();
+            assert_eq!(read_all(&volume, id).await, want.to_string().as_bytes());
+        }
+        let took = began.elapsed();
+        settled(&volume).await;
+        let log = f.s3.take_log();
+        let fetched = there + count(&log, "GET");
+        assert_eq!(fetched, FILES, "each file once, and not the large one");
+        assert!(count(&log, "HEAD") <= 8, "{}", count(&log, "HEAD"));
+        // One after the other they take a second and a half at least.
+        assert!(
+            took.as_millis() < 1_000,
+            "{is_by_name} {has_looked} {took:?}"
+        );
+        volume.check();
+    }
+}
+
+/// `find -type f`: it wants the kind of every entry, and goes from directory to directory.
+#[tokio::test]
+async fn a_client_that_goes_through_a_tree_waits_for_few_looks() {
+    const DIRS: usize = 100;
+    let f = Fixture::new();
+    for dir in 0..DIRS {
+        for file in 0..3 {
+            f.s3.put(&format!("team/tree/{dir}/{file}"), b"x");
+        }
+        f.s3.put(&format!("team/tree/a-file-{dir}"), b"");
+    }
+    f.s3.put("team/tree/7/link", b"0");
+    let volume = f.open().await;
+    let tree = path(&volume, "tree").unwrap();
+    f.s3.take_log();
+    f.s3.first_byte_ms.store(5, Ordering::SeqCst);
+    let began = std::time::Instant::now();
+    let (mut files, mut waited) = (0, 0);
+    let mut left = vec![tree];
+    while let Some(dir) = left.pop() {
+        let (entries, _) = volume.read_dir(dir, 2, usize::MAX).await.unwrap();
+        volume.lists(dir);
+        for entry in entries.iter().rev() {
+            if entry.told == Told::Nothing {
+                waited += 1;
+            }
+            let told = volume.asked(entry.id).await.unwrap();
+            match told.kind {
+                Kind::Dir => left.push(entry.id),
+                _ => files += 1,
+            }
+        }
+    }
+    let took = began.elapsed();
+    settled(&volume).await;
+    assert_eq!(files, DIRS * 4 + 1);
+    let log = f.s3.take_log();
+    assert_eq!(
+        count(&log, "HEAD") + count(&log, "GET"),
+        DIRS * 4 + 1,
+        "each once"
+    );
+    assert!(waited < 100, "{waited}");
+    // One after the other they take two seconds at least.
+    assert!(took.as_millis() < 1_000, "{took:?}");
+    volume.check();
+}
+
+/// A program that wants the names alone has no more looked at than the first entries.
+#[tokio::test]
+async fn a_listing_of_a_large_directory_looks_at_its_first_entries() {
+    let f = Fixture::new();
+    for file in 0..900 {
+        f.s3.put(&format!("team/d/{file}"), b"x");
+    }
+    let volume = f.open().await;
+    let dir = path(&volume, "d").unwrap();
+    f.s3.take_log();
+    for _ in 0..3 {
+        volume.read_dir(dir, 0, usize::MAX).await.unwrap();
+        volume.lists(dir);
+        settled(&volume).await;
+    }
+    assert!(count(&f.s3.take_log(), "HEAD") <= 3 * 64);
+}
+
 #[tokio::test]
 async fn a_listing_says_what_it_knows() {
     let f = Fixture::new();

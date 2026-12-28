@@ -1926,7 +1926,8 @@ async fn run(steps: Vec<Step>, sizes_of: Sizes, looks: Looks) {
     ]);
     // Small enough that clean files leave it.
     let settings = || VolumeSettings {
-        cache_max_bytes: Some(400),
+        // The files of a few bytes are fetched ahead of a reader where there is room for many.
+        cache_max_bytes: Some(if looks == Looks::Nothing { 2_000 } else { 400 }),
         sizes: sizes_of,
         ..f.settings("cache")
     };

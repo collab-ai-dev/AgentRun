@@ -219,6 +219,8 @@ impl FakeS3 {
     }
 
     fn serve(&self, stream: TcpStream) {
+        // Else the client's delayed acknowledgement holds a body back for 40 ms.
+        stream.set_nodelay(true).unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut writer = stream;
         loop {

@@ -8,7 +8,7 @@ use ahash::{AHashMap, AHashSet};
 
 use super::cached::{Base, Cached, Grid, Part};
 use super::listing::{Coming, Listing};
-use super::look::{Looked, Walk};
+use super::look::{Looked, Walk, Way};
 use super::{Attributes, DIR_MODE, Kind, LINK_MODE, MAX_LINK, MAX_NAME, ROOT, Time};
 use crate::journal::{Entries, Entry, From as FromObject};
 use crate::nodes::{Kept, Nodes, Own, Place, id_of, usual_home};
@@ -439,7 +439,7 @@ pub(super) struct State {
     /// The looks at objects that are on their way, and the clients that look at the entries of a
     /// directory one after the other.
     pub(super) looks: AHashMap<u64, Looked>,
-    pub(super) walks: AHashMap<u64, Walk>,
+    pub(super) walks: AHashMap<(u64, Way), Walk>,
     /// The listings of directories on their way that calls wait for.
     pub(super) listings: AHashMap<u64, Coming>,
     /// Every listing on its way, by its turn, and the keys that changed since, each with the last
@@ -660,7 +660,9 @@ impl State {
         }
         self.displace(id);
         self.nodes.remove(&id);
-        self.walks.remove(&id);
+        self.walks.remove(&(id, Way::Look));
+        self.walks.remove(&(id, Way::Read));
+        self.walks.remove(&(id, Way::List));
         match kept {
             Some(kept) => {
                 self.kept.insert(place.clone(), kept);

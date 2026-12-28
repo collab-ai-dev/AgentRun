@@ -18,6 +18,7 @@ use snafu::ResultExt;
 use tokio::sync::watch;
 
 use super::cached::{AHEAD_MOST, Base, Cached, Coming, Part};
+use super::look::Way;
 use super::state::{Node, State};
 use super::{Answer, Kind, Status, Time, Volume, io_status, status_of};
 use crate::error::{FileSnafu, LackingSnafu, MountServerError, Result};
@@ -319,6 +320,9 @@ impl Volume {
             length: u64::from(count),
         };
         let read = self.with(id, &need, |state| {
+            if offset == 0 {
+                self.walk(state, id, Way::Read);
+            }
             state.used(id);
             let node = state.nodes.get_mut(&id).ok_or(Status::Stale)?;
             node.atime = Time::now();
