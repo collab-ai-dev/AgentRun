@@ -123,6 +123,20 @@ of the operation. From there no rule, delete, end time, fold or end of the store
 is missing is built in the hold with no lock and taken over by the store where the head is still the same file.
 The hold goes when the new VM has its links; the hold of a process that died goes at the next start.
 
+**Where a store is open.** The node has a map from the sandbox to a slot. The lock of the map is held to find or
+make the slot; the slot has a lock of its own, under which the first caller opens the store while others of the
+same sandbox wait, so a call of any other sandbox passes while one store opens. A store is opened at its first
+use and not at the start of the node. A store that no call used for 10 minutes, that nobody holds and that has
+nothing on its way to the origin is closed, under its slot's lock; the next call opens it again from its
+directory.
+
+**When a store is compacted.** After a take, after new rules, after `keep` is taken off, after a delete, after an
+end time, after a finished upload. There is no timer: a rule about time counts back from the newest version, so
+without one of these events nothing changes. A store waits in the queue at most once; an event for the store
+that is being worked on puts it in again behind the others. One thread works the queue for the whole node, at
+the lowest priority: the event that finds none starts it, and it ends when the queue is empty, which is one step
+with "there is no thread any more" under the queue's lock.
+
 ## Folds
 
 A chain that keeps versions is folded behind the answers by one thread of the node
