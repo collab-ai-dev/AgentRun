@@ -82,6 +82,12 @@ pub enum ChainError {
         #[snafu(implicit)]
         location: Location,
     },
+    #[snafu(display("a sweep left a name behind: {reason}"))]
+    Sweep {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
     #[snafu(display("refused: {reason}"))]
     Refused {
         reason: &'static str,
@@ -130,7 +136,9 @@ impl ErrorExt for ChainError {
             ChainError::Io { .. } if self.is_no_space() => {
                 StatusCode::Internal(InternalCode::RootFull)
             }
-            ChainError::Io { .. } => StatusCode::Internal(InternalCode::BackingFailed),
+            ChainError::Io { .. } | ChainError::Sweep { .. } => {
+                StatusCode::Internal(InternalCode::BackingFailed)
+            }
             ChainError::ChainFull { .. } => StatusCode::Internal(InternalCode::ChainFull),
             // A typed, retryable refusal: placement steers the template's work elsewhere.
             ChainError::LinkLimit { .. } => StatusCode::Internal(InternalCode::CapacityUnavailable),

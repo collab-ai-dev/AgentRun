@@ -34,7 +34,7 @@ delta root ([roots.md](roots.md#data-directories)):
 | `vms/<backend id>/` | One VM's chain directory: its writers, its bases' names, a link of each sealed delta of its chains, their indexes and folds |
 | `holds/<name>/` | A hold: a link of each sealed delta of one checkpoint's chains, the device record a chain stands on, and `.owner`, a symlink to the checkpoint's directory |
 | `pins/<name>/` | A pin: the chain of one cut, which a publication reads while the cut's VM may end |
-| `merging/` | A fold while it is written |
+| `merging/` | A fold while it is written, and the directory in which the resume of an archive stages its import |
 | `retained-bases/` of the VM's data directory | The file bases that pins retain: a hard link where the base is on that filesystem, else a copy of the base's data and holes ([roots.md](roots.md#copies-across-disks)); a pin holds a symlink to it |
 
 A hold's name is its checkpoint directory's name, or a cut's name. A sealed delta is `<hold>.d<i>.cow`; a second sealing attempt of
@@ -164,7 +164,8 @@ thaws what froze and drops the row.
 from every delta.
 
 7. It discharges the row. A resume or thaw that fails leaves the row, and maintenance or the next start resumes and thaws
-the guest and drops the row.
+the guest and drops the row. A guest that runs already counts as resumed: a process that died between the resume and the thaw left
+the guest's file systems frozen, and the next start goes on to the thaw.
 
 ### The persistent root-disk checkpoint
 
@@ -417,6 +418,6 @@ writer stands for the VMM's answer. Each settled move counts in `agentrun_node_d
 | The node removes a checkpoint directory | The checkpoint's hold |
 | A cut is dropped | The cut's pin |
 | The lifecycle sweep | Each hold whose `.owner` is gone, once older than `orphan_age_guard_secs` (a capture holds its deltas before it publishes its directory) |
-| The driver starts | The directory of each VM with no run directory, each hold whose owner is gone, every pin, every partial fold |
+| The driver starts | The directory of each VM with no run directory, each hold whose owner is gone, every pin, and everything in `merging/`, files and directories alike. The sweep goes on past a name that it cannot remove or a directory that it cannot list, and logs each: one name that stays must not keep the holds, pins and VM directories of every later start |
 
 Each remover frees only what it linked. A delta's bytes go when its last link goes.

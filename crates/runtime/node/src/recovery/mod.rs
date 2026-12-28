@@ -394,33 +394,30 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let mut swept = 0;
         for root in core.shards.roots() {
-            match agentrun_chains::recovery::sweep_at_start(root, lives) {
-                Ok(report) => {
-                    let count = report.vms.len()
-                        + report.holds.len()
-                        + report.pins.len()
-                        + report.partial_folds.len();
-                    if count > 0 || !report.temporaries.is_empty() {
-                        tracing::info!(
-                            root = %root.path().display(),
-                            vms = report.vms.len(),
-                            holds = report.holds.len(),
-                            pins = report.pins.len(),
-                            partial_folds = report.partial_folds.len(),
-                            temporaries = report.temporaries.len(),
-                            "removed the deltas a previous process left"
-                        );
-                    }
-                    swept += count;
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        root = %root.path().display(),
-                        %error,
-                        "a delta root was not swept at the start; the next start sweeps it"
-                    );
-                }
+            let report = agentrun_chains::recovery::sweep_at_start(root, lives);
+            let count = report.vms.len()
+                + report.holds.len()
+                + report.pins.len()
+                + report.partial_folds.len();
+            if count > 0 || !report.temporaries.is_empty() {
+                tracing::info!(
+                    root = %root.path().display(),
+                    vms = report.vms.len(),
+                    holds = report.holds.len(),
+                    pins = report.pins.len(),
+                    partial_folds = report.partial_folds.len(),
+                    temporaries = report.temporaries.len(),
+                    "removed the deltas a previous process left"
+                );
             }
+            for reason in &report.failed {
+                tracing::warn!(
+                    root = %root.path().display(),
+                    reason,
+                    "the sweep of the start left a name behind and went on; the next start asks again"
+                );
+            }
+            swept += count;
         }
         swept
     }
