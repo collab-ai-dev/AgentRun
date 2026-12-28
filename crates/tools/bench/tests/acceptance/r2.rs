@@ -46,6 +46,8 @@ pub fn catalog() -> Vec<Scenario> {
             .within(Duration::from_secs(300)),
         Scenario::run("r2.live-mounts.startup-and-idle", "R2", "Two restores of a startup checkpoint share one volume's server, and an idle pause leaves its volume and comes back to it", crate::mountruns::startup_and_idle)
             .within(Duration::from_secs(600)),
+        Scenario::run("r2.live-mounts.first-mount", "R2", "What a live mount adds to a restore of a startup checkpoint, one guest at a time", crate::mountruns::first_mount)
+            .within(Duration::from_secs(300)),
         Scenario::run("r2.live-mounts.move", "R2", "A sandbox with two live mounts moves, is archived and resumes, and each volume holds every change", crate::mountruns::moved)
             .within(Duration::from_secs(600)),
         Scenario::run("r2.toolkits", "R2", "Toolkits published from an HTTPS server, mounted by a boot and by a take, exported while the guest runs, and kept over a pause", crate::toolkits::toolkits)

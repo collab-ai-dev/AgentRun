@@ -739,6 +739,17 @@ impl Metrics {
             .sum()
     }
 
+    /// The mean, in milliseconds, of the phase `name` over what ended between `before` and this
+    /// scrape; none where none did.
+    pub fn phase_since(&self, before: &Metrics, name: &str) -> Option<f64> {
+        let grown = |part: &str| {
+            let series = format!("agentrun_phase_duration_seconds_{part}{{phase=\"{name}\"}}");
+            Some(self.value(&series)? - before.value(&series).unwrap_or(0.0))
+        };
+        let count = grown("count").filter(|count| *count >= 1.0)?;
+        Some(grown("sum")? * 1_000.0 / count)
+    }
+
     /// The phases that ended between `before` and this scrape, each with its mean in
     /// milliseconds, in the order of the families.
     pub fn phases_since(&self, before: &Metrics) -> String {

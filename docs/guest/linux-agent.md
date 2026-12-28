@@ -28,7 +28,10 @@ retried after a pause from 10 ms to 1 s. A listener task that panics is started 
 
 The order is fixed, and each step's place has a reason.
 
-1. Read the command line and the mount table once; write the machine ID; inspect the root.
+1. Read the command line and the mount table once; write the machine ID; inspect the root. As PID 1, empty
+`/sys/kernel/uevent_helper`: the guest's kernel names a program there that no root has, and would start a process for each
+device, queue and mount it announces, several for one NFS mount (about 7 of the 59 ms that a live mount takes in a guest just
+restored, M-383). A root that wants such a program names it itself.
 
 2. Raise its descriptor limit to the sum the caps need when full (9,044 by default) before it binds a listener; refuse to
 start where it cannot. An agent whose kernel has no pidfd refuses to start.
@@ -80,7 +83,9 @@ and no tenant code runs before it ([sentry/integration.md](../sentry/integration
 ([sentry/integration.md](../sentry/integration.md#the-tenant-with-no-root)). A start that fails is logged, and the next
 execution starts a sentry.
 
-8. Accept.
+8. Accept. One second later the agent compiles the patterns of its wire's checks on the blocking pool, once: 0.6 ms and
+228 KiB. Otherwise the first request of each kind compiles its own, and does so again in every guest that a checkpoint is
+restored to, where each page of memory touched for the first time is a fault on the host.
 
 An idle agent (512 MiB guest) holds 3,456 KiB of resident memory and 9 threads (M-103).
 

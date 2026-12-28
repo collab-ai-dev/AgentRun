@@ -408,6 +408,72 @@ pub fn server_killed() -> Outcome {
     })
 }
 
+/// The restores that [`first_mount`] times with a live mount, and as many without one.
+const FIRST_MOUNTS: usize = 10;
+
+/// The median and the 90th percentile of `times`.
+fn middle_and_high(times: &mut [f64]) -> (f64, f64) {
+    times.sort_by(f64::total_cmp);
+    let at = |share: usize| times.get((times.len() * share).div_ceil(100).max(1) - 1);
+    let of = |share| at(share).copied().unwrap_or_default();
+    (of(50), of(90))
+}
+
+/// r2.live-mounts.first-mount: what a live mount adds to a restore of a startup checkpoint, whose
+/// guest makes it with pages that nothing of this run touched. One guest at a time; the first of
+/// each kind is not counted. The times are printed, and prove nothing.
+pub fn first_mount() -> Outcome {
+    needs_a_guest()?;
+    let store = FakeS3::start(BUCKET, ACCESS_KEY);
+    let dir = crate::node::short_dir("lm")?;
+    let node = node(&store, &dir.path().join("credentials"), "")?;
+    let client = node.client()?;
+    crate::further::build_startup(&node)?;
+    const PHASES: [&str; 3] = ["network_served", "live_mount_guest", "live_mount_syscall"];
+    let mut times: std::collections::BTreeMap<(bool, &str), Vec<f64>> = Default::default();
+    node.block_on(async {
+        for round in 0..=FIRST_MOUNTS {
+            for mounted in [false, true] {
+                let mut request = if mounted {
+                    let mount = provider_mount("first", "/mnt/first", "exclusive", Some(true));
+                    create_request(vec![mount], "detach_on_pause")
+                } else {
+                    json!({})
+                };
+                request["source"] =
+                    json!({"kind": "restore", "from": {"kind": "startup"}, "template": TEMPLATE});
+                request["delivery"] = json!({"warm": "never"});
+                let before = node.metrics()?;
+                let asked = Instant::now();
+                let id = create(&client, request).await?;
+                let took = asked.elapsed().as_secs_f64() * 1_000.0;
+                let after = node.metrics()?;
+                if mounted {
+                    until_nfs(&client, &id, "/mnt/first").await?;
+                }
+                client.delete_sandbox(&id).await.ctx("the kill")?;
+                if round == 0 {
+                    continue;
+                }
+                times.entry((mounted, "the create")).or_default().push(took);
+                for phase in PHASES {
+                    if let Some(took) = after.phase_since(&before, phase) {
+                        times.entry((mounted, phase)).or_default().push(took);
+                    }
+                }
+            }
+        }
+        for ((mounted, what), times) in &mut times {
+            let (middle, high) = middle_and_high(times);
+            let with = if *mounted { "with" } else { "without" };
+            println!(
+                "{with} a live mount, {what}: median {middle:.1} ms, 90th percentile {high:.1} ms"
+            );
+        }
+        Ok(())
+    })
+}
+
 pub fn startup_and_idle() -> Outcome {
     needs_a_guest()?;
     let store = FakeS3::start(BUCKET, ACCESS_KEY);
