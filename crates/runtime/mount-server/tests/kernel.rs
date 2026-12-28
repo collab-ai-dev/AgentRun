@@ -396,3 +396,132 @@ fn a_program_that_writes_goes_on_after_the_server_was_gone() {
     assert_eq!(s3.get("team/log").unwrap(), lines.as_bytes());
     second.shutdown_timeout(Duration::from_secs(5));
 }
+
+/// A client goes through a tree of which the server lists each part as it is asked for: it walks,
+/// moves and removes directories that were never listed, and holds a file open while the server
+/// goes and another one knows nothing of the way to it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_goes_through_a_tree_that_the_server_lists_on_the_way() {
+    use std::time::{Duration, Instant};
+
+    use agentrun_mount_server::client::Client;
+    use agentrun_mount_server::protocol::{Secret, SessionName, StartSession, StoreSpec};
+    use support::s3::FakeS3;
+
+    if !can_mount() {
+        return;
+    }
+    const DIRS: usize = 60;
+    const FILES: usize = 10;
+    let s3 = FakeS3::start("volume", "AKTREE");
+    for dir in 0..DIRS {
+        for file in 0..FILES {
+            let key = format!("team/tree/{dir}/sub/{file}");
+            s3.put(&key, format!("{dir} {file}").as_bytes());
+        }
+    }
+    for file in 0..500 {
+        s3.put(&format!("team/wide/{file}"), b"one of many");
+    }
+    s3.page.store(20, std::sync::atomic::Ordering::SeqCst);
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join("mount-server");
+    let client = Client::new(&dir, "/nonexistent");
+    let session = SessionName::parse("prov-walker").unwrap();
+    let start = || {
+        let start = StartSession {
+            session: session.clone(),
+            operation: "op-1".into(),
+            store: StoreSpec {
+                endpoint: s3.endpoint(),
+                region: None,
+                product: None,
+                bucket: "volume".into(),
+                prefix: "team/".into(),
+            },
+            read_only: false,
+            exclusive: false,
+            cache_max_bytes: None,
+            file_mode: None,
+            keep_attributes: None,
+            credential: Some(Secret::new(s3.credential())),
+        };
+        client.start(start, Duration::from_secs(10)).unwrap().0
+    };
+    let mnt = work.path().join("mnt");
+    std::fs::create_dir_all(&mnt).unwrap();
+    let mnt = mnt.to_str().unwrap().to_owned();
+    let first = serving(&dir);
+    s3.take_log();
+    let port = start();
+    assert_eq!(s3.take_log().len(), 2, "a start costs two requests");
+    ok(&format!(
+        "mount -i -t nfs -o {} 127.0.0.1:/ {mnt}",
+        mount_options(port, false, true)
+    ));
+    let unmount = scopeguard(&mnt);
+    // A name of a directory with many, and one that is not there.
+    assert_eq!(ok(&format!("cat {mnt}/wide/321")), "one of many");
+    assert!(!sh(&format!("cat {mnt}/wide/none")).0);
+    // Files that are open, and a working directory, over the end of the server.
+    let program = format!(
+        "cd {mnt}/tree/7/sub && exec 3<5 && sleep 2 && cat <&3 && echo && cat 6 && echo && ls | wc -l"
+    );
+    let program = std::process::Command::new("sh")
+        .args(["-c", &program])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    first.shutdown_timeout(Duration::from_secs(5));
+    let second = serving(&dir);
+    assert_eq!(start(), port, "it serves where the client looks for it");
+    let done = program.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&done.stderr);
+    assert!(done.status.success(), "{said}");
+    let read = String::from_utf8(done.stdout).unwrap();
+    assert_eq!(
+        read.split_whitespace().collect::<Vec<_>>(),
+        ["7", "5", "7", "6", "10"]
+    );
+    // A walk, by a program that trusts the number of a directory's links where there is one.
+    s3.take_log();
+    let files = ok(&format!("find {mnt}/tree -type f | wc -l"));
+    assert_eq!(files, (DIRS * FILES).to_string());
+    let lists = s3.take_log();
+    let lists = lists.iter().filter(|done| done.starts_with("LIST")).count();
+    println!("a walk of {DIRS} directories took {lists} listings");
+    assert!(lists < 2 * DIRS, "{lists}");
+    assert_eq!(ok(&format!("ls {mnt}/wide | wc -l")), "500");
+    // Directories that this server's clients did not go through.
+    let third = {
+        second.shutdown_timeout(Duration::from_secs(5));
+        let third = serving(&dir);
+        assert_eq!(start(), port);
+        third
+    };
+    ok(&format!(
+        "mv {mnt}/tree/1 {mnt}/moved && rm -r {mnt}/tree/2"
+    ));
+    assert_eq!(ok(&format!("cat {mnt}/moved/sub/3")), "1 3");
+    assert!(!sh(&format!("rmdir {mnt}/tree/3")).0);
+    assert_eq!(
+        ok(&format!("ls {mnt}/tree | wc -l")),
+        (DIRS - 2).to_string()
+    );
+    drop(unmount);
+    let bound = Instant::now() + Duration::from_secs(60);
+    client.stop(&session, "op-1", bound).unwrap();
+    let keys = s3.keys();
+    let below = |dir: &str| {
+        keys.iter()
+            .filter(|k| k.starts_with(dir) && !k.ends_with('/'))
+            .count()
+    };
+    assert_eq!(below("team/moved/sub/"), FILES);
+    assert_eq!((below("team/tree/1/"), below("team/tree/2/")), (0, 0));
+    assert_eq!(below("team/tree/"), (DIRS - 2) * FILES);
+    third.shutdown_timeout(Duration::from_secs(5));
+}

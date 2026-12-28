@@ -79,6 +79,13 @@ async fn a_real_store_gives_back_what_two_servers_wrote() {
         .collect();
     put(&one, ROOT, "large.bin", &large).await;
     one.mkdir(ROOT, "empty", set(), ROOT_CALLER).await.unwrap();
+    // More directories than a page has, each with more than a marker.
+    let dirs = one.mkdir(ROOT, "dirs", set(), ROOT_CALLER).await.unwrap();
+    for at in 0..MANY {
+        let name = format!("d{at:04}");
+        let dir = one.mkdir(dirs, &name, set(), ROOT_CALLER).await.unwrap();
+        put(&one, dir, "file", name.as_bytes()).await;
+    }
     // Names that a signature must spell as the store does.
     let odd = ["ä b+c%2F&=.txt", "'(q)*~!$,;:@", "what?#[x]\\", "<&\">"];
     stored(&one, "the files").await;
@@ -94,6 +101,18 @@ async fn a_real_store_gives_back_what_two_servers_wrote() {
 
     let two = server(&dir, "two").await;
     assert_eq!(names(&two, path(&two, "many").unwrap()).await.len(), MANY);
+    let dirs = path(&two, "dirs").unwrap();
+    assert_eq!(names(&two, dirs).await.len(), MANY);
+    for at in [0, 498, 499, 500, 999, MANY - 1] {
+        let name = format!("d{at:04}");
+        let dir = two.lookup(dirs, &name).unwrap();
+        let file = two.find(dir, "file").await.unwrap();
+        assert_eq!(read_all(&two, file).await, name.as_bytes());
+        // As a name of a directory that is too wide to list.
+        let probed = two.probe(dirs, &name).await;
+        assert_eq!(probed, Ok(Some(Some(dir))));
+        assert_eq!(two.probe(dirs, &name[..4]).await, Ok(Some(None)));
+    }
     assert_eq!(names(&two, ROOT).await, names(&one, ROOT).await);
     for at in [0, 999, MANY - 1] {
         let id = path(&two, &format!("many/f{at:04}")).unwrap();
@@ -178,6 +197,13 @@ async fn a_real_store_gives_back_what_two_servers_wrote() {
         after.remove(many, &name).await.unwrap();
     }
     after.rmdir(ROOT, "many").await.unwrap();
+    let dirs = path(&after, "dirs").unwrap();
+    for name in names(&after, dirs).await {
+        let dir = after.lookup(dirs, &name).unwrap();
+        after.remove(dir, "file").await.unwrap();
+        after.rmdir(dirs, &name).await.unwrap();
+    }
+    after.rmdir(ROOT, "dirs").await.unwrap();
     for name in names(&after, ROOT).await {
         after.remove(ROOT, &name).await.unwrap();
     }
