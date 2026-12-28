@@ -327,6 +327,12 @@ impl VersionStore {
         self.newest_cut.get(&disk).map(String::as_str)
     }
 
+    /// The counts, for a test that proves the model by breaking them.
+    #[cfg(test)]
+    pub(crate) fn counted_mut(&mut self) -> &mut Counted {
+        &mut self.counted
+    }
+
     /// What left the store since the last call: names in `merging/`. The caller gives its lock
     /// back and then calls [`unlink`], so that no block is freed under a lock a take waits for.
     pub fn drain_gone(&mut self) -> Vec<PathBuf> {
@@ -652,15 +658,18 @@ impl VersionStore {
         for_room(&self.facts()).is_some()
     }
 
-    /// The newest chain of `disk`, or `None` where no version has the disk.
-    pub fn chain(&self, disk: Disk) -> Result<Option<ChainView>> {
-        let Some(head) = self
-            .versions
+    /// The head of the newest version that has `disk`.
+    pub fn head(&self, disk: Disk) -> Option<&str> {
+        self.versions
             .iter()
             .rev()
             .find_map(|version| version.cuts.get(&disk))
-            .map(|cut| cut.head.clone())
-        else {
+            .map(|cut| cut.head.as_str())
+    }
+
+    /// The newest chain of `disk`, or `None` where no version has the disk.
+    pub fn chain(&self, disk: Disk) -> Result<Option<ChainView>> {
+        let Some(head) = self.head(disk).map(str::to_owned) else {
             return Ok(None);
         };
         let chain = DiskChain::from_head(self.dir.path(), &head).context(ChainSnafu {
@@ -826,6 +835,12 @@ impl VersionStore {
                 .unwrap_or(0);
         }
         Ok(true)
+    }
+
+    /// Reads the sizes of the files again: a compaction does it first, since the blocks of a
+    /// file are not final when a take links it.
+    pub fn refresh_sizes(&mut self) {
+        self.counted.refresh_sizes(&self.dir);
     }
 
     /// The space of the store, with the present content as the last compaction read it.

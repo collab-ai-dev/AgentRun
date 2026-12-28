@@ -66,6 +66,21 @@ impl Counted {
         }
     }
 
+    /// Reads the sizes again. The blocks of a file are not final when it is linked: what its
+    /// writer left in the page cache is allocated when it is written back, and another store
+    /// that shares the file may give blocks of it back. A compaction calls this first.
+    pub fn refresh_sizes(&mut self, dir: &VersionsDir) {
+        for (name, file) in &mut self.files {
+            if let Ok(meta) = std::fs::metadata(dir.file(name)) {
+                file.allocated_bytes = allocated(&meta);
+            }
+            file.index_bytes = std::fs::metadata(dir.file(&index_name(name)))
+                .as_ref()
+                .map(allocated)
+                .unwrap_or(0);
+        }
+    }
+
     /// A fold was placed under `name`: the name reads another file now, which stands on
     /// `parent`. Answers the files that nothing counts any more, newest first.
     pub fn fold_placed(

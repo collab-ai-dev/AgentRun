@@ -138,8 +138,10 @@ impl Bench {
     /// Cuts the drive. Answers the name of the sealed file.
     pub(crate) fn cut(&mut self) -> String {
         let name = format!("cut{:04}.d0.cow", self.cuts);
+        // Each cut after the first makes its writer look the names below its parent up again.
+        agentrun_chains::capture::ensure_parent_index(&self.drive).unwrap();
+        Cut::run(&self.drive, &name, self.cuts > 0, &mut self.engine).unwrap();
         self.cuts += 1;
-        Cut::run(&self.drive, &name, false, &mut self.engine).unwrap();
         name
     }
 
@@ -217,6 +219,36 @@ impl Bench {
     }
 }
 
+/// The bench's running VM, which stands on what its store folds.
+pub(crate) struct Running<'a>(pub(crate) &'a Bench);
+
+impl super::compact::Placement for Running<'_> {
+    type Guard = ();
+
+    fn lock_sandbox(&self) -> Option<()> {
+        Some(())
+    }
+
+    fn placed(&self, _guard: &(), store: &VersionStore, disk: Disk) {
+        if let (Some(head), Some(cut)) = (store.head(disk), store.newest_cut(disk)) {
+            agentrun_chains::versions::stand_on_store(&self.0.drive, store.dir(), head, cut)
+                .unwrap();
+        }
+    }
+
+    fn settled(&self, guard: &(), store: &VersionStore) {
+        self.placed(guard, store, Disk::Data);
+        let cuts: Vec<&str> = store.newest_cut(Disk::Data).into_iter().collect();
+        let gone = agentrun_chains::versions::release_replaced(
+            self.0.drive.vm(),
+            &self.0.root.merging(),
+            &cuts,
+        )
+        .unwrap();
+        super::store::unlink(gone);
+    }
+}
+
 /// The delta files of `store`'s directory.
 pub(crate) fn deltas(store: &VersionStore) -> Vec<String> {
     store
@@ -229,6 +261,14 @@ pub(crate) fn deltas(store: &VersionStore) -> Vec<String> {
 }
 
 impl Engine {
+    /// The engine over the writer that `drive` points at.
+    pub(crate) fn open(drive: &Drive) -> Self {
+        Engine {
+            engine: CowEngine::open(drive.link(), EngineOptions::default()).unwrap(),
+            serving: fs::canonicalize(drive.link()).unwrap(),
+        }
+    }
+
     /// What the engine's disk reads.
     pub(crate) fn read_all(&mut self) -> Vec<u8> {
         let mut bytes = vec![0u8; self.engine.size() as usize];

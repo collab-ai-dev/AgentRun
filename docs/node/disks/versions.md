@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. Built in stages: the claim of a directory for one boot, the settling of a cut and the charge of scratch disks stand; the version store, the calls and the durable versions follow, and this page grows with each. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. Built in stages: the claim of a directory for one boot, the settling of a cut, the charge of scratch disks and the version store with its compaction stand; the calls and the durable versions follow, and this page grows with each. |
 | Scope | Versions of a guest's data disk and of its root, taken while the guest runs: what a version is, the version store of a sandbox on its node, folds behind the answers, the rules that hold versions, the space they are sold, what a reset of the host ends, and the calls that would lose a data disk |
 | Owner area | storage |
 | Depends on | [node/disks/chains.md](chains.md), [node/disks/roots.md](roots.md), [node/mounts.md](../mounts.md#scratch-disks), [node/admission-and-capacity.md](../admission-and-capacity.md), [decisions/storage.md](../../decisions/storage.md) |
@@ -57,6 +57,72 @@ version survives the node.
 A version becomes durable only through its record in the control store. Nobody writes the state "lost": a list
 computes it from whether the node is still admitted.
 
+## The version store
+
+The store of a sandbox is the directory `versions/<sandbox>/` of the delta root, mode 0700, with files that the
+group of the VMMs reads. No VMM's rules name it: a VMM reads the links of its own `vms/<vm>/`. It is made at the
+first take, so a sandbox that keeps versions and never took one has no directory.
+
+| Name | Content |
+|---|---|
+| `<delta>` | A sealed file, or a fold that took its name |
+| `<delta>.index` | The chain index of a version that a start was made from |
+| `<sequence, 20 digits>.version` | The record of one version, JSON |
+| `root.id`, `data.id` | What the chains of that disk stand on |
+| `root.base`, `data.base` | The base, kept by a link |
+| `given` | The first sequence number that no version ever had |
+| `<disk>.inherited` | In the store of a clone: the inodes of the files that this disk began with |
+| `uploaded.json`, `<digest>.document`, `<digest>.blocks`, `upload/` | What a durable version and its upload need |
+| `<name>.next` | A record that is being written. An open removes it |
+
+The record of a version holds its ID, its sequence number, for each disk the head's file name and the disk's
+size, who asked (a call or a schedule), when it was taken (never before the version under it, whatever the clock
+did), its labels, `keep`, where it is kept, and its end time. A reader refuses a field that it does not know, so a
+field that comes later is a new format for every node; a record that cannot be read fails the open of its own
+store with the name of the file, and fails nothing else. The records are files beside the links and not rows of
+the node store: links and records end together, and an open needs nothing but the directory.
+
+The two halves live in two crates. `agentrun-chains` owns the files, the counts, the choice of a fold, the rules
+as pure functions, the write and the placement of a fold, and how a running VM comes to stand on one.
+`agentrun-node` owns the record of a version, the store object that joins both, and when a store is compacted.
+One process has one store object for a directory, held under one lock.
+
+**A take** runs under the store's lock, with the sandbox's lock held outside, in this order: the ID is new; for
+each disk the chain in the VM's directory is walked from the head down to the first name that the store has, and
+the head itself must be new; the base is the base of the versions, and the first take of a disk keeps it and
+writes `<disk>.id`; a version that is to be durable makes `upload/`; the missing files are linked, the oldest
+first, so that at each moment every name of the directory heads a whole chain; the record is written as
+`<name>.next` and renamed, and from that rename the version exists. Nothing is synced. A take or a drop that
+fails on its way reads the directory again, as an open does, in place of an undo of each step.
+
+**An open** reads the records, removes each `.next`, and counts the files by their headers: each file once for
+each file that names it as its parent and once for each version whose head it is, each header read once
+whatever the number of versions. What nothing reaches is removed. Counts are never written down. One thing that
+no file says is carried in memory: the name of the newest cut of each disk, which may be younger than the newest
+version. A process that has not cut a disk yet since its own start leaves the VM's directory of that disk alone.
+
+**A drop** removes the record first, then takes one from the count of each head; a file that nothing counts any
+more goes, and its parent loses one name in turn. No block is freed under a lock: what leaves the store is
+renamed into `merging/` and unlinked by its caller with no lock held, and a start empties that directory. The
+oldest version, on whose head the next one stands, gives back nothing until a fold.
+
+**The base** of a disk is known by its content and never by its path: a decoded image by the digest of its chain,
+a scratch base by its size and its modification time to the nanosecond, a device by the hash of its content, the
+image of holes under an import by its size. The store keeps a file base by a hard link, or, across file
+systems, by a hard link beside the base named for the store and a symbolic link to it; those links are dropped
+before the store is removed. A base that was built again at the same path is refused by a take and by a start.
+
+**A sequence number** stands for one version in the life of its sandbox. A drop of the newest version writes the
+next number into `given` before it removes the record, and an open takes the larger of that file and the number
+after the largest record.
+
+**A start from a version** holds it first. Under the store's lock the version is there, is not over its time,
+has the disk and stands on the base of the start; under the same lock its chain, and its index where it has one,
+are linked into `holds/<version>-<disk>-<operation>/`, whose owner is a small file `merging/start-<operation>`
+of the operation. From there no rule, delete, end time, fold or end of the store takes a file away. An index that
+is missing is built in the hold with no lock and taken over by the store where the head is still the same file.
+The hold goes when the new VM has its links; the hold of a process that died goes at the next start.
+
 ## Folds
 
 A chain that keeps versions is folded behind the answers by one thread of the node
@@ -77,6 +143,26 @@ entries: it is there for the reader.
 
 4. Else nothing. The root comes before the data disk, one fold at a time, until none is left.
 
+The test for garbage reads the sizes first: the distinct blocks of a run are at least the largest, over its
+files, of the file's own data less the zeros of every newer file of the run. The data and the zeros are what the
+map of a file owns, read once for each file with no lock, and not the blocks that the file has on the disk. Only
+a run that the sizes do not clear has the maps of its files read.
+
+A fold is written in `merging/` with no lock of the store. Its placement takes the sandbox's lock and then the
+store's, and checks that the files of the run are still neighbours of the newest chain; if they are not, the fold
+is removed at once, the compaction ends, and no version is dropped for room after it. The file that had the
+newest name of the run gets one more name in `merging/` before the rename, so that the rename frees nothing under
+the locks. The placement is refused where the sandbox does not run on the VM that the fold was made for.
+
+The running VM is told nothing. From the store's newest head down, each name of the VM's directory that reads
+another file than the store's is exchanged for the store's file, the oldest first; then every sealed name that
+the chain of no writer of the VM reaches is removed, found in the directory and not in the chain as it was. The
+writer of the next cut looks the names below its parent up again
+([chains.md](chains.md#rebase)). The files above the store's newest head are the guest's alone and are never
+touched: the tenant deleted the newest version, or a cut stood and was not recorded. Each file that a name gave
+up keeps one more name in `vms/<vm>/replaced/<head of the newest cut>/<inode>`, so that the node frees its
+blocks after the next cut and not the VMM on the thread that closes it; that space is the sandbox's until then.
+
 The bound of the folds (28) lies below the bound of the engine (32 files with the writer), so three takes fit
 while a fold is written. A take that finds no room is refused before the guest is asked for anything, and says
 which of two things holds: the folds are behind (retryable, "take it again"), or the VM's own chain is full and
@@ -92,6 +178,19 @@ under way, `max_bytes`, then count and time. When only `keep` is left and the sp
 refused and says why; the guest writes on. No number of the platform's own drops a version that a rule of the
 tenant holds. A sandbox whose rules name neither a count nor a time gets a count of 100 from the tenant's policy.
 
+The rules are given for each source of versions, a call of the tenant or a schedule of the node. From the newest
+version to the oldest the first line that is true decides:
+
+| # | The version | Stays |
+|---|---|---|
+| 1 | Is the newest of all, or the newest that has the root, or the newest that has the data disk | It takes a place in the count, unless it has `keep` |
+| 2 | Has `keep` | It takes no place in the count |
+| 3 | Is on its way to the origin | It takes no place |
+| 4 | Is among the first places of the count of its source | By the count |
+| 5 | Was taken at most the time of its source before the newest version | By the time |
+| 6 | Its source has neither rule | Nothing but the space drops it |
+| 7 | Else | It goes at the next compaction |
+
 ## Space
 
 `max_bytes` is charged to the node's guest volume from the create on, running or paused, beside the root and the
@@ -101,6 +200,28 @@ buy; only where a filesystem of the node is past the level at which it refuses a
 too. Past `max_bytes`, garbage is folded away before a version is dropped that a rule still holds: the blocks of
 a dropped version stay in the chain of the next one until a fold leaves them out, so a drop alone gives back
 nothing.
+
+The store counts **all**, the allocated blocks of all its files and indexes, each once and read again at each
+compaction, and **present**, the distinct data blocks of the newest chain of each disk, which is what the disks
+would take without versions. The versions take all less present, and that is held to `max_bytes`. The maps are
+read only where the plain sum is above the bound. One compaction of a store runs this loop:
+
+```text
+drop every version that no rule holds
+while a fold at 200 % is there: write it, place it        not placed -> stop
+while the versions take more than max_bytes:
+    fold at 150 % (at 100 % where nothing may be dropped)  placed -> again, not placed -> stop
+    in a clone: the same with the files it began with      placed -> again, not placed -> stop
+    else drop one version for room                         -> again
+    else the store is over its space; stop
+```
+
+For room the oldest version of a schedule goes first, then the oldest of a call; never one with `keep`, one on
+its way to the origin, or the newest of a disk. Where only those are left, the newest of a disk that is not the
+newest of all goes. The newest of all never goes. A store that ends over its space refuses the next take before
+the guest is asked for anything, and its text names what holds the space, with both numbers and the way out:
+versions that the tenant keeps, or versions that wait for the origin. An open that finds the plain sum above the
+bound refuses too, so a restart of the process does not let one take pass.
 
 ## A reset of the host
 

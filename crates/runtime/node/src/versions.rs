@@ -20,3 +20,7 @@ pub use store::{ChainView, CheckedOut, Policy, Take, TakeCut, VersionStore, unli
 #[cfg(test)]
 #[path = "versions/testing.test.rs"]
 mod testing;
+
+#[cfg(test)]
+#[path = "versions/model.test.rs"]
+mod model;

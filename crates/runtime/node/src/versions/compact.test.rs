@@ -3,7 +3,7 @@ use agentrun_chains::versions::SourceRules;
 use super::*;
 use crate::versions::error::VersionError;
 use crate::versions::store::Policy;
-use crate::versions::testing::{BLOCK, Bench, deltas};
+use crate::versions::testing::{BLOCK, Bench, Running, deltas};
 
 fn last(last: u32, max_bytes: u64) -> Policy {
     Policy {
@@ -83,7 +83,7 @@ fn a_disk_written_over_and_over_stays_inside_its_space() {
     let store = Mutex::new(bench.store(last(1_000, max)));
     let mut kept = None;
     let (mut for_room, mut folds) = (0, 0);
-    for take in 0..24u64 {
+    for take in 0..40u64 {
         bench.write(0, 64, take as u8 + 1);
         let head = bench.cut();
         let id = store.lock().take(&bench.take(&head, take)).unwrap().id;
@@ -91,7 +91,7 @@ fn a_disk_written_over_and_over_stays_inside_its_space() {
             store.lock().amend(id, |record| record.keep = true).unwrap();
             kept = Some((id, bench.read()));
         }
-        let done = compact(&store, &NoVm).unwrap();
+        let done = compact(&store, &Running(&bench)).unwrap();
         for_room += done.dropped_for_room;
         folds += done.folds.len();
         let store = store.lock();
@@ -103,7 +103,7 @@ fn a_disk_written_over_and_over_stays_inside_its_space() {
         );
         store.check_room().unwrap();
     }
-    assert!(for_room > 10, "{for_room}");
+    assert!(for_room > 20, "{for_room}");
     assert!(folds > 0);
     let store = store.into_inner();
     let (id, bytes) = kept.unwrap();
@@ -111,6 +111,7 @@ fn a_disk_written_over_and_over_stays_inside_its_space() {
     let newest = store.versions().last().unwrap().id;
     assert_eq!(bench.read_version(&store, newest), bench.read());
     assert!(bench.merging_is_empty());
+    assert!(bench.drive.chain().unwrap().sealed().len() <= 4);
     assert_eq!(bench.store(last(1_000, max)).counted(), store.counted());
 }
 

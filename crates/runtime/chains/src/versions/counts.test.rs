@@ -87,3 +87,19 @@ fn a_path_outside_the_store_is_told_apart() {
     assert!(inside(&dir, &dir.file("a")));
     assert!(!inside(&dir, &node.base));
 }
+
+#[test]
+fn the_sizes_are_read_again() {
+    let node = node(16);
+    let (dir, names) = store(&node);
+    let mut counted = count_store(&dir, &[names[2].clone()], &[]).unwrap();
+    let before = counted.clone();
+    std::fs::write(dir.file(&index_of(&names[2])), vec![1u8; 8192]).unwrap();
+    counted.refresh_sizes(&dir);
+    assert!(counted.files[&names[2]].index_bytes >= 8192);
+    assert_eq!(counted.files[&names[1]], before.files[&names[1]]);
+    assert_eq!(
+        counted,
+        count_store(&dir, &[names[2].clone()], &[]).unwrap()
+    );
+}

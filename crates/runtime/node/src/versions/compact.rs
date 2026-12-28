@@ -37,6 +37,11 @@ pub trait Placement {
     /// A fold of `disk` was placed in the store, under both locks: lets the running VM stand
     /// on the store's chain at its next cut.
     fn placed(&self, guard: &Self::Guard, store: &VersionStore, disk: Disk);
+
+    /// The compaction is over, under both locks: brings the VM's directory and the store
+    /// together where something other than a fold of this compaction parted them, and lets go
+    /// of the files that the cut before the newest one replaced.
+    fn settled(&self, _guard: &Self::Guard, _store: &VersionStore) {}
 }
 
 /// A store with no VM over it: a paused or an ended sandbox, and a test.
@@ -86,6 +91,7 @@ pub fn compact<P: Placement>(store: &Mutex<VersionStore>, placement: &P) -> Resu
     let mut done = Compaction::default();
     let gone = {
         let mut store = store.lock();
+        store.refresh_sizes();
         done.dropped_by_rules = store.drop_by_rules()?;
         store.drain_gone()
     };
@@ -96,6 +102,7 @@ pub fn compact<P: Placement>(store: &Mutex<VersionStore>, placement: &P) -> Resu
             Step::Nothing => break,
             Step::NotPlaced => {
                 done.not_placed = true;
+                settle(store, placement);
                 return Ok(done);
             }
         }
@@ -104,7 +111,15 @@ pub fn compact<P: Placement>(store: &Mutex<VersionStore>, placement: &P) -> Resu
     if !done.not_placed {
         store.lock().set_over(done.over);
     }
+    settle(store, placement);
     Ok(done)
+}
+
+/// Ends a compaction for the sandbox's VM, where the sandbox still runs on it.
+fn settle<P: Placement>(store: &Mutex<VersionStore>, placement: &P) {
+    if let Some(guard) = placement.lock_sandbox() {
+        placement.settled(&guard, &store.lock());
+    }
 }
 
 /// Folds and drops until the versions take no more than they may. Answers whether the store

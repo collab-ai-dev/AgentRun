@@ -14,6 +14,11 @@ control process opens it. The remote process and the network process never open 
 is part of every start, so the design keeps hot writes small, keeps one writer per database, and
 keeps live rows decoded in memory.
 
+Two things that outlive a restart of the control process are files and not rows, because they must end together
+with the hard links that they describe: the holds of checkpoints, and the records of disk versions, which lie
+beside the links of their chains ([disks/versions.md](disks/versions.md#the-version-store)). An open of such a
+directory needs nothing but the directory.
+
 ## Databases
 
 | Database | File | Holds | Process restart | Host reboot |

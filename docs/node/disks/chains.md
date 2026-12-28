@@ -35,6 +35,7 @@ delta root ([roots.md](roots.md#data-directories)):
 | `holds/<name>/` | A hold: a link of each sealed delta of one checkpoint's chains, the device record a chain stands on, and `.owner`, a symlink to the checkpoint's directory |
 | `pins/<name>/` | A pin: the chain of one cut, which a publication reads while the cut's VM may end |
 | `merging/` | A fold while it is written, and the directory in which the resume of an archive stages its import |
+| `versions/<sandbox>/` | The store of one sandbox's disk versions: links of the sealed deltas its versions stand on, and their records ([versions.md](versions.md#the-version-store)) |
 | `retained-bases/` of the VM's data directory | The file bases that pins retain: a hard link where the base is on that filesystem, else a copy of the base's data and holes ([roots.md](roots.md#copies-across-disks)); a pin holds a symlink to it |
 
 A hold's name is its checkpoint directory's name, or a cut's name. A sealed delta is `<hold>.d<i>.cow`; a second sealing attempt of
@@ -42,7 +43,7 @@ one capture is `<hold>.d<i>.<attempt>.cow`, and a memory layer `<hold>.m.cow` or
 one more than the largest generation that has a name in the VM's directory. The generations have gaps: a cut removes the name of the
 writer that it sealed, so the newest writer is the one of the largest generation and not the last of an unbroken count.
 
-Only the node lists or passes through `holds/`, `pins/` and `merging/` (mode `0700`). A VMM passes
+Only the node lists or passes through `holds/`, `pins/`, `merging/` and `versions/` (mode `0700`). A VMM passes
 through `vms/` to its own directory and lists none. No chain directory changes under a reader's feet, so none takes a lock: a VM's directory gains names while its VMM runs (the deltas its
 captures seal, their indexes and folds) and loses a name only in two ways: an index that the next one replaces, or a delta that a fold replaced
 (the rebase below), removed only after the index naming the fold is written. The VMM opens only the files its current index names and never lists
@@ -59,6 +60,7 @@ Names in a VM's directory:
 | `<checkpoint>.d<i>.cow` | A sealed delta, under the name its child names it by |
 | `<name>.index` | The chain index of the sealed delta `<name>` |
 | `drive-<i>.fold.<name>` | A fold that a hold made of `<name>` and the deltas below it, which the VM's next capture links in their place |
+| `replaced/<cut>/<inode>` | One more name for each file that a name of this directory gave up to a fold of the sandbox's version store, kept under the head of the newest cut of that time and removed after the next cut ([versions.md](versions.md#folds)) |
 | `capture/` | Where a VMM reaches a capture's files: a Cloud Hypervisor VMM makes them there, a Firecracker VMM writes the ones the node linked in; user 0's (`0700`) but while a capture's request runs ([vmm/jail.md](../../vmm/jail.md#run-directory)) |
 | `restore.vmstate`, `restore.memory` | A Firecracker restore's links of its checkpoint's state file and of a memory image that is not layered, only while `PUT /snapshot/load` runs |
 
