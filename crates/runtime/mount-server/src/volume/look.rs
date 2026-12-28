@@ -156,6 +156,11 @@ impl State {
         after.into_iter().flatten().copied()
     }
 
+    /// Whether the store is left alone for a while: it answered nothing.
+    fn is_away(&self) -> bool {
+        self.away.is_some_and(|until| Instant::now() < until)
+    }
+
     fn is_dir(&self, id: u64) -> bool {
         self.nodes.get(&id).is_some_and(Node::is_dir)
     }
@@ -389,6 +394,9 @@ impl Volume {
         let Some(node) = state.nodes.get(&id).filter(|_| id != ROOT) else {
             return;
         };
+        if state.is_away() {
+            return;
+        }
         let (dir, is_known) = (node.parent, node.is_known());
         let before = state.walks.get(&(dir, way)).copied();
         if before.is_some_and(|walk| walk.at == id) {
@@ -451,6 +459,9 @@ impl Volume {
     pub(crate) fn lists(&self, dir: u64) {
         let mut state = self.state.lock();
         let state = &mut *state;
+        if state.is_away() {
+            return;
+        }
         let mut next = Vec::new();
         let last = state.unknown_of(dir, &mut next);
         if state.after(dir, last).next().is_some() {

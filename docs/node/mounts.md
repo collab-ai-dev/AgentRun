@@ -383,7 +383,8 @@ brings both, and for a larger one or a directory with a marker a `HEAD`. It tell
 file and of one of more than 4,095 bytes; any other file may be a link. A provider with `keep_attributes = false` reads
 none of it and stores none: a change holds until the server ends, and symbolic links are refused too.
 
-Looks run beside each other and ahead of a program, so that it waits for few of them:
+Looks run beside each other and ahead of a program, so that it waits for few of them. None is sent ahead while the store
+is left alone:
 
 | The program | What is looked at ahead of it, 64 at once |
 |---|---|

@@ -1,4 +1,5 @@
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use super::super::tests::{Fixture, make, path, read_all, set, settled};
 use super::super::{
@@ -684,4 +685,24 @@ async fn a_look_that_fails_says_so_and_the_next_call_looks_again() {
     f.s3.remove("team/f");
     assert_eq!(volume.find(ROOT, "f").await, Err(Status::NoEnt));
     assert_eq!(volume.owed(), 0);
+}
+
+#[tokio::test]
+async fn nothing_is_looked_at_ahead_while_the_store_is_away() {
+    let f = Fixture::new();
+    for file in 0..9 {
+        f.s3.put(&format!("team/d/{file}"), b"x");
+    }
+    let volume = f.open().await;
+    let dir = path(&volume, "d").unwrap();
+    f.s3.take_log();
+    let until = Instant::now() + Duration::from_secs(60);
+    volume.state.lock().away = Some(until);
+    volume.lists(dir);
+    settled(&volume).await;
+    assert_eq!(f.s3.take_log(), [""; 0]);
+    volume.state.lock().away = None;
+    volume.lists(dir);
+    settled(&volume).await;
+    assert_eq!(f.s3.take_log().len(), 9);
 }
