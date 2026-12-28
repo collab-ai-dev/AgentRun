@@ -75,6 +75,11 @@ async fn a_write_fetches_the_parts_it_changes_a_piece_of_and_no_other() {
     want[23..32].fill(3);
     settled(&volume).await;
     assert_eq!(fetched(), 10);
+    // Bytes that are written again take no more room.
+    for _ in 0..20 {
+        volume.write(id, 11, &[1; 7]).await.unwrap();
+    }
+    assert_eq!(volume.cached_bytes(), 10 + 9 + 15);
     // A cut and a new end need nothing.
     volume.set_attributes(id, cut_to(38), None).await.unwrap();
     volume.set_attributes(id, cut_to(49), None).await.unwrap();

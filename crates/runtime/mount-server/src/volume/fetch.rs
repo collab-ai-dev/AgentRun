@@ -293,8 +293,7 @@ impl Fetch {
             cached.set(at..at + 1, Part::Held);
             volume.map_parts(cached, at..at + 1)?;
         }
-        let held = (node.held + length as u64).min(node.size);
-        state.set_held(self.id, held);
+        state.add_held(self.id, length as u64);
         volume.evict(&mut state, volume.cache_max);
         Ok(true)
     }

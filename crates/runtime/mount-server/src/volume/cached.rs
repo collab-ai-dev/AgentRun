@@ -224,11 +224,15 @@ impl Cached {
         self.window / 4
     }
 
-    /// How many bytes of a file of `size` the cache has.
+    /// How many bytes of a file of `size` are in the parts that the cache has.
     pub(super) fn held(&self, size: u64) -> u64 {
-        let parts = self.parts.iter().enumerate();
-        let held = parts.filter(|(_, part)| **part != Part::Missing);
-        held.map(|(at, _)| self.grid.length(at, size) as u64).sum()
+        let held = (self.parts.len() - self.missing) as u64 * self.grid.0;
+        match self.parts.split_last() {
+            Some((last, others)) if *last != Part::Missing => {
+                held - self.grid.0 + self.grid.length(others.len(), size) as u64
+            }
+            _ => held,
+        }
     }
 
     /// The map of the parts for the next server: a byte for each.

@@ -1167,6 +1167,16 @@ impl State {
         }
     }
 
+    /// Counts `more` bytes of node `id` in the cache, which may have been there before: they are no
+    /// more than the parts have that are there. What a file grew by is zeros, and takes no room.
+    pub(super) fn add_held(&mut self, id: u64, more: u64) {
+        let held = self.nodes.get(&id).and_then(|node| {
+            let most = node.cached.as_ref()?.held(node.size);
+            Some((node.held + more).min(most))
+        });
+        self.set_held(id, held.unwrap_or(0));
+    }
+
     pub(super) fn set_held(&mut self, id: u64, held: u64) {
         if let Some(node) = self.nodes.get_mut(&id) {
             self.cached = self.cached - node.held + held;

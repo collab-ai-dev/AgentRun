@@ -1025,8 +1025,7 @@ impl Volume {
                 }
             }
         }
-        let held = (node.held + data.len() as u64).min(node.size);
-        state.set_held(id, held);
+        state.add_held(id, data.len() as u64);
         state.owe(id, Some(Instant::now()));
         self.save(state)?;
         written.map_err(|e| io_status(&e))?;
@@ -1124,8 +1123,7 @@ impl Volume {
             base.limit = base.limit.min(size);
         }
         node.base = node.base.take().filter(|base| base.limit > 0);
-        let held = node.held.min(size);
-        state.set_held(id, held);
+        state.add_held(id, 0);
         state.owe(id, Some(Instant::now()));
         state.unsaved.extend(state.key_of(id));
         Ok(())

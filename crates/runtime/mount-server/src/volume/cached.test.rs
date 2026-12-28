@@ -69,3 +69,18 @@ fn the_next_server_reads_the_map() {
     let read = Cached::read_map(7, GRID, 5 * MIB, 5 * MIB, b"11");
     assert_eq!(read.first_missing(0..5), Some(2));
 }
+
+#[test]
+fn what_is_held_is_what_the_parts_have() {
+    let size = 4 * MIB + 9;
+    let mut cached = Cached::new(7, GRID, size, Part::Missing);
+    assert_eq!(cached.held(size), 0);
+    cached.set(1..3, Part::Held);
+    assert_eq!(cached.held(size), 2 * MIB);
+    cached.set(2..5, Part::Own);
+    assert_eq!(cached.held(size), 3 * MIB + 9);
+    cached.resize(MIB + 5);
+    assert_eq!(cached.held(MIB + 5), 5);
+    cached.resize(0);
+    assert_eq!(cached.held(0), 0);
+}

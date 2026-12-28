@@ -1305,6 +1305,7 @@ impl Volume {
         for at in (0..cached.count()).filter(|at| missing(cached, *at)) {
             assert!(grid.start(at) < limit, "{node:?}");
         }
+        assert!(node.held <= cached.held(node.size), "{node:?}");
         let length = fs::metadata(self.blob_path(cached.id)).map(|file| file.len());
         assert_eq!(length.ok(), cached.made.then_some(node.size), "{node:?}");
         if node.owed != 0 && cached.made && !cached.is_whole() {
