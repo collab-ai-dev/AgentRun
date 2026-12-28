@@ -1917,6 +1917,11 @@ impl Driver for CloudHypervisorDriver {
 
     fn unsuspend(&self, op: OperationId, vm: &ChVm) -> Result<()> {
         let _ = op;
+        if vm.phase() == VmPhase::Running {
+            // It runs already: a control process that died after the resume asks again, and
+            // what follows the resume (a thaw of the guest) is still owed.
+            return Ok(());
+        }
         self.inner.resume(vm, "unsuspend")?;
         vm.set_phase(VmPhase::Running);
         Ok(())

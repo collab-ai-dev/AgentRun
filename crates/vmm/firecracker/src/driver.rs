@@ -1649,6 +1649,11 @@ impl Driver for FirecrackerDriver {
     fn unsuspend(&self, op: OperationId, vm: &FirecrackerVm) -> Result<()> {
         let inner = &vm.inner;
         let mut state = inner.state.lock();
+        if state.phase == Phase::Running {
+            // It runs already: a control process that died after the resume asks again, and
+            // what follows the resume (a thaw of the guest) is still owed.
+            return Ok(());
+        }
         if state.phase != Phase::Suspended {
             return Err(DriverError::failed(
                 "unsuspend",

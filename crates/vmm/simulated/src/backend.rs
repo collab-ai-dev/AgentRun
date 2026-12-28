@@ -984,8 +984,9 @@ impl Driver for SimBackend {
     }
 
     fn unsuspend(&self, op: OperationId, vm: &SimVm) -> Result<()> {
+        // A guest that runs already is a success: the caller may ask again after a stop.
         let result = self
-            .expect_state(vm, "unsuspend", &[VmState::Suspended])
+            .expect_state(vm, "unsuspend", &[VmState::Suspended, VmState::Running])
             .map(|_| vm.process.set_state(VmState::Running));
         self.outcome("unsuspend", op, Some(vm.backend_id), result)
     }

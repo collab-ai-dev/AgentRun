@@ -513,7 +513,8 @@ pub trait Driver: Send + Sync {
     /// Pauses the guest's vCPUs.
     fn suspend(&self, op: OperationId, vm: &Self::Vm) -> Result<()>;
 
-    /// Runs a suspended guest again.
+    /// Runs a suspended guest again. A guest that runs already is a success: the caller may be
+    /// a process that asks again after the one that resumed it died.
     fn unsuspend(&self, op: OperationId, vm: &Self::Vm) -> Result<()>;
 
     /// Starts the VM's end (`SIGKILL`) and answers at once.

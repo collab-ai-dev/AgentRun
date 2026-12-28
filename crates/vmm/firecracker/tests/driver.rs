@@ -573,6 +573,12 @@ fn suspend_and_unsuspend_patch_the_vm() {
     assert_eq!(requests[0].line(), "PATCH /vm");
     assert_eq!(requests[0].body, serde_json::json!({"state": "Paused"}));
     assert_eq!(requests[1].body, serde_json::json!({"state": "Resumed"}));
+    // A guest that runs already is resumed: the VMM is not asked, and the caller goes on to what
+    // it still owes the guest.
+    let asked = vmm.requests().len();
+    node.driver.unsuspend(op(), &vm).unwrap();
+    assert_eq!(vmm.requests().len(), asked);
+    assert_eq!(vm.phase(), Phase::Running);
     // A suspend of a suspended VM changes nothing.
     node.driver.suspend(op(), &vm).unwrap();
     let error = node.driver.suspend(op(), &vm).unwrap_err();
