@@ -221,6 +221,10 @@ impl ImageBytes for Bytes {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
         self.as_ref().read_exact_at(offset, buf)
     }
+
+    fn read_held_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.as_ref().read_held_at(offset, buf)
+    }
 }
 
 /// An image the export server reads, by digest. Its first read opens it, on a thread that may
@@ -254,6 +258,12 @@ impl ExportImage {
             reader
         });
         opened.as_ref().map_err(String::as_str)
+    }
+
+    /// The image's reader where a read opened it before.
+    pub fn opened(&self) -> Option<Result<&Erofs<Bytes>, &str>> {
+        let opened = self.opened.get()?;
+        Some(opened.as_ref().map_err(String::as_str))
     }
 
     /// Whether it is known that it cannot be read.

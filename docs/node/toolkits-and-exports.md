@@ -199,8 +199,12 @@ most 1 MiB (the mounts' `rsize`), a listing of at most 1 MiB and, where it carri
 of at most 1 MiB + 4,096 bytes. `FSINFO` names 1 MiB for a listing too, and answers the properties `LINK`, `SYMLINK`
 and `HOMOGENEOUS`; the MOUNT program serves `NULL`, `MNT`, `UMNT`, `UMNTALL` and `EXPORT`. **Two nodes with the same image answer the same handles**, so a guest's open
 files, mappings and listings stay valid across a pause, a resume and a move. Each connection has at most 4 requests
-in flight; reads run on the blocking pool, 4 in the process. An execution has at most 2 requests that read or whose
-reply is not written to its guest yet, so a guest that takes no reply holds up its own reads and no other guest's, and at
+in flight. **A short answer that the host's memory holds is given at once**, on the thread of the worker's flows: a call that
+is no listing and reads at most 64 KiB, all of it in the page cache (`preadv2` with `RWF_NOWAIT`), which costs less than the
+way to another thread and back. After 8 such answers in a row a connection lets the other flows go on. Every other call runs
+on the blocking pool, 4 in the process, as does the first one of an image, which opens it. 300 small files read by a kernel's
+client on the same host take 64 ms so, against 87 through the pool, and the worker 16 ms of processor time against 32 (M-384).
+An execution has at most 2 requests that read or whose reply is not written to its guest yet, so a guest that takes no reply holds up its own reads and no other guest's, and at
 most 2 replies of it (1 MiB each) exist. A connection whose guest takes nothing of a reply for 30 s ends, and its requests and
 their replies with it; a client that lives connects again and repeats them. The connection sets `TCP_NODELAY`,
 and each reply leaves with its record marker in one vectored write: a marker sent alone is a small segment the host

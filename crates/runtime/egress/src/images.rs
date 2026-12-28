@@ -8,9 +8,11 @@
 //! lists it last, at the position of its size. The `..` of an image's root is its tree's root.
 //! So file IDs, attributes and listing cookies are functions of the image.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::erofs::{
-    BLOCK_SIZE, DirEntry, Erofs, Inode, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFREG,
-    S_IFSOCK,
+    BLOCK_SIZE, DirEntry, Erofs, ImageBytes, Inode, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK,
+    S_IFREG, S_IFSOCK,
 };
 use crate::export::{Bytes, ExportEntry, ExportTable, Handle, Tree};
 use crate::nfs::{
@@ -33,21 +35,83 @@ const PLUS_OVERHEAD: usize = 4 + 84 + 4 + 4 + 32;
 /// The fixed part of a listing's reply: attributes, the verifier, the end.
 const LISTING_FIXED: usize = 4 + 84 + 8 + 8;
 
+/// The most bytes of a file that a call reads from the host's memory with no thread of its own.
+pub const HELD_READ: u32 = 64 << 10;
+
 /// The images of an export table, read for the guest's calls.
 #[derive(Clone, Copy, Debug)]
 pub struct TableImages<'a> {
     table: &'a ExportTable,
+    /// Set where a read of the held images was not held; none where a read may wait for the disk.
+    missed: Option<&'a AtomicBool>,
+}
+
+/// An image's bytes as a call reads them.
+#[derive(Debug)]
+struct View<'a> {
+    bytes: &'a Bytes,
+    missed: Option<&'a AtomicBool>,
+}
+
+impl ImageBytes for View<'_> {
+    fn len(&self) -> u64 {
+        self.bytes.len()
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        let Some(missed) = self.missed else {
+            return self.bytes.read_exact_at(offset, buf);
+        };
+        let read = self.bytes.read_held_at(offset, buf);
+        if matches!(&read, Err(error) if error.kind() == std::io::ErrorKind::WouldBlock) {
+            missed.store(true, Ordering::Relaxed);
+        }
+        read
+    }
 }
 
 impl<'a> TableImages<'a> {
     /// The images `table` names.
     pub fn new(table: &'a ExportTable) -> Self {
-        TableImages { table }
+        TableImages {
+            table,
+            missed: None,
+        }
     }
 
-    fn image(&self, entry: &ExportEntry) -> Result<&'a Erofs<Bytes>, NfsStatus> {
+    /// The images `table` names, read from the host's memory alone and for a short while: a
+    /// listing and a read past [`HELD_READ`] are not for these. A call that needs what is not
+    /// there, or that takes longer, sets `missed`, and what it answered is no answer.
+    pub fn held(table: &'a ExportTable, missed: &'a AtomicBool) -> Self {
+        TableImages {
+            table,
+            missed: Some(missed),
+        }
+    }
+
+    fn image(&self, entry: &ExportEntry) -> Result<Erofs<View<'a>>, NfsStatus> {
         let image = self.table.image(entry).ok_or(NfsStatus::Stale)?;
-        image.reader().map_err(|_| NfsStatus::Io)
+        let reader = match self.missed {
+            None => image.reader(),
+            Some(missed) => image.opened().ok_or_else(|| {
+                missed.store(true, Ordering::Relaxed);
+                NfsStatus::Io
+            })?,
+        };
+        let missed = self.missed;
+        let reader = reader.map_err(|_| NfsStatus::Io)?;
+        Ok(reader.through(|bytes| View { bytes, missed }))
+    }
+
+    /// Refuses a call that is not `quick` where only a quick one is answered.
+    fn is_quick(&self, quick: bool) -> Result<(), NfsStatus> {
+        match self.missed {
+            Some(missed) if !quick => {
+                missed.store(true, Ordering::Relaxed);
+                Err(NfsStatus::Io)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The attributes of the root of `tree`, behind the word that says they are there.
@@ -145,7 +209,7 @@ const MAX_PLUS_ENTRIES: usize = 1_024;
 /// A listing as it is written.
 struct Page<'a> {
     images: TableImages<'a>,
-    image: &'a Erofs<Bytes>,
+    image: &'a Erofs<View<'a>>,
     entry: &'a ExportEntry,
     /// Whether the listed directory is the image's root, whose `..` is its tree's.
     at_root: bool,
@@ -199,7 +263,7 @@ impl TableImages<'_> {
     #[allow(clippy::too_many_arguments)]
     fn readdir(
         &self,
-        image: &Erofs<Bytes>,
+        image: &Erofs<View<'_>>,
         entry: &ExportEntry,
         dir: &Inode,
         auth: &AuthSys,
@@ -207,6 +271,7 @@ impl TableImages<'_> {
         plus: bool,
         out: &mut XdrOut,
     ) -> Result<(), NfsStatus> {
+        self.is_quick(false)?;
         let (cookie, budget) = listing_arguments(plus, arguments)?;
         if !dir.is_dir() {
             return Err(NfsStatus::NotDir);
@@ -248,7 +313,7 @@ impl TableImages<'_> {
 
     fn lookup(
         &self,
-        image: &Erofs<Bytes>,
+        image: &Erofs<View<'_>>,
         entry: &ExportEntry,
         dir: &Inode,
         auth: &AuthSys,
@@ -285,7 +350,7 @@ impl TableImages<'_> {
 
     fn read(
         &self,
-        image: &Erofs<Bytes>,
+        image: &Erofs<View<'_>>,
         entry: &ExportEntry,
         inode: &Inode,
         auth: &AuthSys,
@@ -308,6 +373,7 @@ impl TableImages<'_> {
         let left = inode.size.saturating_sub(offset);
         // At most 1 MiB.
         let count = u64::from(count.min(MAX_READ)).min(left) as u32;
+        self.is_quick(count <= HELD_READ)?;
         post_op(out, entry, inode);
         out.u32(count).u32(u32::from(u64::from(count) == left));
         // The data goes from the image to its place in the reply.
@@ -338,7 +404,7 @@ impl ImageFiles for TableImages<'_> {
         auth: &AuthSys,
         out: &mut XdrOut,
     ) -> Result<(), NfsStatus> {
-        let image = self.image(entry)?;
+        let image = &self.image(entry)?;
         let inode = image.inode(nid).map_err(no_inode)?;
         match procedure {
             GETATTR => attributes(out, entry, &inode),

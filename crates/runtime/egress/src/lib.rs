@@ -70,7 +70,7 @@ pub use cache::{
 };
 pub use error::{EgressError, Result};
 pub use judge::{Denial, Judge, Policy, content_of, read_denials, socket_of};
-pub use metrics::{EgressMetrics, METRICS};
+pub use metrics::{EgressMetrics, METRICS, Procedure};
 pub use places::{Counted, FlowRefusal, Place, SandboxPlaces, WorkerPlaces};
 pub use policies::DOCUMENTS_IN_WAIT;
 pub use recognize::{RECOGNITION_BOUND, Recognition, recognize};

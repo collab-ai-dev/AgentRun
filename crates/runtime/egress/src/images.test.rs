@@ -547,6 +547,8 @@ fn a_page_with_attributes_holds_a_thousand_names_at_most() {
     let names: Vec<Vec<u8>> = (0..2_500).map(|n| format!("{n:05}").into_bytes()).collect();
     let bytes = crate::erofs::tests::directory(&names);
     let image = Erofs::open(Box::new(bytes) as Bytes).unwrap();
+    let missed = None;
+    let image = image.through(|bytes| View { bytes, missed });
     let root = image.inode(image.root_nid()).unwrap();
     let (tables, _) = tables();
     let table = tables.table(&key());

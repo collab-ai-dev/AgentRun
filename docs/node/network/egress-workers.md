@@ -461,8 +461,8 @@ connection does: a runtime that turns no more is restarted, and a control proces
 | Wait of a new flow for the end of a live update | `connect_timeout_ms` |
 | DNS over TCP | A message of 12 to 4,096 bytes, all of it within 5 s of its length; a connection without a query ends after 10 s, and holds no buffer while it waits |
 
-A worker uses a current-thread runtime, at most six blocking threads (two, plus four for reads of an export
-image) and at most four that make its sockets in the hub, which end 10 s after the last one; logging and audit have a thread and a
+A worker uses a current-thread runtime, at most six blocking threads (two, plus four for the reads of an export
+image that its own thread does not answer from the page cache) and at most four that make its sockets in the hub, which end 10 s after the last one; logging and audit have a thread and a
 bounded queue each; it reserves no core. Its unit restarts always after 200 ms,
 with a 20 s watchdog, 20 s to start, 10 s to stop, `LimitNOFILE` 1,048,576 and `TasksMax` 32, more than twice the 13 threads it can have. **The buffer budget's
 measured cost** (M-63): bulk throughput with 50 guests about four times below kernel autotuning, and one flow at a

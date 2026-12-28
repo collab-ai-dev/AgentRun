@@ -65,6 +65,12 @@ pub trait ImageBytes: Send + Sync {
 
     /// Fills `buf` from `offset`; a read past the end is an error.
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
+
+    /// [`ImageBytes::read_exact_at`] that waits for no disk: [`io::ErrorKind::WouldBlock`] where
+    /// the host does not hold every byte in memory, or cannot tell.
+    fn read_held_at(&self, _offset: u64, _buf: &mut [u8]) -> io::Result<()> {
+        Err(io::ErrorKind::WouldBlock.into())
+    }
 }
 
 /// An image file, read with `pread`.
@@ -105,6 +111,25 @@ impl ImageBytes for FileBytes {
         }
         Ok(())
     }
+
+    #[cfg(target_os = "linux")]
+    fn read_held_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        use rustix::io::{Errno, ReadWriteFlags, preadv2};
+        check_range(self.len, offset, buf.len())?;
+        let mut done = 0;
+        while done < buf.len() {
+            let mut left = [io::IoSliceMut::new(&mut buf[done..])];
+            let at = offset + done as u64;
+            match preadv2(&self.file, &mut left, at, ReadWriteFlags::NOWAIT) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(read) => done += read,
+                // A filesystem without such reads: it may hold them, and does not say.
+                Err(Errno::OPNOTSUPP) => return Err(io::ErrorKind::WouldBlock.into()),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
 }
 
 impl ImageBytes for Vec<u8> {
@@ -117,6 +142,10 @@ impl ImageBytes for Vec<u8> {
         let at = offset as usize;
         buf.copy_from_slice(&self[at..at + buf.len()]);
         Ok(())
+    }
+
+    fn read_held_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.read_exact_at(offset, buf)
     }
 }
 
@@ -243,6 +272,16 @@ pub struct Super {
 pub struct Erofs<S> {
     bytes: S,
     sb: Super,
+}
+
+impl<S> Erofs<S> {
+    /// The same image, read through `view` of its bytes.
+    pub fn through<'a, V>(&'a self, view: impl FnOnce(&'a S) -> V) -> Erofs<V> {
+        Erofs {
+            bytes: view(&self.bytes),
+            sb: self.sb.clone(),
+        }
+    }
 }
 
 impl<S: ImageBytes> Erofs<S> {
