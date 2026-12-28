@@ -8,11 +8,13 @@
 //! time.
 
 use std::ops::Bound;
+use std::time::Instant;
 
 use tokio::sync::watch;
 
 use super::cached::Cached;
 use super::fetch::{Lack, Need, Source};
+use super::listing::Want;
 use super::state::{Fields, Said, State};
 use super::{Answer, Attributes, DIR_MODE, ROOT, Status, Time, Volume};
 use crate::error::Result;
@@ -96,8 +98,9 @@ impl State {
         if node.is_dir() {
             let marker = key().and_then(|key| self.markers.get(&key));
             let from = marker.and_then(|marker| marker.from.clone());
+            // Whether one that is not listed has a marker is not known.
             return from
-                .or_else(|| key().filter(|_| node.stored))
+                .or_else(|| key().filter(|_| node.stored || !node.is_listed()))
                 .map(Teller::Key);
         }
         match Source::of(self, id) {
@@ -109,11 +112,15 @@ impl State {
     /// Takes in what `metadata`, of the object that says it, say of node `id`.
     pub(super) fn learn(&mut self, id: u64, metadata: &Metadata, modified: Option<Time>) {
         let now = self.now();
-        let file_mode = self.file_mode;
+        let (keeps, file_mode) = (self.keeps, self.file_mode);
         let key = self.key_of(id);
         let Some(node) = self.nodes.get_mut(&id).filter(|node| !node.is_known()) else {
             return;
         };
+        if !keeps {
+            node.said = Said::Known;
+            return;
+        }
         let mode = if node.is_dir() { DIR_MODE } else { file_mode };
         node.learn(&Stated::of(metadata), modified, mode, now);
         let mut is_owed = node.owed != 0;
@@ -133,7 +140,10 @@ impl Volume {
     /// The node `name` in directory `dir`, and it is as its object says.
     pub async fn find(&self, dir: u64, name: &str) -> Answer<u64> {
         for _ in 0..TRIES {
-            let id = self.lookup(dir, name)?;
+            let id = match name {
+                "." | ".." => self.lookup(dir, name)?,
+                _ => self.know(dir, name).await?.ok_or(Status::NoEnt)?,
+            };
             match self.asked(id).await {
                 // It went while it was looked at.
                 Err(Status::Stale) => {}
@@ -145,13 +155,23 @@ impl Volume {
 
     /// The attributes of `id`, for a client that asks for them.
     pub async fn asked(&self, id: u64) -> Answer<Attributes> {
-        {
+        let late = {
             let mut state = self.state.lock();
             self.walk(&mut state, id);
             let node = state.nodes.get(&id).ok_or(Status::Stale)?;
-            if node.is_known() {
-                return Ok(node.attributes(id));
+            let answer = node.is_known().then(|| node.attributes(id));
+            let dir = if node.is_dir() { id } else { node.parent };
+            let away = state.away;
+            let list = state.list_of(dir).ok_or(Status::Stale)?;
+            list.asked = Some(Instant::now());
+            let is_late = list.at.is_some_and(|at| !self.holds(at, away));
+            match answer {
+                Some(answer) if !is_late => return Ok(answer),
+                _ => is_late.then_some(dir),
             }
+        };
+        if let Some(dir) = late {
+            self.list(dir, Want::Name).await?;
         }
         self.look(id).await.map_err(|lack| lack.status)?;
         self.attributes(id)
@@ -250,7 +270,12 @@ impl Volume {
             return Ok(());
         }
         let (object, metadata) = found.unzip();
+        let is_marker = object.is_some() && state.key_of(id).as_deref() == Some(key);
         let modified = object.and_then(|object| object.modified).map(Time::of);
+        if let Some(node) = state.nodes.get_mut(&id).filter(|_| is_marker) {
+            node.stored = true;
+            node.stored_at = modified;
+        }
         state.learn(id, &metadata.unwrap_or_default(), modified);
         self.record(&mut state)
     }
@@ -324,7 +349,7 @@ impl Volume {
         if node.is_dir() {
             state.mark(id);
         } else {
-            state.owe(id, Some(std::time::Instant::now()));
+            state.owe(id, Some(Instant::now()));
             state.unsaved.extend(state.key_of(id));
         }
     }

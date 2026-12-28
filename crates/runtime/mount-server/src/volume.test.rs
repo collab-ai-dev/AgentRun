@@ -127,7 +127,7 @@ async fn a_name_that_no_listing_can_say_is_refused_at_once() {
     for name in ["bell\u{7}", "two\nlines", "\u{7f}", "\u{ffff}"] {
         let made = volume.create(ROOT, name, how, ROOT_CALLER).await;
         assert_eq!(made, Err(Status::Inval), "{name:?}");
-        let made = volume.mkdir(ROOT, name, set(), ROOT_CALLER);
+        let made = volume.mkdir(ROOT, name, set(), ROOT_CALLER).await;
         assert_eq!(made, Err(Status::Inval), "{name:?}");
     }
     volume
@@ -160,14 +160,14 @@ async fn the_namespace_is_the_listing_of_the_prefix() {
     assert_eq!(volume.attributes(notes).unwrap().kind, Kind::Dir);
     assert!(path(&volume, "empty").is_ok());
     assert_eq!(volume.lookup(ROOT, "c.txt"), Err(Status::NoEnt));
-    let (entries, eof) = volume.read_dir(ROOT, 0, 100).unwrap();
+    let (entries, eof) = volume.read_dir(ROOT, 0, 100).await.unwrap();
     assert!(eof);
     let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names[..2], [".", ".."]);
     let own: BTreeSet<_> = names[2..].iter().copied().collect();
     assert_eq!(own, ["a.txt", "empty", "notes"].into());
     // A listing goes on from a cookie.
-    let (rest, _) = volume.read_dir(ROOT, entries[2].cookie, 100).unwrap();
+    let (rest, _) = volume.read_dir(ROOT, entries[2].cookie, 100).await.unwrap();
     assert_eq!(rest, entries[3..]);
     assert_eq!(read_all(&volume, a).await, b"alpha");
     assert_eq!(volume.owed(), 0);
@@ -305,15 +305,15 @@ async fn removes_and_rmdirs_delete_and_an_emptied_implied_directory_keeps_a_mark
     f.s3.put("team/gone/", b"");
     let volume = f.open().await;
     let d = path(&volume, "d").unwrap();
-    volume.remove(d, "only.txt").unwrap();
-    assert_eq!(volume.remove(d, "only.txt"), Err(Status::NoEnt));
-    volume.rmdir(ROOT, "gone").unwrap();
+    volume.remove(d, "only.txt").await.unwrap();
+    assert_eq!(volume.remove(d, "only.txt").await, Err(Status::NoEnt));
+    volume.rmdir(ROOT, "gone").await.unwrap();
     volume.flush(true).await;
     assert_eq!(f.s3.keys(), vec!["team/d/".to_owned()]);
     // `d` is empty and kept; now it goes.
     let fresh = f.open().await;
     assert!(path(&fresh, "d").is_ok());
-    fresh.rmdir(ROOT, "d").unwrap();
+    fresh.rmdir(ROOT, "d").await.unwrap();
     fresh.flush(true).await;
     assert!(f.s3.keys().is_empty());
 }
@@ -323,10 +323,10 @@ async fn a_directory_with_entries_is_not_removed() {
     let f = Fixture::new();
     f.s3.put("team/d/x", b"x");
     let volume = f.open().await;
-    assert_eq!(volume.rmdir(ROOT, "d"), Err(Status::NotEmpty));
-    assert_eq!(volume.remove(ROOT, "d"), Err(Status::IsDir));
+    assert_eq!(volume.rmdir(ROOT, "d").await, Err(Status::NotEmpty));
+    assert_eq!(volume.remove(ROOT, "d").await, Err(Status::IsDir));
     let d = path(&volume, "d").unwrap();
-    assert_eq!(volume.rmdir(d, "x"), Err(Status::NotDir));
+    assert_eq!(volume.rmdir(d, "x").await, Err(Status::NotDir));
 }
 
 #[tokio::test]
@@ -357,7 +357,10 @@ async fn a_rename_uploads_each_file_under_its_new_key_and_deletes_the_old() {
         volume.rename(ROOT, "dst", dst, "x").await,
         Err(Status::Inval)
     );
-    volume.mkdir(ROOT, "full", set(), ROOT_CALLER).unwrap();
+    volume
+        .mkdir(ROOT, "full", set(), ROOT_CALLER)
+        .await
+        .unwrap();
     let full = path(&volume, "full").unwrap();
     volume
         .create(full, "x", CreateHow::Unchecked(set()), ROOT_CALLER)
@@ -413,8 +416,11 @@ async fn a_restarted_daemon_adopts_what_the_cache_owes_the_store() {
             .write(id, 0, b"written before the crash")
             .await
             .unwrap();
-        volume.mkdir(ROOT, "made", set(), ROOT_CALLER).unwrap();
-        volume.remove(ROOT, "doomed.txt").unwrap();
+        volume
+            .mkdir(ROOT, "made", set(), ROOT_CALLER)
+            .await
+            .unwrap();
+        volume.remove(ROOT, "doomed.txt").await.unwrap();
         // The daemon dies here: nothing was sent.
         assert_eq!(volume.owed(), 3);
     }
@@ -469,10 +475,10 @@ async fn a_read_only_volume_refuses_every_write() {
         Err(Status::Rofs)
     );
     assert_eq!(
-        volume.mkdir(ROOT, "d", set(), ROOT_CALLER),
+        volume.mkdir(ROOT, "d", set(), ROOT_CALLER).await,
         Err(Status::Rofs)
     );
-    assert_eq!(volume.remove(ROOT, "r.txt"), Err(Status::Rofs));
+    assert_eq!(volume.remove(ROOT, "r.txt").await, Err(Status::Rofs));
     let granted = volume.access(id, ROOT_CALLER, &[], 0x3f).await;
     assert_eq!(granted.unwrap() & 0x1c, 0);
     assert_eq!(read_all(&volume, id).await, b"r");
@@ -483,11 +489,11 @@ async fn handles_of_another_server_are_stale_and_creates_are_checked() {
     let f = Fixture::new();
     let volume = f.open().await;
     let handle = volume.handle(ROOT);
-    assert_eq!(volume.node_of(&handle), Ok(ROOT));
+    assert_eq!(volume.resolve(&handle).await, Ok(ROOT));
     let mut other = handle;
     other[0] ^= 1;
-    assert_eq!(volume.node_of(&other), Err(Status::Stale));
-    assert_eq!(volume.node_of(&handle[..8]), Err(Status::BadHandle));
+    assert_eq!(volume.resolve(&other).await, Err(Status::Stale));
+    assert_eq!(volume.resolve(&handle[..8]).await, Err(Status::BadHandle));
     let id = volume
         .create(ROOT, "e", CreateHow::Exclusive([1; 8]), ROOT_CALLER)
         .await
@@ -531,8 +537,8 @@ async fn handles_of_another_server_are_stale_and_creates_are_checked() {
         Err(Status::NameTooLong)
     );
     let removed = volume.handle(id);
-    volume.remove(ROOT, "e").unwrap();
-    assert_eq!(volume.node_of(&removed), Err(Status::Stale));
+    volume.remove(ROOT, "e").await.unwrap();
+    assert_eq!(volume.resolve(&removed).await, Err(Status::Stale));
 }
 
 #[tokio::test]
@@ -554,7 +560,7 @@ async fn a_refresh_takes_in_what_another_writer_changed_and_keeps_what_is_owed()
     f.s3.put("team/new/added.txt", b"added");
     f.s3.remove("team/removed.txt");
     f.s3.remove("team/dir/inner.txt");
-    assert!(volume.refresh().await.unwrap() >= 4);
+    assert!(volume.refresh(true).await.unwrap() >= 4);
     assert_eq!(read_all(&volume, changed).await, b"version two");
     let added = path(&volume, "new/added.txt").unwrap();
     assert_eq!(read_all(&volume, added).await, b"added");
@@ -572,20 +578,20 @@ async fn an_upload_does_not_wait_for_a_listing_and_is_not_undone_by_it() {
     let f = Fixture::new();
     f.s3.put("team/old.txt", b"old");
     let volume = f.open().await;
-    volume.remove(ROOT, "old.txt").unwrap();
+    volume.remove(ROOT, "old.txt").await.unwrap();
     let mine = make(&volume, "mine.txt", b"mine").await;
     // Two pages, and the store holds each answer for a while.
     f.s3.put("team/z1", b"z");
     f.s3.put("team/z2", b"z");
     f.s3.page.store(2, Ordering::SeqCst);
     f.s3.first_byte_ms.store(150, Ordering::SeqCst);
-    let (refreshed, flushed) = tokio::join!(volume.refresh(), volume.flush(true));
+    let (refreshed, flushed) = tokio::join!(volume.refresh(true), volume.flush(true));
     refreshed.unwrap();
     assert_eq!((flushed.sent, flushed.owed), (2, 0));
     assert_eq!(path(&volume, "mine.txt"), Ok(mine));
     assert_eq!(volume.lookup(ROOT, "old.txt"), Err(Status::NoEnt));
     f.s3.first_byte_ms.store(0, Ordering::SeqCst);
-    volume.refresh().await.unwrap();
+    volume.refresh(true).await.unwrap();
     assert_eq!(path(&volume, "mine.txt"), Ok(mine));
     assert!(path(&volume, "z2").is_ok());
 }
@@ -699,9 +705,9 @@ async fn a_name_made_again_and_removed_is_gone_from_the_store() {
     let f = Fixture::new();
     f.s3.put("team/f", b"first");
     let volume = f.open().await;
-    volume.remove(ROOT, "f").unwrap();
+    volume.remove(ROOT, "f").await.unwrap();
     make(&volume, "f", b"second").await;
-    volume.remove(ROOT, "f").unwrap();
+    volume.remove(ROOT, "f").await.unwrap();
     assert_eq!(volume.flush(true).await.owed, 0);
     assert!(f.s3.keys().is_empty(), "{:?}", f.s3.keys());
 }
@@ -729,8 +735,8 @@ async fn a_removed_file_that_is_still_open_goes_from_the_store_at_once() {
     volume.flush(false).await;
     assert_eq!(f.s3.keys(), ["team/unread"]);
     assert_eq!(read_all(&volume, unread).await, b"never read here");
-    volume.remove(ROOT, ".nfs0002").unwrap();
-    volume.remove(ROOT, ".nfs0001").unwrap();
+    volume.remove(ROOT, ".nfs0002").await.unwrap();
+    volume.remove(ROOT, ".nfs0001").await.unwrap();
     assert_eq!(volume.flush(true).await.owed, 0);
     assert!(f.s3.keys().is_empty());
 }
@@ -744,7 +750,7 @@ async fn a_late_upload_never_lands_over_another_writers_object() {
     let f_late = path(&late, "f").unwrap();
     late.write(f_late, 0, b"LATE").await.unwrap();
     make(&late, "fresh", b"late too").await;
-    late.remove(ROOT, "f").unwrap_or(());
+    late.remove(ROOT, "f").await.unwrap_or(());
     let next = f.open_as(f.settings("next")).await.0;
     let f_next = path(&next, "f").unwrap();
     next.write(f_next, 0, b"next").await.unwrap();
@@ -757,7 +763,7 @@ async fn a_late_upload_never_lands_over_another_writers_object() {
     assert_eq!(f.s3.get("team/fresh").unwrap(), b"next too");
     assert_eq!(f.s3.get("team/fresh.conflict-late").unwrap(), b"late too");
     // A write over it: the program that wrote it goes on in its own file.
-    late.refresh().await.unwrap();
+    late.refresh(true).await.unwrap();
     let mine = path(&late, "f").unwrap();
     late.write(mine, 0, b"mine").await.unwrap();
     f.s3.put("team/f", b"theirs, and longer");
@@ -803,7 +809,10 @@ async fn a_name_that_was_left_while_its_upload_was_in_doubt_does_not_come_back()
     let f = Fixture::new();
     let volume = f.open().await;
     let id = make(&volume, "a", b"bytes").await;
-    volume.mkdir(ROOT, "made", set(), ROOT_CALLER).unwrap();
+    volume
+        .mkdir(ROOT, "made", set(), ROOT_CALLER)
+        .await
+        .unwrap();
     // The store takes each, and says so to nobody: the client asks again and is refused.
     for name in ["a", "made/"] {
         f.s3.fail("PUT", name, 1, Failure::AnswerLost);
@@ -812,10 +821,10 @@ async fn a_name_that_was_left_while_its_upload_was_in_doubt_does_not_come_back()
     volume.flush(true).await;
     assert_eq!(volume.owed(), 0, "it looked, and the store has them");
     volume.rename(ROOT, "a", ROOT, "b").await.unwrap();
-    volume.rmdir(ROOT, "made").unwrap();
+    volume.rmdir(ROOT, "made").await.unwrap();
     volume.flush(true).await;
     assert_eq!(f.s3.keys(), ["team/b"]);
-    volume.refresh().await.unwrap();
+    volume.refresh(true).await.unwrap();
     assert_eq!(path(&volume, "b"), Ok(id));
     assert_eq!(path(&volume, "a"), Err(Status::NoEnt));
     assert_eq!(path(&volume, "made"), Err(Status::NoEnt));
@@ -831,7 +840,7 @@ async fn a_store_without_conditional_writes_still_takes_every_change() {
     let old = path(&volume, "old").unwrap();
     volume.write(old, 0, b"new").await.unwrap();
     make(&volume, "made", b"made").await;
-    volume.remove(ROOT, "gone").unwrap();
+    volume.remove(ROOT, "gone").await.unwrap();
     assert_eq!(volume.flush(true).await.owed, 0);
     assert_eq!(f.s3.keys(), ["team/made", "team/old"]);
     assert_eq!(f.s3.get("team/old").unwrap(), b"new");
@@ -876,7 +885,7 @@ async fn a_read_answers_one_version_of_a_file() {
     f.s3.put("team/f", b"version 2");
     assert_eq!(read_all(&volume, id).await, b"version 2");
     f.s3.put("team/f", b"the third version");
-    assert_eq!(volume.refresh().await.unwrap(), 1);
+    assert_eq!(volume.refresh(true).await.unwrap(), 1);
     f.s3.put("team/f", b"4");
     assert_eq!(read_all(&volume, id).await, b"4");
     assert_eq!(volume.attributes(id).unwrap().size, 1);
@@ -904,7 +913,7 @@ async fn a_refresh_leaves_what_this_server_stored_as_it_is() {
     volume.flush(true).await;
     let listed = volume.attributes(ROOT).unwrap();
     for _ in 0..2 {
-        assert_eq!(volume.refresh().await.unwrap(), 0);
+        assert_eq!(volume.refresh(true).await.unwrap(), 0);
     }
     assert_eq!(volume.attributes(id).unwrap().mtime, old);
     assert_eq!(volume.attributes(ROOT).unwrap(), listed);
@@ -913,7 +922,7 @@ async fn a_refresh_leaves_what_this_server_stored_as_it_is() {
     assert_eq!(f.s3.take_log(), Vec::<String>::new(), "read from the cache");
     // Another writer's file of the same size is taken in.
     f.s3.put("team/mine", b"them");
-    assert_eq!(volume.refresh().await.unwrap(), 1);
+    assert_eq!(volume.refresh(true).await.unwrap(), 1);
     assert_eq!(read_all(&volume, id).await, b"them");
 }
 
@@ -932,18 +941,18 @@ async fn a_directory_that_a_refresh_changed_has_a_new_time() {
         last = now;
     };
     f.s3.put("team/d/new", b"x");
-    volume.refresh().await.unwrap();
+    volume.refresh(true).await.unwrap();
     grown("a file came");
     f.s3.remove("team/d/a");
-    volume.refresh().await.unwrap();
+    volume.refresh(true).await.unwrap();
     grown("a file went");
     f.s3.put("team/d/sub/x", b"x");
-    volume.refresh().await.unwrap();
+    volume.refresh(true).await.unwrap();
     grown("a directory came");
     // Two changes inside one tick of the host's clock.
-    volume.remove(d, "new").unwrap();
+    volume.remove(d, "new").await.unwrap();
     grown("a removal");
-    volume.remove(d, "b").unwrap();
+    volume.remove(d, "b").await.unwrap();
     grown("another one");
     assert_eq!(volume.attributes(d).unwrap().nlink, 3);
     assert_eq!(volume.attributes(ROOT).unwrap().nlink, 3);
@@ -992,10 +1001,10 @@ async fn a_call_whose_journal_entry_cannot_be_written_fails() {
     let in_the_way = f.dir.path().join("cache/journal.tmp");
     std::fs::create_dir(&in_the_way).unwrap();
     assert_eq!(volume.write(id, 0, b"x").await, Err(Status::Io));
-    assert_eq!(volume.remove(ROOT, "f"), Err(Status::Io));
+    assert_eq!(volume.remove(ROOT, "f").await, Err(Status::Io));
     std::fs::remove_dir(&in_the_way).unwrap();
     // What the calls did is journaled with the next one that succeeds.
-    volume.mkdir(ROOT, "d", set(), ROOT_CALLER).unwrap();
+    volume.mkdir(ROOT, "d", set(), ROOT_CALLER).await.unwrap();
     drop(volume);
     let volume = f.open().await;
     assert_eq!(volume.lookup(ROOT, "f"), Err(Status::NoEnt));
@@ -1054,10 +1063,10 @@ async fn a_listing_in_parts_misses_nothing_whatever_is_removed() {
     let volume = f.open().await;
     let (mut at, mut seen) = (0, Vec::new());
     loop {
-        let (entries, eof) = volume.read_dir(ROOT, at, 17).unwrap();
+        let (entries, eof) = volume.read_dir(ROOT, at, 17).await.unwrap();
         at = entries.last().map_or(at, |entry| entry.cookie);
         for entry in entries.iter().filter(|entry| !entry.name.starts_with('.')) {
-            volume.remove(ROOT, &entry.name).unwrap();
+            volume.remove(ROOT, &entry.name).await.unwrap();
             seen.push(entry.name.clone());
         }
         if seen.len() == 100 {
@@ -1069,7 +1078,7 @@ async fn a_listing_in_parts_misses_nothing_whatever_is_removed() {
     }
     assert_eq!(seen.iter().filter(|name| **name != "late").count(), 200);
     // Past the end is the end.
-    let (rest, eof) = volume.read_dir(ROOT, at + 100, 10).unwrap();
+    let (rest, eof) = volume.read_dir(ROOT, at + 100, 10).await.unwrap();
     assert!(rest.is_empty() && eof);
     volume.check();
 }
@@ -1149,7 +1158,7 @@ async fn a_key_longer_than_the_store_takes_is_refused_when_it_is_made() {
     let name = "n".repeat(250);
     let mut dir = ROOT;
     for _ in 0..4 {
-        dir = volume.mkdir(dir, &name, set(), ROOT_CALLER).unwrap();
+        dir = volume.mkdir(dir, &name, set(), ROOT_CALLER).await.unwrap();
     }
     let how = CreateHow::Unchecked(set());
     let long = volume
@@ -1159,7 +1168,10 @@ async fn a_key_longer_than_the_store_takes_is_refused_when_it_is_made() {
     let fits = volume.create(dir, "0123456789abcd", how, ROOT_CALLER);
     fits.await.unwrap();
     // The names below count where a directory moves.
-    volume.mkdir(ROOT, "deeper", set(), ROOT_CALLER).unwrap();
+    volume
+        .mkdir(ROOT, "deeper", set(), ROOT_CALLER)
+        .await
+        .unwrap();
     let deeper = path(&volume, "deeper").unwrap();
     let moved = volume.rename(ROOT, &name, deeper, &name).await;
     assert_eq!(moved, Err(Status::NameTooLong));
@@ -1177,7 +1189,7 @@ async fn a_key_that_is_no_path_is_never_taken_for_another() {
         let b = path(&volume, "a/b").unwrap();
         assert_eq!(read_all(&volume, b).await, b"right");
         assert_eq!(volume.lookup(ROOT, "b"), Err(Status::NoEnt));
-        assert_eq!(volume.refresh().await.unwrap(), 0);
+        assert_eq!(volume.refresh(true).await.unwrap(), 0);
     }
 }
 
@@ -1208,6 +1220,18 @@ async fn a_change_is_guarded_by_the_time_its_caller_saw() {
 }
 
 impl Volume {
+    /// Forgets all that a volume may forget.
+    pub(super) fn forget_all(&self) {
+        let mut state = self.state.lock();
+        let dirs = state
+            .nodes
+            .values_mut()
+            .filter_map(|node| node.list.as_mut());
+        dirs.for_each(|list| list.asked = None);
+        state.forget(0);
+        self.save(&mut state).unwrap();
+    }
+
     /// Checks the books against the tree.
     pub(super) fn check(&self) {
         let state = self.state.lock();
@@ -1232,8 +1256,18 @@ impl Volume {
             }
             let dirs = |id: &&u64| state.nodes[*id].kind == Kind::Dir;
             let dirs = node.children.values().filter(dirs).count();
-            if node.kind == Kind::Dir {
-                assert_eq!(node.attributes(*id).nlink as usize, 2 + dirs);
+            assert_eq!(node.list.is_some(), node.is_dir());
+            if let Some(list) = &node.list {
+                let links = if list.at.is_some() { 2 + dirs } else { 1 };
+                assert_eq!(node.attributes(*id).nlink as usize, links);
+                let below = state.subtree(*id);
+                assert_eq!(list.below as usize, below.len() - 1, "{node:?}");
+                let unlisted =
+                    |id: &&u64| state.nodes[*id].is_dir() && !state.nodes[*id].is_listed();
+                assert_eq!(
+                    list.unlisted as usize,
+                    below.iter().filter(unlisted).count()
+                );
             }
             for (name, child) in &node.children {
                 assert_eq!(
@@ -1243,6 +1277,13 @@ impl Volume {
             }
         }
         assert!(state.unsaved.is_empty() && state.unlinked.is_empty());
+        assert!(state.touched.is_empty() || !state.running.is_empty());
+        assert_eq!(state.kept.len(), state.absent.len());
+        for (place, kept) in &state.kept {
+            assert_eq!(state.absent.get(&kept.id), Some(place));
+            assert!(!state.nodes.contains_key(&kept.id), "{place:?} {kept:?}");
+        }
+        assert_eq!(state.all_node_lines().len(), state.logged);
     }
 
     /// Checks what the cache has of a file against its file and its map there.
@@ -1282,17 +1323,20 @@ impl Volume {
 impl Volume {
     /// Each path with the handle by which a client knows it.
     fn identities(&self) -> BTreeMap<String, [u8; HANDLE_BYTES]> {
-        let state = self.state.lock();
-        let ids = state.nodes.keys();
-        ids.map(|id| (state.path_of(*id).unwrap(), self.handle(*id)))
-            .collect()
+        let paths: Vec<_> = {
+            let state = self.state.lock();
+            let ids = state.nodes.keys();
+            ids.map(|id| (state.path_of(*id).unwrap(), *id)).collect()
+        };
+        let named = paths.into_iter().map(|(path, id)| (path, self.handle(id)));
+        named.collect()
     }
 
     /// Each path with its kind, its mode and its owner, as a client that asks is told.
     pub(super) async fn stated(&self) -> BTreeMap<String, (Kind, u32, u32, u32)> {
         let mut all = BTreeMap::new();
         for (name, handle) in self.identities() {
-            let id = self.node_of(&handle).unwrap();
+            let id = self.resolve(&handle).await.unwrap();
             let told = self.asked(id).await.unwrap();
             all.insert(name, (told.kind, told.mode, told.uid, told.gid));
         }
@@ -1355,14 +1399,14 @@ async fn a_client_goes_on_with_the_next_server_of_its_session() {
     volume.set_attributes(ROOT, mode, None).await.unwrap();
     // A file that went and came back is another one.
     let gone = handle(&volume, "gone");
-    volume.remove(ROOT, "gone").unwrap();
-    assert_eq!(volume.node_of(&gone), Err(Status::Stale));
+    volume.remove(ROOT, "gone").await.unwrap();
+    assert_eq!(volume.resolve(&gone).await, Err(Status::Stale));
     volume
         .create(ROOT, "gone", CreateHow::Unchecked(set()), caller)
         .await
         .unwrap();
-    let (page, _) = volume.read_dir(ROOT, 0, 4).unwrap();
-    let (rest, _) = volume.read_dir(ROOT, page[3].cookie, 100).unwrap();
+    let (page, _) = volume.read_dir(ROOT, 0, 4).await.unwrap();
+    let (rest, _) = volume.read_dir(ROOT, page[3].cookie, 100).await.unwrap();
     let before = (volume.identities(), volume.stated().await);
     for sent in [false, true] {
         if sent {
@@ -1377,16 +1421,16 @@ async fn a_client_goes_on_with_the_next_server_of_its_session() {
         );
         assert_eq!((next.cookie(), next.verifier()), (1, volume.verifier()));
         for (handle, key) in kept {
-            let id = next.node_of(&handle).unwrap();
+            let id = next.resolve(&handle).await.unwrap();
             assert_eq!(id, path(&next, key).unwrap(), "{key}");
         }
-        assert_eq!(next.node_of(&gone), Err(Status::Stale));
+        assert_eq!(next.resolve(&gone).await, Err(Status::Stale));
         let again = path(&next, "swapped").unwrap();
         assert_eq!(read_all(&next, again).await, b"another file");
         let seen = next.attributes(again).unwrap();
         assert_eq!((seen.mode, seen.uid, seen.gid), (0o755, 7, 8));
         assert_eq!(next.attributes(ROOT).unwrap().mode, 0o700);
-        let (again, ended) = next.read_dir(ROOT, page[3].cookie, 100).unwrap();
+        let (again, ended) = next.read_dir(ROOT, page[3].cookie, 100).await.unwrap();
         let names = |of: &[DirEntry]| of.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
         assert_eq!((names(&again), ended), (names(&rest), true));
         next.check();
@@ -1406,7 +1450,7 @@ async fn an_id_in_use_is_never_given_to_another_file() {
     drop(volume);
     f.s3.put("team/a", b"of another");
     let volume = f.open().await;
-    let id = volume.node_of(&mine).unwrap();
+    let id = volume.resolve(&mine).await.unwrap();
     assert_eq!(id, path(&volume, "z").unwrap());
     assert_eq!(read_all(&volume, id).await, b"mine");
     let other = path(&volume, "a").unwrap();
@@ -1429,7 +1473,7 @@ async fn handles_are_stale_where_nothing_tells_what_they_named() {
             mode: Some(0o600),
             ..set()
         };
-        let id = volume.node_of(&handle).unwrap();
+        let id = volume.resolve(&handle).await.unwrap();
         volume.set_attributes(id, mode, None).await.unwrap();
         drop(volume);
         let log = f.dir.path().join("cache").join(nodes::FILE);
@@ -1441,7 +1485,7 @@ async fn handles_are_stale_where_nothing_tells_what_they_named() {
             ..f.settings("cache")
         };
         let volume = f.open_as(settings).await.0;
-        assert_eq!(volume.node_of(&handle), Err(Status::Stale));
+        assert_eq!(volume.resolve(&handle).await, Err(Status::Stale));
         let a = path(&volume, "a").unwrap();
         let mode = volume.asked(a).await.unwrap().mode;
         assert_eq!(mode, if damage { 0o600 } else { FILE_MODE });
@@ -1470,6 +1514,8 @@ enum Step {
     Evict,
     /// Whether the store copies parts.
     Copies(bool),
+    /// The volume forgets what it does not need, as one with many files does.
+    Forget,
     Refresh,
     /// The daemon dies and another one adopts the cache.
     Restart,
@@ -1498,6 +1544,7 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
         3 => any::<bool>().prop_map(Step::Flush),
         2 => (name(), any::<bool>()).prop_map(|(n, lost)| Step::Fail(n, lost)),
         1 => Just(Step::Refresh),
+        1 => Just(Step::Forget),
         1 => Just(Step::Restart),
     ];
     proptest::collection::vec(step, 1..40)
@@ -1552,30 +1599,52 @@ fn renamed(model: &mut Model, modes: &mut Modes, from: &str, to: &str) -> bool {
     fits
 }
 
+/// The node at `key`, as a client looks for it: name after name.
+pub(super) async fn at(volume: &Volume, key: &str) -> Answer<u64> {
+    let mut at = ROOT;
+    for part in key.split('/').filter(|part| !part.is_empty()) {
+        at = volume.find(at, part).await?;
+        volume.hand([at]);
+    }
+    Ok(at)
+}
+
+/// Every name that the volume shows, as a client that goes through all of it finds them.
+async fn entries(volume: &Volume) -> BTreeMap<String, DirEntry> {
+    let mut all = BTreeMap::new();
+    let mut left = vec![(ROOT, String::new())];
+    while let Some((dir, at)) = left.pop() {
+        for entry in volume.read_dir(dir, 2, usize::MAX).await.unwrap().0 {
+            let name = format!("{at}{}", entry.name);
+            if entry.attributes.kind == Kind::Dir {
+                left.push((entry.id, format!("{name}/")));
+            }
+            all.insert(name, entry);
+        }
+    }
+    all
+}
+
 /// The kinds and the modes that the volume tells.
 async fn told(volume: &Volume) -> Modes {
-    let mut told = volume.stated().await;
-    told.remove("");
-    let told = told.into_iter().map(|(name, (kind, mode, uid, gid))| {
-        assert!(uid == 0 && gid == 0 || (uid, gid) == (mode, mode + 1));
-        (name, (kind, mode))
-    });
-    told.collect()
+    let mut modes = Modes::new();
+    for (name, entry) in entries(volume).await {
+        let told = volume.asked(entry.id).await.unwrap();
+        let (mode, owner) = (told.mode, (told.uid, told.gid));
+        assert!(owner == (0, 0) || owner == (mode, mode + 1));
+        modes.insert(name, (told.kind, mode));
+    }
+    modes
 }
 
 async fn shown(volume: &Volume) -> Model {
     let mut model = Model::new();
-    let mut left = vec![(ROOT, String::new())];
-    while let Some((dir, at)) = left.pop() {
-        for entry in volume.read_dir(dir, 2, usize::MAX).unwrap().0 {
-            let name = format!("{at}{}", entry.name);
-            if entry.attributes.kind == Kind::Dir {
-                left.push((entry.id, format!("{name}/")));
-                model.insert(name, None);
-            } else {
-                model.insert(name, Some(read_all(volume, entry.id).await));
-            }
-        }
+    for (name, entry) in entries(volume).await {
+        let bytes = match entry.attributes.kind {
+            Kind::Dir => None,
+            _ => Some(read_all(volume, entry.id).await),
+        };
+        model.insert(name, bytes);
     }
     model
 }
@@ -1585,29 +1654,51 @@ pub(super) const SMALL: Sizes = Sizes {
     part: 5,
     upload: 20,
     copy: 40,
+    names: 1,
+    nodes: 10_000,
 };
 
-/// Waits until no fetch is on its way.
+/// Waits until no fetch and no listing is on its way.
 pub(super) async fn settled(volume: &Volume) {
     let coming = |node: &Node| node.cached.as_ref().is_some_and(|c| !c.coming.is_empty());
-    while volume.state.lock().nodes.values().any(coming) {
+    let is_busy = |state: &State| {
+        !state.running.is_empty()
+            || !state.listings.is_empty()
+            || !state.looks.is_empty()
+            || state.nodes.values().any(coming)
+    };
+    while is_busy(&volume.state.lock()) {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
 }
 
 /// The names that the volume shows, with the size of each file: nothing is fetched for it.
-fn sizes(volume: &Volume) -> BTreeMap<String, Option<usize>> {
-    let state = volume.state.lock();
-    let nodes = state.nodes.iter().filter(|(id, _)| **id != ROOT);
-    let size = |node: &Node| (!node.is_dir()).then_some(node.size as usize);
-    let of = |(id, node): (&u64, &Node)| (state.path_of(*id).unwrap(), size(node));
-    nodes.map(of).collect()
+async fn sizes(volume: &Volume) -> BTreeMap<String, Option<usize>> {
+    let size = |entry: &DirEntry| {
+        (entry.attributes.kind != Kind::Dir).then_some(entry.attributes.size as usize)
+    };
+    let entries = entries(volume).await.into_iter();
+    entries.map(|(name, entry)| (name, size(&entry))).collect()
 }
 
-/// Does `steps` on a volume of `sizes_of` and on a plain directory. With `reads_all` it reads
-/// every file after each step; without, the cache lacks parts of most of them.
-async fn run(steps: Vec<Step>, sizes_of: Sizes, reads_all: bool) {
+/// What [`run`] looks at after each step.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Looks {
+    /// Every byte.
+    Bytes,
+    /// The names and the sizes: the cache lacks parts of most files.
+    Names,
+    /// Nothing beside what the step names, in a store whose listings have few keys to a page: the
+    /// volume knows few of its directories.
+    Nothing,
+}
+
+/// Does `steps` on a volume of `sizes_of` and on a plain directory.
+async fn run(steps: Vec<Step>, sizes_of: Sizes, looks: Looks) {
     let f = Fixture::new();
+    if looks == Looks::Nothing {
+        f.s3.page.store(1, Ordering::SeqCst);
+    }
     f.s3.put("team/a", b"first");
     f.s3.put("team/d/a", b"below");
     let mut model = Model::from([
@@ -1630,10 +1721,7 @@ async fn run(steps: Vec<Step>, sizes_of: Sizes, reads_all: bool) {
     let mut volume = f.open_as(settings()).await.0;
     for step in steps {
         let name = |n: u8| NAMES[usize::from(n)];
-        let dir_of = |n: &str| match parent_of(n) {
-            "" => Ok(ROOT),
-            dir => path(&volume, dir),
-        };
+        let dir_of = async |n: &str| at(&volume, parent_of(n)).await;
         let last = |n: &'static str| n.rsplit('/').next().unwrap();
         match step.clone() {
             Step::Write(n, at, bytes) => {
@@ -1643,7 +1731,7 @@ async fn run(steps: Vec<Step>, sizes_of: Sizes, reads_all: bool) {
                 }
                 modes.entry(n.into()).or_insert(file);
                 let how = CreateHow::Unchecked(set());
-                let dir = dir_of(n).unwrap();
+                let dir = dir_of(n).await.unwrap();
                 let id = volume.create(dir, last(n), how, ROOT_CALLER).await.unwrap();
                 volume.write(id, u64::from(at), &bytes).await.unwrap();
                 let held = model.entry(n.into()).or_insert(Some(vec![]));
@@ -1655,16 +1743,16 @@ async fn run(steps: Vec<Step>, sizes_of: Sizes, reads_all: bool) {
             Step::Cut(n, size) => {
                 let is_file = modes.get(name(n)).is_some_and(|(k, _)| *k == Kind::File);
                 if let Some(Some(held)) = model.get_mut(name(n)).filter(|_| is_file) {
-                    let id = path(&volume, name(n)).unwrap();
+                    let id = at(&volume, name(n)).await.unwrap();
                     let cut = cut_to(u64::from(size));
                     volume.set_attributes(id, cut, None).await.unwrap();
                     held.resize(usize::from(size), 0);
                 }
             }
             Step::Remove(n) => {
-                if let Ok(dir) = dir_of(name(n)) {
+                if let Ok(dir) = dir_of(name(n)).await {
                     let is_file = matches!(model.get(name(n)), Some(Some(_)));
-                    assert_eq!(volume.remove(dir, last(name(n))).is_ok(), is_file);
+                    assert_eq!(volume.remove(dir, last(name(n))).await.is_ok(), is_file);
                     if is_file {
                         model.remove(name(n));
                         modes.remove(name(n));
@@ -1672,9 +1760,9 @@ async fn run(steps: Vec<Step>, sizes_of: Sizes, reads_all: bool) {
                 }
             }
             Step::MakeDir(n) => {
-                if let Ok(dir) = dir_of(name(n)) {
+                if let Ok(dir) = dir_of(name(n)).await {
                     let fits = has_parent(&model, name(n)) && !model.contains_key(name(n));
-                    let made = volume.mkdir(dir, last(name(n)), set(), ROOT_CALLER);
+                    let made = volume.mkdir(dir, last(name(n)), set(), ROOT_CALLER).await;
                     assert_eq!(made.is_ok(), fits, "{made:?}");
                     if fits {
                         model.insert(name(n).into(), None);
@@ -1683,9 +1771,11 @@ async fn run(steps: Vec<Step>, sizes_of: Sizes, reads_all: bool) {
                 }
             }
             Step::MakeLink(n, to) => {
-                if let Ok(dir) = dir_of(name(n)) {
+                if let Ok(dir) = dir_of(name(n)).await {
                     let fits = has_parent(&model, name(n)) && !model.contains_key(name(n));
-                    let made = volume.symlink(dir, last(name(n)), &to, set(), ROOT_CALLER);
+                    let made = volume
+                        .symlink(dir, last(name(n)), &to, set(), ROOT_CALLER)
+                        .await;
                     assert_eq!(made.is_ok(), fits, "{made:?}");
                     if fits {
                         model.insert(name(n).into(), Some(to));
@@ -1695,7 +1785,7 @@ async fn run(steps: Vec<Step>, sizes_of: Sizes, reads_all: bool) {
             }
             Step::State(n, mode) => {
                 if let Some((_, held)) = modes.get_mut(name(n)) {
-                    let id = path(&volume, name(n)).unwrap();
+                    let id = at(&volume, name(n)).await.unwrap();
                     *held = u32::from(mode);
                     let new = SetAttributes {
                         mode: Some(*held),
@@ -1707,9 +1797,9 @@ async fn run(steps: Vec<Step>, sizes_of: Sizes, reads_all: bool) {
                 }
             }
             Step::RemoveDir(n) => {
-                if let Ok(dir) = dir_of(name(n)) {
+                if let Ok(dir) = dir_of(name(n)).await {
                     let fits = is_empty_dir(&model, name(n));
-                    assert_eq!(volume.rmdir(dir, last(name(n))).is_ok(), fits);
+                    assert_eq!(volume.rmdir(dir, last(name(n))).await.is_ok(), fits);
                     if fits {
                         model.remove(name(n));
                         modes.remove(name(n));
@@ -1718,7 +1808,7 @@ async fn run(steps: Vec<Step>, sizes_of: Sizes, reads_all: bool) {
             }
             Step::Rename(from, to) => {
                 let (from, to) = (name(from), name(to));
-                if let (Ok(from_dir), Ok(to_dir)) = (dir_of(from), dir_of(to)) {
+                if let (Ok(from_dir), Ok(to_dir)) = (dir_of(from).await, dir_of(to).await) {
                     let moved = volume.rename(from_dir, last(from), to_dir, last(to)).await;
                     assert_eq!(
                         moved.is_ok(),
@@ -1729,16 +1819,16 @@ async fn run(steps: Vec<Step>, sizes_of: Sizes, reads_all: bool) {
             }
             Step::Read(n) => {
                 if let Some(Some(held)) = model.get(name(n)) {
-                    let id = path(&volume, name(n)).unwrap();
+                    let id = at(&volume, name(n)).await.unwrap();
                     assert_eq!(&read_all(&volume, id).await, held);
                 }
             }
-            Step::ReadAt(n, at, count) => {
+            Step::ReadAt(n, offset, count) => {
                 if let Some(Some(held)) = model.get(name(n)) {
-                    let id = path(&volume, name(n)).unwrap();
-                    let (from, to) = (usize::from(at), usize::from(at + count));
+                    let id = at(&volume, name(n)).await.unwrap();
+                    let (from, to) = (usize::from(offset), usize::from(offset + count));
                     let want = &held[from.min(held.len())..to.min(held.len())];
-                    let read = volume.read(id, u64::from(at), u32::from(count));
+                    let read = volume.read(id, u64::from(offset), u32::from(count));
                     assert_eq!(read.await.unwrap(), (want.to_vec(), to >= held.len()));
                 }
             }
@@ -1760,28 +1850,37 @@ async fn run(steps: Vec<Step>, sizes_of: Sizes, reads_all: bool) {
                 }
             }
             Step::Refresh => {
-                volume.refresh().await.unwrap();
+                volume.refresh(true).await.unwrap();
             }
+            Step::Forget => volume.forget_all(),
             Step::Restart => {
-                let before = volume.identities();
+                let mut before = Vec::new();
+                for name in model.keys() {
+                    let id = at(&volume, name).await.unwrap();
+                    before.push((name, volume.handle(id)));
+                }
                 drop(volume);
                 volume = f.open_as(settings()).await.0;
-                assert_eq!(
-                    volume.identities(),
-                    before,
-                    "every handle names what it named"
-                );
+                // The deepest first: the server knows nothing of the way to it.
+                for (name, handle) in before.into_iter().rev() {
+                    let id = volume.resolve(&handle).await;
+                    let named = id.map(|id| volume.state.lock().path_of(id).unwrap());
+                    assert_eq!(named.as_ref(), Ok(name), "every handle names what it named");
+                    assert_eq!(volume.handle(id.unwrap()), handle);
+                }
             }
         }
-        if reads_all {
+        if looks == Looks::Bytes {
             assert_eq!(shown(&volume).await, model, "after {step:?}");
             assert_eq!(told(&volume).await, modes, "after {step:?}");
         }
         settled(&volume).await;
         volume.check();
-        let model = model.iter();
-        let model = model.map(|(name, held)| (name.clone(), held.as_ref().map(Vec::len)));
-        assert_eq!(sizes(&volume), model.collect(), "after {step:?}");
+        if looks != Looks::Nothing || matches!(step, Step::Evict) {
+            let model = model.iter();
+            let model = model.map(|(name, held)| (name.clone(), held.as_ref().map(Vec::len)));
+            assert_eq!(sizes(&volume).await, model.collect(), "after {step:?}");
+        }
     }
     // Each failure that is left fails one pass at most.
     for _ in 0..50 {
@@ -1791,7 +1890,7 @@ async fn run(steps: Vec<Step>, sizes_of: Sizes, reads_all: bool) {
     }
     assert_eq!(volume.owed(), 0);
     assert_eq!(volume.conflicts(), 0, "there is no other writer");
-    volume.refresh().await.unwrap();
+    volume.refresh(true).await.unwrap();
     assert_eq!(shown(&volume).await, model, "after the store has it all");
     assert_eq!(told(&volume).await, modes, "after the store has it all");
     drop(volume);
@@ -1812,7 +1911,17 @@ proptest! {
             .enable_all()
             .build()
             .unwrap();
-        runtime.block_on(run(steps, Sizes::default(), true));
+        runtime.block_on(run(steps, Sizes::default(), Looks::Bytes));
+    }
+
+    /// The same where the store lists a key at a time.
+    #[test]
+    fn a_volume_that_knows_little_of_the_store_behaves_as_a_plain_directory(steps in steps()) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(run(steps, SMALL, Looks::Nothing));
     }
 
     /// The same where a file has many parts, of which the cache lacks some.
@@ -1822,6 +1931,6 @@ proptest! {
             .enable_all()
             .build()
             .unwrap();
-        runtime.block_on(run(steps, SMALL, false));
+        runtime.block_on(run(steps, SMALL, Looks::Names));
     }
 }

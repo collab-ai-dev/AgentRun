@@ -52,8 +52,8 @@ async fn stored(volume: &Volume, what: &str) {
     assert_eq!(flushed.owed, 0, "the store took {what}: {flushed:?}");
 }
 
-fn names(volume: &Volume, dir: u64) -> BTreeSet<String> {
-    let (entries, eof) = volume.read_dir(dir, 2, usize::MAX).unwrap();
+async fn names(volume: &Volume, dir: u64) -> BTreeSet<String> {
+    let (entries, eof) = volume.read_dir(dir, 2, usize::MAX).await.unwrap();
     assert!(eof);
     entries.into_iter().map(|entry| entry.name).collect()
 }
@@ -66,8 +66,11 @@ async fn a_real_store_gives_back_what_two_servers_wrote() {
     const LARGE: usize = 20 << 20;
     let dir = tempfile::tempdir().unwrap();
     let one = server(&dir, "one").await;
-    assert!(names(&one, ROOT).is_empty(), "the bucket is not empty");
-    let many = one.mkdir(ROOT, "many", set(), ROOT_CALLER).unwrap();
+    assert!(
+        names(&one, ROOT).await.is_empty(),
+        "the bucket is not empty"
+    );
+    let many = one.mkdir(ROOT, "many", set(), ROOT_CALLER).await.unwrap();
     for at in 0..MANY {
         put(&one, many, &format!("f{at:04}"), at.to_string().as_bytes()).await;
     }
@@ -75,7 +78,7 @@ async fn a_real_store_gives_back_what_two_servers_wrote() {
         .flat_map(|word| word.wrapping_mul(0x9e37_79b9).to_le_bytes())
         .collect();
     put(&one, ROOT, "large.bin", &large).await;
-    one.mkdir(ROOT, "empty", set(), ROOT_CALLER).unwrap();
+    one.mkdir(ROOT, "empty", set(), ROOT_CALLER).await.unwrap();
     // Names that a signature must spell as the store does.
     let odd = ["ä b+c%2F&=.txt", "'(q)*~!$,;:@", "what?#[x]\\", "<&\">"];
     stored(&one, "the files").await;
@@ -84,14 +87,14 @@ async fn a_real_store_gives_back_what_two_servers_wrote() {
         stored(&one, name).await;
     }
     assert_eq!(
-        one.refresh().await.unwrap(),
+        one.refresh(true).await.unwrap(),
         0,
         "its own uploads are no news"
     );
 
     let two = server(&dir, "two").await;
-    assert_eq!(names(&two, path(&two, "many").unwrap()).len(), MANY);
-    assert_eq!(names(&two, ROOT), names(&one, ROOT));
+    assert_eq!(names(&two, path(&two, "many").unwrap()).await.len(), MANY);
+    assert_eq!(names(&two, ROOT).await, names(&one, ROOT).await);
     for at in [0, 999, MANY - 1] {
         let id = path(&two, &format!("many/f{at:04}")).unwrap();
         assert_eq!(read_all(&two, id).await, at.to_string().as_bytes());
@@ -119,12 +122,12 @@ async fn a_real_store_gives_back_what_two_servers_wrote() {
     lean.write(second, 17 << 20, b"changed").await.unwrap();
     stored(&lean, "a write").await;
     assert_eq!(lean.cached_bytes(), 4 << 20, "the store copies the others");
-    one.refresh().await.unwrap();
+    one.refresh(true).await.unwrap();
     assert_eq!(path(&one, "first.bin"), Err(Status::NoEnt));
     let mut want = large.clone();
     want[17 << 20..(17 << 20) + 7].copy_from_slice(b"changed");
     assert!(read_all(&one, path(&one, "second.bin").unwrap()).await == want);
-    one.remove(ROOT, "second.bin").unwrap();
+    one.remove(ROOT, "second.bin").await.unwrap();
 
     // A rename, a cut and a removal, as another server sees them.
     one.rename(ROOT, "large.bin", many, "moved.bin")
@@ -134,10 +137,10 @@ async fn a_real_store_gives_back_what_two_servers_wrote() {
     one.set_attributes(moved, cut_to(5 << 20), None)
         .await
         .unwrap();
-    one.remove(many, "f0000").unwrap();
-    one.rmdir(ROOT, "empty").unwrap();
+    one.remove(many, "f0000").await.unwrap();
+    one.rmdir(ROOT, "empty").await.unwrap();
     stored(&one, "the changes").await;
-    two.refresh().await.unwrap();
+    two.refresh(true).await.unwrap();
     assert_eq!(path(&two, "large.bin"), Err(Status::NoEnt));
     assert_eq!(path(&two, "empty"), Err(Status::NoEnt));
     assert_eq!(path(&two, "many/f0000"), Err(Status::NoEnt));
@@ -154,7 +157,7 @@ async fn a_real_store_gives_back_what_two_servers_wrote() {
     two.write(theirs, 0, b"second").await.unwrap();
     stored(&two, "the changes").await;
     assert_eq!(two.conflicts(), 1, "the store judges a condition");
-    one.refresh().await.unwrap();
+    one.refresh(true).await.unwrap();
     let kept = path(&one, "many/f0001").unwrap();
     assert_eq!(read_all(&one, kept).await, b"first");
     let beside = path(&one, "many/f0001.conflict-two").unwrap();
@@ -163,7 +166,7 @@ async fn a_real_store_gives_back_what_two_servers_wrote() {
     // A removal by a server that never saw the newer version leaves it.
     put(&two, path(&two, "many").unwrap(), "f0002", b"newer").await;
     stored(&two, "the changes").await;
-    one.remove(many, "f0002").unwrap();
+    one.remove(many, "f0002").await.unwrap();
     stored(&one, "the changes").await;
     let after = server(&dir, "after").await;
     let left = path(&after, "many/f0002");
@@ -171,14 +174,18 @@ async fn a_real_store_gives_back_what_two_servers_wrote() {
 
     // The bucket is as it was found.
     let many = path(&after, "many").unwrap();
-    for name in names(&after, many) {
-        after.remove(many, &name).unwrap();
+    for name in names(&after, many).await {
+        after.remove(many, &name).await.unwrap();
     }
-    after.rmdir(ROOT, "many").unwrap();
-    for name in names(&after, ROOT) {
-        after.remove(ROOT, &name).unwrap();
+    after.rmdir(ROOT, "many").await.unwrap();
+    for name in names(&after, ROOT).await {
+        after.remove(ROOT, &name).await.unwrap();
     }
     stored(&after, "the changes").await;
     let last = server(&dir, "last").await;
-    assert!(names(&last, ROOT).is_empty(), "{:?}", names(&last, ROOT));
+    assert!(
+        names(&last, ROOT).await.is_empty(),
+        "{:?}",
+        names(&last, ROOT).await
+    );
 }

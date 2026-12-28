@@ -211,7 +211,8 @@ proptest! {
             prop_assert!(bytes <= MAX_IO as usize + 4_096, "{} bytes", bytes);
         }
         prop_assert!(shared.volume.attributes(ROOT).is_ok());
-        prop_assert!(shared.volume.read_dir(ROOT, 0, usize::MAX).is_ok());
+        let listed = shared.volume.read_dir(ROOT, 0, usize::MAX);
+        prop_assert!(shared.runtime.block_on(listed).is_ok());
     }
 
     #[test]

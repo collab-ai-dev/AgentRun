@@ -765,7 +765,7 @@ async fn refresh(server: Arc<Server>) {
                 listed = tokio::time::Instant::now();
                 let refreshed = tokio::select! {
                     () = server.stop.cancelled() => return,
-                    refreshed = server.volume.refresh() => refreshed,
+                    refreshed = server.volume.refresh(false) => refreshed,
                 };
                 if let Err(error) = refreshed {
                     tracing::warn!(session = %server.manifest.session, error = %error.chain(), "the store's listing failed");

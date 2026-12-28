@@ -347,8 +347,8 @@ The resumed guest sees the volume as it is at the resume: **its data does not ro
 
 ## The mount server
 
-A session's server shows one bucket, or one prefix of it, as a tree. It lists the prefix once at its start, reads the
-parts of a file into its cache as the guest uses them, and writes back.
+A session's server shows one bucket, or one prefix of it, as a tree. It lists a directory and reads the parts of a file
+into its cache as the guest uses them, and writes back.
 
 | Question | Answer |
 |---|---|
@@ -360,11 +360,12 @@ parts of a file into its cache as the guest uses them, and writes back.
 | What does a rename cost? | Nothing while the guest waits: names change, and a file that the cache lacks keeps its bytes under the old key. The write-back then has the store copy a file of more than 16 MiB, in parts of up to 256 MiB, and sends a smaller one itself. In the same way a write into a large file sends the 16 MiB around it, and an append its end. A store that copies no part (`UploadPartCopy`) gets every byte from the node |
 | What if an upload's answer is lost? | Each object's metadata names the upload that stored it (`agentrun-upload`). The server looks at the object before it tries again, and knows its own. A file that was renamed or removed before that look takes the object with it, also after a crash of the daemon |
 | Who else may write the volume? | Anyone. Each upload and each delete names the version it replaces, by the store's entity tag. Where the store holds another version by then, **the store's version stays** and this server's is stored beside it as `<name>.conflict-<session>`; the program that writes on goes on in its own file. This is also the fence for a server that stops late, after a move. A store without conditional writes answers 501 once, and is written without them |
-| When is another writer's change seen? | The prefix is listed again every 30 s while the guest asks the server something, and about a second after its first call where it was idle for longer; an `exclusive` volume is not listed again, since nobody else writes it. A read of what is not cached names the version it wants: where the store has another by then, the cache drops every part of the old one, and the file is the new one, so a read never answers parts of two. A file with writes of the guest's own keeps them, over the other version, and is stored as in the row above. Uploads go on beside a listing |
+| What does a start cost? | At most two requests, which prove the endpoint, the bucket and the credential too: a page of 1,000 keys of everything, and where that is not all, a page of the root's own entries. Each directory is listed at its first use ([the listings](#the-listings)) |
+| When is another writer's change seen? | The directories that the guest asked for since they were listed are listed again every 30 s, and about a second after its first call where it was idle for longer. One that nobody asked for in a minute is listed again before the guest gets its answer. An `exclusive` volume is not listed again, since nobody else writes it. A read of what is not cached names the version it wants: where the store has another by then, the cache drops every part of the old one, and the file is the new one, so a read never answers parts of two. A file with writes of the guest's own keeps them, over the other version, and is stored as in the row above. Uploads go on beside a listing |
 | What does a full cache do? | Files the store has leave it, the longest unused first. Where only files the store lacks are left, or the disk has less than a twentieth free (10 GiB at most), a write waits up to 3 s and is then answered `NFS3ERR_JUKEBOX`, which the guest's kernel sends again: the program waits and does not fail. After 5 minutes of a full disk it fails with `ENOSPC` |
 | What if the store refuses a change? | It is tried again after 5 s doubling to 5 minutes, and holds up no other file. A new start of the session, or its release, brings the credential as the tenant's file holds it then |
 | Which names are refused? | A key over 1,023 bytes. A new name with a control character, as `NFS3ERR_INVAL`: a store lists its keys in XML, which has no spelling for one, so some stores refuse the key and others answer a listing that cannot be read. In a listing, every key that is no path (`a//b`, `a/../b`), which the log counts. A file is at most 10,000 upload parts of 16 MiB: a write past that answers `NFS3ERR_FBIG` |
-| How large may a volume be? | 1,000,000 files and directories, all in the daemon's memory. A larger prefix is refused as `invalid_request`; a create past it answers `ENOSPC` |
+| How large may a volume be? | As large as the store takes. The server keeps 400,000 files and directories in memory and forgets, beyond them, those of the directories asked for the longest ago; what the store is owed and what a call uses stays, up to 1,000,000, where a create answers `ENOSPC`. **One directory** may have 1,000,000 entries of its own: a larger one fails to list (`EIO`), and its files open by name |
 | Where are modes, owners, times and links? | In the metadata of a file's object, under the names that S3 file gateways use ([an object's metadata](#an-objects-metadata)); a directory's are on its marker. The first use of a file reads them, and again after a listing shows that the object was stored anew. A change of them alone sends no byte: the store copies the object onto itself, and the rest of its metadata stays. An object that says nothing is `file_mode` (0666), a directory 0777, and both are root's |
 | What does the store not keep? | Hard links and devices, refused as `EPERM`, what Linux says of a file system without them. An object's content type and its other metadata, once a program writes the file or renames it |
 
@@ -383,6 +384,25 @@ order (`ls -l`, `find`) has up to 64 entries looked at ahead of it, 32 at once. 
 the kind of a directory, of an empty file and of one of more than 4,095 bytes, and a program that wants the kind of
 another one waits for its object. A provider with `keep_attributes = false` reads none and stores none: a change holds
 until the server ends, and symbolic links are refused too.
+
+### The listings
+
+A page has 1,000 keys and names the next one, so the pages of one directory come one after the other.
+
+| Use | What the store is asked |
+|---|---|
+| The first use of a directory | The keys below it. Where one page has them all, everything below it is known; else its own entries alone (`delimiter=/`) |
+| A name in a directory of more than 8 pages | The name: a `HEAD` and a page of what is below it. The sixteenth such name has the directory listed whole, and so does a program that lists it |
+| A walk from directory to directory | After the fourth of one parent, everything below that parent, page by page, at most 4 pages ahead for each directory the walk took. Directories of more than 8,000 keys are left to their own first use |
+| A rename of a directory | Everything below it. One of more than 1,000,000 entries answers `EXDEV`, and `mv` copies it |
+| Again | Of the directories that are due, the listings with the fewest pages: one of a whole tree in place of many of its directories |
+
+A call waits up to 20 s for a first listing, then the guest's kernel asks again. For one that replaces an older listing it
+waits 2 s: where the store is slower or away, the older one serves on, and the store is left alone for 10 s. What the
+guest changed while a listing was on its way is newer than the listing.
+
+A directory that was not listed yet shows one link (`st_nlink` 1), which tells `find` that the number says nothing. Its
+first listing changes its `ctime`, so the guest's kernel drops what it cached of it from an earlier server.
 
 ### The daemon
 
@@ -414,7 +434,7 @@ Meanwhile the guest's kernel sends its calls again, as a `hard` mount does: a pr
 | What the guest holds | After the restart |
 |---|---|
 | The way to its server | The same port, which the session's manifest names. Where another process took it meanwhile, the server listens elsewhere, and the node has the networks of the session's running guests forward there |
-| Open files and directories | The same handles. A file's number comes from its name when the store listed it, or was drawn when a client made the file; `nodes.log` beside the journal keeps every number that a guest may hold and its name does not tell. A listing is in the order of these numbers, so one that was read halfway goes on |
+| Open files and directories | The same handles. A file's number comes from its name when the store listed it, or was drawn when a client made the file. A handle also names the directory in which the file got its number, and `nodes.log` beside the journal keeps where each directory is that a guest has a handle of, and each file that was made or moved. So the server lists the directories on the way to the file and no others. A listing is in the order of these numbers, so one that was read halfway goes on. In a directory of more than 1,000,000 entries the old handles of its files are stale |
 | Writes that were answered | All of them, as after any crash of the daemon |
 | Files it removed while they were open | Gone: a call on one answers `ESTALE` |
 | A `REMOVE` or `RENAME` sent, not yet answered | Sent again. If the daemon had done it, the answer is `ENOENT`: the answers that were given are not kept |

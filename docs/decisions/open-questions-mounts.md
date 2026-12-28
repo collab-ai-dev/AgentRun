@@ -165,3 +165,29 @@ A listing of the store has no metadata, and to look at each file of a directory 
 taken**: `READDIRPLUS` leaves the attributes and the handle out of such an entry, which the protocol allows, and the client asks for
 those a program wants. Where the kind is sure all the same, the entry has attributes without a handle: the Linux client takes the kind
 of them and nothing else, so a program that walks a tree needs no look at a large file or a directory.
+
+### Which request finds what is in a directory
+
+A listing with a delimiter shows a directory's own entries, and one without it everything below. **Reading taken**: the first use of a
+directory asks for everything below it, and only where a page does not have it all for its own entries. A small tree then costs one
+request in place of one for each directory, a large one a request more. A mount does the same for its root, so it is ready after two
+requests at most.
+
+### How long a listing holds
+
+To list each open directory again on a clock costs the store most where the guest does least. **Reading taken**: only the directories
+that the guest asked for since their last listing are listed again on the clock, and another one before its next use, once it is a
+minute old. A store that is slow or away does not stop a program that reads names the server had: the older listing serves.
+
+### What a handle needs to outlive the server
+
+A handle was a number that came from a file's path, which the next server found again since it listed everything. **Reading taken**: a
+handle names the directory of the file too, and the log beside the journal says where each directory is of which a client has a
+handle. A line for every file would find it with less listing, and a walk through a large volume would write one for each. A client that
+holds a handle in a directory too large to list gets `ESTALE`, and looks the path up again.
+
+### What a server forgets
+
+One process has the nodes of every volume of the host. **Reading taken**: above 400,000 nodes a volume forgets the directories asked for
+the longest ago, since the store and a handle bring them back. A file with bytes in the cache goes only where names alone are not
+enough. To refuse a large volume at its start, as before, was simpler, and kept the volumes out that need a live mount most.

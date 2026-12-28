@@ -81,7 +81,8 @@ pub struct FakeS3 {
     pub received: Arc<AtomicU64>,
     pub sent: Arc<AtomicU64>,
     rules: Arc<Mutex<Vec<Rule>>>,
-    /// `<method> <key>` of each request that was done, in order; the method of a copy is `COPY`.
+    /// `<method> <key>` of each request that was done, in order; the method of a copy is `COPY`,
+    /// and that of a listing `LIST`, of a prefix or, with a `*`, of one directory.
     log: Arc<Mutex<Vec<String>>>,
 }
 
@@ -316,7 +317,14 @@ impl FakeS3 {
         let key = rest.strip_prefix('/').unwrap_or(rest).to_owned();
         let copies = headers.contains_key("x-amz-copy-source");
         let done = if copies { "COPY" } else { method };
-        self.log.lock().push(format!("{done} {key}"));
+        let listed = query
+            .get("prefix")
+            .filter(|_| method == "GET" && key.is_empty());
+        self.log.lock().push(match listed {
+            Some(prefix) if query.contains_key("delimiter") => format!("LIST {prefix}*"),
+            Some(prefix) => format!("LIST {prefix}"),
+            None => format!("{done} {key}"),
+        });
         if matches!(method, "PUT" | "POST" | "GET")
             && !query.contains_key("partNumber")
             && let Some(refusal) = self.refusal(method, &key, headers)
@@ -330,12 +338,32 @@ impl FakeS3 {
                 let page = self.page.load(Ordering::SeqCst);
                 let mut xml = String::from("<ListBucketResult>");
                 let objects = self.objects.lock();
-                let mut left = objects
-                    .iter()
-                    .filter(|(k, _)| k.starts_with(&prefix) && k.as_str() > after.as_str());
+                // A key with a further delimiter is told of by its directory, once for each.
+                let directory = |k: &str| {
+                    let end = k[prefix.len()..].find(query.get("delimiter")?)?;
+                    Some(k[..prefix.len() + end + 1].to_owned())
+                };
+                let mut names: Vec<(String, Option<&Object>)> = Vec::new();
+                for (k, object) in objects.iter().filter(|(k, _)| k.starts_with(&prefix)) {
+                    let entry = match directory(k) {
+                        Some(directory) => (directory, None),
+                        None => (k.clone(), Some(object)),
+                    };
+                    if names.last().is_none_or(|(last, _)| *last != entry.0) {
+                        names.push(entry);
+                    }
+                }
+                let mut left = names.iter().filter(|(k, _)| *k > after);
                 let mut last = "";
                 for (k, object) in left.by_ref().take(page) {
                     last = k;
+                    let Some(object) = object else {
+                        xml.push_str(&format!(
+                            "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>",
+                            escape(k)
+                        ));
+                        continue;
+                    };
                     xml.push_str(&format!(
                         "<Contents><Key>{}</Key><Size>{}</Size><ETag>{}</ETag><LastModified>{}</LastModified></Contents>",
                         escape(k),

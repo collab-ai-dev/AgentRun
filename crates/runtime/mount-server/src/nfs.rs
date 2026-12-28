@@ -22,8 +22,8 @@ use crate::rpc::{
 };
 use crate::store::MAX_FILE_BYTES;
 use crate::volume::{
-    Attributes, Caller, CreateHow, Kind, MAX_NAME, SetAttributes, SetTime, Status, Time, Told,
-    Volume,
+    Attributes, Caller, CreateHow, HANDLE_BYTES, Kind, MAX_NAME, SetAttributes, SetTime, Status,
+    Time, Told, Volume,
 };
 
 /// The MOUNT program.
@@ -47,7 +47,7 @@ const FILE_SYNC: u32 = 2;
 const SHORTEST_ENTRY: usize = 28;
 
 /// The bytes of an entry's attributes and handle in a listing that carries them.
-const PLUS_BYTES: usize = 4 + 84 + 4 + 4 + 16;
+const PLUS_BYTES: usize = 4 + 84 + 4 + 4 + HANDLE_BYTES;
 
 /// A connection's places for calls whose data is in memory: a `WRITE` while it is at work, and
 /// the reply of a `READ` until it is sent. A `READ` that waits for the store holds none yet.
@@ -332,7 +332,7 @@ async fn nfs(
         return Err(Accept::ProcedureUnavailable);
     }
     let handle = a.handle()?;
-    let node = volume.node_of(handle);
+    let node = volume.resolve(handle).await;
     let mut out = XdrOut::answer();
     match procedure {
         // GETATTR
@@ -385,6 +385,7 @@ async fn nfs(
             };
             match found {
                 Ok(id) => {
+                    volume.hand([id]);
                     out.u32(0).opaque(&volume.handle(id));
                     post_op(&mut out, volume, Some(id));
                     post_op(&mut out, volume, Some(dir));
@@ -501,7 +502,7 @@ async fn nfs(
             let made = match (name, how) {
                 (Err(status), _) => Err(status),
                 (Ok(name), Some(how)) => volume.create(dir, name, how, caller).await,
-                (Ok(name), None) => volume.mkdir(dir, name, set, caller),
+                (Ok(name), None) => volume.mkdir(dir, name, set, caller).await,
             };
             match made {
                 Ok(id) => {
@@ -520,7 +521,7 @@ async fn nfs(
             let target = a.0.opaque(MAX_IO as usize);
             let target = target.ok_or(Accept::GarbageArguments)?;
             let made = match (node, name) {
-                (Ok(dir), Ok(name)) => volume.symlink(dir, name, target, set, caller),
+                (Ok(dir), Ok(name)) => volume.symlink(dir, name, target, set, caller).await,
                 (Err(status), _) | (_, Err(status)) => Err(status),
             };
             match (made, node) {
@@ -547,13 +548,11 @@ async fn nfs(
                 Ok(id) => id,
                 Err(status) => return Ok(failed(status, |o| unchanged(o, volume, None))),
             };
-            let removed = name.and_then(|name| {
-                if procedure == 12 {
-                    volume.remove(dir, name)
-                } else {
-                    volume.rmdir(dir, name)
-                }
-            });
+            let removed = match name {
+                Ok(name) if procedure == 12 => volume.remove(dir, name).await,
+                Ok(name) => volume.rmdir(dir, name).await,
+                Err(status) => Err(status),
+            };
             match removed {
                 Ok(()) => {
                     out.u32(0);
@@ -567,7 +566,7 @@ async fn nfs(
             let from = a.name()?;
             let to_handle = a.handle()?;
             let to = a.name()?;
-            let to_dir = volume.node_of(to_handle);
+            let to_dir = volume.resolve(to_handle).await;
             let (from_dir, to_dir) = match (node, to_dir) {
                 (Ok(f), Ok(t)) => (f, t),
                 (Err(status), _) | (_, Err(status)) => {
@@ -616,7 +615,7 @@ async fn nfs(
             let page = max.min(MAX_IO) as usize;
             let beside = if procedure == 17 { PLUS_BYTES } else { 0 };
             let most = page / (SHORTEST_ENTRY + beside) + 1;
-            let (entries, eof) = match volume.read_dir(dir, cookie, most) {
+            let (entries, eof) = match volume.read_dir(dir, cookie, most).await {
                 Ok(listed) => listed,
                 Err(status) => return Ok(failed(status, |o| post_op(o, volume, Some(dir)))),
             };
@@ -627,6 +626,10 @@ async fn nfs(
             let mut used = 0usize;
             let mut complete = eof;
             let mut any = false;
+            if procedure == 17 {
+                let known = entries.iter().filter(|entry| entry.told == Told::All);
+                volume.hand(known.map(|entry| entry.id));
+            }
             for entry in entries {
                 let size = 4 + 8 + 4 + entry.name.len().div_ceil(4) * 4 + 8 + beside;
                 if used + size > budget {

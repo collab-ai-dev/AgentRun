@@ -22,8 +22,8 @@ use std::time::{Duration, SystemTime};
 
 use agentrun_origin::{
     Addressing, ClientSettings, CopyOutcome, CopySource, Credentials, CredentialsConfig,
-    CredentialsProvider, OriginClient, OriginConfig, OriginError, RETRY_DELAYS, ReadBounds,
-    S3Config, S3Origin, WriteCondition, WriteOutcome, is_bucket_name,
+    CredentialsProvider, ListFrom, OriginClient, OriginConfig, OriginError, RETRY_DELAYS,
+    ReadBounds, S3Config, S3Origin, WriteCondition, WriteOutcome, is_bucket_name,
 };
 use bytes::Bytes;
 use snafu::ResultExt;
@@ -122,6 +122,17 @@ pub struct StoredObject {
     /// The object's tag, where the store names one: another version has another.
     pub etag: Option<Tag>,
     pub modified: Option<SystemTime>,
+}
+
+/// One page of a listing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Page {
+    pub objects: Vec<StoredObject>,
+    /// The directories, each ending in `/`, that stand for the keys below them where the listing
+    /// is of one directory's own entries.
+    pub directories: Vec<String>,
+    /// The next page, where there is one.
+    pub next: Option<String>,
 }
 
 /// What an upload replaces.
@@ -289,34 +300,27 @@ impl Store {
         self.prefix_bytes + key.len() <= MAX_KEY_BYTES
     }
 
-    /// Every object of the prefix, in key order; a prefix of more than `most` is refused.
-    pub async fn list(&self, most: usize) -> Result<Vec<StoredObject>> {
-        let mut objects = Vec::new();
-        let mut token: Option<String> = None;
-        loop {
-            let page = self
-                .origin
-                .list("", token.as_deref().map(agentrun_origin::ListFrom::Page))
-                .await
-                .context(StoreSnafu { what: "a listing" })?;
-            objects.extend(page.objects.into_iter().map(|object| StoredObject {
-                key: object.key,
-                size: object.size,
-                etag: object.etag.map(quoted),
-                modified: object.last_modified,
-            }));
-            if objects.len() > most {
-                return InvalidSnafu {
-                    what: "a live mount's volume",
-                    reason: format!("it holds more than {most} objects"),
-                }
-                .fail();
-            }
-            match page.next {
-                Some(next) => token = Some(next),
-                None => return Ok(objects),
-            }
-        }
+    /// The page `from` of the keys that begin with `directory`, which is empty or ends in `/`: of
+    /// `its_own` entries alone, or of everything below it.
+    pub async fn page(&self, directory: &str, its_own: bool, from: Option<&str>) -> Result<Page> {
+        let from = from.map(ListFrom::Page);
+        let page = if its_own {
+            self.origin.list_directory(directory, from).await
+        } else {
+            self.origin.list(directory, from).await
+        };
+        let page = page.context(StoreSnafu { what: "a listing" })?;
+        let objects = page.objects.into_iter().map(|object| StoredObject {
+            key: object.key,
+            size: object.size,
+            etag: object.etag.map(quoted),
+            modified: object.last_modified,
+        });
+        Ok(Page {
+            objects: objects.collect(),
+            directories: page.directories,
+            next: page.next,
+        })
     }
 
     /// What the store holds under `key`, with its metadata.

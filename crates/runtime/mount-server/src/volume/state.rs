@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 use ahash::{AHashMap, AHashSet};
 
 use super::cached::{Base, Cached, Grid, Part};
+use super::listing::{Coming, Listing};
 use super::look::{Looked, Walk};
 use super::{Attributes, DIR_MODE, Kind, LINK_MODE, MAX_LINK, MAX_NAME, ROOT, Time};
 use crate::journal::{Entries, Entry, From as FromObject};
-use crate::nodes::{Kept, Nodes, Own, Place, id_of};
+use crate::nodes::{Kept, Nodes, Own, Place, id_of, usual_home};
 use crate::stated::Stated;
 use crate::store::{Replaces, StoredObject, Tag};
 
@@ -124,6 +125,10 @@ pub(super) struct Node {
     /// keeps its place in the listing, under any name and after a restart of the server.
     pub(super) listed: BTreeSet<u64>,
     subdirectories: u32,
+    /// What this server knows of a directory's entries.
+    pub(super) list: Option<Box<Listing>>,
+    /// The directory whose listing gave the node its ID, 0 where none did: its handle says it.
+    pub(super) home: u64,
     /// The log of the nodes has a line for the node at its place.
     logged: bool,
     pub(super) size: u64,
@@ -183,6 +188,8 @@ impl Node {
             children: BTreeMap::new(),
             listed: BTreeSet::new(),
             subdirectories: 0,
+            list: (kind == Kind::Dir).then(Box::default),
+            home: 0,
             logged: false,
             size: 0,
             mode,
@@ -233,6 +240,11 @@ impl Node {
 
     pub(super) fn is_dir(&self) -> bool {
         self.kind == Kind::Dir
+    }
+
+    /// Whether it is a directory of which this server knows every entry.
+    pub(super) fn is_listed(&self) -> bool {
+        self.list.as_ref().is_some_and(|list| list.at.is_some())
     }
 
     // ---- what the metadata of the store's objects say
@@ -355,8 +367,9 @@ impl Node {
             kind: self.kind,
             mode: self.mode,
             nlink: match self.kind {
-                Kind::File | Kind::Link => 1,
-                Kind::Dir => 2 + self.subdirectories,
+                Kind::Dir if self.is_listed() => 2 + self.subdirectories,
+                // One that says how many directories it has not is asked for its entries.
+                Kind::File | Kind::Link | Kind::Dir => 1,
             },
             uid: self.uid,
             gid: self.gid,
@@ -427,13 +440,25 @@ pub(super) struct State {
     /// directory one after the other.
     pub(super) looks: AHashMap<u64, Looked>,
     pub(super) walks: AHashMap<u64, Walk>,
+    /// The listings of directories on their way that calls wait for.
+    pub(super) listings: AHashMap<u64, Coming>,
+    /// Every listing on its way, by its turn, and the keys that changed since, each with the last
+    /// turn before its change: what the store says of them may be older than what this server
+    /// knows.
+    pub(super) turn: u64,
+    pub(super) running: BTreeSet<u64>,
+    pub(super) touched: BTreeMap<String, u64>,
+    /// Until when the store is not asked again for what this server knows, after it failed.
+    pub(super) away: Option<Instant>,
+    /// How many nodes there may be before some are forgotten.
+    pub(super) forget_at: usize,
     /// What the IDs of the nodes that clients make are taken from.
     seed: u64,
     made: u64,
-    /// What an earlier server of the session kept of its nodes, while the volume opens, and the
-    /// IDs in it: each belongs to its node, whether that one is found yet or not.
-    kept: Nodes,
-    reserved: AHashSet<u64>,
+    /// The lines of nodes that are not in memory, and their places by the ID: an earlier server of
+    /// the session knew them, or this one forgot them. Each ID belongs to its node.
+    pub(super) kept: Nodes,
+    pub(super) absent: AHashMap<u64, Place>,
     grid: Grid,
     next_blob: u64,
     tick: u64,
@@ -455,9 +480,6 @@ pub(super) struct State {
     unlogged: BTreeSet<u64>,
     left: Vec<Place>,
     pub(super) logged: usize,
-    /// While the store is listed, the keys whose entry changed since the listing began: what it
-    /// says of them may be older than what this server knows.
-    pub(super) touched: Option<BTreeSet<String>>,
     /// The cache files no node names, which the journal may still name.
     pub(super) unlinked: Vec<u64>,
     /// How many files gave way to another writer's version of them.
@@ -465,8 +487,8 @@ pub(super) struct State {
 }
 
 impl State {
-    /// An empty namespace: the root alone. What is then found of it gets back what `kept` says,
-    /// until [`State::opened`]. It `keeps` a mode, an owner and times with the file's object.
+    /// An empty namespace: the root alone. What is then found of it gets back what `kept` says.
+    /// It `keeps` a mode, an owner and times with the file's object.
     pub(super) fn new(
         file_mode: u32,
         (keeps, has_root): (bool, bool),
@@ -480,7 +502,11 @@ impl State {
             has_root,
             grid,
             seed,
-            reserved: kept.values().map(|kept| kept.id).collect(),
+            absent: kept
+                .iter()
+                .map(|(at, kept)| (kept.id, at.clone()))
+                .collect(),
+            logged: kept.len(),
             kept,
             ..State::default()
         };
@@ -490,19 +516,6 @@ impl State {
         // No entry has an empty name: the place in itself is the root's own.
         state.take_kept(ROOT, &(ROOT, String::new()));
         state
-    }
-
-    /// Every node that an earlier server knew is found by now, or it is gone and its line with it.
-    pub(super) fn opened(&mut self) {
-        self.reserved = AHashSet::new();
-        for (place, _) in std::mem::take(&mut self.kept) {
-            let dir = self.nodes.get(&place.0);
-            let id = dir.and_then(|dir| dir.children.get(&place.1));
-            let node = id.and_then(|id| self.nodes.get(id));
-            if !place.1.is_empty() && node.is_none_or(|node| !node.logged) {
-                self.left.push(place);
-            }
-        }
     }
 
     /// The time of a change: later than every earlier change's, so a client that compares two
@@ -523,13 +536,13 @@ impl State {
     /// earlier server gave it, so a client that holds its handle finds it.
     pub(super) fn insert(&mut self, parent: u64, name: &str, kind: Kind, at: Time) -> u64 {
         let place = (parent, name.to_owned());
-        let kept = self.kept.get(&place).copied();
-        let kept = kept
+        let line = self.kept.get(&place).copied();
+        let kept = line
             .filter(|kept| kept.dir == (kind == Kind::Dir) && !self.nodes.contains_key(&kept.id));
         let usual = id_of(parent, name);
         let id = match kept {
             Some(kept) => kept.id,
-            None if self.nodes.contains_key(&usual) || self.reserved.contains(&usual) => {
+            None if self.nodes.contains_key(&usual) || self.absent.contains_key(&usual) => {
                 self.new_id()
             }
             None => usual,
@@ -537,8 +550,17 @@ impl State {
         self.add(id, parent, name, kind, at);
         if kept.is_some() {
             self.take_kept(id, &place);
-        } else if id != usual {
+            return id;
+        }
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.home = usual_home(id, &place);
+        }
+        if id != usual {
             self.unlogged.insert(id);
+        }
+        if line.is_some() {
+            // Another node had the place.
+            self.leave_kept(place);
         }
         id
     }
@@ -556,9 +578,18 @@ impl State {
         loop {
             self.made += 1;
             let id = id_of(self.seed, &self.made.to_string());
-            if !self.nodes.contains_key(&id) && !self.reserved.contains(&id) {
+            if !self.nodes.contains_key(&id) && !self.absent.contains_key(&id) {
                 return id;
             }
+        }
+    }
+
+    /// What the listing of an object says of its node's mode, owner and times.
+    fn unread(&self) -> Said {
+        if self.keeps {
+            Said::Unread
+        } else {
+            Said::Known
         }
     }
 
@@ -572,16 +603,88 @@ impl State {
         self.place(id, parent, name);
     }
 
-    /// Gives node `id` back what an earlier server kept of the node at `place`.
+    /// Gives node `id` back what the log of the nodes says of the node at `place`.
     fn take_kept(&mut self, id: u64, place: &Place) {
-        if let Some(kept) = self.kept.get(place)
-            && let Some(node) = self.nodes.get_mut(&id)
-        {
-            if let Some(own) = kept.own {
-                (node.mode, node.uid, node.gid) = (own.mode, own.uid, own.gid);
+        if let Some(kept) = self.kept.remove(place) {
+            self.absent.remove(&kept.id);
+            if let Some(node) = self.nodes.get_mut(&id) {
+                if let Some(own) = kept.own {
+                    (node.mode, node.uid, node.gid) = (own.mode, own.uid, own.gid);
+                }
+                node.home = kept.home(place);
+                node.logged = true;
+                if let Some(list) = &mut node.list {
+                    list.handed = true;
+                }
             }
-            node.logged = true;
-            self.logged += 1;
+        }
+    }
+
+    /// Drops the line of the node at `place`, which is not in memory and is gone.
+    fn leave_kept(&mut self, place: Place) {
+        if let Some(kept) = self.kept.remove(&place) {
+            self.absent.remove(&kept.id);
+            self.logged -= 1;
+            self.left.push(place);
+        }
+    }
+
+    /// Drops the lines of what was in directory `dir` and is not in memory: it is gone. Those of
+    /// what was below go with them.
+    pub(super) fn leave_absent(&mut self, dir: u64) {
+        let mut dirs = vec![dir];
+        while let Some(dir) = dirs.pop() {
+            let from = (dir, String::new());
+            let lines = self.kept.range(from..).take_while(|(at, _)| at.0 == dir);
+            let lines: Vec<_> = lines.map(|(at, kept)| (at.clone(), *kept)).collect();
+            for (place, kept) in lines {
+                self.leave_kept(place);
+                if kept.dir && !self.nodes.contains_key(&kept.id) {
+                    dirs.push(kept.id);
+                }
+            }
+        }
+    }
+
+    /// Takes node `id`, which nothing here needs, out of memory. Its directory is not listed any
+    /// more: it is found again as it was.
+    pub(super) fn forget_node(&mut self, id: u64) {
+        let Some(node) = self.nodes.get(&id) else {
+            return;
+        };
+        let place = (node.parent, node.name.clone());
+        let kept = self.kept_of(id, node).filter(|_| node.logged);
+        let is_logged = node.logged;
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.logged = false;
+        }
+        self.displace(id);
+        self.nodes.remove(&id);
+        self.walks.remove(&id);
+        match kept {
+            Some(kept) => {
+                self.kept.insert(place.clone(), kept);
+                self.absent.insert(id, place);
+            }
+            None if is_logged => {
+                self.logged -= 1;
+                self.left.push(place);
+            }
+            None => {}
+        }
+    }
+
+    /// Whether a line of node `id` is still to be written.
+    pub(super) fn is_unlogged(&self, id: u64) -> bool {
+        self.unlogged.contains(&id)
+    }
+
+    /// Clients know directory `id` by its handle from now on.
+    pub(super) fn hand(&mut self, id: u64) {
+        let list = self.nodes.get_mut(&id).and_then(|dir| dir.list.as_mut());
+        if let Some(list) = list.filter(|list| !list.handed && id != ROOT) {
+            list.handed = true;
+            self.unlogged.insert(id);
         }
     }
 
@@ -593,6 +696,8 @@ impl State {
 
     fn place(&mut self, id: u64, parent: u64, name: &str) {
         let is_dir = self.nodes.get(&id).is_some_and(|n| n.kind == Kind::Dir);
+        let (below, unlisted) = self.counts(id);
+        self.count(parent, below, unlisted);
         if let Some(dir) = self.nodes.get_mut(&parent) {
             dir.children.insert(name.to_owned(), id);
             dir.listed.insert(id);
@@ -609,17 +714,62 @@ impl State {
         let Some(node) = self.nodes.get_mut(&id) else {
             return;
         };
-        let place = (node.parent, node.name.clone());
-        let is_dir = node.kind == Kind::Dir;
         if std::mem::take(&mut node.logged) {
             self.logged -= 1;
-            self.left.push(place.clone());
+            self.left.push((node.parent, node.name.clone()));
         }
-        if let Some(dir) = self.nodes.get_mut(&place.0)
+        self.displace(id);
+    }
+
+    fn displace(&mut self, id: u64) {
+        let Some(node) = self.nodes.get(&id) else {
+            return;
+        };
+        let (parent, name, is_dir) = (node.parent, node.name.clone(), node.is_dir());
+        if let Some(dir) = self.nodes.get_mut(&parent)
             && dir.listed.remove(&id)
         {
-            dir.children.remove(&place.1);
+            dir.children.remove(&name);
             dir.subdirectories -= u32::from(is_dir);
+            let (below, unlisted) = self.counts(id);
+            self.count(parent, -below, -unlisted);
+        }
+    }
+
+    // ---- which directories are listed
+
+    /// How many nodes are at and below node `id`, and how many directories of them are not
+    /// listed.
+    fn counts(&self, id: u64) -> (i32, i32) {
+        let list = self.nodes.get(&id).and_then(|node| node.list.as_ref());
+        let (below, unlisted) = list.map_or((0, 0), |list| (list.below, list.unlisted));
+        (below.saturating_add(1), unlisted)
+    }
+
+    /// Adds to what directory `dir`, and each one that it is in, count below them.
+    fn count(&mut self, mut dir: u64, below: i32, unlisted: i32) {
+        while let Some(node) = self.nodes.get_mut(&dir) {
+            if let Some(list) = &mut node.list {
+                list.below += below;
+                list.unlisted += unlisted;
+            }
+            if dir == ROOT {
+                return;
+            }
+            dir = node.parent;
+        }
+    }
+
+    /// Records that this server knows every entry of directory `id` as the store had them at that
+    /// time and in that turn, or that it does not.
+    pub(super) fn set_listed(&mut self, id: u64, at: Option<(Instant, u64)>) {
+        let list = self.nodes.get_mut(&id).and_then(|dir| dir.list.as_mut());
+        let Some(list) = list else { return };
+        let was = list.at.is_some();
+        list.at = at.map(|(at, _)| at);
+        list.turn = at.map_or(0, |(_, turn)| turn);
+        if was != at.is_some() {
+            self.count(id, 0, if was { 1 } else { -1 });
         }
     }
 
@@ -636,6 +786,9 @@ impl State {
                 if node.logged {
                     self.logged -= 1;
                     self.left.push((node.parent, node.name));
+                }
+                if node.list.is_some() {
+                    self.leave_absent(id);
                 }
             }
         }
@@ -666,8 +819,12 @@ impl State {
         };
         let is_usual = (own.mode, own.uid, own.gid) == (mode, 0, 0);
         let own = (!self.has_object(id) && !is_usual).then_some(own);
-        let is_named = id == ROOT || id == id_of(node.parent, &node.name);
-        (own.is_some() || !is_named).then_some(Kept { id, dir, own })
+        let place = (node.parent, node.name.clone());
+        let is_named = id == ROOT || id == id_of(place.0, &place.1);
+        let is_handed = node.list.as_ref().is_some_and(|list| list.handed);
+        let home = Some(node.home).filter(|home| *home != usual_home(id, &place));
+        let kept = Kept { id, dir, home, own };
+        (own.is_some() || !is_named || is_handed).then_some(kept)
     }
 
     /// Whether the log of the nodes has all it is to say.
@@ -709,6 +866,7 @@ impl State {
                 let kept = self.kept_of(*id, node)?;
                 Some(((node.parent, node.name.clone()), kept))
             })
+            .chain(self.kept.iter().map(|(at, kept)| (at.clone(), *kept)))
             .collect()
     }
 
@@ -720,10 +878,21 @@ impl State {
             at_id = match existing {
                 Some(id) if self.nodes.get(&id)?.kind == Kind::Dir => id,
                 Some(_) => return None,
-                None => self.insert(at_id, segment, Kind::Dir, at),
+                None => self.insert_dir(at_id, segment, at),
             };
         }
         Some(at_id)
+    }
+
+    /// Adds directory `name` of `parent`, which the store tells of by a key below it: whether it
+    /// has a marker is not known.
+    pub(super) fn insert_dir(&mut self, parent: u64, name: &str, at: Time) -> u64 {
+        let id = self.insert(parent, name, Kind::Dir, at);
+        let said = self.unread();
+        if let Some(dir) = self.nodes.get_mut(&id) {
+            dir.said = said;
+        }
+        id
     }
 
     /// Adds what a listing names. A key that a name of the tree cannot carry, or that has a file
@@ -734,11 +903,7 @@ impl State {
             return false;
         }
         let at = object.modified.map_or_else(Time::now, Time::of);
-        let said = if self.keeps {
-            Said::Unread
-        } else {
-            Said::Known
-        };
+        let said = self.unread();
         if is_root || object.key.ends_with('/') {
             let Some(dir) = self.make_dirs(&object.key, at) else {
                 return false;
@@ -933,8 +1098,7 @@ impl State {
     /// After a directory lost its last entry: one the store implied by its keys alone gets a
     /// marker, so it stays.
     pub(super) fn keep_if_emptied(&mut self, dir: u64) {
-        let emptied =
-            |node: &Node| node.kind == Kind::Dir && node.children.is_empty() && !node.stored;
+        let emptied = |node: &Node| node.is_listed() && node.children.is_empty() && !node.stored;
         if dir != ROOT && self.nodes.get(&dir).is_some_and(emptied) {
             self.mark(dir);
         }
@@ -964,7 +1128,7 @@ impl State {
     /// owed. Answers the directory it was in.
     pub(super) fn remove_if_gone(&mut self, id: u64) -> Option<u64> {
         let node = self.nodes.get(&id).filter(|_| id != ROOT)?;
-        if node.kind != Kind::Dir || !node.children.is_empty() || node.stored {
+        if !node.is_listed() || !node.children.is_empty() || node.stored {
             return None;
         }
         let parent = node.parent;

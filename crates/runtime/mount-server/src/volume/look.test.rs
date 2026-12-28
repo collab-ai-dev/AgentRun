@@ -48,11 +48,14 @@ async fn another_node_shows_the_modes_the_owners_the_times_and_the_links() {
     f.s3.put("team/implied/file", b"x");
     let volume = f.open().await;
     let script = make(&volume, "script", b"#!/bin/sh").await;
-    let dir = volume.mkdir(ROOT, "dir", mode(0o755), CALLER).unwrap();
+    let dir = volume
+        .mkdir(ROOT, "dir", mode(0o755), CALLER)
+        .await
+        .unwrap();
     let below = volume.create(dir, "below", CreateHow::Unchecked(mode(0o644)), CALLER);
     below.await.unwrap();
     let target = b"../a \xff target";
-    let link = volume.symlink(dir, "link", target, mode(0), CALLER);
+    let link = volume.symlink(dir, "link", target, mode(0), CALLER).await;
     link.unwrap();
     stored(&volume).await;
     let dated = SetAttributes {
@@ -149,7 +152,7 @@ async fn a_change_of_the_mode_sends_no_byte_and_leaves_what_others_said() {
         ("0100400", "5ns")
     );
     // The cache still has the file, and the store's next listing says nothing new.
-    assert_eq!(volume.refresh().await.unwrap(), 0);
+    assert_eq!(volume.refresh(true).await.unwrap(), 0);
     assert_eq!(read_all(&volume, id).await, bytes);
     assert_eq!(f.s3.sent.load(Ordering::SeqCst), 0);
     // Nothing changes, so nothing is owed.
@@ -208,7 +211,7 @@ async fn a_first_use_costs_one_request() {
     f.s3.put("team/implied/file", b"x");
     let volume = f.open_as(f.settings("cache")).await.0;
     f.s3.take_log();
-    volume.read_dir(ROOT, 0, 100).unwrap();
+    volume.read_dir(ROOT, 0, 100).await.unwrap();
     assert!(f.s3.take_log().is_empty(), "a listing asks nothing");
     for (name, want) in [
         ("small", Some("GET team/small")),
@@ -244,7 +247,7 @@ async fn a_client_that_goes_through_a_directory_waits_for_few_looks() {
         f.s3.put(&format!("team/{file}"), b"");
     }
     let volume = f.open().await;
-    let (entries, _) = volume.read_dir(ROOT, 2, FILES).unwrap();
+    let (entries, _) = volume.read_dir(ROOT, 2, FILES).await.unwrap();
     f.s3.take_log();
     f.s3.first_byte_ms.store(5, Ordering::SeqCst);
     let began = std::time::Instant::now();
@@ -265,7 +268,7 @@ async fn a_client_that_looks_here_and_there_has_nothing_looked_at_ahead() {
         f.s3.put(&format!("team/{file:02}"), b"");
     }
     let volume = f.open().await;
-    let (entries, _) = volume.read_dir(ROOT, 2, 100).unwrap();
+    let (entries, _) = volume.read_dir(ROOT, 2, 100).await.unwrap();
     f.s3.take_log();
     for at in [50, 10, 70, 20, 90, 40] {
         volume.asked(entries[at].id).await.unwrap();
@@ -282,8 +285,8 @@ async fn a_listing_says_what_it_knows() {
     let volume = f.open().await;
     volume.asked(path(&volume, "small").unwrap()).await.unwrap();
     f.s3.put("team/other", b"x");
-    volume.refresh().await.unwrap();
-    let (entries, _) = volume.read_dir(ROOT, 2, 100).unwrap();
+    volume.refresh(true).await.unwrap();
+    let (entries, _) = volume.read_dir(ROOT, 2, 100).await.unwrap();
     let told = |name: &str| {
         let mut entries = entries.iter();
         let entry = entries.find(|entry| entry.name == name).unwrap();
@@ -311,20 +314,17 @@ async fn what_another_writer_says_of_a_file_is_seen() {
     f.s3.put_with("team/f", b"same", &said);
     f.s3.put_with("team/dir/", b"", &said);
     f.s3.take_log();
-    volume.refresh().await.unwrap();
+    volume.refresh(true).await.unwrap();
     let after = told(&volume, "f").await;
     assert_eq!((after.mode, after.uid), (0o711, 9));
     assert!(after.ctime > before.ctime);
     assert_eq!(told(&volume, "dir").await.mode, 0o711);
     let log = f.s3.take_log();
-    assert_eq!(
-        count(&log, "GET"),
-        1,
-        "the listing alone, and no byte: {log:?}"
-    );
+    let asked = (count(&log, "LIST"), count(&log, "GET"));
+    assert_eq!(asked, (1, 0), "{log:?}");
     // Its marker goes.
     f.s3.remove("team/f");
-    assert_eq!(volume.refresh().await.unwrap(), 1);
+    assert_eq!(volume.refresh(true).await.unwrap(), 1);
 }
 
 /// A change of the mode is of whatever the file is by the time that it is stored.
@@ -430,8 +430,14 @@ async fn the_journal_says_what_the_store_lacks() {
     for id in [own, path(&volume, "f").unwrap()] {
         volume.set_attributes(id, dated, None).await.unwrap();
     }
-    volume.symlink(ROOT, "link", b"to", set(), CALLER).unwrap();
-    volume.mkdir(ROOT, "dir", mode(0o700), CALLER).unwrap();
+    volume
+        .symlink(ROOT, "link", b"to", set(), CALLER)
+        .await
+        .unwrap();
+    volume
+        .mkdir(ROOT, "dir", mode(0o700), CALLER)
+        .await
+        .unwrap();
     // A write after the time was set has its own.
     let later = make(&volume, "later", b"x").await;
     volume.set_attributes(later, dated, None).await.unwrap();
@@ -484,7 +490,7 @@ async fn a_volume_that_keeps_no_attributes_asks_for_none() {
     let id = path(&volume, "f").unwrap();
     volume.set_attributes(id, mode(0o400), None).await.unwrap();
     assert_eq!(volume.owed(), 0);
-    let link = volume.symlink(ROOT, "link", b"to", set(), CALLER);
+    let link = volume.symlink(ROOT, "link", b"to", set(), CALLER).await;
     assert_eq!(link, Err(Status::Perm));
     make(&volume, "own", b"own").await;
     stored(&volume).await;
@@ -511,9 +517,9 @@ async fn links_that_other_tools_stored_are_links() {
     assert_eq!(volume.attributes(none).unwrap().kind, Kind::File);
     assert_eq!(volume.read_link(none).await, Err(Status::Inval));
     let long = vec![b'x'; MAX_LINK + 1];
-    let made = volume.symlink(ROOT, "long", &long, set(), CALLER);
+    let made = volume.symlink(ROOT, "long", &long, set(), CALLER).await;
     assert_eq!(made, Err(Status::NameTooLong));
-    let made = volume.symlink(ROOT, "link", b"x", set(), CALLER);
+    let made = volume.symlink(ROOT, "link", b"x", set(), CALLER).await;
     assert_eq!(made, Err(Status::Exist));
 }
 

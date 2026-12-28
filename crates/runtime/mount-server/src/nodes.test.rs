@@ -19,6 +19,7 @@ fn an_id_follows_from_the_place_and_is_none_of_the_reserved_ones() {
 fn a_place_with_any_name_reads_back() {
     let dir = tempfile::tempdir().unwrap();
     let kept = Kept {
+        home: None,
         id: u64::MAX >> 1,
         dir: true,
         own: Some(Own {

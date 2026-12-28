@@ -503,12 +503,13 @@ The pages give a provider `endpoint`, `region`, `product` and `cache_max_bytes`,
 map onto a store or what the credential file holds. **Reading taken**: the volume is the bucket, the subpath a prefix in it
 (`<subpath>/`); `product = "aws"` addresses the bucket by virtual host, any other by path; an absent region signs `us-east-1`. The
 credential file is `key=value` (or `key: value`) lines naming `access_key_id` and `secret_access_key` (an `aws_` prefix taken too); a
-mount with no credential is refused at its start. A server lists its prefix once at its start and every 30 s after, taking in what
-other writers changed (a key that appeared or went, a file with another entity tag, its cached bytes dropped) and never touching what
-it owes the store; a directory is a marker object (`dir/`) or implied by the keys under it, and an implied one that loses its last entry
-is given a marker so it stays. The store keeps no mode or owner: a file is 0666 and a directory 0777, owned by root, until a `SETATTR`
-changes them for the server's life; links, symlinks and devices are refused (`NFS3ERR_NOTSUPP`), and a rename uploads each file under
-its new key and deletes the old one, since the store has no rename.
+mount with no credential is refused at its start. A listing takes in what other writers changed (a key that appeared or went, a file
+with another entity tag, its cached bytes dropped) and never touches what the server owes the store; a directory is a marker object
+(`dir/`) or implied by the keys under it, and an implied one that loses its last entry is given a marker so it stays. An object that
+says nothing of its mode or owner is a file of 0666, a directory 0777, owned by root. Hard links and devices are refused, and a rename
+stores each file under its new key and then deletes the old one, since the store has no rename. When directories are listed, what the
+objects say and who copies the bytes of a rename: [found while making a live mount cheap and
+faithful](open-questions-mounts.md#found-while-making-a-live-mount-cheap-and-faithful).
 
 ### When a live mount's writes reach the store
 
