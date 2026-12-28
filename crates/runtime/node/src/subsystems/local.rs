@@ -1498,6 +1498,45 @@ impl LocalAssembly {
         Ok(spec)
     }
 
+    /// Lays out a cold boot's disks as a restore's: the guest that was paused to its disks alone
+    /// may have run over devices of a closure from elsewhere (a move, a published checkpoint), and
+    /// its layers lie over them. Its memory is new: the run's record names no memory of that
+    /// closure, which its next capture would else stand on.
+    fn lay_out_cold_boot_in(
+        &self,
+        vm: &VmDir,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+        checkpoint: &Path,
+        saved: &VmDescription,
+    ) -> Result<VmSpec, BoxError> {
+        let mut served = ServedClosure::read(checkpoint)?;
+        if let Some(closure) = served.as_mut() {
+            closure.memory = None;
+        }
+        let images = match &served {
+            Some(closure) => super::served::images_to_serve(
+                closure,
+                saved.spec().overlay.as_ref(),
+                self.data.path(),
+                self.settings.served_pmem_images,
+            )?,
+            None => None,
+        };
+        let spec = self.lay_out_served_disks(
+            vm,
+            sandbox,
+            generation,
+            checkpoint,
+            saved,
+            served.as_ref(),
+            images.as_ref(),
+            &mut LayoutLaps::new(),
+        )?;
+        VmDescription::new(spec.clone()).map_err(|error| invalid(error.to_string()))?;
+        Ok(spec)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn lay_out_restore_in(
         &self,
@@ -1792,12 +1831,6 @@ impl LocalAssembly {
         // One root backing serves an execution: the first served disk's carries the images.
         let mut images = images;
         let mut image_nodes = None;
-        // A layout that opens no served device never reads a disk the checkpoint's served record
-        // names: the checkpoint stands only a hole for it.
-        let unopened = match served {
-            Some(_) => None,
-            None => ServedClosure::read(checkpoint)?,
-        };
         for slot in &slots {
             let size = saved
                 .layout()
@@ -1852,19 +1885,6 @@ impl LocalAssembly {
                 name_writer(&mut spec, slot, &writer.path)?;
                 laps.lap("disk_writer");
                 continue;
-            }
-            if unopened
-                .as_ref()
-                .is_some_and(|closure| closure.disk(slot.index).is_some())
-            {
-                return Err(boxed(EngineError::ArtifactUnavailable {
-                    what: format!(
-                        "drive {} of checkpoint {name} lies over a served disk this start opens no \
-                         device of",
-                        slot.index
-                    ),
-                    location: snafu::location!(),
-                }));
             }
             let image = checkpoint.join(image_name(slot.index));
             let held = hold.as_ref().filter(|hold| {
@@ -3489,13 +3509,11 @@ impl StartAssembly for LocalAssembly {
         let ties = [Tie::Hold(&name), Tie::File(checkpoint)];
         let root = self.place("a cold boot", &ties, sandbox, generation, process)?;
         let vm = self.fresh_run(root, sandbox, generation, process)?;
-        let laid = self
-            .lay_out_disks(&vm, checkpoint, saved, None, None, &mut LayoutLaps::new())
-            .and_then(|(spec, _)| {
-                VmDescription::new(spec.clone()).map_err(|error| invalid(error.to_string()))?;
-                Ok(spec)
-            });
+        let laid = self.lay_out_cold_boot_in(&vm, sandbox, generation, checkpoint, saved);
         if laid.is_err() {
+            if let Some(served) = &self.served {
+                served.close_run(sandbox, generation.0);
+            }
             self.discard_run(sandbox, generation, &vm);
         }
         laid

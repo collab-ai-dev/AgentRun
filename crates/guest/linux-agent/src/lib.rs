@@ -16,6 +16,7 @@ pub mod env_file;
 pub mod error;
 pub mod freeze;
 pub mod guard;
+pub mod hold;
 pub mod log;
 pub mod memory;
 pub mod metadata;

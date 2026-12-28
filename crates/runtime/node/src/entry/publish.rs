@@ -180,6 +180,10 @@ pub struct PublicationStatus {
     pub location: Option<String>,
     /// Every copy the root binds, once sent to an origin; none for a root held here.
     pub copies: Vec<SentCopy>,
+    /// The image of each toolkit the root names, at the copy its build stored, once the root is
+    /// sent to an origin. The publication neither encodes nor sends it, and what commits the root
+    /// reaches it: the image outlives its toolkit.
+    pub toolkits: Vec<SentCopy>,
     /// A handoff's canonical root, kept for the node's peers: its publication went to no origin.
     pub held_root: Option<String>,
     /// When the job ended.
@@ -248,6 +252,48 @@ struct Job {
     record: JobRecord,
 }
 
+impl PublicationStatus {
+    /// Every copy the commit of the root binds: what the publication sent, then the images of its
+    /// toolkits.
+    pub fn bound_copies(&self) -> impl Iterator<Item = &SentCopy> {
+        self.copies.iter().chain(&self.toolkits)
+    }
+
+    /// How many objects the commit of the root reaches, once encoded.
+    pub fn object_count(&self) -> Option<u64> {
+        let content = self.content.as_ref()?;
+        Some(content.objects + self.toolkits.len() as u64)
+    }
+}
+
+impl JobRecord {
+    /// The image of each toolkit the checkpoint's guest mounts, at the copy its start named. One
+    /// with no copy is in no origin: only the nodes that hold it serve it.
+    fn toolkit_copies(&self) -> Vec<SentCopy> {
+        let stated = self.encode.artifact.as_ref();
+        let Some(text) = stated.and_then(|row| row.toolkits.as_deref()) else {
+            return Vec::new();
+        };
+        let start = match serde_json::from_str::<crate::entry::toolkits::ToolkitStart>(text) {
+            Ok(start) => start,
+            Err(error) => {
+                // The order was made from a value of this type, and the root carries the same text.
+                tracing::error!(directory = self.directory, %error, "the toolkits of a publication do not read: its commit leaves their images out");
+                return Vec::new();
+            }
+        };
+        let copies = start.images().into_iter().filter_map(|image| {
+            Some(SentCopy {
+                name: agentrun_artifact_format::ObjectName::parse(&image.digest).ok()?,
+                copy: agentrun_identity::CopyId::parse(image.copy.as_deref()?).ok()?,
+                size: image.size_bytes,
+                new: false,
+            })
+        });
+        copies.collect()
+    }
+}
+
 impl Job {
     fn of(row: &PublicationIntentRow) -> Result<Job> {
         let record: JobRecord = row.body.decode(TABLE).context(StoreSnafu)?;
@@ -287,6 +333,10 @@ impl Job {
             copies: match record.held_root {
                 Some(_) => Vec::new(),
                 None => record.copies.clone(),
+            },
+            toolkits: match record.location {
+                Some(_) => record.toolkit_copies(),
+                None => Vec::new(),
             },
             held_root: record.held_root.clone(),
             ended_at_ms: self.ended_at_ms,
@@ -2203,8 +2253,14 @@ fn stated_paths(job: &Job) -> impl Iterator<Item = String> + '_ {
         .held_root
         .as_deref()
         .and_then(|root| agentrun_identity::ObjectDigest::parse(root).ok());
-    (job.record.copies.iter())
-        .map(|copy| crate::entry::owners::object_path(&copy.name))
+    (job.record.copies.iter().map(|copy| copy.name))
+        .chain(
+            job.record
+                .toolkit_copies()
+                .into_iter()
+                .map(|copy| copy.name),
+        )
+        .map(|name| crate::entry::owners::object_path(&name))
         .chain(held.map(|root| crate::entry::owners::root_path(&root)))
 }
 

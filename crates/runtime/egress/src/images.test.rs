@@ -348,6 +348,108 @@ fn stale_and_foreign_handles_are_refused() {
     );
 }
 
+#[test]
+fn each_refusal_is_the_one_a_client_knows() {
+    let (tables, _) = tables();
+    let root = Handle::Root(Tree::Mounts);
+    let dir = walk(&tables, 1000, "0/bin").unwrap();
+    let file = walk(&tables, 1000, "0/bin/tool").unwrap();
+    let Handle::File { digest_prefix, .. } = file else {
+        panic!("a root");
+    };
+    let gone = Handle::File {
+        index: 7,
+        digest_prefix,
+        inode: 36,
+    };
+    let name = |length: usize| {
+        move |out: &mut XdrOut| {
+            out.opaque(&vec![b'n'; length]);
+        }
+    };
+    let range = |out: &mut XdrOut| {
+        out.u64(0).u32(4_096);
+    };
+    let page = |out: &mut XdrOut| {
+        out.u64(0).u64(0).u32(16);
+    };
+    let attributes_alone = |_: &mut XdrOut| {};
+    let refused: [(&str, u32, Vec<u8>, NfsStatus, usize); 9] = [
+        (
+            "a read of a tree's root",
+            READ,
+            with_handle(&root, range),
+            NfsStatus::IsDir,
+            8,
+        ),
+        (
+            "a read of a directory",
+            READ,
+            with_handle(&dir, range),
+            NfsStatus::IsDir,
+            8,
+        ),
+        (
+            "a long name in a root",
+            LOOKUP,
+            with_handle(&root, name(256)),
+            NfsStatus::NameTooLong,
+            8,
+        ),
+        (
+            "a long name",
+            LOOKUP,
+            with_handle(&dir, name(256)),
+            NfsStatus::NameTooLong,
+            8,
+        ),
+        (
+            "a page for no name in a root",
+            READDIR,
+            with_handle(&root, page),
+            NfsStatus::TooSmall,
+            8,
+        ),
+        (
+            "a page for no name",
+            READDIR,
+            with_handle(&dir, page),
+            NfsStatus::TooSmall,
+            8,
+        ),
+        (
+            "a listing of a file",
+            READDIR,
+            with_handle(&file, page),
+            NfsStatus::NotDir,
+            8,
+        ),
+        (
+            "the target of a file",
+            READLINK,
+            with_handle(&file, attributes_alone),
+            NfsStatus::Inval,
+            8,
+        ),
+        (
+            "attributes of what is gone",
+            GETATTR,
+            with_handle(&gone, attributes_alone),
+            NfsStatus::Stale,
+            4,
+        ),
+    ];
+    for (what, procedure, arguments, status, length) in refused {
+        let reply = ask(&tables, 1000, procedure, &arguments);
+        assert_eq!(
+            u32::from_be_bytes(reply[..4].try_into().unwrap()),
+            status as u32,
+            "{what}"
+        );
+        assert_eq!(reply.len(), length, "{what}: the reply's length");
+    }
+}
+
 /// The words of a root's `fattr3` that say whether a guest lists it again: links, size and the
 /// three times.
 fn root_state(attributes: &[u8]) -> (u32, u64, Vec<u32>) {
@@ -428,4 +530,87 @@ fn a_read_takes_the_room_of_what_the_file_holds() {
         past[past.len() - 12..],
         [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]
     );
+}
+
+#[test]
+fn a_disk_that_does_not_read_is_no_stale_handle() {
+    use std::io::{Error, ErrorKind};
+    let answer = |kind: ErrorKind| no_inode(Error::from(kind));
+    assert_eq!(answer(ErrorKind::InvalidData), NfsStatus::Stale);
+    assert_eq!(answer(ErrorKind::UnexpectedEof), NfsStatus::Io);
+    assert_eq!(no_inode(Error::from_raw_os_error(5)), NfsStatus::Io);
+}
+
+/// A reply with attributes reads an inode for each of its names, so its names are bounded.
+#[test]
+fn a_page_with_attributes_holds_a_thousand_names_at_most() {
+    let names: Vec<Vec<u8>> = (0..2_500).map(|n| format!("{n:05}").into_bytes()).collect();
+    let bytes = crate::erofs::tests::directory(&names);
+    let image = Erofs::open(Box::new(bytes) as Bytes).unwrap();
+    let missed = None;
+    let image = image.through(|bytes| View { bytes, missed });
+    let root = image.inode(image.root_nid()).unwrap();
+    let (tables, _) = tables();
+    let table = tables.table(&key());
+    let entry = &table.entries()[0];
+    let mut pages = Vec::new();
+    let mut cookie = 0;
+    loop {
+        let mut page = Page {
+            images: TableImages::new(&table),
+            image: &image,
+            entry,
+            at_root: false,
+            plus: true,
+            budget: MAX_READ as usize,
+            used: LISTING_FIXED,
+            written: 0,
+        };
+        let mut out = XdrOut::default();
+        let ended = image.list(&root, cookie, |found| {
+            let taken = page.add(&mut out, &found);
+            if taken {
+                cookie = found.next;
+            }
+            taken
+        });
+        pages.push(page.written);
+        if ended.unwrap() {
+            break;
+        }
+    }
+    assert_eq!(pages, [1_024, 1_024, 452]);
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(64))]
+
+    /// A directory of any size, asked for in pages of any size: each name comes once, in order,
+    /// and what a page ends with is where the next begins. The image's directory names no `.`, so
+    /// the server ends the listing with one.
+    #[test]
+    fn a_listing_in_pages_has_every_name_once(
+        names in proptest::collection::btree_set("[a-z0-9_-]{1,60}", 0..600),
+        count in 1_024u32..70_000,
+    ) {
+        let listed: Vec<Vec<u8>> = names.iter().map(|name| name.clone().into_bytes()).collect();
+        let mut tables = ExportTables::default();
+        let digest = [7u8; 32];
+        tables.add_image_bytes(digest, Box::new(crate::erofs::tests::directory(&listed)));
+        let entry = wire::ExportEntry {
+            index: 0,
+            tree: wire::ExportTree::Mounts as i32,
+            name: "0".into(),
+            digest: digest.to_vec(),
+            toolkit: "tk".into(),
+        };
+        tables.set_table(&key(), &[entry]).unwrap();
+        let root = walk(&tables, 1000, "0").unwrap();
+        for procedure in [READDIR, READDIRPLUS] {
+            let found = list_all(&tables, &root, procedure, count);
+            let found: Vec<&str> = found.iter().map(|(name, _)| name.as_str()).collect();
+            let expected: Vec<&str> = names.iter().map(String::as_str).chain(["."]).collect();
+            proptest::prop_assert_eq!(found, expected);
+        }
+    }
 }

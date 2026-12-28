@@ -47,6 +47,7 @@ asks no node that does not state it, and its refusal names what is missing.
 | `backend.<vmm>` | Runs this VMM (`firecracker`, `cloud-hypervisor`, `simulated`) | A boot of a registered template, a startup build |
 | `guest.<system>`, `guest.<system>.<architecture>` | Boots guests of this system (`linux`, `android`, `windows`, `macos`) and architecture. A node boots one, that of its guest base | The same. A template whose root names no runtime is a Linux guest, and asks for `guest.linux` alone |
 | `capture.disk` | Takes the disk of a guest that runs on, apart from its memory ([node/disks/chains.md](../node/disks/chains.md#frozen-cuts)) | A publication of a template from a sandbox: the sandbox's own node states it, or no operation is written |
+| `build.toolkit` | Builds toolkit images and stores them in the cell's durable origin ([node/toolkits-and-exports.md](../node/toolkits-and-exports.md#build)) | A toolkit build, by the API server and by the settlement worker |
 | `virt.hardware`, `virt.pvm` | Is of this kind | Every start, by the tenant's policy or the memory it restores |
 | `egress_connect_v4` and the other network requirements | Reaches this on its network | A sandbox whose effective network needs it |
 

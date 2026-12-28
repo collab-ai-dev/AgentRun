@@ -2481,7 +2481,7 @@ components:
           format: int32
           minimum: 1
           maximum: 600000
-          description: "How long the guest's hold before each pause may take: the sync that writes back what the workload stored, through a shared mapping of a live mount's file among it, before the capture. Absent is the node's reclaim step budget. A pause does not wait for the hold past it."
+          description: "Only with capture remount_on_resume. How long a pause may take to stop the workload and write back what it stored in the live mounts, through a shared mapping of a file among it, before the capture. Absent is the node's budget; a node refuses a create that names more than it gives. A pause whose write-back does not end in time fails, and the sandbox runs on."
     LiveFsCapture: {type: string, enum: [no_capture, detach_on_pause, remount_on_resume]}
     LiveFsDelivery: {type: string, enum: [nfs]}
     LocalOnlySourcePolicy:
@@ -2571,7 +2571,12 @@ components:
         access: {$ref: "#/components/schemas/MountAccess"}
         subpath: {type: string, minLength: 1, maxLength: 512}
         secret_ref: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", x-agentrun-secret: false}
-    MountSourceKind: {type: string, enum: [host_directory, external_socket, ephemeral, in_band, provider]}
+    MountSourceKind:
+      type: string
+      enum: [host_directory, external_socket, ephemeral, in_band, provider]
+      description: |
+        `host_directory` and `external_socket` name a path of a host. A cell refuses both; a standalone node serves
+        exactly the paths that its operator lists in `mounts.host_paths`.
     NetworkBindingPhase:
       type: string
       enum: [pending, preparing, transferring, applied, closing, closed]
@@ -3038,6 +3043,17 @@ components:
         application_start:
           $ref: "#/components/schemas/ApplicationStart"
           description: The outcome of the application's start on a create, a resume or a take.
+        mounts:
+          type: array
+          maxItems: 64
+          items: {$ref: "#/components/schemas/MountDeclaration"}
+          description: The mounts its create declared, as a mount slot completed them. Absent without one.
+        toolkits:
+          type: array
+          maxItems: 8
+          items: {$ref: "#/components/schemas/ToolkitMountRequest"}
+          description: The toolkits it mounts, each with its mode. Absent without one.
+        exports: {type: string, minLength: 2, maxLength: 4096, description: "Its export path, under which an export mounts a toolkit while it runs. Absent without one."}
         data_plane:
           $ref: "#/components/schemas/DataPlane"
           description: "The owner node's data-plane address: on a create, take, resume, restore and rollback answer and a single-sandbox read; a list and an archived record omit it."
@@ -3733,6 +3749,7 @@ components:
         digest: {$ref: "#/components/schemas/ImageDigest", description: "The image digest, once ready."}
         size_bytes: {type: integer, format: int64, minimum: 1}
         pushed: {type: boolean, description: Whether nodes hold the image ahead of starts.}
+        error: {type: string, maxLength: 4096, description: "Why the build failed, as its operation says; of a failed toolkit only."}
         description: {type: string, maxLength: 1024}
         created_at_ms: {type: integer, format: int64, minimum: 0}
     ToolkitAccepted:
@@ -3764,7 +3781,7 @@ components:
       properties:
         toolkit: {$ref: "#/components/schemas/ArtifactId"}
         path: {type: string, minLength: 2, maxLength: 4096}
-        mode: {$ref: "#/components/schemas/ToolkitMountMode"}
+        mode: {$ref: "#/components/schemas/ToolkitMountMode", description: "Absent is ro."}
     ToolkitOwner:
       type: object
       additionalProperties: false

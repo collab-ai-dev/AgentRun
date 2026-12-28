@@ -392,3 +392,24 @@ async fn an_admission_that_opens_as_its_connection_ends_is_served() {
     let worker = serving.await.unwrap();
     assert!(worker.admission(&key(1)).is_some());
 }
+
+/// A receive that cannot take every descriptor ends the connection: the frames behind the lost
+/// one would be served each other's images.
+#[tokio::test]
+async fn a_lost_descriptor_ends_the_connection() {
+    let (control, worker) = pair();
+    let files: Vec<std::fs::File> = (0..DESCRIPTORS_PER_RECEIVE * 2)
+        .map(|_| tempfile::tempfile().unwrap())
+        .collect();
+    let image = frame(wire::to_net::Message::ExportImage(wire::ExportImage {
+        digest: vec![1; 32],
+        length: 1,
+    }));
+    let bytes: Vec<u8> = (0..files.len()).flat_map(|_| image.clone()).collect();
+    send_with(&control, &bytes, &files.iter().collect::<Vec<_>>());
+    let mut reader = FrameReader::default();
+    let mut session = ServerSession::new();
+    let error = reader.read(&worker, &mut session).await.unwrap_err();
+    let chain = format!("{error:?}");
+    assert!(chain.contains("a descriptor was lost"), "{chain}");
+}

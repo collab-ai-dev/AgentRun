@@ -40,6 +40,18 @@ pub fn catalog() -> Vec<Scenario> {
             .within(Duration::from_secs(600)),
         Scenario::run("r2.warm-stock.live-mounts", "R2", "A take with live mounts", crate::livemounts::warm_take)
             .within(Duration::from_secs(300)),
+        Scenario::run("r2.live-mounts.mapped-pages", "R2", "What a program stored through a mapping of a live mount's file is in the store when its pause answers", crate::mountruns::mapped_pages)
+            .within(Duration::from_secs(600)),
+        Scenario::run("r2.live-mounts.server-killed", "R2", "Two guests that write one volume go on, and lose nothing, when the mount server is killed under them", crate::mountruns::server_killed)
+            .within(Duration::from_secs(300)),
+        Scenario::run("r2.live-mounts.startup-and-idle", "R2", "Two restores of a startup checkpoint share one volume's server, and an idle pause leaves its volume and comes back to it", crate::mountruns::startup_and_idle)
+            .within(Duration::from_secs(600)),
+        Scenario::run("r2.live-mounts.first-mount", "R2", "What a live mount adds to a restore of a startup checkpoint, one guest at a time", crate::mountruns::first_mount)
+            .within(Duration::from_secs(300)),
+        Scenario::run("r2.live-mounts.move", "R2", "A sandbox with two live mounts moves, is archived and resumes, and each volume holds every change", crate::mountruns::moved)
+            .within(Duration::from_secs(600)),
+        Scenario::run("r2.toolkits", "R2", "Toolkits published from an HTTPS server, mounted by a boot and by a take, exported while the guest runs, and kept over a pause", crate::toolkits::toolkits)
+            .within(Duration::from_secs(900)),
         Scenario::run("r2.cell-lifecycle.boot", "R2", "A create placed on one of three nodes through either of two replicas", cell_boot),
         Scenario::run("r2.cell-lifecycle.exec", "R2", "Exec through the cell's data plane", cell_exec),
         Scenario::run("r2.cell-lifecycle.file-transfer", "R2", "Upload and download through the cell's data plane", cell_files),

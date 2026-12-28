@@ -178,6 +178,20 @@ fn a_managed_node_names_its_control_plane_and_signs_nothing() {
         ]
     );
 
+    // Its creates are tenants', and a path of the host is not theirs to name.
+    let mut c = managed();
+    c.mounts.host_paths = vec!["/srv/share".into()];
+    assert_eq!(violations(&c), ["mounts.host_paths"]);
+
+    // One process holds the store credentials of all its tenants: the operator says so.
+    let mut c = managed();
+    let provider = "kind = \"s3\"\nmax_mounts = 1\nserver = \"/s\"\nendpoint = \"e\"";
+    let provider = toml::from_str(provider).unwrap();
+    c.mounts.providers.insert("lake".into(), provider);
+    assert_eq!(violations(&c), ["mounts.providers"]);
+    c.mounts.allow_shared_mount_server = true;
+    assert!(violations(&c).is_empty());
+
     let mut c = managed();
     c.auth.tenants = vec![TenantEntry {
         name: "acme0001".into(),

@@ -407,11 +407,15 @@ const WARM_KEY_MAX_BYTES: usize = 240;
 /// The longest hold before a pause a live filesystem may ask, in milliseconds.
 const HOLD_BUDGET_MAX_MS: u32 = 600_000;
 
-/// A live filesystem's hold budget, checked: 1 ms to 600 s.
-fn hold_budget(budget: Option<u32>) -> Result<Option<u32>> {
+/// A live filesystem's hold budget, checked: 1 ms to 600 s, and only where a pause keeps the
+/// mounts, since no other pause holds the workload.
+fn hold_budget(budget: Option<u32>, capture: Option<LiveFsCapture>) -> Result<Option<u32>> {
     match budget {
         Some(ms) if !(1..=HOLD_BUDGET_MAX_MS).contains(&ms) => Err(NodeApiError::invalid(
             "live_fs.hold_budget_ms is 1 to 600000",
+        )),
+        Some(_) if capture != Some(LiveFsCapture::RemountOnResume) => Err(NodeApiError::invalid(
+            "live_fs.hold_budget_ms needs capture: remount_on_resume",
         )),
         budget => Ok(budget),
     }
@@ -437,7 +441,7 @@ pub(crate) fn live_mounts(
             "at most {MAX_MOUNTS} mounts"
         )));
     }
-    let hold_budget_ms = hold_budget(live_fs.and_then(|live_fs| live_fs.hold_budget_ms))?;
+    let hold_budget_ms = live_fs.and_then(|live_fs| live_fs.hold_budget_ms);
     let live_fs = live_fs
         .map(|live_fs| {
             same_shape::<_, LiveFsCapture>("a live filesystem capture", &live_fs.capture)
@@ -446,7 +450,7 @@ pub(crate) fn live_mounts(
     Ok(LiveMounts {
         mounts,
         live_fs,
-        hold_budget_ms,
+        hold_budget_ms: hold_budget(hold_budget_ms, live_fs)?,
     })
 }
 
@@ -1406,7 +1410,7 @@ pub(crate) fn public_live_mounts(
         .iter()
         .map(|mount| same_shape::<_, Declaration>("a mount declaration", mount))
         .collect::<Result<Vec<_>>>()?;
-    let hold_budget_ms = hold_budget(live_fs.and_then(|live_fs| live_fs.hold_budget_ms))?;
+    let hold_budget_ms = live_fs.and_then(|live_fs| live_fs.hold_budget_ms);
     let live_fs = live_fs
         .map(|live_fs| {
             same_shape::<_, LiveFsCapture>("a live filesystem capture", &live_fs.capture)
@@ -1415,7 +1419,7 @@ pub(crate) fn public_live_mounts(
     Ok(LiveMounts {
         mounts,
         live_fs,
-        hold_budget_ms,
+        hold_budget_ms: hold_budget(hold_budget_ms, live_fs)?,
     })
 }
 

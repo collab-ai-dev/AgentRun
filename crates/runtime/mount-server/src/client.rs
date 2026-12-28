@@ -18,8 +18,8 @@ use snafu::ResultExt;
 use crate::error::{AnswerSnafu, InvalidSnafu, MessageSnafu, Result, UnreachableSnafu};
 use crate::manifest::Layout;
 use crate::protocol::{
-    MAX_LINE_BYTES, PROTOCOL_VERSION, Request, Response, SessionName, SessionState, StartSession,
-    encode,
+    MAX_LINE_BYTES, Owing, PROTOCOL_VERSION, Request, Response, SessionName, SessionState,
+    StartSession, encode,
 };
 
 /// How long a daemon the client started has to answer.
@@ -30,6 +30,9 @@ pub const CALL_BOUND: Duration = Duration::from_secs(60);
 
 /// The subcommand of the node's binary that runs the daemon.
 pub const SUBCOMMAND: &str = "mount-server";
+
+/// How long a daemon that did not start counts as away.
+const AWAY: Duration = Duration::from_secs(60);
 
 /// The longest one `hello` waits.
 const HELLO_BOUND: Duration = Duration::from_secs(5);
@@ -44,6 +47,17 @@ pub enum Stopped {
     Owes(u64),
 }
 
+/// What a wait for the daemon's end saw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Watched {
+    /// It served all the while.
+    Serves,
+    /// It ended.
+    Ended,
+    /// None answers.
+    Absent,
+}
+
 /// The daemon as it answered `hello`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DaemonIdentity {
@@ -56,7 +70,11 @@ pub struct DaemonIdentity {
 pub struct Client {
     layout: Layout,
     server: PathBuf,
+    /// The cgroup of the daemon; none leaves it in this process's.
+    group: Option<PathBuf>,
     starting: Mutex<()>,
+    /// When a daemon was started last and did not answer; none once one did.
+    failed: Mutex<Option<Instant>>,
 }
 
 impl Client {
@@ -65,8 +83,18 @@ impl Client {
         Client {
             layout: Layout::new(dir),
             server: server.into(),
+            group: None,
             starting: Mutex::new(()),
+            failed: Mutex::new(None),
         }
+    }
+
+    /// Has a daemon that this client starts run in the cgroup at `group`, so what it and its
+    /// files take of memory is not this process's.
+    #[must_use]
+    pub fn in_group(mut self, group: Option<PathBuf>) -> Self {
+        self.group = group;
+        self
     }
 
     /// The directory.
@@ -120,9 +148,37 @@ impl Client {
         }
     }
 
+    /// Waits for the daemon's end, at most `bound`, and starts none: a connection that asks
+    /// nothing ends with it.
+    pub fn await_end(&self, bound: Duration) -> Watched {
+        let Ok(mut stream) = UnixStream::connect(self.layout.socket()) else {
+            return Watched::Absent;
+        };
+        let _ = stream.set_read_timeout(Some(bound.max(Duration::from_millis(1))));
+        match std::io::Read::read(&mut stream, &mut [0u8; 1]) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                Watched::Serves
+            }
+            _ => Watched::Ended,
+        }
+    }
+
     /// The daemon that answers, started where none does.
     pub fn ensure(&self) -> Result<DaemonIdentity> {
         self.ensure_by(Instant::now() + START_BOUND + HELLO_BOUND * 2)
+    }
+
+    /// Whether the host just failed to run the daemon: a session is better started elsewhere.
+    /// It says so for a minute, after which the next start tries again.
+    pub fn is_away(&self) -> bool {
+        self.failed.lock().is_some_and(|at| at.elapsed() < AWAY)
     }
 
     /// [`Client::ensure`] that ends by `deadline`.
@@ -145,12 +201,23 @@ impl Client {
             }
             .fail();
         }
-        self.spawn()?;
-        let deadline = deadline.min(Instant::now() + START_BOUND);
+        if let Err(error) = self.spawn() {
+            *self.failed.lock() = Some(Instant::now());
+            return Err(error);
+        }
+        let due = Instant::now() + START_BOUND;
+        let deadline = deadline.min(due);
         loop {
             match self.hello_within(until(deadline)) {
-                Ok(identity) => return Ok(identity),
+                Ok(identity) => {
+                    *self.failed.lock() = None;
+                    return Ok(identity);
+                }
                 Err(error) if Instant::now() >= deadline => {
+                    // A caller with less time than a daemon has to answer proves nothing.
+                    if Instant::now() >= due {
+                        *self.failed.lock() = Some(Instant::now());
+                    }
                     return UnreachableSnafu {
                         reason: format!(
                             "the daemon started from {} did not answer: {error}",
@@ -199,6 +266,16 @@ impl Client {
                 }
                 .build()
             })?;
+        if let Some(group) = &self.group {
+            let procs = group.join("cgroup.procs");
+            if let Err(error) = std::fs::write(&procs, child.id().to_string()) {
+                tracing::warn!(
+                    group = %group.display(),
+                    %error,
+                    "the mount server runs within the node process's memory limit"
+                );
+            }
+        }
         // The daemon outlives this process's interest in it; a thread reaps it should it end.
         let _ = std::thread::Builder::new()
             .name("mount-server-reaper".into())
@@ -213,8 +290,18 @@ impl Client {
     pub fn start(&self, start: StartSession, bound: Duration) -> Result<(u16, bool)> {
         let deadline = Instant::now() + bound;
         self.ensure_by(deadline)?;
+        let session = start.session.clone();
         match self.call(&Request::Start(start), until(deadline))? {
-            Response::Started { port, adopted } if port != 0 => Ok((port, adopted)),
+            Response::Started {
+                port,
+                adopted,
+                set_aside,
+            } if port != 0 => {
+                if set_aside {
+                    tracing::error!(%session, "a live mount's cache could not be trusted and is set aside: what it owed the store is not sent");
+                }
+                Ok((port, adopted))
+            }
             other => unexpected(&other),
         }
     }
@@ -247,6 +334,27 @@ impl Client {
         }
     }
 
+    /// What the servers of the daemon owe their stores; none where no daemon answers.
+    pub fn owing(&self) -> Option<Owing> {
+        match self.call(&Request::Stats, CALL_BOUND) {
+            Ok(Response::Stats(owing)) => Some(owing),
+            _ => None,
+        }
+    }
+
+    /// Has a session's server send the store everything it holds, by `deadline`, and serve on;
+    /// answers the changes the store still lacks. The daemon goes on with a flush whose caller
+    /// gave up.
+    pub fn flush(&self, session: &SessionName, deadline: Instant) -> Result<u64> {
+        let request = Request::Flush {
+            session: session.clone(),
+        };
+        match self.call(&request, until(deadline))? {
+            Response::Flushed { owed } => Ok(owed),
+            other => unexpected(&other),
+        }
+    }
+
     /// Stops the server that `operation` started for a session, once it sent the store what it
     /// owes. The call, and a second one to a daemon it had to start, end by `deadline`; the
     /// daemon goes on with a stop whose caller gave up.
@@ -270,7 +378,15 @@ impl Client {
             }
         };
         match answer {
-            Response::Stopped { uploaded } => Ok(Stopped::Sent(uploaded)),
+            Response::Stopped {
+                uploaded,
+                conflicts,
+            } => {
+                if conflicts > 0 {
+                    tracing::warn!(%session, conflicts, "another writer replaced files of a live mount while they were written here: both versions are stored");
+                }
+                Ok(Stopped::Sent(uploaded))
+            }
             Response::Owes { changes } => Ok(Stopped::Owes(changes)),
             other => unexpected(&other),
         }

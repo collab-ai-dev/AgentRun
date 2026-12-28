@@ -34,7 +34,7 @@ maps each sandbox-lab package, unit, manifest, image, contract and issue to thes
 | E2B facade for `e2b==2.26.0` | R2 | [contracts/e2b-facade.md](../contracts/e2b-facade.md) |
 | Registered templates, versions, startup checkpoints, distribution, warm profiles, frozen stock | R2 | [control-plane/templates.md](../control-plane/templates.md) |
 | Toolkits, exports, the read-only NFSv3 server over EROFS | R2 | [node/toolkits-and-exports.md](../node/toolkits-and-exports.md) |
-| Live mounts through CSI-backed providers; the rclone provider for drills | R2 | [node/mounts.md](../node/mounts.md) |
+| Live mounts through CSI-backed providers; the node's own S3 mount server for drills | R2 | [node/mounts.md](../node/mounts.md) |
 | Tenant usage and diagnostics reads | R2 | [contracts/api/sandboxes.md](../contracts/api/sandboxes.md#usage-and-diagnostics) |
 | Per-tenant rate limits | R2 | [control-plane/api-servers.md](../control-plane/api-servers.md#rate-limits) |
 | **Kubernetes operator** with its manifests | R2 | [control-plane/operator.md](../control-plane/operator.md) |
@@ -76,6 +76,6 @@ Each row below is excluded from the final target, as sandbox-lab builds none of 
 
 | Item | Statement |
 |---|---|
-| Built-in rclone mount provider | In the final target for drills only; production providers come through CSI |
+| Built-in S3 mount server | In the final target for drills only; production providers come through CSI |
 | SQLite control store | In the final target for development and drills only; production runs PostgreSQL |
 | Simulated VMM backend | Development only |

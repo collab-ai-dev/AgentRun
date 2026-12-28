@@ -139,7 +139,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_error::BoxError;
 use agentrun_vmm_ir::CapabilityMatrix;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use crate::credential::Credentials;
 use crate::declaration::ScratchFs as Fs;
@@ -188,13 +188,21 @@ pub(crate) struct FakeLive {
     pub(crate) fail_release: Mutex<bool>,
     /// The sessions whose release alone fails.
     pub(crate) fail_release_of: Mutex<Vec<MountSessionId>>,
+    /// The credential whose servers cannot send what they owe: the store refuses it.
+    pub(crate) ended_credential: Mutex<Option<Vec<u8>>>,
     /// Each acquire fails, and says that the request is at fault.
     pub(crate) refuse_credential: Mutex<bool>,
     /// What each session's store lacks where no server runs: a release answers it, and an
     /// acquire takes it up.
     pub(crate) owes: Mutex<Map<MountSessionId, u64>>,
+    /// A server that starts again listens where the last one did.
+    pub(crate) keeps_port: Mutex<bool>,
     /// The calls of release, whatever they answered.
     pub(crate) release_calls: AtomicUsize,
+    /// No acquire answers before this many are inside it at once.
+    pub(crate) together: AtomicUsize,
+    inside: Mutex<usize>,
+    arrived: Condvar,
 }
 
 impl Default for FakeLive {
@@ -211,9 +219,14 @@ impl Default for FakeLive {
             probe_delay: Mutex::new(None),
             fail_release: Mutex::new(false),
             fail_release_of: Mutex::new(Vec::new()),
+            ended_credential: Mutex::new(None),
             refuse_credential: Mutex::new(false),
             owes: Mutex::new(Map::new()),
+            keeps_port: Mutex::new(false),
             release_calls: AtomicUsize::new(0),
+            together: AtomicUsize::new(1),
+            inside: Mutex::new(0),
+            arrived: Condvar::new(),
         }
     }
 }
@@ -221,6 +234,20 @@ impl Default for FakeLive {
 impl FakeLive {
     fn port(&self) -> u16 {
         self.next_port.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// Waits until as many acquires are inside as have to be: `false` where they did not come.
+    pub(crate) fn wait_for_the_others(&self) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut inside = self.inside.lock();
+        *inside += 1;
+        self.arrived.notify_all();
+        while *inside < self.together.load(Ordering::SeqCst) {
+            if self.arrived.wait_until(&mut inside, deadline).timed_out() {
+                return false;
+            }
+        }
+        true
     }
 
     pub(crate) fn running(&self) -> usize {
@@ -233,6 +260,9 @@ impl Provider for FakeLive {
         self.acquires.fetch_add(1, Ordering::SeqCst);
         if let Some(credential) = request.credential {
             self.credentials.lock().push(credential.expose().to_vec());
+        }
+        if !self.wait_for_the_others() {
+            return Err(fake_error("the other acquires never came".to_string()));
         }
         let id = request.session.id.clone();
         if let Some((message, applied)) = self.fail_next.lock().take() {
@@ -290,8 +320,17 @@ impl Provider for FakeLive {
     }
 
     fn reacquire(&self, request: &AcquireRequest<'_>) -> std::result::Result<Endpoint, BoxError> {
+        if let Some((message, _)) = self.fail_next.lock().take() {
+            return Err(fake_error(message));
+        }
+        if let Some(credential) = request.credential {
+            self.credentials.lock().push(credential.expose().to_vec());
+        }
         *self.health.lock() = None;
-        let port = self.port();
+        let port = match &request.session.endpoint {
+            Some(Endpoint::NfsServer { port }) if *self.keeps_port.lock() => *port,
+            _ => self.port(),
+        };
         self.servers.lock().insert(request.session.id.clone(), port);
         Ok(Endpoint::NfsServer { port })
     }
@@ -303,7 +342,15 @@ impl Provider for FakeLive {
     ) -> std::result::Result<Release, BoxError> {
         self.release_calls.fetch_add(1, Ordering::SeqCst);
         if *self.fail_release.lock() || self.fail_release_of.lock().contains(&session.id) {
-            return Err(fake_error("the upload failed".to_string()));
+            let failed = crate::error::EndpointSnafu {
+                endpoint: "the store",
+                reason: "the upload failed",
+            };
+            return Err(BoxError::new(failed.build()));
+        }
+        let ended = self.ended_credential.lock();
+        if ended.is_some() && ended.as_ref() == self.credentials.lock().last() {
+            return Err(fake_error("the store refuses the credential".to_string()));
         }
         if let Some(changes) = self.owes.lock().get(&session.id) {
             return Ok(Release::Owes { changes: *changes });
@@ -463,6 +510,7 @@ impl Fixture {
         let mut settings =
             PlaneSettings::new(HostPath::from_path(&dir.join("deltas")).unwrap(), 100 * GIB);
         settings.reconcile_budget = Duration::from_secs(2);
+        settings.host_paths = vec![shared_directory(dir)];
         MountPlane::new(
             Arc::clone(ledger) as Arc<dyn crate::ledger::MountLedger>,
             providers,
@@ -472,6 +520,20 @@ impl Fixture {
             settings,
         )
         .with_metrics(metrics)
+    }
+}
+
+/// The one directory of the host that a fixture's plane lets a sandbox mount.
+fn shared_directory(dir: &Path) -> HostPath {
+    HostPath::from_path(&dir.join("shared")).unwrap()
+}
+
+impl Fixture {
+    /// The path of the directory that a sandbox may mount, made where it is missing.
+    pub(crate) fn shared(&self) -> String {
+        let shared = shared_directory(self.dir.path());
+        std::fs::create_dir_all(shared.as_path()).unwrap();
+        shared.to_string()
     }
 }
 

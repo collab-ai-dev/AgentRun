@@ -45,14 +45,14 @@ pub use limits::{
 };
 pub use mount::{
     BoundSlot, GUEST_PATH_MAX_BYTES, GuestPath, MOUNT_SLOTS_MAX, MountAccess, MountSlot,
-    MountSlots, ProviderName, RESERVED_GUEST_PATHS, SlotName, SlotRequest, VOLUME_MAX_BYTES,
-    Volume, check_guest_paths,
+    MountSlots, ProviderName, RESERVED_GUEST_PATHS, SUBPATH_MAX_BYTES, SlotName, SlotRequest,
+    VOLUME_MAX_BYTES, Volume, check_guest_paths, check_subpath,
 };
 pub use network::{
     ADAPTER_PROFILE_VERSION, DNS_SERVERS_MAX, GuestNetworkShape, check_dns_servers,
     parse_egress_mode,
 };
-pub use node_capability::NodeCapability;
+pub use node_capability::{NodeCapability, turn_of};
 pub use placement::{BUSY_RETRY_AFTER_MS, NODE_BEAT, TicketBounds};
 pub use shape::{
     BootShape, MEMORY_STEP_MIB, MemResize, MemResizeMode, RESIZABLE_VCPUS_MAX, Size, VcpusResize,
@@ -62,7 +62,9 @@ pub use template::{
     TemplatePin, template_readable,
 };
 pub use template_start::check_template_start;
-pub use toolkit::{SourceScheme, SourceUrl, TOOLKIT_IMAGE_MAX_BYTES, fetch_host};
+pub use toolkit::{
+    SourceScheme, SourceUrl, TOOLKIT_IMAGE_MAX_BYTES, check_export_name, fetch_host, host_allowed,
+};
 pub use warm::{
     RunningWarmKey, StartDigest, WARM_KEY_MAX_BYTES, WARM_PROFILE_ID_MAX_BYTES, WarmKey,
     WarmKeyForm, WarmProfileId, WarmScope, WarmSource,

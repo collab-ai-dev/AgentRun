@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use proptest::prelude::*;
 
 use crate::fake_s3::FakeS3;
-use crate::nfs::{MAX_IO, MOUNT_PROGRAM, NFS_PROGRAM, dispatch};
+use crate::nfs::{DataPlaces, MAX_IO, MOUNT_PROGRAM, NFS_PROGRAM, dispatch};
 use crate::protocol::{Secret, StoreSpec};
 use crate::rpc::{CallRefusal, MAX_CALL_BYTES, RecordReader, XdrOut, call, parse_call};
 use crate::store::{MAX_FILE_BYTES, Store};
@@ -24,7 +24,7 @@ struct Shared {
 fn shared() -> &'static Shared {
     static SHARED: OnceLock<Shared> = OnceLock::new();
     SHARED.get_or_init(|| {
-        let s3 = FakeS3::start("b", "AKFUZZ");
+        let s3 = FakeS3::start("bkt", "AKFUZZ");
         s3.put("seed.txt", b"seed");
         s3.put("dir/inner.txt", b"inner");
         let dir = tempfile::tempdir().unwrap();
@@ -33,18 +33,16 @@ fn shared() -> &'static Shared {
                 endpoint: s3.endpoint(),
                 region: None,
                 product: None,
-                bucket: "b".into(),
+                bucket: "bkt".into(),
                 prefix: String::new(),
             },
             Some(&Secret::new(s3.credential())),
         )
         .unwrap();
         let settings = VolumeSettings {
-            cache: dir.path().join("cache"),
-            read_only: false,
-            cache_max_bytes: None,
-            cookie: 77,
+            cookie: Some(77),
             fsid: 5,
+            ..VolumeSettings::new(dir.path().join("cache"), dir.path().join("lost"))
         };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -205,13 +203,16 @@ proptest! {
                 }
             }
             let nameless = parse_call(&record) == Err(CallRefusal::Garbage);
-            let reply = shared.runtime.block_on(dispatch(&shared.volume, &record));
+            let (places, mut held) = (DataPlaces::new(1), None);
+            let answered = dispatch(&shared.volume, &record, &places, &mut held);
+            let reply = shared.runtime.block_on(answered);
             prop_assert_eq!(reply.is_none(), nameless);
             let bytes = reply.map_or(0, |reply| reply.len());
             prop_assert!(bytes <= MAX_IO as usize + 4_096, "{} bytes", bytes);
         }
         prop_assert!(shared.volume.attributes(ROOT).is_ok());
-        prop_assert!(shared.volume.read_dir(ROOT, 0, usize::MAX).is_ok());
+        let listed = shared.volume.read_dir(ROOT, 0, usize::MAX);
+        prop_assert!(shared.runtime.block_on(listed).is_ok());
     }
 
     #[test]

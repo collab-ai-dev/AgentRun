@@ -27,6 +27,7 @@ fn the_kernel_client_mounts_and_reads_a_toolkit_from_the_export_server() {
 
     use agentrun_egress::exports::{ExportConnection, ExportService, READS_PER_EXECUTION};
     use agentrun_egress::{AdmissionKey, Moved};
+    use agentrun_guest_wire::nfs;
     use agentrun_image_builder::{ToolkitBounds, ToolkitImage, ToolkitOwner};
     use agentrun_node_channel::net::v1 as wire;
     use sha2::Digest as _;
@@ -160,11 +161,10 @@ fn the_kernel_client_mounts_and_reads_a_toolkit_from_the_export_server() {
     let mount = |tree: &str, at: &Path, cache: &str| {
         std::fs::create_dir_all(at).unwrap();
         // The call and the options a guest's agent mounts the trees with.
-        let options = format!(
-            "vers=3,addr=127.0.0.1,proto=tcp,port={port},mountaddr=127.0.0.1,mountvers=3,mountproto=tcp,mountport={port},{cache},nocto,noacl,hard,nolock,rsize=1048576"
-        );
+        let server = [127, 0, 0, 1].into();
+        let options = nfs::nfs_data(server, port, &nfs::tree_options(cache));
         rustix::mount::mount(
-            format!("127.0.0.1:{tree}"),
+            nfs::nfs_source(server, tree),
             at,
             "nfs",
             rustix::mount::MountFlags::RDONLY,
@@ -174,17 +174,9 @@ fn the_kernel_client_mounts_and_reads_a_toolkit_from_the_export_server() {
         Mounted(at.to_path_buf())
     };
     let mounts = work.path().join("mounts");
-    let _mounts = mount(
-        "/mounts",
-        &mounts,
-        "acregmin=3600,acregmax=3600,acdirmin=3600,acdirmax=3600,lookupcache=all",
-    );
+    let _mounts = mount("/mounts", &mounts, nfs::TOOLKIT_TREE_CACHE);
     let exports = work.path().join("exports");
-    let _exports = mount(
-        "/exports",
-        &exports,
-        "acregmin=3600,acregmax=3600,lookupcache=positive",
-    );
+    let _exports = mount("/exports", &exports, nfs::EXPORT_TREE_CACHE);
 
     assert_eq!(
         std::fs::read_to_string(mounts.join("0/bin/tool")).unwrap(),

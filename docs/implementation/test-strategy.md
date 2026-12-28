@@ -127,6 +127,9 @@ same, where the encoder exists.
 Each portable format is checked against an independent implementation where one exists: LSMT and ZFile layers against the upstream reader and writer (run as an unprivileged user in a chroot), EROFS
 images against `mkfs.erofs` and the kernel's reader, OCI layers against `umoci`, the E2B facade against the pinned SDK's own tests, the agent wire against every agent with the wire scenarios.
 
+`scripts/mount-store-test.sh` runs the mount server's volume over a real S3 server in a container: signatures, pages of a
+listing, uploads in parts and conditional writes, by two servers of one prefix.
+
 ## Simulator
 
 `agentrun-sim` runs a cell in one process with deterministic time and scheduling: deadline, node, churn, quota,

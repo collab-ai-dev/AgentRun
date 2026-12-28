@@ -130,8 +130,12 @@ fn request(url: &str) -> internal::NodeToolkitBuildRequest {
 /// child does, it spills into `--work` and makes no directory: a work directory that does not
 /// exist fails it.
 fn child(dir: &Path) -> ChildCommand {
+    child_at(fake_child(dir))
+}
+
+fn child_at(program: PathBuf) -> ChildCommand {
     ChildCommand {
-        program: fake_child(dir),
+        program,
         confinement: Confinement {
             held: None,
             heap_mib: 512,
@@ -411,4 +415,152 @@ fn an_image_that_is_not_a_file_of_its_own_is_not_opened() {
     std::fs::remove_file(&secret).unwrap();
     child.take(&image).unwrap();
     assert!(child.take(dir.path()).is_err(), "a directory");
+}
+
+/// The daemon's variables hold its keys, and a child that never ends would hold a build's place.
+#[test]
+fn a_child_has_no_variable_of_this_process_and_ends_at_its_deadline() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let script = |text: &str| {
+        let path = dir.path().join("agentrund");
+        std::fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        child_at(path)
+    };
+    let soon = || Instant::now() + Duration::from_secs(30);
+    let nothing = |command: &mut Command| {
+        command.stdin(Stdio::null());
+    };
+    assert!(std::env::var_os("HOME").is_some());
+    let said = script(r#"echo "[$HOME] $1""#)
+        .run("toolkit-build", nothing, soon())
+        .unwrap();
+    assert_eq!(said.trim(), "[] toolkit-build");
+    // More than a pipe holds, on both of them.
+    let loud = "i=0; while [ $i -lt 3000 ]; do echo 0123456789012345678901234567890123456789; \
+                echo 0123456789012345678901234567890123456789 >&2; i=$((i+1)); done";
+    let said = script(loud).run("toolkit-build", nothing, soon()).unwrap();
+    assert_eq!(said.len() as u64, SAID_BYTES);
+    // The child's own child holds the pipes as well.
+    let started = Instant::now();
+    let late = script("sleep 60; echo done")
+        .run(
+            "toolkit-build",
+            nothing,
+            Instant::now() + Duration::from_millis(300),
+        )
+        .unwrap_err();
+    assert!(late.contains("past its deadline"), "{late}");
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn a_presigned_url_is_asked_with_its_query_and_without_its_fragment() {
+    let (send, asked) = std::sync::mpsc::channel();
+    let base = serve(move |target| {
+        send.send(target.to_owned()).unwrap();
+        b"the bytes".to_vec()
+    });
+    let anywhere = HttpSourceFetch {
+        reachable: AddressFilter::new(|_| true),
+    };
+    let client = anywhere.client().unwrap();
+    let url = format!("{base}/kit.tar?X-Amz-Signature=ab%2Fcd&x=1#part");
+    let mut into = Vec::new();
+    get(
+        &client,
+        None,
+        &https_target(&url),
+        Instant::now() + Duration::from_secs(10),
+    )
+    .unwrap()
+    .read_to_end(&mut into)
+    .unwrap();
+    assert_eq!(into, b"the bytes");
+    assert_eq!(
+        asked.recv().unwrap(),
+        "/kit.tar?X-Amz-Signature=ab%2Fcd&x=1"
+    );
+}
+
+#[test]
+fn an_object_is_asked_for_by_its_key_escaped_once() {
+    for (url, target) in [
+        ("s3://kits/a/kit.tar", "/kits/a/kit.tar"),
+        ("s3://kits/my kit+1=.tar", "/kits/my%20kit%2B1%3D.tar"),
+        ("s3://kits/my%20kit.tar", "/kits/my%20kit.tar"),
+        ("s3://kits/100%25.tar", "/kits/100%25.tar"),
+        ("s3://kits/\u{fc}.tar", "/kits/%C3%BC.tar"),
+    ] {
+        let url = SourceUrl::parse(url).unwrap();
+        let asked = object_target("https://s3.example/", &url);
+        assert_eq!(asked, format!("https://s3.example{target}"));
+    }
+}
+
+/// The objects are asked for several at once and written in their order, the large one between
+/// them too; a sibling whose name begins as the prefix does is not among them.
+#[test]
+fn a_prefix_is_read_in_its_order_and_ends_at_the_first_failure() {
+    let anywhere = HttpSourceFetch {
+        reachable: AddressFilter::new(|_| true),
+    };
+    let client = anywhere.client().unwrap();
+    let names: Vec<String> = (0..20).map(|n| format!("f {n:02}+")).collect();
+    let size_of = |n: usize| if n == 9 { 300 << 10 } else { n + 1 };
+    let listing: String = (names.iter().enumerate())
+        .map(|(n, name)| {
+            let size = size_of(n);
+            format!("<Contents><Key>a/kit/{name}</Key><Size>{size}</Size></Contents>")
+        })
+        .collect();
+    let serve_kit = |lost: Option<usize>| {
+        let (send, asked) = std::sync::mpsc::channel();
+        let listing = format!("<ListBucketResult>{listing}</ListBucketResult>");
+        let base = serve(move |target| {
+            send.send(target.to_owned()).unwrap();
+            let Some(object) = target.strip_prefix("/kits/a/kit/f%20") else {
+                return listing.clone().into_bytes();
+            };
+            let n: usize = object.strip_suffix("%2B").unwrap().parse().unwrap();
+            let short = usize::from(lost == Some(n));
+            vec![b'a' + u8::try_from(n).unwrap(); size_of(n) - short]
+        });
+        (base, asked)
+    };
+    let read = |base: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut stream = Vec::new();
+        read_prefix(
+            &client,
+            None,
+            (base, "kits", "a/kit/"),
+            deadline,
+            &mut stream,
+        )
+        .map(|()| stream)
+    };
+    let (base, asked) = serve_kit(None);
+    let stream = read(&base).unwrap();
+    let listed = asked.recv().unwrap();
+    assert!(listed.contains("prefix=a%2Fkit%2F"), "{listed}");
+    let mut archive = tar::Archive::new(&stream[..]);
+    for (n, entry) in archive.entries().unwrap().enumerate() {
+        let mut entry = entry.unwrap();
+        assert_eq!(entry.path().unwrap().to_str(), Some(&*names[n]));
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, vec![b'a' + u8::try_from(n).unwrap(); size_of(n)]);
+    }
+    assert_eq!(asked.try_iter().count(), 20);
+
+    let (base, asked) = serve_kit(Some(2));
+    let refused = read(&base).unwrap_err();
+    assert!(refused.contains("is not the 3 bytes"), "{refused}");
+    assert!(asked.try_iter().count() < 20);
+
+    // A prefix that names nothing makes no empty toolkit.
+    let base = serve(|_| b"<ListBucketResult></ListBucketResult>".to_vec());
+    assert!(read(&base).unwrap_err().contains("lists no object"));
 }

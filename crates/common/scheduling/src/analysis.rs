@@ -27,7 +27,7 @@ use crate::refusal::{NodeRevisions, RefusalMemory, RefusalQuery, ShapeDigest, Wo
 use crate::resource::{ResourceMeaning, ResourceVector};
 use crate::settings::PlacementSettings;
 use crate::shared_map::SharedMap;
-use crate::ticket::PlacementConstraints;
+use crate::ticket::{MountDemand, PlacementConstraints};
 use crate::value::{DomainId, NodeKey, UnixMs, WarmKeyText};
 
 /// Past this utilization bucket of 64, template and memory distances count as the furthest, so
@@ -253,16 +253,19 @@ impl NodeSnapshot {
         }
     }
 
-    /// Whether each mount provider that `constraints` name has room now.
-    pub fn mounts_have_room(&self, constraints: &PlacementConstraints) -> bool {
-        constraints.mounts.iter().all(|mount| {
-            self.traits
-                .provider(&mount.provider)
-                .is_some_and(|(index, room)| {
-                    let held = self.mounts_held.get(index).copied().unwrap_or(0);
-                    held.saturating_add(mount.count) <= room.max_mounts
-                })
-        })
+    /// How many starts that `constraints` bind the mount providers they name have room for now,
+    /// beside what `claimed` takes; without end where they name none.
+    pub fn mount_copies(&self, constraints: &PlacementConstraints, claimed: &[MountDemand]) -> u64 {
+        let copies = constraints.mounts.iter().map(|mount| {
+            let Some((index, room)) = self.traits.provider(&mount.provider) else {
+                return 0;
+            };
+            let held = self.mounts_held.get(index).copied().unwrap_or(0);
+            let of_it = claimed.iter().filter(|at| at.provider == mount.provider);
+            let taken = of_it.fold(held, |sum, at| sum.saturating_add(at.count));
+            u64::from(room.max_mounts.saturating_sub(taken) / mount.count.max(1))
+        });
+        copies.min().unwrap_or(u64::MAX)
     }
 
     /// How near the node is to the template it holds under `key`.
@@ -379,6 +382,8 @@ pub struct NodeContext<'a> {
     pub now: UnixMs,
     /// This replica's claims in flight at the node.
     pub claims: &'a ResourceVector,
+    /// The places at mount providers that those claims take.
+    pub mounts_claimed: &'a [MountDemand],
     /// The node's refusal memory.
     pub refusals: &'a RefusalMemory,
     /// The create's fault band at the node.
@@ -710,7 +715,7 @@ pub fn assess(
         && !context
             .refusals
             .capacity_refused(demand.refusal.shape, &revisions, context.now)
-        && node.mounts_have_room(demand.constraints)
+        && node.mount_copies(demand.constraints, context.mounts_claimed) > 0
     {
         Standing::Immediate
     } else {

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agentrun_identity::OperationId;
-use agentrun_scheduling::{NodeKey, ResourceVector, StockKey, UnixMs};
+use agentrun_scheduling::{MountDemand, NodeKey, ResourceVector, StockKey, UnixMs};
 use ahash::AHashMap;
 use crossbeam_utils::CachePadded;
 use parking_lot::{Mutex, MutexGuard};
@@ -43,6 +43,8 @@ pub const MAX_CLAIMS: usize = 65_536;
 struct Claim {
     operation: OperationId,
     request: Arc<ResourceVector>,
+    /// The places it takes at the node's mount providers.
+    mounts: Vec<MountDemand>,
     /// The capacity revision the reply named; the claim ends when a report reaches it.
     until_revision: Option<u64>,
     expires: UnixMs,
@@ -152,6 +154,7 @@ impl InFlightClaims {
             Claim {
                 operation,
                 request,
+                mounts: Vec::new(),
                 until_revision: None,
                 expires: now.plus(CLAIM_TTL_MS),
                 shown_from: None,
@@ -174,6 +177,7 @@ impl InFlightClaims {
             Claim {
                 operation,
                 request,
+                mounts: Vec::new(),
                 until_revision: None,
                 expires: now.plus(CLAIM_TTL_MS),
                 shown_from: Some(now.plus(START_SHOWN_MS)),
@@ -197,6 +201,31 @@ impl InFlightClaims {
 
     /// Records the capacity revision a reply named: the claim ends when a report reaches it.
     pub fn until_revision(&self, node: &NodeKey, operation: OperationId, revision: u64) {
+        self.change(node, operation, |claim| {
+            claim.until_revision = Some(revision);
+        });
+    }
+
+    /// Has the claim of `operation` at `node` take places at the node's mount providers too: what
+    /// `copies` starts of `mounts` take.
+    pub fn takes_mounts(
+        &self,
+        node: &NodeKey,
+        operation: OperationId,
+        mounts: &[MountDemand],
+        copies: u32,
+    ) {
+        if mounts.is_empty() {
+            return;
+        }
+        let of_all = mounts.iter().map(|mount| MountDemand {
+            provider: mount.provider.clone(),
+            count: mount.count.saturating_mul(copies),
+        });
+        self.change(node, operation, |claim| claim.mounts = of_all.collect());
+    }
+
+    fn change(&self, node: &NodeKey, operation: OperationId, change: impl FnOnce(&mut Claim)) {
         let mut shard = self.shard(node).lock();
         let claim = shard.get_mut(node).and_then(|at| {
             at.claims
@@ -204,7 +233,7 @@ impl InFlightClaims {
                 .find(|claim| claim.operation == operation)
         });
         if let Some(claim) = claim {
-            claim.until_revision = Some(revision);
+            change(claim);
         }
     }
 
@@ -269,6 +298,17 @@ impl InFlightClaims {
         }
         let shard = self.shard(node).lock();
         shard.get(node).map(|at| Arc::clone(&at.sum))
+    }
+
+    /// The places that the claims at `node` take at its mount providers.
+    pub fn mounts(&self, node: &NodeKey) -> Vec<MountDemand> {
+        if self.is_empty() {
+            return Vec::new();
+        }
+        let shard = self.shard(node).lock();
+        let claims = shard.get(node).map_or(&[][..], |at| &at.claims);
+        let mounts = claims.iter().flat_map(|claim| &claim.mounts);
+        mounts.cloned().collect()
     }
 
     /// The builds of stock under `key` this replica sent `node` that no report of the node shows

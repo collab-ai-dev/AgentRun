@@ -14,14 +14,45 @@ const PROVIDERS_MAX: usize = 32;
 /// One MiB.
 const MIB: u64 = 1_024 * 1_024;
 
+/// The longest hold of a workload before a pause that any sandbox may ask, in milliseconds.
+const WORKLOAD_HOLD_MAX_MS: u32 = 600_000;
+
 /// The `[mounts]` section.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MountsSettings {
     /// One subdirectory per tenant; absent, a mount naming a secret is refused.
     pub credentials_dir: Option<PathBuf>,
+    /// The host's directories and sockets that a sandbox of a standalone node may mount, each
+    /// named exactly; empty, none. A managed node lists none.
+    pub host_paths: Vec<PathBuf>,
+    /// How long a pause may take to stop the workload and write back what it stored in the live
+    /// mounts its checkpoint keeps, where the sandbox names no budget.
+    pub workload_hold_budget_ms: u32,
+    /// The most a sandbox may name for it: a drain of the node waits for each such pause.
+    pub workload_hold_budget_max_ms: u32,
+    /// Has a managed node take a provider of kind `s3`, whose one process on the node holds the
+    /// credentials of every tenant that mounts through it.
+    pub allow_shared_mount_server: bool,
+    /// The most memory the mount server takes, the page cache of its files with it. A node with
+    /// a provider sells that much less.
+    pub server_memory_mib: u64,
     /// Live mount providers, by name.
     pub providers: BTreeMap<String, MountProvider>,
+}
+
+impl Default for MountsSettings {
+    fn default() -> Self {
+        MountsSettings {
+            credentials_dir: None,
+            host_paths: Vec::new(),
+            workload_hold_budget_ms: 10_000,
+            workload_hold_budget_max_ms: 60_000,
+            allow_shared_mount_server: false,
+            server_memory_mib: 1_024,
+            providers: BTreeMap::new(),
+        }
+    }
 }
 
 /// The kind of a live mount provider.
@@ -48,14 +79,64 @@ pub struct MountProvider {
     pub region: Option<String>,
     /// The store's product.
     pub product: Option<String>,
-    /// The server's cache, in bytes.
+    /// The bound on the cache of one mount's server, in bytes; 10 GiB where unset. Files that
+    /// the store lacks count too: past the bound, writes wait for the store.
     pub cache_max_bytes: Option<u64>,
+    /// The mode of a file whose object in the store says none: `0o666` where unset. `0o777` has a
+    /// volume of programs run them.
+    pub file_mode: Option<u32>,
+    /// Whether an object's metadata keep the mode, the owner and the times of its file, and say
+    /// which file is a link: they do where unset. It takes a request of its own at the first use
+    /// of each file that is not small.
+    pub keep_attributes: Option<bool>,
 }
 
 impl MountsSettings {
+    /// The memory the node keeps for its mount server, in MiB: none without a provider.
+    pub fn held_memory_mib(&self) -> u64 {
+        if self.providers.is_empty() {
+            0
+        } else {
+            self.server_memory_mib
+        }
+    }
+
     pub(crate) fn check(&self, check: &mut Check) {
+        check.range(
+            "mounts.server_memory_mib",
+            self.server_memory_mib,
+            256,
+            65_536,
+        );
         if let Some(dir) = &self.credentials_dir {
             check.absolute("mounts.credentials_dir", dir);
+        }
+        for path in &self.host_paths {
+            check.absolute("mounts.host_paths", path);
+            // A guest that writes the outer one could put a link where the inner one is.
+            let nested = |other: &PathBuf| other != path && path.starts_with(other);
+            if self.host_paths.iter().any(nested) {
+                check.fail(
+                    "mounts.host_paths",
+                    format!("{} is below another entry", path.display()),
+                );
+            }
+        }
+        let (budget, most) = (
+            self.workload_hold_budget_ms,
+            self.workload_hold_budget_max_ms,
+        );
+        if !(1..=WORKLOAD_HOLD_MAX_MS).contains(&most) {
+            check.fail(
+                "mounts.workload_hold_budget_max_ms",
+                "is 1 to 600000 milliseconds",
+            );
+        }
+        if budget == 0 || budget > most {
+            check.fail(
+                "mounts.workload_hold_budget_ms",
+                format!("is 1 to {most} milliseconds, the node's maximum"),
+            );
         }
         if self.providers.len() > PROVIDERS_MAX {
             check.fail("mounts.providers", "a node has at most 32 providers");
@@ -71,6 +152,15 @@ impl MountsSettings {
             check.at_least(&format!("{key}.max_mounts"), provider.max_mounts, 1);
             check.absolute(&format!("{key}.server"), &provider.server);
             check.not_empty(&format!("{key}.endpoint"), &provider.endpoint);
+            if provider
+                .file_mode
+                .is_some_and(|mode| mode & !0o777 != 0 || mode & 0o400 == 0)
+            {
+                check.fail(
+                    format!("{key}.file_mode"),
+                    "is permission bits (0o400 to 0o777) that let the owner read",
+                );
+            }
         }
     }
 }

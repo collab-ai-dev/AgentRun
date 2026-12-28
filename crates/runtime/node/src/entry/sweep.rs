@@ -14,6 +14,7 @@ use std::{fs, io};
 
 use agentrun_identity::{OperationId, OwnPauseCause, SandboxId};
 use agentrun_launch::StartKind as PlanStart;
+use agentrun_mounts::CaptureKind;
 use agentrun_node_store::{
     ExpiryAction, HistoryReport, NodeState, ProbeOutcome, SandboxEntry, WriterUse,
 };
@@ -382,8 +383,25 @@ impl<D: Driver + 'static> Engine<D> {
             if entry.state == NodeState::Running
                 && entry.record.lifecycle.on_expiry == ExpiryAction::Pause
             {
-                match self.own_pause(&entry, OwnPauseCause::ExpiryPause, entry.record.deadline_ms) {
+                let deadline = entry.record.deadline_ms;
+                let retry = core.own_pauses.lock().get(&sandbox).copied();
+                if retry.is_some_and(|retry| retry.anchor == deadline && retry.next_at_ms > now) {
+                    continue;
+                }
+                // The policy of its mounts never allows this pause: a later try is refused too.
+                if let Err(reason) = core.mounts.capturable(sandbox, CaptureKind::ExpiryPause) {
+                    expired += usize::from(self.end_unpaused(&entry, &reason));
+                    continue;
+                }
+                match self.own_pause(&entry, OwnPauseCause::ExpiryPause, deadline) {
                     OwnPause::Paused => own += 1,
+                    OwnPause::Refused { reason } => {
+                        let grace = core.settings.expiry_pause_grace.as_millis();
+                        let grace = i64::try_from(grace).unwrap_or(i64::MAX);
+                        if now.saturating_sub(deadline) >= grace {
+                            expired += usize::from(self.end_unpaused(&entry, &reason));
+                        }
+                    }
                     OwnPause::HookAborted {
                         disks_alone_at_expiry,
                     } => {
@@ -463,6 +481,14 @@ impl<D: Driver + 'static> Engine<D> {
             }
             let retry = core.own_pauses.lock().get(&sandbox).copied();
             if let Some(retry) = retry {
+                if retry.cause != OwnPauseCause::AutoPause {
+                    // An expiry's pause, which the pass over the expired tries again. A deadline
+                    // that was moved since leaves nothing to try.
+                    if entry.record.deadline_ms > now {
+                        core.own_pauses.lock().remove(&sandbox);
+                    }
+                    continue;
+                }
                 if retry.next_at_ms > now {
                     continue;
                 }
@@ -471,7 +497,9 @@ impl<D: Driver + 'static> Engine<D> {
                 };
                 match self.own_pause(&entry, retry.cause, retry.anchor) {
                     OwnPause::Paused => paused += 1,
-                    OwnPause::Failed | OwnPause::HookAborted { .. } => failures += 1,
+                    OwnPause::Failed | OwnPause::Refused { .. } | OwnPause::HookAborted { .. } => {
+                        failures += 1
+                    }
                 }
                 continue;
             }
@@ -492,12 +520,19 @@ impl<D: Driver + 'static> Engine<D> {
             if now.saturating_sub(quiet_since) < timeout_ms {
                 continue;
             }
+            // One whose mounts forbid a pause that nobody asked runs on.
+            if (core.mounts)
+                .capturable(sandbox, CaptureKind::IdlePause)
+                .is_err()
+            {
+                continue;
+            }
             let Some(_lock) = core.locks.try_acquire(sandbox) else {
                 continue;
             };
             match self.own_pause(&entry, OwnPauseCause::AutoPause, quiet_since) {
                 OwnPause::Paused => paused += 1,
-                OwnPause::Failed => failures += 1,
+                OwnPause::Failed | OwnPause::Refused { .. } => failures += 1,
                 OwnPause::HookAborted { .. } => {
                     // An idle sandbox whose hook aborts waits a whole idle timeout again.
                     core.own_pauses.lock().insert(
@@ -537,11 +572,16 @@ impl<D: Driver + 'static> Engine<D> {
                     && entry.record.lifecycle.expiry_pause_kind.as_deref()
                         == Some(crate::entry::disk_pause::FILESYSTEM_ONLY));
             let plan = crate::entry::archive::row_plan(core, entry);
+            let capture = match cause {
+                OwnPauseCause::AutoPause => CaptureKind::IdlePause,
+                _ => CaptureKind::ExpiryPause,
+            };
             // The disk-only pause an expiry's abort falls back to runs no hook.
             let hook_timeout_ms = (cause == OwnPauseCause::ExpiryDiskPause).then_some(0);
             let mut run = prepare_pause(
                 core,
                 entry,
+                capture,
                 operation,
                 None,
                 false,
@@ -602,9 +642,30 @@ impl<D: Driver + 'static> Engine<D> {
                     core.own_pauses.lock().remove(&sandbox);
                     tracing::error!(%sandbox, %error, "an own pause lost its VM");
                 }
-                OwnPause::Failed
+                match error {
+                    EngineError::NotCapturable { reason, .. } if still_running => {
+                        OwnPause::Refused { reason }
+                    }
+                    _ => OwnPause::Failed,
+                }
             }
         }
+    }
+
+    /// Ends an expired run that refuses the pause its expiry asks, for `reason`; answers whether
+    /// it ended. The time it was asked for is over, and it would run on without end.
+    fn end_unpaused(&self, entry: &Arc<SandboxEntry>, reason: &str) -> bool {
+        let core = &self.core;
+        let sandbox = entry.sandbox_id;
+        tracing::warn!(%sandbox, reason, "an expired sandbox cannot be paused: it is ended");
+        core.own_pauses.lock().remove(&sandbox);
+        let why = Some("expiry_pause_refused");
+        let ended = end_run(core, entry, &OperationId::new_create(), None, why, false);
+        ended
+            .inspect_err(|error| {
+                tracing::warn!(%sandbox, %error, "an expired run did not end; the next sweep retries");
+            })
+            .is_ok()
     }
 
     /// Releases each hold of each delta root whose owner checkpoint is gone, once older than
@@ -766,13 +827,18 @@ impl<D: Driver + 'static> Engine<D> {
 }
 
 /// What an own pause did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum OwnPause {
     Paused,
     /// The `before_checkpoint` hook aborted; at an expiry it may ask for a pause of the disks
     /// alone in place of the kill.
     HookAborted {
         disks_alone_at_expiry: bool,
+    },
+    /// The sandbox's mounts refused it, and its guest runs on: it is tried again.
+    Refused {
+        /// What the mounts said.
+        reason: String,
     },
     Failed,
 }

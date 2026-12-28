@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 use agentrun_error::{Disposition, ErrorExt, InternalCode, StatusCode};
@@ -8,7 +9,8 @@ use agentrun_identity::{OperationId, Uuid};
 use agentrun_node_store::{NodeState, ServedFrom};
 
 use super::{TakeRequest, WarmKillOutcome, warm_request};
-use crate::subsystems::{HookPoint, TemplateHooks};
+use crate::kp::{Point, hook};
+use crate::subsystems::{HookPoint, MountPlane as _, TemplateHooks};
 use crate::testing::{FakeFault, FakeNode, mutation, sandbox, tenant};
 use crate::{EngineError, LifecyclePolicy, SnapshotRequest};
 
@@ -1203,6 +1205,47 @@ fn a_take_s_guest_mounts_only_once_its_network_is_served() {
     assert_eq!(node.guest.mounts_asked(), 1);
 }
 
+/// Each step of a take with a live mount, as the guest, the network, the VMM and the mount's
+/// server saw them, for stock that runs and for stock that is restored first.
+#[test]
+fn the_steps_of_a_take_with_a_live_mount_keep_their_order() {
+    const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
+    let dir = tempfile::tempdir().unwrap();
+    let provider = std::sync::Arc::new(crate::testing::FakeLiveProvider::default());
+    let adapter = crate::testing::live_mounts_of(dir.path(), 2, provider.clone());
+    let node = FakeNode::with_mounts(TemplateHooks::default(), adapter);
+    let journal = node.host.journal.clone();
+    provider.journal.set(journal.clone()).unwrap();
+    build(&node);
+    build_frozen(&node);
+    for (key, volume, before, after) in [
+        (KEY, "vol-a", &[][..], &[][..]),
+        (
+            FROZEN,
+            "vol-b",
+            &["restore", "resume_restored"],
+            &["guest: restart the application"],
+        ),
+    ] {
+        let mut request = take(key);
+        request.restart_application = key == FROZEN;
+        let options = crate::StartOptions {
+            network: crate::testing::networked(DIGEST).network,
+            ..crate::testing::mounted(vec![crate::testing::live_mount("data", "/data", volume)])
+        };
+        journal.take();
+        node.engine().take_with(request, options).unwrap();
+        let bound = [
+            "server: start",
+            "network: admit",
+            "network: open",
+            "network: served",
+            "guest: mount",
+        ];
+        assert_eq!(journal.take(), [before, &bound, after].concat(), "{key}");
+    }
+}
+
 #[test]
 fn a_take_binds_its_guard_replicas_and_recording() {
     let node = FakeNode::new();
@@ -1319,4 +1362,116 @@ fn a_take_whose_live_mounts_find_no_room_is_a_shortfall_of_mounts() {
     let mounts = no_warm(NoWarmReason::Mounts);
     node.engine().take_with(take(KEY), options).unwrap_err();
     assert!(no_warm(NoWarmReason::Mounts) > mounts);
+}
+
+/// The room is asked for before the stock moves: nothing was restored for a take that finds none.
+#[test]
+fn a_take_of_frozen_stock_with_no_room_for_its_mounts_leaves_it_frozen() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = crate::testing::live_mounts(dir.path(), 1);
+    let node = FakeNode::with_mounts(TemplateHooks::default(), adapter.clone() as _);
+    build(&node);
+    let frozen = build_frozen(&node);
+    let options =
+        crate::testing::mounted(vec![crate::testing::live_mount("data", "/data", "vol-a")]);
+    let holder = node.engine().take_with(take(KEY), options.clone()).unwrap();
+    let error = node
+        .engine()
+        .take_with(take(FROZEN), options.clone())
+        .unwrap_err();
+    assert!(error.refusal().is_some(), "{error}");
+    assert_eq!(
+        node.engine().get(frozen).unwrap().state(),
+        NodeState::Paused
+    );
+    assert!(node.host.live_of(frozen).is_empty(), "no VM was started");
+    // One that finds the room, and that the host refuses, gives the room back with the stock.
+    let holder = holder.sandbox.sandbox_id();
+    node.engine().kill(holder, mutation()).unwrap();
+    node.engine().run_chores();
+    node.host
+        .inject(FakeFault::RestoreFails(Disposition::NotApplied));
+    node.engine()
+        .take_with(take(FROZEN), options.clone())
+        .unwrap_err();
+    assert!(adapter.holders().is_empty(), "{:?}", adapter.holders());
+    let taken = node.engine().take_with(take(FROZEN), options).unwrap();
+    assert_eq!(taken.sandbox.sandbox_id(), frozen);
+}
+
+/// Its guest may hold the volume of whoever asked, and the next take is another's.
+#[test]
+fn stock_whose_take_died_with_its_mounts_acquired_is_not_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = crate::testing::live_mounts(dir.path(), 2);
+    let mut node = FakeNode::with_mounts(TemplateHooks::default(), adapter as _);
+    let id = build(&node);
+    let options =
+        crate::testing::mounted(vec![crate::testing::live_mount("data", "/data", "vol-a")]);
+    hook::arm(|point, _| point == Point::Named("T1"));
+    let crashed = catch_unwind(AssertUnwindSafe(|| {
+        node.engine().take_with(take(KEY), options)
+    }));
+    hook::disarm();
+    assert!(crashed.is_err());
+    assert_eq!(node.guest.script.lock().mounted.len(), 1);
+    node.restart();
+    assert!(node.engine().warm_index().list().is_empty());
+    let row = node.engine().core.store.row_any(&id).unwrap();
+    assert!(row.is_none_or(|row| row.state == NodeState::Ended), "ended");
+}
+
+/// Whatever point of a take the node dies at, a server runs for the sandbox that runs, and none
+/// for stock or for one that ended.
+#[test]
+fn a_crash_at_every_point_of_a_take_leaves_no_server_without_its_sandbox() {
+    use std::sync::Arc;
+
+    use crate::kp::Crash;
+    use crate::testing::{FakeLiveProvider, live_mount, live_mounts_of, mounted};
+    let mut left = std::collections::BTreeSet::new();
+    let mut index = 0;
+    loop {
+        let dir = tempfile::tempdir().unwrap();
+        let provider: Arc<FakeLiveProvider> = Arc::default();
+        let adapter = live_mounts_of(dir.path(), 4, Arc::clone(&provider));
+        let mut node = FakeNode::with_mounts(TemplateHooks::default(), adapter.clone() as _);
+        let id = build(&node);
+        let mut seen = 0;
+        hook::arm(move |_, _| {
+            seen += 1;
+            seen == index + 1
+        });
+        let options = mounted(vec![live_mount("data", "/data", "vol-a")]);
+        let take = || node.engine().take_with(take(KEY), options);
+        let outcome = catch_unwind(AssertUnwindSafe(take));
+        hook::disarm();
+        let Err(payload) = outcome else {
+            break;
+        };
+        assert!(payload.downcast_ref::<Crash>().is_some());
+        node.crash();
+        node.boot();
+        let label = format!("died at point {index}");
+        let engine = node.engine();
+        let live: Vec<_> = engine.live_vms().into_iter().map(|(id, ..)| id).collect();
+        adapter
+            .plane()
+            .reconcile(&|sandbox| live.contains(sandbox))
+            .unwrap();
+        engine.run_chores();
+        let state = engine.get(id).ok().map(|row| row.state());
+        let count = usize::from(state == Some(NodeState::Running));
+        let ledger = adapter.plane().ledger();
+        assert_eq!(
+            ledger.attachments().unwrap().len(),
+            count,
+            "{label}: {state:?}"
+        );
+        assert_eq!(ledger.sessions().unwrap().len(), count, "{label}");
+        assert_eq!(provider.serving.lock().len(), count, "{label}");
+        left.insert(format!("{state:?}"));
+        index += 1;
+    }
+    assert!(index > 3 && left.len() > 1, "{index} points: {left:?}");
 }

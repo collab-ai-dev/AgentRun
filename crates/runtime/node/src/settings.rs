@@ -174,6 +174,9 @@ pub struct EngineSettings {
     pub own_pause_retry_first: Duration,
     /// The longest wait between two tries of an own pause.
     pub own_pause_retry_max: Duration,
+    /// How long past its deadline a sandbox whose expiry pauses it may refuse the pause (a
+    /// process holds a mount that the pause leaves out): it is ended then.
+    pub expiry_pause_grace: Duration,
     /// Threads that release launches after their VMM exits.
     pub launch_release_workers: usize,
     /// The bound of a resize.
@@ -185,6 +188,11 @@ pub struct EngineSettings {
     pub hook_bound: Duration,
     /// `reclaim.step_budget_ms`: each step of the guest's shed of memory before a capture.
     pub reclaim_step_budget: Duration,
+    /// `mounts.workload_hold_budget_ms`: how long a pause may take to stop the workload and write
+    /// back its live mounts, where the sandbox names no budget of its own.
+    pub workload_hold_budget: Duration,
+    /// `mounts.workload_hold_budget_max_ms`: the most a sandbox may name.
+    pub workload_hold_budget_max: Duration,
     /// The bound of an `after_restore` hook.
     pub after_restore_bound: Duration,
     /// The longest wait between two discoveries that failed retryably.
@@ -363,11 +371,14 @@ impl EngineSettings {
             own_pause_hook_wait: Duration::from_millis(30_000),
             own_pause_retry_first: Duration::from_secs(10),
             own_pause_retry_max: Duration::from_secs(300),
+            expiry_pause_grace: Duration::from_secs(600),
             launch_release_workers: 32,
             resize_bound: Duration::from_secs(60),
             kill_exit_bound: Duration::from_secs(2),
             hook_bound: Duration::from_secs(600),
             reclaim_step_budget: Duration::from_millis(500),
+            workload_hold_budget: Duration::from_secs(10),
+            workload_hold_budget_max: Duration::from_secs(60),
             after_restore_bound: Duration::from_secs(60),
             discovery_retry_max: Duration::from_secs(30),
             ceiling,
@@ -449,6 +460,10 @@ impl EngineSettings {
         settings.publication_deadline = Duration::from_secs(lifecycle.publication_deadline_secs);
         settings.kept_copy_max_age = Duration::from_secs(lifecycle.kept_copy_max_age_secs);
         settings.reclaim_step_budget = Duration::from_millis(control.reclaim.step_budget_ms.max(1));
+        settings.workload_hold_budget =
+            Duration::from_millis(u64::from(control.mounts.workload_hold_budget_ms));
+        settings.workload_hold_budget_max =
+            Duration::from_millis(u64::from(control.mounts.workload_hold_budget_max_ms));
         settings.classes = *control.classes;
         let reach = control.network.native.workers.flows_in_reach();
         settings.open_flows_max = match node.managed {

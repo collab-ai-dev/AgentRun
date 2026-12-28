@@ -68,7 +68,8 @@ request no stock satisfies answers `no_warm` and costs nothing.
 4. Move one sandbox from idle to taken by a compare-and-swap in the index, oldest idle first, so the stock that waited
 longest leaves first; pick again when the chosen one has ended, at most three picks.
 
-5. Under the sandbox's lock: take the live mounts' count and acquire their servers; keep the stock's open admission
+5. Under the sandbox's lock: take the live mounts' count, before frozen stock is restored, so a provider with no room costs no
+VM and the stock stays as it was; acquire their servers; keep the stock's open admission
 where the take's digest is the stock's and it forwards no live mount and serves no toolkit, otherwise close it,
 bind the request's policy and open an admission with the forwards; hold the toolkit images before the network;
 have the guest mount the live mounts, then the toolkits; bind labels, lifecycle, the live mounts and a TTL counted
@@ -82,7 +83,7 @@ already does not, as after a restore. The API server asks this only where a crea
 a template whose start has no command. With `restart_application`, record the configuration intent in the live row (no sync), apply the caller's environment to the
 guest and the SDK daemon over the start's own that booted stock was launched under (what a boot of the template gives
 the same create), and restart the fixed application with readiness. Recovery discards stock with an unfinished
-intent.
+intent, and stock for which a take had acquired live mounts: its guest may hold what is that caller's.
 
 7. Check the take's budget once more: a take that is ready after it is destroyed, because whoever asked has stopped
 looking for the sandbox. Commit `running` and the take's operation in one write. A repeated delivery must carry the same restart flag and

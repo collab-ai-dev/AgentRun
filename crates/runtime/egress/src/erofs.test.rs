@@ -107,11 +107,66 @@ fn a_damaged_image_refuses_rather_than_reading_past_itself() {
 
     let short = sample_toolkit()[..8_192].to_vec();
     assert!(Erofs::open(short).is_err());
+
+    // Files in chunks, and a device table: refused before a guest meets such a file.
+    for feature in [0x4, 0x8, 0x100] {
+        let mut bytes = sample_toolkit();
+        bytes[1_024 + 80..1_024 + 84].copy_from_slice(&u32::to_le_bytes(feature));
+        assert!(Erofs::open(bytes).is_err(), "{feature:#x}");
+    }
+}
+
+#[test]
+fn a_directory_whose_names_do_not_rise_is_refused_and_not_searched() {
+    let names = |names: &[&str]| -> Vec<Vec<u8>> {
+        names.iter().map(|name| name.as_bytes().to_vec()).collect()
+    };
+    let found = |names: &[Vec<u8>], name: &[u8]| {
+        let image = Erofs::open(directory(names)).unwrap();
+        let root = image.inode(image.root_nid()).unwrap();
+        (image.lookup(&root, name), entries(&image, &root).is_ok())
+    };
+    let (found_a, listed) = found(&names(&[".", "a", "b"]), b"a");
+    assert!(matches!(found_a, Ok(Some(101))) && listed);
+    for wrong in [&["b", "a"][..], &["a", "a"], &["a", "b/c"], &["a\0", "b"]] {
+        let (found_a, listed) = found(&names(wrong), b"a");
+        assert!(found_a.is_err() && !listed, "{wrong:?}");
+    }
+}
+
+#[test]
+fn an_inode_is_one_read_and_a_directory_without_its_dot_has_its_links() {
+    let mut bytes = directory(&[b"a".to_vec()]);
+    // A compact inode after the root's 64 bytes, whose format says one link or no `.`.
+    let mut put = |at: usize, value: &[u8]| {
+        let at = BLOCK_BYTES + 64 + at;
+        bytes[at..at + value.len()].copy_from_slice(value);
+    };
+    put(0, &0x10u16.to_le_bytes());
+    put(4, &(S_IFDIR | 0o755).to_le_bytes());
+    put(6, &5u16.to_le_bytes());
+    let file = {
+        let mut bytes = bytes.clone();
+        let mode = (S_IFREG | 0o644).to_le_bytes();
+        bytes[BLOCK_BYTES + 68..BLOCK_BYTES + 70].copy_from_slice(&mode);
+        Erofs::open(bytes).unwrap()
+    };
+    assert_eq!(file.inode(2).unwrap().nlink, 1);
+    let image = Erofs::open(Counted(bytes, 0.into())).unwrap();
+    image.bytes.take();
+    assert_eq!(image.inode(2).unwrap().nlink, 5);
+    assert_eq!(image.bytes.take(), 1);
+    assert!(image.inode(image.root_nid()).unwrap().is_dir());
+    assert_eq!(image.bytes.take(), 1, "an extended inode too");
+    // The last slot of the image holds a compact inode and no more.
+    let last = (image.bytes.len() - BLOCK_SIZE) / SLOT_BYTES - 1;
+    assert!(image.inode(last).is_ok());
+    assert!(image.inode(last + 1).is_err());
 }
 
 /// An image of one directory with `names`, which are sorted: its root, whose blocks begin at
 /// block 2. The node of a name is its place among them plus 100.
-fn directory(names: &[Vec<u8>]) -> Vec<u8> {
+pub(crate) fn directory(names: &[Vec<u8>]) -> Vec<u8> {
     let mut blocks: Vec<Vec<u8>> = Vec::new();
     let mut rest = names;
     let mut nid = 100u64;
@@ -137,7 +192,9 @@ fn directory(names: &[Vec<u8>]) -> Vec<u8> {
         blocks.push(block);
         rest = &rest[count..];
     }
-    let size = (blocks.len() - 1) * BLOCK_BYTES + blocks[blocks.len() - 1].len();
+    let size = blocks
+        .last()
+        .map_or(0, |last| (blocks.len() - 1) * BLOCK_BYTES + last.len());
     let mut image = vec![0u8; 2 * BLOCK_BYTES];
     let mut put = |at: usize, bytes: &[u8]| image[at..at + bytes.len()].copy_from_slice(bytes);
     put(1_024, &MAGIC.to_le_bytes());

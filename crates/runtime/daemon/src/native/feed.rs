@@ -318,6 +318,16 @@ struct FeedState {
 /// Where a worker's confirmation of a retirement goes besides the plane and the supervisor.
 pub type OnRetired = Arc<dyn Fn(Key) + Send + Sync>;
 
+/// Asks the host's page cache for the whole image, so its first reader in a guest waits for no
+/// disk. It answers before the reads end, and an image that is cached costs a look at its pages.
+fn read_ahead(image: &std::fs::File) {
+    #[cfg(target_os = "linux")]
+    let _ = rustix::fs::fadvise(image, 0, None, rustix::fs::Advice::WillNeed);
+    // macOS has no such call.
+    #[cfg(not(target_os = "linux"))]
+    let _ = image;
+}
+
 /// The hub's namespace descriptor, a copy for each `Admit`.
 pub type HubDescriptor = Arc<dyn Fn() -> Result<OwnedFd, BoxError> + Send + Sync>;
 
@@ -498,8 +508,8 @@ impl EgressFeeds {
     }
 
     /// What hands the worker the image of `digest`: its digest and length, and its file, opened
-    /// read-only. An image the node does not hold is logged and left out: the worker then
-    /// refuses the table that names it.
+    /// read-only. An image the node does not hold is logged and left out: the worker serves the
+    /// table without it, and refuses an entry that is added for it.
     fn image(&self, digest: Vec<u8>) -> Option<(wire::to_net::Message, OwnedFd)> {
         let Some(dir) = self.images.get() else {
             tracing::warn!("no toolkit image directory: an export image is not handed over");
@@ -509,6 +519,7 @@ impl EgressFeeds {
         let path = dir.join(name);
         let opened = std::fs::File::open(&path).and_then(|file| {
             let length = file.metadata()?.len();
+            read_ahead(&file);
             Ok((OwnedFd::from(file), length))
         });
         match opened {

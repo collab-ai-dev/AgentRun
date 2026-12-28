@@ -7714,15 +7714,6 @@
      "minLength": 2,
      "maxLength": 4096
     },
-    "mount_placeholders": {
-     "type": "array",
-     "maxItems": 16,
-     "items": {
-      "type": "string",
-      "minLength": 2,
-      "maxLength": 4096
-     }
-    },
     "warm": {
      "$ref": "#/$defs/NodeWarmSpec"
     },
@@ -14060,6 +14051,7 @@
     "oom_killed",
     "vmm_exited",
     "hook_aborted",
+    "expiry_pause_refused",
     "backing_lost",
     "host_lost"
    ],

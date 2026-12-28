@@ -56,7 +56,7 @@ keeps the cache, a migration's pause included.
 | 7 | Journal the pause operation. A local pause continues in the request; an archived pause answers `202` here | — |
 | 8 | Run the guest's `before_checkpoint` hook where the row says it holds one, bounded by the smaller of `hook_timeout_ms` and the hook's own timeout | An abort fails the pause `not_applied`; the guest runs on, and the node runs its `after_restore` hook with the reason `source_resumed`, so a guest that prepared for a checkpoint takes its state back |
 | 9 | **Commit `pausing`**, operation phase `checkpointing` | — |
-| 10 | Close native egress; detach filesystem mounts; ask the guest to shed memory (the drop of its clean page cache where asked). A filesystem-only pause freezes the guest's filesystems instead. | Restore egress and mounts; thaw; the guest runs on; `pausing` is rolled back to `running` |
+| 10 | Have the guest unmount what the capture drops, and stop its workload and write back the live mounts the capture keeps ([node/mounts.md](../node/mounts.md#pause-and-resume)); close native egress; detach filesystem mounts; ask the guest to shed memory (the drop of its clean page cache where asked). A filesystem-only pause freezes the guest's filesystems instead. | Restore egress and mounts; thaw; let the workload run; the guest runs on; `pausing` is rolled back to `running` |
 | 11 | Call the driver's checkpoint: the VMM writes the VM state and the memory layer, then ends. It returns when the VMM has the kill signal. A filesystem-only pause ends the VM keeping its disks and writes no memory. A running handoff holds the VM paused instead ([migration.md](migration.md#running-migration)). | `capture failure` table, [snapshot-fork.md](snapshot-fork.md#capture-failure) |
 | 12 | Seal under the lock: retain the captured disk chain, take the launch out of the registry, read the pager's record where one served, and enter the operation in the registry of seals. A worker releases the launch after the VMM exits. The network is released behind the answer. | — |
 | 13 | Release the lock. Build the checkpoint artifact (its recovery binding is written only by the archive commit, [artifacts/README.md](../artifacts/README.md#recovery-binding)): name it by the derived recovery artifact ID ([contracts/identity.md](../contracts/identity.md#artifact-id)) and describe its blobs without reading a file | — |
@@ -102,8 +102,11 @@ An own pause is a local pause under an operation derived from the cause, its anc
 sandbox went quiet) and the attempt number ([contracts/identity.md](../contracts/identity.md#operations)). It carries the
 row's archive target, and its archive delay where the guest profile admits an archive. Rules:
 
-1. An own pause never ends the sandbox. A failure that leaves the VM running is tried again after
-10 s, doubling to 300 s, without end. A failure that loses the VM quarantines the row.
+1. A failure that leaves the VM running is tried again after 10 s, doubling to 300 s, without end: the
+host's faults never end a sandbox. A failure that loses the VM quarantines the row. **An expiry's pause that the
+sandbox's own mounts refuse does end it**, with `end_reason: expiry_pause_refused`, because it would run on past its
+time without end: at once where the policy of its live mounts never allows the pause ([node/mounts.md](../node/mounts.md#captures)),
+and at the first try 10 minutes after its deadline where a process still holds a mount that the pause leaves out.
 
 2. A pause that the `before_checkpoint` hook aborts is not tried again. At an expiry the hook's
 `on_expiry_abort` decides: `kill` (default) ends the sandbox with `end_reason: hook_aborted`;
@@ -138,7 +141,7 @@ idempotency key and replays from the operation record.
 | 4 | Settle the checkpoint's pending memory encode, if it has one: run it, or wait for the run in progress ([artifacts/encode.md](../artifacts/encode.md#who-runs-the-encode)); a layered checkpoint has none. Then bind the network again where the tenant's ceiling or epoch changed since the start ([node/network/enforcement.md](../node/network/enforcement.md#a-policy-that-is-revoked-under-a-sandbox)), and plan the restore, before anything is written | `artifact_unavailable`, retryable, while the encode fails; `network_unavailable`, retryable, where the ceiling does not bind; `capacity_unavailable`, not applied |
 | 5 | Stop the archive's publication | — |
 | 6 | Reserve host memory and admit the launch; **commit `resuming`** with the growth of the charge and the operation, in the shard; then end the paused row's archive, and any pending encode the settle of step 4 left, in the node database | A refusal before the commit writes the operation as `not_applied` |
-| 7 | Restore the VM ([node/memory/layers.md](../node/memory/layers.md#mapping)); wait for the guest; run `after_restore`; give the guest its live filesystems, scratch disks and live mounts, with the network admission open and served ([node/mounts.md](../node/mounts.md#pause-and-resume)). A cold boot does that, and mounts the toolkits again, before it starts the application | Kill the VM, close the admission and release the mounts. Where the node proves that no VM of the resume runs (the driver answers `not_applied` or `gone`, or the kill is proven), the row returns to `paused` on the same checkpoint and the operation ends with its cause; the next resume restores the checkpoint as a new execution. Where the node cannot prove the VM ended, the row is quarantined. A failed resume never deletes its checkpoint ([D-54](../decisions/register.md#deviations-from-sandbox-lab)) |
+| 7 | Restore the VM ([node/memory/layers.md](../node/memory/layers.md#mapping)); wait for the guest; give the guest its live filesystems, scratch disks and live mounts, with the network admission open and served ([node/mounts.md](../node/mounts.md#pause-and-resume)); then run `after_restore`, which finds all of that. A cold boot runs no hook: it gives the guest its mounts, and its toolkits and exports again, before it starts the application | Kill the VM, close the admission and release the mounts. Where the node proves that no VM of the resume runs (the driver answers `not_applied` or `gone`, or the kill is proven), the row returns to `paused` on the same checkpoint and the operation ends with its cause; the next resume restores the checkpoint as a new execution. Where the node cannot prove the VM ended, the row is quarantined. A failed resume never deletes its checkpoint ([D-54](../decisions/register.md#deviations-from-sandbox-lab)) |
 | 8 | **Commit `running`** with a new execution, the network active and an adopted kept copy, in one transaction | Recovery settles the row |
 | 9 | On a failure after step 5, arm the archive again | — |
 
@@ -148,7 +151,9 @@ it. A local resume writes nothing to the control store.
 A checkpoint sealed with `resume_mode = cold_boot` (a filesystem-only pause) is booted, not
 restored: the launch is a boot whose disk is a new local writer over the checkpoint's sealed chain.
 The node checks the checkpoint's boot fingerprint against its own boot of the template, and starts
-the application from the row's boot record.
+the application from the row's boot record. Where that chain lies over a device of the remote
+process, as it does after a move or a restore of a published checkpoint, the boot opens the device
+again as a restore does; it opens no memory device, and its run's record names none.
 
 **Every connection of the guest ends with a resume**, those to other hosts and those from the ingress alike: the run has a new
 network slot. The guest is not told as it wakes. Its first write to an old connection still succeeds, because its kernel only

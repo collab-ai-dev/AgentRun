@@ -10,7 +10,7 @@ pub struct NodeLiveFs {
     pub delivery: models::NodeLiveFsDelivery,
     #[serde(rename = "capture")]
     pub capture: models::NodeLiveFsCapture,
-    /// How long the guest's hold before each pause may take: the sync that writes back what the workload stored, through a shared mapping of a live mount's file among it, before the capture. Absent is the node's reclaim step budget. A pause does not wait for the hold past it.
+    /// Only with capture remount_on_resume. How long a pause may take to stop the workload and write back what it stored in the live mounts, through a shared mapping of a file among it, before the capture. Absent is the node's budget; a node refuses a create that names more than it gives. A pause whose write-back does not end in time fails, and the sandbox runs on.
     #[serde(rename = "hold_budget_ms", skip_serializing_if = "Option::is_none")]
     pub hold_budget_ms: Option<u32>,
 }

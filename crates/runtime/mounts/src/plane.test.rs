@@ -37,8 +37,7 @@ fn admission<'a>(
             .then_some(LiveFsCapture::DetachOnPause),
         os: GuestOs::Linux,
         networked: true,
-        on_expiry_pause: false,
-        replication: false,
+        unattended: crate::Unattended::default(),
     }
 }
 
@@ -130,7 +129,7 @@ fn admission_refuses_before_any_side_effect() {
     );
     // An expiry pause the policy cannot capture.
     let mut expiry = admission(sandbox(), &[], &live_only);
-    expiry.on_expiry_pause = true;
+    expiry.unattended.expiry_pause = true;
     assert_eq!(
         fixture.plane.admit(&expiry).unwrap_err().http_status(),
         HttpStatus::CONFLICT
@@ -275,6 +274,38 @@ fn sandboxes_share_a_session_only_where_their_identities_are_equal() {
     assert_eq!(fixture.live.running(), 0);
 }
 
+/// Two sandboxes that come at once for one shared volume: a server for each would be two caches
+/// of one prefix, and one of them would lose its writes.
+#[test]
+fn two_first_users_of_a_session_start_one_server() {
+    let fixture = Fixture::new(firecracker(), 8);
+    let shared = [live("data", "/data", "v", MountAccess::SharedWrite)];
+    // The first acquire answers once the test counts itself in, when the second is on its way.
+    fixture.live.together.store(2, Ordering::SeqCst);
+    let ports: Vec<u16> = std::thread::scope(|scope| {
+        let (fixture, shared) = (&fixture, &shared);
+        let start = |who| scope.spawn(move || create(fixture, who, shared).unwrap());
+        let one = start(sandbox());
+        while fixture.live.acquires.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let two = start(sibling());
+        std::thread::sleep(Duration::from_millis(50));
+        fixture.live.together.store(1, Ordering::SeqCst);
+        assert!(fixture.live.wait_for_the_others());
+        [one, two]
+            .map(|start| start.join().unwrap().forwards[0].server_port)
+            .to_vec()
+    });
+    assert_eq!(ports[0], ports[1]);
+    assert_eq!(fixture.live.acquires.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.live.running(), 1);
+    fixture.plane.teardown(sandbox()).unwrap();
+    assert_eq!(fixture.live.running(), 1, "the other one uses it");
+    fixture.plane.teardown(sibling()).unwrap();
+    assert_eq!(fixture.live.running(), 0);
+}
+
 #[test]
 fn a_replay_builds_nothing() {
     let fixture = Fixture::new(firecracker(), 4);
@@ -341,6 +372,21 @@ fn a_lost_acquire_answer_is_settled_by_its_disposition() {
     assert_eq!(armed.forwards.len(), 1);
     fixture.plane.teardown(sandbox()).unwrap();
 
+    // It goes on without its caller: the row stays until a release ended what it made.
+    *fixture.live.fail_next.lock() = Some(("timed out".to_string(), true));
+    *fixture.live.disposition.lock() = Some(AcquireDisposition::Underway);
+    let releases = fixture.live.releases.lock().len();
+    assert!(create(&fixture, sandbox(), &mounts).is_err());
+    let sessions = fixture.ledger.sessions().unwrap();
+    assert_eq!(sessions[0].phase, SessionPhase::Releasing);
+    *fixture.live.disposition.lock() = None;
+    fixture
+        .plane
+        .acquire(sandbox(), OperationId::new_create())
+        .unwrap();
+    assert_eq!(fixture.live.releases.lock().len(), releases + 1);
+    fixture.plane.teardown(sandbox()).unwrap();
+
     // The provider cannot say: the session is quarantined and refuses the mount.
     *fixture.live.fail_next.lock() = Some(("crashed".to_string(), true));
     *fixture.live.disposition.lock() = Some(AcquireDisposition::Unknown);
@@ -362,6 +408,16 @@ fn a_lost_acquire_answer_is_settled_by_its_disposition() {
         .acquire(sibling(), OperationId::new_create())
         .unwrap_err();
     assert!(matches!(error, MountError::Quarantined { .. }), "{error:?}");
+    // It is asked again at each mount: once it can say, the server it made is taken.
+    *fixture.live.disposition.lock() = None;
+    let acquires = fixture.live.acquires.load(Ordering::SeqCst);
+    fixture
+        .plane
+        .acquire(sibling(), OperationId::new_create())
+        .unwrap();
+    assert_eq!(fixture.live.acquires.load(Ordering::SeqCst), acquires);
+    let sessions = fixture.ledger.sessions().unwrap();
+    assert_eq!(sessions[0].phase, SessionPhase::Ready);
 }
 
 #[test]
@@ -378,11 +434,11 @@ fn a_credential_that_cannot_be_used_starts_no_server() {
 fn a_host_directory_goes_through_the_exporter() {
     let fixture = Fixture::new(CapabilityMatrix::cloud_hypervisor(), 4);
     reconciled(&fixture);
-    let shared = tempfile::tempdir().unwrap();
+    let shared = fixture.shared();
     let mounts = [host_directory(
         "data",
         "/data",
-        shared.path().to_str().unwrap(),
+        &shared,
         MountAccess::ReadOnly,
     )];
     let admitted = fixture
@@ -428,15 +484,48 @@ fn a_host_directory_goes_through_the_exporter() {
     assert!(fixture.ledger.sessions().unwrap().is_empty());
 }
 
+/// A tenant names any path; only what the operator lists, spelled as it is listed, is mounted.
+#[test]
+fn a_path_of_the_host_is_mounted_only_where_the_operator_lists_it() {
+    let fixture = Fixture::new(CapabilityMatrix::cloud_hypervisor(), 4);
+    reconciled(&fixture);
+    let shared = fixture.shared();
+    std::fs::create_dir(format!("{shared}/below")).unwrap();
+    let link = fixture.dir.path().join("link");
+    std::os::unix::fs::symlink(&shared, &link).unwrap();
+    let refused = |mount: Declaration| {
+        let error = fixture
+            .plane
+            .admit(&admission(sandbox(), &[], &[mount]))
+            .unwrap_err();
+        assert!(matches!(error, MountError::Invalid { .. }), "{error:?}");
+        assert!(fixture.ledger.sessions().unwrap().is_empty());
+    };
+    for path in ["/etc", &format!("{shared}/below"), link.to_str().unwrap()] {
+        refused(host_directory("data", "/data", path, MountAccess::ReadOnly));
+    }
+    refused(crate::test_support::socket(
+        "data",
+        "/data",
+        &format!("{shared}/fs.sock"),
+        MountAccess::ReadOnly,
+    ));
+    let listed = host_directory("data", "/data", &shared, MountAccess::ReadOnly);
+    fixture
+        .plane
+        .admit(&admission(sandbox(), &[], &[listed]))
+        .unwrap();
+}
+
 #[test]
 fn two_sandboxes_share_a_directory_session_and_each_has_its_own_exporter() {
     let fixture = Fixture::new(CapabilityMatrix::cloud_hypervisor(), 4);
     reconciled(&fixture);
-    let shared = tempfile::tempdir().unwrap();
+    let shared = fixture.shared();
     let mounts = [host_directory(
         "data",
         "/data",
-        shared.path().to_str().unwrap(),
+        &shared,
         MountAccess::ReadOnly,
     )];
     for holder in [sandbox(), crate::test_support::sibling()] {
@@ -480,13 +569,16 @@ fn a_host_directory_without_an_exporter_fails_its_acquire() {
         HostPath::from_path(&dir.path().join("b")).unwrap(),
         Arc::new(crate::test_support::NoFormat),
     ));
+    let mut settings =
+        PlaneSettings::new(HostPath::from_path(&dir.path().join("d")).unwrap(), 1 << 40);
+    settings.host_paths = vec![HostPath::new("/srv/data").unwrap()];
     let plane = MountPlane::new(
         Arc::new(crate::ledger::MemoryLedger::new()),
         Providers::new(bases),
         Credentials::default(),
         Arc::new(crate::scratch::SparseDeltas),
         CapabilityMatrix::cloud_hypervisor(),
-        PlaneSettings::new(HostPath::from_path(&dir.path().join("d")).unwrap(), 1 << 40),
+        settings,
     );
     plane.reconcile(&|_| false).unwrap();
     let mounts = [host_directory(
@@ -537,9 +629,11 @@ fn a_pause_releases_the_live_servers_and_keeps_the_count() {
     );
 
     // The resume acquires each live mount again from its frozen declaration.
+    let again = MountSet::new(mounts[..1].to_vec()).unwrap();
+    fixture.plane.prepare(sandbox(), &again).unwrap();
     fixture
         .plane
-        .resume_live(sandbox(), &mounts[..1], OperationId::new_create())
+        .acquire(sandbox(), OperationId::new_create())
         .unwrap();
     let after = fixture
         .plane
@@ -555,12 +649,6 @@ fn a_pause_releases_the_live_servers_and_keeps_the_count() {
     );
     assert_eq!(after.forwards[0].gateway_port, 2049);
     assert!(after.guest.live[0].generation > before.guest.live[0].generation);
-    assert!(
-        fixture
-            .plane
-            .resume_live(sandbox(), &mounts[1..], OperationId::new_create())
-            .is_err()
-    );
 }
 
 #[test]
@@ -688,6 +776,11 @@ fn an_unwritable_ledger_fails_the_flow() {
 #[test]
 fn many_mounts_are_acquired_at_once_within_the_workers() {
     let fixture = Fixture::new(firecracker(), 64);
+    // One after another would never end.
+    fixture
+        .live
+        .together
+        .store(ACQUIRE_PARALLELISM, Ordering::SeqCst);
     let mounts: Vec<Declaration> = (0..20)
         .map(|i| {
             live(
@@ -790,11 +883,11 @@ fn a_capture_reads_each_live_mounts_locality_from_its_provider() {
 fn an_exporter_whose_daemon_ended_is_started_again_before_a_run_attaches_its_device() {
     let fixture = Fixture::new(CapabilityMatrix::cloud_hypervisor(), 4);
     reconciled(&fixture);
-    let shared = tempfile::tempdir().unwrap();
+    let shared = fixture.shared();
     let mounts = [host_directory(
         "data",
         "/data",
-        shared.path().to_str().unwrap(),
+        &shared,
         MountAccess::ReadOnly,
     )];
     let admitted = fixture

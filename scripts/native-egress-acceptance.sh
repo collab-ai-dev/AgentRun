@@ -619,7 +619,7 @@ node_call() { # <method> <path> <body file or ->: prints the status; the answer 
 }
 listed() { # <sandbox>
   if curl -sS -H "Authorization: Bearer $(cat "${secrets}/tenant-token")" "${endpoint}/v1/sandboxes" 2>/dev/null \
-    | grep -qF "$1"; then
+    | acc_input_has "$1"; then
     echo yes
   else
     echo no

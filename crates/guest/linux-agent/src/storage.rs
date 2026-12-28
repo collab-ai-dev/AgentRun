@@ -37,13 +37,17 @@ use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use agentrun_guest_wire::AgentError;
+use agentrun_guest_wire::nfs::{
+    EXPORT_TREE_CACHE, TOOLKIT_TREE_CACHE, live_options, nfs_data, nfs_source, tree_options,
+};
 use agentrun_guest_wire::operations::{
     BlockFilesystem, MountBlockRequest, MountBlockResponse, MountExportRequest,
     MountExportResponse, MountFilesystemsRequest, MountFilesystemsResponse, MountNfsRequest,
-    MountNfsResponse, MountToolkitsRequest, MountToolkitsResponse, MountedFilesystem,
-    NfsCacheLookups, NfsMount, PlaceNfsPlaceholdersRequest, PlaceNfsPlaceholdersResponse,
+    MountNfsResponse, MountToolkitsRequest, MountToolkitsResponse, MountedFilesystem, NfsMount,
+    PlaceNfsPlaceholdersRequest, PlaceNfsPlaceholdersResponse, ToolkitGuestMount,
     ToolkitGuestMountMode, UnmountBlockRequest, UnmountBlockResponse, UnmountFilesystemsRequest,
     UnmountFilesystemsResponse, UnmountNfsRequest, UnmountNfsResponse,
 };
@@ -59,6 +63,8 @@ pub const TOOLKITS_TREE: &str = "/run/agentrun-storage/toolkits";
 pub const TOOLKIT_UPPERS: &str = "/run/agentrun-storage/root/toolkit-uppers";
 /// Where the uppers live on a root that is a whole disk, with no storage mount.
 pub const TOOLKIT_UPPERS_ON_ROOT: &str = "/var/lib/agentrun/toolkit-uppers";
+/// The source the overlay of a writable toolkit mount names.
+const TOOLKIT_SOURCE: &str = "agentrun-toolkit";
 /// The source a parked scratch path's `tmpfs` names.
 pub const PARKED_SOURCE: &str = "agentrun-parked";
 /// The most holders a busy unmount names.
@@ -67,17 +73,6 @@ pub const MAX_HOLDERS: usize = 8;
 /// The longest a live filesystem's mount waits for its device to appear.
 pub const FILESYSTEM_TAG_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The cache options of the tree of toolkit mounts.
-pub const TOOLKIT_TREE_CACHE: &str =
-    "acregmin=3600,acregmax=3600,acdirmin=3600,acdirmax=3600,lookupcache=all";
-/// The cache options of the tree of exports.
-pub const EXPORT_TREE_CACHE: &str = "acregmin=3600,acregmax=3600,lookupcache=positive";
-/// A cached live mount that names no bound: attributes up to 60 s, every lookup cached, no
-/// close-to-open check.
-pub const LIVE_CACHED: &str =
-    "acregmin=3,acregmax=60,acdirmin=30,acdirmax=60,lookupcache=all,nocto";
-/// An uncached live mount.
-pub const LIVE_UNCACHED: &str = "noac,lookupcache=none";
 /// The overlay options of a writable toolkit mount: its upper a plain tree.
 pub const TOOLKIT_OVERLAY: &str = "index=off,metacopy=off,redirect_dir=nofollow,xino=off";
 
@@ -137,8 +132,10 @@ pub trait MountSys: Send + Sync {
         mode: Option<u32>,
         owner: Option<(u32, u32)>,
     ) -> io::Result<()>;
-    /// Whether a path exists (a lookup through it).
-    fn exists(&self, path: &str) -> bool;
+    /// Looks a path up: an error where it is not there, or where nobody can tell.
+    fn lookup(&self, path: &str) -> io::Result<()>;
+    /// Renames a directory within its filesystem.
+    fn rename(&self, from: &str, to: &str) -> io::Result<()>;
     /// Flushes a block device's dirty data.
     fn flush_device(&self, device: &str) -> io::Result<()>;
     /// Up to [`MAX_HOLDERS`] processes that hold something under `path`.
@@ -147,13 +144,65 @@ pub trait MountSys: Send + Sync {
     fn read_text(&self, path: &str) -> io::Result<String>;
 }
 
+/// Runs `work` and adds what it took to `spent`.
+fn timed<T>(spent: &mut Duration, work: impl FnOnce() -> T) -> T {
+    let begun = Instant::now();
+    let done = work();
+    *spent += begun.elapsed();
+    done
+}
+
+fn micros(spent: Duration) -> u64 {
+    u64::try_from(spent.as_micros()).unwrap_or(u64::MAX)
+}
+
 /// A live mount the agent made.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Live {
     generation: u64,
     path: String,
+    /// Where it was mounted from, and how.
+    from: Origin,
     mounted: bool,
+    /// The guest was restored since: the server is gone, and another sandbox may run in this
+    /// memory now, whose generations count from the start.
+    stale: bool,
 }
+
+/// What one live mount is mounted from, and how.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Origin {
+    server: IpAddr,
+    port: u16,
+    read_only: bool,
+    options: String,
+}
+
+impl Origin {
+    /// Mounts it at `at`.
+    fn mount(&self, sys: &dyn MountSys, at: &str) -> io::Result<()> {
+        let flags = Flags {
+            read_only: self.read_only,
+            nodev: true,
+            nosuid: true,
+            noexec: false,
+            synchronous: true,
+            noatime: false,
+        };
+        let data = nfs_data(self.server, self.port, &self.options);
+        sys.mount(&nfs_source(self.server, "/"), at, "nfs", flags, &data)
+    }
+}
+
+impl std::fmt::Display for Origin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let access = if self.read_only { "ro" } else { "rw" };
+        write!(f, "{}:{} {access},{}", self.server, self.port, self.options)
+    }
+}
+
+/// The longest a cached live mount may keep an attribute, in seconds.
+const CACHE_SECS_MAX: u32 = 3_600;
 
 /// A scratch disk the agent mounted.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -226,51 +275,29 @@ fn port_of(port: u32) -> Result<u16, AgentError> {
         .ok_or_else(|| invalid(format!("the port {port} is not a port")))
 }
 
-/// The NFSv3 data of a mount from `server:port`, the NFS and MOUNT protocols both on that port so
-/// the guest asks no port mapper, with `options` after.
-pub fn nfs_data(server: IpAddr, port: u16, options: &str) -> String {
-    let proto = if server.is_ipv6() { "tcp6" } else { "tcp" };
-    format!(
-        "vers=3,addr={server},proto={proto},port={port},mountaddr={server},mountvers=3,mountproto={proto},mountport={port},{options}"
-    )
-}
-
-/// The source of an NFS mount of `path` on `server`.
-pub fn nfs_source(server: IpAddr, path: &str) -> String {
-    match server {
-        IpAddr::V4(v4) => format!("{v4}:{path}"),
-        IpAddr::V6(v6) => format!("[{v6}]:{path}"),
+/// What `mount` is mounted from, checked: an address, a port, and a cache bound of a cached mount
+/// alone.
+fn origin_of(mount: &NfsMount) -> Result<Origin, AgentError> {
+    if !mount.cache && (mount.cache_secs.is_some() || mount.cache_lookups.is_some()) {
+        return Err(invalid(format!(
+            "the live mount {} names a cache bound and is not cached",
+            mount.name
+        )));
     }
-}
-
-/// The options of a live mount: hard, no locks or ACLs, a superblock of its own, cached or not.
-/// A cached mount keeps an attribute for up to its bound, of a file and of a directory alike,
-/// starting at the defaults' lower bound (3 s of a file, 30 s of a directory) or the bound, the
-/// less, keeps the lookups it names, and opens a file with no close-to-open check. One that names
-/// neither keeps the defaults: [`LIVE_CACHED`].
-pub fn live_options(mount: &NfsMount) -> String {
-    let cache = match (mount.cache, mount.cache_secs, mount.cache_lookups) {
-        (false, ..) => LIVE_UNCACHED.to_owned(),
-        (true, None, None) => LIVE_CACHED.to_owned(),
-        (true, secs, lookups) => {
-            let max = secs.unwrap_or(60);
-            let lookups = match lookups.unwrap_or(NfsCacheLookups::All) {
-                NfsCacheLookups::All => "all",
-                NfsCacheLookups::Positive => "positive",
-            };
-            format!(
-                "acregmin={},acregmax={max},acdirmin={},acdirmax={max},lookupcache={lookups},nocto",
-                max.min(3),
-                max.min(30)
-            )
-        }
-    };
-    format!("hard,nolock,noacl,nosharecache,{cache}")
-}
-
-/// The options of a tree of the export server.
-pub fn tree_options(cache: &str) -> String {
-    format!("{cache},nocto,noacl,hard,nolock,rsize=1048576")
+    if let Some(secs) = mount.cache_secs
+        && !(1..=CACHE_SECS_MAX).contains(&secs)
+    {
+        return Err(invalid(format!(
+            "the live mount {} is cached for {secs} s, and 1 to {CACHE_SECS_MAX} are allowed",
+            mount.name
+        )));
+    }
+    Ok(Origin {
+        server: server_of(&mount.server)?,
+        port: port_of(mount.port)?,
+        read_only: mount.read_only,
+        options: live_options(mount),
+    })
 }
 
 /// The topmost mount at `path`.
@@ -280,6 +307,44 @@ fn top<'a>(mounts: &'a [MountLine], path: &str) -> Option<&'a MountLine> {
 
 fn is_nfs(mount: &MountLine) -> bool {
     mount.filesystem == "nfs" || mount.filesystem == "nfs4"
+}
+
+/// Whether `there` is the toolkit mount `mount`, made before: a bind of `lower` for one that is
+/// read-only, an overlay over it for one that is not. An NFS mount names its source down to the
+/// directory it was bound from.
+fn is_toolkit(there: &MountLine, mount: &ToolkitGuestMount, lower: &str) -> bool {
+    match mount.mode {
+        ToolkitGuestMountMode::Ro => {
+            is_nfs(there) && there.source.ends_with(&format!(":/mounts/{}", mount.index))
+        }
+        ToolkitGuestMountMode::Rw => {
+            let below = format!("lowerdir={lower}");
+            there.filesystem == "overlay"
+                && there.source == TOOLKIT_SOURCE
+                && there.super_options.contains(&below)
+        }
+    }
+}
+
+/// Makes the upper of a writable toolkit, whose root takes the attributes of the toolkit's. It
+/// gets its name once it has them: one that is there has been written to, and keeps what its user
+/// gave it.
+fn make_upper(sys: &dyn MountSys, lower: &str, base: &str, upper: &str) -> Result<(), AgentError> {
+    match sys.lookup(upper) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(failed(&format!("cannot look {upper} up"), error)),
+    }
+    let making = format!("{base}/upper.new");
+    sys.make_dir(&making)
+        .map_err(|error| failed(&format!("cannot make {making}"), error))?;
+    let root = sys
+        .attributes(lower)
+        .map_err(|error| failed(&format!("cannot read {lower}"), error))?;
+    sys.set_attributes(&making, Some(root.mode), Some((root.uid, root.gid)))
+        .map_err(|error| failed(&format!("cannot set {making}"), error))?;
+    sys.rename(&making, upper)
+        .map_err(|error| failed(&format!("cannot name {upper}"), error))
 }
 
 /// Whether `path` holds a placeholder (or a parked scratch path's `tmpfs`) on top.
@@ -385,98 +450,104 @@ impl Storage {
             .map_err(|error| failed(&format!("a placeholder at {path}"), error))
     }
 
-    /// Answers `mount_nfs`.
+    /// A restore took place: every live mount the memory holds is one of the run it was captured
+    /// from. Each is mounted again when it is asked for, whatever its generation is.
+    pub fn restored(&self) {
+        for held in self.live.lock().values_mut() {
+            held.stale = true;
+        }
+    }
+
+    /// Answers `mount_nfs`. The whole request is checked before anything is mounted: one that is
+    /// refused leaves the guest's mounts as they were.
     pub fn mount_nfs(
         &self,
         sys: &dyn MountSys,
         request: &MountNfsRequest,
     ) -> Result<MountNfsResponse, AgentError> {
-        let mut checked = Vec::with_capacity(request.mounts.len());
-        for mount in &request.mounts {
-            if !mount.cache && (mount.cache_secs.is_some() || mount.cache_lookups.is_some()) {
-                return Err(invalid(format!(
-                    "the live mount {} names a cache bound and is not cached",
-                    mount.name
-                )));
-            }
-            checked.push((
-                mount,
-                path_of(&mount.guest_path)?,
-                server_of(&mount.server)?,
-                port_of(mount.port)?,
-            ));
+        if request.generation == 0 {
+            return Err(invalid("a live mount's generation is above 0"));
         }
-        let replaced = request.servers_replaced.unwrap_or(false);
         let mut live = self.live.lock();
-        for (mount, path, server, port) in checked {
-            let at = self.places.at(&path);
-            let mounts = self.mounts(sys)?;
-            let held = live.get(&mount.name).cloned();
-            let on_top_nfs = top(&mounts, &at).is_some_and(is_nfs);
-            if let Some(held) = &held
-                && held.path != path
-            {
-                return Err(invalid(format!(
-                    "the live mount {} is mounted at {}",
-                    mount.name, held.path
-                )));
+        let mounts = self.mounts(sys)?;
+        let replaced = request.servers_replaced.unwrap_or(false);
+        let mut wanted: Vec<(&NfsMount, String, Origin)> = Vec::with_capacity(request.mounts.len());
+        for mount in &request.mounts {
+            let path = path_of(&mount.guest_path)?;
+            let from = origin_of(mount)?;
+            if wanted.iter().any(|(other, ..)| other.name == mount.name) {
+                return Err(invalid(format!("two live mounts named {}", mount.name)));
             }
-            match &held {
-                Some(held)
-                    if held.mounted
-                        && held.generation == request.generation
-                        && on_top_nfs
-                        && !replaced =>
-                {
-                    continue;
+            if wanted.iter().any(|(_, other, _)| *other == path) {
+                return Err(invalid(format!("two live mounts at {path}")));
+            }
+            let on_top = top(&mounts, &self.places.at(&path));
+            let held = live.get(&mount.name);
+            if let Some(held) = held.filter(|held| !held.stale) {
+                if held.path != path {
+                    return Err(agentrun_agent_core::conflict(format!(
+                        "the live mount {} is mounted at {}, not at {path}",
+                        mount.name, held.path
+                    )));
                 }
-                Some(held) if held.generation > request.generation && held.mounted => {
+                if held.mounted && held.generation > request.generation {
                     return Err(agentrun_agent_core::conflict(format!(
                         "the live mount {} is mounted at a later generation",
                         mount.name
                     )));
                 }
-                _ => {}
+                let current = held.mounted
+                    && held.generation == request.generation
+                    && on_top.is_some_and(is_nfs);
+                if current && !replaced {
+                    if held.from != from {
+                        return Err(agentrun_agent_core::conflict(format!(
+                            "the live mount {} is mounted from {}, not from {from}",
+                            mount.name, held.from
+                        )));
+                    }
+                    continue;
+                }
             }
-            if on_top_nfs {
-                // Made before a restore, or of a server that another replaced: its server is gone.
-                self.release(&path, false, &format!("the live mount {}", mount.name))?;
-                sys.unmount(&at, true)
-                    .map_err(|error| failed(&format!("cannot detach {path}"), error))?;
+            // A path that was a live mount's before is one again, whatever was put over it since.
+            if held.is_none()
+                && let Some(other) = on_top.filter(|top| !is_nfs(top) && top.filesystem != "tmpfs")
+            {
+                return Err(agentrun_agent_core::conflict(format!(
+                    "{path} holds a filesystem of type {}: the live mount {} would hide it",
+                    other.filesystem, mount.name
+                )));
             }
-            let mounts = self.mounts(sys)?;
-            if !holds_placeholder(&mounts, &at) {
+            wanted.push((mount, path, from));
+        }
+        let mut spent = Duration::ZERO;
+        for (mount, path, from) in wanted {
+            let at = self.places.at(&path);
+            let what = format!("the live mount {}", mount.name);
+            // Another run's mount of the name, where this one has it elsewhere.
+            let elsewhere = live.get(&mount.name).filter(|held| held.path != path);
+            if let Some(held) = elsewhere {
+                self.detach_nfs(sys, &mounts, &held.path, &what)?;
+            }
+            // Made before a restore, or of a server that another replaced: its server is gone.
+            let below = if self.detach_nfs(sys, &mounts, &path, &what)? {
+                &self.mounts(sys)?
+            } else {
+                &mounts
+            };
+            if !holds_placeholder(below, &at) {
                 self.place(sys, &path, PLACEHOLDER_SOURCE)?;
             }
-            let flags = Flags {
-                read_only: mount.read_only,
-                nodev: true,
-                nosuid: true,
-                noexec: false,
-                synchronous: true,
-                noatime: false,
+            timed(&mut spent, || from.mount(sys, &at))
+                .map_err(|error| failed(&format!("cannot mount {what}"), error))?;
+            let mounted = Live {
+                generation: request.generation,
+                path,
+                from,
+                mounted: true,
+                stale: false,
             };
-            sys.mount(
-                &nfs_source(server, "/"),
-                &at,
-                "nfs",
-                flags,
-                &nfs_data(server, port, &live_options(mount)),
-            )
-            .map_err(|error| {
-                failed(
-                    &format!("cannot mount the live mount {}", mount.name),
-                    error,
-                )
-            })?;
-            live.insert(
-                mount.name.clone(),
-                Live {
-                    generation: request.generation,
-                    path,
-                    mounted: true,
-                },
-            );
+            live.insert(mount.name.clone(), mounted);
         }
         Ok(MountNfsResponse {
             names: request
@@ -484,38 +555,80 @@ impl Storage {
                 .iter()
                 .map(|mount| mount.name.clone())
                 .collect(),
+            mount_us: Some(micros(spent)),
         })
     }
 
-    /// Answers `unmount_nfs`: each mount unmounted strictly, its placeholder left in place; a
-    /// busy one refuses, naming its holders, and what was unmounted before it stays unmounted
-    /// (the guest runs on; a later `mount_nfs` mounts it again).
+    /// Detaches the NFS mount that `mounts` shows on top at the tenant path `path`, waiting for
+    /// no server and no holder; answers whether there was one.
+    fn detach_nfs(
+        &self,
+        sys: &dyn MountSys,
+        mounts: &[MountLine],
+        path: &str,
+        what: &str,
+    ) -> Result<bool, AgentError> {
+        let at = self.places.at(path);
+        if !top(mounts, &at).is_some_and(is_nfs) {
+            return Ok(false);
+        }
+        self.release(path, false, what)?;
+        sys.unmount(&at, true)
+            .map_err(|error| failed(&format!("cannot detach {path}"), error))?;
+        Ok(true)
+    }
+
+    /// Answers `unmount_nfs`: each mount unmounted strictly, its placeholder left in place. A
+    /// busy one refuses, naming its holders, and what this request unmounted before it is mounted
+    /// again: the guest runs on with the mounts it had. One of the run before a restore is
+    /// detached, for no server answers it.
     pub fn unmount_nfs(
         &self,
         sys: &dyn MountSys,
         request: &UnmountNfsRequest,
     ) -> Result<UnmountNfsResponse, AgentError> {
         let mut live = self.live.lock();
+        let mounts = self.mounts(sys)?;
+        let mut unmounted: Vec<&String> = Vec::with_capacity(request.names.len());
         for name in &request.names {
-            let Some(held) = live.get_mut(name) else {
+            let Some(held) = live.get_mut(name).filter(|held| held.mounted) else {
                 continue;
             };
-            if !held.mounted {
-                continue;
-            }
             let at = self.places.at(&held.path);
-            let mounts = self.mounts(sys)?;
             if top(&mounts, &at).is_some_and(is_nfs) {
                 let what = format!("the live mount {name}");
-                self.release(&held.path, true, &what)?;
-                sys.unmount(&at, false)
-                    .map_err(|error| busy_or_failed(sys, &at, &what, error))?;
+                let gone = self.release(&held.path, !held.stale, &what).and_then(|()| {
+                    sys.unmount(&at, held.stale)
+                        .map_err(|error| busy_or_failed(sys, &at, &what, error))
+                });
+                if let Err(refused) = gone {
+                    self.take_back(sys, &mut live, &unmounted);
+                    return Err(refused);
+                }
+                unmounted.push(name);
             }
             held.mounted = false;
         }
         Ok(UnmountNfsResponse {
             names: request.names.clone(),
         })
+    }
+
+    /// Mounts again the live mounts `names`, which a refused request had unmounted. One that is
+    /// not mounted is left to the node, which asks for it again.
+    fn take_back(&self, sys: &dyn MountSys, live: &mut HashMap<String, Live>, names: &[&String]) {
+        for name in names {
+            if let Some(held) = live.get_mut(*name).filter(|held| !held.stale) {
+                match held.from.mount(sys, &self.places.at(&held.path)) {
+                    Ok(()) => held.mounted = true,
+                    Err(error) => {
+                        crate::log::line(&format!(
+                            "the live mount {name} was not mounted again: {error}"
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     /// Answers `mount_toolkits`.
@@ -541,22 +654,24 @@ impl Storage {
             }
             targets.push((mount, path));
         }
+        let mut spent = Duration::ZERO;
         let mounts = self.mounts(sys)?;
         if !top(&mounts, TOOLKITS_TREE).is_some_and(is_nfs) {
             sys.make_dir(TOOLKITS_TREE)
                 .map_err(|error| failed("cannot make the toolkits' tree", error))?;
-            sys.mount(
-                &nfs_source(server, "/mounts"),
-                TOOLKITS_TREE,
-                "nfs",
-                Flags {
-                    read_only: true,
-                    nodev: true,
-                    nosuid: true,
-                    ..Flags::default()
-                },
-                &nfs_data(server, port, &tree_options(TOOLKIT_TREE_CACHE)),
-            )
+            let flags = Flags {
+                read_only: true,
+                nodev: true,
+                nosuid: true,
+                ..Flags::default()
+            };
+            let (source, data) = (
+                nfs_source(server, "/mounts"),
+                nfs_data(server, port, &tree_options(TOOLKIT_TREE_CACHE)),
+            );
+            timed(&mut spent, || {
+                sys.mount(&source, TOOLKITS_TREE, "nfs", flags, &data)
+            })
             .map_err(|error| failed("cannot mount the toolkits' tree", error))?;
         }
         let uppers = if top(&mounts, agentrun_guest_wire::boot::STORAGE_ROOT).is_some() {
@@ -568,40 +683,46 @@ impl Storage {
         for (mount, path) in targets {
             let at = self.places.at(&path);
             let mounts = self.mounts(sys)?;
-            if top(&mounts, &at).is_some() {
-                // In place already: kept.
-                paths.push(path);
-                continue;
-            }
             let lower = format!("{TOOLKITS_TREE}/{}", mount.index);
+            match top(&mounts, &at) {
+                // In place already: kept.
+                Some(there) if is_toolkit(there, mount, &lower) => {
+                    paths.push(path);
+                    continue;
+                }
+                // The image's own, a `/tmp` say: the toolkit covers it.
+                None => {}
+                Some(there) if there.filesystem == "tmpfs" => {}
+                Some(there) => {
+                    return Err(agentrun_agent_core::conflict(format!(
+                        "{path} holds a filesystem of type {} from {}: the toolkit {} would hide it",
+                        there.filesystem, there.source, mount.toolkit
+                    )));
+                }
+            }
             sys.make_dir(&at)
                 .map_err(|error| failed(&format!("cannot make {path}"), error))?;
             match mount.mode {
-                ToolkitGuestMountMode::Ro => sys
-                    .bind(&lower, &at, true)
+                ToolkitGuestMountMode::Ro => timed(&mut spent, || sys.bind(&lower, &at, true))
                     .map_err(|error| failed(&format!("cannot bind {lower}"), error))?,
                 ToolkitGuestMountMode::Rw => {
                     let base = format!("{uppers}/{}", mount.toolkit);
                     let upper = format!("{base}/upper");
                     let work = format!("{base}/work");
-                    for dir in [&upper, &work] {
-                        sys.make_dir(dir)
-                            .map_err(|error| failed(&format!("cannot make {dir}"), error))?;
-                    }
-                    let root = sys
-                        .attributes(&lower)
-                        .map_err(|error| failed(&format!("cannot read {lower}"), error))?;
-                    sys.set_attributes(&upper, Some(root.mode), Some((root.uid, root.gid)))
-                        .map_err(|error| failed(&format!("cannot set {upper}"), error))?;
-                    sys.mount(
-                        "agentrun-toolkit",
-                        &at,
-                        "overlay",
-                        Flags::default(),
-                        &format!(
-                            "lowerdir={lower},upperdir={upper},workdir={work},{TOOLKIT_OVERLAY}"
-                        ),
-                    )
+                    make_upper(sys, &lower, &base, &upper)?;
+                    sys.make_dir(&work)
+                        .map_err(|error| failed(&format!("cannot make {work}"), error))?;
+                    // An overlay does not take `nodev` from its lower tree.
+                    let flags = Flags {
+                        nodev: true,
+                        ..Flags::default()
+                    };
+                    let data = format!(
+                        "lowerdir={lower},upperdir={upper},workdir={work},{TOOLKIT_OVERLAY}"
+                    );
+                    timed(&mut spent, || {
+                        sys.mount(TOOLKIT_SOURCE, &at, "overlay", flags, &data)
+                    })
                     .map_err(|error| {
                         failed(&format!("cannot mount the toolkit at {path}"), error)
                     })?;
@@ -609,7 +730,10 @@ impl Storage {
             }
             paths.push(path);
         }
-        Ok(MountToolkitsResponse { paths })
+        Ok(MountToolkitsResponse {
+            paths,
+            mount_us: Some(micros(spent)),
+        })
     }
 
     /// Answers `mount_export`.
@@ -652,13 +776,20 @@ impl Storage {
             .map_err(|error| failed("cannot mount the exports' tree", error))?;
         }
         let exported = format!("{path}/{}", request.name);
-        if !sys.exists(&self.places.at(&exported)) {
-            return Err(agentrun_agent_core::not_found(format!(
-                "the export {} is not in the tree",
-                request.name
-            )));
+        match sys.lookup(&self.places.at(&exported)) {
+            Ok(()) => Ok(MountExportResponse { path: exported }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Err(agentrun_agent_core::not_found(format!(
+                    "the export {} is not in the tree",
+                    request.name
+                )))
+            }
+            // The server may have it: a stale handle, or an image that cannot be read.
+            Err(error) => Err(failed(
+                &format!("cannot look the export {} up", request.name),
+                error,
+            )),
         }
-        Ok(MountExportResponse { path: exported })
     }
 
     /// The devices of the scratch disks the agent mounted.
@@ -1087,7 +1218,7 @@ impl MountSys for KernelMounts {
         Ok(())
     }
 
-    fn exists(&self, path: &str) -> bool {
+    fn lookup(&self, path: &str) -> io::Result<()> {
         match self.within(path) {
             Some((tree, rest)) => crate::within::resolve::open(
                 tree,
@@ -1095,9 +1226,14 @@ impl MountSys for KernelMounts {
                 rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW,
                 rustix::fs::Mode::empty(),
             )
-            .is_ok(),
-            None => std::fs::symlink_metadata(path).is_ok(),
+            .map(drop),
+            None => std::fs::symlink_metadata(path).map(drop),
         }
+    }
+
+    // Both names are the agent's own, outside every tenant tree.
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        std::fs::rename(from, to)
     }
 
     // A strict unmount before a capture cuts the disk for consistency: its dirty data must be
@@ -1152,8 +1288,12 @@ impl MountSys for KernelMounts {
         Err(unsupported())
     }
 
-    fn exists(&self, _: &str) -> bool {
-        false
+    fn lookup(&self, _: &str) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    fn rename(&self, _: &str, _: &str) -> io::Result<()> {
+        Err(unsupported())
     }
 
     fn flush_device(&self, _: &str) -> io::Result<()> {
@@ -1175,12 +1315,40 @@ fn unsupported() -> io::Error {
 }
 
 /// Up to [`MAX_HOLDERS`] processes under `proc` whose working directory, root or an open file is
-/// at or under `path`, as `<pid> (<command>)`.
+/// at or under `path`, as `<pid> (<command>)`; where there is none, those that map a file of it,
+/// which holds a mount too once the file is closed.
 pub fn holders_in(proc: &str, path: &str) -> Vec<String> {
-    let under = |target: &std::path::Path| {
-        let target = target.to_string_lossy();
-        target == path || target.starts_with(&format!("{path}/"))
-    };
+    let holders = processes_in(proc, |dir| {
+        let mut links: Vec<std::path::PathBuf> = vec![dir.join("cwd"), dir.join("root")];
+        if let Ok(fds) = std::fs::read_dir(dir.join("fd")) {
+            links.extend(fds.flatten().map(|fd| fd.path()));
+        }
+        links
+            .iter()
+            .filter_map(|link| std::fs::read_link(link).ok())
+            .any(|target| is_under(&target.to_string_lossy(), path))
+    });
+    if !holders.is_empty() {
+        return holders;
+    }
+    processes_in(proc, |dir| {
+        std::fs::read_to_string(dir.join("maps")).is_ok_and(|maps| {
+            maps.lines()
+                .filter_map(|line| line.find('/').map(|at| &line[at..]))
+                .any(|file| is_under(file, path))
+        })
+    })
+}
+
+/// Whether `target` is `path` or lies under it.
+fn is_under(target: &str, path: &str) -> bool {
+    target
+        .strip_prefix(path)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Up to [`MAX_HOLDERS`] processes under `proc` whose directory `holds` accepts.
+fn processes_in(proc: &str, holds: impl Fn(&std::path::Path) -> bool) -> Vec<String> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(proc) else {
         return out;
@@ -1194,15 +1362,7 @@ pub fn holders_in(proc: &str, path: &str) -> Vec<String> {
             continue;
         };
         let dir = entry.path();
-        let mut links: Vec<std::path::PathBuf> = vec![dir.join("cwd"), dir.join("root")];
-        if let Ok(fds) = std::fs::read_dir(dir.join("fd")) {
-            links.extend(fds.flatten().map(|fd| fd.path()));
-        }
-        let holds = links
-            .iter()
-            .filter_map(|link| std::fs::read_link(link).ok())
-            .any(|target| under(&target));
-        if holds {
+        if holds(&dir) {
             let command = std::fs::read_to_string(dir.join("comm")).unwrap_or_default();
             out.push(format!("{pid} ({})", command.trim()));
             if out.len() == MAX_HOLDERS {

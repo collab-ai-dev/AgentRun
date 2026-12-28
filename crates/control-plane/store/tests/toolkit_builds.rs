@@ -107,6 +107,35 @@ async fn a_settled_toolkit_keeps_its_image_until_it_is_deleted() {
     assert_eq!(delete(&cell, &toolkit, TENANT).await.expect(200), &deleted);
 }
 
+/// The guest in the archive mounts it, and its resume on a node that does not hold the image
+/// reads it from the origin.
+#[tokio::test]
+async fn an_image_an_archive_names_outlives_its_toolkit() {
+    let cell = Cell::new().await;
+    let toolkit = built(&cell, TENANT, 1).await;
+    settle(&cell, &toolkit, 1, "image").await.expect(200);
+    let image = digest("image");
+    let sb = sandbox(TAG_A, 1);
+    let mut body = Commit::new(&sb, 0, 2).body(&cell.a);
+    let artifact = &mut body["commit"]["artifact"];
+    let list = |value: &mut Value, item: Value| value.as_array_mut().unwrap().push(item);
+    list(&mut artifact["object_digests"], json!(image));
+    let bound = json!({"name": image, "copy": copy(&image), "new": false});
+    list(&mut artifact["copies"], bound);
+    artifact["object_count"] = json!(3);
+    assert_eq!(cell.commit(body).await, "committed");
+    let checkpoint = Commit::new(&sb, 0, 2).artifact_id();
+
+    delete(&cell, &toolkit, TENANT).await.expect(200);
+    cell.clock.advance(3_600_001);
+    let reached = async || cell.reached("o1", std::slice::from_ref(&image)).await.len();
+    assert_eq!(reached().await, 1);
+    let expect = json!({"kind": "archived", "artifact_id": checkpoint, "tenancy": "0"});
+    cell.command(&sb, killed(expect, 3)).await.expect(200);
+    cell.clock.advance(3_600_001);
+    assert_eq!(reached().await, 0, "nobody mounts it any more");
+}
+
 #[tokio::test]
 async fn a_failed_toolkit_gives_its_place_back_and_says_why() {
     let cell = Cell::new().await;

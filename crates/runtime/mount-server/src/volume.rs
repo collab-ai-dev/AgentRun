@@ -1,38 +1,82 @@
 //! A session's volume: the namespace of its store's prefix, held in memory, and its cache.
 //!
-//! - **The namespace** is built from one listing at the start: each key a file, each directory
-//!   implied by the keys under it or kept by a marker (`dir/`). A node's ID is its file ID and
-//!   the tail of its handle; the handle's head is the server's cookie, so a handle of an earlier
-//!   server is stale (a remount generation mounts again after every restore).
-//! - **The cache** holds whole files: a read of a file it lacks fetches the object first. A write
-//!   lands in the cache before the guest is answered (`FILE_SYNC`: the server holds it) and makes
-//!   the file owed to the store; the write-back uploads an owed file once it has been quiet for
-//!   [`WRITE_BACK_DELAY`], and every owed file, delete and marker at the stop. Clean files leave
-//!   the cache, least recently used first, past `cache_max_bytes`; an owed one never does.
-//! - **The journal** (`journal.json` in the cache) lists what the cache owes the store: each
-//!   owed file's cache file, each key to delete, each marker to store. It is rewritten whenever
-//!   that changes, so a daemon that restarts adopts it: the files owed are served from the cache
-//!   and uploaded, the deletes and markers sent.
+//! - **The namespace** is what the store lists: each key a file, each directory implied by the
+//!   keys under it or kept by a marker (`dir/`). A directory is listed at its first use, and
+//!   forgotten where memory is short. A node's ID is its file ID and its place in a listing; its
+//!   handle has the session's cookie, the ID, and the directory that the node was found in first.
+//!   A server that starts again for the session has the same cookie and gives each node the ID it
+//!   had ([`crate::nodes`]), so a client's mount, its open files and its listings go on. The
+//!   handles of another session, and those of before a crash of the host, are stale.
+//! - **The cache** holds files by parts of 1 MiB. A read fetches the parts it lacks, and more
+//!   ahead of a client that reads on and on; a write fetches a part that it changes a piece of,
+//!   and no other. A file answers one version of its object: where another writer replaces that,
+//!   the parts of the old one go. A write lands in the cache before the guest is answered
+//!   (`FILE_SYNC`: the server holds it) and makes the file owed to the store; the write-back
+//!   uploads an owed file once it has been quiet for [`WRITE_BACK_DELAY`] or owed for
+//!   [`WRITE_BACK_LATEST`], and every owed file, delete and marker at the stop. Clean files leave
+//!   the cache, least recently used first, past its bound; an owed one never does. While the owed
+//!   files alone pass the bound, or the disk is almost full, a write waits, and the guest is told
+//!   to ask again (`NFS3ERR_JUKEBOX`).
+//! - **The journal** ([`crate::journal`]) names what the cache owes the store. A call whose
+//!   entry cannot be written fails. A daemon that starts again adopts the cache by it; after a
+//!   crash of the host, or where it is damaged, the cache is set aside and none of it is sent.
+//!   So a write that was answered outlives the daemon at once, and the host once it is stored.
+//! - **Other writers**: a write names the object it replaces, so it never lands over another
+//!   writer's. The file that meets one keeps its bytes under a name of its own
+//!   (`<name>.conflict-<session>`), and the other writer's object keeps the name.
+//! - **A rename** changes the names alone, and the store follows: it has the file under its new
+//!   key before the object under the old key, the one whole copy until then, is deleted or
+//!   replaced. The store copies a large file itself.
 //! - A file is never longer than the store takes ([`MAX_FILE_BYTES`]): a sparse one past that
 //!   would hold up the write-back of every other file and never be stored.
-//! - The store keeps no mode or owner: a file is `0666` and a directory `0777`, owned by root,
-//!   until a `SETATTR` changes them for the server's life. No symlink, hard link or device is
-//!   made (`NFS3ERR_NOTSUPP`).
+//! - **The mode, the owner and the times** of a file are in its object's metadata
+//!   ([`crate::stated`]), those of a directory in its marker's, and a symbolic link is an object
+//!   whose metadata say so. They are read at a file's first use. A change of them alone has the
+//!   store copy the object onto itself. An object that says none is `0666` and a directory
+//!   `0777`, owned by root. Where a volume keeps none of it
+//!   ([`VolumeSettings::keep_attributes`]) a change holds until the server ends, and no link is
+//!   made.
+//! - No hard link or device is made. A key that is no path (`a//b`, a name that is not UTF-8 or is
+//!   longer than [`MAX_NAME`]) is not shown.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+mod cached;
+mod fetch;
+mod forget;
+mod listing;
+mod look;
+mod refresh;
+mod room;
+mod state;
+mod write_back;
+
 use std::fs;
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use snafu::{OptionExt, ResultExt};
+use tokio::sync::{Notify, Semaphore};
 
-use crate::error::{FileSnafu, Result};
-use crate::manifest::{Journal, read_json, remove_tree, write_json};
-use crate::protocol::Fault;
-use crate::store::{MAX_FILE_BYTES, Store, StoredObject};
-use snafu::ResultExt;
+use crate::error::{DamagedSnafu, FileSnafu, MountServerError, Result};
+use crate::journal::{self, Entries, Entry, Found, Journal};
+use crate::manifest::{remove_file, remove_tree, set_aside};
+use crate::nodes::{self, Nodes, NodesLog};
+use crate::stated::MODE_BITS;
+use crate::store::{COPY_BYTES, MAX_FILE_BYTES, PART_BYTES, Store};
+use cached::{Cached, Grid, Part};
+use fetch::Need;
+pub use forget::KEPT_NODES;
+use listing::Want;
+use refresh::Listed;
+pub use state::{Before, valid_name};
+use state::{Fields, Node, State};
+pub use write_back::Flushed;
 
 /// The root's node ID.
 pub const ROOT: u64 = 1;
@@ -40,17 +84,37 @@ pub const ROOT: u64 = 1;
 /// How long an owed file stays quiet before the write-back uploads it.
 pub const WRITE_BACK_DELAY: Duration = Duration::from_secs(2);
 
-/// The mode of a file the store holds.
+/// The longest an owed file waits for its upload while it is written on and on.
+pub const WRITE_BACK_LATEST: Duration = Duration::from_secs(60);
+
+/// The cache's bound where the session names none.
+pub const DEFAULT_CACHE_BYTES: u64 = 10 << 30;
+
+/// The most files and directories of a volume that are in use at once, and the most entries of one
+/// directory: they are in the memory of the one process that serves every tenant's.
+pub const MAX_NODES: usize = 1_000_000;
+
+/// The mode of a file the store holds, where the session names none.
 pub const FILE_MODE: u32 = 0o666;
 
 /// The mode of a directory the store holds.
 pub const DIR_MODE: u32 = 0o777;
 
+/// The mode of a symbolic link, which nobody checks.
+pub const LINK_MODE: u32 = 0o777;
+
 /// The longest name.
 pub const MAX_NAME: usize = 255;
 
-/// The length of a handle: the server's cookie, then the node ID.
-pub const HANDLE_BYTES: usize = 16;
+/// The longest target of a symbolic link: what Linux takes for a path.
+pub const MAX_LINK: usize = 4_095;
+
+/// The end of the name of the map beside a cache file.
+const MAP: &str = ".parts";
+
+/// The length of a handle: the session's cookie, the node ID, and the directory whose listing gave
+/// the node that ID.
+pub const HANDLE_BYTES: usize = 24;
 
 /// An NFSv3 status other than `NFS3_OK`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -60,6 +124,7 @@ pub enum Status {
     Io = 5,
     Access = 13,
     Exist = 17,
+    XDev = 18,
     NotDir = 20,
     IsDir = 21,
     Inval = 22,
@@ -72,9 +137,9 @@ pub enum Status {
     BadHandle = 10_001,
     NotSync = 10_002,
     BadCookie = 10_003,
-    NotSupp = 10_004,
     TooSmall = 10_005,
     ServerFault = 10_006,
+    Jukebox = 10_008,
 }
 
 /// What a call answers: the value, or the status of its failure.
@@ -85,10 +150,15 @@ pub type Answer<T> = std::result::Result<T, Status>;
 pub enum Kind {
     File,
     Dir,
+    /// A symbolic link. Its target is its content.
+    Link,
 }
 
 /// A time as NFSv3 carries it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(deny_unknown_fields)]
 pub struct Time {
     pub seconds: u32,
     pub nanos: u32,
@@ -107,6 +177,20 @@ impl Time {
     /// Now.
     pub fn now() -> Time {
         Time::of(SystemTime::now())
+    }
+
+    /// The first time after this one.
+    fn next(self) -> Time {
+        match self.nanos {
+            999_999_999.. => Time {
+                seconds: self.seconds.saturating_add(1),
+                nanos: 0,
+            },
+            nanos => Time {
+                seconds: self.seconds,
+                nanos: nanos + 1,
+            },
+        }
     }
 }
 
@@ -167,107 +251,48 @@ pub struct DirEntry {
     pub name: String,
     pub cookie: u64,
     pub attributes: Attributes,
+    pub told: Told,
 }
 
-#[derive(Debug)]
-struct Node {
-    parent: u64,
-    name: String,
-    kind: Kind,
-    children: BTreeMap<String, u64>,
-    size: u64,
-    mode: u32,
-    uid: u32,
-    gid: u32,
-    atime: Time,
-    mtime: Time,
-    ctime: Time,
-    /// The store holds the file, or the directory's marker, under the node's key.
-    stored: bool,
-    /// The cache file holding the whole file.
-    blob: Option<u64>,
-    /// The write generation the store lacks; 0 where the store has the file as the cache does.
-    owed: u64,
-    /// The last write.
-    written: Option<Instant>,
-    /// The last use, for the cache's eviction.
-    used: u64,
-    /// An exclusive create's verifier.
-    verifier: Option<[u8; 8]>,
+/// What of an entry's attributes is known before its object was read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Told {
+    All,
+    /// Its kind and its size.
+    Kind,
+    Nothing,
 }
 
-impl Node {
-    fn new(parent: u64, name: &str, kind: Kind, at: Time) -> Node {
-        Node {
-            parent,
-            name: name.to_owned(),
-            kind,
-            children: BTreeMap::new(),
-            size: 0,
-            mode: if kind == Kind::Dir {
-                DIR_MODE
-            } else {
-                FILE_MODE
-            },
-            uid: 0,
-            gid: 0,
-            atime: at,
-            mtime: at,
-            ctime: at,
-            stored: false,
-            blob: None,
-            owed: 0,
-            written: None,
-            used: 0,
-            verifier: None,
+/// The sizes in which a file's bytes go to the store and come from it, and a directory's entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sizes {
+    /// What the cache fetches of a file at a time.
+    pub part: u64,
+    /// The part of an upload, and the largest file that goes up in one request.
+    pub upload: u64,
+    /// The part of an upload that the store copies.
+    pub copy: u64,
+    /// The pages of a directory's entries that a client which looks up a name waits for.
+    pub names: usize,
+    /// The most entries of one directory, and the most nodes of a volume that are in use at once.
+    pub nodes: usize,
+}
+
+impl Default for Sizes {
+    fn default() -> Self {
+        Sizes {
+            part: Grid::default().0,
+            upload: PART_BYTES,
+            copy: COPY_BYTES,
+            names: listing::NAMES_PAGES,
+            nodes: MAX_NODES,
         }
     }
 }
 
-#[derive(Debug, Default)]
-struct State {
-    nodes: HashMap<u64, Node>,
-    next_id: u64,
-    next_blob: u64,
-    cached: u64,
-    tick: u64,
-    generation: u64,
-    deletes: BTreeSet<String>,
-    markers: BTreeSet<String>,
-    journal: Journal,
-}
-
-/// What a write-back pass did.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Flushed {
-    /// Files uploaded, keys deleted and markers stored.
-    pub sent: u64,
-    /// What the cache still owes the store.
-    pub owed: u64,
-    /// Whether the store refused a change for the session's credential or bucket: no later pass
-    /// with the same ones sends it.
-    pub refused: bool,
-}
-
-/// A session's volume.
-pub struct Volume {
-    store: Store,
-    cache: PathBuf,
-    read_only: bool,
-    cache_max: u64,
-    cookie: u64,
-    fsid: u64,
-    state: Mutex<State>,
-    fetching: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
-    flushing: tokio::sync::Mutex<()>,
-}
-
-impl std::fmt::Debug for Volume {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Volume")
-            .field("cache", &self.cache)
-            .field("read_only", &self.read_only)
-            .finish_non_exhaustive()
+impl Sizes {
+    fn grid(&self) -> Grid {
+        Grid(self.part)
     }
 }
 
@@ -276,286 +301,479 @@ impl std::fmt::Debug for Volume {
 pub struct VolumeSettings {
     /// The session's cache directory.
     pub cache: PathBuf,
+    /// Where a cache that cannot be trusted is set aside.
+    pub lost: PathBuf,
+    /// The host's boot: a cache of another one is not trusted.
+    pub boot: String,
     pub read_only: bool,
-    /// The most bytes of clean files the cache keeps; `None` keeps every one.
+    /// Nobody else writes the volume: its store is not listed again.
+    pub exclusive: bool,
+    /// The most bytes of files the cache keeps; `None` takes [`DEFAULT_CACHE_BYTES`].
     pub cache_max_bytes: Option<u64>,
-    /// The head of every handle and the write verifier: a new server's differs.
-    pub cookie: u64,
+    /// The mode of a file whose object says none.
+    pub file_mode: u32,
+    /// Whether the objects of the store say the mode, the owner and the times of their files, and
+    /// which are links.
+    pub keep_attributes: bool,
+    /// The free space kept on the cache's disk; `None` takes a twentieth of it, 10 GiB at most.
+    pub keep_free_bytes: Option<u64>,
+    /// The cookie of the session's server before this one, whose handles clients may hold.
+    pub cookie: Option<u64>,
     /// The file system ID the attributes carry.
     pub fsid: u64,
+    /// What a file that met another writer's names this server by.
+    pub session: String,
+    /// The uploads in flight of every volume of the daemon.
+    pub uploads: Arc<Semaphore>,
+    pub sizes: Sizes,
+    /// The files and directories that stay in memory while no client asks for them.
+    pub kept_nodes: usize,
+}
+
+impl VolumeSettings {
+    /// The settings of a writable volume whose cache is at `cache`, with every bound its default.
+    pub fn new(cache: PathBuf, lost: PathBuf) -> Self {
+        VolumeSettings {
+            cache,
+            lost,
+            boot: String::new(),
+            read_only: false,
+            exclusive: false,
+            cache_max_bytes: None,
+            file_mode: FILE_MODE,
+            keep_attributes: true,
+            keep_free_bytes: None,
+            cookie: None,
+            fsid: 0,
+            session: String::new(),
+            uploads: Arc::new(Semaphore::new(1)),
+            sizes: Sizes::default(),
+            kept_nodes: KEPT_NODES,
+        }
+    }
+}
+
+/// What an opening found of an earlier server.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Inherited {
+    /// The cache owed the store changes, and the volume took them over.
+    pub adopted: bool,
+    /// The cache could not be trusted and lies here now: what it owed the store is not sent.
+    pub set_aside: Option<PathBuf>,
+}
+
+/// A session's volume; a clone is the same one.
+#[derive(Clone, Debug)]
+pub struct Volume(Arc<Shared>);
+
+impl std::ops::Deref for Volume {
+    type Target = Shared;
+
+    fn deref(&self) -> &Shared {
+        &self.0
+    }
+}
+
+/// What the calls and the fetches of a volume share.
+pub struct Shared {
+    store: RwLock<Store>,
+    cache: PathBuf,
+    read_only: bool,
+    exclusive: bool,
+    /// A client asked something since the store was listed last.
+    asked: AtomicBool,
+    cache_max: u64,
+    /// The head of every handle, and the verifier of writes and listings.
+    cookie: u64,
+    fsid: u64,
+    session: String,
+    /// What the metadata of every upload names this server by.
+    mark: String,
+    state: Mutex<State>,
+    /// Both taken under the state's lock alone.
+    journal: Mutex<Journal>,
+    nodes: Mutex<NodesLog>,
+    disk: Mutex<room::Disk>,
+    flushing: tokio::sync::Mutex<()>,
+    refreshing: tokio::sync::Mutex<()>,
+    uploads: Arc<Semaphore>,
+    /// The looks at objects in flight that no call waits for.
+    looking: Semaphore,
+    sizes: Sizes,
+    kept_nodes: usize,
+    /// Rung when the store took a change: a write that waits for room looks again.
+    progress: Notify,
+}
+
+impl std::fmt::Debug for Shared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shared")
+            .field("cache", &self.cache)
+            .field("read_only", &self.read_only)
+            .finish_non_exhaustive()
+    }
 }
 
 fn io_status(error: &std::io::Error) -> Status {
-    match error.raw_os_error() {
-        Some(28) => Status::NoSpc,
+    match rustix::io::Errno::from_io_error(error) {
+        Some(rustix::io::Errno::NOSPC | rustix::io::Errno::DQUOT) => Status::NoSpc,
         _ => Status::Io,
     }
 }
 
+fn status_of(error: &MountServerError) -> Status {
+    match error {
+        MountServerError::File { error, .. } => io_status(error),
+        // The guest's client asks again by itself: a store that is away for a while is a store
+        // that is slow.
+        error if error.is_transient() => Status::Jukebox,
+        _ => Status::Io,
+    }
+}
+
+/// A number no other call answers.
+fn unique(session: &str) -> u64 {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let digest = Sha256::new()
+        .chain_update(session)
+        .chain_update(std::process::id().to_be_bytes())
+        .chain_update(now.as_nanos().to_be_bytes())
+        .chain_update(CALLS.fetch_add(1, Ordering::Relaxed).to_be_bytes())
+        .finalize();
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&digest[..8]);
+    u64::from_be_bytes(head)
+}
+
 impl Volume {
-    /// Opens the volume of `store`: lists it, then lays over the namespace what the cache's
-    /// journal says the store is owed (a daemon that restarted adopts it). Answers whether a
-    /// journal was adopted.
-    pub async fn open(store: Store, settings: VolumeSettings) -> Result<(Volume, bool)> {
+    /// Opens the volume of `store`: takes over what the cache's journal says the store is owed (a
+    /// daemon that restarted adopts it), and has the store list the first of it, which proves the
+    /// endpoint, the bucket and the credential. At most two requests, whatever the store holds.
+    pub async fn open(store: Store, settings: VolumeSettings) -> Result<(Volume, Inherited)> {
+        let mut inherited = Inherited::default();
+        let mut cookie = settings.cookie;
+        let mut kept = match nodes::read(&settings.cache, &settings.boot)? {
+            nodes::Found::Whole(kept) => kept,
+            nodes::Found::Distrusted(why) => {
+                tracing::warn!(session = %settings.session, %why, "what a cache kept of its nodes cannot be trusted: every handle of theirs is stale");
+                cookie = None;
+                Nodes::new()
+            }
+        };
+        let entries = match journal::read(&settings.cache, &settings.boot)? {
+            Found::Whole(entries) => entries,
+            Found::Distrusted(why) => {
+                let to = set_aside(&settings.cache, &settings.lost)?;
+                tracing::error!(session = %settings.session, %why, to = %to.display(), "a cache's journal cannot be trusted: the cache is set aside, and what it owed the store is not sent");
+                inherited.set_aside = Some(to);
+                cookie = None;
+                Entries::new()
+            }
+        };
+        // Without a client that holds a handle, nothing is to find its node again.
+        if cookie.is_none() {
+            kept = Nodes::new();
+            remove_file(&settings.cache.join(nodes::FILE))?;
+        }
         let blobs = settings.cache.join("blobs");
-        let journal: Journal = read_json(&settings.cache.join(Journal::FILE))?.unwrap_or_default();
-        let adopted = !journal.is_empty();
-        if !adopted {
-            remove_tree(&settings.cache)?;
+        inherited.adopted = !entries.is_empty();
+        if !inherited.adopted {
+            remove_tree(&blobs)?;
+            remove_file(&settings.cache.join(journal::FILE))?;
         }
         fs::create_dir_all(&blobs).context(FileSnafu {
             what: "make",
             path: &blobs,
         })?;
-        let listed = store.list().await?;
-        let volume = Volume {
-            store,
+        let asked = Instant::now();
+        let first = store.page("", false, None).await?;
+        let is_whole = first.next.is_none();
+        let page = if is_whole {
+            first
+        } else {
+            store.page("", true, None).await?
+        };
+        let journal = journal::open(&settings.cache, &settings.boot);
+        let nodes = nodes::open(&settings.cache, &settings.boot);
+        let seed = unique(&settings.session);
+        let mark = write_back::mark_of(&settings.session, unique(&settings.session));
+        let keeps = (settings.keep_attributes, store.has_root());
+        let grid = settings.sizes.grid();
+        let mut state = State::new(settings.file_mode, keeps, grid, seed, kept);
+        state.forget_at = settings.kept_nodes;
+        let volume = Volume(Arc::new(Shared {
+            store: RwLock::new(store),
             cache: settings.cache,
             read_only: settings.read_only,
-            cache_max: settings.cache_max_bytes.unwrap_or(u64::MAX),
-            cookie: settings.cookie,
+            exclusive: settings.exclusive,
+            asked: AtomicBool::new(false),
+            cache_max: settings.cache_max_bytes.unwrap_or(DEFAULT_CACHE_BYTES),
+            cookie: cookie.unwrap_or_else(|| unique(&settings.session)),
             fsid: settings.fsid,
-            state: Mutex::new(State::default()),
-            fetching: Mutex::new(HashMap::new()),
+            session: settings.session,
+            mark,
+            state: Mutex::new(state),
+            journal: Mutex::new(journal),
+            nodes: Mutex::new(nodes),
+            disk: Mutex::new(room::Disk {
+                keep_free: settings.keep_free_bytes,
+                ..room::Disk::default()
+            }),
             flushing: tokio::sync::Mutex::new(()),
-        };
+            refreshing: tokio::sync::Mutex::new(()),
+            uploads: settings.uploads,
+            looking: Semaphore::new(look::LOOKS),
+            sizes: settings.sizes,
+            kept_nodes: settings.kept_nodes,
+            progress: Notify::new(),
+        }));
         {
             let mut state = volume.state.lock();
-            let now = Time::now();
-            let mut root = Node::new(ROOT, "", Kind::Dir, now);
-            root.stored = true;
-            state.nodes.insert(ROOT, root);
-            state.next_id = ROOT + 1;
-            for object in &listed {
-                Volume::add_listed(&mut state, object);
+            for key in state.adopt(&entries, |entry| volume.find_blob(entry)) {
+                tracing::error!(session = %volume.session, %key, "an owed file's cache file is gone");
             }
-            volume.adopt(&mut state, &journal);
-            volume.save_journal(&mut state);
-        }
-        // Cache files no journal entry names are an earlier server's.
-        if let Ok(entries) = fs::read_dir(&blobs) {
-            let kept: BTreeSet<String> = journal.uploads.values().map(u64::to_string).collect();
-            for entry in entries.flatten() {
+            state.unsaved.extend(entries.into_keys());
+            volume.record(&mut state)?;
+            // Cache files that no node names are an earlier server's.
+            let nodes = state.nodes.values();
+            let kept: std::collections::BTreeSet<String> = nodes
+                .filter_map(|node| node.cached.as_ref().map(|cached| cached.id.to_string()))
+                .collect();
+            for entry in fs::read_dir(&blobs).into_iter().flatten().flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if !kept.contains(&name) {
+                if !kept.contains(name.trim_end_matches(MAP)) {
                     let _ = fs::remove_file(entry.path());
                 }
             }
         }
-        Ok((volume, adopted))
-    }
-
-    fn add_listed(state: &mut State, object: &StoredObject) {
-        let at = object.modified.map_or_else(Time::now, Time::of);
-        let (dirs, file) = match object.key.strip_suffix('/') {
-            Some(dir) => (dir, None),
-            None => match object.key.rsplit_once('/') {
-                Some((dirs, file)) => (dirs, Some(file)),
-                None => ("", Some(object.key.as_str())),
-            },
+        let is_all = page.next.is_none();
+        let listed = {
+            let running = volume.begin();
+            Listed::whole(ROOT, String::new(), running.turn, asked, page)
         };
-        let Some(parent) = Volume::make_dirs(state, dirs, at) else {
-            tracing::warn!(key = %object.key, "a key under a file is not served");
-            return;
-        };
-        match file {
-            None => {
-                if let Some(node) = state.nodes.get_mut(&parent) {
-                    node.stored = true;
-                }
-            }
-            Some(name) if valid_name(name) => {
-                if state
-                    .nodes
-                    .get(&parent)
-                    .is_some_and(|dir| dir.children.contains_key(name))
-                {
-                    tracing::warn!(key = %object.key, "a key that names a directory is not served");
-                    return;
-                }
-                let id = Volume::insert(state, parent, name, Kind::File, at);
-                if let Some(node) = state.nodes.get_mut(&id) {
-                    node.size = object.size;
-                    node.stored = true;
-                }
-            }
-            Some(_) => tracing::warn!(key = %object.key, "a key with an unservable name"),
+        if is_all {
+            volume.merge(listed.of(is_whole)).await?;
+        } else {
+            // Its entries are more than one page: the first use of it asks for the others.
+            volume.state.lock().take_root(&listed);
         }
+        Ok((volume, inherited))
     }
 
-    /// The directory at `path` (`a/b`), made where missing; `None` where a file is in the way.
-    fn make_dirs(state: &mut State, path: &str, at: Time) -> Option<u64> {
-        let mut at_id = ROOT;
-        for segment in path.split('/').filter(|s| !s.is_empty()) {
-            if !valid_name(segment) {
-                return None;
-            }
-            let existing = state.nodes.get(&at_id)?.children.get(segment).copied();
-            at_id = match existing {
-                Some(id) if state.nodes.get(&id)?.kind == Kind::Dir => id,
-                Some(_) => return None,
-                None => Volume::insert(state, at_id, segment, Kind::Dir, at),
-            };
-        }
-        Some(at_id)
+    /// The store, with the credential it was given last.
+    fn store(&self) -> Store {
+        self.store
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
-    fn insert(state: &mut State, parent: u64, name: &str, kind: Kind, at: Time) -> u64 {
-        let id = state.next_id;
-        state.next_id += 1;
-        state.nodes.insert(id, Node::new(parent, name, kind, at));
-        if let Some(dir) = state.nodes.get_mut(&parent) {
-            dir.children.insert(name.to_owned(), id);
+    /// Has every request from now on go to `store`: the same one, with a new credential.
+    pub fn replace_store(&self, store: Store) {
+        *self.store.write().unwrap_or_else(PoisonError::into_inner) = store;
+        let mut state = self.state.lock();
+        // What the old credential was refused is due at once.
+        state.away = None;
+        for node in state.nodes.values_mut() {
+            node.retry = Default::default();
         }
-        id
-    }
-
-    fn adopt(&self, state: &mut State, journal: &Journal) {
-        let now = Time::now();
-        for key in &journal.deletes {
-            if let Some(id) = Volume::find(state, key) {
-                Volume::unlink(state, id);
-            }
-            state.deletes.insert(key.clone());
-        }
-        for key in &journal.markers {
-            let path = key.trim_end_matches('/');
-            if Volume::make_dirs(state, path, now).is_some() {
-                state.markers.insert(key.clone());
-            }
-        }
-        for (key, blob) in &journal.uploads {
-            let path = self.cache.join("blobs").join(blob.to_string());
-            let Ok(meta) = fs::metadata(&path) else {
-                tracing::warn!(%key, "an owed file's cache file is gone");
-                continue;
-            };
-            let (dirs, name) = key.rsplit_once('/').unwrap_or(("", key.as_str()));
-            let Some(parent) = Volume::make_dirs(state, dirs, now) else {
-                continue;
-            };
-            let existing = state
-                .nodes
-                .get(&parent)
-                .and_then(|dir| dir.children.get(name).copied());
-            let id = match existing {
-                Some(id) if state.nodes.get(&id).is_some_and(|n| n.kind == Kind::File) => id,
-                Some(_) => continue,
-                None => Volume::insert(state, parent, name, Kind::File, now),
-            };
-            state.next_blob = state.next_blob.max(blob + 1);
-            state.generation += 1;
-            let generation = state.generation;
-            if let Some(node) = state.nodes.get_mut(&id) {
-                node.blob = Some(*blob);
-                node.size = meta.len();
-                node.owed = generation;
-                node.written = None;
-            }
-            state.cached += meta.len();
-            state.deletes.remove(key);
-        }
-    }
-
-    // ---- paths and keys
-
-    fn key_of(state: &State, id: u64) -> Option<String> {
-        let mut parts = Vec::new();
-        let mut at = id;
-        while at != ROOT {
-            let node = state.nodes.get(&at)?;
-            parts.push(node.name.as_str());
-            at = node.parent;
-        }
-        parts.reverse();
-        Some(parts.join("/"))
-    }
-
-    fn find(state: &State, key: &str) -> Option<u64> {
-        let mut at = ROOT;
-        for segment in key
-            .trim_end_matches('/')
-            .split('/')
-            .filter(|s| !s.is_empty())
-        {
-            at = *state.nodes.get(&at)?.children.get(segment)?;
-        }
-        Some(at)
-    }
-
-    fn unlink(state: &mut State, id: u64) {
-        let Some(node) = state.nodes.remove(&id) else {
-            return;
-        };
-        if let Some(parent) = state.nodes.get_mut(&node.parent) {
-            parent.children.remove(&node.name);
-        }
-        for child in node.children.values() {
-            Volume::unlink(state, *child);
-        }
-        if node.blob.is_some() {
-            state.cached = state.cached.saturating_sub(node.size);
-        }
+        state
+            .deletes
+            .values_mut()
+            .for_each(|doomed| doomed.retry = Default::default());
+        state
+            .markers
+            .values_mut()
+            .for_each(|marker| marker.retry = Default::default());
     }
 
     fn blob_path(&self, blob: u64) -> PathBuf {
         self.cache.join("blobs").join(blob.to_string())
     }
 
-    fn save_journal(&self, state: &mut State) {
-        let mut journal = Journal {
-            uploads: BTreeMap::new(),
-            deletes: state.deletes.clone(),
-            markers: state.markers.clone(),
+    /// The map beside a cache file.
+    fn map_path(&self, blob: u64) -> PathBuf {
+        self.cache.join("blobs").join(format!("{blob}{MAP}"))
+    }
+
+    /// What the cache has of the upload `entry`.
+    fn find_blob(&self, entry: &Entry) -> Option<state::Found> {
+        let Entry::Upload { blob, from, .. } = entry else {
+            return None;
         };
-        for (id, node) in &state.nodes {
-            if node.owed != 0
-                && let (Some(blob), Some(key)) = (node.blob, Volume::key_of(state, *id))
+        let file = fs::metadata(self.blob_path(*blob)).ok();
+        let written = file.as_ref().and_then(|file| file.modified().ok());
+        let length = file.map(|file| file.len());
+        // Without a cache file, no byte of it was needed yet.
+        let size = length.or(from.as_ref().map(|from| from.limit))?;
+        let mut cached = match from {
+            None => Cached::new(*blob, self.sizes.grid(), size, Part::Own),
+            Some(from) => {
+                // One that has no map yet has no byte that a client was told of.
+                let map = fs::read(self.map_path(*blob)).unwrap_or_default();
+                Cached::read_map(*blob, self.sizes.grid(), size, from.limit, &map)
+            }
+        };
+        cached.made = length.is_some();
+        cached.mapped = cached.made && from.is_some() && self.map_path(*blob).exists();
+        Some(state::Found {
+            cached,
+            size,
+            written: written.map(Time::of),
+        })
+    }
+
+    /// Writes what the journal and the log of the nodes do not say yet, then removes the cache
+    /// files no node has. The call that changed it fails where that fails.
+    fn record(&self, state: &mut State) -> Result<()> {
+        if !state.unsaved.is_empty() {
+            if !state.running.is_empty() {
+                let turn = state.turn;
+                let changed = state.unsaved.iter().cloned();
+                state.touched.extend(changed.map(|key| (key, turn)));
+            }
+            self.write_maps(state)?;
+            let changed: Vec<_> = state
+                .unsaved
+                .iter()
+                .map(|key| (key.clone(), state.entry_of(key)))
+                .collect();
+            self.journal
+                .lock()
+                .record(&changed, state.owed(), || state.entries())?;
+            state.unsaved.clear();
+        }
+        if !state.is_logged() {
+            let lines = state.node_lines();
+            self.nodes
+                .lock()
+                .record(&lines, state.logged, || state.all_node_lines())?;
+            state.node_lines_written();
+        }
+        for blob in state.unlinked.drain(..) {
+            let _ = fs::remove_file(self.blob_path(blob));
+            let _ = fs::remove_file(self.map_path(blob));
+        }
+        Ok(())
+    }
+
+    /// Writes the map of each owed file that lacks parts and has none yet: the journal names it
+    /// next.
+    fn write_maps(&self, state: &mut State) -> Result<()> {
+        let unsaved = state.unsaved.iter().filter_map(|key| state.file_at(key));
+        for id in unsaved.collect::<Vec<_>>() {
+            let node = state.nodes.get_mut(&id).filter(|node| node.owed != 0);
+            if let Some(cached) = node.and_then(|node| node.cached.as_mut())
+                && cached.made
+                && !cached.mapped
+                && !cached.is_whole()
             {
-                journal.uploads.insert(key, blob);
+                self.write_map(cached)?;
             }
         }
-        if journal == state.journal {
-            return;
+        Ok(())
+    }
+
+    /// Writes the map of `cached` anew: there is an old one or a new one at any time.
+    fn write_map(&self, cached: &mut Cached) -> Result<()> {
+        let path = self.map_path(cached.id);
+        let new = path.with_extension("new");
+        fs::write(&new, cached.map())
+            .and_then(|()| fs::rename(&new, &path))
+            .context(FileSnafu {
+                what: "write",
+                path,
+            })?;
+        cached.mapped = true;
+        Ok(())
+    }
+
+    /// Has the map of `cached`, where it has one, say that the cache holds `parts`: their bytes
+    /// are there by now.
+    fn map_parts(&self, cached: &Cached, parts: Range<usize>) -> Result<()> {
+        if !cached.mapped || parts.is_empty() {
+            return Ok(());
         }
-        let path = self.cache.join(Journal::FILE);
-        let written = if journal.is_empty() {
-            crate::manifest::remove_file(&path)
-        } else {
-            write_json(&path, &journal)
-        };
-        match written {
-            Ok(()) => state.journal = journal,
-            Err(error) => tracing::error!(%error, "the cache's journal is not written"),
+        let path = self.map_path(cached.id);
+        let map = fs::OpenOptions::new().write(true).open(&path);
+        map.and_then(|map| map.write_all_at(&vec![b'1'; parts.len()], parts.start as u64))
+            .context(FileSnafu {
+                what: "write",
+                path,
+            })
+    }
+
+    /// The cache file of `node`, to write: made where it is not there, as long as the file.
+    fn blob_file(&self, node: &mut Node) -> Result<fs::File> {
+        let cached = node.cached.as_mut().context(DamagedSnafu {
+            what: "a file's cache",
+            reason: "it has no place",
+        })?;
+        let path = self.blob_path(cached.id);
+        let mut open = fs::OpenOptions::new();
+        let open = open.write(true).create(!cached.made);
+        let is_new = !cached.made;
+        let file = open.open(&path).and_then(|file| {
+            if is_new {
+                file.set_len(node.size)?;
+            }
+            Ok(file)
+        });
+        let file = file.context(FileSnafu { what: "open", path })?;
+        cached.made = true;
+        // The journal said that the file has none.
+        if is_new && node.owed != 0 && node.base.is_some() {
+            self.write_map(cached)?;
         }
+        Ok(file)
+    }
+
+    /// What a failure of the cache's files is to a client.
+    fn answered<T>(&self, done: Result<T>) -> Answer<T> {
+        done.map_err(|error| {
+            tracing::error!(session = %self.session, error = %error.chain(), "the cache's files are not written");
+            status_of(&error)
+        })
+    }
+
+    fn save(&self, state: &mut State) -> Answer<()> {
+        self.answered(self.record(state))
     }
 
     // ---- handles and attributes
 
     /// The handle of node `id`.
     pub fn handle(&self, id: u64) -> [u8; HANDLE_BYTES] {
+        let home = self.state.lock().nodes.get(&id).map_or(0, |node| node.home);
         let mut handle = [0u8; HANDLE_BYTES];
-        handle[..8].copy_from_slice(&self.cookie.to_be_bytes());
-        handle[8..].copy_from_slice(&id.to_be_bytes());
+        let numbers = [self.cookie, id, home];
+        for (bytes, number) in handle.chunks_exact_mut(8).zip(numbers) {
+            bytes.copy_from_slice(&number.to_be_bytes());
+        }
         handle
     }
 
-    /// The node a handle names: `BADHANDLE` where it is not one of this server's shape,
-    /// `STALE` where it is an earlier server's or its node is gone.
-    pub fn node_of(&self, handle: &[u8]) -> Answer<u64> {
-        let Ok(handle) = <[u8; HANDLE_BYTES]>::try_from(handle) else {
-            return Err(Status::BadHandle);
-        };
-        let (cookie, id) = handle.split_at(8);
-        let cookie = u64::from_be_bytes(cookie.try_into().map_err(|_| Status::BadHandle)?);
-        let id = u64::from_be_bytes(id.try_into().map_err(|_| Status::BadHandle)?);
-        if cookie != self.cookie || !self.state.lock().nodes.contains_key(&id) {
-            return Err(Status::Stale);
+    /// Records that a client is given the handles of `ids`: the next server of the session finds
+    /// each directory of them again.
+    pub fn hand(&self, ids: impl IntoIterator<Item = u64>) {
+        let mut state = self.state.lock();
+        for id in ids {
+            state.hand(id);
         }
-        Ok(id)
+        // Without the line a handle is stale after a restart, and good until then.
+        let _ = self.save(&mut state);
     }
 
-    /// The write verifier.
+    /// The head of every handle, which the session's next server is told.
+    pub fn cookie(&self) -> u64 {
+        self.cookie
+    }
+
+    /// The write verifier, and the one of every listing: what a write was answered, and an
+    /// entry's cookie, hold for the session's life.
     pub fn verifier(&self) -> [u8; 8] {
         self.cookie.to_be_bytes()
     }
@@ -570,61 +788,75 @@ impl Volume {
         self.read_only
     }
 
-    fn attributes_of(state: &State, id: u64, node: &Node) -> Attributes {
-        let nlink = match node.kind {
-            Kind::File => 1,
-            Kind::Dir => {
-                2 + node
-                    .children
-                    .values()
-                    .filter(|c| state.nodes.get(c).is_some_and(|n| n.kind == Kind::Dir))
-                    .count() as u32
-            }
-        };
-        Attributes {
-            kind: node.kind,
-            mode: node.mode,
-            nlink,
-            uid: node.uid,
-            gid: node.gid,
-            size: if node.kind == Kind::Dir {
-                4096
-            } else {
-                node.size
-            },
-            fileid: id,
-            atime: node.atime,
-            mtime: node.mtime,
-            ctime: node.ctime,
-        }
+    /// Whether the objects of the store say the mode, the owner and the times of their files.
+    pub fn keeps_attributes(&self) -> bool {
+        self.state.lock().keeps
+    }
+
+    /// A client asks something of the volume.
+    pub fn is_asked(&self) {
+        self.asked.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the store is to be listed again: others may have written it, and a client asked
+    /// something since the last time.
+    pub fn is_due(&self) -> bool {
+        !self.exclusive && self.asked.swap(false, Ordering::Relaxed)
     }
 
     /// The attributes of `id`.
     pub fn attributes(&self, id: u64) -> Answer<Attributes> {
+        self.change_of(id).map(|(_, attributes)| attributes)
+    }
+
+    /// The attributes of `id`, where it is and this server knows them.
+    pub fn attributes_if(&self, id: u64) -> Option<Attributes> {
+        self.change_if(id).map(|(_, attributes)| attributes)
+    }
+
+    fn change_of(&self, id: u64) -> Answer<(Option<Before>, Attributes)> {
         let state = self.state.lock();
         let node = state.nodes.get(&id).ok_or(Status::Stale)?;
-        Ok(Volume::attributes_of(&state, id, node))
+        Ok((node.before, node.attributes(id)))
     }
 
-    /// The attributes of `id`, where it is.
-    pub fn attributes_if(&self, id: u64) -> Option<Attributes> {
-        self.attributes(id).ok()
+    /// The attributes of `id`, and what it was before its last change, where this server knows
+    /// them. A client that knew it as that keeps what it cached of it over its own change.
+    pub fn change_if(&self, id: u64) -> Option<(Option<Before>, Attributes)> {
+        let state = self.state.lock();
+        let node = state.nodes.get(&id).filter(|node| node.is_known())?;
+        Some((node.before, node.attributes(id)))
     }
 
-    /// The `ACCESS` bits of `wanted` that `caller` has on `id`.
-    pub fn access(&self, id: u64, caller: Caller, wanted: u32) -> Answer<u32> {
+    /// Whether `id` is a file with bytes to read and to write.
+    pub(crate) fn is_file(&self, id: u64) -> Answer<()> {
+        match self.attributes(id)?.kind {
+            Kind::File => Ok(()),
+            Kind::Dir => Err(Status::IsDir),
+            Kind::Link => Err(Status::Inval),
+        }
+    }
+
+    /// The `ACCESS` bits of `wanted` that `caller`, who is in `groups` too, has on `id`.
+    pub async fn access(
+        &self,
+        id: u64,
+        caller: Caller,
+        groups: &[u32],
+        wanted: u32,
+    ) -> Answer<u32> {
         const READ: u32 = 0x01;
         const LOOKUP: u32 = 0x02;
         const MODIFY: u32 = 0x04;
         const EXTEND: u32 = 0x08;
         const DELETE: u32 = 0x10;
         const EXECUTE: u32 = 0x20;
-        let attributes = self.attributes(id)?;
+        let attributes = self.asked(id).await?;
         let bits = if caller.uid == 0 {
             0o7
         } else if caller.uid == attributes.uid {
             (attributes.mode >> 6) & 0o7
-        } else if caller.gid == attributes.gid {
+        } else if caller.gid == attributes.gid || groups.contains(&attributes.gid) {
             (attributes.mode >> 3) & 0o7
         } else {
             attributes.mode & 0o7
@@ -649,7 +881,7 @@ impl Volume {
 
     // ---- reads
 
-    /// The node `name` in directory `dir`.
+    /// The node `name` in directory `dir`, as far as this server knows it.
     pub fn lookup(&self, dir: u64, name: &str) -> Answer<u64> {
         let state = self.state.lock();
         let node = state.nodes.get(&dir).ok_or(Status::Stale)?;
@@ -664,178 +896,62 @@ impl Volume {
     }
 
     /// The entries of `dir` after `cookie` (0 from the start; `.` is 1 and `..` 2), at most
-    /// `count`; and whether the listing ended.
-    pub fn read_dir(&self, dir: u64, cookie: u64, count: usize) -> Answer<(Vec<DirEntry>, bool)> {
+    /// `count`; and whether the listing ended. An entry's cookie is its ID, so a listing in parts
+    /// neither skips nor repeats one that stays, whatever is removed, made or renamed between
+    /// them. The order says nothing of the names.
+    pub async fn read_dir(
+        &self,
+        dir: u64,
+        cookie: u64,
+        count: usize,
+    ) -> Answer<(Vec<DirEntry>, bool)> {
+        self.list(dir, Want::All).await?;
         let state = self.state.lock();
         let node = state.nodes.get(&dir).ok_or(Status::Stale)?;
-        if node.kind != Kind::Dir {
-            return Err(Status::NotDir);
+        if !node.is_listed() {
+            // It was forgotten since.
+            return Err(Status::Jukebox);
         }
-        let mut all: Vec<(u64, &str)> = vec![(dir, "."), (node.parent, "..")];
-        all.extend(node.children.iter().map(|(name, id)| (*id, name.as_str())));
-        let start = usize::try_from(cookie).unwrap_or(usize::MAX);
-        if start > all.len() {
-            return Err(Status::BadCookie);
-        }
-        let mut entries = Vec::new();
-        for (index, (id, name)) in all.iter().enumerate().skip(start) {
-            if entries.len() == count {
-                return Ok((entries, false));
-            }
-            let Some(child) = state.nodes.get(id) else {
-                continue;
-            };
-            entries.push(DirEntry {
-                id: *id,
-                name: (*name).to_owned(),
-                cookie: index as u64 + 1,
-                attributes: Volume::attributes_of(&state, *id, child),
-            });
-        }
-        Ok((entries, true))
-    }
-
-    /// Up to `count` bytes of file `id` at `offset`, and whether they end the file.
-    pub async fn read(&self, id: u64, offset: u64, count: u32) -> Answer<(Vec<u8>, bool)> {
-        let mut opened = None;
-        // Another read's fetch may push this file out of the cache between the fetch and the
-        // open: fetch it again.
-        for _ in 0..3 {
-            self.ensure_cached(id).await?;
-            let mut state = self.state.lock();
-            state.tick += 1;
-            let tick = state.tick;
-            let node = state.nodes.get_mut(&id).ok_or(Status::Stale)?;
-            if node.kind == Kind::Dir {
-                return Err(Status::IsDir);
-            }
-            node.used = tick;
-            node.atime = Time::now();
-            let size = node.size;
-            if let Some(blob) = node.blob {
-                let file = fs::File::open(self.blob_path(blob)).map_err(|e| io_status(&e))?;
-                opened = Some((file, size));
-                break;
-            }
-        }
-        let (file, size) = opened.ok_or(Status::Io)?;
-        if offset >= size {
-            return Ok((Vec::new(), true));
-        }
-        let length = u64::from(count).min(size - offset);
-        let mut buf = vec![0u8; usize::try_from(length).map_err(|_| Status::Inval)?];
-        let mut done = 0usize;
-        while done < buf.len() {
-            match file.read_at(&mut buf[done..], offset + done as u64) {
-                Ok(0) => break,
-                Ok(n) => done += n,
-                Err(error) => return Err(io_status(&error)),
-            }
-        }
-        // The cache file holds zeros past what was written to it.
-        Ok((buf, offset + length >= size))
-    }
-
-    /// Fetches a file the cache lacks.
-    async fn ensure_cached(&self, id: u64) -> Answer<()> {
-        let (key, size) = {
-            let mut state = self.state.lock();
-            let node = state.nodes.get(&id).ok_or(Status::Stale)?;
-            if node.kind == Kind::Dir {
-                return Err(Status::IsDir);
-            }
-            if node.blob.is_some() {
-                return Ok(());
-            }
-            if !node.stored {
-                // Nothing to fetch: a file the store never held is empty.
-                let size = node.size;
-                let blob = state.next_blob;
-                state.next_blob += 1;
-                let file = fs::File::create(self.blob_path(blob)).map_err(|e| io_status(&e))?;
-                file.set_len(size).map_err(|e| io_status(&e))?;
-                if let Some(node) = state.nodes.get_mut(&id) {
-                    node.blob = Some(blob);
-                }
-                state.cached += size;
-                return Ok(());
-            }
-            (Volume::key_of(&state, id).ok_or(Status::Stale)?, node.size)
+        let entry = |cookie: u64, id: u64, name: &str| {
+            let node = state.nodes.get(&id)?;
+            Some(DirEntry {
+                id,
+                name: name.to_owned(),
+                cookie,
+                attributes: node.attributes(id),
+                told: if node.is_known() {
+                    Told::All
+                } else if node.has_sure_kind() {
+                    Told::Kind
+                } else {
+                    Told::Nothing
+                },
+            })
         };
-        let lock = Arc::clone(
-            self.fetching
-                .lock()
-                .entry(id)
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        );
-        let _held = lock.lock().await;
-        if self
-            .state
-            .lock()
-            .nodes
-            .get(&id)
-            .is_some_and(|n| n.blob.is_some())
-        {
-            return Ok(());
-        }
-        let blob = {
-            let mut state = self.state.lock();
-            state.next_blob += 1;
-            state.next_blob - 1
-        };
-        let path = self.blob_path(blob);
-        let fetched = self.store.get_into(&key, size, &path).await;
-        self.fetching.lock().remove(&id);
-        if let Err(error) = fetched {
-            tracing::warn!(%key, %error, "a fetch from the store failed");
-            let _ = fs::remove_file(&path);
-            return Err(Status::Io);
-        }
-        let mut state = self.state.lock();
-        state.tick += 1;
-        let tick = state.tick;
-        match state.nodes.get_mut(&id) {
-            Some(node) if node.blob.is_none() => {
-                node.blob = Some(blob);
-                node.used = tick;
-                state.cached += size;
-                self.evict(&mut state, Some(id));
-                Ok(())
-            }
-            _ => {
-                let _ = fs::remove_file(&path);
-                Ok(())
-            }
-        }
+        let dots = [(1, dir, "."), (2, node.parent, "..")];
+        let dots = dots.into_iter().filter(|(at, ..)| *at > cookie);
+        let own = node
+            .listed
+            .range(cookie.saturating_add(1)..)
+            .filter_map(|id| Some((*id, *id, state.nodes.get(id)?.name.as_str())));
+        let mut left = dots
+            .chain(own)
+            .filter_map(|(at, id, name)| entry(at, id, name));
+        let entries: Vec<DirEntry> = left.by_ref().take(count).collect();
+        let ended = entries.len() < count || left.next().is_none();
+        Ok((entries, ended))
     }
 
-    /// Drops clean files from the cache, least recently used first, while it holds more than
-    /// its bound. An owed file stays, and so does `keep` (the file a call is reading): a file
-    /// larger than the bound is served from the cache past it.
-    fn evict(&self, state: &mut State, keep: Option<u64>) {
-        if state.cached <= self.cache_max {
-            return;
+    /// The target of link `id`.
+    pub async fn read_link(&self, id: u64) -> Answer<Vec<u8>> {
+        let attributes = self.asked(id).await?;
+        if attributes.kind != Kind::Link {
+            return Err(Status::Inval);
         }
-        let mut clean: Vec<(u64, u64)> = state
-            .nodes
-            .iter()
-            .filter(|(id, n)| n.blob.is_some() && n.owed == 0 && n.stored && Some(**id) != keep)
-            .map(|(id, n)| (n.used, *id))
-            .collect();
-        clean.sort_unstable();
-        for (_, id) in clean {
-            if state.cached <= self.cache_max {
-                break;
-            }
-            let Some(node) = state.nodes.get_mut(&id) else {
-                continue;
-            };
-            if let Some(blob) = node.blob.take() {
-                let size = node.size;
-                let _ = fs::remove_file(self.blob_path(blob));
-                state.cached = state.cached.saturating_sub(size);
-            }
-        }
+        let read = self.reading(id, 0, MAX_LINK as u32).await?;
+        let mut target = vec![0; read.length as usize];
+        read.fill(&mut target)?;
+        Ok(target)
     }
 
     // ---- writes
@@ -848,173 +964,198 @@ impl Volume {
         }
     }
 
-    fn owe(&self, state: &mut State, id: u64) {
-        state.generation += 1;
-        let generation = state.generation;
-        let mut first = false;
-        if let Some(node) = state.nodes.get_mut(&id) {
-            first = node.owed == 0;
-            node.owed = generation;
-            node.written = Some(Instant::now());
-        }
-        // The journal names each owed file once: only a file's first write since the store had
-        // it changes what the journal holds (a rename rewrites it itself).
-        if first {
-            if let Some(key) = Volume::key_of(state, id) {
-                state.deletes.remove(&key);
-            }
-            self.save_journal(state);
-        }
-    }
-
     /// Writes `data` at `offset` of file `id`; answers its attributes after.
     pub async fn write(&self, id: u64, offset: u64, data: &[u8]) -> Answer<Attributes> {
         self.writable()?;
-        self.ensure_cached(id).await?;
         let end = offset.checked_add(data.len() as u64).ok_or(Status::FBig)?;
-        let mut state = self.state.lock();
-        let node = state.nodes.get_mut(&id).ok_or(Status::Stale)?;
-        if node.kind == Kind::Dir {
-            return Err(Status::IsDir);
-        }
-        if node.size.max(end) > MAX_FILE_BYTES {
+        if end > MAX_FILE_BYTES {
             return Err(Status::FBig);
         }
-        let blob = node.blob.ok_or(Status::Io)?;
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .open(self.blob_path(blob))
-            .map_err(|e| io_status(&e))?;
-        file.write_all_at(data, offset).map_err(|e| io_status(&e))?;
-        let grown = end.saturating_sub(node.size);
-        node.size = node.size.max(end);
-        let now = Time::now();
-        node.mtime = now;
-        node.ctime = now;
-        state.cached += grown;
-        self.owe(&mut state, id);
-        let node = state.nodes.get(&id).ok_or(Status::Stale)?;
-        Ok(Volume::attributes_of(&state, id, node))
+        self.is_file(id)?;
+        self.room(true).await?;
+        let need = Need::Write { offset, end };
+        let written = self.with(id, &need, |state| self.write_held(state, id, offset, data));
+        written.await.map_err(|lack| lack.status)
     }
 
-    /// Sets attributes of `id`; a size other than the file's truncates or extends it.
-    pub async fn set_attributes(&self, id: u64, set: SetAttributes) -> Answer<Attributes> {
-        let changes = set.mode.is_some()
-            || set.uid.is_some()
-            || set.gid.is_some()
-            || set.size.is_some()
-            || set.atime != SetTime::Keep
-            || set.mtime != SetTime::Keep;
+    /// The write, once the cache has the rest of the parts that it changes.
+    fn write_held(
+        &self,
+        state: &mut State,
+        id: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> Answer<Attributes> {
+        let now = state.now();
+        let node = state.nodes.get_mut(&id).ok_or(Status::Stale)?;
+        if data.is_empty() {
+            return Ok(node.attributes(id));
+        }
+        let file = self.answered(self.blob_file(node))?;
+        let written = file.write_all_at(data, offset);
+        let parts = self.sizes.grid().over(offset, data.len() as u64);
+        if written.is_err() {
+            // Nothing of a write that failed shows once the file grows over its place.
+            let _ = file.set_len(node.size);
+        } else {
+            // The journal is not to give the file the time of before this write.
+            let had_time = node.set.has(Fields::MTIME);
+            node.change(now);
+            node.size = node.size.max(offset + data.len() as u64);
+            if had_time {
+                let key = state.key_of(id);
+                state.unsaved.extend(key);
+            }
+        }
+        let node = state.nodes.get_mut(&id).ok_or(Status::Stale)?;
+        let mut there = parts.clone();
+        if let Some(cached) = &mut node.cached {
+            if written.is_ok() {
+                // The parts between the end of the file and the write are zeros.
+                there.start = there.start.min(cached.count());
+                cached.resize(node.size);
+                cached.set(parts, Part::Own);
+            } else {
+                // A part that is still to come takes no harm.
+                let held = parts
+                    .clone()
+                    .filter(|at| cached.part(*at) != Some(Part::Missing));
+                for at in held.collect::<Vec<_>>() {
+                    cached.set(at..at + 1, Part::Own);
+                }
+            }
+        }
+        state.add_held(id, data.len() as u64);
+        state.owe(id, Some(Instant::now()));
+        self.save(state)?;
+        written.map_err(|e| io_status(&e))?;
+        let node = state.nodes.get(&id).ok_or(Status::Stale)?;
+        if let Some(cached) = &node.cached {
+            self.answered(self.map_parts(cached, there))?;
+        }
+        Ok(node.attributes(id))
+    }
+
+    /// Sets attributes of `id`; a size other than the file's truncates or extends it. Where
+    /// `guard` names a change time, it is still the node's.
+    pub async fn set_attributes(
+        &self,
+        id: u64,
+        set: SetAttributes,
+        guard: Option<Time>,
+    ) -> Answer<Attributes> {
+        let changes = set != SetAttributes::default();
         if changes {
             self.writable()?;
         }
         if let Some(size) = set.size {
-            let kind = self.attributes(id)?.kind;
-            if kind == Kind::Dir {
-                return Err(Status::IsDir);
-            }
+            self.is_file(id)?;
             if size > MAX_FILE_BYTES {
                 return Err(Status::FBig);
             }
-            if size > 0 {
-                self.ensure_cached(id).await?;
-            }
         }
+        self.look(id).await.map_err(|lack| lack.status)?;
         let mut state = self.state.lock();
-        let blob_path = |blob| self.blob_path(blob);
+        let now = state.now();
         let node = state.nodes.get_mut(&id).ok_or(Status::Stale)?;
-        let now = Time::now();
-        let mut owed = false;
-        let mut grown: i128 = 0;
+        if guard.is_some_and(|ctime| ctime != node.ctime) {
+            return Err(Status::NotSync);
+        }
         if let Some(size) = set.size
             && size != node.size
         {
-            match node.blob {
-                Some(blob) => {
-                    let file = fs::OpenOptions::new()
-                        .write(true)
-                        .open(blob_path(blob))
-                        .map_err(|e| io_status(&e))?;
-                    file.set_len(size).map_err(|e| io_status(&e))?;
-                    grown = i128::from(size) - i128::from(node.size);
-                }
-                None => {
-                    // A file truncated to nothing needs none of its bytes.
-                    node.stored_truncate();
-                }
+            self.resize(&mut state, id, size, now)?;
+        } else if changes {
+            node.restate(now);
+        }
+        let node = state.nodes.get_mut(&id).ok_or(Status::Stale)?;
+        let mut fields = Fields::default();
+        let numbers = [
+            (
+                set.mode.map(|mode| mode & MODE_BITS),
+                &mut node.mode,
+                Fields::MODE,
+            ),
+            (set.uid, &mut node.uid, Fields::UID),
+            (set.gid, &mut node.gid, Fields::GID),
+        ];
+        for (new, at, field) in numbers {
+            if let Some(new) = new.filter(|new| new != at) {
+                *at = new;
+                fields.add(field);
             }
-            node.size = size;
-            node.mtime = now;
-            owed = true;
         }
-        if let Some(mode) = set.mode {
-            node.mode = mode & 0o7777;
+        let times = [
+            (set.atime, &mut node.atime, Fields::ATIME),
+            (set.mtime, &mut node.mtime, Fields::MTIME),
+        ];
+        for (new, at, field) in times {
+            *at = match new {
+                SetTime::Keep => continue,
+                SetTime::ServerNow => now,
+                SetTime::Client(time) => time,
+            };
+            fields.add(field);
         }
-        if let Some(uid) = set.uid {
-            node.uid = uid;
+        if !fields.is_empty() {
+            self.owe_stated(&mut state, id, fields);
         }
-        if let Some(gid) = set.gid {
-            node.gid = gid;
-        }
-        match set.atime {
-            SetTime::Keep => {}
-            SetTime::ServerNow => node.atime = now,
-            SetTime::Client(at) => node.atime = at,
-        }
-        match set.mtime {
-            SetTime::Keep => {}
-            SetTime::ServerNow => node.mtime = now,
-            SetTime::Client(at) => node.mtime = at,
-        }
-        if changes {
-            node.ctime = now;
-        }
-        if grown > 0 {
-            state.cached += u64::try_from(grown).unwrap_or(0);
-        } else if grown < 0 {
-            state.cached = state
-                .cached
-                .saturating_sub(u64::try_from(-grown).unwrap_or(0));
-        }
-        if owed {
-            if state.nodes.get(&id).is_some_and(|n| n.blob.is_none()) {
-                // Truncated to nothing: an empty cache file holds it.
-                let blob = state.next_blob;
-                state.next_blob += 1;
-                fs::File::create(self.blob_path(blob)).map_err(|e| io_status(&e))?;
-                if let Some(node) = state.nodes.get_mut(&id) {
-                    node.blob = Some(blob);
-                }
-            }
-            self.owe(&mut state, id);
-        }
+        self.save(&mut state)?;
         let node = state.nodes.get(&id).ok_or(Status::Stale)?;
-        Ok(Volume::attributes_of(&state, id, node))
+        Ok(node.attributes(id))
+    }
+
+    /// Cuts file `id` to `size` bytes, or has it grow to them by zeros. It needs none of the bytes
+    /// that the cache lacks.
+    fn resize(&self, state: &mut State, id: u64, size: u64, now: Time) -> Answer<()> {
+        state.place_in_cache(id);
+        let node = state.nodes.get_mut(&id).ok_or(Status::Stale)?;
+        let file = self.answered(self.blob_file(node))?;
+        file.set_len(size).map_err(|e| io_status(&e))?;
+        node.change(now);
+        node.size = size;
+        if let Some(cached) = &mut node.cached {
+            let count = cached.count();
+            cached.resize(size);
+            self.answered(self.map_parts(cached, count..cached.count().max(count)))?;
+        }
+        if let Some(base) = &mut node.base {
+            base.limit = base.limit.min(size);
+        }
+        node.base = node.base.take().filter(|base| base.limit > 0);
+        state.add_held(id, 0);
+        state.owe(id, Some(Instant::now()));
+        state.unsaved.extend(state.key_of(id));
+        Ok(())
     }
 
     fn check_name(name: &str) -> Answer<()> {
         if name.len() > MAX_NAME {
             return Err(Status::NameTooLong);
         }
-        if !valid_name(name) {
+        if !valid_name(name) || !state::is_listable(name) {
             return Err(Status::Inval);
         }
         Ok(())
     }
 
-    fn apply_new(node: &mut Node, caller: Caller, set: &SetAttributes, now: Time) {
-        node.uid = set.uid.unwrap_or(caller.uid);
-        node.gid = set.gid.unwrap_or(caller.gid);
-        if let Some(mode) = set.mode {
-            node.mode = mode & 0o7777;
+    /// Whether the volume takes one more file or directory.
+    fn check_count(&self, state: &State) -> Answer<()> {
+        if state.nodes.len() < self.sizes.nodes {
+            Ok(())
+        } else {
+            Err(Status::NoSpc)
         }
-        if let SetTime::Client(at) = set.atime {
-            node.atime = at;
+    }
+
+    /// Whether the store takes the key of `name` in `dir`.
+    fn check_key(&self, state: &State, dir: u64, name: &str) -> Answer<()> {
+        let path = state.path_of(dir).ok_or(Status::Stale)?;
+        if self.store().takes(&format!("{path}/{name}/")) {
+            Ok(())
+        } else {
+            Err(Status::NameTooLong)
         }
-        if let SetTime::Client(at) = set.mtime {
-            node.mtime = at;
-        }
-        let _ = now;
     }
 
     /// Creates file `name` in `dir`.
@@ -1027,82 +1168,139 @@ impl Volume {
     ) -> Answer<u64> {
         self.writable()?;
         Volume::check_name(name)?;
+        self.know(dir, name).await?;
         let existing = {
-            let state = self.state.lock();
+            let mut state = self.state.lock();
             let parent = state.nodes.get(&dir).ok_or(Status::Stale)?;
-            if parent.kind != Kind::Dir {
+            if !parent.is_dir() {
                 return Err(Status::NotDir);
             }
-            parent.children.get(name).copied()
-        };
-        if let Some(id) = existing {
-            let (kind, verifier) = {
-                let state = self.state.lock();
-                let node = state.nodes.get(&id).ok_or(Status::Stale)?;
-                (node.kind, node.verifier)
-            };
-            return match how {
-                CreateHow::Guarded(_) => Err(Status::Exist),
-                CreateHow::Exclusive(want) if verifier == Some(want) => Ok(id),
-                CreateHow::Exclusive(_) => Err(Status::Exist),
-                CreateHow::Unchecked(_) if kind == Kind::Dir => Err(Status::IsDir),
-                CreateHow::Unchecked(set) => {
-                    if set.size.is_some() {
-                        self.set_attributes(
-                            id,
-                            SetAttributes {
-                                size: set.size,
-                                ..SetAttributes::default()
-                            },
-                        )
-                        .await?;
+            match parent.children.get(name) {
+                Some(id) => *id,
+                None => {
+                    let mut set = SetAttributes::default();
+                    let mut verifier = None;
+                    match how {
+                        CreateHow::Unchecked(given) | CreateHow::Guarded(given) => set = given,
+                        CreateHow::Exclusive(given) => verifier = Some(given),
                     }
-                    Ok(id)
-                }
-            };
-        }
-        let mut state = self.state.lock();
-        if state
-            .nodes
-            .get(&dir)
-            .is_none_or(|parent| parent.children.contains_key(name))
-        {
-            return Err(Status::Exist);
-        }
-        let now = Time::now();
-        let blob = state.next_blob;
-        state.next_blob += 1;
-        fs::File::create(self.blob_path(blob)).map_err(|e| io_status(&e))?;
-        let id = Volume::insert(&mut state, dir, name, Kind::File, now);
-        if let Some(node) = state.nodes.get_mut(&id) {
-            node.blob = Some(blob);
-            match how {
-                CreateHow::Unchecked(set) | CreateHow::Guarded(set) => {
-                    Volume::apply_new(node, caller, &set, now);
-                }
-                CreateHow::Exclusive(verifier) => {
-                    node.uid = caller.uid;
-                    node.gid = caller.gid;
-                    node.verifier = Some(verifier);
+                    let id = self.make(&mut state, dir, name, None, (caller, &set))?;
+                    if let Some(node) = state.nodes.get_mut(&id) {
+                        node.verifier = verifier;
+                    }
+                    return Ok(id);
                 }
             }
+        };
+        let (kind, verifier) = {
+            let state = self.state.lock();
+            let node = state.nodes.get(&existing).ok_or(Status::Stale)?;
+            (node.kind, node.verifier)
+        };
+        match how {
+            CreateHow::Exclusive(want) if verifier == Some(want) => Ok(existing),
+            CreateHow::Guarded(_) | CreateHow::Exclusive(_) => Err(Status::Exist),
+            CreateHow::Unchecked(_) if kind == Kind::Dir => Err(Status::IsDir),
+            CreateHow::Unchecked(_) if kind == Kind::Link => Err(Status::Exist),
+            CreateHow::Unchecked(set) => {
+                if set.size.is_some() {
+                    let only = SetAttributes {
+                        size: set.size,
+                        ..SetAttributes::default()
+                    };
+                    self.set_attributes(existing, only, None).await?;
+                }
+                Ok(existing)
+            }
         }
-        Volume::touch_dir(&mut state, dir, now);
-        self.owe(&mut state, id);
+    }
+
+    /// Makes symbolic link `name` in `dir`, to `target`.
+    pub async fn symlink(
+        &self,
+        dir: u64,
+        name: &str,
+        target: &[u8],
+        set: SetAttributes,
+        caller: Caller,
+    ) -> Answer<u64> {
+        self.writable()?;
+        Volume::check_name(name)?;
+        if target.len() > MAX_LINK {
+            return Err(Status::NameTooLong);
+        }
+        if target.is_empty() {
+            return Err(Status::Inval);
+        }
+        if !self.keeps_attributes() {
+            return Err(Status::Perm);
+        }
+        self.know(dir, name).await?;
+        let mut state = self.state.lock();
+        let parent = state.nodes.get(&dir).ok_or(Status::Stale)?;
+        if !parent.is_dir() {
+            return Err(Status::NotDir);
+        }
+        if parent.children.contains_key(name) {
+            return Err(Status::Exist);
+        }
+        self.make(&mut state, dir, name, Some(target), (caller, &set))
+    }
+
+    /// Makes an empty file `name` in `dir`, or a link to `target`.
+    fn make(
+        &self,
+        state: &mut State,
+        dir: u64,
+        name: &str,
+        target: Option<&[u8]>,
+        (caller, set): (Caller, &SetAttributes),
+    ) -> Answer<u64> {
+        self.check_count(state)?;
+        self.check_key(state, dir, name)?;
+        let now = state.now();
+        let kind = if target.is_some() {
+            Kind::Link
+        } else {
+            Kind::File
+        };
+        let target = target.unwrap_or_default();
+        let id = state.insert_new(dir, name, kind, now);
+        if let Some(node) = state.nodes.get_mut(&id) {
+            node.size = target.len() as u64;
+            node.apply_new(caller, set);
+        }
+        state.place_in_cache(id);
+        let made = state.nodes.get_mut(&id).map(|node| {
+            let file = self.blob_file(node)?;
+            file.write_all_at(target, 0).context(FileSnafu {
+                what: "write",
+                path: &self.cache,
+            })
+        });
+        if let Some(Err(error)) = made {
+            state.unlink(id);
+            return self.answered(Err(error));
+        }
+        state.set_held(id, target.len() as u64);
+        state.take_key(id);
+        state.touch_dir(dir, now);
+        state.owe(id, Some(Instant::now()));
+        self.save(state)?;
         Ok(id)
     }
 
-    fn touch_dir(state: &mut State, dir: u64, now: Time) {
-        if let Some(parent) = state.nodes.get_mut(&dir) {
-            parent.mtime = now;
-            parent.ctime = now;
-        }
-    }
-
     /// Makes directory `name` in `dir`.
-    pub fn mkdir(&self, dir: u64, name: &str, set: SetAttributes, caller: Caller) -> Answer<u64> {
+    pub async fn mkdir(
+        &self,
+        dir: u64,
+        name: &str,
+        set: SetAttributes,
+        caller: Caller,
+    ) -> Answer<u64> {
         self.writable()?;
         Volume::check_name(name)?;
+        self.know(dir, name).await?;
         let mut state = self.state.lock();
         let parent = state.nodes.get(&dir).ok_or(Status::Stale)?;
         if parent.kind != Kind::Dir {
@@ -1111,74 +1309,51 @@ impl Volume {
         if parent.children.contains_key(name) {
             return Err(Status::Exist);
         }
-        let now = Time::now();
-        let id = Volume::insert(&mut state, dir, name, Kind::Dir, now);
+        self.check_count(&state)?;
+        self.check_key(&state, dir, name)?;
+        let now = state.now();
+        let id = state.insert_new(dir, name, Kind::Dir, now);
+        let turn = state.turn;
+        state.set_listed(id, Some((Instant::now(), turn)));
         if let Some(node) = state.nodes.get_mut(&id) {
-            Volume::apply_new(node, caller, &set, now);
+            node.apply_new(caller, &set);
         }
-        Volume::touch_dir(&mut state, dir, now);
-        if let Some(key) = Volume::key_of(&state, id) {
-            let marker = format!("{key}/");
-            state.deletes.remove(&marker);
-            state.markers.insert(marker);
-        }
-        self.save_journal(&mut state);
+        state.take_key(id);
+        // Whatever marker the store has there says nothing of this directory.
+        state.mark(id);
+        state.touch_dir(dir, now);
+        self.save(&mut state)?;
         Ok(id)
     }
 
-    /// After a directory lost its last entry: one the store implied by its keys alone gets a
-    /// marker, so it stays.
-    fn keep_if_emptied(state: &mut State, dir: u64) {
-        if dir == ROOT {
-            return;
+    /// Has this server know whether `id`, where it is a directory, is empty.
+    async fn know_empty(&self, id: u64) -> Answer<()> {
+        match self.list(id, Want::All).await {
+            Ok(_) | Err(Status::NotDir) => Ok(()),
+            Err(status) => Err(status),
         }
-        let Some(node) = state.nodes.get(&dir) else {
-            return;
-        };
-        if node.children.is_empty()
-            && !node.stored
-            && let Some(key) = Volume::key_of(state, dir)
-        {
-            let marker = format!("{key}/");
-            if !state.markers.contains(&marker) {
-                state.deletes.remove(&marker);
-                state.markers.insert(marker);
-            }
-        }
+    }
+
+    fn child(state: &State, dir: u64, name: &str) -> Answer<u64> {
+        let dir = state.nodes.get(&dir).ok_or(Status::Stale)?;
+        dir.children.get(name).copied().ok_or(Status::NoEnt)
     }
 
     /// Removes file `name` from `dir`.
-    pub fn remove(&self, dir: u64, name: &str) -> Answer<()> {
+    pub async fn remove(&self, dir: u64, name: &str) -> Answer<()> {
         self.writable()?;
+        self.know(dir, name).await?;
+        self.know_last(dir).await?;
         let mut state = self.state.lock();
-        let id = *state
-            .nodes
-            .get(&dir)
-            .ok_or(Status::Stale)?
-            .children
-            .get(name)
-            .ok_or(Status::NoEnt)?;
-        let node = state.nodes.get(&id).ok_or(Status::Stale)?;
-        if node.kind == Kind::Dir {
+        let id = Volume::child(&state, dir, name)?;
+        if state.nodes.get(&id).ok_or(Status::Stale)?.is_dir() {
             return Err(Status::IsDir);
         }
-        let key = Volume::key_of(&state, id).ok_or(Status::Stale)?;
-        let (stored, blob) = (node.stored, node.blob);
-        Volume::unlink(&mut state, id);
-        if let Some(blob) = blob {
-            let _ = fs::remove_file(self.blob_path(blob));
-        }
-        if stored {
-            state.deletes.insert(key);
-        }
-        Volume::touch_dir(&mut state, dir, Time::now());
-        Volume::keep_if_emptied(&mut state, dir);
-        self.save_journal(&mut state);
-        Ok(())
+        self.remove_node(&mut state, dir, id)
     }
 
     /// Removes empty directory `name` from `dir`.
-    pub fn rmdir(&self, dir: u64, name: &str) -> Answer<()> {
+    pub async fn rmdir(&self, dir: u64, name: &str) -> Answer<()> {
         self.writable()?;
         if name == "." {
             return Err(Status::Inval);
@@ -1186,14 +1361,11 @@ impl Volume {
         if name == ".." {
             return Err(Status::NotEmpty);
         }
+        let id = self.know(dir, name).await?.ok_or(Status::NoEnt)?;
+        self.know_empty(id).await?;
+        self.know_last(dir).await?;
         let mut state = self.state.lock();
-        let id = *state
-            .nodes
-            .get(&dir)
-            .ok_or(Status::Stale)?
-            .children
-            .get(name)
-            .ok_or(Status::NoEnt)?;
+        let id = Volume::child(&state, dir, name)?;
         let node = state.nodes.get(&id).ok_or(Status::Stale)?;
         if node.kind != Kind::Dir {
             return Err(Status::NotDir);
@@ -1201,427 +1373,147 @@ impl Volume {
         if !node.children.is_empty() {
             return Err(Status::NotEmpty);
         }
-        let stored = node.stored;
-        let marker = format!("{}/", Volume::key_of(&state, id).ok_or(Status::Stale)?);
-        Volume::unlink(&mut state, id);
-        state.markers.remove(&marker);
-        if stored {
-            state.deletes.insert(marker);
+        if !node.is_listed() {
+            // It was forgotten since.
+            return Err(Status::Jukebox);
         }
-        Volume::touch_dir(&mut state, dir, Time::now());
-        Volume::keep_if_emptied(&mut state, dir);
-        self.save_journal(&mut state);
-        Ok(())
+        self.remove_node(&mut state, dir, id)
     }
 
-    fn subtree(state: &State, id: u64, out: &mut Vec<u64>) {
-        out.push(id);
-        if let Some(node) = state.nodes.get(&id) {
-            for child in node.children.values() {
-                Volume::subtree(state, *child, out);
-            }
-        }
+    fn remove_node(&self, state: &mut State, dir: u64, id: u64) -> Answer<()> {
+        state.leave_key(id, None);
+        state.unlink(id);
+        let now = state.now();
+        state.touch_dir(dir, now);
+        state.keep_if_emptied(dir);
+        self.save(state)
     }
 
-    fn is_within(state: &State, mut id: u64, ancestor: u64) -> bool {
-        loop {
-            if id == ancestor {
-                return true;
-            }
-            if id == ROOT {
-                return false;
-            }
-            match state.nodes.get(&id) {
-                Some(node) => id = node.parent,
-                None => return false,
-            }
-        }
-    }
-
-    /// Renames `from_dir/from` to `to_dir/to`, replacing a file or an empty directory there.
-    /// The store has no rename: every file under the name is uploaded again under its new key
-    /// (fetched first where the cache lacks it) and its old key deleted.
+    /// Renames `from_dir/from` to `to_dir/to`, replacing a file or an empty directory there. It
+    /// moves names alone: the store has no rename, and the write-back has it copy each file.
     pub async fn rename(&self, from_dir: u64, from: &str, to_dir: u64, to: &str) -> Answer<()> {
         self.writable()?;
         Volume::check_name(to)?;
         if matches!(from, "." | "..") {
             return Err(Status::Inval);
         }
-        for _ in 0..3 {
-            let files: Vec<u64> = {
-                let state = self.state.lock();
-                let id = *state
-                    .nodes
-                    .get(&from_dir)
-                    .ok_or(Status::Stale)?
-                    .children
-                    .get(from)
-                    .ok_or(Status::NoEnt)?;
-                let mut all = Vec::new();
-                Volume::subtree(&state, id, &mut all);
-                all.into_iter()
-                    .filter(|n| {
-                        state
-                            .nodes
-                            .get(n)
-                            .is_some_and(|n| n.kind == Kind::File && n.blob.is_none())
-                    })
-                    .collect()
-            };
-            for file in &files {
-                self.ensure_cached(*file).await?;
+        let id = self.know(from_dir, from).await?.ok_or(Status::NoEnt)?;
+        let replaced = self.know(to_dir, to).await?;
+        if self.attributes(id)?.kind == Kind::Dir {
+            if let Some(replaced) = replaced.filter(|replaced| *replaced != id) {
+                self.know_empty(replaced).await?;
             }
-            if let Some(done) = self.rename_cached(from_dir, from, to_dir, to)? {
-                return Ok(done);
-            }
+            self.list_below(id).await?;
         }
-        Err(Status::Io)
-    }
-
-    /// The rename once every file under the name is cached; `None` where one left the cache
-    /// since.
-    fn rename_cached(
-        &self,
-        from_dir: u64,
-        from: &str,
-        to_dir: u64,
-        to: &str,
-    ) -> Answer<Option<()>> {
+        self.know_last(from_dir).await?;
         let mut state = self.state.lock();
-        let id = *state
-            .nodes
-            .get(&from_dir)
-            .ok_or(Status::Stale)?
-            .children
-            .get(from)
-            .ok_or(Status::NoEnt)?;
+        let id = Volume::child(&state, from_dir, from)?;
         let target_dir = state.nodes.get(&to_dir).ok_or(Status::Stale)?;
         if target_dir.kind != Kind::Dir {
             return Err(Status::NotDir);
         }
-        let kind = state.nodes.get(&id).ok_or(Status::Stale)?.kind;
-        if kind == Kind::Dir && Volume::is_within(&state, to_dir, id) {
+        let replaced = target_dir.children.get(to).copied();
+        let is_dir = state.nodes.get(&id).ok_or(Status::Stale)?.is_dir();
+        if is_dir && state.is_within(to_dir, id) {
             return Err(Status::Inval);
         }
-        let mut subtree = Vec::new();
-        Volume::subtree(&state, id, &mut subtree);
-        if subtree.iter().any(|n| {
-            state
-                .nodes
-                .get(n)
-                .is_some_and(|n| n.kind == Kind::File && n.blob.is_none())
-        }) {
-            return Ok(None);
+        if replaced == Some(id) {
+            return Ok(());
         }
-        // What is at the target goes first.
-        if let Some(existing) = target_dir.children.get(to).copied() {
-            if existing == id {
-                return Ok(Some(()));
-            }
-            let target = state.nodes.get(&existing).ok_or(Status::Stale)?;
-            match (kind, target.kind) {
-                (Kind::File, Kind::Dir) => return Err(Status::IsDir),
-                (Kind::Dir, Kind::File) => return Err(Status::NotDir),
-                (Kind::Dir, Kind::Dir) if !target.children.is_empty() => {
-                    return Err(Status::NotEmpty);
-                }
+        if let Some(target) = replaced.and_then(|id| state.nodes.get(&id)) {
+            match (is_dir, target.is_dir()) {
+                (false, true) => return Err(Status::IsDir),
+                (true, false) => return Err(Status::NotDir),
+                (true, true) if !target.children.is_empty() => return Err(Status::NotEmpty),
+                // It was forgotten since.
+                (true, true) if !target.is_listed() => return Err(Status::Jukebox),
                 _ => {}
             }
-            let key = Volume::key_of(&state, existing).ok_or(Status::Stale)?;
-            let (stored, blob, target_kind) = (target.stored, target.blob, target.kind);
-            Volume::unlink(&mut state, existing);
-            if let Some(blob) = blob {
-                let _ = fs::remove_file(self.blob_path(blob));
+        }
+        let list = state.nodes.get(&id).and_then(|node| node.list.as_ref());
+        if list.is_some_and(|list| list.unlisted != 0) {
+            // Something of it was forgotten since.
+            return Err(Status::Jukebox);
+        }
+        let moving = state.subtree(id);
+        self.check_keys(&state, &moving, id, to_dir, to)?;
+        if let Some(target) = replaced {
+            state.leave_key(target, None);
+            state.unlink(target);
+        }
+        // The old keys. A file its client removed while it holds it open goes from the store at
+        // once where the cache has all of it: nothing is to outlive the client.
+        let removed = state::is_held_open(to);
+        let mut kept = Vec::new();
+        for id in &moving {
+            let key = state.key_of(*id).ok_or(Status::Stale)?;
+            let node = state.nodes.get(id).ok_or(Status::Stale)?;
+            let is_file = !node.is_dir();
+            if is_file || node.stored || state.markers.contains_key(&key) {
+                kept.push((*id, is_file));
             }
-            let key = if target_kind == Kind::Dir {
-                let marker = format!("{key}/");
-                state.markers.remove(&marker);
-                marker
+            let is_whole = node.cached.as_ref().is_some_and(Cached::is_whole);
+            if is_file && removed && is_whole {
+                state.leave_key(*id, None);
+                if let Some(node) = state.nodes.get_mut(id) {
+                    node.base = None;
+                }
             } else {
-                key
-            };
-            if stored {
-                state.deletes.insert(key);
+                state.leave_key(*id, is_file.then_some(*id));
             }
         }
-        // The old keys.
-        let mut old: Vec<(u64, String, Kind, bool, bool)> = Vec::new();
-        for n in &subtree {
-            let node = state.nodes.get(n).ok_or(Status::Stale)?;
-            let key = Volume::key_of(&state, *n).ok_or(Status::Stale)?;
-            let key = if node.kind == Kind::Dir {
-                format!("{key}/")
-            } else {
-                key
-            };
-            let marked = state.markers.contains(&key);
-            old.push((*n, key, node.kind, node.stored, marked));
-        }
-        // The move.
-        let now = Time::now();
-        if let Some(parent) = state.nodes.get_mut(&from_dir) {
-            parent.children.remove(from);
-        }
-        if let Some(parent) = state.nodes.get_mut(&to_dir) {
-            parent.children.insert(to.to_owned(), id);
-        }
+        let now = state.now();
+        state.detach(id);
+        state.attach(id, to_dir, to);
         if let Some(node) = state.nodes.get_mut(&id) {
-            node.parent = to_dir;
-            node.name = to.to_owned();
-            node.ctime = now;
+            node.restate(now);
         }
-        Volume::touch_dir(&mut state, from_dir, now);
-        Volume::touch_dir(&mut state, to_dir, now);
+        state.touch_dir(from_dir, now);
+        if to_dir != from_dir {
+            state.touch_dir(to_dir, now);
+        }
         // The new keys.
-        for (n, old_key, kind, stored, marked) in old {
-            if stored {
-                state.deletes.insert(old_key.clone());
-            }
-            state.markers.remove(&old_key);
-            if let Some(node) = state.nodes.get_mut(&n) {
-                node.stored = false;
-            }
-            match kind {
-                Kind::File => {
-                    state.generation += 1;
-                    let generation = state.generation;
-                    if let Some(node) = state.nodes.get_mut(&n) {
-                        node.owed = generation;
-                        // Moved, not written: no quiet spell to wait out.
-                        node.written = None;
-                    }
-                    if let Some(key) = Volume::key_of(&state, n) {
-                        state.deletes.remove(&key);
-                    }
-                }
-                Kind::Dir if stored || marked => {
-                    if let Some(key) = Volume::key_of(&state, n) {
-                        let marker = format!("{key}/");
-                        state.deletes.remove(&marker);
-                        state.markers.insert(marker);
-                    }
-                }
-                Kind::Dir => {}
+        for (id, is_file) in kept {
+            state.take_key(id);
+            if is_file {
+                // Moved, not written: no quiet spell to wait out.
+                state.owe(id, None);
+            } else {
+                state.mark(id);
             }
         }
-        Volume::keep_if_emptied(&mut state, from_dir);
-        self.save_journal(&mut state);
-        Ok(Some(()))
+        state.keep_if_emptied(from_dir);
+        self.save(&mut state)
     }
 
-    // ---- the namespace's refresh
-
-    /// Lists the store again and takes in what other writers changed: a key that appeared, a
-    /// file of another size or time (its cached bytes dropped), a key that went. Nothing this
-    /// server owes the store, or holds to delete, is touched. Answers how many nodes changed.
-    pub async fn refresh(&self) -> Result<u64> {
-        let listed = self.store.list().await?;
-        let mut state = self.state.lock();
-        let mut changed = 0u64;
-        let mut seen: BTreeSet<String> = BTreeSet::new();
-        for object in &listed {
-            seen.insert(object.key.clone());
-            if state.deletes.contains(&object.key) {
-                continue;
-            }
-            match Volume::find(&state, &object.key) {
-                None => {
-                    Volume::add_listed(&mut state, object);
-                    changed += 1;
-                }
-                Some(id) => {
-                    let blob_path = |blob| self.blob_path(blob);
-                    let Some(node) = state.nodes.get_mut(&id) else {
-                        continue;
-                    };
-                    if object.key.ends_with('/') || node.kind == Kind::Dir {
-                        node.stored = true;
-                        continue;
-                    }
-                    let modified = object.modified.map(Time::of);
-                    let differs = node.size != object.size
-                        || modified.is_some_and(|at| node.stored && at != node.mtime);
-                    if node.owed == 0 && differs {
-                        let dropped = node.blob.take().map(|blob| {
-                            let _ = fs::remove_file(blob_path(blob));
-                            node.size
-                        });
-                        node.size = object.size;
-                        if let Some(at) = modified {
-                            node.mtime = at;
-                            node.ctime = at;
-                        }
-                        node.stored = true;
-                        if let Some(size) = dropped {
-                            state.cached = state.cached.saturating_sub(size);
-                        }
-                        changed += 1;
-                    }
-                }
-            }
-        }
-        // What went from the store: clean files it held, then directories left with nothing.
-        let gone: Vec<u64> = state
-            .nodes
-            .iter()
-            .filter(|(id, n)| {
-                **id != ROOT
-                    && n.kind == Kind::File
-                    && n.stored
-                    && n.owed == 0
-                    && Volume::key_of(&state, **id).is_some_and(|key| !seen.contains(&key))
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        for id in gone {
-            if let Some(blob) = state.nodes.get(&id).and_then(|n| n.blob) {
-                let _ = fs::remove_file(self.blob_path(blob));
-            }
-            Volume::unlink(&mut state, id);
-            changed += 1;
-        }
-        loop {
-            let empty: Vec<u64> = state
-                .nodes
-                .iter()
-                .filter(|(id, n)| **id != ROOT && n.kind == Kind::Dir && n.children.is_empty())
-                .filter_map(|(id, _)| {
-                    let key = format!("{}/", Volume::key_of(&state, *id)?);
-                    let kept = state.markers.contains(&key)
-                        || seen.iter().any(|listed| listed.starts_with(&key));
-                    (!kept).then_some(*id)
-                })
-                .collect();
-            if empty.is_empty() {
-                break;
-            }
-            for id in empty {
-                Volume::unlink(&mut state, id);
-                changed += 1;
-            }
-        }
-        Ok(changed)
-    }
-
-    // ---- the write-back
-
-    /// What the cache owes the store.
-    pub fn owed(&self) -> u64 {
-        let state = self.state.lock();
-        state.deletes.len() as u64
-            + state.markers.len() as u64
-            + state.nodes.values().filter(|n| n.owed != 0).count() as u64
-    }
-
-    /// One write-back pass: the deletes, the markers, then each owed file quiet for
-    /// [`WRITE_BACK_DELAY`] (every one where `all`, or where the cache is past its bound).
-    /// A failure leaves what it did not send owed, for the next pass.
-    pub async fn flush(&self, all: bool) -> Flushed {
-        let _one = self.flushing.lock().await;
-        let mut sent = 0u64;
-        let mut refused = false;
-        let deletes: Vec<String> = self.state.lock().deletes.iter().cloned().collect();
-        for key in deletes {
-            match self.store.delete(&key).await {
-                Ok(()) => {
-                    let mut state = self.state.lock();
-                    state.deletes.remove(&key);
-                    self.save_journal(&mut state);
-                    sent += 1;
-                }
-                Err(error) => {
-                    refused |= error.fault() == Fault::Request;
-                    tracing::warn!(%key, %error, "a delete from the store failed");
-                }
-            }
-        }
-        let markers: Vec<String> = self.state.lock().markers.iter().cloned().collect();
-        for key in markers {
-            match self.store.put(&key, bytes::Bytes::new()).await {
-                Ok(()) => {
-                    let mut state = self.state.lock();
-                    if state.markers.remove(&key)
-                        && let Some(id) = Volume::find(&state, &key)
-                        && let Some(node) = state.nodes.get_mut(&id)
-                    {
-                        node.stored = true;
-                    }
-                    self.save_journal(&mut state);
-                    sent += 1;
-                }
-                Err(error) => {
-                    refused |= error.fault() == Fault::Request;
-                    tracing::warn!(%key, %error, "a marker's put failed");
-                }
-            }
-        }
-        let uploads: Vec<(u64, String, u64, PathBuf)> = {
-            let state = self.state.lock();
-            let pressed = state.cached > self.cache_max;
+    /// Whether the store takes the new key of everything that moves with `id`.
+    fn check_keys(
+        &self,
+        state: &State,
+        moving: &[u64],
+        id: u64,
+        to_dir: u64,
+        to: &str,
+    ) -> Answer<()> {
+        self.check_key(state, to_dir, to)?;
+        let length = |id: u64| {
             state
-                .nodes
-                .iter()
-                .filter(|(_, n)| {
-                    n.owed != 0
-                        && n.blob.is_some()
-                        && (all
-                            || pressed
-                            || n.written.is_none_or(|at| at.elapsed() >= WRITE_BACK_DELAY))
-                })
-                .filter_map(|(id, n)| {
-                    let key = Volume::key_of(&state, *id)?;
-                    Some((*id, key, n.owed, self.blob_path(n.blob?)))
-                })
-                .collect()
+                .path_of(id)
+                .map(|path| path.len())
+                .ok_or(Status::Stale)
         };
-        for (id, key, generation, path) in uploads {
-            match self.store.put_file(&key, &path).await {
-                Ok(_) => {
-                    sent += 1;
-                    let mut state = self.state.lock();
-                    let now_key = Volume::key_of(&state, id);
-                    match state.nodes.get_mut(&id) {
-                        Some(node) if now_key.as_deref() == Some(key.as_str()) => {
-                            node.stored = true;
-                            if node.owed == generation {
-                                node.owed = 0;
-                            }
-                        }
-                        _ => {
-                            // Renamed or removed while it went up: the key is no one's now,
-                            // unless a file owed to the store took it.
-                            let taken = Volume::find(&state, &key)
-                                .and_then(|n| state.nodes.get(&n))
-                                .is_some_and(|n| n.kind == Kind::File && n.owed != 0);
-                            if !taken {
-                                state.deletes.insert(key.clone());
-                            }
-                        }
-                    }
-                    self.evict(&mut state, None);
-                    self.save_journal(&mut state);
-                }
-                Err(error) => {
-                    refused |= error.fault() == Fault::Request;
-                    tracing::warn!(%key, %error, "an upload to the store failed");
-                }
-            }
+        let old = length(id)?;
+        let mut longest = 0;
+        for id in moving {
+            longest = longest.max(length(*id)? - old);
         }
-        Flushed {
-            sent,
-            owed: self.owed(),
-            refused,
-        }
+        // The name at the new place, and what is below it.
+        self.check_key(state, to_dir, &format!("{to}{}", "x".repeat(longest)))
     }
 
     /// The bytes the cache holds.
     pub fn cached_bytes(&self) -> u64 {
         self.state.lock().cached
-    }
-
-    /// Removes the cache: the session ended with nothing owed.
-    pub fn remove_cache(&self) -> Result<()> {
-        remove_tree(&self.cache)
     }
 
     /// The cache's directory.
@@ -1630,20 +1522,22 @@ impl Volume {
     }
 }
 
-impl Node {
-    /// A stored file truncated to nothing before the cache held it.
-    fn stored_truncate(&mut self) {
-        self.size = 0;
+impl state::Node {
+    fn apply_new(&mut self, caller: Caller, set: &SetAttributes) {
+        self.uid = set.uid.unwrap_or(caller.uid);
+        self.gid = set.gid.unwrap_or(caller.gid);
+        if let Some(mode) = set.mode.filter(|_| self.kind != Kind::Link) {
+            self.mode = mode & MODE_BITS;
+        }
+        if let SetTime::Client(at) = set.atime {
+            self.atime = at;
+            self.set.add(Fields::ATIME);
+        }
+        if let SetTime::Client(at) = set.mtime {
+            self.mtime = at;
+            self.set.add(Fields::MTIME);
+        }
     }
-}
-
-/// Whether `name` is a name the store's keys can carry.
-pub fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && name.len() <= MAX_NAME
-        && !name.bytes().any(|b| b == b'/' || b == 0)
 }
 
 #[cfg(test)]

@@ -175,9 +175,26 @@ struct HostState {
     tap_queues: usize,
 }
 
+/// What the fakes of a node were asked, in one order: the guest, the network, the VMM and the
+/// servers of the live mounts.
+#[derive(Clone, Debug, Default)]
+pub struct Journal(Arc<Mutex<Vec<&'static str>>>);
+
+impl Journal {
+    fn push(&self, step: &'static str) {
+        self.0.lock().push(step);
+    }
+
+    /// The steps since the last call of this.
+    pub fn take(&self) -> Vec<&'static str> {
+        std::mem::take(&mut *self.0.lock())
+    }
+}
+
 /// The fake host: its VMMs outlive every engine built over it.
 #[derive(Clone, Debug, Default)]
 pub struct FakeHost {
+    pub journal: Journal,
     state: Arc<Mutex<HostState>>,
     pids: Arc<AtomicU64>,
 }
@@ -550,6 +567,9 @@ impl FakeDriver {
 
     fn call(&self, name: &'static str) {
         self.host.state.lock().calls.push(name);
+        if !matches!(name, "discover" | "adopt") {
+            self.host.journal.push(name);
+        }
     }
 
     fn spawn(
@@ -987,6 +1007,7 @@ impl Driver for FakeDriver {
     }
 
     fn resume_restored(&self, _op: OperationId, vm: &FakeVm) -> agentrun_vmm_driver::Result<()> {
+        self.host.journal.push("resume_restored");
         self.live(vm, "resume_restored")?;
         if let Some(proc) = self.host.state.lock().procs.get_mut(&vm.backend_id) {
             proc.state = ProcState::Running;
@@ -1623,6 +1644,11 @@ pub struct Script {
     /// Every mount again after a capture the guest ran on from: the sandbox, its live mounts
     /// and its scratch disks.
     pub mounted_again: Vec<(SandboxId, usize, usize)>,
+    /// How many live and toolkit mounts and exports the guests had been asked for as each hook
+    /// ran.
+    pub mounts_at_hook: Vec<(HookPoint, usize)>,
+    /// How many of the next mounts again get no answer.
+    pub mount_again_fails: u32,
     /// Every application restart: the sandbox, its key and its environment.
     pub restarts: Vec<(SandboxId, String, BTreeMap<String, String>)>,
     /// Guests whose application does not restart.
@@ -1667,9 +1693,18 @@ pub struct Script {
     pub freezes: Vec<(SandboxId, bool)>,
     /// Guests whose agent freezes no filesystem.
     pub no_freeze: Vec<SandboxId>,
-    /// Every hold before a capture asked of a guest (its shed or its sync): the sandbox, whether
-    /// it drops the page cache, and the hold's bound.
-    pub capture_holds: Vec<(SandboxId, bool, Duration)>,
+    /// Every shed before a capture asked of a guest: the sandbox, whether it drops the page cache,
+    /// and each step's bound.
+    pub sheds: Vec<(SandboxId, bool, Duration)>,
+    /// Every hold of a workload: the sandbox, the paths written back, the budget, and whether the
+    /// network still reached their servers.
+    pub holds: Vec<(SandboxId, Vec<String>, Duration, bool)>,
+    /// The guests whose workload stands still.
+    pub held: std::collections::BTreeSet<SandboxId>,
+    /// Guests that do not write back in time.
+    pub refuses_hold: Vec<SandboxId>,
+    /// Requests that would let a workload run on and get no answer.
+    pub lost_releases: usize,
     /// Every placeholder a guest placed: the sandbox and its path.
     pub placeholders: Vec<(SandboxId, String)>,
     /// Every toolkit mount a guest mounted: the sandbox, the server, the port and the mount.
@@ -1800,6 +1835,8 @@ pub struct FakeGuest {
     pub host: FakeHost,
     pub script: Arc<Mutex<Script>>,
     pub daemons: Arc<Mutex<FakeDaemons>>,
+    /// The network its live mounts' servers are reached through.
+    pub network: Arc<Mutex<std::sync::Weak<FakeNetwork>>>,
 }
 
 impl FakeGuest {
@@ -2083,6 +2120,13 @@ impl GuestAgent for FakeGuest {
         _bound: Duration,
     ) -> Result<HookOutcome, GuestError> {
         let mut script = self.script.lock();
+        self.host.journal.push(match point {
+            HookPoint::BeforeCheckpoint => "guest: before_checkpoint",
+            HookPoint::AfterRestore => "guest: after_restore",
+            HookPoint::SourceResumed => "guest: source_resumed",
+        });
+        let mounts = script.mounted.len() + script.toolkits.len() + script.exported.len();
+        script.mounts_at_hook.push((point, mounts));
         script
             .hooks
             .push((target.sandbox_id, point, key.to_owned()));
@@ -2102,12 +2146,54 @@ impl GuestAgent for FakeGuest {
         target: &GuestTarget,
         drop_page_cache: bool,
         bound: Duration,
-    ) -> Result<(), GuestError> {
+    ) -> Result<Vec<agentrun_guest_wire::operations::ReclaimStepOutcome>, GuestError> {
         self.script
             .lock()
-            .capture_holds
+            .sheds
             .push((target.sandbox_id, drop_page_cache, bound));
+        Ok(Vec::new())
+    }
+
+    fn hold_workload(
+        &self,
+        target: &GuestTarget,
+        _key: &str,
+        paths: &[String],
+        budget: Duration,
+    ) -> Result<(), GuestError> {
+        let sandbox = target.sandbox_id;
+        let network = self.network.lock().upgrade();
+        let is_reached = network.is_none_or(|network| !network.held.lock().contains(&sandbox));
+        self.host.journal.push("guest: hold");
+        let mut script = self.script.lock();
+        script
+            .holds
+            .push((sandbox, paths.to_vec(), budget, is_reached));
+        // The answer of a refusal may be the lost one: the caller cannot tell.
+        script.held.insert(sandbox);
+        if script.refuses_hold.contains(&sandbox) {
+            return Err(GuestError::Unanswered {
+                reason: "sync_overran: a mount's server did not take its pages in time".into(),
+            });
+        }
         Ok(())
+    }
+
+    fn release_workload(
+        &self,
+        target: &GuestTarget,
+        _key: &str,
+        _bound: Duration,
+    ) -> Result<bool, GuestError> {
+        self.host.journal.push("guest: run on");
+        let mut script = self.script.lock();
+        if script.lost_releases > 0 {
+            script.lost_releases -= 1;
+            return Err(GuestError::Unanswered {
+                reason: "no answer".into(),
+            });
+        }
+        Ok(script.held.remove(&target.sandbox_id))
     }
 
     fn reclaim(
@@ -2198,6 +2284,7 @@ impl GuestAgent for FakeGuest {
         mounts: &[agentrun_mounts::live::GuestLiveMount],
         _deadline: Instant,
     ) -> Result<(), GuestError> {
+        self.host.journal.push("guest: mount");
         let mut script = self.script.lock();
         if let Some(left) = script.fail_mounts.get_mut(&target.sandbox_id)
             && *left > 0
@@ -2210,6 +2297,8 @@ impl GuestAgent for FakeGuest {
         for mount in mounts {
             script.mounted.push((target.sandbox_id, mount.gateway_port));
         }
+        // What a capture stopped runs on once it has its mounts.
+        script.held.remove(&target.sandbox_id);
         Ok(())
     }
 
@@ -2235,6 +2324,7 @@ impl GuestAgent for FakeGuest {
         names: &[String],
         _deadline: Instant,
     ) -> Result<(), GuestError> {
+        self.host.journal.push("guest: unmount");
         let mut script = self.script.lock();
         if script.busy.contains(&target.sandbox_id) {
             return Err(GuestError::Failed {
@@ -2345,8 +2435,15 @@ impl GuestAgent for FakeGuest {
         blocks: &[agentrun_guest_wire::operations::MountBlockRequest],
         _deadline: Instant,
     ) -> Result<(), GuestError> {
-        self.script
-            .lock()
+        self.host.journal.push("guest: mount again");
+        let mut script = self.script.lock();
+        if script.mount_again_fails > 0 {
+            script.mount_again_fails -= 1;
+            return Err(GuestError::Unanswered {
+                reason: "the agent mounts nothing now".to_owned(),
+            });
+        }
+        script
             .mounted_again
             .push((target.sandbox_id, live.len(), blocks.len()));
         Ok(())
@@ -2377,6 +2474,7 @@ impl GuestAgent for FakeGuest {
                 reason: "no gateway".to_owned(),
             });
         };
+        self.host.journal.push("guest: mount toolkits");
         let mut script = self.script.lock();
         for mount in mounts {
             script
@@ -2392,6 +2490,7 @@ impl GuestAgent for FakeGuest {
         _port: u16,
         path: &str,
         name: &str,
+        _key: &str,
         _deadline: Instant,
     ) -> Result<(), GuestError> {
         self.script
@@ -2408,6 +2507,7 @@ impl GuestAgent for FakeGuest {
         environment: &BTreeMap<String, String>,
         _deadline: Instant,
     ) -> Result<(), GuestError> {
+        self.host.journal.push("guest: restart the application");
         let mut script = self.script.lock();
         script
             .restarts
@@ -2544,6 +2644,7 @@ impl GuestAgent for FakeGuest {
                 reason: "the guest is silent".into(),
             });
         }
+        self.host.journal.push("guest: launch");
         let mut script = self.script.lock();
         script
             .launched
@@ -2841,6 +2942,7 @@ pub const PLACED_IN: Uuid = Uuid::from_bytes([6; 16]);
 /// The fake native network: what it was told to admit and retire, and what it serves now.
 #[derive(Debug, Default)]
 pub struct FakeNetwork {
+    pub journal: Journal,
     /// Every admission queued, in order.
     pub admitted: Mutex<Vec<crate::subsystems::EgressAdmission>>,
     /// Every admission retired, by epoch and mark.
@@ -3035,6 +3137,7 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
         admission: &crate::subsystems::EgressAdmission,
         _deadline: Instant,
     ) -> Result<(), String> {
+        self.journal.push("network: served");
         let asked = self.watched.get().map_or(0, |guest| guest.mounts_asked());
         self.awaited.lock().push((admission.sandbox, asked));
         match self.unserved.lock().clone() {
@@ -3052,11 +3155,13 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
     }
 
     fn close_egress(&self, sandbox: SandboxId) -> Result<(), BoxError> {
+        self.journal.push("network: close");
         self.held.lock().insert(sandbox);
         Ok(())
     }
 
     fn open_egress(&self, sandbox: SandboxId) -> Result<(), BoxError> {
+        self.journal.push("network: open");
         self.held.lock().remove(&sandbox);
         Ok(())
     }
@@ -3108,6 +3213,7 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
                 "the kernel refused the binding",
             )));
         }
+        self.journal.push("network: admit");
         self.admitted.lock().push(admission.clone());
         self.open
             .lock()
@@ -3160,6 +3266,7 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
                 "the kernel refused the cut",
             )));
         }
+        self.journal.push("network: retire");
         self.retired.lock().push((epoch, mark));
         self.places.lock().remove(&(epoch, mark));
         self.open.lock().remove(&(epoch, mark));
@@ -4724,7 +4831,10 @@ impl FakeNode {
             disk: Arc::new(FakeDisk::default()),
             remote: Arc::new(FakeRemote::default()),
             publisher: Arc::new(FakePublisher::default()),
-            network: Arc::new(FakeNetwork::default()),
+            network: Arc::new(FakeNetwork {
+                journal: host.journal.clone(),
+                ..FakeNetwork::default()
+            }),
             archives: Arc::new(FakeArchives::default()),
             mounts: mounts.clone(),
             sessions: None,
@@ -4736,6 +4846,7 @@ impl FakeNode {
                 host: host.clone(),
                 script: Arc::default(),
                 daemons: Arc::default(),
+                network: Arc::default(),
             }),
             assembly: Arc::new(FakeAssembly {
                 dir: dir.path().to_path_buf(),
@@ -4753,6 +4864,7 @@ impl FakeNode {
             policies: crate::policies::PolicyCatalog::in_memory(),
             dir,
         };
+        *node.guest.network.lock() = Arc::downgrade(&node.network);
         node.boot();
         node
     }
@@ -5178,19 +5290,39 @@ pub fn host_failure(reason: &str) -> BoxError {
 /// A live mount provider whose servers are ports of the node's loopback.
 #[derive(Debug, Default)]
 pub struct FakeLiveProvider {
+    /// Set to a node's, it takes the steps of its servers too.
+    pub journal: std::sync::OnceLock<Journal>,
     ports: AtomicU64,
+    /// The sessions whose server runs.
+    pub serving: Mutex<std::collections::BTreeSet<agentrun_identity::MountSessionId>>,
     /// What the next acquires fail with, first first.
     pub failures: Mutex<VecDeque<BoxError>>,
+    /// The changes its servers' stores lack after a flush.
+    pub owed: AtomicU64,
+    /// The flushes asked.
+    pub flushes: AtomicU64,
+    /// No server ends: its store does not take what it holds.
+    pub kept_from_ending: std::sync::atomic::AtomicBool,
+}
+
+impl FakeLiveProvider {
+    fn note(&self, step: &'static str) {
+        if let Some(journal) = self.journal.get() {
+            journal.push(step);
+        }
+    }
 }
 
 impl agentrun_mounts::Provider for FakeLiveProvider {
     fn acquire(
         &self,
-        _request: &agentrun_mounts::provider::AcquireRequest<'_>,
+        request: &agentrun_mounts::provider::AcquireRequest<'_>,
     ) -> Result<agentrun_mounts::Endpoint, BoxError> {
+        self.note("server: start");
         if let Some(error) = self.failures.lock().pop_front() {
             return Err(error);
         }
+        self.serving.lock().insert(request.session.id.clone());
         let port = 20_000 + self.ports.fetch_add(1, Ordering::SeqCst);
         Ok(agentrun_mounts::Endpoint::NfsServer {
             port: u16::try_from(port).unwrap(),
@@ -5211,9 +5343,13 @@ impl agentrun_mounts::Provider for FakeLiveProvider {
 
     fn probe(
         &self,
-        _session: &agentrun_mounts::SessionRecord,
+        session: &agentrun_mounts::SessionRecord,
     ) -> Result<agentrun_mounts::provider::Health, BoxError> {
-        Ok(agentrun_mounts::provider::Health::Healthy)
+        Ok(if self.serving.lock().contains(&session.id) {
+            agentrun_mounts::provider::Health::Healthy
+        } else {
+            agentrun_mounts::provider::Health::Missing
+        })
     }
 
     fn reacquire(
@@ -5223,11 +5359,28 @@ impl agentrun_mounts::Provider for FakeLiveProvider {
         self.acquire(request)
     }
 
-    fn release(
+    fn flush(
         &self,
         _session: &agentrun_mounts::SessionRecord,
         _deadline: Instant,
+    ) -> Result<u64, BoxError> {
+        self.note("server: flush");
+        self.flushes.fetch_add(1, Ordering::SeqCst);
+        Ok(self.owed.load(Ordering::SeqCst))
+    }
+
+    fn release(
+        &self,
+        session: &agentrun_mounts::SessionRecord,
+        _deadline: Instant,
     ) -> Result<agentrun_mounts::provider::Release, BoxError> {
+        if self.kept_from_ending.load(Ordering::SeqCst) {
+            return Err(BoxError::new(crate::error::EngineError::invalid(
+                "the store does not answer",
+            )));
+        }
+        self.serving.lock().remove(&session.id);
+        self.note("server: stop");
         Ok(agentrun_mounts::provider::Release::Done)
     }
 }
@@ -5340,6 +5493,8 @@ impl agentrun_mounts::Provider for OneSocket {
 pub fn filesystem_mounts(dir: &Path) -> Arc<crate::subsystems::PlaneMounts> {
     let host = |name: &str| HostPath::from_path(&dir.join(name)).unwrap();
     fs::write(dir.join("fs.sock"), b"").unwrap();
+    let mut settings = agentrun_mounts::PlaneSettings::new(host("scratch-deltas"), 1 << 40);
+    settings.host_paths = vec![host("shared")];
     let plane = agentrun_mounts::MountPlane::new(
         Arc::new(agentrun_mounts::MemoryLedger::new()),
         agentrun_mounts::Providers::new(Arc::new(agentrun_mounts::ScratchBases::new(
@@ -5350,7 +5505,7 @@ pub fn filesystem_mounts(dir: &Path) -> Arc<crate::subsystems::PlaneMounts> {
         agentrun_mounts::credential::Credentials::new(None),
         Arc::new(agentrun_mounts::scratch::SparseDeltas),
         CapabilityMatrix::cloud_hypervisor(),
-        agentrun_mounts::PlaneSettings::new(host("scratch-deltas"), 1 << 40),
+        settings,
     );
     plane.reconcile(&|_| false).unwrap();
     Arc::new(crate::subsystems::PlaneMounts::new(Arc::new(plane)))
@@ -5370,6 +5525,27 @@ pub fn shared_directory(dir: &Path) -> agentrun_mounts::Declaration {
             },
         ),
         snapshot_policy: agentrun_mounts::declaration::SnapshotPolicy::Excluded,
+        device_profile: None,
+        cache: None,
+        cache_secs: None,
+        cache_lookups: None,
+    })
+    .unwrap()
+}
+
+/// A scratch disk of one GiB at `/<name>`.
+pub fn scratch_disk(name: &str) -> agentrun_mounts::Declaration {
+    use agentrun_mounts::declaration::{ScratchFs, ScratchSpec, SnapshotPolicy};
+    agentrun_mounts::Declaration::new(agentrun_mounts::DeclarationFields {
+        name: agentrun_mounts::MountName::parse(name).unwrap(),
+        guest_path: agentrun_domain::GuestPath::parse(&format!("/{name}")).unwrap(),
+        source: agentrun_mounts::Source::Ephemeral(ScratchSpec {
+            size_bytes: 1 << 30,
+            fs: ScratchFs::Ext4,
+            owner: None,
+            mode: None,
+        }),
+        snapshot_policy: SnapshotPolicy::Excluded,
         device_profile: None,
         cache: None,
         cache_secs: None,

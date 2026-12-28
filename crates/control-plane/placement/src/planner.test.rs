@@ -330,6 +330,35 @@ fn a_plan_counts_what_is_under_way() {
 }
 
 #[test]
+fn a_start_with_volumes_leaves_a_node_whose_places_others_were_sent_for() {
+    let serves = |name| {
+        let node = node(name, 8_192);
+        let traits = NodeTraits {
+            mounts: vec![MountProvider {
+                name: "s3".to_owned(),
+                max_mounts: 4,
+                withdrawn: false,
+            }],
+            ..NodeTraits::clone(&node.traits)
+        };
+        with_traits(node, traits)
+    };
+    let volumes = |count| PlacementConstraints {
+        mounts: vec![MountDemand {
+            provider: "s3".to_owned(),
+            count,
+        }],
+        ..PlacementConstraints::default()
+    };
+    let rig = Rig::new([serves("node-a"), serves("node-b")]);
+    let one = start_of(1, 1, 64, volumes(1));
+    rig.planner(|planner| planner.claim(&one, &key("node-a"), 3));
+    assert_eq!(rig.targets(&start_of(2, 1, 64, volumes(1))).len(), 2);
+    assert_eq!(rig.targets(&start_of(2, 1, 64, volumes(2))), ["node-b"]);
+    assert_eq!(rig.targets(&start_of(2, 1, 64, anything())).len(), 2);
+}
+
+#[test]
 fn a_plan_ranks_by_health_before_room() {
     use PressureLevel::{Critical, Elevated};
     let one = start(1_024, anything());

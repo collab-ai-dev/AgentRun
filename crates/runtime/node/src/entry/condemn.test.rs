@@ -370,6 +370,11 @@ fn hold_by(node: &FakeNode, holder: Holder) -> (String, Option<OriginRead>) {
             fs::write(image, b"decoded").unwrap();
             layer
         }
+        Holder::Toolkit => {
+            let image = crate::entry::exports::tests::mounted_image(node).1;
+            crate::entry::exports::tests::unused_for_long(node);
+            image
+        }
         Holder::Custody => {
             use crate::entry::custody::{CustodyPhase, CustodyRecord};
             core.journal_custody(
@@ -420,6 +425,7 @@ fn every_holder_s_objects_are_claimed() {
         Holder::Run,
         Holder::Checkpoint,
         Holder::Image,
+        Holder::Toolkit,
         Holder::Custody,
         Holder::Import,
         Holder::Read,
@@ -650,4 +656,85 @@ fn a_held_condemnation_that_does_not_read_trusts_no_copy_until_it_is_purged() {
     assert_eq!(untrusted(&node, &["sha256:any"]), ["sha256:any"]);
     assert!(node.engine().forget_condemnation("drill", 3).unwrap());
     assert!(untrusted(&node, &["sha256:any"]).is_empty());
+}
+
+/// Whether the node claims `image` of a condemnation numbered `id`.
+fn claims(node: &FakeNode, id: u64, image: &str) -> bool {
+    let answer =
+        node.engine()
+            .hold_condemnation("drill", id, CondemnationMode::Enforce, condemned(image));
+    answer.unwrap() == condemned(image)
+}
+
+/// The toolkit may be deleted at any time: whoever mounts its image reads it on, here and
+/// wherever the sandbox goes.
+#[test]
+fn a_toolkit_s_image_is_claimed_by_all_that_may_mount_it_again() {
+    use crate::entry::exports::tests::{mounted_image, unused_for_long};
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let (id, image) = mounted_image(&node);
+    unused_for_long(&node);
+    assert!(claims(&node, 1, &image), "its running sandbox");
+    let pause = crate::PauseRequest {
+        mutation: crate::testing::mutation(),
+        filesystem_only: false,
+        drop_page_cache: false,
+        hook_timeout_ms: None,
+        archived: false,
+    };
+    engine.pause(id, pause).unwrap();
+    assert!(claims(&node, 2, &image), "its paused sandbox");
+    engine.resume(id, crate::testing::mutation()).unwrap();
+    let snapshot = crate::SnapshotRequest {
+        mutation: crate::testing::mutation(),
+        hook_timeout_ms: None,
+    };
+    engine.snapshot(id, snapshot).unwrap();
+    engine.kill(id, crate::testing::mutation()).unwrap();
+    engine.run_chores();
+    assert!(engine.core.store.live_rows().is_empty());
+    assert!(claims(&node, 3, &image), "a checkpoint alone");
+
+    // A start that just found the image here has no row yet.
+    let other = FakeNode::new();
+    let (id, image) = mounted_image(&other);
+    other.engine().kill(id, crate::testing::mutation()).unwrap();
+    other.engine().run_chores();
+    assert!(claims(&other, 1, &image), "used in the last hour");
+    unused_for_long(&other);
+    assert!(!claims(&other, 2, &image), "nobody's");
+}
+
+/// A row that does not say what it mounts is no row that mounts nothing.
+#[test]
+fn a_sandbox_whose_toolkits_do_not_read_keeps_the_node_from_answering() {
+    let node = FakeNode::new();
+    let (id, image) = crate::entry::exports::tests::mounted_image(&node);
+    crate::entry::exports::tests::unused_for_long(&node);
+    let core = &node.engine().core;
+    let row = core.store.row_any(&id).unwrap().unwrap();
+    let mut draft = row.to_draft();
+    draft.record.toolkits = crate::engine::section(&"not a list").unwrap();
+    core.commit(
+        &OperationId::new_create(),
+        agentrun_node_store::WriterUse::Step,
+        id,
+        Some(draft),
+        &[],
+        None,
+    )
+    .unwrap();
+    let answer =
+        node.engine()
+            .hold_condemnation("drill", 1, CondemnationMode::Enforce, condemned(&image));
+    assert!(
+        matches!(answer, Err(crate::EngineError::HolderUnreadable { .. })),
+        "{answer:?}"
+    );
+    // Nor is its image evicted.
+    let evicted = node
+        .engine()
+        .evict_toolkits(&[], crate::pushed_tools::KEEP_UNNAMED);
+    assert_eq!(evicted.files, 0);
 }

@@ -3,7 +3,7 @@
 use agentrun_domain::SandboxClass;
 use agentrun_error::ErrorExt as _;
 use agentrun_launch::PressureLevel;
-use agentrun_node_store::NodeState;
+use agentrun_node_store::{NodeState, WriterUse};
 
 use crate::testing::{FakeNode, mutation, sandbox};
 use crate::{EngineError, PauseRequest, SnapshotRequest};
@@ -259,4 +259,94 @@ fn a_claimed_directory_is_known_by_another_spelling_of_its_path() {
     assert_eq!(report.orphans_removed, 1);
     assert!(claimed.is_dir());
     assert!(!orphan.exists());
+}
+
+/// Its mounts' policy never lets the expiry pause it, and nobody is there to change that: it
+/// ends, rather than run on past the time it was asked for.
+#[test]
+fn an_expired_sandbox_whose_mounts_forbid_its_pause_is_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = FakeNode::with_mounts(
+        crate::subsystems::TemplateHooks::default(),
+        crate::testing::live_mounts(dir.path(), 4) as _,
+    );
+    let id = crate::testing::sandbox();
+    let options =
+        crate::testing::mounted(vec![crate::testing::live_mount("data", "/data", "vol-a")]);
+    let request = node.boot_request(id);
+    node.engine().create_with_options(request, options).unwrap();
+    // No request leaves such a row: the lifecycle is written past the checks.
+    let mut row = node.engine().get(id).unwrap().entry().to_draft();
+    row.record.lifecycle.on_expiry = agentrun_node_store::ExpiryAction::Pause;
+    let operation = agentrun_identity::OperationId::new_create();
+    let core = &node.engine().core;
+    core.commit(&operation, WriterUse::Step, id, Some(row), &[], None)
+        .unwrap();
+    // An idle time the node sets by itself leaves it alone.
+    node.clock.advance(31 * 60 * 1_000);
+    let report = node.engine().sweep();
+    assert_eq!((report.own_pauses, report.own_pause_failures), (0, 0));
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
+    node.clock.advance(24 * 60 * 60 * 1_000);
+    node.engine().sweep();
+    let row = node.engine().core.row_any(&id).unwrap().unwrap();
+    assert_eq!(row.state, NodeState::Ended);
+    assert_eq!(
+        row.record.end_reason.as_deref(),
+        Some("expiry_pause_refused")
+    );
+    assert!(node.guest.script.lock().unmounted.is_empty());
+}
+
+/// What holds the mount may let it go: the expiry asks again, less and less often, and ends the
+/// sandbox once that took too long.
+#[test]
+fn an_expired_sandbox_with_a_busy_disk_is_asked_again_for_a_time_and_then_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = crate::testing::live_mounts(dir.path(), 4);
+    adapter.plane().reconcile(&|_| false).unwrap();
+    let node = FakeNode::with_mounts(crate::subsystems::TemplateHooks::default(), adapter as _);
+    let expired = |busy: bool| {
+        let id = crate::testing::sandbox();
+        let mut request = node.boot_request(id);
+        request.lifecycle.on_expiry = agentrun_node_store::ExpiryAction::Pause;
+        request.lifecycle.expiry_pause_kind =
+            Some(crate::entry::disk_pause::FILESYSTEM_ONLY.to_owned());
+        request.lifecycle.ttl_secs = Some(60);
+        let disk = crate::testing::scratch_disk("cache");
+        let options = crate::testing::mounted(vec![disk]);
+        node.engine().create_with_options(request, options).unwrap();
+        if busy {
+            node.guest.script.lock().busy.push(id);
+        }
+        id
+    };
+    let id = expired(true);
+    node.clock.advance(61_000);
+    node.engine().sweep();
+    let asked = node.engine().own_pause_retry(&id).unwrap();
+    assert_eq!(asked.attempt, 1);
+    // The wait before the next try holds for the expiry too.
+    node.engine().sweep();
+    assert_eq!(node.engine().own_pause_retry(&id).unwrap(), asked);
+    node.clock.advance(10_001);
+    node.engine().sweep();
+    assert_eq!(node.engine().own_pause_retry(&id).unwrap().attempt, 2);
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
+    // Another whose process let go in time is paused.
+    let freed = expired(true);
+    node.clock.advance(61_000);
+    node.engine().sweep();
+    node.guest.script.lock().busy.retain(|busy| *busy != freed);
+    node.clock.advance(10_001);
+    node.engine().sweep();
+    assert_eq!(node.engine().get(freed).unwrap().state(), NodeState::Paused);
+    node.clock.advance(600_000);
+    node.engine().sweep();
+    let row = node.engine().core.row_any(&id).unwrap().unwrap();
+    assert_eq!(row.state, NodeState::Ended);
+    assert_eq!(
+        row.record.end_reason.as_deref(),
+        Some("expiry_pause_refused")
+    );
 }

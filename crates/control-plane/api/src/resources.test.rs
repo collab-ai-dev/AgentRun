@@ -25,6 +25,15 @@ fn a_deleted_toolkit_is_not_one() {
     let toolkit = toolkit(&stored).unwrap();
     assert_eq!(toolkit.state, public::ToolkitState::Ready);
     assert_eq!(toolkit.created_at_ms, 5);
+    assert_eq!(toolkit.error, None);
+    let failed = internal::StoreToolkit {
+        state: internal::StoreToolkitState::Failed,
+        error: Some("the source answered 404".into()),
+        ..stored.clone()
+    };
+    let failed = super::toolkit(&failed).unwrap();
+    assert_eq!(failed.state, public::ToolkitState::Failed);
+    assert_eq!(failed.error.as_deref(), Some("the source answered 404"));
     let deleted = internal::StoreToolkit {
         state: internal::StoreToolkitState::Deleted,
         ..stored

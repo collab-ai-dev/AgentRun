@@ -414,8 +414,13 @@ pub async fn make_checkpoint(
     making: &Making,
 ) -> Result<Checkpoint> {
     let public = producer.public()?;
-    let request = create_request(producer_source(args, &making.template), "never", false, &[])
-        .map_err(|source| usage(source.to_string()))?;
+    let request = create_request(
+        producer_source(args, &making.template),
+        "never",
+        false,
+        Default::default(),
+    )
+    .map_err(|source| usage(source.to_string()))?;
     let created = public
         .create(&request)
         .await

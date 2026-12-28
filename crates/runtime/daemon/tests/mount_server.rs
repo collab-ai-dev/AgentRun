@@ -2,8 +2,9 @@
 //! and a fake S3 store: the plane's first acquire starts the daemon; a restarted node adopts the
 //! daemon and its sessions as they run; a daemon killed with a write its store never saw leaves its
 //! session's journal, which the reconciliation's reacquire adopts, and the write reaches the store
-//! at the release. A sandbox that ends while the daemon is dead or stopped loses no write, and
-//! leaves no server.
+//! at the release. A daemon that dies under a guest is started again, and the guest goes on with
+//! the files it has open. A sandbox that ends while the daemon is dead or stopped loses no write,
+//! and leaves no server.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -14,7 +15,7 @@ use std::time::Duration;
 use agentrun_daemon::mounts::{LiveProviders, ServerProviders, UnformattedBases, mount_server_dir};
 use agentrun_domain::{GuestPath, MountAccess, ProviderName, Volume};
 use agentrun_identity::{ExecutionGeneration, OperationId, SandboxId, Tenancy};
-use agentrun_mount_server::client::{Client, probe};
+use agentrun_mount_server::client::{Client, Watched, probe};
 use agentrun_mount_server::fake_s3::FakeS3;
 use agentrun_mount_server::test_nfs::Nfs;
 use agentrun_mounts::credential::Credentials;
@@ -46,6 +47,8 @@ fn settings(s3: &FakeS3) -> MountProvider {
         region: None,
         product: None,
         cache_max_bytes: Some(16 << 20),
+        file_mode: None,
+        keep_attributes: None,
     }
 }
 
@@ -114,8 +117,7 @@ fn set_up(plane: &MountPlane) -> u16 {
             live_fs: Some(LiveFsCapture::DetachOnPause),
             os: GuestOs::Linux,
             networked: true,
-            on_expiry_pause: false,
-            replication: false,
+            unattended: agentrun_mounts::Unattended::default(),
         })
         .unwrap();
     plane.prepare(sandbox(), &admitted.set).unwrap();
@@ -256,6 +258,54 @@ fn the_provider_starts_the_daemon_a_restart_adopts_it_and_a_killed_daemon_s_writ
     .into_owned();
     assert!(text.is_empty(), "{text}");
     kill(restarted.pid);
+}
+
+#[test]
+fn a_guest_goes_on_with_its_open_files_after_the_daemon_was_killed_under_it() {
+    let root = short_root();
+    let s3 = FakeS3::start("lake-volume", "AKUNDERTEST");
+    s3.put("dir/listed.txt", b"of the store");
+    give_credential(root.path(), &s3);
+    let ledger = Arc::new(MemoryLedger::new());
+    let plane = plane(root.path(), &s3, Arc::clone(&ledger));
+    plane.reconcile(&|_| false).unwrap();
+    let port = set_up(&plane);
+    plane.activate(sandbox()).unwrap();
+    let client = Arc::new(Client::new(
+        mount_server_dir(&root.path().join("system")),
+        BINARY,
+    ));
+    let mut nfs = Nfs::connect(port);
+    let top = nfs.mount_root();
+    let made = nfs.create(&top, "made.txt").unwrap();
+    nfs.write(&made, 0, b"one ").unwrap();
+    let dir = nfs.lookup(&top, "dir").unwrap();
+    let listed = nfs.lookup(&dir, "listed.txt").unwrap();
+
+    assert_eq!(client.await_end(Duration::from_millis(50)), Watched::Serves);
+    let watcher = Arc::clone(&client);
+    let watched = std::thread::spawn(move || watcher.await_end(Duration::from_secs(20)));
+    let daemon = client.hello().unwrap();
+    kill(daemon.pid);
+    assert_eq!(watched.join().unwrap(), Watched::Ended);
+    let revival = plane.revive_servers().unwrap();
+    assert_eq!((revival.started, revival.down), (1, 0));
+    assert!(plane.take_moved().is_empty(), "it listens where it did");
+
+    // The guest's client connects again and sends what it has under the handles it holds.
+    let mut nfs = Nfs::connect(port);
+    nfs.write(&made, 4, b"two").unwrap();
+    assert_eq!(nfs.read(&made, 0, 100).unwrap(), b"one two");
+    assert_eq!(nfs.read(&listed, 0, 100).unwrap(), b"of the store");
+    assert_eq!(nfs.lookup(&top, "made.txt").unwrap(), made);
+    drop(nfs);
+    plane.teardown(sandbox()).unwrap();
+    assert_eq!(s3.get("made.txt").unwrap(), b"one two");
+    let again = client.hello().unwrap();
+    assert_ne!(again.pid, daemon.pid);
+    kill(again.pid);
+    wait("the daemon's end", || client.hello().is_err());
+    assert_eq!(client.await_end(Duration::from_millis(50)), Watched::Absent);
 }
 
 #[test]

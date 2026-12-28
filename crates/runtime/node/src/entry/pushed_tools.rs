@@ -345,24 +345,23 @@ impl<D: Driver + 'static> Engine<D> {
         )
     }
 
-    /// The tools images and the toolkit images, by hex digest, that the node's sandbox rows that
-    /// have not ended name.
-    fn named_by_rows(&self) -> (AHashSet<String>, AHashSet<String>) {
-        let mut tools = AHashSet::new();
-        let mut toolkits = AHashSet::new();
+    /// The tools images, by hex digest, that the node's sandbox rows that have not ended name.
+    fn tools_of_rows(&self) -> AHashSet<String> {
+        let rows = self.core.store.live_rows();
+        let images = rows
+            .iter()
+            .filter_map(|row| row.record.tools_image.as_ref());
+        images.map(|image| hex_of(image).to_owned()).collect()
+    }
+
+    /// The toolkit images, by hex digest, that the node's sandbox rows that have not ended name.
+    fn toolkits_of_rows(&self) -> Result<AHashSet<String>> {
+        let mut named = AHashSet::new();
         for entry in self.core.store.live_rows() {
-            if let Some(image) = &entry.record.tools_image {
-                tools.insert(hex_of(image).to_owned());
-            }
-            let mounts = crate::entry::toolkits::toolkits_of(&entry);
-            let exports = crate::entry::toolkits::exports_of(&entry);
-            let named = mounts
-                .iter()
-                .map(|mount| mount.digest.as_str())
-                .chain(exports.exports.iter().map(|export| export.digest.as_str()));
-            toolkits.extend(named.map(|digest| hex_of(digest).to_owned()));
+            let images = crate::entry::toolkits::images_of_row(&entry)?;
+            named.extend(images.iter().map(|image| hex_of(&image.digest).to_owned()));
         }
-        (tools, toolkits)
+        Ok(named)
     }
 
     /// The kernels of the held templates that the node's sandbox rows that have not ended run.
@@ -385,7 +384,7 @@ impl<D: Driver + 'static> Engine<D> {
     /// configured drive.
     pub fn evict_tools_pool(&self, keep: &[ObjectDigest], older_than: Duration) -> Evicted {
         let core = &self.core;
-        let (mut kept, _) = self.named_by_rows();
+        let mut kept = self.tools_of_rows();
         kept.extend(
             keep.iter()
                 .map(|digest| hex_of(&digest.to_string()).to_owned()),
@@ -420,7 +419,13 @@ impl<D: Driver + 'static> Engine<D> {
     /// Removes from the toolkits directory every image older than `older_than` that `keep`
     /// (`sha256:<hex>` digests) does not name and no sandbox row of the node names.
     pub fn evict_toolkits(&self, keep: &[String], older_than: Duration) -> Evicted {
-        let (_, mut kept) = self.named_by_rows();
+        let mut kept = match self.toolkits_of_rows() {
+            Ok(kept) => kept,
+            Err(error) => {
+                tracing::error!(%error, "no toolkit image is evicted: a row does not say which it uses");
+                return Evicted::default();
+            }
+        };
         kept.extend(keep.iter().map(|digest| hex_of(digest).to_owned()));
         evict_unkept(
             &self.toolkits_dir(),

@@ -81,6 +81,28 @@ fn a_sum_read_before_a_change_stays_what_it_was() {
 }
 
 #[test]
+fn a_claim_takes_its_places_at_the_mount_providers_until_it_ends() {
+    let claims = InFlightClaims::new();
+    let node = key("node-a", 1);
+    let of = |count| {
+        let provider = "s3".to_owned();
+        vec![MountDemand { provider, count }]
+    };
+    claims.plain(&node, 1, 10, 0);
+    claims.plain(&node, 2, 10, 0);
+    claims.takes_mounts(&node, operation(1), &of(2), 1);
+    claims.takes_mounts(&node, operation(2), &of(2), 3);
+    // One that is not there takes nothing.
+    claims.takes_mounts(&node, operation(3), &of(9), 1);
+    assert_eq!(claims.mounts(&node), [of(2), of(6)].concat());
+    assert!(claims.mounts(&key("node-b", 1)).is_empty());
+    claims.release(&node, operation(1));
+    assert_eq!(claims.mounts(&node), of(6));
+    claims.release(&node, operation(2));
+    assert!(claims.mounts(&node).is_empty() && claims.is_empty());
+}
+
+#[test]
 fn claims_end_on_refusal_detach_and_expiry() {
     let claims = InFlightClaims::new();
     let node = key("node-a", 1);

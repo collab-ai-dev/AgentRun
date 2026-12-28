@@ -376,6 +376,42 @@ async fn mounts_that_contradict_each_other_are_refused_before_a_node_is_asked() 
         let no = refused(&cell, TENANT_TOKEN, body, StatusCode::BAD_REQUEST).await;
         assert_eq!(no["code"], "invalid_request", "{no}");
     }
+    // A path of a host, and sources that lack what their kind needs.
+    let of = |source: Value| json!([{"name": "one", "guest_path": "/one", "snapshot_policy": "excluded", "source": source}]);
+    let provider = |field: &str, value: Value| {
+        let mut mounts = json!([one]);
+        mounts[0]["source"][field] = value;
+        mounts
+    };
+    let mut cached = provider("access", json!("shared_write"));
+    cached[0]["cache"] = json!(true);
+    for (mounts, live_fs, said) in [
+        (
+            of(json!({"kind": "host_directory", "path": "/etc", "access": "read_only"})),
+            &Value::Null,
+            "no path of a host",
+        ),
+        (
+            of(
+                json!({"kind": "external_socket", "socket_path": "/run/fs.sock",
+                "access": "read_only"}),
+            ),
+            &Value::Null,
+            "no path of a host",
+        ),
+        (of(json!({"kind": "ephemeral"})), &Value::Null, "size_bytes"),
+        (provider("volume", Value::Null), &live_fs, "volume"),
+        (provider("access", Value::Null), &live_fs, "access"),
+        (cached, &live_fs, "never cached"),
+    ] {
+        let mut body = json!({"source": boot("base"), "mounts": mounts});
+        if !live_fs.is_null() {
+            body["live_fs"] = live_fs.clone();
+        }
+        let no = refused(&cell, TENANT_TOKEN, body, StatusCode::BAD_REQUEST).await;
+        assert_eq!(no["code"], "invalid_request", "{no}");
+        assert!(no["message"].as_str().unwrap().contains(said), "{no}");
+    }
     let good = json!({"source": boot("base"), "live_fs": live_fs,
         "mounts": [one, volume("two", "/two")]});
     started(&cell, good).await;

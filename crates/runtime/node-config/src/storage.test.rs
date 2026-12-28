@@ -211,10 +211,55 @@ fn mount_providers_are_named_and_bounded() {
         server = "/opt/agentrun/mount-server"
         endpoint = "https://s3.example.net"
         region = "eu-1"
+        file_mode = 0o777
+        keep_attributes = false
         "#,
     )
     .unwrap();
     assert!(keys(|c| mounts.check(c)).is_empty());
+    for mode in [0o1777, 0o200] {
+        let mut wrong = mounts.clone();
+        let provider = wrong.providers.get_mut("s3-main").unwrap();
+        assert_eq!(provider.file_mode.replace(mode), Some(0o777));
+        assert_eq!(
+            keys(|c| wrong.check(c)),
+            ["mounts.providers.s3-main.file_mode"]
+        );
+    }
+    let shares = |paths: &[&str]| MountsSettings {
+        host_paths: paths.iter().map(std::path::PathBuf::from).collect(),
+        ..mounts.clone()
+    };
+    assert!(keys(|c| shares(&["/srv/a", "/srv/ab", "/run/fs.sock"]).check(c)).is_empty());
+    assert_eq!(keys(|c| shares(&["srv"]).check(c)), ["mounts.host_paths"]);
+    let nested = shares(&["/srv/a", "/srv/a/b"]);
+    assert_eq!(keys(|c| nested.check(c)), ["mounts.host_paths"]);
+    // The hold of a workload before a pause: 10 s, a sandbox names 60 s at most.
+    let holds = |budget: u32, most: u32| MountsSettings {
+        workload_hold_budget_ms: budget,
+        workload_hold_budget_max_ms: most,
+        ..mounts.clone()
+    };
+    assert_eq!(mounts, holds(10_000, 60_000));
+    assert!(keys(|c| holds(600_000, 600_000).check(c)).is_empty());
+    for (budget, most) in [(0, 60_000), (60_001, 60_000)] {
+        assert_eq!(
+            keys(|c| holds(budget, most).check(c)),
+            ["mounts.workload_hold_budget_ms"]
+        );
+    }
+    assert_eq!(
+        keys(|c| holds(1, 600_001).check(c)),
+        ["mounts.workload_hold_budget_max_ms"]
+    );
+    // The mount server's memory is kept from what the node sells, where a provider needs one.
+    assert_eq!(mounts.held_memory_mib(), 1_024);
+    assert_eq!(MountsSettings::default().held_memory_mib(), 0);
+    let small = MountsSettings {
+        server_memory_mib: 128,
+        ..mounts.clone()
+    };
+    assert_eq!(keys(|c| small.check(c)), ["mounts.server_memory_mib"]);
     let provider = &mounts.providers["s3-main"];
     assert_eq!(provider.kind, ProviderKind::S3);
     let mut bad = mounts.clone();

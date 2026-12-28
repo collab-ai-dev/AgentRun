@@ -4,7 +4,7 @@
 use agentrun_error::BoxError;
 use agentrun_identity::{ArtifactId, BackendId, OperationId, SandboxId, Tenancy};
 use agentrun_mounts::live::GuestLiveMount;
-use agentrun_mounts::{Declaration, LiveFsCapture};
+use agentrun_mounts::{CaptureKind, Declaration, LiveFsCapture, Unattended};
 
 /// An admission the network plane serves: one lifetime of one run's permission to use the
 /// network, named by its mark within its epoch.
@@ -439,8 +439,8 @@ pub struct LiveMounts {
     /// The `live_fs` capture policy; none takes the plane's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_fs: Option<LiveFsCapture>,
-    /// How long the guest's hold before each pause may take (`live_fs.hold_budget_ms`); none
-    /// takes the node's reclaim step budget.
+    /// How long the workload's hold before each pause may take (`live_fs.hold_budget_ms`); none
+    /// takes the node's budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_budget_ms: Option<u32>,
 }
@@ -508,7 +508,15 @@ pub enum MountRefusal {
     },
     /// The node can never serve them: another node may.
     Infeasible {
+        /// The provider that this node does not serve for anyone; none where the request alone
+        /// asks for what the node has not.
+        provider: Option<String>,
         /// What was refused.
+        reason: String,
+    },
+    /// The sandbox's lifecycle asks a capture its mounts' policy never allows: no node takes it.
+    NotCapturable {
+        /// The reason, and what it names.
         reason: String,
     },
     /// The declaration is not one a node could serve.
@@ -526,7 +534,9 @@ impl std::fmt::Display for MountRefusal {
             MountRefusal::NoRoom { provider, reason } => {
                 write!(f, "provider {provider} has no room: {reason}")
             }
-            MountRefusal::Infeasible { reason } | MountRefusal::Invalid { reason } => {
+            MountRefusal::Infeasible { reason, .. }
+            | MountRefusal::NotCapturable { reason }
+            | MountRefusal::Invalid { reason } => {
                 write!(f, "{reason}")
             }
             MountRefusal::Failed(error) => write!(f, "the mount plane failed: {error}"),
@@ -534,15 +544,32 @@ impl std::fmt::Display for MountRefusal {
     }
 }
 
-/// The mount plane as the lifecycle drives it: whether a sandbox can be captured, the detach of
-/// its filesystem mounts around a capture, and their release.
+/// What a capture leaves out of a guest's mounts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cut {
+    /// A pause: the live mounts under `detach_on_pause`, and the scratch disks where it drops
+    /// them.
+    Pause {
+        /// Whether the checkpoint drops the scratch disks.
+        drops_scratch: bool,
+    },
+    /// A snapshot, which another sandbox may start from: every live mount, whose server is this
+    /// sandbox's, and every scratch disk.
+    Source,
+}
+
+/// The mount plane as the lifecycle drives it: whether a sandbox can be captured, what
+/// its guest unmounts for that, and the servers of its live mounts.
 pub trait MountPlane: Send + Sync {
-    /// Refuses a capture of a sandbox whose mounts cannot be captured.
-    fn capturable(&self, sandbox: SandboxId) -> Result<(), String>;
-    /// Detaches the sandbox's filesystem mounts before a capture.
-    fn detach(&self, sandbox: SandboxId) -> Result<(), BoxError>;
-    /// Attaches them again after a capture the guest runs on from.
-    fn reattach(&self, sandbox: SandboxId) -> Result<(), BoxError>;
+    /// Refuses a capture of `sandbox` that its mounts' policy forbids, with the reason.
+    fn capturable(&self, sandbox: SandboxId, capture: CaptureKind) -> Result<(), String>;
+
+    /// Refuses a lifecycle of `sandbox` that asks a capture its mounts' policy forbids.
+    fn check_unattended(&self, sandbox: SandboxId, unattended: Unattended) -> Result<(), String> {
+        unattended
+            .kinds()
+            .try_for_each(|capture| self.capturable(sandbox, capture))
+    }
     /// Releases the sandbox's mount sessions after its run ended.
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError>;
 
@@ -551,6 +578,27 @@ pub trait MountPlane: Send + Sync {
     /// still finds room.
     fn release_servers(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
         Ok(())
+    }
+
+    /// Has the servers of the live mounts that `sandbox` may write send their stores everything
+    /// they hold, by `deadline`, and serve on; answers the changes the stores still lack.
+    fn flush_servers(
+        &self,
+        _sandbox: SandboxId,
+        _deadline: std::time::Instant,
+    ) -> Result<u64, BoxError> {
+        Ok(0)
+    }
+
+    /// The changes of a paused `sandbox` that the stores of its live mounts still lack at
+    /// `deadline`: its servers were released, and one that could not send everything is tried
+    /// again.
+    fn stores_lack(
+        &self,
+        _sandbox: SandboxId,
+        _deadline: std::time::Instant,
+    ) -> Result<u64, BoxError> {
+        Ok(0)
     }
 
     /// Starts again the node's daemon of each filesystem of the sandbox whose daemon ended
@@ -570,6 +618,7 @@ pub trait MountPlane: Send + Sync {
             Ok(())
         } else {
             Err(MountRefusal::Infeasible {
+                provider: None,
                 reason: "this node runs no mount plane".to_owned(),
             })
         }
@@ -580,17 +629,19 @@ pub trait MountPlane: Send + Sync {
 
     /// Admits a start's or a take's mounts before anything is written, as what `start` may
     /// carry: each provider is registered and has room, which the sandbox holds until its
-    /// release.
+    /// release, and its policy allows the captures its lifecycle asks (`unattended`).
     fn admit_live(
         &self,
         _sandbox: SandboxId,
         _start: agentrun_mounts::StartKind,
         mounts: &LiveMounts,
+        _unattended: Unattended,
     ) -> Result<(), MountRefusal> {
         if mounts.is_empty() {
             Ok(())
         } else {
             Err(MountRefusal::Infeasible {
+                provider: None,
                 reason: "this node runs no mount plane".to_owned(),
             })
         }
@@ -609,10 +660,17 @@ pub trait MountPlane: Send + Sync {
     }
 
     /// What a capture has the guest unmount before it, while the network still reaches the
-    /// live mounts' servers: each live mount under `detach_on_pause`, and, where the capture
-    /// drops them, each scratch disk.
-    fn capture_unmounts(&self, _sandbox: SandboxId, _drops_scratch: bool) -> CaptureUnmounts {
+    /// live mounts' servers.
+    fn capture_unmounts(&self, _sandbox: SandboxId, _cut: Cut) -> CaptureUnmounts {
         CaptureUnmounts::default()
+    }
+
+    /// The guest paths of the live mounts that a capture of `sandbox` keeps mounted and that its
+    /// guest may write, in name order: what the guest stored there is written back before the
+    /// capture, for another server answers after the restore. None on a backend whose guests
+    /// mount nothing.
+    fn kept_writable(&self, _sandbox: SandboxId) -> Vec<String> {
+        Vec::new()
     }
 
     /// Holds the guest's mounts of the scratch disks a capture's unmount parked, for the guest
@@ -687,15 +745,7 @@ pub trait MountPlane: Send + Sync {
 pub struct NoMounts;
 
 impl MountPlane for NoMounts {
-    fn capturable(&self, _sandbox: SandboxId) -> Result<(), String> {
-        Ok(())
-    }
-
-    fn detach(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
-        Ok(())
-    }
-
-    fn reattach(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+    fn capturable(&self, _sandbox: SandboxId, _capture: CaptureKind) -> Result<(), String> {
         Ok(())
     }
 

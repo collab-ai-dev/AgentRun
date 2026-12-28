@@ -666,6 +666,7 @@ dependencies = [
  "axum",
  "bytes",
  "flate2",
+ "futures-util",
  "hex",
  "http",
  "http-body-util",
@@ -815,6 +816,7 @@ name = "agentrun-egress"
 version = "0.1.0"
 dependencies = [
  "agentrun-error",
+ "agentrun-guest-wire",
  "agentrun-identity",
  "agentrun-image-builder",
  "agentrun-kept-threads",
@@ -1129,8 +1131,12 @@ name = "agentrun-mount-server"
 version = "0.1.0"
 dependencies = [
  "agentrun-error",
+ "agentrun-guest-wire",
  "agentrun-origin",
+ "ahash",
  "bytes",
+ "futures-util",
+ "jiff",
  "parking_lot",
  "proptest",
  "rustix",

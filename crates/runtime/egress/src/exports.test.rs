@@ -6,6 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
 use super::*;
 use crate::export::{Handle, Tree};
+use crate::metrics::Procedure;
 use crate::rpc::XdrOut;
 use crate::rpc::tests::call;
 use crate::support::sample_toolkit;
@@ -221,18 +222,34 @@ async fn guests_that_take_no_reply_hold_up_their_own_reads_alone() {
     assert_eq!(service.reads.available_permits(), READS_PER_PROCESS);
 }
 
+#[test]
+fn a_call_is_timed_by_what_it_asks() {
+    let service = service();
+    let read = || METRICS.export_call_seconds.count_of(Procedure::Read);
+    let before = read();
+    // The largest call, less its marker.
+    assert!(
+        service
+            .answer(&key(), &reads(&service, 1..2)[4..])
+            .is_some()
+    );
+    assert!(read() > before);
+}
+
+/// The handle of `name` in the directory `from`.
+fn look_up(service: &ExportService, from: &Handle, name: &[u8]) -> Handle {
+    let mut arguments = XdrOut::default();
+    arguments.opaque(&from.encode()).opaque(name);
+    let record = call(1, 100_003, 3, 3, &arguments.into_bytes());
+    let reply = service.answer(&key(), &record).unwrap();
+    // The marker, the header, the status and the handle's length are before it.
+    Handle::decode(&reply[36..36 + 29]).unwrap()
+}
+
 /// Calls on the export port that ask for the start of the toolkit's large file.
 fn reads(service: &ExportService, calls: std::ops::Range<u32>) -> Vec<u8> {
-    let look_up = |from: &Handle, name: &[u8]| {
-        let mut arguments = XdrOut::default();
-        arguments.opaque(&from.encode()).opaque(name);
-        let record = call(1, 100_003, 3, 3, &arguments.into_bytes());
-        let reply = service.answer(&key(), &record).unwrap();
-        // The marker, the header, the status and the handle's length are before it.
-        Handle::decode(&reply[36..36 + 29]).unwrap()
-    };
-    let mount = look_up(&Handle::Root(Tree::Mounts), b"0");
-    let file = look_up(&look_up(&mount, b"data"), b"big.bin");
+    let mount = look_up(service, &Handle::Root(Tree::Mounts), b"0");
+    let file = look_up(service, &look_up(service, &mount, b"data"), b"big.bin");
     let mut arguments = XdrOut::default();
     arguments.opaque(&file.encode()).u64(0).u32(1 << 20);
     let arguments = arguments.into_bytes();
@@ -310,6 +327,65 @@ impl crate::erofs::ImageBytes for Held {
         drop(self.go.lock());
         self.image.read_exact_at(offset, buf)
     }
+}
+
+/// An image of which the host's memory holds nothing.
+struct Cold(Vec<u8>);
+
+impl crate::erofs::ImageBytes for Cold {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.0.read_exact_at(offset, buf)
+    }
+}
+
+#[test]
+fn a_call_is_answered_at_once_where_its_answer_is_short_and_in_memory() {
+    let at_once = |service: &ExportService, record: &[u8]| {
+        let reply = service.answer_held(&key(), record, Instant::now());
+        // What is answered at once is what the other thread answers.
+        assert!(reply.is_none() || reply == service.answer(&key(), record));
+        reply.is_some()
+    };
+    let warm = service();
+    let read = |count: u32| {
+        let mut record = reads(&warm, 1..2)[4..].to_vec();
+        let end = record.len();
+        record[end - 4..].copy_from_slice(&count.to_be_bytes());
+        record
+    };
+    let small = read(4_096);
+    assert!(at_once(&warm, &small));
+    // What takes long is not for the thread of the flows.
+    let mount = look_up(&warm, &Handle::Root(Tree::Mounts), b"0");
+    let mut listing = XdrOut::default();
+    listing.opaque(&mount.encode()).u64(0).u64(0);
+    listing.u32(4_096).u32(4_096);
+    let listing = call(1, 100_003, 3, 17, &listing.into_bytes());
+    assert!(!at_once(&warm, &listing));
+    // The first read of an image opens it, which may wait for the disk.
+    let fresh = service();
+    assert!(!at_once(&fresh, &small));
+    assert!(fresh.answer(&key(), &small).is_some());
+    assert!(at_once(&fresh, &small));
+
+    let image = sample_toolkit();
+    let digest: [u8; 32] = sha2::Sha256::digest(&image).into();
+    let cold = ExportService::new();
+    cold.write().add_image_bytes(digest, Box::new(Cold(image)));
+    let entry = wire::ExportEntry {
+        index: 0,
+        tree: wire::ExportTree::Mounts as i32,
+        name: "0".into(),
+        digest: digest.to_vec(),
+        toolkit: "tk".into(),
+    };
+    cold.write().set_table(&key(), &[entry]).unwrap();
+    assert!(cold.answer(&key(), &small).is_some());
+    assert!(!at_once(&cold, &small));
 }
 
 #[test]

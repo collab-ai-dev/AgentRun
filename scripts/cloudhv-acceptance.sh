@@ -293,6 +293,9 @@ acc_toml_set "${node_toml}" vmm.cloud_hv kernel "\"$(readlink -f "${kernel}")\""
 acc_toml_set "${node_toml}" vmm.cloud_hv boot_args "\"${boot_args}\""
 acc_toml_set "${node_toml}" vmm tools_drive "\"$(readlink -f "${tools}")\""
 acc_toml_set "${node_toml}" snapshot mode '"full"'
+# The sockets that the external vhost-user-fs steps name: a node mounts no other path of its host.
+acc_toml_set "${node_toml}" mounts host_paths \
+  "[\"${mount_dir}/fs/backend.sock\", \"${mount_dir}/fs/absent.sock\", \"${mount_dir}/fs/silent.sock\"]"
 acc_unported "set the best-effort disk ceiling of ${be_disk_mib_per_sec} MiB/s per vCPU, ${be_burst_secs} s burst" \
   "${no_disk_ceiling}"
 # No stock: claim 6 means something only when no VMM waits ready.

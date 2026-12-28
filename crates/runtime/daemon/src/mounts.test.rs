@@ -11,7 +11,8 @@ use agentrun_node_config::{MountProvider, NodeConfiguration, ProviderKind};
 use agentrun_vmm_ir::{Backend, CapabilityMatrix};
 
 use super::{
-    LiveProviders, MountInputs, NoLiveProviders, NodeMounts, SCRATCH_DELTAS_DIR, exporter_dir,
+    LOOK_EVERY, LiveProviders, MountInputs, NoLiveProviders, NodeMounts, Pace, SCRATCH_DELTAS_DIR,
+    STEADY, exporter_dir,
 };
 
 /// A provider that serves nothing: the composition only registers it.
@@ -57,6 +58,37 @@ impl LiveProviders for Every {
     }
 }
 
+/// A mount server that ends once is started at once; one that ends as soon as it serves, or
+/// whose store is away, is tried at growing distances.
+#[test]
+fn a_mount_server_in_trouble_is_started_at_growing_distances() {
+    use std::time::{Duration, Instant};
+    let secs = Duration::from_secs;
+    let mut pace = Pace::default();
+    let mut now = Instant::now();
+    assert_eq!(pace.look(), LOOK_EVERY);
+    let mut waits = Vec::new();
+    for _ in 0..6 {
+        waits.push(pace.ended(now).as_secs());
+        pace.looked(0, now);
+        now += secs(5);
+    }
+    assert_eq!(waits, [0, 1, 2, 4, 8, 15]);
+    // It serves for a while: the next end is a first one again.
+    now += STEADY;
+    pace.looked(0, now);
+    assert_eq!((pace.look(), pace.ended(now)), (LOOK_EVERY, secs(0)));
+    now += STEADY;
+    let mut looks = Vec::new();
+    for _ in 0..6 {
+        pace.looked(1, now);
+        looks.push(pace.look().as_secs());
+    }
+    assert_eq!(looks, [1, 2, 4, 8, 15, 15]);
+    pace.looked(0, now);
+    assert_eq!(pace.look(), LOOK_EVERY);
+}
+
 fn configuration(root: &std::path::Path) -> NodeConfiguration {
     let mut configuration = NodeConfiguration::default();
     configuration.node.system_dir = root.join("system");
@@ -72,6 +104,8 @@ fn configuration(root: &std::path::Path) -> NodeConfiguration {
             region: None,
             product: None,
             cache_max_bytes: None,
+            file_mode: None,
+            keep_attributes: None,
         },
     );
     configuration
@@ -285,8 +319,7 @@ fn a_live_mount_is_served_by_the_mount_server_and_its_writes_reach_the_store_at_
             live_fs: Some(LiveFsCapture::DetachOnPause),
             os: GuestOs::Linux,
             networked: true,
-            on_expiry_pause: false,
-            replication: false,
+            unattended: agentrun_mounts::Unattended::default(),
         })
         .unwrap();
     plane.prepare(sandbox, &admitted.set).unwrap();
@@ -329,9 +362,9 @@ fn a_live_mount_is_served_by_the_mount_server_and_its_writes_reach_the_store_at_
         std::time::Duration::from_millis(300)
     ));
     // The resume acquires it again: a fresh server of the same volume.
-    plane
-        .resume_live(sandbox, &[declaration], OperationId::new_create())
-        .unwrap();
+    let again = agentrun_mounts::declaration::MountSet::new(vec![declaration]).unwrap();
+    plane.prepare(sandbox, &again).unwrap();
+    plane.acquire(sandbox, OperationId::new_create()).unwrap();
     let armed = plane
         .arm(
             sandbox,

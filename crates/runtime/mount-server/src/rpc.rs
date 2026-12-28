@@ -14,6 +14,10 @@ pub const MAX_MACHINE_NAME: usize = 255;
 pub const MAX_GROUPS: usize = 16;
 
 const LAST_FRAGMENT: u32 = 0x8000_0000;
+/// The marker and the header before the body of an accepted reply.
+pub const REPLY_HEAD_BYTES: usize = 28;
+/// The room a connection keeps while its client asks nothing: a small call fits in it.
+const SMALL_READ_BYTES: usize = 512;
 /// The `AUTH_NONE` flavor.
 pub const AUTH_NONE: u32 = 0;
 /// The `AUTH_SYS` flavor.
@@ -99,6 +103,14 @@ impl XdrOut {
         }
     }
 
+    /// An encoder of an accepted reply's body, behind the place of its header: [`answered`]
+    /// writes that one, and the body is sent from where it was encoded.
+    pub fn answer() -> Self {
+        let mut bytes = Vec::with_capacity(256);
+        bytes.resize(REPLY_HEAD_BYTES, 0);
+        XdrOut { bytes }
+    }
+
     /// A u32.
     pub fn u32(&mut self, value: u32) -> &mut Self {
         self.bytes.extend_from_slice(&value.to_be_bytes());
@@ -128,6 +140,21 @@ impl XdrOut {
     pub fn opaque(&mut self, data: &[u8]) -> &mut Self {
         self.u32(u32::try_from(data.len()).unwrap_or(u32::MAX));
         self.fixed(data)
+    }
+
+    /// Opaque data of `length` bytes that `fill` writes in their place, padded to four.
+    pub fn opaque_with<E>(
+        &mut self,
+        length: u32,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let data = length as usize;
+        let padded = data.next_multiple_of(4);
+        self.bytes.reserve(4 + padded);
+        self.u32(length);
+        let at = self.bytes.len();
+        self.bytes.resize(at + padded, 0);
+        fill(&mut self.bytes[at..at + data])
     }
 
     /// The encoded bytes.
@@ -166,6 +193,20 @@ impl RecordReader {
             self.start = 0;
         }
         self.buffer.extend_from_slice(bytes);
+    }
+
+    /// Where a read of the socket puts what it received, behind what is held.
+    pub fn room(&mut self) -> &mut Vec<u8> {
+        self.compact();
+        if self.buffer.is_empty() {
+            if self.buffer.capacity() > SMALL_READ_BYTES {
+                self.buffer = Vec::new();
+            }
+            self.buffer.reserve_exact(SMALL_READ_BYTES);
+        } else {
+            self.buffer.reserve(MAX_CALL_BYTES);
+        }
+        &mut self.buffer
     }
 
     /// The next whole record, if the bytes hold one.
@@ -292,22 +333,23 @@ pub enum Accept {
     GarbageArguments = 4,
 }
 
-/// An accepted reply of `xid`, its body following the status, record-marked in one buffer.
-pub fn accepted(xid: u32, accept: Accept, body: &[u8]) -> Vec<u8> {
-    let mut out = XdrOut::with_capacity(28 + body.len());
-    out.u32(0); // the marker, written below
-    out.u32(xid)
-        .u32(1)
-        .u32(0)
-        .u32(AUTH_NONE)
-        .u32(0)
-        .u32(accept as u32);
+/// The accepted reply of `xid` whose body `out` holds, which [`XdrOut::answer`] made.
+pub fn answered(xid: u32, accept: Accept, out: XdrOut) -> Vec<u8> {
+    let mut bytes = out.into_bytes();
+    let header = [xid, 1, 0, AUTH_NONE, 0, accept as u32];
+    for (word, at) in header.iter().zip(bytes[4..REPLY_HEAD_BYTES].chunks_mut(4)) {
+        at.copy_from_slice(&word.to_be_bytes());
+    }
+    mark(bytes)
+}
+
+/// The accepted reply of a call `xid` that no procedure answered.
+pub fn unanswered(xid: u32, accept: Accept) -> Vec<u8> {
+    let mut out = XdrOut::answer();
     if accept == Accept::ProgramMismatch {
         out.u32(3).u32(3);
     }
-    let mut bytes = out.into_bytes();
-    bytes.extend_from_slice(body);
-    mark(bytes)
+    answered(xid, accept, out)
 }
 
 /// A denied reply: an RPC version mismatch or a bad credential.

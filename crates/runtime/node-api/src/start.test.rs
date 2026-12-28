@@ -907,10 +907,11 @@ fn a_record_s_live_mounts_are_read_back_as_they_were_bound() {
     ]))
     .unwrap();
     for capture in ["no_capture", "detach_on_pause", "remount_on_resume"] {
-        let live_fs: internal::NodeLiveFs = serde_json::from_value(
-            json!({"delivery": "nfs", "capture": capture, "hold_budget_ms": 5_000}),
-        )
-        .unwrap();
+        let mut live_fs: internal::NodeLiveFs =
+            serde_json::from_value(json!({"delivery": "nfs", "capture": capture})).unwrap();
+        if live_fs.capture == internal::NodeLiveFsCapture::RemountOnResume {
+            live_fs.hold_budget_ms = Some(5_000);
+        }
         let bound = live_mounts(Some(&declared), Some(&live_fs)).unwrap();
         let (mounts, policy) = kept_mounts(&bound).unwrap();
         assert_eq!(live_mounts(Some(&mounts), Some(&policy)).unwrap(), bound);
@@ -1007,8 +1008,10 @@ fn a_live_filesystem_s_hold_budget_is_kept_within_its_bound() {
         None,
         "an absent budget is the node's"
     );
-    for refused in [0, 600_001] {
-        let error = super::live_mounts(None, Some(&live_fs(Some(refused)))).unwrap_err();
+    let mut detached = live_fs(Some(5_000));
+    detached.capture = internal::NodeLiveFsCapture::DetachOnPause;
+    for refused in [live_fs(Some(0)), live_fs(Some(600_001)), detached] {
+        let error = super::live_mounts(None, Some(&refused)).unwrap_err();
         assert!(error.to_string().contains("hold_budget_ms"), "{error}");
     }
 }

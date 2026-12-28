@@ -41,6 +41,8 @@ pub enum AcquireDisposition {
     Applied(Endpoint),
     /// Nothing exists: the identity is free.
     NotApplied,
+    /// The acquire goes on without its caller: a release waits for it and ends what it made.
+    Underway,
     /// The provider cannot say: the session stays quarantined and refuses its mounts.
     Unknown,
 }
@@ -82,8 +84,26 @@ pub trait Provider: Send + Sync + fmt::Debug {
     /// Whether a ready session's endpoint still serves.
     fn probe(&self, session: &SessionRecord) -> std::result::Result<Health, BoxError>;
 
-    /// Makes a stale or missing endpoint again, where no live device stands on it.
+    /// Makes a stale or missing endpoint again, where no live device stands on it. A live
+    /// mount's server is started again under its guests too: each file handle they hold names
+    /// what it named, and what they wrote is there.
     fn reacquire(&self, request: &AcquireRequest<'_>) -> std::result::Result<Endpoint, BoxError>;
+
+    /// Has the session's server send its store everything it holds, by `deadline`, and serve on;
+    /// answers the changes the store still lacks. A provider that keeps nothing back lacks none.
+    fn flush(
+        &self,
+        _session: &SessionRecord,
+        _deadline: Instant,
+    ) -> std::result::Result<u64, BoxError> {
+        Ok(0)
+    }
+
+    /// Whether the provider's server just failed to run on this node, whatever a session asks:
+    /// the node then offers it to no start.
+    fn is_away(&self) -> bool {
+        false
+    }
 
     /// Releases the session, which no attachment holds and no session stands on, by `deadline`.
     /// It ends what the session's own operation started and nothing of a later one: a call its

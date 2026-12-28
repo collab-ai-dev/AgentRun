@@ -116,8 +116,7 @@ fn admission<'a>(request: &'a [Declaration]) -> AdmissionRequest<'a> {
         live_fs: None,
         os: GuestOs::Linux,
         networked: false,
-        on_expiry_pause: false,
-        replication: false,
+        unattended: agentrun_mounts::Unattended::default(),
     }
 }
 

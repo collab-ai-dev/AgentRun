@@ -154,12 +154,13 @@ pub trait PublishTools: Send + Sync {
     }
 
     /// Encodes the cut `plan` names: the layer's tar stream at `out` and the direct subtrees'
-    /// stream at `direct_out`, both new files.
+    /// stream at `direct_out`, both new files, before `deadline`.
     fn encode_layer(
         &self,
         plan: &LayerPlan,
         out: &Path,
         direct_out: &Path,
+        deadline: Instant,
     ) -> std::result::Result<LayerReport, BoxError>;
 
     /// Builds a writable disk of `size` bytes at `out` (a new file) from the direct stream at
@@ -451,7 +452,7 @@ impl<D: Driver + 'static> Engine<D> {
         let layer = work.join("layer.tar");
         let direct = work.join("direct.tar");
         let report = tools
-            .encode_layer(&cut.plan, &layer, &direct)
+            .encode_layer(&cut.plan, &layer, &direct, order.deadline)
             .map_err(tooling("encode the sandbox's change"))?;
         tracing::info!(
             %sandbox,

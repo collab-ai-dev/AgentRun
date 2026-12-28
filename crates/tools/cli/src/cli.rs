@@ -78,6 +78,10 @@ pub enum Command {
     /// Snapshots the tenant may read.
     #[command(subcommand)]
     Snapshot(SnapshotCommand),
+    /// Toolkits: build an image of tools from a directory, a file or an archive, read, list,
+    /// push to the nodes ahead of starts, delete.
+    #[command(subcommand)]
+    Toolkit(ToolkitCommand),
     /// Operations: read one, or wait for its end.
     #[command(subcommand)]
     Operation(OperationCommand),
@@ -725,6 +729,32 @@ pub enum SnapshotCommand {
     Get { artifact_id: String },
     /// Deletes a snapshot.
     Delete { artifact_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ToolkitCommand {
+    /// Starts a toolkit's build and prints the toolkit and the build's operation.
+    Create {
+        /// The request, a JSON file: the source with its key where it needs one, the format and
+        /// the options. A key has no option of its own, so that no process list shows it.
+        file: PathBuf,
+        /// Waits for the build's end.
+        #[arg(long)]
+        wait: bool,
+        /// The longest wait, in seconds.
+        #[arg(long, default_value_t = 900)]
+        wait_secs: u64,
+    },
+    /// Lists the tenant's toolkits.
+    List(ListArgs),
+    /// Reads a toolkit.
+    Get { toolkit_id: String },
+    /// Has the nodes hold the toolkit's image ahead of starts.
+    Push { toolkit_id: String },
+    /// Lets the nodes fetch it at the first start that mounts it.
+    Unpush { toolkit_id: String },
+    /// Deletes a toolkit: no new sandbox may mount it.
+    Delete { toolkit_id: String },
 }
 
 #[derive(Debug, Subcommand)]

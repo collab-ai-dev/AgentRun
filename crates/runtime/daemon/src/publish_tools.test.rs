@@ -49,6 +49,7 @@ fn a_child_that_fails_fails_the_encode_and_a_node_with_no_remote_stores_nothing(
             &plan(),
             &dir.path().join("layer.tar"),
             &dir.path().join("direct.tar"),
+            std::time::Instant::now() + Duration::from_secs(30),
         )
         .unwrap_err();
     assert!(error.to_string().contains("failed"), "{error}");

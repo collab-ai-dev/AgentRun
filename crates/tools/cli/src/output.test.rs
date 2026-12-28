@@ -278,6 +278,46 @@ fn an_operation_prints_its_state_and_result() {
 }
 
 #[test]
+fn toolkits_with_and_without_the_build_that_was_started() {
+    let toolkit = Toolkit {
+        toolkit_id: "ar1a-tools".to_string(),
+        state: models::ToolkitState::Failed,
+        error: Some("the source answered 404".to_string()),
+        ..Toolkit::default()
+    };
+    let one = |operation| Output::Toolkit {
+        toolkit: Box::new(toolkit.clone()),
+        operation,
+    };
+    let text = one(None).render(Format::Text);
+    assert!(text.contains("size_bytes     -\n"), "{text}");
+    assert!(!text.contains("operation"), "{text}");
+    assert!(text.contains("the source answered 404\n"), "{text}");
+    assert_eq!(one(None).json()["toolkit_id"], "ar1a-tools");
+    let build = Operation {
+        state: OperationState::Failed,
+        error: Some(models::ErrorBody {
+            message: "the archive has no end".to_string(),
+            ..models::ErrorBody::default()
+        }),
+        ..operation()
+    };
+    let started = one(Some(Box::new(build)));
+    let text = started.render(Format::Text);
+    assert!(text.contains("the archive has no end\n"), "{text}");
+    assert_eq!(text.matches("error  ").count(), 1, "{text}");
+    assert_eq!(started.json()["operation"]["state"], "failed");
+    assert_eq!(started.json()["toolkit"]["state"], "failed");
+    let list = Output::Toolkits {
+        toolkits: vec![toolkit.clone()],
+        next_cursor: Some("c2".to_string()),
+    };
+    let text = list.render(Format::Text);
+    assert!(text.contains("ar1a-tools  failed  -"), "{text}");
+    assert!(text.ends_with("next cursor: c2\n"), "{text}");
+}
+
+#[test]
 fn snapshots_and_policies() {
     let snapshot = Snapshot {
         artifact_id: "artifact-1".to_string(),

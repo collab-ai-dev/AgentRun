@@ -38,6 +38,7 @@ mod metrics;
 pub mod plane;
 pub mod provider;
 pub mod reconcile;
+pub mod revive;
 pub mod scratch;
 pub mod session;
 pub mod slots;
@@ -48,7 +49,8 @@ mod test_support;
 
 pub use attachment::{AttachmentPhase, AttachmentRecord, Binding};
 pub use capture::{
-    CaptureKind, LiveFsCapture, LiveMountFacts, NotCapturable, NotCapturableReason, Verdict,
+    CaptureKind, LiveFsCapture, LiveMountFacts, NotCapturable, NotCapturableReason, Unattended,
+    Verdict,
 };
 pub use declaration::{
     CacheLookups, Declaration, DeclarationFields, LiveCache, MountName, MountSet, Source,

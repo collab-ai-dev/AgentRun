@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use agentrun_error::Disposition;
 use agentrun_identity::{ArtifactId, ArtifactPurpose, OperationId, SandboxId};
+use agentrun_mounts::CaptureKind;
 use agentrun_node_store::{NodeState, OperationDraft, OperationPhase, SandboxEntry, WriterUse};
 use agentrun_vmm_driver::{CaptureRequest, Driver};
 
@@ -22,6 +23,7 @@ use crate::entry::pause::{before_checkpoint, capture_failed, hook_bound, source_
 use crate::entry::{Command, SnapshotOutcome, SnapshotRequest, check_accepts, check_run, live_row};
 use crate::error::{EngineError, NotCapturableSnafu, Result};
 use crate::kp;
+use crate::subsystems::Cut;
 
 /// A snapshot to run: what its journal entry keeps.
 #[derive(Clone, Debug)]
@@ -72,6 +74,24 @@ impl<D: Driver + 'static> Engine<D> {
         sandbox: SandboxId,
         request: SnapshotRequest,
     ) -> Result<SnapshotOutcome> {
+        self.trimmed_snapshot(sandbox, request, CaptureKind::Snapshot)
+    }
+
+    /// The source of a fork: a snapshot, refused where the live mounts forbid a fork.
+    pub fn fork_source(
+        &self,
+        sandbox: SandboxId,
+        request: SnapshotRequest,
+    ) -> Result<SnapshotOutcome> {
+        self.trimmed_snapshot(sandbox, request, CaptureKind::Fork)
+    }
+
+    fn trimmed_snapshot(
+        &self,
+        sandbox: SandboxId,
+        request: SnapshotRequest,
+        capture: CaptureKind,
+    ) -> Result<SnapshotOutcome> {
         self.core.check_alive()?;
         // The guest trims its disks before the lock: the capture holds none of what it deleted.
         crate::entry::capture::trim_before_capture(
@@ -79,7 +99,7 @@ impl<D: Driver + 'static> Engine<D> {
             sandbox,
             request.mutation.operation_id,
         );
-        self.snapshot_as(sandbox, request, None, true)
+        self.snapshot_as(sandbox, request, None, true, capture)
     }
 
     /// An online capture sealed as `artifact`, running no hook of the guest: a published
@@ -90,17 +110,20 @@ impl<D: Driver + 'static> Engine<D> {
         request: SnapshotRequest,
         artifact: ArtifactId,
     ) -> Result<SnapshotOutcome> {
-        self.snapshot_as(sandbox, request, Some(artifact), false)
+        let capture = CaptureKind::TemplatePublication;
+        self.snapshot_as(sandbox, request, Some(artifact), false, capture)
     }
 
     /// An online capture named `artifact` where one is given (a replica round's recovery
-    /// checkpoint), running the guest's hooks only where `hooks` says.
+    /// checkpoint), running the guest's hooks only where `hooks` says. The live mounts' policy
+    /// allows or refuses it as a `capture`.
     pub(crate) fn snapshot_as(
         &self,
         sandbox: SandboxId,
         request: SnapshotRequest,
         artifact: Option<ArtifactId>,
         hooks: bool,
+        capture: CaptureKind,
     ) -> Result<SnapshotOutcome> {
         let core = &self.core;
         core.check_alive()?;
@@ -125,7 +148,7 @@ impl<D: Driver + 'static> Engine<D> {
         check_accepts(&entry, Command::Snapshot)?;
         check_run(&entry, mutation.run)?;
         core.admit_capture_disk("a snapshot", sandbox, entry.record.execution_generation)?;
-        if let Err(reason) = core.mounts.capturable(sandbox) {
+        if let Err(reason) = core.mounts.capturable(sandbox, capture) {
             return NotCapturableSnafu { sandbox, reason }.fail();
         }
         let Some((backend, generation)) = core.live.filed(&sandbox) else {
@@ -215,7 +238,7 @@ pub(crate) fn run_snapshot<D: Driver + 'static>(
     let target = core.target(snapshotting, live.backend_id, live.generation);
     let unmounted = match &target {
         Some(target) => {
-            crate::entry::capture_mounts::unmount(core, target, &live.vm, &operation, true)
+            crate::entry::capture_mounts::unmount(core, target, &live.vm, &operation, Cut::Source)
         }
         None => Ok(()),
     };

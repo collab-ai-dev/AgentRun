@@ -80,12 +80,16 @@ async fn a_source_that_cannot_be_read_is_refused_before_anything_is_recorded() {
     }
     let bucket = "s3://kits/kit.tar";
     let web = format!("https://{HOST}/kits/?sig=QUERY");
+    let server = format!("https://{HOST}");
     for (n, (url, endpoint, format)) in [
         ("https://other.example.com/kit.tar?sig=QUERY", None, "tar"),
         (bucket, Some("https://other.example.com"), "tar"),
         // Only an object store lists what a directory holds.
         (web.as_str(), None, "directory"),
         (bucket, None, "tar"),
+        // One object has a key, and a key's `%` starts an escape.
+        ("s3://kits/", Some(server.as_str()), "tar"),
+        ("s3://kits/100%.tar", Some(server.as_str()), "tar"),
     ]
     .into_iter()
     .enumerate()
@@ -105,8 +109,57 @@ async fn a_source_that_cannot_be_read_is_refused_before_anything_is_recorded() {
             assert!(!said.contains(secret), "{said}");
         }
     }
+    // Only an archive is unpacked, or not.
+    let mut body = kit("kit");
+    body["format"] = json!("file");
+    body["extract"] = json!(false);
+    let refused = build(&cell, TENANT_TOKEN, body, "extract").await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
     let written: Vec<_> = calls.take().into_iter().collect();
     assert!(!written.iter().any(|c| !c.contains(" GET ")), "{written:?}");
+}
+
+/// A build goes to the node whose turn its operation is, a repeated one where the first went, and
+/// a cell in which no node builds toolkits refuses it before anything is recorded.
+#[tokio::test]
+async fn a_build_goes_to_the_node_whose_turn_it_is() {
+    let cell = cell().await;
+    for n in 0..4 {
+        let name = format!("tk-{n}");
+        let first = build(&cell, TENANT_TOKEN, kit(&name), &name).await;
+        assert_eq!(first.status, StatusCode::ACCEPTED, "{}", first.body);
+        // It asks once more, with the same key.
+        ready(&cell, n).await;
+    }
+    let mut works = Vec::new();
+    for node in &cell.nodes {
+        for sent in node.toolkit_builds.lock().iter() {
+            let turn = |name: &str| agentrun_domain::turn_of(sent.operation_id.as_bytes(), name);
+            let next = cell.nodes.iter().map(|other| turn(&other.node_id)).max();
+            assert_eq!(Some(turn(&node.node_id)), next, "{}", node.node_id);
+            works.push(sent.operation_id.to_string());
+        }
+    }
+    works.sort();
+    works.dedup();
+    assert_eq!(works.len(), 4);
+
+    for node in &cell.nodes {
+        let mut body = node.registration();
+        body["capabilities"] = json!(["backend.simulated", "guest.linux"]);
+        let path = "/internal/v1/nodes/register";
+        let token = Some(&*node.identity_token);
+        let made = cell.call(Method::POST, path, token, Some(body)).await;
+        assert_eq!(made.status, StatusCode::OK, "{}", made.body);
+    }
+    cell.server.refresh_nodes().await.unwrap();
+    let refused = build(&cell, TENANT_TOKEN, kit("none"), "none").await;
+    assert_eq!(
+        refused.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        refused.body
+    );
 }
 
 #[tokio::test]

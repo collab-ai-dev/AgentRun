@@ -6,12 +6,13 @@
 use std::collections::BTreeMap;
 
 use agentrun_identity::SandboxId;
+use agentrun_mounts::Unattended;
 use agentrun_node_store::{ExpiryAction, LifecycleRecord, WriterUse};
 use agentrun_vmm_driver::Driver;
 
 use crate::engine::{Access, Engine, OperationRequest, applied, begin, replay};
 use crate::entry::{Command, Mutation, SandboxView, check_accepts, check_run, live_row};
-use crate::error::{EngineError, Result};
+use crate::error::{EngineError, NotCapturableSnafu, Result};
 
 /// The most labels a sandbox carries.
 const MAX_LABELS: usize = 128;
@@ -101,7 +102,16 @@ impl<D: Driver + 'static> Engine<D> {
             patched.record.labels = labels;
         }
         if let Some(lifecycle) = request.lifecycle {
-            patched.record.lifecycle = lifecycle.over(&entry.record.lifecycle)?;
+            let lifecycle = lifecycle.over(&entry.record.lifecycle)?;
+            let unattended = Unattended {
+                expiry_pause: lifecycle.on_expiry == ExpiryAction::Pause,
+                idle_pause: lifecycle.idle_timeout_secs.is_some_and(|secs| secs > 0),
+                replicas: false,
+            };
+            if let Err(reason) = core.mounts.check_unattended(sandbox, unattended) {
+                return NotCapturableSnafu { sandbox, reason }.fail();
+            }
+            patched.record.lifecycle = lifecycle;
         }
         let operation = begin(
             mutation.operation_id,

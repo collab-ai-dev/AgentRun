@@ -28,7 +28,10 @@ retried after a pause from 10 ms to 1 s. A listener task that panics is started 
 
 The order is fixed, and each step's place has a reason.
 
-1. Read the command line and the mount table once; write the machine ID; inspect the root.
+1. Read the command line and the mount table once; write the machine ID; inspect the root. As PID 1, empty
+`/sys/kernel/uevent_helper`: the guest's kernel names a program there that no root has, and would start a process for each
+device, queue and mount it announces, several for one NFS mount (about 7 of the 59 ms that a live mount takes in a guest just
+restored, M-383). A root that wants such a program names it itself.
 
 2. Raise its descriptor limit to the sum the caps need when full (9,044 by default) before it binds a listener; refuse to
 start where it cannot. An agent whose kernel has no pidfd refuses to start.
@@ -80,7 +83,9 @@ and no tenant code runs before it ([sentry/integration.md](../sentry/integration
 ([sentry/integration.md](../sentry/integration.md#the-tenant-with-no-root)). A start that fails is logged, and the next
 execution starts a sentry.
 
-8. Accept.
+8. Accept. One second later the agent compiles the patterns of its wire's checks on the blocking pool, once: 0.6 ms and
+228 KiB. Otherwise the first request of each kind compiles its own, and does so again in every guest that a checkpoint is
+restored to, where each page of memory touched for the first time is a fault on the host.
 
 An idle agent (512 MiB guest) holds 3,456 KiB of resident memory and 9 threads (M-103).
 
@@ -378,6 +383,8 @@ what an earlier boot left; a restore runs the same agent on.
 |---|---|
 | `QuiesceGuest` | Freezes every writable non-virtual filesystem with `FIFREEZE`, outermost first; for an overlay root it freezes the disk at `/run/agentrun-storage/root` |
 | `ThawGuest` | Thaws in reverse order; idempotent; a failed thaw stays tracked. **A freeze outlives the connection that took it** |
+| `HoldWorkload` | Stops the workload and writes back the mounts at the given paths (at most 64), all within the request's budget: it lets no process start, waits until those that start are placed, leaves the workload's cgroup itself, freezes that cgroup, waits until it reads frozen, then runs `syncfs` on each path. It answers the paths it wrote back. What fails or overruns undoes it all: the workload runs, and the error says which step it was. A repeat while it holds syncs again and answers the same. **A hold outlives the connection that took it** |
+| `ReleaseWorkload` | Lets a held workload run, as the first `MountNfs` after a restore does, or 60 s after a restore that brings no mount: thaws the cgroup, enters it again, lets processes start. Answers whether a hold stood; a release that fails stays owed and may be asked again |
 | `ReclaimGuest` | Runs the given steps in order, each bounded: `sync`, `drop_caches`, `compact_memory`, `fstrim` (one range of a writable filesystem at a time, not the scratch disks, stopping at its budget with a cursor), `stop_reclaim` (wire 1.3); one at a time. `stop_reclaim` stops the reclaim (it writes `N` to the reclaim module's `enabled`, or `off` to the context's `kdamonds/0/state`) and answers once its kernel thread has ended (the module's `kdamond_pid` or the context's `kdamonds/0/pid` reads -1); a thread that still runs fails the step. It sets the floor to the file pages at the stop and holds the reclaim stopped until the next reseed, whatever the file pages do; the reseed releases the hold with one relaxed store. It answers `unsupported` where no reclaim runs. A step past its budget answers `timed_out`. Only a startup build sends `stop_reclaim`; the node's configuration refuses it in any step list |
 | Filesystem requests | Wait for virtio-fs tags and mount or unmount them |
 | `MountBlock`, `UnmountBlock` | A scratch disk ([node/mounts.md](../node/mounts.md#scratch-disks)) |

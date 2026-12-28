@@ -137,10 +137,6 @@ document and where its objects are; the launch planner is told the realizations 
 layout opens the backing, stands the writer over the device and records the served closure; and startup builds, the settle of a
 served disk, publication and adoption take a boot's served root as they take a restore's.
 
-A cold boot over a served disk is the same gap from the other side: a checkpoint of the disks alone, taken of a guest whose disk is
-still served, names layers a cold boot opens no device of. **Meanwhile**: that resume is refused, and the checkpoint resumes once
-its disk is laid out.
-
 ### A sentry start of a node-configured template
 
 [sentry/integration.md](../sentry/integration.md#the-node) checks the backend, the guest and the tools pairing at create. **Meanwhile**: a
@@ -507,23 +503,26 @@ The pages give a provider `endpoint`, `region`, `product` and `cache_max_bytes`,
 map onto a store or what the credential file holds. **Reading taken**: the volume is the bucket, the subpath a prefix in it
 (`<subpath>/`); `product = "aws"` addresses the bucket by virtual host, any other by path; an absent region signs `us-east-1`. The
 credential file is `key=value` (or `key: value`) lines naming `access_key_id` and `secret_access_key` (an `aws_` prefix taken too); a
-mount with no credential is refused at its start. A server lists its prefix once at its start and every 30 s after, taking in what
-other writers changed (a key that appeared or went, a file of another size or time, its cached bytes dropped) and never touching what
-it owes the store; a directory is a marker object (`dir/`) or implied by the keys under it, and an implied one that loses its last entry
-is given a marker so it stays. The store keeps no mode or owner: a file is 0666 and a directory 0777, owned by root, until a `SETATTR`
-changes them for the server's life; links, symlinks and devices are refused (`NFS3ERR_NOTSUPP`), and a rename uploads each file under
-its new key and deletes the old one, since the store has no rename.
+mount with no credential is refused at its start. A listing takes in what other writers changed (a key that appeared or went, a file
+with another entity tag, its cached bytes dropped) and never touches what the server owes the store; a directory is a marker object
+(`dir/`) or implied by the keys under it, and an implied one that loses its last entry is given a marker so it stays. An object that
+says nothing of its mode or owner is a file of 0666, a directory 0777, owned by root. Hard links and devices are refused, and a rename
+stores each file under its new key and then deletes the old one, since the store has no rename. When directories are listed, what the
+objects say and who copies the bytes of a rename: [found while making a live mount cheap and
+faithful](open-questions-mounts.md#found-while-making-a-live-mount-cheap-and-faithful).
 
 ### When a live mount's writes reach the store
 
 "A write reaches the server before the guest is answered" and "each uploads what it holds and stops" leave open when a write reaches the
-store while the server runs. **Reading taken**: a `WRITE` answers `FILE_SYNC` once the bytes are in the session's cache (a whole-file
-cache under the daemon's directory, never synced: the verification provider promises nothing past its process); a file is uploaded
-once quiet for 2 s, at once past the cache bound, and every owed file, delete and marker at the stop, which answers only once the store
-has them all. A stop whose upload fails keeps the server unserving with its volume and credential in memory, so the plane's next release
+store while the server runs. **Reading taken**: a `WRITE` answers `FILE_SYNC` once the bytes are in the session's cache and its journal
+says that the store is owed them (a whole-file cache under the daemon's directory, never synced: a write outlives the daemon at once
+and the host only once it is in the store, and a cache of an earlier boot is set aside, never sent); a file is uploaded
+once quiet for 2 s or 60 s after its first write, and every owed file, delete and marker at the stop, which answers only once the store
+has them all. An upload names the version it replaces: where another writer stored one meanwhile, that stays and this one is stored
+beside it. A stop whose upload fails keeps the server unserving with its volume and credential in memory, so the plane's next release
 sends it again; a daemon that dies leaves the cache's journal, which the session's next start (the reconciliation's reacquire, or a
 resume's acquire, both of which carry the credential) adopts and uploads. Clean files leave the cache least recently used first past
-`cache_max_bytes`; an owed file, and the file a read is serving, never does.
+`cache_max_bytes`; an owed file, and the file a call works on, never does: where only those are left, a write waits.
 
 ### The guest's unmounts around a capture
 
@@ -534,8 +533,9 @@ capture may leave this memory or this node (an archived pause, a move, a pause o
 in name order); a snapshot (any snapshot may be a fork's source) unmounts both, keeps the live mounts' servers, and has the guest mount
 both again after the capture. A busy mount refuses the capture as `not_capturable` (`live_fs_busy`, with the holders the guest named)
 with the guest running on, after mounting again what was unmounted; a capture that fails after the unmounts sets the live mounts up
-again (their servers acquired again where the capture released them), reopens the admission with their forwards and has the guest
-mount them and the parked disks again, under keys of the operation so a later attempt is not answered from an earlier one.
+again (their servers stand until a capture ended the run), reopens the admission with their forwards and has the guest
+mount them and the parked disks again, under keys of the operation so a later attempt is not answered from an earlier one. What
+the guest does not get then is owed to it, and tried again until it has it.
 **Meanwhile**: a restore of a capture that dropped the disks lays out their checkpointed drives as before and sends no `mount_block`, so
 its guest keeps the parked paths until the disks are mounted again; the devices a capture's unmount named are held in memory alone.
 *(Since, reading taken: the seal of a capture that drops the disks (a pause that archives, moves or takes the disks alone, and every
@@ -722,10 +722,9 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
 
 ### The cell's side of toolkits and exports
 
-- **The build's node.** Nodes state no capability for toolkit builds (a node builds where it keeps an artifact root and runs from
-  an absolute path). **Reading taken**: the API server sends the build to the node of its table that sells the most memory; a node
-  that cannot build answers `unsupported` and the operation fails at the worker's grace. The plan names the node, so a replay sends
-  the build to the node the first request picked, if it is still admitted.
+- **The build's node.** **Reading taken**: a node that can build and store an image states `build.toolkit`, and the build's
+  operation ID chooses among those; the node that sells the most memory got every build before. The plan names the node, so a
+  replay finds the one the first request picked, and the admin worker another once that one left the cell.
 - **The key and the replay.** The request's identity holds no source key (`access_key_id`, `secret_access_key`,
   `session_token`) and no query or fragment of the URL or the endpoint. A caller's retry under the same key sends the build again,
   and the node answers the build its operation started. **Reading taken** (the security review of the stored credential): so that

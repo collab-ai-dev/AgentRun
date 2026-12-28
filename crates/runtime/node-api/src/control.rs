@@ -2014,7 +2014,7 @@ async fn fork_source<D: Driver + 'static>(
     };
     shared
         .run(LaneKind::Mutations, move |engine| {
-            engine.snapshot(sandbox, snapshot)?;
+            engine.fork_source(sandbox, snapshot)?;
             Ok(())
         })
         .await?;
@@ -2857,14 +2857,13 @@ fn publication_wire(
                 document_digest: chain.to_string(),
             }),
         object_digests: status
-            .copies
-            .iter()
+            .bound_copies()
             .map(|copy| copy.name.to_string())
             .collect(),
-        copies: crate::cell::copy_list(&status.copies, |c| {
+        copies: crate::cell::copy_list(&status.bound_copies().collect::<Vec<_>>(), |c| {
             (c.name.to_string(), c.copy.to_string(), c.new)
         }),
-        object_count: content.map(|content| content.objects),
+        object_count: status.object_count(),
         failure,
         holder,
     }

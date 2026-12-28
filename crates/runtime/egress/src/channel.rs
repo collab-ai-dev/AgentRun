@@ -118,6 +118,13 @@ impl FrameReader {
                 }
             }
         }
+        // Descriptors pair with their frames by order: behind one that is lost, each frame would
+        // take its neighbour's.
+        if received.flags.contains(rustix::net::ReturnFlags::CTRUNC) {
+            return Err(io::Error::other(
+                "a descriptor was lost: the process has too many open, or one message had too many",
+            ));
+        }
         self.buffer.extend_from_slice(&bytes[..received.bytes]);
         Ok(received.bytes)
     }

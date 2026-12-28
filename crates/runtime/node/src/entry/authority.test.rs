@@ -328,6 +328,7 @@ fn a_start_opens_no_network_that_was_revoked_while_the_node_was_down() {
 fn a_sandbox_paused_under_a_revoked_version_comes_back_closed_and_its_volumes_wait() {
     let dir = tempfile::tempdir().unwrap();
     let adapter = live_mounts(dir.path(), 4);
+    adapter.plane().reconcile(&|_| false).unwrap();
     let node = FakeNode::with_mounts(TemplateHooks::default(), adapter as _);
     node.network.transfers.store(true, Ordering::Release);
     tell(&node, ACTIVE);
@@ -361,6 +362,47 @@ fn a_sandbox_paused_under_a_revoked_version_comes_back_closed_and_its_volumes_wa
     assert_eq!(node.engine().mend_networks(), 1);
     assert_eq!(mounted_again(), vec![(id, 1, 0)]);
     assert_eq!(binding(&node, id).phase, BindingPhase::Applied);
+}
+
+/// Its kernel booted, so it holds none of the exports it had, and its network, which they are read
+/// through, is closed.
+#[test]
+fn a_booted_run_with_a_revoked_version_has_its_exports_once_its_network_opens() {
+    let node = FakeNode::local();
+    node.network.transfers.store(true, Ordering::Release);
+    tell(&node, ACTIVE);
+    let id = sandbox();
+    let mut options = options(network_of(&node, FIRST, 1));
+    options.toolkits.export_path = Some("/exports".to_owned());
+    node.engine()
+        .create_with_options(node.boot_request(id), options)
+        .unwrap();
+    let export = crate::entry::exports::tests::export(&node, "tk-data", "data");
+    node.engine().export(id, export).unwrap();
+    let request = crate::PauseRequest {
+        mutation: mutation(),
+        filesystem_only: true,
+        drop_page_cache: false,
+        hook_timeout_ms: None,
+        archived: false,
+    };
+    node.engine().pause(id, request).unwrap();
+    tell(&node, FIRST_REVOKED);
+    let asked = || {
+        let script = node.guest.script.lock();
+        (script.exported.len(), script.placeholders.len())
+    };
+    assert_eq!(
+        asked(),
+        (1, 1),
+        "the placeholder of its start, then the export"
+    );
+    node.engine().resume(id, mutation()).unwrap();
+    assert_eq!(asked(), (1, 2), "nothing serves the export yet");
+    assert_eq!(node.engine().mend_networks(), 0);
+    update(&node, id, SECOND);
+    assert_eq!(node.engine().mend_networks(), 1);
+    assert_eq!(asked(), (2, 2));
 }
 
 #[test]

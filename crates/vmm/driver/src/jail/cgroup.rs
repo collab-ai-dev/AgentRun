@@ -720,6 +720,15 @@ mod files {
             Ok(())
         }
 
+        /// Makes the group `name` beside `vms/` for one process of the node that is no VMM, held
+        /// to `memory_max` bytes; answers its directory, whose `cgroup.procs` takes the process.
+        pub fn make_beside(&self, name: &str, memory_max: u64) -> io::Result<std::path::PathBuf> {
+            let group = self.root().join(name);
+            make_dir(&group)?;
+            write(&group.join("memory.max"), &memory_max.to_string())?;
+            Ok(group)
+        }
+
         /// Writes `vms/`'s `memory.max`: every VMM together.
         pub fn write_vms_memory_max(&self, bytes: u64) -> io::Result<()> {
             write(&self.vms().join("memory.max"), &bytes.to_string())

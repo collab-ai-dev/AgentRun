@@ -62,6 +62,8 @@ fn a_reserved_directory_is_refused_at_under_and_above() {
         "/sys",
         "/run/agentrun",
         "/run/agentrun-tools/bin",
+        "/boot",
+        "/boot/efi",
         "/run",
     ] {
         assert!(path(reserved).is_reserved(), "{reserved}");
@@ -72,6 +74,7 @@ fn a_reserved_directory_is_refused_at_under_and_above() {
         "/development",
         "/home/agentrun",
         "/run/agentrun2",
+        "/bootstrap",
     ] {
         assert!(!path(allowed).is_reserved(), "{allowed}");
     }
@@ -264,4 +267,26 @@ fn serde_goes_through_the_checks() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn a_subpath_is_relative_and_of_one_line() {
+    for subpath in ["a", "a/b", "a b", "a/\u{fc}", ".a/b..", &"x".repeat(512)] {
+        assert!(check_subpath(subpath).is_ok(), "{subpath:?}");
+    }
+    for subpath in [
+        "",
+        "/a",
+        "a/",
+        "a//b",
+        ".",
+        "a/../b",
+        "a\\b",
+        "a\nb",
+        "a\0b",
+        "a\u{7f}",
+        &"x".repeat(513),
+    ] {
+        assert!(check_subpath(subpath).is_err(), "{subpath:?}");
+    }
 }

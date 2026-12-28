@@ -2,7 +2,13 @@
 //!
 //! - Each live mount under `detach_on_pause` is unmounted strictly while the network still
 //!   reaches its server, before the admission closes; the capture's release then stops the
-//!   servers.
+//!   servers. A snapshot has every live mount unmounted so, whatever its policy: another sandbox
+//!   may start from it, which these servers do not answer.
+//! - A pause that keeps live mounts (`remount_on_resume`) has the guest stop its workload and
+//!   write back what it stored in them, also before the admission closes ([`hold`]). The workload
+//!   stays stopped: the seed of the restore lets it run, or [`release`] where the guest runs on.
+//! - Before a capture that may leave this node, the live mounts' servers send their stores all they
+//!   hold ([`flush_ahead`], [`flush`]).
 //! - Each scratch disk a capture drops (an archived pause, a move, a pause of the disks alone, a
 //!   snapshot a fork restores) is unmounted strictly; the guest flushes it and parks its path
 //!   on an empty read-only `tmpfs`, so a write in the gap fails.
@@ -25,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_error::Disposition;
 use agentrun_guest_wire::operations::{BlockFilesystem, MountBlockRequest, UnmountBlockRequest};
-use agentrun_identity::OperationId;
+use agentrun_identity::{OperationId, SandboxId};
 use agentrun_mounts::declaration::ScratchFs;
 use agentrun_mounts::{Declaration, RemountGeneration, ScratchShape, SourceKind};
 use agentrun_node_store::SandboxEntry;
@@ -33,15 +39,17 @@ use agentrun_vmm_driver::{Capture, Driver};
 use agentrun_vmm_ir::VmDescription;
 
 use crate::engine::Core;
+use crate::entry::admit::{Forwards, reopen_admission_with};
+use crate::entry::network_mend::OwedMounts;
 use crate::error::{EngineError, GuestNotReadySnafu, NotCapturableSnafu, Result};
 use crate::metrics::{PHASES, PhaseLabel};
-use crate::subsystems::{GuestTarget, LiveMounts};
+use crate::subsystems::{Cut, GuestError, GuestTarget, LiveMounts, MountRefusal, MountedLive};
 
 /// The bound on the guest's unmounts before a capture, and on its mounts again after one.
 pub(crate) const MOUNTS_BOUND: Duration = Duration::from_secs(30);
 
-/// Has the guest unmount, before a capture of `target`, each live mount under
-/// `detach_on_pause` and, where `drops_scratch`, each scratch disk. A refusal mounts again what
+/// Has the guest unmount, before a capture of `target`, each live mount and scratch disk that
+/// `cut` leaves out of it. A refusal mounts again what
 /// was unmounted and answers `not_capturable`; the guest runs on. The scratch disks' mounts
 /// are held for [`mount_again`].
 pub(crate) fn unmount<D: Driver + 'static>(
@@ -49,10 +57,10 @@ pub(crate) fn unmount<D: Driver + 'static>(
     target: &GuestTarget,
     vm: &D::Vm,
     operation: &OperationId,
-    drops_scratch: bool,
+    cut: Cut,
 ) -> Result<()> {
     let sandbox = target.sandbox_id;
-    let plan = core.mounts.capture_unmounts(sandbox, drops_scratch);
+    let plan = core.mounts.capture_unmounts(sandbox, cut);
     let filesystems = core.mounts.checkpoint_filesystems(sandbox);
     if plan.is_empty() && filesystems.is_empty() {
         return Ok(());
@@ -69,7 +77,7 @@ pub(crate) fn unmount<D: Driver + 'static>(
         mount_again_now(core, target, vm, operation);
         return NotCapturableSnafu {
             sandbox,
-            reason: format!("live_fs_busy: {error}"),
+            reason: format!("{}: {error}", not_unmounted(&error)),
         }
         .fail();
     }
@@ -137,7 +145,11 @@ pub(crate) fn unmount<D: Driver + 'static>(
                 mount_again_now(core, target, vm, operation);
                 return NotCapturableSnafu {
                     sandbox,
-                    reason: format!("live_fs_busy: scratch disk `{}`: {error}", disk.name),
+                    reason: format!(
+                        "{}: scratch disk `{}`: {error}",
+                        not_unmounted(&error),
+                        disk.name
+                    ),
                 }
                 .fail();
             }
@@ -148,6 +160,163 @@ pub(crate) fn unmount<D: Driver + 'static>(
     }
     core.mounts.hold_remounts(sandbox, parked);
     Ok(())
+}
+
+/// Why the guest did not unmount what a capture asked it to: something holds it, as the guest
+/// says, or the guest gave no answer.
+fn not_unmounted(error: &GuestError) -> &'static str {
+    match error {
+        GuestError::Unanswered { .. } | GuestError::Cancelled => "live_fs_not_unmounted",
+        _ => "live_fs_busy",
+    }
+}
+
+/// The bound of one request that lets a held workload run on, and how often it is sent.
+const RELEASE_BOUND: Duration = Duration::from_secs(5);
+const RELEASE_TRIES: u32 = 3;
+
+/// Has the guest of `target` stop its workload and write back what it stored in the live mounts
+/// that a capture of `entry` keeps, while the network still reaches their servers: a page that a
+/// process stored through a shared mapping reaches its server only then, and after the restore
+/// another server answers, which cannot take it. A sandbox with no such mount is asked nothing. A
+/// guest that did not write all of it back is not captured: it runs on, and the caller releases
+/// it ([`release`]).
+pub(crate) fn hold<D: Driver + 'static>(
+    core: &Core<D>,
+    target: &GuestTarget,
+    entry: &SandboxEntry,
+    operation: &OperationId,
+) -> Result<()> {
+    let sandbox = target.sandbox_id;
+    let paths = core.mounts.kept_writable(sandbox);
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let asked = Instant::now();
+    let budget = hold_budget(core, entry);
+    let held = core
+        .guest
+        .hold_workload(target, &operation.to_string(), &paths, budget);
+    if let Err(error) = held {
+        return NotCapturableSnafu {
+            sandbox,
+            reason: format!("live_fs_not_written_back: {error}"),
+        }
+        .fail();
+    }
+    PHASES.observe(PhaseLabel::WorkloadHold, asked.elapsed());
+    Ok(())
+}
+
+/// The time the servers have to send their stores what they hold while the guest still runs.
+const FLUSH_AHEAD: Duration = Duration::from_secs(30);
+
+/// Has the live mounts' servers send their stores what they hold before a capture that may leave
+/// this node, while the guest still runs: [`flush`] then finds little left. It may fail: `flush`
+/// judges.
+pub(crate) fn flush_ahead<D: Driver + 'static>(core: &Core<D>, sandbox: SandboxId) {
+    let ahead = core
+        .mounts
+        .flush_servers(sandbox, Instant::now() + FLUSH_AHEAD);
+    if let Err(error) = ahead {
+        tracing::info!(%sandbox, %error, "the live mounts' servers did not send what they hold ahead of a capture");
+    }
+}
+
+/// Has the live mounts' servers send their stores everything they hold, once the guest of a
+/// capture that may leave this node writes no more. The next run may start on another node, whose
+/// servers read the stores alone: a store that lacks a change would show it older files. Such a
+/// capture is refused, and the guest runs on.
+pub(crate) fn flush<D: Driver + 'static>(core: &Core<D>, entry: &SandboxEntry) -> Result<()> {
+    let sandbox = entry.sandbox_id;
+    let deadline = Instant::now() + hold_budget(core, entry);
+    let reason = match core.mounts.flush_servers(sandbox, deadline) {
+        Ok(0) => return Ok(()),
+        Ok(owed) => {
+            format!("live_fs_not_stored: the stores of its live mounts lack {owed} changes")
+        }
+        Err(error) => format!("live_fs_not_stored: {error}"),
+    };
+    NotCapturableSnafu { sandbox, reason }.fail()
+}
+
+/// The time that a paused sandbox which is to leave this node gives its stores.
+const STORES_ASKED: Duration = Duration::from_secs(10);
+
+/// Refuses for now that paused `sandbox` leaves this node, while the store of a live mount lacks
+/// a change: its pause stayed here and did not wait for the stores, whose servers may still send.
+pub(crate) fn stores_hold<D: Driver + 'static>(core: &Core<D>, sandbox: SandboxId) -> Result<()> {
+    let reason = match core
+        .mounts
+        .stores_lack(sandbox, Instant::now() + STORES_ASKED)
+    {
+        Ok(0) => return Ok(()),
+        Ok(lacking) => format!("the stores of its live mounts lack {lacking} changes"),
+        Err(error) => format!("the stores of its live mounts were not asked: {error}"),
+    };
+    Err(EngineError::ArchiveSettling {
+        sandbox,
+        reason,
+        location: snafu::location!(),
+    })
+}
+
+/// Lets the workload of a guest that runs on from a capture run again, where [`hold`] may have
+/// stopped it: also where its answer was lost.
+pub(crate) fn release<D: Driver + 'static>(
+    core: &Core<D>,
+    target: &GuestTarget,
+    operation: &OperationId,
+) {
+    let sandbox = target.sandbox_id;
+    if core.mounts.kept_writable(sandbox).is_empty() {
+        return;
+    }
+    for left in (0..RELEASE_TRIES).rev() {
+        // Each try is a request of its own: the agent answers a key it knows from memory.
+        let key = format!("{operation}:{left}");
+        match core.guest.release_workload(target, &key, RELEASE_BOUND) {
+            Ok(_) => return,
+            Err(error) if left > 0 => {
+                tracing::warn!(%sandbox, %error, "a held workload was not released: it is asked again");
+            }
+            Err(error) => {
+                tracing::error!(%sandbox, %error, "the workload of a guest that runs on may stand still: no release was answered");
+            }
+        }
+    }
+}
+
+/// How long the hold of `entry`'s workload may take: the budget its live filesystem names, at
+/// most the node's maximum, else the node's.
+fn hold_budget<D: Driver + 'static>(core: &Core<D>, entry: &SandboxEntry) -> Duration {
+    crate::entry::slots::mounts_of(entry)
+        .and_then(|mounts| mounts.hold_budget_ms)
+        .map_or(core.settings.workload_hold_budget, |ms| {
+            Duration::from_millis(u64::from(ms)).min(core.settings.workload_hold_budget_max)
+        })
+}
+
+/// Refuses a create whose hold may take longer than this node waits: another node may. A run
+/// that started elsewhere is held within this node's maximum instead.
+pub(crate) fn check_hold_budget<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: SandboxId,
+    mounts: &LiveMounts,
+) -> Result<()> {
+    let most = core.settings.workload_hold_budget_max;
+    match mounts.hold_budget_ms {
+        Some(ms) if Duration::from_millis(u64::from(ms)) > most => {
+            let reason = format!(
+                "live_fs.hold_budget_ms is {ms}, and this node holds a workload for {} ms at most",
+                most.as_millis()
+            );
+            let provider = None;
+            let refusal = MountRefusal::Infeasible { provider, reason };
+            Err(crate::entry::create::mount_refusal(sandbox, refusal))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The disposition of a capture [`unmount`] refused: `indeterminate` where a live filesystem's
@@ -170,31 +339,86 @@ fn mount_again_now<D: Driver + 'static>(
     operation: &OperationId,
 ) {
     attach_again(core, target, vm, operation);
-    let blocks = core.mounts.take_remounts(target.sandbox_id);
-    let live = core
+    let sandbox = target.sandbox_id;
+    let mounted = servers_again(core, sandbox, operation, target.tenancy, target.generation);
+    // Each ask is one of its own: the run goes on under this operation as well, and asks again.
+    let key = format!("{operation}:refused");
+    give_again(core, target, operation, &key, mounted.as_ref());
+}
+
+/// The live mounts of the run of `sandbox` that goes on at `generation`: their servers, acquired
+/// again where the capture released them. None where they were not, which is owed to the guest.
+fn servers_again<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: SandboxId,
+    operation: &OperationId,
+    tenancy: agentrun_identity::Tenancy,
+    generation: agentrun_identity::ExecutionGeneration,
+) -> Option<MountedLive> {
+    let set_up = core
         .mounts
-        .set_up_live(
-            target.sandbox_id,
-            *operation,
-            target.tenancy,
-            target.generation,
-        )
-        .map(|mounted| mounted.guest)
-        .unwrap_or_default();
-    if live.is_empty() && blocks.is_empty() {
+        .set_up_live(sandbox, *operation, tenancy, generation);
+    set_up
+        .inspect_err(|error| {
+            tracing::warn!(%sandbox, %error, "a run that goes on did not set its live mounts up again: it is tried again");
+            let live = OwedMounts {
+                live: true,
+                ..OwedMounts::default()
+            };
+            core.network_mends.owe_mounts(sandbox, live);
+        })
+        .ok()
+}
+
+/// Has the guest of `target`, which runs on, mount what a capture had it unmount: the live mounts
+/// of `mounted` once its network serves them, and the parked scratch disks. What it does not
+/// mount now is owed to it, and it is asked again until it has it.
+fn give_again<D: Driver + 'static>(
+    core: &Core<D>,
+    target: &GuestTarget,
+    operation: &OperationId,
+    key: &str,
+    mounted: Option<&MountedLive>,
+) {
+    let sandbox = target.sandbox_id;
+    let blocks = core.mounts.take_remounts(sandbox);
+    let all: &[_] = mounted.map_or(&[], |mounted| &mounted.guest);
+    if all.is_empty() && blocks.is_empty() {
         return;
     }
-    let live = served_mounts(core, target.sandbox_id, operation, &live);
-    if live.is_empty() && blocks.is_empty() {
-        return;
+    let live = served_mounts(core, sandbox, operation, all);
+    let mut owed = OwedMounts {
+        live: live.len() != all.len(),
+        ..OwedMounts::default()
+    };
+    if !live.is_empty() || !blocks.is_empty() {
+        let asked = Instant::now();
+        let deadline = asked + MOUNTS_BOUND;
+        let given = core
+            .guest
+            .mount_again(target, key, live, &blocks, deadline)
+            .map_err(|error| error.to_string())
+            .and_then(|()| {
+                // Live mounts the guest was not asked for are not its mounts yet.
+                if owed.live {
+                    return Ok(());
+                }
+                let activated = core.mounts.activate(sandbox);
+                activated.map_err(|error| error.to_string())
+            });
+        match given {
+            Ok(()) if !blocks.is_empty() => {
+                PHASES.observe(PhaseLabel::ScratchMount, asked.elapsed());
+            }
+            Ok(()) => {}
+            Err(error) => {
+                tracing::warn!(%sandbox, %error, "a guest that runs on did not mount its mounts again: it is asked again");
+                owed.live |= !live.is_empty();
+                owed.scratch = !blocks.is_empty();
+            }
+        }
     }
-    let deadline = Instant::now() + MOUNTS_BOUND;
-    if let Err(error) =
-        core.guest
-            .mount_again(target, &operation.to_string(), live, &blocks, deadline)
-    {
-        tracing::warn!(sandbox = %target.sandbox_id, %error, "a guest did not mount again what a refused capture unmounted");
-    }
+    core.network_mends.owe_mounts(sandbox, owed);
 }
 
 /// The live mounts of `live` the guest can be asked for now: all of them once the run's network
@@ -219,42 +443,16 @@ fn served_mounts<'a, D: Driver + 'static>(
     }
 }
 
-/// The guest of `target` mounts `live`, whose servers were acquired as its capture ended, once
-/// its network serves them: it had none then.
-pub(crate) fn mount_again_live<D: Driver + 'static>(
-    core: &Core<D>,
-    target: &GuestTarget,
-    operation: &OperationId,
-    live: &[agentrun_mounts::live::GuestLiveMount],
-    deadline: Instant,
-) {
-    let sandbox = target.sandbox_id;
-    if served_mounts(core, sandbox, operation, live).is_empty() {
-        return;
-    }
-    let mounted = core
-        .guest
-        .mount_again(target, &operation.to_string(), live, &[], deadline)
-        .map_err(|error| error.to_string())
-        .and_then(|()| {
-            let activated = core.mounts.activate(sandbox);
-            activated.map_err(|error| error.to_string())
-        });
-    if let Err(error) = mounted {
-        tracing::warn!(%sandbox, %error, "a guest that has its network again did not mount its mounts again");
-    }
-}
-
-/// After a capture the guest of `entry` runs on from: its live mounts set up again (their
-/// servers acquired again where the capture released them), the admission reopened with their
-/// forwards, and the guest's mounts again of them and of the parked scratch disks.
+/// After a capture the guest of `entry` runs on from: its live mounts set up again, an admission
+/// that forwards to them where the capture may have `closed` the one it had, and the guest's
+/// mounts again of them and of the parked scratch disks.
 pub(crate) fn mount_again<D: Driver + 'static>(
     core: &Core<D>,
     entry: &SandboxEntry,
     target: Option<&GuestTarget>,
     vm: &D::Vm,
     operation: &OperationId,
-    reopen: bool,
+    closed: bool,
 ) {
     let sandbox = entry.sandbox_id;
     // The live filesystems first: their devices attached again, the guest mounting each.
@@ -267,69 +465,70 @@ pub(crate) fn mount_again<D: Driver + 'static>(
         }
     }
     let generation = target.map_or(entry.record.execution_generation, |t| t.generation);
-    let mounted = core
-        .mounts
-        .set_up_live(sandbox, *operation, entry.record.tenancy, generation)
-        .unwrap_or_else(|error| {
-            tracing::warn!(%sandbox, %error, "a run that goes on did not set its live mounts up again");
-            crate::subsystems::MountedLive::default()
-        });
-    if reopen {
-        let forwards = (!mounted.forwards.is_empty()).then_some(mounted.forwards.as_slice());
-        if let Err(error) = crate::entry::admit::reopen_admission_with(
-            core,
-            operation,
-            entry,
-            generation.0,
-            forwards,
-        ) {
+    let mounted = servers_again(core, sandbox, operation, entry.record.tenancy, generation);
+    let forwards: &[_] = mounted.as_ref().map_or(&[], |mounted| &mounted.forwards);
+    // A capture refused before it closed the admission left it as it was: every connection of
+    // the guest goes on.
+    if closed && !still_admitted(core, sandbox, generation.0, forwards) {
+        let forwards = Forwards::To(forwards);
+        let opened = reopen_admission_with(core, operation, entry, generation.0, forwards);
+        if let Err(error) = opened {
             tracing::warn!(%sandbox, %error, "a run that goes on was not admitted again: it is tried again");
-            let unserved = crate::entry::network_mend::Unserved {
-                forwards: mounted.forwards.clone(),
-                mounts: mounted.guest.clone(),
-                target: target.cloned(),
-            };
             let reason = error.to_string();
             core.network_mends
-                .owe_network(sandbox, reason, Some(unserved));
+                .owe_network(sandbox, reason, OwedMounts::default());
         }
     }
-    let blocks = core.mounts.take_remounts(sandbox);
-    if mounted.guest.is_empty() && blocks.is_empty() {
-        return;
-    }
-    let Some(target) = target else {
-        tracing::warn!(%sandbox, "a run that goes on names no execution: its guest keeps its mounts parked");
-        return;
-    };
-    let live = served_mounts(core, sandbox, operation, &mounted.guest);
-    if live.is_empty() && blocks.is_empty() {
-        return;
-    }
-    let asked = Instant::now();
-    let deadline = asked + MOUNTS_BOUND;
-    let mounted_again = core
-        .guest
-        .mount_again(target, &operation.to_string(), live, &blocks, deadline)
-        .map_err(|error| error.to_string())
-        .and_then(|()| {
-            // Live mounts the guest was not asked for are not its mounts yet.
-            if live.len() != mounted.guest.len() {
-                return Ok(());
-            }
-            core.mounts
-                .activate(sandbox)
-                .map_err(|error| error.to_string())
-        });
-    match mounted_again {
-        Ok(()) if !blocks.is_empty() => {
-            PHASES.observe(PhaseLabel::ScratchMount, asked.elapsed());
+    match target {
+        Some(target) => {
+            let key = operation.to_string();
+            give_again(core, target, operation, &key, mounted.as_ref());
         }
-        Ok(()) => {}
-        Err(error) => {
-            tracing::warn!(%sandbox, %error, "a guest that runs on did not mount its mounts again");
+        None => {
+            tracing::warn!(%sandbox, "a run that goes on names no execution: its guest keeps its mounts parked");
         }
     }
+}
+
+/// The mounts a snapshot of `sandbox` has its guest unmount.
+pub(crate) fn cut_from<D: Driver + 'static>(core: &Core<D>, sandbox: SandboxId) -> OwedMounts {
+    let plan = core.mounts.capture_unmounts(sandbox, Cut::Source);
+    OwedMounts {
+        live: !plan.live.is_empty(),
+        scratch: !plan.scratch.is_empty(),
+        ..OwedMounts::default()
+    }
+}
+
+/// Whether the admission of the run of `sandbox` at `generation` stands open and forwards to
+/// `forwards`.
+fn still_admitted<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: SandboxId,
+    generation: u64,
+    forwards: &[(u16, u16)],
+) -> bool {
+    let standing = crate::entry::admit::standing(core, &sandbox);
+    matches!(
+        standing,
+        Ok(Some((agentrun_net::AdmissionPhase::Open, admission)))
+            if admission.generation == generation && admission.forwards == forwards
+    )
+}
+
+/// The guest's mounts of the scratch disks that a capture of the run in `vm` parked, from the
+/// drives they were mounted from. Their roots were set when the disks were fresh.
+pub(crate) fn parked_blocks<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: SandboxId,
+    vm: &D::Vm,
+    generation: u64,
+) -> Vec<MountBlockRequest> {
+    let mut blocks = restored_blocks(core, sandbox, vm, generation);
+    for block in &mut blocks {
+        block.root = None;
+    }
+    blocks
 }
 
 /// Attaches again the live filesystems a capture of the run at `target` detached, and has the
@@ -456,7 +655,7 @@ pub(crate) fn mount_restored_scratch<D: Driver + 'static>(
     let sandbox = target.sandbox_id;
     // The devices a capture's unmount named belong to the VM that ended.
     core.mounts.take_remounts(sandbox);
-    let scratch = core.mounts.capture_unmounts(sandbox, true).scratch;
+    let scratch = core.mounts.capture_unmounts(sandbox, Cut::Source).scratch;
     let blocks = restored_scratch(core, sandbox, vm, &scratch, target.generation.0);
     if blocks.len() != scratch.len() {
         return GuestNotReadySnafu {
@@ -582,7 +781,7 @@ pub(crate) fn restored_blocks<D: Driver + 'static>(
     vm: &D::Vm,
     generation: u64,
 ) -> Vec<MountBlockRequest> {
-    let scratch = core.mounts.capture_unmounts(sandbox, true).scratch;
+    let scratch = core.mounts.capture_unmounts(sandbox, Cut::Source).scratch;
     restored_scratch(core, sandbox, vm, &scratch, generation)
 }
 

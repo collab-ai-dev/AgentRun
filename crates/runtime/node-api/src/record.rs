@@ -562,6 +562,14 @@ pub(crate) fn public_sandbox(
         connect_ticket: None,
         ticket_expires_at: None,
         application_start: None,
+        mounts: node
+            .mounts
+            .filter(|mounts| !mounts.is_empty())
+            .map(|mounts| same_shape("mounts", &mounts))
+            .transpose()?,
+        // A standalone node knows no toolkit: its creates name none.
+        toolkits: None,
+        exports: None,
         data_plane: (!owner.data_plane.is_empty() && entry.state == NodeState::Running).then(
             || public::DataPlane {
                 mode: public::data_plane::Mode::Redirect,

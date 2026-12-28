@@ -38,6 +38,30 @@ impl ReconcileClass {
     ];
 }
 
+/// How a mount came to its session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "outcome")]
+pub enum AcquireOutcome {
+    /// Its provider made the session's endpoint.
+    Made,
+    /// Another sandbox, or an earlier run of this one, holds the session already.
+    Joined,
+    /// No endpoint: the provider refused or failed, or the budget ran out.
+    Failed,
+}
+
+/// How a session's release ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "outcome")]
+pub enum ReleaseOutcome {
+    /// The endpoint is gone and owes nothing.
+    Done,
+    /// It is tried again in the background.
+    Failed,
+    /// The session is quarantined: an operator has to give its credential back.
+    Quarantined,
+}
+
 /// The mount plane's metrics.
 #[derive(Collection)]
 #[metrics(prefix = "agentrun_mount_")]
@@ -46,6 +70,22 @@ pub struct MountMetrics {
     sessions: Gauge<SessionPhase, { SessionPhase::CARDINALITY }>,
     /// Sessions reconciliation classed, by class.
     reconciled_sessions_total: Counter<ReconcileClass, { ReconcileClass::CARDINALITY }>,
+    /// Acquires of a session by a mount, by outcome.
+    acquires_total: Counter<AcquireOutcome, { AcquireOutcome::CARDINALITY }>,
+    /// Releases of sessions, by outcome: one that is tried again counts each time.
+    releases_total: Counter<ReleaseOutcome, { ReleaseOutcome::CARDINALITY }>,
+    /// Creates, takes and resumes refused because a provider had no room for their mounts.
+    room_refusals_total: Counter,
+    /// Servers of live mounts that ended under their guests and were started again.
+    servers_restarted_total: Counter,
+    /// The servers of live mounts that did not serve at the last look, nor start again.
+    servers_down: Gauge,
+    /// The changes of live mounts that the node's mount servers still owe their stores.
+    owed_changes: Gauge,
+    /// The bytes of the files among them.
+    owed_bytes: Gauge,
+    /// How long the oldest of those files is owed.
+    owed_oldest_seconds: Gauge,
     /// Reconciliation passes that could not read the ledger.
     reconciliation_failures_total: Counter,
     /// 1 once a reconciliation pass has read the whole ledger since the process started.
@@ -85,6 +125,65 @@ impl MountMetrics {
     /// Counts a session reconciliation classed.
     pub(crate) fn reconciled(&self, class: ReconcileClass) {
         self.reconciled_sessions_total.with(class).inc();
+    }
+
+    /// Counts a mount's acquire of its session.
+    pub(crate) fn acquired(&self, outcome: AcquireOutcome) {
+        self.acquires_total.with(outcome).inc();
+    }
+
+    /// Counts a try of a session's release.
+    pub(crate) fn released(&self, outcome: ReleaseOutcome) {
+        self.releases_total.with(outcome).inc();
+    }
+
+    /// Counts a sandbox refused for a provider's room.
+    pub(crate) fn no_room(&self) {
+        self.room_refusals_total.inc();
+    }
+
+    /// Counts a server that was started again under its guests.
+    pub(crate) fn server_restarted(&self) {
+        self.servers_restarted_total.inc();
+    }
+
+    /// Sets the servers that do not serve.
+    pub(crate) fn set_servers_down(&self, down: usize) {
+        self.servers_down
+            .set(i64::try_from(down).unwrap_or(i64::MAX));
+    }
+
+    /// The servers that were started again under their guests.
+    pub fn servers_restarted(&self) -> u64 {
+        self.servers_restarted_total.value()
+    }
+
+    /// The servers that did not serve at the last look.
+    pub fn servers_down(&self) -> i64 {
+        self.servers_down.value()
+    }
+
+    /// Sets what the node's mount servers owe their stores.
+    pub fn set_owed(&self, changes: u64, bytes: u64, oldest_secs: u64) {
+        let of = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+        self.owed_changes.set(of(changes));
+        self.owed_bytes.set(of(bytes));
+        self.owed_oldest_seconds.set(of(oldest_secs));
+    }
+
+    /// The acquires that ended as `outcome`.
+    pub fn acquires(&self, outcome: AcquireOutcome) -> u64 {
+        self.acquires_total.get(outcome)
+    }
+
+    /// The tries of a release that ended as `outcome`.
+    pub fn releases(&self, outcome: ReleaseOutcome) -> u64 {
+        self.releases_total.get(outcome)
+    }
+
+    /// The sandboxes refused for a provider's room.
+    pub fn room_refusals(&self) -> u64 {
+        self.room_refusals_total.value()
     }
 
     /// Counts a pass that could not read the ledger.

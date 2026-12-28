@@ -8,6 +8,9 @@
 use std::path::PathBuf;
 
 use clap::{ArgAction, Parser, ValueEnum};
+use serde_json::{Value, json};
+
+use crate::levels::node::native_network;
 
 /// A level of the bench. The short names are the report's; the reference's long names are
 /// accepted as aliases.
@@ -226,12 +229,21 @@ pub struct LevelArgs {
     /// Each create names the node's native network.
     #[arg(long, default_value_t = true, action = ArgAction::Set)]
     pub paired_network: bool,
-    /// Toolkits each create mounts, by name.
+    /// A network policy each create carries whole, as JSON (`{"allow":..,"deny":..}`).
+    #[arg(long)]
+    pub inline_policy: Option<String>,
+    /// Toolkits each create mounts: `ID:PATH`, or `ID:PATH:MODE` with `ro` or `rw`.
     #[arg(long, value_delimiter = ',')]
     pub toolkit_mounts: Vec<String>,
-    /// Where the fs levels export a guest's files.
+    /// The guest directory each create names for its exports.
     #[arg(long)]
     pub export_path: Option<String>,
+    /// The mounts of each create, as the API's JSON array.
+    #[arg(long)]
+    pub mounts: Option<String>,
+    /// What a capture does with the live mounts of a create that names one.
+    #[arg(long, default_value = "no_capture")]
+    pub live_fs_capture: String,
     /// Creates sent at once by a batch: 20 for `supply`, 16 for `density`.
     #[arg(long)]
     pub batch_size: Option<u32>,
@@ -353,6 +365,10 @@ impl LevelArgs {
             }
             _ => {}
         }
+        self.members()?;
+        if self.inline_policy.is_some() && !self.paired_network {
+            return Err("--inline-policy needs --paired-network true".to_owned());
+        }
         if self.token.is_some() == self.token_file.is_some() {
             return Err(
                 "name the tenant's bearer with exactly one of --token and --token-file".to_owned(),
@@ -442,6 +458,53 @@ impl LevelArgs {
             ));
         }
         Ok(())
+    }
+
+    /// What each create of the run names beside its source, stock and network, as the members
+    /// of its request.
+    pub fn members(&self) -> Result<serde_json::Map<String, Value>, String> {
+        let mut members = serde_json::Map::new();
+        let mut toolkits = Vec::new();
+        for mount in &self.toolkit_mounts {
+            let mut parts = mount.split(':');
+            let (Some(id), Some(path), mode, None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return Err(format!(
+                    "--toolkit-mounts names ID:PATH or ID:PATH:MODE, not `{mount}`"
+                ));
+            };
+            let mut toolkit = json!({"toolkit": id, "path": path});
+            if let Some(mode) = mode {
+                toolkit["mode"] = mode.into();
+            }
+            toolkits.push(toolkit);
+        }
+        if !toolkits.is_empty() {
+            members.insert("toolkits".to_owned(), toolkits.into());
+        }
+        if let Some(path) = &self.export_path {
+            members.insert("exports".to_owned(), path.as_str().into());
+        }
+        if let Some(mounts) = &self.mounts {
+            let mounts: Vec<Value> = serde_json::from_str(mounts)
+                .map_err(|error| format!("--mounts is a JSON array of mounts: {error}"))?;
+            if mounts.iter().any(|m| m["source"]["kind"] == "provider") {
+                members.insert(
+                    "live_fs".to_owned(),
+                    json!({"delivery": "nfs", "capture": self.live_fs_capture}),
+                );
+            }
+            members.insert("mounts".to_owned(), mounts.into());
+        }
+        if let Some(policy) = &self.inline_policy {
+            let policy: Value = serde_json::from_str(policy)
+                .map_err(|error| format!("--inline-policy is a policy document: {error}"))?;
+            let mut network = native_network();
+            network["policy"]["inline"] = policy;
+            members.insert("network".to_owned(), network);
+        }
+        Ok(members)
     }
 
     /// The level's measured samples: `--samples`, else the level's default.

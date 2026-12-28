@@ -16,6 +16,9 @@ pub struct Toolkit {
     /// Whether nodes hold the image ahead of starts.
     #[serde(rename = "pushed")]
     pub pushed: bool,
+    /// Why the build failed, as its operation says; of a failed toolkit only.
+    #[serde(rename = "error", skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     #[serde(rename = "description", skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(rename = "created_at_ms")]
@@ -35,6 +38,7 @@ impl Toolkit {
             digest: None,
             size_bytes: None,
             pushed,
+            error: None,
             description: None,
             created_at_ms,
         }

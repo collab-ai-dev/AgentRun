@@ -3,7 +3,9 @@
 //! A resume, a rollback's restore and a restart's finish of either all go this way, in this
 //! order: the devices of the guest's live filesystems; its scratch disks; its live mounts'
 //! servers; the network admission that forwards to them; and, once the egress worker serves that
-//! admission, the guest's live mounts and, where it may lack them, its toolkit mounts. The run is
+//! admission, the guest's live mounts and, where it may lack them, its toolkit mounts and its
+//! exports; last, for a memory that was restored, its `after_restore` hook, which finds all of
+//! that. The run is
 //! committed `running` after that and never before, so a caller that is told of it finds its
 //! volumes there. A failure announces nothing: the VM of a resume made now is ended and its
 //! sandbox stays paused on its checkpoint ([`give_back`]); that of a run a restart adopted is
@@ -17,12 +19,13 @@ use agentrun_node_store::SandboxEntry;
 use agentrun_vmm_driver::Driver;
 
 use crate::engine::Core;
-use crate::entry::admit::{await_served, close_admission, reopen_admission_with};
+use crate::entry::admit::{Forwards, await_served, close_admission, reopen_admission_with};
 use crate::entry::capture_mounts::{MOUNTS_BOUND, attach_filesystems, mount_restored_scratch};
-use crate::entry::network_mend::Unserved;
+use crate::entry::network_mend::OwedMounts;
 use crate::entry::toolkits::{EXPORT_PORT, ToolkitStart, row_toolkits};
 use crate::error::{GuestNotReadySnafu, Result};
-use crate::restore::guest_failure;
+use crate::metrics::{PHASES, PhaseLabel};
+use crate::restore::{guest_failure, run_after_restore};
 use crate::subsystems::GuestTarget;
 
 /// Where the guest of a resumed run comes from, which says what it holds.
@@ -46,8 +49,11 @@ pub(crate) fn set_up<D: Driver + 'static>(
     target: &GuestTarget,
     vm: &D::Vm,
     resumed: Resumed<'_>,
+    deadline: Instant,
 ) -> Result<()> {
     let sandbox = row.sandbox_id;
+    // What an earlier run of it was owed ended with that run.
+    core.network_mends.done(&sandbox);
     // A restored VM may hold none of its live filesystems' devices: its capture detached them.
     attach_filesystems(core, target, vm, operation)
         .map_err(|error| filesystem_failure(sandbox, &error))?;
@@ -63,46 +69,48 @@ pub(crate) fn set_up<D: Driver + 'static>(
         Resumed::Booted | Resumed::Adopted(_) => row_toolkits(row).unwrap_or_default(),
     };
     let toolkit_mounts = toolkits.guest_mounts();
-    let asks = !mounted.guest.is_empty() || !toolkit_mounts.is_empty();
-    let forwards = (!mounted.forwards.is_empty()).then_some(mounted.forwards.as_slice());
+    let exports = !toolkits.exports.is_empty();
+    let asks = !mounted.guest.is_empty() || !toolkit_mounts.is_empty() || exports;
+    let forwards = Forwards::To(&mounted.forwards);
     let opened = reopen_admission_with(core, operation, row, target.generation.0, forwards);
     let revoked = matches!(opened, Err(crate::EngineError::PolicyRevoked { .. }));
     match opened {
         Ok(_) => {}
         // A sandbox whose policy was revoked while it was paused comes back with its network
-        // closed, and its live mounts wait for the update that opens another. Its toolkits
-        // cannot wait: the application that starts with them needs them.
+        // closed, and its live mounts and exports wait for the update that opens another. Its
+        // toolkits cannot wait: the application that starts with them needs them.
         Err(error) if revoked && toolkit_mounts.is_empty() => {
             tracing::info!(%sandbox, %error, "a run goes on with its network closed");
-            let unserved = (!mounted.guest.is_empty()).then(|| Unserved {
-                forwards: mounted.forwards.clone(),
-                mounts: mounted.guest.clone(),
-                target: Some(target.clone()),
-            });
+            let owed = OwedMounts {
+                live: !mounted.guest.is_empty(),
+                exports,
+                ..OwedMounts::default()
+            };
             core.network_mends
-                .owe_network(sandbox, error.to_string(), unserved);
+                .owe_network(sandbox, error.to_string(), owed);
         }
         // A guest that a restart adopted runs already, and is not given up for one refusal.
         Err(error) if !asks && matches!(resumed, Resumed::Adopted(_)) => {
             tracing::warn!(%sandbox, %error, "an adopted run was not admitted: it is tried again");
             let reason = error.to_string();
-            core.network_mends.owe_network(sandbox, reason, None);
+            core.network_mends
+                .owe_network(sandbox, reason, OwedMounts::default());
         }
         // A run that starts now does not start without its network, which its caller would take
         // for a guest that is cut off: it stays paused, and is resumed again.
         Err(error) => return Err(error),
     }
     if asks && !revoked {
-        let deadline = Instant::now() + MOUNTS_BOUND;
-        await_served(core, operation, sandbox, deadline)?;
+        let by = Instant::now() + MOUNTS_BOUND;
+        await_served(core, operation, sandbox, by)?;
         if !mounted.guest.is_empty() {
             match resumed {
                 Resumed::Adopted(key) => {
                     core.guest
-                        .mount_live_of_new_servers(target, key, &mounted.guest, deadline)
+                        .mount_live_of_new_servers(target, key, &mounted.guest, by)
                 }
                 Resumed::Restored | Resumed::Booted => {
-                    core.guest.mount_live(target, &mounted.guest, deadline)
+                    core.guest.mount_live(target, &mounted.guest, by)
                 }
             }
             .map_err(|error| guest_failure(sandbox, error))?;
@@ -112,15 +120,29 @@ pub(crate) fn set_up<D: Driver + 'static>(
         }
         if !toolkit_mounts.is_empty() {
             core.guest
-                .mount_toolkits(target, EXPORT_PORT, &toolkit_mounts, deadline)
+                .mount_toolkits(target, EXPORT_PORT, &toolkit_mounts, by)
                 .map_err(|error| guest_failure(sandbox, error))?;
         }
     }
-    if let Some(path) = &toolkits.export_path {
-        let deadline = Instant::now() + MOUNTS_BOUND;
-        core.guest
-            .place_placeholders(target, std::slice::from_ref(path), deadline)
-            .map_err(|error| guest_failure(sandbox, error))?;
+    // The exports the sandbox had are there again before it is called running.
+    let by = Instant::now() + MOUNTS_BOUND;
+    let key = OperationId::new_create().to_string();
+    crate::entry::exports::place(core, target, &toolkits, &key, !revoked, by)?;
+    let restored = match resumed {
+        Resumed::Restored => true,
+        Resumed::Booted => false,
+        // The guest answers from memory where an earlier process had it run the hook.
+        Resumed::Adopted(_) => !crate::entry::disk_pause::is_cold(row),
+    };
+    if restored && row.record.after_restore {
+        let asked = Instant::now();
+        let bound = core
+            .settings
+            .after_restore_bound
+            .min(deadline.saturating_duration_since(asked));
+        let ran = run_after_restore(core, target, operation, bound);
+        PHASES.observe(PhaseLabel::CreateAfterRestore, asked.elapsed());
+        ran.map_err(|reason| GuestNotReadySnafu { sandbox, reason }.build())?;
     }
     Ok(())
 }

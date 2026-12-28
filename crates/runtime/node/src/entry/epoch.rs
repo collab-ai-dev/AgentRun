@@ -16,7 +16,10 @@ use agentrun_node_store::NodeState;
 use agentrun_vmm_driver::Driver;
 
 use crate::engine::{Access, Core};
-use crate::entry::admit::{binding_of, close_admission, put_marks, reopen_admission_with, resumed};
+use crate::entry::admit::{
+    Forwards, binding_of, close_admission, put_marks, reopen_admission_with, resumed,
+};
+use crate::entry::network_mend::OwedMounts;
 
 /// How long a start waits for the network process to say the retired admissions are gone.
 pub(crate) const RETIRED_WAIT: Duration = Duration::from_secs(30);
@@ -230,13 +233,14 @@ fn readmit<D: Driver + 'static>(core: &Core<D>, operation: &OperationId) -> usiz
         if open {
             continue;
         }
-        match reopen_admission_with(core, operation, &entry, generation.0, None) {
+        let forwards = Forwards::Unchanged;
+        match reopen_admission_with(core, operation, &entry, generation.0, forwards) {
             Ok(Some(_)) => readmitted += 1,
             Ok(None) => {}
             Err(error) => {
                 tracing::warn!(%sandbox, %error, "a running guest was not admitted again: it is tried again");
                 core.network_mends
-                    .owe_network(sandbox, error.to_string(), None);
+                    .owe_network(sandbox, error.to_string(), OwedMounts::default());
             }
         }
     }

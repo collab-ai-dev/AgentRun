@@ -45,7 +45,7 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
         vm_generation_device: vm_generation_device("/no/such/driver"),
         agent_start_uptime_us: 10,
         ready_uptime_us: AtomicU64::new(20),
-        births,
+        births: births.clone(),
         launcher,
         reclaim: crate::reclaim::Reclaim::new(
             Arc::new(crate::reclaim::KernelReclaim),
@@ -58,6 +58,12 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
             sets_clock: false,
             reclaim_min_age_ms: std::sync::Arc::new(Mutex::new(None)),
             freezer: Arc::new(crate::freeze::Freezer::of_system()),
+            hold: Arc::new(crate::hold::WorkloadHold::new(
+                Arc::new(crate::hold::KernelHold::of_guest(
+                    crate::within::Places::root(),
+                )),
+                births.clone(),
+            )),
         },
         diagnostics: crate::diagnostics::Recorder::new(
             crate::diagnostics::DiagnosticsPaths {

@@ -34,6 +34,7 @@ mod kills;
 mod levels;
 mod link;
 mod livemounts;
+mod mountruns;
 mod node;
 mod overlays;
 mod paged;
@@ -55,6 +56,7 @@ mod selfcheck;
 mod slot;
 mod steps;
 mod stopped;
+mod toolkits;
 mod trims;
 mod virtiofs;
 

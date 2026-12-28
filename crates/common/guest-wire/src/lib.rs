@@ -12,7 +12,7 @@
 //!   schema into `src/operations/` with the schema's validation. A control frame is checked
 //!   against the schema before it is decoded ([`decode_control`]).
 //! - [`handshake`], the restore seed and keepalive; [`requests`]: request classes;
-//!   [`idempotency`]; [`version`]: the wire's version rules; [`attestation`]: the tools image
+//!   [`idempotency`]; [`nfs`]: the text of a guest's NFS mounts; [`version`]: the wire's version rules; [`attestation`]: the tools image
 //!   manifest.
 //!
 //! Both generated directories are checked against their manifests by the build script.
@@ -28,6 +28,7 @@ pub mod forward;
 mod frame;
 pub mod handshake;
 pub mod idempotency;
+pub mod nfs;
 pub mod requests;
 mod stream;
 pub mod transport;

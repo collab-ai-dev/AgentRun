@@ -6,7 +6,7 @@
 //! guest wrote: it enters the node's empty network namespace, becomes the account
 //! [`BUILD_ACCOUNT`], which owns nothing on the host, and gives up new privileges, new processes
 //! and all but a bounded heap and a few descriptors. A step that fails ends the child. It holds no
-//! key and dials nothing. It prints one JSON line of what it made on standard output and exits
+//! key, no variable of the control process's environment, and dials nothing. It prints one JSON line of what it made on standard output and exits
 //! zero, or exits non-zero, which fails the work whatever it wrote.
 
 use std::io::Read;
@@ -67,10 +67,15 @@ pub fn confine(confinement: &Confinement) -> Result<()> {
     )?;
     bound("descriptors", Resource::Nofile, DESCRIPTORS)?;
     bound("core file", Resource::Core, 0)?;
-    match &confinement.held {
-        Some(held) => hold(held),
-        None => Ok(()),
+    if let Some(held) = &confinement.held {
+        hold(held)?;
     }
+    // Last, for a change of the account undoes it: the child of a process that was killed would
+    // go on writing where the next one starts.
+    #[cfg(target_os = "linux")]
+    rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))
+        .map_err(|error| DaemonError::refused(format!("end with the parent: {error}")))?;
+    Ok(())
 }
 
 /// Enters the namespace and the account of `held` and gives up what would lead out of them.
@@ -142,7 +147,8 @@ pub fn tar_of<'a>(mut source: impl Read + 'a, form: &SourceForm) -> Result<Box<d
     match form {
         SourceForm::Tar => Ok(Box::new(source)),
         SourceForm::TarGz => Ok(Box::new(
-            flate2::read::GzDecoder::new(source).take(UNPACKED),
+            // Of every member: some archivers write a stream as many, one after the other.
+            flate2::read::MultiGzDecoder::new(source).take(UNPACKED),
         )),
         SourceForm::Zip => {
             let tar = crate::toolkit_zip::tar_of_zip(&whole()?, UNPACKED).map_err(refused)?;

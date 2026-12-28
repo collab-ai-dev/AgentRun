@@ -23,8 +23,6 @@ pub type MountName = SlotName;
 
 /// The longest socket path a Unix socket address holds.
 pub const MAX_SOCKET_PATH_BYTES: usize = 107;
-/// The longest subpath of a provider's volume.
-pub const MAX_SUBPATH_BYTES: usize = 512;
 /// The longest export identity of an external socket.
 pub const MAX_EXPORT_ID_BYTES: usize = 512;
 /// The most request queues of a filesystem device.
@@ -476,7 +474,7 @@ checked_text!(
 
 checked_text!(
     /// A path below a provider's volume: 1 to 512 bytes, relative, with no empty, `.` or `..`
-    /// component and no NUL.
+    /// component, no control character and no backslash.
     Subpath,
     check_subpath
 );
@@ -522,22 +520,9 @@ fn check_owner(text: &str) -> Result<()> {
 }
 
 fn check_subpath(text: &str) -> Result<()> {
-    if text.is_empty() || text.len() > MAX_SUBPATH_BYTES {
-        return invalid("a subpath", "1 to 512 bytes");
-    }
-    if text.contains('\0') {
-        return invalid("a subpath", "it holds a NUL");
-    }
-    if text
-        .split('/')
-        .any(|part| part.is_empty() || part == "." || part == "..")
-    {
-        return invalid(
-            "a subpath",
-            "relative, with no empty, `.` or `..` component",
-        );
-    }
-    Ok(())
+    agentrun_domain::check_subpath(text).context(DomainSnafu {
+        what: "a provider's volume",
+    })
 }
 
 fn check_secret_ref(text: &str) -> Result<()> {

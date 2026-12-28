@@ -557,6 +557,7 @@ pub(crate) fn node(
         kind: None,
         memory_bytes: memory_mib * MIB,
         captures_disks: true,
+        builds_toolkits: true,
     }
 }
 

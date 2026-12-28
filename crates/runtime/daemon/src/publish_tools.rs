@@ -5,7 +5,7 @@
 
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentrun_error::BoxError;
 use agentrun_node::subsystems::RemoteChannel;
@@ -48,38 +48,30 @@ impl PublishTools for DaemonPublishTools {
         plan: &LayerPlan,
         out: &Path,
         direct_out: &Path,
+        deadline: Instant,
     ) -> Result<LayerReport, BoxError> {
         let plan_path = out.with_extension("plan.json");
         let text = serde_json::to_vec(plan).map_err(|error| refused(error.to_string()))?;
         std::fs::write(&plan_path, text)
             .map_err(|error| refused(format!("write the encode's plan: {error}")))?;
-        let output = Command::new(&self.child.program)
-            .arg("layer-encode")
-            .arg("--plan")
-            .arg(&plan_path)
-            .arg("--out")
-            .arg(out)
-            .arg("--direct-out")
-            .arg(direct_out)
-            .args(self.child.confinement.words())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|error| refused(format!("the encode's child did not start: {error}")))?;
+        let ask = |command: &mut Command| {
+            command
+                .arg("--plan")
+                .arg(&plan_path)
+                .arg("--out")
+                .arg(out)
+                .arg("--direct-out")
+                .arg(direct_out)
+                .stdin(Stdio::null());
+        };
+        let ended = self.child.run("layer-encode", ask, deadline);
         let _ = std::fs::remove_file(&plan_path);
-        if !output.status.success() {
+        let line = ended.map_err(|error| {
             // The child makes both streams before it reads a byte.
             let _ = std::fs::remove_file(out);
             let _ = std::fs::remove_file(direct_out);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let last = stderr.lines().last().unwrap_or_default();
-            return Err(refused(format!(
-                "the encode's child failed ({}): {last}",
-                output.status
-            )));
-        }
-        let line = String::from_utf8_lossy(&output.stdout);
+            refused(error)
+        })?;
         serde_json::from_str(line.trim())
             .map_err(|error| refused(format!("the encode's child printed no report: {error}")))
     }

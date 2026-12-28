@@ -6,16 +6,16 @@
 //! <dir>/control.sock              its control socket
 //! <dir>/sessions/<session>.json   each session: its port and store, never its credential
 //! <dir>/cache/<session>/          each session's cache: its files and its journal
-//! <dir>/cache/<session>/journal.json  what the cache owes the store
+//! <dir>/lost/<session>-<time>/    a cache whose journal cannot be trusted, for an operator
 //! ```
 //!
 //! A manifest is written to a temporary name and renamed over its place, so a reader sees the
 //! old one or the new one; none is synced (a host's crash ends every server with it).
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -74,6 +74,11 @@ impl Layout {
     /// A session's cache.
     pub fn cache(&self, session: &SessionName) -> PathBuf {
         self.dir.join("cache").join(session.as_str())
+    }
+
+    /// The caches set aside.
+    pub fn lost(&self) -> PathBuf {
+        self.dir.join("lost")
     }
 
     /// Makes the directories, readable by the node's account alone.
@@ -192,6 +197,51 @@ pub fn remove_tree(path: &Path) -> Result<()> {
     }
 }
 
+/// How long a cache that was set aside is kept.
+pub const LOST_KEPT: Duration = Duration::from_secs(7 * 24 * 3_600);
+
+/// Moves the cache at `cache` below `lost`, out of its session's way; answers its new place.
+/// What it holds is a tenant's data that no store has: it is kept for an operator, for
+/// [`LOST_KEPT`].
+pub fn set_aside(cache: &Path, lost: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(lost).context(FileSnafu {
+        what: "make",
+        path: lost,
+    })?;
+    let name = cache.file_name().unwrap_or_default().to_string_lossy();
+    let at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let to = lost.join(format!("{name}-{}", at.as_millis()));
+    fs::rename(cache, &to).context(FileSnafu {
+        what: "set aside",
+        path: cache,
+    })?;
+    // Its age counts from now on, not from its last write.
+    if let Ok(dir) = fs::File::open(&to) {
+        let _ = dir.set_modified(SystemTime::now());
+    }
+    Ok(to)
+}
+
+/// Removes the caches below `lost` that were set aside longer than `kept` ago.
+pub fn sweep_lost(lost: &Path, kept: Duration) {
+    let Ok(entries) = fs::read_dir(lost) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let age = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok());
+        if age.is_some_and(|age| age > kept) {
+            tracing::warn!(path = %entry.path().display(), "a cache set aside long ago is removed");
+            let _ = remove_tree(&entry.path());
+        }
+    }
+}
+
 /// The daemon as its manifest names it: a node identifies it by pid and start time, so a reused
 /// pid is never taken for it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,38 +259,12 @@ pub struct SessionManifest {
     pub session: SessionName,
     /// The loopback port its server listened on; an adoption binds it again where it is free.
     pub port: u16,
+    /// The head of the handles its clients hold, which an adoption gives again.
+    pub cookie: u64,
     pub store: StoreSpec,
     pub read_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_max_bytes: Option<u64>,
-}
-
-/// What a session's cache owes the store: the files to upload (each key's cache file), the keys
-/// to delete and the directory markers to store. A key is in one of them at most.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Journal {
-    #[serde(default)]
-    pub uploads: BTreeMap<String, u64>,
-    #[serde(default)]
-    pub deletes: BTreeSet<String>,
-    #[serde(default)]
-    pub markers: BTreeSet<String>,
-}
-
-impl Journal {
-    /// The journal's name in a session's cache.
-    pub const FILE: &'static str = "journal.json";
-
-    /// How much the cache owes the store.
-    pub fn pending(&self) -> u64 {
-        (self.uploads.len() + self.deletes.len() + self.markers.len()) as u64
-    }
-
-    /// Whether the cache owes the store nothing.
-    pub fn is_empty(&self) -> bool {
-        self.pending() == 0
-    }
 }
 
 /// The start time of process `pid` in clock ticks after boot (field 22 of its `stat`), where the

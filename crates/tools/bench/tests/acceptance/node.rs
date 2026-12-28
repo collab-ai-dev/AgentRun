@@ -238,6 +238,8 @@ pub struct NodeSetup {
     /// Lines merged over the node file: a table of them sets keys of the harness's table of the
     /// same name, and adds the table where the harness writes none.
     pub extra: String,
+    /// The CA that its control process trusts for what it fetches, instead of the host's.
+    pub trusts: Option<PathBuf>,
 }
 
 /// What a managed node holds of its cell.
@@ -267,6 +269,7 @@ impl NodeSetup {
             name: crate::slot::node_name(name),
             cell: None,
             extra: String::new(),
+            trusts: None,
         }
     }
 }
@@ -735,6 +738,39 @@ impl Metrics {
             .filter_map(|line| line.rsplit_once(' ')?.1.parse::<f64>().ok())
             .sum()
     }
+
+    /// The mean, in milliseconds, of the phase `name` over what ended between `before` and this
+    /// scrape; none where none did.
+    pub fn phase_since(&self, before: &Metrics, name: &str) -> Option<f64> {
+        let grown = |part: &str| {
+            let series = format!("agentrun_phase_duration_seconds_{part}{{phase=\"{name}\"}}");
+            Some(self.value(&series)? - before.value(&series).unwrap_or(0.0))
+        };
+        let count = grown("count").filter(|count| *count >= 1.0)?;
+        Some(grown("sum")? * 1_000.0 / count)
+    }
+
+    /// The phases that ended between `before` and this scrape, each with its mean in
+    /// milliseconds, in the order of the families.
+    pub fn phases_since(&self, before: &Metrics) -> String {
+        const SUM: &str = "agentrun_phase_duration_seconds_sum";
+        let grown = |series: &str| Some(self.value(series)? - before.value(series).unwrap_or(0.0));
+        let mut said = Vec::new();
+        for line in self.0.lines() {
+            let Some((labels, _)) = line.strip_prefix(SUM).and_then(|l| l.rsplit_once(' ')) else {
+                continue;
+            };
+            let count = grown(&format!("agentrun_phase_duration_seconds_count{labels}"));
+            let (Some(spent), Some(count)) = (grown(&format!("{SUM}{labels}")), count) else {
+                continue;
+            };
+            if count >= 1.0 {
+                let name = labels.split('"').nth(1).unwrap_or(labels);
+                said.push(format!("{name} {:.1}", spent * 1_000.0 / count));
+            }
+        }
+        said.join(", ")
+    }
 }
 
 /// The template disk's size.
@@ -945,6 +981,7 @@ impl Node {
                 &["remote", "--config", &self.node_file()],
                 &log_path(&self.root, "remote"),
                 None,
+                None,
             )?;
             let waited = until(
                 "the remote process listens",
@@ -1105,7 +1142,10 @@ impl Node {
             let at_start = host.take_kill_point_at_start();
             let mut process = match &at_start {
                 Some(_) => Proc::spawn_stopped(&args, &log, Some(&notify.path))?,
-                None => Proc::spawn(&args, &log, Some(&notify.path))?,
+                None => {
+                    let trusts = self.setup.trusts.as_deref();
+                    Proc::spawn(&args, &log, Some(&notify.path), trusts)?
+                }
             };
             host.control
                 .store(process.pid(), std::sync::atomic::Ordering::SeqCst);

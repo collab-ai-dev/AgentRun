@@ -119,6 +119,11 @@ impl<D: Driver + 'static> Engine<D> {
         warm: Option<&WarmSpec>,
         options: &StartOptions,
     ) -> Result<CreateOutcome> {
+        crate::entry::capture_mounts::check_hold_budget(
+            &self.core,
+            request.sandbox_id,
+            &options.mounts,
+        )?;
         self.create_in(request, warm, options, None)
     }
 
@@ -290,21 +295,13 @@ impl<D: Driver + 'static> Engine<D> {
         &self,
         sandbox: agentrun_identity::SandboxId,
         start: agentrun_mounts::StartKind,
+        lifecycle: &crate::LifecyclePolicy,
         options: &StartOptions,
     ) -> Result<()> {
-        self.core
-            .mounts
-            .admit_live(sandbox, start, &options.mounts)
-            .map_err(|refusal| {
-                let mounts = options.mounts.mounts.iter();
-                let provider = mounts
-                    .clone()
-                    .find_map(|declaration| match declaration.source() {
-                        agentrun_mounts::Source::Provider(live) => Some(live.provider.to_string()),
-                        _ => None,
-                    });
-                mount_refusal(provider, refusal)
-            })
+        let unattended = lifecycle.unattended(options.replica_period_secs);
+        (self.core.mounts)
+            .admit_live(sandbox, start, &options.mounts, unattended)
+            .map_err(|refusal| mount_refusal(sandbox, refusal))
     }
 
     /// Step 6, for toolkits: the mounts checked again (no warm stock build names one, and the
@@ -503,18 +500,19 @@ impl<D: Driver + 'static> Engine<D> {
         let toolkit_mounts = options.toolkits.guest_mounts();
         let closed = revoked.is_some();
         if let Some(reason) = revoked {
-            let unserved =
-                (!mounted.guest.is_empty()).then(|| crate::entry::network_mend::Unserved {
-                    forwards: mounted.forwards.clone(),
-                    mounts: mounted.guest.clone(),
-                    target: target_of(core, &admitted.entry, &live),
-                });
-            core.network_mends.owe_network(sandbox, reason, unserved);
+            let owed = crate::entry::network_mend::OwedMounts {
+                live: !mounted.guest.is_empty(),
+                exports: !options.toolkits.exports.is_empty(),
+                ..Default::default()
+            };
+            core.network_mends.owe_network(sandbox, reason, owed);
             core.revocations.owe(sandbox);
         }
         // What the guest mounts through its network's listeners waits for them.
         if !closed
-            && (!mounted.guest.is_empty() || !toolkit_mounts.is_empty())
+            && (!mounted.guest.is_empty()
+                || !toolkit_mounts.is_empty()
+                || !options.toolkits.exports.is_empty())
             && let Err(error) = await_served(core, &admitted.operation, sandbox, deadline)
         {
             return Err(self.end_failed(admitted, live, error));
@@ -536,7 +534,8 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(self.end_failed(admitted, live, error));
             }
         }
-        // After the live mounts: the toolkit mounts, then the export path's placeholder.
+        // After the live mounts: the toolkit mounts, then the export path with the exports that
+        // came with a checkpoint.
         if !options.toolkits.is_empty() {
             let Some(target) = target_of(core, &admitted.entry, &live) else {
                 return Err(self.end_failed(
@@ -556,12 +555,16 @@ impl<D: Driver + 'static> Engine<D> {
                 let error = guest_failure(sandbox, error);
                 return Err(self.end_failed(admitted, live, error));
             }
-            if let Some(path) = &options.toolkits.export_path
-                && let Err(error) =
-                    core.guest
-                        .place_placeholders(&target, std::slice::from_ref(path), deadline)
-            {
-                let error = guest_failure(sandbox, error);
+            let key = admitted.operation.to_string();
+            let placed = crate::entry::exports::place(
+                core,
+                &target,
+                &options.toolkits,
+                &key,
+                !closed,
+                deadline,
+            );
+            if let Err(error) = placed {
                 return Err(self.end_failed(admitted, live, error));
             }
         }
@@ -578,11 +581,31 @@ impl<D: Driver + 'static> Engine<D> {
         // The boot record of a guest that booted over a checkpoint's disks. That guest holds
         // nothing of its run yet, as one that booted its template.
         let brought = admitted.boot.lock().clone();
+        // A restored memory's `after_restore` hook, which finds the network and the mounts. Stock
+        // owes it to its take.
+        let restored = admitted.entry.record.start.kind == agentrun_node_store::StartKind::Restore
+            && brought.is_none();
+        if restored && warm.is_none() && admitted.entry.record.after_restore {
+            let Some(target) = target_of(core, &admitted.entry, &live) else {
+                return Err(self.end_failed(
+                    admitted,
+                    live,
+                    EngineError::invalid("a started row names no execution"),
+                ));
+            };
+            let bound = (core.settings.after_restore_bound)
+                .min(deadline.saturating_duration_since(Instant::now()));
+            let hook = timeline.begin(PhaseLabel::CreateAfterRestore);
+            let ran = crate::restore::run_after_restore(core, &target, &admitted.operation, bound);
+            timeline.end_nested(hook);
+            if let Err(reason) = ran {
+                let error = crate::error::GuestNotReadySnafu { sandbox, reason }.build();
+                return Err(self.end_failed(admitted, live, error));
+            }
+        }
         // A restore that replaces its application does so under the start's environment, which
         // the replacement delivers. A boot over disks launches it once, under that environment.
-        let replaces = options.restart_application
-            && admitted.entry.record.start.kind == agentrun_node_store::StartKind::Restore
-            && brought.is_none();
+        let replaces = options.restart_application && restored;
         // A boot of a template whose start runs a command launches it once the environment is
         // delivered; the start's own environment is every sandbox's defaults beneath the
         // create's, stock's included.
@@ -1009,7 +1032,7 @@ impl<D: Driver + 'static> Engine<D> {
         if slots.as_slice().is_empty() {
             slots.clone_from(&options.slots);
         }
-        self.admit_mounts(sandbox, start, options)?;
+        self.admit_mounts(sandbox, start, &request.lifecycle, options)?;
         self.admit_toolkits(options, warm.is_some(), &slots, request.budget)?;
 
         let now = core.now_ms();
@@ -1449,7 +1472,8 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let disk_mib = SandboxDemand::root_disk_mib(checkpoint.disk_mib, request.disk_mib)
             .map_err(|error| EngineError::invalid(error.to_string()))?;
-        self.admit_mounts(sandbox, agentrun_mounts::StartKind::Restore, options)?;
+        let start = agentrun_mounts::StartKind::Restore;
+        self.admit_mounts(sandbox, start, &request.lifecycle, options)?;
         self.admit_toolkits(
             options,
             warm.is_some(),
@@ -1577,7 +1601,6 @@ impl<D: Driver + 'static> Engine<D> {
             execution,
             deadline: attempt.deadline(),
             cancel: attempt.cancel_flag(),
-            after_restore: checkpoint.after_restore && warm.is_none(),
             class: Some(request.class),
             limits: Some(request.limits),
             part: template_part,
@@ -2545,17 +2568,24 @@ fn in_doubt(sandbox: agentrun_identity::SandboxId, error: &EngineError) -> Engin
     .build()
 }
 
-/// The typed refusal of live mounts, the first of them of `provider`.
-pub(crate) fn mount_refusal(provider: Option<String>, refusal: MountRefusal) -> EngineError {
+/// The typed refusal of mounts. It names a provider only where the node does not serve it to
+/// anyone, or has no room at it: placement keeps every create of that provider away.
+pub(crate) fn mount_refusal(
+    sandbox: agentrun_identity::SandboxId,
+    refusal: MountRefusal,
+) -> EngineError {
     match refusal {
+        MountRefusal::NotCapturable { reason } => {
+            crate::error::NotCapturableSnafu { sandbox, reason }.build()
+        }
         MountRefusal::NoRoom { provider, reason } => EngineError::refused(
             Refusal::capacity(format!("a live mount's provider has no room: {reason}"))
                 .with_subject(RefusalSubject::MountProvider(provider)),
         ),
-        MountRefusal::Infeasible { reason } => {
+        MountRefusal::Infeasible { provider, reason } => {
             let refusal = Refusal::new(
                 RefusalCode::NodeInfeasible,
-                format!("the live mounts cannot be served here: {reason}"),
+                format!("the mounts cannot be served here: {reason}"),
             );
             EngineError::refused(match provider {
                 Some(provider) => refusal.with_subject(RefusalSubject::MountProvider(provider)),

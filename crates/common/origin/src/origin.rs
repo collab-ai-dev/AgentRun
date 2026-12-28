@@ -1,5 +1,6 @@
 //! A durable origin: its configuration and the operations every backend answers.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -196,9 +197,7 @@ impl OriginConfig {
                 if s3.prefix.starts_with('/') {
                     return config("a prefix does not start with /");
                 }
-                if s3.bucket.is_empty() || s3.bucket.contains('/') {
-                    return config("a bucket is one non-empty path segment");
-                }
+                check_bucket(&s3.bucket, s3.addressing)?;
                 if s3.region.is_empty() {
                     return config("a signing origin names its region");
                 }
@@ -214,6 +213,53 @@ impl OriginConfig {
     }
 }
 
+/// The longest bucket name an S3-compatible store has taken in a path.
+const MAX_PATH_BUCKET: usize = 255;
+
+/// Whether `name` is a bucket's name as S3 defines it: 3 to 63 of `a-z`, `0-9`, `.` and `-`, a
+/// letter or a digit at both ends, no two dots in a row, and not the form of an IPv4 address.
+pub fn is_bucket_name(name: &str) -> bool {
+    let edge = |b: Option<u8>| b.is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let bytes = name.as_bytes();
+    (3..=63).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-'))
+        && edge(bytes.first().copied())
+        && edge(bytes.last().copied())
+        && !name.contains("..")
+        && name.parse::<std::net::Ipv4Addr>().is_err()
+}
+
+/// Checks a bucket's name before a request is built from it. A bucket in the host is a part of
+/// the address the request goes to, so it is one label of a DNS name; one in the path may be a
+/// name an older store took, but never one that changes the path.
+fn check_bucket(name: &str, addressing: Addressing) -> Result<()> {
+    let fits = match addressing {
+        Addressing::VirtualHost => is_bucket_name(name) && !name.contains('.'),
+        Addressing::Path => {
+            (1..=MAX_PATH_BUCKET).contains(&name.len())
+                && !matches!(name, "." | "..")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        }
+    };
+    if fits {
+        return Ok(());
+    }
+    config(match addressing {
+        Addressing::VirtualHost => {
+            "a bucket in the host is 3 to 63 of a-z, 0-9 and -, with a letter or digit at both ends"
+        }
+        Addressing::Path => "a bucket in the path is a name of letters, digits, `.`, `-` and `_`",
+    })
+}
+
+/// What a writer stored beside an object's bytes, by name: names in lower case, and values that a
+/// header can carry.
+pub type Metadata = BTreeMap<String, String>;
+
 /// What an origin says of one stored object.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObjectMeta {
@@ -223,6 +269,8 @@ pub struct ObjectMeta {
     pub etag: Option<String>,
     /// When it was stored (the origin's last-modified time).
     pub last_modified: Option<SystemTime>,
+    /// Its metadata, where the origin keeps any.
+    pub metadata: Metadata,
 }
 
 /// The outcome of storing one object.
@@ -253,6 +301,31 @@ pub enum CompleteOutcome {
     /// The key already held an object (a conditional completion refused).
     AlreadyPresent,
     /// The upload is gone: completed or aborted earlier.
+    Vanished,
+}
+
+/// What has to hold of a key for a write to it to land.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteCondition<'a> {
+    /// Nothing: the write replaces whatever the key holds.
+    Always,
+    /// The key holds no object.
+    Absent,
+    /// The key holds the object of this tag.
+    Matches(&'a str),
+}
+
+/// The outcome of a write under a [`WriteCondition`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteOutcome {
+    /// The bytes are stored, under this tag where the origin names one.
+    Stored {
+        /// The new object's tag.
+        etag: Option<String>,
+    },
+    /// The condition does not hold; nothing was stored.
+    Refused,
+    /// The multipart upload is gone: completed or aborted earlier.
     Vanished,
 }
 
@@ -294,6 +367,9 @@ pub enum ListFrom<'a> {
 pub struct ListPage {
     /// The objects, in key order.
     pub objects: Vec<ListedObject>,
+    /// The directories that stand for the keys below them, each ending in `/`, where the listing
+    /// is of one directory.
+    pub directories: Vec<String>,
     /// The token of the next page, if any.
     pub next: Option<String>,
 }
@@ -317,6 +393,14 @@ pub enum RangeStream {
 }
 
 impl RangeStream {
+    /// The metadata of the object that it reads.
+    pub fn metadata(&self) -> Metadata {
+        match self {
+            RangeStream::Http(body) => crate::s3::metadata_of(body.headers()),
+            RangeStream::Local(_) => Metadata::new(),
+        }
+    }
+
     /// The next frame, or `None` once every byte asked arrived.
     pub async fn next_frame(&mut self) -> Result<Option<Bytes>> {
         match self {

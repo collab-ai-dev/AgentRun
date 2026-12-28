@@ -502,7 +502,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         }
         if let Some(service) = self.admission.export_server(original) {
             // The worker serves the export port itself, past every policy.
-            self.allowed(FlowKind::Forward, |_| {});
+            self.allowed(FlowKind::Export, |_| {});
             self.prove(Proof::Node);
             let connection = ExportConnection {
                 service,
@@ -947,7 +947,7 @@ fn protocol_of(kind: FlowKind) -> AuditProtocol {
         FlowKind::Tls => AuditProtocol::Tls,
         FlowKind::Udp => AuditProtocol::Udp,
         FlowKind::Icmp => AuditProtocol::Icmp,
-        FlowKind::Opaque | FlowKind::Forward => AuditProtocol::Tcp,
+        FlowKind::Opaque | FlowKind::Forward | FlowKind::Export => AuditProtocol::Tcp,
     }
 }
 

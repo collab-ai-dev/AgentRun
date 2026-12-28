@@ -510,6 +510,20 @@ fn policy_snapshot_and_operation_commands() {
         cli.command,
         Command::Policy(PolicyCommand::List { ref policy_id, .. }) if policy_id.as_deref() == Some("egress")
     ));
+    let cli = parse(&["toolkit", "create", "tools.json", "--wait"]);
+    assert!(matches!(
+        cli.command,
+        Command::Toolkit(ToolkitCommand::Create {
+            wait: true,
+            wait_secs: 900,
+            ..
+        })
+    ));
+    let cli = parse(&["toolkit", "unpush", "ar1a-tools"]);
+    assert!(matches!(
+        cli.command,
+        Command::Toolkit(ToolkitCommand::Unpush { .. })
+    ));
     let cli = parse(&["snapshot", "delete", "artifact-1"]);
     assert!(matches!(
         cli.command,

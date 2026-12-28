@@ -60,7 +60,10 @@ fn start_of(s3: &FakeS3, session: &str) -> StartSession {
             prefix: "p/".into(),
         },
         read_only: false,
+        exclusive: false,
         cache_max_bytes: Some(1 << 20),
+        file_mode: None,
+        keep_attributes: None,
         credential: Some(Secret::new(s3.credential())),
     }
 }
@@ -101,6 +104,29 @@ fn a_start_is_idempotent_and_its_manifest_names_no_credential() {
         SessionState::Absent
     );
     assert!(s3.refused.load(Ordering::SeqCst) == 0);
+    daemon.shutdown.cancel();
+}
+
+/// A caller that gave up a start asks what became of it. While the daemon is still at it the
+/// answer is neither "nothing" nor a port, and a stop then ends what it made.
+#[test]
+fn a_start_whose_caller_gave_up_is_told_apart_and_ended_by_a_stop() {
+    let s3 = FakeS3::start("vol", "AKDAEMONSLOW");
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = run_daemon(dir.path());
+    s3.first_byte_ms.store(1_500, Ordering::SeqCst);
+    let start = start_of(&s3, "prov-slow");
+    assert!(
+        daemon
+            .client
+            .start(start, Duration::from_millis(300))
+            .is_err()
+    );
+    let name = session("prov-slow");
+    assert_eq!(daemon.client.status(&name).unwrap(), SessionState::Changing);
+    assert_eq!(stop(&daemon.client, "prov-slow").unwrap(), Stopped::Sent(0));
+    assert_eq!(daemon.client.status(&name).unwrap(), SessionState::Absent);
+    assert!(!dir.path().join("sessions/prov-slow.json").exists());
     daemon.shutdown.cancel();
 }
 
@@ -162,6 +188,68 @@ fn a_stop_sends_every_write_then_forgets_the_session() {
     assert!(!probe(port, Duration::from_millis(500)));
     // A stop again finds nothing to do.
     assert_eq!(stop(&daemon.client, "prov-c").unwrap(), Stopped::Sent(0));
+    daemon.shutdown.cancel();
+}
+
+/// One process serves the volumes of every tenant of the node: the end of one is its own.
+#[test]
+fn a_stop_ends_its_own_session_and_the_others_serve_on() {
+    let s3 = FakeS3::start("vol", "AKNEIGHBOR");
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = run_daemon(dir.path());
+    let mut other = start_of(&s3, "prov-two");
+    other.store.prefix = "q/".into();
+    let start = |of| daemon.client.start(of, Duration::from_secs(10)).unwrap().0;
+    let (one, two) = (start(start_of(&s3, "prov-one")), start(other));
+    let mut writers = [one, two].map(Nfs::connect);
+    let files: Vec<_> = writers
+        .iter_mut()
+        .map(|nfs| {
+            let root = nfs.mount_root();
+            let file = nfs.create(&root, "a.txt").unwrap();
+            nfs.write(&file, 0, b"first").unwrap();
+            file
+        })
+        .collect();
+    assert_eq!(stop(&daemon.client, "prov-one").unwrap(), Stopped::Sent(1));
+    assert_eq!(s3.get("p/a.txt").unwrap(), b"first");
+    assert_eq!(s3.get("q/a.txt"), None, "the other's write waits its time");
+    // The connection of the other lives, and so does what it was not asked to send yet.
+    writers[1].write(&files[1], 5, b" and second").unwrap();
+    assert!(!probe(one, Duration::from_millis(500)));
+    assert!(probe(two, Duration::from_millis(500)));
+    assert_eq!(stop(&daemon.client, "prov-two").unwrap(), Stopped::Sent(1));
+    assert_eq!(s3.get("q/a.txt").unwrap(), b"first and second");
+    daemon.shutdown.cancel();
+}
+
+#[test]
+fn a_flush_sends_every_write_and_the_server_serves_on() {
+    let s3 = FakeS3::start("vol", "AKFLUSH");
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = run_daemon(dir.path());
+    let flush = || daemon.client.flush(&session("prov-f"), within(10)).unwrap();
+    assert_eq!(flush(), 0, "a session nobody knows owes nothing");
+    let (port, _) = daemon
+        .client
+        .start(start_of(&s3, "prov-f"), Duration::from_secs(10))
+        .unwrap();
+    let mut nfs = Nfs::connect(port);
+    let root = nfs.mount_root();
+    let file = nfs.create(&root, "a.txt").unwrap();
+    nfs.write(&file, 0, b"one").unwrap();
+    assert_eq!(flush(), 0);
+    assert_eq!(s3.get("p/a.txt").unwrap(), b"one");
+    // The same connection writes on; what the store does not take stays owed.
+    nfs.write(&file, 3, b" two").unwrap();
+    s3.down.store(true, Ordering::SeqCst);
+    assert_eq!(flush(), 1);
+    let owing = daemon.client.owing().unwrap();
+    assert_eq!((owing.changes, owing.bytes), (1, 7));
+    s3.down.store(false, Ordering::SeqCst);
+    assert_eq!(flush(), 0);
+    assert_eq!(daemon.client.owing(), Some(Owing::default()));
+    assert_eq!(s3.get("p/a.txt").unwrap(), b"one two");
     daemon.shutdown.cancel();
 }
 
@@ -292,12 +380,13 @@ fn a_daemon_that_died_leaves_its_sessions_for_the_next_one_to_adopt() {
         .client
         .start(start_of(&s3, "prov-e"), Duration::from_secs(10))
         .unwrap();
-    {
+    let file = {
         let mut nfs = Nfs::connect(port);
         let root = nfs.mount_root();
         let file = nfs.create(&root, "survivor.txt").unwrap();
         nfs.write(&file, 0, b"held when the daemon died").unwrap();
-    }
+        file
+    };
     // The daemon dies: no shutdown, no upload.
     drop(first.runtime);
     assert_eq!(s3.get("p/survivor.txt"), None);
@@ -317,12 +406,13 @@ fn a_daemon_that_died_leaves_its_sessions_for_the_next_one_to_adopt() {
     assert!(adopted);
     assert_eq!(again, port);
     let mut nfs = Nfs::connect(again);
-    let root = nfs.mount_root();
-    let file = nfs.lookup(&root, "survivor.txt").unwrap();
+    // A client that has the file open goes on with the handle it holds.
     assert_eq!(
         nfs.read(&file, 0, 100).unwrap(),
         b"held when the daemon died"
     );
+    let root = nfs.mount_root();
+    assert_eq!(nfs.lookup(&root, "survivor.txt").unwrap(), file);
     assert_eq!(stop(&second.client, "prov-e").unwrap(), Stopped::Sent(1));
     assert_eq!(
         s3.get("p/survivor.txt").unwrap(),
@@ -349,11 +439,63 @@ fn a_second_daemon_of_a_directory_refuses_to_start() {
 }
 
 #[test]
+fn a_daemon_is_idle_while_it_serves_no_session_whatever_its_node_asks_of_it() {
+    let s3 = FakeS3::start("vol", "AKIDLE");
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::open(dir.path()).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let ask = |request| runtime.block_on(daemon.answer(request));
+    let begun = daemon.calls.lock().1;
+    ask(Request::Stats);
+    assert_eq!(daemon.calls.lock().1, begun, "the figures are no use of it");
+    assert!(daemon.is_idle(Duration::ZERO) && !daemon.is_idle(IDLE_END));
+    ask(Request::Hello);
+    assert!(daemon.calls.lock().1 > begun);
+    let started = ask(Request::Start(start_of(&s3, "prov-i")));
+    assert!(matches!(started, Response::Started { .. }), "{started:?}");
+    assert!(!daemon.is_idle(Duration::ZERO));
+    let stopped = ask(Request::Stop {
+        session: session("prov-i"),
+        operation: OPERATION.into(),
+    });
+    assert!(matches!(stopped, Response::Stopped { .. }), "{stopped:?}");
+    assert!(daemon.is_idle(Duration::ZERO));
+    let at_work = AtWork::begin(&daemon.calls);
+    assert!(!daemon.is_idle(Duration::ZERO));
+    drop(at_work);
+    assert!(daemon.is_idle(Duration::ZERO));
+}
+
+#[test]
+fn a_long_log_begins_again_and_who_writes_it_writes_on() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("daemon.log");
+    begin_log_again(&path, 4).unwrap();
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .unwrap();
+    log.write_all(b"four").unwrap();
+    begin_log_again(&path, 4).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"four");
+    log.write_all(b" and more").unwrap();
+    begin_log_again(&path, 4).unwrap();
+    log.write_all(b"next").unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"next");
+    let before = std::fs::read(dir.path().join("daemon.log.1")).unwrap();
+    assert_eq!(before, b"four and more");
+}
+
+#[test]
 fn a_client_with_no_daemon_and_no_binary_fails_and_reports_nothing_running() {
     let dir = tempfile::tempdir().unwrap();
     let client = Client::new(dir.path().join("ms"), "/nonexistent/agentrund");
-    assert!(client.hello().is_err());
+    assert!(client.hello().is_err() && client.owing().is_none());
+    assert!(!client.is_away(), "nobody asked for a daemon yet");
     assert!(client.ensure().is_err());
+    assert!(client.is_away());
     assert_eq!(
         client.status(&session("prov-x")).unwrap(),
         SessionState::Absent

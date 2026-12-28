@@ -1,7 +1,8 @@
 //! The restore path: a VM started from a checkpoint the node holds, with a new execution, its
-//! I/O reconnected, its vCPUs run, the guest's answer with the restore's seed, and its
-//! `after_restore` hook. A create by restore, a local resume and a rollback all run it; it calls
-//! only the engine's primitives and the subsystems.
+//! I/O reconnected, its vCPUs run, and the guest's answer with the restore's seed. A create by
+//! restore, a local resume and a rollback all run it; it calls only the engine's primitives and
+//! the subsystems. The guest's `after_restore` hook ([`run_after_restore`]) waits for the network
+//! and the mounts its caller gives it.
 //!
 //! A failure says whether a VM of the restore may still run: the caller unwinds where the node
 //! proved none runs (the driver answered `not_applied` or `gone`, or a kill proved the VM ended),
@@ -9,7 +10,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use agentrun_domain::SandboxClass;
 use agentrun_error::Disposition;
@@ -43,8 +44,6 @@ pub(crate) struct RestoreInput<'a> {
     pub execution: ExecutionId,
     pub deadline: Instant,
     pub cancel: &'a CancelFlag,
-    /// Run the guest's `after_restore` hook once it answered.
-    pub after_restore: bool,
     /// The class of the sandbox the restore starts, none for the class its checkpoint
     /// describes: the VMM runs at its priority, and a best-effort guest takes its class's
     /// reclaim age in its hello.
@@ -460,37 +459,36 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         }
     }
     core.driver.guest_answered(&live.vm);
-    if input.after_restore {
-        let key = format!("{}:{}", input.operation, HookPoint::AfterRestore.as_str());
-        let bound = core
-            .settings
-            .after_restore_bound
-            .min(input.deadline.saturating_duration_since(Instant::now()));
-        let hook = timeline.begin(PhaseLabel::CreateAfterRestore);
-        let ran = core
-            .guest
-            .run_hook(&target, HookPoint::AfterRestore, &key, bound);
-        timeline.end_nested(hook);
-        match ran {
-            Ok(HookOutcome::Aborted { reason, .. }) => {
-                let error = GuestNotReadySnafu {
-                    sandbox: input.sandbox,
-                    reason: format!("its after_restore hook aborted: {reason}"),
-                }
-                .build();
-                return Err(end_after_failure(core, input.operation, live, error));
-            }
-            Ok(outcome) => {
-                if outcome != HookOutcome::Ran {
-                    tracing::warn!(sandbox = %input.sandbox, ?outcome, "after_restore did not pass");
-                }
-            }
-            Err(error) => {
-                tracing::warn!(sandbox = %input.sandbox, %error, "after_restore had no answer");
-            }
+    Ok(live)
+}
+
+/// Runs the `after_restore` hook of the guest of `target` for at most `bound`, after the guest has
+/// its network and its mounts: the hook finds what the application uses. Answers the reason of an
+/// abort; a hook that did not pass otherwise, or gave no answer, stops no start.
+pub(crate) fn run_after_restore<D: Driver + 'static>(
+    core: &Core<D>,
+    target: &GuestTarget,
+    operation: &OperationId,
+    bound: Duration,
+) -> std::result::Result<(), String> {
+    let sandbox = target.sandbox_id;
+    let key = format!("{operation}:{}", HookPoint::AfterRestore.as_str());
+    match core
+        .guest
+        .run_hook(target, HookPoint::AfterRestore, &key, bound)
+    {
+        Ok(HookOutcome::Aborted { reason, .. }) => {
+            return Err(format!("its after_restore hook aborted: {reason}"));
+        }
+        Ok(HookOutcome::Ran) => {}
+        Ok(outcome) => {
+            tracing::warn!(%sandbox, ?outcome, "after_restore did not pass");
+        }
+        Err(error) => {
+            tracing::warn!(%sandbox, %error, "after_restore had no answer");
         }
     }
-    Ok(live)
+    Ok(())
 }
 
 /// The error of a guest that did not answer as asked.

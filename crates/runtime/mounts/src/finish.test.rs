@@ -37,8 +37,7 @@ fn admit(plane: &MountPlane, sandbox: SandboxId, mounts: &[Declaration]) -> Resu
                 .then_some(LiveFsCapture::DetachOnPause),
             os: GuestOs::Linux,
             networked: true,
-            on_expiry_pause: false,
-            replication: false,
+            unattended: crate::Unattended::default(),
         })?
         .set)
 }
@@ -244,11 +243,11 @@ fn a_teardown_and_a_pass_at_the_same_rows_both_succeed() {
 fn a_pass_ends_no_session_a_mount_has_just_taken() {
     let fixture = Fixture::new(CapabilityMatrix::cloud_hypervisor(), 4);
     fixture.plane.reconcile(&|_| false).unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let shared = fixture.shared();
     let mounts = [host_directory(
         "data",
         "/data",
-        dir.path().to_str().unwrap(),
+        &shared,
         MountAccess::ReadOnly,
     )];
     let over = std::sync::atomic::AtomicBool::new(false);
@@ -273,7 +272,11 @@ fn a_pass_ends_no_session_a_mount_has_just_taken() {
 }
 
 fn with_secret() -> [Declaration; 1] {
-    let mut source = live_source("s3", "v", MountAccess::Exclusive);
+    with_secret_as(MountAccess::Exclusive)
+}
+
+fn with_secret_as(access: MountAccess) -> [Declaration; 1] {
+    let mut source = live_source("s3", "v", access);
     if let Source::Provider(live) = &mut source {
         live.secret_ref = Some(SecretRef::parse("key").unwrap());
     }
@@ -343,10 +346,35 @@ fn changes_whose_credential_is_gone_wait_for_an_operator() {
     assert_eq!(places(&plane), 0);
 }
 
+/// A credential that ended while its volume was mounted: the tenant's file holds the next one.
+#[test]
+fn what_a_store_refused_is_sent_with_the_credential_of_now() {
+    let fixture = Fixture::new(firecracker(), 4);
+    create(&fixture.plane, sandbox(), &with_secret()).unwrap();
+    let session = session_of(&fixture, sandbox(), "data");
+    let key = key_of(&fixture);
+    *fixture.live.ended_credential.lock() = Some(std::fs::read(&key).unwrap());
+    // The file still holds the one that ended.
+    fixture.plane.teardown(sandbox()).unwrap();
+    let stored = fixture.ledger.session(&session).unwrap().unwrap();
+    assert_eq!(stored.phase, SessionPhase::Quarantined);
+    let reason = stored.reason.unwrap();
+    assert!(reason.contains("the store refuses"), "{reason}");
+    assert_eq!(fixture.live.running(), 1, "the server keeps the changes");
+    // Written in place, so that the file stays the node's own and private.
+    std::fs::write(&key, b"the next credential").unwrap();
+    let plane = fixture.restarted(4);
+    plane.reconcile(&|_| false).unwrap();
+    assert_eq!(plane.finish_releases().unwrap(), Unfinished::default());
+    assert_eq!(fixture.live.running(), 0);
+    assert_eq!(places(&plane), 0);
+}
+
 #[test]
 fn a_store_that_refuses_the_credential_quarantines_what_it_is_owed() {
     let fixture = Fixture::new(firecracker(), 4);
-    create(&fixture.plane, sandbox(), &with_secret()).unwrap();
+    let shared = with_secret_as(MountAccess::SharedWrite);
+    create(&fixture.plane, sandbox(), &shared).unwrap();
     let session = session_of(&fixture, sandbox(), "data");
     fixture.live.servers.lock().clear();
     fixture.live.owes.lock().insert(session.clone(), 1);
@@ -360,6 +388,18 @@ fn a_store_that_refuses_the_credential_quarantines_what_it_is_owed() {
             .unwrap()
             .contains("the store refuses the credential")
     );
+
+    // The next mount of the volume tries again, and has it once the credential serves.
+    fixture.live.owes.lock().insert(session.clone(), 1);
+    let error = create(&fixture.plane, sibling(), &shared).unwrap_err();
+    assert!(matches!(error, MountError::Quarantined { .. }), "{error:?}");
+    fixture.plane.teardown(sibling()).unwrap();
+    assert_eq!(fixture.live.owes.lock().get(&session), Some(&1));
+    *fixture.live.refuse_credential.lock() = false;
+    create(&fixture.plane, sibling(), &shared).unwrap();
+    assert!(fixture.live.owes.lock().is_empty());
+    let stored = fixture.ledger.session(&session).unwrap().unwrap();
+    assert_eq!(stored.phase, SessionPhase::Ready);
 }
 
 #[test]

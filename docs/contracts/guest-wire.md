@@ -141,7 +141,8 @@ clock; and, for a best-effort guest, its class's reclaim age. The agent takes th
 releases a reclaim that the capture's `stop_reclaim` holds stopped, with one store (the reclaim pacer then starts the
 reclaim only when the guest's file pages grow, [guest/linux-agent.md](../guest/linux-agent.md#start)); it thaws
 what a capture froze, sets the realtime clock unless a hello of the same restore set a later one, writes the machine
-ID **once for each seed**, and writes the reclaim age where the kernel runs DAMON reclaim. The reader takes the seed
+ID **once for each seed**, and writes the reclaim age where the kernel runs DAMON reclaim. Last it lets a workload that
+the capture held run again, so no process of it sees the old clock or machine ID. The reader takes the seed
 itself, with no thread: the steps are system calls that wait on no device. `Ready` must name the seed's machine ID; a
 guest that cannot take it answers `Error`. A hello retried on a fresh connection carries the same seed.
 
@@ -162,8 +163,8 @@ mutation's answer before it sends a dependent request.
 | Applied by the reader in frame order | `ExecutionInput`, `KillExecution`, `SessionInput`, `ResizePty`, `FileInput`, `FileCredit` | None; never waits |
 | Ordinary | Execute, sessions, attach, transfer opens, stats, watches, metrics, environment, workspaces, hooks | `jobs` and an ordinary connection slot |
 | Control | `CloseSession` | `control_jobs` |
-| Lifecycle | Filesystem mounts and device waits, `ReclaimGuest`, `QuiesceGuest`, `SetOnlineVcpus`, `SetOnlineMemory` | `lifecycle_jobs`, a dedicated thread each |
-| Recovery | `ThawGuest` | `recovery_jobs`, a dedicated thread each |
+| Lifecycle | Filesystem mounts and device waits, `ReclaimGuest`, `QuiesceGuest`, `HoldWorkload`, `SetOnlineVcpus`, `SetOnlineMemory` | `lifecycle_jobs`, a dedicated thread each |
+| Recovery | `ThawGuest`, `ReleaseWorkload` | `recovery_jobs`, a dedicated thread each |
 
 A request refused at admission is answered at once `resource_exhausted`, retryable; the reader reads on. An admitted
 request runs to its end whatever happens to its connection. The answer that starts or attaches a process precedes that

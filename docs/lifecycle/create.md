@@ -243,7 +243,8 @@ guest.
 
 11. Wait for the guest; its hello carries the restore's seed (new randomness for the guest's RNG).
 
-12. Run the guest's `after_restore` hook where the checkpoint names one ([guest/linux-agent.md](../guest/linux-agent.md#hooks)). A warm
+12. Once the network is admitted and the guest has its mounts (steps 15 and 17 of a boot), run the guest's `after_restore` hook where
+the checkpoint names one ([guest/linux-agent.md](../guest/linux-agent.md#hooks)), so the hook finds what the application uses. A warm
 build restored from a checkpoint, and every restore of a warm row (a frozen thaw included), does not run it: it records the
 hook **owed** (`after_restore_owed`), and the take that hands the sandbox out runs it (step 6 of a take). A cold-booted
 build owes nothing.

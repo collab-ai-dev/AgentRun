@@ -971,6 +971,7 @@ impl StoreApi for FakeStore {
     }
 
     async fn distributed_templates(&self) -> CallResult<StoreDistributedTemplates> {
+        self.gate("distributed_templates")?;
         let mut s = self.state.lock();
         s.distributed_reads += 1;
         Ok(StoreDistributedTemplates {
@@ -1023,6 +1024,7 @@ impl StoreApi for FakeStore {
     }
 
     async fn pushed_toolkits(&self) -> CallResult<PushedToolkits> {
+        self.gate("pushed_toolkits")?;
         Ok(PushedToolkits {
             toolkits: self.state.lock().toolkits.clone(),
         })

@@ -974,7 +974,7 @@ fn a_cache_bound_on_an_uncached_mount_is_refused() {
     ]);
     refused(&create_with(twice, true), "mounts[1].name");
 
-    // The hold budget is 1 ms to 600 s.
+    // The hold budget is 1 ms to 600 s, of a create whose pauses keep the mounts.
     let mut request = create_with(
         serde_json::json!([volume("exclusive", serde_json::json!({}))]),
         true,
@@ -982,6 +982,8 @@ fn a_cache_bound_on_an_uncached_mount_is_refused() {
     request.live_fs.as_mut().unwrap().hold_budget_ms = Some(600_001);
     refused(&request, "hold_budget_ms");
     request.live_fs.as_mut().unwrap().hold_budget_ms = Some(600_000);
+    refused(&request, "remount_on_resume");
+    request.live_fs.as_mut().unwrap().capture = public::LiveFsCapture::RemountOnResume;
     let mut start = configured_boot();
     bind_mounts(&mut start, &request).unwrap();
     assert_eq!(
@@ -1075,4 +1077,59 @@ fn a_resize_moves_a_rate_of_the_class_and_only_lowers_one_of_the_sandbox() {
     // A class that sets no ceiling gives none, and takes none away.
     assert_eq!(resized(&None, &None, &None), None);
     assert_eq!(resized(&own, &None, &None), own);
+}
+
+/// Refused before anything is placed: the node would refuse it too, and at the expiry nobody is
+/// there to answer.
+#[test]
+fn a_lifecycle_whose_captures_the_live_mounts_forbid_is_refused() {
+    let request = |capture: &str, lifecycle: serde_json::Value| {
+        let volume = serde_json::json!([{
+            "name": "vol",
+            "guest_path": "/vol",
+            "source": {"kind": "provider", "provider": "fs", "volume": "v1", "access": "exclusive"},
+            "snapshot_policy": "excluded"
+        }]);
+        let mut request = serde_json::to_value(create_with(volume, true)).unwrap();
+        request["live_fs"]["capture"] = capture.into();
+        request["lifecycle"] = lifecycle;
+        serde_json::from_value::<public::CreateSandboxRequest>(request).unwrap()
+    };
+    let refusal = |request: &public::CreateSandboxRequest, replicas| {
+        let error = check_captures(request, replicas).err()?;
+        assert!(
+            matches!(
+                &error,
+                ApiError::Refused { answer, .. } if answer.code == PublicCode::NotCapturable
+            ),
+            "{error}"
+        );
+        Some(error.to_string())
+    };
+    let pauses = serde_json::json!({"on_expiry": "pause"});
+    let idles = serde_json::json!({"idle_timeout_secs": 60});
+    let neither = serde_json::json!({"on_expiry": "kill", "idle_timeout_secs": 0});
+    for asked in [&pauses, &idles] {
+        for (capture, why) in [
+            ("no_capture", "live_fs_no_capture"),
+            ("detach_on_pause", "live_fs_unattended"),
+        ] {
+            let told = refusal(&request(capture, asked.clone()), None).unwrap();
+            assert!(told.contains(why), "{told}");
+        }
+        assert_eq!(
+            refusal(&request("remount_on_resume", asked.clone()), None),
+            None
+        );
+    }
+    assert_eq!(
+        refusal(&request("detach_on_pause", neither.clone()), None),
+        None
+    );
+    let replicated = refusal(&request("remount_on_resume", neither), Some(60)).unwrap();
+    assert!(replicated.contains("replication"), "{replicated}");
+    let mut plain = request("detach_on_pause", pauses);
+    plain.live_fs = None;
+    plain.mounts = None;
+    assert_eq!(refusal(&plain, Some(60)), None);
 }

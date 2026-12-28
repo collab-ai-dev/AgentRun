@@ -203,8 +203,11 @@ fn every_flag_of_the_surface_is_named() {
         "warm_source",
         "warm_profile",
         "paired_network",
+        "inline_policy",
         "toolkit_mounts",
         "export_path",
+        "mounts",
+        "live_fs_capture",
         "batch_size",
         "sandbox",
         "from_snapshot",
@@ -407,5 +410,51 @@ fn a_churn_reads_the_node_s_metrics_and_outlasts_its_warm_up() {
     for wrong in ["--population=0", "--warmup-secs=600"] {
         let refused = churn(&["--control-token", "c", wrong]).unwrap_err();
         assert!(refused.contains("--population above zero"), "{refused}");
+    }
+}
+
+/// What the run names beside its source is a request the public API takes.
+#[test]
+fn a_run_s_mounts_toolkits_and_policy_are_the_api_s_members() {
+    let parse = |more: &[&str]| {
+        let base = ["agentrun-bench", "--level", "template", "--token", "t"];
+        LevelArgs::try_parse_from(base.iter().chain(more)).unwrap()
+    };
+    let args = parse(&[
+        "--toolkit-mounts",
+        "art1-a:/opt/a:rw,art1-b:/opt/b",
+        "--export-path",
+        "/mnt/exports",
+        "--inline-policy",
+        r#"{"allow":{"mode":"none"},"deny":[]}"#,
+        "--live-fs-capture",
+        "detach_on_pause",
+        "--mounts",
+        r#"[{"name":"w","guest_path":"/w","source":{"kind":"provider","provider":"s3","volume":"v","access":"read_only"},"snapshot_policy":"excluded"}]"#,
+    ]);
+    args.check().unwrap();
+    let source = json!({"kind": "boot", "template": "acceptance"});
+    let members = args.members().unwrap();
+    let request = crate::levels::node::create_request(source, "never", true, members).unwrap();
+    let request = crate::levels::node::request_json(&request);
+    assert_eq!(
+        request["toolkits"],
+        json!([
+            {"toolkit": "art1-a", "path": "/opt/a", "mode": "rw"},
+            {"toolkit": "art1-b", "path": "/opt/b"}
+        ])
+    );
+    assert_eq!(request["exports"], "/mnt/exports");
+    assert_eq!(request["live_fs"]["capture"], "detach_on_pause");
+    assert_eq!(
+        request["network"]["policy"]["inline"]["allow"]["mode"],
+        "none"
+    );
+    for wrong in [
+        ["--toolkit-mounts", "art1-a"],
+        ["--mounts", "{}"],
+        ["--inline-policy", "deny"],
+    ] {
+        assert!(parse(&wrong).check().is_err(), "{wrong:?}");
     }
 }

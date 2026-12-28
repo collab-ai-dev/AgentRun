@@ -475,12 +475,19 @@ impl<D: Driver + 'static> Engine<D> {
         let generation = cut
             .as_ref()
             .map_or(entry.record.execution_generation.0, |cut| cut.generation);
-        // A guest that waits for its live mounts names the servers of this run.
-        let unserved = core.network_mends.unserved(&sandbox);
-        let forwards = match (&unserved, &cut) {
-            (Some(unserved), _) => unserved.forwards.clone(),
-            (None, Some(cut)) => cut.forwards.clone(),
-            (None, None) => Vec::new(),
+        // A guest that waits for its live mounts: the servers of this run. Where they do not come
+        // now, the network opens without them, and the next pass has it forward to them.
+        let owed = core.network_mends.mounts(&sandbox);
+        let forwards = if owed.live {
+            let generation = agentrun_identity::ExecutionGeneration(generation);
+            let servers =
+                core.mounts
+                    .set_up_live(sandbox, operation, entry.record.tenancy, generation);
+            servers.map(|servers| servers.forwards).unwrap_or_default()
+        } else {
+            cut.as_ref()
+                .map(|cut| cut.forwards.clone())
+                .unwrap_or_default()
         };
         let request = OperationRequest::NetworkPolicy {
             revision: desired,
@@ -514,12 +521,9 @@ impl<D: Driver + 'static> Engine<D> {
         let view = recorded_view(core, &view_entry)?;
         let done = applied(&draft, serde_json::to_value(&view).ok(), core.now_ms());
         commit_section(core, &operation, entry, &network, &[done])?;
-        if unserved.is_some() {
-            // The next pass has the guest mount them.
-            core.network_mends.owe(sandbox);
-        } else {
-            core.network_mends.done(&sandbox);
-        }
+        core.network_mends.opened(&sandbox);
+        // The next pass has the guest mount them.
+        core.network_mends.owe_mounts(sandbox, owed);
         Ok(view)
     }
 
@@ -683,7 +687,7 @@ impl<D: Driver + 'static> Engine<D> {
         let done = applied(draft, serde_json::to_value(&view).ok(), core.now_ms());
         commit_section(core, &draft.operation_id, entry, &network, &[done])?;
         // Its admission is open, whatever the run lacked before.
-        core.network_mends.done(&entry.sandbox_id);
+        core.network_mends.opened(&entry.sandbox_id);
         Ok(view)
     }
 

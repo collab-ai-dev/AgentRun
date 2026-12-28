@@ -130,6 +130,11 @@ pub(crate) enum Gathered {
     Waits(String),
 }
 
+/// The path the holders name a toolkit's image by.
+fn toolkit_path(digest: &str) -> String {
+    format!("{OBJECTS_DIR}/{digest}")
+}
+
 /// The path of the object `name` under the store.
 pub(crate) fn object_path(name: &ObjectName) -> String {
     format!("{OBJECTS_DIR}/{name}")
@@ -282,11 +287,14 @@ impl<D: Driver + 'static> Core<D> {
                 .map(|name| format!("{OBJECTS_DIR}/{name}"))
                 .collect(),
         );
+        let mut toolkits = self.toolkits_in_use()?;
         let mut served = BTreeSet::new();
         for row in &artifacts {
             let record = crate::entry::create::checkpoint_of_row(row).map_err(|error| {
                 unreadable(format!("the checkpoint {}", row.artifact_id), &error)
             })?;
+            let images = record.toolkits.iter().flat_map(|start| start.images());
+            toolkits.extend(images.map(|image| toolkit_path(&image.digest)));
             let read = ServedClosure::read(Path::new(&record.directory));
             let who = || format!("the served closure of {}", row.artifact_id);
             let read = read.map_err(|error| unreadable(who(), &error))?;
@@ -297,6 +305,7 @@ impl<D: Driver + 'static> Core<D> {
             }
         }
         hold(Holder::Checkpoint, served);
+        hold(Holder::Toolkit, toolkits);
         hold(Holder::Image, self.image_paths()?);
         let skip = match except {
             Except::Publications(artifacts) => Some(artifacts),
@@ -342,6 +351,30 @@ impl<D: Driver + 'static> Core<D> {
             holders.unfinished = Some("a publication owes work".to_owned());
         }
         Ok(holders)
+    }
+
+    /// The toolkit images of the node's sandboxes, and those a start, an export or a move used so
+    /// lately that no row may name them yet. The toolkit itself may be deleted: its image stays
+    /// readable for whoever mounts it.
+    fn toolkits_in_use(&self) -> Result<BTreeSet<String>> {
+        let mut paths = BTreeSet::new();
+        // The files first: a start that ends meanwhile has its row by the time the rows are read.
+        let dir = self.settings.toolkits_dir();
+        let used = crate::entry::toolkits::lately_used(
+            &dir,
+            crate::entry::pushed_tools::KEEP_UNNAMED,
+            std::time::SystemTime::now(),
+        );
+        let used = used.map_err(|error| unreadable(dir.display().to_string(), &error))?;
+        paths.extend(used.iter().map(|digest| toolkit_path(digest)));
+        for entry in self.store.live_rows() {
+            let images = crate::entry::toolkits::images_of_row(&entry);
+            let images = images.map_err(|error| {
+                unreadable(format!("the toolkits of {}", entry.sandbox_id), &error)
+            })?;
+            paths.extend(images.iter().map(|image| toolkit_path(&image.digest)));
+        }
+        Ok(paths)
     }
 
     /// What the devices of the node's VMs are served from.

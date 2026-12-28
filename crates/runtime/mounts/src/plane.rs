@@ -24,7 +24,7 @@ use snafu::ResultExt;
 
 use crate::attachment::{AttachmentPhase, AttachmentRecord, Binding};
 use crate::capture::{
-    CaptureKind, LiveFsCapture, Verdict, check_capture, check_create, live_facts,
+    CaptureKind, LiveFsCapture, Unattended, Verdict, check_capture, check_create, live_facts,
 };
 use crate::credential::{Credential, Credentials};
 use crate::declaration::{
@@ -41,11 +41,11 @@ use crate::ledger::MountLedger;
 use crate::live::{
     Forward, GuestLiveMount, LiveRoom, RemountGeneration, gateway_port, nfs_options,
 };
-use crate::metrics::{METRICS, MountMetrics};
+use crate::metrics::{AcquireOutcome, METRICS, MountMetrics};
 use crate::provider::{AcquireDisposition, AcquireRequest, Provider, Providers};
 use crate::scratch::{ScratchDeltas, ScratchShape, admit_scratch, scratch_data_disk};
 use crate::session::{Endpoint, SessionIdentity, SessionPhase, SessionRecord};
-use crate::support::{StartKind, check_backend, check_start};
+use crate::support::{StartKind, check_backend, check_host_paths, check_start};
 
 /// The most mounts of one sandbox acquired at once.
 pub const ACQUIRE_PARALLELISM: usize = 8;
@@ -65,6 +65,8 @@ pub struct PlaneSettings {
     pub scratch_deltas_dir: HostPath,
     /// The guest volume the node sells, in bytes: no scratch disk is larger.
     pub sellable_disk_bytes: u64,
+    /// The host's directories and sockets that a start may mount, each exactly as it is listed.
+    pub host_paths: Vec<HostPath>,
     pub acquire_parallelism: usize,
     pub provider_workers: usize,
     pub acquire_budget: Duration,
@@ -78,6 +80,7 @@ impl PlaneSettings {
         PlaneSettings {
             scratch_deltas_dir,
             sellable_disk_bytes,
+            host_paths: Vec::new(),
             acquire_parallelism: ACQUIRE_PARALLELISM,
             provider_workers: PROVIDER_WORKERS,
             acquire_budget: ACQUIRE_BUDGET,
@@ -102,10 +105,8 @@ pub struct AdmissionRequest<'a> {
     pub os: GuestOs,
     /// Whether the VM has the native network a live mount is served over.
     pub networked: bool,
-    /// Whether the create asks `on_expiry: pause`.
-    pub on_expiry_pause: bool,
-    /// Whether the create asks a replication period.
-    pub replication: bool,
+    /// The captures its lifecycle asks with no user present.
+    pub unattended: Unattended,
 }
 
 /// The mounts a start was admitted with.
@@ -210,15 +211,15 @@ struct Acquire<'a> {
     deadline: Instant,
 }
 
-struct Workers {
+pub(crate) struct Workers {
     free: Mutex<usize>,
     freed: Condvar,
 }
 
-struct Permit<'a>(&'a Workers);
+pub(crate) struct Permit<'a>(&'a Workers);
 
 impl Workers {
-    fn take(&self, deadline: Instant) -> Option<Permit<'_>> {
+    pub(crate) fn take(&self, deadline: Instant) -> Option<Permit<'_>> {
         let mut free = self.free.lock();
         while *free == 0 {
             if self.freed.wait_until(&mut free, deadline).timed_out() && *free == 0 {
@@ -247,10 +248,12 @@ pub struct MountPlane {
     pub(crate) settings: PlaneSettings,
     pub(crate) reconciled: AtomicBool,
     pub(crate) room: LiveRoom,
-    workers: Workers,
+    pub(crate) workers: Workers,
     session_locks: Mutex<HashMap<MountSessionId, Arc<Mutex<()>>>>,
     /// The sandboxes whose teardown left a row.
     pub(crate) ended: Mutex<HashSet<SandboxId>>,
+    /// The sandboxes one of whose servers listens on another port than when they started.
+    pub(crate) moved: Mutex<BTreeSet<SandboxId>>,
     pub(crate) finisher: Arc<Finisher>,
     /// The plane itself, for the thread that finishes its releases, once the node asks for one.
     pub(crate) background: OnceLock<Weak<MountPlane>>,
@@ -308,6 +311,7 @@ impl MountPlane {
             workers,
             session_locks: Mutex::new(HashMap::new()),
             ended: Mutex::new(HashSet::new()),
+            moved: Mutex::new(BTreeSet::new()),
             finisher: Arc::new(Finisher::default()),
             background: OnceLock::new(),
             metrics: &METRICS,
@@ -360,6 +364,7 @@ impl MountPlane {
     /// [`MountPlane::teardown`], which a failed start runs as an ended sandbox does.
     pub fn admit(&self, request: &AdmissionRequest<'_>) -> Result<Admitted> {
         let set = MountSet::merge(request.template, request.request)?;
+        check_host_paths(&set, &self.settings.host_paths)?;
         check_start(request.start, request.request)?;
         let warned = check_backend(&set, &self.matrix, request.os, request.networked)?
             .into_iter()
@@ -384,16 +389,12 @@ impl MountPlane {
                 .live(name)
                 .is_some_and(|live| live.spec.node_local)
         };
-        check_create(
-            &set,
-            request.live_fs,
-            &node_local,
-            request.on_expiry_pause,
-            request.replication,
-        )?;
+        check_create(&set, request.live_fs, &node_local, request.unattended)?;
         // What an earlier start of the same sandbox left is this start's to take up now.
         self.ended.lock().remove(&request.sandbox);
-        self.room.admit(request.sandbox, &providers)?;
+        self.room
+            .admit(request.sandbox, &providers)
+            .inspect_err(|_| self.metrics.no_room())?;
         Ok(Admitted {
             copy_restore: set.forces_copy_restore(),
             domain: MountDomain::of_sandbox(&request.sandbox),
@@ -738,8 +739,22 @@ impl MountPlane {
         &self,
         identity: &SessionIdentity,
         acquire: &Acquire<'_>,
-        mut inner: Option<MutexGuard<'_, ()>>,
+        inner: Option<MutexGuard<'_, ()>>,
     ) -> Result<Endpoint> {
+        let acquired = self.join_or_make(identity, acquire, inner);
+        self.metrics.acquired(match &acquired {
+            Ok((_, outcome)) => *outcome,
+            Err(_) => AcquireOutcome::Failed,
+        });
+        acquired.map(|(endpoint, _)| endpoint)
+    }
+
+    fn join_or_make(
+        &self,
+        identity: &SessionIdentity,
+        acquire: &Acquire<'_>,
+        mut inner: Option<MutexGuard<'_, ()>>,
+    ) -> Result<(Endpoint, AcquireOutcome)> {
         let id = identity.id();
         let Acquire {
             operation,
@@ -755,25 +770,33 @@ impl MountPlane {
             })?;
             match stored {
                 Some(session) => match session.phase {
+                    // A mount of a server that is gone would wait for it with no end.
+                    SessionPhase::Ready
+                        if session.identity.provider().is_some()
+                            && !self.serves(&session, &provider, deadline)? =>
+                    {
+                        let endpoint = self.serve_again(&session, provider, deadline)?;
+                        return Ok((endpoint, AcquireOutcome::Made));
+                    }
                     SessionPhase::Ready => {
                         return match session.endpoint {
-                            Some(endpoint) => Ok(endpoint),
+                            Some(endpoint) => Ok((endpoint, AcquireOutcome::Joined)),
                             None => misplaced(id.to_string(), "a ready session without endpoint"),
                         };
                     }
-                    SessionPhase::Quarantined => {
-                        return QuarantinedSnafu {
-                            session: id.to_string(),
-                            reason: session.reason.unwrap_or_else(|| UNKNOWN_ACQUIRE.to_owned()),
-                        }
-                        .fail();
+                    // A quarantine is looked at again by the next mount: what its store lacks goes
+                    // with the credential as it is now.
+                    SessionPhase::Quarantined
+                        if session.reason.as_deref() != Some(UNKNOWN_ACQUIRE) =>
+                    {
+                        self.settle_release(&session, &*provider, deadline, false)?;
                     }
                     SessionPhase::Releasing => {
                         self.settle_release(&session, &*provider, deadline, false)?;
                     }
-                    SessionPhase::Acquiring => {
+                    SessionPhase::Quarantined | SessionPhase::Acquiring => {
                         if let Some(endpoint) = self.settle(&session, &*provider)? {
-                            return Ok(endpoint);
+                            return Ok((endpoint, AcquireOutcome::Made));
                         }
                     }
                 },
@@ -808,13 +831,13 @@ impl MountPlane {
                                 SessionPhase::Acquiring,
                                 &session.ready(endpoint.clone()),
                             )?;
-                            return Ok(endpoint);
+                            return Ok((endpoint, AcquireOutcome::Made));
                         }
                         Err(error) => provider_error(identity, "acquire", &error, credential),
                     };
                     tracing::warn!(session = %id, error = %failure, "an acquire failed; asking its disposition");
                     return match self.settle(&session, &*provider) {
-                        Ok(Some(endpoint)) => Ok(endpoint),
+                        Ok(Some(endpoint)) => Ok((endpoint, AcquireOutcome::Made)),
                         Ok(None) | Err(_) => Err(failure),
                     };
                 }
@@ -824,8 +847,8 @@ impl MountPlane {
     }
 
     /// Settles an acquire whose outcome the ledger does not hold: the endpoint where it was
-    /// applied, none where it was not (the identity is free), and a quarantine where the
-    /// provider cannot say.
+    /// applied, none where it was not (the identity is free) or goes on without its caller (a
+    /// release ends it), and a quarantine where the provider cannot say.
     pub(crate) fn settle(
         &self,
         session: &SessionRecord,
@@ -838,6 +861,12 @@ impl MountPlane {
             }
             Ok(AcquireDisposition::NotApplied) => {
                 self.delete_session(&session.id, session.phase)?;
+                Ok(None)
+            }
+            Ok(AcquireDisposition::Underway) => {
+                let releasing = session.with_phase(SessionPhase::Releasing);
+                self.swap_session(session.phase, &releasing)?;
+                self.releases_owed(FINISH_FIRST);
                 Ok(None)
             }
             Ok(AcquireDisposition::Unknown) | Err(_) => {
@@ -1047,29 +1076,65 @@ impl MountPlane {
         }
     }
 
+    /// Has the server of each live mount that `sandbox` may write send its store everything it
+    /// holds, all of them by `deadline`, and serve on; answers the changes the stores still lack.
+    pub fn flush_live(&self, sandbox: SandboxId, deadline: Instant) -> Result<u64> {
+        let rows = self.ledger.attachments_of(&sandbox).context(LedgerSnafu {
+            verb: "list a sandbox's attachments",
+        })?;
+        let mut owed = 0_u64;
+        for row in rows {
+            if row.declaration.kind() != SourceKind::Provider || row.declaration.read_only() {
+                continue;
+            }
+            owed = owed.saturating_add(self.flush_session(&row.session, deadline)?);
+        }
+        Ok(owed)
+    }
+
+    /// Has the stores of the live mounts of `set` that `sandbox` may write get everything by
+    /// `deadline`, while no run of the sandbox is on this node; answers the changes they still
+    /// lack. A server that another sandbox uses sends what it holds and serves on. One whose
+    /// release is not done counts as a change: what it owes is on this node alone.
+    pub fn stores_lack(
+        &self,
+        sandbox: SandboxId,
+        set: &MountSet,
+        deadline: Instant,
+    ) -> Result<u64> {
+        let mut lacking = 0_u64;
+        let mut asked = BTreeSet::new();
+        for declaration in set.live().filter(|declaration| !declaration.read_only()) {
+            let Some((identity, _)) = self.session_identities(sandbox, declaration)? else {
+                continue;
+            };
+            if asked.insert(identity.id()) {
+                lacking = lacking.saturating_add(self.flush_session(&identity.id(), deadline)?);
+            }
+        }
+        Ok(lacking)
+    }
+
+    /// The changes that the store of session `id` lacks once its server sent what it could by
+    /// `deadline`; none where the session ended, which it does with nothing owed.
+    fn flush_session(&self, id: &MountSessionId, deadline: Instant) -> Result<u64> {
+        let session = self.ledger.session(id).context(LedgerSnafu {
+            verb: "read a session",
+        })?;
+        match session {
+            None => Ok(0),
+            Some(session) if session.phase == SessionPhase::Ready => self
+                .provider_of(&session.identity)?
+                .flush(&session, deadline)
+                .map_err(|error| provider_error(&session.identity, "flush", &error, None)),
+            Some(_) => Ok(1),
+        }
+    }
+
     /// Releases a sandbox's live mounts after a capture: each server uploads what it holds and
     /// stops. The sandbox keeps its count, so its resume here finds room.
     pub fn release_live(&self, sandbox: SandboxId) -> Result<Teardown> {
         self.note_owed(self.release(sandbox, ReleaseScope::Live, None))
-    }
-
-    /// Acquires a sandbox's live mounts again from their frozen declarations under the count it
-    /// holds: a resume, before the network. What an interrupted resume left is released first.
-    pub fn resume_live(
-        &self,
-        sandbox: SandboxId,
-        live: &[Declaration],
-        operation: OperationId,
-    ) -> Result<()> {
-        if live.iter().any(|d| d.kind() != SourceKind::Provider) {
-            return misplaced(
-                format!("the live mounts of sandbox {sandbox}"),
-                "a resume acquires live mounts alone",
-            );
-        }
-        self.note_owed(self.release(sandbox, ReleaseScope::Live, None))?;
-        self.prepare(sandbox, &MountSet::new(live.to_vec())?)?;
-        self.acquire(sandbox, operation)
     }
 
     fn release(

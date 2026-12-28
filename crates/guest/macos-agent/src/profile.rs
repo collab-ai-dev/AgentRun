@@ -71,6 +71,8 @@ const TABLE: [(&str, Admission); AgentRequest::OPERATIONS.len()] = [
     ("reclaim_guest", NO_GUEST_STEP),
     ("quiesce_guest", NO_GUEST_STEP),
     ("thaw_guest", NO_GUEST_STEP),
+    ("hold_workload", NO_GUEST_STEP),
+    ("release_workload", NO_GUEST_STEP),
     ("set_online_vcpus", FIXED_SHAPE),
     ("set_online_memory", FIXED_SHAPE),
     (

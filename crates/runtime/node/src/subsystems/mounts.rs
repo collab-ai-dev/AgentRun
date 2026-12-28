@@ -17,7 +17,7 @@ use agentrun_identity::{ExecutionGeneration, MountSessionId, OperationId, Sandbo
 use agentrun_mounts::{
     AdmissionRequest, AttachmentPhase, AttachmentRecord, CaptureKind, Declaration, LedgerResult,
     LiveFsCapture, MountError, MountLedger, MountName, MountSet, RemountGeneration, SessionPhase,
-    SessionRecord, SourceKind, StartKind, Verdict,
+    SessionRecord, SourceKind, StartKind, Unattended,
 };
 use agentrun_node_store::{
     BodyCodec, MountAttachmentRow, MountSessionRow, NodeDatabase, NodeTxn, NodeView, WriterUse,
@@ -32,7 +32,7 @@ use crate::engine::{Core, Engine};
 use crate::error::{HaltedSnafu, StoreSnafu};
 use crate::metrics::{PHASES, PhaseLabel};
 use crate::subsystems::planes::DEFAULT_LIVE_FS;
-use crate::subsystems::{CaptureUnmounts, LiveMounts, MountPlane, MountRefusal, MountedLive};
+use crate::subsystems::{CaptureUnmounts, Cut, LiveMounts, MountPlane, MountRefusal, MountedLive};
 
 fn refusal(error: MountError) -> MountRefusal {
     match error {
@@ -42,18 +42,23 @@ fn refusal(error: MountError) -> MountRefusal {
             provider,
             reason: reason.to_owned(),
         },
-        // What a backend or a start does not take, another node's may.
-        MountError::Unregistered { .. }
-        | MountError::NodeInfeasible { .. }
-        | MountError::NoExporter { .. }
-        | MountError::Unsupported { .. } => MountRefusal::Infeasible {
+        MountError::Unregistered { ref provider, .. } => MountRefusal::Infeasible {
+            provider: Some(provider.clone()),
             reason: error.to_string(),
         },
-        MountError::Invalid { .. } | MountError::NotCapturableRefusal { .. } => {
-            MountRefusal::Invalid {
-                reason: error.to_string(),
-            }
-        }
+        // What a backend or a start does not take, another node's may.
+        MountError::NodeInfeasible { .. }
+        | MountError::NoExporter { .. }
+        | MountError::Unsupported { .. } => MountRefusal::Infeasible {
+            provider: None,
+            reason: error.to_string(),
+        },
+        MountError::NotCapturableRefusal { refusal, .. } => MountRefusal::NotCapturable {
+            reason: refusal.to_string(),
+        },
+        MountError::Invalid { .. } => MountRefusal::Invalid {
+            reason: error.to_string(),
+        },
         other => MountRefusal::Failed(BoxError::new(other)),
     }
 }
@@ -194,10 +199,6 @@ impl PlaneMounts {
             .map(|mounted| mounted.policy)
     }
 
-    fn live(set: &MountSet) -> Vec<Declaration> {
-        set.live().cloned().collect()
-    }
-
     /// The mounts the engine cannot hand a VM of this backend at this start: a live
     /// filesystem's device and a scratch disk join a boot's specification alone. A restore keeps
     /// its checkpoint's drives: the scratch disks it names are the checkpoint's, which the
@@ -225,14 +226,40 @@ impl MountPlane for PlaneMounts {
         let Some(mounted) = self.mounted(&sandbox) else {
             return Ok(());
         };
-        // Under detach_on_pause the detach before the capture released them already.
         if mounted.set.live().next().is_some() {
-            self.plane
-                .release_live(sandbox)
-                .map(drop)
-                .map_err(BoxError::new)?;
+            let asked = std::time::Instant::now();
+            self.plane.release_live(sandbox).map_err(BoxError::new)?;
+            PHASES.observe(PhaseLabel::LiveMountRelease, asked.elapsed());
         }
         Ok(())
+    }
+
+    fn flush_servers(
+        &self,
+        sandbox: SandboxId,
+        deadline: std::time::Instant,
+    ) -> Result<u64, BoxError> {
+        match self.mounted(&sandbox) {
+            Some(mounted) if mounted.set.live().next().is_some() => self
+                .plane
+                .flush_live(sandbox, deadline)
+                .map_err(BoxError::new),
+            _ => Ok(0),
+        }
+    }
+
+    fn stores_lack(
+        &self,
+        sandbox: SandboxId,
+        deadline: std::time::Instant,
+    ) -> Result<u64, BoxError> {
+        match self.mounted(&sandbox) {
+            Some(mounted) => self
+                .plane
+                .stores_lack(sandbox, &mounted.set, deadline)
+                .map_err(BoxError::new),
+            None => Ok(0),
+        }
     }
 
     fn rebind_filesystems(&self, sandbox: SandboxId) -> Result<(), BoxError> {
@@ -242,7 +269,7 @@ impl MountPlane for PlaneMounts {
             .map_err(BoxError::new)
     }
 
-    fn capturable(&self, sandbox: SandboxId) -> Result<(), String> {
+    fn capturable(&self, sandbox: SandboxId, capture: CaptureKind) -> Result<(), String> {
         let Some(mounted) = self.mounted(&sandbox) else {
             return Ok(());
         };
@@ -257,37 +284,15 @@ impl MountPlane for PlaneMounts {
         {
             return Err(format!("live_fs_checkpoint: {error}"));
         }
-        match self
+        let checked = self
             .plane
-            .check_capture(&mounted.set, mounted.policy, CaptureKind::UserPause)
-        {
-            Ok(Verdict::Allowed | Verdict::AllowedOnceUnheld) => Ok(()),
-            Ok(Verdict::Refused(reason)) => Err(reason.as_str().to_owned()),
-            Err(error) => Err(error.to_string()),
-        }
-    }
-
-    fn detach(&self, sandbox: SandboxId) -> Result<(), BoxError> {
-        let Some(mounted) = self.mounted(&sandbox) else {
-            return Ok(());
-        };
-        if mounted.policy == LiveFsCapture::DetachOnPause && mounted.set.live().next().is_some() {
-            self.plane.release_live(sandbox).map_err(BoxError::new)?;
-        }
-        Ok(())
-    }
-
-    fn reattach(&self, sandbox: SandboxId) -> Result<(), BoxError> {
-        let Some(mounted) = self.mounted(&sandbox) else {
-            return Ok(());
-        };
-        let live = Self::live(&mounted.set);
-        if mounted.policy == LiveFsCapture::DetachOnPause && !live.is_empty() {
-            self.plane
-                .resume_live(sandbox, &live, OperationId::new_create())
-                .map_err(BoxError::new)?;
-        }
-        Ok(())
+            .check_capture(&mounted.set, mounted.policy, capture);
+        checked
+            .map(drop)
+            .map_err(|error| match error.not_capturable() {
+                Some(refusal) => refusal.to_string(),
+                None => error.to_string(),
+            })
     }
 
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError> {
@@ -322,12 +327,14 @@ impl MountPlane for PlaneMounts {
         sandbox: SandboxId,
         start: StartKind,
         mounts: &LiveMounts,
+        unattended: Unattended,
     ) -> Result<(), MountRefusal> {
         if mounts.is_empty() {
             return Ok(());
         }
         if let Some(declaration) = self.unjoined(mounts, start) {
             return Err(MountRefusal::Infeasible {
+                provider: None,
                 reason: format!(
                     "{} mount `{}`: a live filesystem and a scratch disk join a boot alone",
                     declaration.kind(),
@@ -361,8 +368,7 @@ impl MountPlane for PlaneMounts {
                 live_fs,
                 os: GuestOs::Linux,
                 networked: true,
-                on_expiry_pause: false,
-                replication: false,
+                unattended,
             })
             .map_err(refusal)?;
         self.attach_carrying(
@@ -477,7 +483,7 @@ impl MountPlane for PlaneMounts {
         self.detached.lock().remove(&sandbox).unwrap_or_default()
     }
 
-    fn capture_unmounts(&self, sandbox: SandboxId, drops_scratch: bool) -> CaptureUnmounts {
+    fn capture_unmounts(&self, sandbox: SandboxId, cut: Cut) -> CaptureUnmounts {
         let Some(mounted) = self.mounted(&sandbox) else {
             return CaptureUnmounts::default();
         };
@@ -485,7 +491,14 @@ impl MountPlane for PlaneMounts {
         if self.plane.matrix().backend == Backend::Simulated {
             return CaptureUnmounts::default();
         }
-        let live = if mounted.policy == LiveFsCapture::DetachOnPause {
+        let (cuts_live, drops_scratch) = match cut {
+            Cut::Pause { drops_scratch } => (
+                mounted.policy == LiveFsCapture::DetachOnPause,
+                drops_scratch,
+            ),
+            Cut::Source => (true, true),
+        };
+        let live = if cuts_live {
             mounted
                 .set
                 .live()
@@ -516,6 +529,23 @@ impl MountPlane for PlaneMounts {
             Vec::new()
         };
         CaptureUnmounts { live, scratch }
+    }
+
+    fn kept_writable(&self, sandbox: SandboxId) -> Vec<String> {
+        let Some(mounted) = self.mounted(&sandbox) else {
+            return Vec::new();
+        };
+        if mounted.policy != LiveFsCapture::RemountOnResume
+            || self.plane.matrix().backend == Backend::Simulated
+        {
+            return Vec::new();
+        }
+        mounted
+            .set
+            .live()
+            .filter(|mount| mount.kind() == SourceKind::Provider && !mount.read_only())
+            .map(|mount| mount.guest_path().as_str().to_owned())
+            .collect()
     }
 
     fn restore(&self, sandbox: SandboxId, mounts: &LiveMounts) {
@@ -745,6 +775,10 @@ impl MountLedger for StoreLedger {
     fn delete_session(&self, id: &MountSessionId, expected: SessionPhase) -> LedgerResult<bool> {
         self.write(|txn| match txn.mount_session(id.as_str())? {
             Some(stored) if session_of(&stored)?.phase == expected => {
+                let rows = attachments_of(&txn.mount_attachments()?)?;
+                if rows.iter().any(|row| row.stands_on(id, expected)) {
+                    return Ok(false);
+                }
                 txn.delete_mount_session(id.as_str())
             }
             _ => Ok(false),

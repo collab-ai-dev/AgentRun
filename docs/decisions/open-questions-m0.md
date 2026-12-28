@@ -99,7 +99,7 @@ The admin worker and the collector called every node with one node-control token
 | Value | Meanwhile |
 |---|---|
 | The canonical text of a warm key | Parts joined by `:`, digests as bare hexadecimal, limits as `l` and 16 hexadecimal digits of their digest; at most 240 bytes |
-| Guest paths a mount slot may not use | `/dev`, `/proc`, `/sys` and the agent's own `/run/agentrun*` directories, and every path above or below one |
+| Guest paths a mount slot may not use | `/dev`, `/proc`, `/sys`, `/boot` and the agent's own `/run/agentrun*` directories, and every path above or below one |
 | The digests of a policy composition and of an effective policy | Not built: no byte layout is stated and no vector exists |
 | A forwarded metadata set that fails its MAC or time bound | `invalid_ingress_request` (400) |
 | A metric family name met twice at registration | Counted in `agentrun_metrics_name_conflicts_total` |
@@ -198,7 +198,7 @@ socket's messages or the manifests a restart adopts. **Reading taken** (built; "
 rest): one JSON object a line each way over `<system_dir>/mount-server/control.sock` (mode 0600 in a 0700 directory, a peer of another
 uid refused on Linux): `hello` (pid, start time, version), `start` (the session ID the ledger derived, the store, read-only, the cache
 bound and the credential's text: the one message that carries it), `status` (`running` on a port, `stopped` with what its cache owes,
-or `absent`) and `stop` (sends the store what it owes, then forgets the session). The daemon's manifest (`daemon.json`: pid and start
+`changing` while a start is at work on it, or `absent`) and `stop` (sends the store what it owes, then forgets the session). The daemon's manifest (`daemon.json`: pid and start
 time) lets a restarted node adopt it, and each session's (`sessions/<id>.json`: port and store, never the credential) with the cache's
 journal lets a restarted daemon adopt what a session's cache owes at the session's next start. A provider's `server` is the node's own
 binary: `agentrund mount-server --dir <dir>`.

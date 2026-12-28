@@ -29,7 +29,7 @@ fn build(state: NodeToolkitBuildState) -> NodeToolkitBuild {
 fn a_ready_build_settles_ready() {
     let b = build(NodeToolkitBuildState::Ready);
     assert_eq!(
-        judge(Some(Ok(&b)), T0, T0, None),
+        judge(Some(Ok(&b)), T0, T0, None, None),
         Verdict::Ready {
             digest: "sha256:aa".to_owned(),
             size_bytes: 10,
@@ -44,7 +44,7 @@ fn a_ready_build_without_its_image_fails() {
     let mut b = build(NodeToolkitBuildState::Ready);
     b.digest = None;
     assert!(matches!(
-        judge(Some(Ok(&b)), T0, T0, None),
+        judge(Some(Ok(&b)), T0, T0, None, None),
         Verdict::Failed(_)
     ));
 }
@@ -52,26 +52,36 @@ fn a_ready_build_without_its_image_fails() {
 #[test]
 fn a_building_or_unreachable_node_waits() {
     let b = build(NodeToolkitBuildState::Building);
-    assert_eq!(judge(Some(Ok(&b)), T0, T0 + 600_000, None), Verdict::Wait);
     assert_eq!(
-        judge(Some(Err(&unanswered())), T0, T0 + 600_000, None),
+        judge(Some(Ok(&b)), T0, T0 + 600_000, None, None),
         Verdict::Wait
     );
+    assert_eq!(
+        judge(Some(Err(&unanswered())), T0, T0 + 600_000, None, None),
+        Verdict::Wait
+    );
+    // A minute past the build's deadline neither is waited for any more.
+    let ends_by = Some(T0 + 300_000);
+    for answer in [Ok(&b), Err(&unanswered())] {
+        let at = |now| judge(Some(answer), T0, now, ends_by, None);
+        assert_eq!(at(T0 + 360_000), Verdict::Wait);
+        assert!(matches!(at(T0 + 360_001), Verdict::Failed(_)));
+    }
 }
 
 #[test]
 fn no_result_fails_only_past_thirty_seconds() {
     let missing = refused(InternalErrorCode::NotFound, 404);
     assert_eq!(
-        judge(Some(Err(&missing)), T0, T0 + 30_000, None),
+        judge(Some(Err(&missing)), T0, T0 + 30_000, None, None),
         Verdict::Wait
     );
     assert!(matches!(
-        judge(Some(Err(&missing)), T0, T0 + 30_001, None),
+        judge(Some(Err(&missing)), T0, T0 + 30_001, None, None),
         Verdict::Failed(_)
     ));
     assert!(matches!(
-        judge(None, T0, T0 + 30_001, None),
+        judge(None, T0, T0 + 30_001, None, None),
         Verdict::Failed(_)
     ));
 }
@@ -80,20 +90,23 @@ fn no_result_fails_only_past_thirty_seconds() {
 fn a_build_the_worker_can_send_is_sent_until_its_deadline() {
     let missing = refused(InternalErrorCode::NotFound, 404);
     let deadline = Some(T0 + 300_000);
-    assert_eq!(judge(Some(Err(&missing)), T0, T0, deadline), Verdict::Send);
     assert_eq!(
-        judge(Some(Err(&missing)), T0, T0 + 299_999, deadline),
+        judge(Some(Err(&missing)), T0, T0, None, deadline),
+        Verdict::Send
+    );
+    assert_eq!(
+        judge(Some(Err(&missing)), T0, T0 + 299_999, None, deadline),
         Verdict::Send,
         "past the 30 s grace"
     );
     assert!(matches!(
-        judge(Some(Err(&missing)), T0, T0 + 300_000, deadline),
+        judge(Some(Err(&missing)), T0, T0 + 300_000, None, deadline),
         Verdict::Failed(_)
     ));
     // A node no longer admitted is sent nothing.
-    assert_eq!(judge(None, T0, T0, deadline), Verdict::Wait);
+    assert_eq!(judge(None, T0, T0, None, deadline), Verdict::Wait);
     assert!(matches!(
-        judge(None, T0, T0 + 30_001, deadline),
+        judge(None, T0, T0 + 30_001, None, deadline),
         Verdict::Failed(_)
     ));
 }
@@ -255,6 +268,49 @@ async fn a_build_whose_send_failed_completes_without_a_caller_retry() {
         rig.store.operation_view(view.operation_id).status,
         OperationStatus::Completed
     );
+}
+
+/// The node that the plan names left the cell: another that builds toolkits takes the build, the
+/// same one at every pass, and one that builds none is not asked.
+#[tokio::test]
+async fn a_build_whose_node_left_goes_to_another_that_builds() {
+    let (rig, view, _) = sealed_op(KEY, KEY);
+    let node = |name: &str, n: u128, builds: bool| {
+        let mut record = node_record(name, n, true);
+        if builds {
+            record.capabilities = vec!["build.toolkit".to_owned()];
+        }
+        record
+    };
+    let mut gone = node("n1", 1, true);
+    gone.admitted = false;
+    let others = vec![
+        gone,
+        node("n2", 2, true),
+        node("n3", 3, true),
+        node("n4", 4, false),
+    ];
+    let registry = Registry::from_records(others);
+    let l = lease(&rig, &view).await;
+    for _ in 0..2 {
+        pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    }
+    let sent: Vec<_> = {
+        let state = rig.nodes.state.lock();
+        state.toolkit_sends.iter().map(|(n, _)| n.clone()).collect()
+    };
+    assert!(sent[0] == "n2" || sent[0] == "n3", "{sent:?}");
+    assert_eq!(sent, [sent[0].clone(), sent[0].clone()]);
+
+    // Where no other builds, the build waits for one until its deadline.
+    let alone = Registry::from_records(vec![node("n4", 4, false)]);
+    let (rig, view, _) = sealed_op(KEY, KEY);
+    rig.clock.advance(45_000);
+    let l = lease(&rig, &view).await;
+    pass(&rig.ctx, &alone, &l, view.clone()).await.unwrap();
+    let open = rig.store.operation_view(view.operation_id);
+    assert_eq!(open.status, OperationStatus::Accepted);
+    assert_eq!(rig.nodes.state.lock().toolkit_sends.len(), 0);
 }
 
 #[tokio::test]

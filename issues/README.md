@@ -229,7 +229,7 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0105](bug/0105-a-standalone-node-binds-no-network-when-a-create-names-none.md) | bug | A standalone node binds no network when a create names none: the guest gets no egress, not the node's default network | closed | p2 | M8 |
 | [0106](bug/0106-a-take-never-checks-its-network-against-the-node.md) | bug | A take never checks its network against the node: required capabilities, adapter profile and guest families are bound unchecked | open | p3 | M8 |
 | [0107](bug/0107-a-failed-admission-is-logged-not-refused.md) | bug | A failed admission is logged, not refused: a failed open answers running with no egress, and a failed cut is recorded retired | closed | p2 | M8 |
-| [0108](bug/0108-a-placement-channel-take-drops-the-request-s-options.md) | bug | A placement-channel take drops the request's options: TakeWarm binds no network, environment, mounts, toolkits or memory guard | open | p3 | M8 |
+| [0108](bug/0108-a-placement-channel-take-drops-the-request-s-options.md) | bug | A placement-channel take drops the request's options: TakeWarm binds no network, environment, mounts, toolkits or memory guard | closed | p3 | M8 |
 | [0109](bug/0109-the-warm-probe-shares-the-refill-s-thread.md) | bug | The warm probe shares the refill's thread: a refill burst delays hung-guest detection past 30 s, and a tick has no wall-clock budget | open | p3 | M8 |
 | [0110](bug/0110-no-vm-gets-a-network-interface.md) | bug | No VM gets a network interface: every spec the node builds has no NIC, so a sandbox's native network binding reaches no guest | closed | p0 | M8 |
 | [0111](bug/0111-a-cloud-hypervisor-exit-watcher-overflows-its-stack.md) | bug | A Cloud Hypervisor VMM's exit watcher runs every exit callback on a 64 KiB stack: in a burst it overflowed and aborted the control process | closed | p1 | M8 |
@@ -351,7 +351,7 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0260](test-infra/0260-the-cloud-hypervisor-driver-is-tested-against-a-fake-api-only.md) | test-infra | The Cloud Hypervisor driver's adoption and TAP attachment are tested against a fake API only | open | p2 | none |
 | [0261](feature/0261-a-replaced-egress-worker-is-taken-only-at-a-node-s-start.md) | feature | A replaced egress worker executable is offered to the supervisor only when the node starts | closed | p3 | none |
 | [0262](test-infra/0262-the-drills-name-bench-programs-that-are-not-built.md) | test-infra | The drills name bench programs that this repository does not build | open | p2 | none |
-| [0263](test-infra/0263-the-bench-sends-no-inline-policy-toolkit-path-or-confinement.md) | test-infra | The bench cannot send an inline network policy, a toolkit mount with its path, or an export path | open | p3 | none |
+| [0263](test-infra/0263-the-bench-sends-no-inline-policy-toolkit-path-or-confinement.md) | test-infra | The bench cannot send an inline network policy, a toolkit mount with its path, or an export path | closed | p3 | none |
 | [0264](test-infra/0264-the-origin-bench-refuses-eleven-options-of-its-populations.md) | test-infra | The origin bench refuses eleven options of its populations: a node's answers name no VMM, image or data directory | open | p3 | none |
 | [0265](feature/0265-a-template-cannot-declare-a-scratch-disk.md) | feature | A template cannot declare a scratch disk | open | p3 | none |
 | [0266](feature/0266-a-checkpoint-carries-no-network-policy-document.md) | feature | A checkpoint's closure carries no network policy document, so a restore reads an inline policy from the control plane | open | p2 | none |
@@ -365,3 +365,8 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0274](feature/0274-the-workers-of-a-host-may-lease-more-udp-ports-than-it-has.md) | feature | The workers of a host may lease more UDP ports than the host has | closed | p3 | none |
 | [0275](feature/0275-no-trusted-direct-route-is-built.md) | feature | No trusted direct route is built | open | p3 | none |
 | [0276](test-infra/0276-three-named-suites-have-no-test.md) | test-infra | Three of the named Linux suites have no test | open | p3 | none |
+| [0277](feature/0277-a-live-mount-lists-its-whole-prefix-at-its-start.md) | feature | A live mount lists its whole prefix before it serves | closed | p2 | none |
+| [0278](feature/0278-a-live-mount-reads-a-file-whole-on-its-first-use.md) | feature | A live mount fetches a whole file at its first read or write | closed | p2 | none |
+| [0279](feature/0279-a-live-mount-keeps-no-mode-owner-time-or-link.md) | feature | A live mount keeps no mode, owner, time or link past its server | closed | p3 | none |
+| [0280](feature/0280-a-rename-in-a-live-mount-sends-every-byte-again.md) | feature | A rename in a live mount sends every byte of the file to the store again | closed | p2 | none |
+| [0281](performance/0281-a-guests-first-file-calls-over-nfs-wait-on-wake-ups-and-cold-pages.md) | performance | A guest's first file calls over NFS wait on wake-ups and cold pages | open | p2 | none |

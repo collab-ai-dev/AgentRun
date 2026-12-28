@@ -9,6 +9,7 @@ struct Mounted {
     point: String,
     fstype: String,
     read_only: bool,
+    data: String,
 }
 
 /// The mode and owner a directory was given.
@@ -20,7 +21,11 @@ struct FakeSys {
     table: Mutex<Vec<Mounted>>,
     calls: Mutex<Vec<String>>,
     busy: Mutex<Vec<String>>,
+    /// Targets no NFS mount succeeds at.
+    unreachable: Mutex<Vec<String>>,
     present: Mutex<Vec<String>>,
+    /// Paths whose lookup fails as one of an image that cannot be read does.
+    unreadable: Mutex<Vec<String>>,
     attributes: Mutex<HashMap<String, Given>>,
     reads: Mutex<Vec<String>>,
 }
@@ -49,12 +54,13 @@ impl MountSys for FakeSys {
             .enumerate()
             .map(|(i, mount)| {
                 format!(
-                    "{} 1 0:{i} / {} {} - {} {} rw\n",
+                    "{} 1 0:{i} / {} {} - {} {} rw,{}\n",
                     i + 10,
                     mount.point,
                     if mount.read_only { "ro" } else { "rw" },
                     mount.fstype,
-                    mount.source
+                    mount.source,
+                    mount.data
                 )
             })
             .collect())
@@ -68,6 +74,9 @@ impl MountSys for FakeSys {
         flags: Flags,
         data: &str,
     ) -> io::Result<()> {
+        if fstype == "nfs" && self.unreachable.lock().iter().any(|at| at == target) {
+            return Err(io::Error::from_raw_os_error(110));
+        }
         self.calls
             .lock()
             .push(format!("mount {fstype} {source} {target} {flags:?} {data}"));
@@ -76,6 +85,7 @@ impl MountSys for FakeSys {
             point: target.to_owned(),
             fstype: fstype.to_owned(),
             read_only: flags.read_only,
+            data: data.to_owned(),
         });
         Ok(())
     }
@@ -84,11 +94,18 @@ impl MountSys for FakeSys {
         self.calls
             .lock()
             .push(format!("bind {source} {target} ro={read_only}"));
-        self.table.lock().push(Mounted {
-            source: source.to_owned(),
+        // The kernel names an NFS mount's source down to the directory that is mounted.
+        let mut table = self.table.lock();
+        let from = table.iter().rev().find_map(|mount| {
+            let rest = source.strip_prefix(&mount.point)?;
+            Some(format!("{}{rest}", mount.source))
+        });
+        table.push(Mounted {
+            source: from.unwrap_or_else(|| source.to_owned()),
             point: target.to_owned(),
             fstype: "nfs".to_owned(),
             read_only,
+            data: String::new(),
         });
         Ok(())
     }
@@ -131,8 +148,23 @@ impl MountSys for FakeSys {
         Ok(())
     }
 
-    fn exists(&self, path: &str) -> bool {
-        self.present.lock().iter().any(|present| present == path)
+    fn lookup(&self, path: &str) -> io::Result<()> {
+        if self.unreadable.lock().iter().any(|at| at == path) {
+            return Err(io::Error::from_raw_os_error(5));
+        }
+        match self.present.lock().iter().any(|present| present == path) {
+            true => Ok(()),
+            false => Err(io::ErrorKind::NotFound.into()),
+        }
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.present.lock().push(to.to_owned());
+        let mut attributes = self.attributes.lock();
+        if let Some(given) = attributes.remove(from) {
+            attributes.insert(to.to_owned(), given);
+        }
+        Ok(())
     }
 
     fn flush_device(&self, device: &str) -> io::Result<()> {
@@ -308,6 +340,169 @@ fn a_strict_unmount_names_its_holders_and_a_later_mount_comes_back() {
     assert!(calls[0].starts_with("mount nfs"));
 }
 
+fn request_of(generation: u64, mounts: Vec<NfsMount>) -> MountNfsRequest {
+    MountNfsRequest {
+        generation,
+        servers_replaced: None,
+        mounts,
+    }
+}
+
+/// A request that cannot be carried out whole is not begun.
+#[test]
+fn a_request_with_one_bad_live_mount_mounts_none() {
+    let sys = FakeSys::default();
+    let storage = Storage::new(Places::root(), None);
+    let good = || live("data", "/data", 2049, true, true);
+    let cached = |secs| NfsMount {
+        cache_secs: Some(secs),
+        ..live("work", "/work", 2050, true, false)
+    };
+    // A scratch disk is mounted at /disk.
+    sys.mount("/dev/vdc", "/disk", "ext4", EMPTY_TMPFS, "")
+        .unwrap();
+    sys.calls();
+    let bad = [
+        live("data", "/work", 2050, false, false),
+        live("work", "/data", 2050, false, false),
+        live("work", "/disk", 2050, false, false),
+        live("work", "/work", 0, false, false),
+        cached(0),
+        cached(CACHE_SECS_MAX + 1),
+    ];
+    for bad in bad {
+        let label = format!("{bad:?}");
+        let request = request_of(7, vec![good(), bad]);
+        assert!(storage.mount_nfs(&sys, &request).is_err(), "{label}");
+        assert!(sys.calls().is_empty(), "{label}");
+    }
+    let unnumbered = request_of(0, vec![good()]);
+    assert!(storage.mount_nfs(&sys, &unnumbered).is_err());
+    assert_eq!(sys.top("/disk").unwrap().fstype, "ext4");
+}
+
+#[test]
+fn a_live_mount_from_elsewhere_at_the_same_generation_is_a_conflict() {
+    let sys = FakeSys::default();
+    let storage = Storage::new(Places::root(), None);
+    let request = |mount| request_of(7, vec![mount]);
+    let data = |port, cache, read_only| live("data", "/data", port, cache, read_only);
+    storage
+        .mount_nfs(&sys, &request(data(2049, true, true)))
+        .unwrap();
+    sys.calls();
+    for other in [
+        data(2050, true, true),
+        data(2049, false, true),
+        data(2049, true, false),
+        live("data", "/elsewhere", 2049, true, true),
+    ] {
+        let refused = storage.mount_nfs(&sys, &request(other)).unwrap_err();
+        assert!(
+            format!("{refused:?}").contains("data is mounted"),
+            "{refused:?}"
+        );
+        assert!(sys.calls().is_empty());
+    }
+}
+
+/// The memory of one sandbox starts another, whose generations count from the start and whose
+/// volume of the same name is another one: nothing of the first is kept, nor held against it.
+#[test]
+fn a_live_mount_of_the_run_before_a_restore_is_made_again_whatever_its_generation_was() {
+    let sys = FakeSys::default();
+    let storage = Storage::new(Places::root(), None);
+    let mounted = |generation, path, port| {
+        let request = request_of(generation, vec![live("data", path, port, false, false)]);
+        storage.mount_nfs(&sys, &request).map(|_| sys.calls())
+    };
+    mounted(3, "/data", 2049).unwrap();
+    storage.restored();
+    let calls = mounted(1, "/data", 2051).unwrap();
+    assert_eq!(calls[0], "unmount /data force=true");
+    assert!(calls[1].contains("port=2051"), "{calls:#?}");
+    // The restored run is held to its own generations from here on.
+    assert!(mounted(1, "/data", 2052).is_err());
+
+    // Elsewhere: the first one goes, and its placeholder stays.
+    storage.restored();
+    let calls = mounted(1, "/volume", 2053).unwrap();
+    assert_eq!(calls[0], "unmount /data force=true");
+    assert_eq!(sys.top("/data").unwrap().source, PLACEHOLDER_SOURCE);
+    assert_eq!(sys.top("/volume").unwrap().fstype, "nfs");
+
+    // A pause before it was asked for again: no server answers a strict unmount.
+    storage.restored();
+    let unmount = UnmountNfsRequest {
+        generation: 2,
+        names: vec!["data".into()],
+    };
+    storage.unmount_nfs(&sys, &unmount).unwrap();
+    assert_eq!(sys.calls(), ["unmount /volume force=true"]);
+}
+
+/// The guest runs on after a refused capture: it has the mounts it had, with no request between.
+#[test]
+fn a_busy_live_mount_gives_back_those_unmounted_before_it() {
+    let sys = FakeSys::default();
+    let storage = Storage::new(Places::root(), None);
+    let names = ["a", "b", "c"];
+    let mounts = || {
+        let mount = |(i, name): (usize, &&str)| {
+            let port = 2049 + u32::try_from(i).unwrap();
+            live(name, &format!("/{name}"), port, false, false)
+        };
+        names.iter().enumerate().map(mount).collect()
+    };
+    storage.mount_nfs(&sys, &request_of(1, mounts())).unwrap();
+    sys.calls();
+    sys.busy.lock().push("/c".into());
+    // The server of one of them does not answer: that one is asked for again.
+    sys.unreachable.lock().push("/b".into());
+    let unmount = UnmountNfsRequest {
+        generation: 1,
+        names: names.map(String::from).to_vec(),
+    };
+    let refused = storage.unmount_nfs(&sys, &unmount).unwrap_err();
+    assert!(format!("{refused:?}").contains("42 (python3)"));
+    let calls = sys.calls();
+    assert_eq!(calls.len(), 3, "{calls:#?}");
+    assert!(calls[2].starts_with("mount nfs 169.254.0.21:/ /a"));
+    sys.unreachable.lock().clear();
+    storage.mount_nfs(&sys, &request_of(1, mounts())).unwrap();
+    let calls = sys.calls();
+    assert_eq!(calls.len(), 1, "{calls:#?}");
+    assert!(calls[0].starts_with("mount nfs 169.254.0.21:/ /b"));
+}
+
+#[test]
+fn a_process_that_only_maps_a_file_of_a_mount_is_named() {
+    let proc = tempfile::tempdir().unwrap();
+    let process = |pid: &str, command: &str, maps: &str| {
+        let dir = proc.path().join(pid);
+        std::fs::create_dir_all(dir.join("fd")).unwrap();
+        std::fs::write(dir.join("comm"), command).unwrap();
+        std::fs::write(dir.join("maps"), maps).unwrap();
+        dir
+    };
+    process(
+        "12",
+        "sqlite3\n",
+        "7f00-7f10 rw-s 00000000 00:2a 9 /data/a file.db\n7f20-7f30 r-xp 00000000 08:01 3 /lib/libc.so\n",
+    );
+    process(
+        "13",
+        "cat\n",
+        "7f00-7f10 r--p 00000000 08:01 4 /database/x\n",
+    );
+    let proc_path = proc.path().to_str().unwrap();
+    assert_eq!(holders_in(proc_path, "/data"), ["12 (sqlite3)"]);
+    // One that holds a file open is named alone.
+    let open = process("14", "vi\n", "");
+    std::os::unix::fs::symlink("/data/b", open.join("fd/3")).unwrap();
+    assert_eq!(holders_in(proc_path, "/data"), ["14 (vi)"]);
+}
+
 #[test]
 fn toolkits_mount_the_tree_once_then_binds_and_overlays() {
     let sys = FakeSys::default();
@@ -332,6 +527,7 @@ fn toolkits_mount_the_tree_once_then_binds_and_overlays() {
     };
     let answer = storage.mount_toolkits(&sys, &request).unwrap();
     assert_eq!(answer.paths, ["/opt/tools", "/opt/sdk"]);
+    assert!(answer.mount_us.is_some());
     let calls = sys.calls();
     assert!(calls[0].starts_with("mount nfs 169.254.0.21:/mounts /run/agentrun-storage/toolkits"));
     assert!(calls[0].contains("port=2048"));
@@ -357,6 +553,8 @@ fn toolkits_mount_the_tree_once_then_binds_and_overlays() {
     // Again: everything is in place.
     storage.mount_toolkits(&sys, &request).unwrap();
     assert!(sys.calls().is_empty());
+    // An overlay takes no `nodev` from the tree below it.
+    assert!(calls[2].contains("nodev: true"), "{}", calls[2]);
 
     // A writable mount whose toolkit names no upper is refused.
     let mut bad = request.clone();
@@ -365,6 +563,80 @@ fn toolkits_mount_the_tree_once_then_binds_and_overlays() {
     let mut reserved = request;
     reserved.mounts[0].path = "/proc/x".into();
     assert!(storage.mount_toolkits(&sys, &reserved).is_err());
+}
+
+fn two_toolkits() -> MountToolkitsRequest {
+    let mount = |index: u32, path: &str, mode| ToolkitGuestMount {
+        index,
+        path: path.into(),
+        mode,
+        toolkit: format!("tk-{index}"),
+    };
+    MountToolkitsRequest {
+        server: "169.254.0.21".into(),
+        port: 2048,
+        mounts: vec![
+            mount(0, "/opt/tools", ToolkitGuestMountMode::Ro),
+            mount(1, "/opt/sdk", ToolkitGuestMountMode::Rw),
+        ],
+    }
+}
+
+/// What is mounted at a toolkit's path is kept only where it is that toolkit.
+#[test]
+fn a_toolkit_is_not_taken_for_whatever_is_mounted_at_its_path() {
+    let request = two_toolkits();
+    let foreign = [
+        ("/opt/tools", "ext4", "/dev/vdb", ""),
+        // A live mount, and another toolkit of the same server.
+        ("/opt/tools", "nfs", "169.254.0.21:/", ""),
+        ("/opt/tools", "nfs", "169.254.0.21:/mounts/1", ""),
+        ("/opt/sdk", "overlay", "overlay", ""),
+        (
+            "/opt/sdk",
+            "overlay",
+            "agentrun-toolkit",
+            "lowerdir=/run/agentrun-storage/toolkits/0",
+        ),
+    ];
+    for (point, fstype, source, data) in foreign {
+        let sys = FakeSys::default();
+        sys.mount(source, point, fstype, Flags::default(), data)
+            .unwrap();
+        let storage = Storage::new(Places::root(), None);
+        let error = storage.mount_toolkits(&sys, &request).unwrap_err();
+        assert!(
+            error.message.contains(&format!("{point} holds")),
+            "{error:?}"
+        );
+    }
+    // A `tmpfs` of the image's own is covered.
+    let sys = FakeSys::default();
+    sys.mount("tmpfs", "/opt/tools", "tmpfs", Flags::default(), "")
+        .unwrap();
+    let storage = Storage::new(Places::root(), None);
+    storage.mount_toolkits(&sys, &request).unwrap();
+    assert_eq!(sys.top("/opt/tools").unwrap().fstype, "nfs");
+}
+
+/// A guest that boots again over its disks mounts its toolkits over the uppers it had: what its
+/// user gave a toolkit's root stays.
+#[test]
+fn the_upper_of_an_earlier_boot_keeps_its_attributes() {
+    const UPPER: &str = "/var/lib/agentrun/toolkit-uppers/tk-1/upper";
+    let request = two_toolkits();
+    let first = FakeSys::default();
+    let storage = Storage::new(Places::root(), None);
+    storage.mount_toolkits(&first, &request).unwrap();
+    assert_eq!(first.present.lock().as_slice(), [UPPER]);
+    assert!(first.attributes.lock().contains_key(UPPER));
+
+    let second = FakeSys::default();
+    second.present.lock().push(UPPER.to_owned());
+    let storage = Storage::new(Places::root(), None);
+    storage.mount_toolkits(&second, &request).unwrap();
+    assert!(second.attributes.lock().is_empty());
+    assert_eq!(second.top("/opt/sdk").unwrap().fstype, "overlay");
 }
 
 #[test]
@@ -395,6 +667,17 @@ fn the_tree_of_exports_is_mounted_once_and_each_name_looked_up() {
     );
     sys.present.lock().push("/exports/more".into());
     storage.mount_export(&sys, &second).unwrap();
+    // A name whose image cannot be read is there: the answer carries the cause.
+    let third = MountExportRequest {
+        name: "third".into(),
+        ..second
+    };
+    sys.unreadable.lock().push("/exports/third".into());
+    let error = storage.mount_export(&sys, &third).unwrap_err();
+    assert!(
+        error.message.contains("cannot look the export third up"),
+        "{error:?}"
+    );
     assert!(sys.calls().is_empty(), "the tree is mounted once");
 }
 
@@ -799,8 +1082,8 @@ fn a_sentry_guests_mounts_land_in_its_tree_whatever_link_the_tenant_made_in_a_mo
             (given.mode, given.uid, given.gid),
             (0o750, 101_000, 101_000)
         );
-        assert!(sys.exists(&format!("{tree_path}/escape")));
-        assert!(!sys.exists(&format!("{tree_path}/escape/passwd")));
+        assert!(sys.lookup(&format!("{tree_path}/escape")).is_ok());
+        assert!(sys.lookup(&format!("{tree_path}/escape/passwd")).is_err());
 
         // A strict unmount refuses a path through a link; the real path unmounts.
         std::os::unix::fs::symlink("/scratch", tree.join("alias")).unwrap();
@@ -847,27 +1130,7 @@ fn a_scratch_disk_is_mounted_noatime_fresh_and_again_where_the_boot_says_noatime
 }
 
 #[test]
-fn a_cached_mount_s_options_follow_its_bound() {
-    let mut bounded = live("work", "/work", 2049, true, false);
-    assert!(
-        live_options(&bounded).ends_with(LIVE_CACHED),
-        "no bound keeps the defaults"
-    );
-    bounded.cache_secs = Some(600);
-    bounded.cache_lookups = Some(NfsCacheLookups::Positive);
-    assert!(
-        live_options(&bounded).ends_with(
-            "acregmin=3,acregmax=600,acdirmin=30,acdirmax=600,lookupcache=positive,nocto"
-        )
-    );
-    bounded.cache_secs = Some(2);
-    bounded.cache_lookups = None;
-    assert!(
-        live_options(&bounded)
-            .ends_with("acregmin=2,acregmax=2,acdirmin=2,acdirmax=2,lookupcache=all,nocto")
-    );
-
-    // A bound of a mount that is not cached is refused before anything is mounted.
+fn a_bound_of_a_mount_that_is_not_cached_is_refused_before_anything_is_mounted() {
     let sys = FakeSys::default();
     let storage = Storage::new(Places::root(), None);
     let mut uncached = live("data", "/data", 2050, false, false);

@@ -97,12 +97,13 @@ impl LinuxGuest {
 
     /// The answer of a request that changes mounts, once the sentry's view of the mounts has
     /// followed it, whether or not it succeeded. A view that did not follow fails a request that
-    /// did, with a retryable error.
+    /// did, with a retryable error. A sentry that is held with the workload is told at the hold's
+    /// end instead.
     fn mounted(
         &self,
         answer: Result<AgentResponse, AgentError>,
     ) -> Result<AgentResponse, AgentError> {
-        let Some(sentry) = &self.sentry else {
+        let Some(sentry) = self.sentry.as_ref().filter(|_| !self.seed.hold.is_held()) else {
             return answer;
         };
         match (sentry.sync_view(), answer) {
@@ -244,6 +245,8 @@ impl GuestPlatform for LinuxGuest {
     fn take_seed(&self, plan: &SeedPlan) -> Result<(), AgentError> {
         self.seed.take(plan)?;
         if plan.write_machine_id.is_some() {
+            // Its live mounts are the captured run's: the servers of this one are others.
+            self.storage.restored();
             // A new restore forgets the recording.
             self.diagnostics.forget();
         }
@@ -352,16 +355,33 @@ impl GuestPlatform for LinuxGuest {
                 .quiesce()
                 .map(AgentResponse::GuestQuiesced),
             AgentRequest::ThawGuest(_) => self.seed.freezer.thaw().map(AgentResponse::GuestThawed),
+            AgentRequest::HoldWorkload(request) => self
+                .seed
+                .hold
+                .hold(&request)
+                .map(AgentResponse::WorkloadHeld),
+            AgentRequest::ReleaseWorkload(_) => {
+                let released = self
+                    .seed
+                    .hold
+                    .release()
+                    .map(AgentResponse::WorkloadReleased);
+                match released {
+                    Ok(released) => self.mounted(Ok(released)),
+                    Err(error) => Err(error),
+                }
+            }
             AgentRequest::PlaceNfsPlaceholders(request) => self.mounted(
                 self.storage
                     .place_placeholders(&self.mounts(), &request)
                     .map(AgentResponse::NfsPlaceholdersPlaced),
             ),
-            AgentRequest::MountNfs(request) => self.mounted(
-                self.storage
-                    .mount_nfs(&self.mounts(), &request)
-                    .map(AgentResponse::NfsMounted),
-            ),
+            AgentRequest::MountNfs(request) => {
+                let mounted = self.storage.mount_nfs(&self.mounts(), &request);
+                // What a capture stopped finds its mounts, and runs on.
+                let running = mounted.and_then(|mounted| self.seed.hold.release().map(|_| mounted));
+                self.mounted(running.map(AgentResponse::NfsMounted))
+            }
             AgentRequest::UnmountNfs(request) => self.mounted(
                 self.storage
                     .unmount_nfs(&self.mounts(), &request)

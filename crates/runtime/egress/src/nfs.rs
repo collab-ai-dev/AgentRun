@@ -5,6 +5,7 @@
 //! verifier is always 0.
 
 use crate::export::{ExportEntry, ExportTable, HANDLE_BYTES, Handle, Tree};
+use crate::metrics::Procedure;
 use crate::rpc::{AUTH_SYS, Accept, AuthSys, Call, Xdr, XdrOut, accepted};
 
 /// The MOUNT program.
@@ -21,6 +22,20 @@ pub const MAX_NAME: usize = 255;
 pub const MAX_HANDLE_WIRE: usize = 64;
 /// The largest READ.
 pub const MAX_READ: u32 = 1 << 20;
+
+/// What `call` asks, as the metrics name it.
+pub(crate) fn procedure_of(call: &Call<'_>) -> Procedure {
+    match (call.program, call.procedure) {
+        (NFS_PROGRAM, GETATTR) => Procedure::Getattr,
+        (NFS_PROGRAM, LOOKUP) => Procedure::Lookup,
+        (NFS_PROGRAM, ACCESS) => Procedure::Access,
+        (NFS_PROGRAM, READLINK) => Procedure::Readlink,
+        (NFS_PROGRAM, READ) => Procedure::Read,
+        (NFS_PROGRAM, READDIR) => Procedure::Readdir,
+        (NFS_PROGRAM, READDIRPLUS) => Procedure::Readdirplus,
+        _ => Procedure::Other,
+    }
+}
 
 /// An NFSv3 status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,7 +163,11 @@ impl<'a, F: ImageFiles> ExportServer<'a, F> {
         let body = out.len();
         if let Err(status) = self.read_only(call, arguments, out)? {
             out.truncate(body);
-            out.u32(status as u32).u32(0);
+            out.u32(status as u32);
+            // Every other refusal says that it has no attributes to give.
+            if call.procedure != GETATTR {
+                out.u32(0);
+            }
         }
         Ok(())
     }
@@ -221,6 +240,7 @@ impl<'a, F: ImageFiles> ExportServer<'a, F> {
                 self.post_op_root(out, tree);
                 pathconf_body(out);
             }
+            READ => return Err(NfsStatus::IsDir),
             LOOKUP => return self.look_up_in_root(tree, arguments, out),
             READDIR => return self.list_root(false, tree, arguments, out),
             READDIRPLUS => return self.list_root(true, tree, arguments, out),
@@ -235,7 +255,9 @@ impl<'a, F: ImageFiles> ExportServer<'a, F> {
         arguments: &mut Xdr<'_>,
         out: &mut XdrOut,
     ) -> Result<(), NfsStatus> {
-        let name = arguments.string(MAX_NAME).ok_or(NfsStatus::Inval)?;
+        let name = arguments.opaque(MAX_NAME).ok_or(NfsStatus::NameTooLong)?;
+        // No entry has a name that is no text.
+        let name = std::str::from_utf8(name).unwrap_or_default();
         if name == "." || name == ".." {
             out.u32(NfsStatus::Ok as u32)
                 .opaque(&Handle::Root(tree).encode());
@@ -323,7 +345,9 @@ impl<'a, F: ImageFiles> ExportServer<'a, F> {
     }
 }
 
-/// The cookie a listing goes on from, and the most bytes of its reply.
+/// The cookie a listing goes on from, and the most bytes of its reply. The client's bound on the
+/// names alone (`dircount`) is not kept: it has room for the whole reply, and a page that ended
+/// at that bound would take it more calls.
 pub(crate) fn listing_arguments(
     plus: bool,
     arguments: &mut Xdr<'_>,
@@ -374,12 +398,12 @@ fn mount(call: &Call<'_>, arguments: &mut Xdr<'_>, out: &mut XdrOut) -> Result<(
     Ok(())
 }
 
-/// The body of `FSINFO` after its attributes: reads and writes of at most 1 MiB, the properties
-/// `LINK`, `SYMLINK` and `HOMOGENEOUS`.
+/// The body of `FSINFO` after its attributes: reads, writes and listings of at most 1 MiB, the
+/// properties `LINK`, `SYMLINK` and `HOMOGENEOUS`.
 pub(crate) fn fsinfo_body(out: &mut XdrOut) {
     out.u32(MAX_READ).u32(MAX_READ).u32(4_096);
     out.u32(MAX_READ).u32(MAX_READ).u32(4_096);
-    out.u32(64 * 1024).u64(u64::MAX >> 1).u32(0).u32(1);
+    out.u32(MAX_READ).u64(u64::MAX >> 1).u32(0).u32(1);
     out.u32(0x1 | 0x2 | 0x8);
 }
 

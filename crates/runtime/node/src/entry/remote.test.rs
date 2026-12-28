@@ -1551,36 +1551,70 @@ fn a_cut_over_a_served_disk_whose_device_recorded_nothing_keeps_its_parents_hint
 }
 
 #[test]
-fn a_start_that_opens_no_served_device_refuses_a_disk_the_checkpoint_stands_a_hole_for() {
-    let (node, id, drive, _) = over_a_served_disk();
+fn a_cold_boot_over_a_served_disk_opens_its_device_again_and_no_memory() {
+    let node = FakeNode::served();
+    let (remote, disk, drive) = published_served(&node);
+    let id = sandbox();
     let engine = node.engine();
-    let artifact = engine
-        .snapshot(
-            id,
-            crate::SnapshotRequest {
-                mutation: crate::testing::mutation(),
-                hook_timeout_ms: None,
-            },
-        )
-        .unwrap()
-        .artifact_id;
-    let record = crate::entry::create::load_checkpoint(&engine.core, &artifact).unwrap();
-    let directory = PathBuf::from(&record.directory);
-    let saved = crate::testing::FakeDriver::saved_vm(&directory).unwrap();
+    engine
+        .create_from_published(remote_request(&node, id, &remote), remote, vec![disk])
+        .unwrap();
+    let pause_disks = || crate::PauseRequest {
+        mutation: crate::testing::mutation(),
+        filesystem_only: true,
+        drop_page_cache: false,
+        hook_timeout_ms: None,
+        archived: false,
+    };
+    engine.pause(id, pause_disks()).unwrap();
+    engine.run_chores();
+    let opened = node.backings.roots.lock().len();
+
+    // A device that does not open leaves the sandbox paused, to be resumed later.
+    node.backings.refuse_roots.store(true, Ordering::SeqCst);
+    engine.resume(id, crate::testing::mutation()).unwrap_err();
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Paused);
+    node.backings.refuse_roots.store(false, Ordering::SeqCst);
+
+    let resumed = engine.resume(id, crate::testing::mutation()).unwrap();
+    assert_eq!(resumed.state(), NodeState::Running);
+    let roots = node.backings.roots.lock().clone();
+    assert_eq!(roots.len(), opened + 1);
+    let last = roots.last().unwrap();
+    assert_eq!(last.manifest, roots[0].manifest);
+    assert_eq!(last.execution, resumed.generation().0);
+    // The guest booted: its memory is new, and nothing it captures stands on the closure's.
+    assert_eq!(node.backings.memory.lock().len(), 1);
     let local = node.local.as_ref().unwrap();
-    let error = crate::subsystems::StartAssembly::lay_out_cold_boot(
-        local.as_ref(),
-        sandbox(),
-        agentrun_identity::ExecutionGeneration(1),
-        &directory,
-        &saved,
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        error.to_string().contains(&format!("drive {drive}")),
-        "{error}"
+    let run = local.run_dir(id, resumed.generation());
+    let served = crate::subsystems::ServedClosure::read(&run)
+        .unwrap()
+        .unwrap();
+    assert!(served.memory.is_none());
+    assert_eq!(served.disks[0].drive, drive);
+    // The writer lies over what the guest wrote before its pause, and that over the device.
+    let chain = agentrun_chains::DiskChain::from_writer(&run, &writer_name(drive)).unwrap();
+    assert_eq!(
+        chain.base().0,
+        agentrun_cow::delta::ParentKind::DeviceDescriptor
     );
+    assert_eq!(chain.sealed().len(), 1);
+
+    // It pauses and boots once more, and its end closes what it stood on.
+    engine.pause(id, pause_disks()).unwrap();
+    engine.run_chores();
+    let again = engine.resume(id, crate::testing::mutation()).unwrap();
+    engine.kill(id, crate::testing::mutation()).unwrap();
+    engine.run_chores();
+    let closed = node.backings.closed.lock().clone();
+    for generation in [resumed.generation().0, again.generation().0] {
+        assert!(
+            closed.iter().any(
+                |(kind, execution, _)| *kind == BackingKind::Rootfs && *execution == generation
+            ),
+            "{closed:?}"
+        );
+    }
 }
 
 #[test]

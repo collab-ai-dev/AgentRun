@@ -180,24 +180,28 @@ impl RecordReader {
 
     /// The next whole record, if the bytes hold one.
     pub fn next_record(&mut self) -> Result<Option<Vec<u8>>, RecordRefusal> {
-        loop {
-            let Some(header) = self.buffer.first_chunk::<4>() else {
-                return Ok(None);
+        let mut at = 0;
+        let next = loop {
+            let Some(header) = self.buffer[at..].first_chunk::<4>() else {
+                break Ok(None);
             };
             let header = u32::from_be_bytes(*header);
             let length = (header & !LAST_FRAGMENT) as usize;
             if self.record.len() + length > MAX_CALL_BYTES {
-                return Err(RecordRefusal::TooLarge);
+                break Err(RecordRefusal::TooLarge);
             }
-            if self.buffer.len() < 4 + length {
-                return Ok(None);
-            }
-            self.record.extend_from_slice(&self.buffer[4..4 + length]);
-            self.buffer.drain(..4 + length);
+            let Some(fragment) = self.buffer.get(at + 4..at + 4 + length) else {
+                break Ok(None);
+            };
+            self.record.extend_from_slice(fragment);
+            at += 4 + length;
             if header & LAST_FRAGMENT != 0 {
-                return Ok(Some(std::mem::take(&mut self.record)));
+                break Ok(Some(std::mem::take(&mut self.record)));
             }
-        }
+        };
+        // Once for all of them: a guest may send its bytes in fragments of nothing.
+        self.buffer.drain(..at);
+        next
     }
 }
 

@@ -1,7 +1,7 @@
 //! The control process's toolkit builder: the source written to the build's directory as it
-//! arrives (at most [`MAX_SOURCE_BYTES`], none of it held in memory) from a host the build's allow list names, through a resolution that
-//! answers no denied address and with no redirect followed, an S3 request signed with SigV4
-//! where the source carries a key; `agentrund toolkit-build` run over the bytes as they were
+//! arrives (at most [`MAX_SOURCE_BYTES`]) from a host the build's allow list names, through a
+//! resolution that answers no denied address and with no redirect followed, an S3 request signed
+//! with SigV4 where the source carries a key; `agentrund toolkit-build` run over the bytes as they were
 //! fetched, as a confined child with no key; the image checked against its bound and its digest,
 //! kept under the artifact root's `toolkits/` and stored in the durable origin as a new physical
 //! copy through the remote process.
@@ -10,7 +10,9 @@
 //! `directory` format is an S3 prefix (`s3://<bucket>/<prefix>` at its endpoint): it is listed
 //! page by page with ListObjectsV2, each request signed with SigV4 where the source carries a key,
 //! its sizes checked against the bounds before any object is read, and each object written into
-//! the tar stream as a file of mode 0644 at its key below the prefix.
+//! the tar stream as a file of mode 0644 at its key below the prefix. Of the source this process
+//! holds in memory what a connection brings, and at most [`OBJECTS_AT_ONCE`] small objects of a
+//! prefix.
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -18,12 +20,15 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agentrun_domain::{SourceUrl, fetch_host};
+use agentrun_domain::{SourceUrl, fetch_host, host_allowed};
 use agentrun_internal_api::models as internal;
 use agentrun_network_policy::DenySet;
 use agentrun_node::subsystems::RemoteChannel;
 use agentrun_node_api::toolkits::{BuiltToolkit, ToolkitBuilder};
 use agentrun_origin::AddressFilter;
+use futures_util::StreamExt as _;
+use futures_util::future::BoxFuture;
+use futures_util::stream::FuturesOrdered;
 use sha2::Digest as _;
 
 use crate::command::{Confinement, SourceForm};
@@ -165,11 +170,6 @@ impl<R: Read> Read for Counted<R> {
     }
 }
 
-/// Whether the build's allow list names `host` (a name or an address, case aside).
-pub fn host_allowed(host: &str, allowed: &[String]) -> bool {
-    allowed.iter().any(|entry| entry.eq_ignore_ascii_case(host))
-}
-
 /// The addresses a build reads its source from: those a guest of this node could be allowed, so
 /// never the node itself, the instance's metadata, or a private range the operator did not open.
 pub fn reachable(deny: Arc<DenySet>) -> AddressFilter {
@@ -197,7 +197,89 @@ pub struct ChildCommand {
     pub confinement: Confinement,
 }
 
+/// The most a child's standard output or error is read of.
+const SAID_BYTES: u64 = 64 << 10;
+
+/// How often a child that closed its output is asked whether it ended.
+const ASK_EVERY: Duration = Duration::from_millis(5);
+
+/// The first [`SAID_BYTES`] of `pipe`, read to its end: a child never waits for a reader.
+fn said(pipe: Option<impl Read>) -> Vec<u8> {
+    let mut text = Vec::new();
+    if let Some(mut pipe) = pipe {
+        let _ = pipe.by_ref().take(SAID_BYTES).read_to_end(&mut text);
+        let _ = io::copy(&mut pipe, &mut io::sink());
+    }
+    text
+}
+
+/// Ends the child and whatever it started: it leads a process group of its own.
+fn end(child: &mut std::process::Child) {
+    use rustix::process::{Pid, Signal, kill_process_group};
+    if let Some(group) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
+        let _ = kill_process_group(group, Signal::KILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 impl ChildCommand {
+    /// Runs the subcommand `word` with what `ask` adds to it; answers what the child printed. It
+    /// holds nothing of this process's environment, and past `deadline` it is ended.
+    pub fn run(
+        &self,
+        word: &str,
+        ask: impl FnOnce(&mut Command),
+        deadline: Instant,
+    ) -> Result<String, String> {
+        use std::os::unix::process::CommandExt as _;
+        let mut command = Command::new(&self.program);
+        command.env_clear().process_group(0).arg(word);
+        ask(&mut command);
+        let mut child = command
+            .args(self.confinement.words())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("the {word} child did not start: {error}"))?;
+        let (output, errors) = (child.stdout.take(), child.stderr.take());
+        let (open, closed) = std::sync::mpsc::channel::<()>();
+        let (status, output, errors) = std::thread::scope(|scope| {
+            let both = open.clone();
+            let output = scope.spawn(move || {
+                let _open = both;
+                said(output)
+            });
+            let errors = scope.spawn(move || {
+                let _open = open;
+                said(errors)
+            });
+            // Nothing is sent: both pipes close as the child ends.
+            let _ = closed.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Some(status),
+                    Ok(None) if Instant::now() < deadline => std::thread::sleep(ASK_EVERY),
+                    _ => {
+                        end(&mut child);
+                        break None;
+                    }
+                }
+            };
+            (status, output.join(), errors.join())
+        });
+        let Some(status) = status else {
+            return Err(format!("the {word} child ran past its deadline"));
+        };
+        if !status.success() {
+            let errors = errors.unwrap_or_default();
+            let errors = String::from_utf8_lossy(&errors);
+            let last = errors.lines().last().unwrap_or_default();
+            return Err(format!("the {word} child failed ({status}): {last}"));
+        }
+        Ok(String::from_utf8_lossy(&output.unwrap_or_default()).into_owned())
+    }
+
     /// Gives `path` to the account the child runs as, so that the child can make files in it.
     fn give(&self, path: &Path) -> Result<(), String> {
         let Some(held) = &self.confinement.held else {
@@ -303,33 +385,22 @@ impl DaemonToolkitBuilder {
         source: std::fs::File,
         form: &SourceForm,
         work: &Path,
+        deadline: Instant,
     ) -> Result<ChildReport, String> {
-        let output = Command::new(&self.child.program)
-            .current_dir(work)
-            .arg("toolkit-build")
-            .arg("--operation")
-            .arg(request.operation_id.to_string())
-            .args(["--out", IMAGE, "--work", SPILL])
-            .args(form.words())
-            .arg("--owner")
-            .arg(format!("{}:{}", request.owner.uid, request.owner.gid))
-            .arg("--max-image-bytes")
-            .arg(request.max_image_bytes.to_string())
-            .args(self.child.confinement.words())
-            .stdin(Stdio::from(source))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|error| format!("the build's child did not start: {error}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let last = stderr.lines().last().unwrap_or_default();
-            return Err(format!(
-                "the build's child failed ({}): {last}",
-                output.status
-            ));
-        }
-        let line = String::from_utf8_lossy(&output.stdout);
+        let ask = |command: &mut Command| {
+            command
+                .current_dir(work)
+                .arg("--operation")
+                .arg(request.operation_id.to_string())
+                .args(["--out", IMAGE, "--work", SPILL])
+                .args(form.words())
+                .arg("--owner")
+                .arg(format!("{}:{}", request.owner.uid, request.owner.gid))
+                .arg("--max-image-bytes")
+                .arg(request.max_image_bytes.to_string())
+                .stdin(Stdio::from(source));
+        };
+        let line = self.child.run("toolkit-build", ask, deadline)?;
         serde_json::from_str(line.trim())
             .map_err(|error| format!("the build's child printed no report: {error}"))
     }
@@ -348,10 +419,15 @@ impl ToolkitBuilder for DaemonToolkitBuilder {
         let url = SourceUrl::parse(&request.source.url).map_err(|error| error.to_string())?;
         let name = url.file_name().unwrap_or("toolkit");
         let form = source_form(request, name);
+        // Every attempt has a directory of its own: what an earlier one left is not in its way.
         let work = self
             .toolkits
-            .join(".builds")
-            .join(request.operation_id.to_string());
+            .join(agentrun_node::toolkits::BUILDS)
+            .join(format!(
+                "{}.{}",
+                request.operation_id,
+                agentrun_identity::Uuid::now_v7()
+            ));
         std::fs::create_dir_all(&work).map_err(|error| error.to_string())?;
         let cleanup = WorkDir(work.clone());
         let input = work.join("source");
@@ -372,7 +448,7 @@ impl ToolkitBuilder for DaemonToolkitBuilder {
             .map_err(|error| format!("make the build's spill directory: {error}"))?;
         self.child.give(&spill)?;
         self.child.give(&work)?;
-        let report = self.run_child(request, source, &form, &work)?;
+        let report = self.run_child(request, source, &form, &work, deadline)?;
         let image = work.join(IMAGE);
         let (digest, size) = sha256_of(self.child.take(&image)?)?;
         if digest != report.digest || size != report.size_bytes {
@@ -495,12 +571,12 @@ impl Read for SourceBody<'_> {
 }
 
 /// One signed `GET` of `target`, whose whole answer comes before `deadline`.
-fn get<'a>(
-    (runtime, client): &'a (tokio::runtime::Runtime, agentrun_origin::OriginClient),
+async fn ask(
+    client: &agentrun_origin::OriginClient,
     signer: Option<&agentrun_origin::SigV4Authorizer>,
     target: &str,
     deadline: Instant,
-) -> Result<SourceBody<'a>, String> {
+) -> Result<agentrun_origin::ResponseBody, String> {
     let uri: http::Uri = target
         .parse()
         .map_err(|error| format!("the source's URI: {error}"))?;
@@ -512,18 +588,180 @@ fn get<'a>(
     );
     request.deadline = Some(tokio::time::Instant::from_std(deadline));
     let auth = signer.map(|signer| signer as &dyn agentrun_origin::Authorize);
-    let response = runtime
-        .block_on(client.send(request, auth))
-        .map_err(|error| error.to_string())?;
+    let response = client.send(request, auth).await;
+    let response = response.map_err(|error| error.to_string())?;
     let status = response.status.as_u16();
     if !(200..300).contains(&status) {
         return Err(format!("the source answered {status}"));
     }
+    Ok(response.body)
+}
+
+/// The answer of one [`ask`], read as it arrives.
+fn get<'a>(
+    (runtime, client): &'a (tokio::runtime::Runtime, agentrun_origin::OriginClient),
+    signer: Option<&agentrun_origin::SigV4Authorizer>,
+    target: &str,
+    deadline: Instant,
+) -> Result<SourceBody<'a>, String> {
+    let body = runtime.block_on(ask(client, signer, target, deadline))?;
     Ok(SourceBody {
         runtime,
-        body: response.body,
+        body,
         frame: bytes::Bytes::new(),
     })
+}
+
+/// How many small objects of a prefix are asked for at once.
+const OBJECTS_AT_ONCE: usize = 8;
+
+/// The largest object that is read before its turn, and so held in memory until then.
+const SMALL_OBJECT_BYTES: u64 = 256 << 10;
+
+/// The objects of a listed prefix, opened in their order. The small ones ahead are read
+/// meanwhile, so that a prefix of many files waits for few round trips; a larger one is read as
+/// it is written, alone.
+struct Objects<'a, T> {
+    connection: &'a (tokio::runtime::Runtime, agentrun_origin::OriginClient),
+    signer: Option<&'a agentrun_origin::SigV4Authorizer>,
+    listed: &'a [(String, String, u64)],
+    /// The target of a key.
+    target: T,
+    deadline: Instant,
+    /// How many of `listed` were asked for.
+    asked: usize,
+    ahead: FuturesOrdered<BoxFuture<'a, Result<Vec<u8>, String>>>,
+}
+
+/// The bytes of one object: read already, or as they arrive.
+enum Object<'a> {
+    Held(io::Cursor<Vec<u8>>),
+    Arriving(SourceBody<'a>),
+}
+
+impl Read for Object<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Object::Held(bytes) => bytes.read(buffer),
+            Object::Arriving(body) => body.read(buffer),
+        }
+    }
+}
+
+impl<'a, T: Fn(&str) -> String> Objects<'a, T> {
+    /// The next object of the listing.
+    fn next(&mut self) -> Result<Object<'a>, String> {
+        let (runtime, client) = self.connection;
+        let (signer, deadline) = (self.signer, self.deadline);
+        while self.ahead.len() < OBJECTS_AT_ONCE
+            && let Some((key, _, size)) = self.listed.get(self.asked)
+            && *size <= SMALL_OBJECT_BYTES
+        {
+            let (target, size) = ((self.target)(key), *size);
+            self.asked += 1;
+            self.ahead.push_back(Box::pin(async move {
+                let mut body = ask(client, signer, &target, deadline).await?;
+                let mut bytes = Vec::new();
+                // What is longer than its listing says is refused by who copies it.
+                while bytes.len() as u64 <= size
+                    && let Some(frame) = (body.next_frame().await).map_err(|e| e.to_string())?
+                {
+                    bytes.extend_from_slice(&frame);
+                }
+                Ok(bytes)
+            }));
+        }
+        if let Some(bytes) = runtime.block_on(self.ahead.next()) {
+            return Ok(Object::Held(io::Cursor::new(bytes?)));
+        }
+        let Some((key, ..)) = self.listed.get(self.asked) else {
+            return Err("the source lists no further object".to_owned());
+        };
+        self.asked += 1;
+        get(self.connection, signer, &(self.target)(key), deadline).map(Object::Arriving)
+    }
+}
+
+/// Writes the tar stream of the objects of `bucket` under `prefix`, listed at the server
+/// `endpoint`, to `into`.
+fn read_prefix(
+    connection: &(tokio::runtime::Runtime, agentrun_origin::OriginClient),
+    signer: Option<&agentrun_origin::SigV4Authorizer>,
+    (endpoint, bucket, prefix): (&str, &str, &str),
+    deadline: Instant,
+    into: &mut dyn Write,
+) -> Result<(), String> {
+    let bucket = agentrun_origin::sigv4::uri_encode(bucket, true);
+    let mut objects = Vec::new();
+    let mut token: Option<String> = None;
+    loop {
+        let mut query = format!(
+            "list-type=2&prefix={}",
+            agentrun_origin::sigv4::uri_encode(prefix, true)
+        );
+        if let Some(token) = &token {
+            query.push_str("&continuation-token=");
+            query.push_str(&agentrun_origin::sigv4::uri_encode(token, true));
+        }
+        let target = format!("{endpoint}/{bucket}?{query}");
+        let page = get(connection, signer, &target, deadline)?;
+        let mut text = String::new();
+        page.take(MAX_LISTING_BYTES + 1)
+            .read_to_string(&mut text)
+            .map_err(|error| format!("read a listing: {error}"))?;
+        if text.len() as u64 > MAX_LISTING_BYTES {
+            return Err(format!("a listing is past {MAX_LISTING_BYTES} bytes"));
+        }
+        let page = listing_page(&text, prefix)?;
+        objects.extend(page.objects);
+        if objects.len() > MAX_SOURCE_ENTRIES {
+            return Err(format!(
+                "the source lists more than {MAX_SOURCE_ENTRIES} entries"
+            ));
+        }
+        match page.next {
+            Some(next) => token = Some(next),
+            None => break,
+        }
+    }
+    if objects.is_empty() {
+        return Err(format!("the source lists no object under {prefix:?}"));
+    }
+    let mut read = Objects {
+        connection,
+        signer,
+        listed: &objects,
+        target: |key: &str| {
+            let key = agentrun_origin::sigv4::uri_encode(key, false);
+            format!("{endpoint}/{bucket}/{key}")
+        },
+        deadline,
+        asked: 0,
+        ahead: FuturesOrdered::new(),
+    };
+    let mut into = io::BufWriter::new(into);
+    directory_tar(
+        &objects,
+        MAX_SOURCE_BYTES,
+        MAX_SOURCE_ENTRIES,
+        &mut into,
+        |_| read.next(),
+    )?;
+    into.flush()
+        .map_err(|error| format!("stage the source: {error}"))
+}
+
+/// What is asked of `endpoint` for the one object that the `s3` URL `url` names.
+fn object_target(endpoint: &str, url: &SourceUrl) -> String {
+    use agentrun_origin::sigv4::uri_encode;
+    let endpoint = endpoint.trim_end_matches('/');
+    let (bucket, key) = (uri_encode(&url.host, true), uri_encode(&url.key, false));
+    format!("{endpoint}/{bucket}/{key}")
+}
+
+/// What is asked of the server of an `https` source: the URL without its fragment.
+fn https_target(url: &str) -> String {
+    url.split('#').next().unwrap_or_default().to_owned()
 }
 
 impl SourceFetch for HttpSourceFetch {
@@ -536,14 +774,9 @@ impl SourceFetch for HttpSourceFetch {
         server_of(source)?;
         let url = SourceUrl::parse(&source.url).map_err(|error| error.to_string())?;
         let target = match &source.endpoint {
-            Some(endpoint) => format!(
-                "{}/{}{}",
-                endpoint.trim_end_matches('/'),
-                url.host,
-                url.path
-            ),
+            Some(endpoint) => object_target(endpoint, &url),
             // With its query: the key of a presigned URL is in it.
-            None => source.url.split('#').next().unwrap_or_default().to_owned(),
+            None => https_target(&source.url),
         };
         let signer = signer_of(source);
         let client = self.client()?;
@@ -567,60 +800,9 @@ impl SourceFetch for HttpSourceFetch {
         let Some(endpoint) = &source.endpoint else {
             return Err("a directory source is a prefix of a bucket".to_owned());
         };
-        let endpoint = endpoint.trim_end_matches('/').to_owned();
+        let place = (endpoint.trim_end_matches('/'), &*url.host, &*url.prefix());
         let signer = signer_of(source);
-        let prefix = url.path.trim_start_matches('/').to_owned();
-        let bucket = agentrun_origin::sigv4::uri_encode(&url.host, true);
-        let client = self.client()?;
-        let mut objects = Vec::new();
-        let mut token: Option<String> = None;
-        loop {
-            let mut query = format!(
-                "list-type=2&prefix={}",
-                agentrun_origin::sigv4::uri_encode(&prefix, true)
-            );
-            if let Some(token) = &token {
-                query.push_str("&continuation-token=");
-                query.push_str(&agentrun_origin::sigv4::uri_encode(token, true));
-            }
-            let target = format!("{endpoint}/{bucket}?{query}");
-            let page = get(&client, signer.as_ref(), &target, deadline)?;
-            let mut text = String::new();
-            page.take(MAX_LISTING_BYTES + 1)
-                .read_to_string(&mut text)
-                .map_err(|error| format!("read a listing: {error}"))?;
-            if text.len() as u64 > MAX_LISTING_BYTES {
-                return Err(format!("a listing is past {MAX_LISTING_BYTES} bytes"));
-            }
-            let page = listing_page(&text, &prefix)?;
-            objects.extend(page.objects);
-            if objects.len() > MAX_SOURCE_ENTRIES {
-                return Err(format!(
-                    "the source lists more than {MAX_SOURCE_ENTRIES} entries"
-                ));
-            }
-            match page.next {
-                Some(next) => token = Some(next),
-                None => break,
-            }
-        }
-        let mut into = io::BufWriter::new(into);
-        let open = |key: &str| {
-            let target = format!(
-                "{endpoint}/{bucket}/{}",
-                agentrun_origin::sigv4::uri_encode(key, false)
-            );
-            get(&client, signer.as_ref(), &target, deadline)
-        };
-        directory_tar(
-            &objects,
-            MAX_SOURCE_BYTES,
-            MAX_SOURCE_ENTRIES,
-            &mut into,
-            open,
-        )?;
-        into.flush()
-            .map_err(|error| format!("stage the source: {error}"))
+        read_prefix(&self.client()?, signer.as_ref(), place, deadline, into)
     }
 }
 

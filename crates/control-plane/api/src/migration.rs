@@ -638,23 +638,14 @@ impl ApiService {
     }
 
     /// Has the target hold what the sandbox needs there: its size, a place at the server of each
-    /// of its mounts, and its toolkits' images.
+    /// of its mounts, and the images of its toolkits and exports.
     async fn hold_room(&self, p: &Planned) -> Result<()> {
         let s = &p.settings;
         let mounts = targets::mount_demands(p.record.mounts.as_deref().unwrap_or_default());
         let mounts: std::collections::HashMap<_, _> = (mounts.into_iter())
             .map(|demand| (demand.provider, demand.count))
             .collect();
-        let mut toolkits: Vec<internal::PushedToolkit> = Vec::new();
-        for mount in p.record.toolkit_mounts.iter().flatten() {
-            if !toolkits.iter().any(|held| held.digest == mount.digest) {
-                toolkits.push(internal::PushedToolkit {
-                    digest: mount.digest.clone(),
-                    size_bytes: mount.size_bytes,
-                    copy: mount.copy.clone(),
-                });
-            }
-        }
+        let toolkits = images_of(&p.record);
         let hold = internal::NodeInboundHoldRequest {
             migration_id: p.operation.uuid(),
             template_ref: p.record.template_ref.clone(),
@@ -1065,6 +1056,26 @@ fn round_prefetch(
         rootfs_chain: request.rootfs_chain.clone(),
         rootfs_base: request.rootfs_base.clone(),
     })
+}
+
+/// The images a sandbox reads where it runs: those of its toolkit mounts and of its exports, each
+/// once.
+fn images_of(record: &internal::NodeSandboxRecord) -> Vec<internal::PushedToolkit> {
+    let mounts = record.toolkit_mounts.iter().flatten();
+    let mounts = mounts.map(|mount| (&mount.digest, mount.size_bytes, &mount.copy));
+    let exports = record.exports.iter().flatten();
+    let exports = exports.map(|export| (&export.digest, export.size_bytes, &export.copy));
+    let mut images: Vec<internal::PushedToolkit> = Vec::new();
+    for (digest, size_bytes, copy) in mounts.chain(exports) {
+        if !images.iter().any(|image| image.digest == *digest) {
+            images.push(internal::PushedToolkit {
+                digest: digest.clone(),
+                size_bytes,
+                copy: copy.clone(),
+            });
+        }
+    }
+    images
 }
 
 #[cfg(test)]

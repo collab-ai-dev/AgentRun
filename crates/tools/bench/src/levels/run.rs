@@ -213,7 +213,10 @@ fn boot_source(args: &LevelArgs) -> Value {
 }
 
 fn request(args: &LevelArgs, source: Value, warm: &str) -> Result<CreateSandboxRequest> {
-    create_request(source, warm, args.paired_network, &args.toolkit_mounts)
+    let members = args
+        .members()
+        .map_err(|message| UsageSnafu { message }.build())?;
+    create_request(source, warm, args.paired_network, members)
 }
 
 fn served(report: &mut LevelReport, created: &Created) {

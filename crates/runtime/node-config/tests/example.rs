@@ -386,6 +386,7 @@ ipv6_endpoint = "[2001:db8::10]:443"
 
 [mounts]
 credentials_dir = "/etc/agentrun/mount-credentials"
+allow_shared_mount_server = true
 
 [mounts.providers.s3-main]
 kind = "s3"

@@ -417,6 +417,10 @@ fn hold_set_noting(
                 Err(agentrun_node::EngineError::InvalidRequest { what, .. }) => {
                     (ItemState::Refused, Some(what))
                 }
+                // The origin lost it.
+                Err(error) if !agentrun_error::ErrorExt::is_retryable(&error) => {
+                    (ItemState::Refused, Some(error.to_string()))
+                }
                 Err(error) => (ItemState::Pending, Some(error.to_string())),
             };
             if settle(item, state, reason) {

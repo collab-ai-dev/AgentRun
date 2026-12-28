@@ -352,6 +352,11 @@ impl<D: Driver + 'static> Engine<D> {
             refuse_before_commit(core, &operation, &error)?;
             return Err(error);
         }
+        // The images its guest reads are there before it runs: one the node lost is fetched.
+        if let Err(error) = self.hold_row_toolkits(&entry) {
+            refuse_before_commit(core, &operation, &error)?;
+            return Err(error);
+        }
         // Bound before the row changes: a policy the node cannot bind leaves it paused.
         let bound = crate::entry::authority::resumed_network(
             core,
@@ -547,7 +552,15 @@ pub(crate) fn restore_own<D: Driver + 'static>(
         };
         // The application a boot launches finds its volumes there.
         let set_up = |target: &GuestTarget, vm: &D::Vm| {
-            resume_mounts::set_up(core, row, &operation_id, target, vm, Resumed::Booted)
+            resume_mounts::set_up(
+                core,
+                row,
+                &operation_id,
+                target,
+                vm,
+                Resumed::Booted,
+                restore.deadline,
+            )
         };
         let booted = match crate::entry::disk_pause::cold_boot_vm(core, &boot, guard, &set_up) {
             Ok(booted) => booted,
@@ -576,7 +589,6 @@ pub(crate) fn restore_own<D: Driver + 'static>(
         execution: restore.execution,
         deadline: restore.deadline,
         cancel: &cancel,
-        after_restore: row.record.after_restore,
         // A row that keeps no class takes its checkpoint's, and its limits.
         class: row.record.class,
         limits: row.record.class.map(|_| row.record.limits()),
@@ -601,6 +613,7 @@ pub(crate) fn restore_own<D: Driver + 'static>(
         &target,
         &live.vm,
         Resumed::Restored,
+        restore.deadline,
     ) {
         let failure = end_after_failure(core, operation_id, live, error);
         return Err(settle_own(core, row, restore.operation, failure)?);

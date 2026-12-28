@@ -1187,7 +1187,7 @@ section_start() {
     end_sandbox "${id}"
   done
   if { acc_log_plain "$(node_log 0)"; acc_log_plain "$(node_log 1)"; } \
-    | grep -F "a started guest is ended: its start failed" | grep -qF "readiness check did not pass"; then
+    | grep -F "a started guest is ended: its start failed" | acc_input_has "readiness check did not pass"; then
     acc_pass "its node named why: the readiness check did not pass"
   else
     acc_fail "neither node named a start whose readiness check did not pass"

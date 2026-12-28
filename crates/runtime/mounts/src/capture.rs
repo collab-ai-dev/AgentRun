@@ -73,9 +73,47 @@ impl CaptureKind {
         )
     }
 
-    /// Whether the capture moves the sandbox to another node.
-    pub const fn moves(self) -> bool {
-        matches!(self, CaptureKind::RunningMove | CaptureKind::PausedMove)
+    /// Whether the sandbox may run next on another node: a move, and an archive, which any node
+    /// may restore.
+    pub const fn leaves_node(self) -> bool {
+        matches!(
+            self,
+            CaptureKind::RunningMove | CaptureKind::PausedMove | CaptureKind::Archive
+        )
+    }
+
+    /// Whether another sandbox may start from the capture. Such a capture holds no live mount,
+    /// whatever the policy: its server belongs to the sandbox that was captured.
+    pub const fn starts_others(self) -> bool {
+        matches!(
+            self,
+            CaptureKind::Fork | CaptureKind::Snapshot | CaptureKind::TemplatePublication
+        )
+    }
+}
+
+/// The captures that a sandbox's lifecycle asks with no user present, as its create or a change
+/// of its lifecycle names them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Unattended {
+    /// Its expiry pauses it.
+    pub expiry_pause: bool,
+    /// It is paused once it was idle for a time that was asked.
+    pub idle_pause: bool,
+    /// Replica rounds capture it.
+    pub replicas: bool,
+}
+
+impl Unattended {
+    /// The kinds of the captures asked.
+    pub fn kinds(self) -> impl Iterator<Item = CaptureKind> {
+        [
+            (self.expiry_pause, CaptureKind::ExpiryPause),
+            (self.idle_pause, CaptureKind::IdlePause),
+            (self.replicas, CaptureKind::ReplicaRound),
+        ]
+        .into_iter()
+        .filter_map(|(asked, kind)| asked.then_some(kind))
     }
 }
 
@@ -85,13 +123,13 @@ impl CaptureKind {
 pub enum NotCapturableReason {
     /// The policy is `no_capture`.
     LiveFsNoCapture,
-    /// No user is present and the policy is not `remount_on_resume`.
+    /// No user is present and the policy is not `remount_on_resume`, or a replica round.
     LiveFsUnattended,
     /// A template publication.
     LiveFsTemplate,
     /// A fork of a sandbox with an `exclusive` writable live mount.
     LiveFsExclusive,
-    /// A move of a sandbox whose mount lives on this node alone.
+    /// A move or an archive of a sandbox whose mount lives on this node alone.
     LiveFsNodeLocal,
     /// A guest process holds a live mount.
     LiveFsBusy,
@@ -203,7 +241,10 @@ pub fn verdict(policy: LiveFsCapture, mounts: &[LiveMountFacts], capture: Captur
     if policy == LiveFsCapture::NoCapture {
         return Verdict::Refused(R::LiveFsNoCapture);
     }
-    if capture.unattended() && policy != LiveFsCapture::RemountOnResume {
+    // No round has the guest give its mounts up and take them back.
+    if capture == CaptureKind::ReplicaRound
+        || (capture.unattended() && policy != LiveFsCapture::RemountOnResume)
+    {
         return Verdict::Refused(R::LiveFsUnattended);
     }
     if capture == CaptureKind::TemplatePublication {
@@ -212,11 +253,11 @@ pub fn verdict(policy: LiveFsCapture, mounts: &[LiveMountFacts], capture: Captur
     if capture == CaptureKind::Fork && mounts.iter().any(|m| m.access == MountAccess::Exclusive) {
         return Verdict::Refused(R::LiveFsExclusive);
     }
-    if capture.moves() && mounts.iter().any(|m| m.node_local) {
+    if capture.leaves_node() && mounts.iter().any(|m| m.node_local) {
         return Verdict::Refused(R::LiveFsNodeLocal);
     }
     if matches!(capture, CaptureKind::Archive | CaptureKind::PausedMove)
-        || policy == LiveFsCapture::RemountOnResume
+        || (policy == LiveFsCapture::RemountOnResume && !capture.starts_others())
     {
         return Verdict::Allowed;
     }
@@ -236,14 +277,12 @@ pub fn check_capture(
 }
 
 /// The checks of a create, before any side effect: a live mount needs a policy and a policy a
-/// live mount (`invalid`); `on_expiry: pause` and a replication period are refused where the
-/// verdict of their capture refuses, and `remount_on_resume` also refuses a replication period.
+/// live mount (`invalid`), and each capture `unattended` names must be one the policy allows.
 pub fn check_create(
     set: &MountSet,
     policy: Option<LiveFsCapture>,
     node_local: &dyn Fn(&agentrun_domain::ProviderName) -> bool,
-    on_expiry_pause: bool,
-    replication: bool,
+    unattended: Unattended,
 ) -> Result<()> {
     let facts = live_facts(set, node_local);
     let policy = match (facts.is_empty(), policy) {
@@ -252,14 +291,17 @@ pub fn check_create(
         (false, None) => return invalid("live_fs", "a live mount without a capture policy"),
         (false, Some(policy)) => policy,
     };
-    if on_expiry_pause {
-        check_capture(policy, &facts, CaptureKind::ExpiryPause)?;
-    }
-    if replication {
-        check_capture(policy, &facts, CaptureKind::ReplicaRound)?;
-        if policy == LiveFsCapture::RemountOnResume {
-            return Err(NotCapturable::new(NotCapturableReason::LiveFsUnattended).into());
-        }
+    check_unattended(policy, &facts, unattended)
+}
+
+/// Refuses a lifecycle that asks a capture `policy` never allows of these mounts.
+pub fn check_unattended(
+    policy: LiveFsCapture,
+    mounts: &[LiveMountFacts],
+    unattended: Unattended,
+) -> Result<()> {
+    for capture in unattended.kinds() {
+        check_capture(policy, mounts, capture)?;
     }
     Ok(())
 }

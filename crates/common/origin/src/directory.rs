@@ -22,8 +22,8 @@ use snafu::ResultExt;
 use crate::error::{IoSnafu, Result, StatusSnafu, TaskSnafu, config};
 use crate::key::check_origin_id;
 use crate::origin::{
-    CompleteOutcome, DeleteOutcome, ListFrom, ListPage, ListedObject, ObjectMeta, PartInfo,
-    PutOutcome, RangeStream, ReadBounds, UploadSettings,
+    CompleteOutcome, DeleteOutcome, ListFrom, ListPage, ListedObject, Metadata, ObjectMeta,
+    PartInfo, PutOutcome, RangeStream, ReadBounds, UploadSettings,
 };
 
 /// The directory of open uploads.
@@ -400,7 +400,11 @@ impl DirectoryOrigin {
                     }
                 })
                 .collect();
-            Ok(ListPage { objects, next })
+            Ok(ListPage {
+                objects,
+                directories: Vec::new(),
+                next,
+            })
         })
         .await
     }
@@ -424,6 +428,7 @@ fn meta_of(meta: &fs::Metadata) -> ObjectMeta {
         size: meta.len(),
         etag: Some(format!("\"{:x}-{:x}-{nanos:x}\"", meta.ino(), meta.len())),
         last_modified: modified,
+        metadata: Metadata::new(),
     }
 }
 

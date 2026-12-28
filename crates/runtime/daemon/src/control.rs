@@ -463,7 +463,9 @@ fn derive_sellable_over(
         disk_refuse_above_ppm: refuse_above_ppm,
         disk_node_reserve_mib: capacity.disk.node_reserve_mib,
         components: ComponentRequests {
-            memory_mib: components.memory_mib(),
+            memory_mib: components
+                .memory_mib()
+                .saturating_add(configuration.mounts.held_memory_mib()),
             cpu_millicores: components.cpu_millicores(),
         },
     };
@@ -1601,18 +1603,24 @@ impl<B: Backend> ControlProcess<B> {
                     remote: Some(RemoteChannel::new(node.run_dir.join("remote.sock"))),
                 }),
             ));
+            let store = crate::cell::origins_of(&configuration)
+                .into_iter()
+                .next()
+                .map(|origin_id| crate::toolkit_builds::ImageStore {
+                    origin_id,
+                    remote: RemoteChannel::new(node.run_dir.join("remote.sock")),
+                });
+            // An image that is stored nowhere is no use to a cell.
+            if store.is_some() {
+                let builds = agentrun_domain::NodeCapability::ToolkitBuild.to_string();
+                api_settings.capabilities.push(builds);
+            }
             api_settings.toolkit_builds = Some(agentrun_node_api::toolkits::ToolkitBuilds::new(
                 Arc::new(crate::toolkit_builds::DaemonToolkitBuilder {
                     fetch: Arc::new(crate::toolkit_builds::HttpSourceFetch::new(deny)),
                     child: child(512),
                     toolkits,
-                    store: crate::cell::origins_of(&configuration)
-                        .into_iter()
-                        .next()
-                        .map(|origin_id| crate::toolkit_builds::ImageStore {
-                            origin_id,
-                            remote: RemoteChannel::new(node.run_dir.join("remote.sock")),
-                        }),
+                    store,
                 }),
             ));
         }

@@ -34,6 +34,7 @@ mod linux {
     use tokio::sync::Notify;
 
     use agentrun_guest_wire::BootArguments;
+    use agentrun_guest_wire::operations::validate;
 
     use crate::error::{Error, UnsupportedSnafu, errno, system};
     use crate::guard::{Guard, GuardShared, workload_limit};
@@ -45,6 +46,16 @@ mod linux {
     use crate::spawn::{Births, FdStream, Launcher};
     use crate::vsock::{AGENT_PORT, FORWARD_PORT, VsockListener, accept_loop};
     use crate::{cgroup, log, reaper};
+
+    /// The program the kernel runs for each device, queue and mount that it announces. The
+    /// guest's kernel names one that no root has: each announcement, and an NFS mount makes
+    /// several, starts a process that ends as it finds nothing to run. An empty name starts none;
+    /// who wants such a program names it.
+    const UEVENT_HELPER: &str = "/sys/kernel/uevent_helper";
+
+    /// How long after it listens the agent compiles the patterns that it checks requests with: a
+    /// boot's first requests come before, a startup checkpoint is captured after.
+    const PATTERNS_AFTER: Duration = Duration::from_secs(1);
 
     /// Starts the agent and serves until the guest ends.
     pub fn run() -> Result<(), Error> {
@@ -76,6 +87,8 @@ mod linux {
                 &crate::env_file::EnvFile::empty(epoch.clone()),
             )
             .map_err(system("publish the environment file"))?;
+            // Where the kernel has no such file, it runs no such program.
+            let _ = std::fs::write(UEVENT_HELPER, "\n");
         }
         let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
             .map_err(system("read the mount table"))?;
@@ -192,6 +205,10 @@ mod linux {
             }
             None => crate::within::Places::root(),
         };
+        let hold = Arc::new(crate::hold::WorkloadHold::new(
+            Arc::new(crate::hold::KernelHold::of_guest(places.clone())),
+            births.clone(),
+        ));
         let guest = Arc::new(LinuxGuest {
             rootfs,
             vm_generation_device: vm_generation_device("/sys/bus/platform/drivers/vmgenid"),
@@ -223,6 +240,7 @@ mod linux {
                 sets_clock: pid1,
                 reclaim_min_age_ms: Arc::clone(&reclaim_age),
                 freezer: Arc::new(crate::freeze::Freezer::of_system()),
+                hold,
             },
             reclaim: crate::reclaim::Reclaim::new(
                 Arc::new(crate::reclaim::KernelReclaim),
@@ -305,6 +323,15 @@ mod linux {
             "ready: {} listening on vsock {AGENT_PORT} and {FORWARD_PORT}",
             crate::platform::BUILD
         ));
+        // Else the first request of each kind compiles its own, in each guest that a checkpoint
+        // is restored to.
+        tokio::spawn(async {
+            tokio::time::sleep(PATTERNS_AFTER).await;
+            let compiled = tokio::task::spawn_blocking(validate::patterns_compile).await;
+            if !compiled.unwrap_or(false) {
+                log::line("a pattern of the agent's wire does not compile");
+            }
+        });
         let serving = agent.clone();
         let wire_loop = supervise(AGENT_PORT, wire, move |stream: FdStream| {
             let agent = serving.clone();

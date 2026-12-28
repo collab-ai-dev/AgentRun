@@ -181,6 +181,19 @@ pub enum Target {
     Redis,
 }
 
+/// How a toolkit's build was settled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "outcome")]
+pub enum BuildOutcome {
+    Ready,
+    Failed,
+}
+
+/// From a small archive to a build at its deadline.
+const BUILD_SECONDS: [f64; 12] = [
+    0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 320.0, 640.0, 1_280.0,
+];
+
 /// Why a node was asked for a full report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "reason")]
@@ -270,6 +283,9 @@ pub struct AdminMetrics {
     pub oldest_open_operation_age_seconds: Gauge<PassKind, { PassKind::CARDINALITY }>,
     /// Open operations that the round failed at their deadline.
     pub operations_expired_total: Counter<(), 1>,
+    /// Toolkit builds, from the call that asked for one to its settlement, by outcome.
+    #[metric(buckets = BUILD_SECONDS)]
+    pub toolkit_build_seconds: Histogram<12, BuildOutcome, { BuildOutcome::CARDINALITY }>,
     /// Expired tombstones the lost-node reap wrote.
     pub tombstones_total: Counter<(), 1>,
     /// Rounds the reap stopped judging because too many probes failed.

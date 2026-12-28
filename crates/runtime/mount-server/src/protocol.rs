@@ -125,9 +125,19 @@ pub struct StartSession {
     pub store: StoreSpec,
     /// Every write procedure answers `NFS3ERR_ROFS`.
     pub read_only: bool,
+    /// Nobody else writes the volume while the session holds it: its store is listed once.
+    #[serde(default)]
+    pub exclusive: bool,
     /// The most bytes the session's cache holds of files it does not owe the store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_max_bytes: Option<u64>,
+    /// The mode of a file whose object says none; `0o666` where unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_mode: Option<u32>,
+    /// Whether the objects of the store say the mode, the owner and the times of their files, and
+    /// which are links; they do where unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_attributes: Option<bool>,
     /// The store's credential, as the node's credentials file holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<Secret>,
@@ -142,8 +152,12 @@ pub enum Request {
     /// Starts a session's server, or answers the one that runs. A session the daemon knows only
     /// by its manifest (a daemon that restarted) adopts its cache and what it owes the store.
     Start(StartSession),
+    /// What all its servers owe their stores now.
+    Stats,
     /// Whether a session's server runs.
     Status { session: SessionName },
+    /// Uploads what the session's server holds, and has it serve on.
+    Flush { session: SessionName },
     /// Uploads what the session's server holds, stops it and forgets the session. Refused where
     /// the server that runs was not started by `operation`: a stop its caller gave up can come
     /// after the session started again.
@@ -151,6 +165,29 @@ pub enum Request {
         session: SessionName,
         operation: String,
     },
+}
+
+/// What the servers of a daemon owe their stores.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Owing {
+    /// The changes: files to send, markers to store and objects to delete.
+    pub changes: u64,
+    /// The bytes of those files.
+    pub bytes: u64,
+    /// How long the oldest of those files is owed, in seconds.
+    pub oldest_secs: u64,
+}
+
+impl Owing {
+    /// What both owe together.
+    pub fn and(self, other: Owing) -> Owing {
+        Owing {
+            changes: self.changes.saturating_add(other.changes),
+            bytes: self.bytes.saturating_add(other.bytes),
+            oldest_secs: self.oldest_secs.max(other.oldest_secs),
+        }
+    }
 }
 
 /// Where a session stands in the daemon.
@@ -162,6 +199,8 @@ pub enum SessionState {
     /// A manifest names it and no server runs: the daemon restarted under it. `pending` counts
     /// what its cache owes the store.
     Stopped { pending: u64 },
+    /// A start or a stop of it is at work: what comes of it is not told yet.
+    Changing,
     /// The daemon knows nothing of it.
     Absent,
 }
@@ -193,11 +232,23 @@ pub enum Response {
         port: u16,
         /// The session's cache came from a manifest of an earlier daemon.
         adopted: bool,
+        /// An earlier daemon left a cache that cannot be trusted: it is kept aside on the node's
+        /// disk, and what it owed the store is not sent.
+        set_aside: bool,
     },
     Status(SessionState),
+    Stats(Owing),
+    Flushed {
+        /// The changes the store still lacks: what it refused or did not take, and what the guest
+        /// wrote meanwhile.
+        owed: u64,
+    },
     Stopped {
         /// The files and directory markers it sent the store at the stop.
         uploaded: u64,
+        /// The files that met another writer's version while the session was served: each is
+        /// stored under a name of its own beside it.
+        conflicts: u64,
     },
     /// A stop found no server and a cache that owes the store: nothing holds the session's
     /// credential, so a start of the session has to adopt the cache first.

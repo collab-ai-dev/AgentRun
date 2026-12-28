@@ -6,7 +6,7 @@ use agentrun_guest_wire::ReclaimStep;
 use agentrun_guest_wire::operations::AgentRequest;
 use agentrun_guest_wire::operations::validate::validate;
 
-use super::{hello_of, reclaim_requests};
+use super::{hello_of, reclaim_request};
 use crate::subsystems::RestoreHello;
 
 fn checked(request: super::ReclaimGuestRequest) {
@@ -16,37 +16,23 @@ fn checked(request: super::ReclaimGuestRequest) {
 
 #[test]
 fn a_shed_before_a_capture_is_a_request_the_agent_wire_takes() {
-    let one = |budget, drop| {
-        let mut requests = reclaim_requests(3, drop, budget);
-        assert_eq!(requests.len(), 1, "{requests:?}");
-        requests.remove(0)
-    };
-    let short = one(Duration::from_millis(500), false);
-    assert_eq!((short.step_budget_ms, short.steps.len()), (500, 1));
-    checked(short);
-    let dropping = one(Duration::from_secs(30), true);
-    assert_eq!(dropping.step_budget_ms, 30_000);
-    assert_eq!(dropping.steps, [ReclaimStep::Sync, ReclaimStep::DropCaches]);
-    checked(dropping);
-    let none = one(Duration::ZERO, false);
-    assert_eq!(none.step_budget_ms, 1);
-    checked(none);
-
-    // A hold past a step's ceiling is syncs of at most 60 s, over requests of at most 8 steps,
-    // and never more than a 600 s hold's syncs.
-    let long = reclaim_requests(3, true, Duration::from_secs(600));
-    assert_eq!(long.len(), 2);
-    assert_eq!((long[0].steps.len(), long[1].steps.len()), (8, 3));
-    assert_eq!(long[1].steps.last(), Some(&ReclaimStep::DropCaches));
-    assert!(long.iter().all(|request| request.step_budget_ms == 60_000));
-    for request in long {
-        checked(request);
+    for (budget, step_budget_ms) in [
+        (Duration::ZERO, 1),
+        (Duration::from_millis(500), 500),
+        (Duration::from_secs(600), 60_000),
+    ] {
+        for (drop, steps) in [
+            (false, vec![ReclaimStep::Sync]),
+            (true, vec![ReclaimStep::Sync, ReclaimStep::DropCaches]),
+        ] {
+            let request = reclaim_request(3, drop, budget);
+            assert_eq!(
+                (request.step_budget_ms, &request.steps),
+                (step_budget_ms, &steps)
+            );
+            checked(request);
+        }
     }
-    let odd = reclaim_requests(3, false, Duration::from_secs(90));
-    assert_eq!((odd[0].steps.len(), odd[0].step_budget_ms), (2, 45_000));
-    let past = reclaim_requests(3, false, Duration::from_secs(3_600));
-    let syncs: usize = past.iter().map(|request| request.steps.len()).sum();
-    assert_eq!(syncs, 10);
 }
 
 #[test]

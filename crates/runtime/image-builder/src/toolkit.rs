@@ -24,7 +24,10 @@ use tar::{EntryType, Header};
 
 use crate::apply::{LayerCompression, apply_layer};
 use crate::content::ContentStore;
-use crate::erofs::{BLOCK_BITS, BLOCK_SIZE, ErofsImage, ErofsOptions, FileSource, write_image};
+use crate::erofs::{
+    BLOCK_BITS, BLOCK_SIZE, ErofsImage, ErofsOptions, FileSource, INCOMPAT_ZERO_PADDING,
+    write_image,
+};
 use crate::error::{IoSnafu, LimitSnafu, Result, TarSnafu, refuse};
 use crate::pax::{Attributes, PaxReader};
 use crate::recipe::LABEL_NOINLINE;
@@ -110,8 +113,44 @@ impl<R: Read> Read for Bounded<R> {
 /// What a filtered entry is, as the filter remembers its path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Seen {
+    /// A directory that an entry names.
     Directory,
+    /// A directory that the filter made for an entry below it. A later entry may name it.
+    Made,
     Other,
+}
+
+/// The longest path, in bytes, and the most of a name that an error shows.
+const PATH_BYTES: usize = 4_095;
+const SHOWN_BYTES: usize = 256;
+
+/// A name as an error shows it: a tenant writes it, and it may be of any length.
+fn shown(name: &[u8]) -> String {
+    let name = String::from_utf8_lossy(name);
+    let short = agentrun_error::bounded(&name, SHOWN_BYTES);
+    if short.len() < name.len() {
+        format!("`{short}`...")
+    } else {
+        format!("`{short}`")
+    }
+}
+
+/// Refuses a name that no guest could open: the image would hold it under another one.
+fn check_text(name: &[u8]) -> Result<()> {
+    let is_long = |part: &[u8]| part.len() > crate::tree::MAX_NAME_BYTES;
+    if name.len() > PATH_BYTES || name.split(|&byte| byte == b'/').any(is_long) {
+        return refuse(
+            "a toolkit entry",
+            format!("{}, a name too long", shown(name)),
+        );
+    }
+    if std::str::from_utf8(name).is_err() {
+        return refuse(
+            "a toolkit entry",
+            format!("{}, a name that is not UTF-8", shown(name)),
+        );
+    }
+    Ok(())
 }
 
 /// Filters a toolkit source's tar stream from `source` into `sink`, under `bounds`, with every
@@ -155,6 +194,7 @@ pub fn filter_toolkit(
             .fail();
         }
         let raw = entry.path_bytes().into_owned();
+        check_text(&raw)?;
         if raw.first() == Some(&b'/') {
             return refuse("a toolkit entry", "an absolute path");
         }
@@ -162,9 +202,10 @@ pub fn filter_toolkit(
             return refuse("a toolkit entry", "a `..` component");
         }
         let components = split_path(&raw)?;
+        // Of a parent too: the entry this filter would make for it reads as a whiteout.
         if components
-            .last()
-            .is_some_and(|name| name.starts_with(crate::apply::WHITEOUT_PREFIX))
+            .iter()
+            .any(|name| name.starts_with(crate::apply::WHITEOUT_PREFIX))
         {
             return refuse("a toolkit entry", "a whiteout's name");
         }
@@ -173,27 +214,23 @@ pub fn filter_toolkit(
             continue;
         }
         let path = join_path(&components);
-        if seen.contains_key(&path) {
+        let named = seen.get(&path).copied();
+        // An archive may name a directory after what is in it.
+        if named.is_some() && !(named == Some(Seen::Made) && kind == EntryType::Directory) {
             return refuse(
                 "a toolkit entry",
-                format!(
-                    "`{}`, which two entries name",
-                    String::from_utf8_lossy(&path)
-                ),
+                format!("{}, which two entries name", shown(&path)),
             );
         }
         // Each parent: a directory written before, or one this filter makes.
         for depth in 1..components.len() {
             let parent = join_path(&components[..depth]);
             match seen.get(&parent) {
-                Some(Seen::Directory) => {}
+                Some(Seen::Directory | Seen::Made) => {}
                 Some(Seen::Other) => {
                     return refuse(
                         "a toolkit entry",
-                        format!(
-                            "`{}`, below a name that is no directory",
-                            String::from_utf8_lossy(&path)
-                        ),
+                        format!("{}, below a name that is no directory", shown(&path)),
                     );
                 }
                 None => {
@@ -206,7 +243,7 @@ pub fn filter_toolkit(
                     header.set_size(0);
                     out.append_data(&mut header, directory_name(&parent), std::io::empty())
                         .context(TarSnafu)?;
-                    seen.insert(parent, Seen::Directory);
+                    seen.insert(parent, Seen::Made);
                     stats.parents_made += 1;
                 }
             }
@@ -234,12 +271,16 @@ pub fn filter_toolkit(
                 written.set_size(0);
                 out.append_data(&mut written, directory_name(&path), std::io::empty())
                     .context(TarSnafu)?;
+                if named == Some(Seen::Made) {
+                    stats.parents_made -= 1;
+                }
                 seen.insert(path, Seen::Directory);
             }
             EntryType::Symlink => {
                 let Some(target) = entry.link_name_bytes().map(|t| t.into_owned()) else {
                     return refuse("a symbolic link", "no target");
                 };
+                check_text(&target)?;
                 written.set_entry_type(EntryType::Symlink);
                 written.set_size(0);
                 out.append_link(&mut written, bytes_path(&path), bytes_path(&target))
@@ -254,10 +295,7 @@ pub fn filter_toolkit(
                 if seen.get(&target) != Some(&Seen::Other) {
                     return refuse(
                         "a hard link",
-                        format!(
-                            "to `{}`, a name not written before it",
-                            String::from_utf8_lossy(&target)
-                        ),
+                        format!("to {}, a name not written before it", shown(&target)),
                     );
                 }
                 written.set_entry_type(EntryType::Link);
@@ -269,13 +307,7 @@ pub fn filter_toolkit(
             EntryType::Char | EntryType::Block => {
                 return refuse("a toolkit entry", "a device node");
             }
-            EntryType::Fifo => {
-                written.set_entry_type(EntryType::Fifo);
-                written.set_size(0);
-                out.append_data(&mut written, bytes_path(&path), std::io::empty())
-                    .context(TarSnafu)?;
-                seen.insert(path, Seen::Other);
-            }
+            EntryType::Fifo => return refuse("a toolkit entry", "a FIFO"),
             other => {
                 return refuse(
                     "a toolkit entry",
@@ -283,6 +315,9 @@ pub fn filter_toolkit(
                 );
             }
         }
+    }
+    if !archive.into_inner().met_its_end() {
+        return refuse("a toolkit's source", "cut: the archive has no end");
     }
     out.finish().context(TarSnafu)?;
     Ok(stats)
@@ -409,6 +444,10 @@ fn check_profile(path: &Path, uuid: &[u8; 16]) -> Result<()> {
     }
     if sb.extra_devices != 0 {
         wrong.push("extra devices");
+    }
+    // The export server reads a plain layout alone.
+    if sb.feature_incompat & !INCOMPAT_ZERO_PADDING != 0 || sb.dirblkbits != 0 {
+        wrong.push("layout");
     }
     if &sb.uuid != uuid {
         wrong.push("UUID");

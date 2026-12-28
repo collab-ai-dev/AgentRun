@@ -12,7 +12,10 @@ fn start() -> StartSession {
             prefix: "team/".into(),
         },
         read_only: false,
+        exclusive: true,
         cache_max_bytes: Some(1 << 20),
+        file_mode: Some(0o777),
+        keep_attributes: Some(false),
         credential: Some(Secret::new(
             "access_key_id=AKIDEXAMPLE\nsecret_access_key=wJalrXUtnFEMI\n",
         )),
@@ -74,11 +77,16 @@ fn states_and_answers_read_back() {
         Response::Started {
             port: 30_000,
             adopted: true,
+            set_aside: false,
         },
         Response::Status(SessionState::Running { port: 1 }),
         Response::Status(SessionState::Stopped { pending: 2 }),
+        Response::Status(SessionState::Changing),
         Response::Status(SessionState::Absent),
-        Response::Stopped { uploaded: 3 },
+        Response::Stopped {
+            uploaded: 3,
+            conflicts: 1,
+        },
         Response::Owes { changes: 4 },
         Response::Error {
             message: "no".into(),

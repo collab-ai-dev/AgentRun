@@ -219,7 +219,7 @@ impl GuestAgent for ScriptedAgent {
         _target: &GuestTarget,
         _drop_page_cache: bool,
         _step_budget: Duration,
-    ) -> Result<(), GuestError> {
+    ) -> Result<Vec<agentrun_guest_wire::operations::ReclaimStepOutcome>, GuestError> {
         Err(silent())
     }
 

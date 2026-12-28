@@ -750,25 +750,30 @@ PY
 
 measured "${dir}/footprint" "envd's footprint" sdk "${drill_run}" "${dir}/sdk-measure.py" footprint "${samples}"
 
-# An inline policy's cost: the bench's population under no network, and the same create through
-# the facade with and without a document that denies all but one host.
-if waited "${dir}/inline-bench" "${CELL_BENCH_BIN}" --endpoint "${api}" --token-file "${CELL_TENANT_TOKEN_FILE}" \
-    --level template --template "${CELL_TENANT_ID}/e2b" --vcpus "${CELL_BENCH_VCPUS}" \
-    --mem-mib "${CELL_BENCH_MEM_MIB}" --warmup 1 --samples "${samples}" --paired-network false \
-    --output "${dir}/inline-bench-none.json"; then
-  python3 -I - "${dir}/inline-bench-none.json" <<'PY' > "${dir}/inline-bench.notes"
+# An inline policy's cost: the bench's population under no network and under a document that denies
+# all but one host, and the same create through the facade.
+inline_bench() { # <label> <what> [flags...]
+  local label="$1" what="$2" out="${dir}/inline-bench-$1.json"
+  shift 2
+  if ! waited "${dir}/inline-bench-${label}" "${CELL_BENCH_BIN}" --endpoint "${api}" \
+      --token-file "${CELL_TENANT_TOKEN_FILE}" --level template --template "${CELL_TENANT_ID}/e2b" \
+      --vcpus "${CELL_BENCH_VCPUS}" --mem-mib "${CELL_BENCH_MEM_MIB}" --warmup 1 --samples "${samples}" \
+      --output "${out}" "$@"; then
+    acc_fail "agentrun-bench's population under ${what} failed: $(tail -3 "${dir}/inline-bench-${label}.err" | tr '\n' ' ')"
+    return
+  fi
+  python3 -I - "${out}" "${what}" <<'PY' > "${dir}/inline-bench-${label}.notes"
 import json, sys
 population = json.load(open(sys.argv[1])).get("populations", {}).get("create") or {}
-print(f"INLINE agentrun-bench, no network: p50 {population.get('p50_us', '-')} us, "
+print(f"INLINE agentrun-bench, {sys.argv[2]}: p50 {population.get('p50_us', '-')} us, "
       f"p90 {population.get('p90_us', '-')} us, max {population.get('max_us', '-')} us "
       f"over {population.get('count', 0)}")
 PY
-  notes "${dir}/inline-bench.notes"
-else
-  acc_fail "agentrun-bench's population under no network failed: $(tail -3 "${dir}/inline-bench.err" | tr '\n' ' ')"
-fi
-acc_unported "an inline policy's cost through agentrun-bench" \
-  "agentrun-bench --paired-network names the node's native network with no restriction and sends no inline policy document, so no deny-all-but-one-host population pairs with the one under no network"
+  notes "${dir}/inline-bench-${label}.notes"
+}
+inline_bench none "no network" --paired-network false
+inline_bench one-host "a policy of one allowed host" \
+  --inline-policy '{"allow":{"mode":"rules","rules":[{"transport":"tcp","domains":["example.com"]}]},"deny":[]}'
 measured "${dir}/inline" "an inline policy's cost through the facade" \
   sdk "${drill_run}" "${dir}/sdk-measure.py" inline "${samples}"
 

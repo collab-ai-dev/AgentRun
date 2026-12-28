@@ -103,14 +103,102 @@ fn check_cache_bounds(request: &public::CreateSandboxRequest) -> Result<()> {
             )));
         }
     }
-    if let Some(budget) = request.live_fs.as_ref().and_then(|l| l.hold_budget_ms)
-        && !(1..=HOLD_BUDGET_MAX_MS).contains(&budget)
+    if let Some(live_fs) = &request.live_fs
+        && let Some(budget) = live_fs.hold_budget_ms
     {
-        return Err(invalid(format!(
-            "live_fs.hold_budget_ms is 1 to {HOLD_BUDGET_MAX_MS}"
-        )));
+        if !(1..=HOLD_BUDGET_MAX_MS).contains(&budget) {
+            return Err(invalid(format!(
+                "live_fs.hold_budget_ms is 1 to {HOLD_BUDGET_MAX_MS}"
+            )));
+        }
+        if live_fs.capture != public::LiveFsCapture::RemountOnResume {
+            return Err(invalid(
+                "live_fs.hold_budget_ms needs capture: remount_on_resume".to_owned(),
+            ));
+        }
     }
     Ok(())
+}
+
+/// Whether a cell serves the source of mount `i`, and it names what its kind needs.
+fn check_source(i: usize, mount: &public::MountDeclaration) -> Result<()> {
+    let source = &mount.source;
+    let missing = match source.kind {
+        // A path of a host is its operator's to give, and a cell's nodes are no tenant's.
+        public::MountSourceKind::HostDirectory | public::MountSourceKind::ExternalSocket => {
+            return Err(invalid(format!(
+                "mounts[{i}].source.kind: a cell mounts no path of a host"
+            )));
+        }
+        public::MountSourceKind::Provider => {
+            if mount.cache == Some(true) && source.access == Some(public::MountAccess::SharedWrite)
+            {
+                return Err(invalid(format!(
+                    "mounts[{i}].cache: a shared_write mount is never cached"
+                )));
+            }
+            if let Some(subpath) = &source.subpath {
+                agentrun_domain::check_subpath(subpath)
+                    .map_err(|error| invalid(format!("mounts[{i}].source.subpath: {error}")))?;
+            }
+            [
+                ("provider", source.provider.is_none()),
+                ("volume", source.volume.is_none()),
+                ("access", source.access.is_none()),
+            ]
+            .into_iter()
+            .find(|(_, missing)| *missing)
+        }
+        public::MountSourceKind::Ephemeral => {
+            source.size_bytes.is_none().then_some(("size_bytes", true))
+        }
+        public::MountSourceKind::InBand => None,
+    };
+    match missing {
+        Some((field, _)) => Err(invalid(format!(
+            "mounts[{i}].source.{field}: a mount of this kind names it"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Refuses a create whose lifecycle asks a capture that its live mounts' policy never allows, as
+/// its node would once it was placed: a pause at its expiry or once it is idle, and the replica
+/// rounds the tenant's policy names.
+fn check_captures(
+    request: &public::CreateSandboxRequest,
+    replica_period_secs: Option<u64>,
+) -> Result<()> {
+    let Some(live_fs) = &request.live_fs else {
+        return Ok(());
+    };
+    let lifecycle = request.lifecycle.as_ref();
+    let expires = lifecycle.and_then(|l| l.on_expiry) == Some(public::ExpiryAction::Pause);
+    let idles = lifecycle
+        .and_then(|l| l.idle_timeout_secs)
+        .is_some_and(|secs| secs > 0);
+    let asked = match live_fs.capture {
+        // The guest keeps its mounts through a pause; no replica round has it let them go.
+        public::LiveFsCapture::RemountOnResume => None,
+        _ if expires => Some("lifecycle.on_expiry: pause"),
+        _ if idles => Some("lifecycle.idle_timeout_secs"),
+        _ => None,
+    };
+    let asked = asked.or(replica_period_secs.map(|_| "the replication of the tenant's sandboxes"));
+    let Some(asked) = asked else {
+        return Ok(());
+    };
+    let reason = match live_fs.capture {
+        public::LiveFsCapture::NoCapture => "live_fs_no_capture",
+        _ => "live_fs_unattended",
+    };
+    Err(ApiError::refused(
+        PublicCode::NotCapturable,
+        format!(
+            "{reason}: live_fs.capture {} forbids {asked}",
+            live_fs.capture
+        ),
+    ))
 }
 
 /// Binds a create's live mounts to its start, and asks placement for a node with room for each
@@ -139,11 +227,7 @@ fn bind_mounts(start: &mut Start, request: &public::CreateSandboxRequest) -> Res
         if mount.guest_path.is_none() {
             return Err(invalid(format!("mounts[{i}].guest_path: required")));
         }
-        if mount.source.kind == public::MountSourceKind::Provider && mount.source.access.is_none() {
-            return Err(invalid(format!(
-                "mounts[{i}].source.access: a provider's mount names its access"
-            )));
-        }
+        check_source(i, mount)?;
     }
     check_cache_bounds(request)?;
     let mounts: Option<Vec<internal::NodeMountDeclaration>> = request
@@ -847,6 +931,7 @@ impl CreateBoundary {
     ) -> Result<Created> {
         let policy = &caller.policy;
         check_request(&request)?;
+        check_captures(&request, policy.replica_period_secs)?;
         let arrival_ms = self.clock.unix_ms();
         let asked = request.timeout_secs.map(Duration::from_secs);
         let ceiling = Duration::from_secs(self.settings.wait_ceiling_secs);
@@ -1557,7 +1642,6 @@ impl CreateBoundary {
                         live_fs: None,
                         toolkit_mounts: None,
                         export_path: None,
-                        mount_placeholders: None,
                         warm: None,
                         vcpus_max,
                         mem_resize,
@@ -1659,7 +1743,6 @@ impl CreateBoundary {
                 live_fs: None,
                 toolkit_mounts: None,
                 export_path: None,
-                mount_placeholders: None,
                 warm: None,
                 vcpus_max: None,
                 mem_resize: None,

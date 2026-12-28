@@ -66,6 +66,15 @@ fn end_record(bytes: &[u8]) -> Result<usize, String> {
         .ok_or_else(|| "the source is no zip archive: no end record".to_owned())
 }
 
+/// The longest name of an entry, and the most of a name that an error shows.
+const NAME_BYTES: usize = 4_095;
+const SHOWN_BYTES: usize = 256;
+
+/// The start of an entry's name, as an error shows it.
+fn shown(name: &str) -> &str {
+    agentrun_error::bounded(name, SHOWN_BYTES)
+}
+
 fn entries(bytes: &[u8]) -> Result<Vec<Entry>, String> {
     let end = end_record(bytes)?;
     let count = u16_at(bytes, end + 10)?;
@@ -88,6 +97,9 @@ fn entries(bytes: &[u8]) -> Result<Vec<Entry>, String> {
         let name = std::str::from_utf8(name)
             .map_err(|_| "a zip entry's name is not UTF-8".to_owned())?
             .to_owned();
+        if name.len() > NAME_BYTES {
+            return Err(format!("zip entry {}: a name too long", shown(&name)));
+        }
         let compressed = u32_at(bytes, at + 20)?;
         let size = u32_at(bytes, at + 24)?;
         let local = u32_at(bytes, at + 42)?;
@@ -113,14 +125,17 @@ fn entries(bytes: &[u8]) -> Result<Vec<Entry>, String> {
 /// The bytes an entry holds, inflated and checked against its CRC.
 fn data(bytes: &[u8], entry: &Entry, left: usize) -> Result<Vec<u8>, String> {
     if entry.flags & 1 != 0 {
-        return Err(format!("zip entry {} is encrypted", entry.name));
+        return Err(format!("zip entry {} is encrypted", shown(&entry.name)));
     }
     if entry.size > left {
         return Err("the zip archive unpacks past its bound".to_owned());
     }
     let at = entry.local;
     if u32_at(bytes, at)? != LOCAL_SIGNATURE {
-        return Err(format!("zip entry {}'s local header is torn", entry.name));
+        return Err(format!(
+            "zip entry {}'s local header is torn",
+            shown(&entry.name)
+        ));
     }
     let start = at
         + LOCAL_BYTES
@@ -128,7 +143,7 @@ fn data(bytes: &[u8], entry: &Entry, left: usize) -> Result<Vec<u8>, String> {
         + usize::from(u16_at(bytes, at + 28)?);
     let stored = bytes
         .get(start..start.saturating_add(entry.compressed))
-        .ok_or_else(|| format!("zip entry {} runs past the archive", entry.name))?;
+        .ok_or_else(|| format!("zip entry {} runs past the archive", shown(&entry.name)))?;
     let out = match entry.method {
         0 => stored.to_vec(),
         8 => {
@@ -136,23 +151,28 @@ fn data(bytes: &[u8], entry: &Entry, left: usize) -> Result<Vec<u8>, String> {
             flate2::read::DeflateDecoder::new(stored)
                 .take(entry.size as u64 + 1)
                 .read_to_end(&mut out)
-                .map_err(|error| format!("zip entry {} does not inflate: {error}", entry.name))?;
+                .map_err(|error| {
+                    format!("zip entry {} does not inflate: {error}", shown(&entry.name))
+                })?;
             out
         }
         other => {
             return Err(format!(
                 "zip entry {} is stored by method {other}, which is not read",
-                entry.name
+                shown(&entry.name)
             ));
         }
     };
     if out.len() != entry.size {
-        return Err(format!("zip entry {} is not its stated size", entry.name));
+        return Err(format!(
+            "zip entry {} is not its stated size",
+            shown(&entry.name)
+        ));
     }
     let mut crc = flate2::Crc::new();
     crc.update(&out);
     if crc.sum() != entry.crc {
-        return Err(format!("zip entry {} fails its CRC", entry.name));
+        return Err(format!("zip entry {} fails its CRC", shown(&entry.name)));
     }
     Ok(out)
 }
@@ -173,7 +193,7 @@ pub fn tar_of_zip(bytes: &[u8], bound: u64) -> Result<Vec<u8>, String> {
         {
             return Err(format!(
                 "zip entry {:?} names no path in the image",
-                entry.name
+                shown(&entry.name)
             ));
         }
         let unix = (entry.host == UNIX_HOST).then_some(entry.external >> 16);

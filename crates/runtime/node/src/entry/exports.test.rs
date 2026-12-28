@@ -57,6 +57,23 @@ fn toolkit_start(node: &FakeNode) -> ToolkitStart {
     }
 }
 
+/// A running sandbox that mounts one toolkit, and the image of that toolkit.
+pub(crate) fn mounted_image(node: &FakeNode) -> (SandboxId, String) {
+    let mut start = toolkit_start(node);
+    start.mounts.truncate(1);
+    let image = start.mounts[0].digest.clone();
+    (create(node, start).unwrap(), image)
+}
+
+/// Dates the last use of each toolkit image the node holds two hours back.
+pub(crate) fn unused_for_long(node: &FakeNode) {
+    let at = std::time::SystemTime::now() - Duration::from_secs(7_200);
+    for image in std::fs::read_dir(node.engine().toolkits_dir()).unwrap() {
+        let image = std::fs::File::open(image.unwrap().path()).unwrap();
+        image.set_modified(at).unwrap();
+    }
+}
+
 fn create(node: &FakeNode, start: ToolkitStart) -> Result<SandboxId, EngineError> {
     let id = sandbox();
     let mut options = networked(DIGEST);
@@ -66,7 +83,7 @@ fn create(node: &FakeNode, start: ToolkitStart) -> Result<SandboxId, EngineError
         .map(|_| id)
 }
 
-fn export(node: &FakeNode, toolkit: &str, name: &str) -> ExportRequest {
+pub(crate) fn export(node: &FakeNode, toolkit: &str, name: &str) -> ExportRequest {
     let (digest, size_bytes) = publish(node, format!("the image of {toolkit}").as_bytes());
     ExportRequest {
         tenant: tenant(),
@@ -237,13 +254,18 @@ fn an_export_added_later_is_in_every_later_admission() {
 }
 
 /// A kernel that booted over a checkpoint's disks holds no mount: a resume from a pause of the
-/// disks alone has the guest mount its toolkits again, once its network is served. One from
-/// memory holds them, and is asked for none.
+/// disks alone has the guest mount its toolkits and every export it had again, once its network
+/// is served. One from memory holds them, and is asked for none.
 #[test]
 fn a_resume_that_boots_mounts_the_toolkits_again_and_one_from_memory_does_not() {
     for (filesystem_only, asked) in [(true, 2), (false, 0)] {
         let node = FakeNode::local();
         let id = create(&node, toolkit_start(&node)).unwrap();
+        for (toolkit, name) in [("tk-data", "data"), ("tk-more", "more")] {
+            node.engine()
+                .export(id, export(&node, toolkit, name))
+                .unwrap();
+        }
         let pause = crate::PauseRequest {
             mutation: crate::testing::mutation(),
             filesystem_only,
@@ -256,17 +278,21 @@ fn a_resume_that_boots_mounts_the_toolkits_again_and_one_from_memory_does_not() 
             let mut script = node.guest.script.lock();
             script.toolkits.clear();
             script.placeholders.clear();
+            script.exported.clear();
         }
         node.engine()
             .resume(id, crate::testing::mutation())
             .unwrap();
         let script = node.guest.script.lock();
         assert_eq!(script.toolkits.len(), asked, "{filesystem_only}");
-        assert_eq!(
-            script.placeholders.len(),
-            usize::from(filesystem_only),
-            "the export path's"
-        );
+        let looked_up: Vec<_> = script.exported.iter().map(|(_, _, n)| n.as_str()).collect();
+        let had: &[&str] = if filesystem_only {
+            &["data", "more"]
+        } else {
+            &[]
+        };
+        assert_eq!(looked_up, had);
+        assert!(script.placeholders.is_empty(), "the exports' tree is there");
     }
 }
 
@@ -586,7 +612,14 @@ fn a_start_s_exports_are_checked_against_their_indexes_and_path() {
 #[test]
 fn a_snapshot_keeps_its_toolkits_for_a_create_from_it_and_for_its_publication() {
     let node = FakeNode::new();
-    let start = toolkit_start(&node);
+    let mut start = toolkit_start(&node);
+    // The build of the first stored its image at a copy of the durable origin.
+    let copy = agentrun_identity::CopyId::new_v7();
+    let image = start.mounts[0].digest.clone();
+    start.mounts[0].copy = Some(copy.to_string());
+    let held = node.remote.objects.lock().get(&image).cloned().unwrap();
+    let key = format!("objects/{image}.{copy}");
+    node.remote.objects.lock().insert(key, held);
     let source = create(&node, start.clone()).unwrap();
     node.engine()
         .export(source, export(&node, "tk-data", "data"))
@@ -660,6 +693,29 @@ fn a_snapshot_keeps_its_toolkits_for_a_create_from_it_and_for_its_publication() 
     let carried: ToolkitStart = serde_json::from_str(&carried).unwrap();
     assert_eq!(carried.mounts, start.mounts);
     assert_eq!(carried.exports.len(), 1);
+
+    // What commits its root reaches the image too, beside what the publication sent: it outlives
+    // its toolkit. An image no origin holds has no copy to name.
+    let status = || node.engine().publication_status(artifact).unwrap().unwrap();
+    for _ in 0..4 {
+        if status().location.is_none() {
+            assert!(
+                status().toolkits.is_empty(),
+                "nothing is bound before the root"
+            );
+            node.engine().turn_publication(artifact).unwrap();
+        }
+    }
+    let status = status();
+    let bound: Vec<_> = status.toolkits.iter().collect();
+    assert_eq!(bound.len(), 1);
+    assert_eq!(
+        (bound[0].name.to_string(), bound[0].copy, bound[0].new),
+        (image, copy, false)
+    );
+    assert_eq!(status.bound_copies().count(), status.copies.len() + 1);
+    let encoded = status.content.as_ref().unwrap().objects;
+    assert_eq!(status.object_count(), Some(encoded + 1));
 }
 
 /// The text of the first `toolkits` member of a step, anywhere in it.
@@ -695,4 +751,114 @@ fn a_restore_of_a_published_checkpoint_takes_the_toolkits_its_root_carries() {
     let record =
         crate::entry::create::load_checkpoint(&node.engine().core, &remote.artifact_id).unwrap();
     assert_eq!(record.toolkits, Some(start));
+}
+
+fn pause() -> crate::PauseRequest {
+    crate::PauseRequest {
+        mutation: crate::testing::mutation(),
+        filesystem_only: false,
+        drop_page_cache: false,
+        hook_timeout_ms: None,
+        archived: false,
+    }
+}
+
+/// Removes the image `digest` from the node, and from its origin too where `everywhere`.
+fn lose(node: &FakeNode, digest: &str, everywhere: bool) {
+    let path = crate::toolkits::toolkit_path(&node.engine().toolkits_dir(), digest).unwrap();
+    std::fs::remove_file(path).unwrap();
+    if everywhere {
+        node.remote.objects.lock().remove(digest);
+    }
+}
+
+/// A resume holds what its guest reads before it runs: an image the node lost comes back from the
+/// origin, and without it the sandbox stays paused.
+#[test]
+fn a_resume_brings_back_an_image_the_node_lost_or_leaves_the_sandbox_paused() {
+    use agentrun_node_store::NodeState;
+    let node = FakeNode::local();
+    let (id, image) = mounted_image(&node);
+    node.engine().pause(id, pause()).unwrap();
+    lose(&node, &image, false);
+    let resumed = node.engine().resume(id, crate::testing::mutation());
+    assert_eq!(resumed.unwrap().state(), NodeState::Running);
+    let held = node.engine().held_toolkits();
+    assert!(held.iter().any(|held| held.digest == image));
+
+    node.engine().pause(id, pause()).unwrap();
+    lose(&node, &image, true);
+    let error = node
+        .engine()
+        .resume(id, crate::testing::mutation())
+        .unwrap_err();
+    assert_eq!(
+        status(&error),
+        StatusCode::Internal(InternalCode::ArtifactUnavailable),
+        "{error}"
+    );
+    let row = node.engine().core.row(&id).unwrap();
+    assert_eq!(row.state, NodeState::Paused);
+}
+
+/// The rounds of a running move hold the sandbox's lock for as long as they take: an export is
+/// told to ask again before it waits for them, and the node the sandbox moves to takes it.
+#[test]
+fn an_export_of_a_sandbox_on_the_move_is_asked_again_at_once() {
+    let node = FakeNode::new();
+    let id = create(&node, toolkit_start(&node)).unwrap();
+    let core = &node.engine().core;
+    let leaving = core.mobility.leave(id);
+    let _lock = core.lock(id, crate::engine::Access::Mutate).unwrap();
+    let asked = std::time::Instant::now();
+    let error = node
+        .engine()
+        .export(id, export(&node, "tk-data", "data"))
+        .unwrap_err();
+    assert!(asked.elapsed() < Duration::from_secs(2));
+    assert_eq!(
+        status(&error),
+        StatusCode::Internal(InternalCode::ArchiveSettling)
+    );
+    assert!(error.is_retryable());
+    // One that waits for another operation gives up at its budget.
+    drop(leaving);
+    let mut patient = export(&node, "tk-data", "data");
+    patient.budget = Duration::from_millis(50);
+    let error = node.engine().export(id, patient).unwrap_err();
+    assert_eq!(
+        status(&error),
+        StatusCode::Internal(InternalCode::NetworkUnavailable)
+    );
+    assert!(error.is_retryable());
+}
+
+/// The image of an export is fetched before the sandbox is locked, so a kill does not wait for a
+/// slow origin; the export then finds no sandbox.
+#[test]
+fn a_kill_does_not_wait_for_the_fetch_of_an_export() {
+    let node = FakeNode::new();
+    let id = create(&node, toolkit_start(&node)).unwrap();
+    *node.remote.delay.lock() = Duration::from_millis(1_500);
+    let request = export(&node, "tk-data", "data");
+    let engine = node.engine().clone();
+    let before = node
+        .remote
+        .fetches
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let exporting = std::thread::spawn(move || engine.export(id, request));
+    while node
+        .remote
+        .fetches
+        .load(std::sync::atomic::Ordering::SeqCst)
+        == before
+    {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let asked = std::time::Instant::now();
+    node.engine().kill(id, crate::testing::mutation()).unwrap();
+    assert!(asked.elapsed() < Duration::from_millis(1_000));
+    let error = exporting.join().unwrap().unwrap_err();
+    assert!(matches!(error, EngineError::NotFound { .. }), "{error}");
+    assert!(node.network.exports_added.lock().is_empty());
 }

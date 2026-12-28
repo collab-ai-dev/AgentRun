@@ -129,6 +129,8 @@ pub enum Holder {
     Checkpoint,
     /// A decoded image.
     Image,
+    /// A sandbox or a checkpoint whose guest mounts a toolkit, or a start that is about to.
+    Toolkit,
     /// An import in custody.
     Custody,
     /// An import's kept entry.
@@ -324,6 +326,26 @@ pub enum HandoffPhase {
     Commit,
 }
 
+/// Why the origin cannot give a toolkit image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "cause")]
+pub enum ImageLoss {
+    /// It holds no object under the image's copy.
+    Missing,
+    /// Its bytes are not the image's.
+    Damaged,
+}
+
+/// How a fetch of a toolkit image ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "outcome")]
+pub enum ImageFetch {
+    /// The node holds it.
+    Held,
+    /// It has not: the origin, the disk or the budget failed.
+    Failed,
+}
+
 /// 12 edges from 1 ms to 60 s.
 pub const HANDOFF_PHASE_EDGES: [f64; 12] = [
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0, 20.0, 60.0,
@@ -451,6 +473,9 @@ pub struct EngineMetrics {
     pub agent_checks_total: Counter<CheckOutcome, { CheckOutcome::CARDINALITY }>,
     /// Running guests whose agent is reported unresponsive.
     pub agents_unresponsive: Gauge,
+    /// Running sandboxes whose guest lacks a live mount, a scratch disk or its exports: the node
+    /// tries again.
+    pub runs_without_mounts: Gauge,
     /// The parts of the time the SDK daemons take, by what they are brought up for.
     #[metric(buckets = ENVD_PHASE_EDGES)]
     pub envd_phase_seconds: Histogram<12, EnvdTimed, { EnvdTimed::CARDINALITY }>,
@@ -466,6 +491,9 @@ pub struct EngineMetrics {
     pub envd_routes_closed: Gauge,
     /// How long the longest of them has been closed, as this process saw it.
     pub envd_route_closed_oldest_seconds: Gauge,
+    /// Steps of a guest before its capture (its sync, the drop of its page cache) that did not end
+    /// in time, or had no answer.
+    pub capture_steps_unfinished_total: Counter,
     /// Own pauses that failed and wait for a retry.
     pub own_pause_failures_total: Counter,
     /// Own pauses waiting for their retry.
@@ -519,6 +547,14 @@ pub struct EngineMetrics {
     /// Reads that named a copy a delivered condemnation took, in `observe` and `enforce`: the
     /// node had not claimed it.
     pub condemned_object_touches_total: Counter,
+    /// Toolkit images a start needed that the origin cannot give any more.
+    pub toolkit_images_lost_total: Counter<ImageLoss, { ImageLoss::CARDINALITY }>,
+    /// The fetches of toolkit images the node lacked, from the first byte asked to the image
+    /// checked and kept, by how they ended.
+    #[metric(buckets = HANDOFF_PHASE_EDGES)]
+    pub toolkit_fetch_seconds: Histogram<12, ImageFetch, { ImageFetch::CARDINALITY }>,
+    /// The bytes of the images those fetches brought.
+    pub toolkit_fetched_bytes_total: Counter,
     /// The bytes captures' trims had their guests discard.
     pub capture_trim_bytes_total: Counter,
     /// Captures' trims the guest did not run to their end (out of budget, unsupported, failed).
@@ -701,12 +737,22 @@ pub enum PhaseLabel {
     CreateLiveMounts,
     /// The servers of a run's live mounts, acquired: at a start, a take, or after a capture.
     LiveMountAcquire,
-    /// A guest's mount of its live mounts.
+    /// A guest's mount of its live mounts, those of servers that were replaced among them.
     LiveMountGuest,
+    /// The part of it that the guest's kernel took for the mounts themselves.
+    LiveMountSyscall,
+    /// A guest's unmount of its live mounts before a capture that keeps none.
+    LiveMountUnmount,
+    /// The end of a run's mount servers: each sends its store what it is owed.
+    LiveMountRelease,
     /// A guest's mount of its toolkits.
     ToolkitMountGuest,
+    /// The part of it that the guest's kernel took for the mounts themselves.
+    ToolkitMountSyscall,
     /// A guest's unmounts of its scratch disks before a capture that drops them.
     ScratchUnmount,
+    /// A guest's stop of its workload and the write-back of the live mounts a capture keeps.
+    WorkloadHold,
     /// A guest's mounts of its scratch disks again, after such a capture or a restore.
     ScratchMount,
     /// The start's environment delivered with its memory guard, within the guest's setup.

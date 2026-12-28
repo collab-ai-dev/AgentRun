@@ -3,9 +3,11 @@ id: 108
 title: "A placement-channel take drops the request's options: TakeWarm binds no network, environment, mounts, toolkits or memory guard"
 type: bug
 labels: [type/bug, area/control-plane, area/publication, area/node, priority/p3]
-status: open
+status: closed
 opened: 2026-12-11
 milestone: M8
+closed: 2026-12-28
+resolution: "fixed: the channel carries the take that the HTTP route takes, whole, and both run the same code"
 ---
 
 ## Summary
@@ -43,8 +45,8 @@ Inferred from code reading; marked as a hypothesis until a run confirms it. Not 
 
 ## Acceptance criteria
 
-- [ ] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
-- [ ] Workspace tests and `python3 scripts/verify.py` stay green.
+- [x] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
+- [x] Workspace tests and `python3 scripts/verify.py` stay green.
 
 ## References
 

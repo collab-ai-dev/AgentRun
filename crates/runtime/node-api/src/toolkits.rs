@@ -19,6 +19,9 @@ pub const KEPT: Duration = Duration::from_secs(3_600);
 /// The builds that run at once; a build past them is refused, retryable.
 pub const AT_ONCE: usize = 2;
 
+/// The longest error of a build that the node keeps, in bytes.
+const ERROR_BYTES: usize = 4_096;
+
 /// A built and stored image.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuiltToolkit {
@@ -125,6 +128,11 @@ impl ToolkitBuilds {
         let spawned = std::thread::Builder::new()
             .name("toolkit-build".to_owned())
             .spawn(move || {
+                let mut end = EndOf {
+                    builds: Some(builds),
+                    operation,
+                };
+                let Some(builds) = &end.builds else { return };
                 let built = builds.builder.build(&request, deadline);
                 let built = match built {
                     Ok(_) if Instant::now() > deadline => {
@@ -132,7 +140,9 @@ impl ToolkitBuilds {
                     }
                     other => other,
                 };
-                builds.end(operation, built);
+                if let Some(builds) = end.builds.take() {
+                    builds.end(operation, built);
+                }
             });
         if let Err(error) = spawned {
             self.end(operation, Err(format!("the build did not start: {error}")));
@@ -154,9 +164,7 @@ impl ToolkitBuilds {
             Err(error) => {
                 tracing::warn!(%operation, %error, "a toolkit build failed");
                 status.state = internal::NodeToolkitBuildState::Failed;
-                let mut error = error;
-                error.truncate(4_096);
-                status.error = Some(error);
+                status.error = Some(agentrun_error::bounded(&error, ERROR_BYTES).to_owned());
             }
         }
         self.builds.lock().insert(
@@ -175,6 +183,21 @@ impl ToolkitBuilds {
             .get(&operation)
             .filter(|build| build.ended.is_none_or(|ended| ended.elapsed() < KEPT))
             .map(|build| build.status.clone())
+    }
+}
+
+/// The end that a build's thread owes: where it panics, the build has failed, and its place is
+/// free again.
+struct EndOf {
+    builds: Option<Arc<ToolkitBuilds>>,
+    operation: Uuid,
+}
+
+impl Drop for EndOf {
+    fn drop(&mut self) {
+        if let Some(builds) = self.builds.take() {
+            builds.end(self.operation, Err("the build's thread stopped".to_owned()));
+        }
     }
 }
 

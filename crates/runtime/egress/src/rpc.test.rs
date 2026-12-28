@@ -54,6 +54,13 @@ fn records_are_reassembled_from_fragments_and_bounded() {
     assert_eq!(reader.next_record().unwrap(), None);
     reader.push(&bytes[5..]);
     assert_eq!(reader.next_record().unwrap(), Some(record));
+    // Fragments of nothing hold up what follows them no longer than their bytes take.
+    let mut empty = RecordReader::default();
+    empty.push(&vec![0; 4 * 100_000]);
+    empty.push(&marked(&call(8, 100_003, 3, 0, &[]), 64));
+    let next = empty.next_record().unwrap();
+    assert_eq!(next, Some(call(8, 100_003, 3, 0, &[])));
+    assert_eq!(empty.next_record().unwrap(), None);
     let mut huge = RecordReader::default();
     huge.push(&((MAX_CALL_BYTES as u32 + 1) | 0x8000_0000).to_be_bytes());
     assert_eq!(huge.next_record(), Err(RecordRefusal::TooLarge));

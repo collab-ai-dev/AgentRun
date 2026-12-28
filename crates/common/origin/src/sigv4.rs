@@ -2,8 +2,7 @@
 //!
 //! A request is signed over its method, its canonical path (decoded, then encoded once: the
 //! S3 rule), its canonical query, the headers its caller names and the payload's hash. The
-//! origin signs `host`, `x-amz-date`, `x-amz-content-sha256` and `x-amz-security-token` where
-//! present; it never signs `Range`.
+//! origin signs `host` and every `x-amz-` header of the request; it never signs `Range`.
 
 use std::fmt::Write as _;
 use std::time::SystemTime;

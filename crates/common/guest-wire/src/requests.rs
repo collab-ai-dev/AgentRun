@@ -90,6 +90,8 @@ pub const OPERATIONS: [OperationRules; AgentRequest::OPERATIONS.len()] = [
     rules("reclaim_guest", Lifecycle, false, false),
     rules("quiesce_guest", Lifecycle, false, false),
     rules("thaw_guest", Recovery, false, false),
+    rules("hold_workload", Lifecycle, false, false),
+    rules("release_workload", Recovery, false, false),
     rules("set_online_vcpus", Lifecycle, false, false),
     rules("set_online_memory", Lifecycle, false, false),
     rules("set_environment", Ordinary, true, false),

@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 use agentrun_agent_link::{AgentLink, Connected, Error as LinkError, LinkConfig, VsockTarget};
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, ApplicationStatus, EnvironmentApplyMode, ExpiryHookAbort,
-    HookFailure, HookOutcome as WireOutcome, HookPoint as WirePoint, HookReason,
-    QuiesceGuestRequest, RestartApplicationRequest, RunHookRequest, SetEnvironmentRequest,
-    SetMemoryGuardRequest, SetOnlineMemoryRequest, SetOnlineVcpusRequest, ThawGuestRequest,
+    HoldWorkloadRequest, HookFailure, HookOutcome as WireOutcome, HookPoint as WirePoint,
+    HookReason, QuiesceGuestRequest, ReleaseWorkloadRequest, RestartApplicationRequest,
+    RunHookRequest, SetEnvironmentRequest, SetMemoryGuardRequest, SetOnlineMemoryRequest,
+    SetOnlineVcpusRequest, ThawGuestRequest,
 };
 use agentrun_guest_wire::{Hello, HelloAck, IdempotencyKey, ReclaimGuestRequest, ReclaimStep};
 use tokio::runtime::Handle;
@@ -32,43 +33,28 @@ const COMMAND_END_WAIT: Duration = Duration::from_secs(1);
 /// The longest step budget of a guest reclaim the agent wire takes.
 const STEP_BUDGET_MAX_MS: u32 = 60_000;
 
-/// The most steps of one guest reclaim the agent wire takes.
-const STEPS_MAX: usize = 8;
+/// The exchange of a workload's hold, beside the budget the guest has for the hold itself.
+const HOLD_EXCHANGE: Duration = Duration::from_secs(5);
 
-/// The most syncs of a hold before a capture: a hold of 600 s, the longest a sandbox may ask, in
-/// steps of the wire's longest.
-const HOLD_SYNCS_MAX: u64 = 10;
-
-/// The shed of a guest's memory before a capture: the hold's `sync`, then the drop of its clean
-/// page cache where asked. The hold takes up to `budget`; the wire bounds a step to 1 ms to 60 s
-/// and a request to 8 steps, so a longer hold is that many syncs, each of at most 60 s, over as
-/// many requests as they fill. A sync after the writeback ended answers at once, so the hold ends
-/// with the writeback. Every step of the requests takes the hold's step budget.
-fn reclaim_requests(
+/// The shed of a guest's memory before a capture: a `sync`, then the drop of its clean page cache
+/// where asked, each within `budget`; the wire bounds a step to 1 ms to 60 s.
+fn reclaim_request(
     generation: u64,
     drop_page_cache: bool,
     budget: Duration,
-) -> Vec<ReclaimGuestRequest> {
-    let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX).max(1);
-    let syncs = budget_ms
-        .div_ceil(u64::from(STEP_BUDGET_MAX_MS))
-        .clamp(1, HOLD_SYNCS_MAX);
-    let step_budget_ms = u32::try_from(budget_ms.div_ceil(syncs))
-        .unwrap_or(STEP_BUDGET_MAX_MS)
-        .clamp(1, STEP_BUDGET_MAX_MS);
-    let mut steps = vec![ReclaimStep::Sync; usize::try_from(syncs).unwrap_or(1)];
+) -> ReclaimGuestRequest {
+    let mut steps = vec![ReclaimStep::Sync];
     if drop_page_cache {
         steps.push(ReclaimStep::DropCaches);
     }
-    steps
-        .chunks(STEPS_MAX)
-        .map(|steps| ReclaimGuestRequest {
-            generation,
-            steps: steps.to_vec(),
-            step_budget_ms,
-            trim_round: None,
-        })
-        .collect()
+    ReclaimGuestRequest {
+        generation,
+        steps,
+        step_budget_ms: u32::try_from(budget.as_millis())
+            .unwrap_or(STEP_BUDGET_MAX_MS)
+            .clamp(1, STEP_BUDGET_MAX_MS),
+        trim_round: None,
+    }
 }
 
 /// The guest seam over the agent link.
@@ -219,6 +205,13 @@ fn classify(error: LinkError) -> GuestError {
     }
 }
 
+/// Records what a guest's agent says it took for `phase`.
+fn observe_micros(phase: PhaseLabel, spent: Option<u64>) {
+    if let Some(spent) = spent {
+        PHASES.observe(phase, Duration::from_micros(spent));
+    }
+}
+
 fn unexpected(response: &AgentResponse) -> GuestError {
     GuestError::Disqualified {
         reason: format!("the agent answered {}", response.operation()),
@@ -329,8 +322,9 @@ impl GuestAgent for LinkedGuest {
         let asked = Instant::now();
         let bound = deadline.saturating_duration_since(asked);
         match self.ask(target, &key, AgentRequest::MountNfs(request), bound)? {
-            AgentResponse::NfsMounted(_) => {
+            AgentResponse::NfsMounted(done) => {
                 PHASES.observe(PhaseLabel::LiveMountGuest, asked.elapsed());
+                observe_micros(PhaseLabel::LiveMountSyscall, done.mount_us);
                 Ok(())
             }
             other => Err(unexpected(&other)),
@@ -349,9 +343,14 @@ impl GuestAgent for LinkedGuest {
         };
         let request = nfs_request(target, first.generation.wire(), mounts, true)?;
         let key = mount_key(target, &format!("mount-nfs-replaced:{key}"));
-        let bound = deadline.saturating_duration_since(Instant::now());
+        let asked = Instant::now();
+        let bound = deadline.saturating_duration_since(asked);
         match self.ask(target, &key, AgentRequest::MountNfs(request), bound)? {
-            AgentResponse::NfsMounted(_) => Ok(()),
+            AgentResponse::NfsMounted(done) => {
+                PHASES.observe(PhaseLabel::LiveMountGuest, asked.elapsed());
+                observe_micros(PhaseLabel::LiveMountSyscall, done.mount_us);
+                Ok(())
+            }
             other => Err(unexpected(&other)),
         }
     }
@@ -394,8 +393,9 @@ impl GuestAgent for LinkedGuest {
         let asked = Instant::now();
         let bound = deadline.saturating_duration_since(asked);
         match self.ask(target, &key, AgentRequest::MountToolkits(request), bound)? {
-            AgentResponse::ToolkitsMounted(_) => {
+            AgentResponse::ToolkitsMounted(done) => {
                 PHASES.observe(PhaseLabel::ToolkitMountGuest, asked.elapsed());
+                observe_micros(PhaseLabel::ToolkitMountSyscall, done.mount_us);
                 Ok(())
             }
             other => Err(unexpected(&other)),
@@ -408,6 +408,7 @@ impl GuestAgent for LinkedGuest {
         port: u16,
         path: &str,
         name: &str,
+        key: &str,
         deadline: Instant,
     ) -> Result<(), GuestError> {
         use agentrun_guest_wire::operations::MountExportRequest;
@@ -417,7 +418,7 @@ impl GuestAgent for LinkedGuest {
             path: path.to_owned(),
             name: name.to_owned(),
         };
-        let key = mount_key(target, &format!("mount-export:{name}"));
+        let key = mount_key(target, &format!("mount-export:{name}:{key}"));
         let bound = deadline.saturating_duration_since(Instant::now());
         match self.ask(target, &key, AgentRequest::MountExport(request), bound)? {
             AgentResponse::ExportMounted(_) => Ok(()),
@@ -545,13 +546,17 @@ impl GuestAgent for LinkedGuest {
             return Ok(());
         }
         let key = mount_key(target, &format!("unmount-nfs:{key}"));
-        let bound = deadline.saturating_duration_since(Instant::now());
+        let asked = Instant::now();
+        let bound = deadline.saturating_duration_since(asked);
         let request = UnmountNfsRequest {
             generation,
             names: names.to_vec(),
         };
         match self.ask(target, &key, AgentRequest::UnmountNfs(request), bound)? {
-            AgentResponse::NfsUnmounted(_) => Ok(()),
+            AgentResponse::NfsUnmounted(_) => {
+                PHASES.observe(PhaseLabel::LiveMountUnmount, asked.elapsed());
+                Ok(())
+            }
             other => Err(unexpected(&other)),
         }
     }
@@ -710,23 +715,48 @@ impl GuestAgent for LinkedGuest {
         target: &GuestTarget,
         drop_page_cache: bool,
         step_budget: Duration,
+    ) -> Result<Vec<agentrun_guest_wire::operations::ReclaimStepOutcome>, GuestError> {
+        let request = reclaim_request(target.generation.0, drop_page_cache, step_budget);
+        // Every step within its budget, and one budget more for the exchange itself.
+        let steps = u32::try_from(request.steps.len()).unwrap_or(u32::MAX);
+        let bound = Duration::from_millis(u64::from(request.step_budget_ms))
+            .saturating_mul(steps.saturating_add(1));
+        let key = format!("{}:{}:reclaim", target.sandbox_id, target.generation.0);
+        self.reclaim(target, &key, &request, bound)
+    }
+
+    fn hold_workload(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        paths: &[String],
+        budget: Duration,
     ) -> Result<(), GuestError> {
-        let requests = reclaim_requests(target.generation.0, drop_page_cache, step_budget);
-        for (index, request) in requests.into_iter().enumerate() {
-            // Every step within its budget, and one budget more for the exchange itself.
-            let steps = u32::try_from(request.steps.len()).unwrap_or(u32::MAX);
-            let bound = Duration::from_millis(u64::from(request.step_budget_ms))
-                .saturating_mul(steps.saturating_add(1));
-            let key = match index {
-                0 => format!("{}:{}:reclaim", target.sandbox_id, target.generation.0),
-                _ => format!(
-                    "{}:{}:reclaim:{index}",
-                    target.sandbox_id, target.generation.0
-                ),
-            };
-            self.ask(target, &key, AgentRequest::ReclaimGuest(request), bound)?;
+        let request = AgentRequest::HoldWorkload(HoldWorkloadRequest {
+            generation: target.generation.0,
+            sync_paths: paths.to_vec(),
+            budget_ms: u32::try_from(budget.as_millis()).unwrap_or(u32::MAX).max(1),
+        });
+        let bound = budget.saturating_add(HOLD_EXCHANGE);
+        match self.ask(target, &format!("{key}:hold"), request, bound)? {
+            AgentResponse::WorkloadHeld(held) if held.synced == paths => Ok(()),
+            other => Err(unexpected(&other)),
         }
-        Ok(())
+    }
+
+    fn release_workload(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        bound: Duration,
+    ) -> Result<bool, GuestError> {
+        let request = AgentRequest::ReleaseWorkload(ReleaseWorkloadRequest {
+            generation: target.generation.0,
+        });
+        match self.ask(target, &format!("{key}:release"), request, bound)? {
+            AgentResponse::WorkloadReleased(answer) => Ok(answer.released),
+            other => Err(unexpected(&other)),
+        }
     }
 
     fn reclaim(

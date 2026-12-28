@@ -5683,10 +5683,6 @@ components:
           maxItems: 8
           items: {$ref: "#/components/schemas/NodeToolkitMount"}
         export_path: {type: string, minLength: 2, maxLength: 4096}
-        mount_placeholders:
-          type: array
-          maxItems: 16
-          items: {type: string, minLength: 2, maxLength: 4096}
         warm: {$ref: "#/components/schemas/NodeWarmSpec"}
         vcpus_max: {type: integer, format: int32, minimum: 1, maximum: 32}
         mem_resize: {$ref: "#/components/schemas/MemResize"}
@@ -6037,7 +6033,7 @@ components:
           format: int32
           minimum: 1
           maximum: 600000
-          description: "How long the guest's hold before each pause may take: the sync that writes back what the workload stored, through a shared mapping of a live mount's file among it, before the capture. Absent is the node's reclaim step budget. A pause does not wait for the hold past it."
+          description: "Only with capture remount_on_resume. How long a pause may take to stop the workload and write back what it stored in the live mounts, through a shared mapping of a file among it, before the capture. Absent is the node's budget; a node refuses a create that names more than it gives. A pause whose write-back does not end in time fails, and the sandbox runs on."
     NodeLiveFsCapture: {type: string, enum: [no_capture, detach_on_pause, remount_on_resume]}
     NodeLiveFsDelivery: {type: string, enum: [nfs]}
     NodeMaterializeOutcome: {type: string, enum: [ready, rejected, indeterminate]}
@@ -6470,7 +6466,7 @@ components:
         capabilities:
           type: array
           uniqueItems: true
-          description: "What the node states that it can do, by name: `backend.<vmm>`, `virt.<kind>`, `guest.<system>` and `guest.<system>.<architecture>` for the guests that it boots, `capture.disk` where it takes the disk of a guest that runs on apart from its memory, and each of NodeNetworkRequirement that its network reaches. A sender that needs one asks no node that does not state it."
+          description: "What the node states that it can do, by name: `backend.<vmm>`, `virt.<kind>`, `guest.<system>` and `guest.<system>.<architecture>` for the guests that it boots, `capture.disk` where it takes the disk of a guest that runs on apart from its memory, `build.toolkit` where it builds toolkit images, and each of NodeNetworkRequirement that its network reaches. A sender that needs one asks no node that does not state it."
           items: {type: string}
         allocatable: {$ref: "#/components/schemas/NodeResourceAmounts"}
         network: {$ref: "#/components/schemas/NetworkCapability"}
@@ -6518,7 +6514,7 @@ components:
         capabilities:
           type: array
           uniqueItems: true
-          description: "What the node states that it can do, by name: `backend.<vmm>`, `virt.<kind>`, `guest.<system>` and `guest.<system>.<architecture>` for the guests that it boots, `capture.disk` where it takes the disk of a guest that runs on apart from its memory, and each of NodeNetworkRequirement that its network reaches. A sender that needs one asks no node that does not state it."
+          description: "What the node states that it can do, by name: `backend.<vmm>`, `virt.<kind>`, `guest.<system>` and `guest.<system>.<architecture>` for the guests that it boots, `capture.disk` where it takes the disk of a guest that runs on apart from its memory, `build.toolkit` where it builds toolkit images, and each of NodeNetworkRequirement that its network reaches. A sender that needs one asks no node that does not state it."
           items: {type: string}
         allocatable: {$ref: "#/components/schemas/NodeResourceAmounts"}
         network: {$ref: "#/components/schemas/NetworkCapability"}
@@ -8000,8 +7996,8 @@ components:
         sample: {$ref: "#/components/schemas/GuestDiagnosticSample"}
     SandboxEndReason:
       type: string
-      enum: [disk_pressure, oom_killed, vmm_exited, hook_aborted, backing_lost, host_lost]
-      description: "Why a node or the cell ended a sandbox. backing_lost: the memory or disk backing the VM read through ended or stopped answering while its remote process served (written by the keepers). host_lost: the admin worker's retirement round tombstoned an unprotected sandbox of a retired incarnation."
+      enum: [disk_pressure, oom_killed, vmm_exited, hook_aborted, expiry_pause_refused, backing_lost, host_lost]
+      description: "Why a node or the cell ended a sandbox. expiry_pause_refused: its mounts refused the pause its expiry asks, for good or for too long. backing_lost: the memory or disk backing the VM read through ended or stopped answering while its remote process served (written by the keepers). host_lost: the admin worker's retirement round tombstoned an unprotected sandbox of a retired incarnation."
     SandboxEnvdUsage:
       type: object
       additionalProperties: false

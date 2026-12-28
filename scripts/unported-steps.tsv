@@ -31,8 +31,6 @@ linux-suites	cross-node create	0276
 managed-cell-acceptance	an enforcing round takes both orphans and leaves the archive	0270
 managed-cell-acceptance	its new node read the policy from the checkpoint's closure	0266
 managed-cell-acceptance	* read no inline policy from the control plane	0266
-managed-cell-acceptance	the take and snapshot populations with a toolkit mount and an export path	0263
-managed-cell-e2b-acceptance	an inline policy's cost through agentrun-bench	0263
 managed-template-acceptance	*: the version keeps its source's layers	0267
 managed-template-acceptance	*: and its disk stands on its source's	0267
 managed-template-acceptance	the version keeps its source's layer and adds one	0267

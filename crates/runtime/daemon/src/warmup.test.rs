@@ -12,6 +12,16 @@ use sha2::{Digest, Sha256};
 
 use super::{ItemState, WarmUpItem, WarmUpPlace, WarmUpSet, hold_set, hold_set_noting};
 
+/// What the remote process answers of an origin: one that is away may be there later.
+fn origin_refuses(reason: impl Into<String>, retryable: bool) -> BoxError {
+    BoxError::new(agentrun_node::EngineError::RemoteRefused {
+        what: "a fetch".to_owned(),
+        reason: reason.into(),
+        retryable,
+        location: snafu::location!(),
+    })
+}
+
 /// An origin that serves `bytes` for every object, or refuses every fetch.
 struct Origin(Option<Vec<u8>>);
 
@@ -24,9 +34,7 @@ impl RemoteStore for Origin {
         _reader: Option<TenantId>,
     ) -> Result<u64, BoxError> {
         let Some(bytes) = &self.0 else {
-            return Err(BoxError::new(crate::error::DaemonError::refused(
-                "no origin",
-            )));
+            return Err(origin_refuses("no origin", true));
         };
         std::fs::write(into.join(&files[0].name), bytes).unwrap();
         Ok(bytes.len() as u64)
@@ -90,6 +98,8 @@ struct Flaky {
     bytes: Vec<u8>,
     refusals: u32,
     varying: bool,
+    /// Its refusals are for good.
+    lost: bool,
     asked: parking_lot::Mutex<Vec<String>>,
 }
 
@@ -110,7 +120,7 @@ impl RemoteStore for Flaky {
             } else {
                 "the origin is away".to_owned()
             };
-            return Err(BoxError::new(crate::error::DaemonError::refused(reason)));
+            return Err(origin_refuses(reason, !self.lost));
         }
         std::fs::write(into.join(&files[0].name), &self.bytes).unwrap();
         Ok(self.bytes.len() as u64)
@@ -150,6 +160,7 @@ fn a_pending_item_is_noted_when_its_reason_changes_and_not_at_every_read() {
         bytes: b"toolkit".to_vec(),
         refusals: 4,
         varying: false,
+        lost: false,
         asked: parking_lot::Mutex::new(Vec::new()),
     };
     let (report, notes) = noted(&origin, &set);
@@ -175,6 +186,7 @@ fn a_pending_item_is_noted_when_its_reason_changes_and_not_at_every_read() {
         bytes: b"toolkit".to_vec(),
         refusals: 3,
         varying: true,
+        lost: false,
         asked: parking_lot::Mutex::new(Vec::new()),
     };
     let (report, notes) = noted(&origin, &set);
@@ -201,6 +213,7 @@ fn a_pushed_image_is_fetched_at_the_copy_the_cell_names() {
         bytes: b"toolkit".to_vec(),
         refusals: 0,
         varying: false,
+        lost: false,
         asked: parking_lot::Mutex::new(Vec::new()),
     };
     let (report, notes) = noted(&origin, &set);
@@ -225,6 +238,7 @@ fn a_refusal_is_noted_once() {
         bytes: Vec::new(),
         refusals: 0,
         varying: false,
+        lost: false,
         asked: parking_lot::Mutex::new(Vec::new()),
     };
     let (report, notes) = noted(&origin, &set);
@@ -278,6 +292,26 @@ fn a_held_template_names_the_files_its_starts_open_and_the_startups_still_to_fil
         bare,
         serde_json::json!({"kind": "template", "id": "a1", "state": "pending"})
     );
+}
+
+#[test]
+fn an_image_that_the_origin_lost_is_refused_and_not_asked_for_again() {
+    let set = WarmUpSet {
+        templates: Vec::new(),
+        toolkits: vec![image(b"toolkit")],
+    };
+    let origin = Flaky {
+        bytes: Vec::new(),
+        refusals: u32::MAX,
+        varying: false,
+        lost: true,
+        asked: parking_lot::Mutex::new(Vec::new()),
+    };
+    let (report, notes) = noted(&origin, &set);
+    // Nothing is left to wait for.
+    assert!(report.complete);
+    assert_eq!(report.items[0].state, ItemState::Refused);
+    assert_eq!((origin.asked.lock().len(), notes.len()), (1, 1));
 }
 
 #[test]

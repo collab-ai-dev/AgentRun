@@ -242,6 +242,19 @@ impl NodeConfiguration {
             if auth.ticket_seed_file.is_some() || auth.ticket_kid.is_some() {
                 check.fail("auth.ticket_seed_file", "a managed node signs no ticket");
             }
+            if !self.mounts.providers.is_empty() && !self.mounts.allow_shared_mount_server {
+                check.fail(
+                    "mounts.providers",
+                    "one process of the node holds the credentials of all its tenants: a managed \
+                     node takes it with mounts.allow_shared_mount_server = true",
+                );
+            }
+            if !self.mounts.host_paths.is_empty() {
+                check.fail(
+                    "mounts.host_paths",
+                    "a managed node mounts no path of its host: empty",
+                );
+            }
             if self.classes.sets_a_rate() {
                 check.fail("classes", "a managed node refuses rates here");
             }

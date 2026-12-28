@@ -196,6 +196,14 @@ pub enum OriginError {
 }
 
 impl OriginError {
+    /// The HTTP status of an answer that was not a success.
+    pub fn http_status(&self) -> Option<u16> {
+        match self {
+            OriginError::Status { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
     /// What this failure means for the caller's next step.
     pub fn fault(&self) -> Fault {
         match self {

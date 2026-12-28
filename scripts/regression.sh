@@ -136,7 +136,8 @@ REG_DRILLS=(
   linux-kvm cell-warm cell-join overlay-template
   managed-template paged-device paged-flat hydration-device
   hydration-remote cell cell-collection cell-migration
-  cell-migration-s3 cell-migration-held cell-e2b oci-template
+  cell-migration-s3 cell-migration-held cell-migration-mounts cell-migration-toolkits
+  cell-mounts cell-e2b oci-template
   native-egress native-epoch disk-pressure class
   guest-health sentry scratch-disk capture-trim
   capture-trim-served cloudhv cloudhv-served cloudhv-driver
@@ -146,7 +147,6 @@ REG_DRILLS=(
   cell-renewals
 )
 # The options of the cell drill that no entry above uses, each with the reason.
-# --live-mounts --rclone: needs a prepared rclone; the mounts have a privileged suite
 # --join-cold --toolkit-measure --memory-burst --placement: measurements, no verdict
 # --paused-relief: disk-pressure covers the relief on one node
 # --postgres-failover: needs a second database host
@@ -160,6 +160,7 @@ REG_AIO_IMAGE=ghcr.io/agent-infra/sandbox@sha256:6328d7fd2f0ff0b4c147c3d05b3df1c
 drill_planes() {
   case "$1" in
     cell-warm | cell-join | cell-migration | cell-migration-s3 | cell-migration-held | cell-migration-cloudhv) echo 3 ;;
+    cell-migration-mounts | cell-migration-toolkits | cell-mounts) echo 3 ;;
     cell-host-loss) echo 3 ;;
     managed-template | cell-lifecycle | cell-fault | cell-postgres | cell-store | cell-renewals) echo 2 ;;
     cloudhv-driver) echo 0 ;;
@@ -183,6 +184,7 @@ reg_tag() {
     overlay-template) echo ovt ;; oci-template) echo oci ;; managed-template) echo mgt ;; aio) echo aio ;;
     cell) echo cel ;; cell-collection) echo ccl ;; cell-warm) echo cw ;; cell-join) echo cj ;;
     cell-migration) echo cm ;; cell-migration-s3) echo cms ;; cell-migration-held) echo cmh ;;
+    cell-migration-mounts) echo cmm ;; cell-migration-toolkits) echo cmt ;; cell-mounts) echo cmo ;;
     cell-e2b) echo ce ;; cell-cloudhv) echo cch ;; cell-e2b-cloudhv) echo cec ;;
     cell-migration-cloudhv) echo cmc ;;
     cell-host-loss) echo chl ;; cell-lifecycle) echo clc ;; cell-fault) echo cft ;; cell-replicas) echo crp ;;
@@ -226,9 +228,11 @@ reg_drills_of() {
       # A guest's network: its policy and restarts, a joined node, a fork and an image with a
       # workload of its own.
       echo linux-kvm linux-kvm-cloudhv native-egress native-epoch cell cell-e2b cell-lifecycle aio ;;
+    crates/runtime/mounts/* | crates/runtime/mount-server/*)
+      echo cell-mounts cell-migration-mounts cell-migration-toolkits cell-join cell-e2b ;;
     crates/sentry/*) echo sentry sentry-cloudhv ;;
     scripts/acceptance-lib.sh | scripts/acceptance-env.sh | scripts/regression.sh) echo all ;;
-    scripts/managed-cell-warm-acceptance.sh) echo cell-warm cell-join ;;
+    scripts/managed-cell-warm-acceptance.sh) echo cell-warm cell-join cell-mounts ;;
     scripts/managed-cell-e2b-acceptance.sh) echo cell-e2b cell-e2b-cloudhv ;;
     scripts/managed-cell-burst-acceptance.sh) echo cell-burst ;;
     scripts/managed-cell-fault-acceptance.sh) echo cell-fault ;;
@@ -861,7 +865,11 @@ reg_argv() {
     cell-migration-s3) REG_ARGV+=("${base[@]}" --migration --pushed-template --s3-origin) ;;
     # No rounds before the stop, which then seals everything and joins no runs.
     cell-migration-held) REG_ARGV=(env ACC_MIGRATION_ROUNDS=0 bash "${script}" "${base[@]}" --migration) ;;
-    cell-e2b) REG_ARGV+=("${base[@]}" --tools-envd "${tools_envd}" --e2b) ;;
+    cell-migration-mounts) REG_ARGV+=("${base[@]}" --migration --live-mounts) ;;
+    cell-migration-toolkits) REG_ARGV+=("${base[@]}" --migration --toolkits) ;;
+    # The warm drill's takes bind slots to live mounts of a store in a container.
+    cell-mounts) REG_ARGV+=("${base[@]}" --warm --live-mounts) ;;
+    cell-e2b) REG_ARGV+=("${base[@]}" --tools-envd "${tools_envd}" --e2b --live-mounts) ;;
     cell-cloudhv) REG_ARGV+=("${base[@]}" "${ch[@]}") ;;
     cell-host-loss) REG_ARGV+=("${base[@]}" --nodes 3 --host-loss) ;;
     cell-lifecycle) REG_ARGV+=("${base[@]}" --nodes 2 --lifecycle-drills) ;;

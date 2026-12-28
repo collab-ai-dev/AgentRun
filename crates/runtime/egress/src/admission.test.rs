@@ -78,6 +78,8 @@ fn an_admit_becomes_an_admission() {
     );
     assert_eq!(admission.execution().generation, 3);
     assert!(admission.is_listener("10.240.0.1:15001".parse().unwrap()));
+    assert!(admission.is_listener("10.240.0.1:15002".parse().unwrap()));
+    assert!(!admission.is_listener("10.240.0.2:15001".parse().unwrap()));
     let forward = admission
         .forward_of("169.254.0.21:2049".parse().unwrap())
         .unwrap();
@@ -112,6 +114,31 @@ fn malformed_admits_are_refused() {
         admission(&away, judge(), 1).unwrap_err(),
         AdmitRefusal::ForwardServer
     );
+    // Port 0 is no server, on either side.
+    for side in [0, 1] {
+        let mut portless = admit(1);
+        let forward = &mut portless.forwards[0];
+        let address = [&mut forward.guest, &mut forward.host][side].as_mut();
+        address.unwrap().port = 0;
+        assert_eq!(
+            admission(&portless, judge(), 1).unwrap_err(),
+            AdmitRefusal::Address
+        );
+    }
+    // One address of the guest's leads to one server, a forward's or the export server.
+    let mut twice = admit(1);
+    twice.forwards.push(twice.forwards[0].clone());
+    let mut beside = admit(1);
+    beside.exports = Some(wire::Exports {
+        guests: vec![beside.forwards[0].guest.clone().unwrap()],
+        ..wire::Exports::default()
+    });
+    for two in [twice, beside] {
+        assert_eq!(
+            admission(&two, judge(), 1).unwrap_err(),
+            AdmitRefusal::TwoServers
+        );
+    }
     let mut many = admit(1);
     many.forwards = (0..17).map(|_| many.forwards[0].clone()).collect();
     assert_eq!(

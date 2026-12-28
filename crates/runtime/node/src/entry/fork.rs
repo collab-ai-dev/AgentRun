@@ -59,7 +59,7 @@ impl<D: Driver + 'static> Engine<D> {
                 core.settings.fork_max
             )));
         }
-        let source = self.snapshot(
+        let source = self.fork_source(
             parent,
             SnapshotRequest {
                 mutation: request.mutation,

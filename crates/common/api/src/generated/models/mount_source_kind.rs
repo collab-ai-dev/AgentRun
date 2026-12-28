@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+/// MountSourceKind : `host_directory` and `external_socket` name a path of a host. A cell refuses both; a standalone node serves exactly the paths that its operator lists in `mounts.host_paths`.
+/// `host_directory` and `external_socket` name a path of a host. A cell refuses both; a standalone node serves exactly the paths that its operator lists in `mounts.host_paths`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum MountSourceKind {
     #[serde(rename = "host_directory")]

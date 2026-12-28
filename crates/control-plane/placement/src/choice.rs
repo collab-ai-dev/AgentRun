@@ -222,6 +222,7 @@ impl Order {
             self.create.stock_key().cloned(),
             now,
         );
+        claims.takes_mounts(&node, operation, &self.create.constraints.mounts, 1);
         Ok(Choice {
             told: DispatchResult::Sending {
                 operation,

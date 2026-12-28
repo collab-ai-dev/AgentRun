@@ -5,13 +5,15 @@
 //! attempts at 100, 200 and 400 ms (no jitter); a `401` or `403` refreshes the credential and
 //! retries once without spending an attempt.
 
+mod copy;
+
 use std::fmt;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
-use http::header::{CONTENT_LENGTH, ETAG, HeaderName, IF_MATCH, LAST_MODIFIED};
+use http::header::{CONTENT_LENGTH, ETAG, HeaderName, IF_MATCH, IF_NONE_MATCH, LAST_MODIFIED};
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use sha2::{Digest, Sha256};
 
@@ -21,11 +23,13 @@ use crate::error::{OriginError, RequestSnafu, Result, StatusSnafu, config, confi
 use crate::metrics::{METRICS, RequestOutcome};
 use crate::origin::{
     Addressing, CompleteOutcome, ConditionalCreate, DeleteOutcome, ListFrom, ListPage,
-    ListedObject, ObjectMeta, PartInfo, PutOutcome, RangeStream, ReadBounds, S3Config,
-    UploadSettings,
+    ListedObject, Metadata, ObjectMeta, PartInfo, PutOutcome, RangeStream, ReadBounds, S3Config,
+    UploadSettings, WriteCondition, WriteOutcome,
 };
 use crate::sigv4::{self, AmzDate, EMPTY_PAYLOAD_SHA256, Scope, SigningInput, UNSIGNED_PAYLOAD};
 use crate::xml;
+
+pub use copy::{CopyOutcome, CopySource, MAX_COPY_BYTES};
 
 /// Attempts of one request that meets transient failures.
 pub const ATTEMPTS: u32 = 4;
@@ -37,6 +41,10 @@ pub const RETRY_DELAYS: [Duration; 3] = [
 ];
 /// Keys per listing page asked.
 const LIST_PAGE: u32 = 1000;
+/// The start of the name of a header that a signature covers wherever a request carries it.
+const AMZ: &str = "x-amz-";
+/// The start of the header that carries an entry of an object's [`Metadata`].
+const META: &str = "x-amz-meta-";
 
 /// Signs requests to one store with the provider's current credential.
 pub struct SigV4Authorizer {
@@ -98,14 +106,10 @@ impl Authorize for SigV4Authorizer {
             .and_then(|h| h.to_str().ok())
             .unwrap_or_default()
             .to_owned();
-        let mut signed: Vec<(&str, &str)> = vec![
-            ("host", host.as_str()),
-            ("x-amz-date", date.stamp()),
-            ("x-amz-content-sha256", payload_hash.as_str()),
-        ];
-        if let Some(token) = self.credentials.session_token() {
-            signed.push(("x-amz-security-token", token));
-        }
+        let mut signed: Vec<(&str, &str)> = vec![("host", host.as_str())];
+        let headers = request.headers.iter();
+        let amz = headers.filter(|(name, _)| name.as_str().starts_with(AMZ));
+        signed.extend(amz.filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?))));
         let input = SigningInput {
             method: request.method.as_str(),
             path: request.uri.path(),
@@ -221,6 +225,58 @@ impl Answer {
             code: self.error_code(),
         }
         .fail()
+    }
+}
+
+fn tag_value(tag: &str) -> Result<HeaderValue> {
+    HeaderValue::from_str(tag).map_err(|_| {
+        RequestSnafu {
+            reason: "an entity tag that is not a header value",
+        }
+        .build()
+    })
+}
+
+/// The headers that carry `metadata`.
+fn metadata_headers(metadata: &Metadata) -> Result<Vec<(HeaderName, HeaderValue)>> {
+    let header = |(name, value): (&String, &String)| {
+        let name = HeaderName::from_bytes(format!("{META}{name}").as_bytes()).ok()?;
+        Some((name, HeaderValue::from_str(value).ok()?))
+    };
+    let headers: Option<Vec<_>> = metadata.iter().map(header).collect();
+    headers.ok_or_else(|| {
+        RequestSnafu {
+            reason: "an object's metadata that is no header",
+        }
+        .build()
+    })
+}
+
+/// The metadata an answer's headers carry.
+pub(crate) fn metadata_of(headers: &HeaderMap) -> Metadata {
+    let entries = headers.iter().filter_map(|(name, value)| {
+        let name = name.as_str().strip_prefix(META)?;
+        Some((name.to_owned(), value.to_str().ok()?.to_owned()))
+    });
+    entries.collect()
+}
+
+fn condition_header(condition: WriteCondition<'_>) -> Result<Option<(HeaderName, HeaderValue)>> {
+    Ok(match condition {
+        WriteCondition::Always => None,
+        WriteCondition::Absent => Some((IF_NONE_MATCH, HeaderValue::from_static("*"))),
+        WriteCondition::Matches(tag) => Some((IF_MATCH, tag_value(tag)?)),
+    })
+}
+
+/// Whether `answer` says that `condition` does not hold: a write over an object that is gone is
+/// answered as one of a key that does not exist.
+fn refuses(condition: WriteCondition<'_>, answer: &Answer) -> bool {
+    match (condition, answer.status.as_u16()) {
+        (WriteCondition::Always, _) => false,
+        (_, 412) => true,
+        (WriteCondition::Matches(_), 404) => answer.error_code().as_deref() == Some("NoSuchKey"),
+        _ => false,
     }
 }
 
@@ -424,6 +480,7 @@ impl S3Origin {
                     .unwrap_or(0),
                 etag: answer.header(ETAG).map(str::to_owned),
                 last_modified: answer.header(LAST_MODIFIED).and_then(parse_http_date),
+                metadata: metadata_of(&answer.headers),
             })),
             404 => Ok(None),
             _ => answer.fail("a stat"),
@@ -438,10 +495,26 @@ impl S3Origin {
         length: u64,
         bounds: ReadBounds,
     ) -> Result<RangeStream> {
+        self.read_range_if(key, offset, length, bounds, None).await
+    }
+
+    /// [`S3Origin::read_range`] of the object of this tag alone: where the key holds another by
+    /// now, the store answers `412`.
+    pub async fn read_range_if(
+        &self,
+        key: &str,
+        offset: u64,
+        length: u64,
+        bounds: ReadBounds,
+        if_match: Option<&str>,
+    ) -> Result<RangeStream> {
         let auth = self.authorizer()?;
         let mut request = self.request(Method::GET, self.object_uri(key, "")?, "a ranged read");
         request.timeout = bounds.timeout;
         request.deadline = bounds.deadline;
+        if let Some(tag) = if_match {
+            request.headers.insert(IF_MATCH, tag_value(tag)?);
+        }
         match self
             .inner
             .client
@@ -460,33 +533,73 @@ impl S3Origin {
 
     /// Stores `body` under `key` in one request.
     pub async fn put(&self, key: &str, body: Bytes) -> Result<PutOutcome> {
+        let fixed = self.inner.conditional.as_ref();
+        let header = fixed.map(|(name, value, _)| (name.clone(), value.clone()));
+        let headers = header.into_iter().collect();
+        let answer = self.send_put(key, body, headers).await?;
+        match answer.status.as_u16() {
+            200..=299 => Ok(PutOutcome::Stored),
+            412 if fixed.is_some() => Ok(PutOutcome::AlreadyPresent),
+            _ => answer.fail("a put"),
+        }
+    }
+
+    /// Stores `body` with `metadata` under `key` in one request where `condition` holds. A store
+    /// that knows no such condition answers `501`, or stores the bytes as if there were none.
+    pub async fn put_if(
+        &self,
+        key: &str,
+        body: Bytes,
+        metadata: &Metadata,
+        condition: WriteCondition<'_>,
+    ) -> Result<WriteOutcome> {
+        let mut headers = metadata_headers(metadata)?;
+        headers.extend(condition_header(condition)?);
+        let answer = self.send_put(key, body, headers).await?;
+        match answer.status.as_u16() {
+            200..=299 => Ok(WriteOutcome::Stored {
+                etag: answer.header(ETAG).map(str::to_owned),
+            }),
+            _ if refuses(condition, &answer) => Ok(WriteOutcome::Refused),
+            _ => answer.fail("a put"),
+        }
+    }
+
+    async fn send_put(
+        &self,
+        key: &str,
+        body: Bytes,
+        headers: Vec<(HeaderName, HeaderValue)>,
+    ) -> Result<Answer> {
         let uri = self.object_uri(key, "")?;
         let answer = self
             .execute("a put", || {
                 let mut request = self.request(Method::PUT, uri.clone(), "a put");
                 request.body = body.clone();
-                if let Some((name, value, _)) = &self.inner.conditional {
-                    request.headers.insert(name.clone(), value.clone());
-                }
+                request.headers.extend(headers.iter().cloned());
                 Ok(request)
             })
             .await?;
-        match answer.status.as_u16() {
-            200..=299 => {
-                METRICS.uploaded_bytes_total.add(body.len() as u64);
-                Ok(PutOutcome::Stored)
-            }
-            412 if self.inner.conditional.is_some() => Ok(PutOutcome::AlreadyPresent),
-            _ => answer.fail("a put"),
+        if answer.status.is_success() {
+            METRICS.uploaded_bytes_total.add(body.len() as u64);
         }
+        Ok(answer)
     }
 
     /// Opens a multipart upload of `key`.
     pub async fn create_upload(&self, key: &str) -> Result<String> {
+        self.create_upload_with(key, &Metadata::new()).await
+    }
+
+    /// Opens a multipart upload of `key` whose object will have `metadata`.
+    pub async fn create_upload_with(&self, key: &str, metadata: &Metadata) -> Result<String> {
         let uri = self.object_uri(key, "uploads")?;
+        let headers = metadata_headers(metadata)?;
         let answer = self
             .execute("an upload's start", || {
-                Ok(self.request(Method::POST, uri.clone(), "an upload's start"))
+                let mut request = self.request(Method::POST, uri.clone(), "an upload's start");
+                request.headers.extend(headers.iter().cloned());
+                Ok(request)
             })
             .await?;
         if !answer.status.is_success() {
@@ -582,6 +695,47 @@ impl S3Origin {
         upload: &str,
         parts: &[(u32, String)],
     ) -> Result<CompleteOutcome> {
+        let fixed = match &self.inner.conditional {
+            Some((name, value, true)) => Some((name.clone(), value.clone())),
+            _ => None,
+        };
+        let answer = self.send_completion(key, upload, parts, fixed).await?;
+        match answer.status.as_u16() {
+            200 => Ok(CompleteOutcome::Stored),
+            404 => Ok(CompleteOutcome::Vanished),
+            412 if self.inner.conditional.is_some() => Ok(CompleteOutcome::AlreadyPresent),
+            _ => answer.fail("an upload's completion"),
+        }
+    }
+
+    /// Completes an upload where `condition` holds of its key.
+    pub async fn complete_upload_if(
+        &self,
+        key: &str,
+        upload: &str,
+        parts: &[(u32, String)],
+        condition: WriteCondition<'_>,
+    ) -> Result<WriteOutcome> {
+        let answer = self
+            .send_completion(key, upload, parts, condition_header(condition)?)
+            .await?;
+        match answer.status.as_u16() {
+            200 => Ok(WriteOutcome::Stored {
+                etag: xml::text(answer.text(), "ETag").map(|tag| tag.into_owned()),
+            }),
+            _ if refuses(condition, &answer) => Ok(WriteOutcome::Refused),
+            404 => Ok(WriteOutcome::Vanished),
+            _ => answer.fail("an upload's completion"),
+        }
+    }
+
+    async fn send_completion(
+        &self,
+        key: &str,
+        upload: &str,
+        parts: &[(u32, String)],
+        header: Option<(HeaderName, HeaderValue)>,
+    ) -> Result<Answer> {
         let mut document = String::from("<CompleteMultipartUpload>");
         for (number, tag) in parts {
             let _ = write!(
@@ -604,35 +758,28 @@ impl S3Origin {
                     let mut request =
                         self.request(Method::POST, uri.clone(), "an upload's completion");
                     request.body = body.clone();
-                    if let Some((name, value, true)) = &self.inner.conditional {
+                    if let Some((name, value)) = &header {
                         request.headers.insert(name.clone(), value.clone());
                     }
                     Ok(request)
                 })
                 .await?;
-            match answer.status.as_u16() {
-                200 if xml::elements(answer.text(), "Error").next().is_some() => {
-                    if attempt >= ATTEMPTS {
-                        return StatusSnafu {
-                            what: "an upload's completion",
-                            status: 500u16,
-                            code: answer.error_code(),
-                        }
-                        .fail();
-                    }
-                    METRICS.retries_total.inc();
-                    tokio::time::sleep(
-                        RETRY_DELAYS[(attempt as usize - 1).min(RETRY_DELAYS.len() - 1)],
-                    )
-                    .await;
-                }
-                200 => return Ok(CompleteOutcome::Stored),
-                404 => return Ok(CompleteOutcome::Vanished),
-                412 if self.inner.conditional.is_some() => {
-                    return Ok(CompleteOutcome::AlreadyPresent);
-                }
-                _ => return answer.fail("an upload's completion"),
+            let broken = answer.status.as_u16() == 200
+                && xml::elements(answer.text(), "Error").next().is_some();
+            if !broken {
+                return Ok(answer);
             }
+            if attempt >= ATTEMPTS {
+                return StatusSnafu {
+                    what: "an upload's completion",
+                    status: 500u16,
+                    code: answer.error_code(),
+                }
+                .fail();
+            }
+            METRICS.retries_total.inc();
+            tokio::time::sleep(RETRY_DELAYS[(attempt as usize - 1).min(RETRY_DELAYS.len() - 1)])
+                .await;
         }
     }
 
@@ -656,15 +803,7 @@ impl S3Origin {
     /// Deletes `key`; with `if_match`, only while its tag is that one.
     pub async fn delete(&self, key: &str, if_match: Option<&str>) -> Result<DeleteOutcome> {
         let uri = self.object_uri(key, "")?;
-        let condition = match if_match {
-            Some(tag) => Some(HeaderValue::from_str(tag).map_err(|_| {
-                RequestSnafu {
-                    reason: "an entity tag that is not a header value",
-                }
-                .build()
-            })?),
-            None => None,
-        };
+        let condition = if_match.map(tag_value).transpose()?;
         let answer = self
             .execute("a delete", || {
                 let mut request = self.request(Method::DELETE, uri.clone(), "a delete");
@@ -682,11 +821,30 @@ impl S3Origin {
         }
     }
 
-    /// One page of the keys under `prefix`, after `token`.
+    /// One page of the keys under `prefix`, after `from`.
     pub async fn list(&self, prefix: &str, from: Option<ListFrom<'_>>) -> Result<ListPage> {
+        self.list_page(prefix, from, "").await
+    }
+
+    /// [`S3Origin::list`] of one directory: the keys with a further `/` after `prefix` are told
+    /// of by their directories alone, in [`ListPage::directories`].
+    pub async fn list_directory(
+        &self,
+        prefix: &str,
+        from: Option<ListFrom<'_>>,
+    ) -> Result<ListPage> {
+        self.list_page(prefix, from, "&delimiter=%2F").await
+    }
+
+    async fn list_page(
+        &self,
+        prefix: &str,
+        from: Option<ListFrom<'_>>,
+        delimiter: &str,
+    ) -> Result<ListPage> {
         let full = format!("{}{prefix}", self.inner.prefix);
         let mut query = format!(
-            "list-type=2&max-keys={LIST_PAGE}&prefix={}",
+            "list-type=2&max-keys={LIST_PAGE}&prefix={}{delimiter}",
             sigv4::uri_encode(&full, true)
         );
         let _ = match from {
@@ -730,10 +888,15 @@ impl S3Origin {
                     .map(SystemTime::from),
             });
         }
+        let directories = xml::elements(text, "CommonPrefixes")
+            .filter_map(|entry| xml::text(entry, "Prefix"))
+            .filter_map(|key| Some(key.strip_prefix(self.inner.prefix.as_str())?.to_owned()))
+            .collect();
         let truncated = xml::text(text, "IsTruncated").is_some_and(|t| t == "true");
         let next = xml::text(text, "NextContinuationToken").map(|t| t.into_owned());
         Ok(ListPage {
             objects,
+            directories,
             next: if truncated { next } else { None },
         })
     }

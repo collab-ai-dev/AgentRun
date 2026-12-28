@@ -331,6 +331,8 @@ impl Planner<'_> {
         }
         self.claims
             .claim_start(node, start.operation, request, self.now);
+        self.claims
+            .takes_mounts(node, start.operation, &start.constraints.mounts, copies);
     }
 
     /// What became of `start` at `node`: what it took is given back or left for a report to show,
@@ -410,7 +412,6 @@ impl Planner<'_> {
                 && unmet_constraint(node, &without_backends, key).is_none();
             if !(meets || lays_out)
                 || node.traits.domain != *self.domain
-                || !node.mounts_have_room(&start.constraints)
                 || !node
                     .free_disk_mib
                     .is_some_and(|free| free >= self.settings.min_free_disk_mib.max(1))
@@ -433,9 +434,13 @@ impl Planner<'_> {
             let claimed = claimed.as_ref().map_or(0, |held| held.quantity(name));
             node.free.quantity(name).saturating_sub(claimed)
         };
+        let mount_copies = match start.constraints.mounts.is_empty() {
+            true => u64::MAX,
+            false => node.mount_copies(&start.constraints, &self.claims.mounts(&node.key)),
+        };
         let mut room = Room {
-            copies: u64::MAX,
-            fit: u64::MAX,
+            copies: mount_copies,
+            fit: mount_copies,
             free_memory: 0,
             lays_out: false,
         };
