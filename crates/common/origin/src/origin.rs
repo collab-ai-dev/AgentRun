@@ -1,5 +1,6 @@
 //! A durable origin: its configuration and the operations every backend answers.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -255,6 +256,10 @@ fn check_bucket(name: &str, addressing: Addressing) -> Result<()> {
     })
 }
 
+/// What a writer stored beside an object's bytes, by name: names in lower case, and values that a
+/// header can carry.
+pub type Metadata = BTreeMap<String, String>;
+
 /// What an origin says of one stored object.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObjectMeta {
@@ -264,6 +269,8 @@ pub struct ObjectMeta {
     pub etag: Option<String>,
     /// When it was stored (the origin's last-modified time).
     pub last_modified: Option<SystemTime>,
+    /// Its metadata, where the origin keeps any.
+    pub metadata: Metadata,
 }
 
 /// The outcome of storing one object.
@@ -360,6 +367,9 @@ pub enum ListFrom<'a> {
 pub struct ListPage {
     /// The objects, in key order.
     pub objects: Vec<ListedObject>,
+    /// The directories that stand for the keys below them, each ending in `/`, where the listing
+    /// is of one directory.
+    pub directories: Vec<String>,
     /// The token of the next page, if any.
     pub next: Option<String>,
 }

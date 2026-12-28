@@ -13,10 +13,10 @@ use std::time::Duration;
 use agentrun_identity::ObjectDigest;
 use agentrun_origin::sigv4::{self, AmzDate, Scope, SigningInput};
 use agentrun_origin::{
-    Addressing, ClientSettings, CompleteOutcome, ConditionalCreate, Credentials, CredentialsConfig,
-    CredentialsProvider, DeleteOutcome, Fault, ListFrom, NoPermits, ObjectName, Origin,
-    OriginClient, PhysicalCopy, PutOutcome, ReadBounds, S3Config, S3Origin, Upload, UploadOutcome,
-    WriteCondition, WriteOutcome,
+    Addressing, ClientSettings, CompleteOutcome, ConditionalCreate, CopyOutcome, CopySource,
+    Credentials, CredentialsConfig, CredentialsProvider, DeleteOutcome, Fault, ListFrom, Metadata,
+    NoPermits, ObjectName, Origin, OriginClient, PhysicalCopy, PutOutcome, ReadBounds, S3Config,
+    S3Origin, Upload, UploadOutcome, WriteCondition, WriteOutcome,
 };
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -32,6 +32,10 @@ type Intercept = Box<dyn FnMut(&Request) -> Option<Response> + Send>;
 #[derive(Default)]
 struct Store {
     objects: BTreeMap<String, Vec<u8>>,
+    /// The metadata of the objects that have some.
+    metadata: BTreeMap<String, Metadata>,
+    /// The metadata of each open upload.
+    opened_with: BTreeMap<String, Metadata>,
     uploads: BTreeMap<String, (String, BTreeMap<u32, Vec<u8>>)>,
     next_upload: u32,
     intercept: Option<Intercept>,
@@ -74,6 +78,10 @@ fn verify(request: &Request) -> bool {
     }
     let names: Vec<&str> = signed.split(';').collect();
     if names.contains(&"range") || !names.contains(&"host") {
+        return false;
+    }
+    let mut amz = request.headers.keys().filter(|n| n.starts_with("x-amz-"));
+    if amz.any(|name| !names.contains(&name.as_str())) {
         return false;
     }
     let headers: Vec<(&str, &str)> = names
@@ -122,6 +130,36 @@ fn refused(store: &Store, request: &Request, key: &str) -> Option<Response> {
     }
 }
 
+fn metadata_of(request: &Request) -> Metadata {
+    let entries = request.headers.iter().filter_map(|(name, value)| {
+        let name = name.strip_prefix("x-amz-meta-")?;
+        Some((name.to_owned(), value.clone()))
+    });
+    entries.collect()
+}
+
+/// The object that a copy names, or the refusal of the copy.
+fn source_of(store: &Store, request: &Request) -> Option<Result<(String, Vec<u8>), Response>> {
+    let source = support::percent_decode(request.header("x-amz-copy-source")?);
+    let key = source.strip_prefix("/bkt/").unwrap().to_owned();
+    let Some(body) = store.objects.get(&key) else {
+        return Some(Err(error(404, "NoSuchKey")));
+    };
+    let wanted = request.header("x-amz-copy-source-if-match");
+    if wanted.is_some_and(|tag| tag != etag(body)) {
+        return Some(Err(error(412, "PreconditionFailed")));
+    }
+    let body = match request.header("x-amz-copy-source-range") {
+        Some(range) => {
+            let range = range.strip_prefix("bytes=").unwrap();
+            let (a, b) = range.split_once('-').unwrap();
+            body[a.parse().unwrap()..=b.parse().unwrap()].to_vec()
+        }
+        None => body.clone(),
+    };
+    Some(Ok((key, body)))
+}
+
 fn handle(store: &Mutex<Store>, request: &Request) -> Response {
     let mut store = store.lock();
     if let Some(intercept) = store.intercept.as_mut()
@@ -147,15 +185,32 @@ fn handle(store: &Mutex<Store>, request: &Request) -> Response {
             .and_then(|m| m.parse().ok())
             .unwrap_or(1000)
             .min(2);
-        let keys: Vec<(&String, &Vec<u8>)> = store
-            .objects
-            .iter()
-            .filter(|(k, _)| k.starts_with(&prefix))
-            .filter(|(k, _)| after.as_ref().is_none_or(|a| k.as_str() > a.as_str()))
-            .collect();
+        let delimiter = request.query_value("delimiter");
+        // Each key of the page, or the directory that stands for it.
+        let mut keys: Vec<(String, Option<&Vec<u8>>)> = Vec::new();
+        for (key, body) in store.objects.iter().filter(|(k, _)| k.starts_with(&prefix)) {
+            let below = &key[prefix.len()..];
+            let entry = match delimiter
+                .as_ref()
+                .and_then(|d| below.split_once(d.as_str()))
+            {
+                Some((name, _)) => (format!("{prefix}{name}/"), None),
+                None => (key.clone(), Some(body)),
+            };
+            if keys.last().is_none_or(|last| *last != entry) {
+                keys.push(entry);
+            }
+        }
+        keys.retain(|(k, _)| after.as_ref().is_none_or(|a| k.as_str() > a.as_str()));
         let page = &keys[..keys.len().min(max)];
         let mut xml = String::from("<ListBucketResult>");
         for (key, body) in page {
+            let Some(body) = body else {
+                xml.push_str(&format!(
+                    "<CommonPrefixes><Prefix>{key}</Prefix></CommonPrefixes>"
+                ));
+                continue;
+            };
             xml.push_str(&format!(
                 "<Contents><Key>{key}</Key><LastModified>2026-11-30T10:00:00.000Z</LastModified><ETag>{}</ETag><Size>{}</Size></Contents>",
                 agentrun_origin::xml::escape(&etag(body)),
@@ -180,6 +235,7 @@ fn handle(store: &Mutex<Store>, request: &Request) -> Response {
             store.next_upload += 1;
             let id = format!("up+{}/x", store.next_upload);
             store.uploads.insert(id.clone(), (key, BTreeMap::new()));
+            store.opened_with.insert(id.clone(), metadata_of(request));
             Response::new(200).body(format!(
                 "<InitiateMultipartUploadResult><UploadId>{}</UploadId></InitiateMultipartUploadResult>",
                 agentrun_origin::xml::escape(&id)
@@ -187,10 +243,23 @@ fn handle(store: &Mutex<Store>, request: &Request) -> Response {
         }
         ("PUT", Some(id)) => {
             let number: u32 = request.query_value("partNumber").unwrap().parse().unwrap();
+            let copied = match source_of(&store, request) {
+                Some(Ok((_, body))) => Some(body),
+                Some(Err(refusal)) => return refusal,
+                None => None,
+            };
             let Some((owner, parts)) = store.uploads.get_mut(&id) else {
                 return error(404, "NoSuchUpload");
             };
             assert_eq!(*owner, key);
+            if let Some(body) = copied {
+                let tag = etag(&body);
+                parts.insert(number, body);
+                return Response::new(200).body(format!(
+                    "<CopyPartResult><ETag>{}</ETag></CopyPartResult>",
+                    agentrun_origin::xml::escape(&tag)
+                ));
+            }
             parts.insert(number, request.body.clone());
             Response::new(200).header("etag", etag(&request.body))
         }
@@ -246,6 +315,8 @@ fn handle(store: &Mutex<Store>, request: &Request) -> Response {
             }
             store.uploads.remove(&id);
             let tag = etag(&whole);
+            let metadata = store.opened_with.remove(&id).unwrap_or_default();
+            store.metadata.insert(key.clone(), metadata);
             store.objects.insert(key, whole);
             if std::mem::take(&mut store.lose_completion_reply) {
                 return error(404, "NoSuchUpload");
@@ -264,14 +335,38 @@ fn handle(store: &Mutex<Store>, request: &Request) -> Response {
             if let Some(refusal) = refused(&store, request, &key) {
                 return refusal;
             }
-            store.objects.insert(key, request.body.clone());
-            Response::new(200).header("etag", etag(&request.body))
+            store.metadata.insert(key.clone(), metadata_of(request));
+            match source_of(&store, request) {
+                Some(Ok((from, body))) => {
+                    let replaced = request.header("x-amz-metadata-directive") == Some("REPLACE");
+                    if from == key && !replaced {
+                        return error(400, "InvalidRequest");
+                    }
+                    let tag = etag(&body);
+                    store.objects.insert(key, body);
+                    Response::new(200).body(format!(
+                        "<CopyObjectResult><ETag>{}</ETag></CopyObjectResult>",
+                        agentrun_origin::xml::escape(&tag)
+                    ))
+                }
+                Some(Err(refusal)) => refusal,
+                None => {
+                    store.objects.insert(key, request.body.clone());
+                    Response::new(200).header("etag", etag(&request.body))
+                }
+            }
         }
         ("HEAD", None) => match store.objects.get(&key) {
-            Some(body) => Response::new(200)
-                .header("content-length", body.len().to_string())
-                .header("etag", etag(body))
-                .header("last-modified", "Mon, 30 Nov 2026 10:00:00 GMT"),
+            Some(body) => {
+                let answer = Response::new(200)
+                    .header("content-length", body.len().to_string())
+                    .header("etag", etag(body))
+                    .header("last-modified", "Mon, 30 Nov 2026 10:00:00 GMT");
+                let metadata = store.metadata.get(&key).into_iter().flatten();
+                metadata.fold(answer, |answer, (name, value)| {
+                    answer.header(&format!("X-Amz-Meta-{name}"), value.clone())
+                })
+            }
             None => Response::new(404),
         },
         ("GET", None) => {
@@ -434,6 +529,144 @@ async fn a_listing_follows_its_continuation_tokens() {
     let rest = origin.list_from("objects/", from).await.unwrap();
     let rest: Vec<_> = rest.objects.into_iter().map(|o| o.key).collect();
     assert_eq!(rest, keys[3..]);
+}
+
+fn s3(fake: &Fake, prefix: &str) -> S3Origin {
+    let client = OriginClient::plain(ClientSettings::default()).unwrap();
+    S3Origin::new(&config(fake, prefix), client).unwrap()
+}
+
+#[tokio::test]
+async fn a_directorys_listing_names_what_is_in_it_alone() {
+    let fake = fake().await;
+    let origin = s3(&fake, "pre/");
+    for key in ["d/a", "d/b/1", "d/b/2", "d/b&c/3", "d/z", "d2", "e/x"] {
+        origin.put(key, Bytes::from_static(b"x")).await.unwrap();
+    }
+    let (mut files, mut directories, mut from) = (Vec::new(), Vec::new(), None::<String>);
+    loop {
+        let page = from.as_deref().map(ListFrom::Page);
+        let page = origin.list_directory("d/", page).await.unwrap();
+        files.extend(page.objects.into_iter().map(|object| object.key));
+        directories.extend(page.directories);
+        match page.next {
+            Some(next) => from = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(files, ["d/a", "d/z"]);
+    assert_eq!(directories, ["d/b&c/", "d/b/"]);
+    assert_eq!(fake.store.lock().bad_signatures, 0);
+}
+
+#[tokio::test]
+async fn metadata_goes_with_an_object_and_is_replaced_in_the_store() {
+    let fake = fake().await;
+    let origin = s3(&fake, "pre/");
+    let metadata = |mode: &str| Metadata::from([("file-permissions".into(), mode.into())]);
+    let body = pattern(500, 1);
+    let absent = WriteCondition::Absent;
+    let (first, second) = (metadata("0100600"), metadata("0100755"));
+    let put = origin.put_if("a b", body.clone(), &first, absent).await;
+    let WriteOutcome::Stored { etag: Some(tag) } = put.unwrap() else {
+        panic!("stored without a tag");
+    };
+    let held = origin.head("a b").await.unwrap().unwrap();
+    assert_eq!(held.metadata, metadata("0100600"));
+    let matches = WriteCondition::Matches(&tag);
+    let changed = origin.replace_metadata("a b", Some(&tag), &second, matches);
+    assert!(matches!(
+        changed.await.unwrap(),
+        WriteOutcome::Stored { etag: Some(_) }
+    ));
+    let held = origin.head("a b").await.unwrap().unwrap();
+    assert_eq!((held.size, held.metadata), (500, metadata("0100755")));
+    // Another object by now, or none.
+    let other = Some("\"other\"");
+    for key in ["a b", "none"] {
+        let changed = origin
+            .replace_metadata(key, other, &metadata("0100644"), WriteCondition::Always)
+            .await;
+        assert_eq!(changed.unwrap(), WriteOutcome::Refused);
+    }
+    let upload = origin
+        .create_upload_with("parts", &metadata("0100640"))
+        .await;
+    let upload = upload.unwrap();
+    let tag = origin.upload_part("parts", &upload, 1, body).await.unwrap();
+    let parts = [(1, tag)];
+    let completed = origin.complete_upload_if("parts", &upload, &parts, WriteCondition::Absent);
+    completed.await.unwrap();
+    let held = origin.head("parts").await.unwrap().unwrap();
+    assert_eq!(held.metadata, metadata("0100640"));
+    // A value that no header can carry never leaves the host.
+    let broken = metadata("two\nlines");
+    let refused = origin.put_if("c", Bytes::new(), &broken, WriteCondition::Always);
+    assert!(refused.await.is_err());
+    assert_eq!(fake.store.lock().bad_signatures, 0);
+}
+
+#[tokio::test]
+async fn an_upload_takes_parts_of_an_object_that_the_store_has() {
+    let fake = fake().await;
+    let origin = s3(&fake, "pre/");
+    fake.store.lock().conditional = true;
+    let body = pattern(1_000, 7);
+    origin.put("from é", body.clone()).await.unwrap();
+    let tag = origin.head("from é").await.unwrap().unwrap().etag.unwrap();
+    let source = CopySource {
+        key: "from é",
+        tag: Some(&tag),
+    };
+    let upload = origin.create_upload("to").await.unwrap();
+    let copied = origin.copy_part(source, (100, 300), "to", &upload, 1).await;
+    let CopyOutcome::Copied(first) = copied.unwrap() else {
+        panic!("the source is the one named");
+    };
+    let own = Bytes::from_static(b"own");
+    let second = origin.upload_part("to", &upload, 2, own).await.unwrap();
+    for source in [
+        CopySource {
+            tag: Some("\"other\""),
+            ..source
+        },
+        CopySource {
+            key: "none",
+            ..source
+        },
+    ] {
+        let copied = origin.copy_part(source, (0, 10), "to", &upload, 3).await;
+        assert_eq!(copied.unwrap(), CopyOutcome::SourceChanged);
+    }
+    let parts = [(1, first), (2, second)];
+    let completed = origin.complete_upload_if("to", &upload, &parts, WriteCondition::Absent);
+    assert!(matches!(
+        completed.await.unwrap(),
+        WriteOutcome::Stored { .. }
+    ));
+    let held = fake.store.lock().objects["pre/to"].clone();
+    assert_eq!(held, [&body[100..400], &b"own"[..]].concat());
+    // A copy that fails after the store began its answer, and one whose upload is gone.
+    fake.store.lock().intercept = Some(Box::new(|request: &Request| {
+        let copy = request.header("x-amz-copy-source").is_some();
+        copy.then(|| Response::new(200).body("<Error><Code>InternalError</Code></Error>"))
+    }));
+    let failed = origin.copy_part(source, (0, 10), "to", "u", 1).await;
+    assert_eq!(failed.unwrap_err().http_status(), Some(500));
+    // One that ignores that it is a copy stored a part without bytes.
+    fake.store.lock().intercept = Some(Box::new(|request: &Request| {
+        let copy = request.header("x-amz-copy-source").is_some();
+        copy.then(|| Response::new(200).header("etag", "\"empty\""))
+    }));
+    assert!(
+        origin
+            .copy_part(source, (0, 10), "to", "u", 1)
+            .await
+            .is_err()
+    );
+    fake.store.lock().intercept = None;
+    let gone = origin.copy_part(source, (0, 10), "to", "u", 1).await;
+    assert_eq!(gone.unwrap_err().http_status(), Some(404));
 }
 
 #[tokio::test]
@@ -610,9 +843,13 @@ async fn a_write_lands_only_where_its_condition_holds() {
         let origin = origin.clone();
         async move {
             let body = Bytes::from_static(body);
-            origin.put_if("k", body, condition).await.unwrap()
+            origin
+                .put_if("k", body, &Metadata::new(), condition)
+                .await
+                .unwrap()
         }
     };
+    let none = Metadata::new();
     // Over an object that is gone, and as a new one where another is.
     let missing = WriteCondition::Matches("\"none\"");
     assert_eq!(put(b"zero", missing).await, WriteOutcome::Refused);
@@ -627,6 +864,7 @@ async fn a_write_lands_only_where_its_condition_holds() {
             .put_if(
                 "k",
                 Bytes::from_static(b"two"),
+                &none,
                 WriteCondition::Matches(&first),
             )
             .await
@@ -634,7 +872,7 @@ async fn a_write_lands_only_where_its_condition_holds() {
     );
     // Whoever read the first version writes nothing over the second.
     let stale = WriteCondition::Matches(&first);
-    let late = origin.put_if("k", Bytes::from_static(b"late"), stale);
+    let late = origin.put_if("k", Bytes::from_static(b"late"), &none, stale);
     assert_eq!(late.await.unwrap(), WriteOutcome::Refused);
     // The completion of a multipart upload takes the same conditions.
     let upload = origin.create_upload("k").await.unwrap();

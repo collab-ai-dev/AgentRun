@@ -5,6 +5,8 @@
 //! attempts at 100, 200 and 400 ms (no jitter); a `401` or `403` refreshes the credential and
 //! retries once without spending an attempt.
 
+mod copy;
+
 use std::fmt;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -21,11 +23,13 @@ use crate::error::{OriginError, RequestSnafu, Result, StatusSnafu, config, confi
 use crate::metrics::{METRICS, RequestOutcome};
 use crate::origin::{
     Addressing, CompleteOutcome, ConditionalCreate, DeleteOutcome, ListFrom, ListPage,
-    ListedObject, ObjectMeta, PartInfo, PutOutcome, RangeStream, ReadBounds, S3Config,
+    ListedObject, Metadata, ObjectMeta, PartInfo, PutOutcome, RangeStream, ReadBounds, S3Config,
     UploadSettings, WriteCondition, WriteOutcome,
 };
 use crate::sigv4::{self, AmzDate, EMPTY_PAYLOAD_SHA256, Scope, SigningInput, UNSIGNED_PAYLOAD};
 use crate::xml;
+
+pub use copy::{CopyOutcome, CopySource, MAX_COPY_BYTES};
 
 /// Attempts of one request that meets transient failures.
 pub const ATTEMPTS: u32 = 4;
@@ -37,6 +41,10 @@ pub const RETRY_DELAYS: [Duration; 3] = [
 ];
 /// Keys per listing page asked.
 const LIST_PAGE: u32 = 1000;
+/// The start of the name of a header that a signature covers wherever a request carries it.
+const AMZ: &str = "x-amz-";
+/// The start of the header that carries an entry of an object's [`Metadata`].
+const META: &str = "x-amz-meta-";
 
 /// Signs requests to one store with the provider's current credential.
 pub struct SigV4Authorizer {
@@ -98,14 +106,10 @@ impl Authorize for SigV4Authorizer {
             .and_then(|h| h.to_str().ok())
             .unwrap_or_default()
             .to_owned();
-        let mut signed: Vec<(&str, &str)> = vec![
-            ("host", host.as_str()),
-            ("x-amz-date", date.stamp()),
-            ("x-amz-content-sha256", payload_hash.as_str()),
-        ];
-        if let Some(token) = self.credentials.session_token() {
-            signed.push(("x-amz-security-token", token));
-        }
+        let mut signed: Vec<(&str, &str)> = vec![("host", host.as_str())];
+        let headers = request.headers.iter();
+        let amz = headers.filter(|(name, _)| name.as_str().starts_with(AMZ));
+        signed.extend(amz.filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?))));
         let input = SigningInput {
             method: request.method.as_str(),
             path: request.uri.path(),
@@ -231,6 +235,30 @@ fn tag_value(tag: &str) -> Result<HeaderValue> {
         }
         .build()
     })
+}
+
+/// The headers that carry `metadata`.
+fn metadata_headers(metadata: &Metadata) -> Result<Vec<(HeaderName, HeaderValue)>> {
+    let header = |(name, value): (&String, &String)| {
+        let name = HeaderName::from_bytes(format!("{META}{name}").as_bytes()).ok()?;
+        Some((name, HeaderValue::from_str(value).ok()?))
+    };
+    let headers: Option<Vec<_>> = metadata.iter().map(header).collect();
+    headers.ok_or_else(|| {
+        RequestSnafu {
+            reason: "an object's metadata that is no header",
+        }
+        .build()
+    })
+}
+
+/// The metadata an answer's headers carry.
+fn metadata_of(headers: &HeaderMap) -> Metadata {
+    let entries = headers.iter().filter_map(|(name, value)| {
+        let name = name.as_str().strip_prefix(META)?;
+        Some((name.to_owned(), value.to_str().ok()?.to_owned()))
+    });
+    entries.collect()
 }
 
 fn condition_header(condition: WriteCondition<'_>) -> Result<Option<(HeaderName, HeaderValue)>> {
@@ -452,6 +480,7 @@ impl S3Origin {
                     .unwrap_or(0),
                 etag: answer.header(ETAG).map(str::to_owned),
                 last_modified: answer.header(LAST_MODIFIED).and_then(parse_http_date),
+                metadata: metadata_of(&answer.headers),
             })),
             404 => Ok(None),
             _ => answer.fail("a stat"),
@@ -506,7 +535,8 @@ impl S3Origin {
     pub async fn put(&self, key: &str, body: Bytes) -> Result<PutOutcome> {
         let fixed = self.inner.conditional.as_ref();
         let header = fixed.map(|(name, value, _)| (name.clone(), value.clone()));
-        let answer = self.send_put(key, body, header).await?;
+        let headers = header.into_iter().collect();
+        let answer = self.send_put(key, body, headers).await?;
         match answer.status.as_u16() {
             200..=299 => Ok(PutOutcome::Stored),
             412 if fixed.is_some() => Ok(PutOutcome::AlreadyPresent),
@@ -514,17 +544,18 @@ impl S3Origin {
         }
     }
 
-    /// Stores `body` under `key` in one request where `condition` holds. A store that knows no
-    /// such condition answers `501`, or stores the bytes as if there were none.
+    /// Stores `body` with `metadata` under `key` in one request where `condition` holds. A store
+    /// that knows no such condition answers `501`, or stores the bytes as if there were none.
     pub async fn put_if(
         &self,
         key: &str,
         body: Bytes,
+        metadata: &Metadata,
         condition: WriteCondition<'_>,
     ) -> Result<WriteOutcome> {
-        let answer = self
-            .send_put(key, body, condition_header(condition)?)
-            .await?;
+        let mut headers = metadata_headers(metadata)?;
+        headers.extend(condition_header(condition)?);
+        let answer = self.send_put(key, body, headers).await?;
         match answer.status.as_u16() {
             200..=299 => Ok(WriteOutcome::Stored {
                 etag: answer.header(ETAG).map(str::to_owned),
@@ -538,16 +569,14 @@ impl S3Origin {
         &self,
         key: &str,
         body: Bytes,
-        header: Option<(HeaderName, HeaderValue)>,
+        headers: Vec<(HeaderName, HeaderValue)>,
     ) -> Result<Answer> {
         let uri = self.object_uri(key, "")?;
         let answer = self
             .execute("a put", || {
                 let mut request = self.request(Method::PUT, uri.clone(), "a put");
                 request.body = body.clone();
-                if let Some((name, value)) = &header {
-                    request.headers.insert(name.clone(), value.clone());
-                }
+                request.headers.extend(headers.iter().cloned());
                 Ok(request)
             })
             .await?;
@@ -559,10 +588,18 @@ impl S3Origin {
 
     /// Opens a multipart upload of `key`.
     pub async fn create_upload(&self, key: &str) -> Result<String> {
+        self.create_upload_with(key, &Metadata::new()).await
+    }
+
+    /// Opens a multipart upload of `key` whose object will have `metadata`.
+    pub async fn create_upload_with(&self, key: &str, metadata: &Metadata) -> Result<String> {
         let uri = self.object_uri(key, "uploads")?;
+        let headers = metadata_headers(metadata)?;
         let answer = self
             .execute("an upload's start", || {
-                Ok(self.request(Method::POST, uri.clone(), "an upload's start"))
+                let mut request = self.request(Method::POST, uri.clone(), "an upload's start");
+                request.headers.extend(headers.iter().cloned());
+                Ok(request)
             })
             .await?;
         if !answer.status.is_success() {
@@ -784,11 +821,30 @@ impl S3Origin {
         }
     }
 
-    /// One page of the keys under `prefix`, after `token`.
+    /// One page of the keys under `prefix`, after `from`.
     pub async fn list(&self, prefix: &str, from: Option<ListFrom<'_>>) -> Result<ListPage> {
+        self.list_page(prefix, from, "").await
+    }
+
+    /// [`S3Origin::list`] of one directory: the keys with a further `/` after `prefix` are told
+    /// of by their directories alone, in [`ListPage::directories`].
+    pub async fn list_directory(
+        &self,
+        prefix: &str,
+        from: Option<ListFrom<'_>>,
+    ) -> Result<ListPage> {
+        self.list_page(prefix, from, "&delimiter=%2F").await
+    }
+
+    async fn list_page(
+        &self,
+        prefix: &str,
+        from: Option<ListFrom<'_>>,
+        delimiter: &str,
+    ) -> Result<ListPage> {
         let full = format!("{}{prefix}", self.inner.prefix);
         let mut query = format!(
-            "list-type=2&max-keys={LIST_PAGE}&prefix={}",
+            "list-type=2&max-keys={LIST_PAGE}&prefix={}{delimiter}",
             sigv4::uri_encode(&full, true)
         );
         let _ = match from {
@@ -832,10 +888,15 @@ impl S3Origin {
                     .map(SystemTime::from),
             });
         }
+        let directories = xml::elements(text, "CommonPrefixes")
+            .filter_map(|entry| xml::text(entry, "Prefix"))
+            .filter_map(|key| Some(key.strip_prefix(self.inner.prefix.as_str())?.to_owned()))
+            .collect();
         let truncated = xml::text(text, "IsTruncated").is_some_and(|t| t == "true");
         let next = xml::text(text, "NextContinuationToken").map(|t| t.into_owned());
         Ok(ListPage {
             objects,
+            directories,
             next: if truncated { next } else { None },
         })
     }

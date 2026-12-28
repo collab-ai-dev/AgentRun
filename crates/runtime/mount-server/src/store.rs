@@ -19,9 +19,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use agentrun_origin::{
-    Addressing, ClientSettings, Credentials, CredentialsConfig, CredentialsProvider, OriginClient,
-    OriginConfig, RETRY_DELAYS, ReadBounds, S3Config, S3Origin, WriteCondition, WriteOutcome,
-    is_bucket_name,
+    Addressing, ClientSettings, Credentials, CredentialsConfig, CredentialsProvider, Metadata,
+    OriginClient, OriginConfig, RETRY_DELAYS, ReadBounds, S3Config, S3Origin, WriteCondition,
+    WriteOutcome, is_bucket_name,
 };
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -445,9 +445,10 @@ impl Store {
         let what = format!("an upload of {key}");
         if size <= PART_BYTES {
             let body = read(0, size).await?;
+            let none = Metadata::new();
             let sent = self
                 .conditioned(replaces, &what, |condition| {
-                    self.origin.put_if(key, body.clone(), condition)
+                    self.origin.put_if(key, body.clone(), &none, condition)
                 })
                 .await;
             let ours = |at: u64, bytes: &[u8]| {

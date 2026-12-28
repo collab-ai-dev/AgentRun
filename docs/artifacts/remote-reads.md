@@ -47,7 +47,7 @@ memory backing's. Each entry is tagged by `kind`, and an unknown field is refuse
 An origin kind this build does not know, arriving on the wire, refuses the broker. `authorization_path` is read whole at every
 open and every admission, trimmed, and sent as `Authorization`; it is written to no record and prints as nothing, and a file
 that cannot be read refuses the open. Signing is SigV4 for service `s3` over `host`, `x-amz-date`, `x-amz-content-sha256` (of the
-empty payload) and `x-amz-security-token` where present; the path is decoded then encoded once, the query is signed, `Range` is
+empty payload), `x-amz-security-token` where present and every other `x-amz-` header a request carries; the path is decoded then encoded once, the query is signed, `Range` is
 not. One credentials provider for each signing origin is shared by every broker, warmed when made, and a pending credential
 costs no attempt. Only `206` with an exact `Content-Range` is accepted; `401` or `403` tells the provider its credential was
 refused (it withholds and refreshes it) and fails the attempt as not retryable, the source leaving the plan for that fetch;
