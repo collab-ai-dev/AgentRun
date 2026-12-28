@@ -22,3 +22,12 @@ the room of its scratch disks, whatever its checkpoint keeps. A row that leaves 
 The API server asks placement for the root and for the scratch disks that the request declares. A template that a node resolves by a bare
 name may declare scratch disks that the API server never sees. **Reading taken**: the node charges its row by the disks the start has,
 and where they are more than the room it accepted for the create, it admits the difference against its free room or refuses the start.
+
+### Who refuses the move of a paused sandbox that kept its scratch disks
+
+The design refuses to archive or move a checkpoint that keeps its scratch disks
+([node/mounts.md](../node/mounts.md#scratch-disks)) and does not say who does. The node does: its row says whether
+the checkpoint keeps them (a pause to memory that stays on the node), and it refuses the source's pause of a
+paused handoff and the archive of a paused row before it writes anything down, as `unsupported`, with "resume the
+sandbox first" in the message. The API server does not look: a row tells it the size of the scratch disks and
+not whether the checkpoint dropped them, and a second rule there could only differ from the node's.

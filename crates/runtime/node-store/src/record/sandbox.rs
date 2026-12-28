@@ -103,6 +103,10 @@ pub struct SnapshotRecord {
     /// Its memory chain, which an encode sets on the row under the shard's writer alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_chain: Option<Section>,
+    /// The checkpoint keeps the sandbox's scratch disks: a pause to memory that stays on this
+    /// node. Such a checkpoint restores here alone, and is never archived or moved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keeps_scratch: bool,
 }
 
 /// The end of a run that the control plane has yet to hear of.

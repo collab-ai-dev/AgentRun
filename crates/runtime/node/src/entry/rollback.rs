@@ -99,6 +99,7 @@ impl<D: Driver + 'static> Engine<D> {
             memory_form: checkpoint.memory_form.clone(),
             disk_chain: checkpoint.disk_chain.clone().and_then(Section::new),
             memory_chain: None,
+            keeps_scratch: false,
         });
         let restoring = advance(&operation, OperationPhase::Restoring);
         core.journal(WriterUse::Step, &restoring, Some(rolling))?;

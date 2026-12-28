@@ -2262,6 +2262,7 @@ impl<D: Driver + 'static> Engine<D> {
             memory_form: "image".to_owned(),
             disk_chain: disk_chain.and_then(Section::new),
             memory_chain: None,
+            keeps_scratch: false,
         });
         draft.record.warm = section(&crate::entry::warm::WarmSection {
             key: warm.key.clone(),
