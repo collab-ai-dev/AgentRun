@@ -205,6 +205,9 @@ pub struct CapabilityMatrix {
     pub dirty_tracking: bool,
     /// A running guest's disk is cut apart from its memory, and the guest runs on.
     pub disk_capture: bool,
+    /// A data disk that keeps versions: the driver cuts a list of running disks under names
+    /// that the caller gives, and its engine stands on a fold at its next cut.
+    pub disk_versions: bool,
     pub vcpu_resize: Feature,
     pub memory_grow: Feature,
     pub memory_shrink: Feature,
@@ -249,6 +252,7 @@ impl CapabilityMatrix {
             free_page_reporting: Feature::YES,
             dirty_tracking: true,
             disk_capture: true,
+            disk_versions: true,
             vcpu_resize: Feature::new(Support::AfterProof, false),
             memory_grow: Feature::new(Support::AfterProof, false),
             memory_shrink: Feature::new(Support::AfterProof, false),
@@ -286,6 +290,7 @@ impl CapabilityMatrix {
             free_page_reporting: Feature::new(Support::Yes, true),
             dirty_tracking: true,
             disk_capture: false,
+            disk_versions: false,
             vcpu_resize: Feature::new(Support::AfterProof, true),
             memory_grow: Feature::new(Support::AfterProof, true),
             memory_shrink: Feature::new(Support::AfterProof, true),
@@ -324,6 +329,7 @@ impl CapabilityMatrix {
             free_page_reporting: Feature::NO,
             dirty_tracking: false,
             disk_capture: true,
+            disk_versions: true,
             vcpu_resize: Feature::YES,
             memory_grow: Feature::YES,
             memory_shrink: Feature::YES,

@@ -22,9 +22,9 @@ use agentrun_vmm_driver::endpoint::{EndpointKind, EndpointOwner};
 use agentrun_vmm_driver::jail::cgroup::{CpuShare, MemoryOverhead};
 use agentrun_vmm_driver::timeouts::Timeouts;
 use agentrun_vmm_driver::{
-    CaptureRequest, CreateRequest, DiskFate, Disposition, Driver, DriverError, ExitStatus,
-    MemoryForm, MemorySource, NetworkAttachment, ResizeRequest, RestoreRequest, RoundRequest,
-    StartRequest, Vm,
+    CaptureRequest, CreateRequest, CutBase, DiskCutRequest, DiskFate, Disposition, Driver,
+    DriverError, ExitStatus, MemoryForm, MemorySource, NetworkAttachment, ResizeRequest,
+    RestoreRequest, RoundRequest, StartRequest, Vm,
 };
 use agentrun_vmm_firecracker::config::{
     BinaryFacts, CaptureWrites, FirecrackerConfig, NodeFeatures,
@@ -2177,6 +2177,168 @@ fn a_cut_of_the_root_runs_while_the_guest_runs() {
     );
     assert!(cut.writer.as_str().ends_with("drive-1.1.cow"));
     node.driver.index_disks(op(), &vm).unwrap();
+}
+
+/// The node's description with a writable data disk on a chain of its own in the VM's
+/// directory, over the base name that a disk that keeps versions has; and that drive's index.
+fn with_versioned_disk(node: &Node) -> (VmDescription, usize) {
+    let mut spec = linux_spec(node.images().to_str().unwrap()).unwrap();
+    let dir = node.writer.parent().unwrap();
+    let disk = |path: &Path| agentrun_vmm_ir::DataDisk {
+        path: HostPath::from_path(path).unwrap(),
+        size_bytes: 1 << 26,
+        read_only: false,
+        scratch: false,
+        block_size: agentrun_vmm_ir::BlockSize::B4096,
+    };
+    // The drive's place is the layout's: read it before the writer gets its name.
+    spec.data_disks.push(disk(&dir.join("placeholder")));
+    let index = node
+        .spec(spec.clone())
+        .layout()
+        .drives()
+        .iter()
+        .find(|slot| matches!(slot.role, agentrun_vmm_ir::DriveRole::DataDisk { .. }))
+        .unwrap()
+        .index;
+    let base = node.dir.path().join("data.img");
+    fs::File::create(&base).unwrap().set_len(1 << 26).unwrap();
+    let drive = Drive::new(
+        agentrun_chains::VmDir::at(dir),
+        u32::try_from(index).unwrap(),
+        &node.dir.path().join("setup-data-link"),
+    );
+    let writer = drive
+        .create_versioned(
+            &base,
+            1 << 26,
+            WriterOptions {
+                allocate_ahead: 0,
+                ..WriterOptions::default()
+            },
+        )
+        .unwrap();
+    spec.data_disks[0] = disk(&writer.path);
+    (node.spec(spec), index)
+}
+
+fn disk_cut(drive: usize, sealed: &str) -> DiskCutRequest {
+    DiskCutRequest {
+        drive,
+        sealed: sealed.to_owned(),
+    }
+}
+
+#[test]
+fn a_list_of_disks_is_cut_under_the_names_given_while_the_guest_runs() {
+    let node = node();
+    assert!(node.driver.capabilities().disk_versions);
+    let (description, data) = with_versioned_disk(&node);
+    let vm = node.create(&description).unwrap();
+    let vmm = node.vmm(&vm);
+    let chain = fs::canonicalize(node.writer.parent().unwrap()).unwrap();
+    vmm.clear();
+    // The data disk alone: one update of its drive, and no stop of the guest.
+    let cuts = node
+        .driver
+        .cut_disks(op(), &vm, &[disk_cut(data, "v1.data.cow")])
+        .unwrap();
+    assert_eq!(vmm.lines(), [format!("PATCH /drives/d{data}")]);
+    assert_eq!(vm.phase(), Phase::Running);
+    let [cut] = cuts.as_slice() else {
+        panic!("one disk was asked for");
+    };
+    assert_eq!(cut.drive, data);
+    assert_eq!(
+        fs::canonicalize(cut.sealed.as_path()).unwrap(),
+        chain.join("v1.data.cow")
+    );
+    assert!(agentrun_chains::writer::is_sealed(cut.sealed.as_path()).unwrap());
+    assert!(
+        cut.writer
+            .as_str()
+            .ends_with(&format!("drive-{data}.1.cow"))
+    );
+    assert_eq!(cut.size_bytes, 1 << 26);
+    assert!(
+        matches!(&cut.base, CutBase::File(base) if base.as_str().ends_with("/versioned.base")),
+        "{:?}",
+        cut.base
+    );
+    assert!(cut.takes_folds);
+    // Both disks in one call, in the order given.
+    vmm.clear();
+    let both = node
+        .driver
+        .cut_disks(
+            op(),
+            &vm,
+            &[disk_cut(1, "v2.root.cow"), disk_cut(data, "v2.data.cow")],
+        )
+        .unwrap();
+    assert_eq!(
+        vmm.lines(),
+        [
+            "PATCH /drives/d1".to_owned(),
+            format!("PATCH /drives/d{data}")
+        ]
+    );
+    assert!(both[0].writer.as_str().ends_with("drive-1.1.cow"));
+    assert!(
+        both[1]
+            .writer
+            .as_str()
+            .ends_with(&format!("drive-{data}.2.cow"))
+    );
+    assert!(
+        matches!(&both[0].base, CutBase::File(base) if base.as_str().ends_with("/drive-1.base"))
+    );
+    // A name that was used, a drive named twice, and a drive that is no chain are refused
+    // before the VMM is asked for anything.
+    vmm.clear();
+    for refused in [
+        vec![disk_cut(1, "v3.root.cow"), disk_cut(data, "v1.data.cow")],
+        vec![disk_cut(data, "v3.a.cow"), disk_cut(data, "v3.b.cow")],
+        vec![disk_cut(1, "v3.root.cow"), disk_cut(0, "v3.tools.cow")],
+    ] {
+        let error = node.driver.cut_disks(op(), &vm, &refused).unwrap_err();
+        assert_ne!(error.disposition(), Disposition::Indeterminate, "{error:?}");
+    }
+    assert_eq!(vmm.lines(), Vec::<String>::new());
+    assert!(!chain.join("v3.root.cow").exists());
+}
+
+#[test]
+fn a_refusal_of_the_second_disk_keeps_the_first_cut_and_the_guest_runs() {
+    let node = node();
+    let (description, data) = with_versioned_disk(&node);
+    let vm = node.create(&description).unwrap();
+    let vmm = node.vmm(&vm);
+    let chain = fs::canonicalize(node.writer.parent().unwrap()).unwrap();
+    vmm.on(
+        &format!("PATCH /drives/d{data}"),
+        Behavior::Fail(400, "a request is held".into()),
+        1,
+    );
+    let request = [disk_cut(1, "w1.root.cow"), disk_cut(data, "w1.data.cow")];
+    let error = node.driver.cut_disks(op(), &vm, &request).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::Indeterminate, "{error:?}");
+    assert_eq!(vm.phase(), Phase::Running);
+    assert_eq!(vmm.vm_state(), "Running");
+    // The root's cut stands, and the data disk's writer is not sealed. The fake VMM holds no
+    // file open, so nobody can say which writer it serves: every file of the move is kept.
+    assert!(agentrun_chains::writer::is_sealed(&chain.join("w1.root.cow")).unwrap());
+    let writer = chain.join(format!("drive-{data}.cow"));
+    assert!(!agentrun_chains::writer::is_sealed(&writer).unwrap());
+    assert!(chain.join(format!("drive-{data}.1.cow")).exists());
+    // Until that move is settled no cut touches the guest: the next call is refused first.
+    vmm.clear();
+    let request = [disk_cut(1, "w2.root.cow"), disk_cut(data, "w2.data.cow")];
+    let error = node.driver.cut_disks(op(), &vm, &request).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied, "{error:?}");
+    assert!(!vmm.lines().iter().any(|line| line.starts_with("PATCH")));
+    assert!(!chain.join("w2.root.cow").exists());
+    assert_eq!(vm.phase(), Phase::Running);
 }
 
 #[test]

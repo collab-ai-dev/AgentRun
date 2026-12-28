@@ -12,6 +12,7 @@ fn the_rows_state_the_design() {
 
     let ch = CapabilityMatrix::cloud_hypervisor();
     assert!(fc.disk_capture && !ch.disk_capture);
+    assert!(fc.disk_versions && !ch.disk_versions);
     assert_eq!(ch.layout_tag, "ch-v1");
     assert!(ch.whole_disk_root);
     assert!(ch.vhost_user_fs.available(GuestOs::Linux, false));
@@ -26,6 +27,8 @@ fn the_rows_state_the_design() {
     assert_eq!(sim.tools_drive, ToolsDrivePolicy::Ignored);
     assert!(sim.vcpu_resize.available(GuestOs::Linux, false));
     assert!(!sim.cpu_template_catalog);
+    // The simulated VMM's disks are the real files of the node's chains.
+    assert!(sim.disk_versions);
 }
 
 #[test]

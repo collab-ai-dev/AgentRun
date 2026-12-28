@@ -27,8 +27,9 @@ use agentrun_vmm_driver::jail::capture_dir::{self, CAPTURE_DIR};
 use agentrun_vmm_driver::jail::cgroup::owed_weight;
 use agentrun_vmm_driver::timeouts::{RESIZE_POLL, UNPLUG_STALL};
 use agentrun_vmm_driver::{
-    Capture, CaptureForm, CaptureRequest, CapturedDisk, CapturedFile, DriverError, MemoryForm,
-    ResizeRequest, Resized, Result, RootCut, Round, RoundRequest,
+    Capture, CaptureForm, CaptureRequest, CapturedDisk, CapturedFile, CutBase, DiskCut,
+    DiskCutRequest, DriverError, MemoryForm, ResizeRequest, Resized, Result, RootCut, Round,
+    RoundRequest,
 };
 use agentrun_vmm_ir::{DriveRole, DriveSlot, HostPath, MemoryState, VmDescription, WrittenPages};
 
@@ -59,6 +60,15 @@ pub const MEMORY_WRITER: &str = "memory.cow";
 /// The step a memory resize plugs or unplugs.
 pub const MEMORY_STEP_MIB: u64 = 128;
 
+/// How long the node waits for the answer to a drive update of a running guest. The VMM waits
+/// 150 ms at most for the drive's own requests and then for its queues to join; this is more
+/// than both, so a slow answer still comes as an answer.
+pub const DRIVE_UPDATE_BOUND: Duration = Duration::from_secs(15);
+
+/// How long the node waits for the VMM to say that an earlier drive update ended, after a wait
+/// for its answer ran out: until then nobody can say which file the drive serves.
+pub const DRIVE_SERVED_BOUND: Duration = Duration::from_secs(30);
+
 /// A drive update the VMM applies: `PATCH /drives/{id}` naming the writer itself (a seal) or a
 /// child made over it (a switch).
 struct ApiDriveUpdater {
@@ -79,7 +89,11 @@ impl DriveUpdater for ApiDriveUpdater {
         // of the drive has ended, and its open files say where that left it.
         let answered = self
             .api
-            .call(&ApiCall::GetInstanceInfo, &[], self.bound)
+            .call(
+                &ApiCall::GetInstanceInfo,
+                &[],
+                self.bound.max(DRIVE_SERVED_BOUND),
+            )
             .is_ok();
         match served_by_process(self.pid, file) {
             Served::NoProcess => Served::NoProcess,
@@ -115,7 +129,7 @@ impl DriveUpdater for ApiDriveUpdater {
             rate_limiter: None,
         });
         self.api
-            .call(&call, &[], self.bound)
+            .call(&call, &[], self.bound.max(DRIVE_UPDATE_BOUND))
             .map(drop)
             .map_err(BoxError::new)
     }
@@ -1299,6 +1313,41 @@ impl FirecrackerDriver {
     /// Cuts the root's delta while the guest runs.
     pub(crate) fn cut_root_drive(&self, op: OperationId, inner: &VmInner) -> Result<RootCut> {
         let operation = "cut_root";
+        let description = inner.description();
+        let Some(root) = delta_drives(inner, &description)
+            .into_iter()
+            .find(|drive| drive.slot.role == DriveRole::TemplateDisk)
+        else {
+            return Err(DriverError::unsupported(
+                operation,
+                "the root is not a local delta",
+            ));
+        };
+        let request = DiskCutRequest {
+            drive: root.slot.index,
+            sealed: sealed_name(&format!("cut-{op}"), root.drive.index(), None),
+        };
+        let cut = self
+            .cut_drives(operation, inner, std::slice::from_ref(&request))?
+            .pop()
+            .ok_or_else(|| {
+                DriverError::failed(operation, Disposition::Indeterminate, "no disk was cut")
+            })?;
+        Ok(RootCut {
+            sealed: cut.sealed,
+            writer: cut.writer,
+        })
+    }
+
+    /// Cuts the disks `cuts` of a running VM, in order. Every disk is checked first: it is a
+    /// local delta, its name is free, and its chain has room for one more file.
+    pub(crate) fn cut_drives(
+        &self,
+        operation: &'static str,
+        inner: &VmInner,
+        cuts: &[DiskCutRequest],
+    ) -> Result<Vec<DiskCut>> {
+        // The VM's state is held for the whole cut: no other operation of the VM runs beside it.
         let state = inner.state.lock();
         if !matches!(state.phase, Phase::Running | Phase::Suspended) {
             return Err(DriverError::failed(
@@ -1309,43 +1358,102 @@ impl FirecrackerDriver {
         }
         let description = state.manifest.spec.clone();
         self.settle_drives(inner, &description, operation)?;
-        let Some(root) = delta_drives(inner, &description)
-            .into_iter()
-            .find(|drive| drive.slot.role == DriveRole::TemplateDisk)
-        else {
-            return Err(DriverError::unsupported(
-                operation,
-                "the root is not a local delta",
-            ));
-        };
-        share_chain_files(&self.host, inner, &root);
-        if let Err(error) = ensure_parent_index(&root.drive) {
-            tracing::warn!(
-                backend_id = %inner.backend_id,
-                %error,
-                "the root's parent index was not built; its cut adds a layer to the engine's chain"
-            );
+        let drives = delta_drives(inner, &description);
+        let mut chosen = Vec::with_capacity(cuts.len());
+        for (place, cut) in cuts.iter().enumerate() {
+            let Some(drive) = drives.iter().find(|drive| drive.slot.index == cut.drive) else {
+                return Err(DriverError::unsupported(
+                    operation,
+                    format!("drive {} is not a local delta", cut.drive),
+                ));
+            };
+            let taken = cuts[..place]
+                .iter()
+                .any(|earlier| earlier.drive == cut.drive || earlier.sealed == cut.sealed);
+            if taken || fs::symlink_metadata(drive.chain_dir().join(&cut.sealed)).is_ok() {
+                return Err(DriverError::failed(
+                    operation,
+                    Disposition::NotApplied,
+                    format!("the sealed name {} was used before", cut.sealed),
+                ));
+            }
+            share_chain_files(&self.host, inner, drive);
+            if let Err(error) = ensure_parent_index(&drive.drive) {
+                tracing::warn!(
+                    backend_id = %inner.backend_id,
+                    drive = cut.drive,
+                    %error,
+                    "a drive's parent index was not built; its cut adds a layer to the engine's chain"
+                );
+            }
+            drive
+                .drive
+                .chain()
+                .and_then(|chain| chain.check_room_for_cut())
+                .map_err(|error| {
+                    chain_error(
+                        operation,
+                        Disposition::NotApplied,
+                        "check a drive's chain",
+                        error,
+                    )
+                })?;
+            chosen.push(drive);
         }
-        let name = sealed_name(&format!("cut-{op}"), root.drive.index(), None);
-        let mut updater = root.updater(
-            inner.api(),
-            self.config.timeouts.control,
-            &self.host,
-            inner.account,
-            inner.process.pid(),
-        );
-        let cut = Cut::run(&root.drive, &name, true, &mut updater).map_err(|error| {
-            chain_error(operation, Disposition::Indeterminate, "cut the root", error)
-        })?;
-        note_taken(inner, &root);
-        let path = |name: &str| {
-            HostPath::from_path(&root.chain_dir().join(name))
-                .map_err(|error| DriverError::unsupported(operation, error.to_string()))
-        };
-        Ok(RootCut {
-            sealed: path(&cut.sealed)?,
-            writer: path(&cut.child)?,
-        })
+        let mut done = Vec::with_capacity(cuts.len());
+        for (place, (drive, request)) in chosen.into_iter().zip(cuts).enumerate() {
+            let mut updater = drive.updater(
+                inner.api(),
+                self.config.timeouts.control,
+                &self.host,
+                inner.account,
+                inner.process.pid(),
+            );
+            let cut =
+                Cut::run(&drive.drive, &request.sealed, true, &mut updater).map_err(|error| {
+                    // An update that the VMM refused was taken back, and the drive serves its
+                    // writer: where no disk was cut before it, nothing happened at all.
+                    let taken_back = matches!(
+                        error,
+                        agentrun_chains::ChainError::Update { .. }
+                            | agentrun_chains::ChainError::NotSealed { .. }
+                    );
+                    let disposition = if place == 0 && taken_back {
+                        Disposition::NotApplied
+                    } else {
+                        Disposition::Indeterminate
+                    };
+                    chain_error(operation, disposition, "cut a drive", error)
+                })?;
+            note_taken(inner, drive);
+            let path = |name: &str| {
+                HostPath::from_path(&drive.chain_dir().join(name))
+                    .map_err(|error| DriverError::unsupported(operation, error.to_string()))
+            };
+            let chain = drive.drive.chain().map_err(|error| {
+                chain_error(
+                    operation,
+                    Disposition::Indeterminate,
+                    "read a cut drive's chain",
+                    error,
+                )
+            })?;
+            let base = match chain.base() {
+                (agentrun_cow::delta::ParentKind::RawFile, name) => CutBase::File(path(name)?),
+                (_, name) => CutBase::Device(name.to_owned()),
+            };
+            done.push(DiskCut {
+                drive: request.drive,
+                sealed: path(&cut.sealed)?,
+                writer: path(&cut.child)?,
+                size_bytes: chain.size(),
+                base,
+                // The driver shares the node's files with the VMM and builds the parent's index
+                // before each cut, so the engine stands on a fold at the cut after it.
+                takes_folds: true,
+            });
+        }
+        Ok(done)
     }
 
     /// Builds each writer's parent index again where it no longer names the files its names

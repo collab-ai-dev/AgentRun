@@ -57,7 +57,7 @@ Which failure yields which disposition, on both backends:
 | Group | Operations |
 |---|---|
 | Lifecycle | `create`, `restore`, `reconnect_io`, `resume_restored`, `guest_answered`, `suspend`, `unsuspend`, `kill`, `end`, `wait_ended`, `when_ended` |
-| Capture | `snapshot`, `snapshot_observed`, `checkpoint`, `checkpoint_held`, `resume_held`, `end_keeping_disks`, `cut_root`, `index_disks` (build each writer's parent index again where it no longer names the files its names give; the guest runs on; the node calls it before a cut it orders itself) |
+| Capture | `snapshot`, `snapshot_observed`, `checkpoint`, `checkpoint_held`, `resume_held`, `end_keeping_disks`, `cut_disks` (cut a list of a running VM's disks, each under a name the caller gives; `cut_root` is the case of the root alone, under a name of the operation), `index_disks` (build each writer's parent index again where it no longer names the files its names give; the guest runs on; the node calls it before a cut it orders itself) |
 | Snapshot artifacts | `describe_snapshot`, `validate_snapshot`, `recover_snapshot`, `delete_snapshot`, `rebind_snapshot_template`, `derive_flat_snapshot` |
 | Devices | `attach_fs`, `detach_fs`, `balloon` |
 | Size | `resize`, `vm_shape` |
@@ -126,6 +126,7 @@ a guest restored from an image reads first; it is advice.
 | Memory at restore | Private map; memory device when proved | Private map; memory device | None |
 | Free page reporting, dirty tracking | Yes, yes | Yes for Linux, yes | No |
 | A running guest's disk cut apart from its memory | Yes | No | Yes |
+| A data disk that keeps versions (`disk_versions`): a list of running disks cut under the caller's names, and a fold taken at the next cut | Yes | No | Yes: its disks are the node's own chain files |
 | vCPU resize, memory grow and shrink | Yes, after their proofs | Yes for Linux, after their proofs | Yes |
 | Hotplug | No | Yes for Linux (`vm.add-fs`) | No |
 | Network | Inherited TAP queue (required) | TAP queue sent over the API socket; a restore takes it as its owner left it | Inherited TAP queue |
@@ -270,6 +271,7 @@ of each VM whose VMM is gone and retires its empty cgroup leaf.
 | Control request | 2 s | 10 s a request |
 | Start of a booted guest | 10 s: within the request the VMM reads the guest kernel, about 30 MB, from the node's disk where the page cache does not hold it. With a control request's 2 s, a disk that others kept busy lost a boot | 10 s |
 | Snapshot create and load, a round's copy | The larger of 120 s and the guest's memory at 64 MiB/s (a bound, not a measured rate): a 64 GiB guest gets 1,024 s; a fixed wait would give up on a VMM still writing | The larger of 10 s and the memory at 64 MiB/s |
+| A drive update of a running guest (a seal, a cut) | 15 s for its answer: more than the VMM's own 150 ms for the drive's requests and its wait for the queues to join, so a slow answer still comes as an answer. After a wait that ran out, 30 s for the request that says the update ended; until it is answered nobody can say which file the drive serves, and the move is settled before the next cut ([node/disks/chains.md](../node/disks/chains.md#settling-a-move-to-a-new-writer)) | 40 s (the drive's drain of 30 s and the update's join of 10 s) and a control request |
 | Pause or resume | 35 s (above Firecracker's own 30 s vCPU acknowledgement wait) | 10 s |
 | The socket of a new or stocked process | 2 s (a constant) | 15 s (`vmm.cloud_hv.api_ready_timeout_ms`) |
 | Kill exit bound | 2 s | 2 s |

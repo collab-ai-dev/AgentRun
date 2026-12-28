@@ -45,10 +45,10 @@ pub use agentrun_error::Disposition;
 pub use boot_line::{BootLine, GuestFamily, GuestNetwork, KernelFeatures};
 pub use driver::{
     BalloonRequest, ByteRun, Capture, CaptureForm, CaptureRequest, CapturedDisk, CapturedFile,
-    Checkpointed, CreateRequest, DiskFate, Driver, Ended, HandleBack, JailClaim, MemoryForm,
-    MemoryImageLayout, MemorySource, MetricSample, ProbeLine, ProbeReport, ResizeRequest, Resized,
-    RestoreRequest, RootCut, Round, RoundRequest, ShedRequest, SnapshotDescription, StartRequest,
-    UsageRead, Vm, VmIo, VmShape, VmUsage,
+    Checkpointed, CreateRequest, CutBase, DiskCut, DiskCutRequest, DiskFate, Driver, Ended,
+    HandleBack, JailClaim, MemoryForm, MemoryImageLayout, MemorySource, MetricSample, ProbeLine,
+    ProbeReport, ResizeRequest, Resized, RestoreRequest, RootCut, Round, RoundRequest, ShedRequest,
+    SnapshotDescription, StartRequest, UsageRead, Vm, VmIo, VmShape, VmUsage,
 };
 pub use endpoint::{
     BorrowedEndpoint, EndpointKind, EndpointOwner, FileIdentity, NetworkAttachment,

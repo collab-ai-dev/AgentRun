@@ -1802,6 +1802,15 @@ impl Driver for FirecrackerDriver {
         self.cut_root_drive(op, &vm.inner)
     }
 
+    fn cut_disks(
+        &self,
+        _op: OperationId,
+        vm: &FirecrackerVm,
+        cuts: &[agentrun_vmm_driver::DiskCutRequest],
+    ) -> Result<Vec<agentrun_vmm_driver::DiskCut>> {
+        self.cut_drives("cut_disks", &vm.inner, cuts)
+    }
+
     fn index_disks(&self, op: OperationId, vm: &FirecrackerVm) -> Result<()> {
         let _ = op;
         self.index_writable(&vm.inner)

@@ -46,6 +46,27 @@ control store and the origin are behind the answer, always. The answer means: ea
 guest before the call is in the version, and the version can be started on this node. It does not mean that the
 version survives the node.
 
+## The cut of a running disk
+
+One call of the driver, `cut_disks`, cuts a list of a running VM's disks: for each one the drive's index and the name
+of the sealed file, which the node makes of an ID that is never given twice (`<UUID>.d<n>.cow`). The answer names, for
+each disk, the sealed file (the head of the chain that holds every write whose request had returned in the guest),
+the writer that the drive serves from there, the disk's size, what the chain stands on (a file by its name in the
+VM's directory, or a device by its descriptor's name), and whether the VMM's engine looks the names below its
+writer's parent up again at its next cut, so that a fold placed under those names frees what it replaced. The cut of
+the root that a publication takes is the same call with one disk.
+
+| Step | What may fail | What is left |
+|---|---|---|
+| Every disk of the list is checked: it is a local chain, its sealed name is free in the VM's directory and not given twice in the call, and its chain has room for one more file ([chains.md](chains.md#chain-directories)) | Anything: `not_applied` | Nothing was cut, and the guest was not asked for anything |
+| The disks are cut in the order given, each as [a cut](chains.md#bounded-drain) with its bounded drain | The first cut: `not_applied`, or `indeterminate` where the answer to the switch never came. A later one: `indeterminate` | The disks cut before it stay cut. Their sealed files are in the VM's chain, under everything that the guest writes from there, so no byte is lost; the caller takes no version of them and uses new names for its next call |
+
+A backend states `disk_versions` where it does this: Firecracker and the simulated backend, whose disks are the node's
+own chain files. Cloud Hypervisor does not yet.
+
+The base of the data disk that keeps versions has one name in every VM, `versioned.base`
+([chains.md](chains.md#chain-directories)): a clone may have the disk at another place than its source had it.
+
 ## States
 
 | State | Means | Ends when |
